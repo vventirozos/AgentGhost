@@ -607,6 +607,98 @@ def _ref_name(path, sandbox_dir) -> str:
     return _up.quote(rel, safe="/._-")
 
 
+#: §4VQ: how many times a face-only edit is rendered again when the pixels say
+#: the swap missed (measured 2026-11-27: 3 misses in 12 renders). 0 = never.
+FACE_RETRIES = 1
+
+
+#: how every failed face swap starts: the model reads what to do before why
+_FACE_FAILED = ("ERROR: the face swap did not work this time. Do NOT call image_generation again for this swap in "
+                "this turn (each try takes about 6 minutes): tell the user plainly that it did not work and that "
+                "they can ask again. ")
+
+
+def _face_no_picture(kept: str) -> str:
+    return ("There is NO finished picture to show. The raw render (the head area, enlarged, beside the other "
+            f"face) is kept as {kept}: it is not the result and must not be shown as one.")
+
+
+async def _save_render(sandbox_dir, name: str, data: bytes) -> None:
+    """One render written into the sandbox the way the main save does it."""
+    from .file_system import note_project_write_hook, prepare_project_write_hook
+    path = Path(sandbox_dir) / name
+    await asyncio.to_thread(lambda: Path(sandbox_dir).mkdir(parents=True, exist_ok=True))
+    prepare_project_write_hook(sandbox_dir, path)
+    await asyncio.to_thread(path.write_bytes, data)
+    note_project_write_hook(sandbox_dir, path, reopen=False)
+
+
+def _face_keep_on_cancel(sandbox_dir, plan, head, render_bytes) -> None:
+    """A cancel or a fault arrived after a render was paid for: write what
+    there is (the photo with the head put back, else the raw render) before
+    it unwinds. No awaits — the task is being cancelled — and never an
+    exception of its own: it must not replace the cancel."""
+    try:
+        from . import face_region
+        data, name = ((face_region.paste_back(plan, head), f"gen_{uuid.uuid4().hex[:8]}.png") if head else
+                      (render_bytes, f"joined_{uuid.uuid4().hex[:8]}.png"))
+        Path(sandbox_dir).mkdir(parents=True, exist_ok=True)
+        (Path(sandbox_dir) / name).write_bytes(data)
+        pretty_log("Image Generation", f"cancelled during a face-only edit — the render so far is saved as "
+                   f"{name}, unrecorded", level="WARNING", icon=Icons.WARN)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _face_take(plan, render_bytes):
+    """(head square or None, rank, ratio) for one render of a face-only strip.
+    Rank 0: the redrawn head does not line up, nothing can be put back. 1: it
+    lines up but the face changed no more than its surroundings (it may be the
+    old face). 2: the swap applied (or could not be measured: no measurement
+    is no verdict). Ratio: how many times more the face changed than the rest."""
+    from . import face_region
+    head = await asyncio.to_thread(face_region.take_head, plan, render_bytes)
+    if not head:
+        return None, 0, 0.0
+    moved = await asyncio.to_thread(face_region.face_change, plan, head)
+    if not moved:
+        return head, 2, 0.0
+    pretty_log("Image Generation",
+               f"face-only edit: the face changed by {moved[0]:.1f}, the rest of the head "
+               f"square by {moved[1]:.1f} (mean gray difference)", icon=Icons.IMAGE_GEN)
+    return head, (1 if face_region.face_unchanged(moved) else 2), moved[0] / max(moved[1], 1e-6)
+
+
+async def _face_only_plan(face_only, photos):
+    """§4VQ: (plan, note) for a `keep_first` call. The plan is None when the
+    call did not ask for `face_only` or the head cannot be edited on its own;
+    the note then tells the model the WHOLE picture was edited and why. A
+    failure of the detector itself is the same fallback, never an error: the
+    edit the caller asked for still runs."""
+    if not _truthy(face_only):
+        return None, ""
+    if len(photos) != 2:
+        return None, ("NOTE: `face_only` needs exactly two pictures (the one to edit and the one with the "
+                      "face); the whole first picture was edited instead. ")
+    try:
+        from . import face_region
+        got = await asyncio.to_thread(face_region.plan, photos[0], photos[1])
+    except Exception as e:  # noqa: BLE001 — a missing detector must not cost the edit
+        pretty_log("Image Generation", f"face-only edit unavailable ({e.__class__.__name__}: {e}) — editing "
+                   "the whole picture", level="WARNING", icon=Icons.WARN)
+        got = "the face detector could not run"
+    if isinstance(got, str):
+        pretty_log("Image Generation", f"face-only edit not possible ({got}) — editing the whole picture",
+                   icon=Icons.IMAGE_GEN)
+        return None, (f"NOTE: `face_only` was not possible ({got}); the whole first picture was edited instead, "
+                      "at a smaller size. ")
+    _l, _t, _r, _b = got.box
+    pretty_log("Image Generation",
+               f"face-only edit: head area {_r - _l}x{_b - _t} at ({_l},{_t}) of {got.scene.width}x{got.scene.height}",
+               icon=Icons.IMAGE_GEN)
+    return got, ""
+
+
 def _join_label(path, i: int) -> str:
     """What the image model is told a joined file is."""
     return f"{'generated' if Path(path.name).name.startswith('gen_') else 'uploaded'} picture {i}"
@@ -616,7 +708,7 @@ def _truthy(v) -> bool:
     return v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes")
 
 
-async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_dir=None, steps: int = 0, width: int = 0, height: int = 0, seed=None, negative_prompt: str = "", reference_images=None, transparent=False, subjects=None, tor_proxy=None, keep_first=False, **kwargs):
+async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_dir=None, steps: int = 0, width: int = 0, height: int = 0, seed=None, negative_prompt: str = "", reference_images=None, transparent=False, subjects=None, tor_proxy=None, keep_first=False, face_only=False, **kwargs):
     # --- PARAMETER HALLUCINATION HEALING ---
     _raw_prompt_arg = prompt          # §4QG-b: what subjects_arg compares `subject` against
     prompt = prompt or kwargs.get("image") or kwargs.get("description") or kwargs.get("subject") or kwargs.get("text")
@@ -785,8 +877,14 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
     _crop_box = None           # `keep_first`: where the first picture sits in the joined reference
     _keep_ref_note = ""
     _strip_bytes = b""
+    _face_plan = None          # §4VQ `face_only`: only the head square is rendered, then put back
+    _face_note = ""
+    _face_caveat = ""          # ...the swap may not have applied: replaces the result's closing instructions
     _panels = 0                # photos in the joined reference (the collage check needs > 1)
     _scene = False
+    if _truthy(face_only) and (not ref_paths or len(ref_paths) + len(subj) < 2):
+        _size_drop_note += ("NOTE: `face_only` was ignored: it needs the picture to edit in `reference_images` and "
+                            "one more picture with the face (a second file there, or one name in `subjects`). ")
     if subj or len(ref_paths) > 1:
         # §4PA (operator 2026-10-14): `subjects` + `reference_images` = the
         # files become panels of the joined reference (live slack-c7: an
@@ -794,7 +892,8 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         # 8473053b: several files with no subjects join the same way.
         _uploads = list(ref_paths)
         _ref_data = dict(zip(ref_paths, ref_bytes))
-        _keep = _truthy(keep_first) and bool(_uploads)
+        # §4VQ: `face_only` IS an edit of the first picture — it implies `keep_first`
+        _keep = (_truthy(keep_first) or _truthy(face_only)) and bool(_uploads)
         ref_b64, ref_bytes = [], []
         _n_all = len(subj) + len(_uploads)
         if _n_all > MAX_SUBJECTS:
@@ -935,7 +1034,11 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             if _keep:
                 # never written to disk: nothing reads it later, and it would
                 # outlive the user's private uploads it is made of
-                data, _crop_box = await asyncio.to_thread(combine_keep_first, photos)
+                _face_plan, _face_note = await _face_only_plan(face_only, photos)
+                if _face_plan is not None:
+                    data, _crop_box = _face_plan.strip, _face_plan.crop_box
+                else:
+                    data, _crop_box = await asyncio.to_thread(combine_keep_first, photos)
                 _strip_bytes = data
             elif len(photos) == 1 and aspect is None \
                     and not await asyncio.to_thread(photo_needs_flatten, photos[0]):
@@ -1100,7 +1203,79 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         _whole_name, _whole_bytes = "", b""
         if _crop_box and image_bytes:
             _whole_render = image_bytes
-            _cut = await asyncio.to_thread(crop_first_panel, image_bytes, _crop_box, _strip_bytes)
+            if _face_plan is not None:
+                # §4VQ: the head square goes back into the ORIGINAL picture — when it
+                # still lines up with it (the model repaints the reference panel, so
+                # `crop_first_panel`'s check of that panel refuses good renders here)
+                from . import face_region
+                _cut, _rank, _ratio, _both_little, _pasted, _renders, _has_time = None, 0, 0.0, False, b"", 1, True
+                try:
+                    _cut, _rank, _ratio = await _face_take(_face_plan, image_bytes)
+                    _left = _request_time_left()
+                    _has_time = _left is None or _left >= _single_render_seconds("edit") + _look_seconds()
+                    if _rank < 2 and FACE_RETRIES > 0 and not _has_time:
+                        pretty_log("Image Generation", f"face-only edit: no second render ({max(0.0, _left):.0f}s "
+                                   "left before the report reserve)", icon=Icons.IMAGE_GEN)
+                    _second = _rank < 2 and FACE_RETRIES > 0 and _has_time
+                    if _second:
+                        # a miss is mostly the seed (measured: the old face comes back on about 1 render
+                        # in 4, lined up or not): once more with a fresh one. Operator 2026-11-27, after a
+                        # live probe: a second HEAD render, not the whole-picture edit — that one has no
+                        # check, and it returned the old face as a success.
+                        pretty_log("Image Generation", "face-only edit: "
+                                   + ("the redrawn head does not line up" if _rank == 0 else "the face changed little")
+                                   + " → one more render with a fresh seed", icon=Icons.IMAGE_GEN)
+                        _first_rank = _rank
+                        try:
+                            _resp2 = await _render_leg(llm_client,
+                                                       {k: v for k, v in payload.items() if k != "seed"}, _kind)
+                            _bytes2 = _image_bytes_of(_resp2)
+                        except Exception as _re:  # noqa: BLE001 — the first render stands
+                            pretty_log("Image Generation", f"face-only re-render failed ({_re.__class__.__name__}) "
+                                       "— keeping the first render", level="WARNING", icon=Icons.WARN)
+                            _bytes2 = b""
+                        if _bytes2:
+                            _renders = 2                        # counted only when the node gave a picture
+                            _cut2, _rank2, _ratio2 = await _face_take(_face_plan, _bytes2)
+                            _both_little = _first_rank == 1 and _rank2 == 1     # said only when BOTH were measured so
+                            # the better of the two: a swap that applied, else one that lines up, else
+                            # the face that changed more
+                            if (_rank2, _ratio2) > (_rank, _ratio):
+                                image_bytes, resp_data, _cut, _rank, _ratio = _bytes2, _resp2, _cut2, _rank2, _ratio2
+                    if _cut:
+                        _pasted = await asyncio.to_thread(face_region.paste_back, _face_plan, _cut)
+                except BaseException:
+                    # a cancel (hard stop, disconnect) or a fault at any point after the first render:
+                    # it is paid for — on disk, then unwind
+                    _face_keep_on_cancel(sandbox_dir, _face_plan, _cut, image_bytes)
+                    raise
+                if not _cut:
+                    # the head never lined up: nothing to show
+                    _kept = f"joined_{uuid.uuid4().hex[:8]}.png"
+                    await _save_render(sandbox_dir, _kept, image_bytes)
+                    return (_FACE_FAILED + "What happened: the redrawn head area did not line up with the photo"
+                            + (" in either of the tool's two renders, so it could not be put back. " if _renders > 1
+                               else ", so it could not be put back, and "
+                               + ("second renders are switched off. " if FACE_RETRIES <= 0 else
+                                  "the request had no time left for a second render. " if not _has_time else
+                                  "the second render failed. "))
+                            + _face_no_picture(_kept) + " If the user asks again, the same call may work; if it "
+                            "keeps failing on this photo, the call without `face_only` edits the whole picture, "
+                            "at a smaller size.")
+                _cut = _pasted
+                if _rank < 2:
+                    # measured, not known: the picture is shown, with one sentence the model must add
+                    # (review: hiding it lost good swaps between similar faces; a warning beside the
+                    # usual closing instructions told the model three things at once)
+                    _face_caveat = ("Then write ONE sentence and nothing else: tell the user the face swap may not "
+                                    "have applied — the tool measured little change in the face"
+                                    + (", in both of its renders" if _both_little else "")
+                                    + " — and that they can ask again. Do not describe the picture: you have not "
+                                    "seen it. Do NOT call image_generation again for this swap in this turn (each "
+                                    "try takes about 6 minutes).")
+                _whole_render = image_bytes             # the render that was kept
+            else:
+                _cut = await asyncio.to_thread(crop_first_panel, image_bytes, _crop_box, _strip_bytes)
             if _cut:
                 image_bytes = _cut
                 if isinstance(resp_data, dict):      # what is reported is the size of what is saved
@@ -1108,7 +1283,14 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 # a fuzzy check made the cut: the whole render stays recoverable
                 _whole_name = f"joined_{uuid.uuid4().hex[:8]}.png"
                 _whole_bytes = _whole_render
-                _crop_note = f"The result was cut back to the first picture; the whole render is {_whole_name}. "
+                _crop_note = (f"Only the head area of the first picture was redrawn and put back into it: the rest "
+                              f"of the picture is the original"
+                              + (f", reduced to {_face_plan.scene.width}x{_face_plan.scene.height} from "
+                                 f"{_face_plan.reduced_from[0]}x{_face_plan.reduced_from[1]}" if _face_plan.reduced_from
+                                 else ", at its own size")
+                              + f". The render of the head area beside the face it was given is {_whole_name}. "
+                              if _face_plan is not None else
+                              f"The result was cut back to the first picture; the whole render is {_whole_name}. ")
             else:
                 pretty_log("Image Generation", "could not confirm the side-by-side layout — saved uncut",
                            level="WARNING", icon=Icons.WARN)
@@ -1281,6 +1463,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             + ("; built from the existing picture and the subjects' photos" if subject_note and _scene and subj else
                "; built from the subjects' photos" if subject_note and subj else
                "; built from the joined reference pictures" if subject_note else
+               "; the first picture with only its head area redrawn from the face in the other" if _face_plan is not None else
                "; edited from the first picture, using the others joined beside it" if _crop_box else
                (f"; edited from {_ref_name(ref_paths[0], sandbox_dir)} (a retry of this change edits "
                 f"{_ref_name(ref_paths[0], sandbox_dir)} again, never this result)")
@@ -1318,14 +1501,14 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             "it still did not apply, STOP and tell the user plainly which part "
             "changed and which did not. Do NOT keep retrying — each attempt "
             "occupies the image node for about 6 minutes.\n\n"
-        ) if ref_b64 and not subject_note else ""
+        ) if ref_b64 and not subject_note and not _face_caveat else ""
         # §4MG: an edit sees ONLY its reference. Live 2026-10-07 the agent
         # "fixed" a two-person scene by passing one man's downloaded portrait
         # with "keep everything else the same" — the scene was never sent, and
         # the result was four podium portraits. Say what the model saw.
         _ref_names = [n for n in (refs_in or []) if isinstance(n, str)]
         if _crop_box:
-            _edit_note += _keep_ref_note + _crop_note + "\n\n"
+            _edit_note += _keep_ref_note + _crop_note + _face_note + "\n\n"
         elif ref_b64 and not subject_note and _ref_names \
                 and not Path(_ref_names[0].strip()).name.startswith("gen_"):
             _edit_note += (
@@ -1350,7 +1533,8 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             # 6 replies stated unseen details, 2 of them wrong, all on
             # subjects renders). It REPLACES the "say what you asked" sentence
             # (r1: appended, the two contradicted each other).
-            + (f"{_IMAGE_SEEN_HEAD}{_seen}\n\n"
+            + (_face_caveat if _face_caveat else
+               f"{_IMAGE_SEEN_HEAD}{_seen}\n\n"
                # §4QX: the system shows that line itself; the model only says what is missing
                f"{_LOOK_OWNED_NOTE} Do NOT "
                "describe the picture and do NOT restate or paraphrase that line. After the markdown "
@@ -1457,7 +1641,7 @@ def expected_render_seconds(t_args) -> float:
     n_subj = len(_subjects_in(a))
     n_refs = _ref_count(a)
     # `keep_first`: panels are the method, so no collage ladder runs
-    panels = 0 if _truthy(a.get("keep_first")) and n_refs else (n_subj + n_refs if n_subj or n_refs > 1 else 0)
+    panels = 0 if (_truthy(a.get("keep_first")) or _truthy(a.get("face_only"))) and n_refs else (n_subj + n_refs if n_subj or n_refs > 1 else 0)
     # §4QP: the look is one more vision call after the render; a subjects
     # call's collage verdict usually carries the scene, so its ladder estimate
     # already holds one verdict and gets no second

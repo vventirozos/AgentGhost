@@ -71,6 +71,7 @@
       <tr><td>(upload <code>garden.jpg</code>) “Make it winter, with snow on the trees.”</td><td>An edit: your photo is the reference, and the scene changes while the layout stays.</td></tr>
       <tr><td>“Now add a snowman on the left.”</td><td>Edits the picture it just made, keeping the rest of the scene.</td></tr>
       <tr><td>(upload <code>elena.jpg</code> and <code>cover.png</code>) “Put the face from the left picture on the game cover on the right.”</td><td>Both files are joined side by side into one reference. “Edit the left, keep the right” style requests work this way, with up to three pictures.</td></tr>
+      <tr><td>(upload <code>party.jpg</code> and <code>markos.jpg</code>) “Put the face from the second photo on the man in the first.”</td><td>A face swap. Only a square around the man's head is redrawn, enlarged, from the face in the second photo, then put back: the rest of <code>party.jpg</code> is the original photo.</td></tr>
       <tr><td>“Show a famous scientist and a famous painter playing chess in a park.”</td><td>With named public figures, the tool searches for a portrait of each one, joins them into one reference and draws ONE scene. If a photo cannot be found it draws nothing and asks you for one.</td></tr>
       <tr><td>(upload a screenshot) “What does this error say?”</td><td>vision_analysis reads the text in the picture and explains it.</td></tr>
       <tr><td>“Describe the picture in this post” (a post link)</td><td>The agent opens the post, finds the image in it, and describes the image.</td></tr>
@@ -91,6 +92,7 @@
 
   <h2 id="limits">Limits and switches</h2>
   <ul>
+    <li>A face swap between two photos redraws only the area around the head and puts it back, so the rest of the photo is the original (photos over 2048 px are reduced to that). The swap misses on about one render in four (the old face comes back); the tool measures this and, when the request has time, renders once more, so a face swap takes 6 to 13 minutes. If the face still changed little, the picture comes with a sentence saying the swap may not have applied; this measure is rough and can be wrong for two similar faces. Nothing checks that the new face is the right person. If no single clear face is found, the whole picture is edited at a smaller size. If the new head cannot be lined up with the photo in either render, there is no picture and the reply says the swap did not work.</li>
     <li>At most three reference pictures per call, joined into one strip. Several references can tempt the model to copy the side-by-side layout; the collage check catches most of these, not all.</li>
     <li>Subjects must be findable on Wikipedia. Private people (Elena, your neighbour) need a photo you upload. A wrong photo means a more specific name is needed.</li>
     <li>Because subject names are sent out in a public search, your own address and private details are removed from them.</li>

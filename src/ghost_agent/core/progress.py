@@ -431,6 +431,29 @@ def _unfence(text: str) -> str:
     return str(text or "").replace(_FENCE_OPEN, "‹‹‹").replace(_FENCE_CLOSE, "›››")
 
 
+def _model_notices() -> Tuple[str, ...]:
+    """Lines a tool puts at the START of its result for the main model — a rule about how to use the result,
+    not something the step found. The narrator sees only the first ``RESULT_CHARS`` of a result, so such a
+    line was all it saw (§4VR, request 3e209206: every ``introspect`` overview was narrated as "no system
+    health checks were present in the data" — the overview's "this is not a health check" line, restated)."""
+    from .receipt_marks import OVERVIEW_HEALTH_LINE
+    return (OVERVIEW_HEALTH_LINE,)
+
+
+def _without_model_notices(result: str) -> str:
+    """``result`` without each notice AND the rest of the notice's paragraph (to the next blank line). The
+    overview's notice is followed, in the same paragraph, by the last known state of the nodes: shown without
+    the rule that qualifies it, that line filled the narrator's window in turn and read as a health check
+    ("all my parts are answering") — review of §4VR. What is left is what the step looked at."""
+    for notice in _model_notices():
+        at = result.find(notice)
+        if at < 0:
+            continue
+        end = result.find("\n\n", at + len(notice))
+        result = result[:at] + (result[end:] if end >= 0 else "")
+    return result
+
+
 def shown_calls(calls: List[Dict[str, Any]]) -> List[Dict[str, str]]:
     """What the narrator is shown of each call — the ONE reader of a call for the prompt and for the line's
     checks (a negative or a non-Latin word must come from here): ``{"tool", "args", "result"}``, redacted
@@ -443,7 +466,8 @@ def shown_calls(calls: List[Dict[str, Any]]) -> List[Dict[str, str]]:
         else:
             args = _redact(str(args or "")[:2000])
         # r1: cut BEFORE redacting (a 300k result took ~80 ms on the event loop), with room for the patterns
-        res = _redact(str(c.get("result") or "")[: RESULT_CHARS * 4])
+        # §4VR: a notice for the main model is taken out BEFORE the cut — it is not what the step showed
+        res = _redact(_without_model_notices(str(c.get("result") or "")[: RESULT_CHARS * 8])[: RESULT_CHARS * 4])
         out.append({"tool": str(c.get("tool") or ""), "args": _clip(args, ARG_CHARS),
                     "result": _unfence(_clip(res, RESULT_CHARS))})
     return out

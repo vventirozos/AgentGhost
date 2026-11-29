@@ -2109,6 +2109,7 @@ TOOL_WRITER_MODULES: Dict[str, tuple] = {
     "browser_support": ("elsewhere", "the browser's own state files"),
     "checklist": ("elsewhere", "the system dir (checklists/<scope>.json)"),
     "vision": ("elsewhere", "an in-memory image buffer"),
+    "face_region": ("elsewhere", "in-memory image buffers (§4VQ); image_gen saves the result and notes it"),
     "acquired_skills": ("elsewhere", "the skills store under the memory dir"),
     "darkweb_search": ("elsewhere", "its own cache files"),
     "search": ("elsewhere", "its own cache and stats files"),

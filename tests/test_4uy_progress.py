@@ -749,6 +749,81 @@ async def test_a_nested_turn_reaches_the_owner_only_as_detail(inner_raises):
     assert any(d.startswith("Task turn:") for d in details), details
 
 
+# ── §4VR: a notice for the main model is not what the step showed ───────────
+
+_KNOWN = ("Last known state of my parts (from my own recent calls — no live test was run now): main model "
+          "answering (it is writing this); worker node answering; image node answering; vision answering.")
+
+
+def _overview_text():
+    from ghost_agent.core.receipt_marks import OVERVIEW_HEALTH_LINE
+    return OVERVIEW_HEALTH_LINE + "\n" + _KNOWN + "\n\nHow I am: mood: curious, 1 of 3.\n\nWorkspace: 4 files."
+
+
+def test_the_overview_health_block_is_not_narrated():
+    """Request 3e209206: an `introspect` overview starts with "Health: NOT checked by this overview …" (a
+    rule for the main model, ~200 chars). The narrator sees 200 chars of a result, so that rule was the whole
+    result and each overview was narrated "no system health checks were present in the data". Review: with
+    only the rule gone, the nodes' last known state (same paragraph, ~200 chars with three nodes) filled the
+    window instead and read as a health check with its rule removed."""
+    from ghost_agent.core.receipt_marks import OVERVIEW_HEALTH_LINE
+    call = {"tool": "introspect", "args": {"action": "overview"}, "result": _overview_text()}
+    shown = P.shown_calls([call])[0]["result"]
+    assert shown == "How I am: mood: curious, 1 of 3. Workspace: 4 files."
+    prompt = P.build_prompt("are you self-aware?", "", [call])
+    assert "NOT checked" not in prompt and "Last known state" not in prompt and "mood: curious" in prompt
+    # the tool's own result is untouched (the main model still reads the rule)
+    assert call["result"].startswith(OVERVIEW_HEALTH_LINE + "\n" + _KNOWN)
+
+
+async def test_the_real_overview_shows_its_content_to_the_narrator(monkeypatch):
+    """The pair: `_render_overview` still STARTS with the notice and the nodes' line (the main model's), and
+    the narrator's view of that same text starts at the next section — the two cannot drift apart (a reworded
+    line, or a changed separator, in one place only)."""
+    from ghost_agent.core.receipt_marks import OVERVIEW_HEALTH_LINE
+    from ghost_agent.tools import introspect as I
+    monkeypatch.setattr(I, "_overview_health", lambda context: _KNOWN)
+    text = await I._render_overview(MagicMock(), MagicMock(), public=True)
+    assert text.startswith(OVERVIEW_HEALTH_LINE + "\n" + _KNOWN + "\n\n")
+    rest = text[len(OVERVIEW_HEALTH_LINE + "\n" + _KNOWN):].strip()
+    assert rest
+    shown = P.shown_calls([{"tool": "introspect", "args": {}, "result": text}])[0]["result"]
+    assert shown == P._clip(P._redact(rest[:P.RESULT_CHARS * 4]), P.RESULT_CHARS)
+    for gone in ("health check", "check_health", "Last known state", "live test", "answering"):
+        assert gone not in shown
+
+
+def test_only_the_notice_paragraph_goes():
+    """What stands before the notice (a failure banner) and every later paragraph stay; a result of only the
+    health block shows nothing; a notice with no blank line after it takes the rest of its paragraph."""
+    from ghost_agent.core.receipt_marks import OVERVIEW_HEALTH_LINE
+    def shown(res):
+        return P.shown_calls([{"tool": "introspect", "args": {}, "result": res}])[0]["result"]
+    assert shown("[BANNER] first\n" + _overview_text()).startswith("[BANNER] first How I am: mood")
+    assert shown(OVERVIEW_HEALTH_LINE + "\n" + _KNOWN) == ""
+    assert shown(OVERVIEW_HEALTH_LINE) == ""
+
+
+def test_a_result_without_a_notice_is_shown_as_before():
+    """Lines and paragraphs of any other result are all kept (a fix that dropped a first line or a first
+    paragraph of every result), cut to the window."""
+    res = "Health: 3 of 3 services answered.\nTor: up.\n\nDocker: up. " + "x" * 2000
+    shown = P.shown_calls([{"tool": "system_utility", "args": {}, "result": res}])[0]["result"]
+    assert shown.startswith("Health: 3 of 3 services answered. Tor: up. Docker: up. x") and len(shown) == P.RESULT_CHARS
+
+
+def test_the_redactor_never_reads_a_whole_large_result(monkeypatch):
+    """r1's bound, kept through §4VR: the result is cut BEFORE it is redacted (a 300k result took ~80 ms on
+    the event loop) — at most 4 windows reach the redactor, also when a notice was taken out of the start."""
+    seen = []
+    monkeypatch.setattr(P, "_redact", lambda t: (seen.append(len(t)), t)[1])
+    for res in ("y" * 300_000, _overview_text() + "\n\n" + "y" * 300_000):
+        del seen[:]
+        out = P.shown_calls([{"tool": "execute", "args": "", "result": res}])[0]["result"]
+        assert max(seen) == P.RESULT_CHARS * 4 and len(out) == P.RESULT_CHARS
+    assert out.startswith("How I am: mood")
+
+
 # ── the web page (Chromium) ─────────────────────────────────────────────────
 
 from tests.test_4rn_turn_clock_browser import chromium  # noqa: E402,F401

@@ -36007,7 +36007,8 @@ class GhostAgent:
     # stranger). It fetches only the encyclopedia's own image for a name, over
     # Tor, like the search tools a member already has.
     _MEMBER_IMAGE_KEYS = frozenset({"prompt", "negative_prompt", "width", "height", "steps",
-                                    "seed", "transparent", "size", "reference_images", "subjects", "keep_first"})
+                                    "seed", "transparent", "size", "reference_images", "subjects", "keep_first",
+                                    "face_only"})
     _MEMBER_URL_RE = re.compile(r"https?://[^\s/]+(?:/[^\s]*)?", re.IGNORECASE)
 
     def _member_file_value_ok(self, value, ok) -> bool:
