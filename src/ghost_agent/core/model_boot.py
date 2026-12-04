@@ -68,6 +68,25 @@ def last() -> Dict[str, Any]:
     return dict(_state["last"])
 
 
+def served_model_record() -> Dict[str, str]:
+    """§4VS-3: what a turn record says about the model that answered — the
+    file the server reported it runs (its name without the extension) and the
+    profile in force. Empty when no sync has named a model (a test, a script,
+    a server that reports none): the caller then keeps its own label."""
+    cur = _state["last"] or {}
+    name = os.path.basename(str(cur.get("server_model") or ""))
+    for ext in (".gguf", ".safetensors", ".bin"):
+        if name.lower().endswith(ext):
+            name = name[:-len(ext)]
+            break
+    out: Dict[str, str] = {}
+    if name:
+        out["server_model"] = name
+        if cur.get("profile"):
+            out["profile"] = str(cur["profile"])
+    return out
+
+
 def reset() -> None:
     """Forget the boot (tests)."""
     with _lock:

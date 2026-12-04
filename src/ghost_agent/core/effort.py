@@ -65,11 +65,23 @@ def thinking_off(payload) -> bool:
     return _mp.is_no_think(payload)
 
 
-def apply(payload, level: str):
+def apply(payload, level: str, *, think_off_too: bool = False):
     """A copy of ``payload`` carrying ``reasoning_effort`` (a caller's own
     value wins); the same object when there is nothing to set or the turn
-    does not think."""
-    if level not in LEVELS or not isinstance(payload, dict) or thinking_off(payload):
+    does not think — unless ``think_off_too``.
+
+    §4VW ``think_off_too``: a main turn with thinking off keeps the request's
+    level, so the template renders the same prompt as the request's other
+    turns. Inkling 2 writes "Thinking effort level" right after the head
+    whatever the thinking switch says: the report turn of req 06f7f76a fell
+    back to the server's level (0.99 → 0.7) and re-read 47k tokens from that
+    line on (611 s). The template decides what the level does on a
+    thinking-off call (Qwen's writes no sentence then: the same prompt as
+    before), and a model whose thinking-off switch is itself a level drops
+    it at the send (`model_profile.shape`: thinking off wins)."""
+    if level not in LEVELS or not isinstance(payload, dict):
+        return payload
+    if thinking_off(payload) and not think_off_too:
         return payload
     kw = payload.get("chat_template_kwargs")
     kw = dict(kw) if isinstance(kw, dict) else {}
@@ -243,10 +255,11 @@ def thinking_off_level() -> Optional[str]:
     """The level a thinking-off call is BOOKED as: the main model's unmarked
     level. For Qwen that is exact (its template writes no sentence then, the
     same text as medium). For a template that writes something of its own for
-    "off" (Inkling 2 writes 0) it is a label only: the rendered text differs
-    from the unmarked level's, the server re-reads from that line on (about
-    130 tokens on Inkling, measured), and the saved head — keyed on the
-    rendered text — is never served for the wrong text. None when the model
+    "off" it is a label only: the rendered text differs from the unmarked
+    level's, the server re-reads from that line on, and the saved head — keyed
+    on the rendered text — is never served for the wrong text. (§4VW: Inkling 2
+    has no off switch in its profile — a main thinking-off turn carries the
+    request's level and its template writes that level.) None when the model
     has no switch to turn thinking off — the call then renders whatever level
     it carries."""
     spec, profile = _spec(), _mp.main()

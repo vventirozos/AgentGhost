@@ -896,7 +896,7 @@ def test_only_tickers_reach_yahoo(world):
     names = set()
     for url, params in web.calls:
         if "yahoo" in url:
-            assert set(params) == {"range", "interval"}
+            assert set(params) == {"range", "interval", "events"} and params["events"] == "div,splits"  # a fixed word, no data
             names.add(url.rsplit("/", 1)[1])
     assert names == {"ACME", "WRLD.DE", "USDEUR=X", "VT"}
 

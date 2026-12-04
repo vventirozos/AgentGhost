@@ -168,8 +168,8 @@ def _agent(monkeypatch, tmp_path):
     ctx.args.smart_memory = 0.9
     ctx.journal = MagicMock()
     pm = MagicMock()
-    pm.get_context_string = lambda: "## Root:\n- name: Vasilis\n- address: Kaledonias 83, Athens"
-    pm.load = lambda: {"root": {"name": "Vasilis"}}
+    pm.get_context_string = lambda: "## Root:\n- name: Dora\n- address: Testopoulou 1, Sampletown"
+    pm.load = lambda: {"root": {"name": "Dora"}}
     ctx.profile_memory = pm
     from ghost_agent.selfhood import SelfModel
     sm = MagicMock(spec=SelfModel)
@@ -200,7 +200,7 @@ async def test_a_member_turn_carries_no_profile_no_handle_no_smart_memory(monkey
     await agent.handle_chat({"messages": [{"role": "user", "content": ask}]},
                             FakeBgTasks(), request_id="slack-11112222", requester_role="member")
     sys_prompt = await _system_prompt(ctx)
-    assert "Kaledonias" not in sys_prompt and "Vasilis" not in sys_prompt
+    assert "Testopoulou" not in sys_prompt and "Dora" not in sys_prompt
     assert [k for k, _ in appended if k == "smart_memory"] == []
     assert _MEMBER_PROFILE_PLACEHOLDER in sys_prompt          # both paths carry the BOUNDARY, not silence
     assert "channel MEMBER" in sys_prompt and "must never be presented as this user's" in sys_prompt
@@ -214,7 +214,7 @@ async def test_the_owner_keeps_the_profile_on_both_paths(monkeypatch, tmp_path, 
     agent, ctx, appended = _agent(monkeypatch, tmp_path)
     await agent.handle_chat({"messages": [{"role": "user", "content": ask}]},
                             FakeBgTasks(), request_id="web-1", requester_role="owner")
-    assert "Kaledonias" in await _system_prompt(ctx)
+    assert "Testopoulou" in await _system_prompt(ctx)
 
 
 async def _drive_streamed_final(role, req_id):
@@ -268,10 +268,10 @@ async def test_the_owner_turn_keeps_all_three(monkeypatch, tmp_path):
     await agent.handle_chat({"messages": [{"role": "user", "content": "hello, who are you"}]},
                             FakeBgTasks(), request_id="slack-33334444", requester_role="owner")
     sys_prompt = await _system_prompt(ctx)
-    assert "Kaledonias" in sys_prompt and _MEMBER_PROFILE_PLACEHOLDER not in sys_prompt
+    assert "Testopoulou" in sys_prompt and _MEMBER_PROFILE_PLACEHOLDER not in sys_prompt
     assert [k for k, _ in appended if k == "smart_memory"] == ["smart_memory"]
     assert ctx.self_model.capture_turn.call_args_list, "the fixture must reach the autobiography capture"
-    assert any(c.kwargs.get("user_handle") == "Vasilis" for c in ctx.self_model.capture_turn.call_args_list)
+    assert any(c.kwargs.get("user_handle") == "Dora" for c in ctx.self_model.capture_turn.call_args_list)
 
 
 async def test_a_turn_with_no_role_is_the_owners_whatever_its_id(monkeypatch, tmp_path):
@@ -280,7 +280,7 @@ async def test_a_turn_with_no_role_is_the_owners_whatever_its_id(monkeypatch, tm
     agent, ctx, appended = _agent(monkeypatch, tmp_path)
     await agent.handle_chat({"messages": [{"role": "user", "content": "hello, who are you"}]},
                             FakeBgTasks(), request_id="slack-55556666")
-    assert "Kaledonias" in await _system_prompt(ctx)
+    assert "Testopoulou" in await _system_prompt(ctx)
     assert [k for k, _ in appended if k == "smart_memory"] == ["smart_memory"]
 
 
@@ -288,7 +288,7 @@ async def test_a_web_turn_with_no_role_is_the_owners(monkeypatch, tmp_path):
     agent, ctx, appended = _agent(monkeypatch, tmp_path)
     await agent.handle_chat({"messages": [{"role": "user", "content": "hello, who are you"}]},
                             FakeBgTasks(), request_id="web-77778888")
-    assert "Kaledonias" in await _system_prompt(ctx)
+    assert "Testopoulou" in await _system_prompt(ctx)
     assert [k for k, _ in appended if k == "smart_memory"] == ["smart_memory"]
 
 
@@ -591,18 +591,18 @@ def test_the_download_route_serves_a_member_only_member_images(tmp_path):
 
 async def test_a_member_turn_hydrates_no_owner_memory_and_no_playbook(monkeypatch, tmp_path):
     agent, ctx, appended = _agent(monkeypatch, tmp_path)
-    bus = MagicMock(); bus.hydrate_context = AsyncMock(return_value="RECALLED: the owner is Vasilis")
+    bus = MagicMock(); bus.hydrate_context = AsyncMock(return_value="RECALLED: the owner is Dora")
     monkeypatch.setattr(agent, "_get_memory_bus", lambda: bus)
     ctx.llm_client.chat_completion = AsyncMock(side_effect=[_resp("I don't know your name."), _resp("(unreachable)")])
     await agent.handle_chat({"messages": [{"role": "user", "content": "check my name and tell me"}]},
                             FakeBgTasks(), request_id="web-2", requester_role="member")
     bus.hydrate_context.assert_not_awaited()
     sys_prompt = await _system_prompt(ctx)
-    assert "Vasilis" not in sys_prompt
+    assert "Dora" not in sys_prompt
     # control: the owner hydrates
     agent2, ctx2, _ = _agent(monkeypatch, tmp_path)
     monkeypatch.setattr(agent2, "_get_memory_bus", lambda: bus)
-    ctx2.llm_client.chat_completion = AsyncMock(side_effect=[_resp("Vasilis."), _resp("(unreachable)")])
+    ctx2.llm_client.chat_completion = AsyncMock(side_effect=[_resp("Dora."), _resp("(unreachable)")])
     await agent2.handle_chat({"messages": [{"role": "user", "content": "check my name and tell me"}]},
                              FakeBgTasks(), request_id="web-3", requester_role="owner")
     bus.hydrate_context.assert_awaited()
@@ -632,10 +632,10 @@ async def test_the_role_rides_the_trajectory(monkeypatch, tmp_path):
 def _marked_agent(monkeypatch, tmp_path):
     """An agent whose every owner-data source carries a unique marker."""
     agent, ctx, appended = _agent(monkeypatch, tmp_path)
-    ctx.profile_memory.get_context_string = lambda: "MARK-PROFILE Vasilis"
+    ctx.profile_memory.get_context_string = lambda: "MARK-PROFILE Dora"
     sp = MagicMock(); sp.list_all.return_value = "MARK-SCRATCH owner note"; sp.get.return_value = None
     ctx.scratchpad = sp
-    bus = MagicMock(); bus.hydrate_context = AsyncMock(return_value="MARK-RECALL the owner is Vasilis")
+    bus = MagicMock(); bus.hydrate_context = AsyncMock(return_value="MARK-RECALL the owner is Dora")
     monkeypatch.setattr(agent, "_get_memory_bus", lambda: bus)
     return agent, ctx, bus
 
@@ -669,7 +669,7 @@ async def test_a_member_turn_carries_no_owner_marker_in_any_prompt(monkeypatch, 
 
 async def test_the_owner_turn_still_carries_its_data(monkeypatch, tmp_path):
     agent, ctx, bus = _marked_agent(monkeypatch, tmp_path)
-    ctx.llm_client.chat_completion = AsyncMock(return_value=_resp("Vasilis."))
+    ctx.llm_client.chat_completion = AsyncMock(return_value=_resp("Dora."))
     await agent.handle_chat({"messages": [{"role": "user", "content": "check what you know about me and tell me"}]},
                             FakeBgTasks(), request_id="web-8", requester_role="owner")
     text = _all_prompt_text(ctx)

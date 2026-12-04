@@ -16,12 +16,25 @@ UTC = datetime.timezone.utc
 _PULL = {"playful": {"humour": 1}, "serious": {"humour": -1}, "formal": {"humour": -1, "directness": -1}}
 
 
+def _as_numbers(pulls):
+    """§4VU: a stated pull, as the numbers the rule reads. Directness has two: a stated −1 is a day with clearly
+    MORE answers faulted than usual, a stated +1 one with clearly MORE approved. The other dials have one number
+    each, named as the dial."""
+    out = {}
+    for dial, way in pulls.items():
+        if dial == "directness":
+            out["approved" if way > 0 else "faulted"] = 1
+        else:
+            out[dial] = way
+    return out
+
+
 def _stated_pulls(days):
-    return {str(d["date"]): dict(d["pulls"]) for d in C._by_date(days) if d.get("pulls")}
+    return {str(d["date"]): _as_numbers(d["pulls"]) for d in C._by_date(days) if d.get("pulls")}
 
 
 def _stated_shifts(days):
-    return {str(d["date"]): {k: float(v) for k, v in d["pulls"].items()} for d in C._by_date(days)
+    return {str(d["date"]): {k: float(v) for k, v in _as_numbers(d["pulls"]).items()} for d in C._by_date(days)
             if d.get("pulls")}
 
 
@@ -75,7 +88,8 @@ def test_a_path_made_by_the_old_rule_is_worked_out_again_under_the_current_one(t
                      through="2026-11-03", changed={"humour": "2026-11-03"})
     assert C.load(home)["rule"] == 0 and C.needs_replay(C.load(home), C.log_rows(home))
     said = C.replay(home, days, now=datetime.datetime(2026, 11, 22, 10, tzinfo=UTC))
-    assert said.startswith("the rule that moves the dials changed (now rule 2)")
+    assert C.RULE_VERSION == 3                                # §4VU: bump this pin with the rule, on purpose
+    assert said.startswith("the rule that moves the dials changed (now rule 3)")
     assert "1 automatic move of the old rule replaced by 2" in said
     state = C.load(home)
     # the current rule over the same three days: humour back toward 0, directness away from it
@@ -86,9 +100,13 @@ def test_a_path_made_by_the_old_rule_is_worked_out_again_under_the_current_one(t
     assert [r["kind"] for r in rows] == [C.KIND_START, C.KIND_MOVE, C.KIND_MOVE, C.KIND_REPLAY]
     moves = [r for r in rows if r["kind"] == C.KIND_MOVE]
     assert all(r["rule"] == C.RULE_VERSION and r["through"] == "2026-11-03" for r in moves)
-    assert all(r["why"].startswith("3 days read worse than its usual") for r in moves)
+    # each move in the current rule's own words: humour's by the size of the days, directness's by which kind of
+    # judgment there was more of (§4VU)
+    assert [r["dial"] for r in moves] == ["humour", "directness"]
+    assert moves[0]["why"].startswith("3 days read worse than its usual")
+    assert moves[1]["why"].startswith("3 days read: more of its answers corrected or thumbed down than its usual")
     assert "OLD RULE WORDS" not in (home / C.SELFHOOD_REL / C.LOG_FILENAME).read_text()
-    kept = list((home / C.SELFHOOD_REL).glob("character.log.before-rule2.*.jsonl"))
+    kept = list((home / C.SELFHOOD_REL).glob("character.log.before-rule3.*.jsonl"))
     assert len(kept) == 1 and "OLD RULE WORDS" in kept[0].read_text()
     # the move is stamped at the close of the day it read, as the daily rule would have written it
     assert C._mood_day(datetime.datetime.fromisoformat(moves[0]["at"].replace("Z", "+00:00"))) == "2026-11-04"

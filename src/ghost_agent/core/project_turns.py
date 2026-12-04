@@ -1195,6 +1195,15 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
     try:
         proj = store.get_project(project_id) or {"id": project_id}
         prompt = task_turn_prompt(proj, nxt, classification, origin)
+        # §4VZ: the owner's data this request fetched (portfolio figures) goes to the task turn. §4TP did this for
+        # the spec executor, which §4UY removed: since then the block had no reader, and a build would again
+        # seed a dashboard with invented prices (request 298833ef). Empty when the request fetched none.
+        try:
+            from .request_data import render_block
+            parent = _outer_request_id()
+            prompt += render_block(parent) if parent else ""
+        except Exception:  # noqa: BLE001 - the task still runs, without the data
+            logger.debug("task turn: request data block failed", exc_info=True)
         from .experiment_gate import planned_kind
         watch = _TurnWatch(project_id, tid, unattended=unattended, classification=classification,
                            description=str(nxt.description or ""), store=store,

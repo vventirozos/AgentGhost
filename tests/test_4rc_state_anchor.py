@@ -12,6 +12,7 @@ turn N+1's.
 """
 
 import ast
+import re
 import json
 import pathlib
 from unittest.mock import MagicMock
@@ -143,7 +144,7 @@ def test_no_change_still_trails_a_state_update():
     _tool_turn(h, 1)
     r = _turn(h, _secs(), anchor)
     assert r[-1]["content"].startswith(A._VOLATILE_BLOCK_OPEN)
-    assert "(No change since the state update at the start of this request.)" in r[-1]["content"]
+    assert "(No change since the state shown earlier in this request.)" in r[-1]["content"]
 
 
 def test_a_section_that_went_away_is_named_every_turn():
@@ -549,7 +550,8 @@ def test_another_project_lists_whole_and_retires_the_old_one():
     # §4UI r1 m1: the new project's listing goes whole, as a KEPT block
     assert "Removed" not in kept and "old/f7.txt" in kept and "new.py" in kept
     assert "old/f7.txt" not in last
-    assert '"CURRENT SANDBOX STATE:" section no longer applies' in last
+    # §4VW r1: the retired listing is named by its root (every listing opens the same way)
+    assert re.search(r'"CURRENT SANDBOX STATE: \d+ entries under [^"]*" section no longer applies', last), last
     _tool_turn(h, 2)
     again = _turn(h, _secs(**{"sandbox_state:p2": _listing(*_MANY, "new.py")}), anchor)
     assert A._STATE_NO_CHANGE in again[-1]["content"] or "old/f7.txt" not in again[-1]["content"]

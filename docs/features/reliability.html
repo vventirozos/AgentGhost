@@ -109,6 +109,8 @@
     <li>The failure census changes no reply and calls no model. It covers owner turns only: not members, probes, jobs or scheduled turns.</li>
     <li>Thumbs only add labels; removing a reaction does not undo one.</li>
     <li>The agent log mixes days; the dated system log is the one to search by date.</li>
+    <li>A turn that cannot fit a long wait into its remaining time is told so and the wait is not run. The time kept back for writing the reply is at least 5 minutes and grows with the longest reply the request has needed, so the request line in the log says "at least 5 min kept for the reply" and the refusal line gives the real number. A refused wait answered with nothing but another wait, refused too, ends the tool calls for that request: the next step is the reply. A refusal that other work followed, or a wait asked for together with other calls, does not count towards that.</li>
+  <li>Each kept turn record names the model that answered: the file name the model server reported at the last check (at boot and at most once a minute after), with the profile in <code>extra.model_profile</code>. The label the client sent (the old content of <code>model</code>) is kept in <code>extra.model_label</code> when it differs. For up to a minute after a model swap a record can still carry the previous file's name.</li>
   </ul>
 
   <!-- refs -->

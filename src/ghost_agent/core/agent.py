@@ -830,8 +830,8 @@ def _has_meta_task_directive(text: str) -> bool:
     return bool(_META_TASK_DIRECTIVE_RE.search(text or ""))
 
 
-#: Ceiling on the user-correction adjudication (§4EP). It blocks the user's
-#: turn, and it fires on ~0.9% of them; a judge that is slow has not ruled,
+#: Ceiling on the user-correction adjudication (§4EP). Since §4NF it runs beside
+#: the turn, not in front of the reply; it fires on ~0.9% of them; a judge that is slow has not ruled,
 #: and `None` restores the pre-§4EP lexical test rather than losing the turn.
 _CORRECTION_JUDGE_TIMEOUT_S = float(
     os.getenv("GHOST_CORRECTION_JUDGE_TIMEOUT", "20") or 20)
@@ -1690,6 +1690,13 @@ def evidence_digest(tools_run, *, ask: str = "") -> str:
     return "\n\n".join(parts)
 
 
+#: §4VV: the stop reasons that name a loop (the fallback opens with the loop head)
+LOOP_REASON_CROSS_TURN = "its last three steps repeated the same reasoning without moving the task forward"
+LOOP_REASON_THINKING = "the model's thinking kept repeating itself"
+LOOP_REASON_THINK_CAP = "the model's thinking kept running past its length limit"   # §4OA's wording
+LOOP_STOP_REASONS = frozenset({LOOP_REASON_CROSS_TURN, LOOP_REASON_THINKING, LOOP_REASON_THINK_CAP})
+
+
 def _no_answer_fallback_reply(tools_run, *, ask: str = "", head_key: str = "no_answer",
                               stopped_by: str = "", task_closed: bool = False) -> str:
     """The honest reply when a forced final produced nothing twice: the
@@ -1706,16 +1713,18 @@ def _no_answer_fallback_reply(tools_run, *, ask: str = "", head_key: str = "no_a
     task's call. The stream path ships the same note (no retry there)."""
     from .reply_shape_check import FALLBACK_HEADS
     if stopped_by and head_key == "no_answer":
-        head_key = "no_answer_stopped"
+        # §4VV (review): a loop that stopped itself is not a safety check
+        head_key = "no_answer_loop" if stopped_by in LOOP_STOP_REASONS else "no_answer_stopped"
     head = FALLBACK_HEADS[head_key]
-    if stopped_by and head_key == "no_answer_stopped":
+    if stopped_by and head_key in ("no_answer_stopped", "no_answer_loop"):   # §4VV: a named loop says which
         head = f"{head}\nWhat stopped it: {stopped_by}."
     digest = evidence_digest(tools_run, ask=ask)
     if task_closed:
         # a guard or a loop that ended the reply still says so (r5 m)
-        why = (f"\n\nThe reply after it was stopped by a check: {stopped_by}." if stopped_by
-               else "\n\nThe reply after it kept repeating itself and was stopped."
-               if head_key == "no_answer_loop" else "")
+        why = ("\n\nThe reply after it kept repeating itself and was stopped."      # §4VV r2: a named loop too
+               if head_key == "no_answer_loop"
+               else f"\n\nThe reply after it was stopped by a check: {stopped_by}." if stopped_by
+               else "")
         return TASK_CLOSED_NOTE + why + (f"\n\nWhat ran in this request:\n\n{digest}" if digest else "")
     if not digest:
         asked = (" ".join(str(ask).split())[:400] + "\n\n") if str(ask or "").strip() else ""
@@ -2805,7 +2814,7 @@ def _which_request_line(pending_request) -> str:
                  "one (unchanged).")
 
 
-def _render_volatile_block(dynamic_state: str, pending_request="") -> str:
+def _render_volatile_block(dynamic_state: str, pending_request="", *, kept: bool = False) -> str:
     """The ONLY assembler of a ``<system_state_update>`` block.
 
     ``dynamic_state`` is the per-turn state (CURRENT TIME, scrapbook, plan
@@ -2814,12 +2823,18 @@ def _render_volatile_block(dynamic_state: str, pending_request="") -> str:
     with history). The block opens with its provenance — not from the user,
     nothing new was sent, this request is still pending — before any state,
     so it is the first thing read on the message the model would otherwise
-    mistake for a human turn.
+    mistake for a human turn. §4VW ``kept``: state that first appeared
+    mid-request, kept where it appeared — no pending-request line (a later
+    queued message would leave it stale above the trailing block).
     """
     from .queued_messages import added_line as _added
     head = _pending_request_head(pending_request)
-    added = _added()
-    if added:
+    added = "" if kept else _added()
+    if kept:
+        opening = ("(Automated runtime state — NOT a message from the user: state that first "
+                   "appeared during this request, kept here; later state updates give what "
+                   "changed in it.)\n")
+    elif added:
         # §4RZ step 2: the user DID send something while the turn ran
         pending = (f'PENDING REQUEST: "{head}"' if head
                    else "PENDING REQUEST: the user's most recent request (not this block)")
@@ -2870,6 +2885,62 @@ def _state_anchor_enabled() -> bool:
     return os.environ.get(STATE_ANCHOR_ENV, "0").strip() == "1"
 
 
+def _prompt_prints(payload):
+    """§4VW: (settings print, ((role, print) per message)) of a main call as
+    the model receives it (shaped by the main profile) — the messages, and
+    the template kwargs and tools around them (a level change rewrites the
+    prompt from the effort line on; req 06f7f76a's report turn re-read 47k
+    tokens so). The thinking switch is left out: a template writes it at the
+    end (r1: every report turn was flagged). Limit: a template that drops a
+    level when thinking is off (Qwen at low/xhigh) changes its head unseen."""
+    def _h(v) -> str:
+        try:
+            raw = json.dumps(v, sort_keys=True, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001
+            raw = repr(v)
+        return hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()[:12]
+    payload = payload if isinstance(payload, dict) else {}
+    try:
+        payload = _mp.shape(payload, _mp.main()) or payload     # as sent; no log line (not a send)
+    except Exception:  # noqa: BLE001
+        pass
+    msgs = payload.get("messages") or []
+    try:                                        # r3: the model's own switch too (any kwargs a profile names)
+        off = dict(_mp.main().think_off or {})
+    except Exception:  # noqa: BLE001
+        off = {}
+    # a kwarg is the switch only while it holds the switch's value: a level the
+    # switch replaces (xhigh → "none") is a real change of the rendered prompt
+    kw = {k: v for k, v in (payload.get("chat_template_kwargs") or {}).items()
+          if k != _mp.THINK_KEY and not (k in off and off[k] == v)}
+    return (_h([kw, payload.get("tools")]),
+            tuple((str(m.get("role")), _h([m.get("role"), m.get("content"), m.get("tool_calls"),
+                                            m.get("reasoning_content"), m.get("name"), m.get("tool_call_id")]))
+                  for m in msgs if isinstance(m, dict)))
+
+
+def _prompt_change_note(prev, cur) -> str:
+    """§4VW: why a call re-reads more than its new part, or "". The floor:
+    the previous call's messages, all but its last (the trailing state
+    message, replaced every turn), are this call's first messages."""
+    if not prev:
+        return ""
+    (ps, pm), (cs, cm) = prev, cur
+    why = []
+    if ps != cs:
+        why.append("the template settings (reasoning level / tools) differ from the last call — "
+                   "the prompt is re-read from where the template writes them")
+    first = next((i for i, (a, b) in enumerate(zip(pm, cm)) if a != b), min(len(pm), len(cm)))
+    if first < len(pm) - 1:
+        if first >= len(cm):
+            why.append(f"the history is shorter: {len(pm)} → {len(cm)} messages — the prompt is "
+                       "re-read from its last message")
+        else:
+            why.append(f"message {first + 1} of {len(cm)} ({cm[first][0]}) differs from the last "
+                       f"call's ({len(pm)} messages) — the prompt is re-read from there")
+    return "; ".join(why)
+
+
 def _msg_fingerprint(msgs) -> str:
     """Role + content of every request message an anchored block was shown
     after. Any change before it (r4: compression summarising an earlier
@@ -2904,9 +2975,9 @@ def _state_sections_pinned(sections: dict, final_directive) -> dict:
 
 
 MOOD_LINE_UPDATED = "UPDATED — this replaces the earlier mood line. "
-_STATE_CHANGES_INTRO = ("(Changes since the state update at the start of this request — "
+_STATE_CHANGES_INTRO = ("(Changes since the state shown earlier in this request — "
                         "every section not listed here is unchanged.)\n")
-_STATE_NO_CHANGE = "(No change since the state update at the start of this request.)"
+_STATE_NO_CHANGE = "(No change since the state shown earlier in this request.)"
 
 
 _LISTING_COUNT_RE = re.compile(r"^(\d+) entries under ", re.M)
@@ -2942,7 +3013,7 @@ def _listing_changes(base: str, cur: str) -> str:
     changed = [ln for p, ln in new.items() if p in old and old[p] != ln]
     removed = [p for p in old if p not in new]
     count = next((ln for ln in cur.splitlines() if " entries under " in ln), "")
-    lines = ["CURRENT SANDBOX STATE — changes to the listing shown at the start of this "
+    lines = ["CURRENT SANDBOX STATE — changes to the listing shown earlier in this "
              "request (every other entry there still holds):"]
     if count:
         lines.append(count)
@@ -2955,6 +3026,87 @@ def _listing_changes(base: str, cur: str) -> str:
     return "\n".join(lines) + "\n\n"
 
 
+#: §4VW: a section at least this long that first appears mid-request is kept
+#: once where it appeared (as the sandbox listing already was, §4UI r1 m1), and
+#: a kept section this long goes as its changed lines when they are short.
+#: Req 06f7f76a switched into its project at turn 3: the 13k-char project
+#: briefing was not in the first block, so it went whole in the trailing
+#: message of every later turn (~5k tokens re-read on each of 32 turns).
+STATE_KEEP_MIN_CHARS = 2000
+
+
+def _first_line(text: str, default: str = "") -> str:
+    return next((ln.strip() for ln in (text or "").splitlines() if ln.strip()), default)
+
+
+_TITLE_LINE_RE = re.compile(r"^TITLE: (.*?)(?:  \(|$)", re.M)
+
+
+def _section_label(key: str, text: str) -> str:
+    """§4VW r2: how a section is named to the model — its first line, plus
+    what tells one instance from another for a per-project section (every
+    listing opens "CURRENT SANDBOX STATE:", every briefing "### CURRENT
+    PROJECT": after a switch "no longer applies" could mean the new one)."""
+    first = _first_line(text, key)[:80]
+    if key.startswith("sandbox_state"):
+        under = next((ln.strip() for ln in text.splitlines() if " entries under " in ln), "")
+        return f"{first} {under[:120]}".strip() if under else first
+    if ":" in key:
+        m = _TITLE_LINE_RE.search(text or "")
+        if m and m.group(1).strip():
+            return f"{first} — {m.group(1).strip()[:80]}"
+    return first
+
+
+def _section_line_changes(base: str, cur: str, label: str = "") -> str:
+    """§4VW: a long section as the lines that changed since the copy the
+    request was shown (``base``, still in the prompt), in the section's
+    order, each marked: "+" now in it, "−" gone from it, "=" an unchanged
+    line shown once for where a run sits. Lines are counted, not placed (r1:
+    a moved line is no change); an extra or missing copy of a line still in
+    the section says so. "−" is worded as gone, not untrue (r3: a capped list
+    — DONE SO FAR, RECENT EVENTS — drops its oldest line when a new one comes
+    in). "" = no line changed (blank lines or order only)."""
+    import difflib
+    from collections import Counter
+    a, b = base.splitlines(), cur.splitlines()
+    more = Counter(ln for ln in b if ln.strip()) - Counter(ln for ln in a if ln.strip())
+    fewer = Counter(ln for ln in a if ln.strip()) - Counter(ln for ln in b if ln.strip())
+    if not more and not fewer:
+        return ""
+    had, still = set(a), set(b)
+    lines, shown = [], set()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        added, removed = [], []
+        for ln in b[j1:j2]:
+            if more[ln] > 0:
+                more[ln] -= 1
+                added.append(ln)
+        for ln in a[i1:i2]:
+            if fewer[ln] > 0:
+                fewer[ln] -= 1
+                removed.append(ln)
+        if not added and not removed:
+            continue
+        before = next((b[k] for k in range(j1 - 1, -1, -1) if b[k].strip()), "")
+        if before and before not in shown:            # r3: never the same place line twice
+            lines.append(f"= {before}")
+            shown.add(before)
+        for ln in added:
+            lines.append(f"+ {ln}" + ("   (one more copy of a line it already had)" if ln in had else ""))
+            shown.add(ln)
+        for ln in removed:
+            lines.append(f"− {ln[:200]}" + ("   (one copy fewer — the line itself still appears)"
+                                             if ln in still else ""))
+    head = (f'The "{label or _first_line(base)[:80]}" section shown earlier in this request changed; '
+            "every line there not listed here is unchanged. \"+\" = now in it (new or changed); "
+            "\"−\" = gone from it (removed, replaced, or dropped from a shortened list — not by "
+            "itself untrue); \"=\" = an unchanged line, shown for where the others sit:")
+    return "\n".join([head] + lines) + "\n\n"
+
+
 def _state_changes(base: dict, sections: dict) -> str:
     """§4RC: every section that differs from the request's first block
     (``base``), at its current value, plus one line per section that went
@@ -2962,7 +3114,8 @@ def _state_changes(base: dict, sections: dict) -> str:
     the rarer ones, piled up copies on coding requests), so a turn
     re-processes at most what the old layout did, minus the sections that
     never changed. §4RW-d: the sandbox listing goes as its entry changes
-    when those are shorter."""
+    when those are shorter. §4VW: another long section goes as its changed
+    lines when those are under half of it."""
     out = []
     for k, t in sections.items():
         if not t or base.get(k) == t:
@@ -2970,6 +3123,12 @@ def _state_changes(base: dict, sections: dict) -> str:
         if k.startswith("sandbox_state") and base.get(k):
             d = _listing_changes(base[k], t)
             if d and len(d) < len(t):
+                t = d
+        elif k != "mood_tone" and len(base.get(k) or "") >= STATE_KEEP_MIN_CHARS:
+            d = _section_line_changes(base[k], t, _section_label(k, base[k]))
+            if not d:
+                continue                    # r1: no line changed — the copy shown still says it all
+            if len(d) < len(t) // 2:
                 t = d
         if k == "mood_tone" and base.get(k):
             # §4TC (review): the request's first block still holds the OLD
@@ -2979,8 +3138,8 @@ def _state_changes(base: dict, sections: dict) -> str:
         out.append(t)
     for key, text in base.items():
         if text and not sections.get(key):
-            first = next((ln.strip() for ln in text.splitlines() if ln.strip()), key)
-            out.append(f'(The earlier "{first[:80]}" section no longer applies.)\n')
+            # §4VW r1/r2: named so one listing or briefing is told from another
+            out.append(f'(The earlier "{_section_label(key, text)}" section no longer applies.)\n')
     if not out:
         return _STATE_NO_CHANGE
     return _STATE_CHANGES_INTRO + "\n".join(x.rstrip("\n") + "\n" for x in out)
@@ -7029,6 +7188,21 @@ def effective_report_floor(deadline_s, req_id=None) -> float:
     return min(DEADLINE_REPORT_FLOOR_S, max(30.0, 0.25 * d))
 
 
+#: how a wait refused for time starts (the deadline preflight's own words)
+DEADLINE_REFUSAL_HEAD = "SYSTEM PREFLIGHT — deadline:"
+
+
+def refused_wait_just_before(tools_run_this_turn) -> bool:
+    """§4VS-2: the request's NEWEST tool row is a wait refused for time — the model answered that refusal
+    with another call. A refusal that real work followed (a long coding request refused once at minute 26
+    and once an hour later) is not this."""
+    for t in reversed(list(tools_run_this_turn or ())):
+        if not isinstance(t, dict):
+            continue
+        return bool(t.get("_synthetic")) and str(t.get("content") or "").lstrip().startswith(DEADLINE_REFUSAL_HEAD)
+    return False
+
+
 def _span(secs: float) -> str:
     secs = max(0.0, float(secs or 0.0))
     if math.isinf(secs):
@@ -7042,7 +7216,9 @@ def client_deadline_line(deadline_s, ceiling_s=0.0) -> str:
     """§4NV: the turn's time budget and the ACTUAL report reserve (it is
     capped at a quarter of the budget — a flat "5 min" was wrong for any
     budget under 20 min). §4RA: and the extension ceiling, when there is one."""
-    line = f"{_span(deadline_s)}, {_span(effective_report_floor(deadline_s))} kept for the reply"
+    # §4VS-2: "at least" — the reserve grows with this request's longest reply (§4OE-1), and the log said
+    # "5 min kept" over a turn that refused a 390 s wait with 802 s left (450 s were kept)
+    line = f"{_span(deadline_s)}, at least {_span(effective_report_floor(deadline_s))} kept for the reply"
     try:
         if math.isinf(float(ceiling_s or 0.0)):
             line += "; no limit while coding"
@@ -13102,6 +13278,12 @@ SLOT_WAIT_WHY = {
 CONV_SAVE_MIN_S = 20.0
 #: §4RW review: processing the ~9k-token members' head takes ~50 s
 MEMBER_HEAD_MAKE_MIN_S = 60.0
+#: §4VX: the bound of the public-reply head's prefill at a quiet tick — ~33k
+#: tokens, 171–176 s on Inkling 2 Mini live (slack-ce); slower under swap
+PUBLIC_HEAD_MAKE_S = 600.0
+#: §4VX review r1: how often a quiet tick's head prefill looks for a request
+#: that arrived (then it is dropped, not finished)
+SIDE_HEAD_POLL_S = 1.0
 
 
 #: §4RP review r2/r3: request ids of turns nobody is present for (main.py:
@@ -13172,6 +13354,19 @@ def rewarm_verdict(resp, dt_s: float) -> Tuple[str, int, int]:
     except Exception:  # noqa: BLE001
         pass
     return ("unknown", 0, 0)
+
+
+#: §4VY review r3: a caller's box for why ITS conversation save was skipped on
+#: purpose ("under the floor", "moved on") — per context, so a concurrent save
+#: in another task never writes into it
+_CONV_SAVE_NOTE: "contextvars.ContextVar[Optional[Dict[str, str]]]" = contextvars.ContextVar(
+    "ghost_conv_save_note", default=None)
+
+
+def _conv_save_skip(why: str) -> None:
+    note = _CONV_SAVE_NOTE.get()
+    if isinstance(note, dict):
+        note["skipped"] = why
 
 
 _conv_user_turns_ctx: "contextvars.ContextVar[Optional[int]]" = contextvars.ContextVar(
@@ -17021,6 +17216,14 @@ class GhostAgent:
                                                     profile_up.get("value"),
                                                     source={"req_id": str(req_id or "")[:64], "said": _said_pv,
                                                             "via": "extractor"})
+                    if isinstance(_pmsg, str) and _pmsg.startswith("Error: CONFLICT"):
+                        pretty_log("Profile Conflict", _pmsg[len("Error: "):][:200], level="WARNING",
+                                   icon=Icons.WARN)                       # §4VS-5: seen, not silently dropped
+                        # …and the same age is not kept as a remembered fact beside the birth date either
+                        if re.search(r"\b(?:years?[ -]old|aged?|age)\b", fact.lower()):
+                            pretty_log("Auto Memory Skip", f"not saved — it states the age the profile refused: "
+                                       f"{fact[:80]}", icon=Icons.SKIP)
+                            fact = ""
                     if not (isinstance(_pmsg, str) and _pmsg.lower().startswith("error")):
                         from ..tools.memory import sync_owner_mirrors
                         await sync_owner_mirrors(_cat_p, _key_p, self.context.profile_memory,
@@ -17591,6 +17794,37 @@ class GhostAgent:
         the server's default level)."""
         profile_str = (_MEMBER_PROFILE_PLACEHOLDER if member
                        else await request_state.get_profile_str())
+        base_prompt, warmed_sys = self._head_system_text(profile_str)
+        payload = {
+            "model": getattr(self.context.args, "model", "default"),
+            "messages": [
+                {"role": "system", "content": warmed_sys},
+                {"role": "user", "content": "ok"},
+            ],
+            "stream": False,
+            "temperature": 0.0,
+            "max_tokens": 1,
+        }
+        return await self._head_payload_tools(request_state, payload, base_prompt, warmed_sys, member)
+
+    async def _public_head_payload(self) -> Optional[Dict[str, Any]]:
+        """§4VX: the owner's head as an owner turn replying in a shared channel
+        sends it — the profile cut to `_public_profile` exactly as
+        `handle_chat` cuts it, over the owner warm-up's own level-free payload
+        (its tools, as served at the warm-up: rebuilding them inside a request
+        would draw and stamp tuned descriptions again, as `_head_plan_for_level`
+        notes) at the warm-up's level. None before the first warm-up."""
+        base = getattr(self, "_head_payload_base", None)
+        msgs = list(base.get("messages") or []) if isinstance(base, dict) else []
+        if not msgs or (msgs[0] or {}).get("role") != "system":
+            return None
+        profile = await self._RequestState(self).get_profile_str()
+        _, sys_pub = self._head_system_text(_public_profile(profile))
+        return self._warm_up_effort({**base, "messages": [{"role": "system", "content": sys_pub}] + msgs[1:]})
+
+    def _head_system_text(self, profile_str: str):
+        """(base prompt, warmed system text) of a head for ``profile_str`` —
+        the system slot exactly as `handle_chat` composes it."""
         base_prompt = model_wording(SYSTEM_PROMPT).replace("{{PROFILE}}", profile_str)   # §4VP: as _select_system_prompt
         # Mirror the one config-driven system-slot splice a live request
         # applies (handle_chat's perfect_it block) — byte-exactness.
@@ -17609,16 +17843,10 @@ class GhostAgent:
         # reports honestly if any residual divergence remains.)
         warmed_sys = (base_prompt + _STABLE_SKILL_INSTRUCTION).replace(
             "\r", "")
-        payload = {
-            "model": getattr(self.context.args, "model", "default"),
-            "messages": [
-                {"role": "system", "content": warmed_sys},
-                {"role": "user", "content": "ok"},
-            ],
-            "stream": False,
-            "temperature": 0.0,
-            "max_tokens": 1,
-        }
+        return base_prompt, warmed_sys
+
+    async def _head_payload_tools(self, request_state, payload, base_prompt, warmed_sys, member):
+        """`_head_payload`'s tool block and level (its second half)."""
         if getattr(self.context.args, "native_tools", False) is True:
             # Same builder + same neutral-query routing a live request's
             # first turn resolves to; the payload mirrors the live shape
@@ -17844,7 +18072,33 @@ class GhostAgent:
             # (first: it replaces an outside call's state as well)
             await self._member_head_before(llm, payload, _late)
             return
-        if outside_slot_dirty(llm) and isinstance(hs, dict) and _head_saves.enabled():
+        from .llm import opens_with_head as _opens
+        if (outside_slot_dirty(llm) and isinstance(hs, dict) and _head_saves.enabled()
+                and _opens(payload, getattr(llm, "_head_ref", None))):
+            # §4VX review r1: only a call that opens with the head — any other
+            # (the owner replying in a shared channel: its conversation file or
+            # its own head) goes on to the normal rules, as the outside
+            # restore's own comment always said; it returned here before
+            # §4VY: under GHOST_CONV_KEEP the outside call saved this
+            # conversation to disk before it ran (`_conv_before_outside`) — its
+            # file first, as after a background call; the bare head only when
+            # there is none (or it does not fit this call). Before, this branch
+            # put the head back and the file went unused (§4VX r2 open item).
+            # Only a request's own call (review r1: a background call inherits
+            # its spawning request's key — it gets the head, as before).
+            from ..utils.logging import request_id_context as _rid_ctx
+            from .llm import background_dispatch
+            _okey = slot_session_context.get()
+            _olevel = self._call_level(payload)
+            if (_conv and _okey and not background_dispatch() and self._turn_holder_ok()
+                    and await self._conv_restore(llm, hs, _okey, str(_rid_ctx.get() or ""), _late,
+                                                 level=_olevel, payload=payload)):
+                # the slot holds this conversation now, not the outside state
+                # (an outside call still live keeps its mark, as the head restore does)
+                llm._outside_slot_dirty = getattr(llm, "_outside_call_live", False) is True
+                if _olevel is not None:
+                    self._slot_level = _olevel
+                return
             await self._outside_slot_restore(llm, hs, payload, _late)
             return
         from ..utils.logging import request_id_context
@@ -17975,6 +18229,24 @@ class GhostAgent:
         if (_conv and key and kind in ("head", "tools") and not _long_followup
                 and await self._conv_restore(llm, hs, key, rid, _late, level=cur_level, payload=payload)):
             return
+        _same = bool((level_moved or _after_side) and owner and owner == key)   # §4RW-f, §4RW-g
+        # §4SC-c: the side call by name (the look, the cut-write continuation,
+        # a fact-check-verify call) — what `_side_call_before` saved before
+        _side_what = str(getattr(self, "_side_call_what_last", "") or "this request's picture look")
+        _side_what = _side_what.replace("this request's ", "", 1)
+        _whose = (f"this request after its own {_side_what}" if _after_side and not level_moved else
+                  f"this conversation at {cur_level or 'the default'} effort" if _same else
+                  f"this conversation's next request (its last made {_calls} calls and grew the slot "
+                  f"{int(_end) - int(_start):,} tokens, past llama's checkpoints)" if _long_followup else
+                  "this conversation's next request" if next_request else
+                  "another conversation's first call" if owner else "this request")
+        if reply_is_public() and await self._public_head_before(
+                llm, payload, _late, cur_level, _whose, bool(next_request or _same or _after_side)):
+            # §4VX: the owner replying in a shared channel — its own head (the
+            # owner's head parts from it at the profile, ~500 tokens before the
+            # head's end, past the head file's checkpoints: on a sliding-window
+            # model llama re-reads such a call from token 0)
+            return
         n_head = _head_saves.stored_tokens(hs["dir"], hs["key"])
         if not n_head:
             # §4RW: no file for this head yet (an effort level never saved) — the
@@ -18002,17 +18274,6 @@ class GhostAgent:
             # (another level's file) and a tools-only call (the owner on
             # Slack) reuse a part of the file by design
             expect_restore_reuse(llm, payload, hs["key"], "head", n_head)
-        _same = bool((level_moved or _after_side) and owner and owner == key)   # §4RW-f, §4RW-g
-        # §4SC-c: the side call by name (the look, the cut-write continuation,
-        # a fact-check-verify call) — what `_side_call_before` saved before
-        _side_what = str(getattr(self, "_side_call_what_last", "") or "this request's picture look")
-        _side_what = _side_what.replace("this request's ", "", 1)
-        _whose = (f"this request after its own {_side_what}" if _after_side and not level_moved else
-                  f"this conversation at {cur_level or 'the default'} effort" if _same else
-                  f"this conversation's next request (its last made {_calls} calls and grew the slot "
-                  f"{int(_end) - int(_start):,} tokens, past llama's checkpoints)" if _long_followup else
-                  "this conversation's next request" if next_request else
-                  "another conversation's first call" if owner else "this request")
         if ok:
             release_slot_session(llm)
             _rest = ("it re-reads its part past the head" if next_request or _same or _after_side else
@@ -18270,6 +18531,32 @@ class GhostAgent:
             logger.info("conversation save skipped: %s: %s", type(e).__name__, e)
             return False
 
+    def _state_head_tokens(self, llm, hs: Dict[str, Any]) -> int:
+        """The tokens of the slot's state that a HEAD file gives back — what the
+        save floor (`conv_min_past_tokens`) counts from.
+
+        A state that opens with the owner's head: this head's file, else (a
+        changed head has none yet — the gap that makes it saves first) the
+        newest owner head's. §4VX: a state that does not (the owner replying in
+        a shared channel opens with the public profile) counted the owner's
+        head all the same — live slack-ce 12-02: 34k tokens from token 0 were
+        "1107 tokens past the head, under the 3072 floor", not saved before the
+        picture look, and re-read from 0 after it (176 s). It counts the
+        public-reply head when it is built on that head and its file is
+        there; else nothing comes back from a head file: 0."""
+        if getattr(llm, "_head_displaced", False) is not True:
+            n_head = _head_saves.stored_tokens(hs["dir"], hs["key"])
+            if not n_head:
+                _prev = _head_saves.newest_head_for(hs["dir"], hs.get("identity", ""))
+                n_head = (_head_saves.stored_tokens(hs["dir"], _prev) if _prev else None) or 0
+            return int(n_head)
+        pub = getattr(self, "_public_head_last", None)
+        tag = getattr(llm, "_slot_head_tag", None)
+        if (isinstance(pub, dict) and isinstance(tag, str) and tag and tag == pub.get("tag")
+                and pub.get("identity") == hs.get("identity")):
+            return int(_head_saves.stored_tokens(pub["dir"], pub["key"]) or 0)
+        return 0
+
     async def _conv_save_locked(self, llm, why, late, hs, owner, used, still_it, stop=None) -> bool:
         """`_conv_save`'s body, under the conversation lock."""
         from .llm import BEFORE_MAIN_DISPATCH_S
@@ -18280,13 +18567,9 @@ class GhostAgent:
             if not still_it():
                 logger.info("conversation not saved before %s: the slot's last call was not this "
                             "conversation's (another call, or another owner, since)", why)
+                _conv_save_skip("moved on")                   # §4VY r2: nothing of it to lose
                 return False
-            # the head's size: this head's file, else (a changed head has none
-            # yet — the gap that makes it saves first) the newest owner head's
-            n_head = _head_saves.stored_tokens(hs["dir"], hs["key"])
-            if not n_head:
-                _prev = _head_saves.newest_head_for(hs["dir"], hs.get("identity", ""))
-                n_head = (_head_saves.stored_tokens(hs["dir"], _prev) if _prev else None) or 0
+            n_head = self._state_head_tokens(llm, hs)
             late_given = late is not None
             late = time.monotonic() + CONV_SAVE_WAIT_S if late is None else late
             _wait_why, _slot = await self._slot_wait(hs["base"], late, stop)
@@ -18300,6 +18583,7 @@ class GhostAgent:
             if n is not None and n < n_head + conv_min_past_tokens() and still_it():
                 logger.info("conversation not saved before %s: %d tokens past the head, under the %d floor",
                             why, n - n_head, conv_min_past_tokens())
+                _conv_save_skip("under the floor")            # §4VY r2: re-reads faster than a restore
                 return False
             if n is None:
                 pretty_log("Conversation", f"not saved before {why} — llama did not report the slot; its next "
@@ -18308,6 +18592,7 @@ class GhostAgent:
             if not still_it():
                 logger.info("conversation not saved before %s: a call reached the slot while its "
                             "state was being read", why)
+                _conv_save_skip("moved on")                   # §4VY r4: its state is gone already
                 return False
             # §4SA review: one file per conversation AND level — a flip between
             # levels must not overwrite the other level's state
@@ -18370,6 +18655,7 @@ class GhostAgent:
             # disk" mark was withheld.)
             if not still_it():
                 _head_saves.discard(hs["dir"], key)
+                _conv_save_skip("moved on")                   # §4VY r4: the slot holds another call's state
                 pretty_log("Conversation", f"not saved before {why} — another call reached the slot "
                            f"during the save, so the file is not known to be this conversation and "
                            f"was discarded; its next request re-reads it", icon=Icons.HEAD_FAIL)
@@ -18432,6 +18718,46 @@ class GhostAgent:
         await self._conv_displace(llm, f"a background '{task_label or 'unlabelled'}' call",
                                   stop=_request_live)
         return True
+
+    async def _conv_before_outside(self, label: str) -> str:
+        """§4VY (bug 12-03): an outside caller (`/api/slot/outside-call`
+        start) wants the main slot and a conversation keeps it under
+        GHOST_CONV_KEEP. As for a background call, the conversation goes to
+        disk first and its next request restores it. Before, the start was
+        refused for as long as the conversation owned the slot — with no
+        window, forever (the fly-sim scientist, 12-03: refused every 20 s).
+
+        Called only by the route, after it found no request live, conv-keep
+        on and the slot kept; the route reads the whole gate again after
+        this returns (battery r1: the copies of those checks here were dead).
+        Returns "" when the slot is free for the outside call, else why it
+        is refused: a request (or its reply stream) started during the save,
+        or the conversation was not saved (`_conv_displace` lets the record
+        go then, so the caller's next start gets in). A save skipped on
+        purpose (`_CONV_SAVE_NOTE`: under the floor, or the slot moved on)
+        is no failure."""
+        llm = self.context.llm_client          # (the route answered 503 without one)
+
+        def _request_live() -> bool:
+            return (int(getattr(llm, "foreground_requests", 0) or 0) > 0
+                    or int(getattr(llm, "_main_streams_open", 0) or 0) > 0)
+        # review r3: the skip is noted for THIS save only (a context-local box:
+        # an instance attribute let a concurrent save's skip pass for ours)
+        note: Dict[str, str] = {}
+        tok = _CONV_SAVE_NOTE.set(note)
+        try:
+            saved = await self._conv_displace(llm, f"an outside '{label or 'unlabelled'}' call",
+                                              stop=_request_live)
+        finally:
+            _CONV_SAVE_NOTE.reset(tok)
+        if _request_live():
+            return "a request started during the conversation save"
+        if not saved and not note.get("skipped"):
+            # (review r2: a save skipped on purpose — a short conversation under
+            # the floor, or a slot that moved on — is no failure: let it in)
+            return ("the conversation in the slot was not saved to disk — it is let go, so the "
+                    "next start gets in")
+        return ""
 
     async def _conv_restore(self, llm, hs: Dict[str, Any], session: str, rid: str,
                             late: float, level: Optional[str] = None, *, payload) -> bool:
@@ -18730,6 +19056,82 @@ class GhostAgent:
         hs["shape"], hs["payload"] = shape, payload
         return hs
 
+    async def _public_head_plan(self, llm) -> Optional[Dict[str, Any]]:
+        """§4VX: the owner's public-reply head — the owner's head payload with
+        the public profile (`_public_head_payload`), its file plan, its
+        ``shape`` for `opens_with_head` and its ``tag`` (`head_bind_tag`, what
+        a state built on it records). Kept in ``_public_head_last`` for the
+        conversation save's floor."""
+        from .llm import head_bind_tag, head_shape
+        try:
+            payload = await self._public_head_payload()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("public-reply head plan skipped: %s: %s", type(e).__name__, e)
+            return None
+        if payload is None:
+            return None
+        shape = head_shape(payload)
+        hs = await self._head_save_plan(llm, payload) if shape is not None else None
+        if hs is None:
+            return None
+        hs["shape"], hs["payload"], hs["tag"] = shape, payload, head_bind_tag(payload)
+        self._public_head_last = hs
+        return hs
+
+    async def _public_head_before(self, llm, payload, late: float, level: Optional[str],
+                                  whose: str, resumes: bool) -> bool:
+        """§4VX: an owner call replying in a shared channel opens with the
+        PUBLIC profile, so it parts from the owner's head ~500 tokens before
+        the head's end — past the tool block, where the owner's head file has
+        no checkpoint. On a sliding-window model (Inkling 2 Mini, n_swa 1024)
+        llama then re-reads the whole prompt from token 0 (live slack-ce
+        12-02: 34,158 and 34,948 tokens, 171 s + 176 s). Its own head is put
+        back instead (~0.5 s).
+
+        True when this call is handled here (restored; or nothing posted —
+        the slot already holds that head's token count, or the slot stayed
+        busy / unreadable, which the owner's head would not get past either;
+        or a restore was posted and failed); False when the
+        caller should go on with the owner's head as before (no plan, the call
+        does not open with the public head, another effort level, no file
+        yet — a quiet re-warm tick makes it: `_side_head_refresh`)."""
+        from .llm import expect_restore_reuse, opens_with_head, release_slot_session
+        self._public_head_wanted = True
+        hs = await self._public_head_plan(llm)
+        if hs is None:
+            return False
+        if not opens_with_head(payload, hs["shape"]):
+            if getattr(self, "_public_head_miss_said", None) != hs["key"]:
+                self._public_head_miss_said = hs["key"]
+                logger.info("public-reply head: the owner's public call does not open with it — "
+                            "the owner's head instead (said once per head)")
+            return False
+        if level is not None and hs.get("effort") not in (None, level):
+            logger.info("public-reply head: planned at %s effort, this call runs at %s — the owner's "
+                        "head instead", hs.get("effort"), level)
+            return False
+        if not hs["have"]:
+            logger.info("public-reply head: no file yet — the next quiet re-warm tick makes one; "
+                        "the owner's head instead")
+            return False
+        res = await self._restore_when_idle(llm, hs, late, skip_n=hs["n_tokens"])
+        if res is None:
+            return True                      # (`_restore_when_idle` wrote why — the slot holds it, or is busy)
+        ok, detail, dt, n = res
+        if ok:
+            release_slot_session(llm)               # (the restore itself marked the file used)
+            expect_restore_reuse(llm, payload, hs["key"], "head", int(hs["n_tokens"]))
+            _rest = ("it re-reads its part past the head" if resumes else
+                     f"replaced {n:,} tokens of the previous conversation")
+            pretty_log("Head Disk", f"restored the owner's public-reply head before {whose} in {dt:.1f}s "
+                       f"— {_rest}", icon=Icons.HEAD_RESTORE)
+        else:
+            _maybe = ("" if detail == "too late to post" else
+                      " (after a timeout it may still apply the restore)")
+            pretty_log("Head Disk", f"public-reply head restore before {whose} failed ({detail}) — llama "
+                       f"re-processes from the nearest checkpoint{_maybe}", icon=Icons.HEAD_FAIL)
+        return True
+
     async def _member_head_before(self, llm, payload, late: float) -> None:
         """§4RU: before a channel member's request's first call that opens with
         the members' head, put the saved members' head back (~0.5 s). The slot
@@ -18839,6 +19241,14 @@ class GhostAgent:
             return False
 
     async def _member_head_refresh(self) -> bool:
+        """§4RU: the members' head file (`_side_head_refresh`)."""
+        return await self._side_head_refresh(_head_saves.MEMBER)
+
+    async def _public_head_refresh(self) -> bool:
+        """§4VX: the owner's public-reply head file (`_side_head_refresh`)."""
+        return await self._side_head_refresh(_head_saves.PUBLIC)
+
+    async def _side_head_refresh(self, kind: str) -> bool:
         """§4RU: make the members' head file when one is wanted (a member's
         request ran since boot, or a members' file was saved before — a
         deploy that changed the prompt makes a new key) and missing. Only
@@ -18847,8 +19257,15 @@ class GhostAgent:
         and the owner's head has a file to come back from. Prefills the
         members' head, saves it, then restores the owner's head straight
         away (no park: the slot holds only the members' head, now on disk).
-        One try per key. True when it sent anything."""
+        One try per key. True when it sent anything.
+        §4VX: ``kind`` PUBLIC makes the owner's public-reply head the same
+        way (wanted once an owner turn replied in a shared channel; ~33k
+        tokens, ~170 s on Inkling — too long for a request's 150 s dispatch
+        bound, so only here)."""
         from .llm import outside_slot_dirty, release_slot_session, slot_keep_s, slot_kept
+        public = kind == _head_saves.PUBLIC
+        pre = "_public" if public else "_member"
+        name = "owner's public-reply head" if public else "members' head"
         try:
             if not _head_saves.enabled():
                 return False
@@ -18856,8 +19273,8 @@ class GhostAgent:
             d = _head_saves.head_dir()
             if llm is None or d is None:
                 return False
-            if not (getattr(self, "_member_head_wanted", False) is True
-                    or _head_saves.has_kind(d, _head_saves.MEMBER, within_s=MEMBER_HEAD_RECENT_S)):
+            if not (getattr(self, f"{pre}_head_wanted", False) is True
+                    or _head_saves.has_kind(d, kind, within_s=MEMBER_HEAD_RECENT_S)):
                 return False
             from .llm import conv_keep_enabled
             if (int(getattr(llm, "foreground_requests", 0) or 0) > 0
@@ -18874,52 +19291,83 @@ class GhostAgent:
             # not planned again (two llama calls) for MEMBER_HEAD_RECHECK_S
             # (round-3 review: keyed by the owner's head — a prompt or llama
             # change makes a new owner key too, and is planned at once)
-            seen = getattr(self, "_member_head_seen", None)
-            if (isinstance(seen, tuple) and seen[0] == owner_hs["key"]
-                    and time.monotonic() - seen[1] < MEMBER_HEAD_RECHECK_S):
+            seen = getattr(self, f"{pre}_head_seen", None)
+            seen_key, seen_at = seen if isinstance(seen, tuple) and len(seen) == 2 else (None, 0.0)
+            if seen_key == owner_hs["key"] and time.monotonic() - float(seen_at) < MEMBER_HEAD_RECHECK_S:
                 return False
-            hs = await self._member_head_plan(llm)
+            hs = await (self._public_head_plan(llm) if public else self._member_head_plan(llm))
             if hs is not None and hs["have"]:
-                self._member_head_seen = (owner_hs["key"], time.monotonic())
-            if hs is None or hs["have"] or hs["key"] == getattr(self, "_member_head_tried", None):
+                setattr(self, f"{pre}_head_seen", (owner_hs["key"], time.monotonic()))
+            if hs is None or hs["have"] or hs["key"] == getattr(self, f"{pre}_head_tried", None):
                 return False
             if not await self._head_slot_quiet(llm, hs):
                 return False
             from .llm import BackgroundDeferred
             if slot_kept(llm):
                 # §4RV: a gap — the owner's conversation goes to disk first
-                await self._conv_displace(llm, "the channel members' head prefill",
+                await self._conv_displace(llm, f"the {name} prefill" if public
+                                          else "the channel members' head prefill",
                                           stop=self._request_live_check(llm))
                 if slot_kept(llm):
                     # §4RW-e r3: not saved, or a request started during the save —
                     # the prefill would replace a conversation that is not on disk
                     return False
-            self._member_head_tried = hs["key"]   # a failure is not retried every tick
+            setattr(self, f"{pre}_head_tried", hs["key"])   # a failure is not retried every tick
             t0 = time.time()
+            # §4VX: the public head is ~4x the members' (~170 s on Inkling). A
+            # request that arrives during the prefill would wait behind all of
+            # it and then find a head that is not its own (review r1): the
+            # prefill is dropped instead — the client closes the connection and
+            # llama cancels the task — and the next quiet tick makes the file
+            call = asyncio.ensure_future(llm.chat_completion(
+                hs["payload"], is_background=True, timeout=PUBLIC_HEAD_MAKE_S if public else 300.0,
+                task_label="main-prefix-public" if public else "main-prefix-members"))
             try:
-                resp = await llm.chat_completion(hs["payload"], is_background=True, timeout=300.0,
-                                                 task_label="main-prefix-members")
+                while not call.done():
+                    await asyncio.wait({call}, timeout=SIDE_HEAD_POLL_S)
+                    if not call.done() and (int(getattr(llm, "foreground_requests", 0) or 0) > 0
+                                            or int(getattr(llm, "_main_streams_open", 0) or 0) > 0
+                                            # review r2: an outside call queued behind it too — its
+                                            # state would replace the head before the save
+                                            or getattr(llm, "_outside_call_live", False) is True):
+                        call.cancel()
+                        await asyncio.gather(call, return_exceptions=True)
+                        setattr(self, f"{pre}_head_tried", None)
+                        # review r2: the slot holds part of this head now — the marks
+                        # say so (the re-warm and the claims read them), as a
+                        # finished background call's would
+                        from .llm import note_main_slot_prompt
+                        note_main_slot_prompt(llm, hs["payload"], f"{name} prefill (dropped)",
+                                              background=True)
+                        logger.info("%s prefill dropped after %.0fs — a request came in; the next quiet "
+                                    "tick makes it", name, time.time() - t0)
+                        return True
+                resp = call.result()
             except BackgroundDeferred:
-                self._member_head_tried = None    # a request came first: sent nothing, retry
+                setattr(self, f"{pre}_head_tried", None)   # a request came first: sent nothing, retry
                 return False
+            finally:
+                if not call.done():
+                    call.cancel()                # (this tick itself cancelled: the prefill goes with it)
             dt = time.time() - t0
             _verdict, _cached, prompt = rewarm_verdict(resp, dt)
             if (int(getattr(llm, "foreground_requests", 0) or 0) > 0
                     or int(getattr(llm, "_main_streams_open", 0) or 0) > 0):
                 # review: a request that arrived during the prefill is not a
                 # failed try — the next quiet tick makes the file
-                self._member_head_tried = None
+                setattr(self, f"{pre}_head_tried", None)
             elif prompt > 0:
                 ok, detail = await asyncio.to_thread(
                     _head_saves.save, hs["base"], hs["dir"], hs["key"], prompt,
-                    hs.get("identity", ""), _head_saves.MEMBER)
+                    hs.get("identity", ""), kind)
                 if ok:
+                    _who = ("the owner's next public reply" if public else "a member's next request")
                     pretty_log("Head Disk",
-                               f"saved the members' head ({detail}, {dt:.0f}s to process) — a "
-                               f"member's next request restores it in under a second",
+                               f"saved the {name} ({detail}, {dt:.0f}s to process) — "
+                               f"{_who} restores it in under a second",
                                icon=Icons.HEAD_SAVE, durable_only=True)
                 else:
-                    logger.info("members' head save not kept: %s", detail)
+                    logger.info("%s save not kept: %s", name, detail)
             # the owner's head back from its file — or the next tick re-warms it
             # (review 10-27: only if the plan's server is still the one running)
             if (owner_hs.get("identity") == hs.get("identity")
@@ -18928,10 +19376,10 @@ class GhostAgent:
                 if ok:
                     llm._head_displaced = False
                     release_slot_session(llm, stamp=False)
-                    logger.info("owner's head restored after the members' head save (%s, %.1fs)", detail, rdt)
+                    logger.info("owner's head restored after the %s save (%s, %.1fs)", name, detail, rdt)
             return True
         except Exception as e:  # noqa: BLE001 — best-effort, like the warm-up
-            logger.debug("members' head refresh skipped: %s: %s", type(e).__name__, e)
+            logger.debug("%s refresh skipped: %s: %s", name, type(e).__name__, e)
             return False
 
     async def _outside_slot_restore(self, llm, hs: Dict[str, Any], payload, late: float) -> None:
@@ -18940,9 +19388,9 @@ class GhostAgent:
         head. Wait for the outside call to leave (it aborts within seconds of
         a request), then put the head back. Same refusals as the switch: a
         call without the head, another request's stream or request live."""
-        from .llm import opens_with_head, outside_slot_dirty, release_slot_session
-        if not opens_with_head(payload, getattr(llm, "_head_ref", None)):
-            return                           # (a call without the head spends the mark: the normal rules)
+        from .llm import outside_slot_dirty, release_slot_session
+        # (only a call that opens with the head comes here — §4VX r1: the switch
+        # sends every other call to the normal rules)
         if (int(getattr(llm, "_main_streams_open", 0) or 0) > 0
                 or int(getattr(llm, "foreground_requests", 0) or 0) > 1):
             logger.info("head disk: head not restored over an outside call's state — another request "
@@ -19435,6 +19883,11 @@ class GhostAgent:
             # the "nothing ran" skip (review 10-27: after member-only traffic
             # every later tick skipped there and the file was never made)
             if await self._member_head_refresh():
+                last_total = None
+                continue
+            # §4VX: the owner's public-reply head, the same way (after the members':
+            # one prefill per tick)
+            if await self._public_head_refresh():
                 last_total = None
                 continue
             # §4TJ: saves marked off and llama now takes them — this tick's
@@ -21913,14 +22366,20 @@ class GhostAgent:
             # (the request began touching the sandbox) is KEPT once, as its
             # own block where it appeared — else, absent from the base, it
             # went whole in every later turn's changes and was never kept
+            # §4VW: so is any other long section that first appears mid-request (the
+            # project briefing after a switch) — each key at most once: once kept it
+            # is in the base, so the kept blocks are bounded by the section names
             _base = anchor.get("base") or {}
             _new = {k: t for k, t in sections.items()
-                    if t and k.startswith("sandbox_state") and k not in _base}
+                    if t and not _base.get(k)          # absent, or empty in the first block
+                    and (k.startswith("sandbox_state") or len(t) >= STATE_KEEP_MIN_CHARS)}
             _new_fp = _msg_fingerprint(req_messages) if _new else ""
             for i, (pos, _fp, text) in enumerate(blocks):
                 req_messages.insert(pos + i, {"role": "user", "content": text})
             if _new:
-                _nt = "".join(_new.values())
+                # §4VW: framed like every state block — a 13k-char briefing alone in a
+                # user-role message read like something the user sent
+                _nt = _render_volatile_block("".join(_new.values()), kept=True)
                 req_messages.append({"role": "user", "content": _nt})
                 anchor["blocks"] = list(blocks) + [(n, _new_fp, _nt)]
                 anchor["base"] = {**_base, **_new}
@@ -23773,8 +24232,9 @@ class GhostAgent:
     def _with_turn_effort(self, payload, req_id):
         """§4RB: the payload for this turn with the reasoning effort the
         owner picked for this request in the web UI; the same object when
-        the switch is off, no level was picked, the turn does not think, or a
-        probe arm sets the effort itself (core/llm `with_probe_effort`). The
+        the switch is off, no level was picked, or a probe arm sets the
+        effort itself (core/llm `with_probe_effort`). §4VW: a turn that does
+        not think carries the level too (it does not move the warm-up). The
         agent never picks a level: unset, the 27B thinks at the llama server's
         own --chat-template-kwargs level, and each change of level
         re-processes the whole prompt (the template puts it before the tools
@@ -23817,7 +24277,9 @@ class GhostAgent:
                         _tf.record(self.context, rid, reasoning_effort=default,
                                    reasoning_effort_default=True)
                 return payload
-            out = _effort.apply(payload, level)
+            # §4VW: a thinking-off turn (the report, the thinking-loop retry) keeps the
+            # request's level — the template, not the agent, decides what it renders then
+            out = _effort.apply(payload, level, think_off_too=True)
             if out is not payload:
                 # keyed by request id: the streamed trajectory is written after the turn
                 # lock is released, when self.context belongs to the next request
@@ -23936,10 +24398,46 @@ class GhostAgent:
             return 0
 
     def _state_anchor_reset(self, req_id):
-        """§4RC: a reused request id (sched-/job-) starts with the block whole."""
-        reg = getattr(self.context, "_state_anchors", None)
-        if isinstance(reg, dict):
-            reg.pop(str(req_id or ""), None)
+        """§4RC: a reused request id (sched-/job-) starts with the block whole
+        (§4VW: and with no earlier call to compare its prompt with)."""
+        for attr in ("_state_anchors", "_prompt_prints"):
+            reg = getattr(self.context, attr, None)
+            if isinstance(reg, dict):
+                reg.pop(str(req_id or ""), None)
+
+    def _note_prompt_reuse(self, payload, req_id) -> str:
+        """§4VW: compare this main call's prompt with the request's previous
+        one and log what makes the server re-read more than the new part —
+        the template settings, or a message before the previous call's last.
+        Returns the note ("" = only the trailing state message was replaced
+        and messages appended, the floor). Never raises."""
+        try:
+            from collections import OrderedDict as _OD
+            reg = getattr(self.context, "_prompt_prints", None)
+            if not isinstance(reg, _OD):
+                reg = _OD()
+                self.context._prompt_prints = reg
+            rid = str(req_id or "")
+            cur = _prompt_prints(payload)
+            prev, said = reg.get(rid) or (None, frozenset())
+            note = _prompt_change_note(prev, cur)
+            kinds = frozenset(k for k, hit in (("settings", "template settings" in note),
+                                               ("history", "re-read from there" in note
+                                                or "history is shorter" in note)) if hit)
+            reg[rid] = (cur, said | kinds)
+            reg.move_to_end(rid)
+            while len(reg) > _STATE_ANCHOR_MAX_REQUESTS:
+                reg.popitem(last=False)
+            if kinds - said:
+                # r1: once per request and cause — under compaction an earlier
+                # message changes every turn
+                pretty_log("Prompt Reuse", note, icon=Icons.WARN, level="WARNING")
+            elif note:
+                logger.debug("prompt reuse (again this request): %s", note)
+            return note
+        except Exception:  # noqa: BLE001 — a diagnostic never breaks a turn
+            logger.debug("prompt reuse note skipped", exc_info=True)
+            return ""
 
     def _effort_reset(self, req_id):
         """§4RB: a reused request id (sched-/job-) starts without an earlier
@@ -25204,6 +25702,10 @@ class GhostAgent:
                     )
 
             _batch_image_calls = 0          # image_generation calls seen earlier in THIS batch (canonical names)
+            # §4VS-2: the step before this one ended in a refused wait, and this step is ONE call (a batch
+            # that pairs a wait with other work is the model trying something else: it keeps its tools)
+            _dl_refused_before = (len(tool_calls or []) == 1
+                                  and refused_wait_just_before(tools_run_this_turn))
             # ONE resolution of every tool name of the batch, reused by the
             # per-call dispatch below (`_cname`) AND the batch's workspace check
             # (§4TP review r4: resolving twice drifts by construction — the
@@ -25423,6 +25925,28 @@ class GhostAgent:
                                "content": _TO.rejected(_br_block, reason_code="blind_regeneration")}
                     messages.append(err_msg)
                     tools_run_this_turn.append({**err_msg, "_synthetic": True})
+                    continue
+
+                # §4VS-1: the "re-attempt AT MOST ONCE" rule of the tool's result, enforced — the
+                # same picture edited 3 times and a 4th asked for (slack-72, 22 min of the node)
+                _rb_block = None
+                if _cname == "image_generation":
+                    try:
+                        from . import render_budget as _rbud
+                        _rb_rid = request_id_context.get() or ""
+                        _rb_block = _rbud.block(tool["function"].get("arguments"),
+                                                _rbud.bodies_of(tools_run_this_turn, _rbud.image_calls(_rb_rid)))
+                        if _rb_block is None:
+                            _rbud.note_image_call(_rb_rid, tool.get("id"))     # this call's row is a render's
+                    except Exception:  # noqa: BLE001 — a budget must never break the turn
+                        _rb_block = None
+                if _rb_block:
+                    pretty_log("Render Budget", f"{_cname} blocked — {_rb_block[1]}",
+                               icon=Icons.STOP, level="WARNING")
+                    err_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname,
+                               "content": _TO.rejected(_rb_block[0], reason_code="render_budget")}
+                    messages.append(err_msg)
+                    tools_run_this_turn.append({**err_msg, "_synthetic": True})   # no strike: showing what exists is the right turn
                     continue
 
                 _ms_block = _missing_subject_block(
@@ -25698,6 +26222,7 @@ class GhostAgent:
                     if preflight_blocks_this_request >= 2:
                         force_final_response = True
                         self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
+                        self.context._breaker_reason = "a check blocked its tool calls twice"   # §4VV: named
                         _idem_final = (" FINAL: you have now been blocked "
                                        f"{preflight_blocks_this_request} times. STOP calling tools and "
                                        "write your reply to the user.")
@@ -25965,6 +26490,7 @@ class GhostAgent:
                                 # generation each).
                                 force_final_response = True
                                 self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
+                                self.context._breaker_reason = "a check blocked its tool calls twice"   # §4VV: named
                                 _diag += (
                                     " FINAL: you have now been blocked "
                                     f"{preflight_blocks_this_request} times on known-"
@@ -26020,14 +26546,24 @@ class GhostAgent:
                                              effective_report_floor(_glog.request_deadline_s(
                                                  request_id_context.get() or ""), request_id_context.get() or "")):
                         _dl_note = (
-                            f"SYSTEM PREFLIGHT — deadline: this call was NOT run. It would take about "
+                            f"{DEADLINE_REFUSAL_HEAD} this call was NOT run. It would take about "
                             f"{_dl_wait:.0f} s but this request's time runs out in about "
                             f"{int(max(0.0, _dl_remaining))} s and the last "
                             f"{int(effective_report_floor(_glog.request_deadline_s(request_id_context.get() or ''), request_id_context.get() or ''))} s are "
                             "reserved for your report. Do not wait: report what exists now (files, "
                             "URLs, what remains) or take an action that returns immediately.")
+                        _dl_floor = effective_report_floor(_glog.request_deadline_s(
+                            request_id_context.get() or ""), request_id_context.get() or "")
+                        # §4VS-2: a wait refused right after a refused wait ends the tool calls — live slack-3c
+                        # re-issued the refused render 13 s later and was refused again
+                        if _dl_refused_before:
+                            force_final_response = True
+                            self.context._breaker_forced_final = True
+                            _dl_note += (" FINAL: this is the second wait in a row refused for time. "
+                                         "STOP calling tools and write your reply now.")
                         pretty_log("Client Deadline",
-                                   f"{fname}: refused a {_dl_wait:.0f}s wait with {_dl_remaining:.0f}s remaining",
+                                   f"{fname}: refused a {_dl_wait:.0f}s wait with {_dl_remaining:.0f}s remaining "
+                                   f"({_dl_floor:.0f}s kept for the reply)",
                                    level="WARNING", icon=Icons.STOP)
                         _dl_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname,
                                    "content": _TO.rejected(_dl_note, reason_code="deadline_wait")}
@@ -28174,6 +28710,7 @@ class GhostAgent:
                         else:
                             force_final_response = True
                             self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
+                            self.context._breaker_reason = "the same action kept repeating without progress"   # §4VV: named
                             messages.append({"role": "user", "content": (
                                 no_progress_final_steer(_afname, _tgt_desc, _acnt, last_user_content))})
 
@@ -28565,6 +29102,10 @@ class GhostAgent:
                         and strikes.blocked_batches >= MEMBER_REFUSAL_REPORT_AT):
                     force_final_response = True
                     self.context._breaker_forced_final = True
+                    # §4VV: named; a batch refused only for time says so (review r3)
+                    self.context._breaker_reason = (
+                        "its tool calls would not finish in the time left" if set(_row_codes) == {"deadline_wait"}
+                        else "every tool call in its last rounds was blocked before it ran")
                     stamp_loop_breaker(self.context, str(getattr(ts, "req_id", "") or ""),
                                        "blocked_calls")
                     pretty_log("Local Guard",
@@ -28581,6 +29122,7 @@ class GhostAgent:
                         and strikes.member_refused_batches >= MEMBER_REFUSAL_REPORT_AT):
                     force_final_response = True
                     self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
+                    self.context._breaker_reason = "the tool calls were refused in several rounds in a row"   # §4VV: named
                     stamp_loop_breaker(self.context, str(getattr(ts, "req_id", "") or ""),
                                        "member_refusals")
                     pretty_log("Local Guard",
@@ -31050,6 +31592,9 @@ class GhostAgent:
                                     "its tool calls were not run.]")})
                                 force_final_response = True
                                 self.context._breaker_forced_final = True
+                                # §4VV: named — unnamed, the state of work and the stop
+                                # line said "it ran out of its budget" (req 06f7f76a)
+                                self.context._breaker_reason = LOOP_REASON_CROSS_TURN
                                 stamp_loop_breaker(self.context, req_id, "cross_turn")
                                 messages.append({"role": "user", "content": blocker_report_alert(
                                     "repetition loop",
@@ -31160,7 +31705,7 @@ class GhostAgent:
                             )
                             force_final_response = True
                             self.context._breaker_forced_final = True
-                            self.context._breaker_reason = "the model's thinking kept running past its length limit"   # §4OA: named in the fallback
+                            self.context._breaker_reason = LOOP_REASON_THINK_CAP   # §4OA: named in the fallback
                             # §4KV: recorded like every other breaker that
                             # closes a request (slack-12 printed "ok ·
                             # recovered 1 strike(s)" and carried no stamp).
@@ -31225,6 +31770,7 @@ class GhostAgent:
                         pretty_log("Think-Loop Halt", "Forcing final response after repeated thinking loops", icon=Icons.STOP, level="WARNING")
                         force_final_response = True
                         self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
+                        self.context._breaker_reason = LOOP_REASON_THINKING   # §4VV: named
                     return "continue"
             except TurnCancelled:
                 raise                    # §4RD-c: a Stop, not an LLM failure
@@ -31642,7 +32188,7 @@ class GhostAgent:
                             and turn < effective_max_turns - 1):
                         _forced_final_retry_used = True
                         pretty_log(
-                            "Turn Budget",
+                            "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
                             "forced final produced NO ANSWER (empty, working "
                             "narration only, or a tool call on a tools-off turn) "
                             "— one retry with a hard answer-now directive",
@@ -31654,7 +32200,7 @@ class GhostAgent:
                                              _dropped_names, str(last_user_content or ""))})
                         return "continue"
                     pretty_log(
-                        "Turn Budget",
+                        "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
                         "forced final produced NO ANSWER twice — "
                         "shipping the honest fallback (last evidence, "
                         "not the narration)",
@@ -33563,6 +34109,20 @@ class GhostAgent:
                         except Exception as e:
                             logger.error(f"MemoryBus hydration failed: {e}")
 
+                # §4VS-5: the owner's own age against the stored birth date — said in the turn
+                # (owner only, never in a public reply)
+                if last_user_content and should_fetch_memory and not requester_is_member():
+                    try:
+                        _pm_age = getattr(self.context, "profile_memory", None)
+                        _age_note = (await asyncio.to_thread(_pm_age.own_age_conflict_note, last_user_content)
+                                     if _pm_age is not None and hasattr(_pm_age, "own_age_conflict_note") else "")
+                        if isinstance(_age_note, str) and _age_note:
+                            fetched_context = (fetched_context or "") + "\n\n" + _age_note + "\n"
+                            pretty_log("Profile Conflict", "the owner's stated age disagrees with the stored "
+                                       "birth date — the turn is told to say so", icon=Icons.WARN)
+                    except Exception:  # noqa: BLE001 — a note never breaks a turn
+                        pass
+
                 # (§4KZ) The contradiction ledger is NOT injected any more: on
                 # the live ledger it put wrong, long-gone facts into owner
                 # prompts ("Markos born ~2017-03", the role-play "user plays
@@ -34400,7 +34960,9 @@ class GhostAgent:
                                 # from local records (no probe per turn)
                                 running=self._project_running_brief(_proj_id))
                             if _briefing:
-                                _ds_parts.append(("briefing", _briefing + "\n"))
+                                # §4VW r1: keyed by project — after a switch the new briefing is
+                                # kept once and the old one "no longer applies"
+                                _ds_parts.append((f"briefing:{_proj_id}", _briefing + "\n"))
                     except Exception:
                         logger.debug("project briefing skipped", exc_info=True)
                     try:
@@ -34874,7 +35436,7 @@ class GhostAgent:
                         # already in the context: no derivation, no
                         # thinking. Both switches the model honours.
                         payload = report_turn_payload(payload)
-                        pretty_log("Turn Budget",
+                        pretty_log("Report Turn",   # §4VV: was "Turn Budget" whatever forced the report
                                    "report turn — thinking OFF (a report needs no derivation)",
                                    icon=Icons.WARN, level="WARNING")
                     elif loop_retry_is_no_think(messages, last_user_content):
@@ -34883,13 +35445,14 @@ class GhostAgent:
                         # re-looped 5 times in 30 replays; off, 0 in 20.
                         # Tools stay on — one call is still allowed.
                         payload = report_turn_payload(payload)
-                        pretty_log("Turn Budget",
+                        pretty_log("Thinking Loop",   # §4VV: was "Turn Budget" whatever forced it
                                    "thinking-loop retry — thinking OFF for this turn (tools stay on)",
                                    icon=Icons.WARN, level="WARNING")
                     if turn_takes_room(payload, is_final_generation):
                         # §4SD: the room this turn's prompt leaves in the window, up to 64k
                         payload["max_tokens"] = await self._tool_turn_room(payload)
                     payload = self._with_turn_effort(payload, req_id)   # §4RB
+                    self._note_prompt_reuse(payload, req_id)            # §4VW: an avoidable re-read, named
                     pretty_log("LLM Request", f"Turn {turn+1} | Temp {_temp_label(sampling_params)}", icon=Icons.LLM_ASK)
 
                     if is_final_generation and stream_response:
@@ -34991,14 +35554,21 @@ class GhostAgent:
                         # in handle_chat's frame; the identical assignment inside
                         # _stream_final_generation only sets a dead method local.
                         _stream_owns_unregister = True
-                        if _active_turn is not None:       # §4SB r2 (review MAJOR): the streamed final's prompt
-                            # r5: the marker as it stands, for the drain's finally — a final
-                            # that emits nothing visible answered no drained row (hand-back there)
-                            _active_turn._q_pre_final = (int(getattr(_active_turn, "_q_read", 0) or 0),
-                                                         tuple(getattr(_active_turn, "_q_skipped", ()) or ()))
-                            _active_turn._q_delivered_rows = locals().get("_delivered_rows")
-                            _q_mark_read(_active_turn)     # carries every drained row (r4: the overflow's left-out set too)
-                        return self._stream_final_generation(ss)
+                        try:
+                            if _active_turn is not None:       # §4SB r2 (review MAJOR): the streamed final's prompt
+                                # r5: the marker as it stands, for the drain's finally — a final
+                                # that emits nothing visible answered no drained row (hand-back there)
+                                _active_turn._q_pre_final = (int(getattr(_active_turn, "_q_read", 0) or 0),
+                                                             tuple(getattr(_active_turn, "_q_skipped", ()) or ()))
+                                _active_turn._q_delivered_rows = locals().get("_delivered_rows")
+                                _q_mark_read(_active_turn)     # carries every drained row (r4: the overflow's left-out set too)
+                            _final_stream = self._stream_final_generation(ss)
+                        except BaseException:
+                            # §4VV (review): no stream will drain — this finally closes the
+                            # frame and unregisters the turn, as on any other exit
+                            _stream_owns_unregister = False
+                            raise
+                        return _final_stream
 
                     # §4GS step 4b: the internal consumer of this turn.
                     # Inputs and repack come from a real liveness pass —
@@ -35433,7 +36003,10 @@ class GhostAgent:
             # §4IC: this request's turn checkpoints die with the request.
             self._clear_request_checkpoints(req_id)
 
-            pretty_log("Request Finished", special_marker="END")
+            # §4VV: a streamed turn is not finished here — its answer is only
+            # starting to stream. The drain's finally prints the END frame.
+            pretty_log("Request Finished",
+                       special_marker=("STREAMING" if _stream_owns_unregister else "END"))
             request_id_context.reset(token)
             try:
                 request_origin_context.reset(_origin_token)
@@ -36225,8 +36798,8 @@ class GhostAgent:
         small token ceiling stays.
         """
         from ..distill.user_correction import (
-            ADJUDICATION_MAX_TOKENS, adjudication_prompt,
-            is_correction_candidate, parse_adjudication,
+            ADJUDICATION_MAX_TOKENS, adjudication_prompt, adjudication_ruling,
+            is_correction_candidate,
         )
         # The immediately-prior assistant message and the user request before
         # it. Walked from the end rather than indexed: the tail of `messages`
@@ -36277,12 +36850,7 @@ class GhostAgent:
             logger.debug("correction adjudication skipped: %s: %s",
                          type(exc).__name__, exc)
             return None
-        try:
-            text = (result or {}).get("choices", [{}])[0].get(
-                "message", {}).get("content", "")
-        except Exception:  # noqa: BLE001
-            return None
-        return parse_adjudication(text)
+        return adjudication_ruling(result)
 
     async def _mood_message_displeased(self) -> bool:
         """§4UW: did the emotion model read displeasure in THIS request's own message
@@ -37251,7 +37819,7 @@ class GhostAgent:
                          or _ff_no_answer(_ff_turn, stream_prefix or "")))
                 if _ff_fire:
                     pretty_log(
-                        "Turn Budget",
+                        "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
                         "streamed final produced NO ANSWER (narration and/or a "
                         "tool call on a text-only turn) — one non-streamed retry "
                         "with the answer-now directive, appended to the stream",
@@ -37314,7 +37882,7 @@ class GhostAgent:
                         _model_text += _ff_candidate      # §4SB r6: the retry ANSWERED — model text, not the system's
                     else:
                         pretty_log(
-                            "Turn Budget",
+                            "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
                             "streamed final produced NO ANSWER twice — appending the "
                             "honest fallback (last evidence, not the narration)",
                             level="WARNING", icon=Icons.FAIL,
@@ -38177,7 +38745,9 @@ class GhostAgent:
         # second of that generation was logged NOWHERE. The frame's number is
         # kept (time-to-first-token is a real, useful metric — it is when
         # output starts appearing, and three clients parse that frame); this
-        # adds the number it was being mistaken for.
+        # adds the number it was being mistaken for. §4VV (2026-12-01): the
+        # frame no longer closes there — that point prints "answer streaming"
+        # and `close_streamed_request` closes the frame after the drain.
         _req_t0 = time.monotonic() - (
             _glog.request_elapsed_s(req_id) or 0.0)
         try:                                                      # §4RD r2: read while the request is open
@@ -38218,6 +38788,7 @@ class GhostAgent:
         def _unstarted_tail() -> None:
             # §4SB r6: the client hung up before the route pulled the first
             # chunk — the drain's `finally` never runs: hand back + unregister
+            _glog.close_streamed_request(req_id)                         # §4VV: and close the frame
             _q_handback_if_unanswered()
             try:
                 _turn_reg.unregister(req_id, _active_turn)
@@ -38277,6 +38848,7 @@ class GhostAgent:
                         icon=Icons.REQ_DONE)
                 except Exception:  # noqa: BLE001 — never break a drain
                     pass
+                _glog.close_streamed_request(req_id)                     # §4VV: the frame closes HERE
                 _cancelled_mid_drain = bool(_drain_flags.get("cut"))       # §4OH reader M7: a cooperative Stop drains to the end;
                                                                             # r2 m4: only a Stop that CUT the answer counts
                 if not _drained or _cancelled_mid_drain:
@@ -39593,6 +40165,21 @@ class GhostAgent:
         # turn with no request keeps the default.
         if temperature is not None:
             traj_kwargs["temperature"] = float(temperature)
+        # §4VS-3: the model that ANSWERED. `model` was the label the client sent (default
+        # "qwen3.8-27b"): every row of 2026-11-27..30 said Qwen while the server ran another
+        # model, which no later per-model comparison can undo.
+        try:
+            from .model_boot import served_model_record as _served_rec
+            _sm = _served_rec()
+            if _sm.get("server_model"):
+                _label = str(traj_kwargs.get("model") or "")
+                if _label and _label != _sm["server_model"]:
+                    _extra["model_label"] = _label
+                traj_kwargs["model"] = _sm["server_model"]
+            if _sm.get("profile"):
+                _extra["model_profile"] = _sm["profile"]
+        except Exception:  # noqa: BLE001 — the record never breaks a turn
+            pass
         if _extra:
             traj_kwargs["extra"] = _extra
         # Use the pre-allocated id from `handle_chat` when present so

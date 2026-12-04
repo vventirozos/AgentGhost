@@ -114,9 +114,10 @@ def test_a_store_subdir_as_a_link_gets_nothing(ws, host):
 
 def test_an_existing_version_name_as_a_link_is_never_written_through(ws, host, monkeypatch):
     (ws / "a.txt").write_text("Markos\n")
-    monkeypatch.setattr(FV, "_stamp", lambda: "20261118T000000.000000Z")
+    stamp = FV._stamp()        # (a fixed date expired under the 14-day cap on 2026-12-02 and was swept first)
+    monkeypatch.setattr(FV, "_stamp", lambda: stamp)
     _store(ws).mkdir(parents=True)
-    os.symlink(host / "secret.txt", _store(ws) / "a.txt@20261118T000000.000000Z")
+    os.symlink(host / "secret.txt", _store(ws) / f"a.txt@{stamp}")
     kept, skipped = FV.keep_previous([ws / "a.txt"], ws)
     assert kept == [] and skipped
     _host_untouched(host)

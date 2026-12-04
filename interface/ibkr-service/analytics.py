@@ -184,6 +184,8 @@ def value_positions(flex: dict, quotes: dict, fx: dict, symbols: dict, base: str
         row_date = pos.get("report_date") or statement_date
         quote, why_not, confirmed = _usable_quote(pos, quotes.get(yahoo) if yahoo else None, row_date, now, problem)
         row["history_symbol"] = yahoo if confirmed else None
+        # mapped, but no quote has been seen yet to confirm or reject it (the first minutes, or a failing fetch)
+        row["listing_unjudged"] = bool(yahoo) and not quotes.get(yahoo)
         # a listing a quote has not confirmed as this holding says nothing about what the holding is
         row["kind"] = ((quotes.get(yahoo) or {}).get("kind") or "") if confirmed else ""
         # §4TI-e: the full public name when a quote confirmed the listing, else IBKR's own

@@ -355,6 +355,16 @@ class ContextManager:
         if len(content) <= 500:
             return msg
 
+        # §4VZ: a computed-data result (portfolio) is never thinned. Its buy lines, "Check:" lines and the
+        # "NEXT TIME" line hold none of the keywords kept below, so a follow-up later in a long turn would have
+        # been answered from the first and last three lines. The model must report those figures as they are.
+        try:
+            from .request_data import DATA_TOOLS
+            if str(tool_name or "").strip().lower() in DATA_TOOLS:
+                return msg
+        except Exception:  # noqa: BLE001
+            pass
+
         # Check cache
         cache_key = f"{tool_name}:{hash(content)}"
         if cache_key in self._summaries_cache:

@@ -901,16 +901,52 @@ def _ago(ts, now=None) -> str:
     return f"{int(sec // 86400)} days ago"
 
 
+#: §4VS-4: how long a node must go on answering pings after its last failure before the failures read as past
+PING_RECOVERY_S = 600.0
+#: …and how recent its last answered ping must be for that to be said at all (pings come every 45 s)
+PING_FRESH_S = 300.0
+
+
+def _answered_pings_since(st, now=None) -> str:
+    """§4VS-4: how long ago the last answered ping was, when the node kept answering pings for
+    ``PING_RECOVERY_S`` after its last failure with no new failure and still answers them — else "".
+    A ping answers in under a second on a node whose real calls are timing out (`_on_node_success`), so one
+    answered ping right after a failure says nothing; a failed ping is a failure and restarts the clock."""
+    try:
+        t = float(now if now is not None else time.time())
+        failed_at, ping_at = float(st.get("last_failure_at") or 0.0), float(st.get("last_ping_ok_at") or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if not failed_at or ping_at - failed_at < PING_RECOVERY_S or t - ping_at > PING_FRESH_S:
+        return ""
+    return _ago(ping_at, now)
+
+
 def _node_reading(st, now=None) -> str:
     """One node's last-known state from the circuit breaker — no I/O.
     §4QJ: "closed, 0 failures" is also what a bare LOOKUP leaves, so
     "answering" needs a recorded real success (pings never record one); every
     reading carries its age, and "answering" is said only when the newest
-    real call succeeded (r2)."""
+    real call succeeded (r2).
+    §4VS-4: failures the node has since outlasted on pings are said as past,
+    whatever the breaker's state (it only closes on a real call, and a node
+    nothing calls stayed "NOT answering" for a day after a restart) — live
+    2026-11-29 the agent told the owner it was "not exactly thriving" over 2
+    failed pings from 16 hours earlier. A ping is not a real call, so this
+    never says "answering"."""
     if not isinstance(st, dict):
         return "no completed real call since the agent started"
     state = str(st.get("state") or "")
     failed = _ago(st.get("last_failure_at"), now) if st.get("last_failure_at") else ""
+    try:
+        n = int(st.get("failures") or 0)
+    except (TypeError, ValueError):
+        n = 0
+    ok = _ago(st.get("last_success_at"), now) if st.get("last_success_at") else ""
+    since = _answered_pings_since(st, now) if (n or state in ("open", "half_open")) else ""
+    if since:
+        return (f"{n} call(s) failed {failed or 'earlier'}; it has answered pings since with no new failure "
+                f"(last ping {since}); " + (f"last completed real call {ok}" if ok else "no completed real call yet"))
     if state == "open":
         ago = _ago(st.get("open_since"), now)
         return ("NOT answering — its calls were failing"
@@ -918,11 +954,6 @@ def _node_reading(st, now=None) -> str:
     if state == "half_open":
         return ("failed earlier" + (f" (last failure {failed})" if failed else "")
                 + "; allowed to be tried again, no result since")
-    try:
-        n = int(st.get("failures") or 0)
-    except (TypeError, ValueError):
-        n = 0
-    ok = _ago(st.get("last_success_at"), now) if st.get("last_success_at") else ""
     if not ok:
         return (f"{n} failed call(s) and no completed real call yet" if n
                 else "no completed real call since the agent started")

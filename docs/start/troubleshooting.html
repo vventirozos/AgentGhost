@@ -246,6 +246,12 @@ docker info --format '{{.ServerVersion}}'</pre>
 │  11  ✅  +26.0s  turn outcome        verified · tools: system_utility · 115…
 └─ 11  request finished  +26.0s ───────────────────────────────────────────</pre>
 
+  <p>When the answer is streamed (a report turn), the moment it starts shows as
+  <code>📤 answer streaming · handed to the client · the request is still running</code> inside the
+  frame, and <code>request finished</code> is printed only once the whole
+  answer has landed, with the full time (§4VV, 2026-12-01; before that the
+  frame closed when the answer started).</p>
+
   <p>Reading a line left to right:</p>
 
   <div class="scroll">

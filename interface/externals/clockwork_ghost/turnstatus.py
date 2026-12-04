@@ -75,6 +75,7 @@ ICON_CLASS = {
     "😴": "idle",
     "🎬": "accent",
     "🏁": "accent",
+    "📤": "accent",   # STREAM_OUT (§4VV)
     "⏳": "accent",
     "✅": "accent",
     "❌": "accent",

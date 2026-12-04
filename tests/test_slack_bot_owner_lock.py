@@ -256,7 +256,7 @@ class TestScanLogLine:
     def test_arms_on_begin_frame(self, bot):
         line = f"┌─ AB {self.RID}  request started  12:00:00 ─────"
         armed, event = bot.scan_log_line(line, self.RID, False)
-        assert armed is True and event is None
+        assert armed == "AB" and event is None   # §4VV: armed with its own frame's tag
 
     def test_emoji_while_armed_yields_status(self, bot):
         armed, event = bot.scan_log_line("│ AB 🐍 writing code", self.RID, True)

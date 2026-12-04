@@ -68,7 +68,7 @@ async def test_a_live_shaped_ruling_reaches_the_mood_as_a_correction():
         llm_client = object()
 
         async def _call_llm(self, *a, **k):
-            return {"choices": [{"message": {"content": '{"correct": true}'}}]}
+            return {"correct": True}             # §4VT: what the real call returns — the judge's JSON, parsed
 
     a = GhostAgent.__new__(GhostAgent)
     a.context = type("C", (), {"verifier": _V(), "trajectory_collector": None})()
@@ -87,7 +87,10 @@ def _day(date, clean, trouble):
 def test_a_day_counts_for_humour_in_proportion_to_its_turns():
     assert C._day_weight(_day("d", 2, 1), "humour") == pytest.approx(3 / C.WORK_FULL_TURNS)
     assert C._day_weight(_day("d", 20, 5), "humour") == 1.0
-    assert C._day_weight(_day("d", 2, 1), "warmth") == 1.0 == C._day_weight(_day("d", 2, 1), "directness")
+    assert C._day_weight(_day("d", 2, 1), "warmth") == 1.0
+    # §4VU: directness counts a day in proportion to its answers (here the 3 turns), in full from 6
+    assert C._day_weight(_day("d", 2, 1), "directness") == pytest.approx(3 / C.DIRECT_FULL_ANSWERS)
+    assert C._day_weight(_day("d", 20, 5), "directness") == 1.0
     assert C._day_weight({"date": "d", "own": "x"}, "humour") == 0.0
 
 

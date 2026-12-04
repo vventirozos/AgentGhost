@@ -425,6 +425,45 @@ def adjudication_prompt(*, prev_user_request: str,
 _RULING_KEYS = ("correct", "is_correction", "user_corrects_assistant", "user_correct_assistant")
 
 
+def _ruling_of(obj) -> Optional[bool]:
+    """The ruling in the judge's JSON object, read from its TOP-LEVEL keys, or None when it gives none."""
+    if not isinstance(obj, dict):
+        return None
+    if "corrects" in obj:
+        val = obj.get("corrects")
+        return val if isinstance(val, bool) else None
+    # §4US (evaluation 11-16): the judge on Nova (Gemma E4B) answers {"correct": true} — the key without its "s" —
+    # on EVERY call (8 of 8 live cases: right verdict, wrong key), so every ruling read None and no correction
+    # ever reached the mood (0 since 10-07). These spellings of the asked key are read; review r1: never
+    # "is_correct" / "correctness" / "correct_answer" — a small model's way of saying the ASSISTANT was right
+    hits = [obj[k] for k in _RULING_KEYS if k in obj]
+    if len(hits) != 1 or not isinstance(hits[0], bool) or sum(isinstance(v, bool) for v in obj.values()) != 1:
+        return None
+    return hits[0]
+
+
+def adjudication_ruling(result) -> Optional[bool]:
+    """§4VT: the judge's ruling from what `Verifier._call_llm` returns, or None when no judge ruled.
+
+    That call returns the judge's JSON ALREADY PARSED (``{"correct": true}``), not a chat completion. The
+    caller read ``result["choices"][0]["message"]["content"]`` — a key the parsed object never has — so every
+    ruling was the empty string, "no judge ruled", and no correction reached the mood or the prior turn's
+    label: 13 judge calls from 2026-11-11 to 11-30, 0 rulings read, 0 correction events ever. The test that
+    "proved" the §4US revival faked the call with a chat completion, the one shape the real call never returns.
+
+    The parsed object is read by its top-level keys (review: turned back into text and searched for a flat
+    ``{…}``, ``{"analysis": {"corrects": false}, "corrects": true}`` read False). A chat completion is still
+    read, by its text (a caller or a fake that passes one). Anything else has not ruled."""
+    if not isinstance(result, dict) or not result:
+        return None
+    if isinstance(result.get("choices"), list):
+        try:
+            return parse_adjudication(str(result["choices"][0].get("message", {}).get("content", "") or ""))
+        except Exception:  # noqa: BLE001
+            return None
+    return _ruling_of(result)
+
+
 def parse_adjudication(text) -> Optional[bool]:
     """Read the judge's answer, or ``None`` when it did not give one.
 
@@ -444,20 +483,7 @@ def parse_adjudication(text) -> Optional[bool]:
         obj = _json.loads(m.group(0))
     except Exception:  # noqa: BLE001 — a judge that malforms has not ruled
         return None
-    if not isinstance(obj, dict):
-        return None
-    if "corrects" in obj:
-        val = obj.get("corrects")
-        return val if isinstance(val, bool) else None
-    # §4US (evaluation 11-16): the judge on Nova (Gemma E4B) answers {"correct": true} — the key without its "s" —
-    # on EVERY call (8 of 8 live cases: right verdict, wrong key), so every ruling read None and no correction
-    # ever reached the mood (0 since 10-07). These spellings of the asked key are read; review r1: never
-    # "is_correct" / "correctness" / "correct_answer" — a small model's way of saying the ASSISTANT was right
-    hits = [obj[k] for k in _RULING_KEYS if k in obj]
-    if len(hits) != 1 or not isinstance(hits[0], bool) or sum(isinstance(v, bool) for v in obj.values()) != 1:
-        return None
-    val = hits[0]
-    return val
+    return _ruling_of(obj)
 
 
 def classify_user_correction(

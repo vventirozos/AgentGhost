@@ -361,10 +361,15 @@ def test_a_days_thumbs_are_the_owners_last_thumb_per_turn_from_the_label_store(t
 
 def _pulls_for(monkeypatch, prev, today):
     vals = list(prev) + [today]
-    days = [{"date": (datetime.date(2026, 10, 1) + datetime.timedelta(days=i)).isoformat(), "v": v}
+    # §4VU: directness counts a day in proportion to its answers — every day here has a full day's
+    days = [{"date": (datetime.date(2026, 10, 1) + datetime.timedelta(days=i)).isoformat(), "v": v,
+             "msgs_rated": C.DIRECT_FULL_ANSWERS}
             for i, v in enumerate(vals)]
-    monkeypatch.setattr(C, "day_signals", lambda rec: {"warmth": None, "humour": None, "directness": rec["v"]})
-    return C.day_pulls(days).get(days[-1]["date"], {}).get("directness")
+    # §4VU: directness reads two numbers; "approved" stands for any one number here (the band and the spread are
+    # the same rule for every number a day carries)
+    monkeypatch.setattr(C, "day_signals", lambda rec: {"warmth": None, "humour": None, "faulted": None,
+                                                       "approved": rec["v"]})
+    return C.day_pulls(days).get(days[-1]["date"], {}).get("approved")
 
 
 def test_a_pull_is_measured_in_the_agents_own_spread(monkeypatch):

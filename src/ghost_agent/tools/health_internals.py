@@ -269,7 +269,9 @@ def _models(context, out: _Parts) -> None:
             # open = its calls were failing; half_open = they failed and nothing
             # has succeeded since. Said with its age, never judged (see the
             # module docstring: four rules were tried on this state).
-            if isinstance(st, dict) and st.get("state") in ("open", "half_open"):
+            # (§4VS-4: not when it has outlasted those failures on pings — the reading says so)
+            if isinstance(st, dict) and st.get("state") in ("open", "half_open") \
+                    and "answered pings since" not in reading:
                 out.unchecked.append(f"model node {name} (no live test was run; last known: {reading})")
         return "; ".join(bits) or "no other model node configured"
     out.read("model nodes", _nodes)

@@ -53,7 +53,7 @@ def local_date(stamp: float, offset: int = 0) -> str:
 def fetch_chart(symbol: str, get: Callable[[str, dict], str], loads, span: str = "5d") -> dict:
     """Price, previous session's close and dated adjusted closes for one symbol, in major currency units.
     Dates are the exchange's own, so a morning in Sydney is not filed under yesterday."""
-    body = loads(get(CHART_URL + symbol, {"range": span, "interval": "1d"}))
+    body = loads(get(CHART_URL + symbol, {"range": span, "interval": "1d", "events": "div,splits"}))
     chart = body.get("chart") or {}
     results = chart.get("result") or []
     if not results:
@@ -74,10 +74,19 @@ def fetch_chart(symbol: str, get: Callable[[str, dict], str], loads, span: str =
               for ts, px in zip(stamps, adj_closes) if isinstance(px, (int, float)) and px > 0]
     plain = [(local_date(ts, offset), float(px) * factor)
              for ts, px in zip(stamps, raw_closes) if isinstance(px, (int, float)) and px > 0]
-    earlier = [px for day, px in plain if session and day < session]
+    earlier = [(day, px) for day, px in plain if session and day < session]
+    # §4VZ: a dividend or split changes every earlier adjusted close, so a history fetched before it no longer
+    # lines up with today's price. The dates let the advisor see that (measured 2026-12-03: `events` carries them).
+    events = result.get("events") or {}
+    event_days = sorted({local_date(int(item["date"]), offset) for group in ("dividends", "splits")
+                         for item in (events.get(group) or {}).values()
+                         if isinstance(item, dict) and isinstance(item.get("date"), (int, float))})
     return {
         "symbol": symbol, "price": float(meta["regularMarketPrice"]) * factor, "currency": currency, "at": at,
-        "offset": offset, "session": session, "previous_close": earlier[-1] if earlier else None, "closes": closes,
+        "offset": offset, "session": session, "previous_close": earlier[-1][1] if earlier else None, "closes": closes,
+        # the session before this one, by the exchange's own calendar (holidays included): a history is only
+        # joined to this price when it reaches that day (§4VZ)
+        "previous_session": earlier[-1][0] if earlier else None, "events": event_days,
         # Yahoo's own type: ETF / MUTUALFUND for a fund, EQUITY for one company. IBKR files both under STK.
         "kind": str(meta.get("instrumentType") or "").upper(),
         # the listing's full name ("Vanguard S&P 500 UCITS ETF USD Accumulation"): IBKR's is terse ("VANG S&P500 USDA")

@@ -29,8 +29,14 @@ SAFE_ALL_IN = 0.75
 #: Fall horizons for the hot rule, in trading days.
 HOT_HORIZONS = ((1, "1 day"), (5, "5 days"), (21, "1 month"))
 MIN_HOT_DAYS = TRADING_DAYS + MONTH + 1
-#: A live quote joins a history only when the history ends at most this many days before it (a weekend + a holiday).
+#: A live quote that doesn't say which session came before it joins a history only when the history ends at most this
+#: many days before it (a weekend + a holiday).
 QUOTE_JOIN_DAYS = 4
+#: The advisor uses a price up to this many days of market time old, and dates it. Five, not the four of the
+#: holdings' prices: Thursday's close is the latest price until Tuesday's open when Friday and Monday are both
+#: closed (Xetra: 2026-12-28, 2027-01-04, 2027-03-30), and the old limit left the core without a price that Monday
+#: evening and every fund unchecked the next day (§4VZ review). Also the longest gap a quote is joined across.
+QUOTE_STALE_DAYS = 5
 
 #: A tech-leaning default watchlist of UCITS funds quoted in EUR on Xetra (Yahoo symbols, checked 2026-11-23: type ETF,
 #: currency EUR, five years of history). UCITS because an EU retail account generally can't buy US-domiciled funds
@@ -98,15 +104,30 @@ def hot_signal(prices: list) -> dict | None:
             "volatility": sigma * math.sqrt(TRADING_DAYS)}
 
 
+def _good(price) -> bool:
+    """A price a share count can rest on: a real, finite number above 0."""
+    return isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 0
+
+
+def stepped(closes: list) -> bool:
+    """True when two neighbouring closes differ by more than MAX_JUMP. For a fund that is a data fault (a split
+    Yahoo has not adjusted yet), never a market move: the stored five years of every watchlist fund peak at 18%
+    (measured 2026-12-03). §4VZ: the guard on the last join alone let the same step through one day later."""
+    return any(abs(b / a - 1) > MAX_JUMP for a, b in zip(closes, closes[1:]))
+
+
 def whole_shares(money: dict, prices: dict, budget: float) -> tuple:
     """Whole shares per fund close to the money split, never above the budget. (counts, cash left).
     Each fund rounds to its NEAREST whole count: a share is added only when at least half of it is the fund's own
-    money (§4VH-c: topping up with whatever still fit put 92% of a 150 EUR core into the cheaper-per-share fund)."""
-    counts = {s: (int(money[s] // prices[s]) if prices.get(s) else 0) for s in money}
-    left = budget - sum(counts[s] * prices[s] for s in counts if prices.get(s))
+    money (§4VH-c: topping up with whatever still fit put 92% of a 150 EUR core into the cheaper-per-share fund).
+    A fund without a usable price (missing, zero, negative, not finite) gets no shares: a negative price looped
+    forever here, under the service's lock (§4VZ)."""
+    prices = {s: p for s, p in prices.items() if _good(p)}
+    counts = {s: (int(money[s] // prices[s]) if s in prices and money[s] > 0 else 0) for s in money}
+    left = budget - sum(counts[s] * prices[s] for s in counts if s in prices)
     while True:
         short = [(money[s] - counts[s] * prices[s], s) for s in counts
-                 if money[s] > 0 and prices.get(s) and prices[s] <= left + 1e-9
+                 if money[s] > 0 and s in prices and prices[s] <= left + 1e-9
                  and money[s] - counts[s] * prices[s] >= prices[s] / 2]
         if not short:
             break
@@ -150,117 +171,222 @@ def core_split(funds: list, max_drift: float) -> dict:
     return {"shares": {s: v / total for s, v in raw.items()}, "reasons": reasons, "rule": "tilt"}
 
 
+#: Why a series can't carry the hot rule, as the reply words it.
+INEXACT = {
+    "older": "its latest price is older than its price history",
+    "behind": "its price history does not line up with the session before its latest price",
+    "intraday": "its history's last bar is a price from during that session, not its close",
+    "event": "a dividend or split since its price history was fetched",
+    "unknown": "the session before its latest price is unknown",
+    "step": "a one-day step of more than 25% in its price history (a split not adjusted yet?), and it stays out while that step is there",
+}
+
+
 def advise(amount: float, reserve: float, core: list, rows: dict, histories: dict, watch: list, quotes: dict,
-           fx_to_base, base: str, settings: dict, now: float, holdings_known: bool = True, carry: float = 0.0) -> dict:
+           fx_to_base, base: str, settings: dict, now: float, holdings_known: bool = True, carry: float = 0.0,
+           history_meta: dict | None = None) -> dict:
     """The full advice as data. `core`: [{symbol, yahoo, target, safe}]. `rows`: core symbol -> the valued holding
     row, if held. `watch`: Yahoo symbols. `quotes`: Yahoo symbol -> latest quote. `fx_to_base(currency)` -> rate
     or None. `settings`: opportunity (fraction), max_drift (fraction), hot_z (negative), hot_fall (negative),
-    funds_only (bool), cap_slices (how many slices of opportunity cash may wait; above that it joins the core)."""
+    funds_only (bool), cap_slices (how many slices of opportunity cash may wait; above that it joins the core).
+    `history_meta`: Yahoo symbol -> {"live": the day whose bar was still trading when the history was fetched, or
+    None; "fetched": the exchange's day at that fetch}."""
     gaps = []
+    history_meta = history_meta or {}
+    amount, reserve, carry = round(amount, 2), round(reserve, 2), round(carry, 2)
     opportunity_share = settings["opportunity"]
     core_money = round(amount * (1 - opportunity_share), 2)
-    slice_money = round(amount - core_money, 2)
+    slice_money = round(amount - core_money, 2) + 0.0
     # §4VH-b: waiting cash is capped. Uncapped, 2022-2026 piled up EUR 950 and then put it into one falling name.
-    cap = round(slice_money * settings.get("cap_slices", 3), 2)
+    slices = settings.get("cap_slices", 3)
+    off = opportunity_share <= 0 or slices <= 0  # switched off: nothing waits, all of it joins the core
+    cap = round(slice_money * slices, 2) + 0.0
     overflow = round(max(0.0, slice_money + reserve - cap), 2)
     # §4VH-f: last time's whole-share leftover is the core's: it joins the core directly, none of it goes to the slice
     core_money = round(core_money + overflow + carry, 2)
 
     jumps = []
 
-    def series(symbol: str, latest: tuple | None = None) -> tuple:
-        """(closes, last date). None for the date when the history is missing or stale on its own (a fresh quote
-        on a week-old history would make its "1 day" move a week's), or when the quote jumps more than MAX_JUMP
-        from the last close (a split or another listing would read as a crash, §4VH-c). The quote REPLACES any
-        history bar of its own session or later: Yahoo's daily series carries today's live bar, not a close."""
+    closed: dict = {}  # symbol -> the session close the series used in place of an earlier quote of that session
+
+    def series(symbol: str, quote: dict | None = None) -> tuple:
+        """(closes, last date, problem). No closes and no date when the history is missing or stale on its own, or
+        when the quote jumps more than MAX_JUMP from the last close (a split or another listing would read as a
+        crash, §4VH-c). The quote REPLACES the history bar of its own session: Yahoo's daily series carries
+        today's live bar, not a close.
+
+        `problem` (a key of INEXACT, or None) says the closes are not known to be one completed session apart at
+        the end, so "over 1 day" can't be said of them (§4VZ). The score may still use them: one doubtful bar in
+        five years barely moves a rank. The hot rule may not."""
         history = list(histories.get(symbol) or [])
-        if not history or (days_old(history[-1][0], now) or 0) > HISTORY_STALE_DAYS:
-            return [], None
-        if latest and latest[0] and latest[1]:
-            before = [h for h in history if h[0] < latest[0]]
-            if before and days_old(before[-1][0], now) - (days_old(latest[0], now) or 0) <= QUOTE_JOIN_DAYS:
-                if abs(latest[1] / before[-1][1] - 1) > MAX_JUMP:
+        age = days_old(history[-1][0], now) if history else None
+        if not history or age is None or age > HISTORY_STALE_DAYS:
+            return [], None, None
+        meta = history_meta.get(symbol) or {}
+        live = meta.get("live") if meta.get("live") == history[-1][0] else None
+        session, price = (quote or {}).get("session"), (quote or {}).get("price")
+        if not (session and _good(price)):
+            # no price to join: a bar that was still trading at the fetch is only "now" on its own day
+            return [p for _, p in history], history[-1][0], ("intraday" if live and age >= 1 else None)
+        if history[-1][0] > session:
+            return [p for _, p in history], history[-1][0], "older"  # never cut newer closes off for an older price
+        before = [h for h in history if h[0] < session]
+        previous = quote.get("previous_session")
+        apart = days_old(before[-1][0], now) - (days_old(session, now) or 0) if before else None
+        # with the previous session known, a long closure's gap is joined; without it, only a short gap is taken
+        # on trust for the score. Never more than the longest closure: a hole in the data is not "1 day"
+        reach = QUOTE_STALE_DAYS if before and before[-1][0] == previous else QUOTE_JOIN_DAYS
+        if apart is None or apart > reach:
+            return [p for _, p in history], history[-1][0], "behind"
+        # known to be a close only when the fetch day is on record and the bar was not trading then
+        own = history[-1] if history[-1][0] == session and meta.get("fetched") and not live else None
+        if own:
+            # the history already holds this session's CLOSE (fetched after it ended): an earlier mid-session
+            # quote must not replace it (§4VZ review: the mirror of the live-bar defect, "-7% over 1 day")
+            if abs(price / own[1] - 1) > MAX_JUMP:  # the two disagree about one session: a split, or another listing
+                if symbol not in jumps:
                     jumps.append(symbol)
-                    return [], None
-                history = before + [latest]
-        return [p for _, p in history], history[-1][0]
+                return [], None, None
+            price = closed[symbol] = own[1]
+        if abs(price / before[-1][1] - 1) > MAX_JUMP:
+            if symbol not in jumps:
+                jumps.append(symbol)
+            return [], None, None
+        fetched = meta.get("fetched")
+        if previous is None:
+            problem = "unknown"
+        elif before[-1][0] != previous:
+            problem = "behind"
+        elif before[-1][0] == live:
+            problem = "intraday"
+        elif any(day <= session and not (fetched and fetched > day) for day in quote.get("events") or []):
+            problem = "event"
+        else:
+            problem = None
+        joined = before + [(session, price)]
+        return [p for _, p in joined], session, problem
 
     # ---- the core
     total_aim = sum(c["target"] for c in core)
     held_values = {c["symbol"]: (rows.get(c["symbol"]) or {}).get("value_base") for c in core}
     unvalued = [c["symbol"] for c in core if c["symbol"] in rows and held_values[c["symbol"]] is None]
+    short = [c["symbol"] for c in core if (held_values[c["symbol"]] or 0) < 0]
     if not holdings_known:
         gaps.append("your holdings are unknown, so the split ignores how far they have drifted from the aim")
     elif unvalued:
         gaps.append(f"{', '.join(unvalued)}: held but without a value, so the split ignores drift for every core fund")
-    drift_known = holdings_known and not unvalued
+    elif short:
+        gaps.append(f"{', '.join(short)}: held short (a negative holding), so the split ignores drift for every core fund")
+    drift_known = holdings_known and not unvalued and not short
     held_total = sum(v for v in held_values.values() if v) if drift_known else 0.0
     funds, prices_base, info = [], {}, {}
     for c in core:
         row = rows.get(c["symbol"]) or {}
-        yahoo = row.get("history_symbol") or c.get("yahoo")
+        # §4VZ: the listing the owner NAMED is the one they buy; the held listing only when none is named
+        # (a named Xetra line was silently replaced by a held London one, and scored in the wrong currency)
+        # only a listing a quote has CONFIRMED as the holding's stands in: one the holdings side rejected (wrong
+        # currency, far from IBKR's price) says nothing about this fund (§4VZ review)
+        yahoo = c.get("yahoo") or row.get("history_symbol") or (row.get("yahoo") if row.get("listing_unjudged") else None)
         quote = quotes.get(yahoo) or {}
-        if row.get("price") is not None and row.get("fx"):
-            price_local, currency, rate = row["price"], row.get("currency"), row["fx"]
-        elif quote.get("price"):
-            price_local, currency = quote["price"], quote.get("currency")
-            rate = fx_to_base(currency)
+        same_listing = not c.get("yahoo") or str(row.get("yahoo") or "").upper() == str(yahoo).upper()
+        public = [{"price": quote["price"], "currency": quote.get("currency"), "rate": fx_to_base(quote.get("currency")),
+                   "source": "public", "when": quote.get("at"), "listing": True}] if _good(quote.get("price")) else []
+        if same_listing and _good(row.get("price")) and row.get("fx") and row.get("source", "public") == "public":
+            public.append({"price": row["price"], "currency": row.get("currency"), "rate": row["fx"],
+                           "source": "public", "when": row.get("price_at"), "listing": bool(row.get("history_symbol"))})
+        public = [p for p in public if p["rate"]]
+        mark = ({"price": row["price"], "currency": row.get("currency"), "rate": row["fx"], "source": "IBKR",
+                 "when": row.get("price_date"), "note": row.get("price_note"), "listing": False}
+                if _good(row.get("price")) and row.get("fx") and row.get("source") == "IBKR" else None)
+        disagree = None
+        if public:
+            # the newest public price. §4VZ: IBKR's statement mark priced the shares, unlabelled, while a fresh
+            # public price of the same fund stood lower in the same reply
+            chosen = max(public, key=lambda p: p["when"] or 0)
+            if mark and same_listing and mark["currency"] != chosen["currency"]:
+                # the same listing by name, quoted in another currency than the holding: a mis-mapped symbol
+                disagree, chosen = (f"listing is quoted in {chosen['currency'] or 'an unknown currency'} while your holding is in "
+                                    f"{mark['currency'] or 'an unknown currency'}"), None
+            elif mark and mark["currency"] == chosen["currency"] and abs(chosen["price"] / mark["price"] - 1) > MAX_JUMP:
+                # a split, or one of them is another fund
+                disagree, chosen = (f"public price ({chosen['price']:,.2f}) and IBKR's last price ({mark['price']:,.2f}) differ by "
+                                    "more than 25% (a split, or one of them is another listing)"), None
         else:
-            price_local = currency = rate = None
-        latest = (quote.get("session"), quote.get("price")) if quote.get("currency") == currency else None
-        closes, last = series(yahoo, latest) if yahoo else ([], None)
+            chosen = mark if mark and same_listing else None
+        if disagree:
+            gaps.append(f"{c['symbol']}: its {disagree}, so no share count until they agree")
+        closes, last, problem = series(yahoo, quote) if yahoo else ([], None, None)
         stale = last is None
-        score = None if stale else cheapness(closes)
+        if closes and stepped(closes):
+            closes, problem = [], "step"
+        score = cheapness(closes) if closes else None
         if score is None:
             gaps.append(f"{c['symbol']}: no score, " + (
                 "its price moved more than 25% from its last close (a split or another listing?), so it is left out until "
-                "the history refreshes" if yahoo in jumps else
+                "the history refreshes" if yahoo in jumps else INEXACT["step"] if problem == "step" else
                 "its price history is missing or stale" if stale else "its price history is shorter than two years"))
-        price_base = price_local * rate if price_local and rate else None
-        if price_base is None:
+        price_local, currency, rate = (chosen["price"], chosen["currency"], chosen["rate"]) if chosen else (None, None, None)
+        price_base = price_local * rate if chosen and _good(price_local * rate) else None
+        if price_base is None and not disagree:
             gaps.append(f"{c['symbol']}: no price in {base}, so no share count")
         prices_base[c["symbol"]] = price_base
         held = (held_values[c["symbol"]] or 0.0) / held_total if held_total else None  # None: nothing held, or unknown
         info[c["symbol"]] = {"yahoo": yahoo, "price_local": price_local, "currency": currency, "price_base": price_base,
                              "score": score, "held": held, "aim": c["target"] / total_aim,
                              "name": row.get("label") or (quote.get("name") and f"{c['symbol']} ({quote['name']})") or c["symbol"],
-                             "last": last}
+                             "last": last, "price_source": chosen and chosen["source"], "price_when": chosen and chosen["when"],
+                             "price_note": chosen and chosen.get("note"), "price_listing": bool(chosen and chosen["listing"]),
+                             "series_currency": quote.get("currency") or (row.get("currency") if same_listing else None),
+                             "kind": quote.get("kind") or row.get("kind") or ""}
         funds.append({"symbol": c["symbol"], "aim": c["target"] / total_aim, "held": held,
                       "score": score["score"] if score else None, "safe": bool(c.get("safe"))})
-    split = core_split(funds, settings["max_drift"])
+    split = core_split(funds, settings["max_drift"]) if funds else {"shares": {}, "reasons": {}, "rule": "aim"}
     money = {s: core_money * share for s, share in split["shares"].items()}
     priced = {s: p for s, p in prices_base.items() if p}
     counts, left = whole_shares({s: money[s] for s in priced}, priced, sum(money[s] for s in priced))
     unplaced = round(sum(money[s] for s in money if s not in priced), 2)  # no price: no buy, and not "left over" either
 
     # ---- the opportunity slice: the capped slice. The core's leftover is the core's, carried to the next sum.
-    pot = round(slice_money + reserve - overflow, 2)
-    candidates, checked, unusable, not_fund = [], 0, [], []
-    core_yahoo = {(rows.get(c["symbol"]) or {}).get("history_symbol") or c.get("yahoo") for c in core}
-    for symbol in list(dict.fromkeys([*watch, *[y for y in core_yahoo if y]])):
+    pot = round(slice_money + reserve - overflow, 2) + 0.0
+    candidates, checked, unusable, not_fund, inexact = [], 0, [], [], {}
+    core_yahoo = {str(f["yahoo"]).upper(): f for f in info.values() if f["yahoo"]}
+    seen = set()
+    for symbol in [*watch, *[f["yahoo"] for f in info.values() if f["yahoo"]]]:
+        if symbol.upper() in seen:  # one fund once, however its symbol is written (§4VZ: "hot.de" and "HOT.DE" were two)
+            continue
+        seen.add(symbol.upper())
         quote = quotes.get(symbol) or {}
-        closes, last = series(symbol, (quote.get("session"), quote.get("price")) if quote.get("price") else None)
-        if last is None or (days_old(last, now) or 0) > QUOTE_JOIN_DAYS:  # "hot now" needs prices from this week
+        in_core = symbol.upper() in core_yahoo
+        closes, last, problem = series(symbol, quote if _good(quote.get("price")) else None)
+        if last is None or (days_old(last, now) or 0) > QUOTE_STALE_DAYS:  # "hot now" needs prices from this week
             unusable.append(symbol)
+            continue
+        if not quote and not in_core:  # no price yet: its type is unknown too, but that isn't why
+            unusable.append(symbol)
+            continue
+        kind = quote.get("kind") or (core_yahoo[symbol.upper()]["kind"] if in_core else "")
+        is_fund = kind in FUND_KINDS if kind else in_core  # a core fund of unknown type is taken at the owner's word
+        if settings.get("funds_only", True) and not is_fund:  # unknown type counts as not a fund
+            not_fund.append(symbol)
+            continue
+        if not problem and is_fund and stepped(closes[-MIN_HOT_DAYS:]):
+            problem = "step"
+        if problem:  # the fall can't be said to be over "1 day": never hot on a doubtful series
+            inexact.setdefault(problem, []).append(symbol)
             continue
         signal = hot_signal(closes)
         if signal is None:
             unusable.append(symbol)
             continue
-        if not quote and symbol not in core_yahoo:  # no price yet: its type is unknown too, but that isn't why
-            unusable.append(symbol)
-            continue
-        is_fund = symbol in core_yahoo or quote.get("kind") in FUND_KINDS
-        if settings.get("funds_only", True) and not is_fund:  # unknown type counts as not a fund
-            not_fund.append(symbol)
-            continue
         checked += 1
         hot = signal["worst"]["z"] <= settings["hot_z"] and signal["fall"] <= settings["hot_fall"]
         # the live quote when there is one: the history's last close can be a day behind it
-        price, currency = (quote["price"], quote.get("currency")) if quote.get("price") else (closes[-1], None)
+        price, currency = (quote["price"], quote.get("currency")) if _good(quote.get("price")) else (closes[-1], None)
+        price = closed.get(symbol, price)  # one session, one price: the fall and the share count use the same one
         rate = fx_to_base(currency) if currency else None
         candidates.append({"symbol": symbol, "name": quote.get("name") or "", "hot": hot, "price": price,
-                           "currency": currency, "price_base": price * rate if rate else None, "last": last, **signal})
+                           "currency": currency, "price_base": price * rate if rate and _good(price * rate) else None,
+                           "last": last, **signal})
     candidates.sort(key=lambda c: c["worst"]["z"])
     hot = [c for c in candidates if c["hot"]]
     # whole shares: European funds generally can't be bought in fractions. The most unusual fall the pot can buy.
@@ -269,5 +395,7 @@ def advise(amount: float, reserve: float, core: list, rows: dict, histories: dic
     buy_cost = round(buy_shares * buy["price_base"], 2) if buy else 0.0
     return {"amount": amount, "reserve": reserve, "base": base, "core_money": core_money, "slice_money": slice_money,
             "opportunity_share": opportunity_share, "funds": info, "split": split, "money": money, "counts": counts,
-            "left": left, "unplaced": unplaced, "carry": carry, "pot": pot, "buy": buy, "buy_shares": buy_shares, "buy_cost": buy_cost, "jumps": jumps, "cap": cap, "overflow": overflow, "not_fund": not_fund, "hot": hot, "near": [c for c in candidates if not c["hot"]][:3],
-            "checked": checked, "drift_known": drift_known, "unusable": unusable, "gaps": gaps, "settings": settings}
+            "left": left, "unplaced": unplaced, "carry": carry, "pot": pot, "buy": buy, "buy_shares": buy_shares,
+            "buy_cost": buy_cost, "jumps": jumps, "cap": cap, "overflow": overflow, "not_fund": not_fund, "hot": hot,
+            "near": [c for c in candidates if not c["hot"]][:3], "checked": checked, "drift_known": drift_known,
+            "unusable": unusable, "inexact": inexact, "off": off, "gaps": gaps, "settings": settings}

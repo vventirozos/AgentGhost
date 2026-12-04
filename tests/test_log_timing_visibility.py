@@ -2,7 +2,8 @@
 
 Two blind spots, both observed live on 2026-08-12:
 
-  * the `└─ request finished +Ns` frame closes when `handle_chat` RETURNS,
+  * (§4VV, 2026-12-01: no longer so — the frame now closes after the drain)
+  * the `└─ request finished +Ns` frame closed when `handle_chat` RETURNED,
     which on the streaming path is when the answer starts streaming — so a
     turn whose banner said "+23.0s" handed the terminal back ~2 minutes
     later, and every second of that generation was logged nowhere;

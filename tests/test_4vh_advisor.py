@@ -309,7 +309,9 @@ def _direct(rows, quotes, fx=lambda c: 1.0 if c == "EUR" else None, holdings_kno
 
 
 def _quote(price, currency):
-    return {"price": price, "currency": currency, "session": END.isoformat(), "at": NOW, "kind": "ETF"}
+    # previous_session: the session before, as Yahoo's own calendar gives it (§4VZ: without it nothing is "1 day")
+    return {"price": price, "currency": currency, "session": END.isoformat(), "at": NOW, "kind": "ETF",
+            "previous_session": (END - timedelta(days=1)).isoformat()}
 
 
 def test_an_unpriced_fund_keeps_its_money_and_is_not_also_in_the_pot():
@@ -343,8 +345,16 @@ def test_a_stale_history_is_unusable_and_a_late_quote_does_not_stretch_a_day():
     quotes = {name: _quote(history[name][-1][1], "EUR") for name in ("A.DE", "HOT", "FRESH")}  # today = last close
     a = advisor.advise(100.0, 0.0, core, {}, history, ["HOT", "FRESH"], quotes, lambda c: 1.0, "EUR", settings, NOW)
     assert a["funds"]["A"]["last"] == history["A.DE"][-1][0]  # a 6-day gap: the quote is not joined on
-    assert "HOT" in a["unusable"] and "A.DE" in a["unusable"]
-    assert [c["symbol"] for c in a["hot"]] == ["FRESH"]  # 2 days: joined, and still hot
+    # §4VZ: behind the session before the quote (by 5 and 2 days): the gap would be called "1 day": never hot.
+    # Six days is past the oldest price the advisor uses at all
+    assert a["hot"] == [] and a["near"] == [] and a["inexact"] == {"behind": ["HOT", "FRESH"]} and a["unusable"] == ["A.DE"]
+    # the same closes when those 2 days held no session (a weekend): the history reaches the session before, so hot
+    quotes["FRESH"]["previous_session"] = history["FRESH"][-1][0]
+    quotes["FRESH"]["session"], shifted = END.isoformat(), dict(history)
+    shifted["FRESH"] = history["FRESH"] + []  # the quote is a new session after the last close
+    quotes["FRESH"]["price"] = history["FRESH"][-1][1] * 0.999
+    a = advisor.advise(100.0, 0.0, core, {}, shifted, ["HOT", "FRESH"], quotes, lambda c: 1.0, "EUR", settings, NOW)
+    assert [c["symbol"] for c in a["hot"]] == ["FRESH"] and a["inexact"] == {"behind": ["HOT"]} and a["unusable"] == ["A.DE"]
 
 
 def test_a_rejected_core_is_named(adv):
@@ -379,7 +389,7 @@ def test_a_quote_past_its_market_age_is_not_used(adv):
     quote is its only price) nor CHIPX's last price."""
     service, _, _, _ = adv
     for quote in service.state["watch_quotes"].values():
-        quote["at"] = NOW - 5 * 86400
+        quote["at"] = NOW - 6.1 * 86400   # §4VZ: six days, so the close before a long closure still prices the reopening
     _, text = service.answer("advise", amount=500.0)
     assert "EMRG: no price in EUR" in text and "30.00 USD" not in text
     for quote in service.state["watch_quotes"].values():
@@ -630,13 +640,15 @@ def test_the_reply_names_costs(adv):
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("500", 500.0), ("500 EUR", 500.0), ("€1,500", 1500.0), ("1.500", 1500.0), ("1.500,50", 1500.5),
-    ("1,500.50", 1500.5), ("2,50", 2.5), ("12,5", 12.5), ("1 500", 1500.0),
+    ("500", 500.0), ("500 EUR", 500.0), ("€1500", 1500.0), ("1.500,50", 1500.5),
+    ("1,500.50", 1500.5), ("2,50", 2.5), ("12,5", 12.5), ("1'500", 1500.0), ("1.500.000", 1500000.0),
+    # §4VZ: one dot group is fifteen hundred to one reader and one and a half to another; a space may part two numbers
+    ("1.500", None), ("37.125", None), ("1 500", None), ("€1,500", None), ("37,125", None),
     ("$500", None), ("500 USD", None), ("£50", None), ("1.50.0", None), ("1,5000", None), ("1.500.50,5", None),
     ("500 euros", 500.0), ("500 euro", 500.0), ("0.004", None),  # §4VH-f review: "euros" -> "os"; "0.004" read as 4
 ])
 def test_amount_text_in_european_and_english_formats(text, expected):
-    """Review m5: "1.500" read as 1.50 and "2,50" as 250; "$500" was taken as 500 euros."""
+    """Review m5: "1.500" read as 1.50 and "2,50" as 250; "$500" was taken as 500 euros. §4VZ: "1.500" is refused."""
     from ghost_agent.tools.portfolio import _number
     assert _number(text, 0.01) == expected
 
@@ -762,10 +774,15 @@ def test_unplaced_core_money_is_named_and_carried_in_next_time(adv):
 
 
 def test_exchange_is_named_only_when_that_listing_priced_the_fund(adv):
-    """Review §4VH-f r2: a core fund priced in USD by IBKR, with yahoo X.DE configured, read "100 USD on Xetra"."""
-    service, _, home, config = adv
+    """Review §4VH-f r2: a core fund priced in USD by IBKR, with yahoo X.DE configured, read "100 USD on Xetra".
+    §4VZ: the price is the named listing's own public price, or it is labelled as IBKR's close and no exchange is named."""
+    service, web, home, config = adv
     _, text = service.answer("advise", amount=500.0)
-    assert "Buy WRLD: " in text and "on Xetra (ticker WRLD)" in text
-    service.state["watch_quotes"]["WRLD.DE"]["currency"] = "GBP"  # the configured listing no longer matches the holding's
+    line = next(l for l in text.splitlines() if l.startswith("- Buy WRLD: "))
+    assert "at about 55.00 EUR on Xetra (ticker WRLD) [public price, delayed, of 2026-11-06 15:00 UTC]" in line
+    # no public price for it any more (neither round has one): IBKR's mark prices it, and says so, with no exchange
+    del service.state["watch_quotes"]["WRLD.DE"], service.state["quotes"]["WRLD.DE"]
     _, text = service.answer("advise", amount=500.0)
-    assert "Buy WRLD: " in text and "on Xetra (ticker WRLD)" not in text
+    line = next(l for l in text.splitlines() if l.startswith("- Buy WRLD: "))
+    assert "at about 50.00 EUR [IBKR's close of 2026-11-05, NOT a current price (no public price yet)" in line
+    assert "Xetra" not in line and "check the price before ordering" in line

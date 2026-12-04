@@ -1011,15 +1011,18 @@ async def api_health(request: Request):
 
 @router.post("/api/slot/outside-call", dependencies=[Security(verify_api_key)])
 async def api_slot_outside_call(request: Request):
-    """§4RQ: a client outside the agent that shares the main llama slot (Eva's
-    World mind) says when its call starts and ends. "start" is REFUSED (409)
+    """§4RQ: a client outside the agent that shares the main llama slot (first
+    Eva's World mind, deleted 10-26; since 12-02 the fly-sim scientist) says when its call starts and ends. "start" is REFUSED (409)
     while a request is live or a conversation keeps the slot — the last word
-    on the gate is the agent's own. "end" marks the slot as holding foreign
+    on the gate is the agent's own. §4VY: under GHOST_CONV_KEEP (no keep
+    window) a kept conversation is saved to disk first and the call let in
+    (`GhostAgent._conv_before_outside`); refused if that fails, a request
+    starts during the save, or the caller left meanwhile. "end" marks the slot as holding foreign
     state, so the head comes back before the next call instead of a 28k
     re-prefill. Registered above the catch-all.
 
     10-26 (operator: the looks were missing from the agent's log): each call
-    is logged as a background line (🧱 "eva's world"), with the client's
+    is logged as a background line (📞 "outside call"), with the client's
     optional ``detail`` (≤300 chars): why it woke, how the call ended. A
     third state, "result", only logs (her decision is applied after "end")."""
     try:
@@ -1032,38 +1035,61 @@ async def api_slot_outside_call(request: Request):
     if state not in ("start", "end", "result"):
         return JSONResponse({"error": "state must be start, end or result"}, status_code=400)
     if state == "result":
-        _log_outside_call(f"decided: {detail}" if detail else "decided (no summary)")
+        _log_outside_call(f"result: {detail}" if detail else "result (no summary)")
         return JSONResponse({"ok": True})
     agent = getattr(request.app.state, "agent", None)
     llm = getattr(getattr(agent, "context", None), "llm_client", None)
     if llm is None:
         return JSONResponse({"error": "no llm client"}, status_code=503)
-    from ..core.llm import note_outside_call, slot_kept
+    from ..core.llm import conv_keep_enabled, note_outside_call, slot_kept
     if state == "start":
         fg = int(getattr(llm, "foreground_requests", 0) or 0)
         streams = int(getattr(llm, "_main_streams_open", 0) or 0)
-        why = (f"{fg} request(s) live" if fg > 0 or streams > 0
-               else "a conversation keeps the slot" if slot_kept(llm) else "")
+        why = f"{fg} request(s) live" if fg > 0 or streams > 0 else ""
+        if not why and slot_kept(llm):
+            _displace = getattr(agent, "_conv_before_outside", None)
+            if (conv_keep_enabled() and callable(getattr(llm, "before_background_dispatch", None))
+                    and callable(_displace)):
+                # §4VY (bug 12-03): under GHOST_CONV_KEEP a kept conversation
+                # has no window — refusing waited forever. It goes to disk
+                # first, as before a background call, and the call is let in.
+                why = await _displace(label)
+                if not why and await request.is_disconnected():
+                    # the caller gave up during the save (fly-sim: a 30 s
+                    # timeout): granting would leave a "live" outside call
+                    # that never ends. The conversation is on disk and the
+                    # slot is free — its next start gets in at once.
+                    why = "the caller left during the conversation save"
+                if not why:
+                    # review r1: that check awaited — the gate is read once more
+                    # with nothing between it and the grant
+                    if (int(getattr(llm, "foreground_requests", 0) or 0) > 0
+                            or int(getattr(llm, "_main_streams_open", 0) or 0) > 0):
+                        why = "a request started during the conversation save"
+                    elif slot_kept(llm):
+                        why = "a conversation took the slot during the save"
+            else:
+                why = "a conversation keeps the slot"     # (the keep window, as before)
         if why:
-            _log_outside_call(f"look refused: {why}")
+            _log_outside_call(f"call refused ({label or 'unlabelled'}): {why}")
             return JSONResponse({"ok": False, "reason": why}, status_code=409)
         note_outside_call(llm, state, label)
-        _log_outside_call("look started" + (f" — {detail}" if detail else ""))
+        _log_outside_call("call started" + (f" — {detail}" if detail else ""))
         return JSONResponse({"ok": True})
     started = getattr(llm, "_outside_call_started", None)
     took = f" after {time.monotonic() - started:.0f}s" if isinstance(started, (int, float)) else ""
     note_outside_call(llm, state, label)
-    _log_outside_call(f"look ended{took}" + (f" ({detail})" if detail else ""))
+    _log_outside_call(f"call ended{took}" + (f" ({detail})" if detail else ""))
     return JSONResponse({"ok": True})
 
 
 def _log_outside_call(text: str) -> None:
     """A background line (SYSTEM tag) whatever request context the HTTP call
-    arrived in: the look is not a request of the agent's."""
+    arrived in: the call is not a request of the agent's."""
     from ..utils.logging import request_id_context
     tok = request_id_context.set("SYSTEM")
     try:
-        pretty_log("eva's world", text, icon=Icons.OUTSIDE_LOOK)
+        pretty_log("outside call", text, icon=Icons.OUTSIDE_CALL)
     finally:
         request_id_context.reset(tok)
 

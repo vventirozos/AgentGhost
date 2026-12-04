@@ -35,6 +35,10 @@ HISTORY_EVERY = 20 * 3600
 HISTORY_RETRY = 3600
 RATE_LIMIT_PAUSE = 3600
 WATCH_EVERY = 30 * 60
+#: A new watchlist symbol is tried this soon, ONCE: one that never answers then waits for the normal round (§4VZ).
+WATCH_NEW_AFTER = 300
+#: Refetches of a history before its 20 hours are up (a session closed, a dividend, a missed day), per 20 hours.
+HISTORY_EARLY_MAX = 3
 MAX_AMOUNT = 10_000_000
 FLEX_STALE_DAYS = 4
 TICK = 30
@@ -117,7 +121,9 @@ def _clean_core(value):
             return None
         if "safe" in item and not isinstance(item["safe"], bool):  # "true" or 1 would silently mean not safe
             return None
-        core.append({"symbol": symbol.strip(), "target": float(target), "yahoo": yahoo, "safe": item.get("safe") is True})
+        # upper case, as the watchlist is: "emrg.de" beside "EMRG.DE" was fetched and counted as two funds (§4VZ)
+        core.append({"symbol": symbol.strip(), "target": float(target), "yahoo": yahoo.upper() if yahoo else None,
+                     "safe": item.get("safe") is True})
     if len({c["symbol"].upper() for c in core}) != len(core) or sum(c["safe"] for c in core) > 1:
         return None
     return core
@@ -164,9 +170,16 @@ def clean_config(raw) -> dict:
                 else:
                     config["rejected"].append(name)
         elif isinstance(default, dict):
-            config[name] = {str(k): v for k, v in value.items() if isinstance(v, str)} if isinstance(value, dict) else default
+            # a Yahoo symbol goes into a URL and a file name: only the symbol alphabet (§4VZ)
+            config[name] = ({str(k): v.upper() for k, v in value.items() if isinstance(v, str) and _YAHOO_RE.fullmatch(v)}
+                            if isinstance(value, dict) else default)
+            if isinstance(value, dict) and len(config[name]) != len(value):
+                config["rejected"].append(name)
         elif isinstance(default, str):
-            config[name] = value if isinstance(value, str) and value else default
+            if name in raw and not (isinstance(value, str) and _YAHOO_RE.fullmatch(value)):
+                config["rejected"].append(name)
+            else:
+                config[name] = value if name in raw else default
         elif name in raw:
             low, high = LIMIT_RANGES[name]
             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and low <= value <= high:
@@ -199,7 +212,8 @@ class Service:
         blank = {"flex": None, "flex_ok_at": 0, "flex_try_at": 0, "flex_error": None, "quotes": {}, "fx": {},
                  "prices_at": 0, "price_ok": 0, "price_wanted": 0, "price_errors": {}, "history_at": {},
                  "history_try_at": {}, "history_pause_until": 0, "credentials_seen": None, "flex_due_now": False,
-                 "watch_quotes": {}, "watch_at": 0, "watch_ok_at": 0}
+                 "watch_quotes": {}, "watch_at": 0, "watch_ok_at": 0, "watch_tried": {}, "rate_pause_until": 0,
+                 "history_live": {}, "history_early": {}}
         try:
             loaded = json.loads(self.state_path.read_text())
         except FileNotFoundError:
@@ -212,13 +226,19 @@ class Service:
             return blank
         state = {**blank, **loaded}
         now = self.clock()
-        for name in ("flex_ok_at", "flex_try_at", "prices_at", "history_pause_until", "watch_at", "watch_ok_at"):  # a clock jump can't block refreshes
+        for name in ("flex_ok_at", "flex_try_at", "prices_at", "history_pause_until", "watch_at", "watch_ok_at", "rate_pause_until"):  # a clock jump can't block refreshes
             value = state[name]
-            if not isinstance(value, (int, float)) or isinstance(value, bool) or value > now + 86400:
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not value <= now + 86400:  # NaN too
                 state[name] = 0
-        for name in ("quotes", "fx", "price_errors", "history_at", "history_try_at", "watch_quotes"):
+        for name in ("quotes", "fx", "price_errors", "history_at", "history_try_at", "watch_quotes", "watch_tried",
+                     "history_live", "history_early"):
             if not isinstance(state[name], dict):
                 state[name] = {}
+        for name in ("quotes", "watch_quotes", "fx", "history_live"):  # one bad entry must not fail every view
+            state[name] = {k: v for k, v in state[name].items() if isinstance(v, dict)}
+        for name in ("history_at", "history_try_at", "history_early", "watch_tried"):  # nor stop every refresh
+            state[name] = {k: v for k, v in state[name].items()
+                           if isinstance(v, (int, float)) and not isinstance(v, bool) and v <= now + 86400}
         if state["flex"] is not None and not isinstance(state["flex"], dict):
             state["flex"] = None
         return state
@@ -279,7 +299,7 @@ class Service:
         base = self._base(cfg)
         wanted = sorted({s for s in self.symbol_map(cfg).values() if s})
         pairs = sorted({p["currency"] for p in positions if base and p.get("currency") not in ("", base)})
-        names, done, limited = wanted + [f"{c}{base}=X" for c in pairs], 0, False
+        names, done, limited = wanted + [f"{c}{base}=X" for c in pairs], 0, self.clock() < self.state["rate_pause_until"]
         for name in names:
             if limited:
                 errors[name] = "not tried: rate limited"
@@ -289,6 +309,9 @@ class Service:
             except Exception as exc:  # noqa: BLE001 - one symbol must not stop the others
                 errors[name] = scrub(exc)[:160]
                 limited = isinstance(exc, market.RateLimited)
+                if limited:  # one pause for the price and the watch rounds: neither asks again for an hour (§4VZ)
+                    with self.lock:
+                        self.state["rate_pause_until"] = self.clock() + RATE_LIMIT_PAUSE
                 continue
             done += 1
             if name.endswith("=X"):
@@ -302,35 +325,71 @@ class Service:
                               price_ok=done, price_wanted=len(names))
             self._save()
 
+    def _history_due(self, name: str, now: float) -> str | None:
+        """Why this history is fetched now, or None: "age" (its 20 hours are up) or "early".
+
+        Early (§4VZ), each a way the stored closes stop being one completed session apart at the end:
+        the last bar was still trading when it was fetched and that session has since closed (the bar is a
+        mid-session price, and the next morning's "over 1 day" was measured from it); the latest price's previous
+        session is missing from the history; a dividend or split came after the fetch (every earlier adjusted
+        close changed). At most HISTORY_EARLY_MAX early fetches per 20 hours: a history Yahoo keeps serving short
+        must not be asked for every hour."""
+        if now - self.state["history_try_at"].get(name, 0) < HISTORY_RETRY:
+            return None
+        if now - self.state["history_at"].get(name, 0) >= HISTORY_EVERY:
+            return "age"
+        if self.state["history_early"].get(name, 0) >= HISTORY_EARLY_MAX:
+            return None
+        meta = self.state["history_live"].get(name)
+        if meta is None:
+            return "early"  # stored by a version that kept no fetch day: its last bar can't be trusted as a close
+        today = market.local_date(now, meta.get("offset") or 0)
+        if meta.get("live") and today > meta["live"]:
+            return "early"
+        quote = self.state["watch_quotes"].get(name) or self.state["quotes"].get(name) or {}
+        session, previous = quote.get("session"), quote.get("previous_session")
+        before = [day for day, _ in self.histories.get(name) or [] if session and day < session]
+        if previous and before and before[-1] < previous:
+            return "early"
+        fetched = meta.get("fetched") or ""
+        if today > fetched and any(fetched <= day <= (session or "") for day in quote.get("events") or []):
+            return "early"
+        return None
+
     def refresh_history(self, cfg: dict) -> None:
         now = self.clock()
-        if now < self.state["history_pause_until"]:
+        if now < max(self.state["history_pause_until"], self.state["rate_pause_until"]):  # one 429 quiets every round
             return
         names = {s for s in self.symbol_map(cfg).values() if s} | {cfg["benchmark"]} | set(self.watch_symbols(cfg))
         for name in sorted(names):
-            if now - self.state["history_at"].get(name, 0) < HISTORY_EVERY:
-                continue
-            if now - self.state["history_try_at"].get(name, 0) < HISTORY_RETRY:
+            why = self._history_due(name, now)
+            if not why:
                 continue
             with self.lock:
                 self.state["history_try_at"][name] = now
             try:
-                closes = market.fetch_chart(name, self.get, json.loads, span="5y")["closes"]
+                chart = market.fetch_chart(name, self.get, json.loads, span="5y")
+                closes = chart["closes"]
             except Exception as exc:  # noqa: BLE001 - the last good history stays
                 log.warning("a price history did not arrive: %s", type(exc).__name__)
                 limited = isinstance(exc, market.RateLimited)
                 with self.lock:
                     if limited:
-                        self.state["history_pause_until"] = now + RATE_LIMIT_PAUSE
+                        self.state["history_pause_until"] = self.state["rate_pause_until"] = now + RATE_LIMIT_PAUSE
                     self._save()
                 if limited:
                     return
                 continue
             if closes:
+                # a bar dated the exchange's own today was still trading (or may have been) at this fetch
+                fetched = market.local_date(now, chart.get("offset") or 0)
                 atomic_write(self.history_dir / (name.replace("=", "__") + ".json"), json.dumps(closes))
                 with self.lock:
                     self.histories[name] = [tuple(pair) for pair in closes]
                     self.state["history_at"][name] = now
+                    self.state["history_live"][name] = {"live": closes[-1][0] if closes[-1][0] >= fetched else None,
+                                                        "fetched": fetched, "offset": chart.get("offset") or 0}
+                    self.state["history_early"][name] = self.state["history_early"].get(name, 0) + 1 if why == "early" else 0
                     self._save()
             self.sleep(0.3)
 
@@ -350,8 +409,14 @@ class Service:
         """Latest prices for the advisor's symbols, and FX for their currencies. Kept apart from the holdings'
         quotes, so a watchlist symbol never values a holding."""
         base = self._base(cfg)
-        quotes, fx, limited, arrived = dict(self.state["watch_quotes"]), dict(self.state["fx"]), False, 0
-        for name in self.watch_symbols(cfg):
+        wanted = self.watch_symbols(cfg)
+        # only the symbols still wanted: one taken off the watchlist kept its quote, and its currency's rate was
+        # fetched every round, for good (§4VZ)
+        quotes = {k: v for k, v in self.state["watch_quotes"].items() if k in wanted}
+        tried = {k: v for k, v in self.state["watch_tried"].items() if k in wanted}
+        fx, limited, arrived = dict(self.state["fx"]), False, 0
+        for name in wanted:
+            tried[name] = self.clock()
             try:
                 quote = market.fetch_chart(name, self.get, json.loads)
             except Exception as exc:  # noqa: BLE001 - one symbol must not stop the others
@@ -377,7 +442,9 @@ class Service:
             # merge, never replace: the holdings' round may have written fresher rates meanwhile
             self.state["fx"] = {**self.state["fx"], **{k: v for k, v in fx.items() if k not in self.state["fx"]
                                                        or v["at"] > self.state["fx"][k].get("at", 0)}}
-            self.state.update(watch_quotes=quotes, watch_at=self.clock())
+            self.state.update(watch_quotes=quotes, watch_tried=tried, watch_at=self.clock())
+            if limited:
+                self.state["rate_pause_until"] = self.clock() + RATE_LIMIT_PAUSE
             if arrived:
                 self.state["watch_ok_at"] = self.clock()
             self._save()
@@ -417,11 +484,15 @@ class Service:
             if due or self.state["flex_due_now"]:
                 self.refresh_flex(cfg)
         if self.state.get("flex"):
-            if self.clock() - self.state["prices_at"] >= PRICES_EVERY:
+            if self.clock() - self.state["prices_at"] >= PRICES_EVERY and self.clock() >= self.state["rate_pause_until"]:
                 self.refresh_prices(cfg)
-            missing = any(name not in self.state["watch_quotes"] for name in self.watch_symbols(cfg))
-            if self.clock() - self.state["watch_at"] >= WATCH_EVERY or (missing and self.clock() - self.state["watch_at"] >= 300):
-                self.refresh_watch(cfg)  # a symbol new to the watchlist is fetched within minutes, not half an hour
+            # a symbol new to the watchlist is fetched within minutes, not half an hour. New = never TRIED: one
+            # that Yahoo never answers ran the whole round every 5 minutes for good (§4VZ, 822 requests in 6 hours)
+            new = any(name not in self.state["watch_tried"] and name not in self.state["watch_quotes"]
+                      for name in self.watch_symbols(cfg))
+            waited = self.clock() - self.state["watch_at"]
+            if self.clock() >= self.state["rate_pause_until"] and (waited >= WATCH_EVERY or (new and waited >= WATCH_NEW_AFTER)):
+                self.refresh_watch(cfg)
             self.refresh_history(cfg)
 
     def run_forever(self, stop: threading.Event) -> None:
@@ -693,9 +764,14 @@ class Service:
         base = valued["base"] or self._base(cfg)
         if not base:
             return "PORTFOLIO ADVICE: the account's base currency is unknown, so no amounts can be given."
-        rows = {}
+        rows, owner = {}, {}
         for c in core:
             matched = self._holding_rows(valued, c["symbol"])
+            for r in matched:
+                # §4VZ: a ticker and its ISIN are one holding: as two core funds each was "50% held" and bought twice
+                if owner.setdefault(r.get("key"), c["symbol"]) != c["symbol"]:
+                    return (f"PORTFOLIO ADVICE: the advisor_core setting names one holding twice ({owner[r.get('key')]} and "
+                            f"{c['symbol']} are both {r.get('label') or r['symbol']}). Fix config.json. Give no split.")
             if matched:
                 # one fund on several listings is one holding: its value is the sum, and unknown when any part is
                 # (review r2: taking the largest row dropped an unvalued listing and its drift gap)
@@ -703,29 +779,55 @@ class Service:
                 priced = next((r for r in matched if r.get("price") is not None and r.get("fx")), matched[0])
                 rows[c["symbol"]] = {**priced, "value_base": None if None in values else sum(values)}
         unmatched = [c["symbol"] for c in core if c["symbol"] not in rows] if positions_known else []
-        matched_keys = {r.get("key") for c in core for r in self._holding_rows(valued, c["symbol"])}
-        kept_rows = [r for k in cfg["advisor_kept"] for r in self._holding_rows(valued, k)]
-        kept_keys = {r.get("key") for r in kept_rows}
+        matched_keys = set(owner)
+        # each kept holding once, however often and however it is written (ticker, ISIN, lower case), and never
+        # one that is a core fund: "Kept, not bought any more: X" stood above "Buy X" (§4VZ)
+        kept_rows, both = {}, []
+        for k in cfg["advisor_kept"]:
+            for r in self._holding_rows(valued, k):
+                if r.get("key") in matched_keys:
+                    both.append(owner[r.get("key")])
+                else:
+                    kept_rows.setdefault(r.get("key"), r)
+        kept_rows, kept_keys = list(kept_rows.values()), set(kept_rows)
         other_funds = [r.get("label") or r["symbol"] for r in valued["positions"]
                        if analytics.is_fund(r) and r.get("key") not in matched_keys | kept_keys and (r.get("qty") or 0) > 0]
         now = self.clock()
-        quotes = {k: q for k, q in self.state["watch_quotes"].items() if analytics._fresh(q.get("at"), now)}
+        # market time, up to six days (advisor.QUOTE_STALE_DAYS): the last close before a long closure is still
+        # the price on the day the exchange reopens. Every price used is dated in the reply.
+        quotes = {k: q for k, q in self.state["watch_quotes"].items()
+                  if q.get("at") and now - q["at"] <= advisor.QUOTE_STALE_DAYS * 86400}
         settings = {"opportunity": cfg["opportunity_pct"] / 100, "max_drift": cfg["max_drift_pts"] / 100,
                     "hot_z": cfg["hot_z"], "hot_fall": cfg["hot_fall_pct"] / 100, "funds_only": cfg["hot_funds_only"],
                     "cap_slices": cfg["opportunity_cap_slices"]}
         a = advisor.advise(amount, reserve, core, rows, self.histories, cfg["watchlist"], quotes,
-                           self._fx_to_base(base), base, settings, now, holdings_known=positions_known, carry=carry)
-        m = lambda v: self._money(v, base)  # noqa: E731
+                           self._fx_to_base(base), base, settings, now, holdings_known=positions_known, carry=carry,
+                           history_meta=self.state["history_live"])
+        amount, reserve, carry = a["amount"], a["reserve"], a["carry"]  # as the advisor used them: whole cents
+        m = lambda v: self._money(v + 0.0, base)  # noqa: E731 - "+ 0.0": never "-0.00"
+        pct = lambda v: f"{v * 100:.4g}%"  # noqa: E731 - 12.5% is not "12%"
         share = 1 - a["opportunity_share"]
-        parts = [f"{share:.0%} of the sum, {m(amount * share)}"] + ([f"{m(carry)} carried over from last time"] if carry else []) \
-            + ([f"{m(a['overflow'])} of opportunity cash above its cap"] if a["overflow"] else [])
+        parts = [f"{pct(share)} of the sum, {m(round(amount * share, 2))}"] + ([f"{m(carry)} carried over from last time"] if carry else []) \
+            + ([f"{m(a['overflow'])} of opportunity cash that doesn't wait"] if a["overflow"] else [])
         lines = [f"PORTFOLIO ADVICE for {m(amount)} (every figure computed by the service; report them as they are)",
-                 f"Core {m(a['core_money'])}" + (f" ({' + '.join(parts)})" if len(parts) > 1 else f" ({share:.0%})")
-                 + f", opportunity slice {m(a['slice_money'])} ({a['opportunity_share']:.0%})"
-                 + (f", plus {m(reserve)} of opportunity cash you said you hold." if reserve else "."),
-                 *([f"Opportunity cash may wait up to {m(a['cap'])} ({cfg['opportunity_cap_slices']:g} slices); the "
-                    f"{m(a['overflow'])} above that joins the core now, so the core is {m(a['core_money'])}."] if a["overflow"] else []),
-                 "Core funds, cheapness against each fund's own past 5 years (0 = dearest seen, 1 = cheapest, 0.5 = usual):"]
+                 f"Core {m(a['core_money'])}" + (f" ({' + '.join(parts)})" if len(parts) > 1 else f" ({pct(share)})")
+                 + f", opportunity slice {m(a['slice_money'])} ({pct(a['opportunity_share'])})"
+                 + (f", plus {m(reserve)} of opportunity cash you said you hold." if reserve else ".")]
+        if a["off"] and (a["overflow"] or reserve):
+            lines.append("The opportunity slice is switched off (opportunity_pct or opportunity_cap_slices is 0), so no cash "
+                         f"waits for one: the {m(a['overflow'])} joins the core now.")
+        elif a["overflow"]:
+            lines.append(f"Opportunity cash may wait up to {m(a['cap'])} ({cfg['opportunity_cap_slices']:g} slices); the "
+                         f"{m(a['overflow'])} above that joins the core now, so the core is {m(a['core_money'])}.")
+            moved = round(a["overflow"] - a["slice_money"], 2)
+            if moved > 0:
+                # §4VZ: the cap is counted in slices of THIS sum, so a small ask (100 with 150 waiting) quietly
+                # spent the waiting cash on core shares
+                lines.append(f"Note: {m(moved)} of that is cash you were already holding for an opportunity. The cap is counted in "
+                             "slices of THIS sum, so a smaller sum than usual lowers it. If this sum is smaller than your usual "
+                             f"one and you want that cash to keep waiting, ask again with at most {m(max(a['cap'] - a['slice_money'], 0))} "
+                             "as opportunity cash and keep the rest aside yourself.")
+        lines.append("Core funds, cheapness against each fund's own past 5 years (0 = dearest seen, 1 = cheapest, 0.5 = usual):")
         for c in core:
             f = a["funds"][c["symbol"]]
             held = (f"{f['held']:.1%} of your core now" if f["held"] is not None else
@@ -734,29 +836,43 @@ class Service:
             sc = f["score"]
             if sc:
                 r = sc["ranks"]
+                years = sc["days"] / advisor.TRADING_DAYS
                 head += (f" Score {sc['score']:.2f}, {advisor.describe_score(sc['score'])}: {abs(sc['fall']):.1%} below its 52-week high "
                          f"(a deeper fall than on {1 - r['fall']:.0%} of past days), {sc['gap']:+.1%} against its 200-day average "
                          f"(lower than on {1 - r['gap']:.0%} of days), past month {sc['month']:+.1%} (weaker than {1 - r['month']:.0%} "
-                         f"of months). Closes up to {f['last']}, in {f['currency'] or 'its listing currency'}.")
+                         f"of months). Prices up to {f['last']}"
+                         + (f", in {f['series_currency']}" if f["series_currency"] else "")
+                         + (f"{exchange(f['yahoo']).split(' (')[0]}" if f["yahoo"] else "")
+                         + (f"; only {years:.1f} years of history, not 5." if years < 4.5 else "."))
             lines.append(head)
         statement = self.state["flex"].get("report_date") or "unknown"
-        lines.append(f"Holdings are as of IBKR's statement of {statement}: buys after it aren't counted yet, so asking again "
-                     "before the next statement repeats the same split.")
+        age = analytics.days_old(statement, now)
+        lines.append(f"Holdings are as of IBKR's statement of {statement}"
+                     + (" (STALE: several days old or undated, so they may have changed)" if age is None or age > FLEX_STALE_DAYS else "")
+                     + ": buys after it aren't counted yet, so asking again before the next statement repeats the same split.")
         if kept_rows:
-            share = sum(r.get("weight") or 0 for r in kept_rows)
+            kept_share = sum(r.get("weight") or 0 for r in kept_rows)
             lines.append(f"Kept, not bought any more (your earlier plan; selling isn't suggested): "
-                         f"{', '.join(r.get('label') or r['symbol'] for r in kept_rows)}, {share:.1%} of your holdings.")
+                         f"{', '.join(r.get('label') or r['symbol'] for r in kept_rows)}, {kept_share:.1%} of your holdings.")
         lines.append("Suggested core buy:")
         for c in core:
             s, f = c["symbol"], a["funds"][c["symbol"]]
             money, count = a["money"][s], a["counts"].get(s)
-            why = a["split"]["reasons"].get(s)
+            why = a["split"]["reasons"].get(s) if len(core) > 1 else None  # one fund: the line below says it all
             if f["price_base"] and count is not None:
                 # §4VH-c live: the model read "USD Acc" in a fund's NAME as a currency conversion; say the trading currency
                 in_base = (f" ({m(f['price_base'])}; traded in {f['currency']}, so the order needs a conversion to {base})"
                            if f["currency"] != base else f" (traded in {base}, the account's currency: no conversion; a "
                            "currency in the fund's name is only its internal one)")
-                text = (f"- Buy {s}: {count} share(s) at about {self._price(f['price_local'])} {f['currency']}{exchange(f.get('yahoo')) if (quotes.get(f.get('yahoo')) or {}).get('currency') == f['currency'] else ''}{in_base}, "
+                # §4VZ: every price says where it is from and how old it is. IBKR's statement mark priced the
+                # shares with no label, days old, beside a fresh public price
+                if f["price_source"] == "IBKR":
+                    source = (f" [IBKR's close of {f['price_when'] or 'an unknown date'}, NOT a current price"
+                              f" ({f['price_note'] or 'no public price'}): check the price before ordering]")
+                else:
+                    source = f" [public price, delayed, of {self._when(f['price_when'])}]"
+                text = (f"- Buy {s}: {count} share(s) at about {self._price(f['price_local'])} {f['currency']}"
+                        f"{exchange(f.get('yahoo')) if f['price_listing'] else ''}{source}{in_base}, "
                         f"about {m(count * f['price_base'])} (its share of the split: {m(money)})")
             else:
                 text = f"- Buy {s}: {m(money)} by the split; no share count, its price in {base} is unknown"
@@ -789,18 +905,21 @@ class Service:
             price = (f"{self._price(c['price'])} {c['currency']}" if c["currency"] else self._price(c["price"]))
             return (f"{name}: {w['change']:+.1%} over {w['label']}, {abs(w['z']):.1f} times its usual move for that span, "
                     f"{abs(c['fall']):.1%} below its 52-week high, yearly volatility {c['volatility']:.0%}, last price {price} ({c['last']})")
-        buy = a["buy"]
-        if hot:
+        buy, pot = a["buy"], a["pot"]
+        if pot <= 0:
+            # §4VZ: "keep the opportunity money (0.00) as cash ... before buying, find out WHY it fell"
+            lines.append("No opportunity money this time" + (": the slice is switched off." if a["off"] else ".")
+                         + (f" Falling unusually hard now, for interest only: {', '.join(c['symbol'] for c in hot[:3])}." if hot else ""))
+        elif hot:
             lines.append(f"Hot now: {len(hot)}.")
             lines.extend(f"- {cand(c)}" for c in hot[:3])
             if buy and buy not in hot[:3]:  # §4VH-f: the pick is always described, so its fall can be checked in the news
                 lines.append(f"- {cand(buy)}")
-            pot = a["pot"]
             if buy:
                 conversion = ("no conversion" if buy["currency"] == base else f"traded in {buy['currency']}, so a conversion")
                 lines.append(f"Suggested: {a['buy_shares']} whole share(s) of {buy['symbol']}{exchange(buy['symbol'])} at about {self._price(buy['price'])} "
                              f"{buy['currency'] or ''} ({conversion}), about {m(a['buy_cost'])}, the most unusual fall the opportunity money "
-                             f"({m(pot)}) can buy. The other {m(pot - a['buy_cost'])} waits as opportunity cash.")
+                             f"({m(pot)}) can buy. The other {m(round(pot - a['buy_cost'], 2))} waits as opportunity cash.")
                 if buy is not hot[0]:
                     lines.append(f"{hot[0]['symbol']} fell more unusually, but one share costs more than the opportunity money.")
                 lines.append("Asking again before buying gives the same pick: buy it once.")
@@ -811,12 +930,13 @@ class Service:
                 lines.append(f"{len(hot)} of {a['checked']} names meet the rule at once: this looks like a market-wide fall, not "
                              "one company's or one sector's." + ("" if cfg["hot_funds_only"] else
                                                                  " A broad fund on the list carries less single-company risk than one stock."))
-            lines.append("Before buying, find out WHY it fell: a fall from news that changes the business (results, a lawsuit, "
-                         "an export ban) can keep going; a fall from market mood or a rumour that turns out false often recovers. "
-                         "The service sees prices only, not news.")
+            if buy:
+                lines.append("Before buying, find out WHY it fell: a fall from news that changes the business (results, a lawsuit, "
+                             "an export ban) can keep going; a fall from market mood or a rumour that turns out false often recovers. "
+                             "The service sees prices only, not news.")
         else:
-            lines.append(f"Hot now: none. Suggested: keep the opportunity money as cash for the next one: {m(a['pot'])} in total "
-                         f"(this slice and the cash you said you hold, up to {m(a['cap'])}).")
+            lines.append(f"Hot now: none. Suggested: keep the opportunity money as cash for the next one: {m(pot)} in total "
+                         f"(this slice{' and the cash you said you hold' if reserve else ''}).")
             if a["near"]:
                 lines.append("Closest to the rule:")
                 lines.extend(f"- {cand(c)}" for c in a["near"])
@@ -824,27 +944,45 @@ class Service:
             lines.append("Left out as not a fund (or type unknown): " + ", ".join(a["not_fund"]))
         if a["unusable"]:
             lines.append("Not checked, no fresh price yet, or price history missing, short or stale: " + ", ".join(a["unusable"]))
+        for problem, symbols in a["inexact"].items():
+            # §4VZ: a fall is only called "over 1 day" when the closes are known to be one finished session apart
+            lines.append(f"Not checked for a hot fall this time, {advisor.INEXACT[problem]}: {', '.join(symbols)}. "
+                         "Checked again when that clears.")
         lines.extend(f"Data gap: {g}." for g in a["gaps"])
         for symbol in unmatched:
             lines.append(f"Check: core fund {symbol} matches no holding on IBKR's statement, so it counts as not held"
                          + (f". Funds you hold that aren't in the core: {', '.join(other_funds)}. If one of them is {symbol} under "
                             "another symbol, fix advisor_core in config.json: until then the split sends it everything." if other_funds
                             else ". That is expected until your first buy of it shows on a statement."))
+        for symbol in dict.fromkeys(both):
+            lines.append(f"Check: {symbol} is in both advisor_core and advisor_kept in config.json. It is treated as a core fund "
+                         "and bought; take it out of one of the two.")
+        for c in core:
+            kind_now = a["funds"][c["symbol"]]["kind"]
+            if kind_now and kind_now not in analytics.FUND_KINDS:
+                lines.append(f"Check: core fund {c['symbol']} is listed as one company's share ({kind_now.lower()}), not a fund. The "
+                             "plan is built for broad funds: a single share carries one company's risk.")
         total_buy = spent_core + a["buy_cost"]
-        cash = valued.get("cash")
+        # the statement's cash, also when its holdings are unknown: the check was skipped then (§4VZ)
+        cash = valued.get("cash") if positions_known else self.state["flex"].get("cash")
         if cash is not None and total_buy > cash:
             lines.append(f"Check: these buys come to about {m(total_buy)}, more than the cash on IBKR's statement of "
                          f"{self.state['flex'].get('report_date') or 'unknown date'} ({m(cash)}). Unless you deposited since, deposit "
                          "first: a margin account would borrow the difference.")
         if cfg.get("rejected"):
             lines.append("Settings ignored as invalid, so their defaults are used: " + ", ".join(cfg["rejected"]))
-        # per symbol, not the newest arrival: one fresh quote out of 25 must not clear the label (review r2)
+        # per symbol, not the newest arrival: one fresh quote out of 25 must not clear the label (review r2). A
+        # symbol that never had a price is named apart: counted as stale it kept the label on for good (§4VZ)
         wanted = self.watch_symbols(cfg)
-        recent = sum(1 for name in wanted if now - ((self.state["watch_quotes"].get(name) or {}).get("fetched") or 0) <= 6 * 3600)
-        lines.append(f"Watchlist prices fetched in the last 6 hours: {recent} of {len(wanted)}; last arrival {self._when(self.state['watch_ok_at'])}" +
-                     (" (STALE: an older price is used for up to 4 days of market time, then dropped)." if recent < len(wanted) else "."))
+        never = [name for name in wanted if name not in self.state["watch_quotes"]]
+        priced_names = [name for name in wanted if name in self.state["watch_quotes"]]
+        recent = sum(1 for name in priced_names if now - (self.state["watch_quotes"][name].get("fetched") or 0) <= 6 * 3600)
+        lines.append(f"Watchlist prices fetched in the last 6 hours: {recent} of {len(priced_names)}; last arrival {self._when(self.state['watch_ok_at'])}" +
+                     (f" (STALE: an older price is used for up to {advisor.QUOTE_STALE_DAYS} days of market time, then dropped)." if recent < len(priced_names) else "."))
+        if never:
+            lines.append(f"No price has ever arrived for: {', '.join(never)}. If that lasts, the symbol is mistyped or no longer listed.")
         waiting = round(a["pot"] - a["buy_cost"], 2)
-        lines.append(f"NEXT TIME: say the new sum, plus {m(a['left'] + a['unplaced'])} carried over and {m(waiting)} of opportunity cash"
+        lines.append(f"NEXT TIME: say the new sum, plus {m(round(a['left'] + a['unplaced'], 2))} carried over and {m(waiting)} of opportunity cash"
                      " (if you buy as suggested). The service doesn't remember either amount.")
         lines.append("Costs: every order pays IBKR's commission, which has a minimum per order, and a listing traded in "
                      "another currency pays a conversion too (each buy line says which). On small orders that can be a few percent: fewer, larger orders cost less. Prices "
@@ -921,13 +1059,13 @@ def make_handler(service: Service, key: str):
             symbol = (query.get("symbol") or [""])[0][:32]
             numbers = {}
             for name in ("amount", "reserve", "carry"):
-                raw = (query.get(name) or [None])[0]
-                if raw is None:
+                given = query.get(name) or []
+                if not given:
                     continue
-                try:
-                    value = float(raw[:24])
-                except ValueError:
-                    value = math.nan
+                # plain digits with an optional decimal part, once. §4VZ: float() also read "500_000", "1e3" and
+                # other scripts' digits, a cut at 24 characters turned one number into another, and of two
+                # values the first won silently
+                value = float(given[0]) if len(given) == 1 and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,6})?", given[0], re.ASCII) else math.nan
                 low = 0.01 if name == "amount" else 0.0
                 if not math.isfinite(value) or not low <= value <= MAX_AMOUNT:
                     return self._send(200, {"ok": False, "text": f"{name} must be a number from {low:g} to {MAX_AMOUNT:,}"})
@@ -940,7 +1078,7 @@ def make_handler(service: Service, key: str):
             return self._send(200, {"ok": ok, "text": text})
 
         def log_message(self, fmt, *args):  # routes only: no symbols and no key in the log
-            log.debug("%s %s", self.address_string(), urlparse(self.path).path)
+            log.debug("%s %s", self.address_string(), urlparse(getattr(self, "path", "") or "").path)  # no path: a refused request line
     return Handler
 
 

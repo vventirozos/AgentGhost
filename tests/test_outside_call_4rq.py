@@ -98,9 +98,9 @@ def test_every_outside_call_is_a_background_line_in_the_agents_log(monkeypatch):
         assert _outside_call(idle, {"state": "result", "detail": "set the goal: \"chop\"\n wrote in your journal"}) == (200, {"ok": True})
     finally:
         request_id_context.reset(tok)
-    assert [l[2] for l in lines] == ["look refused: 1 request(s) live",
-                                      "look started — woke because: your body died",
-                                      "look ended after 52s (finished)",
-                                      'decided: set the goal: "chop" wrote in your journal']
-    assert {(l[0], l[1], l[3]) for l in lines} == {("SYSTEM", "eva's world", Icons.OUTSIDE_LOOK)}
+    assert [l[2] for l in lines] == ["call refused (unlabelled): 1 request(s) live",
+                                      "call started — woke because: your body died",
+                                      "call ended after 52s (finished)",
+                                      'result: set the goal: "chop" wrote in your journal']
+    assert {(l[0], l[1], l[3]) for l in lines} == {("SYSTEM", "outside call", Icons.OUTSIDE_CALL)}
     assert idle._outside_slot_dirty is True                 # "result" changed nothing about the slot

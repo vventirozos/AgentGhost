@@ -1876,7 +1876,7 @@ ALLOWED_USES = sorted([
     ("agent.py", ("_restore_file", "_restore_in_time"), ".restore"),
     ("agent.py", ("_conv_save_locked",), ".save"),
     ("agent.py", ("_member_head_make",), ".save"),
-    ("agent.py", ("_member_head_refresh",), ".save"),
+    ("agent.py", ("_side_head_refresh",), ".save"),     # §4VX: the members' and the public-reply head
     ("agent.py", ("_head_save_after",), ".save"),
     ("agent.py", ("_slot_wait", "_read"), "._http"),
     ("agent.py", ("_member_head_make",), "._http"),
@@ -1921,7 +1921,7 @@ def test_the_enumeration_fires_on_every_spelling_of_a_second_site(spelling):
         "ok, detail, rdt = await self._restore_file(owner_hs)     # §4UD (H10): the one sink", spelling))
     uses = [("agent.py", chain, what) for chain, what in _slot_action_uses(tree)]
     extra = [u for u in uses if u not in ALLOWED_USES or uses.count(u) > ALLOWED_USES.count(u)]
-    assert extra and all(u[1][-1] == "_member_head_refresh" for u in extra), spelling
+    assert extra and all(u[1][-1] == "_side_head_refresh" for u in extra), spelling
 
 
 def test_one_wait_for_the_slot_and_every_path_goes_through_the_two_sinks():
@@ -1934,7 +1934,7 @@ def test_one_wait_for_the_slot_and_every_path_goes_through_the_two_sinks():
     assert reads_slots == ["_read", "_slot_wait"]                    # the one poll loop (and its reader)
     for name in ("_restore_when_idle", "_outside_slot_restore"):
         assert _calls_self(fns[name], "_slot_wait") and _calls_self(fns[name], "_restore_file"), name
-    for name in ("_conv_restore", "_member_head_before", "_slot_switch_before"):
+    for name in ("_conv_restore", "_member_head_before", "_slot_switch_before", "_public_head_before"):
         assert _calls_self(fns[name], "_restore_when_idle"), name
     for name in ("_conv_save_locked", "_member_head_make"):
         assert _calls_self(fns[name], "_slot_wait"), name

@@ -198,16 +198,8 @@ def banner(home) -> str:
     moved it) and where it is now. No reply text, no tastes, no rough kinds.
     Never raises (a broken part is said, not thrown)."""
     from . import character as C
-    # §4VE: what humour listens to follows the character's own switch (``character._intent_on``, the one the
-    # ``character`` view reads): how often the owner jokes with it on the days its messages were read for that
-    try:
-        _on = getattr(C, "_intent_on", None)
-        intent_scales = bool(_on()) if callable(_on) else False
-    except Exception:  # noqa: BLE001
-        intent_scales = False
-    listens = ("how you talk to me; how often you joke with me, or how my own work goes on a day too few of your "
-               "messages could be read for that; how my answers are judged" if intent_scales
-               else "how you talk to me, how my own work goes, how my answers are judged")
+    # §4VU: one sentence whatever the intent switch says — humour reads its own work on every day again
+    listens = "how you talk to me, how my own work goes, how my answers are judged"
     head = ("**The strange loop** — my character is a sentence that every reply I write to you hears. What those "
             f"replies bring back ({listens}) is counted "
             "each day against my own last three weeks, and when the days add up a dial moves, which changes the "

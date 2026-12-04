@@ -384,7 +384,7 @@ class _Judge:
 
     async def _call_llm(self, *a, **k):
         self.calls += 1
-        return {"choices": [{"message": {"content": self.answer}}]}
+        return __import__("json").loads(self.answer)      # §4VT: the real call returns the parsed JSON
 
 
 def _judged(text, reading, rid="web-4uw-j"):

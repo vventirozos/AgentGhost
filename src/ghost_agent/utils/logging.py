@@ -1030,6 +1030,14 @@ def _format_delta(req_id: str) -> str:
     return _fmt_secs(time.monotonic() - started)
 
 
+def _state_delta(req_id: str, state: dict) -> str:
+    """The delta of a request whose state was just popped (END, STREAMING)."""
+    started = (state or {}).get("started")
+    if started is None:
+        return _format_delta(req_id).strip()
+    return _fmt_secs(time.monotonic() - float(started)).strip()
+
+
 # ---------------------------------------------------------------------------
 # Icons
 # ---------------------------------------------------------------------------
@@ -1044,6 +1052,7 @@ class Icons:
     REQ_START    = "🎬"
     REQ_DONE     = "🏁"
     REQ_WAIT     = "⏳"
+    STREAM_OUT   = "📤"   # §4VV: the final answer starts streaming (request still open)
 
     # --- Brain ---
     BRAIN_THINK  = "💭"   # live streaming thought
@@ -1118,7 +1127,7 @@ class Icons:
     CUT          = "🔻"   # context compaction / trim (wide-base; was ✂️)
     CONSTRAINT   = "🔗"   # explicit-user-constraint capture/steer/gate (wide-base; was ⛓️)
     GAME_MOVE    = "🎮"   # participant-mode game turn (/api/game/move) (wide-base; was ♟️)
-    OUTSIDE_LOOK = "🧱"   # §4RQ: Eva's World look on the main slot (/api/slot/outside-call)
+    OUTSIDE_CALL = "📞"   # §4RQ: an outside client's call on the main slot (/api/slot/outside-call)
     FEEDBACK_POS = "👍"   # human outcome label, positive (/api/feedback → corrections sidecar)
     FEEDBACK_NEG = "👎"   # human outcome label, negative (same channel; distinct so the
                           # stream shows the label's direction at a glance)
@@ -1356,6 +1365,11 @@ def setup_logging(log_file: str, debug: bool = False, daemon: bool = False, verb
 # END frame:
 #   └─ R7  request finished  +12.3s  11:02:45 ────────────────────────
 #
+# A STREAMED final answer (§4VV): `handle_chat` returns when the answer
+# STARTS streaming; that point prints a line inside the frame
+#   │  R7  11:02:40  📤  +7.10s  answer streaming   handed to the client · the request is still running
+# and the END frame is printed when the stream drains, with the true total.
+#
 # Concurrent requests still interleave line-by-line, but each line carries
 # the colored 2-char tag so the eye can group them by stream — and the hue
 # of that tag says which population the stream belongs to.
@@ -1532,6 +1546,53 @@ def _mirror(req_id: str, title: str, content: str, level: str = "INFO",
         pass
 
 
+#: §4VV: requests whose answer is streaming — BEGIN's state, kept for the
+#: close the drain prints (`close_streamed_request`). Bounded: a stream that
+#: never closes (a client that never read it) must not grow this.
+_STREAMING: dict = {}
+_STREAMING_MAX = 64
+
+
+def _print_request_end(req_id: str, tag: str, rcol: str, delta: str,
+                       origin: Optional[str]) -> None:
+    """The END frame and its mirror line (`request finished — +Ns`): the
+    Slack status tailer and scripts/ghostlog.py read it."""
+    _osfx = f" · {origin}" if origin else ""
+    # delta already carries its leading "+" (e.g. "+22.3s") — don't double it.
+    _mirror(req_id, "request finished",
+            delta + (f" origin={origin}" if origin else ""),
+            "INFO", delta=delta)
+    _at = _clock()
+    visible = len(f"└─ {tag}  request finished  {delta}  {_at} ")
+    rule = _fill_rule(visible + len(_osfx))
+    atomic_print(
+        f"{rcol}└─ {BOLD}{tag}{RESET}  "
+        f"{DIM}request finished  {delta}  {_at}{RESET} "
+        f"{rcol}{rule}{RESET}"
+        + (f" {DIM}·{RESET} {rcol}{BOLD}{origin}{RESET}" if origin else ""))
+
+
+def close_streamed_request(req_id: str) -> bool:
+    """§4VV: print the END frame of a streamed request when its answer has
+    finished streaming, with the time from BEGIN to now. Once per request:
+    False (nothing printed) when it was never handed off or is already
+    closed."""
+    req_id = str(req_id or "")
+    with _REQ_STATE_LOCK:
+        st = _STREAMING.pop(req_id, None)
+    if not st or st.get("started") is None:
+        return False
+    try:
+        origin = st.get("origin")
+        _print_request_end(req_id, _req_tag(req_id),
+                           _req_color(req_id, origin=origin or None),
+                           _fmt_secs(time.monotonic() - float(st["started"])).strip(),
+                           origin)
+    except Exception:  # noqa: BLE001 — a log line must never break a drain
+        return False
+    return True
+
+
 def pretty_log(title: str, content: Any = None, icon: str = "🔹", level: str = "INFO", special_marker: str = None, no_truncate: bool = False, origin: str = None, durable_only: bool = False):
     req_id = request_id_context.get()
     tag = _req_tag(req_id)
@@ -1585,28 +1646,36 @@ def pretty_log(title: str, content: Any = None, icon: str = "🔹", level: str =
         return
 
     if special_marker == "END":
-        delta = _format_delta(req_id).strip()
         with _REQ_STATE_LOCK:
             _state = _REQ_STATE.pop(req_id, None) or {}
-        # §LOG-4: close the frame with the same origin marker BEGIN opened
-        # with (stashed at BEGIN — END call sites don't know it).
-        _end_origin = _state.get("origin")
-        _osfx = f" · {_end_origin}" if _end_origin else ""
-        # delta already carries its leading "+" (e.g. "+22.3s") — don't double it.
-        _mirror(req_id, "request finished",
-                delta + (f" origin={_end_origin}" if _end_origin else ""),
+        _print_request_end(req_id, tag, rcol, _state_delta(req_id, _state),
+                           _state.get("origin"))
+        return
+
+    if special_marker == "STREAMING":
+        # §4VV: a streamed turn hands its final answer to the client here —
+        # `handle_chat` returns, but the request is NOT finished: the answer's
+        # model call starts when the client first reads (no token exists yet). The frame stays open; the drain closes it
+        # with the true total (`close_streamed_request`). Until 12-01 this
+        # point printed "request finished +4836s" while the request ran on to
+        # 5499 s (req 06f7f76a). Same bookkeeping as END (the request's state
+        # is released here, as before), so nothing that reads it changes.
+        with _REQ_STATE_LOCK:
+            _state = _REQ_STATE.pop(req_id, None) or {}
+            if _state:
+                _STREAMING[req_id] = {"started": _state.get("started"),
+                                      "origin": _state.get("origin")}
+                while len(_STREAMING) > _STREAMING_MAX:
+                    _STREAMING.pop(next(iter(_STREAMING)))
+        delta = _state_delta(req_id, _state)
+        _mirror(req_id, "answer streaming",
+                f"handed to the client at {delta} — the request is still running",
                 "INFO", delta=delta)
-        _at = _clock()
-        visible = len(f"└─ {tag}  request finished  {delta}  {_at} ")
-        rule = _fill_rule(visible + len(_osfx))
-        line = (
-            f"{rcol}└─ {BOLD}{tag}{RESET}  "
-            f"{DIM}request finished  {delta}  {_at}{RESET} "
-            f"{rcol}{rule}{RESET}"
-            + (f" {DIM}·{RESET} {rcol}{BOLD}{_end_origin}{RESET}"
-               if _end_origin else "")
-        )
-        atomic_print(line)
+        atomic_print(
+            f"{rcol}│{RESET}  {rcol}{tag}{RESET}  {DIM}{_clock()}{RESET}  "
+            f"{_icon_cell(Icons.STREAM_OUT)}  {DIM}{delta}{RESET}  "
+            f"{BOLD}{_fit_title('answer streaming')}{RESET}  "
+            f"handed to the client · the request is still running")
         return
 
     if special_marker == "SECTION_START":

@@ -217,20 +217,52 @@
   <h2>Timing: what the numbers mean <span class="tag">2026-08-12</span></h2>
   <p>Two operations had no visible cost, and one number was being read as
   something it never measured.</p>
-  <h3>The request frame closes at FIRST TOKEN, not at done</h3>
-  <p><code>└─ B7 request finished +23.0s</code> is emitted from
-  <code>handle_chat</code>'s <code>finally</code> — and on the STREAMING path
-  that function returns a generator the client drains afterwards. So the
-  banner measures time-to-first-token. Observed live: a turn whose frame said
-  <code>+23.0s</code> handed the terminal back about two minutes later, and
-  every second of that generation was logged nowhere.</p>
-  <p>The frame's number is KEPT — it is when output starts appearing, and
-  three clients parse that frame (uConsole <code>turnstatus.py</code>, Slack,
-  web). A second line now reports the number it was being mistaken for, from
-  the drain's own <code>finally</code> so a client that disconnects mid-stream
-  still produces it:</p>
-  <pre>└─ B7  request finished  +23.0s
-│  **  🏁  +0.2s  stream drained   b72d9978 · TOTAL 140.2s · first token 23.0s · 2,317 chunks · 178 KB</pre>
+  <h3>A streamed answer: the frame closes when the answer has landed <span class="tag">§4VV · 2026-12-01</span></h3>
+  <p>A report turn's answer is streamed: <code>handle_chat</code> returns a
+  generator when the answer STARTS, and the client drains it afterwards. Until
+  2026-12-01 the END frame was printed at that return, so it said
+  <code>request finished</code> while the request was still running: request
+  <code>06f7f76a</code> printed <code>└─ 06  request finished  +4836s  14:24:11</code>
+  and ran until 14:35:13 (5499&nbsp;s in total).</p>
+  <p>Now the hand-off prints a line inside the frame, and the frame closes in
+  the drain's <code>finally</code> (or, when the client hangs up before the
+  first chunk, in the close of the unstarted stream), with the time from the
+  request's start to that moment:</p>
+  <pre>│  06  14:24:11  📤  +4836s  answer streaming   handed to the client · the request is still running
+│  06  …           (the answer streams; the final reply and outcome lines)
+│  **  14:35:13  🏁  +0.2s   stream drained     06f7f76a · TOTAL 5499.1s · first token 4836.8s · …
+└─ 06  request finished  +5499s  14:35:13 ──────────────────────</pre>
+  <p>What stays the same: the END frame's shape and its mirror line
+  (<code>request finished — +Ns origin=…</code>), which the Slack status
+  tailer and <code>scripts/ghostlog.py</code> read;
+  a non-streamed request closes exactly as before. The request's tracked state
+  (deadline, progress, extensions) is still released at the hand-off, so
+  nothing that reads it behaves differently during the drain; only the start
+  time and origin are kept for the close (<code>close_streamed_request</code>,
+  at most 64 open streams).</p>
+  <p>One consequence: the next turn can open while a streamed answer is still
+  draining (the turn lock is not held across the drain), so an END frame can
+  now come after another request's BEGIN. The Slack status tailer therefore
+  remembers its own frame's tag and ignores another tag's END frame.</p>
+  <p><strong>What forced the report names itself (§4VV).</strong> The
+  repetition-loop breaker, the thinking-loop halt and the blocked-calls stop
+  forced the report without naming a reason, so the persisted state of work
+  (and the no-answer fallback) said "it ran out of its budget" — in
+  <code>06f7f76a</code> after a repetition loop, with no time limit reached.
+  Each now sets <code>_breaker_reason</code>, as do the preflight block (twice),
+  the no-progress repeat and the member-refusals stop; a loop's fallback opens
+  with the loop head ("I kept repeating the same approach…", also the thinking
+  cap of §4OA and on a closed task), the others with
+  the safety-check head; both then say "What stopped it: …". The time stops (the report
+  reserve, the second refused wait) still read as the budget. The report-turn line is titled
+  <code>report turn</code> rather than <code>turn budget</code>, and the
+  no-answer and thinking-loop lines are titled <code>forced final</code> and
+  <code>thinking loop</code>. A batch refused only because its calls would not
+  finish in the time left says that, not "blocked".</p>
+  <p>The <code>stream drained</code> line (2026-08-12) still reports the total
+  and a "first token" time; that number is the hand-off, not a token: the
+  answer's model call starts when the client first reads, so it includes
+  neither the prompt reading nor the first token.</p>
   <p>Ordered for the console, which truncates content at
   <code>LOG_TRUNCATE_LIMIT</code>: total and first-token survive; size and
   rate fall into the durable mirror, which keeps the full line.</p>
@@ -507,7 +539,7 @@
     <li><strong>Icons.</strong> A verdict line wears its verdict (✅ CONFIRMED, 📌 REFUTED, ❌ verifier error, 🔶 UNCERTAIN) instead of
     🧪 for everything; idle maintenance is 🌙 (💭 is live thinking); calibration 📐 (removed with the refit in &sect;4PJ); owner commands 📋; recovery plans 🔄.
     The web face and the ClockworkPi detect verdicts from any "verif…" title.</li>
-    <li><strong>Clearer content.</strong> "client deadline" says "60 min, 5 min kept for the reply; no limit while
+    <li><strong>Clearer content.</strong> "client deadline" says "60 min, at least 5 min kept for the reply; no limit while
     coding" (shortened 2026-10-31); "upstream fatal" names the main model server and the task; the rule/test command line shows the
     owner's command, not the model-facing note.</li>
     <li><strong>Loggers that reached nowhere.</strong> Six modules (audio and YouTube ingest, the YouTube canary,
@@ -547,7 +579,7 @@
   takes longer than 5 minutes.</p>
   <p id="4sy-ready">Since 2026-11-05 (§4SY) the banner also waits for the two boot lines written by background tasks, the labs host line and the run registry line (<code>main._wait_boot_lines</code>, at most 12 s, <code>BOOT_LINES_WAIT_S</code>). The operator saw <code>labs host … ok=True</code> logged 1.4 s after <code>system ready</code>. The source-staleness audit, which can log a line, now runs before the banner. The banner is awaited before the server starts serving, so the wait also delays serving: about a second when the labs host answers, its connect timeout of about 8 s when it does not, and never more than 12 s. A boot line slower than that still follows the banner. Two things are not waited for because they have no bounded end: the leaf reaper (up to 5 minutes) and the store-reconcile threads.</p>
   <!-- LOG-TITLES:BEGIN (generated by scripts/gen_log_titles.py — do not edit) -->
-  <h2 id="titles">Every log title <span class="tag">generated · 472 titles</span></h2>
+  <h2 id="titles">Every log title <span class="tag">generated · 477 titles</span></h2>
   <p>Each literal title the code can print, as it appears in the stream (lower-cased), with the icon(s) and level(s) its call sites use. Titles built at run time (e.g. <code>Verify depth</code>, <code>Recovery Plan #N</code>) are not listed. Regenerate with <code>python scripts/gen_log_titles.py</code>.</p>
   <div class="scroll"><table>
     <tr><th>Title</th><th>Icon</th><th>Level</th><th>Where</th></tr>
@@ -629,7 +661,6 @@
     <tr><td><code>episodic memory</code></td><td>🎥</td><td>INFO</td><td>main.py</td></tr>
     <tr><td><code>episodic memory failed</code></td><td>🔶</td><td>WARNING</td><td>main.py</td></tr>
     <tr><td><code>episodic reconcile</code></td><td>💪</td><td>INFO</td><td>main.py</td></tr>
-    <tr><td><code>eva&#x27;s world</code></td><td>🧱</td><td>INFO</td><td>api/routes.py</td></tr>
     <tr><td><code>evidence expand</code></td><td>🔎</td><td>INFO</td><td>tools/memory.py</td></tr>
     <tr><td><code>execute ambiguous args</code></td><td>🔶</td><td>WARNING</td><td>tools/execute.py</td></tr>
     <tr><td><code>executing skill</code></td><td>🐍</td><td>INFO</td><td>tools/registry.py</td></tr>
@@ -660,6 +691,7 @@
     <tr><td><code>file write</code></td><td>💾</td><td>INFO</td><td>tools/file_system.py</td></tr>
     <tr><td><code>final reply</code></td><td>🤖</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>find files</code></td><td>🔍</td><td>INFO</td><td>tools/file_system.py</td></tr>
+    <tr><td><code>forced final</code></td><td>❌ 🔶</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>fork sweep</code></td><td>🌀</td><td>INFO</td><td>main.py</td></tr>
     <tr><td><code>game move</code></td><td>🎮</td><td>INFO, WARNING</td><td>api/game_routes.py</td></tr>
     <tr><td><code>graph attribution skip</code></td><td>⏩</td><td>INFO</td><td>core/agent.py</td></tr>
@@ -764,6 +796,7 @@
     <tr><td><code>onion retry</code></td><td>🧅</td><td>INFO</td><td>tools/darkweb_search.py</td></tr>
     <tr><td><code>onion source failed</code></td><td>🔶</td><td>WARNING</td><td>tools/darkweb_search.py</td></tr>
     <tr><td><code>output cut off</code></td><td>🔶</td><td>WARNING</td><td>core/agent.py</td></tr>
+    <tr><td><code>outside call</code></td><td>📞</td><td>INFO</td><td>api/routes.py</td></tr>
     <tr><td><code>outside content</code></td><td>🔒</td><td>INFO</td><td>tools/execute.py</td></tr>
     <tr><td><code>owner command</code></td><td>🎭 📋</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>page check</code></td><td>🧪</td><td>(varies)</td><td>core/agent.py</td></tr>
@@ -778,6 +811,7 @@
     <tr><td><code>prefix warmup slow</code></td><td>🔶</td><td>WARNING</td><td>main.py</td></tr>
     <tr><td><code>privacy</code></td><td>(varies) 🔶 🛑</td><td>INFO, WARNING</td><td>core/agent.py, tools/registry.py</td></tr>
     <tr><td><code>profile capped</code></td><td>👤</td><td>WARNING</td><td>memory/profile.py</td></tr>
+    <tr><td><code>profile conflict</code></td><td>🔶</td><td>INFO, WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>profile correction</code></td><td>🧹</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>profile corrupt</code></td><td>👤</td><td>WARNING</td><td>memory/profile.py</td></tr>
     <tr><td><code>profile read failed</code></td><td>👤</td><td>WARNING</td><td>memory/profile.py</td></tr>
@@ -805,6 +839,7 @@
     <tr><td><code>project tool</code></td><td>📋</td><td>INFO</td><td>tools/projects.py</td></tr>
     <tr><td><code>project unreleased</code></td><td>🛑</td><td>WARNING</td><td>tools/projects.py</td></tr>
     <tr><td><code>prompt hydration</code></td><td>🧩</td><td>INFO</td><td>main.py</td></tr>
+    <tr><td><code>prompt reuse</code></td><td>🔶</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>proxy failed</code></td><td>❌</td><td>ERROR</td><td>api/routes.py</td></tr>
     <tr><td><code>proxy timeout</code></td><td>🔶</td><td>WARNING</td><td>api/routes.py</td></tr>
     <tr><td><code>proxy upstream error</code></td><td>❌</td><td>ERROR</td><td>api/routes.py</td></tr>
@@ -818,6 +853,7 @@
     <tr><td><code>recovery plan</code></td><td>🔎</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>release failed</code></td><td>❌</td><td>WARNING</td><td>tools/projects.py</td></tr>
     <tr><td><code>release health</code></td><td>🔶</td><td>WARNING</td><td>tools/projects.py</td></tr>
+    <tr><td><code>render budget</code></td><td>🛑</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>repeat fetch</code></td><td>🔄 🔶</td><td>INFO, WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>replace auto-promoted</code></td><td>🔶</td><td>WARNING</td><td>tools/file_system.py</td></tr>
     <tr><td><code>replace guard tripped</code></td><td>🔶</td><td>WARNING</td><td>tools/file_system.py</td></tr>
@@ -826,6 +862,7 @@
     <tr><td><code>reply smoothing</code></td><td>🧠</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>reply stream</code></td><td>(varies) 🔶 🧠</td><td>(varies), INFO</td><td>api/routes.py, core/agent.py</td></tr>
     <tr><td><code>report reserve</code></td><td>🧩</td><td>INFO</td><td>core/agent.py</td></tr>
+    <tr><td><code>report turn</code></td><td>🔶</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>report write</code></td><td>(varies) ❌ 🔶 🛑</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>repro-first nudge</code></td><td>🔒</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>request finished</code></td><td>🔹</td><td>INFO</td><td>core/agent.py</td></tr>
@@ -947,7 +984,7 @@
     <tr><td><code>think-loop halt</code></td><td>🛑</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>thinking</code></td><td>💭</td><td>DEBUG</td><td>core/agent.py</td></tr>
     <tr><td><code>thinking cap</code></td><td>🪫</td><td>INFO</td><td>core/model_profile.py</td></tr>
-    <tr><td><code>thinking loop</code></td><td>🛑</td><td>WARNING</td><td>core/agent.py</td></tr>
+    <tr><td><code>thinking loop</code></td><td>🔶 🛑</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>thought</code></td><td>🧠</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>threshold tune failed</code></td><td>🔶</td><td>WARNING</td><td>main.py</td></tr>
     <tr><td><code>time budget</code></td><td>🔶</td><td>WARNING</td><td>core/agent.py</td></tr>
@@ -969,7 +1006,7 @@
     <tr><td><code>truncated output</code></td><td>🔶</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>tuned prompt update</code></td><td>🚜</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>turn aborted</code></td><td>🛑</td><td>WARNING</td><td>core/agent.py</td></tr>
-    <tr><td><code>turn budget</code></td><td>❌ 🔶 🛑</td><td>WARNING</td><td>core/agent.py</td></tr>
+    <tr><td><code>turn budget</code></td><td>🔶 🛑</td><td>WARNING</td><td>core/agent.py</td></tr>
     <tr><td><code>turn cancelled</code></td><td>🛑</td><td>INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>turn outcome</code></td><td>(varies)</td><td>(varies), INFO</td><td>core/agent.py</td></tr>
     <tr><td><code>turn queue</code></td><td>🔄</td><td>INFO</td><td>core/agent.py</td></tr>

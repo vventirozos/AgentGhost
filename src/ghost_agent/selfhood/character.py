@@ -16,9 +16,10 @@ model's own replies. It is held here as data instead:
   moves, and it survives a change of model because the model never wrote it;
 * a dial MOVES one step at a time: by the owner's word (``set_dial``), or by the daily rule (``daily``),
   which reads, over the day records (``days.py``), how far the days since the dial last moved sit from the
-  agent's own usual — warmth from how the owner talked to it, humour from how its own work went (or, with the
-  intent reading on, §4VE, from how often the owner joked with it), directness from how its answers were judged
-  (§4UH, §4UP; the first rule, which counted the days the owner asked for a manner, is gone). A pin holds a dial; a veto takes the last automatic move back; the owner's RESET
+  agent's own usual — warmth from how the owner talked to it, humour from how its own work went, directness
+  from how its answers were judged: the share of the day's answers the owner corrected or thumbed down, and the
+  share thumbed up — two numbers, each against its own usual
+  (§4UH, §4UP, §4VU; the first rule, which counted the days the owner asked for a manner, is gone). A pin holds a dial; a veto takes the last automatic move back; the owner's RESET
   (``reset``, operator 2026-11-20: "I can reset it if it gets too weird") starts the whole character again;
 * every change is a row in an append-only LOG with what was counted — the character's history, and what
   "how have you changed" is answered from (``story``).
@@ -86,11 +87,12 @@ RULE = ("(Your character: how you are with the owner, set by a few dials that mo
 #: what each dial listens to, in words (the log and the view say it)
 SIGNAL_WORDS = {"warmth": "how the owner talked to it (thanks, praise and warmth in the messages, against annoyance)",
                 "humour": "how its own work went (clean turns, relief and pride against trouble)",
-                "directness": "how its answers were judged (thumbs up against thumbs down and corrections)"}
-#: §4VE: … on the days a dial read its INTENT scale (``signal_words`` picks by what the days read)
+                "directness": "how its answers were judged (the share of a day's answers thumbed up, and the "
+                              "share corrected or thumbed down, each against its own usual)"}
+#: §4VE: … on the days a dial read its INTENT scale (``signal_words`` picks by what the days read). Warmth only:
+#: humour's intent scale (how often the owner joked) is gone, §4VU
 INTENT_SIGNAL_WORDS = {"warmth": "how the owner talked to it (thanks, praise, confiding and warm feeling in the "
-                                 "messages, against annoyance)",
-                       "humour": "how often the owner joked with it"}
+                                 "messages, against annoyance)"}
 #: one very good day counts no more than a good one (the older, counted scale: days before the emotion model)
 WARMTH_CAP = 3.0
 #: §4UP (evaluation 11-14: 11-12, 11-13 and 11-14 all read the cap 3.0 — three warm messages of 11 to 15 is a
@@ -111,15 +113,66 @@ BASE_MIN = 5
 #: how far from that norm (in its own standard deviations) a day must be to be SHOWN as pulling (the log line,
 #: ``days_up`` / ``days_down``) — the rule itself reads the size (``day_shifts``)
 BAND = 0.5
-#: §4UP: the smallest spread a norm is taken to have, on each dial's scale — a norm of identical days (every day
+#: §4VU (measured 2026-11-30: directness read only the days with a thumb or a correction — none in twelve days,
+#: so it had no reading at all; and once corrections were heard again, §4VT, they were its only signal: a
+#: corrected day read −2 and no day could read above the usual without a thumb). Directness now reads EVERY day
+#: that had answers, as TWO numbers, each compared only with its own usual:
+#:
+#:   "faulted"  — (thumbs down + corrections) / the day's answers
+#:   "approved" — thumbs up / the day's answers
+#:
+#: More answers faulted than usual is the only thing that takes the dial below 0 or further below; more approved
+#: than usual the only thing that takes it above 0 or further above (``_propose_directness``). Three review rounds of ONE net
+#: number (thumbs up − 2 × faults) each found the same defect in a new place: against the agent's own usual a
+#: change in one kind of judgment read as a change in the other — thumbs that stopped, then thumbs that thinned
+#: out, then thumbs that thinned out beside steady thumbs down, each carried the dial toward diplomatic with not
+#: one complaint more than before. Two numbers cannot do that.
+#:
+#: The answers are the larger of the owner's messages the emotion model read that day (``msgs_rated``: every one
+#: got an answer) and the turns that did something (``own``) — two estimates of one quantity, one scale (review
+#: r1: read as two scales, a correction on a day the emotion service was down had no norm to be compared with
+#: and was not heard). Every day with an answer is read. A share is taken over at least ``DIRECT_MIN_ANSWERS``
+#: answers, and a day on which the kind WAS judged counts as at least that many (a correction on a two-message
+#: day is still a correction). A day counts in full from ``DIRECT_FULL_ANSWERS`` answers and in proportion below
+#: (as the intent scale does): against a usual of none, one correction is the same event on a three-answer day
+#: as on a six-answer one.
+#:
+#: BACK TO 0. A dial off 0 is held there by the kind of judgment that moved it. It steps back toward 0 when the
+#: other kind rises (``SHIFT_IN``), when its own kind falls clearly below its usual (``SHIFT_IN``), or — for a
+#: step the daily rule itself made (``_standing``) — when over the last ``DIRECT_FADE_DAYS`` days with an answer
+#: since the dial last changed that kind of judgment was no more frequent than it had been BEFORE the step (the
+#: usual the step was measured against, kept in its log row). Review r3 (MAJOR): at a low rate, 5 % of answers
+#: corrected, "fewer than usual" is too small to read and the dial stayed where the corrections had put it in
+#: two runs of three. Review r5 (MAJOR): asked for three weeks with NOT ONE such judgment, an owner who corrects
+#: once a week never gave them, and one bad week left the dial at diplomatic for good. A step whose row carries
+#: no usual is compared with none: three weeks without one judgment of the kind. A position the OWNER set is not
+#: taken back by either of those two: nothing earned it, so nothing is "gone" or "fading" (review r6, MAJOR: the
+#: owner's word bounded the quiet way only, and a fortnight of corrections beyond the owner's −1 ended, by two
+#: steps of "fewer than usual", at 0). Only more of the OTHER kind takes the owner's setting back.
+#: EACH NUMBER HAS ITS OWN EVIDENCE (``_clocks``): a step read from one of them uses up that one's days only.
+#: The spread floors were simulated with the real ``propose``; the setup and the numbers are in the reference
+#: (docs/reference/selfhood/selfhood.html#directness-share). A fault counts on a floor half as wide as a thumbs
+#: up — as it counted twice in the net number before.
+DIRECT_MIN_ANSWERS = 3
+DIRECT_FULL_ANSWERS = 6
+DIRECT_FADE_DAYS = 21
+#: the numbers a day carries (``day_signals``) and the dial each one is evidence for
+SERIES = {"warmth": "warmth", "humour": "humour", "faulted": "directness", "approved": "directness"}
+#: directness's two numbers, and the way more of each moves the dial
+DIRECT_WAYS = {"faulted": -1, "approved": 1}
+#: … in words (the log line, the reason of a move)
+DIRECT_WORDS = {"faulted": "corrected or thumbed down", "approved": "thumbed up"}
+#: §4UP: the smallest spread a norm is taken to have, on each number's scale — a norm of identical days (every day
 #: all thumbs up) has none, and the old fallback of 1.0 made a scale-free number of it
 SPREAD_FLOOR = {"warmth": {"emotions": 0.15, "counts": 0.5, "intent": 0.3},
-                "humour": {"": 0.25, "banter": 0.15}, "directness": 0.4}
+                "humour": 0.25, "faulted": 0.1, "approved": 0.2}
 #: §4VE: on a day with an intent reading and the character's intent switch on (``intent.acts("character")``)
 #: warmth reads its intent scale — the share of the owner's messages that were warm (thanks, praise, confiding, a
-#: warm feeling; each message once) less the share that sounded annoyed: (warm − cold) / read, −1 to 1 — and
-#: humour its banter scale — the share of messages that were joking around, 0 to 1 — which REPLACES how its own
-#: work went on those days (operator decision 6). Each scale's NAME says what its number was computed from
+#: warm feeling; each message once) less the share that sounded annoyed: (warm − cold) / read, −1 to 1. (Until
+#: §4VU humour read a banter scale on those days — the share of messages that were joking around — in place of
+#: how its own work went. Measured 2026-11-30: none of the 80 messages on the eight covered days was joking, every day read 0 against a
+#: usual of 0, and a dial on that scale can never move, up or down. Operator 2026-11-30: humour reads its own
+#: work again, on every day.) Each scale's NAME says what its number was computed from
 #: (``signal_scales``: the counting rules' version, and whether the emotion model read the messages), so a day is
 #: only ever compared with days counted the same way (§4UH-warmth review, MAJOR) and no dial moves on a new scale
 #: until ``BASE_MIN`` days on it exist. A day reads them only when its intent readings cover it
@@ -130,32 +183,27 @@ SPREAD_FLOOR = {"warmth": {"emotions": 0.15, "counts": 0.5, "intent": 0.3},
 #: message counts ONCE here (counted twice, the rare annoyed ones were most of the day-to-day spread and drowned
 #: the warm signal).
 #:
-#: §4VE measurement 11-20: the intent labels the two scales read are the LEAST measured — banter and confiding
-#: had 1–5 real examples and sit behind a provisional 0.90 floor (``intent.LABEL_MIN``). So the humour dial's
-#: banter scale rests on an UNMEASURED label until a week of journal rows re-fits it (the day records keep the
-#: per-label counts to re-check it by); warmth leans on it less (thanks and praise come from the praise check and
-#: the emotions, confiding is one of several inputs).
+#: §4VE measurement 11-20: confiding is one of the LEAST measured intent labels (1–5 real examples, behind a
+#: provisional 0.90 floor, ``intent.LABEL_MIN``); warmth leans on it little (thanks and praise come from the
+#: praise check and the emotions, confiding is one of several inputs).
 #:
-#: The floors and what ONE message can do. Against the worst norm (identical days: no spread but the floor), on a
+#: The floor and what ONE message can do. Against the worst norm (identical days: no spread but the floor), on a
 #: day of n messages at warm share v, one more annoyed message moves warmth by (1 + v)/(n + 1), one more warm one
 #: by (1 − v)/(n + 1), one warm message read as annoyed by 2/n; weighted by min(1, n/6) each is at most 1/3 (at
-#: n ≤ 6, less above). Banter: one message more, or read the other way, moves the share by at most 1/n or
-#: 1/(n + 1), weighted at most 1/6. At floors 0.3 and 0.15 that is 1.11 spreads for either — past ``BAND``. A
-#: floor that kept one message under ``BAND`` (0.7 and 0.35) froze both dials again: in the simulation
-#: (scratchpad sim3_4ve.py, 30 runs × 120 days) warmth caught 0 of 30 real changes and humour 1–3 of 30 on 3–15
-#: messages a day. So one message's reach is held by ``INTENT_ONE_MESSAGE`` instead: a day counts as CLEARLY off
-#: its usual only when it is more than one message's worth off it, and a move needs two such days and three
-#: days read (``SHIFT_MIN_PULLS``, ``SHIFT_MIN_DAYS``). Simulated at these values, from dial 0 and from +1: a
-#: steady owner (25 % warm, 5 % annoyed, 10 % joking; 3–6 or 5–15 messages; never joking; alternating 15/3) moved
-#: a dial at most 0.13 times in 120 days from 0, and at most 0.33 from +1 (mostly back toward 0, which needs
-#: less); a real change at day 60 (warm 25 → 45 %, joking 10 → 30 %) moved humour within 21 days in 21–30 of 30
-#: runs and warmth in 6–17 of 30; the same change downward 11–28 of 30 (humour) and 9–20 of 30 (warmth)
+#: n ≤ 6, less above). At floor 0.3 that is 1.11 spreads — past ``BAND``. A floor that kept one message under
+#: ``BAND`` (0.7) froze the dial again: in the simulation (30 runs × 120 days) warmth caught 0 of 30 real changes
+#: on 3–15 messages a day. So one message's reach is held by ``INTENT_ONE_MESSAGE`` instead: a day counts as
+#: CLEARLY off its usual only when it is more than one message's worth off it, and a move needs two such days and
+#: three days read (``SHIFT_MIN_PULLS``, ``SHIFT_MIN_DAYS``). Simulated at these values, from dial 0 and from +1:
+#: a steady owner (25 % warm, 5 % annoyed; 3–6 or 5–15 messages; alternating 15/3) moved the dial at most 0.13
+#: times in 120 days from 0, and at most 0.33 from +1 (mostly back toward 0, which needs less); a real change at
+#: day 60 (warm 25 → 45 %) moved warmth within 21 days in 6–17 of 30 runs, the same change downward in 9–20
 INTENT_FULL_MSGS = 6
 #: §4VE review: the most ONE message can move a day's number, in messages (the number × the messages read): warmth
-#: 2 (a warm message read as annoyed), banter 1. A day pulls CLEARLY (``day_pulls``, and the two clear days a move
-#: needs, ``SHIFT_MIN_PULLS``) only when it is further than that from its usual — one message never makes a
-#: clear day, whatever the floor
-INTENT_ONE_MESSAGE = {"intent": 2.0, "banter": 1.0}
+#: 2 (a warm message read as annoyed). A day pulls CLEARLY (``day_pulls``, and the two clear days a move needs,
+#: ``SHIFT_MIN_PULLS``) only when it is further than that from its usual — one message never makes a clear day,
+#: whatever the floor
+INTENT_ONE_MESSAGE = {"intent": 2.0}
 #: §4VE review r2 (MINOR 1): a day reads the intent scales only when the readings COVER it — at least
 #: ``WARMTH_MIN_MSGS`` messages read for intent AND at least this share of the day's messages the service could
 #: read for intent (``talk_readable``: past its language gate, not a task's wording — review r3: a short "ok
@@ -203,10 +251,14 @@ def _intent_on(intent: Optional[bool] = None) -> bool:
         return False
 
 
+#: no day has more of anything than this (a damaged count of 10**400 made a share that cannot be a number)
+COUNT_MAX = 10 ** 6
+
+
 def _count(rec, key) -> int:
     try:
         v = rec.get(key)
-        return max(0, int(v)) if not isinstance(v, bool) and v is not None else 0
+        return min(COUNT_MAX, max(0, int(v))) if not isinstance(v, bool) and v is not None else 0
     except (TypeError, ValueError, AttributeError, OverflowError):
         return 0
 
@@ -229,8 +281,8 @@ def _words_only(rec) -> bool:
     return _count(rec, "talk_emotions") < _count(rec, "talk_read")
 
 
-def _talk(rec) -> Tuple[int, int, int, int]:
-    """(read, warm, cold, banter) of a day on the intent scales — from the emotion model's counts on a day it read
+def _talk(rec) -> Tuple[int, int, int]:
+    """(read, warm, cold) of a day on the intent scale — from the emotion model's counts on a day it read
     wholly, else from the words-only counts for EVERY message (nothing annoyed: the words carry no annoyance the
     counts read). The praise check's thanks beyond the thanks the reading saw count as warm messages read (as on
     the emotion scale — a thanks counted by both is ONE message)."""
@@ -238,8 +290,7 @@ def _talk(rec) -> Tuple[int, int, int, int]:
     extra = max(0, _count(rec, "praise") - _count(rec, "talk_thanks" + sfx))
     read = _count(rec, "talk_read")
     cold = 0 if sfx else min(read, _count(rec, "talk_cold"))
-    return (read + extra, min(read, _count(rec, "talk_warm" + sfx)) + extra, cold,
-            min(read, _count(rec, "talk_banter" + sfx)))
+    return read + extra, min(read, _count(rec, "talk_warm" + sfx)) + extra, cold
 
 
 def _talk_variant(rec) -> str:
@@ -254,25 +305,23 @@ def _talk_variant(rec) -> str:
 
 
 def day_signals(rec: Dict[str, object], *, intent: Optional[bool] = None) -> Dict[str, Optional[float]]:
-    """Each dial's number for one day record, or None when the day says nothing about it. Pure (``intent``:
-    read the §4VE scales; None = ``intent.acts("character")``). With them off, every record — with intent keys
-    or without — reads exactly as before §4VE."""
+    """The day's numbers (``SERIES``) for one day record, each None when the day says nothing about it: warmth,
+    humour, and directness's two — "faulted" and "approved" (§4VU). Pure (``intent``: read the §4VE scale; None =
+    ``intent.acts("character")``). With it off, every record — with intent keys or without — reads warmth
+    exactly as before §4VE."""
     if _intent_on(intent) and _has_intent(rec):
         out = day_signals(rec, intent=False)
-        read, warm, cold, banter = _talk(rec)
-        # −1 to 1 by construction (warm and cold are each at most the messages read)
+        read, warm, cold = _talk(rec)
+        # −1 to 1 by construction (warm and cold are each at most the messages read). Humour and directness
+        # read what they read on any day (§4VU: humour its own work again, not the share of joking messages)
         out["warmth"] = (warm - cold) / read if read >= WARMTH_MIN_MSGS else None
-        # the banter share — "how its own work went" is not read on these days (decision 6), and a thin day has
-        # no number (never the work's: its scale is named for the banter)
-        talk = _count(rec, "talk_read")
-        out["humour"] = banter / talk if talk >= WARMTH_MIN_MSGS else None
         return out
 
     def n(key) -> int:
         try:
             v = rec.get(key)
-            return max(0, int(v)) if not isinstance(v, bool) else 0
-        except (TypeError, ValueError, AttributeError):
+            return min(COUNT_MAX, max(0, int(v))) if not isinstance(v, bool) else 0
+        except (TypeError, ValueError, AttributeError, OverflowError):       # inf: stopped the daily rule (r4)
             return 0
     own = rec.get("own") if isinstance(rec.get("own"), dict) else {}
     shades = rec.get("shades") if isinstance(rec.get("shades"), dict) else {}
@@ -280,8 +329,8 @@ def day_signals(rec: Dict[str, object], *, intent: Optional[bool] = None) -> Dic
     def m(d, key) -> int:
         try:
             v = d.get(key)
-            return max(0, int(v)) if not isinstance(v, bool) else 0
-        except (TypeError, ValueError):
+            return min(COUNT_MAX, max(0, int(v))) if not isinstance(v, bool) else 0
+        except (TypeError, ValueError, OverflowError):
             return 0
     # §4UH-warmth (operator 2026-11-12, "separate them"): warmth reads HOW THE OWNER TALKS TO IT, directness how
     # its answers were JUDGED — no signal in both (thumbs fed both until then, and a good day of thumbs moved
@@ -300,14 +349,63 @@ def day_signals(rec: Dict[str, object], *, intent: Optional[bool] = None) -> Dic
     work = m(own, "clean_turns") + m(own, "trouble")
     ease = ((m(own, "clean_turns") + m(shades, "relieved") + m(shades, "proud") - 2 * m(own, "trouble")) / work
             if work >= WORK_MIN_TURNS else None)
-    judged = n("thumbs_up") + n("thumbs_down") + n("corrections")
-    sure = (n("thumbs_up") - 2 * (n("thumbs_down") + n("corrections"))) / judged if judged else None
-    return {"warmth": warm, "humour": ease, "directness": sure}
+    # §4VU: over the day's ANSWERS, so a day nothing was judged on reads 0 and not "no signal" — and two
+    # numbers, so less of one kind of judgment is never read as more of the other
+    over_f, over_a = _answers(rec, "faulted"), _answers(rec, "approved")
+    # … each a share of at least ``DIRECT_MIN_ANSWERS`` answers: ``_answers`` gives no fewer once one was judged
+    faulted = (_count(rec, "thumbs_down") + _count(rec, "corrections")) / over_f if over_f else None
+    approved = _count(rec, "thumbs_up") / over_a if over_a else None
+    return {"warmth": warm, "humour": ease, "faulted": faulted, "approved": approved}
 
 
-#: §4VE: the first part of the intent scales' names (``signal_scales``), the key of their ``SPREAD_FLOOR``
+#: §4VE: the first part of the intent scale's name (``signal_scales``), the key of its ``SPREAD_FLOOR``
 SCALE_INTENT = "intent"
-SCALE_BANTER = "banter"
+#: §4VU: the name of directness's scale — a share of the day's answers (``_answers``)
+SCALE_SHARE = "share"
+
+
+def _judged(rec) -> int:
+    """§4VU: how many answers the owner judged that day — thumbs up, thumbs down and corrections. Pure."""
+    return _count(rec, "thumbs_up") + _count(rec, "thumbs_down") + _count(rec, "corrections")
+
+
+def _answers(rec, kind: str = "") -> int:
+    """§4VU: how many answers a day's directness number counts for (``_day_weight``) — 0 when the day says nothing
+    about it. The larger of the owner's messages the emotion model read (``msgs_rated``) and the turns that did
+    something (``own``: clean turns and trouble), and never fewer than what was judged (a thumb or a correction
+    is on an answer); a day on which something was judged counts as at least ``DIRECT_MIN_ANSWERS`` (a correction
+    on a two-message day is still a correction).
+
+    ``kind`` ("faulted" / "approved"): for THAT number — "judged" then means judged that way only. Review r4
+    (MAJOR): counted by the day's judgments of either kind, a two-answer day with a thumbs up was a day of no
+    faults while one with nothing judged was no day at all; an owner of short days who stopped giving thumbs
+    then lost every zero-fault day from the usual, and the same few corrections read as more than usual (0 → −1
+    in 9 of 60 runs, none in the control). Review r5: reading a short day ONLY when its kind was judged left an
+    owner of one or two answers a day with a usual made of nothing but judged days, and no correction was ever
+    more than usual. So every day with an answer is read, by each number on its own account: a short day with
+    nothing of the kind counts as what it is — one or two answers without it. Pure."""
+    try:
+        own = rec.get("own") if isinstance(rec.get("own"), dict) else {}
+    except AttributeError:
+        own = {}
+    counted = max(_count(rec, "msgs_rated"), _count(own, "clean_turns") + _count(own, "trouble"))
+    if kind == "faulted":
+        judged = _count(rec, "thumbs_down") + _count(rec, "corrections")
+    elif kind == "approved":
+        judged = _count(rec, "thumbs_up")
+    else:
+        judged = _judged(rec)
+    return max(counted, judged, DIRECT_MIN_ANSWERS) if judged else counted
+
+
+def _answered(rec) -> bool:
+    """§4VU: did the agent answer anything that day — one message read, one turn, or one judgment is enough
+    (the days the silent way back counts, ``_propose_directness``)."""
+    try:
+        own = rec.get("own") if isinstance(rec.get("own"), dict) else {}
+    except AttributeError:
+        return False
+    return bool(_count(rec, "msgs_rated") or _count(own, "clean_turns") or _count(own, "trouble") or _judged(rec))
 
 
 def signal_words(dial: str, scales) -> str:
@@ -315,7 +413,7 @@ def signal_words(dial: str, scales) -> str:
     every day was read on an intent scale, the older words when none was, both when the days were mixed."""
     new = INTENT_SIGNAL_WORDS.get(dial)
     names = [str(x or "") for x in scales]
-    on = [x.split("/")[0] in (SCALE_INTENT, SCALE_BANTER) for x in names]
+    on = [x.split("/")[0] == SCALE_INTENT for x in names]
     if not new or not any(on):
         return SIGNAL_WORDS[dial]
     if all(on):
@@ -325,25 +423,27 @@ def signal_words(dial: str, scales) -> str:
 
 def signal_scales(rec: Dict[str, object], *, intent: Optional[bool] = None) -> Dict[str, str]:
     """Which scale each dial's number is on for this day: warmth is "emotions" when the emotion model read a
-    message that day (§4UH-warmth), else "counts"; humour and directness have one scale (""). §4VE, with the
-    intent scales on (``intent``; None = ``intent.acts("character")``): a day the intent model read a message of
-    is warmth "intent/<variant>" and humour "banter/<variant>" (``_talk_variant``: "intent/1/emotions",
-    "banter/1/words", …) — read at READING time, so a day recorded before the switch was turned on reads the new
-    scales once it is on (its counts were written anyway) and the old ones again if it is turned off. Pure."""
+    message that day (§4UH-warmth), else "counts"; humour has one scale (""), and directness one for both its numbers
+    ("share": of the day's answers, §4VU). §4VE, with the intent scale on
+    (``intent``; None = ``intent.acts("character")``): a day the intent model read a message of is warmth
+    "intent/<variant>" (``_talk_variant``: "intent/1/emotions", "intent/1/words", …) — read at READING time, so
+    a day recorded before the switch was turned on reads the new scale once it is on (its counts were written
+    anyway) and the old one again if it is turned off. Pure."""
+    direct = SCALE_SHARE
     if _intent_on(intent) and _has_intent(rec):
-        var = _talk_variant(rec)
-        return {"warmth": f"{SCALE_INTENT}/{var}", "humour": f"{SCALE_BANTER}/{var}", "directness": ""}
+        return {"warmth": f"{SCALE_INTENT}/{_talk_variant(rec)}", "humour": "", "directness": direct}
     try:
         v = rec.get("msgs_rated")
         rated = int(v) > 0 if isinstance(v, int) and not isinstance(v, bool) else False
     except (TypeError, ValueError, AttributeError):
         rated = False
-    return {"warmth": "emotions" if rated else "counts", "humour": "", "directness": ""}
+    return {"warmth": "emotions" if rated else "counts", "humour": "", "directness": direct}
 
 
 def day_shifts(days: List[Dict[str, object]], *, intent: Optional[bool] = None) -> Dict[str, Dict[str, float]]:
-    """§4UP: {date: {dial: shift}} — each day's distance from its norm in spreads (``_readings``), clamped to
-    ±``SHIFT_CLAMP``, for every day and dial that has a number and a norm (0.0 included: an ordinary day is
+    """§4UP: {date: {number: shift}} — each day's distance from its norm in spreads (``_readings``), clamped to
+    ±``SHIFT_CLAMP``, for every day and number (``SERIES``: "warmth", "humour", "faulted", "approved") that has
+    a value and a norm (0.0 included: an ordinary day is
     evidence too — it is what keeps a steady signal from moving a dial). What the daily rule reads."""
     out: Dict[str, Dict[str, float]] = {}
     for date, dial, _v, _mean, _pull, z in _readings(days, intent=intent):
@@ -351,8 +451,18 @@ def day_shifts(days: List[Dict[str, object]], *, intent: Optional[bool] = None) 
     return out
 
 
+def day_usuals(days: List[Dict[str, object]], *, intent: Optional[bool] = None) -> Dict[str, Dict[str, float]]:
+    """§4VU: {date: {number: its usual that day}} — the mean of the number over the days before it that it was
+    compared with (``_readings``), for every day and number that has a value and a norm."""
+    out: Dict[str, Dict[str, float]] = {}
+    for date, name, _v, mean, _pull, _z in _readings(days, intent=intent):
+        out.setdefault(date, {})[name] = mean
+    return out
+
+
 def day_pulls(days: List[Dict[str, object]], *, intent: Optional[bool] = None) -> Dict[str, Dict[str, int]]:
-    """{date: {dial: +1 | -1}} — for each day (in date order), which way it pulls each dial: its number
+    """{date: {number: +1 | -1}} — for each day (in date order), whether each of its numbers (``SERIES``) is
+    clearly above (+1) or below (−1) its usual: the number
     against the mean of the same number over the ``BASE_DAYS`` before it, when at least ``BASE_MIN`` of them
     carry one and the day is more than ``BAND`` standard deviations off. A day with no pull is not listed."""
     out: Dict[str, Dict[str, int]] = {}
@@ -362,11 +472,13 @@ def day_pulls(days: List[Dict[str, object]], *, intent: Optional[bool] = None) -
     return out
 
 
-def _day_weight(rec: Dict[str, object], dial: str, *, intent: Optional[bool] = None) -> float:
+def _day_weight(rec: Dict[str, object], name: str, *, intent: Optional[bool] = None) -> float:
     """§4US: how much of its shift a day carries for ``dial`` — humour in proportion to the day's turns that
-    did something, up to ``WORK_FULL_TURNS`` (full); every other dial in full. §4VE: on the intent scales
-    (``signal_scales``) warmth and humour in proportion to the messages read, up to ``INTENT_FULL_MSGS``. Pure,
-    never raises."""
+    did something, up to ``WORK_FULL_TURNS`` (full); ``name`` is the dial's or the number's. §4VE: on the intent scale (``signal_scales``) warmth in
+    proportion to the messages read, up to ``INTENT_FULL_MSGS``; on its other scales in full. §4VU: directness
+    in proportion to the day's answers (``_answers``), up to ``DIRECT_FULL_ANSWERS``. ``name`` (not only a dial): a dial, or one of
+    directness's two numbers (``SERIES``) — its own answers then. Pure, never raises."""
+    dial = SERIES.get(name, name)
     try:
         scale = signal_scales(rec, intent=intent).get(dial, "")
     except Exception:  # noqa: BLE001
@@ -374,23 +486,27 @@ def _day_weight(rec: Dict[str, object], dial: str, *, intent: Optional[bool] = N
     base = str(scale or "").split("/")[0]
     if base == SCALE_INTENT:
         return max(0.0, min(1.0, _talk(rec)[0] / float(INTENT_FULL_MSGS)))
-    if base == SCALE_BANTER:
-        return max(0.0, min(1.0, _count(rec, "talk_read") / float(INTENT_FULL_MSGS)))
+    if dial == "directness":
+        try:
+            return max(0.0, min(1.0, _answers(rec, name if name in DIRECT_WAYS else "") / float(DIRECT_FULL_ANSWERS)))
+        except Exception:  # noqa: BLE001
+            return 1.0
     if dial != "humour":
         return 1.0
     try:
         own = rec.get("own") if isinstance(rec.get("own"), dict) else {}
-        work = sum(max(0, int(own.get(k) or 0)) for k in ("clean_turns", "trouble")
+        work = sum(min(COUNT_MAX, max(0, int(own.get(k) or 0))) for k in ("clean_turns", "trouble")
                    if not isinstance(own.get(k), bool))
-    except (TypeError, ValueError, AttributeError):
+    except (TypeError, ValueError, AttributeError, OverflowError):
         return 1.0
     return max(0.0, min(1.0, work / float(WORK_FULL_TURNS)))
 
 
 def _readings(days: List[Dict[str, object]], *, intent: Optional[bool] = None):
-    """(date, dial, the day's number, its norm's mean, pull ±1 or 0, shift in spreads) for every day and dial that
-    has a number and a norm (``BASE_MIN`` days on its own scale among the ``BASE_DAYS`` before it) —
-    ``day_shifts``, ``day_pulls`` and the log line. §4UP: the spread is at least the dial's ``SPREAD_FLOOR``."""
+    """(date, number's name, its value that day, its norm's mean, pull ±1 or 0, shift in spreads) for every day
+    and number (``SERIES``) that
+    has a value and a norm (``BASE_MIN`` days on its own scale among the ``BASE_DAYS`` before it) —
+    ``day_shifts``, ``day_pulls`` and the log line. §4UP: the spread is at least the number's ``SPREAD_FLOOR``."""
     import statistics
     ordered = _by_date(days)
     on = _intent_on(intent)                  # §4VE: one reading of the switch for the whole pass
@@ -400,43 +516,75 @@ def _readings(days: List[Dict[str, object]], *, intent: Optional[bool] = None):
     sig = [day_signals(d, **kw) for d in ordered]
     scale = [signal_scales(d, **kw) for d in ordered]
     for i, d in enumerate(ordered):
-        for dial in DIALS:
-            v = sig[i][dial]
+        for name, dial in SERIES.items():
+            v = sig[i].get(name)
             # §4UH-warmth review (MAJOR): a day is judged only against days read on the SAME scale — the
             # emotion counts and the older thanks/tone counts are different numbers (an old day with nothing on
             # it was None, so the old norm held only days that had something, and every ordinary new day read
             # "clearly worse": warmth went −1 → −2 in a week in the review's simulation)
-            prev = [x[dial] for k, x in enumerate(sig[max(0, i - BASE_DAYS):i], start=max(0, i - BASE_DAYS))
-                    if x[dial] is not None and scale[k][dial] == scale[i][dial]]
+            prev = [x[name] for k, x in enumerate(sig[max(0, i - BASE_DAYS):i], start=max(0, i - BASE_DAYS))
+                    if x.get(name) is not None and scale[k][dial] == scale[i][dial]]
             if v is None or len(prev) < BASE_MIN:
                 continue
             mean = statistics.fmean(prev)
-            floor = SPREAD_FLOOR[dial]
+            floor = SPREAD_FLOOR[name]
             floor = floor.get(str(scale[i][dial]).split("/")[0], 0.5) if isinstance(floor, dict) else floor
-            z = (v - mean) / max(statistics.pstdev(prev), floor) * _day_weight(d, dial, **kw)
+            z = (v - mean) / max(statistics.pstdev(prev), floor) * _day_weight(d, name, **kw)
             clear = abs(z) > BAND
             base = str(scale[i][dial]).split("/")[0]
             if clear and base in INTENT_ONE_MESSAGE:
                 # §4VE review: a day is CLEARLY off its usual only when more than one message's worth off it
-                msgs = _talk(d)[0] if base == SCALE_INTENT else _count(d, "talk_read")
+                msgs = _talk(d)[0]
                 clear = round(abs(v - mean) * msgs, 6) > INTENT_ONE_MESSAGE[base]       # 6 places: 0.2 × 5 is 1.0000…02
-            yield str(d.get("date")), dial, v, mean, (1 if z > 0 else -1) if clear else 0, z
+            yield str(d.get("date")), name, v, mean, (1 if z > 0 else -1) if clear else 0, z
 
 
 def pull_line(days: List[Dict[str, object]], date: str, *, intent: Optional[bool] = None) -> str:
     """One log line for a closed day, in plain words: how each dial's day score compares with its usual (the
     mean of the days before it, on its own scale) and which way that pulls the dial, e.g.
     "2026-11-13 vs usual: warmth higher (3.0 vs 1.2), pulls up · humour about usual (0.8 vs 0.7) · directness no
-    signal today". A dial moves only when the days since its last change sit clearly off their usual together,
-    two of them at least clearly (``propose``). Never raises."""
+    signal today". Directness has two scores (§4VU), e.g. "directness: corrected or thumbed down higher (30% of
+    answers vs 10%), pulls down; thumbed up about usual (0% of answers vs 0%)" — a score LOWER than usual pulls nothing by itself (it
+    only lets a dial that score had moved come back, ``_propose_directness``). A dial moves only when the days
+    since its last change sit clearly off their usual together, two of them at least clearly (``propose``) —
+    or, for directness, by the quiet way back to 0 (three weeks with no more of the kind of judgment that moved
+    it than before the step).
+    Never raises."""
     try:
         on = _intent_on(intent)
         kw = {} if on == _intent_on(None) else {"intent": on}        # as in ``_readings``
-        got = {dial: (v, mean, pull) for d, dial, v, mean, pull, _z in _readings(days, intent=on) if d == date}
+        got = {name: (v, mean, pull) for d, name, v, mean, pull, _z in _readings(days, intent=on) if d == date}
         day = next((d for d in _by_date(days) if str(d.get("date")) == date), None)
         sig = day_signals(day, **kw) if day else {}
         parts = []
         for dial in DIALS:
+            names = [n for n, d in SERIES.items() if d == dial]
+            if len(names) > 1:
+                bits = []
+                for name in names:
+                    words = DIRECT_WORDS[name]
+                    if name in got:
+                        v, mean, pull = got[name]
+                        span = f"({v:.0%} of answers vs {mean:.0%})"          # shares: 1 of 16 is "0.1"
+                        if pull > 0:
+                            bits.append(f"{words} higher {span}, "
+                                        f"pulls {'up' if DIRECT_WAYS[name] > 0 else 'down'}")
+                        elif pull < 0:
+                            bits.append(f"{words} lower {span}")
+                        else:
+                            bits.append(f"{words} about usual {span}")
+                    elif sig.get(name) is not None:
+                        bits.append(f"{words} {sig[name]:.0%} of answers, not enough days yet to compare "
+                                    f"(needs {BASE_MIN})")
+                if not bits:
+                    parts.append(f"{dial} no signal today")
+                    continue
+                parts.append(f"{dial}: " + "; ".join(bits))
+                # the smallest: said when ANY number shown counted for less
+                w = min([_day_weight(day or {}, n, **kw) for n in names if n in got] or [1.0])
+                if w < 1.0:
+                    parts[-1] += f" (a thin day: counts {w:.1f})"
+                continue
             if dial in got:
                 v, mean, pull = got[dial]
                 if pull:
@@ -473,7 +621,10 @@ KIND_REPLAY = "replay"
 #: start under this one. BUMP IT whenever ``propose``, ``day_signals`` or a constant they read changes what moves
 #: a dial: the live character is then replayed at the next idle window, and ``mirror`` never shows a move or a
 #: reason the rule that runs would not have made.
-RULE_VERSION = 2
+#: 2 = §4UP's shift rule with §4UH-warmth's separate signals (and, from §4VE, the intent scales);
+#: 3 = §4VU: humour reads its own work on every day (its banter scale is gone), directness reads every day that
+#: had answers, as two shares of them.
+RULE_VERSION = 3
 
 _LOCK = threading.RLock()
 _MEMO: dict = {}
@@ -1035,6 +1186,196 @@ def _by_date(days: List[Dict[str, object]]) -> List[Dict[str, object]]:
     return [seen[k] for k in sorted(seen)]
 
 
+def _standing(rows: List[dict], dial: str) -> Tuple[int, Dict[int, float]]:
+    """§4VU: what of the dial's position is the OWNER's and what the daily rule's, read off the log in order —
+    (where the owner's word stands, {position the rule stepped out to: the usual that step was measured against}).
+
+    The owner's word is a setting, a move taken back, or the character's start (or reset); ``START`` when the log
+    has none. It stands until the daily rule itself moves the dial closer to 0 than that (or across 0): from then
+    on the owner's word reaches only as far as the rule left the dial, and a later step out again is the rule's.
+    (Review r5: an owner's −1 of months ago, which the rule had since carried to +1 and back, still passed for
+    the owner's.) Review r4 (MAJOR): asked only whether the LAST row was a move, a dial the owner had set to −1
+    and the rule carried to −2 was worn back past the owner's −1 to 0."""
+    at = clamp(START.get(dial, 0))
+    usual: Dict[int, float] = {}
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        kind = r.get("kind")
+        if kind == KIND_START:
+            got = r.get("dials") if isinstance(r.get("dials"), dict) else START
+            at, usual = clamp(got.get(dial, START.get(dial, 0))), {}
+        elif r.get("dial") != dial:
+            continue
+        elif kind in (KIND_OWNER, KIND_VETO):
+            at, usual = clamp(r.get("to")), {}
+        elif kind == KIND_MOVE:
+            was, to = clamp(r.get("from")), clamp(r.get("to"))
+            if to * at <= 0:
+                at = 0
+            elif abs(to) < abs(at):
+                at = to
+            if abs(to) > abs(was):                           # a step out: what it was measured against
+                try:
+                    u = 0.0 if isinstance(r.get("usual"), bool) else float(r.get("usual") or 0.0)
+                except (TypeError, ValueError, OverflowError):
+                    u = 0.0
+                usual[to] = u if u == u and 0.0 <= u <= 1.0 else 0.0
+    return at, usual
+
+
+def _clocks(rows: List[dict], dial: str, since: str, stamp: str = "") -> Dict[str, str]:
+    """§4VU: {number: the day after which its evidence starts}. Both start at the dial's last change (``since``)
+    — except that a step the daily rule read from ONE number uses up that number's evidence only: the other
+    number's evidence goes on from where it stood (the step's row keeps it, ``clock``). Review r6 (MAJOR): on one
+    shared clock, thumbs that stopped brought the dial +1 → 0 and thereby handed the FAULTS a fresh window of
+    three or four days, in which an ordinary cluster of corrections — never enough over a fortnight — carried it
+    on to −1. ``stamp``: the dial's own change stamp when the state has one (the row must be the change it
+    names)."""
+    out = {n: since for n in DIRECT_WAYS}
+    for r in reversed(rows or []):
+        if not isinstance(r, dict):
+            continue
+        if is_reset_row(r):
+            break
+        if r.get("dial") != dial or r.get("kind") not in (KIND_MOVE, KIND_OWNER, KIND_VETO, KIND_UNPIN):
+            continue
+        by, kept = r.get("by"), r.get("clock")
+        if (r.get("kind") == KIND_MOVE and isinstance(by, str) and by in DIRECT_WAYS and isinstance(kept, dict)
+                and (not stamp or _real_date(r.get("through")) == stamp)):
+            for n in DIRECT_WAYS:
+                if n != by:
+                    was = _real_date(kept.get(n))
+                    out[n] = was if (not since or was <= since) else since
+        break
+    return out
+
+
+def _rule_made(rows: List[dict], dial: str, at: int) -> bool:
+    """§4VU: is the dial, at position ``at``, further from 0 than the owner's word stands on that side
+    (``_standing``) — is the step it would lose one the DAILY RULE made?"""
+    left = _standing(rows, dial)[0]
+    return abs(at) > (abs(left) if left * at > 0 else 0)
+
+
+def _propose_directness(ordered: List[Dict[str, object]], state: Dict[str, object], rows: List[dict],
+                        pulls: Dict[str, Dict[str, int]], shifts: Dict[str, Dict[str, float]],
+                        usuals: Optional[Dict[str, Dict[str, float]]] = None, through: str = ""
+                        ) -> Optional[Dict[str, object]]:
+    """§4VU: the move directness's two numbers ask for, or None — pure. Over the last ``EVIDENCE_DAYS`` recorded
+    days after the dial's last change, each number's shifts are summed and divided by √(days read), as for the
+    other dials, and each has its own clear days.
+
+    * MORE answers faulted than usual moves it one step toward diplomatic; MORE approved than usual one step
+      toward blunt — at ``SHIFT_IN`` when the step is toward 0, ``SHIFT_OUT`` away from it, with
+      ``SHIFT_MIN_PULLS`` days clearly above the usual. Each is counted less whatever the OTHER rose by: more
+      of both at once is an owner who judges more, and cancels as far as the two rise alike.
+    * Otherwise a dial off 0 that the daily rule took there (``_rule_made``: it is further from 0 than the
+      owner's word stands) steps BACK toward 0 when the kind that holds it there (faults below 0, approval
+      above) has fallen below its own usual (``SHIFT_IN``, ``SHIFT_MIN_PULLS`` days clearly below), or
+      when over the last ``DIRECT_FADE_DAYS`` days with an answer since the dial changed that kind was, on
+      average, no more frequent than the usual the step had been measured against (``usuals``: each day's
+      usual, {date: {number: mean}}; a step out writes the one of its first day read into its row as
+      ``usual``). With no usual on record: when those days hold not one judgment of that kind.
+
+    Fewer faults never moves a dial above 0 and less approval never below it: neither is a judgment. Each
+    number's evidence runs from its own clock (``_clocks``); a move says which number it was read from (``by``),
+    where the other's evidence still starts (``clock``) and the day it was made for (``through``)."""
+    dial = "directness"
+    since = _real_date((state.get("changed") or {}).get(dial)) or _last_change(rows, dial)
+    after = [d for d in ordered if not (since and str(d.get("date") or "") <= since)]
+    read: Dict[str, List[float]] = {n: [] for n in DIRECT_WAYS}
+    more: Dict[str, List[str]] = {n: [] for n in DIRECT_WAYS}
+    less: Dict[str, List[str]] = {n: [] for n in DIRECT_WAYS}
+    first: Dict[str, str] = {}                               # the first day each number was read in the window
+    clocks = _clocks(rows, dial, since, _real_date((state.get("changed") or {}).get(dial)))
+    for name in DIRECT_WAYS:
+        mine = [d for d in ordered if not (clocks[name] and str(d.get("date") or "") <= clocks[name])]
+        for d in mine[-EVIDENCE_DAYS:]:
+            date = str(d.get("date") or "")
+            day = shifts.get(date) or {}
+            if name in day:
+                try:
+                    z = float(day[name])
+                except (TypeError, ValueError):
+                    z = float("nan")
+                if z == z:                                   # NaN is no reading
+                    read[name].append(max(-SHIFT_CLAMP, min(SHIFT_CLAMP, z)))
+                    first.setdefault(name, date)
+            own = int((pulls.get(date) or {}).get(name, 0))
+            if own > 0:
+                more[name].append(date)
+            elif own < 0:
+                less[name].append(date)
+    total = {n: (sum(z) / math.sqrt(len(z)) if len(z) >= SHIFT_MIN_DAYS else None) for n, z in read.items()}
+    old = clamp(state["dials"].get(dial, 0))
+
+    def over(name: str) -> Optional[float]:
+        """How far this number sits ABOVE its usual, less whatever the other one rose by: more of both kinds at
+        once is an owner who judges more, not a judgment either way. (The other one FALLING adds nothing.)"""
+        if total[name] is None:
+            return None
+        other = next(n for n in DIRECT_WAYS if n != name)
+        return total[name] - max(0.0, total[other] or 0.0)
+
+    def asks(name: str) -> bool:
+        need = SHIFT_IN if old * DIRECT_WAYS[name] < 0 else SHIFT_OUT
+        return over(name) is not None and over(name) >= need and len(more[name]) >= SHIFT_MIN_PULLS
+
+    asking = [n for n in DIRECT_WAYS if asks(n)]             # at most one: each is taken off the other
+    before = None                                            # the usual a step out was measured against
+    if asking:
+        name = asking[0]
+        step, shift, n = DIRECT_WAYS[name], over(name), len(read[name])
+        why = (f"{n} days read: more of its answers {DIRECT_WORDS[name]} than its usual ({shift:.1f} of a day's "
+               f"spread; {len(more[name])} days clearly more, {len(less[name])} clearly fewer)")
+        try:
+            before = float(((usuals or {}).get(first.get(name, "")) or {}).get(name))
+        except (TypeError, ValueError):
+            before = None
+    elif old:
+        name = "faulted" if old < 0 else "approved"          # the kind that holds it off 0
+        step = 1 if old < 0 else -1
+        held = [d for d in after if _answered(d)][-DIRECT_FADE_DAYS:]
+        made = _rule_made(rows, dial, old)                   # the owner's word bounds EVERY way back by its own kind
+        if made and total[name] is not None and total[name] <= -SHIFT_IN and len(less[name]) >= SHIFT_MIN_PULLS:
+            shift, n = total[name], len(read[name])
+            why = (f"{n} days read: fewer of its answers {DIRECT_WORDS[name]} than its usual ({abs(shift):.1f} of "
+                   f"a day's spread; {len(less[name])} days clearly fewer, {len(more[name])} clearly more) — what "
+                   "holds it there is fading")
+        elif made and len(held) >= DIRECT_FADE_DAYS:
+            was = _standing(rows, dial)[1].get(old, 0.0)
+            got = [v for v in ((day_signals(d) or {}).get(name) for d in held) if v is not None]
+            now = sum(got) / len(got) if got else 0.0
+            if now > was + 1e-6:
+                return None
+            shift, n = 0.0, len(held)
+            if now <= 0.0:
+                why = (f"none of its answers was {DIRECT_WORDS[name]} in the last {n} days with answers — what "
+                       "moved it there is gone")
+            else:
+                why = (f"over the last {n} days with answers {now:.0%} of its answers were {DIRECT_WORDS[name]}, no "
+                       f"more than before it moved there ({was:.0%}) — what moved it there is gone")
+        else:
+            return None
+    else:
+        return None
+    new = clamp(old + step)
+    if new == old:
+        return None
+    if shift:                                                # the quiet way back read no day against its usual
+        why += f", in {SIGNAL_WORDS[dial]}"
+    other = next(x for x in DIRECT_WAYS if x != name)
+    out = {"dial": dial, "from": old, "to": new, "why": why,
+           "days_up": list(more["approved"]), "days_down": list(more["faulted"]),
+           "shift": round(step * abs(shift), 2) + 0.0, "days_read": n,
+           # the number this step was read from, and where the OTHER number's evidence still starts (``_clocks``)
+           "by": name, "clock": {other: clocks[other]}, "through": through}
+    if before is not None and before == before and abs(new) > abs(old):
+        out["usual"] = round(max(0.0, min(1.0, before)), 6)
+    return out
+
+
 def propose(days: List[Dict[str, object]], state: Dict[str, object], rows: List[dict],
             through: str) -> List[Dict[str, object]]:
     """The moves the day records up to ``through`` (inclusive) ask for — pure. For each dial that is not
@@ -1042,7 +1383,9 @@ def propose(days: List[Dict[str, object]], state: Dict[str, object], rows: List[
     shifts (``day_shifts``) summed and divided by the square root of how many there are; when that reaches
     ``SHIFT_IN`` (toward 0) or ``SHIFT_OUT`` (away from 0) with at least ``SHIFT_MIN_DAYS`` days read, the dial
     moves ONE step that way, never past ±``LIMIT`` (§4UP; it was a lead of days, which a steady signal at its
-    ceiling won). ``days_up`` / ``days_down`` name the days that pulled clearly (``day_pulls``), for the story. Only the day records count (§4UH-noself, 2026-11-14: the daily self-look's votes are removed
+    ceiling won). ``days_up`` / ``days_down`` name the days that pulled clearly (``day_pulls``), for the story.
+    Directness has its own rule on its two numbers (``_propose_directness``, §4VU: it also reads, from the log
+    ``rows``, what of the position is the owner's). Otherwise only the day records count (§4UH-noself, 2026-11-14: the daily self-look's votes are removed
     — the main model rated every character it was shown as about (+1, +1, +1), so the look carried nothing)."""
     out = []
     ordered = [d for d in _by_date(days) if str(d.get("date")) <= through]
@@ -1051,6 +1394,11 @@ def propose(days: List[Dict[str, object]], state: Dict[str, object], rows: List[
     usable = ordered[-EVIDENCE_DAYS:]
     for dial in DIALS:
         if dial in state.get("pins", []):
+            continue
+        if dial == "directness":
+            mv = _propose_directness(ordered, state, rows, pulls, shifts, day_usuals(ordered), through)
+            if mv:
+                out.append(mv)
             continue
         # the state's own stamp first (a mood day, written with the dials); the log for a file older than it
         since = _real_date((state.get("changed") or {}).get(dial)) or _last_change(rows, dial)
@@ -1358,7 +1706,7 @@ def _change_line(r: dict) -> str:
         by = {KIND_MOVE: "moved by itself", KIND_OWNER: "set by the owner", KIND_VETO: "taken back by the owner"}[kind]
         try:
             span = f"{int(r.get('from')):+d} → {int(r.get('to')):+d}"
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             span = "?"
         return f"{day}: {d} {span}, {by}" + (f" — {r.get('why')}" if kind == KIND_MOVE and r.get("why") else "")
     if kind in (KIND_PIN, KIND_UNPIN):
@@ -1412,11 +1760,12 @@ def view(home) -> str:
            else "Nothing is pinned.",
            "Each dial moves by itself, one step at a time, when the days since it last moved (two weeks at most) "
            "sit clearly away from my own usual, taken together and by how far, with at least two days clearly "
-           "that way: warmth from how you talk to me, humour from "
-           + ("how often you joke with me (from how my own work goes on a day too few of your messages could be "
-              "read for that)" if _intent_on()
-              else "how my own work goes")
-           + ", directness from how my answers are judged. "
+           "that way: warmth from how you talk to me, humour from how my own work goes, directness from how my "
+           "answers are judged (toward diplomatic when more of a day's answers than usual are corrected or "
+           "thumbed down, toward blunt when more are thumbed up; back toward the middle when that kind of "
+           "judgment falls off again, or when three weeks pass with no more of it than before the step). A dial "
+           "you set yourself still moves when the days read clearly different from usual, unless you pin it; "
+           "directness comes back from where you set it only on more of the opposite judgment. "
            "Your commands set, hold or take back a dial whenever you want, and \"character reset\" starts the "
            "whole character again from where it began."]
     try:

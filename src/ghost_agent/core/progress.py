@@ -454,6 +454,40 @@ def _without_model_notices(result: str) -> str:
     return result
 
 
+#: the tools whose result is a LIST of search results ("### 1. Title", a snippet, "[Source: …]")
+_SEARCH_LIST_TOOLS = frozenset({"web_search", "darkweb_search"})
+_RESULT_TITLE_RE = re.compile(r"^### \d+\. (.+)$", re.MULTILINE)
+#: where a search result's page texts start (tools/search.WEB_READ_HEAD): a page's own "### 1." is no result
+_PAGES_SECTION = "READ FROM PAGES ("
+_DIGEST_TITLES = 4
+_DIGEST_TITLE_CHARS = 70
+_DIGEST_NOTE_CHARS = 160
+#: more than the digest can be (a note, four titles, the fixed words): it is bounded by its parts, never cut
+_DIGEST_ROOM = 800
+
+
+def _search_digest(result: str) -> str:
+    """§4VS-8: a search result as the narrator should read it — the tool's note above the list when it has
+    one (a low-relevance warning), how many results, and their first titles. The narrator sees only the
+    start of a result, which for a search is the FIRST result's snippet: it was narrated as the finding
+    (request 0d15982e, "what is the latest PostgreSQL version": "I searched … and found information about
+    its open-source licensing"). "" when the text is not a result list. Each title is redacted WHOLE and
+    then cut (a cut token escapes the patterns). The digest adds no negative word of its own: a "not" here
+    would let any "found nothing" line through `reject_reason`."""
+    cut = re.search(r"(?m)^" + re.escape(_PAGES_SECTION), result)          # the section's own line, not a snippet quoting it
+    listing, pages = (result[:cut.start()], result[cut.start():]) if cut else (result, "")
+    found = list(_RESULT_TITLE_RE.finditer(listing))
+    if not found:
+        return ""
+    note = " ".join(listing[:found[0].start()].split())
+    titles = [_clip(_redact(" ".join(m.group(1).split())), _DIGEST_TITLE_CHARS) for m in found[:_DIGEST_TITLES]]
+    opened = len(re.findall(r"(?m)^URL: ", pages))
+    return ((f"The tool's note: {_clip(_redact(note), _DIGEST_NOTE_CHARS)} " if note else "")
+            + f"{len(found)} search result(s) listed. Their titles: " + "; ".join(titles)
+            + (f". The tool also opened {opened} of the pages and returned their text" if opened else "")
+            + ". (Titles only: what was found to read. The answer is in the pages.)")
+
+
 def shown_calls(calls: List[Dict[str, Any]]) -> List[Dict[str, str]]:
     """What the narrator is shown of each call — the ONE reader of a call for the prompt and for the line's
     checks (a negative or a non-Latin word must come from here): ``{"tool", "args", "result"}``, redacted
@@ -467,9 +501,16 @@ def shown_calls(calls: List[Dict[str, Any]]) -> List[Dict[str, str]]:
             args = _redact(str(args or "")[:2000])
         # r1: cut BEFORE redacting (a 300k result took ~80 ms on the event loop), with room for the patterns
         # §4VR: a notice for the main model is taken out BEFORE the cut — it is not what the step showed
-        res = _redact(_without_model_notices(str(c.get("result") or "")[: RESULT_CHARS * 8])[: RESULT_CHARS * 4])
+        raw = str(c.get("result") or "")
+        # the key is `tool` or `tool.action` (`tool_key`): a stray action argument is still the same tool
+        digest = (_search_digest(raw[:20000])
+                  if str(c.get("tool") or "").split(".", 1)[0] in _SEARCH_LIST_TOOLS else "")
+        if digest:                      # §4VS-8: the list as a list, not its first snippet (redacted in the digest)
+            res, room = digest, _DIGEST_ROOM
+        else:
+            res, room = _redact(_without_model_notices(raw[: RESULT_CHARS * 8])[: RESULT_CHARS * 4]), RESULT_CHARS
         out.append({"tool": str(c.get("tool") or ""), "args": _clip(args, ARG_CHARS),
-                    "result": _unfence(_clip(res, RESULT_CHARS))})
+                    "result": _unfence(_clip(res, room))})
     return out
 
 

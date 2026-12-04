@@ -902,8 +902,12 @@ class MemoryBus:
                     update.get("value", ""),
                 )
                 # a refusal is RETURNED, not raised (read-degraded store)
+                # §4VS-5: "Unchanged: …" is the store saying it wrote NOTHING (an age the birth date
+                # already gives) — not an error, and not "ok" either
                 results["profile"] = (f"error: {_msg}" if isinstance(_msg, str)
-                                      and _msg.lower().startswith("error") else "ok")
+                                      and _msg.lower().startswith("error")
+                                      else f"unchanged: {_msg}" if isinstance(_msg, str)
+                                      and _msg.startswith("Unchanged:") else "ok")
             except Exception as e:
                 results["profile"] = f"error: {e}"
 
@@ -926,4 +930,9 @@ class MemoryBus:
             logger.warning(
                 "publish_fact partial write (%s): %s — other targets "
                 "landed; no rollback", event_type, _errs)
+            # §4VS-5: a write a store refused was not made, so the same publish again is not a
+            # repeat of one: it gets the refusal again, not "dedup" (which the tool read as success)
+            self._publish_lru.pop(sig, None)
+        elif str(results.get("profile") or "").startswith("unchanged:"):
+            self._publish_lru.pop(sig, None)            # nothing was written either: said again when asked again
         return results

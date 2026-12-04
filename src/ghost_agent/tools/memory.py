@@ -4363,6 +4363,10 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
             "profile_update": {"category": _cat_c, "key": _key_c, "value": value},
         })
         _fails = _bus_write_failures(_report)
+        _pleg0 = str((_report or {}).get("profile") or "") if isinstance(_report, dict) else ""
+        if _pleg0.startswith("error: Error: CONFLICT"):
+            # §4VS-5: the store REFUSED (an age against the stored birth date) — nothing failed
+            return ToolOutcome.rejected(_pleg0[len("error: Error: "):], reason_code="profile_age_conflict")
         if _fails:
             _canon = _bus_canonical_failed(_report, "update_profile")
             _mk = ToolOutcome.failed if _canon else ToolOutcome.partial
@@ -4370,6 +4374,9 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
             return _mk((f"{_head}: Profile update had failures — "
                     f"{'; '.join(_fails)}. Retrieval may not reflect the change."),
                     reason_code="profile_write_partial")
+        _pleg = _report.get("profile") if isinstance(_report, dict) else None
+        if isinstance(_pleg, str) and _pleg.startswith("unchanged: "):
+            return f"NOT WRITTEN — nothing to change. {_pleg[len('unchanged: Unchanged: '):]}"   # §4VS-5
         _lag = await sync_owner_mirrors(_cat_c, _key_c, getattr(memory_bus, "profile", None),
                                         getattr(memory_bus, "graph", None), getattr(memory_bus, "vector", None))
         if _lag:
@@ -4380,8 +4387,12 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
     # --- LEGACY DIRECT PATH ---
     if not profile_memory: return "Error: Profile memory not loaded."
     msg = await asyncio.to_thread(profile_memory.update, category, key, value)
+    if isinstance(msg, str) and msg.startswith("Error: CONFLICT"):
+        return ToolOutcome.rejected(msg[len("Error: "):], reason_code="profile_age_conflict")   # §4VS-5
     if isinstance(msg, str) and msg.lower().startswith("error"):
         return ToolOutcome.failed(msg, reason_code="profile_write_refused")
+    if isinstance(msg, str) and msg.startswith("Unchanged:"):
+        return f"NOT WRITTEN — nothing to change. {msg[len('Unchanged: '):]}"                 # §4VS-5
 
     # the mirrors follow the profile (§4KZ)
     partial_failures = await sync_owner_mirrors(category, key, profile_memory, graph_memory, memory_system)

@@ -55,7 +55,8 @@ def test_handle_chat_delegates_the_streaming_branch():
     """The streaming branch is no longer inline: handle_chat builds StreamState
     and returns the method call, and the streamer body lives in the method."""
     hc = inspect.getsource(GhostAgent.handle_chat) + inspect.getsource(GhostAgent._run_internal_turn)
-    assert "return self._stream_final_generation(ss)" in hc
+    # §4VV: built under a guard that hands a failed build back to handle_chat's finally
+    assert "_final_stream = self._stream_final_generation(ss)" in hc and "return _final_stream" in hc
     assert "async def stream_wrapper" not in hc          # moved out
     assert "async def stream_wrapper" in inspect.getsource(
         GhostAgent._stream_final_generation)

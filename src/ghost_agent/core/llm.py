@@ -617,6 +617,17 @@ class NodeCircuitBreaker:
             pretty_log("Node Recovered",
                        f"{node_url} circuit CLOSED (was {prev})", icon=Icons.OK)
 
+    def record_ping_ok(self, node_url: str):
+        """§4VS-4: a heartbeat was answered. It does NOT vouch for the node
+        (see `_on_node_success`): the failure count and the state stay as they
+        are. It only says WHEN the node last answered at all, so a reading
+        taken hours after two failed pings can say the node has answered
+        since, in place of "then 2 failed call(s)" for a day and a half."""
+        import time
+        state = self._states.get(node_url)
+        if state is not None:                 # a node with no real traffic keeps having no entry
+            state["last_ping_ok_at"] = time.time()
+
     def record_failure(self, node_url: str):
         """Record a failed request — potentially trip the breaker."""
         import time
@@ -798,7 +809,11 @@ def shares_head_tools(payload, ref) -> bool:
     tools first, so such a call reuses the whole tool block (~22k of the 28k
     head) from a restored head even when its system text differs (the owner
     on Slack: a public profile; live slack-de reused 27.7k from it, slack-be
-    re-processed 28.9k without it)."""
+    re-processed 28.9k without it). §4VX: that reuse needs llama to resume
+    inside the head; on a sliding-window model (Inkling 2 Mini, n_swa 1024)
+    the head file's checkpoints sit past the parting point and the call is
+    read from token 0 (slack-ce: 34k, 171 s) — the owner's public reply gets
+    its own head (`agent._public_head_before`) when that file exists."""
     try:
         tools = payload.get("tools") or []
         return bool(tools) and _h(json.dumps(tools, sort_keys=True)) == ref[3]
@@ -1034,6 +1049,17 @@ def note_outside_call(llm, state: str, label: str = "") -> None:
 
 def outside_slot_dirty(llm) -> bool:
     return getattr(llm, "_outside_slot_dirty", False) is True
+
+
+#: §4VY review r1: set while `_outside_head_before_background` runs the request
+#: hook for a BACKGROUND call — the hook's outside branch then restores only the
+#: head (a background task can carry the key of the request that spawned it, and
+#: must not pull that conversation's multi-GB file back in for itself)
+_BACKGROUND_DISPATCH: ContextVar[bool] = ContextVar("ghost_background_dispatch", default=False)
+
+
+def background_dispatch() -> bool:
+    return _BACKGROUND_DISPATCH.get() is True
 
 
 def slot_moved_on(llm) -> bool:
@@ -2435,6 +2461,8 @@ class LLMClient:
         url = node.get("url") or ""
         if task_label not in ("keepalive", "warmup"):
             self.circuit_breaker.record_success(url)
+        elif url:
+            self.circuit_breaker.record_ping_ok(url)            # §4VS-4: when it last answered, nothing more
         # Learned from every real call regardless of label — the sampling
         # floors in `NodeThroughput.observe` already reject a 1-token ping.
         # The concurrency is what makes the sample comparable across regimes.
@@ -3941,7 +3969,11 @@ class LLMClient:
         if getattr(self, "_outside_call_live", False) is True:
             raise BackgroundDeferred(f"background call deferred: {task_label or 'unlabelled'} "
                                      "(an outside call is on the main slot)")
-        await self._before_main_dispatch(payload)
+        _tok = _BACKGROUND_DISPATCH.set(True)          # §4VY review r1
+        try:
+            await self._before_main_dispatch(payload)
+        finally:
+            _BACKGROUND_DISPATCH.reset(_tok)
         if int(getattr(self, "foreground_requests", 0) or 0) > 0:
             raise BackgroundDeferred(f"background call deferred: {task_label or 'unlabelled'} "
                                      "(a request started)")

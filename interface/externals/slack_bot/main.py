@@ -1316,25 +1316,46 @@ async def upload_file_to_agent(file_info: dict, uploader: str | None = None,
 # Live status: tail the agent's pretty stream while a request runs
 # ---------------------------------------------------------------------------
 
-def scan_log_line(line: str, rid8: str, armed: bool):
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+#: `┌─ AB abc12345  request started …` / `└─ AB  request finished …`
+_FRAME_TAG_RE = re.compile(r"\s*[┌└]─\s+(\S+)(?:\s+(\S+))?")
+_MIRROR_RID_RE = re.compile(r"\[(\S{1,8}) [^\]]*\] request finished")
+
+
+def scan_log_line(line: str, rid8: str, armed):
     """Pure per-line scanner for the tailer (testable without the loop).
 
+    ``armed`` is False, or our BEGIN frame's tag (True when it had none).
     Returns ``(armed, event)`` where event is None, ``("status", emoji,
     text)`` or ``("end",)``. The pretty stream prints the FULL request id
     only on its BEGIN frame (afterwards just a 2-char tag), so we arm on
     our BEGIN and attribute emoji lines to our request until the END frame
-    — sound because agent turns are globally serialized: exactly one
-    foreground request is inside a BEGIN/END window at a time."""
+    — agent turns are serialized, but a streamed turn's END frame comes
+    when its answer has finished streaming, which may be after the next
+    turn's BEGIN (§4VV): an END frame with another tag is not ours."""
     if not armed:
         if rid8 in line and "request started" in line:
-            return True, None
+            # §4VV: remember OUR frame's 2-char tag — armed is that tag (truthy)
+            m = _FRAME_TAG_RE.match(_ANSI_RE.sub("", line))
+            return (m.group(1) if m and m.group(2) == rid8 else True), None
         return False, None
     if "request finished" in line:
+        # §4VV: a streamed turn's frame now closes when its answer has finished
+        # streaming — after a later turn may have opened. Another request's
+        # END frame (a different tag) does not end ours.
+        clean = _ANSI_RE.sub("", line)
+        m = _FRAME_TAG_RE.match(clean)
+        if isinstance(armed, str) and m and m.group(1) != armed:
+            return armed, None
+        # the durable mirror form `… [rid8 +Ns] request finished — …` names its request
+        mm = _MIRROR_RID_RE.search(clean)
+        if mm and mm.group(1) != rid8:
+            return armed, None
         return False, ("end",)
     for emoji, status_text in EMOJI_MAP.items():
         if emoji in line:
-            return True, ("status", emoji, status_text)
-    return True, None
+            return armed, ("status", emoji, status_text)
+    return armed, None
 
 
 async def tail_logs(request_id: str, say, thread_ts: str | None = None):
@@ -1653,6 +1674,77 @@ async def notify_inflight_interrupted() -> int:
 # Event handlers — every entry point passes the owner gate FIRST
 # ---------------------------------------------------------------------------
 
+# ── §4VS-6: a thread reply that forgot the mention ──────────────────────────
+# Live 2026-11-28: a member mentioned the bot ("here?"), got an answer, then
+# posted the real request with a picture in the SAME thread without a mention.
+# Nothing reads an unmentioned channel message, so nothing happened, and they
+# asked "any news?" four and a half hours later. The bot does not start
+# reading unmentioned messages (who may trigger it stays: a mention); it says
+# ONCE per thread and person that the message was not read.
+# Needs the Slack app's `message.channels` event subscription: without it the
+# event never arrives and this is silent (the first hint logs at INFO).
+_ANSWERED_THREADS: "OrderedDict[str, dict]" = OrderedDict()   # "channel:thread_ts" → {user id: [answered at, hinted?]}
+_ANSWERED_THREADS_MAX = 500
+#: a hint is for the reply that follows the bot's answer, not for a thread picked up days later
+THREAD_HINT_WINDOW_S = 24 * 3600.0
+THREAD_HINT_TEXT = ("I only read messages that @mention me, so I did not read this one. "
+                    "Mention me in this thread and I will pick it up.")
+
+
+def note_answered_thread(channel, thread_ts, user) -> None:
+    """Remember that ``user`` got the bot working in this channel thread (a new mention renews it)."""
+    if not (channel and thread_ts and user) or not _is_open_surface(channel):
+        return
+    key = f"{channel}:{thread_ts}"
+    row = _ANSWERED_THREADS.pop(key, None) or {}
+    row[str(user)] = [time.time(), False]
+    _ANSWERED_THREADS[key] = row
+    while len(_ANSWERED_THREADS) > _ANSWERED_THREADS_MAX:
+        _ANSWERED_THREADS.popitem(last=False)
+
+
+def thread_hint_due(event: dict) -> bool:
+    """True once per thread and person: a human's unmentioned reply in a
+    channel thread where the bot answered THAT person within the last
+    ``THREAD_HINT_WINDOW_S``. Marks the hint as given (`thread_hint_failed`
+    takes the mark back when the post fails). A message that mentions ANYONE
+    (the bot under any spelling of its id, or a colleague it is addressed
+    to), a bot, an edit, a stranger, another person in the thread, a
+    top-level message, maintenance: never."""
+    if not isinstance(event, dict) or event.get("bot_id"):
+        return False
+    if event.get("subtype") not in (None, "thread_broadcast", "file_share"):
+        return False
+    channel, thread_ts, user = event.get("channel"), event.get("thread_ts"), event.get("user")
+    if not (channel and thread_ts and user) or not _is_open_surface(channel):
+        return False
+    if thread_ts == event.get("ts"):
+        return False                                   # the thread's own first message
+    row = _ANSWERED_THREADS.get(f"{channel}:{thread_ts}")
+    mark = row.get(str(user)) if row else None
+    if not mark or mark[1] or time.time() - mark[0] > THREAD_HINT_WINDOW_S:
+        return False
+    text = str(event.get("text") or "")
+    if any(tok in text for tok in ("<@", "&lt;@", "<!", "&lt;!")):
+        return False        # a mention: the mention handler has it, or it is for someone else (@here, a user group)
+    # the same gate a mention passes (a file upload is a normal human message here)
+    if not is_authorized_message({**event, "subtype": None}, OWNER_ID, OPEN_CHANNEL):
+        return False
+    if maintenance_text():
+        return False
+    mark[1] = True
+    return True
+
+
+def thread_hint_failed(event: dict) -> None:
+    """The hint could not be posted: it is owed again."""
+    try:
+        mark = _ANSWERED_THREADS[f"{event.get('channel')}:{event.get('thread_ts')}"][str(event.get("user"))]
+        mark[1] = False
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @app.event("app_mention")
 async def handle_mention(event, say, body=None):
     # 1:1 IMs are the MESSAGE handler's surface: Slack fires BOTH events
@@ -1704,6 +1796,9 @@ async def handle_mention(event, say, body=None):
                            # §4KY: a reply in a channel or a group DM is read
                            # by other people
                            surface=reply_surface_header(event.get("channel")))
+    # §4VS-6: armed once the turn is over, so the hint follows an answer; a bare "@Ghost" (no turn) arms
+    # nothing. (A thread armed by an EARLIER answer still hints at once on an unmentioned reply.)
+    note_answered_thread(event.get("channel"), thread_ts, event.get("user"))
 
 
 @app.event("message")
@@ -1712,6 +1807,14 @@ async def handle_direct_message(event, say, body=None):
     # (edits / deletes / joins). DELIBERATELY owner-only in BOTH modes —
     # open-channel is a channel grant, not a workspace-wide one.
     if event.get("channel_type") != "im":
+        if thread_hint_due(event):                     # §4VS-6: said once; the message is NOT sent to the agent
+            try:
+                await say(text=THREAD_HINT_TEXT, thread_ts=event.get("thread_ts"))
+                logger.info("thread reply without a mention channel=%s thread_ts=%s user=%s — hint posted",
+                            event.get("channel"), event.get("thread_ts"), event.get("user"))
+            except Exception as exc:  # noqa: BLE001 — a hint never breaks the handler
+                thread_hint_failed(event)
+                logger.warning("thread hint failed: %s", exc)
         return
     if not is_owner_message(event, OWNER_ID):
         _log_unauthorized("DM", event)

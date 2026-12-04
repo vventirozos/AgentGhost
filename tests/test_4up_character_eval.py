@@ -216,25 +216,35 @@ def _replay(days, dials=None):
 
 
 def _thumb_days(n, bad_every=0, bad_from=0):
-    """Every day 2 thumbs up; every ``bad_every``-th day (from day ``bad_from``) also a thumbs-down."""
-    return _dated([_day("d", thumbs_up=2, thumbs_down=1 if bad_every and i >= bad_from and i % bad_every == 0 else 0)
+    """Every day 6 answers (a full day, §4VU: ``DIRECT_FULL_ANSWERS``), all thumbed up: approved 6/6, faulted
+    0; every ``bad_every``-th day (from day ``bad_from``) 4 up and a thumbs-down instead: approved 4/6, faulted
+    1/6."""
+    def bad(i):
+        return bool(bad_every and i >= bad_from and i % bad_every == 0)
+    return _dated([_day("d", msgs_rated=6, thumbs_up=4 if bad(i) else 6, thumbs_down=1 if bad(i) else 0)
                    for i in range(n)])
 
 
 def test_a_steady_signal_at_its_ceiling_moves_no_dial():
-    """The evaluation's ratchet: a thumbs-down one day in four, every other day all up. An all-up day sits 0.58 of
-    a spread above that norm, a bad day 1.73 below — so counting DAYS (the old rule: 3 a step back, 4 away) read
-    three pulls up for each one down, on a signal that never changed; the size of the shifts sums to 0."""
+    """The evaluation's ratchet: a thumbs-down one day in four, every other day all up. On §4VU's two numbers the
+    usual day has no answer faulted (0, a little UNDER a usual of 1/24) and the rare day one in six (far over it);
+    the answers approved mirror that (1.0 a little over a usual of 11/12, the rare day 2/3). Counting DAYS (the
+    old rule: 3 a step back, 4 away) read three days on one side for each one on the other, on a signal that never
+    changed; the SIZE of the shifts sums to about 0, and nothing moves."""
     days = _thumb_days(120, bad_every=4)
     assert _replay(days) == []
-    pulls = C.day_pulls(days)
-    last14 = [pulls.get(d["date"], {}).get("directness", 0) for d in C._by_date(days)[-14:]]
-    assert last14.count(1) - last14.count(-1) >= 4                     # the old lead of days: a step away from 0
+    shifts = C.day_shifts(days)
+    for name in ("faulted", "approved"):
+        last12 = [shifts[d["date"]][name] for d in C._by_date(days)[-12:]]           # three whole rounds
+        side = [1 if z > 0 else -1 if z < 0 else 0 for z in last12]
+        assert abs(side.count(1) - side.count(-1)) >= 4, name          # the old lead of days: a step away from 0
+        assert abs(sum(last12)) / 12 ** 0.5 < 0.5 * C.SHIFT_IN, name   # … and by size, nothing
 
 
 def test_a_real_change_moves_the_dial_and_the_story_names_its_size():
-    """All up for six weeks, then a thumbs-down every other day: directness steps down."""
-    days = _thumb_days(42) + _thumb_days(10, bad_every=2)
+    """All up for six weeks, then a thumbs-down every other day: directness steps down (§4VU: on the answers
+    faulted — one in six on those days — at the sixth such day)."""
+    days = _thumb_days(42) + _thumb_days(12, bad_every=2)
     days = _dated(days)
     moves = _replay(days)
     assert moves and moves[0][1:] == ("directness", -1)
@@ -245,21 +255,35 @@ def test_a_real_change_moves_the_dial_and_the_story_names_its_size():
 
 
 def test_a_norm_of_identical_days_has_the_dials_floor_for_a_spread():
-    days = _dated([_day("d", thumbs_up=2)] * 6 + [_day("d", thumbs_up=1, thumbs_down=1)])
-    z = C.day_shifts(days)[days[-1]["date"]]["directness"]
-    assert z == -C.SHIFT_CLAMP                                # (−1 − 1) / 0.4 = −5, clamped
-    days = _dated([_day("d", thumbs_up=2)] * 6 + [_day("d", thumbs_up=3, thumbs_down=0)])
-    assert C.day_shifts(days)[days[-1]["date"]]["directness"] == 0.0     # the same best day is an ordinary day
-    assert set(C.SPREAD_FLOOR) == set(C.DIALS) and all(
+    # §4VU: full days (6 answers), all thumbed up: approved 1.0 and faulted 0.0 each — norms with no spread but
+    # their floors
+    fault, up = C.SPREAD_FLOOR["faulted"], C.SPREAD_FLOOR["approved"]
+    best = _day("d", msgs_rated=6, thumbs_up=6)
+    days = _dated([best] * 6 + [_day("d", msgs_rated=6, thumbs_up=3, thumbs_down=3)])
+    z = C.day_shifts(days)[days[-1]["date"]]
+    assert z["approved"] == max(-C.SHIFT_CLAMP, (0.5 - 1) / up)       # half of them approved: far under, clamped
+    assert z["faulted"] == min(C.SHIFT_CLAMP, 0.5 / fault)            # half of them faulted: far over, clamped
+    days = _dated([best] * 6 + [_day("d", msgs_rated=9, thumbs_up=9, thumbs_down=0)])
+    z = C.day_shifts(days)[days[-1]["date"]]
+    assert (z["approved"], z["faulted"]) == (0.0, 0.0)                # the same best day is an ordinary day
+    days = _dated([best] * 6 + [_day("d", msgs_rated=6, thumbs_up=5)])
+    # one thumb fewer: (5/6 − 1) of the FLOOR (a spread of 0 would have made it endless)
+    assert C.day_shifts(days)[days[-1]["date"]]["approved"] == pytest.approx(-(1 / 6) / up)
+    days = _dated([best] * 6 + [_day("d", msgs_rated=6, thumbs_up=6, corrections=1)])
+    # one answer in six corrected (each number over the counted answers and its OWN kind: the six thumbs do not
+    # make a seventh answer for the faults), against a usual of none
+    assert C.day_shifts(days)[days[-1]["date"]]["faulted"] == pytest.approx((1 / 6) / fault)
+    assert set(C.SPREAD_FLOOR) == set(C.SERIES) and set(C.SERIES.values()) == set(C.DIALS) and all(
         (min(v.values()) if isinstance(v, dict) else v) > 0 for v in C.SPREAD_FLOOR.values())
 
 
 def _after_change(seq, dial_at=1, pre=25):
     """Review r1's scenario: ``pre`` all-up days, the dial changed on the last of them, then ``seq`` (u = all
     up, d = one thumbs-down, m = 2 up and 1 down). The first move of directness, or None."""
-    recs = [_day("d", thumbs_up=2)] * pre + [
-        _day("d", thumbs_up=2) if k == "u" else _day("d", thumbs_down=1) if k == "d" else
-        _day("d", thumbs_up=2, thumbs_down=1) for k in seq]
+    # three answers a day, counted (§4VU: a day with thumbs and NO answer counted says nothing about faults)
+    recs = [_day("d", msgs_rated=3, thumbs_up=2)] * pre + [
+        _day("d", msgs_rated=3, thumbs_up=2) if k == "u" else _day("d", msgs_rated=3, thumbs_down=1) if k == "d" else
+        _day("d", msgs_rated=3, thumbs_up=2, thumbs_down=1) for k in seq]
     days = _dated(recs)
     st = {"dials": {"warmth": 0, "humour": 0, "directness": dial_at}, "pins": [],
           "changed": {"directness": days[pre - 1]["date"]}}
@@ -289,11 +313,12 @@ def test_a_move_needs_two_days_that_pull_clearly(monkeypatch):
     so not pulling) add up past the bar — still no move with one clear day; with two, it moves."""
     days = _dated([_day("d")] * 3)
     st = {"dials": {"warmth": 0, "humour": 0, "directness": 1}, "pins": [], "changed": {}}
-    monkeypatch.setattr(C, "day_shifts", lambda ds: {d["date"]: {"directness": z} for d, z in
-                                                     zip(C._by_date(ds), (-2.5, -0.45, -0.45))})
-    monkeypatch.setattr(C, "day_pulls", lambda ds: {C._by_date(ds)[0]["date"]: {"directness": -1}})
-    assert C.propose(days, st, [], days[-1]["date"]) == []                   # (−3.4)/√3 = −1.96, one clear day
-    monkeypatch.setattr(C, "day_pulls", lambda ds: {d["date"]: {"directness": -1} for d in C._by_date(ds)[:2]})
+    # §4VU: what moves directness down is MORE answers faulted than usual — the shifts are of that number
+    monkeypatch.setattr(C, "day_shifts", lambda ds: {d["date"]: {"faulted": z} for d, z in
+                                                     zip(C._by_date(ds), (2.5, 0.45, 0.45))})
+    monkeypatch.setattr(C, "day_pulls", lambda ds: {C._by_date(ds)[0]["date"]: {"faulted": 1}})
+    assert C.propose(days, st, [], days[-1]["date"]) == []                   # 3.4/√3 = 1.96, one clear day
+    monkeypatch.setattr(C, "day_pulls", lambda ds: {d["date"]: {"faulted": 1} for d in C._by_date(ds)[:2]})
     assert [(m["from"], m["to"]) for m in C.propose(days, st, [], days[-1]["date"])] == [(1, 0)]
 
 

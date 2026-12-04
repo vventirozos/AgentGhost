@@ -52,10 +52,23 @@ _REAL_DAY_PULLS = C.day_pulls
 _REAL_DAY_SHIFTS = C.day_shifts
 
 
+def _as_numbers(pulls):
+    """§4VU: a stated pull, as the numbers the rule reads. Directness has two (more answers approved moves it
+    up, more faulted moves it down): a stated +1 is a day with clearly MORE approved, a stated −1 one with
+    clearly MORE faulted. The other dials have one number each, named as the dial."""
+    out = {}
+    for dial, way in pulls.items():
+        if dial == "directness":
+            out["approved" if way > 0 else "faulted"] = 1
+        else:
+            out[dial] = way
+    return out
+
+
 def _stated_pulls(days):
     """Day records written by `_days` state their pulls; anything else goes to the real rule."""
     if any(isinstance(d, dict) and "pulls" in d for d in days or []):
-        return {str(d["date"]): dict(d["pulls"]) for d in C._by_date(days) if d.get("pulls")}
+        return {str(d["date"]): _as_numbers(d["pulls"]) for d in C._by_date(days) if d.get("pulls")}
     return _REAL_DAY_PULLS(days)
 
 
@@ -63,7 +76,7 @@ def _stated_shifts(days):
     """§4UP: the same stated pulls, read as shifts of one spread each (±1.0) — a run of n such days reads √n, so
     3 days reach ``SHIFT_IN`` (1.73 ≥ 1.5) and 4 reach ``SHIFT_OUT`` (2.0), the old leads of 3 and 4."""
     if any(isinstance(d, dict) and "pulls" in d for d in days or []):
-        return {str(d["date"]): {k: float(v) for k, v in d["pulls"].items()} for d in C._by_date(days)
+        return {str(d["date"]): {k: float(v) for k, v in _as_numbers(d["pulls"]).items()} for d in C._by_date(days)
                 if d.get("pulls")}
     return _REAL_DAY_SHIFTS(days)
 
@@ -1332,16 +1345,27 @@ def _run(*recs, start=datetime.date(2026, 10, 1)):
 
 def test_each_dial_listens_to_one_number_of_the_day():
     s = C.day_signals(_rec("d", thumbs_up=2, praise=1, tone_up=1, thumbs_down=1, clean_turns=5, trouble=1, relieved=1))
-    assert s == {"warmth": 2.0, "humour": (5 + 1 - 2) / 6, "directness": (2 - 2) / 3}
+    # §4VU: directness is two numbers over the day's ANSWERS (here the 6 turns that did something), not over what
+    # was judged: the answers faulted (thumbs down, corrections) and the answers approved (thumbs up)
+    assert s == {"warmth": 2.0, "humour": (5 + 1 - 2) / 6, "faulted": 1 / 6, "approved": 2 / 6}
     quiet = C.day_signals(_rec("d"))
-    assert quiet == {"warmth": None, "humour": None, "directness": None}      # a day that says nothing
+    assert quiet == {"warmth": None, "humour": None, "faulted": None, "approved": None}   # a day that says nothing
     assert C.day_signals(_rec("d", praise=40))["warmth"] == C.WARMTH_CAP      # one very good day is a good day
     assert C.day_signals(_rec("d", tone_down=9))["warmth"] == -C.WARMTH_CAP
     # §4UH-warmth: thumbs and corrections judge an ANSWER — directness only, never warmth
     assert C.day_signals(_rec("d", thumbs_up=40, thumbs_down=9))["warmth"] is None
     assert C.day_signals(_rec("d", clean_turns=2))["humour"] is None          # too little work to say
-    assert C.day_signals(_rec("d", tone_up=1))["directness"] is None          # tone does not judge an answer
-    assert C.day_signals(_rec("d", corrections=1)) == {"warmth": None, "humour": None, "directness": -2.0}
+    toned = C.day_signals(_rec("d", tone_up=1))
+    assert toned["faulted"] is None and toned["approved"] is None             # tone does not judge an answer
+    # §4VU: a correction on a day with fewer than DIRECT_MIN_ANSWERS answers is read as that many: 1 / 3 faulted
+    assert C.day_signals(_rec("d", corrections=1)) == {"warmth": None, "humour": None,
+                                                       "faulted": 1.0 / C.DIRECT_MIN_ANSWERS, "approved": None}
+    # … and over the answers on a day that had more: one correction among 8 turns is 1 / 8, a day of 8 turns
+    # with nothing judged is 0 on both (an ordinary day, not "no signal")
+    one = C.day_signals(_rec("d", corrections=1, clean_turns=8))
+    assert (one["faulted"], one["approved"]) == (0.125, 0.0)
+    none = C.day_signals(_rec("d", clean_turns=8))
+    assert (none["faulted"], none["approved"]) == (0.0, 0.0)
     # a day with messages the emotion model read: warmth is their warm and annoyed counts, nothing else
     assert C.day_signals(_rec("d", msgs_rated=4, msgs_warm=2, msgs_cold=1, msgs_thanks=2, praise=2))["warmth"] == 0.0
     # … plus the thanks it did not read (Greek): praise beyond the gratitude it saw
@@ -1365,7 +1389,7 @@ def test_a_day_counts_only_against_the_agents_own_norm(monkeypatch):
                 _rec("d", tone_down=1, thumbs_down=1, clean_turns=1, trouble=3),
                 _rec("d"), _rec("d", praise=1, thumbs_up=1, clean_turns=4))
     pulls = C.day_pulls(days)
-    assert pulls == {"2026-10-07": {"warmth": 1}, "2026-10-08": {"warmth": -1, "humour": -1, "directness": -1}}
+    assert pulls == {"2026-10-07": {"warmth": 1}, "2026-10-08": {"warmth": -1, "humour": -1, "faulted": 1, "approved": -1}}
     # the same good day means nothing to an agent whose days are all like it …
     always = _run(*[_rec("d", praise=3, clean_turns=4)] * 8)
     assert C.day_pulls(always) == {}

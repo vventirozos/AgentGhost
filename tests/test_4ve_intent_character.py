@@ -3,7 +3,7 @@
 * the day record gains ``intent_rated``, ``intent`` {label: n}, ``urgent`` and the ``talk_*`` counts — only on a
   day the intent model read a message of; any other record is exactly what it was;
 * the intent's own mood events (kind ``sentiment``) are not counted as the sentiment's tones;
-* with ``intent.acts("character")`` on, warmth reads its intent scale and humour its banter scale on those days;
+* with ``intent.acts("character")`` on, warmth reads its intent scale and humour its banter scale on those days until §4VU (it reads its own work again);
   off, every record reads exactly as before. A scale's name says what its number was computed from (the
   counting version, whether emotions were read) and norms never mix names.
 """
@@ -480,21 +480,29 @@ def test_switch_off_every_record_reads_as_before(monkeypatch, mode):
 
 
 def test_switch_on_reads_the_new_scales_on_days_with_readings(monkeypatch):
-    # catches: the new scales on a day without readings; a thin day given a number; work still read
+    # catches: the new scale on a day without readings; a thin day given a number; §4VU: humour reading anything
+    # but its own work on an intent day (it read the share of joking messages until then)
     monkeypatch.setenv("GHOST_INTENT", "1")
     v = f"{D.TALK_COUNT_VERSION}/emotions"
     assert C.signal_scales(TABLE[2]) == C.signal_scales(TABLE[2], intent=False)
-    assert C.signal_scales(TABLE[4]) == {"warmth": f"intent/{v}", "humour": f"banter/{v}", "directness": ""}
+    # directness: one scale, a share of the day's answers
+    assert C.signal_scales(TABLE[4]) == {"warmth": f"intent/{v}", "humour": "", "directness": "share"}
     s = C.day_signals(TABLE[4])
-    assert s["warmth"] == pytest.approx(0.2) and s["humour"] == pytest.approx(0.1)
+    # warmth (2 − 0) / 10; humour the WORK: 4 clean turns of 4 = 1.0 (1 joking message of 10 is not read)
+    assert s["warmth"] == pytest.approx(0.2) and s["humour"] == 1.0
+    assert s["humour"] == C.day_signals(TABLE[4], intent=False)["humour"]
     # review r2 (MINOR 1): 2 messages read for intent is too few to cover a day — it reads the OLD scales, under
-    # their old names (the praise count; the work's 6 clean turns), never the banter's name over the work
+    # their old names (the praise count; the work's 6 clean turns; directness over those 6 turns)
     assert C.signal_scales(TABLE[5]) == C.signal_scales(TABLE[5], intent=False) == {
-        "warmth": "counts", "humour": "", "directness": ""}
+        "warmth": "counts", "humour": "", "directness": "share"}
     assert C.day_signals(TABLE[5]) == C.day_signals(TABLE[5], intent=False)
     s6 = C.day_signals(TABLE[6])
-    assert s6["warmth"] == pytest.approx(-0.25) and s6["humour"] == 0.0          # an annoyed message counts once
-    assert s6["directness"] == C.day_signals(TABLE[6], intent=False)["directness"]
+    # an annoyed message counts once: (0 − 3) / 12; humour the work: (0 − 2 × 4) / 4 turns
+    assert s6["warmth"] == pytest.approx(-0.25) and s6["humour"] == -2.0
+    # §4VU: one thumbs-down over the 4 turns that did something — a quarter of the answers faulted, none
+    # approved — the same with the switch off
+    off6 = C.day_signals(TABLE[6], intent=False)
+    assert (s6["faulted"], s6["approved"]) == (off6["faulted"], off6["approved"]) == (0.25, 0.0)
 
 
 def test_the_counts_are_clamped_to_the_messages_read():
@@ -502,7 +510,8 @@ def test_the_counts_are_clamped_to_the_messages_read():
     # whole number taken as an intent day
     assert C.day_signals(_talk(0, read=4, warm=9, cold=0), intent=True)["warmth"] == 1.0
     assert C.day_signals(_talk(0, read=4, warm=0, cold=9), intent=True)["warmth"] == -1.0
-    assert C.day_signals(_talk(0, read=4, warm=0, cold=0, banter=9), intent=True)["humour"] == 1.0
+    # §4VU: no dial reads the joking count, damaged or not — humour is the day's work (none here: no number)
+    assert C.day_signals(_talk(0, read=4, warm=0, cold=0, banter=9), intent=True)["humour"] is None
     odd = dict(_talk(0), intent_rated="10")
     assert C.signal_scales(odd, intent=True) == C.signal_scales(odd, intent=False)
 
@@ -542,9 +551,20 @@ def _ref_intent_warmth(rec, sfx=""):
     return (warm - cold) / read if read >= C.WARMTH_MIN_MSGS else None
 
 
-def _ref_banter(rec, sfx=""):
-    read = _n(rec, "talk_read")
-    return min(read, _n(rec, "talk_banter" + sfx)) / read if read >= C.WARMTH_MIN_MSGS else None
+def _ref_share(rec):
+    """§4VU, worked out again here: directness's TWO numbers — (the answers faulted: 👎 + corrections; the
+    answers approved: 👍), each over the day's answers — the larger of the messages the emotion model read and the
+    turns that did something; at least what was judged THAT way; under 3 answers, over 3; no number only on a day
+    with no answer at all and nothing of that kind judged."""
+    own = rec.get("own") or {}
+    counted = max(_n(rec, "msgs_rated"), _n(own, "clean_turns") + _n(own, "trouble"))
+    up, bad = _n(rec, "thumbs_up"), _n(rec, "thumbs_down") + _n(rec, "corrections")
+
+    def share(n):                       # each number over the counted answers and its OWN kind (review r4)
+        if n:
+            return n / max(counted, n, 3)
+        return 0.0 if counted else None     # review r5: every day with an answer is read
+    return share(bad), share(up)
 
 
 def _ref_emotions(rec):
@@ -571,8 +591,8 @@ SCALE_REFERENCE = {
     ("warmth", "emotions"): _ref_emotions, ("warmth", "counts"): _ref_counts,
     ("warmth", "intent/emotions"): _ref_intent_warmth,
     ("warmth", "intent/words"): lambda r: _ref_intent_warmth(r, "_words"),
-    ("humour", ""): _ref_work, ("humour", "banter/emotions"): _ref_banter,
-    ("humour", "banter/words"): lambda r: _ref_banter(r, "_words"),
+    ("humour", ""): _ref_work,
+    ("directness", "share"): _ref_share,
 }
 
 
@@ -599,29 +619,47 @@ def _fuzz_records(k=600):
                        talk_warm_words=rng.randint(0, read + 1), talk_thanks_words=rng.randint(0, 2),
                        talk_banter_words=rng.randint(0, read + 1), talk_version=rng.choice([1, 2, None, "x"]))
         out.append(rec)
+    judged = random.Random(5)                      # §4VU: its own stream, so the records above stay what they were
+    for rec in out:
+        if judged.random() < 0.5:
+            rec.update(thumbs_up=judged.randint(0, 3), thumbs_down=judged.randint(0, 2),
+                       corrections=judged.randint(0, 2))
     return out
 
 
 @pytest.mark.parametrize("on", [False, True])
 def test_every_scale_name_says_how_its_number_was_computed(on):
-    # MAJOR 2. catches: a fallback that returns another scale's number under this scale's name (a thin banter day
-    # reading the work, a thin intent day the emotions), and a new scale name nobody decided how to compute
+    # MAJOR 2. catches: a fallback that returns another scale's number under this scale's name (a thin intent day
+    # reading the emotions; §4VU: humour reading anything but the work, directness counting its answers from the
+    # turns under the messages' name, or its two numbers folded into one), and a new scale name nobody decided how
+    # to compute
     seen = set()
     for rec in _fuzz_records():
         scales, sig = C.signal_scales(rec, intent=on), C.day_signals(rec, intent=on)
-        for dial in ("warmth", "humour"):
+        assert set(scales) == set(C.DIALS)
+        for dial in C.DIALS:
             name = scales[dial]
             base = name.split("/")[0]
             key = (dial, _unversioned(name))
             assert key in SCALE_REFERENCE, name
-            # MINOR 1: the intent scales exactly on a day the readings cover
-            assert (base in ("intent", "banter")) == (on and _ref_covered(rec)), (name, rec)
-            if base in ("intent", "banter"):
-                assert name == f"{base}/{_ref_variant(rec)}"
+            if dial == "warmth":
+                # MINOR 1: the intent scale exactly on a day the readings cover
+                assert (base == "intent") == (on and _ref_covered(rec)), (name, rec)
+                if base == "intent":
+                    assert name == f"{base}/{_ref_variant(rec)}"
+            elif dial == "directness":
+                # §4VU: one scale, whatever the answers were counted from
+                assert name == "share", (name, rec)
             want = SCALE_REFERENCE[key](rec)
-            assert sig[dial] == (pytest.approx(want) if want is not None else None), (dial, name, rec)
+            # the numbers the dial reads (``C.SERIES``): one named as the dial, or directness's two
+            numbers = [n for n, d in C.SERIES.items() if d == dial]
+            wants = list(want) if isinstance(want, tuple) else [want]
+            assert len(numbers) == len(wants) and set(sig) == set(C.SERIES)
+            for n, w in zip(numbers, wants):
+                assert sig[n] == (pytest.approx(w) if w is not None else None), (n, name, rec)
             seen.add(key)
-    assert seen == ({k for k in SCALE_REFERENCE if "/" not in k[1]} if not on else set(SCALE_REFERENCE))
+    intent_keys = {k for k in SCALE_REFERENCE if k[1].startswith("intent/")}
+    assert seen == (set(SCALE_REFERENCE) - intent_keys if not on else set(SCALE_REFERENCE))
 
 
 def test_a_day_without_emotions_or_on_another_count_version_starts_its_own_norm():
@@ -646,17 +684,20 @@ def test_a_day_without_emotions_or_on_another_count_version_starts_its_own_norm(
 
 
 def test_norms_never_mix_scales():
-    # catches: an intent day judged against emotion days (warmth), a banter day against work days (humour). The
-    # old days read warmth 0.8 and humour 1.0; the new days a steady 0.2 and 0.1. Mixed, every new day would read
-    # far below and pull both down
+    # catches: an intent day judged against emotion days (warmth). The old days read warmth 0.8, the new days a
+    # steady 0.2. Mixed, every new day would read far below and pull it down. §4VU: humour (the work, 1.0 on every
+    # day) and directness (0 of 5 answers faulted, 0 approved) are on ONE scale across the switch — their norm is there at
+    # once, and a banter day is no longer split off from the work days
     old = [_rec(i, msgs_rated=5, msgs_warm=4, own={"clean_turns": 5}) for i in range(21)]
-    new = [_talk(21 + i, read=10, warm=2, banter=1) for i in range(8)]
+    new = [_talk(21 + i, read=10, warm=2, banter=1, msgs_rated=5, msgs_warm=4, own={"clean_turns": 5})
+           for i in range(8)]
     days = old + new
     pulls = C.day_pulls(days, intent=True)
     assert not any(pulls.get(d["date"]) for d in new)
     shifts = C.day_shifts(days, intent=True)
-    assert not any(d["date"] in shifts for d in new[:C.BASE_MIN])
-    assert shifts[new[C.BASE_MIN]["date"]] == {"warmth": 0.0, "humour": 0.0}
+    assert all("warmth" not in shifts.get(d["date"], {}) for d in new[:C.BASE_MIN])
+    assert shifts[new[0]["date"]] == {"humour": 0.0, "faulted": 0.0, "approved": 0.0}
+    assert shifts[new[C.BASE_MIN]["date"]] == {"warmth": 0.0, "humour": 0.0, "faulted": 0.0, "approved": 0.0}
     state = {"dials": {"warmth": 0, "humour": 0, "directness": 0}, "pins": [], "changed": {}}
     old_env = _with_intent(True)
     try:
@@ -669,13 +710,16 @@ def test_norms_never_mix_scales():
 def test_no_dial_moves_on_a_new_scale_before_base_min_days(monkeypatch):
     # catches: a norm of fewer than BASE_MIN days on the new scale (a dial moved on its first intent week)
     monkeypatch.setenv("GHOST_INTENT", "1")
-    days = [_talk(i, banter=0) for i in range(C.BASE_MIN)] + [_talk(C.BASE_MIN + i, banter=6) for i in range(3)]
+    # (§4VU: on warmth's intent scale — humour's banter scale, which this was first written on, is gone.) Five
+    # days with nothing warm in 10 messages, then three with 6 warm: 0.6 against a usual of 0, 0.1 and 0.17 at the
+    # 0.3 floor = 2.0 + 1.67 + 1.43 spreads, / √3 = 2.9 — past SHIFT_OUT, each day 4 or more messages off its usual
+    days = [_talk(i, warm=0) for i in range(C.BASE_MIN)] + [_talk(C.BASE_MIN + i, warm=6) for i in range(3)]
     state = {"dials": {"warmth": 0, "humour": 0, "directness": 0}, "pins": [], "changed": {}}
     early = days[:C.BASE_MIN]
     assert C.day_shifts(early) == {}
-    assert C.propose(early + [_talk(C.BASE_MIN - 1 + 50, banter=6)], state, [], "2026-12-31") == []
+    assert C.propose(early + [_talk(C.BASE_MIN - 1 + 50, warm=6)], state, [], "2026-12-31") == []
     moved = C.propose(days, state, [], days[-1]["date"])
-    assert [m["dial"] for m in moved] == ["humour"] and moved[0]["to"] == 1
+    assert [m["dial"] for m in moved] == ["warmth"] and moved[0]["to"] == 1
 
 
 def test_the_switch_flip_rereads_recorded_days_on_the_new_scale():
@@ -683,20 +727,25 @@ def test_the_switch_flip_rereads_recorded_days_on_the_new_scale():
     # days recorded with the switch off read the old scales then, and the new ones once it is on — the norm on
     # the new scale is there at once (days 6–10 have shifts), and a dial's `changed` stamp still bounds the
     # evidence. catches: a flip that leaves the recorded days unreadable for three weeks, or reads them twice
-    days = [_talk(i, msgs_rated=6, msgs_warm=2, banter=1) for i in range(10)]
+    days = [_talk(i, msgs_rated=6, msgs_warm=2, banter=1, own={"clean_turns": 5}) for i in range(10)]
     assert {C.signal_scales(d, intent=False)["warmth"] for d in days} == {"emotions"}
     assert {C.signal_scales(d, intent=True)["warmth"] for d in days} == {f"intent/{D.TALK_COUNT_VERSION}/emotions"}
     on = C.day_shifts(days, intent=True)
     assert sorted(on) == [d["date"] for d in days[C.BASE_MIN:]]
-    assert all(set(v) >= {"warmth", "humour"} for v in on.values())
+    assert all(set(v) == set(C.SERIES) for v in on.values())             # every number a day carries has a norm
+    # §4VU: the flip changes warmth's scale only — humour and directness read the same with it on or off
+    for d in days:
+        a, b = C.signal_scales(d, intent=True), C.signal_scales(d, intent=False)
+        assert (a["humour"], a["directness"]) == (b["humour"], b["directness"]) == ("", "share")
 
 
 def test_one_message_never_makes_a_clear_day():
     # MINOR 3. catches: one message making a day CLEARLY off its usual (a pull, one of the two a move needs) —
     # against the WORST norm (identical days, no spread but the floor) at EVERY share and day size: an annoyed
     # message added to an all-warm day moves warmth by (1 + v)/(n + 1), a warm one read as annoyed by 2/n. The
-    # shift itself may reach (1/3)/0.3 = 1.11 spreads (warmth) and (1/6)/0.15 = 1.11 (banter): stated, pinned
-    worst = {"warmth": 0.0, "humour": 0.0}
+    # shift itself may reach (1/3)/0.3 = 1.11 spreads: stated, pinned. (§4VU: warmth only — humour's banter scale
+    # is gone; a dial other than warmth with a shift here fails the test with a KeyError)
+    worst = {"warmth": 0.0}
     pulled = []
     for n in range(C.WARMTH_MIN_MSGS, 31):
         for w, c in itertools.product(range(n + 1), range(3)):
@@ -717,7 +766,7 @@ def test_one_message_never_makes_a_clear_day():
                     pulled.append((n, w, c, day["talk_read"], day["talk_warm"], day["talk_cold"]))
     assert pulled == []
     assert worst["warmth"] == pytest.approx((1 / 3) / C.SPREAD_FLOOR["warmth"]["intent"])
-    assert worst["humour"] == pytest.approx((1 / 6) / C.SPREAD_FLOOR["humour"]["banter"])
+    assert set(C.INTENT_ONE_MESSAGE) == {"intent"}
 
 
 def test_two_messages_off_the_usual_make_a_clear_day():
@@ -725,14 +774,18 @@ def test_two_messages_off_the_usual_make_a_clear_day():
     norm = [_talk(i, read=4, warm=1, cold=0, banter=0) for i in range(C.BASE_DAYS)]
     jokes = _talk(C.BASE_DAYS, read=4, warm=1, cold=0, banter=2)
     warmer = _talk(C.BASE_DAYS, read=4, warm=4, cold=0, banter=0)
-    assert C.day_pulls(norm + [jokes], intent=True) == {jokes["date"]: {"humour": 1}}
-    assert C.day_pulls(norm + [warmer], intent=True) == {warmer["date"]: {"warmth": 1}}
+    colder = _talk(C.BASE_DAYS, read=4, warm=0, cold=2, banter=0)
+    assert C.day_pulls(norm + [jokes], intent=True) == {}        # §4VU: joking pulls no dial
+    assert C.day_pulls(norm + [warmer], intent=True) == {warmer["date"]: {"warmth": 1}}    # 3 messages off 0.25
+    assert C.day_pulls(norm + [colder], intent=True) == {colder["date"]: {"warmth": -1}}   # (−0.5 − 0.25) × 4 = 3
 
 
-def test_one_joke_from_an_owner_who_never_jokes_moves_nothing():
-    # catches: norm 0, spread 0 → the scale-free fallback (one joke = a huge shift); a move carried by one day
-    days = [_talk(i, banter=0) for i in range(40)]
-    days[30] = _talk(30, banter=1)
+def test_one_warm_message_from_an_owner_who_is_never_warm_moves_nothing():
+    # catches: norm 0, spread 0 → the scale-free fallback (one message = a huge shift); a move carried by one day.
+    # (§4VU: on warmth's intent scale; first written for one joke on humour's banter scale, which is gone)
+    days = [_talk(i, warm=0) for i in range(40)]
+    days[30] = _talk(30, warm=1)
+    assert C.day_shifts(days[:31], intent=True)[days[30]["date"]]["warmth"] == pytest.approx(0.1 / 0.3)
     state = {"dials": {"warmth": 0, "humour": 0, "directness": 0}, "pins": [], "changed": {}}
     old = _with_intent(True)
     try:
@@ -747,27 +800,34 @@ def test_a_thin_day_counts_in_proportion_to_its_messages():
     # catches: a 3-message day carrying as much as a full one; the warmth weight not counting the praise check's
     # thanks the reading missed (they are messages read too)
     full_n = C.INTENT_FULL_MSGS
-    assert C._day_weight(_talk(0, read=3), "humour", intent=True) == pytest.approx(3 / full_n)
     assert C._day_weight(_talk(0, read=3), "warmth", intent=True) == pytest.approx(3 / full_n)
     assert C._day_weight(_talk(0, read=3, praise=2), "warmth", intent=True) == pytest.approx(5 / full_n)
-    assert C._day_weight(_talk(0, read=3, praise=2), "humour", intent=True) == pytest.approx(3 / full_n)
-    assert C._day_weight(_talk(0, read=full_n + 5), "humour", intent=True) == 1.0
-    assert C._day_weight(_talk(0, read=3), "directness", intent=True) == 1.0
-    # the same share (a third joking) on a thin day and a full one: the thin one carries its share of messages
-    norm = [_talk(i, read=full_n, banter=0) for i in range(10)]
-    thin = C.day_shifts(norm + [_talk(10, read=3, banter=1)], intent=True)[_talk(10)["date"]]["humour"]
-    full = C.day_shifts(norm + [_talk(10, read=2 * full_n, banter=2 * full_n // 3)],
-                        intent=True)[_talk(10)["date"]]["humour"]
+    assert C._day_weight(_talk(0, read=full_n + 5), "warmth", intent=True) == 1.0
+    # §4VU: on an intent day humour counts by the day's TURNS (its own work), never by the messages read …
+    assert C._day_weight(_talk(0, read=3), "humour", intent=True) == 0.0
+    assert C._day_weight(_talk(0, read=full_n + 5, own={"clean_turns": 3}), "humour",
+                         intent=True) == pytest.approx(3 / C.WORK_FULL_TURNS)
+    # … and directness by the day's answers (the messages the emotion model read), in full from 6
+    assert C._day_weight(_talk(0, read=3, msgs_rated=3), "directness", intent=True) == pytest.approx(3 / 6)
+    assert C._day_weight(_talk(0, read=3, msgs_rated=9), "directness", intent=True) == 1.0
+    # the same share (a third warm) on a thin day and a full one: the thin one carries its share of messages
+    norm = [_talk(i, read=full_n, warm=0) for i in range(10)]
+    thin = C.day_shifts(norm + [_talk(10, read=3, warm=1)], intent=True)[_talk(10)["date"]]["warmth"]
+    full = C.day_shifts(norm + [_talk(10, read=2 * full_n, warm=2 * full_n // 3)],
+                        intent=True)[_talk(10)["date"]]["warmth"]
     assert 0 < thin == pytest.approx(full * 3 / full_n)
 
 
 def test_the_view_says_what_humour_listens_to(tmp_path, monkeypatch):
-    # catches: the view still saying only "my own work" when the joking is read (and the other way round), or
-    # claiming the joking is all it reads
-    assert "how my own work goes" in C.view(tmp_path) and "how often you joke" not in C.view(tmp_path)
-    monkeypatch.setenv("GHOST_INTENT", "1")
-    v = C.view(tmp_path)
-    assert "how often you joke with me" in v and "how my own work goes on a day" in v
+    # catches (§4VU): the view still saying humour follows the owner's joking — it reads its own work again,
+    # with the intent switch on or off — or not saying which judgments move directness which way
+    for mode in (None, "1"):
+        if mode:
+            monkeypatch.setenv("GHOST_INTENT", mode)
+        v = C.view(tmp_path)
+        assert "humour from how my own work goes" in v and "you joke" not in v and "joking" not in v
+        assert "toward diplomatic when more of a day's answers than usual are corrected or thumbed down" in v
+        assert "toward blunt when more are thumbed up" in v
 
 
 def test_a_moves_words_say_what_its_days_were_read_on(monkeypatch):
@@ -775,24 +835,29 @@ def test_a_moves_words_say_what_its_days_were_read_on(monkeypatch):
     # intent move saying it read the work
     assert C.signal_words("warmth", ["emotions", "counts"]) == C.SIGNAL_WORDS["warmth"]
     assert "confiding" not in C.SIGNAL_WORDS["warmth"]
-    assert C.signal_words("humour", ["banter/1/emotions"]) == C.INTENT_SIGNAL_WORDS["humour"]
+    # §4VU: humour and directness have one sentence each, whatever their days were read on
+    assert set(C.INTENT_SIGNAL_WORDS) == {"warmth"}
+    assert C.signal_words("humour", ["", ""]) == C.SIGNAL_WORDS["humour"] and "work" in C.SIGNAL_WORDS["humour"]
+    assert C.signal_words("warmth", ["intent/1/emotions"]) == C.INTENT_SIGNAL_WORDS["warmth"]
     mixed = C.signal_words("warmth", ["emotions", "intent/1/emotions"])
     assert C.SIGNAL_WORDS["warmth"] in mixed and C.INTENT_SIGNAL_WORDS["warmth"] in mixed
-    assert C.signal_words("directness", [""]) == C.SIGNAL_WORDS["directness"]
+    assert C.signal_words("directness", ["share", "share"]) == C.SIGNAL_WORDS["directness"]
     monkeypatch.setenv("GHOST_INTENT", "1")
-    days = [_talk(i, banter=0) for i in range(C.BASE_MIN)] + [_talk(C.BASE_MIN + i, banter=6) for i in range(3)]
+    # the move of `test_no_dial_moves_on_a_new_scale_before_base_min_days`: warmth, every day on its intent scale
+    days = [_talk(i, warm=0) for i in range(C.BASE_MIN)] + [_talk(C.BASE_MIN + i, warm=6) for i in range(3)]
     state = {"dials": {"warmth": 0, "humour": 0, "directness": 0}, "pins": [], "changed": {}}
     (mv,) = C.propose(days, state, [], days[-1]["date"])
-    assert mv["why"].endswith("in " + C.INTENT_SIGNAL_WORDS["humour"])
+    assert mv["dial"] == "warmth" and mv["why"].endswith("in " + C.INTENT_SIGNAL_WORDS["warmth"])
 
 
 def test_after_the_flip_a_dials_last_change_still_bounds_the_evidence(monkeypatch):
     # catches: re-read days from before the dial's last change counted again once the scale changes
     monkeypatch.setenv("GHOST_INTENT", "1")
-    days = [_talk(i, banter=0) for i in range(C.BASE_MIN)] + [_talk(C.BASE_MIN + i, banter=6) for i in range(4)]
+    # (§4VU: on warmth's intent scale; humour's banter scale is gone)
+    days = [_talk(i, warm=0) for i in range(C.BASE_MIN)] + [_talk(C.BASE_MIN + i, warm=6) for i in range(4)]
     fresh = {"dials": {"warmth": 0, "humour": 0, "directness": 0}, "pins": [], "changed": {}}
-    assert [m["dial"] for m in C.propose(days, fresh, [], days[-1]["date"])] == ["humour"]
-    moved_late = dict(fresh, changed={"humour": days[-3]["date"]})        # only two days after it
+    assert [m["dial"] for m in C.propose(days, fresh, [], days[-1]["date"])] == ["warmth"]
+    moved_late = dict(fresh, changed={"warmth": days[-3]["date"]})        # only two days after it
     assert C.propose(days, moved_late, [], days[-1]["date"]) == []
 
 
@@ -818,11 +883,13 @@ def test_a_day_reads_the_intent_scales_only_when_its_readings_cover_it(read, row
     # anything but the old scales under the old names
     rec = _talk(0, read=read, talk_readable=rows, msgs_rated=5, msgs_warm=2, own={"clean_turns": 5})
     old = C.signal_scales(rec, intent=False)
+    assert old == {"warmth": "emotions", "humour": "", "directness": "share"}
     if covered:
+        # §4VU: warmth alone changes its scale; humour and directness read what they read on any day
+        assert C.signal_scales(rec, intent=True) == dict(old, warmth=C.signal_scales(rec, intent=True)["warmth"])
         assert C.signal_scales(rec, intent=True)["warmth"].startswith("intent/")
-        assert C.signal_scales(rec, intent=True)["humour"].startswith("banter/")
     else:
-        assert C.signal_scales(rec, intent=True) == old == {"warmth": "emotions", "humour": "", "directness": ""}
+        assert C.signal_scales(rec, intent=True) == old
         assert C.day_signals(rec, intent=True) == C.day_signals(rec, intent=False)
 
 
@@ -864,8 +931,8 @@ def test_two_days_with_the_same_scale_name_are_computed_the_same_way(tmp_path, p
     rec = {**_count(tmp_path / "a", *rows), "date": DAY.isoformat(), "praise": 1}
     bare = {**_count(tmp_path / "b", *_strip_emotions(rows)), "date": DAY.isoformat(), "praise": 1}
     scales, sig = C.signal_scales(rec, intent=True), C.day_signals(rec, intent=True)
-    assert {scales["warmth"].split("/")[-1], scales["humour"].split("/")[-1]} == \
-        {"emotions" if all(pattern) else "words"}
+    # §4VU: warmth's is the one scale named for it (humour reads its own work, under one name)
+    assert scales["warmth"].split("/")[-1] == ("emotions" if all(pattern) else "words") and scales["humour"] == ""
     if not all(pattern):
         assert scales == C.signal_scales(bare, intent=True)
         assert (sig["warmth"], sig["humour"]) == (C.day_signals(bare, intent=True)["warmth"],
@@ -911,21 +978,22 @@ def test_the_cover_counts_the_messages_the_service_could_read(tmp_path, rows, ne
     # unread or refused messages instead of the ones read (2 read is never enough, whatever else the day held)
     rec = {**_count(tmp_path, *rows), "date": DAY.isoformat(), "own": {"clean_turns": 5}}
     scales = C.signal_scales(rec, intent=True)
-    assert scales["humour"].startswith("banter/") is new and scales["warmth"].startswith("intent/") is new
+    assert scales["warmth"].startswith("intent/") is new and scales["humour"] == ""      # §4VU: warmth's scale only
     if not new:
         assert scales == C.signal_scales(rec, intent=False)
 
 
 @pytest.mark.parametrize("emotions", [None, 0])
 @pytest.mark.parametrize("read", [3, 4])
-def test_humour_has_a_number_from_three_messages_on_either_count(read, emotions):
-    # review r3 (2). catches: the banter scale's floor of WARMTH_MIN_MSGS messages moved (on the emotion counts
-    # or on the words-only counts): a 3-message day is the owner's usual and must have its number
-    rec = _talk(0, read=read, banter=2, emotions=emotions, talk_banter_words=1)
-    name = C.signal_scales(rec, intent=True)["humour"]
+def test_warmth_has_a_number_from_three_messages_on_either_count(read, emotions):
+    # review r3 (2). catches: the intent scale's floor of WARMTH_MIN_MSGS messages moved (on the emotion counts
+    # or on the words-only counts): a 3-message day is the owner's usual and must have its number. (§4VU: first
+    # written for humour's banter scale, which is gone — the joking counts give humour no number)
+    rec = _talk(0, read=read, warm=2, banter=2, emotions=emotions, talk_warm_words=1, talk_banter_words=1)
+    name = C.signal_scales(rec, intent=True)["warmth"]
     assert name.endswith("/emotions" if emotions is None else "/words")
-    assert C.day_signals(rec, intent=True)["humour"] == pytest.approx((2 if emotions is None else 1) / read)
-    assert C.day_signals(rec, intent=True)["warmth"] is not None
+    assert C.day_signals(rec, intent=True)["warmth"] == pytest.approx((2 if emotions is None else 1) / read)
+    assert C.day_signals(rec, intent=True)["humour"] is None
 
 
 @pytest.mark.parametrize("emotions", [None, {"neutral": 0.9}, {"amusement": 0.9}])

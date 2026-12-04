@@ -241,10 +241,25 @@ def _rec(**kw):
 def test_no_signal_feeds_both_warmth_and_directness():
     for key in ("thumbs_up", "thumbs_down", "corrections"):
         s = C.day_signals(_rec(**{key: 3}))
-        assert s["warmth"] is None and s["directness"] is not None, key
+        assert s["warmth"] is None, key
+        # §4VU: directness reads two numbers — the answers faulted and the answers approved — and a thumb or a
+        # correction is on exactly one of them
+        mine = "approved" if key == "thumbs_up" else "faulted"
+        other = "faulted" if mine == "approved" else "approved"
+        # … and on a day with no answer counted the other number says nothing (review r4: three thumbs up are
+        # not three answers without a fault)
+        assert s[mine] == 1.0 and s[other] is None, key
+        full = C.day_signals(_rec(**{key: 3, "msgs_rated": 6}))
+        assert full[mine] == 0.5 and full[other] == 0.0, key
     for key, kw in (("praise", {"praise": 3}), ("tone", {"tone_up": 3}), ("emotions", {"msgs_rated": 3, "msgs_warm": 3})):
         s = C.day_signals(_rec(**kw))
-        assert s["warmth"] is not None and s["directness"] is None, key
+        # §4VU: directness reads every day that had answers, so it is "no signal" only without them; what it
+        # must not do is change with the warm side — the same day with nothing warm on it reads the same
+        plain = C.day_signals(_rec(**{k: (v if k == "msgs_rated" else 0) for k, v in kw.items()}))
+        assert s["warmth"] is not None, key
+        for name in ("faulted", "approved"):
+            assert s[name] == plain[name], (key, name)
+            assert s[name] == (0.0 if "msgs_rated" in kw else None), (key, name)
 
 
 def test_a_good_thumbs_day_moves_directness_and_not_warmth():
@@ -253,12 +268,15 @@ def test_a_good_thumbs_day_moves_directness_and_not_warmth():
                   date=(start + datetime.timedelta(days=i)).isoformat()) for i in range(6)]
     good = dict(_rec(thumbs_up=6, msgs_rated=4, msgs_warm=1), date=(start + datetime.timedelta(days=6)).isoformat())
     pulls = C.day_pulls(usual + [good])
-    assert pulls == {good["date"]: {"directness": 1}}
+    # §4VU: six thumbs up and no thumbs down, against a usual of one each in four answers — clearly more approved,
+    # clearly fewer faulted; warmth (one warm message in four, as every day) is not pulled at all
+    assert pulls == {good["date"]: {"approved": 1, "faulted": -1}}
 
 
 def test_the_signal_words_say_what_each_dial_reads():
     assert "thumbs" not in C.SIGNAL_WORDS["warmth"] and "talked" in C.SIGNAL_WORDS["warmth"]
-    assert "thumbs" in C.SIGNAL_WORDS["directness"]
+    assert "thumb" not in C.SIGNAL_WORDS["warmth"]
+    assert "thumbed up" in C.SIGNAL_WORDS["directness"] and "corrected or thumbed down" in C.SIGNAL_WORDS["directness"]
 
 
 # ── the lean is stronger ───────────────────────────────────────────────────
@@ -343,7 +361,15 @@ def test_the_pull_line_matches_the_rule_and_says_when_there_is_no_norm():
     days = _dated([_rec(msgs_rated=6, msgs_warm=1)] * 6 + [_rec(msgs_rated=6, msgs_warm=3)])
     line = C.pull_line(days, days[-1]["date"])
     assert line.startswith(days[-1]["date"] + " vs usual: ")
-    assert "warmth higher (0.5 vs 0.2), pulls up" in line and "directness no signal today" in line
+    # §4VU: six answers and nothing judged is an ordinary day for directness (0 against a usual of 0)
+    assert "warmth higher (0.5 vs 0.2), pulls up" in line and ("directness: corrected or thumbed down about usual (0% of answers vs 0%); "
+                                                               "thumbed up about usual (0% of answers vs 0%)") in line
+    # §4VU review r5: two answers and nothing judged is a day too — an ordinary one, counted for a third
+    thin = _dated([_rec(msgs_rated=6, msgs_warm=1)] * 6 + [_rec(msgs_rated=2, msgs_warm=2)])
+    assert C.pull_line(thin, thin[-1]["date"]).endswith(
+        "thumbed up about usual (0% of answers vs 0%) (a thin day: counts 0.3)")
+    none = _dated([_rec(msgs_rated=6, msgs_warm=1)] * 6 + [_rec()])
+    assert "directness no signal today" in C.pull_line(none, none[-1]["date"])    # no answer at all
     assert C.day_pulls(days) == {days[-1]["date"]: {"warmth": 1}}
     first = C.pull_line(days, days[0]["date"])
     assert "warmth 0.2, not enough days yet to compare (needs 5)" in first

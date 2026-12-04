@@ -261,9 +261,10 @@ def owner_tones(home, day: datetime.date, *, tz=None) -> Tuple[int, int, int, in
 #: Every label of ``intent.LABELS`` is in exactly one of these (a test enumerates them: a label added without a
 #: decision fails it):
 #: * WARM — the owner confiding in it: how the owner talks TO it (warmth's intent scale);
-#: * BANTER — joking around (humour's banter scale). UNMEASURED (§4VE measurement 11-20: 1–5 real examples,
-#:   behind a provisional 0.90 floor in ``intent.LABEL_MIN``) — the humour dial's intent scale rests on it until a
-#:   week of journal rows re-fits it; the record keeps the per-label counts (``intent``) to re-check it by;
+#: * BANTER — joking around. Counted and shown in the day's line; NO dial reads it since §4VU (it was humour's
+#:   scale: none of the 80 messages on the eight days it covered was joking, so every day read 0 and the dial could not move). UNMEASURED
+#:   (§4VE measurement 11-20: 1–5 real examples, behind a provisional 0.90 floor in ``intent.LABEL_MIN``); the
+#:   record keeps the per-label counts (``intent``) to re-check it by;
 #: * NONE — what a message asks for (advice, a question, an instruction), a greeting or small talk, a short reply,
 #:   the owner's own trouble (venting: not how they are with Ghost — the mood hears it, the character does not),
 #:   a correction (the correction judge already books it as a correction, which directness reads: counting the

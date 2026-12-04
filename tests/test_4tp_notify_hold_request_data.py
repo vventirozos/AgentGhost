@@ -316,7 +316,7 @@ class TestRequestData:
         (row,) = RD.results("d2")
         assert len(row["text"]) < RD.RESULT_MAX_CHARS + 100 and "cut here" in row["text"]
         for i in range(5):
-            RD.note_result("portfolio", {"action": f"a{i}"}, f"N{i} " + "y" * 2_500, ok=True, req_id="d2")
+            RD.note_result("portfolio", {"action": f"a{i}"}, f"N{i} " + "y" * 4_000, ok=True, req_id="d2")
         block = RD.render_block("d2")
         assert len(block) <= RD.BLOCK_MAX_CHARS + 600
         assert "N4 " in block and "N0 " not in block

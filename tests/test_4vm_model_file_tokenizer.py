@@ -185,6 +185,7 @@ def test_the_servers_rule_is_found_whatever_the_file_calls_it(tmp_path, server):
 
 def test_what_llama_does_for_each_vocabulary_name_is_tried_first():
     assert G.SETTINGS_FOR_PRE == {"qwen35": ("marks", False), "qwen2": ("letters", False),
+                                  "qwen4": ("marks", True),
                                   "inkling2": ("gpt4o", True), "gpt-4o": ("gpt4o", False)}
     every = {(r, w) for r in ("marks", "letters", "gpt4o") for w in (False, True)}
     for pre, first in G.SETTINGS_FOR_PRE.items():

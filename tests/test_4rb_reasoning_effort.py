@@ -100,13 +100,18 @@ def test_on_a_pick_is_sent(on, level):
     assert _with(level)["chat_template_kwargs"]["reasoning_effort"] == level
 
 
-def test_a_thinking_off_turn_is_left_alone(on):
+def test_a_thinking_off_turn_keeps_the_picked_level(on):
+    """§4VW (was: left alone): the template decides what a level does on a
+    thinking-off call — Inkling 2 writes it after the head whatever the
+    switch, so dropping it re-read the whole history on the report turn."""
     p = {"chat_template_kwargs": {"enable_thinking": False}}
     tok = L.effort_override_context.set("low")
     try:
-        assert _agent()._with_turn_effort(p, RID) is p
+        out = _agent()._with_turn_effort(p, RID)
     finally:
         L.effort_override_context.reset(tok)
+    assert out["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "low"}
+    assert p == {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 def test_a_probe_arm_sets_the_effort_itself(on):
@@ -281,7 +286,8 @@ def test_the_warm_up_payload_goes_through_the_level():
     the level; the members' head does not), and the warm-up sends what it
     returns."""
     tree = _agent_tree()
-    build = [f for f in ast.walk(tree) if isinstance(f, ast.AsyncFunctionDef) and f.name == "_head_payload"][0]
+    # (§4VX split its second half out: the tools and the level are set in `_head_payload_tools`)
+    build = [f for f in ast.walk(tree) if isinstance(f, ast.AsyncFunctionDef) and f.name == "_head_payload_tools"][0]
     sets = [n for n in ast.walk(build) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
             and getattr(n.value.func, "attr", "") == "_warm_up_effort"]
     assert len(sets) == 1

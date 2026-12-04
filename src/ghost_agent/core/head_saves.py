@@ -26,6 +26,10 @@ restore re-prefills (and re-saves) whatever did not match.
 prompt + profile) and the channel members' (the 6 allowed tools + the system
 prompt with the member placeholder). The meta file names the kind; llama-start
 restores only the owner's, and pruning keeps each kind's newest separately.
+§4VX: a third, the owner's PUBLIC-reply head (the owner's tools + the system
+prompt with the public profile: the owner's name and the public notice) — an
+owner turn whose reply goes to a shared channel opens with it, not with the
+owner's head.
 
 §4UD (review 11-11): a file is kept only when it is whole and the running
 server's (`save`: free space first, ``n_written`` equal to the file's size,
@@ -58,6 +62,8 @@ KEEP = 3
 #: §4RU: the head kinds; a meta without one is the owner's (saved before §4RU)
 OWNER = "owner"
 MEMBER = "member"
+#: §4VX: the owner's head as a reply to a shared channel renders it (public profile)
+PUBLIC = "public"
 #: §4RV: an owner conversation saved before another call displaced it (its key
 #: is `conv_key`; llama-start never restores one, `newest_head_for` reads the kind)
 CONV = "conv"
@@ -107,7 +113,7 @@ FOREIGN_KEEP_S = 3 * 86400.0
 #: §4UD (H14): a save not used (saved or restored) for this long is dropped,
 #: per kind — the directory was bounded by count and bytes only, so a members'
 #: head for a prompt that no longer exists never left
-MAX_AGE_S = {OWNER: 30 * 86400.0, MEMBER: 14 * 86400.0, CONV: 14 * 86400.0}
+MAX_AGE_S = {OWNER: 30 * 86400.0, MEMBER: 14 * 86400.0, PUBLIC: 14 * 86400.0, CONV: 14 * 86400.0}
 #: §4UD (H4): free space a save needs beyond the state's own estimated size
 FREE_MARGIN_BYTES = 2 << 30
 #: §4UD (H14): the states hold the owner's tokens — owner-only files and directory

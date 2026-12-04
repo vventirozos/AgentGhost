@@ -10,7 +10,7 @@ the executor never sees.
 
 :func:`note_result` is called by the dispatcher for every tool result.
 A successful result from a TRUSTED data tool is kept, by request id. The
-coding executor renders :func:`render_block` into its spec and file prompts.
+project task turn gets :func:`render_block` appended to its prompt (`core/project_turns.py`, §4VZ).
 
 Not kept:
   * results from outside content (`utils.provenance.is_untrusted_source`):
@@ -38,8 +38,10 @@ from typing import Dict, List
 #: names the owner's place too. Add a data tool here (every action is kept).
 DATA_TOOLS = frozenset({"portfolio"})
 
-RESULT_MAX_CHARS = 4_000   # §4TI-b: holding lines carry IBKR's names; an 18-holding summary is ~3.7k
-BLOCK_MAX_CHARS = 9_000    # §4TI-b: two full results (2 x 4k + headers) still fit
+# §4VZ: an `advise` reply is 3.9-4.6k and its LAST lines are the ones that qualify it (statement date, STALE,
+# data gaps): the 4,000 head cut dropped exactly those. 6,500 holds it whole.
+RESULT_MAX_CHARS = 6_500   # §4TI-b: holding lines carry IBKR's names; an 18-holding summary is ~3.7k
+BLOCK_MAX_CHARS = 14_000   # two full results (2 x 6.5k + headers) still fit
 _PER_REQUEST_MAX = 12
 _CAP = 256
 

@@ -84,6 +84,8 @@ BUILDER_VERSION = 2
 SETTINGS_FOR_PRE = {
     "qwen35": ("marks", False),
     "qwen2": ("letters", False),
+    # llama.cpp: the qwen35 split, and a piece that is a token is not merged (ignore_merges)
+    "qwen4": ("marks", True),
     "inkling2": ("gpt4o", True),
     "gpt-4o": ("gpt4o", False),
 }

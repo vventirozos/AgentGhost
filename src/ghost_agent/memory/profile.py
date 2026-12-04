@@ -4,7 +4,7 @@ import logging
 import threading
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from ..utils.logging import pretty_log, Icons
 from .temporal import anchor as _anchor, derive as _derive
 from .temporal import has_anchor as _has_anchor, signature as _signature
@@ -247,6 +247,58 @@ def mirror_name(category: str, key: str) -> str:
     if not cat or cat == MIRROR_ROOT_CATEGORY:
         return k
     return f"{cat}_{k}"
+
+
+#: the keys that hold a person's own birth date in a category (not `wife_birthdate`)
+BIRTH_KEYS = ("birthdate", "birthday", "dob", "date_of_birth")
+_AGE_IN_TEXT_RE = re.compile(r"(?<![\w.])(\d{1,3})(?![\w.]|\s*(?:months?|weeks?|days?)\b)")
+#: "I am 47 years old" as its own clause: at the start of the message or after a full stop, comma or "and".
+#: The unit is required ("I am 1.85 m tall", "I'm 30, maybe 40 minutes away" are not ages) and so is the
+#: clause start: "do you think I am 47 years old", "my wife says I'm 47 years old", "translate 'I am 30 years
+#: old'", "next year I am 48 years old" all have words in front of it.
+_OWN_AGE_SAID_RE = re.compile(
+    r"(?:^|[.!?\n,;]\s*|[.!?\n,;]\s*(?:and|but|so|well|btw|fyi|hi|hello|hey)[\s,]+|^\s*(?:and|but|so|well|btw|fyi|hi|hello|hey)[\s,]+)"
+    r"(?:i\s+am|i['’]?m)\s+(?:now\s+)?(\d{1,3})\s*(?:-\s*)?(?:years?(?:\s*|-)old|yrs?\s*old|y/o|y\.o\.|yo)"
+    r"(?![\w-])(?!\s+(?:at\s+heart|in\b))", re.IGNORECASE | re.MULTILINE)
+#: a message about a text to write or a part to play is not the owner speaking of themselves
+_NOT_ABOUT_THE_WRITER_RE = re.compile(
+    r"\b(?:role-?play\w*|pretend\w*|imagine|suppos\w+|assum\w+|story|stories|poem|bio|biography|character|novel|"
+    r"script|translat\w+|write|draft|essay|quote\w*)\b", re.IGNORECASE)
+#: keys that hold an age, and the categories that are the owner themselves
+AGE_KEYS = frozenset({"age", "user_age", "my_age", "current_age", "years_old", "owner_age"})
+_OWNER_CATEGORIES = frozenset({"root", "identity", "personal", "user", "owner", "me", "profile", "about"})
+
+
+def stated_age(value) -> Optional[int]:
+    """§4VS-5: the age in years a profile VALUE states ("47", "47 years old",
+    "born ~1979-05"), or None when it states none or more than one number."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    m = re.search(r"→\s*~?(\d{1,3}) years? old", _derive(_anchor(text)))
+    if m:
+        return int(m.group(1))
+    nums = _AGE_IN_TEXT_RE.findall(text)
+    if len(nums) == 1 and 0 < int(nums[0]) <= 130:
+        return int(nums[0])
+    return None
+
+
+def own_age_said(text) -> Optional[int]:
+    """§4VS-5: the age the writer of ``text`` states for THEMSELVES, now ("i am 47
+    years old", "I'm 47 yo"), or None. First person, with the unit, and a plain
+    statement: "my son is 9", "I am 47 minutes late", "I am 1.85 m tall", "when
+    I'm 64 years old" and "she said: I'm 39 years old" are not it."""
+    text = str(text or "")
+    if _NOT_ABOUT_THE_WRITER_RE.search(text):
+        return None
+    for m in _OWN_AGE_SAID_RE.finditer(text):
+        if "?" in re.split(r"[.!\n]", text[m.end():])[0]:
+            continue                                    # a question
+        n = int(m.group(1))
+        if 0 < n <= 130:
+            return n
+    return None
 
 
 class ProfileMemory:
@@ -492,6 +544,55 @@ class ProfileMemory:
             return cls._CANONICAL_FIELD_MAP[k]
         return cat, k
 
+    @staticmethod
+    def birth_age(fields):
+        """§4VS-5: ``(key, age in whole years, the stored text)`` for the birth
+        date among one category's ``fields``, or None when it holds none or the
+        date gives no age."""
+        if not isinstance(fields, dict):
+            return None
+        for key in BIRTH_KEYS:
+            item = fields.get(key)
+            if item is None:
+                continue
+            if isinstance(item, list):
+                item = item[-1] if item else None
+            text = str(unwrap(item) if item is not None else "").strip()
+            if not text:
+                continue
+            derived = _derive(text if "born" in text.lower() else f"born {text}")
+            m = re.search(r"→\s*~?(\d{1,3}) years? old", derived)
+            if m:
+                return key, int(m.group(1)), text
+        return None
+
+    @staticmethod
+    def _ages_agree(said: int, held) -> bool:
+        """An exact birth date gives one age; an approximate one ("born ~1979-05",
+        "1980") gives it within a year."""
+        exact = bool(re.fullmatch(r"(?:born\s+)?\d{4}-\d{2}-\d{2}", str(held[2]).strip(), re.IGNORECASE))
+        return abs(int(said) - int(held[1])) <= (0 if exact else 1)   # (a date in words, "29 January 1980", is read as approximate)
+
+    def own_age_conflict_note(self, user_text) -> str:
+        """§4VS-5: one line for the turn when the owner's message gives an age
+        for themselves that the stored birth date contradicts, else "". Live
+        2026-11-30: "i am 47 years old…" was answered with 47, and "how old am
+        i ?" three minutes later with 46 from the birth date — neither reply
+        said the two disagree."""
+        said = own_age_said(user_text)
+        if said is None:
+            return ""
+        try:
+            held = self.birth_age((self.load_raw() or {}).get("root"))
+        except Exception:  # noqa: BLE001 — a note never breaks a turn
+            return ""
+        if not held or self._ages_agree(said, held):
+            return ""
+        return (f"NOTE — the owner's message says they are {said} years old, but the profile's birth date "
+                f"({held[2]}) makes them {held[1]}. Answer their request, and in the same reply tell them in "
+                "one sentence that the two disagree and ask which is right. Do not change the profile until "
+                "they answer.")
+
     def drop_previous(self, category: str, key: str) -> str:
         """Remove the `previous` value kept beside a replaced field."""
         with self._lock:
@@ -654,6 +755,26 @@ class ProfileMemory:
 
             original_cat, original_key = cat, k
             cat, target_key = self.canonicalize(cat, k)
+
+            # §4VS-5: an age beside a birth date. The birth date is the invariant (the age is
+            # derived from it on every render), so an age that AGREES is not stored a second
+            # time, and one that DISAGREES is not stored beside it: the profile would then say
+            # "46 years old" and "~47 years old" in every prompt. The owner decides which is right.
+            if target_key in AGE_KEYS:
+                # the owner's own categories share the birth date kept under root
+                _fields = data.get(cat)
+                if self.birth_age(_fields) is None and cat in _OWNER_CATEGORIES:
+                    _fields = data.get("root")
+                _held = self.birth_age(_fields)
+                _said = stated_age(str(value))
+                if _held and _said is not None:
+                    if self._ages_agree(_said, _held):
+                        return (f"Unchanged: the stored {_held[0]} = {_held[2]} already gives the age "
+                                f"{_held[1]} — the age is derived from it, nothing was written.")
+                    return (f"Error: CONFLICT — nothing was written. The stored {_held[0]} = {_held[2]} "
+                            f"makes the age {_held[1]}, and this value says {_said}. Tell the owner the two "
+                            f"disagree and ask which is right; if the birth date is wrong, update "
+                            f"{_held[0]} with the date they give.")
 
             # Ensure category exists as a dictionary
             if cat not in data or not isinstance(data[cat], dict):

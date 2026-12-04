@@ -224,6 +224,7 @@ const ICON_CLASS = {
     '😴': 'idle',
     '🎬': 'accent',   // REQ_START
     '🏁': 'accent',   // REQ_DONE
+    '📤': 'accent',   // STREAM_OUT (§4VV: the answer starts streaming)
     '⏳': 'accent',   // REQ_WAIT
     '✅': 'accent',   // OK
     '❌': 'accent',   // FAIL
