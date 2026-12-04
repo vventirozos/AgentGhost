@@ -60984,3 +60984,42 @@ Tests `tests/test_4vk_screen_claims_and_job_wake.py` (31); 11 hand mutants all k
 - **Launcher draft:** `~/Data/AI/bin/start-llama-server.sh.qwen4` (table on SSD: `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`; `draft-mtp` depth 2; no `--chat-template-kwargs`; ctx 131072 / ubatch 512 unmeasured). The MoE CPU-offload flags are left out: unified memory.
 - **OPEN, not fixable by a profile:** the template writes the level — "off" included — in the FIRST line of the prompt, before the tools. On Qwen3.8 thinking-off and medium rendered the same text; here a thinking-off turn inside a conversation (the report turn, the thinking-loop retry) changes the head and re-reads the whole prompt. To measure on the running model; the candidate is a server-side reasoning cap in place of the template switch (`think_off_request`), which on Inkling had to be 16, not 0, to keep tool calls.
 - **Not done:** no load, no decode, no memory figure, no template render on a server, no scorecard — all need the live model stopped (36 GB holds one). Full suite not run (one data line + one test line changed).
+- **§4WA-b, first run (2026-12-04 05:17, `use_model.py switch qwen4` — its first live use, worked; Inkling launcher kept as `.previous`):** load 35 s; agent followed with profile `qwen4`, tokens exact (424/424); head 28,350 tokens read in 39 s (735 t/s; Inkling ~170 s); writing ~72 t/s with MTP depth 2 (acceptance 0.64–0.74); live `/apply-template` confirmed both refusals (medium; thinking off + a level) and the profile's forms. **Scorecard 23/23 in 351 s** (Inkling: 1,039 s), 0 of 35 tool calls as text, vision passed. Card: `system/eval/scorecards/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002--20261204-051958.json`.
+- **§4WA-c, context 262,144 (operator: "go with 262144"):** llama launcher 131072 → 262144; agent `--max-context` 174000 → 240000 (backup `bin/start-ghost-agent.sh.pre-qwen4`; the boot fits it to 239,536); agent restarted idle (pid 22297). **Memory is over the edge:** after the experts were all touched the weights file is fully resident (22 GB mapped, wired by Metal) + 5.0 GB untagged (3.0 GB at 131072 → about 15.5 KB per context token) = 27.6 GB; system wired 31.3 GB of 36, free 0.1 GB, swap 6.1 → 11.1 GB. The 10 GB resident seen right after the first load was only the weights touched so far. Five probes after the change all passed but coding probes were slower (c1 12.6 → 23.5 s, c4 26.4 → 38.7 s; writing 43–60 t/s). The window is 2 GB of this; the weights are the rest. Open with the operator: a smaller quant (UD-IQ4_XS, about 3 GB less; the table file is the same IQ4_NL one), or 196,608 (1 GB less).
+- **Still open:** the thinking-off head re-read (not measured), the full suite.
+- **§4WA-d, UD-IQ3_XXS (operator: "this doesn't really solve the swap problem" → "let's try UD-IQ3_XXS", then "go directly to 524288"):** model file 17.2 GB, same table file (hard link, same checksum), launcher `bin/start-llama-server.sh.qwen4-iq3`. Measured with the scorecard running and memory sampled every 10 s:
+
+  | quant · window | card | time | wired GB | swapped out during the card | server untagged |
+  |---|---|---|---|---|---|
+  | UD-Q4_K_M · 131,072 | 23/23 | 351 s | not sampled | not sampled | 3.6 GB (before all experts were touched) |
+  | UD-Q4_K_M · 262,144 | 5/5 (partial) | — | 31.3 | swap 6.1 → 11.1 GB | 5.0 GB |
+  | UD-IQ3_XXS · 262,144 | 22/23 | 368 s | 25.1–25.5 | 0 | 5.1 GB |
+  | UD-IQ3_XXS · 524,288 | 22/23 | 480 s | up to 31.2 | 1.7 GB | 9.1 GB |
+
+  Context costs about 15.4 KB per token of window (4.0 GB per 262,144), allocated up front. 393,216 was started and cancelled by the operator's "go directly to 524288" — not measured. The agent's `--max-context` follows the window minus 22,608 (now 501,680). In both IQ3_XXS cards the only failure is t1 (one-word fact): the fact is right, the reply adds chatter; Q4_K_M answered the single word.
+- **§4WA-e, final sizing (operator: "run the q4 with 196k", "1024 batch size made it worse", "last try Q4_K_M at 262,144, batch 512"):** every row is a full scorecard with `vm_stat` sampled every 10 s; speeds are total tokens over total time from the llama log (calls of 50+ tokens written, reads of 2,000+).
+
+  | quant · window · ubatch | card | time | write t/s | read t/s | wired GB | swapped out |
+  |---|---|---|---|---|---|---|
+  | Q4_K_M · 131,072 · 512 | 23/23 | 351 s | 75.8 | 730 | not sampled | not sampled |
+  | **Q4_K_M · 196,608 · 512 (LIVE)** | 22/23 | 352 s | 72.1 | 730 | 29.0–30.2 | 0.58 GB |
+  | Q4_K_M · 196,608 · 1024 | cancelled part-way | — | 46.2 | 704 | 30.1 | — |
+  | Q4_K_M · 262,144 · 512 | 22/23 | 455 s | 39.6 | 713 | 28.6–31.1 | 1.02 GB |
+  | IQ3_XXS · 262,144 · 512 | 22/23 | 368 s | 78.7 | 758 | 25.1–25.5 | 0 |
+  | IQ3_XXS · 524,288 · 512 | 22/23 | 480 s | 34.9 | 714 | up to 31.2 | 1.70 GB |
+
+  Reading: writing speed halves once wired memory reaches ~31 GB, whichever quant; reading speed barely moves. A larger ubatch did not read faster and cost a third of the writing speed. **Withdrawn:** "t1 fails only on IQ3_XXS" — Q4_K_M failed it in both later cards too (a one-word answer with a joke appended; one clean answer in five cards): the agent's character, not the quant. An earlier "57 vs 56 t/s" was an unweighted mean over the wrong log window. Left live: Q4_K_M · 196,608 · 512, agent `--max-context 174000` (pid 61499). `start-llama-server.sh.qwen4-iq3` stays at 524288 in the file — set its window before using it (262,144 is the measured clean one).
+- **§4WA-f, thinking-off and effort levels measured (operator: "measure the thinking-off re-read, also, have you verified that the effort levels work?"):** direct on the server (Q4_K_M · 196,608), a 21.6k-token system prompt + two tools, `cache_prompt`:
+
+  | change from the cached default-level request | tokens read fresh | time | thinking tokens | tool call made |
+  |---|---|---|---|---|
+  | none (repeat) | 4 | 1.5 s | 69 | yes |
+  | template switch off (`enable_thinking:false` + `reasoning_effort:off`) | 21,620 | 29.7 s | 0 | NO (answered in text; 1 try) |
+  | level low | 21,619 | 29.5 s | 27 | yes |
+  | back to the default level after either | 4 | 1.0–1.5 s | — | yes (the server still held the earlier state) |
+  | default level + `reasoning_budget_tokens: 0` | 4 | 0.4 s | 0 (5 of 5) | yes (5 of 5) |
+  | default level + `reasoning_budget_tokens: 16` | 4 | 0.7 s | 16 (3 of 3) | yes (3 of 3) |
+
+  Without tools, the puzzle answered correctly 6/6 under each of: thinking on, template off, budget 0. **Profile changed (data only, picked up at the next re-sync, no restart):** `think_off: null`, `think_off_request: {"reasoning_budget_tokens": 0}`, `soft_no_think: ""` — a thinking-off call keeps its level (same head) and is capped by the server. Old file kept in the session scratchpad as `qwen4.v1.json` (content = the §4WA profile). Live: `/api/generate` with a prompt ending `/no_think` → "thinking cap — … reasoning_budget_tokens=0", reply "OK". Unlike Inkling (where 0 broke tool calls and 16 was needed), 0 works here.
+- **Effort levels:** the words reach the template (low / high / xhigh render, "medium" → high, off → 0 thinking tokens 3/3) and the scorecard's two effort probes pass on every card. How MUCH the model thinks barely follows the level: an easy puzzle, 3 tries each — low 102–132, high 143–207, xhigh 119–155 tokens; a harder grid problem, 4 tries each — low median 1,346, high 1,222, xhigh 1,789 (all answers 20; ranges overlap). **A change of level costs a whole head re-read** (the sentence is the prompt's first line): each card's e1 and e2 read 30,047 / 30,057 tokens fresh, ~40 s each. Not fixed: it needs a template with the sentence moved behind the head, as Qwen3.8's launcher had (operator's decision; it changes where the model was trained to see it).
+- **§4WA-g (operator 2026-12-04: "40-second cost is fine when changing effort"):** the level sentence stays where Qwen4's template writes it; no moved-sentence template. Closed.
