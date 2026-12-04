@@ -130,6 +130,17 @@ def _youtube_canary_boot_is_now():
 
 
 @pytest.fixture(autouse=True)
+def _level_lookup_gap_is_per_test():
+    """§4WB: `GhostAgent._level_lookup_at` (when a look-up of the server's effort level was last started;
+    process-wide) must not carry from one test to the next — a test that reaches `_level_lookup` within
+    30 s of another's would start none."""
+    yield
+    ag = sys.modules.get("ghost_agent.core.agent")
+    if ag is not None:
+        ag.GhostAgent._level_lookup_at = float("-inf")
+
+
+@pytest.fixture(autouse=True)
 def _logging_handlers_are_per_test():
     """Handlers attached to the Ghost loggers must not outlive the test.
 

@@ -97,7 +97,8 @@ XHIGH_SENTENCE = _mp.QWEN38.effort.escalation
 #: How long a looked-up server default is trusted: a llama restart can
 #: change it without the agent restarting.
 SERVER_DEFAULT_TTL_S = 300.0
-_server_default = {"level": "", "at": 0.0, "busy": False}
+#: ``gen`` counts the forgets: a look-up that began before one keeps nothing (§4WB)
+_server_default = {"level": "", "at": 0.0, "busy": False, "leads": False, "gen": 0}
 _server_default_lock = threading.Lock()
 
 
@@ -105,26 +106,50 @@ def level_in_render(prompt: str) -> str:
     """The level a rendered prompt was made at: the template's sentence, or
     medium when it wrote none (the template's medium has no sentence)."""
     # §4RW-f r2: the system block only (a profile could quote the sentence),
-    # and its last match — the template appends the sentence last
+    # and its last match — the template appends the sentence last. §4WB (review
+    # r2): its FIRST match on a template that writes the level first (Qwen4:
+    # the tools follow it in the same block, and a tool text could quote it)
     spec = _spec()
     if spec is None:
         return "medium"
-    written = _written_level(prompt, spec)
+    written = _written_level(prompt, spec, first=level_leads_head())
     return (spec.agent_level(written) or spec.unmarked) if written is not None else spec.unmarked
 
 
-def _written_level(prompt, spec):
+def _written_level(prompt, spec, first: bool = False):
     """What the template wrote as the level in the system part of ``prompt``
     (the model's word, or what it renders that word as) — None = no sentence."""
     text = str(prompt or "")
     if spec.system_end:
         text = text.split(spec.system_end, 1)[0]
     found = re.findall(spec.sentence_re, text) if spec.sentence_re else []
-    return found[-1] if found else None
+    return (found[0] if first else found[-1]) if found else None
 
 
-def _render(base_url: str, timeout: float, kwargs=None) -> str:
-    body = {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]}
+#: The system text of the render that also tells WHERE the level is written.
+_HEAD_MARK = "GHOST-HEAD-MARK"
+
+
+def leads_in_render(prompt: str, spec, probe: str) -> Optional[bool]:
+    """§4WB: in a render made at level ``probe`` with `_HEAD_MARK` as its
+    system text — is the level written BEFORE the system text (Qwen4: a block
+    of its own that opens the prompt)? Then two levels' prompts part at their
+    first tokens and no head of one serves the other. False = after it (Qwen
+    3.8: the sentence closes the system block, ~28k tokens in). None = the
+    render does not say (no such sentence, or the system text is not in it)."""
+    try:
+        text = str(prompt or "")
+        at = text.find(_HEAD_MARK)
+        found = [m for m in re.finditer(spec.sentence_re, text) if spec.agent_level(m.group(1)) == probe]
+        if at < 0 or not found:
+            return None
+        return found[0].start() < at
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _render(base_url: str, timeout: float, kwargs=None, system: str = "S") -> str:
+    body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": "U"}]}
     if kwargs:
         body["chat_template_kwargs"] = kwargs
         body = _mp.shape_main(body, quiet=True)  # §4VM: the level in the model's own word (a render: nothing is sent)
@@ -150,9 +175,19 @@ def fetch_server_default(base_url: str, timeout: float = 3.0) -> str:
         probe = next((lv for lv in LEVELS if lv != spec.unmarked and lv in spec.levels), "")
         if not probe:
             return ""
-        marked = re.findall(spec.sentence_re, _render(base_url, timeout, {_mp.EFFORT_KEY: probe}))
+        with _server_default_lock:
+            gen = _server_default["gen"]     # (§4WB r2: what a forget during the renders voids)
+        asked = _render(base_url, timeout, {_mp.EFFORT_KEY: probe}, system=_HEAD_MARK)
+        marked = re.findall(spec.sentence_re, asked)
         if not any(spec.agent_level(m) == probe for m in marked):    # the word, or what the template writes for it
             return ""
+        # §4WB: the same render says where the level is written (kept with the
+        # level; a render that does not say changes nothing)
+        leads = leads_in_render(asked, spec, probe)
+        if leads is not None:
+            with _server_default_lock:
+                if _server_default["gen"] == gen:
+                    _server_default["leads"] = leads
         prompt = _render(base_url, timeout)
         if not prompt:
             return ""
@@ -169,16 +204,26 @@ def fetch_server_default(base_url: str, timeout: float = 3.0) -> str:
 def refresh_server_default(base_url: str, timeout: float = 3.0) -> str:
     """Look the server default up now (blocking; call off the event loop).
     A failed lookup keeps the last known value."""
+    with _server_default_lock:
+        gen = _server_default["gen"]
     level = fetch_server_default(base_url, timeout)
     if level:
         with _server_default_lock:
+            if _server_default["gen"] != gen:
+                return ""                    # §4WB r2: forgotten meanwhile — that was the model before
             _server_default.update(level=level, at=time.monotonic())
     return level
 
 
 def _refresh_in_thread(base_url: str) -> None:
     try:
-        refresh_server_default(base_url)
+        for _ in range(2):                   # (once more when a forget came while it ran: the new model's)
+            with _server_default_lock:
+                gen = _server_default["gen"]
+            refresh_server_default(base_url)
+            with _server_default_lock:
+                if _server_default["gen"] == gen:
+                    break
     finally:
         with _server_default_lock:
             _server_default["busy"] = False
@@ -277,11 +322,21 @@ def level_is_in_head() -> bool:
     return spec is not None and spec.in_head
 
 
+def level_leads_head() -> bool:
+    """§4WB: the level is written before the head (`leads_in_render`), as
+    last read from the server — False until then, and for a template that
+    writes it after the head or has no levels."""
+    if not level_is_in_head():
+        return False
+    with _server_default_lock:
+        return bool(_server_default.get("leads"))
+
+
 def forget_server_default() -> None:
     """Drop the looked-up server level (the main model changed: the old
     model's level says nothing about the new one)."""
     with _server_default_lock:
-        _server_default.update(level="", at=0.0)
+        _server_default.update(level="", at=0.0, leads=False, gen=_server_default["gen"] + 1)
 
 
 def escalation_sentence() -> str:

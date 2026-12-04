@@ -1173,7 +1173,10 @@ async def test_an_unknown_server_level_moves_nothing(cwarm, monkeypatch):
     _conv_env(agent, llm, st, monkeypatch)
     planned = _level_env(agent, monkeypatch, slot_level="low", plan_level="medium", new_level="x")
     await agent._slot_switch_before(_at(st))
-    assert planned == [] and st["order"] == [] and agent._slot_level == "low"
+    # §4WB (review r1): no plan, no restore — and the slot is booked as UNKNOWN. It was left
+    # "low": since a call that names its level is booked whatever the server's is, a booking
+    # left from an earlier request labelled this call's state with that request's level
+    assert planned == [] and st["order"] == [] and agent._slot_level is None
 
 
 async def test_a_thinking_off_turn_after_xhigh_calls_restores_in_the_same_request(cwarm, monkeypatch,
@@ -1218,7 +1221,10 @@ async def test_a_new_level_without_its_file_restores_the_nearest_head(cwarm, mon
 
 
 @pytest.mark.parametrize("saved,call,left", [("medium", "xhigh", True), ("xhigh", "xhigh", False),
-                                             (None, "xhigh", False)])
+                                             # §4WB: a file with no level was saved by a call that named
+                                             # none — at the server's own level (medium here). It was
+                                             # restored for an xhigh call, which parts from it at the sentence
+                                             (None, "xhigh", True), (None, "medium", False)])
 async def test_a_conversation_saved_at_another_level_is_left_on_disk(cwarm, monkeypatch, default_medium,
                                                                      saved, call, left):
     agent, llm, st = cwarm
@@ -1259,7 +1265,13 @@ async def test_a_conversation_is_saved_with_the_level_it_was_built_at(cwarm, mon
 @pytest.mark.parametrize("kw,default,want", [
     ({}, "medium", "medium"), ({"reasoning_effort": "xhigh"}, "medium", "xhigh"),
     ({"reasoning_effort": "xhigh", "enable_thinking": False}, "medium", "medium"),
-    ({"reasoning_effort": "turbo"}, "medium", "medium"), ({"reasoning_effort": "xhigh"}, "", None)])
+    ({"reasoning_effort": "turbo"}, "medium", "medium"),
+    # §4WB: a level the call NAMES is known without the server's own (req 80278cf6: this row
+    # pinned None, and an xhigh request ran "unknown" on every call); only a call that
+    # names none (or a word that is no level) needs the server's
+    ({"reasoning_effort": "xhigh"}, "", "xhigh"), ({}, "", None), ({"reasoning_effort": "turbo"}, "", None),
+    # a thinking-off call beside an unknown server level stays unknown, like the Default calls around it
+    ({"reasoning_effort": "xhigh", "enable_thinking": False}, "", None)])
 def test_a_calls_level_is_what_it_renders(monkeypatch, kw, default, want):
     from ghost_agent.core import effort as E
     monkeypatch.setitem(E._server_default, "level", default)

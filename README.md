@@ -25,7 +25,7 @@ Earlier versions did a lot more on their own. Each of these was measured on real
 
 ## What to expect
 
-Ghost runs a local model (Qwen3.8-27B today), so answers are less capable than a frontier hosted assistant's. In a graded sample of real owner turns from October 2026, about 43% of answers were right and 14% wrong. Facts the model makes up are the biggest open failure. The median reply takes about ten seconds; long tool-heavy turns can take minutes. That's the price of keeping everything on your own hardware and off the open network. If you need frontier-quality answers more than you need that privacy, this is the wrong tool.
+Ghost runs a local model (Qwen4-35B-A3B today), so answers are less capable than a frontier hosted assistant's. In a blind-graded replay of 14 real owner requests in December 2026 (three samples each, two graders), about 60% of the grades were right, 38% partly right and 2% wrong; the usual reason for "partly right" is a specific the reply states without a source from that turn (about one per reply). An October 2026 sample, on an earlier model and a different set of requests, had 43% right and 14% wrong; the two are not directly comparable. Facts the model makes up are the biggest open failure. The median reply in that replay took about twenty seconds; long tool-heavy turns can take minutes. That's the price of keeping everything on your own hardware and off the open network. If you need frontier-quality answers more than you need that privacy, this is the wrong tool.
 
 ## Requirements
 

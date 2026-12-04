@@ -13292,6 +13292,34 @@ SIDE_HEAD_POLL_S = 1.0
 _UNOWNED_RID_PREFIXES = ("sched-", "sub-", "job-")
 
 
+#: §4WB: the least time between two look-ups of the server's effort level that
+#: `GhostAgent._level_lookup` starts (a template whose own level is none of the
+#: agent's never answers: without it every call that names no level asked again)
+LEVEL_LOOKUP_GAP_S = 30.0
+
+
+def _conv_saved_at(directory, key) -> float:
+    """When the conversation file ``key`` was saved (0.0: unrecorded)."""
+    try:
+        return float(_head_saves.meta_field(directory, key, "saved_at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _conv_next(why) -> str:
+    """§4WB: who meets a conversation saved (or not) before ``why`` next — a
+    request's own side call is followed by that request's next CALL."""
+    return "this request's next call" if str(why).startswith("this request's ") else "its next request"
+
+
+def _level_source(applied) -> tuple:
+    """§4WB: what the server's own effort level depends on, of an applied
+    ``(profile, server model)`` pair: the model file and the profile's effort
+    description."""
+    profile, server_model = applied
+    return (getattr(profile, "name", None), getattr(profile, "effort", None), server_model)
+
+
 def _set_slot_session(body) -> None:
     """§4RP: the request's conversation key for main-slot ownership — its
     session id, else a fingerprint of its first user message (the chat API
@@ -17510,8 +17538,14 @@ class GhostAgent:
                 now = (_mp.main(), _model_boot.last().get("server_model", ""))
                 seen = getattr(self, "_model_applied", None)
                 self._model_applied = now
-                if seen is not None and seen != now:
-                    _effort.forget_server_default()     # the old model's level says nothing now
+                if seen is not None and _level_source(seen) != _level_source(now):
+                    # the old model's level says nothing now. §4WB: only when the
+                    # model file or its effort description changed — a profile
+                    # re-made for another reason (its measured token ratio) dropped
+                    # the level too, and nothing asked again (see `_call_level`)
+                    _effort.forget_server_default()
+                    GhostAgent._level_lookup_at = float("-inf")      # (r2: not held back by a call's look-up just before)
+                    GhostAgent._level_lookup(getattr(self.context, "llm_client", None))
                 cm = getattr(self, "_context_manager", None)
                 budget = int(getattr(args, "max_context", 0) or 0)
                 if cm is not None and budget > 0 and cm.max_tokens != budget:
@@ -17644,11 +17678,15 @@ class GhostAgent:
             # §4RW (operator 10-27: "i thought that changing xhigh didn't change the
             # head"): the effort sentence closes the system block, so a level with no
             # file yet starts from the newest saved head of this server and re-reads
-            # only the tail (~1k tokens, from its checkpoint) — 167 s from token 0 live
+            # only the tail (~1k tokens, from its checkpoint) — 167 s from token 0 live.
+            # §4WB: not on a template that writes the level first, when that head is
+            # another level's (`_other_levels_head`)
             _near = None
             if _hs is not None and not _hs["have"]:
                 _near_key = _head_saves.newest_head_for(_hs["dir"], _hs["identity"])
                 _near_n = _head_saves.stored_tokens(_hs["dir"], _near_key) if _near_key else None
+                if _near_n and self._other_levels_head(_near_key, _hs.get("effort")):
+                    _near_n = None           # §4WB: it shares nothing with this level's head — the prefill
                 if _near_n:
                     _near = {**_hs, "key": _near_key, "n_tokens": _near_n, "have": True}
             if _hs is not None and (_hs["have"] or _near is not None):
@@ -18096,10 +18134,13 @@ class GhostAgent:
                 # the slot holds this conversation now, not the outside state
                 # (an outside call still live keeps its mark, as the head restore does)
                 llm._outside_slot_dirty = getattr(llm, "_outside_call_live", False) is True
-                if _olevel is not None:
-                    self._slot_level = _olevel
+                self._slot_level = _olevel
                 return
             await self._outside_slot_restore(llm, hs, payload, _late)
+            # §4WB (review r2): what this call leaves in the slot is at ITS level — unbooked,
+            # the request's side-call save filed an xhigh state with no level (read as the
+            # server's own, and refused by the request's next call)
+            self._slot_level = _olevel
             return
         from ..utils.logging import request_id_context
         key = slot_session_context.get()
@@ -18118,15 +18159,23 @@ class GhostAgent:
         if not isinstance(hs, dict):
             self._switch_exit(str(request_id_context.get() or ""),
                               f"no save plan ({getattr(self, '_head_plan_why', '') or 'no warm-up yet'})")
+            if not owner or owner == key:
+                # §4WB r2: the call runs all the same. (r3: not under ANOTHER conversation
+                # that still owns the slot — a call that never reaches it must not
+                # re-label that conversation's state)
+                self._slot_level = self._call_level(payload)
             return
         if (not key and not (getattr(self, "_side_call_rid", None) == str(request_id_context.get() or "")
                              and slot_moved_on(llm))):
             self._switch_exit(str(request_id_context.get() or ""),
                               "the request has no conversation key (a probe or a scheduled task)")
+            if not owner:
+                self._slot_level = self._call_level(payload)     # §4WB r2/r3 (as above)
             return
-        # §4RW-f (operator item 5): the effort sentence closes the system block,
-        # so a new level leaves the slot ~28.2k tokens in — past every checkpoint
-        # of the conversation held there. The head of the new level comes back
+        # §4RW-f (operator item 5): the effort sentence closes the system block
+        # (Qwen 3.8; §4WB: Qwen4 writes it FIRST — `_effort.level_leads_head`),
+        # so a new level leaves the slot ~28.2k tokens in (Qwen4: at its first
+        # tokens) — past every checkpoint of the conversation held there. The head of the new level comes back
         # (its file, else the nearest one) and only the conversation is re-read.
         # Levels are read from what is rendered and sent (review: a thinking-off
         # turn renders the medium head whatever the pick); None = unknown, and
@@ -18140,6 +18189,11 @@ class GhostAgent:
         # has the head, so the head mark would read every marker as a look that ran)
         _after_side = (getattr(self, "_side_call_rid", None) == rid and bool(rid) and slot_moved_on(llm))
         cur_level = self._call_level(payload)
+        # §4WB: the server's own level (and where its template writes the level) is
+        # unknown only until it is read — asked by EVERY call that finds it unknown
+        # (review r2: an owner who always picks a level never asked, so on Qwen4
+        # another level's head stayed "the nearest head" for good)
+        self._level_lookup(llm)
         if cur_level is not None and hs.get("effort") not in (None, cur_level):
             new_hs = await self._head_plan_for_level(llm, cur_level, rid)
             if isinstance(new_hs, dict):
@@ -18157,8 +18211,12 @@ class GhostAgent:
             # conversation, and two multi-GB saves per flip would cost more than
             # the re-read they could spare.
             await self._conv_save(llm, f"this conversation's change to {cur_level} effort", _late)
-        if cur_level is not None:
-            self._slot_level = cur_level             # what this call leaves in the slot
+        # what this call leaves in the slot. §4WB (review r1): an UNKNOWN level is
+        # booked as unknown — left as it was, the booking kept an earlier request's
+        # named level over a Default call's state: the conversation was then saved
+        # under that level's key, and the look-up landing mid-request read as a
+        # change of level (the head went over the request's own conversation)
+        self._slot_level = cur_level
         from .llm import checkpoint_span_passed
         _calls = int(getattr(llm, "_slot_request_calls", 0) or 0)
         _start = getattr(llm, "_slot_request_start", None)
@@ -18247,11 +18305,28 @@ class GhostAgent:
             # head's end, past the head file's checkpoints: on a sliding-window
             # model llama re-reads such a call from token 0)
             return
+        if self._other_levels_head(hs.get("key"), cur_level):
+            # §4WB (review r2): the plan for this call's level could not be made, so
+            # the plan left is another level's — its head shares nothing either
+            self._switch_exit(rid, f"no head plan for {cur_level} effort, and the level leads the prompt: "
+                                   f"the planned head ({hs.get('effort')}) shares nothing")
+            return
         n_head = _head_saves.stored_tokens(hs["dir"], hs["key"])
         if not n_head:
             # §4RW: no file for this head yet (an effort level never saved) — the
             # newest head of this server shares all but its tail
             _near = _head_saves.newest_head_for(hs["dir"], hs.get("identity", ""))
+            _near_level = (getattr(self, "_plan_levels", None) or {}).get(_near) if _near else None
+            if self._other_levels_head(_near, cur_level):
+                # §4WB: this template writes the level BEFORE the head (Qwen4: its
+                # own first block) — a head of another level shares nothing with
+                # this call, and restoring it only replaces what the slot holds.
+                # (A near head of this level, or of a level no plan recorded — an
+                # older version of the head — is restored as before: review r1.)
+                self._switch_exit(rid, f"no head file for {cur_level} effort yet, and the level leads the "
+                                       f"prompt: the nearest head ({_near_level}) shares nothing (the next "
+                                       f"quiet warm-up saves this level's)")
+                return
             n_head = _head_saves.stored_tokens(hs["dir"], _near) if _near else None
             if not n_head:
                 self._switch_exit(rid, "no head file for this server yet (the next quiet warm-up saves one)")
@@ -18355,27 +18430,71 @@ class GhostAgent:
             self._slot_level = None
         return getattr(self, "_slot_level", None)
 
+    def _other_levels_head(self, key, level) -> bool:
+        """§4WB: the saved head ``key`` is known to render ANOTHER effort level
+        than ``level``, on a template that writes the level before the head —
+        it shares nothing with a call at ``level``. False when either level is
+        unknown (a head no plan of this process recorded: an older version of
+        the head, restored as before) or the level is written after the head."""
+        if not key or level is None or not _effort.level_leads_head():
+            return False
+        known = (getattr(self, "_plan_levels", None) or {}).get(key)
+        return known is not None and known != level
+
+    #: when `_level_lookup` last started a look-up (monotonic; one agent per process)
+    _level_lookup_at = float("-inf")
+
+    @staticmethod
+    def _level_lookup(llm) -> None:
+        """§4WB: start the look-up of the server's own effort level (a thread;
+        never blocks) when the template writes levels in the head and none is
+        known. Before, only a Default owner turn asked: after the known level
+        was dropped, every request that picked a level ran with it unknown.
+        Only in a process that booted through `main.py` (a test's agent asks
+        no server)."""
+        try:
+            from . import model_boot as _model_boot
+            if not _model_boot.booted():
+                return
+            if _effort.level_is_in_head() and not _effort.known_server_default():
+                now = time.monotonic()
+                if now - GhostAgent._level_lookup_at < LEVEL_LOOKUP_GAP_S:
+                    return                   # (review r1: a level the server never says — not on every call)
+                GhostAgent._level_lookup_at = now
+                from .llm import _node_key
+                _effort.server_default(_node_key(getattr(llm, "upstream_url", "")))
+        except Exception:  # noqa: BLE001 — a look-up never costs a call
+            pass
+
     @staticmethod
     def _call_level(payload) -> Optional[str]:
         """§4RW-f: the effort level a main call's system block renders — None
-        when it cannot be known (the server's own level not looked up yet, or
-        a template without levels). Thinking off writes no sentence: the
-        medium head; Default is the server's own level."""
+        when it cannot be known (a call that names none while the server's own
+        level is not looked up yet, or a template without levels). Thinking
+        off writes no sentence: the medium head; Default is the server's own
+        level."""
         try:
             if not _effort.level_is_in_head():
                 return None             # §4VP: one head for every level — nothing to track or restore
-            default = _effort.known_server_default()
-            if not default:
-                return None
             from .llm import with_probe_effort
             payload = with_probe_effort(payload)    # r2: an arm's level is set only at the send
             kw = (payload.get("chat_template_kwargs") or {}) if isinstance(payload, dict) else {}
             if _mp.is_no_think(payload):
                 off = _effort.thinking_off_level()      # §4VM: the model's unmarked level, not Qwen's
                 if off is not None:
-                    return off
+                    # (review r2: only beside a known server level, as before §4WB — booked
+                    # "medium" between Default calls booked unknown, the request's
+                    # conversation was filed under a key its next call did not look under)
+                    return off if _effort.known_server_default() else None
             level = kw.get(_mp.EFFORT_KEY)
-            return level if level in _effort.LEVELS else default
+            if level in _effort.LEVELS:
+                # §4WB: a level the call names is known whatever the server's own is
+                # (req 80278cf6: the looked-up default had been dropped, an xhigh
+                # request was booked "unknown" on every call, and its conversation
+                # file — saved under a level left from an earlier request — was
+                # never found again: 85k–100k tokens re-read after each probe)
+                return level
+            return _effort.known_server_default() or None
         except Exception:  # noqa: BLE001
             return None
 
@@ -18480,7 +18599,7 @@ class GhostAgent:
             if not isinstance(hs, dict):
                 hs = await self._head_plan_retry(llm)      # §4UD (H3): bounded
             if not isinstance(hs, dict):
-                pretty_log("Conversation", f"not saved before {why} — no save plan yet; its next request "
+                pretty_log("Conversation", f"not saved before {why} — no save plan yet; {_conv_next(why)} "
                            f"re-reads it", icon=Icons.HEAD_FAIL)                      # §4TJ: was silent
                 return False
             # §4UD (H2): asked for EVERY plan (it was: only the fallback plan) —
@@ -18502,7 +18621,7 @@ class GhostAgent:
                 # identity. §4TJ: req c6751cb9 lost 80k tokens here silently
                 # (the only plan left was from the model before a swap)
                 pretty_log("Conversation", f"not saved before {why} — llama runs another model than the "
-                           f"last save plan; its next request re-reads it", icon=Icons.HEAD_FAIL)
+                           f"last save plan; {_conv_next(why)} re-reads it", icon=Icons.HEAD_FAIL)
                 return False
             used = getattr(llm, "_slot_session_used", None)
 
@@ -18576,8 +18695,8 @@ class GhostAgent:
             if _wait_why:
                 # §4UD (H5): the true reason — an unreachable llama and a request
                 # that started both read "the main slot stayed busy"
-                pretty_log("Conversation", f"not saved before {why} — {SLOT_WAIT_WHY[_wait_why]}; its next "
-                           f"request re-reads it", icon=Icons.HEAD_FAIL)
+                pretty_log("Conversation", f"not saved before {why} — {SLOT_WAIT_WHY[_wait_why]}; "
+                           f"{_conv_next(why)} re-reads it", icon=Icons.HEAD_FAIL)
                 return False
             n = await asyncio.to_thread(_head_saves.slot_tokens, hs["base"])
             if n is not None and n < n_head + conv_min_past_tokens() and still_it():
@@ -18586,8 +18705,8 @@ class GhostAgent:
                 _conv_save_skip("under the floor")            # §4VY r2: re-reads faster than a restore
                 return False
             if n is None:
-                pretty_log("Conversation", f"not saved before {why} — llama did not report the slot; its next "
-                           f"request re-reads it", icon=Icons.HEAD_FAIL)              # §4TJ: was silent
+                pretty_log("Conversation", f"not saved before {why} — llama did not report the slot; "
+                           f"{_conv_next(why)} re-reads it", icon=Icons.HEAD_FAIL)              # §4TJ: was silent
                 return False
             if not still_it():
                 logger.info("conversation not saved before %s: a call reached the slot while its "
@@ -18613,8 +18732,8 @@ class GhostAgent:
             if save_s < CONV_SAVE_MIN_S:
                 # §4RW review: a 5 s bound on a multi-GB save timed out while llama
                 # kept writing (a .part file left for an hour, the slot released)
-                pretty_log("Conversation", f"not saved before {why} — {save_s:.0f}s left of the deadline; its "
-                           f"next request re-reads it", icon=Icons.HEAD_FAIL)
+                pretty_log("Conversation", f"not saved before {why} — {save_s:.0f}s left of the deadline; "
+                           f"{_conv_next(why)} re-reads it", icon=Icons.HEAD_FAIL)
                 return False
             t0 = time.monotonic()
             # §4SA: whether the state opens with the head (the owner on Slack's
@@ -18645,7 +18764,7 @@ class GhostAgent:
             if not ok:
                 # §4SA review: on screen — a timed-out or refused save is the
                 # conversation lost, and it was a durable-only line
-                pretty_log("Conversation", f"not saved before {why} ({detail}) — its next request "
+                pretty_log("Conversation", f"not saved before {why} ({detail}) — {_conv_next(why)} "
                            f"re-reads it", icon=Icons.HEAD_FAIL)
                 return False
             # §4UD (H13): a call that reached the slot between the last check
@@ -18658,15 +18777,16 @@ class GhostAgent:
                 _conv_save_skip("moved on")                   # §4VY r4: the slot holds another call's state
                 pretty_log("Conversation", f"not saved before {why} — another call reached the slot "
                            f"during the save, so the file is not known to be this conversation and "
-                           f"was discarded; its next request re-reads it", icon=Icons.HEAD_FAIL)
+                           f"was discarded; {_conv_next(why)} re-reads it", icon=Icons.HEAD_FAIL)
                 return False
             llm._conv_saved = (owner, getattr(llm, "_slot_session_used", used))
             # review r2: what a later claim may trust — this conversation,
             # this many tokens, last on the slot
             llm._conv_last_saved = (owner, _head_saves.stored_tokens(hs["dir"], key),
                                     time.monotonic(), key)          # (§4SA r2: which file)
+            # §4WB: a request's own side call — its NEXT CALL restores it, not a later request
             pretty_log("Conversation", f"saved to disk before {why} in {time.monotonic() - t0:.1f}s "
-                       f"({detail}) — its next request restores it",
+                       f"({detail}) — {_conv_next(why)} restores it",
                        icon=Icons.CONV_SAVE)
             return True
         except Exception as e:  # noqa: BLE001 — best-effort: the old loss, never a failed call
@@ -18778,8 +18898,17 @@ class GhostAgent:
         # §4SA review: this level's own file first; the plain key is a file saved
         # before §4SA or at an unknown level (the level check below judges it)
         ckey = _head_saves.conv_key(hs.get("identity", ""), session, level) if level else None
+        _plain = _head_saves.conv_key(hs.get("identity", ""), session)
         if not (ckey and _head_saves.stored_tokens(hs["dir"], ckey)):
-            ckey = _head_saves.conv_key(hs.get("identity", ""), session)
+            ckey = _plain
+        elif (_effort.known_server_default() in ("", level) and _head_saves.stored_tokens(hs["dir"], _plain)
+                and _conv_saved_at(hs["dir"], _plain) > _conv_saved_at(hs["dir"], ckey)):
+            # §4WB (review r2): both exist — the plain one was saved LATER (while the
+            # server's level was unknown): the level's own file is the older state.
+            # (r3: only a plain file this call can use — one built at the server's
+            # own level, when that is another than the call's, is refused below, and
+            # the level's own file was then never tried)
+            ckey = _plain
         if not _head_saves.stored_tokens(hs["dir"], ckey):
             return False
         lock = getattr(self, "_conv_lock", None)
@@ -18799,7 +18928,10 @@ class GhostAgent:
                               if saved_head and bound else "an unrecorded head")
                            + "; file discarded, the head instead", icon=Icons.CONV_LEFT)
                 return False
-            saved_level = _head_saves.meta_field(hs["dir"], ckey, "effort")
+            # §4WB: a file with no level was saved while the slot's level was unknown
+            # — by a call that named none, so at the server's own level
+            # (`level` is None on a template without levels in the head: nothing is refused)
+            saved_level = _head_saves.meta_field(hs["dir"], ckey, "effort") or _effort.known_server_default() or None
             # §4SA review: the file holds the previous request's last 12
             # checkpoints exactly as the slot did — past the gate, the head is
             # the better start for it too (else llama re-reads from token 0)
@@ -19507,8 +19639,18 @@ class GhostAgent:
             rendered = await asyncio.to_thread(_head_saves.render, base, _mp.shape_main(payload, quiet=True))
             key = _head_saves.head_key(ident, rendered)
             n_tokens = _head_saves.stored_tokens(d, key)
+            _plan_level = _effort.level_in_render(rendered)
+            # §4WB: which level each head key renders (a file's meta does not say) —
+            # the switch asks it of the nearest saved head. Bounded: newest 32.
+            _levels = getattr(self, "_plan_levels", None)
+            if not isinstance(_levels, dict):
+                _levels = self._plan_levels = {}
+            _levels.pop(key, None)
+            _levels[key] = _plan_level
+            while len(_levels) > 32:
+                _levels.pop(next(iter(_levels)))
             return {"base": base, "dir": d, "key": key, "identity": ident,
-                    "effort": _effort.level_in_render(rendered),     # §4RW-f: what this head renders
+                    "effort": _plan_level,                           # §4RW-f: what this head renders
                     "have": n_tokens is not None, "n_tokens": n_tokens, "parked": False,
                     "restore": False, "restored": None, "detail": "", "restore_s": 0.0}
         except Exception as e:  # noqa: BLE001 — best-effort, like the warm-up

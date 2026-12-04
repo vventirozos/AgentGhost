@@ -108,6 +108,7 @@ ICON_CLASS = {
     "📄": "tool",
     "🎮": "tool",
     "🧱": "tool",
+    "📞": "tool",
     "🎲": "tool",
     "🧪": "tool",
     "🏭": "tool",   # LAB_CREATE (§4SX B)
