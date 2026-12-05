@@ -366,7 +366,7 @@ Any claim that content renders is UNSUPPORTED by this screenshot…</code></pre>
   <li>A clearnet host is remembered like a dead onion: two failures of the repeatable kind (HTTP/2 protocol error,
   timeout, 403/bot challenge — a BLOCKED page counts; since <a href="#4rx">§4RX</a> also a Tor <code>ERR_SOCKS_CONNECTION_FAILED</code>, remembered 1 h, and only when a page loaded between the failures) within 6 h and the next navigate is refused with the recorded cause;
   a clean load clears it (<code>_mark_host_failed</code> / <code>_dead_host_notice</code>; <code>GHOST_DEAD_HOST_MEMO=0</code>
-  disables). Measured: 60 of 65 re-fetches of an already-failed host failed again.</li>
+  disables). Measured: 60 of 65 re-fetches of an already-failed host failed again. A probe request never writes this memory, so a test cannot ban a site for you. Since §4WJ (2026-12-05) a probe keeps its own record instead (<code>_PROBE_HOST_FAILS</code>, keyed by its request id, 30 minutes, at most 128 entries): only that request is told the site failed, and any clean load of the site clears it. Before, a probe was told nothing and one dialled a site that answered HTTP 429 for 15 minutes. Limit: a sub-agent turn started by a probe has its own request id and still writes the shared memory, as before.</li>
   <li>The commit-milestone retry after a navigation timeout is opt-in (<code>GHOST_BROWSER_COMMIT_RETRY=1</code>): it
   recovered 1 of 17 at ~30 s each; the timeout hint now says another attempt usually times out the same way.</li>
   <li>A v2 onion address (16 characters; Tor removed v2 in October 2021) is refused before it is dialled, and the refusal

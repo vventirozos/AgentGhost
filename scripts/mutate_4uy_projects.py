@@ -145,15 +145,32 @@ MUT = [
     ("P23 removed-not-recorded", MP, r'''                        _note_trash(self, project_id, "removed")''', r'''                        pass'''),
     ("P24 note-always-trash", TP, r'''                _folder = store.deleted_folder(rid)''', r'''                _folder = "trash"'''),
     # Q — review 4 (2026-11-18): strict lifting (a new user message), create's explicit go_ahead, exec() runs
-    ("Q1 message-not-needed", TP, r'''    return rec.state != "plan_only" or _added_count(root) > rec.n''', r'''    return True'''),
-    ("Q2 message-never-lifts", TP, r'''    return rec.state != "plan_only" or _added_count(root) > rec.n''', r'''    return rec.state != "plan_only"'''),
-    ("Q3 n-not-set", TP, r'''    rec.state, rec.n = "plan_only", _added_count(root)''', r'''    rec.state = "plan_only"'''),
+    # (§4WE: the anchors follow the `stated` slot; W1–W4 are its own mutants)
+    ("Q1 message-not-needed", TP, r'''    return rec.state != "plan_only" or not rec.stated or _added_count(root) > rec.n''', r'''    return True'''),
+    ("Q2 message-never-lifts", TP, r'''    return rec.state != "plan_only" or not rec.stated or _added_count(root) > rec.n''', r'''    return rec.state != "plan_only" or not rec.stated'''),
+    ("Q3 n-not-set", TP, r'''    rec.state, rec.n, rec.stated = "plan_only", _added_count(root), bool(stated)''', r'''    rec.state, rec.stated = "plan_only", bool(stated)'''),
+    ("W1 unstated-not-lifted", TP, r'''    return rec.state != "plan_only" or not rec.stated or _added_count(root) > rec.n''', r'''    return rec.state != "plan_only" or _added_count(root) > rec.n'''),
+    ("W2 omitted-is-stated", TP, r'''        _set_plan_only(rec, root, stated=False)''', r'''        _set_plan_only(rec, root, stated=True)'''),
+    ("W3 false-is-unstated", TP, r'''        _set_plan_only(rec, root, stated=True)''', r'''        _set_plan_only(rec, root, stated=False)'''),
+    ("W4 repeat-stays-a-designed-stop", TP, r'''    return PLAN_ONLY_REPEATED if rec is not None and rec.refusals > 1 else PLAN_ONLY_STOP''', r'''    return PLAN_ONLY_STOP'''),
+    ("W5 new-message-does-not-reset-the-repeat", TP, r'''    if added > rec.refused_n:
+        rec.refusals = 0''', r'''    if False:
+        rec.refusals = 0'''),
+    ("W6 omitted-resets-n-of-a-stated-one", TP, r'''    elif rec.state == "undecided":
+        _set_plan_only(rec, root, stated=False)''', r'''    elif rec.state != "go":
+        _set_plan_only(rec, root, stated=rec.stated)'''),
     ("Q4 plan-go-ignored", TP, r'''        if _go_lifts(rec, root):
             rec.state = "go"''', r'''        if False:
             rec.state = "go"'''),
-    ("Q5 omitted-overrides-go", TP, r'''    elif _go_ahead_false(go_ahead) or rec.state == "undecided":''', r'''    else:'''),
-    ("Q6 false-ignored", TP, r'''    elif _go_ahead_false(go_ahead) or rec.state == "undecided":''', r'''    elif rec.state == "undecided":'''),
-    ("Q7 omitted-resets-n", TP, r'''    elif _go_ahead_false(go_ahead) or rec.state == "undecided":''', r'''    elif _go_ahead_false(go_ahead) or rec.state != "go":'''),
+    ("Q5 omitted-overrides-go", TP, r'''    elif rec.state == "undecided":
+        _set_plan_only(rec, root, stated=False)''', r'''    else:
+        _set_plan_only(rec, root, stated=False)'''),
+    ("Q6 false-ignored", TP, r'''    elif _go_ahead_false(go_ahead):
+        _set_plan_only(rec, root, stated=True)''', r'''    elif False:
+        _set_plan_only(rec, root, stated=True)'''),
+    ("Q7 omitted-resets-n", TP, r'''    elif rec.state == "undecided":
+        _set_plan_only(rec, root, stated=False)''', r'''    elif rec.state != "go":
+        _set_plan_only(rec, root, stated=False)'''),
     ("Q8 adv-go-ahead-ignored", TP, r'''    if _go_ahead_given(go_ahead) and _go_lifts(rec, root):
         return ""''', r'''    if False:
         return ""'''),
@@ -296,7 +313,8 @@ PINS = ["tests/test_4uy_projects.py", "tests/test_4uy_projects_p5.py", "tests/te
         "tests/test_4mq_long_horizon.py", "tests/test_4pf_open_items.py", "tests/test_4qa_project_task_integrity.py",
         "tests/test_4sr_gate_words.py", "tests/test_advance_pacing.py", "tests/test_4su_phase4.py",
         "tests/test_4uo_wake_changes_and_lookup_notes.py", "tests/test_projects_tool.py",
-        "tests/test_4qa_probe_quotes.py", "tests/test_4uy_code_spec.py"]
+        "tests/test_4qa_probe_quotes.py", "tests/test_4uy_code_spec.py",
+        "tests/test_4we_pacing_unstated.py"]
 
 
 def main():

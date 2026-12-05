@@ -138,6 +138,8 @@ or an owner-run project task turn (<code>sub-ptask-…</code>, whose <code>sub-j
     <li>A rollback, or a deploy outside the agent, does not update which changes are live.</li>
   </ul>
 
+  <h2 id="4wf">The owner's batch <span class="tag">2026-12-04 &sect;4WF</span></h2>
+  <p>Request 000fe1a0: the owner's <code>autoadvance</code> batch ran three task turns that wrote three files; change #4 listed the 13 files the model wrote itself afterwards and not those three. A task turn's context is marked simulated (<code>build_leaf_context</code>), and <code>_owner_change_turn</code> returned False for every simulated context, so the task turns' writes were never noted. At the end of the request the folder comparison then dropped the three files as older than the request's first noted write. A task turn of the owner's own request (<code>_owner_task_turn</code>) is now the owner's change; any other simulated turn is still nobody's.</p>
   <h2 id="tests">Tests</h2>
   <p><code>tests/test_4um_living_projects.py</code>, <code>tests/test_4um_review.py</code>.</p>
 </main>

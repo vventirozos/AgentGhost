@@ -73,7 +73,8 @@ def test_only_the_model_entry_calls_the_action_table():
                 if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) \
                         == "tool_manage_projects":
                     callers.append(fn.name)
-    assert set(callers) <= {"tool_manage_projects_for_model", "_closes_in_dependency_order"}, callers
+    # §4WF: `tool_manage_projects_for_model` is the entry; `_manage_projects_for_model` is its body (gate included)
+    assert set(callers) <= {"_manage_projects_for_model", "_closes_in_dependency_order"}, callers
 
 
 def _owner_kwargs(act, pid, tid):
@@ -878,8 +879,8 @@ async def test_a_later_go_ahead_with_no_new_message_does_not_lift_plan_only(stor
     monkeypatch.setattr(PA, "advance_many", fake_many)
     ctx = _ctx(store)
     with _rid("req-elena-plan-and-build"):
-        await P.tool_manage_projects_for_model(ctx, action="create", title="Kosmas game",
-                                               subtasks=["Board → board.js", "Rules → rules.js"])
+        await P.tool_manage_projects_for_model(ctx, action="create", title="Kosmas game", go_ahead=False,
+                                               subtasks=["Board → board.js", "Rules → rules.js"])   # (§4WE: stated)
         await P.tool_manage_projects_for_model(ctx, action="task_decompose",
                                                subtasks=["Sound → s.js", "Menu → m.js"], go_ahead=True)
         out = await P.tool_manage_projects_for_model(ctx, action="autoadvance", count="all")
@@ -949,7 +950,7 @@ async def test_after_a_refused_autoadvance_a_go_ahead_true_does_not_lift_it(stor
     ran = await _no_batch(monkeypatch)
     ctx = _ctx(store)
     with _rid("req-elena-planonly"):
-        await P.tool_manage_projects_for_model(ctx, action="create", title="Kosmas game",
+        await P.tool_manage_projects_for_model(ctx, action="create", title="Kosmas game", go_ahead=False,
                                                subtasks=["Board → board.js", "Rules → rules.js"])
         first = await P.tool_manage_projects_for_model(ctx, action="autoadvance", count="all")
         tid = store.list_tasks(ctx.current_project_id)[0]["id"]
@@ -959,7 +960,7 @@ async def test_after_a_refused_autoadvance_a_go_ahead_true_does_not_lift_it(stor
                                                subtasks=["Sound → s.js", "Menu → m.js"])
         out = await P.tool_manage_projects_for_model(ctx, action="autoadvance", count="all")
     assert _code(first) == "plan_only_request"
-    assert _code(out) == "plan_only_request" and not ran, str(out)[:200]
+    assert _code(out) == "plan_only_wall" and not ran, str(out)[:200]   # (§4WF: a stated repeat is a wall)
 
 
 def _pacing_briefing(store):
@@ -976,7 +977,7 @@ def test_the_pacing_prose_says_what_the_latch_does(store):
     assert "refused for the rest of this request" not in b
     assert "plan-only decision is lifted only by go_ahead=true AFTER a NEW message from the user" in b
     desc = json.dumps(P.MANAGE_PROJECTS_TOOL_DEF["function"]["parameters"]["properties"]["go_ahead"])
-    assert "true lifts plan only just after a new user message" in desc and "refused this request" not in desc
+    assert "true lifts it just after a new user message" in desc and "refused this request" not in desc
 
 
 def _mod_root(tmp_path):
@@ -1280,10 +1281,10 @@ async def test_pacing_row_autoadvance_go_ahead_true_after_a_refusal_is_refused(s
     ran = await _no_batch(monkeypatch)
     ctx = _ctx(store)
     with _rid("req-r3-adv-refused"):
-        await _plan(ctx)
+        await _plan(ctx, go_ahead=False)               # (§4WE: an OMITTED go_ahead is lifted by the first true)
         assert _code(await _adv(ctx)) == "plan_only_request"
         out = await _adv(ctx, go_ahead=True)
-    assert _code(out) == "plan_only_request" and not ran
+    assert _code(out) == "plan_only_wall" and not ran
 
 
 async def test_pacing_row_a_new_message_reopens_but_does_not_decide(store, monkeypatch):

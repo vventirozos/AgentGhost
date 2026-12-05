@@ -1063,5 +1063,12 @@
   </table></div>
 <!-- LOG-TITLES:END -->
 </main>
+<h2 id="4wf">§4WF (2026-12-04): the step line and the failure banner</h2>
+<ul>
+<li><strong>Ids are not figures.</strong> The step line's mask for the log and the turn record turned project id 41f745517fe4 into <code>#f#fe#</code>. <code>progress.mask_figures</code> keeps a lowercase hex word of 8 or more characters that holds both a letter and a digit; figures are masked as before.</li>
+<li><strong>A refused call is marked as refused.</strong> The worker model that writes the step sentence read a refusal as a result ("the plan was only for pacing"). The prompt now marks a call REFUSED or FAILED from the call's own status, outside the quoted result, and tells the worker what the mark means.</li>
+<li><strong>A cut banner label says so.</strong> The <code>[FAILURE BANNER]</code> label is the first 200 characters of the error line; a cut one now ends with an ellipsis (<code>agent._banner_label</code>).</li>
+<li><strong>§4WG: the banner does not repeat the result's first line.</strong> A one-line refusal reached the model twice: as the banner's label (its first 200 characters) and again whole on the next line. When the label is the start of the result's first line, the mark now stands alone (<code>[FAILURE BANNER]</code>, then the result). A label is kept when the error line is further down the result, such as a traceback's last line. Readers of a stored result take the mark's line off and read what is under it, so they are unaffected (<code>agent._with_failure_banner</code>; tests in <code>tests/test_4wg_banner.py</code>).</li>
+</ul>
 </body>
 </html>

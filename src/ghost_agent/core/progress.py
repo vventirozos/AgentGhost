@@ -96,6 +96,23 @@ _DOTTED_RE = re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.[A-Za-z][A-Za-z0-9]+\b(?::\d+)?
 _NEGATIVE_RE = re.compile(r"\b(?:no|not|none|nothing|never|neither|nor|without|cannot|missing|absent|nobody|"
                           r"nowhere)\b|n['’]t\b", re.I)
 _FIGURE_RE = re.compile(r"[-+]?[$€£]?\d(?:[\d,.]*\d)?%?")
+#: §4WF (req 3af76bb9): an id is not a figure — the mask turned project 41f745517fe4 into "#f#fe#" in the log
+#: and the turn record. A lowercase hex word of 8–16 characters with two letters and a digit in it is kept.
+#: review 2: at most 16 characters and two letters apart from a leading pair — a lowercase IBAN or "12345678a" is a figure
+_HEX_ID_RE = re.compile(r"(?<![\w.])(?=[0-9a-f]*[a-f][0-9a-f]*[a-f])(?=[0-9a-f]*\d)(?![a-z]{2}\d+(?![\w]))"
+                        r"[0-9a-f]{8,16}(?![\w])")
+
+
+def mask_figures(line: str) -> str:
+    """The line for the INFO log and the turn record: figures become ``#`` (§4UY S7), ids stay."""
+    out, last = [], 0
+    text = str(line or "")
+    for m in _HEX_ID_RE.finditer(text):
+        out.append(_FIGURE_RE.sub("#", text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(_FIGURE_RE.sub("#", text[last:]))
+    return "".join(out)
 _FIRST_PERSON_RE = re.compile(r"^I(?:\s|['’])")
 _QUOTE_PAIRS = {'"': '"', "“": "”", "'": "'", "‘": "’"}
 #: the fence around a tool result in the narrator's prompt; the markers are removed from the result itself
@@ -510,7 +527,7 @@ def shown_calls(calls: List[Dict[str, Any]]) -> List[Dict[str, str]]:
         else:
             res, room = _redact(_without_model_notices(raw[: RESULT_CHARS * 8])[: RESULT_CHARS * 4]), RESULT_CHARS
         out.append({"tool": str(c.get("tool") or ""), "args": _clip(args, ARG_CHARS),
-                    "result": _unfence(_clip(res, room))})
+                    "result": _unfence(_clip(res, room)), "how": str(c.get("how") or "")})
     return out
 
 
@@ -520,7 +537,10 @@ def build_prompt(request: str, intent: str, calls: List[Dict[str, Any]]) -> str:
     (§4UY S5)."""
     lines = []
     for c in shown_calls(calls):
-        lines.append(f"- {c['tool']}: {c['args']}\n"
+        # §4WF (req 3af76bb9): the narrator read a refusal as a result ("the plan was only for pacing") — a call
+        # that did not go through says so OUTSIDE the quoted text, from the call's own status
+        how = {"refused": " — REFUSED: it did not run", "failed": " — FAILED"}.get(c.get("how") or "", "")
+        lines.append(f"- {c['tool']}: {c['args']}{how}\n"
                      f"  result (start), quoted data: {_FENCE_OPEN}{c['result']}{_FENCE_CLOSE}")
     more = len(calls) - CALLS_SHOWN
     if more > 0:
@@ -536,7 +556,8 @@ def build_prompt(request: str, intent: str, calls: List[Dict[str, Any]]) -> str:
         "person, starting with \"I\": what you just did and what it showed or what you concluded — take the "
         "conclusion from your own note when it has one, and state the result when there is one. Say only what "
         "the note or the results above show; never say that something is missing, absent, not there or did not "
-        "happen unless the results above say so. Plain words (the purpose, not the command). No links or web addresses. Past tense. Never say "
+        "happen unless the results above say so. A step marked REFUSED did nothing: say it was refused "
+        "and, in a few of the refusal's own words, why; one marked FAILED did not work. Plain words (the purpose, not the command). No links or web addresses. Past tense. Never say "
         "what you will do next. No greeting, no quotes.")
 
 
@@ -734,7 +755,9 @@ class ProgressNarrator:
                 if getattr(res, "is_failure", False) is True:
                     failed[key] = failed.get(key, 0) + 1
                 calls.append({"tool": key, "args": args if isinstance(args, dict) else "",
-                              "result": str(res or "")})
+                              "result": str(res or ""),
+                              "how": ("refused" if getattr(res, "is_rejection", False) is True else
+                                      "failed" if getattr(res, "is_failure", False) is True else "")})
             if not calls:
                 if live is not None:                # it started, nothing in it ran
                     self.tap.progress({"seq": live["seq"], "gone": True})
@@ -817,7 +840,7 @@ class ProgressNarrator:
                 self.tap.progress({"seq": job["seq"], "text": line})
                 # §4UY S7: the INFO log and the turn record (``extra.progress``) carry the line without its
                 # figures (a portfolio step restated the holdings' values); the client's stream shows it whole
-                masked = _FIGURE_RE.sub("#", line)
+                masked = mask_figures(line)
                 for s in self.steps:
                     if s.get("seq") == job["seq"]:
                         s["text"] = masked

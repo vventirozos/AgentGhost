@@ -121,5 +121,12 @@
   </ul>
 
 </main>
+<h2 id="4wi">§4WI (2026-12-04): a close registers the transcripts it cites</h2>
+<p>When a task goes DONE, <code>experiment_gate.register_cited_transcripts</code> reads the files the close delivers
+and its result text, and registers on that task every kept probe transcript they name (by path or file name), if
+the file on disk still holds the kept bytes and no task holds it yet. A citation one project file away counts, unless that file is another task's deliverable. An intact transcript is not handed to the constraint judge (<code>_files_for_task</code>); work written over its path is. It runs before the status changes, in the tool's
+<code>task_update</code>, in the unattended build close and in the held-task re-check. A transcript nobody cites
+is registered on no task; the project's sweep keeps it all the same
+(<a href="../coding/workspace_cleanup.html#4wi">workspace cleanup</a>).</p>
 </body>
 </html>

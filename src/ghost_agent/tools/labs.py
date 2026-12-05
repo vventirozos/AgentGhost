@@ -2089,8 +2089,14 @@ async def _note_project_push(context, origin: str, lab_id: str, src: Optional[Pa
 
     Probes and simulated turns record nothing. Never raises — the push itself already succeeded."""
     try:
-        if origin not in ("owner", "autopilot") or getattr(context, "simulated", False):
+        if origin not in ("owner", "autopilot"):
             return
+        if getattr(context, "simulated", False):
+            # §4WF review 2: a task turn of the owner's own request is simulated too — its files are in the
+            # owner's change entry, so its deploy belongs there as well
+            from .projects import _owner_task_turn
+            if not _owner_task_turn(context):
+                return
         store = getattr(context, "project_store", None)
         if store is None:
             return

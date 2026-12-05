@@ -55,6 +55,23 @@ def enabled() -> bool:
     return os.environ.get("GHOST_REASONING_EFFORT", "0").strip() == "1" and _spec() is not None
 
 
+def level_names() -> dict:
+    """§4WD: the main model's own word for each agent level it has, for the
+    clients' labels (Qwen4: medium → "high"); {} = its template takes none."""
+    spec = _spec()
+    return {k: str(spec.levels[k]) for k in LEVELS if k in spec.levels} if spec is not None else {}
+
+
+def shown(level) -> str:
+    """§4WD: an agent level in the main model's own word, for log lines and
+    labels (Qwen4: "medium" → "high"); the level itself when the model has no
+    word for it. Records and headers keep the agent's level."""
+    try:
+        return level_names().get(level) or str(level or "")
+    except Exception:  # noqa: BLE001 — a log line never fails a turn
+        return str(level or "")
+
+
 def parse_override(value) -> str:
     """A level as the web UI sends it, or "" (auto: send nothing)."""
     v = str(value or "").strip().lower().replace("-", "")

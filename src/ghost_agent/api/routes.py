@@ -756,6 +756,14 @@ def _effort_enabled() -> bool:
         return False
 
 
+def _effort_names() -> dict:
+    try:
+        from ..core.effort import level_names
+        return dict(level_names())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _effort_default_known() -> str:
     try:
         from ..core.effort import known_server_default
@@ -986,6 +994,7 @@ async def api_health(request: Request):
         "foreground_requests": getattr(llm, "foreground_requests", None),
         "reasoning_effort": _effort_enabled(),            # §4RB: the web UI shows its selector only then
         "reasoning_effort_default": _effort_default_known(),   # §4RW: the CLI bar's Default icon
+        "reasoning_effort_names": _effort_names(),        # §4WD: the model's own word per level, for the clients' labels
         "model_profile": _model_facts(),                  # §4VM
         "foreground_tasks": getattr(llm, "foreground_tasks", None),
         "biological_watchdog_alive": (bio_task is not None and not bio_task.done()),

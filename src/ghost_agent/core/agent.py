@@ -10552,6 +10552,11 @@ def _awaits_owner_go_ahead(row) -> bool:
         content = row.get("content")
     except AttributeError:
         return False
+    # §4WE review 1: a refused autoadvance of a plan-only request — "I'll start
+    # on your go-ahead" is the right ending; the steer's "DO it NOW" re-sent it
+    from ..tools.projects import PLAN_ONLY_CODES
+    if getattr(content, "reason_code", None) in PLAN_ONLY_CODES:
+        return True
     raw = str(getattr(content, "text", None) or content or "").lstrip()
     if raw.startswith("OK:"):
         raw = raw[3:].lstrip()
@@ -10616,6 +10621,47 @@ def _forget_wall(strikes) -> None:
             strikes.last_wall, strikes.last_wall_count = "", 0
         except Exception:  # noqa: BLE001 — a mock ledger
             pass
+
+
+def _banner_label(first_err_line) -> str:
+    """The failure banner's label: the result's first error line, at most 200 characters, marked when cut."""
+    line = str(first_err_line or "")
+    return line[:200] + ("…" if len(line) > 200 else "")
+
+
+#: §4WH review: refusals a re-worded call must not be invited past — the work is already applied, another
+#: writer holds the file, a DONE gate wants the work (not other words), the shell command itself is refused
+_NOT_BY_A_CORRECTED_CALL = frozenset({"duplicate_append", "file_in_progress", "task_update_held_by_constraint",
+                                      "task_turn_unverified_done", "shell_command_rejected"})
+
+
+def _plain_refusal(outcome) -> bool:
+    """§4WH: a refusal a corrected call can get past — the tool refused and touched nothing, and the refusal
+    is neither a who-may-act wall nor a designed stop (those end this part of the work)."""
+    try:
+        if getattr(outcome, "is_rejection", False) is not True or not getattr(outcome, "declared", False):
+            return False                # review: a refusal read off a tool's prose says nothing we can rely on
+        if getattr(outcome, "reason_code", None) in _NOT_BY_A_CORRECTED_CALL:
+            return False
+        from ..distill.outcome_heuristics import is_designed_stop
+        return not _is_wall(outcome) and not is_designed_stop(outcome)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _with_failure_banner(shown, first_err_line) -> str:
+    """The result under the loop's failure mark: ``[FAILURE BANNER] <label>\\n<result>``.
+
+    §4WG (req 3af76bb9, live probe 12-04): when the label IS the result's first line, the mark stands alone —
+    the model read every one-line refusal twice (the 200-character label, then the same line whole). Every
+    reader takes the mark's line off and reads the result under it, so a bare mark changes nothing for them; a
+    label is kept when the error line is further down (a traceback's last line, a failed step in a list)."""
+    text = str(shown or "")          # (named `shown`: this marks a result, it does not judge one)
+    line = str(first_err_line or "")
+    head = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if line.strip() and head[:200] == line.strip()[:200]:       # review: the same line, not one that begins like it
+        return "[FAILURE BANNER]\n" + text
+    return f"[FAILURE BANNER] {_banner_label(line)}\n" + text
 
 
 def _wall_cap_note(wall_text) -> str:
@@ -24414,7 +24460,7 @@ class GhostAgent:
                         from ..utils.logging import effort_icon
                         rid = str(req_id or "")
                         if _tf.facts_for(self.context, rid).get("reasoning_effort") != default:   # once per request
-                            pretty_log("Reasoning Effort", f"{default} — the server default",
+                            pretty_log("Reasoning Effort", f"{_effort.shown(default)} — the server default",
                                        icon=effort_icon(default))
                         _tf.record(self.context, rid, reasoning_effort=default,
                                    reasoning_effort_default=True)
@@ -24429,7 +24475,8 @@ class GhostAgent:
                 rid = str(req_id or "")
                 if _tf.facts_for(self.context, rid).get("reasoning_effort") != level:   # once per request
                     from ..utils.logging import effort_icon
-                    pretty_log("Reasoning Effort", f"{level} — picked for this request", icon=effort_icon(level))
+                    pretty_log("Reasoning Effort", f"{_effort.shown(level)} — picked for this request",
+                               icon=effort_icon(level))
                 _tf.record(self.context, rid, reasoning_effort=level)
             return out
         except Exception as exc:  # noqa: BLE001 — never block a turn on this
@@ -27417,6 +27464,9 @@ class GhostAgent:
                             str_res.replace("Error:", "").strip()[
                                 :300 if is_argument_error(str_res) else 140]
                             if (_res_is_error or _op_shell_failed) else None),
+                        # §4WH: the tool REFUSED the call and touched nothing (not a who-may-act wall, not a
+                        # designed stop) — the summary may say a corrected call can be sent
+                        "refused": _plain_refusal(_outcome),
                     })
 
                     # Feed the pre-flight repeat-failure guard (feature
@@ -27811,7 +27861,7 @@ class GhostAgent:
                         if first_err_line and (
                                 _banner_is_label
                                 or first_err_line[:120] not in safe_res[:300]):
-                            safe_res = f"[FAILURE BANNER] {first_err_line[:200]}\n" + safe_res
+                            safe_res = _with_failure_banner(safe_res, first_err_line)
 
                     # Per-tool fallback hint injection — when a tool
                     # call fails with a known error pattern, append a

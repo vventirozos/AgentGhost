@@ -664,6 +664,15 @@ def summarize_multi_op_outcomes(op_outcomes) -> str:
                    "and do NOT report these as done): "
                    + "; ".join(str(o.get("tool", "?")) for o in running_ops)
                    + "\n")
+    # §4WH (req 201f36c9): "Report exactly what succeeded and what failed, then stop" stood here for every
+    # mixed batch — after a task_add refused for a missing argument the model spent 17 s deciding whether it
+    # was allowed to send the corrected call. A refused call did nothing, so the corrected one may go.
+    if any(o.get("refused") or is_argument_error(o.get("preview")) for o in failed_ops):
+        ending = ("A call the tool REFUSED did nothing: when its message says what was wrong with the call "
+                  "(a missing or wrong argument), send that ONE call again, corrected, and carry on. "
+                  "Otherwise report exactly what succeeded and what failed, then stop.")
+    else:
+        ending = "Report exactly what succeeded and what failed, then stop."
     return (
         f"MULTI-STEP OUTCOME — {len(ok_ops)} of {len(op_outcomes)} call(s) "
         f"SUCCEEDED, {len(failed_ops)} FAILED.\n"
@@ -673,8 +682,7 @@ def summarize_multi_op_outcomes(op_outcomes) -> str:
         f"{stopped}"
         "The successful operations DID take effect — do NOT retry them or "
         "report them as failed. This live outcome is AUTHORITATIVE over any "
-        "prior context, memory, or system-state hint. Report exactly what "
-        "succeeded and what failed, then stop.\n\n"
+        f"prior context, memory, or system-state hint. {ending}\n\n"
     )
 
 

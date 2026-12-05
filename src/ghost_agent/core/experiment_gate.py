@@ -265,6 +265,103 @@ def unrun_experiment_check(store, project_id: str, description: str, *,
 QUARANTINE_DIR = "simulated"
 
 
+def _holds(ws: Path, rel: str, text: str) -> bool:
+    """The workspace file ``rel`` (inside ``ws``, no link out) holds exactly the kept transcript's bytes."""
+    try:
+        target = ws / rel
+        if ".." in rel.split("/") or not target.is_file():
+            return False
+        if not os.path.realpath(target).startswith(os.path.realpath(ws) + os.sep):
+            return False
+        data = text.encode("utf-8", errors="replace")
+        return target.stat().st_size == len(data) and target.read_bytes() == data
+    except (OSError, ValueError):
+        return False
+
+
+def _kept(store, project_id: str) -> List[tuple]:
+    """(normal project-relative path, kept text) per kept transcript — the index holds `save_to` as typed
+    ("./results/a.md", "projects/<id>/results/a.md"); everything else here uses the store's normal form."""
+    from . import probe_transcripts as PT
+    out = []
+    for rel, text in PT.recorded(store.memory_dir, project_id):
+        norm = store._normalize_rel_path(project_id, rel)
+        if norm:
+            out.append((norm, text))
+    return out
+
+
+def intact_transcript_paths(store, project_id: str) -> List[str]:
+    """The kept transcripts whose workspace file still holds the kept bytes (a file the model wrote over a
+    transcript's path is the model's work again). Never raises."""
+    try:
+        ws = Path(store.ensure_workspace(project_id))
+        return list(dict.fromkeys(rel for rel, text in _kept(store, project_id) if _holds(ws, rel, text)))
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def kept_transcript_paths(store, project_id: str) -> List[str]:
+    """§4WI: the project-relative paths `probe_model save_to` wrote and the system kept a copy of. Never raises."""
+    try:
+        return list(dict.fromkeys(rel for rel, _t in _kept(store, project_id)))
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def cited_transcripts(store, project_id: str, files: Sequence[str] = (), result_text: str = "") -> List[str]:
+    """§4WI (req 10ead76e): the kept transcripts a close's delivered files or result text CITE (directly, or
+    through one project file they name — the model-run gate's own reach), whose file on disk still holds the
+    kept bytes (review: a file the model wrote over a transcript's path is not one) and that no task holds
+    yet. A transcript is written by the probe tool, so no close named it: nine of them sat unregistered until
+    the project's sweep "recovered" them onto the last task closed. Never raises."""
+    try:
+        from . import probe_transcripts as PT
+        kept = _kept(store, project_id)
+        if not kept:
+            return []
+        ws = Path(store.ensure_workspace(project_id))
+        have = {str(p).lower() for p in store.list_deliverables(project_id)}
+        texts = [str(result_text or "")]
+        seen = set()
+        for rel in list(files or ())[:_MAX_FILES]:
+            rel = str(rel or "").strip().replace("\\", "/").lstrip("/")
+            t = _read(ws, rel)
+            if t:
+                seen.add(rel)
+                texts.append(t)
+        # one hop — but not into ANOTHER task's deliverable (2nd reader: a summary closed first took the
+        # transcripts of the experiment write-ups it names)
+        for rel in _named_text_files(ws, list(texts)):
+            if rel not in seen and rel.lower() not in have and (t := _read(ws, rel)):
+                texts.append(t)
+        out = []
+        for rel, text in kept:
+            if rel in out or rel.lower() in have or not _holds(ws, rel, text):
+                continue
+            if any(PT.cites(t, rel) for t in texts):
+                out.append(rel)
+        return out
+    except Exception:  # noqa: BLE001
+        logger.debug("cited transcripts not listed", exc_info=True)
+        return []
+
+
+def register_cited_transcripts(store, project_id: str, task_id: str, files: Sequence[str] = (),
+                               result_text: str = "") -> List[str]:
+    """§4WI: put the transcripts a DONE cites on the task that ran them. Called before the status flips (the
+    project's sweep can run on that same call) by the tool's task_update, the unattended build close and the
+    held-task re-check. Returns what it registered."""
+    done = []
+    for rel in cited_transcripts(store, project_id, files, result_text):
+        try:
+            store.register_file_artifact(task_id, rel, description="probe transcript (raw answers)")
+            done.append(rel)
+        except Exception:  # noqa: BLE001
+            logger.debug("cited transcript not registered: %s", rel, exc_info=True)
+    return done
+
+
 def quarantine(store, project_id: str, rels: Sequence[str]) -> List[str]:
     """Move each workspace file in ``rels`` to ``simulated/<rel>`` so no later
     task reads a written-up "run" as data — nothing is deleted. Returns the

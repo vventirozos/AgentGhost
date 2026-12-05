@@ -142,6 +142,15 @@ def _files_for_task(store, project_id: str, task_id: str,
     pid = str(project_id or "").strip().lower()
     if not root or not pid or not rels:
         return {}
+    # §4WI review: a probe transcript on the task is a model's raw answers, not work the constraints judge
+    # (and "fix the file" would break it as a transcript)
+    # (2nd reader: only while the file still IS the transcript — work written over its path is judged)
+    try:
+        from ..core.experiment_gate import intact_transcript_paths
+        _raw = set(intact_transcript_paths(store, pid))
+    except Exception:  # noqa: BLE001
+        _raw = set()
+    rels = [r for r in rels if r not in _raw]
     base = (Path(root) / "projects" / pid).resolve()
     out: Dict[str, str] = {}
     for rel in rels[:8]:
@@ -1340,7 +1349,10 @@ def _advance_batch_instruction(batch, max_tasks) -> str:
             "up, and close it with override={\"model_run\": \"<why>\"}. Close it with task_update status=done, then call autoadvance again for the rest. "
             "If an experiment cannot be run as asked (e.g. it needs other models or people), "
             "say so and mark the task with what was really done; do not simulate data. "
-            f"{no_reload}"
+            # §4WF (req 000fe1a0): "do NOT read the built files back" stood here beside "do it NOW" — the
+            # experiment needed the protocol the batch had just written
+            "Read what this task needs (its protocol, its inputs); do not pull the other built files "
+            "back into this turn."
         )
     if batch.stop_reason == "needs_user":
         # §4SR: req 4609b359 read the generic text below as "do not re-run
@@ -1637,6 +1649,7 @@ def _coerce_str_list(value) -> Optional[List[str]]:
 _TASK_LIST_SLIM_FIELDS = (
     "id", "parent_id", "description", "status", "depth", "position",
     "result_summary", "kind",
+    "depends_on",        # §4WF (req 000fe1a0): a close was refused on an order the list did not show
 )
 
 
@@ -2026,7 +2039,10 @@ def _owner_change_turn(context) -> bool:
     runs; never a background / member / probe / simulated turn. §4UO: the wake turn of a job the owner's
     request started is that request's work continued, so its writes are logged too (req 671eea0c's wake
     edited browser.js 4× with no entry); its ask says it was unattended (`_change_ask`)."""
-    if getattr(context, "simulated", False):
+    # §4WF (req 000fe1a0): a task turn's context is marked simulated (`build_leaf_context`), so the three files
+    # the owner's batch wrote were never noted — and the folder diff then dropped them as older than the
+    # request's first noted write. A task turn of the owner's request is the owner's change.
+    if getattr(context, "simulated", False) and not _owner_task_turn(context):
         return False
     if _job_wake_starter(context):
         return True
@@ -2078,9 +2094,11 @@ def prepare_project_write(context, path=None, project_id: str = "", evidence: bo
         if not _owner_change_turn(context):
             # §4UM round 2: an unattended task turn on a ready project writes for its own entry (opened at its
             # start) — mark it; nothing else is recorded outside the owner's turns
-            if not getattr(context, "simulated", False):
-                from ..memory.projects import mark_task_write
-                mark_task_write(store, pid, evidence=evidence)
+            # §4WF review 2: every task turn's context is simulated (`build_leaf_context`), so a
+            # `not simulated` test here meant an unattended task turn never marked its entry (0 of the live
+            # log's changes came from a task). `mark_task_write` marks only an entry the turn itself opened.
+            from ..memory.projects import mark_task_write
+            mark_task_write(store, pid, evidence=evidence)
             return
         proj = store.get_project(pid)
         if not proj or str(proj.get("status") or "").upper() == "RELEASED":
@@ -2211,9 +2229,8 @@ def note_project_write(context, path, reopen: bool = True) -> str:
         if not pid:
             return ""
         if not _owner_change_turn(context):
-            if not getattr(context, "simulated", False):
-                from ..memory.projects import mark_task_write
-                mark_task_write(store, pid)     # §4UM round 2: an unattended task turn's own entry
+            from ..memory.projects import mark_task_write
+            mark_task_write(store, pid)         # §4UM round 2: an unattended task turn's own entry
             return ""                       # (a project task's turn run by the owner's request writes for it)
         proj = store.get_project(pid)
         if not proj:
@@ -2258,10 +2275,9 @@ def note_project_writes(context, paths) -> str:
         if not by_pid:
             return ""
         if not _owner_change_turn(context):
-            if not getattr(context, "simulated", False):
-                from ..memory.projects import mark_task_write
-                for pid in by_pid:
-                    mark_task_write(store, pid, evidence=True)
+            from ..memory.projects import mark_task_write
+            for pid in by_pid:
+                mark_task_write(store, pid, evidence=True)
             return ""
         from ..memory.projects import note_change_writes, watch_project
         ask = _change_ask(context, store, next(iter(by_pid)))
@@ -2458,6 +2474,10 @@ def _gate_target(context, store, act: str, kwargs: Dict[str, Any]) -> Optional[D
     from ..memory.projects import _canon_id as _canon_pid
     try:
         tid = kwargs.get("task_id")
+        if act == "task_delete" and not tid:
+            # §4WF: a list of ids names its project by its first id (`_delete_tasks` refuses a list that spans
+            # two projects, so the gate's target is the project of every id)
+            tid = next(iter(_coerce_str_list(kwargs.get("task_ids")) or []), None)
         if act == "task_delete" and tid:
             t = store.get_task(_canon_pid(str(tid))) or {}
             return store.get_project(t.get("project_id")) if t.get("project_id") else None
@@ -2594,7 +2614,31 @@ _SYSTEM_METADATA_KEYS = ("probe_created", "autopilot", "research_brief_shas",
 from ..core.project_advancer import BUDGET_METADATA_KEYS as _BUDGET_KEYS  # noqa: E402
 
 
+#: arguments the tool takes under another name, or accepts and ignores by design
+_ARG_ALIASES = frozenset({"result_summary", "summary", "result_text", "confirm_token"})
+
+
+def _ignored_args(kwargs: Dict[str, Any]) -> List[str]:
+    """§4WF: the arguments of a call that no parameter of `tool_manage_projects` takes."""
+    import inspect
+    known = set(inspect.signature(tool_manage_projects).parameters) | _ARG_ALIASES
+    return sorted(k for k, v in kwargs.items() if k not in known and v is not None and v is not False
+                  and v != 0 and v not in ("", [], {}))
+
+
 async def tool_manage_projects_for_model(context, **kwargs):
+    """§4WF: a REFUSED call names the arguments it did not read (`**_unused` swallowed them in silence: the
+    model could not tell a misspelt argument from a refused value). A call that worked is left as it is."""
+    ignored = _ignored_args(kwargs)
+    out = await _manage_projects_for_model(context, **kwargs)
+    if ignored and getattr(out, "is_rejection", False):
+        from .outcome import ToolOutcome
+        return ToolOutcome.rejected(f"{out} (Not read — no such argument: {', '.join(ignored[:6])}.)",
+                                    reason_code=out.reason_code, world_changed=out.world_changed)
+    return out
+
+
+async def _manage_projects_for_model(context, **kwargs):
     """The MODEL-facing manage_projects (the registry's). §4UY P1: every call passes the ONE who-may-act gate
     (`_who_may_act`, keyed by `action_class` over every action); release, unrelease and hard delete then run at
     once (§4UK: no confirmations)."""
@@ -2704,29 +2748,40 @@ _PLAN_CALLS_MAX = 256
 
 class _Pacing:
     """The pacing decision of one root request. ``state`` ∈ {undecided, go, plan_only}; ``n``: the user
-    messages added mid-turn when the state became plan_only — go_ahead=true lifts plan_only only once a NEW one
-    came (review 4, decided strict: fb249da8 re-judged its own plan-only call with no word from the user).
+    messages added mid-turn when the state became plan_only — go_ahead=true lifts a STATED plan_only only once
+    a NEW one came (review 4, decided strict: fb249da8 re-judged its own plan-only call with no word from the
+    user). ``stated``: the plan-only came from an explicit go_ahead=false. One that came from an OMITTED
+    go_ahead is nobody's decision yet (§4WE, req 3af76bb9: "redo every single task" → replan without the flag
+    → autoadvance go_ahead=true refused, the owner had to send "proceed"): the first go_ahead=true states it.
 
     ============================  ==========================================================================
     event                         effect
     ============================  ==========================================================================
     request starts                the record is dropped (undecided) — a reused id inherits nothing
-    plan call, go_ahead=true      state = go — unless plan_only with no new user message since (unchanged)
-    plan call, go_ahead=false     state = plan_only (n = the messages so far)
-    plan call, go_ahead omitted   state = plan_only (n = so far), unless go (stays go) or plan_only (n kept)
+    plan call, go_ahead=true      state = go — unless a stated plan_only with no new user message since
+                                  (unchanged)
+    plan call, go_ahead=false     state = plan_only, stated (n = the messages so far)
+    plan call, go_ahead omitted   state = plan_only, not stated (n = so far), unless go (stays go) or
+                                  plan_only (n and stated kept)
     split of a task, omitted      nothing (task_decompose with task_id: a step of a plan already made)
-    autoadvance                   refused iff state == plan_only and not (go_ahead=true and a new user
-                                  message since); one that runs (or is let through) sets state = go
+    autoadvance                   refused iff state == plan_only and not (go_ahead=true and (not stated or
+                                  a new user message since)); one that runs (or is let through) sets
+                                  state = go. The first refusal after the latest user message is the
+                                  designed stop `plan_only_request`; any later one with no new user
+                                  message and no batch run in between is `plan_only_repeated`, an
+                                  ordinary refusal (strikes, the cap)
     user message added mid-turn   nothing by itself: the model's next go_ahead=true may lift plan_only
+                                  (and the next refusal is a designed stop again)
     ============================  ==========================================================================
 
     A plan call is create (with or without subtasks; go_ahead omitted with no subtasks records nothing),
     task_decompose, replan — task_add is not one. A task's turn inside the request records nothing (it plans
     under its task only)."""
-    __slots__ = ("state", "n")
+    __slots__ = ("state", "n", "stated", "refusals", "refused_n")
 
     def __init__(self):
-        self.state, self.n = "undecided", 0
+        self.state, self.n, self.stated = "undecided", 0, False
+        self.refusals, self.refused_n = 0, 0
 
 
 def _added_count(root: str) -> int:
@@ -2747,13 +2802,14 @@ def _pacing(root: str, create: bool = True):
     return rec
 
 
-def _set_plan_only(rec, root: str) -> None:
-    rec.state, rec.n = "plan_only", _added_count(root)
+def _set_plan_only(rec, root: str, *, stated: bool) -> None:
+    rec.state, rec.n, rec.stated = "plan_only", _added_count(root), bool(stated)
 
 
 def _go_lifts(rec, root: str) -> bool:
-    """go_ahead=true makes the decision go: not plan_only, or a new user message came since it became so."""
-    return rec.state != "plan_only" or _added_count(root) > rec.n
+    """go_ahead=true makes the decision go: not plan_only, a plan_only nobody stated (go_ahead was omitted),
+    or a new user message came since it became so."""
+    return rec.state != "plan_only" or not rec.stated or _added_count(root) > rec.n
 
 
 def _drop_pacing(rid: str) -> None:
@@ -2813,8 +2869,19 @@ def _note_plan_call(go_ahead, *, split_of: str = "") -> None:
     if _go_ahead_given(go_ahead):
         if _go_lifts(rec, root):
             rec.state = "go"
-    elif _go_ahead_false(go_ahead) or rec.state == "undecided":
-        _set_plan_only(rec, root)
+    elif _go_ahead_false(go_ahead):
+        _set_plan_only(rec, root, stated=True)
+    elif rec.state == "undecided":
+        _set_plan_only(rec, root, stated=False)
+
+
+#: §4WE: the plan call left go_ahead out, so nobody decided. Keeps §4UR's wording: the decision is the one made
+#: from the user's message BEFORE the plan call, not a new one made from this result.
+_PLAN_ONLY_UNSTATED = (
+    "NOT started: go_ahead was not given on this request's plan call, so the plan counts as plan-only. "
+    "Use the decision you made from the user's message before that call: if the message also asked for the "
+    "work, call autoadvance again with go_ahead=true; if it asked only for a plan, show the task list and "
+    "stop. Nothing was run.")
 
 
 def _plan_only_request(go_ahead=None) -> str:
@@ -2826,15 +2893,141 @@ def _plan_only_request(go_ahead=None) -> str:
         return ""
     if _go_ahead_given(go_ahead) and _go_lifts(rec, root):
         return ""
+    added = _added_count(root)
+    if added > rec.refused_n:
+        rec.refusals = 0                       # (a new user message: its first refusal is a designed stop again)
+    rec.refusals, rec.refused_n = rec.refusals + 1, added
+    if not rec.stated:
+        return _PLAN_ONLY_UNSTATED
     return ("NOT started: this request's plan is plan-only (the PACING decision). Show the task list and "
             "stop; go_ahead=true lifts it only after a NEW message from the user (their 'proceed' / 'do all'). "
             "Nothing was run.")
 
 
+#: §4WE review 1: the refusal's reason codes. The first one after the latest user message is a designed stop
+#: (`outcome.DESIGNED_STOP_REASONS`: no strike, not a failed last call). A repeat is an ordinary refusal — a
+#: designed stop draws no strike, so a model re-sending the refused call had no brake but the turn cap.
+#: §4WF (§4WE review 2): a repeat of a STATED plan-only is a who-may-act wall (`outcome.WHO_MAY_ACT_REASONS`) —
+#: only the user's new message lifts it, and the loop's argument advice ("re-issue the SAME tool with that one
+#: thing corrected") sent the model round it. A repeat of one nobody stated stays an ordinary refusal: there the
+#: corrected argument (go_ahead=true) is the way on.
+PLAN_ONLY_STOP = "plan_only_request"
+PLAN_ONLY_REPEATED = "plan_only_repeated"
+PLAN_ONLY_WALL = "plan_only_wall"
+PLAN_ONLY_CODES = frozenset({PLAN_ONLY_STOP, PLAN_ONLY_REPEATED, PLAN_ONLY_WALL})
+
+
+def _plan_only_code() -> str:
+    """The reason code of the refusal `_plan_only_request` just returned."""
+    root = _plan_root()
+    rec = _pacing(root, create=False) if root else None
+    if rec is None or rec.refusals <= 1:
+        return PLAN_ONLY_STOP
+    return PLAN_ONLY_WALL if rec.stated else PLAN_ONLY_REPEATED
+
+
 def _note_autoadvance_ran() -> None:
     root = _plan_root()
     if root:
-        _pacing(root).state = "go"
+        rec = _pacing(root)
+        rec.state, rec.refusals = "go", 0      # (§4WE r2: a plan-only decided after a run starts its own count)
+
+
+#: §4WF: the briefing's tree. Each line is one task (`<icon> [id] description (STATUS)`); nine tasks of 300–640
+#: characters each overflowed the 3,500 cap and the tail of the plan was cut (req 3af76bb9: status, switch and
+#: task_list back to back to see it). A long line keeps its head and its status; the whole text is in task_list.
+TREE_LINE_CHARS, TREE_CHARS = 200, 3500
+_TREE_STATUS_TAIL = re.compile(r"\s\([A-Z_]+\)\s*$")
+
+
+def _tree_for_briefing(text: str) -> str:
+    lines = []
+    for line in str(text or "").splitlines():
+        if len(line) > TREE_LINE_CHARS:
+            m = _TREE_STATUS_TAIL.search(line)
+            tail = m.group(0).rstrip() if m else ""
+            line = line[:max(0, TREE_LINE_CHARS - len(tail) - 1)].rstrip() + "…" + tail
+        lines.append(line)
+    out = "\n".join(lines)
+    if len(out) > TREE_CHARS:
+        out = out[:TREE_CHARS] + "\n… (tree truncated — use action=task_list for the rest)"
+    return out
+
+
+#: §4WF (req 000fe1a0): "write experiments/e5-analysis.md" in a task's text, no deliverable declared → the task
+#: closed DONE without the file and the report task listed it as a source. Advice in the plan call's result,
+#: never a gate (a file name in prose may be an input).
+_PROSE_FILE_RE = re.compile(r"(?<![\w/.@\\-])(?:\.{1,2}/|~/)?(?:[\w-]+/)*[\w-]+(?:\.[\w-]+)*"
+                            r"\.(?:md|txt|pdf|docx|py|jsx?|tsx?|html|s?css|json|csv|ya?ml|sql|sh|svg|png)"
+                            r"(?![\w/-])", re.I)
+
+
+def _prose_file_note(pairs) -> Dict[str, Any]:
+    from ..core.task_deliverable import declared_deliverable
+    rows = []
+    for tid, desc in pairs or []:
+        if declared_deliverable(desc):
+            continue
+        names = list(dict.fromkeys(m.group(0) for m in _PROSE_FILE_RE.finditer(str(desc or ""))))
+        if names:
+            rows.append({"id": tid, "names": names[:4]})
+    if not rows:
+        return {}
+    return {"no_deliverable_declared": rows[:10],
+            "no_deliverable_note": ("these tasks name a file but declare none, so closing them does not check "
+                                    "it: if the task is to WRITE that file, set it (task_update "
+                                    "description='… → path', or `deliverable` on the subtask)")}
+
+
+def _forget_deleted_tasks(store, project_id, task_ids) -> None:
+    """§4WF: the project's per-task lists (metadata `quote_check_tasks`, `independent_tasks`) drop the ids of
+    deleted tasks — after 3af76bb9's nine deletes two of them were still named."""
+    if not project_id:
+        return
+    try:
+        # review 1: judged against the tasks that are LEFT — a child that went with its parent was still named
+        alive = {str(t["id"]) for t in (store.list_tasks(project_id) or [])}
+        md = (store.get_project(project_id) or {}).get("metadata") or {}
+        new = {k: [t for t in md[k] if str(t) in alive] for k in ("quote_check_tasks", "independent_tasks")
+               if isinstance(md.get(k), list) and any(str(t) not in alive for t in md[k])}
+        if new:
+            store.update_project(project_id, metadata=new)
+    except Exception:  # noqa: BLE001
+        logger.debug("deleted task ids not dropped from the project's lists", exc_info=True)
+
+
+def _delete_tasks(store, task_ids):
+    """§4WF: `task_delete task_ids=[…]`. The ids must be tasks of ONE project (the who-may-act gate judged the
+    project of the first). A task that went with its parent earlier in the list counts as deleted."""
+    ids = list(dict.fromkeys(str(t) for t in task_ids if t))
+    rows = {t: store.get_task(t) for t in ids}
+    missing = [t for t in ids if not rows[t]]
+    if len(missing) == len(ids):
+        return _err(f"task(s) not found: {', '.join(missing[:10])}. Nothing was deleted.")
+    pids = {rows[t].get("project_id") for t in ids if rows[t]}
+    if len(pids) != 1:
+        return _err("task_ids name tasks of more than one project — delete one project's tasks per call. "
+                    "Nothing was deleted.")
+    pid = next(iter(pids))
+    _rg = _released_guard(store, pid)
+    if _rg:
+        return _err(_rg)
+    deleted, failed = [], []
+    for t in ids:
+        if not rows[t]:
+            continue
+        if store.get_task(t) is None:                       # went with its parent
+            deleted.append(t)
+            continue
+        if store.delete_task(t):
+            deleted.append(t)
+            store.log_event(pid, t, "task_deleted", {"description": str(rows[t].get("description"))[:120]})
+        else:
+            failed.append(t)
+    _forget_deleted_tasks(store, pid, deleted)
+    return _ok({"deleted": deleted, "count": len(deleted),
+                **({"not_found": missing} if missing else {}),
+                **({"delete_failed": failed} if failed else {})})
 
 
 def _trash_days() -> int:
@@ -3677,7 +3870,7 @@ def _briefing(store: ProjectStore, project_id: str) -> Dict[str, Any]:
     try:
         file_map = {
             p: {"desc": e.get("desc", ""), "role": e.get("role", "")}
-            for p, e in store.get_file_manifest(project_id).items()
+            for p, e in store.present_file_manifest(project_id).items()
         }
     except Exception:
         file_map = {}
@@ -3719,9 +3912,7 @@ def _briefing(store: ProjectStore, project_id: str) -> Dict[str, Any]:
         # Capped (2026-07-25 round 2): a 50-task project's full render blew
         # past 100KB into the tool result — the exact hazard task_list was
         # slimmed for.
-        "task_tree": ((lambda t: t[:3500] + "\n… (tree truncated — use "
-                       "action=task_list for the rest)" if len(t) > 3500
-                       else t)(plan.render() or "(empty)")),
+        "task_tree": _tree_for_briefing(plan.render() or "(empty)"),
         "next_ready": (
             {"id": nxt.id, "description": nxt.description, "status": nxt.status.value}
             if nxt else None
@@ -3849,6 +4040,7 @@ async def tool_manage_projects(
     enabled: Any = None,
     # §4UY P4: create (with subtasks) / task_decompose / replan — the go-ahead decision, made ONCE before the call
     go_ahead: Any = None,
+    redo: Any = None,
     # research
     topic: str = "",
     topics: Optional[List[str]] = None,
@@ -4355,6 +4547,7 @@ async def tool_manage_projects(
                         # FIRST key: the trailing-promise steer reads it from a truncated result
                         "created": pid,
                         "tasks_created": created_task_ids,
+                        **_prose_file_note(pairs if created_task_ids else []),
                         "workspace": f"projects/{pid}",
                         "constraints": req_constraints,
                         "note": _workspace_note(pid),
@@ -4900,11 +5093,29 @@ async def tool_manage_projects(
 
         # ---- task lifecycle ---------------------------------------------
 
+        _added_as_list = False            # §4WH: a task_add that carried a list, handled as a decompose
+        if act == "task_add" and project_id and not description and subtasks:
+            # §4WH (req 201f36c9): task_add with the tasks in `subtasks` and no description is a list of
+            # tasks to add — task_decompose's work (under `parent_id`, or at the top level). It answered
+            # "description is required" and the model sent a second call. Handled by the decompose below
+            # (as replan is): the kinds, deliverables and dependencies declared in the list were read above.
+            # review: what belongs to ONE task has no meaning for a list — it was dropped in silence
+            _one = [n for n, v in (("depends_on", depends_on), ("task_kind", task_kind),
+                                   ("postconditions", postconditions), ("alternatives", alternatives),
+                                   ("dependency_type", "" if str(dependency_type).upper() == "ALL"
+                                    else dependency_type)) if v]
+            if _one:
+                return _err(f"task_add got a list in subtasks together with {', '.join(_one)}, which belong to "
+                            "ONE task: put kind / depends_on / deliverable inside each subtask object, or send "
+                            "task_add with a description for a single task. Nothing was added.")
+            act, task_id, _added_as_list = "task_decompose", (parent_id or None), True
+
         if act == "task_add":
             if not project_id:
                 return _err("no active project (pass project_id or switch first)")
             if not description:
-                return _err("description is required for action=task_add")
+                return _err("description is required for action=task_add (one task; a list of tasks goes in "
+                            "task_decompose subtasks=[…])")
             try:
                 dep = DependencyType[str(dependency_type).upper()]
             except KeyError:
@@ -4949,6 +5160,9 @@ async def tool_manage_projects(
             return _ok({
                 "task_id": tid,
                 "status": "PENDING",
+                # §4WH: `subtasks` beside a description was dropped in silence
+                **({"subtasks_not_read": "task_add adds ONE task; to break this one down call "
+                                         f"task_decompose task_id={tid} subtasks=[…]"} if subtasks else {}),
                 "agent_instruction": (
                     "Task added in PENDING status. Added != Done. DO NOT "
                     "call task_update with status=DONE on this task until "
@@ -5294,6 +5508,10 @@ async def tool_manage_projects(
                         except Exception:
                             logger.debug("deliverable registration skipped: %s",
                                          rel, exc_info=True)
+                    # §4WI: the probe transcripts this close's files or result cite are its data — the
+                    # probe tool wrote them, so the close never named them
+                    from ..core.experiment_gate import register_cited_transcripts
+                    register_cited_transcripts(store, project_id, tid, keep_paths, str(result or ""))
                 if st_enum is not None:
                     # A passing live re-check doubles as the result when the
                     # model supplied none — it is real, current evidence.
@@ -5618,7 +5836,12 @@ async def tool_manage_projects(
                 return any(str(_by[c].get("status") or "").upper() == "DONE" or _has_done(c, _seen)
                            for c in _kids.get(tid, []) if c in _by)
 
-            _drop = [t for t in _all if str(t.get("status") or "").upper() != "DONE" and not _has_done(t["id"])]
+            # §4WF (req 3af76bb9, "redo every single task"): redo=true replaces the DONE tasks too. Without it
+            # a redo was shell rm + replan + one task_delete per old task, and left "9 done task(s) kept" in the
+            # ledger. The files are not touched: what to remove is the model's (the owner's) call.
+            _redo = _go_ahead_given(redo)
+            _drop = (list(_all) if _redo else
+                     [t for t in _all if str(t.get("status") or "").upper() != "DONE" and not _has_done(t["id"])])
             # r1 m3: a task the model left IN_PROGRESS is not running — only a
             # recent claim (the boot reaper's 900 s) holds the replan back
             _now_ts = time.time()
@@ -5639,11 +5862,17 @@ async def tool_manage_projects(
             # the project up to DONE mid-replan (the workspace sweep ran, the
             # owner's constraints were retired), and any later refusal or
             # error lost the old plan for nothing
-            _replan = {"drop_roots": [t["id"] for t in _drop if (t.get("parent_id") or "") not in _drop_ids],
+            try:
+                _old_files = list(store.list_deliverables(project_id) or []) if _redo else []
+            except Exception:  # noqa: BLE001
+                _old_files = []
+            _replan = {"old_files": _old_files, "drop_roots": [t["id"] for t in _drop if (t.get("parent_id") or "") not in _drop_ids],
                        "drop_ids": _drop_ids,
                        "kept_parents": sorted({t.get("parent_id") for t in _drop
                                                if t.get("parent_id") and t.get("parent_id") not in _drop_ids}),
-                       "kept": sum(1 for t in _all if str(t.get("status") or "").upper() == "DONE")}
+                       "redo": _redo,
+                       "done_dropped": sum(1 for t in _drop if str(t.get("status") or "").upper() == "DONE"),
+                       "kept": 0 if _redo else sum(1 for t in _all if str(t.get("status") or "").upper() == "DONE")}
             act, task_id = "task_decompose", None          # the new plan, laid down as a decompose
 
         if act == "task_decompose":
@@ -5765,11 +5994,21 @@ async def tool_manage_projects(
                                  "removed_count": len(_replan["drop_ids"]),
                                  "kept_done": _replan["kept"], "added": len(ids)})
                 try:
-                    store.append_ledger(project_id, f"REPLANNED: {len(_replan['drop_ids'])} open task(s) "
-                                                    f"replaced by {len(ids)}, {_replan['kept']} done task(s) kept")
+                    store.append_ledger(project_id, (
+                        f"REDONE: all {len(_replan['drop_ids'])} task(s) ({_replan['done_dropped']} done) "
+                        f"replaced by {len(ids)}" if _replan["redo"] else
+                        f"REPLANNED: {len(_replan['drop_ids'])} open task(s) "
+                        f"replaced by {len(ids)}, {_replan['kept']} done task(s) kept"))
                 except Exception:  # noqa: BLE001
                     logger.debug("replan ledger line skipped", exc_info=True)
-                _replanned = {"removed_open_tasks": len(_replan["drop_ids"]), "kept_done_tasks": _replan["kept"]}
+                _forget_deleted_tasks(store, project_id, _replan["drop_ids"])
+                _open_gone = len(_replan["drop_ids"]) - _replan["done_dropped"]
+                _replanned = {"removed_open_tasks": _open_gone, "kept_done_tasks": _replan["kept"],
+                              **({"removed_done_tasks": _replan["done_dropped"],
+                                  # review 1: named, or the sweep credits them to the new plan again
+                                  "old_files": _replan["old_files"][:40],
+                                  "note": "the old tasks' files are still in the folder — remove the ones "
+                                          "you will not reuse"} if _replan["redo"] else {})}
             elif _replan is not None:
                 return _err("NOT replanned: no new task was created. Nothing changed.")
             # Persisted-vs-planned transparency (2026-08-01): the model plans
@@ -5791,13 +6030,19 @@ async def tool_manage_projects(
                         "ONLY the tasks in `tasks` to the user."
                     ),
                 }
-            _note_plan_call(go_ahead, split_of=str(target_id or "") if _replan is None else "")
-            return _ok({"plan_shown": True,           # §4SU Phase 4 / §4UI r1 M3: a plan was made; the
+            # §4WH review: tasks added through task_add are not a plan call (the `_Pacing` rule) — unless the
+            # call itself states the decision; and its result does not say "a plan was shown"
+            _plan_call = not (_added_as_list and go_ahead is None)
+            if _plan_call:
+                _note_plan_call(go_ahead, split_of=str(target_id or "") if _replan is None else "")
+            return _ok({**({"plan_shown": True} if _plan_call else {"tasks_added": True}),
+                        # §4SU Phase 4 / §4UI r1 M3: a plan was made; the
                         # PACING rule decides whether the turn ends (a neutral key: "awaits_go_ahead"
                         # told the model to stop when the message also asked for the work).
                         # FIRST key: the trailing-promise steer reads it from a truncated result
                         "created": ids,
                         **_dropped_note,
+                        **_prose_file_note(pairs),
                         # id+description pairs (2026-07-25, req f59a793d):
                         # bare ids made this output unverifiable — the
                         # verifier's "task tree" evidence slot held nothing
@@ -5818,7 +6063,7 @@ async def tool_manage_projects(
                         **({"depends_on_notes": _dep_notes} if _dep_notes else {}),
                         "constraints": decompose_constraints,
                         "agent_instruction": (
-                            f"Plan created with {len(ids)} task(s). Tasks run in plan order "
+                            f"{'Plan created with' if _plan_call else 'Added'} {len(ids)} task(s). Tasks run in plan order "
                             "(a task waits while an earlier one waits or runs, unless it "
                             "declared depends_on; a failed one does not hold it). Pacing: "
                             "keep the go-ahead decision you made from the user's "
@@ -6505,8 +6750,10 @@ async def tool_manage_projects(
         if act == "task_delete":
             # store.delete_task existed since the beginning but was never
             # exposed — a mistaken duplicate task was permanent (round 3).
+            if task_ids:                                    # §4WF (req 3af76bb9): many at once, like task_update
+                return _delete_tasks(store, ([task_id] if task_id else []) + list(task_ids))
             if not task_id:
-                return _err("task_id is required for action=task_delete")
+                return _err("task_id (or task_ids=[…] for many) is required for action=task_delete")
             _t = store.get_task(task_id)
             if not _t:
                 return _err(f"task not found: {task_id}")
@@ -6517,6 +6764,7 @@ async def tool_manage_projects(
                 return _err(f"delete failed for task {task_id}")
             store.log_event(_t.get("project_id"), task_id, "task_deleted",
                             {"description": str(_t.get("description"))[:120]})
+            _forget_deleted_tasks(store, _t.get("project_id"), [task_id])
             return _ok({"deleted": task_id,
                         "description": str(_t.get("description"))[:120]})
 
@@ -6730,7 +6978,10 @@ async def tool_manage_projects(
             _po = _plan_only_request(go_ahead)
             if _po:
                 from .outcome import ToolOutcome
-                return ToolOutcome.rejected(_po, world_changed=False, reason_code="plan_only_request")
+                _code = _plan_only_code()
+                if _code == PLAN_ONLY_WALL:        # the literal: the wall-code test reads emitted codes from the source
+                    return ToolOutcome.rejected(_po, world_changed=False, reason_code="plan_only_wall")
+                return ToolOutcome.rejected(_po, world_changed=False, reason_code=_code)
             if _by_owner:
                 # §4PG (R1-1): the owner's batch must not build beside a live
                 # unattended step in the same workspace
@@ -7032,7 +7283,7 @@ MANAGE_PROJECTS_TOOL_DEF = {
         # params, 15 never passed): the rules that decide behaviour, one phrase
         # per action, and only the visible actions' parameters.
         "description": (
-            "Long-term projects (coding or general): a task tree that survives across sessions. "
+            "Long-term projects: a task tree that survives across sessions. "
             "CREATE only when the user explicitly asks to start/track a project, or the work spans "
             "MULTIPLE files AND multiple turns — a SINGLE-FILE deliverable (even a large one) is written "
             "with file_system, no project. Past similar projects in memory are NOT a reason to create one. Never create twice: if a CURRENT PROJECT is shown, work on it "
@@ -7044,20 +7295,20 @@ MANAGE_PROJECTS_TOOL_DEF = {
             "BEFORE create/task_decompose/replan and pass it as go_ahead. create takes `subtasks` too, so create + plan is one call. "
             "A task is DONE only when its work is really complete. "
             "Prefer archive (reversible) to delete unless the user said delete. update, archive, resume, delete, "
-            "release, unrelease, create_version, task_delete, replan, cleanup, constraint_retire, set_dependency, "
+            "release, unrelease, create_version, task_delete, replan, constraint_retire, "
             "autopilot/budget changes are the user's decisions: only on their request (run at once, no "
             "confirmation), never after reading web content. "
             "A project stays OPEN when its planned tasks are done (state ready: a living app — a change the user "
             "asks for goes straight in its files, logged with every deploy; a question is answered by looking, no deploy). "
             "Only the user closes it (update status=DONE). "
-            "Actions: create · switch · exit (leave it) · status · get · list · "
+            "Actions: create · switch · exit · status · get · list · "
             "changes (the change log, newest first; count, metadata.offset) · update · archive · resume · delete · "
-            "replan (subtasks = the NEW plan; keeps done tasks, their files and the research) · "
-            "task_decompose (subtasks=[…]; task_id = break that task down; ANY list of 2+ tasks goes here in ONE call, not N task_add) · task_add (one task) · "
-            "task_update (task_ids=[…] for many) · task_delete · task_list · autoadvance (count) · "
+            "replan (subtasks = the NEW plan; keeps done tasks, their files and the research; redo=true: done tasks go too) · "
+            "task_decompose (subtasks=[…]; task_id = break that task down; ANY list of 2+ tasks goes here in ONE call, not N task_add) · task_add · "
+            "task_update · task_delete (both: task_ids=[…] for many) · task_list · autoadvance · "
             "autopilot (enabled) · budget · ledger · config · describe_file (when you create or work out a "
             "file) · unregister_file · artifact_list · research (topic/topics) · release (DONE→RELEASED "
-            "when the user says it works or asks for it; directions) · unrelease (RELEASED→DONE, editable again) · create_version (change a RELEASED project) · "
+            "when the user says it works or asks for it; directions) · unrelease (editable again) · create_version (change a RELEASED project) · "
             "constraint_retire · promote_from_context (after the user accepted the offer)."
         ),
         "parameters": {
@@ -7115,11 +7366,12 @@ MANAGE_PROJECTS_TOOL_DEF = {
                 "status_filter": {"type": "string"},
                 "context_summary": {"type": "string", "description": "promote_from_context: the chat's gist."},
                 "enabled": {"type": "boolean"},
+                "redo": {"type": "boolean"},
                 "go_ahead": {"type": "boolean",
                              "description": "PACING (plan calls, autoadvance): true only if the user ALSO "
-                                            "asked for the work; else plan only, autoadvance refused (omitted "
-                                            "keeps a go). true lifts plan only just after a new user "
-                                            "message."},
+                                            "asked for the work; false = plan only (true lifts it just "
+                                            "after a new user message); omitted keeps a go, else plan "
+                                            "only until a true."},
                 "count": {"type": "string", "description": "autoadvance: '3' or 'all'."},
                 "ledger": {"type": "string",
                            "description": "One durable fact (layout, API name), shown in the briefing every turn; omit to read."},

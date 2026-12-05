@@ -239,8 +239,9 @@ def test_the_selectors_options():
         return tree
     p = parse((ROOT / "interface/static/index.html").read_text())
     assert p.sel is not None and "hidden" in p.sel.get("class", "").split()
-    # r4 M1: Default sends nothing (the server's level); every level is reachable
-    assert p.opts == [["", "Default"], ["xhigh", "X-high"], ["medium", "Med"], ["low", "Low"]]
+    # r4 M1: every level is reachable. §4WD (operator): no "Default" entry — the selector
+    # starts on the server's own level and sends nothing on it (test_4wd_effort_names.py)
+    assert p.opts == [["xhigh", "X-high"], ["medium", "Med"], ["low", "Low"]]
 
 
 @pytest.mark.parametrize("rid", [L.PROBE_REQUEST_PREFIX + "fr-1", "sched-1", "job-1", "sub-1", "replay-1"])
@@ -320,7 +321,8 @@ def test_one_hook_per_turn_and_no_automatic_level():
     # (§4RC: server_default / refresh_server_default only READ the server's level, for the record;
     # §4RW-f: known_server_default, level_in_render and LEVELS read the level a call or a head
     # renders, to tell a change of level — none of them picks one)
-    assert uses == {"enabled", "parse_override", "apply", "thinking_off", "stuck_reason", "escalation_note",
+    # "shown" (§4WD) only words a log line: the level in the model's own word
+    assert uses - {"shown"} == {"enabled", "parse_override", "apply", "thinking_off", "stuck_reason", "escalation_note",
                     "server_default", "refresh_server_default", "known_server_default",
                     "level_in_render", "LEVELS",
                     # §4VM: none of these picks a level either — whether the main model HAS a harder
@@ -398,10 +400,11 @@ const sel = {{ value: '', classList: cls() }};
 const out = [];
 sel.value = 'low';
 out.push(effortForPayload(sel));                        // hidden, even holding a pick → ''
-sel.value = '';
+sel.value = 'medium';
 applyEffortSelector(sel, {{ reasoning_effort: true }});
 out.push(sel.classList.contains('hidden'));             // shown
-sel.value = 'xhigh'; out.push(effortForPayload(sel));   // 'xhigh'
+sel.value = 'xhigh'; sel.ghostPicked = true;            // §4WD: a pick is the user's `change`
+out.push(effortForPayload(sel));                        // 'xhigh'
 sel.value = 'bogus'; out.push(effortForPayload(sel));   // ''
 sel.value = 'low';
 applyEffortSelector(sel, null);                         // agent down: unchanged
@@ -419,7 +422,8 @@ console.log(JSON.stringify(out));
 """)
     r = subprocess.run([_NODE, str(script)], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
-    assert json.loads(r.stdout) == ["", False, "xhigh", "", "low", True, "", False, True]
+    # §4WD: hidden, the selector goes back to the server's own level (the middle one here)
+    assert json.loads(r.stdout) == ["", False, "xhigh", "", "low", True, "medium", False, True]
 
 
 # ── xhigh after the first failure: the appended note ───────────────────────── #
@@ -788,7 +792,8 @@ def test_the_selector_is_a_bars_icon_that_follows_the_select():
                   const out = {hidden_wrap: getComputedStyle(wrap).display};
                   sel.classList.remove('hidden');
                   out.shown_wrap = getComputedStyle(wrap).display;
-                  for (const v of ['', 'low', 'medium', 'xhigh']) { sel.value = v; out[v || 'default'] = bars(); }
+                  out.initial = sel.value;
+                  for (const v of ['low', 'medium', 'xhigh']) { sel.value = v; out[v] = bars(); }
                   out.select_opacity = getComputedStyle(sel).opacity;
                   const a = sel.getBoundingClientRect(), i = document.getElementById('effort-icon').getBoundingClientRect();
                   out.select_covers_icon = a.left <= i.left && a.right >= i.right && a.top <= i.top && a.bottom >= i.bottom;
@@ -799,7 +804,7 @@ def test_the_selector_is_a_bars_icon_that_follows_the_select():
 
     got = asyncio.run(render())
     assert got["hidden_wrap"] == "none" and got["shown_wrap"] != "none"
-    assert got["default"] == ["0", "0", "0"]                 # hollow
+    assert got["initial"] == "medium"                        # §4WD: no Default entry; starts on the middle level
     assert got["low"] == ["1", "0", "0"]
     assert got["medium"] == ["1", "1", "0"]
     assert got["xhigh"] == ["1", "1", "1"]

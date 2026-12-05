@@ -1,5 +1,5 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.35';
-import { initEffortSelector, effortForPayload } from './effort.js?v=1.2';   // §4RB
+import * as matrixGraphFace from './matrix_graph.js?v=19.37';
+import { initEffortSelector, effortForPayload } from './effort.js?v=1.4';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
 import { StepList, progressMode } from './progress.js?v=1.3';   // §4UT: the agent's steps   // what the status line under the reply shows

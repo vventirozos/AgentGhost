@@ -831,6 +831,8 @@ async def _recheck_held(context, store, plan, project_id, nxt, held_summary):
                 store.register_file_artifact(nxt.id, rel, description=_short_summary(result)[:180])
             except Exception:  # noqa: BLE001
                 logger.debug("re-check: artifact register skipped", exc_info=True)
+        from .experiment_gate import register_cited_transcripts          # §4WI
+        register_cited_transcripts(store, project_id, nxt.id, files + ([_decl] if _decl else []), str(result or ""))
         plan.update_status(nxt.id, TaskStatus.DONE, result=note[:2000], actual_tool="recheck")
     except Exception:  # noqa: BLE001
         logger.warning("held-task re-check skipped (the task runs instead)", exc_info=True)
@@ -1006,6 +1008,9 @@ def _finalize_coding(context, store, plan, project_id, nxt, cres,
             from .task_close import hold_kind
             _st, _why, _hold = (TaskStatus.NEEDS_USER, f"{_refusal.reason} — {_HELD_MARK}",
                                 hold_kind(_refusal.gate))
+        if _st == TaskStatus.DONE:            # §4WI: the probe tool wrote them; only a close that stands
+            from .experiment_gate import register_cited_transcripts
+            register_cited_transcripts(store, project_id, nxt.id, list(cres.files or []), str(cres.summary or ""))
         plan.update_status(nxt.id, _st,
                            result=(f"{cres.summary} — {_why}" if _why else cres.summary),
                            actual_tool="code_executor",

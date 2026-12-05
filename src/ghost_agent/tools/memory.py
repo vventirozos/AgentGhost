@@ -827,6 +827,75 @@ def _audio_success_message(filename: str, stats, passages, gaps) -> str:
 _INGEST_FAILURE_HEADS = ("Ingest Error:", "Embedding Error:", "Disk Error:", "Web Error:")
 
 
+#: §4WJ: how long a document a TEST request put in the knowledge base stays (days)
+TEST_DOC_DAYS = 1.0
+
+
+def _library_names(memory_system):
+    """The library's names as a set, or None when it cannot be read (then nothing is marked)."""
+    try:
+        return set(memory_system.get_library() or []) if memory_system is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+#: the registry reason of such a document — the owner's later ingest of the same name reads it
+TEST_DOC_REASON = "added by a test request"
+
+
+def _test_ingest_retention(memory_system, had_before, result: str) -> str:
+    """§4WJ: a document a probe (or a bench/replay request) ADDED to the knowledge base is temporary.
+
+    Why: only the user's own conversation may delete from the store (`_confirm_allowed`), so a test request
+    that ingested a file left it in the owner's library for good (live 2026-12-05: a probe's manual and audio
+    clip; the forget in the same request was refused). Every ingest route ends here. A test request marks what
+    the library GAINED during the call, when the call succeeded and its own result names it (a document that
+    was there, one another request added meanwhile, a "Skipped" or a failure are never marked); a document
+    that is already temporary (a video transcript, 7 days) or kept by the owner stays as it is. The OWNER's
+    request (or the wake of the owner's job) that ingests a name a test left behind takes it over: the test
+    record is dropped, so the sweep does not remove a document the owner now relies on (r1 MAJOR). Background
+    and sub-agent turns do neither (r2: a test's own sub-turn could launder its document).
+    Returns the note for the model, or ""."""
+    try:
+        from ..utils.logging import request_kind
+        from ..memory.readonly import ReadOnlyVectorMemory
+        if had_before is None or isinstance(memory_system, ReadOnlyVectorMemory):
+            return ""
+        now_docs = _library_names(memory_system)
+        if now_docs is None:
+            return ""
+        from ..memory import temp_documents as TD
+        text = str(result or "")
+        named = [n for n in sorted(now_docs) if f"'{n}'" in text]
+        kind = request_kind()
+        if kind in ("owner", "job"):                     # the owner's turn, or the wake of a job the owner started
+            notes = []
+            for name in named:
+                if (TD.get(memory_system, name) or {}).get("reason") == TEST_DOC_REASON:
+                    TD.forget_entry(memory_system, name)
+                    notes.append(f"\nNote: '{name}' had been added by a test request and was due for removal; "
+                                 f"it stays now.")
+            return "".join(notes)
+        if kind not in ("probe", "test"):
+            return ""                                    # background / sub-agent / member turns: neither (r2)
+        from .outcome import OutcomeStatus
+        if text.lstrip().startswith("Skipped") or getattr(_declare_ingest(text), "status", None) not in (
+                OutcomeStatus.OK, OutcomeStatus.PARTIAL):
+            return ""
+        notes = []
+        for name in named:
+            if name in had_before or TD.get(memory_system, name):
+                continue                                 # there before, or already temporary / kept
+            exp = TD.mark(memory_system, name, reason=TEST_DOC_REASON, days=TEST_DOC_DAYS)
+            if exp is not None:
+                notes.append(f"\nTemporary: '{name}' was added by a test request, so it is kept only until "
+                             f"{TD.expiry_note(exp)}, then removed.")
+        return "".join(notes)
+    except Exception as e:  # noqa: BLE001 — retention never costs the ingest
+        logger.warning("test-ingest retention not recorded: %s", e)
+        return ""
+
+
 def _declare_ingest(res):
     """Declare an ingest's outcome. The SHARED classifier first (it already
     knows fetch failures, the containment refusal, Tor errors), then the four
@@ -4678,9 +4747,13 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                     f"(nothing was changed).", world_changed=False, reason_code="kb_ingest_in_flight")
             _TOOL_INGEST_IN_FLIGHT.add(_claim)
         try:
-            return _declare_ingest(await tool_gain_knowledge(
+            _had_docs = await asyncio.to_thread(_library_names, memory_system)
+            _ingested = await tool_gain_knowledge(
                 filename, sandbox_dir, memory_system,
-                tor_proxy=kwargs.get("tor_proxy"), language=kwargs.get("language")))
+                tor_proxy=kwargs.get("tor_proxy"), language=kwargs.get("language"))
+            if isinstance(_ingested, str):
+                _ingested += await asyncio.to_thread(_test_ingest_retention, memory_system, _had_docs, _ingested)
+            return _declare_ingest(_ingested)
         finally:
             with _TOOL_INGEST_LOCK:
                 _TOOL_INGEST_IN_FLIGHT.discard(_claim)

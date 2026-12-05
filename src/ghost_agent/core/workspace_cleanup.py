@@ -444,7 +444,7 @@ def _any_task_id(store, project_id: str) -> Optional[str]:
 
 
 def _recover_deliverables(store, project_id: str, root: Path,
-                          *, dry_run: bool = False) -> Set[str]:
+                          *, dry_run: bool = False, system: Set[str] = frozenset()) -> Set[str]:
     """Keep-set for a project that registered NOTHING: every non-debris,
     non-symlink file under the workspace. Registers what it finds (best-effort,
     skipped on dry_run) so the record becomes truthful and the files survive
@@ -463,12 +463,13 @@ def _recover_deliverables(store, project_id: str, root: Path,
                 continue
             if not _is_debris(rel):
                 keep.add(rel)
-    if keep:
+    _sys_low = _lower_keys(system)
+    if keep - {r for r in keep if r.lower() in _sys_low}:      # §4WF: only system files there = nothing to recover
         tid = None if dry_run else _any_task_id(store, project_id)
         if tid:
             for rel in sorted(keep):
-                if rel.split("/", 1)[0] == _QUARANTINE_DIR:
-                    continue        # §4ST: kept, never promoted to a deliverable
+                if rel.split("/", 1)[0] == _QUARANTINE_DIR or rel.lower() in _sys_low:
+                    continue        # §4ST: kept, never promoted to a deliverable (§4WF: nor a system file)
                 try:
                     store.register_file_artifact(tid, rel)
                 except Exception:
@@ -573,6 +574,40 @@ def _lower_keys(items) -> Set[str]:
     override.
     """
     return {str(x).lower() for x in (items or ())}
+
+
+def _system_files(store, project_id: str) -> Set[str]:
+    """§4WF (req 000fe1a0): the files the SYSTEM writes into a project folder — the change log and the map
+    (`memory.projects._CHANGE_SKIP_NAMES`), the research index and the briefs it lists. They are kept, and they
+    are nobody's deliverable: the sweep registered PROJECT_MAP.md, research/INDEX.md and a research brief on
+    the last task closed and warned that the keep-set was partial, though every close had named its files."""
+    out: Set[str] = set()
+    pid = str(project_id or "").strip().lower()
+    try:
+        from ..memory.projects import _CHANGE_SKIP_NAMES
+        from .project_research import RESEARCH_SUBDIR, get_research_index
+        out.update(_CHANGE_SKIP_NAMES)
+        out.add(f"{RESEARCH_SUBDIR}/INDEX.md")
+        for e in get_research_index(store, project_id):
+            if str((e or {}).get("origin") or "") == "direct_write":
+                continue        # review 2: a research file the MODEL wrote is indexed too — it is a deliverable
+            norm = _normalize_rel(str((e or {}).get("path") or ""), pid)
+            if norm and norm.split("/", 1)[0] == RESEARCH_SUBDIR:
+                out.add(norm)
+    except Exception:  # noqa: BLE001
+        logger.debug("system files of %s not listed", project_id, exc_info=True)
+    # §4WI (req 10ead76e): a transcript `probe_model save_to` wrote is the system's record of an experiment —
+    # kept, and credited to no task here (the close that cites it registers it; the sweep put nine of them on
+    # the owner-review task under a "keep-set was PARTIAL" warning)
+    try:
+        from .experiment_gate import kept_transcript_paths
+        for rel in kept_transcript_paths(store, project_id):
+            norm = _normalize_rel(str(rel), pid)
+            if norm:
+                out.add(norm)
+    except Exception:  # noqa: BLE001
+        logger.debug("kept transcripts of %s not listed", project_id, exc_info=True)
+    return out
 
 
 def _keep_set(store, project_id: str) -> Optional[Set[str]]:
@@ -716,9 +751,11 @@ def sweep_project_workspace(store, project_id: str, *,
     # holds nothing but debris yields an empty keep-set here too, and the
     # normal pass below then deletes that debris (e.g. a lone __pycache__).
     if not keep:
-        keep = _recover_deliverables(store, project_id, root, dry_run=dry_run)
-        summary["recovered"] = sorted(keep)
+        _sys = _system_files(store, project_id)
+        keep = _recover_deliverables(store, project_id, root, dry_run=dry_run, system=_sys)
+        summary["recovered"] = sorted(r for r in keep if r.lower() not in _lower_keys(_sys))
     else:
+        keep = keep | _system_files(store, project_id)       # §4WF: kept, never "recovered" as a deliverable
         # A PARTIAL keep-set is evidence of what IS a deliverable, never
         # proof of what isn't: recover unregistered source files instead of
         # deleting the build (media/binary scratch stays deletable).

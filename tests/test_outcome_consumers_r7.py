@@ -186,7 +186,8 @@ class TestTheBannerActuallyEmits:
         # fallback, not just the de-duplication test
         gates = [ast.unparse(n.test) for n in ast.walk(tree)
                  if isinstance(n, ast.If)
-                 and "[FAILURE BANNER]" in ast.unparse(n.body)]
+                 and ("[FAILURE BANNER]" in ast.unparse(n.body)
+                      or "_with_failure_banner" in ast.unparse(n.body))]   # §4WG: the emit is a helper
         assert gates, "the banner emit site moved"
         assert any("_banner_is_label" in g for g in gates), (
             "the fallback computes a banner it can never emit: the "

@@ -207,7 +207,7 @@ COMPLETER = NestedCompleter.from_nested_dict({
     "/sessions": {"rm": None},
     "/resume": None,
     "/health": None, "/turns": None,
-    "/effort": {"default": None, "low": None, "med": None, "xhigh": None},
+    "/effort": {"low": None, "med": None, "high": None, "xhigh": None},
     "/cancel": {"hard": None},
     "/interrupt": None,
     "/notify": None,
@@ -246,8 +246,8 @@ RATE_RETRY_DELAYS = (0.5, 2.0, 4.0)
 # --- reasoning effort (§4RB) ------------------------------------------------
 # The web page's effort selector, for the terminal: the level rides each chat
 # request as the X-Ghost-Effort header the agent reads (owner turns only;
-# ignored unless /api/health reports reasoning_effort: true). "" = Default —
-# nothing is sent and the model server's own level applies.
+# ignored unless /api/health reports reasoning_effort: true). "" = no level
+# picked — nothing is sent and the model server's own level applies.
 #: What the operator may type → wire level.
 EFFORT_ALIASES = {
     "default": "", "auto": "", "off": "",
@@ -256,6 +256,68 @@ EFFORT_ALIASES = {
     "xhigh": "xhigh", "x-high": "xhigh", "high": "xhigh",
 }
 EFFORT_LABELS = {"": "Default", "low": "Low", "medium": "Med", "xhigh": "X-high"}
+#: §4WD: the levels are named as the live model names them — health's
+#: `reasoning_effort_names` maps each wire level to the model's own word
+#: (Qwen4 has no "medium": its middle level is "high"). Word → label.
+EFFORT_WORD_LABELS = {"low": "Low", "medium": "Med", "high": "High", "xhigh": "X-high"}
+
+
+def effort_names(data) -> dict:
+    """The model's word per wire level from a health answer ({} = not given)."""
+    names = data.get("reasoning_effort_names") if isinstance(data, dict) else None
+    if not isinstance(names, dict):
+        return {}
+    return {k: v.strip().lower() for k, v in names.items()
+            if k in EFFORT_ICONS and isinstance(v, str) and v.strip()}
+
+
+def effort_shown(level: str, names=None, default: str = "") -> str:
+    """The wire level on show: the pick, or — none picked — the server's own
+    level as last known (before any is known: the middle one, or on a model
+    without it a level it has)."""
+    if level:
+        return level
+    have = names or EFFORT_ICONS
+    return default if default in have else ("medium" if "medium" in have else list(have)[-1])
+
+
+def effort_to_send(level: str, known: str = "") -> str:
+    """The X-Ghost-Effort value for a pick: nothing while health KNOWS the
+    server already runs that level (no re-read), else the pick itself."""
+    return "" if (level and level == known) else level
+
+
+def effort_label(level: str, names=None, default: str = "") -> str:
+    """What a wire level is called on screen: the model's word when health
+    gave one. "" (nothing is sent) is the model server's own level — named as
+    that level (operator 12-04: no "Default"); the middle one until known."""
+    level = effort_shown(level, names, default)
+    word = (names or {}).get(level)
+    if not word:
+        return EFFORT_LABELS.get(level, level)
+    return EFFORT_WORD_LABELS.get(word, word.capitalize())
+
+
+def effort_level(typed: str, names=None):
+    """Typed word → wire level (None = not a level). The model's own words
+    win: on Qwen4 "high" is the middle level, not an alias of xhigh. A level
+    the model does not have is not offered."""
+    t = str(typed or "").strip().lower()
+    names = names or {}
+    for level, word in names.items():
+        if t in (word, word.replace("-", "")) or t.replace("-", "") == word:
+            return level
+    level = EFFORT_ALIASES.get(t)
+    if level and names and level not in names:
+        return None
+    return level
+
+
+def effort_choices(names=None) -> str:
+    """The words /effort takes, for its usage line."""
+    if not names:
+        return "low|med|xhigh"
+    return "|".join(names[k] for k in ("low", "medium", "xhigh") if k in names)
 #: The agent's effort icons (utils/logging.py Icons.EFFORT_*): the bar shows
 #: the level's icon; on Default, the icon of the server's own level.
 EFFORT_ICONS = {"low": "🪫", "medium": "🔋", "xhigh": "🔥"}
@@ -1181,7 +1243,7 @@ HELP = """[bold]conversation[/]
 [bold]agent[/]
   [you]/health[/]                runtime health of the agent
   [you]/turns[/]                 in-flight + queued turns
-  [you]/effort[/] \\[level]        reasoning effort: default|low|med|xhigh [dim](bare = show)[/]
+  [you]/effort[/] \\[level]        reasoning effort: one of the model's levels [dim](bare = show them)[/]
   [you]/cancel[/] \\[hard]         cancel the turn the agent is running — any client's (hard = force-release)
   [you]/interrupt[/]             stop the tool this conversation's turn is running; the turn goes on
   [you]/notify[/]                show + ack pending autonomous-activity notifications
@@ -1461,6 +1523,8 @@ class GhostCLI:
         self.show_progress = os.environ.get("GHOST_CLI_PROGRESS", "1").strip() != "0"
         self._effort_switch = False
         self._effort_default = ""      # the server's own level (health), for Default's icon
+        self._effort_names = {}        # §4WD: the model's word per level (health), for the labels
+        self._effort_known = ""        # §4WD: the server's level per the LATEST health ("" = it knows none)
         # The pinned status line's liveness segment, refreshed off-thread
         # (see _start_status_refresh) so drawing it never waits on the network.
         self._probe_cache: Text | None = None
@@ -1543,6 +1607,8 @@ class GhostCLI:
                 text = prober._probe()
                 self._effort_switch = prober._effort_switch
                 self._effort_default = prober._effort_default
+                self._effort_names = prober._effort_names
+                self._effort_known = prober._effort_known
                 self._probe_cache = text
                 app = self.prompt_session.app if self.prompt_session else None
                 if app is not None and app.is_running:
@@ -1566,10 +1632,10 @@ class GhostCLI:
         if tokens:
             optional.insert(0, [sep] + tokens)
         if self._effort_switch:
-            icon = EFFORT_ICONS.get(self.effort or self._effort_default, "")
+            icon = EFFORT_ICONS.get(effort_shown(self.effort, self._effort_names, self._effort_default), "")
             optional.insert(0, [sep, ("effort ", "faint")]
                             + ([(icon + " ", "")] if icon else [])
-                            + [(EFFORT_LABELS[self.effort].lower(),
+                            + [(effort_label(self.effort, self._effort_names, self._effort_default).lower(),
                                 "you" if self.effort else "mute")])
         return _fit_line(
             head=[("  👻 ghost", "bold ghost")],
@@ -1609,8 +1675,11 @@ class GhostCLI:
         if status == 200:
             self._effort_switch = (isinstance(data, dict)
                                    and data.get("reasoning_effort") is True)
-            self._effort_default = str((data or {}).get("reasoning_effort_default") or "") \
-                if isinstance(data, dict) else ""
+            _d = str((data or {}).get("reasoning_effort_default") or "") if isinstance(data, dict) else ""
+            self._effort_known = _d if _d in EFFORT_ICONS else ""
+            if _d or not self._effort_default:
+                self._effort_default = _d      # §4WD: unknown ("" after a restart) keeps the last known on show
+            self._effort_names = effort_names(data)
             # Compact ("3h20m", not "up 3h 20m") — this is the segment the
             # banner can least afford to spend width on.
             up = _dur(data.get("uptime_s")).replace(" ", "")
@@ -1726,7 +1795,7 @@ class GhostCLI:
 
         try:
             with self.api.chat_stream(self.history, self.session_id,
-                                      request_id, self.effort,
+                                      request_id, effort_to_send(self.effort, self._effort_known),
                                       progress=self.show_progress) as resp:
                 if busy is not None:
                     busy.resp = resp
@@ -3003,24 +3072,40 @@ class GhostCLI:
         with this client's messages. Health is asked either way: while the
         agent's switch is off the header is ignored, and saying so beats a
         level that silently does nothing."""
-        if len(args) > 1 or (args and args[0].lower() not in EFFORT_ALIASES):
-            self.notice("usage: /effort [default|low|med|xhigh]", "err")
+        # §4WD: health first — the words the model uses for its levels decide
+        # what a typed word means ("high" is Qwen4's middle level).
+        status, data = None, None
+        try:
+            status, data = self.api.health(timeout=(2, 5))
+        except requests.RequestException:
+            pass
+        own = ""                    # the server's own level, only when THIS health answer knows it
+        if status == 200 and isinstance(data, dict):
+            self._effort_names = effort_names(data)
+            own = str(data.get("reasoning_effort_default") or "")
+            own = own if own in EFFORT_ICONS else ""
+            self._effort_known = own
+            if own:
+                self._effort_default = own
+        names, default = self._effort_names, self._effort_default
+        new = effort_level(args[0], names) if len(args) == 1 else None
+        if len(args) > 1 or (args and new is None):
+            self.notice(f"usage: /effort [{effort_choices(names)}]", "err")
             return
         if args:
-            new = EFFORT_ALIASES[args[0].lower()]
-            changed = new != self.effort
+            # the pick is kept as picked (it survives the server's level moving); what is
+            # SENT leaves it out while health knows the server already runs it
+            runs = lambda lv: (lv or own) if own else lv            # noqa: E731
+            changed = runs(new) != runs(self.effort)
             self.effort = new
-            self.notice(f"✓ effort: {EFFORT_LABELS[new]}"
-                        + (" (the model server's own level)" if not new else ""), "mute")
+            self.notice(f"✓ effort: {effort_label(new, names, default)}"
+                        + (" (the model server's own level)" if (own and runs(new) == own) else ""), "mute")
             if changed:
                 self.notice("a change of level re-processes this conversation once on the "
                             "next message (seconds; longer for a long conversation)", "faint")
         else:
-            self.notice(f"effort: {EFFORT_LABELS[self.effort]}", "mute")
-        try:
-            status, data = self.api.health(timeout=(2, 5))
-        except requests.RequestException:
-            return
+            self.notice(f"effort: {effort_label(self.effort, names, default)}"
+                        + (f"  ·  levels: {effort_choices(names).replace('|', ', ')}" if names else ""), "mute")
         if status == 200 and isinstance(data, dict) and data.get("reasoning_effort") is not True:
             self.notice("the agent's effort switch is off (GHOST_REASONING_EFFORT) — "
                         "the level is ignored until it is on", "notice")
@@ -3602,20 +3687,37 @@ def main() -> int:
                         help="one-shot: send TEXT ('-' reads stdin), print reply, exit")
     parser.add_argument("--session", metavar="ID",
                         help="server-side session id to resume / continue")
-    parser.add_argument("--effort", choices=sorted(set(EFFORT_ALIASES) - {"auto", "off"}),
-                        help="reasoning effort for this run's messages (the REPL's /effort); "
-                             "default = the model server's own level")
+    parser.add_argument("--effort", metavar="LEVEL",
+                        help="reasoning effort for this run's messages (the REPL's /effort): one of "
+                             "the model's levels, e.g. low, high, xhigh; unset = the model server's own level")
     parser.add_argument("--health", action="store_true",
                         help="print agent health and exit")
     parser.add_argument("--probe", action="store_true",
                         help="mark every turn as a diagnostic probe (X-Ghost-Origin: probe): "
                              "it runs normally but never teaches the agent")
     args = parser.parse_args()
-    effort = EFFORT_ALIASES.get(args.effort or "default", "")
-
     api = GhostAPI(args.url, args.key)
     if args.probe:
         api.http.headers["X-Ghost-Origin"] = "probe"
+
+    effort = effort_pick = ""
+    if args.effort:
+        # §4WD: the model's own words decide what a level means ("high" is Qwen4's
+        # middle level) — ask health; unreachable, the built-in aliases apply
+        names, own = {}, ""         # own: the server's level, only when health knows it
+        try:
+            _st, _data = api.health(timeout=(2, 5))
+            if _st == 200 and isinstance(_data, dict):
+                names = effort_names(_data)
+                _d = str(_data.get("reasoning_effort_default") or "")
+                own = _d if _d in EFFORT_ICONS else ""
+        except requests.RequestException:
+            pass
+        level = effort_level(args.effort, names)
+        if level is None:
+            print(f"ghost: --effort takes one of: {effort_choices(names).replace('|', ', ')}", file=sys.stderr)
+            return 2
+        effort, effort_pick = effort_to_send(level, own), level
 
     if args.health:
         cli = GhostCLI(api)
@@ -3640,7 +3742,7 @@ def main() -> int:
         return one_shot(api, prompt, args.session, effort)
 
     cli = GhostCLI(api, session_id=args.session)
-    cli.effort = effort
+    cli.effort = effort_pick      # the REPL keeps the pick; what is sent follows each health
     if args.session:
         try:
             cli.cmd_resume(args.session)

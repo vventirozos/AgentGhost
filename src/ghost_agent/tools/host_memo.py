@@ -60,6 +60,8 @@ def _clearnet_host(url: str) -> str:
         return ""
     if not host or host.endswith(".onion") or host.endswith(".local") or host == "localhost":
         return ""
+    if any(ord(ch) < 33 for ch in host):
+        return ""                                  # §4WJ r2: no real host holds a control character (NUL keys the probe map)
     if "." not in host and ":" not in host:
         return ""                                  # §4RX r2: a container / LAN name, never a Tor-reached site
     try:
@@ -74,6 +76,31 @@ def _clearnet_host(url: str) -> str:
 
 def _host_memo_on() -> bool:
     return os.environ.get("GHOST_DEAD_HOST_MEMO", "1") == "1"
+
+
+#: §4WJ: a probe's strikes live in a map of their own, under "<request id>\x00<host>" — its own request sees
+#: them, no other does, and they can never push an owner's record out of `_HOST_FAILS` (r1: 512 shared slots)
+_PROBE_SEP = "\x00"
+_PROBE_HOST_FAILS: Dict[str, list] = {}
+_PROBE_FAILS_CAP = 128
+#: a probe id can come back (a client's own X-Request-ID, `probe-adv-<project>`): its record is short-lived
+_PROBE_FAIL_TTL = 1800.0
+
+
+def _memo_for(key: str) -> Dict[str, list]:
+    return _PROBE_HOST_FAILS if _PROBE_SEP in key else _HOST_FAILS
+
+
+def _memo_key(host: str) -> str:
+    """The memo key for ``host`` in the CURRENT request: the host itself, or
+    a key of the probe's own when a probe is asking."""
+    try:
+        from ..utils.logging import request_kind, request_id_context
+        if request_kind() == "probe":
+            return f"{request_id_context.get() or 'probe'}{_PROBE_SEP}{host}"
+    except Exception:  # noqa: BLE001
+        pass
+    return host
 
 
 def host_level_block(reason: str) -> bool:
@@ -93,12 +120,9 @@ def _mark_host_failed(url: str, cause: str) -> None:
     c = str(cause or "")
     if not (host and _host_memo_on()):
         return
-    try:                                                   # §4PC: a probe's failures must not ban a host for the owner
-        from ..utils.logging import is_probe_request_id, request_id_context
-        if is_probe_request_id(request_id_context.get() or ""):
-            return
-    except Exception:  # noqa: BLE001
-        pass
+    # §4PC: a probe's failures must not ban a host for the owner. §4WJ: they are kept under the probe's OWN
+    # request instead of dropped (a probe told nothing dialled one refusing site for 15 minutes, 21 model turns)
+    key = _memo_key(host)
     lc = re.sub(r"https?://\S+", " ", c).lower()
     if c.startswith("blocked:"):
         if not host_level_block(c[len("blocked:"):].strip()):
@@ -109,35 +133,47 @@ def _mark_host_failed(url: str, cause: str) -> None:
     else:
         return
     ttl = _HOST_TIMEOUT_TTL if kind == "timeout" else _HOST_FAIL_TTL
+    memo = _memo_for(key)
+    if memo is _PROBE_HOST_FAILS:
+        ttl = min(ttl, _PROBE_FAIL_TTL)
     now = time.monotonic()
-    rec = _HOST_FAILS.get(host)
+    rec = memo.get(key)
     # [count, last, cause, ttl, a clearnet load succeeded since the first
     # failure, a strike landed after such a load, any strike was SOCKS (§4RX)]
     socks = "socks_connection_failed" in lc
     if rec is None or (now - rec[1]) >= rec[3]:
-        _HOST_FAILS[host] = [1, now, c[:120], ttl, False, False, socks]
+        memo[key] = [1, now, c[:120], ttl, False, False, socks]
     else:
         rec[0], rec[1], rec[2], rec[3] = rec[0] + 1, now, c[:120], min(rec[3], ttl)
         rec[5] = rec[5] or rec[4]
         rec[6] = rec[6] or socks
-    _cap(_HOST_FAILS, lambda h: _HOST_FAILS[h][1])
+    _cap(memo, lambda h: memo[h][1], limit=_PROBE_FAILS_CAP if memo is _PROBE_HOST_FAILS else 512)
 
 
 def _mark_host_ok(url: str) -> None:
     host = _clearnet_host(url)
     if host:
         _HOST_FAILS.pop(host, None)
+        for k in [k for k in _PROBE_HOST_FAILS if k.endswith(_PROBE_SEP + host)]:
+            _PROBE_HOST_FAILS.pop(k, None)                   # the site loads: every probe's record of it goes too
         _LAST_CLEARNET_OK[0] = time.monotonic()
-        for rec in _HOST_FAILS.values():                     # Tor works: later failures are the host's
+        for rec in (*_HOST_FAILS.values(), *_PROBE_HOST_FAILS.values()):   # Tor works: later failures are the host's
             rec[4] = True
 
 
 def _dead_host_notice(url: str):
-    """A directive message when `url`'s clearnet host failed twice recently."""
+    """A directive message when `url`'s clearnet host failed recently (two strikes, or one site-level block)."""
     host = _clearnet_host(url)
     if not (host and _host_memo_on()):
         return None
-    rec = _HOST_FAILS.get(host)
+    for key in dict.fromkeys((_memo_key(host), host)):       # a probe: its own strikes first, then the owner's
+        note = _notice_for(host, _memo_for(key).get(key))
+        if note:
+            return note
+    return None
+
+
+def _notice_for(host: str, rec):
     if rec is None or (time.monotonic() - rec[1]) >= rec[3]:
         return None
     need = _HOST_BLOCK_STRIKES if str(rec[2]).startswith("blocked:") else _HOST_FAIL_STRIKES

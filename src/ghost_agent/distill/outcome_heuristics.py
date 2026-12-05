@@ -273,8 +273,13 @@ def looks_like_tool_error(result: str, tool_name: str = "") -> bool:
 #: question (live 15f54e1b printed "turn outcome failed" over that right
 #: reply). The loop renames the code only then; any other
 #: `forget_not_confirmed` leaves the reply to the model and stays a failure.
+#: §4WE (req 3af76bb9): `plan_only_request` — autoadvance refused because the
+#: request's plan is plan-only; the tool says "show the task list and stop",
+#: and the turn that does so printed "turn outcome failed". One emit site
+#: (`tools.projects`, the autoadvance arm), one reason.
 DESIGNED_STOP_REASONS = frozenset({"clarify_first", "subject_photo_missing", "confirm_dead_end",
-                                   "project_not_requested", "forget_wait_shown", "reset_wait_shown"})
+                                   "project_not_requested", "forget_wait_shown", "reset_wait_shown",
+                                   "plan_only_request"})
 _DESIGNED_STOP_MARK_RE = re.compile(r"\[designed stop: ([a-z_]+)\]\s*$")
 
 

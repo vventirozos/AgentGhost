@@ -92,6 +92,7 @@
     <li>Recordings longer than <code>GHOST_AUDIO_MAX_S</code> are refused with the reason. Live streams are refused.</li>
     <li>YouTube can change its bot check at any time; then every circuit is refused until the tools are updated. The canary reports this.</li>
     <li>Reports are capped at 200 pages; a cut or partial report says so.</li>
+    <li>A document added by a test request (a probe) is removed after one day, unless you ingest the same file yourself; then it stays.</li>
     <li>Switches: <code>GHOST_STT_URL</code> (speech service), <code>GHOST_YT_FETCH_BUDGET_S</code> (time for one YouTube fetch), <code>GHOST_KB_DIST_STRONG</code> / <code>GHOST_KB_DIST_WEAK</code> (how close a passage must be).</li>
   </ul>
   <p>Deep reference: <a href="../reference/documents/youtube_ingest.html">YouTube ingest</a>, <a href="../reference/documents/report_pdf.html">report_pdf</a>, <a href="../reference/memory/memory_tools.html">memory tools</a>.</p>

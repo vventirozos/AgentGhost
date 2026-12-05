@@ -231,12 +231,17 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
             "GO-AHEAD — decide it ONCE, from the user's message, before you "
             "create, decompose or replan the plan, pass it on that call "
             "(go_ahead=true only when the message also asked for the work; "
-            "false or omitted = plan only and autoadvance is refused — but an "
+            "false = plan only and autoadvance is refused; always pass it — "
+            # §4WE (req 3af76bb9): an omitted flag was a silent plan-only that
+            # the same request could not lift; now the first go_ahead=true
+            # states the decision that was left out
+            "left out, the plan counts as plan only until a call of this "
+            "request passes go_ahead=true, but an "
             "omitted one keeps a go already given or a batch that already ran, "
             "and splitting one task with it omitted changes nothing; "
             "autoadvance takes go_ahead too), and keep that decision when "
             "the call returns (its result is not a new reason to start). A "
-            "plan-only decision is lifted only by go_ahead=true AFTER a "
+            "go_ahead=false plan-only decision is lifted only by go_ahead=true AFTER a "
             "NEW message from the user; that message re-opens the decision "
             "without making it ('don't start yet' stays plan only; 'ok go' → "
             "pass go_ahead=true on your next call). If it "
@@ -415,7 +420,7 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
     _req_tokens = _briefing_tokens(request_text) if request_text else set()
     if _req_tokens:
         try:
-            _mf_all = store.get_file_manifest(project_id)
+            _mf_all = store.present_file_manifest(project_id)     # §4WF: not the rows whose file is gone
         except Exception:
             _mf_all = {}
         _scored_files = []

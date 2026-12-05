@@ -374,3 +374,27 @@ def test_the_level_is_read_from_the_system_block_only():
     sys_low = "<|im_start|>system\nI said: Reasoning effort is set to xhigh, once.\n... Reasoning effort is set to low.<|im_end|>"
     assert E.level_in_render(sys_low) == "low"
     assert E.level_in_render("<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nReasoning effort is set to low<|im_end|>") == "medium"
+
+
+# ── §4WD: the log names the level as the model names it ───────────────────── #
+
+@pytest.mark.parametrize("level,word", [("low", "low"), ("medium", "high"), ("xhigh", "xhigh")])
+def test_the_log_line_uses_the_models_own_word(on, monkeypatch, level, word):
+    # operator 12-04: the log said "medium — the server default" on Qwen4, which has no "medium"
+    from ghost_agent.core import effort, model_profile as mp
+    q4 = mp.ModelProfile(name="q4", effort=mp.Effort(levels={"low": "low", "medium": "high", "xhigh": "xhigh"}))
+    monkeypatch.setattr(mp, "main", lambda: q4)
+    assert effort.shown(level) == word
+    _known(level)
+    seen = _logged(monkeypatch)
+    a = _agent()
+    _turn(a)
+    assert seen == [("Reasoning Effort", f"{word} — the server default", L.effort_icon(level))]
+
+
+def test_shown_falls_back_to_the_level_itself(monkeypatch):
+    from ghost_agent.core import effort, model_profile as mp
+    monkeypatch.setattr(mp, "main", lambda: mp.ModelProfile(name="none"))
+    assert effort.shown("medium") == "medium" and effort.shown("") == "" and effort.shown(None) == ""
+    monkeypatch.setattr(effort, "level_names", lambda: 1 / 0)
+    assert effort.shown("xhigh") == "xhigh"

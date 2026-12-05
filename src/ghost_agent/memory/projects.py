@@ -1164,6 +1164,24 @@ def _manifest_added(store, project_id: str, entry: Dict[str, Any]) -> None:
         logger.debug("added files not entered in the manifest for %s", project_id, exc_info=True)
 
 
+def _manifest_removed(store, project_id: str, entry: Dict[str, Any]) -> None:
+    """§4WF: a file a change REMOVED leaves the file manifest — when it is really gone from the folder (unknown
+    is not gone: `files_not_on_disk` answers nothing without a folder to look at)."""
+    try:
+        removed = {str(r).lower() for r in entry.get("removed") or []}
+        if not removed:
+            return
+        # review 2: matched whatever the case (the folder had Readme.md, the row said README.md); a
+        # deliverable's row stays, as `present_file_manifest` keeps it (its description survives a rewrite)
+        keep = set(store.list_deliverables(project_id))
+        rows = [p for p in store.get_file_manifest(project_id) if p.lower() in removed and p not in keep]
+        gone = store.files_not_on_disk(project_id, rows) if rows else set()
+        if gone and store.forget_manifest_files(project_id, gone):
+            store.render_project_map(project_id)        # review 2: the map on disk went on naming them
+    except Exception:  # noqa: BLE001
+        logger.debug("removed files not taken out of the manifest for %s", project_id, exc_info=True)
+
+
 def _write_pending(e: Dict[str, Any], reply: str = "") -> int:
     store, pid, rid = e["store"], e["pid"], e["rid"]
     proj = store.get_project(pid)
@@ -1220,6 +1238,7 @@ def _write_pending(e: Dict[str, Any], reply: str = "") -> int:
         if entry:
             n += 1
             _manifest_added(store, pid, entry)
+            _manifest_removed(store, pid, entry)
             if e["reopened_from"]:
                 store.log_event(pid, None, "project_reopened",
                                 {"reason": f"reopened by change #{entry['num']}",
@@ -3395,8 +3414,22 @@ class ProjectStore:
             # That is not evidence about individual files, and flagging all
             # of them would bury a real single-file loss in noise.
             return set()
+        return self.files_not_on_disk(project_id, self.list_deliverables(project_id), root)
+
+    def files_not_on_disk(self, project_id: str, paths, root=None) -> set:
+        """Which of ``paths`` (recorded project files) have no file on disk — with `missing_deliverables`'
+        guards: no sandbox root or no project folder means nothing is known, so nothing is missing."""
+        if root is None:
+            if not self.sandbox_root:
+                return set()
+            try:
+                root = Path(self._default_workspace(project_id) or "")
+            except Exception:  # noqa: BLE001
+                return set()
+            if not root or not root.exists():
+                return set()
         gone = set()
-        for rel in self.list_deliverables(project_id):
+        for rel in paths:
             # ⚠ NORMALISE BEFORE STATTING, through the SAME function
             # registration uses. Some stored payloads carry the redundant
             # `projects/<id>/` prefix (rows written before the 2026-07-20
@@ -3599,6 +3632,51 @@ class ProjectStore:
         mf = ((proj or {}).get("metadata") or {}).get("file_manifest")
         return dict(mf) if isinstance(mf, dict) else {}
 
+    def present_file_manifest(self, project_id: str) -> Dict[str, Dict[str, Any]]:
+        """§4WF: the manifest as the READERS show it (the map, the briefing's file picker, `file_map`) — without
+        the rows a change REMOVED whose file is still gone. A removed file was never taken out of the manifest
+        (req 3af76bb9's `rm -rf` left 16 rows that PROJECT_MAP.md and every briefing went on listing). Only a
+        row the change log saw removed is hidden: a file described before it is written stays. A row that is
+        also a deliverable stays: that claim is flagged "not on disk" where deliverables are shown. The
+        record is not rewritten here."""
+        mf = self.get_file_manifest(project_id)
+        if not mf:
+            return mf
+        try:
+            removed: Dict[str, float] = {}                       # path (lowercased) → when it was last removed
+            for c in self.list_changes(project_id, kind="change"):
+                for p in c.get("removed") or []:
+                    removed[str(p).lower()] = max(removed.get(str(p).lower(), 0.0), float(c.get("ts") or 0))
+            # review 2: a row described AFTER the removal is a file about to be written again — it stays
+            cand = [p for p, e in mf.items() if p.lower() in removed
+                    and float((e or {}).get("ts") or 0) <= removed[p.lower()]]
+            if not cand:
+                return mf
+            keep = set(self.list_deliverables(project_id))
+            gone = self.files_not_on_disk(project_id, [p for p in cand if p not in keep])
+        except Exception:  # noqa: BLE001
+            return mf
+        return {p: e for p, e in mf.items() if p not in gone}
+
+    def forget_manifest_files(self, project_id: str, rel_paths) -> int:
+        """§4WF: drop manifest rows only (deliverable rows are audit data and stay). Returns how many went."""
+        project_id = _canon_id(project_id)
+        rels = {self._normalize_rel_path(project_id, r) or r for r in rel_paths or []}
+        out = {"n": 0}
+
+        def _mut(meta):
+            mf = meta.get("file_manifest")
+            if isinstance(mf, dict) and rels & set(mf):
+                out["n"] = len(rels & set(mf))
+                meta["file_manifest"] = {p: e for p, e in mf.items() if p not in rels}
+            return meta
+
+        try:
+            self._atomic_metadata_update(project_id, _mut)
+        except Exception:  # noqa: BLE001
+            logger.debug("manifest rows not dropped", exc_info=True)
+        return out["n"]
+
     def describe_file(self, project_id: str, rel_path: str,
                       description: str, role: str = "") -> bool:
         """Upsert one file's manifest entry (atomic across processes,
@@ -3654,7 +3732,7 @@ class ProjectStore:
         ws = (proj.get("workspace_dir") or "").strip()
         if not ws:
             return None
-        mf = self.get_file_manifest(project_id)
+        mf = self.present_file_manifest(project_id)
         deliverables = self.list_deliverables(project_id)
         # Union: manifest may describe files not (yet) registered and
         # vice versa — show both, deliverables first in registration order.

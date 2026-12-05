@@ -968,7 +968,10 @@ class _TurnWatch:
             top = not parent or parent == _canon(self.project_id)
             # a follow-up task at the top level stays allowed (review M4); a decompose there would lay down a
             # new project plan, and a parent elsewhere aims at another task
-            if (top and act == "task_decompose") or (not top and not self._own(parent)):
+            # §4WH review: a task_add that carries a list and no description IS a decompose (the tool hands it on)
+            _list_add = (act == "task_add" and bool(kwargs.get("subtasks"))
+                         and not str(kwargs.get("description") or "").strip())
+            if (top and (act == "task_decompose" or _list_add)) or (not top and not self._own(parent)):
                 from ..tools.outcome import ToolOutcome
                 return ToolOutcome.rejected(
                     f"Error: `{act}` here may only add work UNDER this turn's task — pass {key}={self.task_id} "

@@ -100,8 +100,13 @@ class OutcomeStatus(str, Enum):
 #: question (live 15f54e1b printed "turn outcome failed" over that right
 #: reply). The loop renames the code only then; any other
 #: `forget_not_confirmed` leaves the reply to the model and stays a failure.
+#: §4WE (req 3af76bb9): `plan_only_request` — autoadvance refused because the
+#: request's plan is plan-only; the tool says "show the task list and stop",
+#: and the turn that does so printed "turn outcome failed". One emit site
+#: (`tools.projects`, the autoadvance arm), one reason.
 DESIGNED_STOP_REASONS = frozenset({"clarify_first", "subject_photo_missing", "confirm_dead_end",
-                                   "project_not_requested", "forget_wait_shown", "reset_wait_shown"})
+                                   "project_not_requested", "forget_wait_shown", "reset_wait_shown",
+                                   "plan_only_request"})
 
 
 #: §4UR-w (2026-11-16, probe-3f34a566): REJECTED outcomes that are a WHO-MAY-ACT
@@ -121,6 +126,7 @@ WHO_MAY_ACT_REASONS = frozenset({
     "owner_write_not_owner_turn",                    # owner facts from a probe / background turn
     "owner_data_blocked", "quarantine_owner_only",   # a channel member on the owner's data / quarantine
     "question_not_instruction",                      # §4UY P5: a deploy to the live site in a request that only asked
+    "plan_only_wall",                                # §4WF: autoadvance re-sent after a stated plan-only (the user's new message lifts it)
 })
 
 

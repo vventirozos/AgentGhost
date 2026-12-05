@@ -277,12 +277,19 @@ def test_a_bot_challenge_is_one_strike_and_a_timeout_still_two():
 
 
 def test_a_probe_request_never_writes_the_host_memo():
+    """§4WJ: the probe keeps its strike under its own request; the owner's memo gets nothing."""
     from ghost_agent.utils.logging import request_id_context
     H._HOST_FAILS.clear()
     tok = request_id_context.set("probe-4pc-x")
     try:
         H._mark_host_failed("https://walled.example/a", "blocked: HTTP 403 — bot challenge")
-        assert not H._HOST_FAILS
+        assert "walled.example" not in H._HOST_FAILS
+    finally:
+        request_id_context.reset(tok)
+    tok = request_id_context.set("a1b2c3d4")
+    try:
+        assert H._dead_host_notice("https://walled.example/b") is None
+        H._HOST_FAILS.clear()
     finally:
         request_id_context.reset(tok)
     tok = request_id_context.set("a1b2c3d4")

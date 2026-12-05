@@ -1581,6 +1581,18 @@ class TestEffort:
         assert sent[-1]["X-Ghost-Effort"] == wire
         assert sent[-1]["X-Request-ID"]
 
+    @pytest.mark.parametrize("typed", ["med", "medium"])
+    def test_the_servers_own_level_sends_nothing(self, monkeypatch, typed):
+        # §4WD: no "Default" — picking the level health says the server already uses
+        # sends no header, so nothing is re-read (unknown, the pick is sent: test above)
+        g, api, sent, _ = self._cli(monkeypatch)
+        monkeypatch.setattr(api, "health", lambda timeout=(10, 30): (
+            200, {"status": "ok", "reasoning_effort": True, "reasoning_effort_default": "medium"}))
+        g.dispatch("/effort low")
+        g.dispatch(f"/effort {typed}")
+        g.chat_turn("q")
+        assert g.effort == "medium" and "X-Ghost-Effort" not in sent[-1]
+
     def test_default_sends_nothing(self, monkeypatch):
         g, _, sent, _ = self._cli(monkeypatch)
         g.chat_turn("q")                                # never set
@@ -1591,12 +1603,12 @@ class TestEffort:
 
     def test_bare_shows_and_junk_is_refused(self, monkeypatch):
         g, _, sent, buf = self._cli(monkeypatch)
-        g.dispatch("/effort med")
+        g.dispatch("/effort low")
         g.dispatch("/effort")
-        assert "effort: Med" in buf.getvalue()
+        assert "effort: Low" in buf.getvalue()
         for bad in ("/effort turbo", "/effort low high"):
             g.dispatch(bad)
-            assert g.effort == "medium", bad            # unchanged
+            assert g.effort == "low", bad               # unchanged
         assert buf.getvalue().count("usage: /effort") == 2
 
     def test_switch_off_is_said(self, monkeypatch):
@@ -1636,19 +1648,19 @@ class TestEffortBanner:
         plain = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
         return [l for l in plain.split("\n") if l.strip()]
 
-    @pytest.mark.parametrize("effort,label", [("", "🔋 default"), ("low", "🪫 low"),
+    @pytest.mark.parametrize("effort,label", [("", "🔋 med"), ("low", "🪫 low"),
                                               ("medium", "🔋 med"), ("xhigh", "🔥 x-high")])
     def test_the_level_is_shown(self, monkeypatch, effort, label):
         head = self._line(monkeypatch, 100, effort=effort)[0]
         assert f"effort {label}" in head and "eva:8000" in head and "online" in head
 
-    @pytest.mark.parametrize("default,label", [("xhigh", "🔥 default"), ("low", "🪫 default"),
-                                               ("", "effort default")])
+    @pytest.mark.parametrize("default,label", [("xhigh", "🔥 x-high"), ("low", "🪫 low"),
+                                               ("", "🔋 med")])
     def test_default_shows_the_servers_own_level(self, monkeypatch, default, label):
-        # §4RW (operator): the active icon also represents the default; an
-        # unknown server level shows the word alone
+        # §4RW (operator): the active icon also represents the default. §4WD (operator):
+        # no word "default" — the server's own level is named; unknown = the middle one
         head = self._line(monkeypatch, 100, default=default)[0]
-        assert label in head and "effort  default" not in head
+        assert f"effort {label}" in head and "default" not in head
 
     def test_the_icons_are_the_agents(self):
         from ghost_agent.utils.logging import Icons
@@ -1698,7 +1710,7 @@ class TestStatusToolbar:
         while g._probe_cache is None and time.time() < deadline:
             time.sleep(0.01)
         line = self._plain(g.status_toolbar())
-        assert "online" in line and "effort default" in line, line
+        assert "online" in line and "effort 🔋 med" in line, line    # §4WD: the server's own level, by name
         assert len(calls) == 1
         g.dispatch("/effort xhigh")                # shows at once, no redraw probe
         assert "effort 🔥 x-high" in self._plain(g.status_toolbar())

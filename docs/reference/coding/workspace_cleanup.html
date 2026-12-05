@@ -266,5 +266,14 @@
     to peel.</b> The differential test GENERATES a prefix×tail cross-product (72 payloads) — its
     first version used 9 hand-picked payloads containing none of the divergent shapes.
   </p>
+<h2 id="4wf">§4WF (2026-12-04): the system's own files</h2>
+<p>At the end of request 000fe1a0 the sweep registered <code>PROJECT_MAP.md</code>, <code>research/INDEX.md</code> and a research brief as deliverables of the last task closed, and logged "keep-set was PARTIAL" although every close had named its files. Those files are written by the system. <code>_system_files</code> lists them (the change-log and map names, the research index, and the briefs the project's research index lists); the sweep keeps them and never registers them, in both the partial and the empty keep-set case.</p>
+<h2 id="4wi">§4WI (2026-12-04): probe transcripts</h2>
+<p>Closing a project (request 10ead76e) logged "keep-set was PARTIAL — recovered 9 unregistered source file(s)".
+All nine were transcripts that <code>probe_model save_to</code> had written: the tool writes them, so no task close
+named them, and the sweep credited them to the last task closed (the owner's review). Now
+<code>_system_files</code> also lists every transcript the system kept a copy of
+(<code>experiment_gate.kept_transcript_paths</code>): the sweep keeps them, registers nothing and does not warn.
+A file the probe tool did not write is recovered as before.</p>
 </body>
 </html>

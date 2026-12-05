@@ -1,31 +1,31 @@
 {
   "app.js": {
-    "sha": "55b88645faed962a",
-    "version": "19.33"
+    "sha": "a714d709ca2e9992",
+    "version": "19.37"
   },
   "bargein.js": {
     "sha": "07e236cbbe833426",
     "version": "1.5"
   },
   "effort.js": {
-    "sha": "40ad7b946907c142",
-    "version": "1.2"
+    "sha": "129e47d50be403b5",
+    "version": "1.4"
   },
   "matrix_graph.js": {
     "sha": "aea8ab7652c792ac",
-    "version": "19.33"
+    "version": "19.37"
   },
   "notifications.js": {
     "sha": "487030a97676874f",
     "version": "7.2"
   },
   "palette.js": {
-    "sha": "2f04e0934475aed0",
-    "version": "7.9"
+    "sha": "43071fb8c59ab7f7",
+    "version": "7.10"
   },
   "progress.js": {
-    "sha": "7d67c15d7a20939b",
-    "version": "1.2"
+    "sha": "6d31dff16dd1fc23",
+    "version": "1.3"
   },
   "sessions.js": {
     "sha": "2736937dcba53232",
@@ -36,8 +36,8 @@
     "version": "8.4"
   },
   "style.css": {
-    "sha": "498dd1fa6a098770",
-    "version": "9.3"
+    "sha": "8bc9524e99a1ea68",
+    "version": "9.4"
   },
   "temperament.js": {
     "sha": "132b80099b19b9c0",
@@ -52,7 +52,7 @@
     "version": "1.1"
   },
   "workspace.js": {
-    "sha": "868c2a6dd33160f6",
-    "version": "9.17"
+    "sha": "172be223d202420a",
+    "version": "9.18"
   }
 }
