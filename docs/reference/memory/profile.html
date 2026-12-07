@@ -194,7 +194,9 @@ Value := str                      # LEGACY — as_of unknown
     <li><strong>On request only:</strong> <code>root.address</code>, every <code>*_description</code>, and any
     address-like key (<code>address</code>, <code>street</code>, <code>postcode</code>, <code>zip</code> in the key name —
     the model chooses keys, and <code>root.home_address</code> was rendered) are left out of the prompt and NAMED at the end
-    ("on request only — recall them when the task needs them, never put them in a web search"). The owner extends the list
+    ("on request only — ON FILE but not shown here: … recall them when the task or the owner's question needs them — never
+    answer that one is not stored without a recall — and never put them in a web search"; reworded in
+    <a href="#4wl">§4WL</a>). The owner extends the list
     in <code>profile_prompt_policy.json</code> (<code>{"on_demand": [...]}</code>). The model reaches them through
     <code>recall</code> (the identity mirror rows).</li>
     <li><strong>Egress (r2, <code>memory/egress.py</code>):</strong> one detector for every outbound path — the dispatch
@@ -223,7 +225,7 @@ Value := str                      # LEGACY — as_of unknown
     <li>Folding runs NFKC, drops invisible format characters, and maps Cyrillic look-alikes and "c" to their Latin /
     "k" forms, so "Ｋaledonias ８３", a zero-width space or "Caledonias" match. "Kaledhonias" is tolerated, and so is
     a spaced number ("8 3").</li>
-    <li>Between street and number, "no. / nr / # / number / αριθμός" are allowed. A call that carries the street stem
+    <li>Between street and number, "no. / nr / # / number / αριθμός" are allowed, and so is markup (§4WO): <code>**Kaledonias** 83</code>, <code>| Kaledonias | 83 |</code>, <code>&lt;b&gt;Kaledonias&lt;/b&gt; 83</code> — but not parentheses or a colon, which matched code and prose (<code>caledonia_rank(83)</code>, "Caledonia: 83%"), and never a number followed by "%". A call that carries the street stem
     AND its number anywhere ("house 83 on Kaledonias", the street and the number in separate arguments) has both
     replaced (<code>egress.address_parts</code>).</li>
     <li>The postcode, including "101-01" and "GR-10101", is scrubbed on its own, but never inside an identifier:
@@ -242,6 +244,32 @@ Value := str                      # LEGACY — as_of unknown
 <p><code>delete</code>, <code>remove_item</code>, <code>drop_previous_mentioning</code> and <code>prune_value</code> append the removed value to <code>profile_removed.jsonl</code> (fsynced, kept 30 days like forgotten episodes) <em>before</em> changing the profile. If the archive cannot be written, nothing is removed, and the result starts with "Error:" so the forget report shows ⚠️, never ✅. The 30-day retention is also enforced daily by the dream (<code>purge_removed_archive</code>, line by line, so one unreadable line no longer stops it). The owner's own facts had been the one store deleted with no copy.</p>
 <h2 id="kb-review-1030">2026-10-30: mirror names</h2>
 <p><code>mirror_name(category, key)</code> is the name a field's graph and vector copies use: the bare key in <code>MIRROR_ROOT_CATEGORY</code> ("root"), <code>&lt;category&gt;_&lt;key&gt;</code> elsewhere. See <a href="memory_tools.html#kb-review-1030">the review</a>.</p>
+
+<h2 id="4wl">§4WL (2026-12-06): the home address is stored once, and the prompt says it is on file</h2>
+<ul>
+  <li><strong>The note.</strong> The model told the owner twice that no address is stored: the old note named the hidden fields but did not say they hold values. It now says "ON FILE but not shown here" and forbids answering "not stored" without a <code>recall</code>.</li>
+  <li><strong><code>home_address_in(data)</code></strong> finds the owner's home address: an owner category, a home-address key (<code>address</code>, <code>home_address</code>, <code>street_address</code>, <code>residence</code>, <code>home</code>, <code>house</code>, <code>domicile</code>, <code>lives_at</code>, &hellip;), a value with a street and number or a postcode. <code>address</code> wins over other key names, then <code>root</code> over other categories. Every such key is hidden from the prompt. Used by the weather and location tools (<a href="../reliability/system_tool.html#4wl">system tool §4WL</a>).</li>
+  <li><strong>No second copy.</strong> A write to a home-address field that holds nothing yet, with exactly the street address another home-address field currently holds, returns "Unchanged: root.address already holds this address" and writes nothing (live: <code>root.home_address</code> beside an identical <code>root.address</code>). This is in <code>update()</code>, so background writers get it too.</li>
+  <li><strong>Only an exact duplicate.</strong> The first cut moved any street-like value written under a home-like key into the stored field; review r1 showed "House 12 with a garden" replacing the address. A different value is written under the key named, and nothing is merged or replaced. A field that already holds a value is written as ever (r2: "put it in the address field" was answered "already stored").</li>
+</ul>
+<p>Pins: <code>tests/test_4wl_home_area.py</code>.</p>
+
+<h2 id="4wm">§4WM (2026-12-06): the stores keep what the owner told them</h2>
+<p>From a review that ran the stores rather than reading them. Each change names what failed.</p>
+<ul>
+  <li><strong>A damaged profile is write-protected, not reset.</strong> A torn <code>user_profile.json</code> was moved aside; the next read took the missing file for a fresh install and a write saved <code>name: User</code> plus one field with a success. Now the file stays where it is, one copy per content is kept as <code>user_profile.corrupt-&lt;time&gt;.json</code>, the default identity is served in memory only, and every write is refused until the file reads again. A <em>missing</em> file is refused the same way when the directory is known to have held a profile (<code>store_watch</code>, below); a fresh install still starts empty.</li>
+  <li><strong>A store that went empty is named.</strong> <code>memory/store_watch.py</code> records the size of the profile, graph, episode and fact-history stores at boot and at each idle maintenance. One that held 5 or more rows and is empty (or failed to open) now is logged at ERROR every time, until it is restored (<code>scripts/snapshot_stores.py --restore &lt;snapshot&gt;</code>) or the loss is accepted (<code>--accept-empty &lt;store&gt;</code>). A zero-length <code>.db</code> had booted as an empty store with no word.</li>
+  <li><strong>Restore is a command.</strong> <code>snapshot_stores.py --restore</code> refuses beside a running agent, refuses a snapshot whose profile does not read, moves the live <code>memory/</code> folder aside whole (never copies into it: §4MR) and puts the snapshot's copy in its place.</li>
+  <li><strong>One writer per directory, for every store.</strong> The writer lock covered the vector store only; a second process could write the profile and the graph beside the running agent. Profile and graph writes are now refused while another process holds the lock.</li>
+  <li><strong>Two fields with one mirror name.</strong> <code>pet.name</code> and <code>root.pet_name</code> (and <code>work.current project</code> / <code>work.current_project</code> in the graph) each deleted the other's graph edge and vector row on every sync. The mirror of a name is now the visible values of every field that carries it.</li>
+  <li><strong>Removed fields lose their mirrors.</strong> A field removed through a path that did not sync was served as a current fact for four weeks. Idle maintenance reads <code>profile_removed.jsonl</code> once per row (<code>mirror_sweep.json</code> records how far) and empties the mirrors of fields that are gone.</li>
+  <li><strong>The idle prune keeps the mirror edges of fields the profile holds.</strong> Predicates with a noise word (SKILLS, PROJECT, FILE…) were pruned at 45 days and rewritten by the next resync, again and again.</li>
+  <li><strong>A revised amount replaces the old one.</strong> "90% world fund" then "80% world fund" (a percentage or a sum of money, two words or more around it) is one fact revised; the reply says what it replaced and the fact history records <code>replaced</code>. Numbers that <em>name</em> a thing (a phone, a room, a year, a model) stay separate values.</li>
+  <li><strong><code>smart_update</code></strong> (deleted 2026-12-07, §4WN) replaced a row only when both texts name the same subject, or the texts are all but identical; it had deleted unrelated facts ("has 3 cats" → "likes coffee").</li>
+  <li><strong>Owner-asked memories outlive the cap.</strong> The 5,000-row cap evicts the agent's own notes before <code>manual</code> rows.</li>
+  <li><strong>The investments drawer</strong> is rendered under a line saying the <code>portfolio</code> tool holds the current plan and wins where they differ.</li>
+</ul>
+<p>Pins: <code>tests/test_4wm_stores.py</code>. Live clean-up: <code>scripts/repair_4wm_live.py</code> (dry run by default; <code>--apply</code> with the agent stopped).</p>
 
 </body>
 </html>

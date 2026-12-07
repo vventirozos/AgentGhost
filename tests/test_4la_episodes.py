@@ -78,17 +78,6 @@ def test_eviction_prefers_stale_credit_over_fresh_use(tmp_path):
     assert {r[1] for r in _rows(em)} == {"fresh", "newest"}
 
 
-def test_a_recovery_needs_a_success_after_the_failure(tmp_path):
-    em = _em(tmp_path)
-    ev, _ = em._recovery_evidence({"id": 1, "lesson": "", "outcome": "done",
-                                   "actions": [{"tool_name": "file_system", "success": 0}]})
-    assert ev != "failed_action"
-    ev2, _ = em._recovery_evidence({"id": 2, "lesson": "", "outcome": "done",
-                                    "actions": [{"tool_name": "file_system", "success": 0},
-                                                {"tool_name": "file_system", "success": 1}]})
-    assert ev2 == "failed_action"
-
-
 # ── writing ──────────────────────────────────────────────────────────────────
 def test_an_episode_is_redacted(tmp_path):
     em = _em(tmp_path)

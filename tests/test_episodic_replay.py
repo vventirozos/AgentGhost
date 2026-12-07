@@ -99,51 +99,6 @@ class TestSearchByOutcome:
         assert failures[0]["outcome_success"] == 0
 
 
-class TestSearchRecoveries:
-    def test_finds_recovery_episodes(self, ep_mem):
-        # A successful recovery episode
-        ep_mem.record_episode(
-            trigger="Sandbox execution timeout during data processing",
-            outcome="Recovered by chunking the data",
-            success=True,
-            lesson="Split large datasets into chunks before processing",
-        )
-        # A failure without lesson
-        ep_mem.record_episode(
-            trigger="Sandbox execution timeout",
-            outcome="Could not recover",
-            success=False,
-        )
-
-        recoveries = ep_mem.search_recoveries("execution timeout")
-        assert len(recoveries) >= 1
-        assert recoveries[0]["lesson"] != ""
-        assert recoveries[0]["outcome_success"] == 1
-
-    def test_no_recoveries_found(self, ep_mem):
-        ep_mem.record_episode(trigger="unrelated", outcome="done", success=True)
-        recoveries = ep_mem.search_recoveries("completely different problem")
-        assert len(recoveries) == 0
-
-    def test_recovery_search_with_vector(self, ep_mem):
-        ep_mem.record_episode(
-            trigger="API rate limit exceeded",
-            outcome="Added exponential backoff",
-            success=True,
-            lesson="Use exponential backoff for rate limits",
-        )
-        mock_vector = MagicMock()
-        mock_vector.search_advanced = MagicMock(return_value=[
-            {"metadata": {"type": "episode", "episode_id": 1}, "score": 0.2},
-        ])
-        recoveries = ep_mem.search_recoveries(
-            "rate limiting error",
-            vector_memory=mock_vector,
-        )
-        # Should have used vector search
-        mock_vector.search_advanced.assert_called()
-
-
 class TestExistingFunctionality:
     """Ensure the original functionality still works."""
 

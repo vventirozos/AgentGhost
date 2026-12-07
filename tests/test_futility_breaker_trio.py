@@ -178,4 +178,5 @@ def test_system3_pivot_makes_no_llm_call():
     start = src.index("Recovery Plan #{pivot_num}")
     region = src[start:src.index("Failure Cap", start)]
     assert "chat_completion(" not in region
-    assert "pivot_steer_message(" in region and "_recovery_episodes_hint(" in region
+    # §4WN r8: the recovery hint was cut — the steer goes out without it
+    assert "pivot_steer_message(" in region and "_recovery_episodes_hint(" not in region

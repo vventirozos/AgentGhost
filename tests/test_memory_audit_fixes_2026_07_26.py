@@ -123,16 +123,18 @@ class TestProbePurity:
 
 class TestBusIdentitySmartUpdate:
     @pytest.mark.asyncio
-    async def test_identity_fact_routes_through_smart_update(self):
+    async def test_identity_fact_is_a_plain_add(self):
+        """§4WN (A4): `smart_update` (replace the nearest row by embedding
+        distance, delete-before-add) had no publisher of identity text left
+        and was removed; the profile's own mirror sync writes identity rows."""
         from ghost_agent.core.bus import MemoryBus
-        vec = MagicMock()
+        vec = MagicMock(spec=["add"])
         bus = MemoryBus(vector_memory=vec)
         await bus.publish_fact("update_profile", {
             "text": "User car is BMW",
             "metadata": {"timestamp": "2026-07-26T00:00:00Z", "type": "identity"},
         })
-        vec.smart_update.assert_called_once_with("User car is BMW", "identity")
-        vec.add.assert_not_called()
+        vec.add.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_non_identity_fact_still_plain_add(self):
@@ -144,7 +146,6 @@ class TestBusIdentitySmartUpdate:
             "metadata": {"timestamp": "2026-07-26T00:00:00Z", "type": "manual"},
         })
         vec.add.assert_called_once()
-        vec.smart_update.assert_not_called()
 
 
 class TestForgetSweepScoping:

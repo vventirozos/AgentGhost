@@ -100,30 +100,8 @@ def test_delete_lesson_twin_flat_dict_rejected_by_chroma(tmp_path):
 # memory/vector.py — smart_update must not delete document/skill/episode
 # ---------------------------------------------------------------------------
 
-def test_smart_update_query_excludes_protected_types():
-    from ghost_agent.memory.vector import VectorMemory
-
-    vm = VectorMemory.__new__(VectorMemory)  # bypass heavy __init__
-    vm._lock = threading.RLock()
-    vm._get_lock = lambda: vm._lock
-    vm.collection = MagicMock()
-    vm.collection.query.return_value = {"ids": [[]], "distances": [[]]}
-    vm.add = MagicMock()
-
-    vm.smart_update("user is studying asyncio")
-
-    # 2026-07-22: the denylist became a SAME-TYPE scope, which is strictly
-    # stronger. The old `$nin` list was not the complement of _PRUNABLE_TYPES,
-    # so `identity`/`synthesis`/`document_summary`/`acquired_skill` — and even a
-    # user-saved `manual` — were legal deletion victims of an auto extraction.
-    # Scoping the dedup query to the incoming type removes the entire cross-type
-    # deletion class: protected types simply can't be candidates.
-    where = vm.collection.query.call_args.kwargs["where"]
-    assert where == {"type": "auto"}
-
-    vm.collection.query.reset_mock()
-    vm.smart_update("User location is Athens", "identity")
-    assert vm.collection.query.call_args.kwargs["where"] == {"type": "identity"}
+# §4WN (A4): `test_smart_update_query_excludes_protected_types` went with
+# `smart_update` — the method is gone, so it deletes nothing of any type.
 
 
 # ---------------------------------------------------------------------------

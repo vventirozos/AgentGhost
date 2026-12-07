@@ -141,7 +141,10 @@ class Dreamer:
         try:
             _graph = getattr(self.context, "graph_memory", None)
             if _graph is not None and hasattr(_graph, "prune_stale_edges"):
-                _gpruned = await asyncio.to_thread(_graph.prune_stale_edges)
+                # §4WM: the mirror edges of the fields the profile holds are kept
+                from ..tools.memory import owner_mirror_predicates
+                _keep = owner_mirror_predicates(getattr(self.context, "profile_memory", None))
+                _gpruned = await asyncio.to_thread(_graph.prune_stale_edges, keep_predicates=_keep)
                 self._maint_counts["graph_pruned"] = int(_gpruned or 0)
                 if _gpruned > 0:
                     note += f" ({_gpruned} stale graph edges forgotten)"
@@ -191,6 +194,15 @@ class Dreamer:
                              f"{_xs.get('updated', 0)} relabelled, {_xs.get('removed', 0)} removed)")
         except Exception as _xsx:  # noqa: BLE001
             logger.warning("experience index sync skipped: %s", _xsx)
+        # §4WM: record the store sizes; one that went from rows to none is named
+        try:
+            from ..memory import store_watch
+            _mdir = getattr(self.context, "memory_dir", None)
+            if _mdir:
+                for _line in store_watch.note(_mdir, store_watch.store_counts(self.context)):
+                    pretty_log("Memory Store Empty", _line, level="ERROR", icon=Icons.FAIL)
+        except Exception as _swx:  # noqa: BLE001
+            logger.warning("store size check skipped: %s", _swx)
         return note
 
     async def dream(self, model_name: str = "qwen3.8-27b"):
@@ -349,29 +361,38 @@ class Dreamer:
             except OSError:
                 continue
         out["vector_reset"] = gone
-        # the graph archive (forget/prune/compress rows) — the same rule
+        # the graph archive (forget/prune/compress rows) — the same rule.
+        # §4WN (A5): read-filter-replace ran WITHOUT the graph's lock, so an
+        # `_archive_rows` append between the read and the `os.replace` was
+        # lost — and that row was the deleted edge's only copy. Hold the lock
+        # the archive writer runs under (`_archive_rows` callers hold
+        # `GraphMemory._lock`), as the episode purge above holds its store's.
+        import contextlib as _cl
+        _gm = getattr(self.context, "graph_memory", None)
+        _glock = getattr(_gm, "_lock", None) if _gm is not None else None
         try:
-            ga = mdir / "graph_pruned_archive.jsonl"
-            if ga.exists():
-                import json as _j
-                import os as _o
-                rows = ga.read_text(encoding="utf-8").splitlines()
-                keep = []
-                for r in rows:
-                    try:
-                        if float((_j.loads(r) or {}).get("archived_at") or 0) < cutoff:
-                            continue
-                    except Exception:  # noqa: BLE001 — unreadable: kept
-                        pass
-                    keep.append(r)
-                if len(keep) != len(rows):
-                    tmp = ga.with_name(f"{ga.name}.{_o.getpid()}.tmp")
-                    with open(tmp, "w", encoding="utf-8") as fh:
-                        fh.write("".join(k + "\n" for k in keep))
-                        fh.flush()
-                        _o.fsync(fh.fileno())
-                    _o.replace(tmp, ga)
-                out["graph"] = len(rows) - len(keep)
+            with (_glock if _glock is not None else _cl.nullcontext()):
+                ga = mdir / "graph_pruned_archive.jsonl"
+                if ga.exists():
+                    import json as _j
+                    import os as _o
+                    rows = ga.read_text(encoding="utf-8").splitlines()
+                    keep = []
+                    for r in rows:
+                        try:
+                            if float((_j.loads(r) or {}).get("archived_at") or 0) < cutoff:
+                                continue
+                        except Exception:  # noqa: BLE001 — unreadable: kept
+                            pass
+                        keep.append(r)
+                    if len(keep) != len(rows):
+                        tmp = ga.with_name(f"{ga.name}.{_o.getpid()}.tmp")
+                        with open(tmp, "w", encoding="utf-8") as fh:
+                            fh.write("".join(k + "\n" for k in keep))
+                            fh.flush()
+                            _o.fsync(fh.fileno())
+                        _o.replace(tmp, ga)
+                    out["graph"] = len(rows) - len(keep)
         except Exception as e:  # noqa: BLE001
             logger.debug("graph archive purge skipped: %s", e)
         return out
@@ -676,13 +697,31 @@ class Dreamer:
                     task_label="dream",
                 )
                 result = extract_json_from_text(data["choices"][0]["message"]["content"]) or {}
-                for num in result.get("same_entity", []) or []:
-                    idx = int(num) - 1
-                    if 0 <= idx < len(fuzzy):
-                        merges.append({
-                            "old_node": fuzzy[idx]["old_node"],
-                            "new_node": fuzzy[idx]["new_node"],
-                        })
+                picked = result.get("same_entity") if isinstance(result, dict) else None
+                if isinstance(picked, list):
+                    # §4WN (A9): each item parsed on its own — one non-int
+                    # ("2a", null) raised out of the loop and dropped every
+                    # pair after it
+                    confirmed = set()
+                    for num in picked:
+                        try:
+                            idx = int(num) - 1
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        if 0 <= idx < len(fuzzy) and idx not in confirmed:
+                            confirmed.add(idx)
+                            merges.append({
+                                "old_node": fuzzy[idx]["old_node"],
+                                "new_node": fuzzy[idx]["new_node"],
+                            })
+                    # §4WN (A9): the pairs the worker answered NO to are kept,
+                    # so the next dream asks about later pairs instead of the
+                    # same first twelve. Only a readable answer records them.
+                    if hasattr(graph, "record_rejected_merge_pairs"):
+                        _rej = [(c["old_node"], c["new_node"]) for i, c in enumerate(fuzzy)
+                                if i not in confirmed]
+                        if _rej:
+                            await asyncio.to_thread(graph.record_rejected_merge_pairs, _rej)
             except Exception as ce:
                 logger.debug(f"Graph merge confirmation failed (fuzzy pairs skipped): {ce}")
         if not merges:

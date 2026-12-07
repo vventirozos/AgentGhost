@@ -140,6 +140,7 @@ class ReadOnlyGraphMemory(_ReadOnlyProxy):
     _MUTATORS = frozenset({
         "add_triplets", "delete_by_target", "delete_edge", "forget_entity", "forget_project", "wipe_all", "prune_stale_edges",
         "execute_graph_compression", "bump", "initialize_graph",
+        "record_rejected_merge_pairs",      # §4WN (A9): writes a file beside the db
         # legacy guessed names kept harmless
         "add_triplet", "insert_fact", "delete_triplet",
     })

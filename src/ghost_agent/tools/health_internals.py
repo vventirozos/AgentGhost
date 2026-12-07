@@ -235,8 +235,9 @@ class _Parts:
         is damaged or missing."""
         if why == _MISSING:
             self.parts.append(f"{name} file MISSING")
-            self.problems.append(f"the {name} file is missing: a reader set a damaged copy aside, or it was "
-                                 "removed — the store runs without it until its next save")
+            # §4WM: a damaged profile is no longer set aside (it stays, write-protected)
+            self.problems.append(f"the {name} file is missing — restore it with scripts/snapshot_stores.py "
+                                 "--restore <snapshot>; until then the store runs without it")
         elif why:
             self.parts.append(f"{name} file DAMAGED ({why})")
             self.problems.append(f"the {name} file is damaged ({why}); it was left as it is")

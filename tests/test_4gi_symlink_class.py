@@ -308,6 +308,12 @@ TREE_OP_ALLOWLIST = {
         "output; the model-writable sandbox goes through copytree_nofollow",
     ("src/ghost_agent/memory/snapshot.py", "copytree"):
         "verify copies the snapshot's own chroma segment folder (written by take_snapshot) into a temp dir",
+    ("src/ghost_agent/memory/profile.py", "copy"):
+        "§4WM: one copy of a corrupt user_profile.json beside it (GHOST_HOME/system/memory, agent-only "
+        "state, not model-writable)",
+    ("src/ghost_agent/memory/profile.py", "walk-read"):
+        "§4WM: globs user_profile.corrupt-*.json in the memory dir (agent-only, not model-writable) to keep "
+        "one copy per content",
     ("src/ghost_agent/core/head_saves.py", "walk-read"):
         "§4RO prune/newest_head_for: globs head-*.bin/.json in GHOST_HOME/system/head_saves "
         "(agent and llama-server state, not model-writable) and only stats/unlinks its own names",

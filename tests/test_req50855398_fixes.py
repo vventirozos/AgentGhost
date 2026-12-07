@@ -240,7 +240,7 @@ def test_system3_is_a_steer_in_the_conversation_not_side_calls():
     the side calls displaced the KV slot on a long request (43fe95a2)."""
     src = (_SRC / "core" / "agent.py").read_text()
     assert "SYSTEM_3_GENERATION_PROMPT" not in src and "SYSTEM_3_EVALUATOR_PROMPT" not in src
-    assert "def pivot_steer_message(" in src and "_recovery_episodes_hint(" in src
+    assert "def pivot_steer_message(" in src and "_recovery_episodes_hint(" not in src   # §4WN r8: cut
 
 
 # ===================================================================== F5

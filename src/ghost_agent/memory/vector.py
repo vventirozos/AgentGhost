@@ -164,39 +164,6 @@ def _embedding_degradation_reason(probe_vector) -> Optional[str]:
     return None
 
 
-# smart_update dedups on embedding distance, but near-identical *templates*
-# embed close even when the fact differs — "user's favorite color is blue"
-# and "user's favorite food is blue cheese" sit well under the 0.50 dedup
-# threshold yet are DISTINCT facts; deleting one when the other arrives
-# silently erases it. `_subject_key` extracts the subject/attribute a
-# templated fact is ABOUT so smart_update can require the subjects to agree
-# before it treats a close neighbour as the same fact restated.
-_SUBJECT_COPULAS = (" is ", " are ", " was ", " were ")
-_SUBJECT_STOPWORDS = frozenset({
-    "the", "a", "an", "my", "your", "our", "their", "his", "her", "its",
-    "user", "users", "assistant", "i", "you", "we", "they", "he", "she", "it",
-})
-
-
-def _subject_key(text: Optional[str]) -> Optional[str]:
-    """Normalised subject/attribute of a templated fact — e.g.
-    "User's favorite color is blue" → "favorite color". Splits on the first
-    copula (`is`/`are`/`was`/`were`), drops possessives, punctuation and a
-    small stopword set, then keeps the remaining head tokens. Returns None
-    when the text has no copula to split on, so callers fall back to a
-    distance-only decision instead of guessing. Pure — unit-testable."""
-    if not text:
-        return None
-    low = text.strip().lower()
-    idxs = [i for i in (low.find(t) for t in _SUBJECT_COPULAS) if i > 0]
-    if not idxs:
-        return None
-    subject = low[:min(idxs)].replace("'s", " ").replace("’s", " ")
-    subject = re.sub(r"[^a-z0-9 ]+", " ", subject)
-    tokens = [t for t in subject.split() if t not in _SUBJECT_STOPWORDS]
-    return " ".join(tokens) or None
-
-
 def _bm25_score(query_tokens: list, doc_tokens: list, avg_dl: float, k1: float = 1.5, b: float = 0.75) -> float:
     """Simplified BM25 scoring for a single document against a query.
 
@@ -275,13 +242,28 @@ def _cross_encoder_rerank(query: str, candidates: list, top_k: int = 12) -> list
 # tests on MagicMock instances don't shadow it.
 _TIER_WEIGHT = 0.3
 
+def _ts_key(value) -> float:
+    """§4WN: a row timestamp as epoch seconds for ORDERING (ISO with or
+    without `Z`, or a number); an unreadable one sorts first."""
+    try:
+        if isinstance(value, (int, float)):
+            return float(value)
+        from ..utils.helpers import parse_utc_timestamp
+        dt = parse_utc_timestamp(str(value))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except Exception:  # noqa: BLE001
+        return float("-inf")
+
+
 class MemoryWriteRefused(RuntimeError):
     """A write into long-lived memory did not land, and the store KNOWS it.
 
     Not an error in the store — a refusal, which until §4GJ round 5 was
     reported to callers as `None`, i.e. exactly what a success reported.
-    Raised by `smart_update`, whose two callers already report a partial
-    index failure when this path raises.
+    Raised by `sync_owner_field` (§4WN A4: `smart_update`, its other raiser,
+    was removed), whose callers report a partial index failure.
     """
 
 
@@ -1201,6 +1183,26 @@ class VectorMemory:
                         metadata = dict(metadata, provenance=_pj)
                     except Exception:  # noqa: BLE001 — keep the new list
                         pass
+                if isinstance(metadata, dict):
+                    _new_ts = str(metadata.get("timestamp") or "")
+                    _old_ts = str(_old_meta.get("timestamp") or "")
+                    # §4WN (A1): restating a SUPERSEDED fact (A → B → A) left
+                    # it "older value" for good — the merge above cannot drop
+                    # the `superseded` key, so recall kept hiding or labelling
+                    # the owner's current statement. A statement made AFTER the
+                    # mark clears it ("" — Chroma cannot delete a key; readers
+                    # treat a falsy value as not superseded). An older replayed
+                    # statement (journal retry, recovered in-flight item) does
+                    # not: the replacement came after it.
+                    _sup = str(_old_meta.get("superseded") or "")
+                    if _sup and "superseded" not in metadata:
+                        if not _new_ts or _ts_key(_new_ts) > _ts_key(_sup):
+                            metadata = dict(metadata, superseded="")
+                    # §4WN (A6): a refresh never moves `timestamp` BACKWARDS —
+                    # an older replayed item restating identical text made the
+                    # row read as stated earlier than it last was
+                    if _new_ts and _old_ts and _ts_key(_old_ts) > _ts_key(_new_ts):
+                        metadata = dict(metadata, timestamp=_old_ts)
                 try:
                     self.collection.update(ids=[mem_id], metadatas=[metadata])
                 except Exception as e:
@@ -1289,7 +1291,11 @@ class VectorMemory:
         # access); the tail beyond the cap is evicted.
         ranked = sorted(
             zip(ids, metas),
-            key=lambda im: (_retrieval(im[1]),
+            # §4WM (store review 2026-12-06): what the owner asked to be
+            # remembered (`manual`) outlives everything the agent noted by
+            # itself — it was evicted by the same lowest-retrieval rule
+            key=lambda im: (str((im[1] or {}).get("type", "")) == "manual",
+                            _retrieval(im[1]),
                             str((im[1] or {}).get("last_accessed", "")
                                 or (im[1] or {}).get("timestamp", ""))),
             reverse=True,
@@ -1311,7 +1317,7 @@ class VectorMemory:
             return 0
 
     def sync_owner_field(self, key: str, values, category: str = "root", retire_legacy: bool = False,
-                         legacy_values=(), as_of_by_value=None) -> tuple:
+                         legacy_values=(), as_of_by_value=None, additive: bool = False) -> tuple:
         """Make the profile's mirror rows (`identity`, text ``User <key> is
         <value>``) EQUAL ``values`` — the EXACT key, so `wife` never touches
         `wife_birthdate` (§4KZ: `smart_update` replaced the nearest row by
@@ -1361,135 +1367,19 @@ class VectorMemory:
             # correction, a singleton replace) and an on-demand field's old row
             # (it syncs no values) behind for good.
             stale += [i for i, d in docs if str(d).startswith(legacy)]
+        if additive:
+            stale = []          # §4WM r4: the automatic extractor's sync only ADDS
         if stale:
             with self._get_lock():
                 self.collection.delete(ids=stale)
         return added, len(stale)
 
-    def smart_update(self, text: str, type_label: str = "auto"):
-        """Replace-or-add one same-type fragment.
-
-        RAISES ``MemoryWriteRefused`` when the underlying `add` refused (the
-        text is already owned by another type, or is too short to embed).
-        That is not a style choice: both callers — `update_profile` and the
-        fact bus — already treat an exception from here as "the vector index
-        missed this write" and report a partial failure, and NOTHING else
-        told them. Measured: an identity fact colliding with an `auto` row
-        was refused and `update_profile` answered "SUCCESS: Profile updated"
-        while the fact never reached the `identity` tier. Every OTHER
-        failure keeps its old swallowed-and-logged behaviour — this raise is
-        exactly the case where the store knows the write did not land.
-        """
-        refusal = None
-        try:
-            with self._get_lock():
-                # Dedup candidates must be the SAME type as the incoming entry
-                # (2026-07-22). The old denylist (`$nin` document/skill/episode)
-                # was NOT the complement of `_PRUNABLE_TYPES`, so everything else
-                # — `identity`, `synthesis`, `document_summary`,
-                # `acquired_skill` — was a legal deletion victim. Concretely: the
-                # only caller is update_profile → smart_update(…, "identity"),
-                # and a dream `synthesis` ("MASTER SUMMARY") is prose with no
-                # copula, so `_subject_key` returns None, `keys_conflict` is
-                # False, the guard falls back to distance-only, and an incoming
-                # profile fact within 0.50 DELETED the synthesis outright. It
-                # could likewise delete a user-saved `manual` memory.
-                # Same-type-only makes replacement predictable (an identity fact
-                # replaces an identity fact) and removes the entire cross-type
-                # deletion class; distinct types simply coexist.
-                results = self.collection.query(
-                    query_texts=[text],
-                    n_results=1,
-                    where={"type": type_label},
-                )
-                if results['ids'] and results['ids'][0]:
-                    dist = results['distances'][0][0]
-                    existing_id = results['ids'][0][0]
-                    docs = results.get('documents') or []
-                    neighbor_doc = docs[0][0] if docs and docs[0] else None
-
-                    # Relaxed threshold (was 0.30). 0.30 almost never fired,
-                    # so semantic dupes accumulated. 0.50 still keeps
-                    # genuinely distinct memories apart while letting real
-                    # paraphrases collapse into a single canonical entry.
-                    #
-                    # Distance ALONE over-matches on shared templates, though:
-                    # "user's favorite color is blue" and "user's favorite
-                    # food is blue cheese" embed under 0.50 yet are distinct
-                    # facts — deleting one on the other's arrival silently
-                    # ERASES it. Guard: when both texts expose a subject/
-                    # attribute key, only treat the neighbour as the same fact
-                    # when the keys AGREE. Facts with no extractable key fall
-                    # back to distance-only, so genuine paraphrases (which
-                    # don't share this template shape) still collapse.
-                    new_key = _subject_key(text)
-                    neighbor_key = _subject_key(neighbor_doc)
-                    keys_conflict = (
-                        new_key is not None and neighbor_key is not None
-                        and new_key != neighbor_key
-                        and new_key not in neighbor_key
-                        and neighbor_key not in new_key
-                    )
-                    if dist < 0.50 and not keys_conflict:
-                        # ⚠ ASK WHETHER THE REPLACEMENT CAN LAND BEFORE
-                        # DESTROYING WHAT IT REPLACES (§4GK round 6).
-                        # `add()` REFUSES a duplicate-id write that would
-                        # reclassify an existing row's type, and round 5 made
-                        # that refusal raise — but neither undid this delete,
-                        # so the refusal turned a reclassification bug into
-                        # outright destruction of the fact it exists to
-                        # protect. Measured through the real `update_profile`:
-                        # an identity fact whose text was also held as an
-                        # `auto` row (an ordinary dream consolidation of the
-                        # same sentence) left the identity tier EMPTY, with
-                        # the user told only that "retrieval may not reflect
-                        # the change" — the opposite of what happened. Before
-                        # round 4's refusal existed, the new value landed.
-                        _owner = None
-                        try:
-                            _owner = self.stored_type(text)
-                        except Exception:  # noqa: BLE001 — probe, not a gate
-                            _owner = None
-                        if _owner is not None and _owner != type_label:
-                            refusal = self.ADD_REFUSED_TYPE
-                            pretty_log(
-                                "Memory Update",
-                                f"NOT refining: {text[:48]!r} is already held as "
-                                f"type={_owner!r}, so writing it as {type_label!r} "
-                                "would be refused — the existing entry is KEPT "
-                                "rather than deleted for a replacement that "
-                                "cannot land.",
-                                level="WARNING", icon=Icons.WARN)
-                            raise MemoryWriteRefused(
-                                f"{type_label} memory was not stored "
-                                f"({self.ADD_REFUSED_TYPE}): {text[:80]}")
-                        self.collection.delete(ids=[existing_id])
-                        pretty_log("Memory Update", f"Refining existing entry (Sim={dist:.2f})", icon=Icons.RETRY)
-
-                # Atomic: add the new entry while still holding the lock.
-                # `_get_lock()` is reentrant (RLock), so delegating to
-                # `self.add()` keeps the whole delete+add sequence under
-                # one critical section. Routing through `self.add` also
-                # preserves the single-path invariant for callers and
-                # tests that mock `add()` directly.
-                _status = self.add(
-                    text, meta={"timestamp": get_utc_timestamp(), "type": type_label})
-                if _status in self.ADD_REFUSALS:
-                    # Only the store's OWN refusal vocabulary raises. A
-                    # stubbed `add` (a MagicMock, an old proxy) answers
-                    # something else entirely, and that is a test asserting
-                    # the delegation, not a store reporting a refusal.
-                    refusal = _status
-        except MemoryWriteRefused:
-            # Raised deliberately above, BEFORE anything was deleted: let it
-            # reach the caller instead of being logged as a generic error.
-            raise
-        except Exception as e:
-            logger.error(f"Smart Update Error: {e}")
-            return
-        if refusal:
-            raise MemoryWriteRefused(
-                f"{type_label} memory was not stored ({refusal}): {text[:80]}")
+    # §4WN (A4): `smart_update` (replace-or-add by embedding distance) is
+    # GONE. It had no production caller left — `update_profile` publishes the
+    # profile leg only and syncs mirrors through `sync_owner_field`; the bus's
+    # identity branch is reached by no publisher — and its order was
+    # delete-THEN-add with errors swallowed, so a failed add lost the fact it
+    # replaced. Replacing owner text by similarity is not done anywhere.
 
     def ingest_document(self, filename: str, chunks: List[str], _batch: bool = False):
         """Embed and store document chunks under ``type="document"``.
@@ -2158,7 +2048,7 @@ class VectorMemory:
             for c in ranked
         ]
 
-    def forget_episode(self, episode_id) -> bool:
+    def forget_episode(self, episode_id, heir=None, document=None, heir_timestamp: str = "") -> bool:
         """Remove an episode's vector entry by its ``episode_id`` metadata.
 
         Called by ``EpisodicMemory`` when it evicts an episode (capacity cap
@@ -2173,9 +2063,32 @@ class VectorMemory:
         ``_PRUNABLE_TYPES`` are candidates), so nothing else ever reaped it,
         and the episodic recall tier resolved those hits to nothing. The
         periodic reconciler (``reconcile_indexes``) is the reaper; this
-        return value is how the caller knows to say so."""
+        return value is how the caller knows to say so.
+
+        §4WN (A8): ``heir`` + ``document`` — a LIVE episode with identical
+        text shares this twin (one md5 id). The twin row whose document is
+        ``document`` is repointed to ``heir`` instead of deleted; any other
+        row of ``episode_id`` is deleted as before. Deleting it took the twin
+        from every live duplicate until the next boot reconcile."""
         try:
             with self._get_lock():
+                if heir is not None and document:
+                    got = self.collection.get(where={"episode_id": int(episode_id)},
+                                              include=["metadatas", "documents"])
+                    keep_ids, keep_metas, drop = [], [], []
+                    for rid, meta, doc in zip(got.get("ids") or [], got.get("metadatas") or [],
+                                              got.get("documents") or []):
+                        if doc == document and str((meta or {}).get("type") or "") == "episode":
+                            keep_ids.append(rid)
+                            keep_metas.append(dict(meta or {}, episode_id=int(heir),
+                                                   **({"timestamp": heir_timestamp} if heir_timestamp else {})))
+                        else:
+                            drop.append(rid)
+                    if keep_ids:
+                        self.collection.update(ids=keep_ids, metadatas=keep_metas)
+                    if drop:
+                        self.collection.delete(ids=drop)
+                    return True
                 self.collection.delete(where={"episode_id": int(episode_id)})
             return True
         except Exception as e:

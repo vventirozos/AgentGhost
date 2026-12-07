@@ -85,24 +85,28 @@ def test_never_sold_is_not_a_removal(tmp_path):
     ("we sold the BMW", "SOLD"),                       # a removal verb, affirmative
     ("I gave away the BMW", "GAVE_AWAY"),
 ])
-def test_a_real_removal_still_removes(tmp_path, said, pred):
+def test_a_removal_never_touches_the_profile_from_the_extractor(tmp_path, said, pred):
+    """§4WM r1 (D1): was "a real removal still removes". The extractor's
+    removal path also deleted the car on "My neighbour sold his Toyota Yaris"
+    and "I lost the keys of the Toyota Yaris"; removals are the owner's
+    update_profile / forget now."""
     a = _agent(tmp_path, {"score": 0.2, "fact": "",
                           "graph_triplets": [{"subject": "user", "predicate": pred, "object": "BMW"}]})
     a.context.profile_memory.update("assets", "vehicles", "BMW 320d")
     a.context.profile_memory.update("assets", "vehicles", "Triumph Bonneville")
     _run(a, f"USER: {said}\nAI: ok")
-    assert json.dumps(_profile(a)["assets"]).count("BMW") == 0
+    assert "BMW 320d" in json.dumps(_profile(a)["assets"])
     assert "Triumph" in json.dumps(_profile(a)["assets"])
 
 
-def test_a_negated_fact_of_the_same_kind_is_removed(tmp_path):
-    """§4KY kept: "I'm not a doctor" removes a profession field that says doctor."""
+def test_a_negated_fact_removes_nothing_from_the_extractor(tmp_path):
+    """§4WM r1 (D1): was "a negated fact of the same kind is removed"."""
     a = _agent(tmp_path, {"score": 0.2, "fact": "",
                           "graph_triplets": [{"subject": "user", "predicate": "IS_A", "object": "doctor"}]})
     a.context.profile_memory.update("root", "role", "doctor")
     a.context.profile_memory.update("interests", "tv", "doctor")      # same value, another kind
     _run(a, "USER: I'm not a doctor\nAI: noted")
-    assert "role" not in _profile(a)["root"]
+    assert _profile(a)["root"]["role"] == "doctor"
     assert _profile(a)["interests"]["tv"] == "doctor"
 
 
@@ -156,7 +160,8 @@ def test_the_summary_counts_only_items_the_model_read(tmp_path, monkeypatch):
     monkeypatch.setattr("ghost_agent.core.agent.pretty_log", lambda tag, msg="", **k: lines.append((tag, msg)))
     _journal(a, tmp_path, "USER: my dog is named Bruno\nAI: nice", "USER: what time is it in Tokyo\nAI: 3am")
     asyncio.run(a.process_journal_queue(respect_idle=False))
-    assert ("Memory Journal", "read 1 memory (1 without an owner fact cue, not read)") in lines
+    # §4WM: the stop names its own reason (it was one catch-all "without an owner fact cue")
+    assert ("Memory Journal", "read 1 memory (1 not read: 1 pure question)") in lines
     assert a.context.llm_client.chat_completion.await_count == 1
 
 
@@ -205,7 +210,9 @@ def test_a_free_form_category_lands_in_the_standard_drawer(tmp_path):
 @pytest.mark.parametrize("given, want", [
     ("technical preference", "preferences"), ("Likes", "preferences"), ("family", "relationships"),
     ("Hobbies", "interests"), ("vehicles", "assets"), ("personal", "root"),
-    ("career", "career"), ("health", "health"), ("pet", "pet"), ("season", "season"),
+    # §4WM: an unrecognised category is no longer KEPT (the model invented one
+    # per extraction) — a synonym folds, anything else goes to root
+    ("career", "work"), ("health", "health"), ("pet", "pet"), ("season", "root"),
 ])
 def test_extractor_category(given, want):
     assert _extractor_category(given) == want
@@ -225,10 +232,11 @@ def test_the_previous_turns_owner_line_is_not_extracted_again(tmp_path):
     """Live: "my dog's name is Bruno" stored twice, 5 s apart — the next
     turn's item still carried it."""
     a = _agent(tmp_path, {"score": 0.1, "fact": "", "graph_triplets": []})
-    _run(a, "USER: my dog's name is Bruno\nASSISTANT: Saved!\nUSER: what's my dog's name?\nAI: Bruno")
+    # §4WM: the new message is a statement (a pure question now stops before the model)
+    _run(a, "USER: my dog's name is Bruno\nASSISTANT: Saved!\nUSER: I also have a cat\nAI: Nice")
     prompt = a.context.llm_client.chat_completion.await_args.args[0]["messages"][0]["content"]
     episode = prompt.split("### EPISODE LOG:")[-1]
-    assert "Bruno" not in episode and "what's my dog's name?" in episode
+    assert "Bruno" not in episode and "I also have a cat" in episode
 
 
 def test_latest_owner_episode():
@@ -281,11 +289,12 @@ def test_a_cessation_about_someone_else_removes_nobody(tmp_path, said, who, cat,
     assert _profile(a)[cat][key] == who
 
 
-def test_a_move_to_the_birthplace_still_updates_the_location(tmp_path):
+def test_the_birthplace_does_not_stop_a_home_from_being_filled(tmp_path):
+    """§4WM r1 (D1): the extractor fills an EMPTY location only (it no longer
+    replaces "Patras"); the birthplace holding the same city is not the home."""
     a = _agent(tmp_path, {"score": 0.4, "fact": "",
                           "profile_update": {"category": "root", "key": "location", "value": "Athens"},
                           "graph_triplets": []})
-    a.context.profile_memory.update("root", "location", "Patras")
     a.context.profile_memory.update("root", "birthplace", "Athens")
     _run(a, "USER: we moved to Athens, I live in Athens now\nAI: noted")
     assert _profile(a)["root"]["location"] == "Athens"
@@ -380,14 +389,15 @@ def test_the_drain_hands_each_item_its_own_message(tmp_path):
 
 
 # ── review round 2 ──────────────────────────────────────────────────────────
-def test_a_cessation_removes_only_its_kind(tmp_path):
+def test_a_cessation_removes_nothing_from_the_extractor(tmp_path):
+    """§4WM r1 (D1): was "a cessation removes only its kind"."""
     a = _agent(tmp_path, {"score": 0.2, "fact": "",
                           "graph_triplets": [{"subject": "user", "predicate": "LIVES_IN", "object": "Patras"}]})
     a.context.profile_memory.update("root", "location", "Patras")
     a.context.profile_memory.update("root", "birthplace", "Patras")
     _run(a, "USER: I don't live in Patras anymore\nAI: noted")
     p = _profile(a)["root"]
-    assert "location" not in p and p["birthplace"] == "Patras"
+    assert p["location"] == "Patras" and p["birthplace"] == "Patras"
 
 
 def test_a_cessation_of_a_non_profile_kind_keeps_the_profile(tmp_path):

@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import logging
+import re
 import urllib.parse
 import httpx
 try:
@@ -223,23 +224,91 @@ def _wttr_report(js: dict, name: str, by_name: bool, hourly: bool) -> str:
 
 async def tool_get_weather(tor_proxy: str, profile_memory=None, location: str = None, hourly=False):
     hourly = _wants_hourly(hourly)
-    if not location and profile_memory and not requester_is_member():   # a member's "weather?" gets no owner location (R3)
+    if not isinstance(location, str):          # a list or a number is no place name (it raised in the URL quoting)
+        location = None
+    suburb, label, hint, asked = None, None, "", " ".join((location or "").split())
+    if profile_memory and not requester_is_member():   # a member's "weather?" gets no owner location (R3)
         # Narrow to Exception (was a bare `except:` catching BaseException —
         # it swallowed CancelledError/KeyboardInterrupt and hid every
         # profile-load failure).
         try:
             data = profile_memory.load()
-            found_loc = _find_location_in_profile(data)
-            if found_loc:
-                location = found_loc
-                pretty_log("Weather", f"Using profile location: {location}", icon=Icons.MEM_MATCH)
+            # §4WL: the home area — also when the call names the owner's own town
+            place, _suburb, asked = _weather_place(location, data)
+            _label = _home_area(data) if _suburb else None
+            if _suburb or (place and place != asked):
+                pretty_log("Weather", f"Using profile location: {_label or place}", icon=Icons.MEM_MATCH)
+            location, suburb, label = place, _suburb, _label
+            hint = _centre_hint(data) if _suburb else ""
         except Exception as _ploc_err:
             logger.debug("profile location lookup failed: %s", _ploc_err)
 
-    pretty_log("System Weather", f"Location: {location}{' · hourly' if hourly else ''}", icon=Icons.TOOL_SEARCH)
-    if not location:
+    pretty_log("System Weather", f"Location: {label or location}{' · hourly' if hourly else ''}", icon=Icons.TOOL_SEARCH)
+    if not location and not suburb:
         return "SYSTEM ERROR: No location provided. You MUST specify a city (e.g., 'London') or update your profile."
+    report, used = await _weather_lookup(tor_proxy, location, hourly, suburb=suburb)
+    return _home_note(report, suburb, used, asked, hint)
 
+
+def _home_note(report, suburb, used, asked: str, hint: str = ""):
+    """§4WL: a report asked for the owner's home area says which place it is
+    for — the suburb, or the town when the geocoder did not find the suburb
+    near it — so the model neither calls a suburb reading the city centre's
+    nor a town reading the suburb's (review r1: the note claimed the home
+    area over a town forecast)."""
+    if not suburb or not isinstance(report, str) or not report.startswith("REPORT"):
+        return report
+    if used == "suburb":
+        note = "Place: the owner's home area, from their profile (not the city centre)."
+        if asked:
+            note += f" The call named {asked!r}, which is read as where they live"
+            note += f"; for the town itself ask for '{hint}'." if hint else "."
+    elif used == "town":
+        note = (f"Place: the owner's TOWN. The geocoder did not find their home area ({suburb!r}) near it, "
+                "so this is the town's reading, not their suburb's.")
+    elif used == "same":
+        return report                                     # the "suburb" is the town itself: nothing to tell apart
+    else:
+        note = (f"Place: the owner's TOWN. Their home area ({suburb!r}) could not be looked up this time, "
+                "so this is the town's reading, not their suburb's.")
+    head, _, rest = report.partition("\n")
+    return head + "\n" + note + ("\n" + rest if rest else "")
+
+
+async def _suburb_match(client, suburb: str, anchor, tor: bool):
+    """§4WL: ``(status, place)`` for the suburb's name — one geocoder request.
+    ``ok`` with a place (lat, lon, name) or with None (no match near the
+    town); ``refused`` (the exit was refused: 401/403/503 under Tor);
+    ``failed`` (any other answer, or an error). Never raises: a fault here
+    must not cost the town's forecast."""
+    try:
+        url = (f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(suburb)}"
+               f"&count=10&language=en&format=json")
+        resp = await client.get(url)
+        if resp.status_code in [401, 403, 503] and tor:
+            return "refused", None
+        if resp.status_code != 200:
+            return "failed", None
+        res = _nearest_match((resp.json() or {}).get("results"), anchor)
+        if res is None:
+            return "ok", None
+        if anchor is not None and _km(anchor[0], anchor[1], res["latitude"], res["longitude"]) < 1.0:
+            return "same", None                           # the town under another name ("Αθήνα")
+        return "ok", (res["latitude"], res["longitude"],
+                      ", ".join(x for x in (res.get("name"), res.get("admin1"), res.get("country")) if x))
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.debug("suburb geocoding failed: %s", e)
+        return "failed", None
+
+
+async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: str = None):
+    """The lookup itself: Open-Meteo (geocoder → forecast), then wttr.in.
+    Returns ``(report, used)``; ``used`` is "suburb" when the forecast is for
+    ``suburb`` (§4WL: looked for near ``location``, the town — or alone when
+    there is no town), else "town"."""
+    used = "unasked"       # → "town" (the suburb was asked and is not near it), "same", or "suburb"
     # Fail-closed (§4P): under --mandatory-tor a falsy proxy is replaced with
     # the loopback Tor default so weather (always a public API) never connects
     # cleartext — the socket guard can't backstop this curl_cffi call.
@@ -254,31 +323,59 @@ async def tool_get_weather(tor_proxy: str, profile_memory=None, location: str = 
     last_error = None
     geo_not_found = False  # geocoder answered 200 but knew no such place
     place = None           # (lat, lon, name) once the geocoder resolved it — the fallback asks by it (§4RE)
+    anchor = None          # §4WL: the town, resolved — what the suburb is looked for near
     for attempt in range(3):
         try:
             async with _http_client(proxy_url) as client:
                 if place is None:
-                    geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(location)}&count=1&language=en&format=json"
-                    geo_resp = await client.get(geo_url)
-                    if geo_resp.status_code in [401, 403, 503] and mode == "TOR":
-                        last_error = f"HTTP {geo_resp.status_code} from {_server_name(geo_resp)}"  # §4FS: record the refusal
-                        await asyncio.to_thread(request_new_tor_identity)
-                        await asyncio.sleep(5)
-                        continue
-                    if geo_resp.status_code == 200 and geo_resp.json().get("results"):
-                        res = geo_resp.json()["results"][0]
-                        # with region and country: an "Athens" match can be Georgia, US (§4LV)
-                        place = (res["latitude"], res["longitude"],
-                                 ", ".join(x for x in (res.get("name"), res.get("admin1"), res.get("country")) if x))
-                    elif geo_resp.status_code == 200:
-                        # 200 with no results = the geocoder knows no such
-                        # place. Record it so the final message can say so
-                        # instead of the opaque "failed: None".
-                        geo_not_found = True
-                        last_error = None  # a definitive answer outranks an earlier transient refusal (review, 2026-09-09)
-                        break
-                    else:
-                        break
+                    if location and anchor is None:
+                        geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(location)}&count=1&language=en&format=json"
+                        geo_resp = await client.get(geo_url)
+                        if geo_resp.status_code in [401, 403, 503] and mode == "TOR":
+                            last_error = f"HTTP {geo_resp.status_code} from {_server_name(geo_resp)}"  # §4FS: record the refusal
+                            await asyncio.to_thread(request_new_tor_identity)
+                            await asyncio.sleep(5)
+                            continue
+                        if geo_resp.status_code == 200 and geo_resp.json().get("results"):
+                            # a number pair or nothing: the row goes into the forecast URL (r4)
+                            _rows = geo_resp.json()["results"]
+                            res = _nearest_match(_rows[:1] if isinstance(_rows, list) else None, None)
+                            if res is None:
+                                last_error = "the geocoder's answer had no usable coordinates"
+                                break
+                            # with region and country: an "Athens" match can be Georgia, US (§4LV)
+                            anchor = (res["latitude"], res["longitude"],
+                                      ", ".join(x for x in (res.get("name"), res.get("admin1"), res.get("country")) if x))
+                        elif geo_resp.status_code == 200:
+                            # 200 with no results = the geocoder knows no such
+                            # place. Record it so the final message can say so
+                            # instead of the opaque "failed: None".
+                            geo_not_found = True
+                            last_error = None  # a definitive answer outranks an earlier transient refusal (review, 2026-09-09)
+                            break
+                        else:
+                            break
+                    place = anchor
+                    if suburb:
+                        # §4WL: with a town, ONE request whose every failure
+                        # leaves the town's forecast; without one, the suburb
+                        # is the place asked for and is retried like one
+                        _st, _sub = await _suburb_match(client, suburb, anchor, mode == "TOR")
+                        if _sub is not None:
+                            place, used = _sub, "suburb"
+                        elif anchor is not None:
+                            used = {"ok": "town", "same": "same"}.get(_st, "unasked")
+                        elif _st == "ok":
+                            geo_not_found = True
+                            last_error = None
+                            break
+                        else:                             # no town: the suburb is the place, retried like one
+                            last_error = ("the geocoder refused the request" if _st == "refused"
+                                          else "the geocoder did not answer")
+                            if _st == "refused":
+                                await asyncio.to_thread(request_new_tor_identity)
+                                await asyncio.sleep(5)
+                            continue
                 lat, lon, name = place
                 w_resp = await client.get(_forecast_url(lat, lon, hourly))
                 if w_resp.status_code in [401, 403, 503] and mode == "TOR":
@@ -287,7 +384,7 @@ async def tool_get_weather(tor_proxy: str, profile_memory=None, location: str = 
                     await asyncio.sleep(5)
                     continue
                 if w_resp.status_code == 200:
-                    return _open_meteo_report(name, w_resp.json() or {}, hourly)
+                    return _open_meteo_report(name, w_resp.json() or {}, hourly), used
                 break
         except Exception as e:
             last_error = e
@@ -300,6 +397,10 @@ async def tool_get_weather(tor_proxy: str, profile_memory=None, location: str = 
 
     # §4RE: by the geocoder's coordinates when it answered — by name, wttr.in's
     # "Athens" was Athens, Georgia (US) while Open-Meteo's was Greece
+    if not location and suburb:                # §4WL: an address that names the suburb only —
+        # the second source is asked for it by name; its own first line says
+        # the match is by name only, so no "home area" line is put under it (r5)
+        location, used = suburb, "same"
     w_query = f"{place[0]},{place[1]}" if place else urllib.parse.quote(location)
     for attempt in range(3):
         try:
@@ -313,7 +414,7 @@ async def tool_get_weather(tor_proxy: str, profile_memory=None, location: str = 
                 if resp.status_code == 200 and "<html" not in resp.text.lower():
                     try:
                         return _wttr_report(resp.json() or {}, place[2] if place else location,
-                                            by_name=place is None, hourly=hourly)
+                                            by_name=place is None, hourly=hourly), used
                     except Exception as _shape:  # noqa: BLE001 — not the j1 shape: a failed source
                         if not geo_not_found:     # r1 m1: "no such place" stays the answer
                             last_error = f"wttr.in answered without a forecast ({type(_shape).__name__})"
@@ -331,7 +432,7 @@ async def tool_get_weather(tor_proxy: str, profile_memory=None, location: str = 
     # sources fell through) — surface the CAUSE, not "failed: None". A
     # retry of the identical call would just fail identically.
     if geo_not_found and last_error is None:
-        return (
+        return _no_report(
             f"SYSTEM ERROR: could not find a location named {location!r}. "
             "Check the spelling, or give a more specific place (e.g. add the "
             "country: 'Springfield, US'). Do NOT retry the same name."
@@ -342,26 +443,59 @@ async def tool_get_weather(tor_proxy: str, profile_memory=None, location: str = 
     if mode == "TOR":
         err_text = str(last_error or "unknown").lower()
         if any(tok in err_text for tok in ("proxy", "socks", "connection refused", "tor")):
-            return (
+            return _no_report(
                 "SYSTEM ERROR: Weather lookup failed — the Tor proxy appears to be down. "
                 f"Underlying: {last_error}. Try again after checking Tor, or ask the user "
                 "to run non-anonymously."
             )
-        return (
+        return _no_report(
             "SYSTEM ERROR: Weather lookup failed after 3 Tor retries — the upstream weather APIs "
             f"(Open-Meteo, wttr.in) rejected the request. Underlying: {last_error}. Tor itself is "
             "likely fine; the remote services may be rate-limiting or down."
         )
-    return (f"SYSTEM ERROR: Weather lookup failed: {last_error}" if last_error is not None
+    return _no_report(f"SYSTEM ERROR: Weather lookup failed: {last_error}" if last_error is not None
             else f"SYSTEM ERROR: Weather lookup for {location!r} failed — no data "
             "returned by Open-Meteo or wttr.in. The location may be unrecognised; "
             "try a more specific place name.")
 
-def _find_location_in_profile(data: dict) -> str:
-    """
-    Robustly searches for a location string in the user profile.
-    Prioritizes specific keys (location, city, address) across all categories.
-    """
+
+def _no_report(text: str):
+    """A failed lookup in `_weather_lookup`'s return shape."""
+    return text, None
+
+
+def _text(value):
+    """A profile value as text: a string, or the last string of a list."""
+    if isinstance(value, list):
+        value = next((x for x in reversed(value) if isinstance(x, str) and x.strip()), None)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _town_only(value, hidden: bool = False):
+    """A location value as a place, or None. A value with a digit in it is
+    read as an ADDRESS, by the accept-only rule (`egress.home_area_parts`):
+    the places it names, or nothing (§4WL review: `root.location` = "83
+    Kaledonias St, Athens" went to the geocoder whole — `locality` removes
+    what it recognises and keeps the rest). A value without a digit is the
+    place as written, as it always was — unless it comes from a field the
+    prompt HIDES (``hidden``: `home`, `residence`, an address key), where
+    every comma part must have the shape of a place name (r3: "Flat C,
+    Kaledonias Court, Kalopetres" under `residence` went out whole). The
+    strict rule is not for the town: r4 showed it losing "Tel Aviv",
+    "Denver, CO" and 245 other real towns."""
+    text = _text(value)
+    if not text:
+        return None
+    from ..memory.egress import home_area_parts, place_names
+    if any(ch.isdigit() for ch in text):
+        return ", ".join(home_area_parts(text)) or None
+    if hidden:
+        return ", ".join(place_names(text)) or None
+    return _locality(text)
+
+
+def _profile_town(data: dict) -> str:
+    """The town the profile names (location / city), or None."""
     if not data: return None
 
     # Priority 1: Explicit Root/Personal keys. `(data.get("root") or {})`,
@@ -370,30 +504,225 @@ def _find_location_in_profile(data: dict) -> str:
     # None.get(...) then AttributeError'd (crashing tool_check_location and,
     # via the bare-except in tool_get_weather, silently killing profile
     # location lookup).
-    _root = data.get("root") or {}
-    _personal = data.get("personal") or {}
-    loc = (
-        _root.get("location") or
-        _root.get("city") or
-        _personal.get("location")
-    )
-    if loc: return _locality(loc)
+    _root = data.get("root") if isinstance(data.get("root"), dict) else {}
+    _personal = data.get("personal") if isinstance(data.get("personal"), dict) else {}
+    for loc in (_root.get("location"), _root.get("city"), _personal.get("location")):
+        if _town_only(loc):                      # a value that is no place: the next one is tried
+            return _town_only(loc)
 
-    # Priority 2: Broad Search in ALL categories, then an address — every
-    # value reduced to its LOCALITY (§4LB r2: "home"/"residence" holding a
-    # street went to the geocoder; an address-only profile lost its weather)
+    # Priority 2: Broad Search in ALL categories — every value reduced to a
+    # place (§4LB r2: "home"/"residence" holding a street went to the geocoder)
     search_keys = ["location", "city", "residence", "home"]
+    try:
+        from ..memory.profile import ProfileMemory
+        held = (ProfileMemory.home_address_in(data) or (None, None))[:2]
+    except Exception:  # noqa: BLE001
+        held = (None, None)
     for cat, subdata in data.items():
+        if str(cat).strip().lower() == "relationships":
+            continue                             # somebody else's home is not where the owner is (r3)
         if isinstance(subdata, dict):
             for k, v in subdata.items():
-                if k.lower() in search_keys and isinstance(v, str) and _locality(v):
-                    return _locality(v)
-    for cat, subdata in data.items():
-        if isinstance(subdata, dict):
-            for k, v in subdata.items():
-                if "address" in k.lower() and isinstance(v, str) and _locality(v):
-                    return _locality(v)
+                if (cat, k) == held:
+                    continue                     # the home address is read for its suburb, not as the town (r3)
+                kl = str(k).lower()
+                if kl in search_keys and isinstance(v, str) and _town_only(v, hidden=kl in ("residence", "home")):
+                    return _town_only(v, hidden=kl in ("residence", "home"))
     return None
+
+
+def _place_parts(text) -> list:
+    return [p.strip() for p in str(text or "").split(",") if p.strip()]
+
+
+def _folded(text) -> str:
+    from ..memory.egress import fold
+    return " ".join(fold(str(text or ""))[0].split())
+
+
+def _words(text) -> list:
+    """The folded words of a place text, punctuation dropped."""
+    return re.findall(r"[^\W\d_]+", _folded(text))
+
+
+def _home_suburb(data: dict) -> str:
+    """§4WL: the SUBURB of the owner's home address — the first place the
+    address names after its street — or None when the profile holds no home
+    address or the address is not in a shape `egress.home_area_parts` reads
+    with certainty (then the tools use the town, as they always did). Never
+    the town's own name: an address that names only the town has no suburb."""
+    if not data: return None
+    try:
+        from ..memory.egress import home_area_parts
+        from ..memory.profile import ProfileMemory
+        held = ProfileMemory.home_address_in(data)
+        parts = home_area_parts(held[2]) if held else []
+    except Exception:  # noqa: BLE001 — a lookup never breaks the tool
+        return None
+    if not parts:
+        return None
+    # "…, 10101 Athens Greece" in a profile whose town is "Athens, Greece":
+    # the town again, not a suburb (review r2: the note then claimed the home
+    # area over the city centre's forecast)
+    town = _profile_town(data)
+    sub_w, town_name = set(_words(parts[0])), set(_words((_place_parts(town) or [""])[0]))
+    if sub_w <= set(_words(town)) or (town_name and town_name <= sub_w):     # "Athens Greece" beside town "Athens"
+        return None
+    return parts[0]
+
+
+def _home_area(data: dict) -> str:
+    """§4WL: the owner's HOME AREA as a place label — the suburb of the home
+    address with the profile's town ("Kalopetres" + "Athens, Greece" →
+    "Kalopetres, Athens, Greece"), or with the places the address itself
+    names when the profile has no town — or None when there is no suburb to
+    name. Live 2026-12-06: the profile held town AND street address, the
+    weather and the location check used the town only, and the forecast for
+    the city centre was 3 °C off the owner's suburb."""
+    suburb = _home_suburb(data)
+    if not suburb:
+        return None
+    town = _profile_town(data)
+    if not town:
+        from ..memory.egress import home_area_parts
+        from ..memory.profile import ProfileMemory
+        town = ", ".join(home_area_parts(ProfileMemory.home_address_in(data)[2])[1:])
+    return ", ".join(x for x in (suburb, town) if x)
+
+
+def _find_location_in_profile(data: dict) -> str:
+    """
+    Where the owner is, for the tools that need a place (weather, the
+    location check): the home area when the profile holds a home address
+    with a suburb (§4WL), else the town, else the locality of any address
+    field. Never a street or a postcode.
+    """
+    if not data: return None
+    loc = _home_area(data) or _profile_town(data)
+    if loc: return loc
+    # an address-only profile (§4LB r2: it had lost its weather)
+    for cat, subdata in data.items():
+        if isinstance(subdata, dict):
+            if str(cat).strip().lower() == "relationships":
+                continue                         # somebody else's address is not where the owner is
+            for k, v in subdata.items():
+                # §4WL review r1: the places the address names, by the
+                # accept-only rule — `_locality` kept "Kaledonias 83" of
+                # "Apt 4, Kaledonias 83, …". r2: the key IS an address
+                # ("email_address" and "elena_address" matched "address" in it)
+                if re.fullmatch(r"(?:(?:home|work|office|street|postal|mailing|billing|current|permanent)_?)?address",
+                                str(k).strip().lower()) and _town_only(v, hidden=True):
+                    return _town_only(v, hidden=True)
+    return None
+
+
+#: §4WL: words that say "the town itself, not where I live" — read ONLY beside
+#: the owner's own town, as whole phrases (review r1: applied to every place
+#: they turned "Mexico City centre" into "Mexico"; r3: as a bag of words they
+#: read "Kansas City downtown" as the town "Kansas" and "New York" as the
+#: suburb "New Earswick" of "York")
+_CENTRE_MARK = frozenset({"centre", "center", "central", "downtown", "kentro"})
+_CENTRE_FILL = frozenset({"the", "of"})
+
+
+def _weather_place(location, data: dict):
+    """§4WL: ``(place, suburb, asked)`` for an OWNER weather call. ``suburb``
+    is set when the home area is meant: the lookup then tries it near
+    ``place`` (the town), and falls back to the town.
+
+    The home area is meant when the call names no place, or EXACTLY the
+    owner's own town and/or suburb — "Athens", "Athens, Greece",
+    "Kalopetres", "Kalopetres, Athens(, Greece)" (the model copies the town
+    from the profile it is shown: both live calls of 2026-12-06 did). The
+    own town with a centre word and nothing else ("central Athens", "Athens
+    centre") is the town itself. Any other place is asked as given."""
+    asked = " ".join(location.split()) if isinstance(location, str) else ""
+    suburb, town = _home_suburb(data), _profile_town(data)
+    if not asked:
+        if suburb:
+            return _home_anchor(data), suburb, ""
+        return _find_location_in_profile(data), None, ""
+    if not town or any(ch.isdigit() for ch in asked):
+        return asked, None, asked
+    said = _words(asked)
+    t_full, t_name, s_name = _words(town), _words((_place_parts(town) or [""])[0]), _words(suburb)
+    # only a profile with a home area reads a call as anything but what it says
+    if not t_name or not suburb:
+        return asked, None, asked
+    # first: the owner's own names, whatever words they are made of (r4: a
+    # suburb called "Kentro" or "Downtown" was read as the town's centre)
+    if said in (t_name, t_full, s_name, s_name + t_name, s_name + t_full):
+        return town, suburb, asked
+    marks = {w for x in _CENTRE_MARK for w in _words(x)}   # folded like the words they are compared with
+    fill = {w for x in _CENTRE_FILL for w in _words(x)}
+    if set(said) & marks and not set(t_full) & marks:
+        plain = lambda ws: [w for w in ws if w not in marks | fill]   # "the", "of" out of both sides ("The Hague")
+        if plain(t_name) and plain(said) in (plain(t_name), plain(t_full)):       # a town called "Of" has no such phrase
+            return town, None, asked                         # the town itself was asked for
+    return asked, None, asked
+
+
+def _centre_hint(data: dict) -> str:
+    """The phrase that asks for the town itself — "central Athens" — or ""
+    when no phrase does (a town with a centre word in its own name: r4, the
+    note said "ask for 'central Central Coast'", which is asked as given)."""
+    try:
+        town = _profile_town(data)
+        hint = f"central {_place_parts(town)[0]}"
+        return hint if _weather_place(hint, data)[:2] == (town, None) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _home_anchor(data: dict) -> str:
+    """The place the suburb is looked for near: the profile's town, else the
+    rest of the address ("…, Athens, Greece"), else None (the suburb alone)."""
+    town = _profile_town(data)
+    if town:
+        return town
+    from ..memory.egress import home_area_parts
+    from ..memory.profile import ProfileMemory
+    return ", ".join(home_area_parts(ProfileMemory.home_address_in(data)[2])[1:]) or None
+
+
+#: §4WL: how far from the town a geocoder match for the suburb's name may lie
+#: and still be the owner's suburb
+SUBURB_MAX_KM = 75.0
+
+
+def _km(lat1, lon1, lat2, lon2) -> float:
+    import math
+    p1, p2 = math.radians(float(lat1)), math.radians(float(lat2))
+    a = (math.sin((p2 - p1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(float(lon2) - float(lon1)) / 2) ** 2)
+    return 2 * 6371.0 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _nearest_match(results, anchor):
+    """The geocoder result for the suburb: the one nearest the town
+    (``anchor`` = (lat, lon, …)) within ``SUBURB_MAX_KM``, or None — a name
+    found only elsewhere is not the owner's suburb (review r1: matching the
+    country by word took Crete for Attica and Georgia the country for Georgia
+    the state). With no anchor (an address that names nothing but the
+    suburb): the first result, as a place name was always resolved."""
+    good = []
+    for r in results if isinstance(results, list) else []:
+        try:
+            lat, lon = r["latitude"], r["longitude"]
+            # numbers only: " 3_8.1 " passes float() and went into the forecast URL as written (r3)
+            if isinstance(lat, bool) or isinstance(lon, bool) or not isinstance(lat, (int, float)) \
+                    or not isinstance(lon, (int, float)):
+                continue
+            if not (abs(lat) <= 90 and abs(lon) <= 180):     # also false for nan and inf
+                continue
+            if anchor is None:
+                return r
+            d = _km(anchor[0], anchor[1], lat, lon)
+        except Exception:  # noqa: BLE001 — not a result
+            continue
+        if d <= SUBURB_MAX_KM:
+            good.append((d, len(good), r))
+    return min(good)[2] if good else None
 
 
 def _locality(value):
@@ -409,7 +738,15 @@ async def tool_check_location(profile_memory):
         data = profile_memory.load()
         loc = _find_location_in_profile(data)
         if loc:
-            return f"User Location: {loc}"
+            out = f"User Location: {loc}"
+            # §4WL: the model read "Athens, Greece" as ALL that is stored and
+            # told the owner twice that no address is on file (live 2026-12-06)
+            from ..memory.profile import ProfileMemory
+            if ProfileMemory.home_address_in(data) is not None:
+                out += ("\n(This is the area only. The owner's street address is ON FILE as well, on request "
+                        "only: `recall` it when they ask for their address — never say it is not stored — "
+                        "and never put it in a web search.)")
+            return out
         else:
             return "User Location: Unknown (Profile has no location data)."
     except Exception as e:

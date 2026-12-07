@@ -38,10 +38,12 @@ async def test_remember(mock_context_with_mem):
 
 @pytest.mark.asyncio
 async def test_recall(mock_context_with_mem):
-    # Test recalling a fact
+    """Test recalling a fact. §4WN (B6): the search fetches a POOL of 30 rows
+    (filtered, then cut to 10 shown) — it was limit=10, and a note ranked 11th
+    behind ten off-topic past requests was never seen."""
     res = await tool_recall("sky", mock_context_with_mem.memory_system)
     assert "sky" in res.lower()
-    mock_context_with_mem.memory_system.search_advanced.assert_called_with("sky", limit=10, where={'type': {'$nin': ['document', 'document_summary', 'episode_outside']}}, record_retrievals=False)
+    mock_context_with_mem.memory_system.search_advanced.assert_called_with("sky", limit=30, where={'type': {'$nin': ['document', 'document_summary', 'episode_outside']}}, record_retrievals=False)
 
 @pytest.mark.asyncio
 async def test_forget(mock_context_with_mem, temp_dirs):

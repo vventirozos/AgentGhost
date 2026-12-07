@@ -17,7 +17,7 @@ Covers:
      hit in the same breath.
   4. handle_chat: not triggered on the first failure.
   5. handle_chat: failures that continue still reach the hard limit.
-  6. _recovery_episodes_hint: a memory lookup, empty for a member, no LLM.
+  6. (_recovery_episodes_hint — removed §4WN r8.)
 """
 
 import json
@@ -25,7 +25,6 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ghost_agent.core.agent import GhostAgent, GhostContext, pivot_steer_message
-from ghost_agent.utils.logging import requester_role_context
 
 
 class MockArgs:
@@ -90,9 +89,10 @@ def test_the_second_pivot_names_the_approach_that_failed_after_the_first():
     assert len(msg) < 2500                                     # the previous error is capped
 
 
-def test_the_steer_carries_the_recovery_hint_and_caps_the_error():
-    msg = pivot_steer_message(1, 4, "x" * 5000, [], recovery_hint="### PAST RECOVERY STRATEGIES\n- [ok] a → b")
-    assert msg.endswith("- [ok] a → b")
+def test_the_steer_caps_the_error_and_carries_no_recovery_hint():
+    """§4WN r8: the past-recovery hint was cut (its lookup drew a MAJOR in five rounds)."""
+    msg = pivot_steer_message(1, 4, "x" * 5000, [])
+    assert "PAST RECOVERY" not in msg
     assert "(none listed" in msg
     assert msg.index("x" * 600) and ("x" * 601) not in msg
 
@@ -188,19 +188,3 @@ async def test_failures_that_continue_still_reach_the_hard_limit():
 
 # ── 6. the episodic hint ────────────────────────────────────────────────────
 
-@pytest.mark.asyncio
-async def test_the_recovery_hint_is_a_memory_lookup_and_empty_for_a_member():
-    agent = _make_agent()
-    epi = MagicMock()
-    epi.search_recoveries = MagicMock(return_value=[
-        {"recovery_evidence": "ok", "trigger": "pip failed", "outcome": "used the vendored wheel"}])
-    agent.context.episodic_memory = epi
-    with patch("ghost_agent.core.agent.pretty_log"):
-        hint = await agent._recovery_episodes_hint("pip install failed")
-    assert "PAST RECOVERY STRATEGIES" in hint and "used the vendored wheel" in hint
-    agent.context.llm_client.chat_completion.assert_not_awaited()
-    tok = requester_role_context.set("member")
-    try:
-        assert await agent._recovery_episodes_hint("pip install failed") == ""
-    finally:
-        requester_role_context.reset(tok)

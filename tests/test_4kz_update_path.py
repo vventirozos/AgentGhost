@@ -125,17 +125,26 @@ def test_no_model_call_deletes_a_stored_fact(tmp_path):
     assert "The user lives in Athens." in docs and a.context.llm_client.chat_completion.await_count == 1
 
 
-def test_an_owner_profile_change_from_the_extractor_syncs_the_mirrors(tmp_path):
-    """Fails where an extractor-driven change left HAS_LOCATION athens live."""
+def test_an_owner_profile_value_from_the_extractor_syncs_the_mirrors(tmp_path):
+    """Fails where an extractor-driven write left the mirrors behind. §4WM r1
+    (D1): the extractor only FILLS an empty field now — a stored home is
+    replaced by the owner's update_profile, never by the extractor."""
     a = _agent(tmp_path, {"score": 0.95, "fact": "The user lives in Berlin.",
                           "profile_update": {"category": "root", "key": "location", "value": "Berlin"},
                           "graph_triplets": [{"subject": "User", "predicate": "LIVES_IN", "object": "Berlin"}]})
-    a.context.profile_memory.update("root", "location", "Athens")
-    a.context.graph_memory.sync_owner_field("location", ["Athens"])
     _run(a, "USER: I moved to Berlin, I live there now\nAI: noted")
     e = _edges(a.context.graph_memory)
-    assert ("user", "HAS_LOCATION", "berlin") in e and ("user", "HAS_LOCATION", "athens") not in e
+    assert ("user", "HAS_LOCATION", "berlin") in e
     assert ("user", "LIVES_IN", "berlin") in e
+    (tmp_path / "b").mkdir()
+    b = _agent(tmp_path / "b", {"score": 0.95, "fact": "",
+                                "profile_update": {"category": "root", "key": "location", "value": "Berlin"},
+                                "graph_triplets": []})
+    b.context.profile_memory.update("root", "location", "Athens")
+    b.context.graph_memory.sync_owner_field("location", ["Athens"])
+    _run(b, "USER: I moved to Berlin, I live there now\nAI: noted")
+    assert b.context.profile_memory.load()["root"]["location"] == "Athens"
+    assert ("user", "HAS_LOCATION", "athens") in _edges(b.context.graph_memory)
 
 
 def test_a_trip_never_replaces_the_home(tmp_path):
@@ -161,20 +170,22 @@ def test_a_role_play_across_sentences_writes_nothing(tmp_path):
     assert not a.context.memory_system.collection.get(include=["documents"])["documents"]
 
 
-def test_x_not_y_states_x_and_corrects_y(tmp_path):
-    """Fails where "spelled Έλενα, not Elena" was dropped whole."""
+def test_x_not_y_never_replaces_an_edge_from_the_extractor(tmp_path):
+    """Was "x, not y states x and corrects y". §4WM r2 (E5): the extractor
+    only ADDS edges — a live single-valued edge (MARRIED_TO elena) is never
+    expired by it; the owner's update_profile corrects it."""
     a = _agent(tmp_path, {"score": 0.95, "fact": "",
                           "graph_triplets": [{"subject": "User", "predicate": "MARRIED_TO", "object": "Έλενα"},
                                              {"subject": "User", "predicate": "MARRIED_TO", "object": "not Elena"}]})
     a.context.graph_memory.add_triplets([{"subject": "user", "predicate": "MARRIED_TO", "object": "elena"}])
     _run(a, "USER: my wife's name is spelled Έλενα, not Elena\nAI: noted")
     e = _edges(a.context.graph_memory)
-    assert ("user", "MARRIED_TO", "έλενα") in e and ("user", "MARRIED_TO", "elena") not in e
+    assert ("user", "MARRIED_TO", "elena") in e and ("user", "MARRIED_TO", "έλενα") not in e
 
 
-def test_a_correction_removes_only_that_kind_of_fact(tmp_path):
+def test_a_negation_removes_no_edge_from_the_extractor(tmp_path):
     """Fails where "I'm not going to Athens" deleted LIVES_IN, BORN_IN and
-    WORKS_IN athens."""
+    WORKS_IN athens. §4WM r1 (D1): the extractor removes nothing at all now."""
     a = _agent(tmp_path, {"score": 0.1, "fact": "",
                           "graph_triplets": [{"subject": "User", "predicate": "TRAVELING_TO", "object": "not Athens"}]})
     a.context.graph_memory.add_triplets([{"subject": "user", "predicate": "LIVES_IN", "object": "athens"},
@@ -183,13 +194,15 @@ def test_a_correction_removes_only_that_kind_of_fact(tmp_path):
     _run(a, "USER: I'm not going to Athens this weekend after all\nAI: ok")
     e = _edges(a.context.graph_memory)
     assert ("user", "LIVES_IN", "athens") in e and ("user", "BORN_IN", "athens") in e
-    assert ("user", "TRAVELING_TO", "athens") not in e
+    assert ("user", "TRAVELING_TO", "athens") in e
 
 
-def test_we_sold_the_bmw_retracts_it_everywhere(tmp_path):
-    """Fails where "we sold the BMW" never reached the extractor, and a sale
-    left OWNS/DRIVES/HAS_CAR and the profile car live."""
-    a = _agent(tmp_path, {"score": 0.9, "fact": "The user sold the BMW.",
+def test_we_sold_the_bmw_is_kept_as_what_the_owner_said(tmp_path):
+    """§4WM r1 (D1/D12): was "we sold the BMW retracts it everywhere" — the
+    extractor's removal also fired on "My neighbour sold his Toyota Yaris".
+    The sale is kept as the owner's dated statement; the car leaves the
+    profile only by the owner's update_profile."""
+    a = _agent(tmp_path, {"score": 0.9, "fact": "The user said they sold the BMW.",
                           "graph_triplets": [{"subject": "User", "predicate": "SOLD", "object": "BMW"}]})
     pm = a.context.profile_memory
     pm.update("assets", "car", "BMW 320d")
@@ -197,8 +210,10 @@ def test_we_sold_the_bmw_retracts_it_everywhere(tmp_path):
                                          {"subject": "user", "predicate": "HAS_CAR", "object": "bmw 320d"}])
     _run(a, "USER: we sold the BMW last week\nAI: ok")
     e = _edges(a.context.graph_memory)
-    assert not any("bmw" in x[2] for x in e)
-    assert "car" not in (pm.load().get("assets") or {})
+    assert ("user", "OWNS", "bmw") in e and not any(x[1] == "SOLD" for x in e)
+    assert pm.load()["assets"]["car"] == "BMW 320d"
+    docs = a.context.memory_system.collection.get(include=["documents"])["documents"]
+    assert "The user said they sold the BMW." in docs
 
 
 def test_an_age_update_is_attributed_before_it_is_anchored(tmp_path):

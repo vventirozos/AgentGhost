@@ -112,12 +112,12 @@
       <tr><td><code>record_episode(trigger, context, actions, outcome, success, lesson, cluster_id) -&gt; int</code></td><td>Insert episode + action rows; return id.</td></tr>
       <tr><td><code>search_similar(trigger, limit, vector_memory=None) -&gt; list[dict]</code></td><td>Vector search if <code>vector_memory</code> available; else substring match.</td></tr>
       <tr><td><code>search_by_outcome(success, limit)</code></td><td>Filter by success/failure.</td></tr>
-      <tr><td><code>search_recoveries(error_context, limit, vector_memory=None)</code></td><td>Find recovery strategies for similar past errors. <strong>2026-07-22:</strong> recovery signal now derived from the live schema (a failed tool call in a success-ended episode / trouble-narrating outcome text) instead of a distilled <code>lesson</code> the production writer never sets; hits are tagged <code>recovery_evidence</code>. See the review section below.</td></tr>
+      <tr><td><s><code>search_recoveries(error_context, limit, vector_memory=None, tool_name="")</code></s></td><td><strong>Removed 2026-12-07 (§4WN r8)</strong> with the pivot's past-recovery hint. Two errors are "the same" only by some measure of the text, and every measure tried (token overlap, then an exact error signature) handed out a false "fix" for a different error in the next review round: five rounds with a MAJOR. A wrong fix is worse than none, and the original trigger-based lookup had never matched (0 of 150 real errors). History: find recovery strategies for similar past errors. <strong>2026-07-22:</strong> recovery signal now derived from the live schema (a failed tool call in a success-ended episode / trouble-narrating outcome text) instead of a distilled <code>lesson</code> the production writer never sets; hits are tagged <code>recovery_evidence</code>. See the review section below.</td></tr>
       <tr><td><code>reconcile_vector_index(vector_memory, limit=MAX_EPISODES) -&gt; int</code></td><td>Re-ingest episodes that have no vector twin (repairs failed embeds). Caller-driven (boot / maintenance hook), not called from inside this module.</td></tr>
       <tr><td><code>get_episode(id)</code></td><td>Full episode + actions.</td></tr>
       <tr><td><code>get_recent_episodes(limit)</code></td><td>Most recent episodes (no actions).</td></tr>
       <tr><td><code>get_episodes_by_cluster(cluster_id, limit)</code></td><td>Cluster-grouped.</td></tr>
-      <tr><td><code>mark_consolidated(ids)</code> / <code>get_unconsolidated(limit)</code></td><td>Dream-cycle markers; their only caller, <code>Dreamer._consolidate_episodes</code>, was removed on 2026-10-11 (§4NM) with the REM consolidation. <strong>Wired live 2026-07-14:</strong> called by <code>Dreamer._consolidate_episodes</code> — see the <a href="dream.html">dream doc</a>. Previously no caller existed, so episodes aged out at the 500-cap without ever being generalized. Off since 2026-10-10 (§4NC): consolidation only writes lessons, so it runs only with <code>GHOST_PRODUCER_LESSONS=1</code>.</td></tr>
+      <tr><td><s><code>mark_consolidated(ids)</code> / <code>get_unconsolidated(limit)</code></s></td><td><strong>Deleted 2026-12-07 (§4WN)</strong> — no callers. History: dream-cycle markers; their only caller, <code>Dreamer._consolidate_episodes</code>, was removed on 2026-10-11 (§4NM) with the REM consolidation. <strong>Wired live 2026-07-14:</strong> called by <code>Dreamer._consolidate_episodes</code> — see the <a href="dream.html">dream doc</a>. Previously no caller existed, so episodes aged out at the 500-cap without ever being generalized. Off since 2026-10-10 (§4NC): consolidation only writes lessons, so it runs only with <code>GHOST_PRODUCER_LESSONS=1</code>.</td></tr>
       <tr><td><code>format_episode(ep) -&gt; str</code></td><td>Render ONE episode as a compact line. Extracted 2026-07-07 so the MemoryBus can emit one RRF item per episode; <code>format_for_context</code> is built from it, so the blob and per-item renderings can't drift.</td></tr>
       <tr><td><code>format_for_context(episodes, max_chars)</code></td><td>LLM-injection blob (kept for legacy callers).</td></tr>
       <tr><td><code>count()</code></td><td>Total episodes.</td></tr>
@@ -221,5 +221,51 @@ context    = "tools: a → b(FAILED) → c ; recovered after failures in: b"</pr
 
 <h2 id="4mn">§4MN (2026-10-08): the forgotten-episode archive</h2>
 <p><code>delete_episodes</code> archives <em>every</em> column, including <code>outcome_success</code>, <code>req_id</code>, <code>cluster_id</code> and each action's <code>success</code>. Before this, a forget could not be undone faithfully because the label was gone. The archive is fsynced before the delete commits. The retention purge runs under the store lock with a unique temp file: a concurrent forget's line used to be lost between the purge's read and its swap. The retention is 30 days; the old comment said "forever", which was never true.</p>
+<h2 id="4wn">§4WN (2026-12-07): episodes say how a turn really ended, and keep the owner's hidden values out</h2>
+<ul>
+  <li><strong>Hard ends are failures.</strong> <code>core/episode_facts.episode_hard_end</code> labels the episode failed and adds <code>ended: …</code> to its context when the turn was:
+    <ul>
+      <li>closed by a loop breaker;</li>
+      <li>cut at the strike cap, the turn budget or the client deadline (<code>note_turn_cut</code>);</li>
+      <li>at the failure cap;</li>
+      <li>stopped with a stop reason;</li>
+      <li>aborted, cancelled or truncated;</li>
+      <li>left without an answer.</li>
+    </ul>
+    A "recovered" note is written only when a success follows the LAST failure.</li>
+  <li><strong>No recovery lookup.</strong> <code>search_recoveries</code> and the pivot's past-recovery hint were removed (see the table above). Episodes still record a failed-then-recovered note when a success follows the last failure.</li>
+  <li><strong>Arguments keep places and choices only:</strong> the text of a fixed list of keys (operation, action, path, url, query, selector, name, title, ids, limits…) is stored; every other string — commands, code, typed text, bodies, headers — is stored as its length (<code>&lt;24 chars&gt;</code>). Booleans and structure are kept; a number is kept only under a kept key. Nothing is guessed, so a credential in free text is never stored. Limit: a secret inside a kept <code>url</code> path (a webhook or bot-token URL) is stored when <code>_redact</code> does not know its form.</li>
+  <li><strong>Outcome</strong> and each <strong>action result</strong> are kept as head and tail (1000 characters), not the first 1000 — a long run's error line is at its end. <strong>Arguments</strong> are stored (about 200 characters, nested values kept as structures).</li>
+  <li><strong>Topic.</strong> For a bare go-ahead ("go ahead", "yes"), the topic is the content words of the owner's previous message, masked first, or the project title. It is stored in a <code>topic</code> column and in the vector twin, and the forget scan reads it.</li>
+  <li><strong>Hidden values are masked as written.</strong> The values of the owner's hidden profile fields (the home address) are replaced by a placeholder in:
+    <ul>
+      <li>trigger, context, outcome, topic and lesson;</li>
+      <li>every argument key and value;</li>
+      <li>action results;</li>
+      <li>the correction relabel (<code>mark_outcome</code>).</li>
+    </ul>
+    The whole text is masked and then cut. The mask also reads one decoded view of the text (JSON escapes, HTML entities, URL encoding) and, when that view holds a hidden value, stores it masked as a whole: a "\n" before the street had defeated the word boundary, and masking the plain view first left the town. Text holding no hidden value is stored unchanged. Values are masked before any cut (arguments, turn errors). If the profile cannot be read, anything that looks like a street and number is masked instead of nothing.</li>
+  <li><strong>Eviction and twins.</strong> Eviction has one value order and never evicts the row just written. A vector twin shared with a surviving row is handed to that row, with its timestamp.</li>
+  <li><strong>Repair</strong> (<code>scripts/repair_4wn_live.py</code>):
+    <ul>
+      <li>masks hidden values in old rows, including decoded arguments;</li>
+      <li>deletes diagnostic probe episodes matched by four fixed openings;</li>
+      <li>the dry run reads the database file without opening the store;</li>
+      <li><code>--apply</code> snapshots first, takes the writer lock and re-plans under it;</li>
+      <li>it refuses to run when the profile cannot be read.</li>
+    </ul></li>
+</ul>
+<p><strong>§4WO (2026-12-07): the suburb goes with the address.</strong> In stored text, the address's suburb (the first place its value names after the street and postcode) is masked too when it touches a masked street or postcode (same line or the next, no full stop between; a city is never taken for the suburb): "meet at Kaledonias 83, Kalopetres, Athens" is stored as "meet at [home address], Athens", and "Kaledonias 83,Kalopetres 10101" or the address written one part per line as "[home address]". The suburb on its own ("weather in Kalopetres today") is kept: it is the area the weather and location tools use, and outbound searches still get it in place of the street (§4LB). Markup between street and number is caught too (see <a href="profile.html">the profile page</a>).</p>
+<p><strong>Known limits.</strong></p>
+<ul>
+  <li>A street name with no house number ("bus times from Kaledonias street") is not masked, nor "Kaledonias (83)" / "Kaledonias: 83". A word sharing the street's stem right next to the exact house number in a table or bold ("| Caledonia | 83 |") is masked in recall and the store, and in URLs inside code (<code>?filter=caledonia|83</code>).</li>
+  <li>An address split across separate argument fields, held as a bare number, written with no space ("Kaledonias83") or inside a bytes repr is not masked.</li>
+  <li>With no profile store at all (<code>profile_memory=None</code>) nothing is masked.</li>
+  <li>A correction can miss its episode when the writer and the relabel ran in different profile states.</li>
+  <li>While the profile is unreadable, harmless "word number" text is masked too.</li>
+  <li>A stale <code>turn_cut</code> can carry over to a reused request id; a repair round after a cut stays labelled "cut".</li>
+</ul>
+<p>Pins: <code>tests/test_4wn_episodes.py</code>, <code>tests/test_4wn_repair.py</code>.</p>
+
 </body>
 </html>

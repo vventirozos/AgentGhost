@@ -74,16 +74,19 @@ def test_the_doctor_question_writes_no_owner_fact(tmp_path):
     assert not a.context.memory_system.add.called
 
 
-def test_the_owners_correction_removes_the_wrong_fact(tmp_path):
-    """Fails where "im not a doctor" never reached the extractor, or added
-    "not a doctor" beside the doctor edge."""
+def test_the_owners_negation_adds_nothing_and_the_extractor_removes_nothing(tmp_path):
+    """Fails where "im not a doctor" added "not a doctor" beside the doctor
+    edge. §4WM r1 (D1): the extractor no longer REMOVES the old edge either —
+    its correction path cleared the wrong fields ("Markos doesn't live in
+    Athens during the week" cleared the owner's home); the owner's
+    update_profile / forget removes."""
     a = _agent(tmp_path, {"score": 0.9, "fact": "The user is not a doctor.",
                           "profile_update": {"category": "root", "key": "profession", "value": "not a doctor"},
                           "graph_triplets": [{"subject": "User", "predicate": "HAS_PROFESSION", "object": "not a doctor"}]})
     a.context.graph_memory.add_triplets([{"subject": "user", "predicate": "HAS_PROFESSION", "object": "doctor"}])
     _run(a, "USER: im not a doctor\nAI: Noted.")
     e = _edges(a.context.graph_memory)
-    assert ("user", "HAS_PROFESSION", "doctor") not in e and not any("not a doctor" in x[2] for x in e)
+    assert ("user", "HAS_PROFESSION", "doctor") in e and not any("not a doctor" in x[2] for x in e)
     assert "profession" not in (a.context.profile_memory.load().get("root") or {})
     assert not a.context.memory_system.add.called
 

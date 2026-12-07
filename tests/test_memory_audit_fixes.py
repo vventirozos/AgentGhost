@@ -41,44 +41,8 @@ def mock_vector_memory():
         return vm
 
 
-def test_smart_update_threshold_relaxed_to_050(mock_vector_memory):
-    """Distance 0.45 is now treated as a duplicate (was kept under 0.30)."""
-    existing_id = "existing_abc"
-    mock_vector_memory.collection.query.return_value = {
-        "ids": [[existing_id]],
-        "distances": [[0.45]],
-        "documents": [["paraphrase one"]],
-        "metadatas": [[{"timestamp": "old"}]],
-    }
-    mock_vector_memory.smart_update("paraphrase two")
-    mock_vector_memory.collection.delete.assert_called_with(ids=[existing_id])
-    mock_vector_memory.add.assert_called()
-
-
-def test_smart_update_threshold_still_rejects_distant(mock_vector_memory):
-    """A distance of 0.80 is unrelated; nothing should be deleted."""
-    mock_vector_memory.collection.query.return_value = {
-        "ids": [["existing_xyz"]],
-        "distances": [[0.80]],
-        "documents": [["unrelated text"]],
-        "metadatas": [[{"timestamp": "old"}]],
-    }
-    mock_vector_memory.smart_update("totally different fact")
-    mock_vector_memory.collection.delete.assert_not_called()
-    mock_vector_memory.add.assert_called()
-
-
-def test_smart_update_source_threshold_value():
-    """Belt-and-braces: confirm the literal threshold in the source is 0.50."""
-    src = Path(__file__).resolve().parents[1] / "src/ghost_agent/memory/vector.py"
-    text = src.read_text()
-    # Find the smart_update method body and confirm the < 0.50 literal lives in it.
-    start = text.index("def smart_update(")
-    # End of method = next "def " at the same indentation.
-    rest = text[start:]
-    end_rel = rest.index("\n    def ", 1)
-    body = rest[:end_rel]
-    assert "dist < 0.50" in body, "smart_update threshold must be 0.50"
+# §4WN (A4): the three `smart_update` threshold tests went with the method —
+# it had no production caller and replaced owner text by embedding distance.
 
 
 # ---------------------------------------------------------------------------

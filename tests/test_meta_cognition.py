@@ -29,8 +29,10 @@ async def test_smart_memory_thresholds(mock_context):
 
     # Assert profile memory was updated
     # §4QM: the extractor hands the ledger the owner's own clause behind the value
-    _args, _kw = mock_context.profile_memory.update.call_args
-    assert _args == ("coding", "lang", "Python")
+    # §4WM r2 (E1): `add_only` is the extractor's only profile write
+    _args, _kw = mock_context.profile_memory.add_only.call_args
+    # §4WM: the extractor may not invent a top-level category — "coding" folds onto `preferences`
+    assert _args == ("preferences", "lang", ["Python"])
     assert _kw["source"]["via"] == "extractor" and "python" in _kw["source"]["said"].lower()
     # Assert memory system was also updated (add)
     mock_context.memory_system.add.assert_called()

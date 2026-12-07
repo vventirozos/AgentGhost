@@ -92,15 +92,8 @@ class TestSearchAdvancedStatBump:
         assert vm.collection.query.call_args.kwargs["where"] == {"type": {"$nin": ["skill"]}}
 
 
-class TestSmartUpdateSameTypeOnly:
-    def test_dedup_is_scoped_to_the_incoming_type(self):
-        vm = _bare_vm()
-        vm.collection.query.return_value = {"ids": [[]], "distances": [[]]}
-        vm.add = MagicMock()
-        for label in ("auto", "manual", "identity", "synthesis"):
-            vm.collection.query.reset_mock()
-            vm.smart_update("some text", label)
-            assert vm.collection.query.call_args.kwargs["where"] == {"type": label}
+# §4WN (A4): TestSmartUpdateSameTypeOnly went with `smart_update` (no
+# production caller; it replaced owner text by embedding distance).
 
 
 class TestAddRefreshesTwinMetadata:

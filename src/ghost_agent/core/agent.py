@@ -1558,6 +1558,14 @@ def loop_breaker_for(context, req_id, *, pop: bool = False) -> str:
     return v if isinstance(v, str) else ""
 
 
+def _note_turn_cut(context, req_id, what: str) -> None:
+    """§4WN (C1): the turn budget / client deadline / strike cap took this
+    request's last turn — kept per request for the LATE episode write
+    (`episode_facts.episode_hard_end`), which stored such turns as success."""
+    from .episode_facts import note_turn_cut
+    note_turn_cut(context, req_id, what)
+
+
 #: §4KM (f): the longest single-paragraph plan the answer check reads as a plan.
 REPEATED_PLAN_MAX_CHARS = 600
 #: §4KM (e): repeated-opening answers the cross-turn breaker lets through per
@@ -2052,24 +2060,317 @@ def turn_origin(context) -> str:
 #: (consolidation review 2026-10-31: "technical preference" became a new
 #: section the coding persona's `preferences` filter never shows)
 _EXTRACTOR_CATEGORY_RULES = (
-    (re.compile(r"\b(?:prefer\w*|tastes?|likes?|settings?)\b"), "preferences"),
+    # §4WM (F12, D2): the synonyms the live profile grew as categories of
+    # their own — `location`, `address`, `investment strategy`, `pet` beside
+    # `pets`, `technical preference`
+    (re.compile(r"\b(?:financ\w*|invest\w*|portfolio|money|savings?|budget)\b"), "investments"),
+    (re.compile(r"\b(?:health|medical|medicine|medications?|allerg\w*|diet\w*|fitness)\b"), "health"),
+    (re.compile(r"\b(?:pets?|animals?)\b"), "pet"),
+    (re.compile(r"\b(?:prefer\w*|tastes?|likes?|settings?|technical|tech|tools?|tooling|software|coding|"
+                r"development|workflow|habits?|style)\b"), "preferences"),
     (re.compile(r"\b(?:relation\w*|family|spouse|wife|husband|child(?:ren)?|kids?|sons?|daughters?|parents?)\b"),
      "relationships"),
     (re.compile(r"\b(?:interests?|hobb(?:y|ies)|passions?)\b"), "interests"),
     (re.compile(r"\b(?:assets?|vehicles?|cars?|propert(?:y|ies)|possessions?|belongings?)\b"), "assets"),
+    (re.compile(r"\b(?:work|job|career|profession\w*|employment|occupation)\b"), "work"),
     (re.compile(r"^(?:root|identity|personal|basic|user|owner|bio|about|profile)"
                 r"(?: (?:info|information|details|data|profile|facts))?$"), "root"),
+    (re.compile(r"\b(?:location|address|home|contact|residence|demograph\w*)\b"), "root"),
 )
+#: the only top-level categories the extractor may write (§4WM)
+_EXTRACTOR_CATEGORIES = frozenset({"root", "preferences", "relationships", "interests", "assets", "pet", "health",
+                                   "work", "investments"})
+_PREFERENCE_KEY_RE = re.compile(r"prefer|favou?rite|like|style|format|tone|default|mode|setting|theme|editor|units?$|"
+                                r"language|verbosity|habit")
 
 
-def _extractor_category(category) -> str:
-    """Fold an extractor category onto the profile's standard drawers; an
-    unrecognised one is kept (folded to lowercase, single-spaced)."""
+def _extractor_category(category, key=None) -> str:
+    """Fold an extractor category onto the profile's standard drawers.
+
+    §4WM: an unrecognised one used to be KEPT, so the model invented a
+    top-level category per extraction (live: one address under `root`,
+    `location` and `address`; a plan under `investment strategy`). Anything
+    off the allowlist now goes to `preferences` when its key reads like a
+    preference, otherwise to `root`."""
     c = " ".join(str(category or "").strip().lower().replace("_", " ").split())
     for rx, drawer in _EXTRACTOR_CATEGORY_RULES:
         if rx.search(c):
             return drawer
-    return c
+    if c in _EXTRACTOR_CATEGORIES:
+        return c
+    return "preferences" if key and _PREFERENCE_KEY_RE.search(str(key).lower()) else "root"
+
+
+#: key words that say WHICH one, not what it is ("current_city" is the city)
+_KEY_QUALIFIERS = ("current_", "home_", "main_", "primary_", "my_", "own_", "user_")
+#: keys that all mean where the owner lives
+_LOCATION_KEYS = frozenset({"city", "town", "location", "residence", "lives_in", "based_in", "hometown_now",
+                            "place_of_residence", "living_in"})
+#: the owner's own identity keys live in `root`, whatever category the model chose
+_ROOT_KEYS = frozenset({"location", "name", "employer", "company", "profession", "occupation", "age", "birthday",
+                        "birthdate", "email", "phone", "nationality", "timezone", "address"})
+_PLURAL_OF = {"son": "sons", "daughter": "daughters", "child": "children", "car": "cars", "vehicle": "vehicles",
+              "brother": "brothers", "sister": "sisters", "pet": "pets", "dog": "dogs", "cat": "cats"}
+#: §4WM r1 (D10): the longest profile key / value the extractor writes (cut, logged)
+_EXTRACTOR_KEY_MAX = 60
+_EXTRACTOR_VALUE_MAX = 400
+#: §4WM r2 (E1): the plural-key rule lives in `attribution.plural_key` now —
+#: the profile's `add_only` (the extractor's only write) decides with it
+from ..memory.attribution import plural_key as _plural_key  # noqa: E402
+
+#: §4WM r3 (D4): the names the extractor gives the owner as a graph node
+_OWNER_NODE_ALIASES = frozenset({"me", "i", "myself", "the user", "user", "owner", "the owner"})   # r4: "owner"
+#: §4WM r3 (D4): predicates that state the owner's NAME — never an extractor edge
+_OWNER_NAME_PREDICATES = frozenset({"HAS_NAME", "IS_NAMED", "NAME", "CALLED", "GOES_BY", "NAMED"})
+
+
+def _owner_node_to_user(triplet: dict) -> dict:
+    """§4WM r3 (D4): an extractor triplet with "me" / "I" / "myself" / "the
+    user" / "user" (any case) as an end, that end written "user" — the node
+    the supersede check (`GraphMemory.add_triplets`, supersede=False) and the
+    owner's mirrors use. What failed: ``(me, LIVES_IN, patras)`` and
+    ``(I, RESIDES_IN, patras)`` were stored beside the live ``user LIVES_IN
+    athens`` — a second home the add-only check never saw."""
+    t = triplet
+    for end in ("subject", "object"):
+        v = t.get(end)
+        if isinstance(v, str) and " ".join(v.lower().split()) in (_OWNER_NODE_ALIASES - {"user"}):
+            t = dict(t)
+            t[end] = "user"      # "User" / "user" stay as given (the store folds case)
+    return t
+
+
+def _names_the_owner(triplet: dict, canon=None) -> bool:
+    """§4WM r3 (D4): ``user HAS_NAME / IS_NAMED / NAME / CALLED / GOES_BY /
+    NAMED …`` — the owner's name is changed only with the profile tool. What
+    failed: "My name is Lena." stored ``user HAS_NAME lena`` beside the
+    profile's Elena."""
+    if str(triplet.get("subject") or "").strip().lower() != "user":
+        return False
+    p = str(triplet.get("predicate") or triplet.get("relation") or "")
+    names = {p.strip().upper().replace(" ", "_")}
+    try:
+        if canon is not None:
+            names.add(str(canon(p)).strip().upper())
+    except Exception:  # noqa: BLE001
+        pass
+    return bool(names & _OWNER_NAME_PREDICATES)
+
+
+def _resolve_extractor_field(profile_memory, category, key, value=None) -> tuple:
+    """``(category, key)`` the extractor's free-form field is filed under.
+
+    §4WM (F12, D2 — "one fact, five homes"): the model names a category and a
+    key per extraction, and nothing mapped a second naming onto the first.
+    In order: a street address has ONE home (`root.address`); a field with
+    this key (or its singular/plural twin) that already exists anywhere IS
+    the field; then the key loses its qualifier ("current_city" → "city"),
+    the location synonyms fold to `location`, and the owner's identity keys
+    go to `root`. Never raises."""
+    from ..memory.attribution import normalise_field_key, field_subject
+    k = normalise_field_key(key)
+    cat = _extractor_category(category, k)
+    try:
+        data = profile_memory.load() or {}
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:  # noqa: BLE001
+        data = {}
+    try:
+        subj = field_subject(cat, k)
+        about_work = bool(re.search(r"work|office|business|billing|company|shipping|delivery|school", f"{category} {k}".lower()))
+        # §4WM r1 (finding 11): only a field that names a place to live is
+        # routed to the address — "savings_goal: 25000 euros by June 2027"
+        # looked street-shaped and was resolved to root.address
+        about_home = bool(re.search(r"address|street|home|residence|location|house|flat|apartment|place|where",
+                                    f"{category} {k}".lower()))
+        if not subj and not about_work and about_home:
+            is_street = False
+            try:
+                is_street = any(profile_memory._looks_like_street_address(str(v)) is True
+                                for v in (value if isinstance(value, list) else [value]) if v)
+            except Exception:  # noqa: BLE001
+                is_street = False
+            if is_street:
+                return "root", "address"
+        # 1. an existing field of this key (same subject) is the field
+        generic = not _key_stems(k)
+        for want in (k, _PLURAL_OF.get(k), next((s for s, p in _PLURAL_OF.items() if p == k), None)):
+            if not want or generic:
+                continue
+            order = [cat] + [c for c in data if c != cat]
+            for c in order:
+                sub = data.get(c)
+                if isinstance(sub, dict) and want in sub and field_subject(c, want) == field_subject(cat, want) \
+                        and (c == cat or want not in _ROOT_KEYS):
+                    if want != k and k in _PLURAL_OF.values():
+                        continue                    # a plural key never folds into the singular field
+                    return str(c), want
+        # 2. qualifiers and synonyms
+        k2 = k
+        for q in _KEY_QUALIFIERS:
+            if k2.startswith(q) and len(k2) > len(q) + 2 and k2[len(q):] not in _GENERIC_KEY_WORDS:
+                k2 = k2[len(q):]
+                break
+        if not subj and not about_work:
+            if k2 in _LOCATION_KEYS and cat in ("root", "preferences"):
+                k2, cat = "location", "root"
+            if k2 in _ROOT_KEYS:
+                cat = "root"
+        return cat, k2
+    except Exception:  # noqa: BLE001
+        return cat, k
+
+
+#: §4WM r2 (E8): a description-kind key (the profile's `*_description`
+#: suffix, or a physical / appearance field) — hidden by its words, not only
+#: as a whole
+_DESCRIPTION_KEY = re.compile(r"_description$|description|physical|appearance|looks?$")
+
+
+def _holds_hidden_value(profile_memory, text) -> bool:
+    """Does ``text`` carry a value the profile keeps OUT of prompts and logs —
+    the stored street's name (alone or beside its number) or an on-demand
+    field's value (§4WM r1 D8: a postcode alone is no longer hidden)? §4WM (F21): the
+    extractor's "Auto Memory Store/Skip" lines printed the fact text, address
+    included. Never raises; a profile that cannot answer hides nothing."""
+    t = str(text or "")
+    if not t.strip():
+        return False
+    try:
+        from ..memory.egress import address_parts, fold as _efold
+        # §4WM r1 (D8): the generic street-shape test went — it hid "bib
+        # 10432", "12500 euros in VUAA" and "Aegean 83 at gate 10101" — and
+        # the stored street NAME alone is hidden now ("Our street, Kaledonias,
+        # is being repaved" was stored and logged); its house number is only
+        # ever hidden beside it. No stored address: nothing is hidden by shape.
+        vals = profile_memory.address_values()
+        if isinstance(vals, list) and vals:
+            tf = _efold(t)[0]
+            for stem, _num in address_parts([str(v) for v in vals]):
+                if re.search(r"(?<!\w)" + stem + r"\w*", tf):
+                    return True                      # the stored street's name, as a word
+        from ..memory.profile import _fold as _pf
+        from ..memory.attribution import _STOP
+        data = profile_memory.load()
+        fields = profile_memory.on_demand_fields()
+        tf = " ".join(_pf(t).split())
+        _t_words = None
+        for cat, sub in (data.items() if isinstance(data, dict) else ()):
+            if not isinstance(sub, dict):
+                continue
+            for k, cur in sub.items():
+                for it in (cur if isinstance(cur, list) else [cur]):
+                    v = " ".join(_pf(str(it)).split())
+                    if not v or profile_memory.is_on_demand(cat, k, fields, value=it) is not True:
+                        continue
+                    if len(v) >= 6 and v in tf:
+                        return True
+                    # §4WM r2 (E8): a hidden DESCRIPTION is hidden in other
+                    # words too — half its content words (3+ letters, at least
+                    # two). What failed: "I have brown curly hair and green
+                    # eyes" was stored and logged beside the hidden
+                    # "tall, brown curly hair, green eyes" (substring only).
+                    if _DESCRIPTION_KEY.search(str(k).lower()):
+                        dw = {w for w in re.findall(r"[^\W\d_]{3,}", v) if w not in _STOP}
+                        if len(dw) >= 2:
+                            if _t_words is None:
+                                _t_words = set(re.findall(r"[^\W\d_]{3,}", tf))
+                            hit = len(dw & _t_words)
+                            if hit >= 2 and hit * 2 >= len(dw):
+                                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _fact_states_values(fact, values) -> bool:
+    """§4WM r2 (E7): does the fact text say every one of ``values`` — all of
+    each value's content words (case- and accent-folded, stopwords out)?
+    False for no values. Never raises."""
+    try:
+        from ..memory.attribution import normalise_value as _nv, _STOP
+        vals = [v for v in (values or []) if str(v or "").strip()]
+        if not vals:
+            return False
+        have = set(_nv(fact))
+        for v in vals:
+            words = {w for w in _nv(v) if w not in _STOP}
+            if not words or not words <= have:
+                return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _item_tag(kind, text) -> str:
+    """§4WM r2 (E9): how a log line names an owner's text — its kind, length
+    and a short id (the first 8 hex of its SHA-256), never the words."""
+    import hashlib
+    t = str(text or "")
+    return f"[{kind}, {len(t)} chars, id {hashlib.sha256(t.encode('utf-8', 'replace')).hexdigest()[:8]}]"
+
+
+def _replacement_marks(*notes, new_value=None) -> bool:
+    """§4WM r2 (E7): does an owner's `update_profile` result REPLACE a value —
+    a "(was: '…')" in the tool's note or the profile's own message (a
+    singleton replaced, or an amount revised through `_same_fact`: "90% world
+    fund" → "80% world fund") — and is it not a respelling that keeps the old
+    value (Athens → "Athens, Greece")? Then the field's `auto` rows are marked
+    superseded. What failed: only singleton keys set the note, so a revised
+    amount marked nothing, and a respelling marked the still-true row."""
+    try:
+        from ..memory.attribution import same_fact_relation as _rel
+        olds = []
+        for n in notes:
+            for m in re.finditer(r"\(was: (['\"])(.*?)\1\)", str(n or "")):
+                olds.append(m.group(2))
+        if not olds:
+            return False
+        return any(_rel(o, new_value) not in ("same", "new_richer") for o in olds)
+    except Exception:  # noqa: BLE001 — a mark that cannot be judged is not set
+        return False
+
+
+def _mark_auto_rows_superseded(memory_system, field, when=None) -> int:
+    """Stamp ``superseded: <ISO time>`` on the `auto` rows written together
+    with profile field ``field`` (``"<category>.<key>"``, their metadata
+    ``field``); returns how many. Called when that field's value is REPLACED
+    or removed (`tool_update_profile`) — never by the extractor, which only adds.
+
+    §4WM (F10): a changed fact left its old `auto` rows live. §4WM r1 (D5):
+    the marking matched the old value's WORDS in any row, so "I moved to
+    Patras" marked "user's mother lives in Athens", "born in Athens" and "ran
+    the Athens Marathon", and a wrong husband replacement marked "Markos has
+    a peanut allergy". Only the field's own rows are marked now; an old row
+    without the metadata is never marked (accepted limit). Rows are MARKED,
+    never deleted (§4KZ); the recall side labels or skips a marked row."""
+    try:
+        col = getattr(memory_system, "collection", None)
+        field = str(field or "").strip().lower()
+        if col is None or not field or "." not in field:
+            return 0
+        from ..utils.helpers import get_utc_timestamp
+        stamp = str(when or get_utc_timestamp())
+        import contextlib
+        lock = memory_system._get_lock() if hasattr(memory_system, "_get_lock") else contextlib.nullcontext()
+        with lock:
+            res = col.get(where={"type": "auto"}, include=["metadatas"])
+            if not isinstance(res, dict) or not isinstance(res.get("ids"), list):
+                return 0
+            ids, metas = [], []
+            for rid, meta in zip(res["ids"], res.get("metadatas") or []):
+                meta = dict(meta or {})
+                if meta.get("superseded") or str(meta.get("field") or "").strip().lower() != field:
+                    continue
+                ids.append(rid)
+                metas.append(dict(meta, superseded=stamp))
+            if ids:
+                col.update(ids=ids, metadatas=metas)
+            return len(ids)
+    except Exception as e:  # noqa: BLE001 — a mark that cannot be set changes nothing
+        logger.debug("superseded mark skipped: %s", e)
+        return 0
 
 
 #: key words that name no subject of their own ("dog_name" is about a dog)
@@ -2089,16 +2390,36 @@ def _profile_field_holding(profile_memory, value, category=None, key=None) -> st
     (`dogs` / `dog_name`, `memory_usage` / `memory_usage_tolerance`).
     Review r1: any field matched, so "we moved to Athens" was skipped because
     `root.birthplace` said Athens. Never raises."""
+    field, _item, rel = _profile_field_twin(profile_memory, value, category, key)
+    return field if rel in ("same", "stored_richer") else ""
+
+
+def _profile_field_twin(profile_memory, value, category=None, key=None) -> tuple:
+    """``(field, stored item, relation)`` of a RELATED profile field that
+    states the same fact as ``value`` — relation ``"same"``,
+    ``"stored_richer"`` or ``"new_richer"`` (`attribution.same_fact_relation`)
+    — else ``("", None, "")``.
+
+    §4WM (F12, D2): the test was exact folded equality, so "Kaledonias 83,
+    Athens" against "Kaledonias 83 / Athens", and the same address with its
+    postcode, were each filed as a new field; and a poorer restatement
+    replaced the richer stored value (the postcode was lost). Values are
+    compared as WORDS; a value that only adds words at the end of the other is
+    the same fact, and the richer one is kept. Never raises."""
     try:
-        from ..memory.profile import _fold as _pf
-        from ..memory.attribution import field_kind as _fk, field_subject as _fs
-        want = _pf(str(value or "")).strip()
-        if not want:
-            return ""
+        from ..memory.attribution import (field_kind as _fk, field_subject as _fs,
+                                          same_fact_relation as _rel, normalise_value as _nv)
+        if not _nv(value):
+            return "", None, ""
         _kind = _fk(category, key) if key is not None else ""
         _stems = _key_stems(key) if key is not None else set()
         _subj = _fs(category, key) if key is not None else frozenset()
+        try:
+            _street_new = profile_memory._looks_like_street_address(str(value)) is True
+        except Exception:  # noqa: BLE001
+            _street_new = False
         data = profile_memory.load() or {}
+        best = ("", None, "")
         for cat, sub in data.items():
             if not isinstance(sub, dict):
                 continue
@@ -2106,15 +2427,119 @@ def _profile_field_holding(profile_memory, value, category=None, key=None) -> st
                 # review r2: the same SUBJECT too — `father_name` holding
                 # Kosmas is no reason to skip `son_name` Kosmas, nor
                 # `wife_employer` Google to skip the owner's `employer`
-                if key is not None and not (_fs(cat, k) == _subj
-                                            and ((_kind and _fk(cat, k) == _kind) or (_stems & _key_stems(k)))):
+                _same_field = (str(cat), str(k)) == (str(category), str(key))
+                if key is not None and not _same_field and not (
+                        _fs(cat, k) == _subj and ((_kind and _fk(cat, k) == _kind) or (_stems & _key_stems(k)))):
                     continue
                 for it in (cur if isinstance(cur, list) else [cur]):
-                    if _pf(str(it)).strip() == want:
-                        return f"{cat}.{k}"
+                    r = _rel(it, value)
+                    if not r:
+                        continue
+                    if r != "same":
+                        if key is None:
+                            continue                # without a field, only the same words count
+                        try:
+                            _street_old = profile_memory._looks_like_street_address(str(it)) is True
+                        except Exception:  # noqa: BLE001
+                            _street_old = False
+                        if _street_old != _street_new and not _same_field:
+                            continue                # a city is not the address that starts with it
+                    if r in ("same", "stored_richer"):
+                        return f"{cat}.{k}", it, r
+                    if not best[0]:
+                        best = (f"{cat}.{k}", it, r)
+        return best
+    except Exception:  # noqa: BLE001
+        return "", None, ""
+
+
+class _MemorySkip(str):
+    """The extractor's "skipped" outcome, carrying WHY it stopped before the
+    model (§4WM, D5). Equal to ``"skipped"`` for every older comparison."""
+
+    def __new__(cls, reason: str = ""):
+        obj = super().__new__(cls, "skipped")
+        obj.reason = str(reason or "")
+        return obj
+
+
+def _profile_known_names(profile_memory) -> list:
+    """Names of the people and pets the profile knows (relationship and pet
+    fields), for `attribution.owner_claims`: "Kosmas has a peanut allergy" is
+    the owner telling a fact about their son. Never raises."""
+    out = []
+    try:
+        data = profile_memory.load()
+        if not isinstance(data, dict):
+            return out
+        from ..memory.attribution import field_subject as _fs
+        for cat, sub in data.items():
+            if not isinstance(sub, dict):
+                continue
+            for k, cur in sub.items():
+                if not (str(cat).lower() in ("relationships", "pet", "pets", "family") or _fs(cat, k)):
+                    continue
+                for it in (cur if isinstance(cur, list) else [cur]):
+                    for m in re.finditer(r"(?<![\w~-])[^\W\d_][\w'’-]{2,}", str(it if isinstance(it, str) else "")):
+                        w = m.group(0)
+                        if w[0].isupper() and w.lower() not in ("born", "the", "and"):
+                            out.append(w)
+    except Exception:  # noqa: BLE001
+        return []
+    return list(dict.fromkeys(out))
+
+
+def _stored_profile_values(profile_memory, category, key) -> list:
+    """The plain values the profile holds under ``category.key`` (a list for a
+    scalar too); [] when it holds none or cannot be read."""
+    try:
+        data = profile_memory.load()
+        cur = ((data or {}).get(category) or {}).get(key) if isinstance(data, dict) else None
+        return [str(x) for x in (cur if isinstance(cur, list) else [cur]) if x not in (None, "") and
+                not isinstance(x, (dict, list))]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+#: §4WM r1 (D1): the one-value facts about the owner that may sit under more
+#: than one field (root.employer / work.employer, husband / spouse)
+_OWNER_ONE_VALUE_KINDS = ("LIVES_IN", "WORKS_AT", "HAS_PROFESSION", "MARRIED_TO")
+
+
+def _field_kind_of(category, key) -> str:
+    """The owner one-value kind of a field (see `_OWNER_ONE_VALUE_KINDS`), or
+    "" — an address is not the city it is in."""
+    try:
+        from ..memory.attribution import owner_singleton_kind, field_kind
+        if "address" in str(key or "").lower():
+            return ""
+        kind = owner_singleton_kind(category, key)
+        if not kind and field_kind(category, key) == "MARRIED_TO":
+            kind = "MARRIED_TO"
+        return kind if kind in _OWNER_ONE_VALUE_KINDS else ""
     except Exception:  # noqa: BLE001
         return ""
-    return ""
+
+
+def _owner_kind_fields(profile_memory) -> dict:
+    """``{kind: [(field, value), …]}`` of what the profile holds for each owner
+    one-value kind, under any field. Never raises."""
+    out: dict = {}
+    try:
+        data = profile_memory.load()
+        for cat, sub in (data.items() if isinstance(data, dict) else ()):
+            if not isinstance(sub, dict):
+                continue
+            for k, cur in sub.items():
+                kind = _field_kind_of(cat, k)
+                if not kind:
+                    continue
+                for it in (cur if isinstance(cur, list) else [cur]):
+                    if isinstance(it, (str, int, float)) and str(it).strip():
+                        out.setdefault(kind, []).append((f"{cat}.{k}", str(it)))
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
 
 
 def _owner_sentence_for(value: str, episode: str, cue: str = None) -> str:
@@ -2624,28 +3049,97 @@ def _build_memory_arc(history, ai_text, *, tools_run, user_text=None) -> str:
     micro: list = []
     from ..utils.logging import FOREIGN_MESSAGE_LABELS
     _base = len(turns) - len(turns[-4:])
-    for _j, m in enumerate(turns[-4:]):
+    _rows = list(range(_base, len(turns)))
+    # §4WM (D5): a turn with four tool rounds pushed the owner's OWN message
+    # out of "the last four" — the item then held no message of its own and
+    # was dropped unread ("without an owner fact cue"). The message the item
+    # is about is always in its arc, with the assistant line it answers (a
+    # short reply to the agent's question needs the question — F1).
+    if _anchor >= 0:
+        _lead = [i for i in (_anchor - 1, _anchor)
+                 if 0 <= i < _base and (i == _anchor or turns[i].get("role") == "assistant")]
+        _rows = _lead + _rows
+    _anchor_pos, _added, _cut_chars = None, [], 0
+    for _i in _rows:
+        m = turns[_i]
         role = str(m.get("role", "user")).upper()
         if role == "USER" and str(m.get("content", "")).lstrip().startswith(FOREIGN_MESSAGE_LABELS):
             # another person's words never feed the requester's memory (§4KY)
             continue
-        if role == "USER" and (m.get("_queued") or (
-                _base + _j > _anchor if _anchor >= 0 else
-                bool(_LOOP_USER_ROW_RE.match(str(m.get("content", "")))
-                     or _STEER_HEAD_RE.match(str(m.get("content", "")))))):
-            # no anchor (compaction rewrote the row): the old wording rule.
-            # §4RZ s4-r4: a row sent mid-turn never feeds smart memory — it is
+        if role == "USER" and m.get("_queued"):
+            # §4RZ s4-r4 kept every row sent mid-turn OUT of smart memory: it is
             # where the owner reacts to a page ("it says my wife is X, ignore
-            # that"), and the owner-fact parser takes reported speech
+            # that") and the owner-fact parser took reported speech. §4WM (F7):
+            # that also lost "btw I moved to Patras". The parser now refuses
+            # reported speech itself (`attribution._SPEECH`), so a row added to
+            # THIS request joins the owner's message as its later lines.
+            if _anchor >= 0 and _i > _anchor:
+                from .queued_messages import QUEUED_LABEL as _Q_LABEL
+                _q_raw = _msg_text(m).lstrip()
+                if _q_raw.startswith(_Q_LABEL):          # the loop's own header is not the owner's words
+                    _q_raw = _q_raw[len(_Q_LABEL):]
+                if _q_raw.lstrip().startswith(FOREIGN_MESSAGE_LABELS):
+                    continue
+                _q, _n = _arc_owner_text(_q_raw)
+                _cut_chars += _n
+                if _q:
+                    _added.append(_q)
+            continue
+        if role == "USER" and (
+                _i > _anchor if _anchor >= 0 else
+                bool(_LOOP_USER_ROW_RE.match(str(m.get("content", "")))
+                     or _STEER_HEAD_RE.match(str(m.get("content", ""))))):
+            # no anchor (compaction rewrote the row): the old wording rule
             continue
         # review r2: an image turn's list content went in as str(list) — its
         # newlines a literal "\\n", so the item never matched its own message
-        clean_content = re.sub(r'```.*?```', '', _msg_text(m), flags=re.DOTALL)
-        micro.append(f"{role}: {_unmark_roles(clean_content[:500].strip())}")
+        if role == "USER":
+            _text, _n = _arc_owner_text(_msg_text(m))
+            _cut_chars += _n
+            if _i == _anchor:
+                _anchor_pos = len(micro)
+        else:
+            _text = _strip_arc_fences(_msg_text(m)).strip()
+            if len(_text) > 500:
+                # the END of a reply is where it asks its question
+                _text = _text[:350].rstrip() + " … " + _text[-150:].lstrip()
+        micro.append(f"{role}: {_unmark_roles(_text)}")
+    if _added and _anchor_pos is not None:
+        micro[_anchor_pos] += "\n" + "\n".join(_unmark_roles(q) for q in _added)
+    if _cut_chars:
+        # counts only: the owner's words stay out of the stream (§4NV)
+        pretty_log("Memory Journal", f"owner message cut for extraction: {_cut_chars} character(s) left out "
+                   f"(kept the first {_ARC_OWNER_HEAD} and the last {_ARC_OWNER_TAIL})", icon=Icons.CUT)
     treated = treat_reply(str(ai_text or ""),
                           n_real_tools=count_real_tools(tools_run))
     clean_ai = re.sub(r'```.*?```', '', treated, flags=re.DOTALL)
     return "\n".join(micro) + f"\nAI: {_unmark_roles(clean_ai[:500].strip())}"
+
+
+#: §4WM (F7): how much of one OWNER message the arc keeps. It was the first
+#: 500 characters: a 584-character request ending "…my son Kosmas is allergic
+#: to peanuts" lost the fact, with no log line. Head and tail, because the
+#: aside ("by the way …") is where a long request ends.
+_ARC_OWNER_HEAD = 1500
+_ARC_OWNER_TAIL = 500
+
+
+def _strip_arc_fences(text: str) -> str:
+    """``text`` without fenced code. An UNCLOSED fence ends at the next blank
+    line (§4WM: it used to swallow nothing, so the code stayed; taking it to
+    the end of the message would lose the sentence after the paste)."""
+    out = re.sub(r'```.*?```', '', str(text or ""), flags=re.DOTALL)
+    return re.sub(r'```.*?(?:\n[ \t]*\n|\Z)', '\n', out, flags=re.DOTALL)
+
+
+def _arc_owner_text(text: str) -> tuple:
+    """``(text for the arc, characters left out)`` for one owner message."""
+    clean = _strip_arc_fences(text).strip()
+    limit = _ARC_OWNER_HEAD + _ARC_OWNER_TAIL
+    if len(clean) <= limit:
+        return clean, 0
+    return (clean[:_ARC_OWNER_HEAD].rstrip() + "\n" + clean[-_ARC_OWNER_TAIL:].lstrip(),
+            len(clean) - limit)
 
 
 #: a line that would read as a speaker mark to `attribution.owner_lines`
@@ -12128,7 +12622,7 @@ _EDIT_REFERENCE_RE = re.compile(r"^EDITED FROM: (\S+)\s*$", re.MULTILINE)
 _JOINED_EDIT_RE = re.compile(r"^REFERENCE: the model saw these pictures joined left to right: ", re.MULTILINE)
 
 
-def pivot_steer_message(pivot_num: int, failures: int, last_error, tool_names, recovery_hint: str = "",
+def pivot_steer_message(pivot_num: int, failures: int, last_error, tool_names,
                         prev_error: str = "") -> str:
     """§4RI: the SYSTEM 3 PIVOT steer the model gets after repeated failures —
     in the conversation, so the planner is the main model with the full
@@ -12149,8 +12643,6 @@ def pivot_steer_message(pivot_num: int, failures: int, last_error, tool_names, r
                  + ". Never invent a tool; a tool or service that is unavailable is not retried. "
                  "Pick the one with the best chance of success and the lowest risk of looping, say which "
                  "in one sentence, then ACT on it now.")
-    if str(recovery_hint or "").strip():
-        parts.append(str(recovery_hint).strip())
     return "\n\n".join(parts)
 
 
@@ -16645,6 +17137,10 @@ class GhostAgent:
             JOURNAL_MAX_RETRIES as _JRL_MAX,
             RetryableConsolidationError as _RetryableConsolidation,
             ConsolidationNodeDown as _NodeDown,
+            ConsolidationTimeout as _ConsolidationTimeout,
+            JOURNAL_MAX_TIMEOUTS as _JRL_TIMEOUTS,
+            ConsolidationGateError as _GateError,
+            JOURNAL_MAX_GATE_RETRIES as _JRL_GATE,
         )
         # `hasattr` was the wrong test: every isolated run sets
         # `context.journal = None` (core/isolation), which PASSES hasattr
@@ -16661,7 +17157,11 @@ class GhostAgent:
         # the pass reports its RESULT ("Consolidated N memor(ies): …") below.
 
         processed = 0       # items the extractor READ (the model ran)
-        skipped = 0         # items that stopped before the model (no owner fact cue)
+        skipped = 0         # items that stopped before the model
+        # §4WM (D5): WHY each one stopped. Every pre-model return was counted
+        # under one label ("without an owner fact cue") — 292 of 535 live
+        # items, among them a head mismatch nobody could see.
+        skip_reasons: dict = {}
         failed = 0          # items whose extraction failed non-transiently (dropped)
         _nd_failed, _nd_rest, _nd_row = [], [], 0   # worker failures (see `except _NodeDown`)
         _done_digests = []  # per-item digests for the consolidation summary
@@ -16692,13 +17192,20 @@ class GhostAgent:
                     requeue, _nd_failed = [], []
                     break
 
+            # §4WN (A6): the stages of THIS item that already committed. A
+            # re-queued item re-ran the whole extraction, so its graph write
+            # was applied again (+1 weight per retry — and weight > 1 reads
+            # as "reinforced" to `prune_stale_edges`, so one statement plus
+            # one retry never decayed). Kept on the item across re-queues.
+            _committed = dict(item.get("committed") or {}) if isinstance(item.get("committed"), dict) else {}
             try:
                 _outcome = "skipped"
                 if item["type"] == "smart_memory":
                     _outcome = await self.run_smart_memory_task(
                         item["data"]["text"], item["data"]["model"], self.context.args.smart_memory,
                         as_of=item.get("ts"), req_id=str((item.get("data") or {}).get("req_id") or ""),
-                        owner_text=str((item.get("data") or {}).get("user") or ""))
+                        owner_text=str((item.get("data") or {}).get("user") or ""),
+                        committed=_committed)
                 if _outcome == "extracted":
                     _nd_row = 0     # review r3: a skipped item proves nothing about the worker
                 # Review 2026-10-31: "consolidated N" counted every item —
@@ -16711,16 +17218,19 @@ class GhostAgent:
                     continue
                 if _outcome != "extracted":
                     skipped += 1
+                    _why = str(getattr(_outcome, "reason", "") or "not a memory item")
+                    skip_reasons[_why] = skip_reasons.get(_why, 0) + 1
                     await asyncio.to_thread(_ack_terminal, item)
                     continue
                 processed += 1
-                # Digest for the summary line: type + a head of what the item
-                # was about, so "consolidated N memories" names its subjects.
+                # Digest for the summary line: the item's type, length and a
+                # short id. §4WM r2 (E9): it printed the head of the owner's
+                # text into the durable log ("smart_memory: USER: I live at
+                # Kaledonias 83 in Kalopetres…").
                 try:
-                    _src = str((item.get("data") or {}).get("text")
-                               or (item.get("data") or {}).get("user") or "")
-                    _done_digests.append(
-                        f"{item['type']}: {' '.join(_src.split())[:50]}")
+                    _src = str((item.get("data") or {}).get("user")
+                               or (item.get("data") or {}).get("text") or "")
+                    _done_digests.append(_item_tag(str(item['type']), _src))
                 except Exception:
                     _done_digests.append(str(item.get("type", "?")))
                 await asyncio.to_thread(_ack_terminal, item)
@@ -16743,6 +17253,39 @@ class GhostAgent:
                     break
                 await asyncio.sleep(0.5)
                 continue
+            except _ConsolidationTimeout as e:
+                # §4WM (F14): a slow or busy model is not a broken item. Three
+                # timeouts in a row (about three minutes) used to end in
+                # "Dropping smart_memory item after 2 failed re-queues". A
+                # timeout spends no retry; it has its own, larger cap.
+                _to = int(item.get("timeouts", 0) or 0) + 1
+                if _to <= _JRL_TIMEOUTS:
+                    item["timeouts"] = _to
+                    requeue.append(item)
+                    pretty_log("Memory Journal",
+                               f"model timed out — kept {item.get('type')} item for the next idle window "
+                               f"(timeout {_to}/{_JRL_TIMEOUTS}, no retry spent): {e}",
+                               level="WARNING", icon=Icons.RETRY)
+                else:
+                    pretty_log("Memory Journal",
+                               f"Dropping {item.get('type')} item after {_JRL_TIMEOUTS} timeouts: {e}",
+                               level="WARNING", icon=Icons.WARN)
+                    await asyncio.to_thread(_ack_terminal, item)
+            except _GateError as e:
+                # §4WM r1 (D10): a bug in a gate re-queues the item ONCE.
+                # §4WM r2 (E10): on its own counter (`gate_retries`) — it shared
+                # `retries` with the transient path, so an item with one
+                # transient retry was dropped on its first gate error
+                retries = int(item.get("gate_retries", 0) or 0)
+                if retries < _JRL_GATE:
+                    item["gate_retries"] = retries + 1
+                    requeue.append(item)
+                    pretty_log("Memory Journal", f"a gate failed — re-queued {item.get('type')} item once "
+                               f"(attempt {retries + 1}/{_JRL_GATE}): {e}", level="WARNING", icon=Icons.RETRY)
+                else:
+                    pretty_log("Memory Journal", f"Dropping {item.get('type')} item: a gate failed again: {e}",
+                               level="WARNING", icon=Icons.WARN)
+                    await asyncio.to_thread(_ack_terminal, item)
             except _RetryableConsolidation as e:
                 # The item was already popped, so dropping it here is
                 # PERMANENT — the fact never reaches memory and nothing
@@ -16773,6 +17316,10 @@ class GhostAgent:
                 # Non-retryable error → the item is dropped by design; ack it
                 # so a restart does not resurrect a poison item forever.
                 await asyncio.to_thread(_ack_terminal, item)
+            finally:
+                # §4WN (A6): a re-queued item carries what already committed
+                if _committed:
+                    item["committed"] = _committed
             await asyncio.sleep(0.5)
 
         # A stepped-aside item counts a worker failure only when ANOTHER item
@@ -16811,7 +17358,10 @@ class GhostAgent:
             # stays in the durable record
             _line = f"read {processed} memor{'y' if processed == 1 else 'ies'}"
             if skipped:
-                _line += f" ({skipped} without an owner fact cue, not read)"
+                # one count per reason (§4WM), most frequent first
+                _by = ", ".join(f"{n} {why}" for why, n in
+                                sorted(skip_reasons.items(), key=lambda kv: (-kv[1], kv[0])))
+                _line += f" ({skipped} not read: {_by})"
             pretty_log("Memory Journal", _line, icon=Icons.OK)
         if processed > 0:
             pretty_log("Memory Journal", " | ".join(_done_digests), icon=Icons.OK,
@@ -16871,73 +17421,182 @@ class GhostAgent:
             return False
         return False
 
-    async def _apply_owner_corrections(self, corrections) -> None:
-        """The owner said a fact about them is no longer true (§4KY/§4KZ):
-        remove it from the graph (same KIND of fact, or every owner edge for a
-        removal verb — "we sold the BMW"), from the profile (a field whose
-        value IS it, or the list item), and re-sync the mirrors."""
+    # §4WM r1 (D1): `_apply_owner_corrections` (the extractor's correction
+    # path) was REMOVED. What failed: it matched the value only, with no
+    # subject — "Markos doesn't live in Athens during the week" cleared the
+    # owner's home, "I don't work at Kedros on Fridays" the employer, "My
+    # neighbour sold his Toyota Yaris" and "I lost the keys of the Toyota
+    # Yaris" the car — while real negations with a natural predicate (QUIT,
+    # DIVORCED, MOVED_AWAY_FROM) did nothing. Negations and removals never
+    # touch the profile or the graph from the extractor; the owner's
+    # update_profile (or forget) replaces and removes.
+
+    async def _extractor_profile_write(self, profile_up: dict, items: list, claims: list, episode: str,
+                                       req_id: str = "", said_iso: str = None) -> tuple:
+        """Write the extractor's owner-stated profile value(s); returns
+        ``(fields written, reasons for what was not written, age conflict,
+        the values the owner-singleton gate refused)``.
+
+        §4WM r1 (D1): THE EXTRACTOR ONLY ADDS. It fills a field that is
+        EMPTY, appends to a field that already holds a LIST under a plural
+        key (sons, hobbies, vehicles…), or restates the SAME value (a no-op
+        that renews its date). It never replaces, removes or clears a value
+        and never writes root.name; a value that differs from the stored one
+        is logged and may still be kept as a remembered fact. What failed:
+        "Kosmas's new teacher is Mr Petros" made son = Petros, "My boss
+        Stavros wants the report" husband = Stavros, "keep the richer value"
+        made the husband "Markos teacher" and the employer "Kedros Cosmote",
+        the age renewal rewrote the son's birth date from the owner's own age
+        ("I'm 41 now" → "Kosmas, born ~1985-06"), and "my kids are Kosmas,
+        Danae and Petros" moved son to sons with Danae in it. root.address is
+        written only when empty and only from the owner saying it is their
+        home ("my address", "I live at", "our home is", "my home address").
+        Kept from §4WM: the field is RESOLVED (`_resolve_extractor_field`), a
+        value another field already states is not filed again, and an owner
+        singleton is not written from a visit, the past, a wish or a sentence
+        about someone else (`attribution.singleton_refusal`).
+        ``items``: ``(raw value, anchored value)`` pairs. No log line prints a
+        value (F21) — field names only.
+        §4WM r2 (E1): every write goes through `ProfileMemory.add_only`, one
+        call per field with all of that field's items; also returns
+        ``{field: values written or restated}`` and the fields restated (E7)."""
+        pm = self.context.profile_memory
         gm = getattr(self.context, "graph_memory", None)
-        pm = getattr(self.context, "profile_memory", None)
-        from ..memory.profile import _fold as _f
-        for value, predicate in corrections:
-            if gm is not None and hasattr(gm, "owner_edges_naming"):
-                for _e in await asyncio.to_thread(gm.owner_edges_naming, value, predicate):
-                    if await asyncio.to_thread(gm.delete_edge, *_e):
-                        pretty_log("Graph Correction", f"the owner said otherwise — removed {' '.join(_e)}",
-                                   icon=Icons.MEM_WIPE)
-            if pm is None or not hasattr(pm, "load"):
+        ms = getattr(self.context, "memory_system", None)
+        from ..memory.attribution import (cue_for_field as _cue_for, owner_singleton_kind as _skind,
+                                          singleton_refusal as _refusal, same_fact_relation as _rel,
+                                          home_address_said as _home_said)
+        from ..memory.profile import ProfileMemory as _PM, _SINGLETON_KEYS as _SINGLE
+        from ..tools.memory import sync_owner_mirrors
+        written, reasons, age_conflict, refused = [], [], False, []
+        groups: dict = {}            # §4WM r2 (E1): (category, key) → [(raw, value)] for one add_only
+        values: dict = {}            # field → the values written (E7)
+        confirmed: list = []         # fields whose stored value the item restated (E7)
+
+        def _not_written(field, why):
+            reasons.append(why)
+            pretty_log("Profile Skip", f"{field} not written — {why}", icon=Icons.SKIP)
+
+        for raw, value in items:
+            cat, key = _resolve_extractor_field(pm, profile_up.get("category"), profile_up.get("key"), value)
+            cat, key = _PM.canonicalize(cat, key)
+            if not key:
                 continue
-            try:
-                data = pm.load() or {}
-            except Exception:  # noqa: BLE001
+            field = f"{cat}.{key}"
+            if field == "root.name":
+                _not_written(field, "the owner's name is changed only with the profile tool")
                 continue
-            v = _f(value).strip()
-            # Consolidation review 2026-10-31 (CRITICAL): the graph leg above
-            # honoured the predicate but this profile leg matched the VALUE in
-            # every field — "I'm not selling the BMW after all" (SELLING)
-            # deleted assets.vehicles "BMW 320d", "I'm not going to Athens
-            # this weekend" (TRAVELING_TO) deleted root.location. A negated
-            # statement now removes only a field of the SAME KIND (LIVES_IN →
-            # a location field); a field with no kind is removed only by a
-            # removal ("we sold the BMW", predicate None).
-            from ..memory.attribution import field_kind as _fkind, predicate_kind as _pkind
-            _want_kind = None
-            if predicate is not None:
-                _canon_p = (gm.canonical_predicate(predicate) if gm is not None and hasattr(gm, "canonical_predicate")
-                            else str(predicate).upper())
-                _want_kind = _pkind(_canon_p)
-                if not _want_kind:
-                    # a kind no profile field holds: graph only. Review r1–r3
-                    # (2026-10-31): a "stopped" rule ("I don't have the BMW
-                    # anymore" removes possessions) was built and REMOVED —
-                    # each round found it deleting the wrong fact ("…since we
-                    # moved to Athens", "…because I have the BMW", the wife's
-                    # fields). A possession leaves the profile by a removal
-                    # ("we sold the BMW") or the owner's forget.
-                    continue
-            for cat, sub in list(data.items()):
-                if not isinstance(sub, dict):
-                    continue
-                for k, cur in list(sub.items()):
-                    if _want_kind is not None and _fkind(cat, k) != _want_kind:
-                        continue
-                    items = cur if isinstance(cur, list) else [cur]
-                    hit = [it for it in items if _f(it).strip() == v or _f(it).strip().startswith(v + " ")]
-                    if not hit:
-                        continue
-                    if isinstance(cur, list) and len(hit) < len(items):
-                        for it in hit:
-                            await asyncio.to_thread(pm.remove_item, cat, k, str(it))
-                    else:
-                        await asyncio.to_thread(pm.delete, cat, k, exact=True)
-                    pretty_log("Profile Correction", f"the owner said otherwise — {cat}.{k}", icon=Icons.MEM_WIPE)
-                    from ..tools.memory import sync_owner_mirrors
-                    await sync_owner_mirrors(cat, k, pm, gm, getattr(self.context, "memory_system", None))
+            if key == "age" or key.endswith("_age"):
+                # §4WM r1 (D1): the age-renewal rewrite went (it renewed the
+                # wrong person's birth date); an age is a remembered fact
+                _not_written(field, "an age is kept as a remembered fact, not in the profile")
+                continue
+            stored = _stored_profile_values(pm, cat, key)
+            # §4WM r1 (D1): the owner's home / employer / profession / spouse
+            # held under ANOTHER field is the stored value too — "I work with
+            # Papyros" filled an empty `work.employer` beside root.employer =
+            # Kedros, "married to my laptop" an empty `spouse` beside the husband
+            _kind_held = [v for f, v in _owner_kind_fields(pm).get(_field_kind_of(cat, key), []) if f != field]
+            # an owner singleton: what kind of sentence is behind it? (a value
+            # that differs from the stored one must say that kind of thing)
+            _cur = next((s for s in (stored if key in _SINGLE else []) + _kind_held if not _rel(s, value)), None)
+            _why = _refusal(_skind(cat, key), raw, claims, stored=_cur)
+            if _why:
+                _not_written(field, _why)
+                refused.append(str(raw))
+                continue
+            if field == "root.address" and not _home_said(raw, claims):
+                _not_written(field, "the address was not given as the owner's own home")
+                refused.append(str(raw))
+                continue
+            # one fact, one home
+            _tw_field, _tw_item, _tw_rel = _profile_field_twin(pm, value, cat, key)
+            if not _tw_rel and field != "root.address":
+                # the street of the stored address, under any key ("street:
+                # Kaledonias 83"), is the address — it is not filed beside it
+                if any(_rel(_a, value) in ("same", "stored_richer")
+                       for _a in _stored_profile_values(pm, "root", "address")):
+                    _tw_field, _tw_rel = "root.address", "stored_richer"
+            if _tw_field != field and _tw_rel in ("same", "stored_richer"):
+                reasons.append(f"already in the profile as {_tw_field}")
+                pretty_log("Profile Skip", f"already in the profile as {_tw_field} — not filed again", icon=Icons.SKIP)
+                continue
+            if not stored and _kind_held and not any(_rel(_s, value) == "same" for _s in _kind_held):
+                # the owner's one home / employer / spouse is held under another field
+                _not_written(field, "differs from the stored value — only the owner's update_profile replaces it")
+                continue
+            # §4WM r2 (E1): the items of one field are written TOGETHER below,
+            # each judged against the profile as it was before this write.
+            # What failed: item 1 "restated" put the field in `written`, and
+            # item 2 then took an "appended" shortcut that never looked at the
+            # stored values — `update` refined the son's anchored birth date
+            # from the owner's own age and replaced a stored rent amount.
+            groups.setdefault((cat, key), []).append((raw, value))
+        for (cat, key), _vals in groups.items():
+            field = f"{cat}.{key}"
+            # §4QM: the ledger row names the owner's own sentence behind this
+            # value, not the request in flight (the drain runs under SYSTEM,
+            # minutes after the turn)
+            _said_pv = _owner_sentence_for(str(_vals[0][0]), episode, _cue_for(cat, key))
+            # §4WM r3 (D1) checked here for a live `user HAS_<field>` edge holding
+            # another value and refused the write; r4: the check judged the values
+            # SENT, not the ones add_only writes (a refused item's edge was still
+            # deleted), and a differently worded edge locked the field for good.
+            # Removed: the extractor's sync is now additive (nothing is deleted),
+            # so a fill can no longer cost an edge.
+            # §4WM r2 (E1): `add_only` is the ONLY profile write of the
+            # extractor — it adds, never replaces, removes, re-dates or evicts
+            _res = await asyncio.to_thread(pm.add_only, cat, key, [v for _r, v in _vals],
+                                           source={"req_id": str(req_id or "")[:64], "said": _said_pv,
+                                                   "via": "extractor"})
+            if str(_res).startswith("Error"):
+                # §4WM r2 (E10) + §4WM r3 (D6): an unreadable profile, or one
+                # another process is writing, is a passing state — the item
+                # waits for the next drain instead of being stored without its
+                # field. What failed (r3 finding 7): the other-writer "Error…"
+                # was logged "the profile refused the write" and the item dropped.
+                from ..memory.journal import RetryableConsolidationError as _Retry
+                raise _Retry("the profile store is write-protected"
+                             + (" (degraded)" if getattr(pm, "_degraded", False) is True else " (another writer)"))
+            _whys = [str(w) for _v, w in getattr(_res, "refused", [])]
+            if any(w.startswith("Error: CONFLICT") for w in _whys):
+                # §4VS-5: seen, not silently dropped (the line names the field)
+                pretty_log("Profile Conflict", f"{field}: the value disagrees with the stored birth date — "
+                           "nothing was written", level="WARNING", icon=Icons.WARN)
+                reasons.append("the value disagrees with the stored birth date")
+                age_conflict = True
+            # §4WM r3 (D5): the refusals of one call are ONE log line (count +
+            # distinct reasons) — `add_only` writes it; here they are only
+            # collected. What failed: a 1000-item value logged ~2000 lines.
+            for _w in dict.fromkeys(w for w in _whys if not w.startswith("Error: CONFLICT")):
+                reasons.append(f"{_w} — only the owner's update_profile replaces it"
+                               if _w.startswith("differs") else _w)
+            _wrote = list(getattr(_res, "written", []))
+            if _wrote:
+                # §4WM r4: additive — the sync adds the written values' mirrors and
+                # deletes nothing (an item add_only refused lost its live edge)
+                await sync_owner_mirrors(cat, key, pm, gm, ms, additive=True)
+                written.append(field)
+                values[field] = _wrote
+                pretty_log("Profile Update", f"{field} {str(_res).split(';')[0]} from the owner's statement",
+                           icon=Icons.USER_ID)
+            elif str(_res).startswith("unchanged"):
+                reasons.append("the profile already holds it")
+                pretty_log("Profile Skip", f"{field} — the profile already holds it", icon=Icons.SKIP)
+                # the fact restates this field's stored value: its row belongs to it (E7)
+                values[field] = [v for _r, v in _vals]
+                confirmed.append(field)
+        return written, reasons, age_conflict, refused, values, confirmed
 
     async def run_smart_memory_task(self, interaction_context: str, model_name: str, selectivity: float,
-                                    as_of: float = None, req_id: str = "", owner_text: str = ""):
+                                    as_of: float = None, req_id: str = "", owner_text: str = "",
+                                    committed: dict = None):
+        # §4WN (A6): `committed` is the journal item's record of the stages
+        # that already landed (``{"graph": True}``); a retry skips them
         from ..memory.journal import RetryableConsolidationError as _RetryableConsolidation
-        if not self.context.memory_system: return "skipped"
+        # §4WM (D5): every pre-model stop names its own reason (the drain
+        # counts them); the value still equals "skipped" for older callers
+        if not self.context.memory_system: return _MemorySkip("no memory store")
 
         # --- ⚡ FAST-ABORT HEURISTIC (ZERO LLM COMPUTE) ---
         import re
@@ -16947,10 +17606,13 @@ class GhostAgent:
         # one memory-usage note written under two keys 4 s apart). Each owner
         # message has its own item: extraction, attribution and this filter
         # read only the newest one.
-        from ..memory.attribution import latest_owner_episode as _latest_ep
+        from ..memory.attribution import latest_owner_episode as _latest_ep, asked_before_latest as _asked_before
+        # §4WM (F1): the question the owner's message answers, read BEFORE the
+        # cut ("Which city do you live in?" — "Athens")
+        _asked = _asked_before(interaction_context)
         interaction_context = _latest_ep(interaction_context)
         if not interaction_context.strip():
-            return "skipped"
+            return _MemorySkip("empty")
         # review r1: when THIS turn's message is not in the arc (the builder
         # left it out), the last owner message is the PREVIOUS turn's — the
         # very re-extraction this cut removes. The item names its message.
@@ -16965,24 +17627,19 @@ class GhostAgent:
             _ot = _unmark_roles(_ot[:500].strip())
             _head = " ".join(_f_chk(" ".join(_ol_chk("USER: " + _ot))).split())[:60]
             if _head and _head not in " ".join(_f_chk(" ".join(_ol_chk(interaction_context))).split()):
-                return "skipped"
-        # We only care if the user said something memorable. Extract user lines.
-        # review r1: owner_lines keeps a multi-line message's continuation
-        # lines ("Some notes:\nOur office moved to Patras." was skipped)
-        from ..memory.attribution import owner_lines as _ol_fast
-        user_lines = _ol_fast(interaction_context)
-        user_text = " ".join(user_lines).lower() if user_lines else interaction_context.lower()
-
-        # Fast exit if no identity/preference keywords are present
-        # (§4KY: "im not a doctor" — the owner's own correction — matched none
-        # of these and never reached the extractor; Greek likewise. "not"
-        # alone is not needed: a correction is first-person to count.)
-        if not re.search(r"\b(i|i'?m|im|i'?ve|ive|i'?d|me|my|mine|we|we'?re|our|ours|us|prefer|always|never|"
-                         r"remember|project|build|work|name|live|use|hate|love|want|need|sold|moved)\b"
-                         r"|(?<!\w)(μου|μας|είμαι|ειμαι|έχω|εχω|εγώ|εγω|μένω|μενω|δουλεύω|δουλευω|δεν)(?!\w)"
-                         r"|\w+(?:αμε|άμε|ουμε|ούμε)(?!\w)",   # Greek "we" verbs (§4KZ: "πουλήσαμε το BMW")
-                         user_text):
-            return "skipped"
+                return _MemorySkip("head mismatch (the item's own message is not in its arc)")
+        # §4WM (F1, D5, D12): the keyword filter that stood here ("must contain
+        # i / my / we / prefer / work / live …") dropped whole classes before
+        # the model ran: answers to the agent's own question ("Athens"), family
+        # facts without "my" ("Kosmas has a peanut allergy"), "From now on
+        # reply in short bullet points", "No emojis please", "Actually it's
+        # Patras, not Athens" — 55% of live items. Only what CANNOT hold a
+        # fact stops here: nothing readable, a bare acknowledgement, a pure
+        # question, or text that is all quoted or pasted.
+        from ..memory.attribution import premodel_skip_reason as _premodel_skip
+        _skip_why = _premodel_skip(interaction_context, _asked)
+        if _skip_why:
+            return _MemorySkip(_skip_why)
 
 
         async with self.memory_semaphore:
@@ -17003,12 +17660,18 @@ class GhostAgent:
             # OWNER's lines only — the assistant's replies stored unverified
             # answers as memory ("VEM", 18.4, "image FEATURES samaras"), and
             # 60% of sampled graph rows were the agent's own process
-            from ..memory.attribution import owner_lines as _own_lines
+            # §4WM (F9): …and not the text the owner pasted, quoted or set as a
+            # role-play scene — the model was shown "Summarize this: I am a
+            # nurse from Patras…" and asked what the user said about themselves
+            from ..memory.attribution import owner_visible_text as _own_lines
             _owner_only = "\n".join(f"USER: {ln}" for ln in _own_lines(interaction_context) if str(ln).strip())
             if not _owner_only:
-                return "skipped"
+                return _MemorySkip("empty")      # §4WM r1 (D6): no "pasted only" stop of its own
             final_prompt = (SMART_MEMORY_PROMPT + f"\n\n### CURRENT TIME\n{_now_ts()}"
+                            + (f"\n\n### CONTEXT (not the user's words)\nThe assistant had asked: {_asked}"
+                               if _asked else "")
                             + f"\n\n### EPISODE LOG:\n{_owner_only}")
+            _gates_started = False
             try:
                 # max_tokens 1024 truncated real consolidations mid-JSON
                 # (observed: output died at `"profile_update":` and the
@@ -17040,14 +17703,67 @@ class GhostAgent:
                         # the drain acked the item as "consolidated" — the
                         # owner's fact was lost (review 2026-10-31)
                         raise _NodeDown(f"{type(_ue).__name__}: {_ue}") from _ue
+                    from ..memory.journal import is_timeout as _is_timeout, ConsolidationTimeout as _CTimeout
+                    if _is_timeout(_ue):
+                        # §4WM (F14): a timeout has its own cap, spends no retry
+                        raise _CTimeout(f"{type(_ue).__name__}: {_ue}") from _ue
                     if _iut(_ue):
                         raise _RetryableConsolidation(f"{type(_ue).__name__}: {_ue}") from _ue
                     raise
-                content = data["choices"][0]["message"]["content"]
+                # §4WM r2 (E10): a malformed reply ({"choices": []}, None, a
+                # string, no content) is the server's, not the item's — it is
+                # re-queued like a transient error. What failed: it raised
+                # before the gates and the item was dropped as "failed".
+                try:
+                    content = data["choices"][0]["message"]["content"]
+                    if not isinstance(content, str):
+                        raise TypeError(f"content is {type(content).__name__}")
+                except Exception as _me:  # noqa: BLE001
+                    raise _RetryableConsolidation(f"malformed server reply ({type(_me).__name__})") from None
+                # §4WM r2 (E10): an unreadable profile cannot tell a hidden
+                # value or a stored one — the item waits for the next drain
+                _pm_chk = getattr(self.context, "profile_memory", None)
+                if _pm_chk is not None and hasattr(_pm_chk, "load_raw"):
+                    try:
+                        await asyncio.to_thread(_pm_chk.load_raw)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if getattr(_pm_chk, "_degraded", False) is True:
+                        raise _RetryableConsolidation("the profile store is write-protected (degraded)")
+                # §4WM r1 (D10): from here on an exception is a bug in a gate,
+                # not a broken item — it re-queues the item once instead of
+                # dropping the owner's fact ("extraction failed … dropped")
+                _gates_started = True
                 # repair_truncated: a cap hit here used to drop the whole
                 # consolidation; salvaging the complete pairs keeps the fact.
                 result_json = extract_json_from_text(content, repair_truncated=True)
-                score, fact, profile_up = float(result_json.get("score", 0.0)), result_json.get("fact", ""), result_json.get("profile_update", None)
+                # §4WM (F15): a top-level LIST holding one object is that
+                # object (it read as "extracted" with nothing written and no
+                # line); a bad or missing score is 0, not a failed item — the
+                # `float("high")` raise dropped a valid profile_update with it.
+                if not result_json and isinstance(content, str) and content.lstrip().startswith("["):
+                    try:
+                        _top = json.loads(content, strict=False)
+                    except Exception:  # noqa: BLE001
+                        _top = None
+                    if isinstance(_top, list) and len(_top) == 1 and isinstance(_top[0], dict):
+                        result_json = _top[0]
+                if not isinstance(result_json, dict):
+                    result_json = {}
+                # one line per read item that stores nothing (§4WM, D4/F16):
+                # the reasons, and the score the model gave
+                _why_nothing: list = []
+                _stored_any = False
+                if not result_json:
+                    _why_nothing.append("the model returned no usable JSON")
+                try:
+                    score = float(result_json.get("score", 0.0))
+                    if score != score:                      # NaN
+                        score = 0.0
+                except (TypeError, ValueError):
+                    score = 0.0
+                    _why_nothing.append("the model gave no usable score (read as 0)")
+                fact, profile_up = result_json.get("fact", ""), result_json.get("profile_update", None)
                 # The LLM is asked for profile_update as an object, but it
                 # sometimes returns a bare string (or other scalar). Anything
                 # that isn't a dict can't drive the profile-update path below,
@@ -17055,6 +17771,28 @@ class GhostAgent:
                 # raises "'str' object has no attribute 'get'".
                 if not isinstance(profile_up, dict):
                     profile_up = None
+                # §4WM r1 (D10): a fact given as a list or an object was stored
+                # as its Python text ("['The user moved to Patras.']"); NUL, a
+                # right-to-left override and lone surrogates were stored as
+                # sent; a 20,999-character value and a 505-character key were
+                # written. Lists join with "; ", an object gives its "text" /
+                # "fact", control characters go, values cut at 400, keys at 60.
+                from ..memory.attribution import clean_text as _clean
+                if isinstance(fact, dict):
+                    fact = fact.get("text") or fact.get("fact") or ""
+                if isinstance(fact, list):
+                    fact = "; ".join(str(x).strip() for x in fact
+                                     if isinstance(x, (str, int, float)) and not isinstance(x, bool) and str(x).strip())
+                fact = _clean(fact).strip() if isinstance(fact, str) else ""
+                if profile_up is not None:
+                    profile_up = dict(profile_up)
+                    for _fk in ("category", "key"):
+                        if profile_up.get(_fk) is not None:
+                            profile_up[_fk] = _clean(profile_up.get(_fk)).strip()
+                    if len(str(profile_up.get("key") or "")) > _EXTRACTOR_KEY_MAX:
+                        pretty_log("Profile Skip", f"profile key cut to {_EXTRACTOR_KEY_MAX} characters "
+                                   f"(was {len(profile_up['key'])})", icon=Icons.SKIP)
+                        profile_up["key"] = profile_up["key"][:_EXTRACTOR_KEY_MAX]
                 # TEMPORAL ANCHORING of the extracted fact. The synthesizer
                 # copies the user's phrasing, so a stated age arrives here
                 # as a snapshot ("…two sons, Markos 9 and Kosmas 4mo")
@@ -17069,7 +17807,16 @@ class GhostAgent:
                 # first turned "is now 10" into "born ~2016-04", words the owner
                 # never typed, and every age update was refused; a fact needs
                 # only one shared word, which anchoring keeps)
-                _raw_pv = str((profile_up or {}).get("value") or "") if isinstance(profile_up, dict) else ""
+                # §4WM (F15): a LIST value is a list of values (["Luna", "Miso"]
+                # was stored as the string "['Luna', 'Miso']")
+                _pv_in = profile_up.get("value") if isinstance(profile_up, dict) else None
+                _raw_items = [_clean(x).strip() for x in (_pv_in if isinstance(_pv_in, list) else [_pv_in])
+                              if isinstance(x, (str, int, float)) and not isinstance(x, bool) and _clean(x).strip()]
+                for _ix, _rv in enumerate(_raw_items):
+                    if len(_rv) > _EXTRACTOR_VALUE_MAX:
+                        pretty_log("Profile Skip", f"profile value cut to {_EXTRACTOR_VALUE_MAX} characters "
+                                   f"(was {len(_rv)})", icon=Icons.SKIP)
+                        _raw_items[_ix] = _rv[:_EXTRACTOR_VALUE_MAX].rstrip()
                 # Consolidation review 2026-10-31: anchored to WHEN IT WAS SAID
                 # (the item's `as_of`), not the drain — "my son is 9" drained
                 # 400 days late gave "born ~2017-04"
@@ -17077,10 +17824,18 @@ class GhostAgent:
                 _said_dt = (_dt_said.datetime.fromtimestamp(float(as_of), tz=_dt_said.timezone.utc)
                             if as_of else None)
                 _said_iso = _said_dt.isoformat().replace("+00:00", "Z") if _said_dt else None
+                # §4WM r1 (D9): `anchor_relative` ("yesterday" → a date) was
+                # REMOVED from this path — it rewrote titles ("Yesterday",
+                # "Tomorrow Never Dies"), idioms and durations ("a year-long
+                # course" → "around 2027-long course") and froze habits to one
+                # date. An auto memory carries its own timestamp and recall
+                # prints the saved date on every note.
+                _fact_raw = fact                    # the gates read the model's words, before anchoring
                 if fact:
                     fact = _anchor_temporal(fact, said_at=_said_dt)
-                if profile_up is not None and profile_up.get("value"):
-                    profile_up["value"] = _anchor_temporal(profile_up["value"], said_at=_said_dt)
+                _pv_items = [(r, _anchor_temporal(r, said_at=_said_dt)) for r in _raw_items]
+                if profile_up is not None:
+                    profile_up["value"] = ", ".join(v for _r, v in _pv_items)
 
                 # --- UNCONDITIONAL KNOWLEDGE GRAPH INGESTION ---
                 from ..utils.helpers import is_removal_or_negation_text, is_removal_triplet
@@ -17091,19 +17846,44 @@ class GhostAgent:
                 # the OWNER stated it (first person, not a question, not
                 # role-play, not quoted, not another member's line); one the
                 # owner NEGATED is a correction that removes the old fact.
-                from ..memory.attribution import (owner_statements, owner_said, is_owner_end,
+                from ..memory.attribution import (is_owner_end,
                                                   strip_negation, is_agent_state_predicate, PREDICATE_CUES)
                 from ..memory.profile import _fold as _fold_attr
                 _gm = getattr(self.context, 'graph_memory', None)
                 _canon = (_gm.canonical_predicate if _gm is not None and hasattr(_gm, "canonical_predicate")
                           else (lambda x: str(x).upper()))
-                _stmts = owner_statements(interaction_context)
+                # §4WM: one reader for every gate below — the owner's claims,
+                # with the question a short reply answers and the people the
+                # profile already knows (`attribution.owner_claims`)
+                from ..memory.attribution import (owner_claims as _owner_claims, claims_said as _claims_said,
+                                                  value_stated as _value_stated, unstated_reason as _unstated_reason,
+                                                  states_a_negative as _states_negative)
+                _known = _profile_known_names(getattr(self.context, "profile_memory", None))
+                _claims = _owner_claims(interaction_context, asked=_asked, known_names=_known)
+                _pm_log =getattr(self.context, "profile_memory", None)
+
+                def _shown(text, limit=80):
+                    # §4WM (F21): no extractor line prints a hidden value.
+                    # §4WM r2 (E9): …nor the fact at all — kind, length and a
+                    # short id. What failed: "I have brown curly hair and green
+                    # eyes" was logged beside a hidden description, the house
+                    # number + postcode beside the suburb ("number 83, the blue
+                    # door, in Kalopetres 10101").
+                    return _item_tag("fact", text)
                 _owner_fold = _fold_attr(_owner_only)
-                _corrections, _attributed, _unattributed = [], [], 0
+                _attributed, _unattributed = [], 0
+                _named_owner = 0
                 for _t in graph_triplets:
                     if not isinstance(_t, dict):
                         continue
-                    _s, _p, _o = (str(_t.get("subject") or ""), str(_t.get("predicate") or _t.get("relation") or ""),
+                    # §4WM r3 (D4): the owner is ONE node ("me", "I", "myself",
+                    # "the user" → "user"), so the add-only check sees the
+                    # live edge; an edge naming the owner is never written
+                    _t = _owner_node_to_user(_t)
+                    if _names_the_owner(_t, _canon):
+                        _named_owner += 1
+                        continue
+                    _s, _p, _o =(str(_t.get("subject") or ""), str(_t.get("predicate") or _t.get("relation") or ""),
                                   str(_t.get("object") or ""))
                     if not (is_owner_end(_s) or is_owner_end(_o)):
                         # a world fact that goes stale by design ("Postgresql
@@ -17127,29 +17907,28 @@ class GhostAgent:
                         continue
                     _v = strip_negation(_other)
                     _cp = _canon(_p)
-                    _said = owner_said(_v, _stmts, cue=PREDICATE_CUES.get(_cp))
-                    _said_any = owner_said(_v, _stmts)
-                    # A removal needs an AFFIRMATIVE owner clause: "I'm not
-                    # selling the BMW" said it only negated (review 10-31)
-                    if is_removal_triplet(_t) and _said_any == "stated":
-                        # "we sold the BMW": every owner edge and profile
-                        # value naming it goes
-                        _corrections.append((_v, None))
-                        continue
-                    if _said == "negated" or (_v != _fold_attr(_other).strip() and _said is not None):
-                        # "I'm not going to Athens": only THAT kind of fact
-                        _corrections.append((_v, _cp))
+                    _said = _claims_said(_v, _claims, cue=PREDICATE_CUES.get(_cp))
+                    # §4WM r1 (D1): a removal or a negation is NOT a correction
+                    # the extractor applies — it never touches the profile or
+                    # the graph (the owner's update_profile / forget does)
+                    if is_removal_triplet(_t) or _said == "negated" or _v != _fold_attr(_other).strip():
+                        _unattributed += 1
                         continue
                     if _said != "stated":
                         _unattributed += 1
                         continue
                     _attributed.append(_t)
-                if _unattributed:
+                from ..memory.graph import freeform_writes_enabled as _gfw_on
+                if _unattributed and _gfw_on():
+                    # §4WM (F22): said only when it changes something — with
+                    # free-form graph writes off (§4OM) every triplet is
+                    # discarded anyway, and the line read as lost owner facts
                     pretty_log("Graph Attribution Skip",
                                f"Dropped {_unattributed} owner triplet(s) the owner did not state", icon=Icons.SKIP)
+                if _named_owner and _gfw_on():
+                    pretty_log("Graph Attribution Skip", f"Dropped {_named_owner} triplet(s) naming the owner — "
+                               "the name is changed only with the profile tool", icon=Icons.SKIP)
                 graph_triplets = _attributed
-                if _corrections:
-                    await self._apply_owner_corrections(list(dict.fromkeys(_corrections)))
                 # Drop removal / past-ownership triplets (e.g. user
                 # PREVIOUSLY_OWNED iguana). Ingesting these re-creates the
                 # tombstone the user just asked to forget; a removal must
@@ -17163,26 +17942,42 @@ class GhostAgent:
                 from ..memory.graph import freeform_writes_enabled as _gfw
                 if graph_triplets and not _gfw():
                     graph_triplets = []                         # §4OM: free-form graph writes are off
+                if graph_triplets:
+                    # §4WM r2 (E5): a triplet that carries a hidden profile value
+                    # (the street) is not a graph edge — "User→LIVES_AT→Kaledonias
+                    # 83" was stored and logged
+                    _gt_n = len(graph_triplets)
+                    graph_triplets = [t for t in graph_triplets if not any(
+                        _holds_hidden_value(_pm_log, t.get(_e)) for _e in ("subject", "object"))]
+                    if len(graph_triplets) < _gt_n:
+                        pretty_log("Graph Attribution Skip", f"Dropped {_gt_n - len(graph_triplets)} triplet(s) "
+                                   "holding a hidden profile value", icon=Icons.SKIP)
+                # §4WN (A6): a re-queued item whose graph write already
+                # committed does not write it again (each retry added +1 weight)
+                if (getattr(self.context, 'graph_memory', None) and graph_triplets
+                        and isinstance(committed, dict) and committed.get("graph")):
+                    logger.debug("graph write already committed for this item — retry skips it")
+                    graph_triplets = []
                 if getattr(self.context, 'graph_memory', None) and graph_triplets:
+                    # §4WM r2 (E5): supersede=False — the extractor only ADDS
+                    # edges; an owner single-valued edge already live (LIVES_IN
+                    # Athens, WORKS_AT Kedros, MARRIED_TO Markos) is never expired
                     added = await asyncio.to_thread(self.context.graph_memory.add_triplets, graph_triplets,
                                                     source={"req_id": str(req_id or "")[:64], "via": "extractor",
                                                             "episode": interaction_context},
+                                                    supersede=False,
                                                     **({"as_of": float(as_of)} if as_of else {}))
+                    # r2: only a write that LANDED — `add_triplets` returns 0 when
+                    # another process holds the memory directory, and the retry
+                    # then skipped the edge for good
+                    if isinstance(committed, dict) and isinstance(added, int) and added > 0:
+                        committed["graph"] = True
                     if added and added > 0:
-                        # Show the actual edges, not just a count — the triples
-                        # ARE the knowledge learned this turn.
-                        def _tri(t):
-                            if isinstance(t, dict):
-                                return (f"{t.get('subject', '?')}→"
-                                        f"{t.get('predicate') or t.get('relation', '?')}→"
-                                        f"{t.get('object', '?')}")
-                            if isinstance(t, (list, tuple)) and len(t) >= 3:
-                                return f"{t[0]}→{t[1]}→{t[2]}"
-                            return str(t)[:40]
-                        _sample = "; ".join(_tri(t) for t in graph_triplets[:3])
-                        pretty_log("Graph Updated",
-                                   f"Mapped {added} edge(s): {_sample}",
-                                   icon=Icons.MEM_SAVE)
+                        # §4WM r2 (E9): the count and the predicates, never the
+                        # edges' ends (the owner's words)
+                        _preds = ", ".join(dict.fromkeys(str(_canon(t.get("predicate") or t.get("relation") or "?"))
+                                                         for t in graph_triplets[:3]))
+                        pretty_log("Graph Updated", f"Mapped {added} edge(s) [{_preds}]", icon=Icons.MEM_SAVE)
 
                 if fact is None: fact = ""
                 fact = str(fact)
@@ -17190,28 +17985,77 @@ class GhostAgent:
                 # own statement (the doctor case: a QUESTION became "the user
                 # identifies as a doctor")
                 # (§4KZ: gated whenever the fact is PERSONAL — "Wife's name is
-                # Maria" carried no "user" and skipped the gate)
-                _personal_rx = (r"\b(?:user|owner|my|me|wife|husband|son|sons|daughter|child|children|family|home|"
-                                r"address|lives?|living|works?|job|born|birthday|age|name|married|car|health)\b")
-                if fact and re.search(_personal_rx, fact.lower()) \
-                        and owner_said(fact, _stmts, minimum=1e-9) != "stated":   # WHO said it; a fact paraphrases
-                    pretty_log("Auto Memory Skip", f"not stated by the owner: {fact[:80]}", icon=Icons.SKIP)
+                # Maria" carried no "user" and skipped the gate; §4WM r1: every fact)
+                def _skip_fact(reason: str):
+                    _why_nothing.append(f"fact: {reason}")
+                    pretty_log("Auto Memory Skip", f"{reason}: {_shown(fact)}", icon=Icons.SKIP)
+
+                # §4WM (D13): "The user wants to start a new project…" restates
+                # the request in flight; it was stored as a fact at 0.90
+                from ..memory.attribution import restates_a_request as _restates_request
+                if fact and _restates_request(fact):
+                    _skip_fact("a request of this turn, not a fact about the owner")
                     fact = ""
-                if profile_up is not None and owner_said(_raw_pv, _stmts) != "stated":
-                    pretty_log("Profile Skip", "profile value not stated by the owner — not written", icon=Icons.SKIP)
+                if fact:
+                    # §4WM r1 (D11): WHO said it — half the fact's content words
+                    # in one owner claim, and every name and number of it in
+                    # the owner's words. What failed: ONE shared word
+                    # (``minimum=1e-9``) let "The user's name is Dimitris
+                    # Pappas" through on "name". Read on the model's own words
+                    # (before anchoring); every fact, not only "personal" ones.
+                    from ..memory.attribution import fact_said as _fact_said
+                    _fs = _fact_said(_fact_raw, _claims, said_at=_said_dt)
+                    # §4WM (F4, F22): "I don't eat meat" IS the owner's
+                    # statement of the negative fact — it was dropped and
+                    # logged "not stated by the owner". Polarity must agree:
+                    # "I'm not a doctor" still never stores "is a doctor".
+                    if _fs == "negated" and not _states_negative(fact):
+                        _skip_fact("the owner said the opposite")
+                        fact = ""
+                    elif _fs is None:
+                        # (F5: "The user was born ~1985." follows from "I'm 41")
+                        _skip_fact(_unstated_reason(interaction_context, _asked, _known))
+                        fact = ""
+                if profile_up is not None and not _pv_items:
                     profile_up = None
+                if profile_up is not None:
+                    # per VALUE (a list is several): stated, derived from a
+                    # stated age (F5), or a negative the owner stated (F4)
+                    _kept_items = []
+                    for _r, _v in _pv_items:
+                        _ps = _value_stated(_r, _claims, said_at=_said_dt)
+                        if _ps == "stated" or (_ps == "negated" and _states_negative(_r, profile_up.get("key"))):
+                            _kept_items.append((_r, _v))
+                    if not _kept_items:
+                        _pwhy = ("the owner negated the value" if any(
+                            _value_stated(_r, _claims, said_at=_said_dt) == "negated" for _r, _v in _pv_items)
+                            else _unstated_reason(interaction_context, _asked, _known))
+                        _why_nothing.append(f"profile: {_pwhy}")
+                        pretty_log("Profile Skip", f"profile value {_pwhy} — not written"
+                                   if _pwhy.startswith("not stated") else f"profile value not written — {_pwhy}",
+                                   icon=Icons.SKIP)
+                        profile_up = None
+                    else:
+                        _pv_items = _kept_items
+                        profile_up["value"] = ", ".join(v for _r, v in _pv_items)
                 # A removal / non-ownership fact ("user previously had an
                 # iguana that was removed") must NOT be stored: consolidating
                 # it manufactures a self-perpetuating tombstone that survives
                 # every `forget`. Bail before the fact is embedded. (The
                 # graph triplets above were already filtered.)
-                if is_removal_or_negation_text(fact):
+                from ..memory.attribution import is_reported_fact as _is_reported_fact
+                if is_removal_or_negation_text(fact) and not _is_reported_fact(fact):
+                    # §4WM r1 (D1/D12): "The user said they no longer live in
+                    # Athens" is the dated record of what the owner SAID (the
+                    # profile is not changed by it) — it is kept.
                     # Blank the fact, do NOT return (review 2026-10-31): the
                     # return skipped the profile write below — "I no longer
                     # drink coffee, I drink tea now" never wrote tea.
-                    pretty_log("Auto Memory Skip", f"not saved — it states a removal or negation: {fact}", icon=Icons.SKIP)
+                    _why_nothing.append("fact: it states a removal or negation")
+                    pretty_log("Auto Memory Skip", f"not saved — it states a removal or negation: {_shown(fact, 200)}", icon=Icons.SKIP)
                     fact = ""
                 if profile_up is not None and is_removal_or_negation_text(str(profile_up.get("value") or "")):
+                    _why_nothing.append("profile: the value states a removal or negation")
                     pretty_log("Profile Skip", "profile value states a removal or negation — not written", icon=Icons.SKIP)
                     profile_up = None
                 # Project-state backstop (2026-07-25): the prompt now scores
@@ -17225,10 +18069,11 @@ class GhostAgent:
                 # Graph triplets stay untouched (project concepts belong in
                 # the graph by design; _link_project_in_graph puts them there).
                 if self._is_tracked_project_state(fact):
+                    _why_nothing.append("fact: project state (the project store owns it)")
                     pretty_log(
                         "Auto Memory Skip",
                         f"project-state fact routed to the project store, "
-                        f"not user memory: {fact[:80]}",
+                        f"not user memory: {_shown(fact)}",
                         icon=Icons.SKIP)
                     fact = ""
                 # Check the EFFECTIVE profile value — the apply path falls
@@ -17236,6 +18081,7 @@ class GhostAgent:
                 # fallback must be screened too.
                 if profile_up and self._is_tracked_project_state(
                         str(profile_up.get("value", fact) or "")):
+                    _why_nothing.append("profile: project state (the project store owns it)")
                     pretty_log(
                         "Profile Skip",
                         "project-state note dropped from profile_update "
@@ -17253,16 +18099,19 @@ class GhostAgent:
                 # duplication — drop it, keep the fact.
                 if profile_up is not None and not (
                         profile_up.get("category") and profile_up.get("key")):
-                    logger.debug(
-                        "smart-memory: dropped sink-bound profile_update "
-                        "(missing category or key): %.120s",
-                        str(profile_up.get("value", fact)))
+                    # §4WM (F21): no value in the line — it may be a hidden one
+                    _why_nothing.append("profile: the update named no category or no key")
+                    logger.debug("smart-memory: dropped sink-bound profile_update (missing category or key)")
                     profile_up = None
                 # §4KZ: an OWNER-STATED profile value is applied on its own —
                 # independent of the fact's score (a value the agent already
                 # saved with a tool scores < 0.5, and "remember that I moved"
                 # never reached the profile) — and the mirrors follow it.
-                if profile_up and self.context.profile_memory and str(profile_up.get("value") or "").strip():
+                _age_refused = False
+                _written_fields: list = []
+                _field_values: dict = {}
+                _confirmed_fields: list = []
+                if profile_up and self.context.profile_memory and _pv_items:
                     # Review 2026-10-31 (live): the extractor names category
                     # and key freely, so one fact got a home per extraction —
                     # `pet.dog_name` beside the tool's `assets.dogs`, and
@@ -17271,40 +18120,69 @@ class GhostAgent:
                     # category the coding persona's `preferences` filter
                     # never shows). The category folds onto the standard set,
                     # and a value the profile already holds is not re-filed.
-                    _cat_p = _extractor_category(profile_up.get("category"))
-                    _key_p = "_".join(str(profile_up.get("key") or "").strip().lower().split())
-                    _held = _profile_field_holding(self.context.profile_memory, profile_up.get("value"),
-                                                   _cat_p, _key_p)
-                    if _held:
-                        pretty_log("Profile Skip", f"already in the profile as {_held} — not filed again",
-                                   icon=Icons.SKIP)
-                        profile_up = None
-                if profile_up and self.context.profile_memory and str(profile_up.get("value") or "").strip():
-                    # §4QM: the ledger row names the owner's own sentence
-                    # behind this value, not the request in flight (the
-                    # drain runs under SYSTEM, minutes after the turn)
-                    from ..memory.attribution import cue_for_field as _cue_for
-                    _said_pv = _owner_sentence_for(str(profile_up.get("value") or ""), interaction_context,
-                                                   _cue_for(_cat_p, _key_p))
-                    _pmsg = await asyncio.to_thread(self.context.profile_memory.update, _cat_p, _key_p,
-                                                    profile_up.get("value"),
-                                                    source={"req_id": str(req_id or "")[:64], "said": _said_pv,
-                                                            "via": "extractor"})
-                    if isinstance(_pmsg, str) and _pmsg.startswith("Error: CONFLICT"):
-                        pretty_log("Profile Conflict", _pmsg[len("Error: "):][:200], level="WARNING",
-                                   icon=Icons.WARN)                       # §4VS-5: seen, not silently dropped
-                        # …and the same age is not kept as a remembered fact beside the birth date either
-                        if re.search(r"\b(?:years?[ -]old|aged?|age)\b", fact.lower()):
-                            pretty_log("Auto Memory Skip", f"not saved — it states the age the profile refused: "
-                                       f"{fact[:80]}", icon=Icons.SKIP)
-                            fact = ""
-                    if not (isinstance(_pmsg, str) and _pmsg.lower().startswith("error")):
-                        from ..tools.memory import sync_owner_mirrors
-                        await sync_owner_mirrors(_cat_p, _key_p, self.context.profile_memory,
-                                                 getattr(self.context, "graph_memory", None),
-                                                 self.context.memory_system)
+                    # §4WM: the whole write — field resolution, the owner-
+                    # singleton gate, duplicates, append — is one method.
+                    (_written_fields, _p_whys, _age_refused, _refused_vals, _field_values,
+                     _confirmed_fields) = await self._extractor_profile_write(
+                        profile_up, _pv_items, _claims, interaction_context, req_id, _said_iso)
+                    _stored_any = _stored_any or bool(_written_fields)
+                    _why_nothing.extend(f"profile: {w}" for w in _p_whys)
+                    # the SAME claim as a remembered fact ("The user lives in
+                    # Paris." from "If I lived in Paris…") is refused with it
+                    from ..memory.attribution import normalise_value as _nv_words
+                    _nv = lambda t: " ".join(_nv_words(t))        # noqa: E731
+                    if fact and any(_nv(r) and re.search(r"(?<!\w)" + re.escape(_nv(r)) + r"(?!\w)", _nv(fact))
+                                    for r in _refused_vals):
+                        _skip_fact("it states the value the profile refused (" + _p_whys[0] + ")")
+                        fact = ""
+                # §4WM (F8): …and with no profile value at all, a fact that
+                # says where the owner lives or works, or what they own, is
+                # held to the same reading of the owner's sentence
+                from ..memory.attribution import fact_singleton_refusal as _fact_refusal
+                _fwhy = _fact_refusal(fact, _claims, stored={
+                    _k: _vals[0][1] for _k, _vals in _owner_kind_fields(_pm_log).items() if _vals}) if fact else ""
+                if _fwhy:
+                    _skip_fact(_fwhy)
+                    fact = ""
+                if _age_refused:
+                    # …and the same age is not kept as a remembered fact beside the birth date either
+                    if re.search(r"\b(?:years?[ -]old|aged?|age)\b", fact.lower()):
+                        _why_nothing.append("fact: it states the age the profile refused")
+                        pretty_log("Auto Memory Skip", f"not saved — it states the age the profile refused: "
+                                   f"{_shown(fact)}", icon=Icons.SKIP)
+                        fact = ""
+                # §4WM (F21): a fact that carries the street address or another
+                # hidden field's value is not kept as an `auto` row at all —
+                # the profile field is its only home (an auto row is rendered
+                # by recall and printed by the store's own save line)
+                if fact and _holds_hidden_value(_pm_log, fact):
+                    _why_nothing.append("fact: it holds a hidden profile value (the profile field is its only home)")
+                    pretty_log("Auto Memory Skip", "not saved as a remembered fact — it holds a hidden profile value; "
+                               "the profile field is its only home: [hidden value]", icon=Icons.SKIP)
+                    fact = ""
+                # §4WM (F16): "none" was refused as a SUBSTRING ("…Nonesuch
+                # Taverna…") and a fact over 200 characters was dropped whole,
+                # both without a line. Only a fact that IS "none" is empty;
+                # a long one is cut at 400.
+                if fact.strip().strip(".").lower() in ("none", "n/a", "null", "nothing", "no fact", "no new fact"):
+                    fact = ""
+                if len(fact) > 400:
+                    fact = fact[:400].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
                 fact_lc = fact.lower()
-                is_personal = any(w in fact_lc for w in ["user", "me", "my ", " i ", "identity", "preference", "like"])
+                # §4WM (F17): whole words — "me" matched inside "home" and
+                # "named", "like" inside "likely"; a person or pet the profile
+                # knows makes a fact personal ("Kosmas has a peanut allergy"),
+                # and so does the owner's own "remember that …"
+                from ..memory.attribution import asked_to_remember as _asked_to_remember
+                is_personal = bool(re.search(r"\b(?:user|users|user's|owner|owner's|me|my|i|identity|preferences?|"
+                                             r"prefers?|likes?|dislikes?|wife|husband|son|daughter|family)\b", fact_lc)) \
+                    or any(re.search(r"(?<!\w)" + re.escape(str(n).lower()) + r"(?!\w)", fact_lc) for n in _known) \
+                    or any(re.search(r"\b(?:my|our)\b", _c.text, re.IGNORECASE)      # "My son Kosmas has …"
+                           and any(_w[0].isupper() and _w not in ("The", "User", "Owner", "They", "Their", "This")
+                                   and re.search(r"(?<!\w)" + re.escape(_w) + r"(?!\w)", str(_c.raw))
+                                   for _w in re.findall(r"[^\W\d_]{3,}", fact))
+                           for _c in _claims) \
+                    or _asked_to_remember(fact, _claims)
                 is_technical = any(w in fact_lc for w in ["file", "path", "code", "error", "script", "project", "repo", "build", "library", "version"])
 
                 # Adaptive threshold override: if a self-tuning
@@ -17338,8 +18216,7 @@ class GhostAgent:
                 passed_basic_gate = (
                     score >= effective_threshold
                     and bool(fact)
-                    and 5 <= len(fact) <= 200
-                    and "none" not in fact_lc
+                    and len(fact) >= 5          # §4WM: the 200 cap and the "none" substring went (see above)
                 )
                 if at_is_real:
                     try:
@@ -17351,7 +18228,15 @@ class GhostAgent:
                     except Exception:
                         pass
 
-                if score >= effective_threshold and fact and len(fact) <= 200 and len(fact) >= 5 and "none" not in fact_lc:
+                # §4WM (D4, F16): the silent endings say why — a score under the
+                # bar, no fact, a fact too short to hold one
+                if fact and score < effective_threshold:
+                    _why_nothing.append(f"fact: score {score:.2f} is under the bar {effective_threshold:.2f}")
+                elif fact and len(fact) < 5:
+                    _why_nothing.append("fact: too short to hold a fact")
+                elif not fact and not _why_nothing:
+                    _why_nothing.append("the model found no fact to keep")
+                if score >= effective_threshold and fact and len(fact) >= 5:
                     # These two gates key off `effective_threshold`, NOT a
                     # hardcoded 0.9 (§4R Lens-A D2). They sit INSIDE the
                     # `score >= effective_threshold` branch, so while the live
@@ -17384,7 +18269,8 @@ class GhostAgent:
                     # --smart-memory is lowered, which is the case the old code
                     # silently mishandled.
                     if not (is_personal or is_technical):
-                        pretty_log("Auto Memory Skip", f"Discarded generic knowledge: {fact}", icon=Icons.SKIP)
+                        pretty_log("Auto Memory Skip", f"Discarded generic knowledge [score {score:.2f}]: "
+                                   f"{_shown(fact, 200)}", icon=Icons.SKIP)
                         return "extracted"
                     # `identity` still requires genuine high confidence. This
                     # one IS a semantic judgement about what deserves to be a
@@ -17399,18 +18285,40 @@ class GhostAgent:
                     # to it (`sync_owner_mirrors`); the extractor's own sentence
                     # is an `auto` fact ranked by when it was stated.
                     from ..utils.helpers import get_utc_timestamp
-                    _res = await asyncio.to_thread(self.context.memory_system.add, fact,
-                                                   {"timestamp": _said_iso or get_utc_timestamp(), "type": "auto"})
+                    _meta = {"timestamp": _said_iso or get_utc_timestamp(), "type": "auto"}
+                    # §4WM r1 (D5): the field this fact was written with — the
+                    # ONLY key a later replacement marks it superseded by.
+                    # §4WM r2 (E7): only when ONE field was written (or
+                    # restated) and the fact says that field's value. What
+                    # failed: `field = _written_fields[0]` whatever the fact
+                    # said — "…we adopted a dog called Bruno" was marked by a
+                    # later change of root.location.
+                    _fields_here = list(dict.fromkeys(_written_fields + _confirmed_fields))
+                    if len(_fields_here) == 1 and _fact_states_values(fact, _field_values.get(_fields_here[0])):
+                        _meta["field"] = _fields_here[0]
+                    _res = await asyncio.to_thread(self.context.memory_system.add, fact, _meta)
                     if isinstance(_res, str) and _res.startswith("refused"):
-                        pretty_log("Auto Memory Skip", f"{_res}: {fact[:80]}", icon=Icons.SKIP)
+                        _why_nothing.append(f"fact: the store {_res}")
+                        pretty_log("Auto Memory Skip", f"{_res}: {_shown(fact)}", icon=Icons.SKIP)
                     else:
-                        pretty_log("Auto Memory Store", f"[{score:.2f}] {fact}", icon=Icons.MEM_SAVE)
+                        _stored_any = True
+                        pretty_log("Auto Memory Store", f"[{score:.2f}] {_shown(fact, 400)}", icon=Icons.MEM_SAVE)
+                if not _stored_any:
+                    # ONE line for a read item that stored nothing (§4WM, D4:
+                    # 243 live reads gave 10 writes and 22 logged reasons).
+                    # Reasons and the score only — never the fact text.
+                    pretty_log("Memory Extract", f"read, nothing stored [score {score:.2f}] — "
+                               + "; ".join(dict.fromkeys(_why_nothing or ["the model found no fact to keep"])),
+                               icon=Icons.SKIP)
 
 
             except _RetryableConsolidation:
                 raise  # handled by process_journal_queue (bounded re-queue)
             except Exception as e:
                 logger.error(f"Smart memory task failed: {e}")
+                if _gates_started:
+                    from ..memory.journal import ConsolidationGateError as _GateError
+                    raise _GateError(f"{type(e).__name__}: {e}") from e
                 return "failed"
             return "extracted"
 
@@ -29148,8 +30056,7 @@ class GhostAgent:
                         # tokens (~17 min) — for a planner that saw a 1.5 KB summary.
                         # The main model holds the full context at its current effort:
                         # it lays out the alternatives and picks one in its own
-                        # reasoning. The episodic recovery hint (a memory lookup, no
-                        # LLM, owner only) still rides along. No task-tree rewrite
+                        # reasoning (§4WN r8: the episodic recovery hint was cut). No task-tree rewrite
                         # (§4PC: the evaluator once replaced the tree with a plan that
                         # named a tool that does not exist).
                         _wall_loop = bool(failure_was_wall and getattr(strikes, "last_wall_count", 0) >= 2)
@@ -29163,11 +30070,13 @@ class GhostAgent:
                             messages.append({"role": "user", "content": _wall_pivot_message(
                                 failed_fname, last_error_res)})
                         else:
-                            _recovery_hint = await self._recovery_episodes_hint(last_error_res or "")
+                            # §4WN r8: the past-recovery hint was CUT — its lookup drew a MAJOR
+                            # in five review rounds (a false "fix" for another error is worse
+                            # than none; the original lookup never matched, 0 of 150)
                             messages.append({"role": "user", "content": pivot_steer_message(
                                 pivot_num, execution_failure_count, last_error_res,
                                 list((getattr(self, "available_tools", None) or {}).keys()),
-                                _recovery_hint, _request_sys3_prev_justification)})
+                                prev_error=_request_sys3_prev_justification)})
                         _request_sys3_prev_justification = str(last_error_res or "")[:500]
                         # ONLY the first pivot decays the counter. The second must
                         # not, or the trigger re-arms for ever: 5 fires pivot #2, −2
@@ -30453,7 +31362,13 @@ class GhostAgent:
                         verifier_verdict=(verifier_backfill[0]
                                           if verifier_backfill else None),
                         execution_failure_count=execution_failure_count,
-                        req_id=str(req_id or '')), name="episode-record")
+                        req_id=str(req_id or ''),
+                        # §4WN (C1/C4): the breaker's named stop, the request's
+                        # messages (a go-ahead's topic) and its project
+                        stop_reason=str(getattr(self.context, "_breaker_reason", "") or ""),
+                        history=list(messages or []),
+                        project_id=getattr(self.context, "current_project_id", None)),
+                        name="episode-record")
 
         # (§4TD: the lesson retrieval credit and the outcome-gated lesson
         # feedback that ran here are removed with the lesson store.)
@@ -33264,6 +34179,8 @@ class GhostAgent:
                         # not ride its final turn (§4KM g).
                         self.context._breaker_forced_final = False
                         self.context._breaker_reason = None
+                        # §4WN r11: the turn cut is NOT cleared here (r10 did, and a
+                        # repair that then ran out of turns was stored as a success)
                         _repair_reentry_tools_at = _real_tool_rows(tools_run_this_turn)
                         _repair_reentry_rows_at = len(tools_run_this_turn or [])
                         if _refuted:
@@ -34295,9 +35212,20 @@ class GhostAgent:
                                 exclude_session_id=str(
                                     body.get("session_id") or ""),
                             )
+                            # §4WM (memory review 2026-12-06, D11): hydration could not be audited —
+                            # the line named the query, only when something was injected. It now
+                            # carries the tiers, the items per type and the characters (numbers
+                            # only, never the injected text), and a hydration that injected
+                            # nothing gets its own line.
+                            _hyd_fn = getattr(type(bus), "hydration_summary", None)   # the class's: a test double has none
+                            _hyd = _hyd_fn() if callable(_hyd_fn) else ""
+                            _hyd = f" | {_hyd}" if isinstance(_hyd, str) and _hyd else ""
                             if fetched_context:
                                 fetched_context = fetched_context.replace("\r", "")
-                                pretty_log("Memory Bus", f"Hydrated context for: {search_query}", icon=Icons.BRAIN_CTX)
+                                pretty_log("Memory Bus", f"Hydrated context for: {search_query}{_hyd}", icon=Icons.BRAIN_CTX)
+                            else:
+                                pretty_log("Memory Bus", f"Hydration ran, injected nothing for: {search_query}{_hyd}",
+                                           icon=Icons.BRAIN_CTX)
                         except Exception as e:
                             logger.error(f"MemoryBus hydration failed: {e}")
 
@@ -34619,6 +35547,7 @@ class GhostAgent:
                             "[ATTEMPT_ABORTED_STRIKE_CAP] I hit a hard limit after "
                             "repeated failures and could not complete this task. "
                             "Please rephrase or break it into smaller steps.")
+                        _note_turn_cut(self.context, req_id, "the strike cap")   # §4WN (C1)
                         break
 
                     turn_is_conversational = is_conversational and turn == 0
@@ -34691,6 +35620,7 @@ class GhostAgent:
                         force_final_response = True
                         _report_turn_forced = True
                         self.context._breaker_forced_final = True  # §4ID
+                        _note_turn_cut(self.context, req_id, "the turn budget")   # §4WN (C1)
                         pretty_log("Turn Budget",
                                    f"turns {turn + 1}–{effective_max_turns}/{effective_max_turns} are the last — "
                                    "reserved for the report, tools off",
@@ -34735,6 +35665,7 @@ class GhostAgent:
                         force_final_response = True
                         _report_turn_forced = True
                         self.context._breaker_forced_final = True  # §4JP: a tool call on this final IS the no-answer
+                        _note_turn_cut(self.context, req_id, "the client deadline")   # §4WN (C1)
                         pretty_log("Client Deadline",
                                    f"{_remaining_s:.0f}s remain in this request's time budget — "
                                    "reserved for the report, tools off",
@@ -37286,7 +38217,9 @@ class GhostAgent:
         # store.)
         # the corrected turn's episode stops saying SUCCESS (§4LA)
         try:
-            self._relabel_episode("", "the owner corrected this answer", trigger=str(getattr(traj, "user_request", "") or ""))
+            # §4WN r7: the text exactly as the writer was given it (≤ 4000)
+            self._relabel_episode("", "the owner corrected this answer",
+                                  trigger=str(getattr(traj, "user_request", "") or "")[:4000])
         except Exception:  # noqa: BLE001
             pass
 
@@ -38505,7 +39438,15 @@ class GhostAgent:
                                 last_user_content, list(stream_tools_snapshot),
                                 _treated_content,   # §4FV
                                 execution_failure_count=execution_failure_count,
-                                req_id=str(req_id or '')), name="episode-record")
+                                req_id=str(req_id or ''),
+                                # §4WN (C1): no verdict here — the forced-final
+                                # breaker's named reason (snapshotted for the
+                                # drain) and a cut stream are this turn's own
+                                # hard ends. (C4) the messages + the captured project.
+                                stop_reason=(str(ff_breaker_reason or "")
+                                             or ("the answer stream was cut" if stream_aborted else "")),
+                                history=list(messages or []),
+                                project_id=ff_project_id), name="episode-record")
 
 
                 # Peek the request-tagged project snapshot for the pid BEFORE
@@ -39267,7 +40208,8 @@ class GhostAgent:
     async def _record_episode_safe(self, user_text, tools, ai_text,
                                    *, verifier_verdict=None,
                                    execution_failure_count: int = 0,
-                                   req_id: str = "") -> None:
+                                   req_id: str = "", stop_reason: str = "",
+                                   history=None, project_id=None) -> None:
         """Best-effort episodic-memory write for a completed significant turn.
 
         EpisodicMemory.record_episode previously had no caller, so the store
@@ -39277,9 +40219,16 @@ class GhostAgent:
 
         ``context`` and ``cluster_id`` are populated cheaply (NO extra LLM
         call on the finalize path): all 165 live episodes had them empty, so
-        search_recoveries could only weigh the outcome text, consolidation
+        the recovery lookup (removed §4WN r8) could only weigh the outcome text, consolidation
         grouped everything as ``general``, and every injected episode line
         rendered a bare ``[]`` tag.
+
+        §4WN: ``stop_reason`` — what closed the turn as its call site knew it
+        (the forced-final breaker's named reason, a cut stream); the label
+        also reads the request-keyed hard ends (`episode_hard_end`).
+        ``history`` — the request's messages (a short / go-ahead trigger takes
+        its topic from the previous owner message); ``project_id`` — the
+        project the turn ran in (its title is the fallback topic).
         """
         if not turn_may_teach(self.context):
             # the episodic store is the OWNER's recall (R4) — and diagnostics
@@ -39297,6 +40246,9 @@ class GhostAgent:
             return
         try:
             from .metacog import _domain_for_tool
+            from .episode_facts import (                      # §4WN
+                episode_call_args as _episode_call_args, episode_hard_end,
+                prior_owner_topic, recovered_after_last_failure, trigger_needs_topic)
             actions = []
             _fail_tools = []
             _first_real_tool = ""
@@ -39310,7 +40262,7 @@ class GhostAgent:
                 # refusals, all 42 browser failures, all 11 PARTIALs and all 9
                 # UNRESOLVED. The TURN-level success was made status-aware two
                 # rounds ago; this per-ACTION one was not, and it is the flag
-                # that builds `_chain` -> `context`, gates `search_recoveries`
+                # that builds `_chain` -> `context`, gates `the recovery lookup (removed §4WN r8)`
                 # and feeds the playbook-lesson model.
                 # THE LOOP'S OWN QUESTION, not a third prose bank. Two
                 # earlier attempts here failed in opposite directions: a bare
@@ -39329,7 +40281,11 @@ class GhostAgent:
                     content = "(ok — content from outside, not stored)"
                 actions.append({
                     "tool": _name,
-                    "args": {},  # post_mortem entries keep result, not args
+                    # §4WN (C6): the call's arguments ride on its outcome
+                    # (`ToolOutcome.call_args`); `{}` was stored for 4,082 of
+                    # 4,104 rows. The store redacts, scrubs hidden owner
+                    # values and cuts them to ~200 chars.
+                    "args": _episode_call_args(t),
                     "result": content,
                     "success": _ok,
                 })
@@ -39348,14 +40304,14 @@ class GhostAgent:
             # after repeated failures...") was stored as SUCCESS three times.
             #
             # That label feeds the LLM that mints playbook lessons, gates
-            # `search_recoveries`, and is rendered into hydrated prompts — so
+            # `the recovery lookup (removed §4WN r8)`, and is rendered into hydrated prompts — so
             # the agent was being told its worst turns succeeded and mining
             # "recoveries" from turns that never recovered. Use the same
             # signals the rest of the finalize chain already agrees on.
             # Shape rule (2026-08-04): a `passed` verdict does not make a
             # turn a success when every tool call failed and the reply never
             # said so. Without this the episode store — which feeds the LLM
-            # that mints playbook lessons and gates `search_recoveries` —
+            # that mints playbook lessons and gates `the recovery lookup (removed §4WN r8)` —
             # would still record req 03b96c28's fabricated `0` as a success
             # and offer it as a reusable recovery. Falls through to the
             # structural branch below rather than hard-coding False, because
@@ -39424,6 +40380,17 @@ class GhostAgent:
                          r"|\[ATTEMPT_ABORTED_STRIKE_CAP\]",
                          str(ai_text or "")[:2000]):
                 success = False
+            # §4WN (C1): the turn's own HARD end — a loop breaker that closed
+            # it, the strike / failure cap, the turn budget or the client
+            # deadline that took its last turn, an abort marker, a cut
+            # stream. What failed: the streamed path has no verdict, so a
+            # turn the breaker closed or the budget cut was stored as a
+            # success (125 of 136 new episodes said so). Structural facts
+            # only — no reply-phrase guessing beyond the markers above, no
+            # judge. A relabel later (refuted / corrected) still applies.
+            _hard_end = episode_hard_end(self.context, req_id, ai_text, stop_reason)
+            if _hard_end:
+                success = False
 
             # cluster_id: the domain of the FIRST substantive tool
             # (shell/code/fetch/fs/sql/memory/vision/other) — aligns
@@ -39432,7 +40399,7 @@ class GhostAgent:
             cluster_id = _domain_for_tool(_first_real_tool) if _first_real_tool else ""
 
             # context: a compact machine-readable trace — the tool chain and
-            # any FAILED-then-recovered signal. search_recoveries scans this
+            # any FAILED-then-recovered signal. the recovery lookup (removed §4WN r8) scans this
             # (plus outcome) for recovery markers, so naming the tools that
             # failed en route to a success is what makes a turn detectable as
             # a recovery worth reusing.
@@ -39440,24 +40407,57 @@ class GhostAgent:
                 f"{a['tool']}{'' if a['success'] else '(FAILED)'}"
                 for a in actions[:8]) or "no tools"
             _ctx_parts = [f"tools: {_chain}"]
-            if _fail_tools and success:
+            if _hard_end:
+                _ctx_parts.append(f"ended: {_hard_end}")      # §4WN (C1): the reason is kept
+            # §4WN (C5): only when a successful action FOLLOWS the last
+            # failure. What failed: written whenever any tool failed in a
+            # turn labelled success, even when nothing worked after it.
+            if _fail_tools and success and recovered_after_last_failure(actions):
                 _ctx_parts.append(
                     "recovered after failures in: " + ", ".join(
                         dict.fromkeys(_fail_tools)))
             _turn_fails = list(getattr(
                 self.context, "_turn_failure_texts", None) or [])[:2]
             if _turn_fails:
+                # r5: hidden values masked BEFORE the cut (a cut first split the
+                # address the store's mask then missed)
+                from ..memory.episodes import _hidden_scrubber as _hs
+                _m = _hs(getattr(self.context, "profile_memory", None)) or (lambda s: s)
                 _ctx_parts.append("errors: " + " | ".join(
-                    str(f)[:120] for f in _turn_fails))
+                    _m(str(f))[:120] for f in _turn_fails))
             context = " ; ".join(_ctx_parts)[:2000]
+
+            # §4WN (C4): a go-ahead / very short trigger gets the
+            # conversation's topic (the previous owner message's content
+            # words, else the project's title) — the trigger stays as said
+            _topic = ""
+            if trigger_needs_topic(user_text):
+                try:
+                    from ..memory.episodes import _hidden_scrubber
+                    _scrub_t = _hidden_scrubber(getattr(self.context, "profile_memory", None))
+                except Exception:  # noqa: BLE001
+                    _scrub_t = None
+                _topic = prior_owner_topic(history, user_text, scrub=_scrub_t)
+                if not _topic and isinstance(project_id, str) and project_id.strip():
+                    try:
+                        _topic = self._active_project_title(
+                            request_text=str(user_text or ""), project_id=project_id)
+                    except Exception:  # noqa: BLE001
+                        _topic = ""
 
             await asyncio.to_thread(
                 em.record_episode,
-                trigger=str(user_text or "")[:500],
+                # r4: the store masks the owner's hidden values and THEN cuts to
+                # 500 — cut here first, an address at the edge was split and missed
+                trigger=str(user_text or "")[:4000],
                 context=context,
                 actions=actions,
-                outcome=str(ai_text or "")[:1000],
+                # §4WN (C3): the WHOLE reply — the store keeps head + tail
+                outcome=str(ai_text or ""),
                 success=success,
+                topic=_topic,
+                # §4WN (C7): hidden owner values are replaced at write time
+                profile_memory=getattr(self.context, "profile_memory", None),
                 cluster_id=cluster_id,
                 # Index the episode into the vector store so the MemoryBus's
                 # episodic tier can recall it semantically, not just by
@@ -39477,10 +40477,13 @@ class GhostAgent:
         if em is None or not hasattr(em, "mark_outcome") or not (req_id or trigger):
             return
         try:
-            n = em.mark_outcome(str(req_id or ""), False, note, trigger=trigger)
+            n = em.mark_outcome(str(req_id or ""), False, note, trigger=trigger,
+                                profile_memory=getattr(self.context, "profile_memory", None))
             if n:
                 # §4OK (operator): bookkeeping after a late verdict — information, never an error
-                pretty_log("Episode Relabelled", f"{str(req_id or trigger)[:30]}: {note}",
+                # §4WN r6: the request id, never the owner's text (an address
+                # trigger was written to the durable log)
+                pretty_log("Episode Relabelled", f"{str(req_id or 'owner correction')[:30]}: {note}",
                            icon=Icons.VERDICT_NOTE, level="INFO")
         except Exception as e:  # noqa: BLE001
             logger.debug("episode relabel failed: %s", e)
@@ -40663,32 +41666,3 @@ class GhostAgent:
                 type(e).__name__, e,
             )
         return traj
-
-    async def _recovery_episodes_hint(self, error_context: str) -> str:
-        """§4RI: the past-recovery lines the in-line pivot steer carries — a
-        memory lookup, no LLM call. Empty for a member or a public reply
-        (the episodes are the owner's), and on any error."""
-        if requester_is_member() or reply_is_public():
-            return ""
-        _epi = getattr(self.context, "episodic_memory", None)
-        if _epi is None or not hasattr(_epi, "search_recoveries"):
-            return ""
-        try:
-            _recs = await asyncio.to_thread(
-                _epi.search_recoveries, error_context, 3,
-                getattr(self.context, "memory_system", None))
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"recovery episodes skipped: {e}")
-            return ""
-        if not _recs:
-            return ""
-        from .prompts import SYSTEM_3_EPISODIC_CONTEXT
-        _lines = [
-            f"- [{_r.get('recovery_evidence', '?')}] "
-            f"{str(_r.get('trigger') or '')[:120]} → "
-            f"{str(_r.get('outcome') or '')[:160]}"
-            for _r in _recs
-        ]
-        pretty_log("Recovery Plan", f"{len(_recs)} past recovery episode(s) inform the alternatives",
-                   icon=Icons.MEM_READ)
-        return SYSTEM_3_EPISODIC_CONTEXT.format(recovery_episodes="\n".join(_lines))

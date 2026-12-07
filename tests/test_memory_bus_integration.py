@@ -187,7 +187,7 @@ async def test_tool_update_profile_routes_through_bus():
     assert event_type == "update_profile"
     assert fact_data["profile_update"] == {
         "category": "preferences",
-        "key": "favorite language",
+        "key": "favorite_language",      # §4WM: keys are normalised
         "value": "Python",
     }
     # §4KZ: the profile only — its graph/vector mirrors are synced after

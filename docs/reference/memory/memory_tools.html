@@ -870,5 +870,41 @@
 </ul>
 <p>Pins: <code>tests/test_kb_review_2026_10.py</code>.</p>
 
+<h2 id="4wl">§4WL (2026-12-06): update_profile answers "already stored" before the outside-content wall</h2>
+<p>Live: after a <code>recall</code> (outside content) the model saved the owner's stored address again under its own key. The wall refused, and a correctly answered turn was logged as failed. Nothing would have been written, so there was nothing to refuse.</p>
+<ul>
+  <li>Before <code>refuse_unless_user_said</code>: if the field's single stored value equals the value (after the same date rewrite the store applies), the answer is <code>NOOP: Profile already has &hellip;</code>.</li>
+  <li>If the field holds nothing and another home-address field holds exactly this value: <code>NOOP: Profile already has this address, under root.address &hellip; was not added as a second field</code>.</li>
+  <li>Exact values only. A prefix, another case, a different value, a delete: all go on to the wall as before.</li>
+  <li>An item a list field already holds: without outside content it goes to the store as before (its date is renewed); where the wall would refuse it, the answer is <code>NOOP</code> instead.</li>
+</ul>
+<p>Pins: <code>tests/test_4wl_home_area.py</code>.</p>
+
+<h2 id="4wm">§4WM (2026-12-06): recall reads like hydration, and says what it is</h2>
+<p>From a review that ran <code>recall</code>, <code>expand</code> and the hydration block over a fictional store. The rules live in <code>memory/recall_rules.py</code> (one <code>OwnerIndex</code> per call: the profile's fields, which are hidden, the owner's names).</p>
+<ul>
+  <li><strong>Opening a hidden field by name.</strong> One whole-query rule: the query names the owner (an owner word, the owner's stored first name, or file / stored / saved / profile) and, with those and filler words removed, only address-kind words remain. "user home address", "Elena's address on file", "where does the user live?" open the address; "the office address" and "where should the courier deliver?" do not. Before, one query form in nine worked. The first-person path ("what's my address?") is unchanged. A hidden description needs a describing word ("what does Markos look like?").</li>
+  <li><strong>Every output path shows a hidden value the same way:</strong> only when the query asked for it, and with the web-search marker. That covers recall rows, fact-history lines (history read exactly as hydration reads it), past-conversation lines, graph chains (judged by their last hop) and <code>expand</code>. <code>expand</code> shows a hidden value only when a <code>recall</code> in the same request opened it. Values the field held before (replaced or removed) are hidden too. A value under 6 characters is matched as a whole word.</li>
+  <li><strong>No stale line reads as current.</strong> A history line "<code>field = value — since …</code>" for a value the profile no longer holds becomes "<code>earlier "…" (removed or replaced)</code>". A "removed" line for a value added back says so. Values are compared the way the ledger stores them (spacing collapsed, first 300 characters). <code>recall_rules.history_current_only</code> is shared with hydration.</li>
+  <li><strong>"Not stored" is said only when nothing else is shown.</strong> No absence text beside a row. "closest match" is claimed only among rows inside the band, and not when the top row shares only the owner's name with the question. The margin a top row needs over the next to be called "clear of the next" is <code>GHOST_RECALL_CLEAR_MARGIN</code> (default 0.05).</li>
+  <li><strong>Failures are named.</strong> A failed tier adds a NOTE and a WARNING; a total vector failure logs a WARNING. With an unreadable profile, rows that could hold a street are withheld (with a count), and an on-request rule that raises treats the field as hidden.</li>
+  <li><strong>Labels.</strong> Past-conversation, fact-history and name-matched profile lines carry markers saying what they are; the profile header no longer claims every row below it is a stored fact.</li>
+  <li><strong>Egress.</strong> The owner's health values are protected word by word (5+ letters, a common-word list out). Graph health facts are read by predicate family (<code>egress.is_health_predicate</code>: SUFFERS_FROM, HAS_CONDITION(S), HAS_ALLERG*, HAS_DIAGNOS*, HAS_MEDICAL_*, HAS_HEALTH_*, TAKES_MEDICATION / SUPPLEMENT / …, PRESCRIBED…), never a bare <code>TAKES_*</code> (TAKES_PART_IN is not health). Review r2: the explicit set of r1 had dropped ten predicates the old pattern covered.</li>
+  <li><strong>The write wall</strong> after a recall-only request no longer has a recall exemption: a request that only recalled cannot write new values to the profile.</li>
+</ul>
+<p><strong>Known limits.</strong> The first-person path still maps some words to the address ("what do I do for a living?"). Synonym questions ("what do I drive?") may get the absence text. A paraphrased description in a note is not hidden. Ranking can still put an unrelated owner row first ("what is my cat's name?" shows the dog). A graph-only edge left after a list item was removed is still served.</p>
+<p>Pins: <code>tests/test_4wm_recall.py</code>.</p>
+
+<h2 id="4wn">§4WN (2026-12-07): the recall pool, and the owner-fact ranking that was rolled back</h2>
+<p><strong>Kept.</strong></p>
+<ul>
+  <li><strong>Pool.</strong> Recall reads 30 candidates, applies its filters, then shows every profile row named for the owner plus the 10 closest of the searched rows, with superseded rows last. Before this, ten were fetched across all types and thinned afterwards, so a note ranked 11th never appeared. A row outside the shown set never hides its graph edge.</li>
+  <li><strong>Headings.</strong> Notes and past requests printed after a graph section get their own heading, so they are not read as graph facts.</li>
+</ul>
+<p><strong>Rolled back.</strong> Thirteen review rounds tried to change which owner facts <code>GraphMemory.owner_facts_matching</code> returns and in what order: owner-question vocabularies, category tokens, plural and inflection matching of profile rows, family and health gates, a tail section for queries that are not about the owner, ordering by the asked relatives, task demotion, and "names one of the owner's people". Every round from 2 to 13 found a case where the new rules lost or demoted an answer the original showed: relatives stored under a full name, several relatives in one question, and possessives the graph lookup cannot seed. The function and recall's owner-fact lookup are back to the §4WM code, unchanged.</p>
+<p><strong>Kept on measurement (§4WP, 2026-12-07).</strong> A general question can print an unrelated owner fact first when a query word shares a 5-letter prefix with a fact's name ("relational database normalization" → the family's names, "postgres instance" → an installed device). This comes from §4WM's prefix rule, and it stays: <code>scripts/recall_scorecard.py</code> (186 checks — every question the §4WN and §4WP reviewers raised, with its expected answer; fictional data) scored two replacements. Plain inflections plus category words fixed every unrelated general query but lost 34 owner answers (subscriptions, insurance, education, surgeries, employer, residence…); the prefix rule on owner questions only lost 10 (recall queries written as statements: "user preferences", "my allergies"). On the live log, 12 of 77 real recalls got facts from the prefix rule: 4 useful ("preferences" → the stated preference), 8 one unrelated line.</p>
+<p><strong>Any future change to the rule</strong> must keep every check that passes today: <code>tests/test_4wp_recall_scorecard.py</code> pins the results both ways (135 pass, 51 known failures, B1's general queries among them).</p>
+<p>Pins: <code>tests/test_4wn_ranking.py</code>, <code>tests/test_4wp_recall_scorecard.py</code>.</p>
+
 </body>
 </html>

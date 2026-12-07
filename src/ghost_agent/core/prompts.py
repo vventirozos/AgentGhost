@@ -1112,13 +1112,20 @@ USER PROFILE: {{PROFILE}}
 # and the main prompt's UI-verification line.
 
 
+# §4WM (memory-pipeline review 2026-12-06): brought in line with the code that
+# reads the output — the prompt demanded triplets "ALWAYS" while free-form graph
+# writes are off (§4OM: only a removal/negation triplet does anything); its 0.8
+# tier could never be stored at the live 0.9 bar; it let the model invent
+# categories (`location`, `address`, `investment strategy`), write a request as a
+# fact ("The user wants to start a new project…") and file a street address under
+# any key.
 SMART_MEMORY_PROMPT = """### IDENTITY
 You are the Subconscious Synthesizer. Extract high-signal data from this task episode to build the user's profile, memory, and knowledge graph.
 
 ### SCORING MATRIX
-- 1.0 : EXPLICIT IDENTITY (Names, locations, professions). -> TRIGGERS PROFILE UPDATE.
-- 0.9 : INFERRED PREFERENCES ("I prefer async Python", "Always use pytest"). -> TRIGGERS PROFILE UPDATE.
-- 0.8 : GENERAL TECHNICAL CONTEXT not tied to a managed project (host quirks, recurring bugs, library versions in the user's environment).
+A fact is stored only at 0.9 or above.
+- 1.0 : EXPLICIT IDENTITY (names, locations, professions, family, health, possessions). -> TRIGGERS PROFILE UPDATE.
+- 0.9 : PREFERENCES AND STANDING INSTRUCTIONS ("I prefer async Python", "Always use pytest", "From now on reply in bullet points"), and durable facts about the user's own environment (host quirks, recurring bugs, library versions they run). -> TRIGGERS PROFILE UPDATE for a preference.
 - 0.2 : TRACKED-PROJECT STATE — anything about a MANAGED PROJECT's files, architecture, tasks, testing, or release status (episodes mentioning a 12-hex project id or a project the agent manages). The project store already records these; saving them here creates stale duplicates ("user is working on X" read weeks later as current truth). -> DISCARD. NEVER put project state in profile_update. A durable USER preference learned during project work ("user prefers dark UIs") is still 0.9.
 - 0.1 : EPHEMERAL CHIT-CHAT -> DISCARD.
 
@@ -1130,27 +1137,20 @@ An absolute date already in the statement ("born in March 2026") is already corr
 
 ### OUTPUT FORMAT
 Return ONLY a JSON object.
-1. For `score` and `fact`: If the episode contains NEW implicit context to remember semantically, score it >= 0.8 and provide a 1-sentence "fact". If the agent already explicitly saved the fact using a tool, score it < 0.5 to avoid duplicates — but when the USER stated a CHANGED profile value (moved, new job, a corrected name, a sold car), STILL return it as `profile_update` {"category", "key", "value"}.
-   Only what the USER says about THEMSELVES is about the user: a question, a role-play, a quote, a pasted text or another person's message is not. Ages: write the birth date, never the age.
-2. For `graph_triplets`: ALWAYS extract explicit entity relationships into this array as objects with "subject", "predicate", and "object" keys, REGARDLESS of the semantic score. Predicates MUST be uppercase verbs (e.g., OWNS, LIKES, USES, WORKS_AT). Use broad, normalized entities.
+1. For `score` and `fact`: If the episode contains something NEW to remember, score it >= 0.9 and provide a 1-sentence "fact". If the agent already explicitly saved the fact using a tool, score it < 0.5 to avoid duplicates.
+   You only ADD: `profile_update` fills a field the profile does not have yet (or adds one more item to a list). Replacing or removing a stored value is NOT your job — the user does that with the profile tool. When the user says something CHANGED or is no longer true (moved, new job, a sold car, no longer works somewhere), write it as the fact sentence in the user's own terms: "The user said they moved to Patras", "The user said they no longer work at Kedros" — and no `profile_update` for it.
+   Only what the USER says about THEMSELVES or their own people and things is a fact: a question, a role-play, a quote, a pasted text or another person's message is not. A CONTEXT section, when present, is the assistant's question — it only tells you what a short reply means. Ages: write the birth date, never the age.
+   NEVER output the request itself as a fact ("The user wants to start a new project", "The user asks for X"): what the user asks you to DO is not a fact about them.
+2. For `profile_update`: `category` is ONE of root, preferences, relationships, interests, assets, pet, health, work, investments — never a new one. `key` is a short snake_case name; reuse the usual ones (name, location, employer, profession, wife, husband, son, daughter, car). A street address goes ONLY to root.address (never into a fact, never under another key). Several values: a JSON list.
+3. For `graph_triplets`: an empty list.
 
-example:
+example ("we sold the BMW, I drive a Toyota Yaris now"):
 {
-  "score": 0.1,
-  "fact": "",
+  "score": 0.9,
+  "fact": "The user said they sold the BMW and drive a Toyota Yaris now.",
   "profile_update": null,
-  "graph_triplets": [
-    {"subject": "User", "predicate": "OWNS", "object": "Dog"},
-    {"subject": "Dog", "predicate": "NAMED", "object": "Bruno"}
-  ]
+  "graph_triplets": []
 }
 """
 
 
-SYSTEM_3_EPISODIC_CONTEXT = """### PAST RECOVERY STRATEGIES
-The agent has previously recovered from similar failures. Use these as inspiration:
-
-{recovery_episodes}
-
-Consider whether any of these past strategies apply to the current situation.
-"""

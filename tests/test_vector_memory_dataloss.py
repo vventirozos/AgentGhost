@@ -1,12 +1,12 @@
-"""Regression tests for two vector-memory data-loss defects.
+"""Regression tests for a vector-memory data-loss defect.
 
-1. ``smart_update`` template over-match — a close neighbour that merely
-   shares a surface template ("User's favorite <X> is <Y>") but is a
-   DIFFERENT fact must NOT be deleted; a genuine restatement of the SAME
-   fact must still collapse into one entry.
-2. ``correct_fragment`` id-collision loss — the replacement must persist
-   even when its text hashes to an id already occupied in the collection
-   (Chroma's ``add`` silently no-ops on an existing id).
+``correct_fragment`` id-collision loss — the replacement must persist even
+when its text hashes to an id already occupied in the collection (Chroma's
+``add`` silently no-ops on an existing id).
+
+§4WN (A4): the ``smart_update`` / ``_subject_key`` tests that stood here went
+with the code — `smart_update` had no production caller and replaced owner
+text by embedding distance (delete-then-add), which is no longer done.
 """
 
 import hashlib
@@ -15,89 +15,7 @@ import threading
 import pytest
 from unittest.mock import MagicMock
 
-from ghost_agent.memory.vector import VectorMemory, _subject_key
-
-
-# ---------------------------------------------------------------------------
-# _subject_key — the pure guard helper
-# ---------------------------------------------------------------------------
-
-def test_subject_key_normalises_template_subject():
-    # Same attribute, different phrasing / possessive → same key.
-    assert _subject_key("User's favorite color is blue") == "favorite color"
-    assert _subject_key("My favorite color is actually blue") == "favorite color"
-    # Different attribute → different key (this is the erasure the guard stops).
-    assert _subject_key("User's favorite food is blue cheese") == "favorite food"
-    assert (_subject_key("User's favorite color is blue")
-            != _subject_key("User's favorite food is blue cheese"))
-
-
-def test_subject_key_none_without_copula():
-    # No "is/are/was/were" → no extractable key; caller falls back to distance.
-    assert _subject_key("paraphrase two") is None
-    assert _subject_key("") is None
-    assert _subject_key(None) is None
-
-
-# ---------------------------------------------------------------------------
-# smart_update — template over-match guard
-# ---------------------------------------------------------------------------
-
-@pytest.fixture
-def mock_vm():
-    """A VectorMemory with a mocked collection + add (init bypassed)."""
-    with pytest.MonkeyPatch.context() as m:
-        m.setattr(
-            "ghost_agent.memory.vector.VectorMemory.__init__",
-            lambda self, a, b, c=None: None,
-        )
-        vm = VectorMemory(MagicMock(), "http://localhost:11434")
-        vm.collection = MagicMock()
-        vm.add = MagicMock()
-        vm._lock = threading.RLock()
-        return vm
-
-
-def test_smart_update_keeps_distinct_same_template_fact(mock_vm):
-    """"favorite food is blue cheese" must NOT erase "favorite color is blue"
-    even though they embed under the 0.50 dedup threshold."""
-    mock_vm.collection.query.return_value = {
-        "ids": [["color_fact_id"]],
-        "distances": [[0.30]],  # well under threshold — old code would delete
-        "documents": [["User's favorite color is blue"]],
-        "metadatas": [[{"type": "auto"}]],
-    }
-    mock_vm.smart_update("User's favorite food is blue cheese")
-    # The distinct fact survives; only the new fact is added.
-    mock_vm.collection.delete.assert_not_called()
-    mock_vm.add.assert_called_once()
-
-
-def test_smart_update_still_replaces_genuine_restatement(mock_vm):
-    """A true restatement of the SAME fact (same subject key) still collapses
-    into a single canonical entry — the intended dedup behaviour is intact."""
-    mock_vm.collection.query.return_value = {
-        "ids": [["color_fact_id"]],
-        "distances": [[0.20]],
-        "documents": [["User's favorite color is blue"]],
-        "metadatas": [[{"type": "auto"}]],
-    }
-    mock_vm.smart_update("User's favorite color is actually blue")
-    mock_vm.collection.delete.assert_called_once_with(ids=["color_fact_id"])
-    mock_vm.add.assert_called_once()
-
-
-def test_smart_update_paraphrase_without_template_still_dedups(mock_vm):
-    """No copula on either side → no key to compare → distance-only decision,
-    preserving dedup for genuine paraphrases that don't fit the template."""
-    mock_vm.collection.query.return_value = {
-        "ids": [["para_id"]],
-        "distances": [[0.15]],
-        "documents": [["paraphrase one"]],
-        "metadatas": [[{"type": "auto"}]],
-    }
-    mock_vm.smart_update("paraphrase two")
-    mock_vm.collection.delete.assert_called_once_with(ids=["para_id"])
+from ghost_agent.memory.vector import VectorMemory
 
 
 # ---------------------------------------------------------------------------

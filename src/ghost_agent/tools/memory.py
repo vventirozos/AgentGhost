@@ -598,6 +598,7 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
     if not text:
         return "SYSTEM ERROR: The 'text' parameter is MANDATORY. You must specify it."
     from ..utils.provenance import refuse_unless_user_said      # §4MB
+    # §4WM r1 (F9): no exemption after a recall — it let a recall-only request rewrite fields
     _ref = refuse_unless_user_said("the memory", text)
     if _ref is not None:
         return _ref
@@ -608,6 +609,13 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
     # chunks, whose "4 months old" belongs to the document's own timeline,
     # not to the ingest date, and must not be rewritten.
     text = _anchor_temporal(text)
+    # §4WM (review F20): the store refuses text under 5 characters
+    # (`VectorMemory.ADD_TOO_SHORT`) and returns that as a value, not an
+    # exception — `remember("ok")` answered "Memory stored: 'ok'" for a row
+    # that was never written. Said here, before either path.
+    if len(str(text).strip()) < 5:
+        return ("Error: nothing was stored — the text is too short to be a memory (under 5 characters). "
+                "Pass the whole fact as a sentence.")
     pretty_log("Memory Store", text, icon=Icons.MEM_SAVE)
 
     # --- DEDUP: check whether the same text has already been embedded.
@@ -705,7 +713,11 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
     if not memory_system: return "Error: Memory system not active."
     try:
         meta = {"timestamp": get_utc_timestamp(), "type": "manual"}
-        await asyncio.to_thread(memory_system.add, text, meta)
+        _added = await asyncio.to_thread(memory_system.add, text, meta)
+        # §4WM (F20): the store's own refusal is an error here, not "stored"
+        if isinstance(_added, str) and (_added == getattr(memory_system, "ADD_TOO_SHORT", "\0")
+                                        or _added.startswith("refused")):
+            return f"Error: nothing was stored — the memory store answered '{_added}'."
 
         from ..memory.graph import freeform_writes_enabled as _gfw
         if graph_memory and llm_client and _gfw():                                # §4OM: off by default
@@ -2003,6 +2015,9 @@ RECALL_KEEP_D = float(os.environ.get("GHOST_RECALL_KEEP_D", "0.45") or 0.45)
 #: chosen by the field the question names and shown as the owner's facts.
 _RECALL_OWNER_FACT_MAX = 6
 _RECALL_OWNER_ROWS_SCAN = 60
+#: §4WN (B6): rows fetched for recall, and the most shown once filtered
+_RECALL_POOL = 30
+_RECALL_SHOWN_MAX = 10
 _OWNER_ROW_RE = re.compile(r"^User (.+?) is ", re.IGNORECASE)
 _OWNER_ROW_STOP = frozenset({"what", "whats", "who", "where", "when", "which", "how", "the", "user", "are",
                              "was", "were", "have", "has", "did", "does", "tell", "remind", "you", "your",
@@ -2014,7 +2029,16 @@ def _owner_rows_named(rows, query: str) -> list:
     the field name or a kind word that covers it ("work" → company, role;
     "σκύλος" → dog). Most-matched first, then closest."""
     from ..memory.graph import GraphMemory, _fold
+    from ..memory import recall_rules as _rr
     words = {w for w in re.findall(r"\w+", _fold(query)) if len(w) >= 3} - _OWNER_ROW_STOP
+    # §4WM (review C7): "what is my email address?" named the LOCATION row
+    # through the bare word "address" (→ location), and "what's my mother's
+    # name?" every `*_name` row through "name". An address of another kind
+    # is not the word; and a row answers only if its field name carries the
+    # question's qualifier nouns (mother, email, dog…).
+    if words & {"address", "addresses"} and not _rr.words_without_other_address(query) & {"address", "addresses"}:
+        words -= {"address", "addresses"}
+    asked = _rr.asked_qualifiers(query)
     implied = set(words)
     for w in words:
         implied |= GraphMemory._CATEGORY_WORDS.get(w, set())
@@ -2027,7 +2051,7 @@ def _owner_rows_named(rows, query: str) -> list:
             continue
         toks = set(re.split(r"[_\s-]+", _fold(m.group(1))))
         hit = len(toks & implied)
-        if hit:
+        if hit and all(_rr.covers(toks, w) for w in asked):
             picked.append((-hit, float(r.get("score", 1.0) or 1.0), r))
     picked.sort(key=lambda t: (t[0], t[1]))
     return [r for _, _, r in picked]
@@ -2065,11 +2089,20 @@ def _on_demand_lines(profile_memory, query: str) -> list:
     them", and recall never read the profile — it reached the address only
     through a stale mirror row the §4MI rule removes."""
     from ..memory.graph import GraphMemory, _fold
-    try:
-        data = profile_memory.load() or {}
-    except Exception:  # noqa: BLE001
-        return []
+    # §4WM (review C8): an unreadable profile returned [] here — the section
+    # vanished with no log line and no word to the model, which then answered
+    # "no address on file". The read error goes to the caller, which logs it
+    # and says so in the result.
+    data = profile_memory.load() or {}
+    if getattr(profile_memory, "_degraded", False) is True:
+        raise RuntimeError("the profile file could not be read")
+    # §4WM (review C7): "what is my email address?" printed the HOME address
+    # three times — the bare word "address" named it. An "address" of another
+    # kind (email, IP, "of the museum") is not a word of the question here.
+    from ..memory.recall_rules import words_without_other_address as _wwoa, has_describing_word as _has_describing_word
     words = {w for w in re.findall(r"\w+", _fold(query)) if len(w) >= 3}
+    if words & {"address", "addresses"} and not _wwoa(query) & {"address", "addresses"}:
+        words -= {"address", "addresses"}
     implied = set(words)
     for w in words:
         implied |= GraphMemory._CATEGORY_WORDS.get(w, set())
@@ -2097,7 +2130,13 @@ def _on_demand_lines(profile_memory, query: str) -> list:
             # wife"); the bare "description" word alone is not enough
             _named = (toks - {"description"}) & implied
             if str(k).endswith("description"):
-                if not (_named or (cat == "root" and _OWN_LOOKS_RE.search(str(query)))):
+                # §4WM r1 (F10): the person alone no longer opens it — a
+                # describing word must be in the query too. What failed: "what
+                # is my husband's name?", "when is my husband's birthday?" and
+                # "how do I address my husband's concerns" printed the
+                # husband's hidden description.
+                if not ((_named and _has_describing_word(query))
+                        or (cat == "root" and _OWN_LOOKS_RE.search(str(query)))):
                     continue
             elif not toks & implied:
                 continue
@@ -2200,16 +2239,170 @@ def _graph_edges_on_topic(query: str, edges):
     terms = _graph_query_terms(query)
     if not terms:
         return list(edges or [])
+    # §4WM (review C10): the match was a SUBSTRING of the whole edge line, so
+    # a word inside another word matched — a general product question got the
+    # owner's `HAS_CONDITION` edge. A WHOLE word of the edge now (predicates
+    # split at "_"), in a plain inflection of it ("request" ~ "REQUESTED",
+    # the one match the §4HB corpus note above names).
+    import re as _re
+    from ..memory.graph import GraphMemory as _GM
     kept = []
     for e in edges or []:
-        folded = _graph_fold(str(e))
-        if any(t in folded for t in terms):
+        toks = set(_re.findall(r"[^\W_]+", _graph_fold(str(e))))
+        if any(t in toks or any(_GM._word_names_predicate_token(t, k) for k in toks) for t in terms):
             kept.append(e)
     return kept
 
 
+#: §4WM (review C5): the margin by which the closest stored fact or note must
+#: lead the next one to be called "closest match". The bands above stay the
+#: keep/drop rule; they are no longer shown as confidence — on 30 paraphrased
+#: questions a HIGH label was right 27 times in 92 (wrong neighbours sat as
+#: close as 0.03), while RANK was right (the answer was in the top 5 every
+#: time, first 23 of 30). CHOSEN, not fitted: 0.05 is a little over half a
+#: band (bands are 0.08 wide) and about a third of the gap between the median
+#: right row (0.19) and the median wrong one (0.33); the review kept no
+#: per-question margins to fit it on. Re-measure before trusting it further.
+RECALL_CLEAR_MARGIN = float(os.environ.get("GHOST_RECALL_CLEAR_MARGIN", "0.05") or 0.05)
+
+
+def _dist3(d) -> str:
+    """A distance CUT to three decimals, never rounded up — §4WM (review
+    C14): at two decimals "HIGH (distance 0.28)" and "MEDIUM (distance
+    0.28)" both printed; a cut number cannot cross a band edge its row did
+    not cross."""
+    import math
+    try:
+        return f"{math.floor(max(0.0, float(d)) * 1000 + 1e-9) / 1000:.3f}"     # an exact match computes as -1e-7
+    except (TypeError, ValueError):
+        return "?"
+
+
+def _row_date(meta) -> str:
+    m = re.match(r"\d{4}-\d{2}-\d{2}", str((meta or {}).get("timestamp") or ""))
+    return m.group(0) if m else ""
+
+
+def _recall_row_kind(m_type) -> str:
+    """The row type in the operator's words (the `Memory Match` log line)."""
+    t = str(m_type or "auto")
+    return ("profile fact" if t == "identity" else "past request" if t == "episode"
+            else "document" if t.startswith("document") else f"memory note ({t})")
+
+
+def _recall_source_line(m_type, meta, superseded: bool = False) -> str:
+    """§4WM (review C6/C11): every row said "SOURCE: Unknown" and carried no
+    date — a past REQUEST read as a memory, and two notes that disagreed
+    could not be told apart by age. The line keeps its `SOURCE:` grammar (the
+    claim binder cuts rows on it) and now says what the row IS and when."""
+    t, d = str(m_type or "auto"), _row_date(meta)
+    src = " ".join(str((meta or {}).get("source") or "").split())[:80]
+    if t == "identity":
+        s = f"PROFILE FACT ({'as of ' + d if d else 'undated'})"
+    elif t == "episode":
+        s = f"PAST REQUEST ({d or 'undated'}) — this is what the owner ASKED then, not a fact"
+    elif t.startswith("document"):
+        s = f"DOCUMENT {src or 'unnamed'}"
+    else:
+        s = f"MEMORY NOTE ({'saved ' + d if d else 'undated'})"
+        if src and src.lower() not in ("unknown", t.lower()):
+            s += f" · {src}"
+    if superseded:
+        s += " — OLDER — the profile holds a newer value"
+    return "SOURCE: " + s
+
+
+def _recall_tier_failed(notes: list, tier: str, exc) -> None:
+    """§4WM (review C8): a failed tier was a DEBUG line and an empty section
+    — to the model "nothing stored". WARNING for the operator, one line for
+    the model."""
+    pretty_log("Memory Recall", f"{tier} lookup FAILED: {type(exc).__name__}: {str(exc)[:200]}",
+               icon=Icons.MEM_READ, level="WARNING")
+    line = f"NOTE: the {tier} lookup failed this time; this is not evidence that nothing is stored."
+    if line not in notes:
+        notes.append(line)
+
+
+def _meta_flag(value) -> bool:
+    return value not in (None, "", 0, False) and str(value).strip().lower() not in ("0", "false", "no", "none")
+
+
+#: §4WM r1 (F4): what `recall` opened in a request — (hidden field idents, the
+#: address) — so an `expand` in the SAME request shows a hidden value exactly as
+#: recall did (marked) and hides it otherwise. Keyed by request id; bounded.
+_RECALL_OPENED: dict = {}
+_RECALL_OPENED_MAX = 64
+
+
+def _current_rid() -> str:
+    try:
+        from ..utils.logging import request_id_context
+        return str(request_id_context.get() or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _remember_recall_opened(opened, addr_open: bool) -> None:
+    rid = _current_rid()
+    if not rid or rid == "SYSTEM" or (not opened and not addr_open):     # no request: nothing carries over
+        return
+    prev_open, prev_addr = _RECALL_OPENED.pop(rid, (frozenset(), False))
+    _RECALL_OPENED[rid] = (frozenset(prev_open) | frozenset(opened or ()), bool(prev_addr or addr_open))
+    while len(_RECALL_OPENED) > _RECALL_OPENED_MAX:
+        _RECALL_OPENED.pop(next(iter(_RECALL_OPENED)))
+
+
+def _recall_history_lines(fact_ledger, profile_memory, idx, profile_failed: bool, query: str, n: int,
+                          opened=(), addr_open: bool = False) -> list:
+    """§4WM r1 (F3): the fact-history lines recall shows, read the way
+    hydration reads them (`MemoryBus._fetch_history`): on-request fields left
+    out unless this query opened them, the address scrubbed unless it was
+    asked for. What failed: recall called `lines_for_question` bare — "what is
+    my email address?" returned `root.address = Kaledonias 83… — since …`.
+
+    And a line that reads as CURRENT ("<field> = <value> — since …") for a
+    value the profile no longer holds in that field is rewritten as an earlier
+    value: after a preference was deleted, "what are my preferences?" showed
+    both "removed" and "= three bullet points — since …".
+
+    Without a readable profile (it exists and failed) no line is shown: the
+    hidden fields cannot be told. Runs in a worker thread."""
+    if profile_memory is None:
+        return list(fact_ledger.lines_for_question(query, n) or [])
+    if profile_failed or idx is None:
+        return []
+    addr_idents = {f.ident.lower() for f in idx.fields if f.kind == "address"}
+    opened_l = {str(o).lower() for o in opened or ()}
+
+    def _open(c, k) -> bool:
+        i = f"{c}.{k}".lower()
+        return i in opened_l or (addr_open and i in addr_idents)
+    try:
+        excl = {str(x).lower() for x in (profile_memory.on_demand_fields() or ())}
+        excl_closed = {x for x in excl if x not in opened_l and not (addr_open and x in addr_idents)}
+
+        def _exclude(c, k, v):
+            return bool(profile_memory.is_on_demand(c, k, excl, value=v)) and not _open(c, k)
+        scrub = None
+        if not addr_open:
+            pats, repl = profile_memory.egress_scrubber()
+            if pats:
+                from ..memory.egress import scrub_text as _scrub
+                scrub = lambda ln, _p=pats, _r=repl: _scrub(ln, _p, _r)   # noqa: E731
+    except Exception as e:  # noqa: BLE001 — fail CLOSED, as hydration does
+        pretty_log("Memory Recall", f"fact-history: profile rules unavailable, no lines ({type(e).__name__})",
+                   icon=Icons.MEM_READ, level="WARNING")
+        return []
+    # r3: the current-value check reads the lines BEFORE the scrub — a held bio
+    # quoting the street read, scrubbed, as "earlier … removed"
+    got = [str(x) for x in (fact_ledger.lines_for_question(query, n, excl_closed, None, _exclude) or [])]
+    from ..memory.recall_rules import history_current_only
+    out = history_current_only(got, idx)
+    return [(scrub(ln) or ln) for ln in out] if callable(scrub) else out
+
+
 async def tool_recall(query: str = None, memory_system=None, graph_memory=None, session_store=None,
-                      fact_ledger=None, profile_memory=None, **kwargs):
+                      fact_ledger=None, profile_memory=None, episodic_memory=None, **kwargs):
     _blocked = _member_block()
     if _blocked is not None:
         return _blocked
@@ -2231,19 +2424,28 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         # out-ranked the owner's own rows ("what is my dog called" = 10 manual
         # chunks) and reached the model raw; documents are knowledge_base's.
         # Retrieval stats are bumped only for the rows shown.
-        results = await asyncio.to_thread(memory_system.search_advanced, query, limit=10,
+        # §4WN (B6): a POOL of rows, filtered below, then cut to the shown count —
+        # ten fetched across all types and then thinned by the past-request
+        # topic filter never showed a note ranked 11th or lower
+        results = await asyncio.to_thread(memory_system.search_advanced, query, limit=_RECALL_POOL,
                                           where={"type": {"$nin": _types_out}}, record_retrievals=False)
     except asyncio.CancelledError:
         raise  # a cancelled turn must propagate, not read as "recall failed"
-    except Exception:
+    except Exception as e:  # noqa: BLE001
+        # §4WM r1 (F19): the one tier failure that logged nothing
+        pretty_log("Memory Recall", f"vector lookup FAILED: {type(e).__name__}: {str(e)[:200]}",
+                   icon=Icons.MEM_READ, level="WARNING")
         return "Error: Memory retrieval failed."
 
     valid_chunks = []
+    valid_rows = []            # §4WM: kept as rows; labelled and rendered once the whole set is known
     owner_fact_chunks = []
+    owner_pairs = set()        # §4WM: (field name, value) of every profile fact printed
     shown_ids = []
-    best_relevance = None
+    _notes: list = []          # §4WM (C8): one line per tier that FAILED
     from ..core.bus import MemoryBus as _MB0
     from ..memory.request_text import mostly_non_latin as _mostly_non_latin
+    from ..memory import recall_rules as _rr
     # r5: NOT widened to "user"/"owner" — the commonest noun of this owner's
     # postgres/linux questions ("postgres user home directory" printed the
     # street address); a third-person query keeps the pre-review behaviour
@@ -2252,6 +2454,81 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     # to any other (an unrelated Greek request at 0.15 graded HIGH), so a
     # non-Latin question's distances grade nothing
     _ungradable = _mostly_non_latin(str(query))
+    # §4WM: what the profile holds NOW — the authority the mirrors (identity
+    # rows, `user HAS_…` edges) and every loose row are checked against.
+    _idx = None
+    _profile_failed = False    # §4WM r1 (F6): the profile exists and could not be read
+    if profile_memory is not None:
+        try:
+            _idx = await asyncio.to_thread(_rr.owner_index, profile_memory)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            _profile_failed = True
+            _recall_tier_failed(_notes, "profile", e)
+    # §4WM r1 (F6): a hidden rule that RAISED is not "nothing is hidden" — the
+    # index treats the field as hidden; the operator and the model are told
+    if _idx is not None and getattr(_idx, "rule_failures", None):
+        pretty_log("Memory Recall", "on-request rule FAILED: " + "; ".join(_idx.rule_failures[:2])
+                   + " — those fields are treated as hidden", icon=Icons.MEM_READ, level="WARNING")
+        _notes.append("NOTE: the profile's on-request rule failed this time; the fields it could not judge are "
+                      "treated as on-request and are not shown.")
+    _owner_names = set(getattr(_idx, "owner_names", None) or ())
+    _held_back = [0]           # §4WM r1 (F6): rows kept back because the profile could not be read
+    _past_cut = [False]        # §4WN r15: a searched row past the shown count is not "held back"
+    _first_person = _rr.first_person_in(str(query))
+    # a query ABOUT the owner: the first-person question (as before), or the
+    # model's third-person form — it OPENS with user/owner or has "user's".
+    # r5 above stands: a "user" further in ("postgres user home directory") is not one.
+    _owner_q = _about_owner or _rr.third_person_owner_query(str(query))
+    # §4WM (C1): the on-request fields FIRST — the rows below need to know
+    # which hidden values were asked for. The first-person path is unchanged;
+    # beside it, a query that NAMES a hidden field gets it whatever its
+    # grammar ("user home address", "address on file", "where does the user
+    # live"): 8 of 9 such forms returned nothing, and the profile's own note
+    # tells the model to `recall` them.
+    _od: list = []
+    if profile_memory is not None:
+        try:
+            if _about_owner:
+                _od = list(await asyncio.to_thread(_on_demand_lines, profile_memory, str(query)) or [])
+            if _idx is not None:
+                for _f in _idx.hidden_named(str(query)):
+                    if not any(x.startswith(f"- {_f.ident}:") for x in _od):
+                        _od.append(f"- {_f.ident}: " + _neutralise_recall_text("; ".join(_f.hidden_values)[:400]))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            _recall_tier_failed(_notes, "on-request profile", e)
+    _opened = {ln[2:].split(":", 1)[0] for ln in _od}
+    _addr_open = _rr.address_named(str(query), _owner_names) or (
+        _idx is not None and any(f.kind == "address" and f.ident in _opened for f in _idx.fields))
+    _remember_recall_opened(_opened, _addr_open)
+
+    def _hidden_gate(text, loose: bool = False):
+        """§4WM (C4): None = the text holds no hidden value; True = one that
+        this query asked for; False = one it did not (the row is skipped).
+        Two `auto` rows held the full street address in plain text and came
+        back for "home" and "where I live" with no marker.
+
+        ``loose``: an episode, a note or a past-conversation line. §4WM r1
+        (F6): with a profile that could NOT be read there is no stored value
+        to compare, and only the cue-word rule ran — "send the parcel to
+        Kaledonias 83, Kalopetres 10101 please" came back unmarked while the
+        profile file was corrupt. Now such a row that could hold a street
+        (`street_like`) is kept back, and the result says so."""
+        if _idx is not None:
+            hits = _idx.hidden_hits(text)
+        else:
+            hits = {"@address"} if _rr.street_address_cue(text) else None
+            if _profile_failed and loose and _rr.street_like(text):
+                if not _past_cut[0]:
+                    _held_back[0] += 1
+                return False
+        if not hits:
+            return None
+        return all(h in _opened or (h == "@address" and _addr_open) for h in hits)
+
     if _about_owner:
         # the closest ten are usually past requests ("where do I work" → ten
         # one-line requests at 0.38, the employer row at 0.55), and among the
@@ -2265,7 +2542,8 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            logger.debug("recall owner-fact search skipped: %s", e)
+            # §4WM (C8): was a DEBUG line — the profile-facts section vanished silently
+            _recall_tier_failed(_notes, "profile-fact", e)
             _own_rows = []
         # r3: ADDITIVE — the graded results keep every identity row they had;
         # a lexical miss of the field match must not take a fact recall showed
@@ -2275,20 +2553,41 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         _seen_txt: set = set()
         results = [r for r in _merged
                    if not (str(r.get("text")) in _seen_txt or _seen_txt.add(str(r.get("text"))))]
+    _searched_n = 0
     for res in results:
+        if not res.get("_owner_named"):
+            _searched_n += 1
+        _past_cut[0] = _searched_n > _RECALL_SHOWN_MAX     # (§4WN r15: as the original's 10-row fetch counted)
         score = res.get('score', 1.0)
-        source = res.get('metadata', {}).get('source', 'Unknown')
-        text = _neutralise_recall_text(res.get('text', ''))
-        m_type = res.get('metadata', {}).get('type', 'auto')
+        meta = res.get('metadata', {}) or {}
+        _raw = str(res.get('text', '') or '')
+        text = _neutralise_recall_text(_raw)
+        m_type = meta.get('type', 'auto')
         relevance = "UNGRADED" if _ungradable else recall_relevance(score)
-        pretty_log("Memory Match", f"[{relevance}] {score:.2f} | {source}", icon=Icons.MEM_MATCH)
+        # §4WM (D11): the row TYPE, not the `source` field no row carries ("Unknown" on every line)
+        pretty_log("Memory Match", f"[{relevance}] {_dist3(score)} | {_recall_row_kind(m_type)}", icon=Icons.MEM_MATCH)
 
+        # §4WM (C2): a field removed from the profile (or holding another
+        # value now) kept its mirror row, and recall listed it under "THE
+        # OWNER'S STORED PROFILE FACTS" — the model went on applying a
+        # preference the owner had taken back.
+        if m_type == "identity" and _idx is not None and _idx.row_is_stale(_raw):
+            continue
+        # §4WM (C4): a hidden value in a row of ANY type follows the hidden field's rule
+        _gate = _hidden_gate(_raw, loose=(m_type != "identity"))
+        if _gate is False:
+            continue
         if res.get("_owner_named") and len(owner_fact_chunks) < _RECALL_OWNER_FACT_MAX:
             if res.get("id"):
                 shown_ids.append(res["id"])
-            owner_fact_chunks.append(f"- {text}")
+            _d = _row_date(meta)
+            owner_fact_chunks.append(f"- {text}" + (f" (as of {_d})" if _d else "")
+                                     + (" — on request: never put it in a web search" if _gate else ""))
+            _pair = _rr.parse_owner_row(_raw)
+            if _pair:
+                owner_pairs.add(_pair)
             continue
-        if _ungradable and len(valid_chunks) >= 5:
+        if _ungradable and len(valid_rows) >= 5:
             continue
         # Retrieval review 2026-10-31: a past REQUEST row ("status update !",
         # "proceed", retrieval_count 325) sits at MEDIUM distance from almost
@@ -2303,66 +2602,136 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         # owner question a profile row needs at least a MEDIUM match.
         if m_type == "identity" and not _about_owner and (_ungradable or score >= RECALL_MEDIUM_D):
             continue
+        # §4WM (C9): a document-looking question ("which parameter sets the
+        # checkpoint timeout") got the owner's birth date at MEDIUM — distance
+        # was the row's only link to it. Off a query about the owner (no
+        # "my"/"I", not opening with user/owner), a profile row outside the
+        # HIGH band needs a word in common with the query.
+        if (m_type == "identity" and not _owner_q and not _first_person and score >= RECALL_HIGH_D
+                and not _episode_on_topic(str(query), _raw)):
+            continue
         if score < RECALL_KEEP_D:
-            if res.get("id"):
-                shown_ids.append(res["id"])
-            # §4FD: the relevance grade used to reach only the operator's
-            # log — the model saw "highly relevant memories" over rows
-            # scored LOW and invented a project codename from pg_stat
-            # notes. The grade now rides each chunk, and the header names
-            # the best one so an all-LOW recall reads as what it is.
-            if not _ungradable and (best_relevance is None
-                                    or _RELEVANCE_RANK[relevance] < _RELEVANCE_RANK[best_relevance]):
-                best_relevance = relevance
-            _grade = (f"RELEVANCE: UNGRADED (distance {score:.2f} means little for a non-English question)"
-                      if _ungradable else f"RELEVANCE: {relevance} (distance {score:.2f})")
-            chunk = f"SOURCE: {source}\n{_grade}\nCONTENT: {text}"
-            # Drill-down provenance: syntheses carry {"provenance": [{id,
-            # excerpt}, ...]} (their merged sources are deleted, the excerpt
-            # IS the surviving evidence); episode-derived skills carry
-            # source_refs ("ep:12,ep:15") resolvable via episodic memory.
-            meta = res.get('metadata', {}) or {}
-            prov_raw = meta.get('provenance')
-            if prov_raw:
-                try:
-                    import json as _json
-                    _prov = _json.loads(prov_raw)
-                    _ex = "; ".join(
-                        f"\"{str(p.get('excerpt', ''))[:60]}\"" for p in _prov[:3]
-                    )
-                    chunk += f"\nEVIDENCE (synthesized from {len(_prov)} fragments): {_ex}"
-                except Exception:
-                    pass
-            refs = meta.get('source_refs')
-            if refs:
-                chunk += f"\nEVIDENCE REFS: {refs}"
-            # §4HB: an EPISODE hit is the REQUEST text of a past turn — the
-            # vector store holds only that (460 chars for the turn that
-            # matters below). What that turn found lives in the episode
-            # record, reachable through `ep:<id>`, and this renderer only
-            # ever offered that route for `source_refs`. Live: a 0.20-distance
-            # hit on "Find the Revolut notification screenshot… say so
-            # explicitly if no sender is visible" was rendered as the question,
-            # and the answer (the card shows no sender field) stayed one
-            # unoffered call away through two reruns.
-            _ep_id = meta.get('episode_id')
-            if _ep_id not in (None, "") and not refs:
-                chunk += (f"\nEVIDENCE REFS: ep:{_ep_id} — this hit is a past "
-                          f"REQUEST; expand it to read what that turn found")
-            valid_chunks.append(chunk)
-    if shown_ids and hasattr(memory_system, "bump_retrievals"):
-        try:
-            await asyncio.to_thread(memory_system.bump_retrievals, shown_ids)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("recall retrieval bump skipped: %s", e)
+            valid_rows.append({"res": res, "score": float(score), "text": text, "type": str(m_type),
+                               "meta": meta, "gate": _gate, "superseded": _meta_flag(meta.get("superseded")),
+                               "named": bool(res.get("_owner_named"))})
+
+    _past_cut[0] = False       # later gates (edges, history) count as before
+
+    def _shown_slice(rows) -> list:
+        """§4WN (B6): the rows the shown-cut keeps — every profile row named for
+        the owner (merged in beside the search, never cut: r14, they were dropped
+        for closer filler) plus the 10 closest of the searched rows."""
+        _named = [x for x in rows if x.get("named")]
+        _rest = sorted((x for x in rows if not x.get("named")), key=lambda x: x["score"])
+        return _named + _rest[:_RECALL_SHOWN_MAX]
+
+    def _render_row(row, label: str) -> str:
+        """One kept row → its chunk (called once the whole set is labelled)."""
+        meta, text = row["meta"], row["text"]
+        # §4FD: the relevance grade used to reach only the operator's
+        # log — the model saw "highly relevant memories" over rows
+        # scored LOW and invented a project codename from pg_stat
+        # notes. The grade rides each chunk. §4WM (C5/C6): the grade is
+        # the row's RANK among the facts and notes (the LOW band alone
+        # keeps its name), and the SOURCE line says what the row is.
+        chunk = (f"{_recall_source_line(row['type'], meta, row['superseded'])}\n"
+                 f"RELEVANCE: {label}\nCONTENT: {text}")
+        if row["gate"]:
+            chunk += "\nNOTE: this row holds an on-request owner value — never put it in a web search."
+        # Drill-down provenance: syntheses carry {"provenance": [{id,
+        # excerpt}, ...]} (their merged sources are deleted, the excerpt
+        # IS the surviving evidence); episode-derived skills carry
+        # source_refs ("ep:12,ep:15") resolvable via episodic memory.
+        prov_raw = meta.get('provenance')
+        if prov_raw:
+            try:
+                import json as _json
+                _prov = _json.loads(prov_raw)
+                _ex = "; ".join(
+                    f"\"{str(p.get('excerpt', ''))[:60]}\"" for p in _prov[:3]
+                )
+                chunk += f"\nEVIDENCE (synthesized from {len(_prov)} fragments): {_ex}"
+            except Exception:
+                pass
+        refs = meta.get('source_refs')
+        if refs:
+            chunk += f"\nEVIDENCE REFS: {refs}"
+        # §4HB: an EPISODE hit is the REQUEST text of a past turn — the
+        # vector store holds only that (460 chars for the turn that
+        # matters below). What that turn found lives in the episode
+        # record, reachable through `ep:<id>`, and this renderer only
+        # ever offered that route for `source_refs`. Live: a 0.20-distance
+        # hit on "Find the Revolut notification screenshot… say so
+        # explicitly if no sender is visible" was rendered as the question,
+        # and the answer (the card shows no sender field) stayed one
+        # unoffered call away through two reruns.
+        _ep_id = meta.get('episode_id')
+        if _ep_id not in (None, "") and not refs:
+            chunk += (f"\nEVIDENCE REFS: ep:{_ep_id} — this hit is a past "
+                      f"REQUEST; expand it to read what that turn found")
+        return chunk
+
+    # §4WM: a visible field the question NAMES, read from the profile itself
+    # when its mirror row was not among the rows shown (the mirror lags, the
+    # row search failed, or the query is the model's third-person form, which
+    # never searched the rows) — the profile is the authority, the rows are copies.
+    _profile_lines: list = []
+    if _idx is not None and _owner_q:
+        _room = _RECALL_OWNER_FACT_MAX - len(owner_fact_chunks)
+        _shown_vals = {v for _, v in owner_pairs}
+        for _f in _idx.visible_named(str(query), _OWNER_ROW_STOP):
+            if _room <= 0:
+                break
+            _vals = [v for v in _f.visible_values if _rr._norm_value(v) not in _shown_vals]
+            _vg = _hidden_gate("; ".join(_vals)) if _vals else None
+            if not _vals or _vg is False:
+                continue
+            _profile_lines.append(f"- {_f.ident}: " + _neutralise_recall_text("; ".join(_vals)[:400])
+                                  + (f" (as of {_f.as_of})" if _f.as_of else "")
+                                  + (" — on request: never put it in a web search" if _vg else ""))   # §4WM r1 (F17)
+            owner_pairs.update((_f.name, _rr._norm_value(v)) for v in _vals)
+            _room -= 1
+        owner_fact_chunks.extend(_profile_lines)
+    # §4WM (C12): one fact, one line — a profile row already in the owner's
+    # section is not listed again among the other rows…
+    valid_rows = [r for r in valid_rows
+                  if not (r["type"] == "identity" and _rr.parse_owner_row(r["res"].get("text")) in owner_pairs)]
+    # …and its mirror EDGE is not printed beside the row (rows in the LOW band
+    # do not count: they may still be dropped as filler below)
+    _printed_pairs = set(owner_pairs)
+    # r6: only rows that can SURVIVE the shown-cut below (the filters there only
+    # drop rows, so the shown rows come from this top slice): a row ranked 11th–30th
+    # hid its edge and was then cut, and the fact was shown nowhere
+    for r in _shown_slice(valid_rows):
+        if r["type"] == "identity" and r["score"] < RECALL_MEDIUM_D:
+            _p = _rr.parse_owner_row(r["res"].get("text"))
+            if _p:
+                _printed_pairs.add(_p)
+
+    def _edge_repeats_a_fact(line) -> bool:
+        pair = _rr.parse_owner_edge(line)
+        if pair is None:
+            return False
+        name, value = pair
+        return any(v == value and (n == name or n.endswith("_" + name) or name.endswith("_" + n))
+                   for n, v in _printed_pairs)
 
     _graph_section = ""
+    _own_shown = False
+    _own_lines: list = []
     if graph_memory:
         import re as _re
         words = [w.strip('.,?!;"\'()[]') for w in str(query).split() if len(w.strip('.,?!;"\'()[]')) > 3]
+        # §4WM r1 (F7): the owner words do not seed the neighbourhood. What
+        # failed: "user asthma", "user chess" seeded on "user", whose 15-edge
+        # limit filled with `(petros) -[IS_SON_OF]-> (User) -[…]->` chains
+        # before the topic filter ran, and the graph-only fact was lost. With
+        # nothing left, the owner-fact lookup below is the only seed.
+        _seed = [w for w in words
+                 if _re.sub(r"['’ʼ`]s$", "", w.lower()) not in ("user", "users", "owner", "owners")]
         if words:
             try:
-                edges = await asyncio.to_thread(graph_memory.get_neighborhood, words, 15)
+                edges = (await asyncio.to_thread(graph_memory.get_neighborhood, _seed, 15)) if _seed else []
                 # §4HB: keep an edge only if it shares a CONTENT word with
                 # the query. The neighbourhood lookup matches any word over
                 # three characters, so the year token "2026" pulled in every
@@ -2372,6 +2741,7 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                 # shown (33%) share no non-numeric content word with their
                 # query. Guarded at the boundary, whatever the lookup does.
                 edges = _graph_edges_on_topic(query, edges or [])
+                _own_keys: set = set()
                 # the owner's facts asked for by their KIND ("my health
                 # conditions") — matched on the predicate, not a node (§4KX r8)
                 # r3: on every English recall, as before this review; the Greek
@@ -2385,22 +2755,62 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                         _takes = any(p.name == "extended" or p.kind is p.VAR_KEYWORD for p in _ps)
                     except (TypeError, ValueError):
                         _takes = False
+                    # §4WM (C7): "email address" is not the kind word "address" (→ location, home)
+                    _kq = query
+                    if not _rr.words_without_other_address(str(query)) & {"address", "addresses"}:
+                        _kq = _re.sub(r"(?i)\baddress(?:es)?\b", " ", str(query))
                     if _takes:
-                        _own = await asyncio.to_thread(_ofm, query, extended=_about_owner)
+                        _own = await asyncio.to_thread(_ofm, _kq, extended=_about_owner)
                     else:                                    # an older store: owner questions only
-                        _own = await asyncio.to_thread(_ofm, query) if _about_owner else []
+                        _own = await asyncio.to_thread(_ofm, _kq) if _about_owner else []
                     if isinstance(_own, list):
                         # Retrieval review 2026-10-31: keyed WITHOUT the
                         # " (as of …)" suffix the owner-fact lookup adds and
                         # the neighbourhood does not — every owner edge was
                         # printed twice ("is high memory usage ok…")
                         _seen_e, _merged = set(), []
+                        _own_keys = {_AS_OF_SUFFIX.sub("", str(e)).strip().lower() for e in _own if isinstance(e, str)}
                         for e in [e for e in _own if isinstance(e, str)] + list(edges):
                             _key = _AS_OF_SUFFIX.sub("", str(e)).strip().lower()
                             if _key not in _seen_e:
                                 _seen_e.add(_key)
                                 _merged.append(e)
                         edges = _merged
+                # §4WM — four read-side rules, per edge:
+                #  C2  a mirror edge whose profile field is gone or holds another value is not served;
+                #  C10 a HEALTH edge needs a query about the owner (or one that is nothing but the
+                #      kind word): "best medication reminder app" and a product question sharing a
+                #      word with a condition both printed the owner's health fact;
+                #  C12 HAS_TASK / HAS_DESCRIPTION bookkeeping (76 of 129 edges) matched "report" and
+                #      "final" and added 4–8 lines — shown when the query names the project or says
+                #      task/project; and a fact already printed as a profile row is not printed again;
+                #  C4  an edge that carries a hidden value follows the hidden field's rule.
+                _health_ok = _owner_q or _first_person or len(_graph_query_terms(str(query))) <= 2
+                # C7: an owner fact found by its KIND answers a question with a
+                # qualifier noun only if its predicate carries the noun — "my
+                # mother's name" printed the husband's, the son's and the dog's
+                _asked_q = _rr.asked_qualifiers(str(query)) if _owner_q else set()
+                _kept_e = []
+                for e in edges:
+                    _s = str(e)
+                    if _idx is not None and _idx.edge_is_stale(_s):
+                        continue
+                    if (_asked_q and _AS_OF_SUFFIX.sub("", _s).strip().lower() in _own_keys
+                            and not all(_rr.covers(_rr.predicate_tokens([_s]), w) for w in _asked_q)):
+                        continue
+                    if not _health_ok and _rr.sensitive_edge(_s):
+                        continue
+                    if _rr.bookkeeping_edge(_s, str(query)) or _edge_repeats_a_fact(_s):
+                        continue
+                    _g = _hidden_gate(_s)
+                    if _g is False:
+                        continue
+                    _kept_e.append(_s + (" — on request: never put it in a web search" if _g else ""))
+                    if _AS_OF_SUFFIX.sub("", _s).strip().lower() in _own_keys:
+                        _own_shown = True
+                    if "(user)" in _s.lower() or _own_shown:
+                        _own_lines.append(_s)
+                edges = _kept_e
                 if edges:
                     # KB review 10-30: its own section — under the vector grade it
                     # was labelled "probably UNRELATED" over the owner's exact facts
@@ -2409,7 +2819,8 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.debug("recall graph tier skipped: %s", e)
+                # §4WM (C8): was a DEBUG line under a normal-looking "Found 1 memories (LOW)"
+                _recall_tier_failed(_notes, "graph", e)
 
     # §4NG: past conversations are no longer injected into every prompt — they
     # are searched HERE, on request, each hit dated (a past reply's "all
@@ -2425,19 +2836,25 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                                             exclude_session_id=_active)
             _lines = []
             for h in _hits or []:
+                _hg = _hidden_gate(str(h.get("text") or ""), loose=True)   # §4WM (C4): any text, the same rule
+                if _hg is False:
+                    continue
                 _ts = float(h.get("updated_at") or 0)
                 _when = __import__("datetime").datetime.fromtimestamp(_ts).strftime("%Y-%m-%d") if _ts else "undated"
                 # messages carry no time of their own: the date is the session's last activity
                 _lines.append(f"- [last active {_when} · {str(h.get('title') or 'untitled')[:60]}] {h.get('role')}: "
                               f"{_neutralise_recall_text(str(h.get('text') or '')[:400])} "
-                              f"(ref session:{h.get('session_id')})")
+                              f"(ref session:{h.get('session_id')})"
+                              # §4WM r1 (F17): a line that shows a hidden value carries the marker
+                              # (it had none — "user home address" printed the street here unmarked)
+                              + (" — on request: never put it in a web search" if _hg else ""))
             if _lines:
                 _session_section = ("### PAST CONVERSATIONS (what was said THEN — may be outdated):\n"
                                     + "\n".join(_lines))
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            logger.debug("recall session tier skipped: %s", e)
+            _recall_tier_failed(_notes, "past-conversation", e)      # §4WM (C8)
 
     # §4QM: on a question about the owner (or about the history of a fact), the
     # fact ledger says when each fact was stated, replaced or removed, and in
@@ -2452,30 +2869,35 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             # history words widen the budget, they do not open the gate
             if fact_history_enabled() and _MB._asks_about_owner(str(query)):
                 _n = 16 if HISTORY_WORDS_RE.search(str(query)) else 8
-                _hl = await asyncio.to_thread(fact_ledger.lines_for_question, str(query), _n)
-                if _hl:
-                    _history_section = _HIST_HEADER + "\n" + "\n".join(_hl)
+                _hl = await asyncio.to_thread(_recall_history_lines, fact_ledger, profile_memory, _idx,
+                                              _profile_failed, str(query), _n, _opened, _addr_open)
+                # §4WM r1 (F17): a line that still holds a hidden value goes only
+                # with the marker, and only when the query asked for it
+                _hl2 = []
+                for _ln in _hl or []:
+                    _lg = _hidden_gate(_ln, loose=True)
+                    if _lg is False:
+                        continue
+                    _hl2.append(_ln + (" — on request: never put it in a web search" if _lg else ""))
+                if _hl2:
+                    _history_section = _HIST_HEADER + "\n" + "\n".join(_hl2)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            logger.debug("recall history tier skipped: %s", e)
+            _recall_tier_failed(_notes, "fact-history", e)           # §4WM (C8)
+    # KB review 10-30 r2: the owner gate — "the IRS's email address" printed
+    # the home address. §4WM (C1): the lines were read at the top (`_od`): the
+    # first-person path as it was, plus the fields the query names.
     _ondemand_section = ""
-    if profile_memory is not None:
-        try:
-            from ..core.bus import MemoryBus as _MB2
-            # KB review 10-30 r2: the owner gate only — "the IRS's email address"
-            # printed the home address
-            if _about_owner:
-                _od = await asyncio.to_thread(_on_demand_lines, profile_memory, str(query))
-                if _od:
-                    _ondemand_section = ("### THE OWNER'S ON-REQUEST FACTS (from the profile; shown because asked — "
-                                         "never put them in a web search):\n" + "\n".join(_od))
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            logger.debug("recall on-demand tier skipped: %s", e)
+    if _od:
+        _ondemand_section = ("### THE OWNER'S ON-REQUEST FACTS (from the profile; shown because asked — "
+                             "never put them in a web search):\n" + "\n".join(_od))
     if owner_fact_chunks:
-        _of = "### THE OWNER'S STORED PROFILE FACTS (closest to the question):\n" + "\n".join(owner_fact_chunks)
+        # §4WM r1 (F14): these rows are picked by a WORD of the field name, not
+        # by an answer — "what is my cat's name?" listed the dog's name and
+        # breed under "closest to the question". The header says what they are.
+        _of = ("### THE OWNER'S STORED PROFILE FACTS (stored owner facts that may relate — use one only if it "
+               "answers the question):\n" + "\n".join(owner_fact_chunks))
         _ondemand_section = _of + ("\n\n" + _ondemand_section if _ondemand_section else "")
     if _ondemand_section and not _graph_section:
         _graph_section = _ondemand_section
@@ -2483,6 +2905,138 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         _graph_section = _ondemand_section + "\n\n" + _graph_section
     _extra_sections = [sct for sct in (_history_section, _session_section) if sct]
     _ungraded = [sct for sct in (_graph_section, *_extra_sections) if sct]
+
+    # ── §4WM: the kept rows, judged as a set ────────────────────────────────
+    #: an owner section ANSWERED: a named profile fact, an on-request field, or an owner fact of the asked kind
+    _owner_answered = bool(owner_fact_chunks or _od or _own_shown)
+    # C7: "not stored" could not be told from "not found this time" — a missing
+    # fact got a retry prompt or LOW filler of unrelated owner rows, and no
+    # output ever said "the profile has no field for this". The owner's fields
+    # are few and enumerable: say which exist (names only), and drop the filler.
+    _not_stored = ""
+    # "what's my mother's name?" matched the husband's, the son's and the
+    # dog's name on the word "name": a qualifier noun that no field name and
+    # no owner edge carries means the question is NOT answered, whatever
+    # shared a word with it.
+    _unnamed = _idx.uncovered(str(query), _own_lines) if (_idx is not None and _owner_q and not _od) else []
+    if _unnamed:
+        _owner_answered = False
+    # §4WM r1 (F7): the absence text only over a result that shows NOTHING of
+    # the owner — no profile fact, no owner graph edge, no note or other row,
+    # no past-conversation or history line. What failed: 18 of 43 questions
+    # about stored facts carried "No profile field matches this… say that it
+    # is not stored", 9 of them above the row that answered ("how old am I?"
+    # over the birthdate) — the text was built from field NAMES only, while
+    # graph-only facts and synonyms answered.
+    if _owner_q and _idx is not None and not (owner_fact_chunks or _od or _own_lines):
+        # §4WN (B2) — built twice and REMOVED (r2: band rows as "possible matches"
+        # replaced a proven absence with unrelated rows; r3: a "recall the field
+        # by name" hint fired on nearly every first-person question, since every
+        # profile row sits at 0.37–0.45 to ANY question). Known limit: a fact
+        # held under another field name ("a martial art" in hobbies) is reached
+        # through the field list below, not by distance.
+        if not _ungradable:
+            valid_rows = [r for r in valid_rows if r["score"] < RECALL_MEDIUM_D]
+        # (a failed on-request rule hides fields: that is not "no such field")
+        if not (valid_rows or _session_section or _history_section or getattr(_idx, "rule_failures", None)):
+            _not_stored = (("No profile field matches this" if _about_owner
+                            else "If this asks about the owner: no profile field matches it")
+                           + (f" (nothing is stored for: {', '.join(_unnamed)})." if _unnamed else ".")
+                           + f" Fields that exist: {_idx.catalogue() or '(none)'}."
+                           " A fact that is in none of them is not in the profile.")
+    # C11: a row the writer marked `superseded` (the profile value it states
+    # was replaced) is not shown beside the current fact, and goes last otherwise
+    if owner_fact_chunks or _od:
+        valid_rows = [r for r in valid_rows if not r["superseded"]]
+    # §4WN (B6): cut AFTER the filters — the closest 10 by distance, THEN the
+    # superseded last among them (r10: sorting superseded-last before the cut let
+    # ten weaker current rows push out a superseded best match the original showed)
+    valid_rows = _shown_slice(valid_rows)
+    valid_rows.sort(key=lambda r: (r["superseded"], r["score"]))
+    # §4WN (A2) r2: a near-duplicate ordering ("the older may be replaced") was
+    # built and REMOVED — with the store's embedder two notes that are both true
+    # ("Bruno is allergic to chicken" / "…to beef", 0.084) sit closer than a
+    # changed fact (0.104); no distance separates them. Each note shows its date.
+    shown_ids += [r["res"]["id"] for r in valid_rows if r["res"].get("id")]
+    if shown_ids and hasattr(memory_system, "bump_retrievals"):
+        try:
+            await asyncio.to_thread(memory_system.bump_retrievals, shown_ids)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("recall retrieval bump skipped: %s", e)
+    # §4WM (D6): the episode table's own access count (what episode eviction
+    # ranks on) is written by the episode store alone, and its one caller was
+    # the hydration tier retired in §4NM — recall showed episode rows and no
+    # `last_accessed` moved after 11-03. The past requests SHOWN are credited.
+    _ep_shown = [r["meta"].get("episode_id") for r in valid_rows
+                 if r["type"] == "episode" and r["meta"].get("episode_id") not in (None, "")]
+    _credit = getattr(episodic_memory, "credit_surfaced", None) if episodic_memory is not None else None
+    if _ep_shown and callable(_credit):
+        try:
+            await asyncio.to_thread(_credit, _ep_shown)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("recall episode credit skipped: %s", e)
+    # C5/C6: the label is the row's RANK among the stored facts and notes —
+    # never a past request's text ("what is my email address?" read "best
+    # match: HIGH" because an old address QUESTION sat at 0.16), and never an
+    # absolute band presented as confidence. Only the LOW band keeps its name.
+    _facts = [r for r in valid_rows if r["type"] != "episode" and not r["superseded"]]
+    _close = sorted((r for r in _facts if r["score"] < RECALL_MEDIUM_D), key=lambda r: r["score"])
+    _d1 = _close[0]["score"] if _close else None
+    # §4WM r1 (F15): the margin is taken among the rows INSIDE the band — "what
+    # is my home address?" read "several similar matches" with one row under
+    # 0.36, the second number coming from a LOW row
+    _d2 = _close[1]["score"] if len(_close) > 1 else None
+
+    def _name_only(r) -> bool:
+        """§4WM r1 (F15): the row shares the owner's NAME with the question
+        and none of its content words ("Elena's address" → `User name is
+        Elena` was called "closest match … clear of the next")."""
+        if not _owner_names:
+            return False
+        qw = {_episode_word(w) for w in _graph_query_terms(str(query))}
+        tw = {_episode_word(w) for w in re.findall(r"\w+", _graph_fold(str(r["res"].get("text") or "")))}
+        return bool(qw & tw & _owner_names) and not ((qw - _owner_names) & tw)
+    if _ungradable or not valid_rows:
+        _mode = ""
+    elif all(r["score"] >= RECALL_MEDIUM_D for r in valid_rows):
+        _mode = "low"
+    elif not _close:
+        _mode = "past"
+    elif _d2 is None:
+        # (§4WN B4 r4: a "beside the owner's facts" label was CUT — on a first-person
+        # query it told the model unrelated owner facts may answer over the right note)
+        _mode = "only"
+    elif _name_only(_close[0]):
+        _mode = "several"
+    else:
+        _mode = "clear" if (_d2 - _d1) >= RECALL_CLEAR_MARGIN else "several"
+
+    def _label(r) -> str:
+        d = _dist3(r["score"])
+        if _ungradable:
+            return f"UNGRADED (distance {d} means little for a non-English question)"
+        if r["score"] >= RECALL_MEDIUM_D:
+            return f"LOW (distance {d})"
+        if r["type"] == "episode":
+            return f"past request on a similar topic (distance {d})"
+        if r["superseded"]:
+            return f"older value (distance {d})"
+        if r is _close[0] and _mode == "only":
+            return f"only match (distance {d})"
+        if r is _close[0] and _mode == "clear":
+            return f"closest match (distance {d}; the next is {_dist3(_d2)})"
+        if _mode == "several" and r["score"] - _d1 < RECALL_CLEAR_MARGIN:
+            return f"one of several similar matches (distance {d})"
+        return f"further match (distance {d})"
+    valid_chunks = [_render_row(r, _label(r)) for r in valid_rows]
+    _mode_text = {
+        "low": "best match: LOW — these are probably UNRELATED to the query; do not present them as facts about it",
+        "past": "no stored fact or note is close — the rows are past requests (what the owner ASKED then) or "
+                "older values, not current facts",
+        "only": "one stored fact or note is close; use it only if its text answers the question",
+        "clear": "closest match: the first fact or note, clear of the next",
+        "several": "several similar matches — none clearly the one; use one only if its text answers the question",
+    }.get(_mode, "")
 
     if _ungraded and not valid_chunks:
         # §4NG review: keyword hits in past conversations (and, KB review 10-30,
@@ -2493,23 +3047,55 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                  f"query's words." if _session_section else
                  "SYSTEM: No stored memory matched; the owner's stored facts below did." if _graph_section else
                  "SYSTEM: No stored memory matched; the owner's fact history below did.")
-        return _lead + "\n\n" + "\n\n".join(_ungraded)
-    if valid_chunks:
-        _best = best_relevance or "LOW"
+        if _not_stored:
+            # §4WM (C7): not "the owner's stored facts below did" over a question no field answers
+            _lead = ("SYSTEM: No stored memory matched. " + _not_stored
+                     + " What follows only shares a word with the question; it is not the answer.")
+        out = _lead + "\n\n" + "\n\n".join(_ungraded)
+    elif valid_chunks:
+        _n = len(valid_chunks)
+
+        def _rows_block() -> list:
+            """§4WN (B5): the notes and past requests under their OWN heading
+            after a graph section — they were printed straight under
+            "### TOPOLOGICAL GRAPH EDGES" and read as graph facts."""
+            if not _graph_section:
+                return list(valid_chunks)
+            return ["### STORED NOTES AND PAST REQUESTS (graded by the match named at the top):\n\n"
+                    + "\n\n".join(valid_chunks)]
         if _ungradable:
-            _head = (f"SYSTEM: Found {len(valid_chunks)} memories, UNGRADED: the question is not in English and "
+            _head = (f"SYSTEM: Found {_n} memories, UNGRADED: the question is not in English and "
                      "the matcher reads English only, so closeness says nothing here. Use a memory only if it "
                      "plainly answers the question; otherwise say nothing was found.")
-        elif _best == "LOW":
-            _head = (f"SYSTEM: Found {len(valid_chunks)} memories (best match: LOW — "
-                     "these are probably UNRELATED to the query; do not present them "
-                     "as facts about it).")
+            if _graph_section:
+                _head += " The owner's stored facts below are not graded by that match."
+            if _not_stored:
+                _head += " " + _not_stored
+            out = _head + "\n\n" + "\n\n".join(([_graph_section] if _graph_section else []) + _rows_block()
+                                                + _extra_sections)
+        elif _owner_answered:
+            # §4WM (C13): the header is per SECTION. "What is my home address?"
+            # returned the address under "best match: LOW — these are probably
+            # UNRELATED… do not present them as facts", because one header
+            # graded everything by the vector rows. The owner's section, which
+            # answered, leads under its own words; the other rows carry theirs.
+            # §4WM r1 (F14): "may relate", not "for this question" — rows picked by a field-name word
+            _head = ("SYSTEM: Stored owner facts that may relate — use one only if it answers the question — are "
+                     f"in the first section below (picked by the field the question names). {_n} other stored "
+                     + ("memory follows under its" if _n == 1 else "memories follow under their")
+                     + " own heading; the owner's facts are not graded by that match.")
+            _sect = {"low": "weak matches (LOW) — probably unrelated to the query; do not present them as facts "
+                            "about it"}.get(_mode, _mode_text)
+            out = (_head + "\n\n" + _graph_section + f"\n\n### OTHER STORED MEMORIES ({_sect}):\n\n"
+                   + "\n\n".join(valid_chunks + _extra_sections))
         else:
-            _head = f"SYSTEM: Found {len(valid_chunks)} memories (best match: {_best})."
-        if _graph_section:
-            _head += " The owner's stored facts below are not graded by that match."
-        out = _head + "\n\n" + "\n\n".join(([_graph_section] if _graph_section else []) + valid_chunks
-                                            + _extra_sections)
+            _head = f"SYSTEM: Found {_n} memories ({_mode_text})."
+            if _graph_section:
+                _head += " The graph facts below are not graded by that match."
+            if _not_stored:
+                _head += " " + _not_stored
+            out = _head + "\n\n" + "\n\n".join(([_graph_section] if _graph_section else []) + _rows_block()
+                                                + _extra_sections)
         # Iterative drill-down affordance: when a hit carries evidence
         # handles, tell the model how to expand them (the query_document
         # "read → refine → read again" loop, generalized to memory).
@@ -2519,21 +3105,90 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                 "knowledge_base(action='expand', ref='ep:<id>') for an episode ref, "
                 "or refine this recall with more specific wording."
             )
-        return out
+    elif _not_stored:
+        # §4WM (C7): the profile WAS read — a retry prompt here sent the model
+        # round again for a fact that has no field
+        out = ("SYSTEM OBSERVATION: Zero high-confidence memories found for this query. " + _not_stored
+               + " Say that it is not stored instead of repeating the recall. Ingested documents are not "
+               "searched here: use knowledge_base(action='query', filename=…).")
     else:
-        return (
+        out = (
             "SYSTEM OBSERVATION: Zero high-confidence memories found for this query. "
             "Before concluding the memory doesn't exist, try ONE more recall with "
             "different wording (a synonym, or just the key entity's name). Ingested "
             "documents are not searched here: use knowledge_base(action='query', filename=…)."
         )
+    # §4WM r1 (F6): rows held back because the profile could not be read are said
+    if _held_back[0]:
+        _notes.append(f"NOTE: the profile could not be read, so {_held_back[0]} stored row(s) that could hold the "
+                      "owner's street address were held back.")
+    # §4WM (C8): a tier that failed is said, not read as "nothing stored"
+    if _notes:
+        out += "\n\n" + "\n".join(_notes)
+    # §4WM (C9): ten document questions sent to recall all came back "Found N
+    # memories" and none named knowledge_base (the hint lived in the zero-
+    # result text only). With a non-empty library every result ends with it.
+    _lib = _library_names(memory_system)
+    if _lib:
+        out += (f"\n\nDOCUMENTS: recall does not search the {len(_lib)} ingested document(s) — for what a "
+                "document says, use knowledge_base(action='query', filename=…).")
+    return out
+
+def _expand_gate(profile_memory):
+    """§4WM r1 (F4): the hidden-value rule for `expand`, the one recall uses:
+    a line holding a hidden value is shown with the marker when `recall`
+    opened that value in this request, and withheld otherwise. With a
+    profile that exists and could not be read, a line that could hold a
+    street is withheld (F6). Returns (gate(line) -> line, notes)."""
+    from ..memory import recall_rules as _rr
+    idx, failed, notes = None, False, []
+    if profile_memory is not None:
+        try:
+            idx = _rr.owner_index(profile_memory)
+        except Exception as e:  # noqa: BLE001
+            failed = True
+            pretty_log("Evidence Expand", f"profile lookup FAILED: {type(e).__name__}: {str(e)[:200]}",
+                       icon=Icons.MEM_READ, level="WARNING")
+            notes.append("NOTE: the profile could not be read; lines that could hold the owner's street address "
+                         "are withheld.")
+        if idx is not None and getattr(idx, "rule_failures", None):
+            pretty_log("Evidence Expand", "on-request rule FAILED: " + "; ".join(idx.rule_failures[:2]),
+                       icon=Icons.MEM_READ, level="WARNING")
+    opened, addr_open = _RECALL_OPENED.get(_current_rid(), (frozenset(), False)) \
+        if _current_rid() not in ("", "SYSTEM") else (frozenset(), False)
+    withheld = "[withheld: this line holds an on-request owner value the request did not ask for]"
+
+    def gate(line: str) -> str:
+        s = str(line)
+        if idx is not None:
+            hits = idx.hidden_hits(s)
+        else:
+            if failed and _rr.street_like(s):
+                return withheld
+            hits = {"@address"} if _rr.street_address_cue(s) else None
+        if not hits:
+            return s
+        if all(h in opened or (h == "@address" and addr_open) for h in hits):
+            return s + " — on request: never put it in a web search"
+        return withheld
+    return gate, notes
+
 
 async def tool_expand_evidence(ref=None, episodic_memory=None,
-                               session_store=None, **kwargs):
+                               session_store=None, profile_memory=None, **kwargs):
     """Drill down from an EVIDENCE REF (surfaced by `recall`) to the raw
     record behind an abstraction — episode-strategy lessons carry
     ``ep:<id>`` refs, session hits carry ``session:<id>``. This is the
     memory-store counterpart of tool_query_document's iterative loop."""
+    _blocked = _member_block()
+    if _blocked is not None:
+        return _blocked
+    # §4WM r1 (F4): the public-reply block recall has. What failed: with
+    # `reply_surface=public`, `expand ep:3` returned "send the parcel to
+    # <the street address>" into a channel reply.
+    from ..utils.logging import reply_is_public as _public
+    if _public():
+        return ToolOutcome.rejected(_PUBLIC_RECALL_BLOCK, reason_code="owner_data_blocked")
     if not ref:
         return ("SYSTEM ERROR: The 'ref' parameter is MANDATORY — pass an "
                 "evidence handle from a recall hit's EVIDENCE REFS line. "
@@ -2541,6 +3196,14 @@ async def tool_expand_evidence(ref=None, episodic_memory=None,
                 "ref='<ep:12, or session:the-id>').")
     ref = str(ref).strip()
     pretty_log("Evidence Expand", ref, icon=Icons.MEM_READ)
+    # §4WM r1 (F4): what failed — recall hid the episode that held the street
+    # and showed its neighbour with "expand it"; the expand printed "CONTEXT:
+    # owner lives at <the street>" unmarked. Every line passes the recall rule.
+    if ref.startswith(("ep:", "session:")):
+        _gate, _gnotes = await asyncio.to_thread(_expand_gate, profile_memory)
+
+        def _gated(lines: list) -> str:
+            return "\n".join([_gate(ln) for ln in lines] + _gnotes)
 
     if ref.startswith("ep:"):
         if not episodic_memory:
@@ -2554,10 +3217,21 @@ async def tool_expand_evidence(ref=None, episodic_memory=None,
         if not ep:
             return (f"Error: episode {ep_id} no longer exists (episodes are "
                     f"capped at 500 and old ones are evicted).")
+        # §4WM (D6): an episode the model opened was USED — the access count
+        # eviction ranks on moved for nothing since the hydration tier went
+        _credit = getattr(episodic_memory, "credit_surfaced", None)
+        if callable(_credit):
+            try:
+                await asyncio.to_thread(_credit, [ep_id])
+            except Exception as e:  # noqa: BLE001
+                logger.debug("expand episode credit skipped: %s", e)
         lines = [
             f"EPISODE {ep_id} [{ep.get('cluster_id') or 'general'}]",
             f"TRIGGER: {ep.get('trigger', '')}",
         ]
+        if ep.get("topic"):
+            # §4WN (C4): what a go-ahead trigger was about
+            lines.append(f"TOPIC: {ep['topic']}")
         if ep.get("context"):
             lines.append(f"CONTEXT: {str(ep['context'])[:500]}")
         lines.append(
@@ -2572,7 +3246,7 @@ async def tool_expand_evidence(ref=None, episodic_memory=None,
                 f"  {i}. {a.get('tool_name', '?')}({str(a.get('tool_args', ''))[:120]}) "
                 f"→ [{ok}] {str(a.get('result', ''))[:150]}"
             )
-        return "\n".join(lines)
+        return _gated(lines)
 
     if ref.startswith("session:"):
         if not session_store:
@@ -2584,7 +3258,7 @@ async def tool_expand_evidence(ref=None, episodic_memory=None,
         tail = (sess.messages or [])[-10:]
         lines = [f"SESSION {sid} — {sess.title or 'untitled'} (last {len(tail)} messages):"]
         lines += [f"{m.get('role', '?')}: {str(m.get('content', ''))[:200]}" for m in tail]
-        return "\n".join(lines)
+        return _gated(lines)
 
     return (f"Error: unknown ref scheme '{ref}' — supported: '<ep:12>' "
             f"(episode from EVIDENCE REFS) and '<session:the-id>'.")
@@ -2937,6 +3611,9 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
             out += [f"{n}. {it['label']}" for n, it in enumerate(_kept_items, 1)]
         if warn:
             out += ["Notes from the search:"] + warn
+        # §4WM: what the run left on disk without saying so (document passages,
+        # backups) and the fact-history rows that repeated the value
+        out += await _forget_traces(str(done).splitlines(), str(target), memory_system, profile_memory)
         from .outcome import with_text as _wt
         return _wt(done, "\n".join(out))
     lines = [f"LIST — nothing was deleted. forget {target!r} removes by default:"] + (main or ["(nothing by default)"])
@@ -3854,8 +4531,20 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
                                 + ". Forget the one you mean by its exact text.")
                 return deleted_local, hits
 
-        deleted_count, hits = await asyncio.to_thread(_semantic_sweep)
-        report.extend(hits)
+        # §4WM r2: the graph and episode legs spare the owner's own name and hold
+        # back when the profile is unreadable; this leg deleted "User name is
+        # Elena" and "Elena prefers the morning ferry" in both cases
+        _vblind = profile_memory is not None and getattr(
+            getattr(profile_memory, "_real", profile_memory), "_degraded", False) is True
+        if _vblind and _names_an_entity(clean_target):
+            report.append("⚠️ Vector: not searched — the profile could not be read, so the owner's own name "
+                          "is unknown. Try again once it is readable.")
+        elif _names_an_entity(clean_target) and _is_owner_name(profile_memory, clean_target):
+            report.append("ℹ️ Vector: the owner's own name — facts are not removed by the name alone; "
+                          "forget the fact you mean by its words.")
+        else:
+            deleted_count, hits = await asyncio.to_thread(_semantic_sweep)
+            report.extend(hits)
 
     except Exception as e: report.append(f"⚠️ Vector Error: {e}")
 
@@ -4041,7 +4730,80 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
             except Exception:
                 pass
 
+    if _FORGET_PLAN.get() is None:      # a planning pass deletes nothing: the run reports the traces itself
+        report.extend(await _forget_traces(report, clean_target, memory_system, profile_memory))
     return "\n".join(report) if report else f"No matching memory found for '{target}'."
+
+
+async def _forget_traces(report, clean_target, memory_system, profile_memory) -> list:
+    """§4WM (store review 2026-12-06): what a forget of a named entity left
+    behind WITHOUT saying so — passages of ingested documents (still reachable
+    by a document query), the fact history (which repeats the value in the
+    owner's own sentence) and the backups. The history rows go when the forget
+    removed something; the document passages and the backups are named, so the
+    owner knows the name is still on disk. Never raises."""
+    out = []
+    try:
+        ent = _entity_of(str(clean_target or "").strip().lower()) or str(clean_target or "").strip().lower()
+        if len(ent) < 3 or not _names_an_entity(str(clean_target)) or _is_owner_name(profile_memory, ent):
+            return out
+        # r1: with an unreadable profile the owner's own name reads as "User" and was not protected
+        if profile_memory is not None and getattr(profile_memory, "_degraded", False) is True:
+            return out
+        removed_something = any(str(line).startswith("✅") for line in report)
+
+        def _mentions(text) -> bool:
+            return _value_mentions_target(text, ent)
+        try:
+            _now = (profile_memory.load() or {}) if profile_memory is not None else {}
+        except Exception:  # noqa: BLE001
+            _now = None
+
+        def _still_stored(row) -> bool:
+            # the row's own field still holds a value naming it (a field the forget KEPT); a graph
+            # row is kept while any profile value still names it
+            if _now is None:
+                return True
+            def _names(v):
+                return any(_mentions(str(x)) for x in (v if isinstance(v, list) else [v]) if x not in (None, ""))
+            if str(row.get("store") or "") == "profile":
+                sub = _now.get(str(row.get("category") or ""))
+                return isinstance(sub, dict) and _names(sub.get(str(row.get("key") or "")))
+            return any(_names(v) for sub in _now.values() if isinstance(sub, dict) for v in sub.values())
+        led = getattr(profile_memory, "ledger", None) if profile_memory is not None else None
+        if led is not None and hasattr(led, "forget_mentions"):
+            n = await asyncio.to_thread(led.forget_mentions, _mentions, not removed_something, _still_stored)
+            if n and removed_something:
+                out.append(f"✅ Fact history: removed {n} row(s) naming '{ent}'.")
+            elif n:
+                out.append(f"ℹ️ Fact history: {n} row(s) name '{ent}' — kept (nothing else was removed).")
+        coll = getattr(memory_system, "collection", None) if memory_system is not None else None
+        if coll is not None:
+            def _doc_hits():
+                names = {}
+                seen = set()
+                for form in dict.fromkeys((ent, ent.title(), ent.upper(), ent.capitalize())):
+                    got = coll.get(where={"type": "document"}, where_document={"$contains": form},
+                                   include=["documents", "metadatas"], limit=200)
+                    for i, d, m in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
+                        if i in seen or not _mentions(d):
+                            continue
+                        seen.add(i)
+                        src = str((m or {}).get("source") or (m or {}).get("filename") or "a document")
+                        names[src] = names.get(src, 0) + 1
+                return names
+            names = await asyncio.to_thread(_doc_hits)
+            if names:
+                listed = ", ".join(f"{k} ({v})" for k, v in list(names.items())[:5])
+                out.append(f"ℹ️ Documents: {sum(names.values())} passage(s) mention '{ent}' — kept: {listed}. A document "
+                           "is removed whole: forget it by its file name.")
+        if removed_something:
+            out.append("ℹ️ Backups: the daily store snapshots (7 kept) and the 30-day removal archives still hold "
+                       "what was removed until they rotate out.")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("forget trace notes skipped: %s", exc)
+    return out
+
 
 #: Scratchpad keys the SYSTEM owns — the current-project binding, swarm
 #: results, turn checkpoints, project scopes. The model's tool may not set,
@@ -4171,6 +4933,106 @@ async def tool_scratchpad(action: str = None, scratchpad: Scratchpad = None, key
                 + ". Other projects' notes and system keys were kept.")
     return "Error: Unknown action (set, get, list, delete, clear)"
 
+def owner_mirror_predicates(profile_memory) -> set:
+    """§4WM: the graph predicates (``HAS_<MIRROR NAME>``) of the fields the
+    profile holds now — what the idle prune must keep. Empty when the profile
+    cannot be read (the prune then falls back to its own rules). Never raises."""
+    from ..memory.profile import mirror_name
+    try:
+        if profile_memory is None or getattr(profile_memory, "_degraded", False) is True:
+            return set()
+        data = profile_memory.load() or {}
+    except Exception:  # noqa: BLE001
+        return set()
+    return {"HAS_" + mirror_name(cat, k).upper().replace(" ", "_")
+            for cat, sub in data.items() if isinstance(sub, dict) and str(cat).strip()
+            for k in sub if str(k).strip()}
+
+
+_MIRROR_SWEEP_FILE = "mirror_sweep.json"
+
+
+def _removed_profile_fields(profile_memory, mark=None) -> list:
+    """§4WM: [(category, key, row_id, stores_done)] of every row of `profile_removed.jsonl`
+    not swept yet whose field the profile no longer holds. A removal through
+    a path that did not sync the mirrors (live: a preference deleted on 11-08
+    was still served as a current fact from its graph edge and vector row
+    four weeks later) is caught here at the next maintenance.
+
+    Each row is swept ONCE (review r1: swept every cycle for the archive's 30
+    days, a removed `root.hobby` kept deleting a graph-only `user HAS_HOBBY …`
+    stated later). ``mark`` = the row ids to record as swept; the marker keeps
+    the ids of the rows themselves, not a time — review r2: a time mark
+    re-read the file, so a row appended during the sweep was marked without
+    being swept, and with the clock set back a removal was skipped for ever.
+
+    A present field with the same mirror name is NOT a reason to skip: the
+    sync mirrors the union of every field that carries the name, so the
+    present field keeps its mirrors and only the removed spelling's go
+    (review r2: `root."pet name"` removed beside `pet.name` kept its vector
+    row). A marker file that exists but cannot be read marks every row as
+    swept without sweeping (a re-sweep of 30 days deleted facts stated after
+    a removal) and says so. Never raises."""
+    import hashlib as _hl
+    import json as _json
+    try:
+        base = Path(str(profile_memory.file_path))
+        path = base.with_name("profile_removed.jsonl")
+        if not path.exists():
+            return []
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        ids = [_hl.sha1(ln.encode("utf-8", "surrogatepass")).hexdigest()[:16] for ln in lines]
+        marker = base.with_name(_MIRROR_SWEEP_FILE)
+        done, partial, broken = set(), {}, False
+        if marker.exists():
+            try:
+                got = _json.loads(marker.read_text(encoding="utf-8"))
+                # r3: `{"swept": "<text>"}` read as a set of characters — every row re-swept
+                if not isinstance(got, dict) or not isinstance(got.get("swept", []), list) \
+                        or not isinstance(got.get("partial", {}), dict):
+                    broken = True
+                else:
+                    done = {str(x) for x in got.get("swept") or []}
+                    partial = {str(r): [str(x) for x in v] for r, v in (got.get("partial") or {}).items()
+                               if isinstance(v, list)}
+            except (OSError, ValueError, TypeError, AttributeError):
+                broken = True
+        from ..utils.json_store import write_json_atomic
+        present = set(ids)
+        if broken:
+            pretty_log("Mirror Sweep", f"{_MIRROR_SWEEP_FILE} unreadable — {len(ids)} removal row(s) marked "
+                       f"swept without sweeping (a re-sweep could delete facts stated since)",
+                       icon=Icons.MEM_SAVE, level="WARNING")
+            write_json_atomic(marker, {"swept": sorted(present)})
+            return []
+        if mark is not None:
+            # ``mark``: {"swept": [row ids], "partial": {row id: [stores synced]}}
+            done |= {str(m) for m in (mark.get("swept") or [])}
+            partial.update({str(r): sorted(set(partial.get(str(r), [])) | set(v))
+                            for r, v in (mark.get("partial") or {}).items()})
+            write_json_atomic(marker, {"swept": sorted(done & present),
+                                       "partial": {r: v for r, v in partial.items() if r in present and r not in done}})
+            return []
+        data = profile_memory.load() or {}
+        held = {(str(c), str(f)) for c, sub in data.items() if isinstance(sub, dict) for f in sub}
+        out = []
+        for ln, rid in zip(lines, ids):
+            if rid in done:
+                continue
+            try:
+                row = _json.loads(ln)
+                cat, k = str(row.get("category") or "").strip(), str(row.get("key") or "").strip()
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if cat and k and (cat, k) not in held:
+                out.append((cat, k, rid, tuple(partial.get(rid, ()))))
+            else:
+                out.append((None, None, rid, ()))        # nothing to sweep: swept
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
 async def resync_all_owner_mirrors(profile_memory, graph_memory=None, memory_system=None) -> tuple:
     """Every profile field's mirrors made equal to it (store maintenance).
     KB review 10-30: the mirrors moved to category-qualified names; this is
@@ -4210,7 +5072,32 @@ async def resync_all_owner_mirrors(profile_memory, graph_memory=None, memory_sys
                 lagging += 1
             else:
                 done += 1
-    return done, lagging
+    # §4WM: …and the mirrors of fields removed since (they have no field left
+    # to be synced from, so the loop above never reached them)
+    # Only the rows that were read AND synced are marked (review r2)
+    # r3: and per STORE — while one mirror lagged, the row was swept again every
+    # cycle and the store that HAD synced lost facts stated since (a graph-only
+    # `user HAS_HOBBY chess` after `root.hobby` was removed)
+    _gone_lag, _swept, _partial = 0, [], {}
+    _stores = {"graph": graph_memory, "vector": memory_system}
+    for cat, k, rid, done_st in _removed_profile_fields(profile_memory):
+        if cat is None:
+            _swept.append(rid)
+            continue
+        todo = {n: st for n, st in _stores.items() if st is not None and n not in done_st}
+        lag = await sync_owner_mirrors(cat, k, profile_memory, todo.get("graph"), todo.get("vector")) if todo else []
+        if "profile-read" in (lag or []):
+            _gone_lag += 1
+            continue
+        ok = set(done_st) | {n for n in todo if n not in (lag or [])}
+        if all(n in ok for n, st in _stores.items() if st is not None):
+            _swept.append(rid)
+        else:
+            _gone_lag += 1
+            _partial[rid] = sorted(ok)
+    if _swept or _partial:
+        _removed_profile_fields(profile_memory, mark={"swept": _swept, "partial": _partial})
+    return done, lagging + _gone_lag
 
 
 def _profile_learned_epochs(profile_memory, cat: str, k: str) -> dict:
@@ -4235,7 +5122,7 @@ def _profile_learned_epochs(profile_memory, cat: str, k: str) -> dict:
 
 
 async def sync_owner_mirrors(category, key, profile_memory, graph_memory=None, memory_system=None,
-                             previous=None) -> list:
+                             previous=None, additive: bool = False) -> list:
     """§4KZ: the PROFILE is the authority for an owner field; its graph edges
     (`user HAS_<KEY>`) and vector rows (`User <key> is …`) are MIRRORS made to
     equal it after every write — by the tool, the bus or the background
@@ -4262,6 +5149,10 @@ async def sync_owner_mirrors(category, key, profile_memory, graph_memory=None, m
     try:
         if profile_memory.is_on_demand(cat, k) is True:     # `is True`: a test double is truthy
             values = []
+            # §4WM r4: a hidden field keeps NO graph or vector copy — emptying its
+            # mirrors is the privacy rule, not a replacement, so even the
+            # extractor's additive sync removes them (a same-turn street edge stayed)
+            additive = False
         else:
             # Retrieval review 2026-10-31: the check passed no value, so a
             # street address under an ordinary key (root.location =
@@ -4272,6 +5163,35 @@ async def sync_owner_mirrors(category, key, profile_memory, graph_memory=None, m
             values = [v for v in values if profile_memory.is_on_demand(cat, k, value=v) is not True]
     except Exception:  # noqa: BLE001
         pass
+    # §4WM (store review 2026-12-06, r1): two fields whose mirrors carry the SAME
+    # name (`pet.name` / `root.pet_name`; `work.current project` /
+    # `work.current_project` in the graph, where a space is an underscore)
+    # each emptied the other's mirror on every sync. The mirror of a name is
+    # the visible values of EVERY field that carries it. (The first cut
+    # redirected the write to the other field instead: the sync then read the
+    # field the caller had named, found nothing, and emptied both.)
+    _graph_values, _vector_values = list(values), list(values)
+    try:
+        from ..memory.profile import mirror_name as _mn
+        _mine = _mn(cat, k)
+        for _c, _sub in (profile_memory.load() or {}).items():
+            if not isinstance(_sub, dict):
+                continue
+            for _f, _held in _sub.items():
+                if (str(_c), str(_f)) == (cat, k) or _mn(_c, _f).replace(" ", "_") != _mine.replace(" ", "_"):
+                    continue
+                if profile_memory.is_on_demand(_c, _f) is True:
+                    continue
+                for _v in (_held if isinstance(_held, list) else [_held]):
+                    if _v in (None, "") or isinstance(_v, (dict, list)) \
+                            or profile_memory.is_on_demand(_c, _f, value=_v) is True:
+                        continue
+                    if _v not in _graph_values:
+                        _graph_values.append(_v)
+                    if _mn(_c, _f) == _mine and _v not in _vector_values:
+                        _vector_values.append(_v)
+    except Exception:  # noqa: BLE001 — a double without the rule: the field's own values
+        _graph_values, _vector_values = list(values), list(values)
     # KB review 10-30: mirrors are named by category + key (`mirror_name`); a
     # pre-fix unqualified duplicate goes only when the root category has no
     # field of that key (its mirror is the unqualified one)
@@ -4288,18 +5208,94 @@ async def sync_owner_mirrors(category, key, profile_memory, graph_memory=None, m
         if store is None or not hasattr(store, "sync_owner_field"):
             continue
         try:
-            _kw = dict(category=cat, retire_legacy=_retire, legacy_values=_prev)
+            _kw = dict(category=cat, retire_legacy=_retire and not additive, legacy_values=_prev)
             try:
                 import inspect as _insp
-                if "as_of_by_value" in _insp.signature(store.sync_owner_field).parameters:
+                _params = _insp.signature(store.sync_owner_field).parameters
+                if "as_of_by_value" in _params:
                     _kw["as_of_by_value"] = _when
+                if additive:
+                    # §4WM r4: the automatic extractor's sync only ADDS mirrors;
+                    # a store without the switch is not synced by it at all
+                    if "additive" not in _params:
+                        continue
+                    _kw["additive"] = True
             except (TypeError, ValueError):
-                pass
-            await asyncio.to_thread(store.sync_owner_field, k, values, **_kw)
+                if additive:
+                    continue
+            await asyncio.to_thread(store.sync_owner_field, k,
+                                    _graph_values if name == "graph" else _vector_values, **_kw)
         except Exception as e:  # noqa: BLE001
             logger.warning("owner mirror %s for %s.%s lagged: %s", name, cat, k, e)
             lag.append(name)
     return lag
+
+
+def _stored_home_address_twin(prof, category, key, value):
+    """§4WL: ``(category, key)`` of another home-address field that already
+    holds exactly ``value`` (``ProfileMemory.same_home_address``), or None —
+    also for a profile double without the method."""
+    try:
+        from ..memory.profile import ProfileMemory as _PM
+        cat, k = _PM.canonicalize(category, key)
+        got = prof.same_home_address(cat, k, value)
+        if isinstance(got, tuple) and len(got) == 2 and all(isinstance(x, str) and x for x in got):
+            return got
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _profile_field_value(prof, category, key):
+    """The value the profile holds under the canonical field, or None."""
+    try:
+        data = prof.load()
+        if not isinstance(data, dict):
+            return None
+        from ..memory.profile import ProfileMemory as _PM
+        cat, k = _PM.canonicalize(str(category).strip().lower(), str(key).strip().lower())
+        sub = data.get(cat)
+        return sub.get(k) if isinstance(sub, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _normalised_profile_key(prof, category, key):
+    """§4WM: ``key`` lower-cased with spaces and hyphens as underscores
+    (`attribution.normalise_field_key`) — unless the profile already stores
+    the key as typed, or normalising would leave nothing."""
+    try:
+        from ..memory.attribution import normalise_field_key
+        raw = str(key).strip().lower()
+        norm = normalise_field_key(key)
+        if not norm or norm == raw:
+            return key
+        data = prof.load() if prof is not None and hasattr(prof, "load") else None
+        sub = data.get(str(category or "").strip().lower()) if isinstance(data, dict) else None
+        if isinstance(sub, dict) and raw in sub and norm not in sub:
+            return key
+        return norm
+    except Exception:  # noqa: BLE001 — a key that cannot be normalised is used as given
+        return key
+
+
+def _hidden_unopened(prof, category, key) -> bool:
+    """§4WM r2: the field is shown only on request (or is a home-address
+    field) and no recall in this request opened it. False when unknown."""
+    try:
+        from ..memory.profile import ProfileMemory as _PM
+        cat, k = _PM.canonicalize(str(category or "").strip().lower(), str(key or "").strip().lower())
+        held = _profile_field_value(prof, cat, k)
+        hidden = bool(prof.is_on_demand(cat, k, value=held if isinstance(held, str) else None) is True) \
+            or bool(_PM._HOME_ADDRESS_KEY.search(k))
+    except Exception:  # noqa: BLE001
+        return False
+    if not hidden:
+        return False
+    rid = _current_rid()
+    opened, addr_open = _RECALL_OPENED.get(rid, (frozenset(), False)) if rid not in ("", "SYSTEM") \
+        else (frozenset(), False)
+    return not (f"{cat}.{k}" in {str(o).lower() for o in opened} or addr_open)
 
 
 async def tool_update_profile(category: str = None, key: str = None, value: str = None, profile_memory=None, memory_system=None, graph_memory=None, memory_bus=None, **kwargs):
@@ -4315,6 +5311,13 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
 
     if not key:
         return "Error: 'key' is a required argument for update_profile."
+    # §4WM (memory-pipeline review F12): ONE spelling for a key. The extractor
+    # underscored its keys and this tool did not, so the same fact landed
+    # under `home_address` and `home address`, `monthly_amount` and `monthly
+    # amount`. A key that is ALREADY stored with its space or hyphen keeps
+    # that spelling, so an old field can still be updated or deleted.
+    key = _normalised_profile_key(profile_memory if profile_memory is not None
+                                  else getattr(memory_bus, "profile", None), category, key)
 
     # Fresh review (§4KW): ANY falsy value deleted — a key-only call (the model
     # reaching for the tool to READ the profile, 3 live), None, 0. The
@@ -4322,9 +5325,43 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
     if value is None:
         return ("Error: 'value' is required. update_profile only WRITES; the profile is already in your "
                 "context. To delete a stored fact, pass value=\"\" explicitly. Nothing was changed.")
+    # §4WL (live 2026-12-06, bffe7e95 + e8107765): a value the profile ALREADY
+    # holds is answered before the outside-content wall — nothing would be
+    # written, so there is nothing to refuse (a re-save of the recalled
+    # address was refused, and the right answer went out as a failed turn) —
+    # and the home address is not written a second time under another key
+    # (`root.home_address` beside an identical `root.address`). Exact values
+    # only: anything that would change the profile still meets the wall.
+    _prof0 = profile_memory if profile_memory is not None else getattr(memory_bus, "profile", None)
+    _held = None
+    # §4WM r2: for a HIDDEN field the early answer told a guess apart from a
+    # miss ("NOOP: already has …" vs the wall's refusal) — after outside
+    # content, an exact guess of the address or a description was confirmed.
+    # It is given only when a recall in THIS request already opened the field
+    # (the §4WL case: the recalled address saved again); otherwise the wall
+    # answers first.
+    _early = not _hidden_unopened(_prof0, category, key)
+    if isinstance(value, str) and value != "" and _early:
+        _held = _profile_field_value(_prof0, category, key)
+        # a single stored value only, as the check further down always was: a
+        # restated item of a LIST field goes on to the store, which renews its date
+        if _held is not None and not isinstance(_held, list) and str(_held).strip() == _anchor_temporal(value).strip():
+            return f"NOOP: Profile already has {category}.{key} = {value}. No change applied."
+        _twin = _stored_home_address_twin(_prof0, category, key, value)
+        if _twin is not None:
+            return (f"NOOP: Profile already has this address, under {_twin[0]}.{_twin[1]}. No change applied — "
+                    f"`{key}` was not added as a second field.")
     from ..utils.provenance import refuse_unless_user_said      # §4MB
+    # §4WM r1 (F9): the recall exemption is REMOVED. What failed: after a recall alone, a value
+    # held by ANOTHER field could be written to any field — `root.name` became the husband's
+    # name, the hidden address was overwritten, the hidden description landed in `root.bio`.
     _ref = refuse_unless_user_said("the profile change", value)
     if _ref is not None:
+        # §4WL r2: an item a LIST field already holds changes nothing either;
+        # without the wall it goes on to the store (which renews its date)
+        if isinstance(value, str) and value.strip() and isinstance(_held, list) \
+                and _anchor_temporal(value).strip() in [x.strip() for x in _held if isinstance(x, str)]:
+            return f"NOOP: Profile already has {value} in {category}.{key}. No change applied."
         return _ref
     # (profile-writes review) `[]`, `{}`, "null", "None", a zero-width space
     # were stringified and OVERWROTE the stored value. Only an exact ""
@@ -4371,6 +5408,11 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
             msg = f"{msg} (was: {str(old_val)[:200]!r})"
         # the mirrors follow the profile (§4KZ: one sync, every value)
         if isinstance(msg, str) and not msg.lower().startswith("error"):
+            if old_val is not None:
+                # §4WM r1 (D5): a removed value supersedes the `auto` rows of its field
+                from ..core.agent import _mark_auto_rows_superseded as _supersede
+                await asyncio.to_thread(_supersede, memory_system if memory_system is not None
+                                        else getattr(memory_bus, "vector", None), f"{_cat_c}.{_key_c}")
             await sync_owner_mirrors(category, key, prof,
                                      graph_memory if graph_memory is not None else getattr(memory_bus, "graph", None),
                                      memory_system if memory_system is not None else getattr(memory_bus, "vector", None),
@@ -4446,6 +5488,13 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         _pleg = _report.get("profile") if isinstance(_report, dict) else None
         if isinstance(_pleg, str) and _pleg.startswith("unchanged: "):
             return f"NOT WRITTEN — nothing to change. {_pleg[len('unchanged: Unchanged: '):]}"   # §4VS-5
+        from ..core.agent import _replacement_marks as _marks
+        if _marks(_was_note, _pleg0, new_value=value):          # §4WM r2 (E7): revised amounts too, not respellings
+            # §4WM r1 (D5): the value was REPLACED — the extractor's `auto` rows
+            # written with THIS field (metadata `field`) are marked superseded
+            from ..core.agent import _mark_auto_rows_superseded as _supersede
+            await asyncio.to_thread(_supersede, memory_system if memory_system is not None
+                                    else getattr(memory_bus, "vector", None), f"{_cat_c}.{_key_c}")
         _lag = await sync_owner_mirrors(_cat_c, _key_c, getattr(memory_bus, "profile", None),
                                         getattr(memory_bus, "graph", None), getattr(memory_bus, "vector", None))
         if _lag:
@@ -4462,6 +5511,12 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         return ToolOutcome.failed(msg, reason_code="profile_write_refused")
     if isinstance(msg, str) and msg.startswith("Unchanged:"):
         return f"NOT WRITTEN — nothing to change. {msg[len('Unchanged: '):]}"                 # §4VS-5
+    from ..core.agent import _replacement_marks as _marks
+    if _marks(_was_note, msg, new_value=value):                 # §4WM r2 (E7): revised amounts too, not respellings
+        # §4WM r1 (D5): a replaced value supersedes the `auto` rows of its field
+        from ..core.agent import _mark_auto_rows_superseded as _supersede
+        from ..memory.profile import ProfileMemory as _PMr
+        await asyncio.to_thread(_supersede, memory_system, ".".join(_PMr.canonicalize(category, key)))
 
     # the mirrors follow the profile (§4KZ)
     partial_failures = await sync_owner_mirrors(category, key, profile_memory, graph_memory, memory_system)
@@ -4809,6 +5864,7 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
             ref=kwargs.get("ref") or kwargs.get("id") or target,
             episodic_memory=kwargs.get("episodic_memory"),
             session_store=kwargs.get("session_store"),
+            profile_memory=kwargs.get("profile_memory"),      # §4WM r1 (F4): the hidden-value gate
         )
 
     elif action == "list_docs":

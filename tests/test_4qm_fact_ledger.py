@@ -298,6 +298,7 @@ def test_hydrated_history_skips_on_demand_fields_and_scrubs_the_street(monkeypat
     from ghost_agent.core.bus import MemoryBus
     pm = ProfileMemory(tmp_path)
     pm.update("root", "address", "Kaledonias 83 Kalopetres 10101, Athens, Greece")
+    pm.update("root", "location", "Athens, Greece")      # §4WM r1: a history line reads as current only while the profile holds it
     led.record(store="profile", category="root", key="address", value="Kaledonias 83 Kalopetres 10101, Athens, Greece",
                event="stated", source={"said": "My home address is Kaledonias 83 Kalopetres 10101"})
     led.record(store="profile", category="root", key="location", value="Athens, Greece", event="stated",
@@ -423,7 +424,7 @@ def test_extractor_rows_carry_the_turns_request_id():
     drains = [c for c in calls if _name(c) == "run_smart_memory_task"]
     assert drains and all(any(k.arg == "req_id" for k in c.keywords) for c in drains)
     writes = [c for c in calls if _name(c) == "to_thread" and c.args
-              and isinstance(c.args[0], ast.Attribute) and c.args[0].attr == "update"
+              and isinstance(c.args[0], ast.Attribute) and c.args[0].attr in ("update", "add_only")   # §4WM r2
               and any(k.arg == "source" for k in c.keywords)]
     assert writes, "the extractor's profile write passes no source"
     for w in writes:

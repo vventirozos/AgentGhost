@@ -46,7 +46,8 @@ async def test_run_smart_memory_task_no_contradiction(mock_context):
         {"id": "999", "text": "User likes Python.", "score": 0.4}
     ]
     
-    await agent.run_smart_memory_task("User: Always write tests.\nAI: Okay.", "test-model", 0.5)
+    # §4WM r1 (D11): the fact must be in the owner's words (half its content words)
+    await agent.run_smart_memory_task("User: I like unit tests. Always write tests.\nAI: Okay.", "test-model", 0.5)
     
     # Assert delete was NOT called
     mock_context.memory_system.collection.delete.assert_not_called()
@@ -70,7 +71,9 @@ async def test_run_smart_memory_task_string_profile_update(mock_context):
     ]
 
     # Must not raise (the bug surfaced as a swallowed "Smart memory task failed").
-    await agent.run_smart_memory_task("User: give me wild ideas.\nAI: sure.", "test-model", 0.5)
+    # §4WM r1 (D11): the fact must be in the owner's words (half its content words)
+    await agent.run_smart_memory_task("User: I prefer open-ended, imaginative project ideas, give me wild ideas.\nAI: sure.",
+                                      "test-model", 0.5)
 
     # Fact still stored...
     mock_context.memory_system.add.assert_called()
@@ -160,6 +163,7 @@ async def test_explicit_profile_update_still_writes(mock_context):
         "User: I always use ripgrep.\nAI: ok.", "test-model", 0.5)
 
     # §4QM: the write carries the ledger source — the owner's own clause
-    mock_context.profile_memory.update.assert_called_with(
-        "preferences", "grep_tool", "ripgrep",
+    # §4WM r2 (E1): `add_only` is the extractor's only profile write
+    mock_context.profile_memory.add_only.assert_called_with(
+        "preferences", "grep_tool", ["ripgrep"],
         source={"req_id": "", "said": "I always use ripgrep", "via": "extractor"})

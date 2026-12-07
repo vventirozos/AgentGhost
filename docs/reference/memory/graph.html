@@ -240,5 +240,15 @@
   <li>The snapshot of 10-30 held 289 triplets, about 89% noise or stale legacy edges; removing them is the owner's decision and has not been done. See <a href="memory_tools.html#kb-review-1030">the review</a>.</li>
 </ul>
 
+<h2 id="4wn">§4WN (2026-12-07): consolidation and cleanup</h2>
+<ul>
+  <li><strong>Generic subjects</strong> ("project", "task"…) are never a merge end. They are refused in node compression, in the reconcile of functional predicates and in the merge proposals: merging them had put every project's status under one node.</li>
+  <li><strong>Rejected merge pairs.</strong> When the dream worker answers "not the same entity" to a fuzzy pair, the pair is recorded in <code>graph_merge_rejected.json</code> (at most 500) and not proposed again. Each item of the answer is parsed on its own. <code>forget_entity</code> drops the pairs naming the entity (by its folded match), and <code>wipe_all</code> drops the file; both under the graph lock, and a pair is recorded only while both names are still graph nodes.</li>
+  <li><strong>The archive purge</strong> runs under the graph lock.</li>
+  <li><strong>Journal retries.</strong> A retried journal item does not rewrite the graph once its graph stage committed. The mark is set only when the write added an edge, and it is not part of the dedup key.</li>
+  <li><strong>Vector refresh.</strong> Re-adding the same text clears its <code>superseded</code> mark when the new write is newer or untimed, and never moves the timestamp back.</li>
+</ul>
+<p>Pins: <code>tests/test_4wn_consolidation.py</code>.</p>
+
 </body>
 </html>

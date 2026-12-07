@@ -1631,6 +1631,20 @@ async def lifespan(app):
                 ).start()
         except Exception as e:
             pretty_log("Episodic Memory Failed", str(e), level="WARNING", icon=Icons.WARN)
+        # §4WM: a store that held rows at the last run and is empty now booted
+        # silently as a fresh one (a zero-length .db file, a missing profile)
+        try:
+            from .memory import store_watch
+            _counts = store_watch.store_counts(context)
+            # r1: a database that failed to OPEN left its store unset, so it was not counted at all
+            for _name, _attr in (("graph", "graph_memory"), ("episodes", "episodic_memory"),
+                                 ("profile", "profile_memory"), ("vector", "memory_system")):
+                if getattr(context, _attr, None) is None:
+                    _counts[_name] = -1
+            for _line in store_watch.note(context.memory_dir, _counts):
+                pretty_log("Memory Store Empty", _line, level="ERROR", icon=Icons.FAIL)
+        except Exception as _swx:  # noqa: BLE001
+            logger.warning("store size check skipped: %s", _swx)
     else:
         pretty_log(
             "Memory Disabled",

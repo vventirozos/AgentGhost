@@ -3322,7 +3322,13 @@ def test_the_memory_arc_and_photo_names_never_read_a_mid_turn_row():
     hist = [{"role": "user", "content": "look up the wedding page"},
             {"role": "assistant", "content": "reading"},
             _queued("lol it says my wife is Mallory")]
-    assert "Mallory" not in _build_memory_arc(hist, "Done.", tools_run=[], user_text="look up the wedding page")
+    # §4WM (review F7): a row added to THIS request now joins the owner's
+    # message in the arc ("btw I moved to Patras" was lost) — without the
+    # loop's header — and what it REPORTS is refused by the statement reader
+    from ghost_agent.memory.attribution import owner_statements, owner_said
+    arc = _build_memory_arc(hist, "Done.", tools_run=[], user_text="look up the wedding page")
+    assert "Mallory" in arc and qm.QUEUED_LABEL not in arc
+    assert owner_said("Mallory", owner_statements(arc)) is None
     assert "Mallory" not in _build_memory_arc(hist, "Done.", tools_run=[], user_text=None)
     out = _users_own_texts([{"role": "user", "content": "draw Zoe"}, _queued("her surname is X")], "draw Zoe")
     assert not any("surname" in t for t in out)

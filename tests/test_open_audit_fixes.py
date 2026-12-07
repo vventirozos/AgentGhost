@@ -432,12 +432,38 @@ def test_workspace_save_offloads_and_caps():
 
 
 def test_weather_error_message_diagnostic():
-    import inspect
+    """Tor-down and API-down are told apart in the error the model reads.
+    (§4WL: was a text match on `tool_get_weather`'s source, which broke when
+    the lookup moved into `_weather_lookup`; now the two worlds are run.)"""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
     from ghost_agent.tools import system
-    src = inspect.getsource(system.tool_get_weather)
-    # Must distinguish Tor-down from API-down in the error output.
-    assert "Tor proxy appears to be down" in src
-    assert "3 Tor retries" in src
+
+    def _session(answer):
+        class S:
+            def __init__(self, *a, **k): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def get(self, url, **k): return answer()
+        return S
+
+    def _run(answer):
+        with patch.object(system, "curl_requests", SimpleNamespace(AsyncSession=_session(answer))), \
+             patch.object(system, "request_new_tor_identity", lambda: None), \
+             patch.object(system.asyncio, "sleep", AsyncMock()), \
+             patch.object(system, "pretty_log", lambda *a, **k: None):
+            return asyncio.run(system.tool_get_weather("socks5://127.0.0.1:9050", None, "Athens"))
+
+    def _proxy_down():
+        raise ConnectionError("SOCKS proxy connection refused")
+
+    def _api_refuses():
+        return SimpleNamespace(status_code=503, headers={}, text="", json=lambda: {})
+
+    assert "Tor proxy appears to be down" in _run(_proxy_down)
+    out = _run(_api_refuses)
+    assert "3 Tor retries" in out and "Tor proxy appears to be down" not in out
 
 
 # =====================================================================

@@ -35,6 +35,8 @@ async def test_agent_graph_owner_facts_integration(mock_agent):
         def mock_dispatch(func, *args, **kwargs):
             if func == agent.context.graph_memory.owner_facts_matching:
                 return ["- (User) -[LIVES_IN]-> (Athens)"]
+            if getattr(func, "__name__", "") == "_current_visible_facts":
+                return func(*args, **kwargs)        # §4WM: the read-side check runs for real
             return ""
         mock_to_thread.side_effect = mock_dispatch
         with patch("ghost_agent.core.bus.asyncio.to_thread", new=mock_to_thread):
@@ -53,7 +55,8 @@ async def test_agent_graph_ingestion_background_task(mock_agent):
     """Test that the run_smart_memory_task successfully extracts and ingests Graph triplets."""
     
     agent = mock_agent
-    interaction_context = "User stated: I like to eat apples."
+    # §4WM r1 (D2): a head before a colon is a label — "User stated: …" is not read
+    interaction_context = "USER: I like to eat apples."
     
     agent.context.llm_client.chat_completion.return_value = {
         "choices": [{"message": {"content": '''{
@@ -83,7 +86,8 @@ async def test_agent_graph_ingestion_background_task(mock_agent):
         # §4QM: the extractor passes the ledger source (the owner's clause) as a kwarg
         # Review 2026-10-31: the extractor's free-form category folds onto the
         # standard drawer ("likes" → preferences), so a fact gets one home
-        assert any(c.args[:4] == (agent.context.profile_memory.update, "preferences", "food", "apples")
+        # §4WM r2 (E1): `add_only` (a list of the field's values) is the extractor's only profile write
+        assert any(c.args[:4] == (agent.context.profile_memory.add_only, "preferences", "food", ["apples"])
                    and c.kwargs.get("source", {}).get("via") == "extractor"
                    for c in mock_to_thread.call_args_list), mock_to_thread.call_args_list
         

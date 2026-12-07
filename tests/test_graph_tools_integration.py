@@ -138,6 +138,6 @@ async def test_tool_update_profile_graph_injection(mock_graph_memory):
         )
         
         assert "SUCCESS: Profile updated." in result
-        mock_profile.update.assert_called_once_with("preferences", "favorite language", "Python")
+        mock_profile.update.assert_called_once_with("preferences", "favorite_language", "Python")  # §4WM: keys are normalised
         # §4KZ: the graph mirror is synced to the profile field, not appended
-        assert mock_graph_memory.sync_owner_field.call_args.args[0] == "favorite language"
+        assert mock_graph_memory.sync_owner_field.call_args.args[0] == "favorite_language"

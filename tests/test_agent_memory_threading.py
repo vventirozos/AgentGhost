@@ -45,12 +45,12 @@ async def test_agent_smart_updates_thread_offload():
         profile_call = None
         for call in calls:
             args, _ = call
-            if args[0] == profile_memory.update:
+            if args[0] == profile_memory.add_only:          # §4WM r2 (E1): the extractor's only write
                 profile_call = args
                 break
-                
-        assert profile_call is not None, "to_thread was not called with profile_memory.update"
-        assert profile_call[0] == profile_memory.update
+
+        assert profile_call is not None, "to_thread was not called with profile_memory.add_only"
+        assert profile_call[0] == profile_memory.add_only
         assert profile_call[1] == "preferences"
         assert profile_call[2] == "color"
-        assert profile_call[3] == "red"
+        assert profile_call[3] == ["red"]

@@ -794,6 +794,14 @@ def derive(text, now=None) -> str:
     return _ANCHOR_TEXT_RE.sub(_sub_named, out)
 
 
+# (§4WM r1, D9: `anchor_relative` — "yesterday" / "next week" / "in 3 weeks"
+# rewritten to dates by the fact extractor — was REMOVED. It rewrote titles
+# and names ("Yesterday", "Tomorrow Never Dies", a band "Next Week"), idioms
+# ("never puts off until tomorrow"), durations ("a year-long course" →
+# "around 2027-long course") and froze habits to one date. An auto memory
+# carries its own timestamp and recall prints the saved date on every note.)
+
+
 def has_anchor(text) -> bool:
     """True when ``text`` carries at least one absolute anchor."""
     return isinstance(text, str) and bool(

@@ -301,45 +301,8 @@ def test_add_answers_which_of_the_four_things_happened():
     assert vm.collection.get(where={"type": "auto"})["ids"]
 
 
-def test_smart_update_raises_and_keeps_the_fact_it_cannot_replace():
-    """The store knows; the caller could not. `smart_update` is the identity
-    path, and its two callers already report a partial index failure when
-    this raises — nothing else told them.
-
-    ⚠ THIS PIN WAS BUILT ON THE WRONG STORE (rewritten §4GK round 6). It held
-    NO pre-existing identity row, so the near-neighbour branch never ran and
-    the raise was all there was to see — while the real caller,
-    `update_profile`, ALWAYS has a predecessor (replacing it is the entire
-    reason `smart_update` exists). On that store round 5's raise landed AFTER
-    `collection.delete(existing_id)`: the refusal turned a reclassification
-    bug into outright destruction of the fact it exists to protect, and the
-    identity tier came back EMPTY with the user told only that "retrieval may
-    not reflect the change". Ask whether the replacement can land BEFORE
-    destroying what it replaces."""
-    vm = _mem()
-    predecessor = "User car is a Fiat"
-    vm.smart_update(predecessor, "identity")          # the fact on file
-    text = "User car is a BMW"
-    # …and an ordinary dream consolidation of the same sentence already owns
-    # the new text, so the replacement cannot land.
-    vm.add(text, {"type": "auto", "timestamp": "2026-01-01T00:00:00Z"})
-
-    with pytest.raises(MemoryWriteRefused):
-        vm.smart_update(text, "identity")
-
-    surviving = vm.collection.get(where={"type": "identity"},
-                                  include=["documents"])
-    assert surviving["documents"] == [predecessor], (
-        "the identity fact was deleted for a replacement that could not "
-        "land — the refusal destroyed what it was protecting")
-    assert vm.collection.get(where={"type": "auto"})["ids"]
-
-    # CONTROL: the ordinary path does not raise, does store, and DOES still
-    # replace its near neighbour — the guard must not disarm the refinement.
-    vm.smart_update("User car is a Citroen", "identity")
-    after = vm.collection.get(where={"type": "identity"},
-                              include=["documents"])
-    assert after["documents"] == ["User car is a Citroen"], after
+# §4WN (A4): `test_smart_update_raises_and_keeps_the_fact_it_cannot_replace`
+# went with `smart_update` (no production caller; a similarity replace).
 
 
 @pytest.mark.asyncio
@@ -359,7 +322,9 @@ async def test_a_refused_identity_write_reaches_the_user_as_a_partial():
     from ghost_agent.tools.memory import tool_update_profile
 
     vm = _mem()
-    vm.smart_update("User assets_car is a Fiat", "identity")   # KB review 10-30: qualified mirror
+    # KB review 10-30: qualified mirror (§4WN A4: seeded with `add`, as
+    # `sync_owner_field` writes it — `smart_update` is gone)
+    vm.add("User assets_car is a Fiat", {"type": "identity", "timestamp": "2026-01-01T00:00:00Z"})
     vm.add("User assets_car is a BMW", {"type": "auto",
                                  "timestamp": "2026-01-01T00:00:00Z"})
     # §4KZ: the mirror reads the (canonical) field AFTER the write — a

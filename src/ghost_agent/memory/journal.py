@@ -24,11 +24,51 @@ class RetryableConsolidationError(Exception):
     log-and-swallow made the drop permanent and invisible."""
 
 
+#: §4WM (review F14): how many drains an item may TIME OUT in before it is
+#: dropped. A timeout is a slow or busy model, not a bad item, so it has its
+#: own cap and spends none of ``JOURNAL_MAX_RETRIES`` — with the shared cap of
+#: 2, three slow drains (about three minutes) lost the owner's fact.
+JOURNAL_MAX_TIMEOUTS = 10
+
+
+class ConsolidationTimeout(RetryableConsolidationError):
+    """The model call timed out (§4WM): the item is re-queued and counted
+    under ``timeouts`` (cap ``JOURNAL_MAX_TIMEOUTS``), not under ``retries``."""
+
+
+def is_timeout(exc: BaseException) -> bool:
+    """Is this failure a TIMEOUT (by type anywhere in its cause chain, or by
+    the words the LLM client re-raises it with)? A 5xx or a refused
+    connection is transient but not a timeout."""
+    import asyncio as _aio
+    seen, e = set(), exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, (TimeoutError, _aio.TimeoutError)) or "timeout" in type(e).__name__.lower():
+            return True
+        e = e.__cause__ or e.__context__
+    msg = str(exc).lower()
+    return "timed out" in msg or "timeout" in msg
+
+
 class ConsolidationNodeDown(RetryableConsolidationError):
     """Every worker node failed (consolidation review 2026-10-31): the item is
     kept WITHOUT spending a retry and the drain stops — the rest of the batch
     would fail the same way, and an outage of hours must not exhaust
     ``JOURNAL_MAX_RETRIES`` and drop the owner's facts."""
+
+
+#: §4WM r1 (D10): how many times an item whose GATES raised is re-queued
+#: (§4WM r2, E10: counted under the item's own ``gate_retries``, not ``retries``)
+JOURNAL_MAX_GATE_RETRIES = 1
+
+
+class ConsolidationGateError(Exception):
+    """An exception inside the extractor's gates, after the model answered
+    (§4WM r1, D10). What failed: any gate bug dropped the journal item for
+    good ("extraction failed … dropped"), losing the owner's fact. The drain
+    re-queues the item ONCE (it counts as a retry), then drops it. Not a
+    `RetryableConsolidationError`: that path allows more attempts."""
 
 
 # --- transient classification -------------------------------------------
@@ -443,7 +483,10 @@ class MemoryJournal:
         try:
             e = entry
             # `node_down` (§4SN): the worker-outage counter, mutated like retries
-            _volatile = ("retries", "node_down")
+            # §4WM: the timeout counter too; §4WM r2 (E10): and the gate counter
+            # §4WN (A6): and `committed` (the stages a retry skips) — the
+            # requeued copy carries it, the staged original does not
+            _volatile = ("retries", "node_down", "timeouts", "gate_retries", "committed")
             if isinstance(entry, dict) and any(k in entry for k in _volatile):
                 e = {k: v for k, v in entry.items() if k not in _volatile}
             return json.dumps(e, sort_keys=True)
@@ -570,8 +613,7 @@ class MemoryJournal:
             else:
                 self._clear_inflight()
 
-    # Alias: "commit" reads better at a transactional call site.
-    commit = ack
+    # (§4WM: the `commit = ack` alias had no caller in src/, scripts/ or tests/ — removed.)
 
     def inflight(self) -> list:
         """Items currently handed out but not yet acked (diagnostics)."""

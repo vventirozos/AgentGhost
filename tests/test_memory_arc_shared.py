@@ -88,10 +88,16 @@ def test_fences_are_stripped_from_history_and_reply():
     assert "print(1)" not in arc and "```" not in arc, arc
 
 
-def test_each_field_is_capped_at_500_chars():
+def test_each_field_is_capped():
+    """§4WM (review F7): an OWNER message keeps its first 1500 and its last 500
+    characters (it was the first 500 — a long request lost the fact at its
+    end); the delivered reply is still its first 500."""
     history = [{"role": "user", "content": "u" * 900}]
     arc = _build_memory_arc(history, "a" * 900, tools_run=[])
-    assert arc.count("u") == 500 and arc.count("a") == 500
+    assert arc.count("u") == 900 and arc.count("a") == 500
+    long = [{"role": "user", "content": "h" * 1600 + "m" * 3000 + "t" * 600}]
+    arc = _build_memory_arc(long, "ok", tools_run=[])
+    assert arc.count("h") == 1500 and arc.count("t") == 500 and arc.count("m") == 0
 
 
 def test_bad_history_rows_do_not_raise():

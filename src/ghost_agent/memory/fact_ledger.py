@@ -213,6 +213,36 @@ class FactLedger:
             logger.warning("fact ledger: row not written (%s: %s)", type(exc).__name__, exc)
             return 0
 
+    def forget_mentions(self, mentions, dry: bool = False, keep=None) -> int:
+        """§4WM (store review 2026-12-06): drop the rows whose value or
+        previous value ``mentions(text)`` — a forget removed the fact from the
+        profile, the graph and the vector store, and "who is my brother?"
+        still answered from here with the owner's own sentence, plus the
+        "removed" rows the forget itself wrote, which repeat the value.
+
+        ``keep(row)`` (review r1): True for a row whose fact is STILL STORED —
+        "forget Athens" removed one trip and deleted the history of the
+        location and the address it had just listed as kept. A row that only
+        QUOTES the name in the owner's sentence ("my brother Markos told me to
+        buy the Fiat Panda", on the car's row) keeps its fact and loses the
+        quote, and only when a row of the name itself went. ``dry``: only
+        count. Returns the rows deleted. Never raises."""
+        try:
+            with self._lock, self._conn() as c:
+                rows = [dict(r) for r in c.execute("SELECT id, store, category, key, value, prev_value, said FROM ledger")]
+                gone = [r["id"] for r in rows
+                        if any(mentions(str(r[f] or "")) for f in ("value", "prev_value"))
+                        and not (keep is not None and keep(r))]
+                if gone and not dry:
+                    c.executemany("DELETE FROM ledger WHERE id = ?", [(i,) for i in gone])
+                    quoted = [r["id"] for r in rows if r["id"] not in gone and mentions(str(r["said"] or ""))
+                              and not (keep is not None and keep(r))]
+                    c.executemany("UPDATE ledger SET said = '' WHERE id = ?", [(i,) for i in quoted])
+                return len(gone)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("fact ledger: forget failed (%s: %s)", type(exc).__name__, exc)
+            return 0
+
     # -- reads ----------------------------------------------------------------
 
     def count(self) -> int:

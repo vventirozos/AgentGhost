@@ -123,7 +123,7 @@
     "test_loopbreaker_fruitless_probe.py": 10,
     "test_main_project_store_wiring.py": 3,
     "test_march_bugfixes.py": 3,
-    "test_memory_audit_fixes.py": 4,
+    "test_memory_audit_fixes.py": 2,
     "test_memory_store_reconcile_4gj.py": 3,
     "test_native_tool_call_flood.py": 1,
     "test_native_tool_header.py": 9,
@@ -134,7 +134,7 @@
     "test_notify_promise.py": 11,
     "test_objection_artifact_gate.py": 1,
     "test_onion_dead_link_and_breaker.py": 3,
-    "test_open_audit_fixes.py": 18,
+    "test_open_audit_fixes.py": 16,
     "test_parse_failure_recovery_fixes.py": 9,
     "test_parser_audit_fixes.py": 2,
     "test_parser_flood_and_leak_fix.py": 39,
@@ -212,5 +212,5 @@
     "test_workspace_cleanup_deletion_guards.py": 1,
     "test_workspace_tidy.py": 3
   },
-  "total_textual": 832
+  "total_textual": 828
 }

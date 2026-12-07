@@ -42,10 +42,19 @@ def test_all_low_recall_is_labelled_unrelated_in_the_header_and_per_chunk():
 def test_best_match_names_the_best_grade_not_the_first_row():
     """World where it fails: the header takes the first row's grade, or
     ranks grades alphabetically (HIGH < LOW < MEDIUM)."""
+    # §4WM (memory review 2026-12-06, C5): the header no longer shows an absolute band as
+    # confidence (a HIGH label was right 27 times in 92) — it says how the closest row
+    # stands against the next one. What this test pins is unchanged: the header is
+    # computed from the best row, wherever it sits in the list.
+    # §4WM r1 (F15): the margin is taken among the rows inside the band — 0.32 is the one row
+    # under 0.36 here, so it is the "only" close match (the LOW rows no longer set the margin)
     out = _recall([0.40, 0.32, 0.38])
-    assert "(best match: MEDIUM)" in out
-    out2 = _recall([0.40, 0.20])
-    assert "(best match: HIGH)" in out2 and "UNRELATED" not in out2
+    assert "one stored fact or note is close" in out and "only match (distance 0.320)" in out
+    assert "UNRELATED" not in out
+    assert out.index("distance 0.320") < out.index("distance 0.380") < out.index("distance 0.400")
+    out2 = _recall([0.40, 0.20, 0.30])
+    assert "closest match (distance 0.200; the next is 0.300)" in out2 and "UNRELATED" not in out2
+    assert "best match: HIGH" not in out2
 
 
 def test_rows_past_the_hard_cut_are_still_dropped():

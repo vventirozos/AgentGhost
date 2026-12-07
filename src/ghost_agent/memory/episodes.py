@@ -48,6 +48,125 @@ def _redact(text) -> str:
         return str(text or "")
 
 
+#: §4WN (C3): the stored outcome's budget — head + "…" + tail. What failed:
+#: the first 1000 characters were kept, 56% of outcomes sat at the cap, and
+#: the status at the END ("I stopped mid-way") was lost.
+OUTCOME_CHARS = 1000
+OUTCOME_HEAD_CHARS = 600
+
+
+def clip_head_tail(text, budget: int = OUTCOME_CHARS, head: int = OUTCOME_HEAD_CHARS) -> str:
+    """``text`` within ``budget`` characters: its first ``head`` and its last
+    ``budget - head - 1``, joined by "…". Deterministic, no model call."""
+    t = str(text or "")
+    if len(t) <= budget:
+        return t
+    tail = max(0, budget - head - 1)
+    return t[:head] + "…" + (t[-tail:] if tail else "")
+
+
+#: §4WN (C6): the stored size of one action's arguments
+ACTION_ARGS_CHARS = 200
+
+def _stored_result(text, scrub=None) -> str:
+    """An action result as `record_episode` stores it: hidden values masked
+    (``scrub``), redacted, head + tail within 1000 characters."""
+    t = str(text or "")
+    return clip_head_tail(_redact(scrub(t) if callable(scrub) else t), 1000)
+
+
+#: an escape a JSON or repr text carries ("\\n", "\\u039a") — the mask reads
+#: the text with these decoded (§4WN r4)
+_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|[nrt])")
+
+
+def _unescaped(s: str) -> str:
+    out = _ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)) if m.group(1) else " ", s)
+    # r7: "\\ud83d\\ude00" decodes to two lone surrogates — joined (or
+    # replaced); sqlite refused the text and the episode was lost
+    return out.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _hidden_scrubber(profile_memory):
+    """§4WN (C7): ``text -> text`` with the values of the owner's hidden
+    (on-request) profile fields replaced by a placeholder ("[home address]").
+    What failed: the home address was copied verbatim into an episode
+    outcome — `_redact` covers keys, paths and emails only. No profile: None
+    (nothing is hidden).
+
+    r4: (1) the text is read with its escapes decoded — a tool's JSON result
+    wrote the newline before the street as "\\n", whose "n" defeated every
+    pattern's word boundary; (2) a profile that cannot be read FAILS CLOSED —
+    anything street-like (a word and a number) is masked, as recall and
+    expand already do (`street_like`); it failed open and stored the address."""
+    if profile_memory is None:
+        return None
+    fn = None
+    try:
+        if getattr(profile_memory, "_degraded", False) is not True:
+            from .recall_rules import owner_index
+            fn = getattr(owner_index(profile_memory), "scrub_hidden", None)
+    except Exception as e:  # noqa: BLE001 — never fails the episode
+        logger.debug("episode hidden-value scrub: profile unreadable (%s) — street-like text masked", e)
+        fn = None
+    if not callable(fn):
+        from .recall_rules import _STREET_LIKE_RE
+
+        def _street_mask(t):
+            return _STREET_LIKE_RE.sub("[possible address]", t)
+
+        fn = _street_mask
+    return _with_escapes(fn)
+
+
+def _decoded_view(t: str) -> str:
+    """``t`` with JSON / repr escapes, HTML entities and URL encoding decoded
+    (§4WN r4–r6) — the forms a tool result carries an address in."""
+    d = t
+    if "\\" in d:
+        d = _unescaped(d)
+    if "&" in d:
+        import html
+        d = html.unescape(d).replace("\u00a0", " ")
+    if "%" in d:
+        from urllib.parse import unquote_plus
+        d = unquote_plus(d)
+    return d
+
+
+def _with_escapes(fn):
+    """``fn`` (text -> masked text) that also reads the text DECODED
+    (`_decoded_view`); the repair script uses it too. r6: when the decoded
+    view holds a hidden value, the decoded text is masked as a WHOLE and
+    stored — masking the plain view first broke the address into pieces the
+    whole-value pattern no longer saw (the town survived), and the egress
+    URL pass re-encoded the whole text. Text holding no hidden value is
+    stored unchanged."""
+    def _mask(text):
+        t = str(text or "")
+        d = _decoded_view(t)
+        if d != t:
+            got = fn(d)
+            if got != d:
+                return got
+        return fn(t)
+    return _mask
+
+
+def _scrub_values(obj, scrub, _depth: int = 0):
+    """``obj`` (tool arguments) with ``scrub`` applied to every string in it."""
+    if _depth > 8:
+        return obj
+    if isinstance(obj, str):
+        return scrub(obj)
+    if isinstance(obj, dict):        # r3: the keys too ({"Kaledonias 83, …": "x"})
+        return {(scrub(k) if isinstance(k, str) else k): _scrub_values(v, scrub, _depth + 1)
+                for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_scrub_values(v, scrub, _depth + 1) for v in obj]
+    return obj
+
+
 def _iso(epoch) -> str:
     import datetime as _dt
     try:
@@ -179,16 +298,6 @@ class EpisodicMemory:
     RECENCY_HALF_LIFE_DAYS = 14.0
     RECENCY_WEIGHT = 0.15
 
-    # Textual tells that a SUCCESSFUL episode got there by recovering from
-    # trouble. Used by `search_recoveries` for episodes whose action rows carry
-    # no failure flag (see `_recovery_evidence`).
-    RECOVERY_OUTCOME_MARKERS = (
-        "recover", "retry", "retried", "retrying", "instead", "fallback",
-        "fell back", "workaround", "worked around", "root cause", "turned out",
-        "second attempt", "eventually", "after failing", "the bug", "the fix",
-        "fixed", "broke", "broken", "failed", "error",
-    )
-
     def __init__(self, memory_dir: Path):
         self.db_path = memory_dir / "episodic_memory.db"
         self._lock = threading.RLock()
@@ -239,6 +348,10 @@ class EpisodicMemory:
                     # §4LA: which request the episode records, so a LATE verdict
                     # or the owner's correction can relabel it
                     conn.execute("ALTER TABLE episodes ADD COLUMN req_id TEXT NOT NULL DEFAULT ''")
+                if "topic" not in _cols:
+                    # §4WN (C4): what a go-ahead turn was ABOUT ("go ahead" had
+                    # no searchable text; 17 live triggers were pure go-aheads)
+                    conn.execute("ALTER TABLE episodes ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
                 if "last_accessed" not in _cols:
                     conn.execute("ALTER TABLE episodes ADD COLUMN "
                                  "last_accessed REAL NOT NULL DEFAULT 0")
@@ -276,8 +389,7 @@ class EpisodicMemory:
         of the budget from the END (what actually resolved it).
 
         The marker row is stored with ``success = 1`` on purpose so it never
-        counts as a failed action in the recovery signal
-        (:meth:`_recovery_evidence`).
+        counts as a failed action.
         """
         total = len(actions)
         if total <= self.MAX_ACTIONS_PER_EPISODE:
@@ -305,8 +417,15 @@ class EpisodicMemory:
                        actions: List[Dict[str, Any]] = None,
                        outcome: str = "", success: bool = False,
                        lesson: str = "", cluster_id: str = "",
-                       vector_memory=None, req_id: str = "") -> int:
+                       vector_memory=None, req_id: str = "",
+                       topic: str = "", profile_memory=None) -> int:
         """Store a new episode. Returns the episode ID.
+
+        §4WN: ``topic`` — what a short / go-ahead trigger was about (C4; the
+        vector twin's document becomes "<topic> — <trigger>"; the trigger is
+        stored unchanged). ``profile_memory`` — the owner's profile, whose
+        hidden values are replaced by a placeholder in every stored text (C7).
+        The outcome keeps its head AND tail (C3).
 
         When *vector_memory* is provided, the episode's trigger (and lesson,
         if any) is also indexed into the vector store with
@@ -317,6 +436,7 @@ class EpisodicMemory:
         stays bounded.
         """
         evicted_ids: List[int] = []
+        twin_heirs: Dict[int, tuple] = {}   # §4WN (A8): evicted id → (live duplicate id, document)
         with self._lock:
             with closing(sqlite3.connect(self.db_path)) as conn:
                 # `last_accessed` is seeded to the insert timestamp, NOT left at
@@ -327,13 +447,22 @@ class EpisodicMemory:
                 _now = time.time()
                 # §4LA: redacted like the journal (keys, home paths, emails
                 # were stored verbatim from tool results)
-                trigger, context, outcome = _redact(trigger), _redact(context), _redact(outcome)
+                # §4WN (C7): hidden owner values out FIRST (before redaction
+                # can reshape the text the value is matched in)
+                _scrub = _hidden_scrubber(profile_memory) or (lambda s: s)
+                trigger, context, outcome, topic = (
+                    _redact(_scrub(str(trigger or ""))), _redact(_scrub(str(context or ""))),
+                    _redact(_scrub(str(outcome or ""))), _redact(_scrub(" ".join(str(topic or "").split()))))
+                trigger, topic = trigger[:500], topic[:200]
                 cursor = conn.execute(
                     '''INSERT INTO episodes (trigger, context, outcome, outcome_success,
-                       lesson, cluster_id, timestamp, last_accessed, req_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (trigger[:500], context[:2000], outcome[:1000],
-                     1 if success else 0, lesson[:500], cluster_id, _now, _now, str(req_id or "")[:64])
+                       lesson, cluster_id, timestamp, last_accessed, req_id, topic)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    # §4WN (C3): head + tail, not the first 1000 characters
+                    (trigger, context[:2000], clip_head_tail(outcome),
+                     1 if success else 0, _redact(_scrub(str(lesson or "")))[:500], cluster_id, _now, _now,
+                     str(req_id or "")[:64],
+                     topic)
                 )
                 episode_id = cursor.lastrowid
 
@@ -346,8 +475,14 @@ class EpisodicMemory:
                                VALUES (?, ?, ?, ?, ?, ?)''',
                             (episode_id, i,
                              action.get("tool", "unknown")[:100],
-                             _redact(json.dumps(action.get("args", {}), default=str))[:500],
-                             _redact(str(action.get("result", "")))[:1000],
+                             # §4WN (C6/C7): the arguments, hidden values out, ~200 chars
+                             # r2: each VALUE is scrubbed before the JSON encoding — an
+                             # address on its own line became "\\nKaledonias", and the
+                             # escape's "n" defeated the patterns' word boundary
+                             _redact(json.dumps(_scrub_values(action.get("args", {}), _scrub), default=str,
+                                                ensure_ascii=False))[:ACTION_ARGS_CHARS],
+                             # r6: head + tail — a long run's error line is at its END
+                             _stored_result(action.get("result", ""), _scrub),
                              1 if action.get("success", True) else 0)
                         )
 
@@ -356,15 +491,7 @@ class EpisodicMemory:
                 # be handed to the vector store for orphan removal below.
                 count = conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
                 if count > self.MAX_EPISODES:
-                    # Prefer deleting oldest SPENT episodes: consolidated,
-                    # no lesson attached. The old preference was inverted —
-                    # it deleted `consolidated = 0` rows, i.e. the dream
-                    # loop's PENDING INPUT (live: 163/165 consolidated, so
-                    # at cap every insert would have evicted the freshest
-                    # experience while weeks-old spent rows fossilized, and
-                    # the pending pool could never reach _consolidate's
-                    # min_episodes=3 again).
-                    # F8: LEAST-VALUABLE-FIRST within the tier, not pure age.
+                    # F8: LEAST-VALUABLE-FIRST, not pure age.
                     # Usage credit used to land only on the vector twin's
                     # counter, which this SQL cannot read — so a spent episode
                     # surfaced (and useful) a dozen times was evicted at exactly
@@ -374,38 +501,30 @@ class EpisodicMemory:
                     # old episode outlive a never-used newer one. Deliberately
                     # lexicographic rather than a decay score: no half-life
                     # constant to tune (and mis-tune).
+                    #
+                    # §4WN (A7): ONE tier — the value/credit key alone. A first
+                    # tier `lesson = '' AND consolidated = 1` keyed on a FROZEN
+                    # flag: nothing has set `consolidated` since §4NM, so at the
+                    # cap the 257 legacy rows that carried it went first
+                    # whatever their value, and new rows could never join them.
+                    # The episode being written is not its own victim (it has
+                    # no credit YET — the old tier hid that it sorted first).
                     victims = [r[0] for r in conn.execute(
-                        '''SELECT id FROM episodes
-                           WHERE lesson = '' AND consolidated = 1
+                        '''SELECT id FROM episodes WHERE id != ?
                            ORDER BY access_count / (1.0 + (? - last_accessed) / 2592000.0) ASC,
                                     timestamp ASC LIMIT ?''',
-                        (_now, count - self.MAX_EPISODES,)
+                        (episode_id, _now, count - self.MAX_EPISODES,)
                     ).fetchall()]
                     if victims:
-                        conn.execute(
-                            f"DELETE FROM episodes WHERE id IN ({','.join('?' * len(victims))})",
-                            victims,
-                        )
+                        _vq = ','.join('?' * len(victims))
+                        _victim_rows = conn.execute(
+                            f"SELECT id, trigger, lesson, topic FROM episodes WHERE id IN ({_vq})",
+                            victims).fetchall()
+                        conn.execute(f"DELETE FROM episodes WHERE id IN ({_vq})", victims)
                         evicted_ids.extend(victims)
-                    # Fallback: if lesson-bearing / consolidated rows STILL keep
-                    # the table over the cap, delete the oldest of any kind so
-                    # the cap is actually enforced. (The old code only deleted
-                    # lesson-empty/unconsolidated rows, so once those filled the
-                    # table the cap silently stopped enforcing — unbounded growth.)
-                    still = conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
-                    if still > self.MAX_EPISODES:
-                        victims2 = [r[0] for r in conn.execute(
-                            '''SELECT id FROM episodes
-                               ORDER BY access_count / (1.0 + (? - last_accessed) / 2592000.0) ASC,
-                                        timestamp ASC LIMIT ?''',
-                            (_now, still - self.MAX_EPISODES,)
-                        ).fetchall()]
-                        if victims2:
-                            conn.execute(
-                                f"DELETE FROM episodes WHERE id IN ({','.join('?' * len(victims2))})",
-                                victims2,
-                            )
-                            evicted_ids.extend(victims2)
+                        # §4WN (A8): a victim whose vector twin is shared with
+                        # a live duplicate hands the twin over (see below)
+                        twin_heirs.update(self._live_twin_heirs(conn, _victim_rows))
                 # Reap action rows orphaned by ANY delete (the cap-enforcement
                 # deletes above, but also consolidation / external deletes that
                 # never breach the cap). The FK is declared but not enforced (no
@@ -425,7 +544,8 @@ class EpisodicMemory:
         # embedding call (potentially slow) doesn't serialise other writers.
         if vector_memory is not None:
             self._ingest_episode_vector(
-                episode_id, trigger, lesson, vector_memory,
+                # r5: the MASKED lesson (the row's), not the caller's text
+                episode_id, trigger, _redact(_scrub(str(lesson or "")))[:500], vector_memory, topic=topic,
             )
             # §4GJ: a FAILED twin-delete used to be swallowed whole. The
             # episode row is already committed and gone, so the vector
@@ -441,7 +561,13 @@ class EpisodicMemory:
                 try:
                     # A store that predates the bool return (a stub, an old
                     # proxy) returns None — treated as "ran", as before.
-                    if forget(vid) is False:
+                    # §4WN (A8): identical trigger text = ONE shared twin;
+                    # deleting it for the evicted episode took it from every
+                    # live duplicate until the next boot reconcile. Repointed.
+                    _heir = twin_heirs.get(vid)
+                    _res = (forget(vid, heir=_heir[0], document=_heir[1], heir_timestamp=_heir[2])
+                            if _heir else forget(vid))
+                    if _res is False:
                         _orphaned.append(vid)
                 except Exception as _fe:  # noqa: BLE001 — never fail a commit
                     _orphaned.append(vid)
@@ -457,7 +583,7 @@ class EpisodicMemory:
         if lesson:
             logger.info(
                 "episode #%d committed with lesson: %r (trigger: %s, %s)",
-                episode_id, lesson[:100], trigger[:60],
+                episode_id, _redact(_scrub(str(lesson or "")))[:100], trigger[:60],
                 "success" if success else "failure",
             )
         else:
@@ -469,7 +595,8 @@ class EpisodicMemory:
         return episode_id
 
     def _ingest_episode_vector(self, episode_id: int, trigger: str,
-                               lesson: str, vector_memory, when: float = None) -> None:
+                               lesson: str, vector_memory, when: float = None,
+                               topic: str = "") -> None:
         """Index one episode's trigger (+lesson) into the vector store with
         ``{"type":"episode","episode_id":...}`` metadata. Best-effort — a
         failure here must never sink the episode write.
@@ -491,13 +618,15 @@ class EpisodicMemory:
         add_fn = getattr(vector_memory, "add", None)
         if not callable(add_fn):
             return
-        text = (trigger or "").strip()
-        if not lesson and _CONTENT_FREE_TRIGGER_RE.match(text):
+        if (not lesson and not str(topic or "").strip()
+                and _CONTENT_FREE_TRIGGER_RE.match((trigger or "").strip())):
             # §4QA: "proceed all tasks" / "proceed." says nothing a later
-            # request could recall — live, four such twins sat in the index
+            # request could recall — live, four such twins sat in the index.
+            # §4WN (C4): unless the writer found what it was about (topic)
             return
-        if lesson:
-            text = f"{text} :: {lesson}".strip(" :")
+        # §4WN (C4): ONE builder for the document — the reconcile compares
+        # against exactly this text
+        text = EpisodicMemory._episode_document(trigger or "", lesson or "", topic or "")
         if len(text) < 5:
             return
         try:
@@ -525,14 +654,43 @@ class EpisodicMemory:
             )
 
     @staticmethod
-    def _episode_document(trigger: str, lesson: str) -> str:
+    def _episode_document(trigger: str, lesson: str, topic: str = "") -> str:
         """The exact document text `_ingest_episode_vector` embeds — kept in
         sync so the reconcile can tell a dedup-covered episode from a
-        genuinely-missing one."""
+        genuinely-missing one. §4WN (C4): "<topic> — <trigger>" when the
+        writer stored a topic (the episode row holds both, so the reconcile
+        rebuilds the same text)."""
         text = (trigger or "").strip()
+        _topic = " ".join(str(topic or "").split())
+        if _topic:
+            text = f"{_topic} — {text}" if text else _topic
         if lesson:
             text = f"{text} :: {lesson}".strip(" :")
         return text
+
+    def _live_twin_heirs(self, conn, victim_rows) -> Dict[int, tuple]:
+        """§4WN (A8): for each deleted episode ``(id, trigger, lesson, topic)``
+        whose vector document is ALSO a live episode's (identical text = one
+        shared twin, md5 id), ``{id: (newest live duplicate id, document, its ISO time)}``.
+        Call after the delete, on the same connection. Live: 22 groups (68
+        episodes) shared a twin."""
+        dead = {int(r[0]) for r in victim_rows or ()}
+        out: Dict[int, tuple] = {}
+        for vid, trig, lesson, topic in victim_rows or ():
+            doc = self._episode_document(trig or "", lesson or "", topic or "")
+            if len(doc) < 5:
+                continue
+            for lid, lt, ll, lto, lts in conn.execute(
+                    "SELECT id, trigger, lesson, topic, timestamp FROM episodes WHERE trigger = ? ORDER BY id DESC",
+                    (trig,)):
+                if int(lid) in dead:
+                    continue
+                if self._episode_document(lt or "", ll or "", lto or "") == doc:
+                    # r2: + the heir's time — the twin kept the evicted (newest)
+                    # duplicate's timestamp and recall dated the heir too late
+                    out[int(vid)] = (int(lid), doc, (_iso(lts) if lts else ""))
+                    break
+        return out
 
     def _reap_cross_generation_twins(self, vector_memory, twins_by_ep,
                                      live_doc_by_id, complete: bool) -> int:
@@ -685,8 +843,9 @@ class EpisodicMemory:
         indexed_docs = {_doc_key(d) for d in (existing.get("documents") or []) if d}
         with self._lock:
             with closing(sqlite3.connect(self.db_path)) as conn:
+                # §4WN (C4): the topic is part of the twin's document
                 rows = conn.execute(
-                    """SELECT id, trigger, lesson FROM episodes
+                    """SELECT id, trigger, lesson, topic FROM episodes
                        ORDER BY timestamp DESC LIMIT ?""",
                     (int(limit),),
                 ).fetchall()
@@ -708,7 +867,7 @@ class EpisodicMemory:
         for _r in rows:
             try:
                 live_doc_by_id[int(_r[0])] = _doc_key(
-                    self._episode_document(_r[1] or "", _r[2] or ""))
+                    self._episode_document(_r[1] or "", _r[2] or "", _r[3] or ""))
             except (TypeError, ValueError):
                 continue
         # A row whose TEXT we cannot read (no document came back) counts as
@@ -738,20 +897,22 @@ class EpisodicMemory:
         # re-drive that refusal forever and report a hole that can never be
         # repaired.
         type_probe = getattr(vector_memory, "stored_type", None)
-        for ep_id, trigger, lesson in no_own_twin:
-            doc = self._episode_document(trigger or "", lesson or "")
+        for ep_id, trigger, lesson, topic in no_own_twin:
+            doc = self._episode_document(trigger or "", lesson or "", topic or "")
             # A too-short doc is never embedded (see _ingest_episode_vector's
             # len<5 guard), so it's not a repairable hole either.
             # nor is a content-free trigger with no lesson (§4QA: ingest skips it)
+            # — and no topic (§4WN C4: one with a topic IS ingested)
             if (len(doc) < 5 or _doc_key(doc) in indexed_docs
-                    or (not lesson and _CONTENT_FREE_TRIGGER_RE.match((trigger or "").strip()))):
+                    or (not lesson and not (topic or "").strip()
+                        and _CONTENT_FREE_TRIGGER_RE.match((trigger or "").strip()))):
                 dedup_covered += 1
                 continue
             owner = type_probe(doc) if callable(type_probe) else None
             if owner and owner != "episode":
                 shadowed.append((ep_id, owner))
                 continue
-            genuine.append((ep_id, trigger, lesson))
+            genuine.append((ep_id, trigger, lesson, topic))
         if shadowed:
             logger.warning(
                 "Episode vector reconcile: %d episode(s) share their exact "
@@ -774,10 +935,11 @@ class EpisodicMemory:
             "re-ingesting (%d others are dedup-covered).",
             len(genuine), len(rows), dedup_covered,
         )
-        for ep_id, trigger, lesson in genuine:
+        for ep_id, trigger, lesson, topic in genuine:
             _ep = self.get_episode(ep_id) or {}
             self._ingest_episode_vector(
-                ep_id, trigger or "", lesson or "", vector_memory, when=_ep.get("timestamp"))
+                ep_id, trigger or "", lesson or "", vector_memory, when=_ep.get("timestamp"),
+                topic=topic or "")
         return len(genuine)
 
     def search_similar(self, trigger: str, limit: int = 5,
@@ -830,7 +992,9 @@ class EpisodicMemory:
                     )
                     for row in cursor:
                         row_dict = dict(row)
-                        trigger_lower = row_dict["trigger"].lower()
+                        # §4WN (C4): a go-ahead's topic is searchable text too
+                        trigger_lower = (f"{row_dict.get('topic') or ''} "
+                                         f"{row_dict['trigger']}").lower()
                         overlap = sum(1 for w in words if w in trigger_lower)
                         if overlap > 0:
                             # Fraction of the query matched → [0, 1], directly
@@ -1007,6 +1171,18 @@ class EpisodicMemory:
         except Exception as exc:  # noqa: BLE001
             logger.debug("episode usage-credit skipped: %s", exc)
 
+    def credit_surfaced(self, episode_ids) -> None:
+        """§4WM (memory review 2026-12-06, D6): the public name of the usage
+        credit, for a caller OUTSIDE this store that showed episodes to the
+        model. `search_similar` was the only caller of the credit, and its
+        own caller — the episodic hydration tier — was retired in §4NM; from
+        then on `recall` kept returning past requests (through the vector
+        index) while no `access_count` / `last_accessed` moved (last access
+        anywhere: 11-03), so eviction ranked every episode as never used.
+        Same rules as the private writer: blocked for probe/member/internal
+        turns, never raises."""
+        self._credit_surfaced_episodes(episode_ids)
+
     def _vector_search(self, trigger: str, limit: int,
                        vector_memory, credit: bool = True) -> List[Dict]:
         """Semantic search using the vector memory's embedding model."""
@@ -1149,94 +1325,6 @@ class EpisodicMemory:
                 )
                 return [dict(row) for row in cursor]
 
-    def _recovery_evidence(self, ep: Dict) -> Tuple[str, Optional[List[Dict]]]:
-        """Classify HOW strongly a successful episode looks like a recovery.
-
-        Returns ``(evidence, actions_or_None)`` where evidence is one of:
-
-        * ``"lesson"``        — an explicit distilled lesson (strongest, but the
-          production writer never sets one, see :meth:`search_recoveries`)
-        * ``"failed_action"`` — the episode ended successfully yet contains at
-          least one FAILED tool call: the literal "tried X, it broke, switched
-          to W" signature, derived from data the live schema actually has
-        * ``"outcome_text"``  — the outcome narrates trouble (error / fixed /
-          retried / fell back …), for episodes whose action rows are absent
-        * ``"success_only"``  — a relevant success with no trouble signal
-
-        The action rows are returned when we had to fetch them, so the caller
-        can attach the recovery chain instead of re-querying.
-        """
-        if (ep.get("lesson") or "").strip():
-            return "lesson", None
-        actions = ep.get("actions")
-        fetched = None
-        if actions is None:
-            # The substring path returns bare `episodes` rows (SELECT *), so
-            # the action chain — where the recovery signal lives — isn't there.
-            try:
-                full = self.get_episode(int(ep.get("id")))
-            except (TypeError, ValueError):
-                full = None
-            if full:
-                actions = full.get("actions")
-                fetched = actions
-        # a FAILED call followed by a SUCCEEDING one — a recovery; a failure
-        # that nothing succeeded after is not one (§4LA: one-action probes that
-        # failed were handed out as "failed-then-recovered")
-        _seen_fail = False
-        for a in actions or []:
-            if a.get("tool_name") == self.TRUNCATION_MARKER_TOOL:
-                continue
-            if not a.get("success", 1):
-                _seen_fail = True
-            elif _seen_fail:
-                return "failed_action", fetched
-        text = f"{ep.get('outcome', '')}".lower()          # (§4LA: not the context field)
-        if any(m in text for m in self.RECOVERY_OUTCOME_MARKERS):
-            return "outcome_text", fetched
-        return "success_only", fetched
-
-    def search_recoveries(self, error_context: str, limit: int = 5,
-                          vector_memory=None) -> List[Dict]:
-        """Find past episodes where the agent recovered from a similar failure.
-
-        Used by System 3 crisis pivots to inform strategy generation with
-        historical context.
-
-        This used to require a non-empty ``lesson``, which made it
-        structurally dead: the only production writer
-        (``core/agent.py::_record_episode_safe``) never passes one, so 0 of
-        145 live episodes qualified and every crisis pivot silently got ``[]``.
-        The recovery signal is therefore derived from fields the live schema
-        DOES carry (see :meth:`_recovery_evidence`) — chiefly "ended
-        successfully but contains a failed tool call", which matches 38 of the
-        145 live episodes. Each returned episode is tagged with
-        ``recovery_evidence`` so the caller can weigh it.
-
-        Ordering: strong evidence first (in relevance order), and only if
-        nothing qualifies do we fall back to plain relevant successes —
-        candidates are already similarity-filtered against the error context,
-        so a weak answer beats the previous guaranteed-empty one.
-        """
-        candidates = self.search_similar(
-            error_context, limit=limit * 3, vector_memory=vector_memory,
-        )
-        strong: List[Dict] = []
-        weak: List[Dict] = []
-        for ep in candidates:
-            if not ep.get("outcome_success"):
-                continue
-            evidence, actions = self._recovery_evidence(ep)
-            enriched = dict(ep)
-            enriched["recovery_evidence"] = evidence
-            if actions is not None and "actions" not in enriched:
-                enriched["actions"] = actions
-            if evidence == "success_only":
-                weak.append(enriched)
-            else:
-                strong.append(enriched)
-        return (strong or weak)[:limit]
-
     def _get_recent(self, conn, limit: int) -> List[Dict]:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -1256,16 +1344,23 @@ class EpisodicMemory:
 
         def _names(x) -> bool:
             x = str(x or "")
-            return bool(rx.search(_fold(x)) or lrx.search(_latin(x)))
+            if rx.search(_fold(x)) or lrx.search(_latin(x)):
+                return True
+            # §4WN r9: the stored arguments are JSON ("Dear guests,\\nElena") — the
+            # escape's "n" defeated the word boundary; read the decoded view too
+            d = _decoded_view(x)
+            return d != x and bool(rx.search(_fold(d)) or lrx.search(_latin(d)))
         # every row: an ASCII target must still find "René" (r8 review);
         # 21 ms on the live 400-episode store. The ACTIONS too (§4LA: a recall
         # result naming Elena survived "forget Elena")
-        rows = conn.execute("SELECT id, trigger, context, outcome, lesson, timestamp FROM episodes").fetchall()
+        # §4WN r2: + topic (C4 stores the previous owner message's words there and
+        # in the vector twin — "forget Elena" reported 0 and left her name in both)
+        rows = conn.execute("SELECT id, trigger, context, outcome, lesson, timestamp, topic FROM episodes").fetchall()
         acts: Dict[int, list] = {}
         if actions:
             for eid, a, r in conn.execute("SELECT episode_id, tool_args, result FROM episode_actions"):
                 acts.setdefault(eid, []).extend((a, r))
-        return [r for r in rows if any(_names(x) for x in r[1:5]) or any(_names(x) for x in acts.get(r[0], ()))]
+        return [r for r in rows if any(_names(x) for x in (*r[1:5], r[6])) or any(_names(x) for x in acts.get(r[0], ()))]
 
     def mention_previews(self, target: str) -> list:
         """``[(id, trigger), …]`` of the episodes naming ``target``."""
@@ -1350,13 +1445,24 @@ class EpisodicMemory:
             conn.executemany("DELETE FROM episode_actions WHERE episode_id = ?", [(i,) for i in found])
             conn.executemany("DELETE FROM episodes WHERE id = ?", [(i,) for i in found])
             conn.commit()
+            # §4WN (A8): a forgotten episode's twin that a live duplicate
+            # (identical text) shares is handed to it, not deleted
+            heirs = self._live_twin_heirs(conn, [
+                (r["id"], r["trigger"], r["lesson"], r["topic"] if "topic" in r.keys() else "")
+                for r in rows])
             # §4MN: the purge rewrites the archive — under the same lock, or a
             # concurrent forget's lines are lost between its read and its swap
             self._purge_forgotten_archive()
         coll = getattr(vector_memory, "collection", None)
+        _repoint = getattr(vector_memory, "forget_episode", None)
         if coll is not None:
             for i in found:
                 try:
+                    if i in heirs and callable(_repoint):
+                        if _repoint(i, heir=heirs[i][0], document=heirs[i][1],  # pylint: disable=not-callable
+                                    heir_timestamp=heirs[i][2]) is False:
+                            raise RuntimeError("twin repoint failed")
+                        continue
                     coll.delete(where={"$and": [{"type": "episode"}, {"episode_id": int(i)}]})
                 except Exception as e:  # noqa: BLE001
                     self.last_twin_failures.append(i)
@@ -1422,13 +1528,20 @@ class EpisodicMemory:
             conn.commit()
         return int(n or 0)
 
-    def mark_outcome(self, req_id: str, success: bool, note: str = "", trigger: str = "") -> int:
+    def mark_outcome(self, req_id: str, success: bool, note: str = "", trigger: str = "",
+                     profile_memory=None) -> int:
         """Relabel the episode recorded for request ``req_id`` (§4LA: a late
         REFUTED verdict or the owner's correction left 142 episodes saying
         SUCCESS, and they were handed out as how-to and recovery evidence).
         Returns the rows changed."""
         rid = str(req_id or "").strip()
-        trg = _redact(str(trigger or ""))[:500]
+        # §4WN r2: the stored trigger had the owner's hidden values masked (C7) —
+        # matched the raw one, an owner correction never found that episode
+        _scrub = _hidden_scrubber(profile_memory) or (lambda s: s)
+        # r3/r4: exactly as the writer builds it — the WHOLE text masked, then cut
+        # (r3 cut first to match a caller that cut; r4: a cut first can split an
+        # address the mask then misses — the caller now passes the whole text)
+        trg = _redact(_scrub(str(trigger or "")))[:500]
         if not rid and not trg:
             return 0
         with self._lock, closing(sqlite3.connect(self.db_path)) as conn:
@@ -1440,7 +1553,9 @@ class EpisodicMemory:
                 ids = [r[0] for r in conn.execute(
                     "SELECT id FROM episodes WHERE trigger = ? ORDER BY timestamp DESC LIMIT 1", (trg,))]
             for i in ids:
-                conn.execute("UPDATE episodes SET outcome_success = ?, outcome = substr(? || outcome, 1, 1000) "
+                # §4WN (C3): the note is PREFIXED whole — a `substr(…, 1, 1000)`
+                # here cut the outcome's TAIL (its status) that the writer kept
+                conn.execute("UPDATE episodes SET outcome_success = ?, outcome = ? || outcome "
                              "WHERE id = ? AND outcome NOT LIKE ?",
                              (1 if success else 0, (f"[{note}] " if note else ""), i, f"[{note}]%"))
             conn.commit()
@@ -1484,30 +1599,9 @@ class EpisodicMemory:
                 )
                 return [dict(row) for row in cursor]
 
-    def mark_consolidated(self, episode_ids: List[int]):
-        """Mark episodes as consolidated by the dream cycle."""
-        if not episode_ids:
-            return
-        with self._lock:
-            with closing(sqlite3.connect(self.db_path)) as conn:
-                placeholders = ",".join("?" * len(episode_ids))
-                conn.execute(
-                    f"UPDATE episodes SET consolidated = 1 WHERE id IN ({placeholders})",
-                    episode_ids
-                )
-                conn.commit()
-
-    def get_unconsolidated(self, limit: int = 50) -> List[Dict]:
-        """Return episodes that haven't been processed by the dream cycle."""
-        with self._lock:
-            with closing(sqlite3.connect(self.db_path)) as conn:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.execute(
-                    '''SELECT * FROM episodes WHERE consolidated = 0
-                       ORDER BY timestamp DESC LIMIT ?''',
-                    (limit,)
-                )
-                return [dict(row) for row in cursor]
+    # §4WN (A7): `mark_consolidated` / `get_unconsolidated` are gone — no
+    # caller since §4NM; the `consolidated` column stays (old rows carry it,
+    # learning_health counts it) but nothing orders or selects by it.
 
     @staticmethod
     def _relative_age(timestamp) -> str:

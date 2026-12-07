@@ -270,14 +270,29 @@ class GraphMemory:
         return cls._CANONICAL_PREDICATES.get(p, p)
 
     def add_triplets(self, triplets: List[Dict[str, str]], as_of: float = None, raw: bool = False,
-                     source=None):
+                     source=None, supersede: bool = True):
         """``as_of`` (epoch): WHEN the triplets were stated. A single-valued
         edge stated EARLIER than the live one does not replace it (§4KZ: a
         re-queued older journal item expired "lives in Patras" back to
         Athens). ``raw``: the predicate as given (the profile's own mirror
         edges, `sync_owner_field`). ``source`` (§4QM): the request / the
-        owner's words behind an OWNER edge, for the ledger."""
+        owner's words behind an OWNER edge, for the ledger. ``supersede``
+        (§4WM r2, E5): False = ADD ONLY — a single-valued edge whose subject
+        already has a live edge of that predicate to another object is
+        skipped, never expired (the automatic extractor: "I moved to Patras"
+        expired LIVES_IN Athens, "My husband is Stavros" MARRIED_TO Markos)."""
         if not triplets:
+            return 0
+        # §4WM (store review 2026-12-06): a second PROCESS wrote edges the
+        # running agent's in-memory graph never saw (the writer lock covered
+        # the vector store only)
+        try:
+            from .store_lock import other_writer
+            _who = other_writer(Path(str(self.db_path)).parent)
+        except Exception:  # noqa: BLE001 — a failed probe never blocks a write
+            _who = None
+        if _who:
+            logger.warning("graph write refused: the memory directory is being written by another process (%s)", _who)
             return 0
         added = 0
         import time as _time
@@ -347,6 +362,10 @@ class GraphMemory:
                                             sn, pn, on)
                                 continue
                             conflicting = [(o_,) for o_, _ in conflicting]
+                        if conflicting and not supersede:
+                            # §4WM r2 (E5): add only — the live edge stays, this one is not added
+                            logger.debug("graph: %s already holds a live edge — add-only write skipped", pn)
+                            continue
                         if conflicting:
                             conn.execute(
                                 '''UPDATE triplets SET valid_until = ?
@@ -718,7 +737,11 @@ class GraphMemory:
             if a != b:
                 break
             k += 1
-        return k >= 4 and w[k:] in cls._INFL and tok[k:] in cls._INFL
+        # §4WM r1 (F7): …or a shared 5-letter prefix. What failed: "what are my
+        # allergies?" never reached `ALLERGIC_TO` ("es" against "c" is no
+        # inflection pair), so recall said "no profile field matches" over a
+        # stored fact — the same for medications/MEDICATION-style pairs.
+        return (k >= 4 and w[k:] in cls._INFL and tok[k:] in cls._INFL) or k >= 5
 
     def owner_facts_matching(self, query: str, limit: int = 20, extended: bool = True) -> List[str]:
         """The owner's facts (`user …` edges) whose PREDICATE names a word of
@@ -772,6 +795,18 @@ class GraphMemory:
                     break
         return out
 
+    def owner_edges(self) -> list:
+        """§4WM (memory review 2026-12-06, C10): every live edge with `user`
+        at one end, as ``(subject, predicate, object)`` — a plain read for
+        the egress check, which protects the owner's health facts held only
+        here (`user HAS_CONDITION …`, `TAKES …`) the way it protects the
+        profile's names and birth dates."""
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                return [tuple(r) for r in conn.execute(
+                    "SELECT subject, predicate, object FROM triplets WHERE valid_until IS NULL "
+                    "AND (lower(subject) = 'user' OR lower(object) = 'user')").fetchall()]
+
     def owner_edges_naming(self, value: str, predicate: str = None) -> list:
         """Live edges with `user` at one end whose OTHER end IS ``value``
         (folded) — what an owner's correction ("I'm not a doctor") removes.
@@ -790,7 +825,7 @@ class GraphMemory:
                 and (_p is None or self.canonical_predicate(r[1]) == _p)]
 
     def sync_owner_field(self, key: str, values, category: str = "root", retire_legacy: bool = False,
-                         legacy_values=(), as_of_by_value=None) -> tuple:
+                         legacy_values=(), as_of_by_value=None, additive: bool = False) -> tuple:
         """Make the owner's ``user HAS_<NAME>`` edges EQUAL ``values`` (the
         profile field, now): stale ones deleted (archived), missing ones
         added. §4KZ: a profile change left the old HAS_WIFE/HAS_EMPLOYER/
@@ -814,7 +849,10 @@ class GraphMemory:
                 live = [r[0] for r in conn.execute(
                     "SELECT object FROM triplets WHERE valid_until IS NULL AND lower(subject) = 'user' "
                     "AND predicate = ?", (pred,)).fetchall()]
-        removed = sum(self.delete_edge("user", pred, o, mirror=True) for o in live if str(o).lower().strip() not in want)
+        # §4WM r4: ``additive`` (the automatic extractor) never deletes — r4: an
+        # item add_only refused still lost its live edge to the sync that followed
+        removed = 0 if additive else sum(
+            self.delete_edge("user", pred, o, mirror=True) for o in live if str(o).lower().strip() not in want)
         # Retrieval review 2026-10-31: a mirror edge is stated WHEN THE PROFILE
         # LEARNED the value (``as_of_by_value``: folded value → epoch), not when
         # the mirror was (re)written — the 10-30 re-sync made every owner edge
@@ -882,6 +920,7 @@ class GraphMemory:
         e = str(entity or "").strip().lower()
         if len(e) < 3:
             return 0, []
+        self._drop_rejected_merge_pairs(e)          # §4WN r4: the name is kept there too
         family = self.is_owner_family(e)
         with self._lock:
             with sqlite3.connect(self.db_path) as conn:
@@ -1161,10 +1200,11 @@ class GraphMemory:
                                  "failed: %s", e)
                 conn.execute('DELETE FROM triplets')
                 conn.commit()
+            self._drop_rejected_merge_pairs(None)   # §4WN r4
             self.nx_graph = nx.MultiDiGraph()
             self._invalidate_node_cache()
 
-    def prune_stale_edges(self, max_age_days: int = 45, keep_min_weight: int = 1) -> int:
+    def prune_stale_edges(self, max_age_days: int = 45, keep_min_weight: int = 1, keep_predicates=()) -> int:
         """Forget low-signal stale edges — the graph's decay story.
 
         The graph is the only uncapped memory tier (vector 5000, episodes 500,
@@ -1196,6 +1236,18 @@ class GraphMemory:
                     # HAS_<KEY> edges update_profile writes, `user OWNS …` —
                     # stated once, never reinforced, due to go at 45 days)
                     rows = [r for r in rows if not self._is_owner_fact(r[0], r[1], r[2])]
+                    # §4WM (store review 2026-12-06): an edge the profile mirror
+                    # wrote for a field that EXISTS is never stale — the noise
+                    # tokens (SKILLS, PROJECT, FILE, TASK…) took `user
+                    # HAS_SKILLS sailing`, `HAS_WORK_CURRENT_PROJECT …`,
+                    # `HAS_PREFERENCES_FILE_FORMAT …` at 45 days; the resync
+                    # rewrote them one cycle later with a fresh date and they
+                    # went again. The caller passes the predicates of the
+                    # fields the profile holds now.
+                    _keep = {str(p).upper() for p in (keep_predicates or ())}
+                    if _keep:
+                        rows = [r for r in rows if not (str(r[0] or "").strip().lower() == "user"
+                                                        and str(r[1] or "").upper() in _keep)]
                     # Unattended dream-driven scrub: archive or DON'T prune.
                     if not self._archive_rows("prune_stale_edges", rows):
                         return 0
@@ -1266,6 +1318,111 @@ class GraphMemory:
                 )
                 return [dict(row) for row in cursor.fetchall()]
 
+    #: §4WN (A9): fuzzy merge pairs the worker rejected (JSON list of sorted
+    #: name pairs next to the db), newest last, at most this many kept
+    _MERGE_REJECTED_FILENAME = "graph_merge_rejected.json"
+    _MERGE_REJECTED_MAX = 500
+
+    def _drop_rejected_merge_pairs(self, entity) -> None:
+        """§4WN r4: forget a name from the rejected-pair list (``None``: the
+        whole list) — it held node names that `forget_entity` and `wipe_all`
+        never reached. Best-effort."""
+        import json as _json
+        path = Path(self.db_path).parent / self._MERGE_REJECTED_FILENAME
+        try:
+            with self._lock:    # r6: the dream's record holds it across its read+write
+                self._drop_rejected_pairs_locked(path, entity, _json)
+        except Exception as ex:  # noqa: BLE001
+            logger.debug("rejected merge pairs not cleaned: %s", ex)
+
+    def _drop_rejected_pairs_locked(self, path, entity, _json) -> None:
+        if not path.exists():
+            return
+        if entity is None:
+            path.unlink()
+            return
+        data = _json.loads(path.read_text(encoding="utf-8"))
+        # r5: the same match forget_entity deletes by (folded; "tesla model 3"
+        # for "tesla") — plain equality left "Έλενα" pairs behind
+        keep = [p for p in data if isinstance(p, list)
+                and not any(self._node_is(str(x), str(entity)) for x in p)]
+        if len(keep) != len(data):
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(_json.dumps(keep), encoding="utf-8")
+            import os as _os
+            _os.replace(tmp, path)
+
+    def load_rejected_merge_pairs(self) -> set:
+        """The rejected fuzzy pairs as a set of sorted name tuples (empty when
+        the file is missing or unreadable — a lost list only re-asks)."""
+        import json as _json
+        path = Path(self.db_path).parent / self._MERGE_REJECTED_FILENAME
+        try:
+            data = _json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return set()
+        out = set()
+        for p in data if isinstance(data, list) else []:
+            if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p):
+                out.add(tuple(sorted(p)))
+        return out
+
+    def _names_a_node(self, name: str) -> bool:
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                return conn.execute(
+                    "SELECT 1 FROM triplets WHERE lower(subject) = ? OR lower(object) = ? LIMIT 1",
+                    (name.strip().lower(), name.strip().lower())).fetchone() is not None
+        except Exception:  # noqa: BLE001
+            return True
+
+    def record_rejected_merge_pairs(self, pairs) -> int:
+        """Add ``pairs`` (iterables of two names) to the rejected list; keeps
+        the newest `_MERGE_REJECTED_MAX`. Returns how many were new."""
+        import json as _json
+        import os as _os
+        path = Path(self.db_path).parent / self._MERGE_REJECTED_FILENAME
+        with self._lock:
+            try:
+                data = _json.loads(path.read_text(encoding="utf-8"))
+                cur = [tuple(sorted(p)) for p in data
+                       if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p)]
+            except Exception:  # noqa: BLE001
+                cur = []
+            have = set(cur)
+            new = 0
+            for p in pairs or []:
+                try:
+                    a, b = p
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(a, str) or not isinstance(b, str) or a == b:
+                    continue
+                key = tuple(sorted((a, b)))
+                if key in have:
+                    continue
+                # r7: a name forgotten while the worker was asked (a call of up
+                # to a minute) is not written back
+                if not (self._names_a_node(a) and self._names_a_node(b)):
+                    continue
+                have.add(key)
+                cur.append(key)
+                new += 1
+            if not new:
+                return 0
+            cur = cur[-self._MERGE_REJECTED_MAX:]
+            tmp = path.with_name(f"{path.name}.{_os.getpid()}.tmp")
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(_json.dumps([list(k) for k in cur], ensure_ascii=False))
+                    fh.flush()
+                    _os.fsync(fh.fileno())
+                _os.replace(tmp, path)
+            except Exception as e:  # noqa: BLE001 — not kept: the pair is asked again
+                logger.debug("rejected merge pairs not saved: %s", e)
+                return 0
+            return new
+
     def propose_merge_candidates(self, max_candidates: int = 12,
                                  neighbor_window: int = 5,
                                  fuzzy_cutoff: float = 0.90) -> List[Dict[str, str]]:
@@ -1294,6 +1451,10 @@ class GraphMemory:
             nodes = [n for n in self._nodes_snapshot()
                      if isinstance(n, str) and len(n) > 2 and not n.isdigit()]
             deg = {n: self.nx_graph.degree(n) for n in nodes}
+        # §4WN (A9): pairs the worker already said are NOT one entity. They
+        # came back every dream (the same first 12) and held the slots later
+        # pairs needed.
+        rejected = self.load_rejected_merge_pairs()
 
         out: List[Dict[str, str]] = []
         seen: set = set()
@@ -1303,6 +1464,12 @@ class GraphMemory:
             if key in seen:
                 return
             seen.add(key)
+            # §4WN (A3): a generic subject is never a merge end (the merge is
+            # refused anyway — proposing it only takes a slot)
+            if a in self._EXPIRY_GENERIC_SUBJECTS or b in self._EXPIRY_GENERIC_SUBJECTS:
+                return
+            if kind == "fuzzy" and key in rejected:
+                return
             # Higher-degree node survives; tie broken toward the longer name.
             if (deg.get(a, 0), len(a)) >= (deg.get(b, 0), len(b)):
                 old, new = b, a
@@ -1358,6 +1525,15 @@ class GraphMemory:
                 for m in merges:
                     old_node = m.get("old_node", "").lower().strip()
                     new_node = m.get("new_node", "").lower().strip()
+                    # §4WN (A3): a merge into or out of a GENERIC subject is
+                    # refused — `projects` → `project` (fuzzy 0.933) pooled
+                    # every project's HAS_STATUS under one node and the
+                    # reconcile below expired all but one of them.
+                    if (old_node in self._EXPIRY_GENERIC_SUBJECTS
+                            or new_node in self._EXPIRY_GENERIC_SUBJECTS):
+                        logger.info("graph compression refused %r -> %r: generic subject",
+                                    old_node, new_node)
+                        continue
                     if old_node and new_node and old_node != new_node:
                         try:
                             # Snapshot every triple that touches old_node on
@@ -1432,6 +1608,11 @@ class GraphMemory:
         (latest ``valid_from``, then ``timestamp``, then insertion order);
         the losers get a ``valid_until`` stamp. Returns the number expired."""
         import time as _time
+        # §4WN (A3): the generic-subject rule `add_triplets` keeps — expiring
+        # "all other objects" of `project HAS_STATUS` erases other projects'
+        # statuses (they are different entities under one aggregate noun)
+        if str(subject or "").lower().strip() in self._EXPIRY_GENERIC_SUBJECTS:
+            return 0
         now = _time.time()
         expired = 0
         rows = cursor.execute(

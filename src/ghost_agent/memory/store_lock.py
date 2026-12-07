@@ -78,3 +78,40 @@ def release_writer_lock(memory_dir) -> None:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+def other_writer(memory_dir):
+    """§4WM (store review 2026-12-06): the holder text when ANOTHER process
+    holds ``memory_dir``'s writer lock, else None. The lock was taken only by
+    the vector store, so a second process was refused there while its profile,
+    graph and episode writes all went through — the first process's in-memory
+    graph never saw the edge and its next profile save could overwrite the
+    write. This is a probe: it takes nothing for itself (a directory nobody
+    ever locked has no lock file and is not probed at all)."""
+    if fcntl is None:
+        return None
+    try:
+        d = Path(memory_dir).resolve()
+        if str(d) in _HELD:
+            return None
+        path = d / LOCK_NAME
+        if not path.exists():
+            return None
+        fd = os.open(str(path), os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return _holder(path)
+    except OSError:
+        return None
+    else:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return None
+    finally:
+        os.close(fd)
+

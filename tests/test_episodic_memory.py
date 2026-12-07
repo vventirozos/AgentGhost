@@ -115,24 +115,8 @@ class TestEpisodeCapacity:
         assert count <= ep_memory.MAX_EPISODES
 
 
-class TestConsolidation:
-    def test_get_unconsolidated(self, ep_memory):
-        ep_memory.record_episode(trigger="unconsol 1", outcome="ok")
-        ep_memory.record_episode(trigger="unconsol 2", outcome="ok")
-
-        uncons = ep_memory.get_unconsolidated()
-        assert len(uncons) == 2
-
-    def test_mark_consolidated(self, ep_memory):
-        id1 = ep_memory.record_episode(trigger="to consolidate", outcome="ok")
-        ep_memory.mark_consolidated([id1])
-
-        uncons = ep_memory.get_unconsolidated()
-        assert len(uncons) == 0
-
-    def test_mark_empty_list(self, ep_memory):
-        # Should not crash
-        ep_memory.mark_consolidated([])
+# §4WN (A7): TestConsolidation went with `mark_consolidated` /
+# `get_unconsolidated` (no production caller since §4NM).
 
 
 class TestClusterOperations:

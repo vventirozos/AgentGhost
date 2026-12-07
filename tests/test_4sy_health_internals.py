@@ -731,21 +731,29 @@ def test_a_store_file_that_cannot_be_read_is_not_fine(tmp_path):
     assert any(p.startswith("the owner profile file is damaged") for p in problems)
 
 
-def test_a_profile_file_a_reader_already_set_aside_is_reported_missing(tmp_path):
-    """Review r3: the turn that asks for the health check reads the profile to build its prompt FIRST, and
-    that read sets a torn file aside — by the time the check looks there is nothing damaged to find. What is
-    left to see: the store's file is gone (it creates one when it starts)."""
+def test_a_torn_profile_file_is_still_there_after_a_read_and_reported_damaged(tmp_path):
+    """§4WM: a read no longer sets a torn file aside (the next read then took the missing file for a fresh
+    install and a write saved the default identity over the owner's). The file stays, a copy is kept, writes
+    are refused, and the health check — which runs AFTER the prompt build's read — still finds it damaged."""
     from ghost_agent.memory.profile import ProfileMemory
     ctx = _ctx(tmp_path)
     pm = ProfileMemory(Path(ctx.memory_dir))
     assert pm.file_path.is_file(), "the store no longer creates its file at construction"
-    pm.file_path.write_text('{"root": {"name": "Elena"')
-    pm.load()                                                  # the prompt build's read
-    assert not pm.file_path.exists(), "the store no longer sets a torn file aside"
+    torn = '{"root": {"name": "Elena"'
+    pm.file_path.write_text(torn)
+    assert pm.load()["root"]["name"] == "User"                 # the prompt build's read: the default, in memory
+    assert pm.load()["root"]["name"] == "User"
+    assert pm.file_path.read_text() == torn
+    assert len(list(pm.file_path.parent.glob("user_profile.corrupt-*.json"))) == 1     # one copy, not one per read
+    assert pm.update("root", "hobby", "chess").startswith("Error: the profile store could not be read")
+    assert pm.delete("root", "name").startswith("Error: the profile store could not be read")
+    assert pm.file_path.read_text() == torn
     ctx.profile_memory = pm
     by, problems, _ = _run(ctx)
-    assert "owner profile file MISSING" in by["Memory stores"] and "profile 1 field" not in by["Memory stores"]
-    assert any(p.startswith("the owner profile file is missing: a reader set a damaged copy aside") for p in problems)
+    assert any(p.startswith("the owner profile file is damaged") for p in problems)
+    pm.file_path.write_text(json.dumps({"root": {"name": "Elena"}}))               # restored: writes work again
+    assert pm.update("root", "hobby", "chess").startswith(("Synchronized", "Updated", "Stored", "Added")) or \
+        pm.load()["root"].get("hobby") == "chess"
 
 
 def test_a_healthy_real_profile_is_counted_through_its_own_reader(tmp_path):

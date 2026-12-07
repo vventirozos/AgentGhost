@@ -20,6 +20,7 @@ No external broker (Redis/RabbitMQ/etc.) — pure asyncio.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -32,6 +33,14 @@ from ..memory.experience import HEADER as _EXPERIENCE_HEADER
 from ..memory.fact_ledger import HEADER as _HISTORY_HEADER
 
 logger = logging.getLogger("GhostAgent")
+
+#: §4WM (memory review 2026-12-06, D11): what THIS request's hydration did —
+#: tiers asked, tiers that failed, items injected per type, characters. Never
+#: the injected text. A context variable holding one dict per hydration: the
+#: bus is shared by concurrent requests, and the tier fetchers run as tasks
+#: (they get a COPY of the context, so they write into the same dict).
+_HYDRATION: "contextvars.ContextVar" = contextvars.ContextVar("memory_bus_hydration", default=None)
+
 
 class MemoryBus:
     # Soft cap on the recent-fact dedup ledger. RRF / hydration is unaffected
@@ -237,7 +246,10 @@ class MemoryBus:
         "and also" / "as well as" is still split by keyword (free).
         """
         if not query or not str(query).strip():
+            _HYDRATION.set(None)
             return ""
+        _rec: Dict[str, Any] = {"failed": set()}
+        _HYDRATION.set(_rec)             # §4WM (D11): before the fan-out, so the tier tasks share it
 
         # Adaptive budget: the caller's budget is the BASE and scales UP with
         # query complexity. The old form was `min(max(context_budget, 6000),
@@ -303,9 +315,47 @@ class MemoryBus:
         )
         out, survivors = self._format_markdown_with_survivors(fused, max_chars=max_chars)
         self._log_hydration(ranked_lists, survivors, intent, max_chars)
+        # §4WM (D11): the numbers the request's own log line reports
+        _items: Dict[str, int] = {}
+        for it in survivors or ():
+            _src = str(it.get("source") or "?")
+            _items[_src] = _items.get(_src, 0) + 1
+        _rec.update(items=_items, chars=len(out or ""), tiers=self._tiers_asked(ranked_lists, _rec["failed"]))
         # (§4TD: no retrieval credit after fusion — the one tier that earned
         # it was the lesson tier, removed with the lesson store.)
         return out
+
+    def _tiers_asked(self, ranked_lists, failed=()) -> str:
+        """``g=2 x=- h=0`` — candidates per hydrating tier: ``-`` = not wired
+        or retired, ``!`` = the lookup FAILED (§4WM C8: it read `0`, the same
+        as "no match")."""
+        stores = {"vector": self.vector, "graph": self.graph, "episodic": self.episodic,
+                  "session": self.sessions, "experience": self.experience, "history": self.ledger}
+        cands: Dict[str, set] = {}
+        for tier_list in ranked_lists or ():
+            for it in tier_list or ():
+                src = it.get("source") if isinstance(it, dict) else None
+                if src:
+                    cands.setdefault(src, set()).add(it.get("text", ""))
+        return " ".join(
+            f"{tag}=" + ("!" if name in failed
+                         else "-" if stores.get(name) is None or name in self._RETIRED_TIERS
+                         else str(len(cands.get(name) or ())))
+            for name, tag in self._TIER_TAGS) + (" p=!" if "profile" in failed else "")
+
+    @staticmethod
+    def hydration_summary() -> str:
+        """§4WM (D11): one phrase for the request's log line about the
+        hydration that just ran in this request — tiers, items per type, total
+        characters; "" when none ran. NUMBERS ONLY: the injected text and the
+        owner's values never reach a log line. (The audit found 72 hydrated
+        owner requests whose log said only what was asked.)"""
+        rec = _HYDRATION.get()
+        if not isinstance(rec, dict) or "tiers" not in rec:
+            return ""
+        items = rec.get("items") or {}
+        what = ", ".join(f"{k} {v}" for k, v in sorted(items.items())) or "nothing"
+        return f"tiers {rec['tiers']} | injected: {what} | {int(rec.get('chars') or 0)} chars"
 
     # Short tags for the per-hydration instrumentation line, in fetch order.
     _TIER_TAGS = (("vector", "v"), ("graph", "g"),
@@ -326,27 +376,15 @@ class MemoryBus:
         as ``x=-``. INFO so it lands in the file log without touching the
         WARNING+ console/pretty stream."""
         try:
-            stores = {"vector": self.vector, "graph": self.graph,
-                      "episodic": self.episodic,
-                      "session": self.sessions, "experience": self.experience,
-                      "history": self.ledger}
-            cands: Dict[str, set] = {}
-            for tier_list in ranked_lists:
-                for it in tier_list or ():
-                    src = it.get("source") if isinstance(it, dict) else None
-                    if src:
-                        cands.setdefault(src, set()).add(it.get("text", ""))
             surv: Dict[str, int] = {}
             for it in survivors or ():
                 src = it.get("source") or "?"
                 surv[src] = surv.get(src, 0) + 1
             # §4NM: the retired tiers still read "-" (the line's shape is
             # what the operator reads); graph carries only the owner's facts
-            got = " ".join(
-                f"{tag}=" + ("-" if stores.get(name) is None
-                             or name in self._RETIRED_TIERS
-                             else str(len(cands.get(name) or ())))
-                for name, tag in self._TIER_TAGS)
+            # §4WM (C8): a tier whose lookup FAILED reads `!`, not `0`
+            _hrec = _HYDRATION.get()
+            got = self._tiers_asked(ranked_lists, (_hrec or {}).get("failed", ()) if isinstance(_hrec, dict) else ())
             kept = " ".join(f"{tag}{surv.get(name, 0)}"
                             for name, tag in self._TIER_TAGS)
             logger.info(
@@ -408,7 +446,16 @@ class MemoryBus:
                     # fail CLOSED: without the scrubber no line leaves (review r1)
                     logger.warning(f"MemoryBus history: profile rules unavailable, no lines ({type(e).__name__}: {e})")
                     return []
-            lines = await asyncio.to_thread(led.lines_for_question, str(request or ""), 8, excl, scrub, on_demand)
+            lines = await asyncio.to_thread(led.lines_for_question, str(request or ""), 8, excl,
+                                            None if prof is not None else scrub, on_demand)
+            # §4WM r1 (F3): a line that reads as current for a value the profile no
+            # longer holds ("= three bullet points — since …" after a delete) was
+            # injected beside its own "removed" line. r3: checked before the scrub
+            if prof is not None and lines:
+                from ..memory.recall_rules import history_current_only, owner_index
+                lines = history_current_only(lines, await asyncio.to_thread(owner_index, prof))
+            if prof is not None and callable(scrub):
+                lines = [scrub(ln) or ln for ln in lines]
         except Exception as e:  # noqa: BLE001
             logger.warning(f"MemoryBus history fetch failed: {type(e).__name__}: {e}")
             return []
@@ -476,9 +523,57 @@ class MemoryBus:
         try:
             owned = await asyncio.to_thread(_own, query, 8)
         except Exception as e:  # noqa: BLE001
-            logger.debug(f"MemoryBus owner-fact fetch failed: {e}")
+            # §4WM (review C8): a DEBUG line and an empty block — the tiers
+            # line read `g=0`, the same as "no match". WARNING, and `g=!`.
+            self._hydration_tier_failed("graph", e)
             return []
-        return [e for e in owned if isinstance(e, str)] if isinstance(owned, list) else []
+        lines = [e for e in owned if isinstance(e, str)] if isinstance(owned, list) else []
+        return await asyncio.to_thread(self._current_visible_facts, lines) if lines else []
+
+    def _hydration_tier_failed(self, tier: str, exc) -> None:
+        """§4WM (C8): a failed tier is a WARNING for the operator and a mark
+        in this hydration's record (`!` in the tiers line)."""
+        try:
+            rec = _HYDRATION.get()
+            if isinstance(rec, dict):
+                rec.setdefault("failed", set()).add(tier)
+            from ..utils.logging import Icons, pretty_log
+            pretty_log("Memory Bus", f"hydration {tier} lookup FAILED: {type(exc).__name__}: {str(exc)[:200]}",
+                       icon=Icons.BRAIN_CTX, level="WARNING")
+        except Exception:  # noqa: BLE001 — reporting a failure must not become one
+            logger.warning("MemoryBus hydration %s lookup failed: %s", tier, exc)
+
+    def _current_visible_facts(self, lines: List[str]) -> List[str]:
+        """§4WM: the owner's graph facts that are still TRUE OF THE PROFILE
+        and not hidden.
+
+        * review C2 — a field removed from the profile kept its mirror edge,
+          and hydration injected it with an "as of" date: a mirror edge whose
+          field is gone or holds another value is dropped (an edge that never
+          was a mirror, `HAS_CONDITION` with no profile field, is served);
+        * hidden ("on request") values stay out of every prompt: an edge that
+          carries one — an old address edge, a street stated in another
+          edge's text — is dropped here whatever wrote it.
+
+        The profile is read once per hydration. Unreadable: the facts are
+        served as they are and the failure is reported (WARNING, `p=!`)."""
+        prof = getattr(self, "profile", None)
+        if prof is None or not lines:
+            return lines
+        try:
+            from ..memory.recall_rules import owner_index
+            idx = owner_index(prof)
+        except Exception as e:  # noqa: BLE001
+            self._hydration_tier_failed("profile", e)
+            return lines
+        if idx is None:
+            return lines
+        # §4WM r1 (F6): a hidden rule that RAISED used to read "nothing is
+        # hidden", silently. The index now treats such a field as hidden; say so.
+        if getattr(idx, "rule_failures", None):
+            self._hydration_tier_failed("profile", RuntimeError(
+                "the on-request rule failed (" + "; ".join(idx.rule_failures[:2]) + "); those fields are treated as hidden"))
+        return [ln for ln in lines if not idx.edge_is_stale(ln) and not idx.hidden_hits(ln)]
 
     async def _fetch_graph(self, query: str) -> List[Dict[str, Any]]:
         """§4NC/§4NM: the graph tier hydrates only the OWNER's facts asked for
@@ -813,37 +908,27 @@ class MemoryBus:
                 "type": event_type,
             }
             try:
-                _type = str(meta.get("type") or "")
-                smart = getattr(self.vector, "smart_update", None)
-                if _type == "identity" and callable(smart):
-                    # Identity facts must REPLACE their predecessor, not
-                    # stack: the plain add() here left smart_update (and its
-                    # whole subject/attribute conflict guard) with no
-                    # production caller once the bus was always wired — every
-                    # profile change minted a NEW row and the stale value
-                    # kept being served alongside it (live: duplicate
-                    # home_lab_worker_node facts, 5 coexisting paraphrases of
-                    # one activity fact).
-                    await asyncio.to_thread(smart, text, "identity")
-                else:
-                    _r = await asyncio.to_thread(self.vector.add, text, meta)
-                    # ⚠ A REFUSED WRITE IS NOT AN "ok" (§4GK round 6). `add()`
-                    # returned None on refusal AND on success, so a write the
-                    # store declined — a duplicate-id collision that would have
-                    # RECLASSIFIED an existing row's type — was reported to the
-                    # caller as landed. Measured: an identity fact colliding
-                    # with an existing `auto` row answered "SUCCESS: Profile
-                    # updated" while the fact never reached the identity tier
-                    # and the surviving row stayed eviction-eligible.
-                    _refusals = tuple(getattr(self.vector, "ADD_REFUSALS", None) or ())
-                    if _refusals and _r in _refusals:
-                        # §4GK round 6: `_r` is already the store's own
-                        # "refused: …" sentence, so prefixing produced
-                        # "refused: refused: …" for the user — the doubled
-                        # word is the tell that nobody read the producer and
-                        # its classifier together.
-                        results["vector"] = str(_r)
-                        return results
+                # §4WN (A4): the identity branch through `smart_update` is gone
+                # with the method — no publisher sends identity text (the
+                # profile's own mirror sync writes those rows), so it never ran
+                _r = await asyncio.to_thread(self.vector.add, text, meta)
+                # ⚠ A REFUSED WRITE IS NOT AN "ok" (§4GK round 6). `add()`
+                # returned None on refusal AND on success, so a write the
+                # store declined — a duplicate-id collision that would have
+                # RECLASSIFIED an existing row's type — was reported to the
+                # caller as landed. Measured: an identity fact colliding
+                # with an existing `auto` row answered "SUCCESS: Profile
+                # updated" while the fact never reached the identity tier
+                # and the surviving row stayed eviction-eligible.
+                _refusals = tuple(getattr(self.vector, "ADD_REFUSALS", None) or ())
+                if _refusals and _r in _refusals:
+                    # §4GK round 6: `_r` is already the store's own
+                    # "refused: …" sentence, so prefixing produced
+                    # "refused: refused: …" for the user — the doubled
+                    # word is the tell that nobody read the producer and
+                    # its classifier together.
+                    results["vector"] = str(_r)
+                    return results
                 results["vector"] = "ok"
             except Exception as e:
                 results["vector"] = f"error: {e}"

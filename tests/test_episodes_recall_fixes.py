@@ -166,94 +166,24 @@ def test_short_action_list_is_untouched(em):
         "tool_0", "tool_1", "tool_2", "tool_3"]
 
 
-# ---------------------------------------------------------------------------
-# 2. search_recoveries works on the LIVE schema (no lesson field)
-# ---------------------------------------------------------------------------
-
-def test_recoveries_found_without_any_lesson(em):
-    """The live shape: outcome_success=1, lesson='', one failed tool call."""
-    em.record_episode(
-        trigger="sandbox execution timeout while processing data",
-        actions=_actions(5, fail_at=1),
-        outcome="chunked the input and it went through",
-        success=True,
-    )
-    recoveries = em.search_recoveries("execution timeout during processing")
-    assert recoveries, "structurally dead filter would return [] here"
-    assert recoveries[0]["lesson"] == ""
-    assert recoveries[0]["recovery_evidence"] == "failed_action"
-    # The recovery chain is attached even though the substring path
-    # returns bare episode rows.
-    assert recoveries[0]["actions"]
+# 2. (search_recoveries — removed in §4WN r8 with the pivot's recovery hint;
+#    its lookup drew a MAJOR in five review rounds)
 
 
-def test_recoveries_use_outcome_text_when_no_action_rows(em):
-    em.record_episode(
-        trigger="database connection pool exhausted",
-        outcome="Found the bug — retried with a larger pool and it recovered",
-        success=True,
-    )
-    recoveries = em.search_recoveries("database connection problem")
-    assert len(recoveries) == 1
-    assert recoveries[0]["recovery_evidence"] == "outcome_text"
 
 
-def test_recoveries_still_honour_an_explicit_lesson(em):
-    em.record_episode(
-        trigger="rate limit exceeded calling the api",
-        outcome="added backoff",
-        success=True,
-        lesson="use exponential backoff",
-    )
-    recoveries = em.search_recoveries("rate limit exceeded")
-    assert recoveries[0]["recovery_evidence"] == "lesson"
 
 
-def test_recoveries_exclude_unrecovered_failures(em):
-    em.record_episode(
-        trigger="sandbox execution timeout",
-        actions=_actions(3, fail_at=0),
-        outcome="could not recover",
-        success=False,
-    )
-    assert em.search_recoveries("sandbox execution timeout") == []
 
 
-def test_recoveries_prefer_strong_evidence_over_plain_success(em):
-    em.record_episode(
-        trigger="deployment pipeline stalled midway",
-        outcome="ok",
-        success=True,
-    )
-    em.record_episode(
-        trigger="deployment pipeline stalled again",
-        actions=_actions(4, fail_at=2),
-        outcome="ok",
-        success=True,
-    )
-    recoveries = em.search_recoveries("deployment pipeline stalled")
-    assert [r["recovery_evidence"] for r in recoveries] == ["failed_action"]
 
 
-def test_recoveries_fall_back_to_relevant_successes(em):
-    em.record_episode(trigger="rebuild the search index nightly",
-                      actions=_actions(3), outcome="ok", success=True)
-    recoveries = em.search_recoveries("rebuild the search index")
-    assert len(recoveries) == 1
-    assert recoveries[0]["recovery_evidence"] == "success_only"
 
 
-def test_recoveries_empty_when_nothing_is_relevant(em):
-    em.record_episode(trigger="unrelated", outcome="done", success=True)
-    assert em.search_recoveries("completely different problem") == []
 
 
-def test_truncation_marker_is_not_a_failed_action(em):
-    """A truncated-but-clean episode must not be mislabelled a recovery."""
-    em.record_episode(trigger="very long clean run of the exporter",
-                      actions=_actions(70), outcome="ok", success=True)
-    recoveries = em.search_recoveries("long clean exporter run")
-    assert recoveries[0]["recovery_evidence"] != "failed_action"
+
+
 
 
 # ---------------------------------------------------------------------------

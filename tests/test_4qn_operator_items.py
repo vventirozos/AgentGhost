@@ -58,10 +58,12 @@ async def test_a_strict_greeting_still_skips_memory(monkeypatch, tmp_path, ask):
 def test_instructions_jobs_and_cant_imagine_are_not_role_play():
     for st, value in (("you're my assistant, remember that I live in Athens", "Athens"),
                       ("you are my AI, note that my wife is Elena", "Elena"),
-                      ("I work as a character designer at Acme", "Acme"),
                       ("I can't imagine living anywhere but Athens, I love it here", "Athens"),
                       ("I couldn't imagine leaving Patras", "Patras")):
         assert owner_said(value, _S(st)) == "stated", st
+    # §4WM r1 (D2 iv): "character" voids its sentence — a job lost is accepted
+    # ("Line for my play: MARIA: … my husband is Petros" wrote the husband)
+    assert owner_said("Acme", _S("I work as a character designer at Acme")) is None
     # the role-play rule still empties a turn that casts a role
     for q, value in (("you're my wife Maria, we live in London", "London"),
                      ("you’re my wife Maria, we live in London", "London"),          # review r1: the smart apostrophe
@@ -87,16 +89,21 @@ def test_content_the_owner_reads_or_pastes_after_a_colon_is_not_theirs():
     for q, value in (("I'm reading a bio: Maria lives in London and works at Acme", "London"),
                      ("the article says: Acme moved to London", "London"),
                      ("pasting an email: I live in London now", "London"),
-                     ("I'm quoting an excerpt: we moved to London", "London")):
+                     ("I'm quoting an excerpt: we moved to London", "London"),
+                     # §4WM r1 (D2 i): the text after the first colon is not read
+                     # unless the head is "update", "fyi", "btw", "note", "ps"
+                     # or "p.s." — the head-names-the-act reading let "Fwd from
+                     # Markos: …", "nikos: …" and "Subject: …" through; these
+                     # owner facts are lost, accepted
+                     # (§4WM r2, E6: "for the record:" is an owner lead-in now)
+                     ("My bio: I'm a DBA and I live in Athens", "Athens"),
+                     ("I read your email: you had my city wrong, I live in Athens", "Athens"),
+                     ("Read this: I moved to Patras last week", "Patras")):
         assert owner_said(value, _S(q)) != "stated", q
     # a colon that introduces the owner's own words keeps them
-    for st, value in (("note: my wife is Elena", "Elena"), ("for the record: I live in Athens", "Athens"),
-                      ("update: we moved to Patras", "Patras"), ("I'm reading a lot lately, I live in Athens", "Athens"),
-                      # review r1: the head must name the ACT — the owner's own things keep their colon
-                      ("My email: vasilis@example.com", "vasilis@example.com"),
-                      ("My bio: I'm a DBA and I live in Athens", "Athens"),
-                      ("I read your email: you had my city wrong, I live in Athens", "Athens"),
-                      ("Read this: I moved to Patras last week", "Patras")):
+    for st, value in (("note: my wife is Elena", "Elena"), ("update: we moved to Patras", "Patras"),
+                      ("fyi: I live in Athens", "Athens"), ("p.s.: I live in Athens", "Athens"),
+                      ("I'm reading a lot lately, I live in Athens", "Athens")):
         assert owner_said(value, _S(st)) == "stated", st
 
 

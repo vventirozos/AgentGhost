@@ -426,3 +426,70 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
             out["pruned"] = []
     out["seconds"] = round(time.time() - t0, 1)
     return out
+
+
+def restore_memory(home: Path, snap: Path, folder: str = "memory") -> dict:
+    """§4WM (store review 2026-12-06): put a snapshot's store folder back —
+    until now restore was a paragraph of instructions in a script docstring,
+    and the dangerous step in it (copying INTO a live folder: SQLite replays
+    the leftover `*-wal` onto the restored database, §4MR) was the easy one
+    to get wrong. Refuses while another process holds the stores (the agent
+    must be stopped) and when the snapshot does not verify. The live folder
+    is MOVED aside whole to ``<folder>.broken-<utc time>`` and the snapshot's
+    copy takes its place; nothing is deleted. Returns ``{"ok", "restored",
+    "set_aside", "problems"}``."""
+    import time as _time
+    home, snap = Path(home), Path(snap)
+    live = home / "system" / folder
+    src = snap / folder
+    out = {"ok": False, "restored": str(live), "set_aside": None, "problems": []}
+    if not src.is_dir():
+        out["problems"].append(f"the snapshot has no {folder}/ folder: {src}")
+        return out
+    # review r1: an empty `memory/`, a torn profile in the snapshot and a wrong
+    # GHOST_HOME all "restored" with ok
+    if not (home / "system").is_dir():
+        out["problems"].append(f"no system/ folder under {home}: is GHOST_HOME right?")
+        return out
+    if folder == "memory":
+        try:
+            _prof = json.loads((src / "user_profile.json").read_text(encoding="utf-8"))
+            if not isinstance(_prof, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError) as e:
+            out["problems"].append(f"the snapshot's user_profile.json does not read ({type(e).__name__}: {e})")
+            return out
+    from .store_lock import acquire_writer_lock, StoreLockedError
+    try:
+        if live.is_dir():
+            acquire_writer_lock(live, "restore")
+    except StoreLockedError as e:
+        out["problems"].append(str(e))
+        return out
+    problems = verify_snapshot(snap)
+    if problems:
+        out["problems"] = [f"the snapshot does not verify: {p}" for p in problems]
+        return out
+    aside = None
+    if live.exists():
+        aside = live.with_name(f"{folder}.broken-{_time.strftime('%Y%m%dT%H%M%SZ', _time.gmtime())}")
+        _n = 1
+        while aside.exists():                      # r1: a second restore in the same second
+            _n += 1
+            aside = live.with_name(f"{aside.name.split('--')[0]}--{_n}")
+        try:
+            os.replace(live, aside)
+        except OSError as e:
+            out["problems"].append(f"the live folder could not be set aside, nothing changed: {e}")
+            return out
+    try:
+        shutil.copytree(src, live)
+    except Exception as e:  # noqa: BLE001 — put the live folder back: a half copy is worse than the broken store
+        shutil.rmtree(live, ignore_errors=True)
+        if aside is not None:
+            os.replace(aside, live)
+        out["problems"].append(f"copy failed, the live folder is unchanged: {type(e).__name__}: {e}")
+        return out
+    out.update(ok=True, set_aside=str(aside) if aside else None)
+    return out
+

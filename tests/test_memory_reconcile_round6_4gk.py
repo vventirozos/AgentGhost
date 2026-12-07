@@ -287,26 +287,15 @@ def test_a_stubbed_store_is_not_an_owner():
     answers "<MagicMock name=…>" — measured: a plain `smart_update` against a
     stubbed store refused its own write and kept the row it was supposed to
     replace (3 existing pins went red). The store's own rule, already written
-    into `ADD_REFUSALS`: a stub's answer is not the store's answer."""
+    into `ADD_REFUSALS`: a stub's answer is not the store's answer.
+
+    §4WN (A4): `smart_update` was removed; the `stored_type` half of this pin
+    stays (the probe is still public)."""
     from unittest.mock import MagicMock
 
     vm = _mem()
     vm.collection = MagicMock()
-    vm.collection.query.return_value = {
-        "ids": [["existing_abc"]],
-        "distances": [[0.45]],
-        "documents": [["paraphrase one"]],
-        "metadatas": [[{"timestamp": "old"}]],
-    }
-    # …driven exactly as the store's existing pins drive it: `add` stubbed,
-    # so this asserts the DECISION, not the embedding.
-    vm.add = MagicMock(return_value=VectorMemory.ADD_STORED)
-
     assert vm.stored_type("paraphrase two") is None
-
-    vm.smart_update("paraphrase two")
-    vm.collection.delete.assert_called_with(ids=["existing_abc"])
-    vm.add.assert_called()
 
 
 # ── 5. ADD_REFUSALS reached the repair sites, not the primary ones ──────────

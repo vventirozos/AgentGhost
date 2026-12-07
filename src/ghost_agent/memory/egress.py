@@ -32,7 +32,15 @@ _GR2LAT = {"α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e", "ζ": "z", "η
 _STREET_WORDS = r"(?:street|str|st|odos|odou|ave|avenue|leoforos|leof|road|rd)\.?"
 #: what may sit between a street and its number besides separators (§4LH review:
 #: "Kaledonias Nr. 83", "#83", "αριθμός 83", "number 83" went out)
-_NUMBER_WORDS = r"(?:no|nr|number|numero|arithmos|ar|#)\.?"
+#: (§4WO r2: "#" is in the separator, not here — in both it made a "#" run
+#: quadratic; out of the separator it lost "Kaledonias#83")
+_NUMBER_WORDS = r"(?:no|nr|number|numero|arithmos|ar)\.?"
+#: §4WO: markup that may sit between a street and its number — "**Kaledonias** 83",
+#: "| Kaledonias | 83 |", "<b>Kaledonias</b> 83" carried the address past the
+#: patterns (a model writes tables and bold). r1: NOT "(" or ":" — they matched
+#: code and prose ("caledonia_rank(83)", "Caledonia: 83%"); r2: NOT "~" ("~83" =
+#: about 83). "#" is here as in the original separator ("Kaledonias#83").
+_MARKUP_SEP = r"(?:[\s,.\-/_#*|`]|</?[a-z]+\s*/?>)+"
 _STREET_NUMBER = re.compile(r"([^\W\d_][\w'.-]+(?:\s+[^\W\d_][\w'.-]+)?)\s+(\d{1,4})[a-zA-Z]?\b")
 _POSTCODE = re.compile(r"\b(\d{3})\s?(\d{2})\b")
 
@@ -71,8 +79,12 @@ def address_patterns(values) -> list:
             for street in {street_words[-1], " ".join(street_words)}:
                 stem = _stem_re(street)
                 num = r"\s?".join(m.group(2))          # "8 3" too
-                sep = rf"[\s,.\-/_#]+(?:{_STREET_WORDS}[\s,.\-/_#]+)?(?:{_NUMBER_WORDS}[\s,.\-/_#]*)?"
-                pats.add(rf"(?<![\w]){stem}\w*{sep}{num}(?:[a-z]\b|\b)")
+                sep = rf"{_MARKUP_SEP}(?:{_STREET_WORDS}{_MARKUP_SEP})?(?:{_NUMBER_WORDS}(?:{_MARKUP_SEP})?)?"
+                # r1/r2: "83%" is a figure, "83%2C" an encoded comma (still the address;
+                # folded text spells "c" as "k");
+                # the street's ending is LETTERS only — "\w" also took "_", which the
+                # separator takes too, and a "_" run went quadratic
+                pats.add(rf"(?<![\w]){stem}[^\W\d_]*{sep}{num}(?:[a-z]\b|\b)(?!\s?%(?![0-9a-fk]{{2}}))")
                 pats.add(rf"(?<![\w\d]){num}[a-z]?{sep}{stem}\w*")
         for m in _POSTCODE.finditer(s):
             # never inside an identifier (§4LH review: arxiv 2401.10101,
@@ -133,6 +145,123 @@ def locality(value):
         if rest:
             kept.append(rest)
     return ", ".join(kept) or None
+
+
+#: §4WL — `home_area_parts`: the shapes an address must have for a place to be
+#: read out of it. A house number is 1–3 digits (83, 83A, 83-85); a postcode
+#: is 5 digits, or the Greek "101 01".
+_HA_WORD = r"[^\W\d_]+"      # letters ONLY: with . ' - inside, "Flat-C", "Apt.C" and "c.o. Markos" were words (review r4)
+_HA_WORDS = rf"{_HA_WORD}(?: {_HA_WORD})*"
+_HA_HOUSE = r"\d{1,3}[^\W\d_]?(?: ?- ?\d{1,3}[^\W\d_]?)?"
+_HA_POSTCODE = r"(?<![\w])(?:\d{5}|\d{3} \d{2})(?![\w])"
+_HA_STREET_FIRST = re.compile(rf"(?P<street>{_HA_WORDS}) {_HA_HOUSE}(?: (?P<tail>.*))?")
+_HA_NUMBER_FIRST = re.compile(rf"{_HA_HOUSE} (?P<street>{_HA_WORDS})")
+_HA_PLACE = re.compile(rf"{_HA_WORD}(?: {_HA_WORD}){{0,3}}")
+#: words that make a digit-free part something else than a place (folded)
+_HA_NOT_A_PLACE = frozenset({
+    # a unit, a floor, a building — before the street ("Flat 4, Kaledonias Court, …": review r2) or after it
+    "apt", "apartment", "flat", "floor", "orofos", "building", "bldg", "block", "suite", "unit", "house",
+    "entrance", "door", "bell", "room", "lot", "level", "villa", "gate", "plot", "studio", "tower", "court",
+    "plaza", "mews", "hall", "estate", "basement", "penthouse", "isogeio", "stairwell", "stairs",
+    "diamerisma", "ktirio", "eisodos",
+    # a street word
+    "street", "str", "st", "odos", "odou", "ave", "avenue", "leoforos", "leof", "road", "rd", "lane",
+    # a number, a box, a person, a phone, a direction
+    "no", "nr", "number", "num", "po", "box", "co", "attn", "tel", "phone", "mobile", "bis", "ter",
+    "opposite", "corner", "near", "behind", "next", "tk", "gr"})
+
+
+def _ha_text(value):
+    """The text the address rules read: a string only, compatibility forms
+    folded (a full-width comma is a comma), invisible format characters out."""
+    if not isinstance(value, str):
+        return None
+    return "".join(ch for ch in unicodedata.normalize("NFKC", value) if unicodedata.category(ch) != "Cf")
+
+
+def is_place_name(text) -> bool:
+    """§4WL: ``text`` has the SHAPE of one place name — 1–4 words of letters
+    only, single spaces, no word of one letter and none that says it is
+    something else (`_HA_NOT_A_PLACE`: a unit, a street word, a box, a
+    phone). Strict on purpose, for text out of a HIDDEN field: a real place
+    it refuses ("Tel Aviv", "Stoke-on-Trent") costs the suburb, never the
+    town — the town is not read by this rule."""
+    if not isinstance(text, str) or not _HA_PLACE.fullmatch(text):
+        return False
+    if not all(ch.isalpha() or ch == " " for ch in text):   # numerals of a letter-like class are no letters
+        return False
+    not_a_place = {fold(w)[0] for w in _HA_NOT_A_PLACE}     # both sides folded: the fold respells (c → k)
+    words = [fold(w)[0] for w in text.split(" ")]
+    return not any(len(w) < 2 or w in not_a_place for w in words)
+
+
+def place_names(value) -> list:
+    """§4WL: the comma parts of a digit-free place text ("Kalopetres, Athens,
+    Greece") when EVERY part has the shape of a place name, else [] — review
+    r3: `root.residence` = "Flat C, Kaledonias Court, Kalopetres" went to the
+    geocoder whole because only values with a digit were read strictly."""
+    s = _ha_text(value)
+    if s is None:
+        return []
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    return parts if parts and all(is_place_name(p) for p in parts) else []
+
+
+def home_area_parts(value) -> list:
+    """§4WL: the PLACES an address names after its street — the suburb first
+    ("Kaledonias 83, Kalopetres 10101, Athens" → ["Kalopetres", "Athens"]) —
+    or [] when the address is not in a shape this reads with certainty.
+
+    ACCEPT-ONLY, unlike ``locality`` (which removes what it recognises and
+    keeps the rest: review r1 sent "83 Kaledonias St", "Apt 4", "c/o Markos",
+    a phone number and a UK postcode to the geocoder that way). The first
+    comma part must be the street: words + house number (what follows the
+    number there is a place), or house number + words. Every later part must
+    be 1–4 words of letters, a postcode allowed beside them. Anything else
+    in the address — a second number, a unit, a bracket, a phone — and the
+    answer is [], so the caller falls back to the town. What this cannot
+    tell from a place is a digit-free part that is none (a name, "Rear
+    Entrance" is caught, "Markos Residence" is not): it would be asked of the
+    geocoder as a place name."""
+    s = _ha_text(value)
+    if s is None:
+        return []
+    # one address on one line: a tab or a line break joins fields no rule here
+    # can tell apart (review r2), and any other control character is no address
+    if any(unicodedata.category(ch)[0] == "C" or (ch.isspace() and ch != " ") for ch in s):
+        return []
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    if not parts:
+        return []
+    # one postcode in an address: two five-digit groups are a phone number (review r3)
+    if len(re.findall(_HA_POSTCODE, s)) > 1:
+        return []
+    m = _HA_STREET_FIRST.fullmatch(parts[0])
+    if m:
+        chunks = [m.group("tail") or ""] + parts[1:]
+    else:
+        m = _HA_NUMBER_FIRST.fullmatch(parts[0])
+        if not m:
+            return []
+        chunks = parts[1:]
+    # "Flat 4", "No 83", "Box 83": the first part is not the street, so the
+    # street is somewhere this cannot see — street words themselves excepted
+    not_a_place = {fold(w)[0] for w in _HA_NOT_A_PLACE}
+    street_words = {fold(w)[0] for w in ("street", "str", "st", "odos", "odou", "ave", "avenue", "leoforos",
+                                         "leof", "road", "rd", "lane")}
+    street = [fold(w)[0] for w in m.group("street").split(" ")]
+    if any(w in not_a_place - street_words for w in street) or all(w in street_words for w in street):
+        return []
+    places = []
+    for chunk in chunks:
+        for piece in re.split(_HA_POSTCODE, chunk):
+            piece = piece.strip()
+            if not piece:
+                continue
+            if not is_place_name(piece):
+                return []
+            places.append(piece)
+    return places
 
 
 def scrub_text(text: str, patterns, replacement: str):
@@ -405,6 +534,117 @@ _IDENT_KEY = re.compile(
     r"|^(?:sons|daughters|children|kids)$", re.IGNORECASE)
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 _PHONE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
+#: §4WM (memory review 2026-12-06, C15): `_PHONE` matched an ISO date —
+#: `assets.ups_installed` = "… 2026-11-18" was classed as a phone number, so
+#: the field counted as an owner identifier and a search naming that date was
+#: refused after any outside read. A date (with an optional time) is taken
+#: out before the phone shape is looked for.
+_DATE_NOT_PHONE = re.compile(
+    r"(?<!\d)(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{4})(?:[ T]\d{1,2}[:.]\d{2}(?:[:.]\d{2})?)?(?!\d)")
+
+
+def has_phone(text) -> bool:
+    """A phone-shaped number in ``text`` — dates are not one (§4WM)."""
+    return bool(_PHONE.search(_DATE_NOT_PHONE.sub(" ", str(text or ""))))
+
+
+#: §4WM (C10): the owner's HEALTH is protected like a name or a birth date.
+#: The identifier list was built from identifying KEYS and from email/phone
+#: shapes, so a `health` category's values and the graph-only health edges
+#: (`user HAS_CONDITION …`, `TAKES …`) were in neither: after a page was read,
+#: a search carrying the owner's condition went out unrefused.
+HEALTH_CATEGORIES = frozenset({"health", "medical"})
+#: an answer that says nothing ("allergies: none") is not a value to protect —
+#: as a protected form it would refuse every query containing the word
+_HEALTH_NON_VALUES = frozenset({"none", "no", "n/a", "na", "nil", "unknown", "good", "fine", "healthy", "normal",
+                                "yes", "ok", "okay", "nothing", "negative", "positive"})
+
+
+#: §4WM r1 (F11): the graph predicates whose object is the owner's HEALTH, for
+#: this check — an explicit set. What failed: the recall rule's pattern was
+#: used here, whose `TAKES(?:_\w+)?` made the objects of TAKES_PART_IN and
+#: TAKES_CARE_OF protected "medication", while IS_ALLERGIC_TO, HAS_DIABETES,
+#: HAS_ILLNESS, HAS_DISEASE, USES_INHALER, PRESCRIBED, HAS_INJURY and the
+#: chronic / mental-health forms were not health at all.
+HEALTH_PREDICATES = frozenset({
+    "HAS_CONDITION", "HAS_CHRONIC_CONDITION", "HAS_MENTAL_HEALTH_CONDITION", "HAS_ILLNESS", "HAS_DISEASE",
+    "HAS_DIABETES", "HAS_INJURY", "HAS_ALLERGY", "ALLERGIC_TO", "IS_ALLERGIC_TO", "TAKES", "TAKES_MEDICATION",
+    "HAS_MEDICATION", "PRESCRIBED", "USES_INHALER", "DIAGNOSED_WITH"})
+_MEDICATION_PREDICATES = frozenset({"TAKES", "TAKES_MEDICATION", "HAS_MEDICATION", "PRESCRIBED", "USES_INHALER"})
+#: §4WM r2: the explicit set was narrower than the pattern it replaced —
+#: SUFFERS_FROM, HAS_CONDITIONS, HAS_MEDICATIONS, HAS_ALLERGIES, HAS_DIAGNOSIS,
+#: HAS_MEDICAL_CONDITION, HAS_HEALTH_ISSUE, HAS_ALLERGY_TO, TAKES_SUPPLEMENT and
+#: HAS_DIAGNOSED all passed egress after a web read (recall still called them
+#: health). The families, spelled out — never a bare TAKES_<anything>
+#: (TAKES_PART_IN, TAKES_CARE_OF are not health).
+_HEALTH_PRED_RE = re.compile(
+    # r3: open families (HAS_HEALTH_<anything>, HAS_MEDICAL_<anything>,
+    # PRESCRIBED_<anything>) refused "Strava premium price" for HAS_HEALTH_APP
+    # and the insurer's opening hours for HAS_HEALTH_INSURANCE — each family
+    # is spelled out by its health nouns
+    r"^(?:SUFFERS_FROM|HAS_(?:CONDITIONS?|MEDICATIONS?|ALLERG(?:Y|IES|Y_TO|IC_TO)|DIAGNOS(?:IS|ES|ED)"
+    r"|(?:MEDICAL|HEALTH|CHRONIC)_(?:CONDITIONS?|ISSUES?|PROBLEMS?|ILLNESS(?:ES)?|DISEASES?|DISORDERS?|PAIN|HISTORY)"
+    r"|ILLNESS(?:ES)?|DISEASES?|INJUR(?:Y|IES)|SYMPTOMS?|DISORDERS?|ASTHMA|MIGRAINES?)"
+    r"|(?:IS_)?ALLERGIC_TO|DIAGNOSED(?:_WITH)?|IS_DIABETIC"
+    r"|TAKES_(?:MEDICATIONS?|MEDICINES?|MEDS|SUPPLEMENTS?|PILLS?|DRUGS?|INSULIN|VITAMINS?(?:_[A-Z0-9]{1,3})?)"
+    r"|PRESCRIBED(?:_WITH|_MEDICATIONS?|_DRUGS?)?)$")
+_MEDICATION_RE = re.compile(r"TAKES|MEDIC|PRESCRIB|INHALER|SUPPLEMENT|PILL|DRUG|INSULIN|VITAMIN|MEDS")
+
+
+def is_health_predicate(predicate) -> bool:
+    """An owner graph predicate whose object is the owner's health."""
+    pu = str(predicate or "").strip().upper()
+    return pu in HEALTH_PREDICATES or bool(_HEALTH_PRED_RE.match(pu))
+#: words of a health value that name no condition or medicine by themselves
+_HEALTH_COMMON_WORDS = frozenset({"daily", "mild", "seasonal", "chronic", "severe", "twice", "tablet", "tablets",
+                                  "every", "morning", "night", "with", "when"})
+
+
+def health_word_patterns(value) -> list:
+    """§4WM r1 (F11): one pattern per WORD of a health value (5+ letters, not
+    a common word). What failed: only the whole value was a protected form —
+    stored "migraines" let "migraine treatment" out, "mild seasonal hay
+    fever" let "hay fever remedies" out, "cetirizine 10mg daily" let
+    "cetirizine side effects" out, and "asthma" let "asthmatic symptoms"
+    out. A word matches itself or as the start of a longer word; two words of
+    6+ letters are compared on their first six ("migraines" ~ "migraine")."""
+    out = []
+    for w in dict.fromkeys(re.findall(r"[^\W\d_]+", fold(str(value or ""))[0])):
+        if len(w) < 5 or w in _HEALTH_COMMON_WORDS or w in _HEALTH_NON_VALUES:
+            continue
+        out.append(re.compile(rf"(?<!\w){re.escape(w[:6])}\w*"))
+    return out
+
+
+def health_graph_values(graph) -> list:
+    """(label, value) for the owner's health facts held in the GRAPH: `user
+    HAS_CONDITION / TAKES… / HAS_MEDICATION / ALLERGIC_TO <value>`. []
+    when there is no graph or it cannot be read (the caller's check goes on
+    with the profile's values)."""
+    _edges = getattr(graph, "owner_edges", None)
+    if not callable(_edges):
+        return []
+    try:
+        rows = _edges()
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(rows, (list, tuple)):
+        return []
+    out = []
+    for r in rows:
+        try:
+            s, p, o = r[0], r[1], r[2]
+        except (TypeError, IndexError):
+            continue
+        pu = str(p or "").strip().upper()
+        if not is_health_predicate(pu):
+            continue
+        other = o if str(s).strip().lower() == "user" else s
+        if str(other or "").strip():
+            what = ("medication" if pu in _MEDICATION_PREDICATES or _MEDICATION_RE.search(pu)
+                    else "allergy" if "ALLERG" in pu else "condition")
+            out.append((f"health.{what}", str(other).strip()))
+    return out
 
 
 #: code that talks to the network …
@@ -434,9 +674,10 @@ def identifier_values(pm) -> list:
             if kl.endswith("_description"):
                 continue
             vals = [str(x) for x in (v if isinstance(v, list) else [v]) if x not in (None, "")]
-            ident_key = bool(_IDENT_KEY.search(kl))
+            # §4WM (C10): every value of a health category is the owner's own
+            ident_key = bool(_IDENT_KEY.search(kl)) or str(cat).strip().lower() in HEALTH_CATEGORIES
             for x in vals:
-                if ident_key or _EMAIL.search(x) or _PHONE.search(x):
+                if ident_key or _EMAIL.search(x) or has_phone(x):       # §4WM (C15): a date is not a phone
                     out.append((f"{cat}.{k}", x))
     return out
 
@@ -462,6 +703,9 @@ def field_kind(label: str) -> str:
     an address, a date, a phone, an email, a first name). The one decision
     `_forms` reads; §4UY N4."""
     key = str(label or "").rsplit(".", 1)[-1].strip().lower()
+    # §4WM (C10): a health value — the category decides, whatever the key
+    if str(label or "").split(".", 1)[0].strip().lower() in HEALTH_CATEGORIES and "." in str(label or ""):
+        return "health"
     if _SURNAME_KEY.search(key):
         return "surname"
     if _NAME_KEY.search(key):
@@ -478,6 +722,11 @@ def _forms(value: str, label: str) -> list:
     # a lone first name ("Maria") identifies nobody — "Maria Callas
     # biography" is an ordinary query; a full name, a date, a number does
     forms = {v} if len(v) >= 4 and not (len(words) == 1 and not re.search(r"\d|@", v)) else set()
+    if kind == "health":
+        # §4WM (C10): a condition or a medicine IS one word ("asthma") — the
+        # lone-word rule above is for first names. Not a word that states
+        # nothing ("none"), and not a short code ("A+").
+        forms = {v} if len(v) >= 4 and v not in _HEALTH_NON_VALUES else set()
     m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", v)
     if m:
         y, mo, d = m.groups()
@@ -558,11 +807,17 @@ def content_egress_refusal(tool_name: str, args, context):
                 f"have asked for it. Nothing ran. If the user wants that, they will say so.",
                 world_changed=False, reason_code="untrusted_egress")
         hit = None
-        for label, value in identifier_values(pm):
+        # §4WM (C10): the graph-only health facts are protected with the profile's identifiers
+        _protected = list(identifier_values(pm)) + health_graph_values(getattr(context, "graph_memory", None))
+        for label, value in _protected:
             for f in _forms(value, label):
                 if re.search(rf"(?<!\w){re.escape(f)}(?!\w)", hay) and f not in said:
                     hit = label
                     break
+            # §4WM r1 (F11): a health value is protected word by word too
+            if not hit and field_kind(label) == "health":
+                if any(p.search(hay) and not p.search(said) for p in health_word_patterns(value)):
+                    hit = label
             if hit:
                 break
         if not hit:

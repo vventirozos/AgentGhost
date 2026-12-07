@@ -571,7 +571,7 @@ def _apply_tuned_descriptions(tools: List[Dict[str, Any]],
     return out
 
 TOOL_DEFINITIONS = [
-    {"type": "function", "function": {"name": "system_utility", "description": "MANDATORY for Real-Time Data. Use this to perform DIAGNOSTICS/FULL HEALTH CHECK, get user location, or get the weather: current conditions plus a 7-day daily forecast, every day labelled with its weekday and date (answer 'tomorrow' / 'at the weekend' from those labels). (Do NOT use this for time, the exact current time is already in your SYSTEM STATE).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["check_weather", "check_health", "check_location"]}, "location": {"type": "string", "description": "Required ONLY for 'check_weather'. Specify the city name (e.g., 'Paris'). Leave empty for local weather."}, "hourly": {"type": "boolean", "description": "Only for 'check_weather': true also returns today and tomorrow in 3-hour steps — for a time of day ('this evening', 'at 6pm'). Default false."}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "system_utility", "description": "MANDATORY for Real-Time Data. Use this to perform DIAGNOSTICS/FULL HEALTH CHECK, get user location, or get the weather: current conditions plus a 7-day daily forecast, every day labelled with its weekday and date (answer 'tomorrow' / 'at the weekend' from those labels). (Do NOT use this for time, the exact current time is already in your SYSTEM STATE).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["check_weather", "check_health", "check_location"]}, "location": {"type": "string", "description": "Only for 'check_weather', and only for a place OTHER than where the user lives (e.g., 'Paris'). Leave it empty for the user's own weather: the tool then uses their home area from the profile. The user's own town named alone is read the same way; for the town itself say e.g. 'central Athens'."}, "hourly": {"type": "boolean", "description": "Only for 'check_weather': true also returns today and tomorrow in 3-hour steps — for a time of day ('this evening', 'at 6pm'). Default false."}}, "required": ["action"]}}},
     {
         "type": "function",
         "function": {
@@ -1481,6 +1481,8 @@ def get_available_tools(context):
                                     else tool_recall(memory_system=context.memory_system, graph_memory=getattr(context, "graph_memory", None),
                                                     session_store=getattr(context, "session_store", None),
                                                     fact_ledger=getattr(context, "fact_ledger", None),   # §4QM
+                                                    # §4WM (D6): the past requests recall shows are credited in the episode table
+                                                    episodic_memory=getattr(context, "episodic_memory", None),
                                                     profile_memory=getattr(context, "profile_memory", None), **kwargs)),
         "execute": _run_execute,
         "browser": _run_browser,

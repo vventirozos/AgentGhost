@@ -47,6 +47,8 @@ _SINGLETON_KEYS = {
 # unbounded key is a slow context-pressure leak. Oldest values are dropped
 # first (the newest statement is the most likely to be current).
 _MAX_VALUES_PER_KEY = 8
+#: §4WM r3 (D5): the most items one `add_only` call takes (the rest refused)
+_ADD_ONLY_MAX_ITEMS = 50
 
 # `notes.info` is the DEFAULT sink for a malformed profile_update: the
 # callers (core.agent's smart-memory path and core.bus) do
@@ -172,6 +174,17 @@ def _wrap(value: Any, as_of: str) -> Any:
 #: What a write/delete returns while the store is read-degraded (save() refuses).
 _DEGRADED_MSG = ("Error: the profile store could not be read, so it is write-protected — nothing was "
                  "changed. Tell the user the profile is temporarily unavailable.")
+
+
+class AddOnlyResult(str):
+    """§4WM r2 (E1): what `ProfileMemory.add_only` did — the status text, the
+    values it ``written`` and the ``refused`` ``(value, why)`` pairs."""
+
+    def __new__(cls, status: str, written=(), refused=()):
+        obj = super().__new__(cls, status)
+        obj.written = list(written)
+        obj.refused = list(refused)
+        return obj
 
 
 
@@ -301,6 +314,29 @@ def own_age_said(text) -> Optional[int]:
     return None
 
 
+_DIGITS_RE = re.compile(r"\d+(?:[.,]\d+)*")
+#: an AMOUNT: a percentage or a sum of money ("90%", "200 euros", "€200", "$1,500")
+_AMOUNT_RE = re.compile(r"(?:[€$£]\s*\d+(?:[.,]\d+)*|\d+(?:[.,]\d+)*\s*(?:%|€|\$|£|(?:euros?|eur|usd|dollars?|gbp|pounds?)\b))",
+                        re.IGNORECASE)
+
+
+def _number_revision(a: str, b: str) -> bool:
+    """True when ``a`` and ``b`` are one sentence that differs only in its
+    AMOUNTS — percentages and sums of money — with at least two words (3+
+    letters) around them. Review r1: read as "any number followed by a word",
+    it replaced "room 12 at the school" by "room 14…", one phone number by
+    another, "visited Rome in 2019…" by "…2022…" — numbers that NAME a thing
+    are two facts. An amount of the same thing is one fact revised."""
+    a, b = str(a or ""), str(b or "")
+    if a == b or not (_DIGITS_RE.search(a) and _DIGITS_RE.search(b)):
+        return False
+    if any(len(_AMOUNT_RE.findall(x)) != len(_DIGITS_RE.findall(x)) for x in (a, b)):
+        return False
+    ma = " ".join(_DIGITS_RE.sub("#", a).lower().split())
+    mb = " ".join(_DIGITS_RE.sub("#", b).lower().split())
+    return ma == mb and len(re.findall(r"[^\W\d_]{3,}", ma)) >= 2
+
+
 class ProfileMemory:
     def __init__(self, path: Path):
         self.file_path = path / "user_profile.json"
@@ -313,8 +349,19 @@ class ProfileMemory:
         # §4QM: the owner's fact ledger (memory/fact_ledger.py) — attached at
         # boot; None here means "no ledger" (tests, the backfill's dry read)
         self.ledger = None
-        if not self.file_path.exists():
+        # §4WM: …unless this directory is known to have held a profile — then
+        # a missing file is a lost one and is not papered over with a skeleton
+        if not self.file_path.exists() and self._held_fields() == 0:
             self.save({"root": {"name": "User"}, "relationships": {}, "interests": {}, "assets": {}})
+
+    def _held_fields(self) -> int:
+        """§4WM: how many fields this directory's profile held at the last
+        store-size note (0 = never noted, a fresh install)."""
+        try:
+            from .store_watch import known
+            return known(self.file_path.parent, "profile")
+        except Exception:  # noqa: BLE001
+            return 0
 
     def _ledger_record(self, event: str, cat: str, key: str, value, prev=None, source=None,
                        how: str = "", at=None) -> None:
@@ -343,6 +390,23 @@ class ProfileMemory:
                 self._degraded = False
                 return data
             except FileNotFoundError:
+                # §4WM (store review 2026-12-06): a MISSING file read as a fresh
+                # install — default identity, not degraded — and the next write
+                # saved "name: User" plus one field. When this directory is
+                # known to have held a profile (`store_watch`), a missing file
+                # is a lost one: writes are refused until it is restored (or
+                # the operator creates an empty `{}` file to start over).
+                if self._held_fields() > 0:
+                    self._degraded = True
+                    if not getattr(self, "_missing_noted", False):
+                        self._missing_noted = True
+                        pretty_log("Profile Missing",
+                                   f"{self.file_path.name} is gone but this store held {self._held_fields()} "
+                                   "field(s); serving the default identity, writes DISABLED until it is restored "
+                                   "from system/backups",
+                                   icon=Icons.FAIL, level="ERROR")
+                else:
+                    self._degraded = False       # r1: nothing is known to be lost — a fresh store, writable
                 return dict(_default)
             except OSError as e:
                 # Transient disk sickness (EIO/EACCES/…), NOT corruption:
@@ -359,26 +423,36 @@ class ProfileMemory:
                            icon=Icons.USER_ID, level="WARNING")
                 return dict(_default)
             except Exception as e:
-                # A corrupt profile would otherwise silently revert the user's
-                # identity to the default — and the next save() would OVERWRITE
-                # the real file, destroying the facts (and any forensic copy).
-                # Preserve the bad file as a timestamped sidecar first (same
-                # discipline as journal.py / frontier.py).
-                try:
-                    import time as _time
-                    sidecar = self.file_path.with_suffix(f".corrupt-{int(_time.time())}.json")
-                    if self.file_path.exists():
-                        os.replace(self.file_path, sidecar)
-                        pretty_log("Profile Corrupt",
-                                   f"{type(e).__name__}: {e}; preserved at {sidecar.name}, "
-                                   "reverting to default identity",
-                                   icon=Icons.USER_ID, level="WARNING")
-                    else:
-                        pretty_log("Profile Corrupt", f"{type(e).__name__}: {e}",
-                                   icon=Icons.USER_ID, level="WARNING")
-                except Exception:
+                # §4WM (store review 2026-12-06): a corrupt profile is
+                # WRITE-PROTECTED, like an unreadable one. The old path moved
+                # the bad file aside and served the default — the next load
+                # then found NO file, took that for a fresh install, and a
+                # write saved "name: User" + one field over the owner's
+                # identity with a SUCCESS. Now the file stays where it is, a
+                # copy is kept beside it (once per process), the default is
+                # served in memory only, and every write is refused until a
+                # read succeeds (the operator restores the file from
+                # system/backups, or writes `{}` into it to start empty).
+                self._degraded = True
+                if not getattr(self, "_corrupt_noted", False):
+                    self._corrupt_noted = True
+                    kept = ""
+                    try:
+                        import shutil
+                        import time as _time
+                        _bytes = self.file_path.read_bytes()
+                        # r1: one copy per CONTENT, not one per process start
+                        _same = next((o for o in self.file_path.parent.glob("user_profile.corrupt-*.json")
+                                      if o.read_bytes() == _bytes), None)
+                        sidecar = _same or self.file_path.with_suffix(f".corrupt-{int(_time.time())}.json")
+                        if _same is None:
+                            shutil.copy2(self.file_path, sidecar)
+                        kept = f"; a copy is kept at {sidecar.name}"
+                    except Exception:  # noqa: BLE001 — the copy is a courtesy; the file itself is untouched
+                        pass
                     pretty_log("Profile Corrupt",
-                               f"{type(e).__name__}: {e}; could not preserve, reverting to default",
+                               f"{type(e).__name__}: {e}{kept}; serving the default identity, writes DISABLED "
+                               "until the file reads again (restore it from system/backups)",
                                icon=Icons.USER_ID, level="WARNING")
                 return dict(_default)
 
@@ -448,6 +522,21 @@ class ProfileMemory:
                 elif _is_stamped(prev) and unwrap(prev) == v:
                     fields[k] = prev
         return data
+
+    def _other_writer(self) -> bool:
+        """§4WM: True when another PROCESS holds this memory directory's writer
+        lock (the running agent, while a script edits the profile): the write
+        is refused like one on an unreadable store, and logged."""
+        try:
+            from .store_lock import other_writer
+            who = other_writer(self.file_path.parent)
+        except Exception:  # noqa: BLE001 — a failed probe never blocks a write
+            return False
+        if who:
+            pretty_log("Profile Write Blocked",
+                       f"the memory directory is being written by another process ({who}); nothing was changed",
+                       icon=Icons.USER_ID, level="WARNING")
+        return bool(who)
 
     def save(self, data: Dict[str, Any]):
         with self._lock:
@@ -532,7 +621,12 @@ class ProfileMemory:
             return True
         if _has_anchor(a) or _has_anchor(b):
             return _signature(a) == _signature(b)
-        return False
+        # §4WM (store review 2026-12-06): the same sentence with a different
+        # NUMBER is the fact revised, not a second fact — "90% world fund"
+        # then "80% world fund" (and "has 2 cats" / "has 3 cats") were kept
+        # side by side and both served as current. Only when at least two
+        # words stand beside the number: "BMW 320" and "BMW 520" stay two cars.
+        return _number_revision(a, b)
 
     @classmethod
     def canonicalize(cls, category: str, key: str):
@@ -597,7 +691,7 @@ class ProfileMemory:
         """Remove the `previous` value kept beside a replaced field."""
         with self._lock:
             data = self.load_raw()
-            if self._degraded:
+            if self._degraded or self._other_writer():
                 return _DEGRADED_MSG
             _c, _k = self.canonicalize(str(category).lower(), str(key).lower())   # §4KZ: same map as delete()
             item = (data.get(_c) or {}).get(_k)
@@ -655,7 +749,7 @@ class ProfileMemory:
         item-level delete; `prune_value` removes every item MENTIONING a word)."""
         with self._lock:
             data = self.load_raw()
-            if self._degraded:
+            if self._degraded or self._other_writer():
                 return _DEGRADED_MSG
             cat, k = str(category).lower(), str(key).lower()
             cur = (data.get(cat) or {}).get(k)
@@ -687,7 +781,7 @@ class ProfileMemory:
         _gone_rows = []
         with self._lock:
             data = self.load_raw()
-            if self._degraded:
+            if self._degraded or self._other_writer():
                 return []
             for cat, sub in data.items():
                 if not isinstance(sub, dict):
@@ -725,7 +819,7 @@ class ProfileMemory:
         with self._lock:
             as_of = as_of or get_utc_timestamp()
             data = self.load_raw()
-            if self._degraded:
+            if self._degraded or self._other_writer():
                 # fresh review (§4KW): save() refuses silently, and the tool
                 # then said "SUCCESS: Profile updated" over nothing. Read
                 # AFTER the load: the load is what discovers the failure.
@@ -755,6 +849,16 @@ class ProfileMemory:
 
             original_cat, original_key = cat, k
             cat, target_key = self.canonicalize(cat, k)
+
+            # §4WL: the home address is not stored a second time under another
+            # name (live 2026-12-06: `root.home_address` beside an identical
+            # `root.address`). ONLY an identical value: review r1 showed that
+            # moving a different one there replaces the address with "House
+            # 12 with a garden".
+            _twin = self.same_home_address(cat, target_key, v, data)
+            if _twin is not None:
+                return (f"Unchanged: {_twin[0]}.{_twin[1]} already holds this address — "
+                        f"{cat}.{target_key} was not added as a second field.")
 
             # §4VS-5: an age beside a birth date. The birth date is the invariant (the age is
             # derived from it on every render), so an age that AGREES is not stored a second
@@ -834,6 +938,7 @@ class ProfileMemory:
 
             existing = data[cat].get(target_key)
             _ev = "stated"
+            _revised_from = None
             if existing is None or unwrap(existing) == "":
                 data[cat][target_key] = _wrap(v, as_of)
             elif isinstance(existing, list):
@@ -843,8 +948,15 @@ class ProfileMemory:
                 # _same_fact, not ==: a restatement that only moves the
                 # anchor date REFINES the stored value in place instead of
                 # appending a second, contradictory birth date.
-                hit = next((i for i, it in enumerate(items)
-                            if self._same_fact(it, v)), None)
+                # §4WM r2: an exact restatement wins over a near one, and a
+                # revised AMOUNT is a revision only of a single value — in a
+                # list two amounts are two items (review r2: "paid 40 euros for
+                # the plumber" replaced "paid 60 euros for the plumber", and a
+                # list holding 90% and 80% became ["80%", "80%"])
+                hit = next((i for i, it in enumerate(items) if it.lower() == v.strip().lower()), None)
+                if hit is None:
+                    hit = next((i for i, it in enumerate(items)
+                                if self._same_fact(it, v) and not _number_revision(it, v)), None)
                 if hit is None:
                     _full = list(existing) + [_wrap(v, as_of)]
                     data[cat][target_key] = self._bounded(_full, cap, cat, target_key)
@@ -865,6 +977,8 @@ class ProfileMemory:
                 # Scalar existing value
                 existing_str = str(unwrap(existing)).strip()
                 if self._same_fact(existing_str, v):
+                    if _number_revision(existing_str, v):    # §4WM r1
+                        _revised_from = existing_str
                     # Same fact: keep the NEWER phrasing, which for an
                     # anchored value is the refined anchor. Byte-identical
                     # values fall through here too, as before — and either
@@ -889,14 +1003,196 @@ class ProfileMemory:
                                                           cat, target_key)
                     _evicted = [unwrap(x) for x in deduped if x not in data[cat][target_key]]
             self.save(data)
-            self._ledger_record(_ev, cat, target_key, v, source=source, at=as_of)
+            if _revised_from is not None:
+                self._ledger_record("replaced", cat, target_key, v, prev=_revised_from, source=source, at=as_of)
+            else:
+                self._ledger_record(_ev, cat, target_key, v, source=source, at=as_of)
             # a value the cap pushed out is gone from the store: say so (review r1)
             for _x in _evicted:
                 self._ledger_record("removed", cat, target_key, _x, how=f"capped at {cap}")
 
+            _was = f" (was: {str(_revised_from)[:200]!r})" if _revised_from is not None else ""
             if (cat, target_key) != (original_cat, original_key):
-                return f"Synchronized: {cat}.{target_key} = {v}  [normalised from {original_cat}.{original_key}]"
-            return f"Synchronized: {cat}.{target_key} = {v}"
+                return (f"Synchronized: {cat}.{target_key} = {v}{_was}  "
+                        f"[normalised from {original_cat}.{original_key}]")
+            return f"Synchronized: {cat}.{target_key} = {v}{_was}"
+
+    def add_only(self, category: str, key: str, value: Any, source=None, as_of=None) -> "AddOnlyResult":
+        """§4WM r2 (E1): the AUTOMATIC extractor's only profile write. It adds
+        and never replaces, removes, re-dates or respells a stored value.
+
+        Decided under the profile lock against the STORED state as it was
+        before this call (a list ``value`` is judged item by item against it):
+
+        * field absent or empty → written exactly as `update` writes a new
+          field (stamp, ledger "stated"); several items only under a plural key,
+          which holds a LIST even of one item (§4WM r3, D3);
+        * field holds a scalar under a PLURAL key → judged as a one-item list
+          (a new item promotes it to [held item as stored, new]) (§4WM r3, D3);
+        * field holds a scalar → the same fact (same words, or the stored
+          value already says it with more) is a no-op that writes NOTHING (the
+          `previous` record, the stamp and the spelling stay); anything else
+          is refused;
+        * field holds a list under a plural key (`attribution.plural_key`) →
+          an item that is not the same fact as a stored item, and does not
+          revise one (an anchored date, an amount, the same leading name —
+          `_same_fact`, more words after a stored item, the same first word),
+          is appended at the end — unless the list is at its cap, then it is
+          refused (nothing is ever evicted);
+        * field holds a list under a one-value key → refused.
+
+        What failed in r1 (§4WM r2 findings 1–4): the extractor called
+        `update`, whose list refinement, singleton re-wrap and `_bounded` cap
+        rewrote a son's birth date from the owner's own age, replaced a stored
+        rent amount, turned a scalar diet into a list, evicted the oldest
+        hobby, and erased a location's `previous` record on a restatement.
+
+        Returns an `AddOnlyResult` — a short status ("added", "appended N",
+        "unchanged", "refused: …"; an "Error…" text when the store is
+        write-protected) carrying ``written`` (the values written) and
+        ``refused`` (``(value, why)`` pairs)."""
+        from .attribution import plural_key, same_fact_relation, normalise_value
+        # §4WM r3 (D7): a field is named by two non-empty TEXTS, and a value is
+        # text or a number. What failed: category 5 / {'a': 1} and key 5 made
+        # fields "5.location", "{'a': 1}.location", "root.5"; bytes were stored
+        # as "b'abc'" and True / False as "True" / "False".
+        if not (isinstance(category, str) and category.strip() and isinstance(key, str) and key.strip()):
+            return AddOnlyResult("refused: the field is not named by a category and a key",
+                                 refused=[(str(value)[:200], "the field is not named by a category and a key")])
+        raw_items = list(value) if isinstance(value, (list, tuple)) else [value]
+        def _ok(x) -> bool:      # r4: nan / inf were stored as the text "nan" / "inf"
+            return (not isinstance(x, (bool, bytes, bytearray)) and isinstance(x, (str, int, float))
+                    and not (isinstance(x, float) and x != x or x in (float("inf"), float("-inf"))))
+        bad = [(repr(x)[:200], "not a text or number value") for x in raw_items if not _ok(x)]
+        items = [str(x).strip() for x in raw_items if _ok(x) and not _is_empty_value(x)]
+        # §4WM r3 (D5): at most `_ADD_ONLY_MAX_ITEMS` items per call; the rest
+        # are refused with one reason. What failed: a 1000-item value took
+        # 3.6 s under the profile lock and logged ~2000 lines. Exact repeats
+        # are folded first, so a repeated item is never counted twice.
+        items = list(dict.fromkeys(items))
+        over = [(i[:200], f"more than {_ADD_ONLY_MAX_ITEMS} items in one update")
+                for i in items[_ADD_ONLY_MAX_ITEMS:]]
+        items = items[:_ADD_ONLY_MAX_ITEMS]
+        if not items:
+            why = "not a text or number value" if bad else "an empty value"
+            res = AddOnlyResult(f"refused: {why}", refused=(bad or [(str(value)[:200], why)]))
+            self._log_refusals(category, key, res.refused)
+            return res
+        with self._lock:
+            data = self.load_raw()
+            if self._degraded or self._other_writer():
+                return AddOnlyResult(_DEGRADED_MSG)
+            cat, k = self.canonicalize(category, key)
+            if not cat or not k:
+                res = AddOnlyResult("refused: no field named", refused=[(i, "no field named") for i in items])
+                self._log_refusals(category, key, res.refused)
+                return res
+            new = list(dict.fromkeys(_anchor(i) for i in items))     # the form update() would store
+            cap = _SINK_MAX_VALUES if (cat, k) in _SINK_KEYS else _MAX_VALUES_PER_KEY
+            sub = data.get(cat)
+            held = sub.get(k) if isinstance(sub, dict) else None
+            # §4WM r4: `pronouns` reads plural but update() keeps ONE value (it
+            # replaced the held item through the 'append')
+            plural = plural_key(k) and k not in _SINGLETON_KEYS
+
+            def _same(stored_v, n):
+                return (" ".join(stored_v.lower().split()) == " ".join(n.lower().split())
+                        or same_fact_relation(stored_v, n) in ("same", "stored_richer"))
+
+            def _revises(stored_v, n):
+                if self._same_fact(stored_v, n) or same_fact_relation(stored_v, n) == "new_richer":
+                    return True
+                a, b = normalise_value(stored_v), normalise_value(n)
+                return bool(a and b and a[0] == b[0] and len(a[0]) >= 3)
+
+            written, refused, unchanged = [], list(bad), 0
+            if held is None or _is_empty_value(unwrap(held)):
+                # one value per fact: a later item that is the same fact as, or
+                # revises, an earlier one of this call is not written twice
+                kept = []
+                for n in new:
+                    if any(_same(x, n) or _revises(x, n) for x in kept):
+                        refused.append((n, "repeats another value of this update"))
+                    else:
+                        kept.append(n)
+                if len(kept) > 1 and not plural:
+                    return AddOnlyResult("refused: several values for a one-value field",
+                                         refused=[(n, "several values for a one-value field") for n in new])
+                for n in kept:
+                    if len(written) >= cap:
+                        refused.append((n, f"the list holds {cap} values"))
+                        continue
+                    msg = self.update(cat, k, n, as_of=as_of, source=source)
+                    if isinstance(msg, str) and msg.startswith("Synchronized"):
+                        written.append(n)
+                    elif isinstance(msg, str) and msg.startswith("Unchanged"):
+                        unchanged += 1
+                    else:
+                        refused.append((n, str(msg)[:200]))
+                if plural and written:
+                    # §4WM r3 (D3): a plural key holds a LIST, even of one item.
+                    # What failed: "I play chess" stored hobbies = "chess" (a
+                    # scalar), and "I took up piano" was then refused as
+                    # differing from it; son → sons "Kosmas" refused "Danae".
+                    _d = self.load_raw()
+                    _sub = _d.get(cat)
+                    _h = _sub.get(k) if isinstance(_sub, dict) else None
+                    if _h is not None and not isinstance(_h, list):
+                        _sub[k] = [_h]
+                        self.save(_d)
+                status = "added" if written else ""
+            elif not isinstance(held, list) and not plural:
+                stored_v = str(unwrap(held)).strip()
+                for n in new:
+                    if _same(stored_v, n):
+                        unchanged += 1
+                    else:
+                        refused.append((n, "differs from the stored value"))
+                status = ""
+            else:
+                # §4WM r3 (D3): a SCALAR under a plural key is judged as a
+                # one-item list; the first new item `update` promotes it to
+                # [held item as stored (stamp, previous), new]
+                stored = [str(unwrap(x)).strip() for x in (held if isinstance(held, list) else [held])]
+                count = len(stored)
+                for n in new:
+                    if any(_same(s, n) for s in stored):
+                        unchanged += 1
+                    elif not plural:
+                        refused.append((n, "the field holds a list under a one-value key"))
+                    elif any(_revises(s, n) for s in stored + written):
+                        refused.append((n, "it revises a stored item"))
+                    elif count >= cap:
+                        refused.append((n, f"the list holds {cap} values (nothing is evicted)"))
+                    else:
+                        msg = self.update(cat, k, n, as_of=as_of, source=source)
+                        if isinstance(msg, str) and msg.startswith("Synchronized"):
+                            written.append(n)
+                            count += 1
+                        else:
+                            refused.append((n, str(msg)[:200]))
+                status = f"appended {len(written)}" if written else ""
+            refused.extend(over)
+            if not status:
+                status = "unchanged" if unchanged and not refused else ""
+            if refused:
+                _why = "; ".join(dict.fromkeys(w for _n, w in refused))
+                status = f"{status}; refused {len(refused)}: {_why}" if status else f"refused: {_why}"
+            self._log_refusals(cat, k, refused)
+            return AddOnlyResult(status or "unchanged", written=written, refused=refused)
+
+    @staticmethod
+    def _log_refusals(category, key, refused) -> None:
+        """§4WM r3 (D5): ONE log line per `add_only` call for what it refused —
+        the field, the count and the distinct reasons; never a value (F21)."""
+        if not refused:
+            return
+        _whys = list(dict.fromkeys(
+            "the value disagrees with the stored birth date" if str(w).startswith("Error: CONFLICT")
+            else str(w).split("\n")[0][:160] for _n, w in refused))
+        pretty_log("Profile Skip", f"{str(category)[:40]}.{str(key)[:60]} not written — "
+                   + "; ".join(_whys[:6]) + (f" (+{len(_whys) - 6} more reasons)" if len(_whys) > 6 else "")
+                   + f" [{len(refused)} item(s)]", icon=Icons.SKIP)
 
     def stamp(self, category: str, key: str, as_of: str) -> int:
         """Attach ``as_of`` to the UNSTAMPED items under ``category.key``.
@@ -947,7 +1243,7 @@ class ProfileMemory:
             # RAW: load() unwraps, and the save() below would then strip
             # provenance from every OTHER key in the file.
             data = self.load_raw()
-            if self._degraded:                      # §4KW: after the load
+            if self._degraded or self._other_writer():                      # §4KW: after the load
                 return _DEGRADED_MSG
             cat = str(category).strip().lower()
             k = str(key).strip().lower()
@@ -998,7 +1294,7 @@ class ProfileMemory:
         with self._lock:
             # RAW, for the same reason as delete(); _mentions() unwraps.
             data = self.load_raw()
-            if self._degraded:                      # §4KW: refuse visibly, after the load
+            if self._degraded or self._other_writer():                      # §4KW: refuse visibly, after the load
                 return _DEGRADED_MSG
             cat = str(category).strip().lower()
             k = str(key).strip().lower()
@@ -1097,9 +1393,81 @@ class ProfileMemory:
         from .egress import fold
         return bool(re.search(r"[^\W\d_]{3,}\.?\s+\d{1,4}[a-z]?\b", fold(str(value or ""))[0]))
 
+    #: §4WL: a key that holds the owner's HOME address as a whole — the model
+    #: chooses keys, and `root.home_address` was written beside an identical
+    #: `root.address` (live 2026-12-06). Not a part of one (postcode, street)
+    #: and not another address (work, billing, mailing, email). Every key it
+    #: matches is hidden by `_ADDRESS_KEY` too (a test holds the two together).
+    _HOME_ADDRESS_KEY = re.compile(
+        r"^(?:(?:home|street|residential)_?)?address$|^home_?addr$|^addr$"
+        r"|^(?:home|house|residence|domicile|lives_?at)$")
+
+    @classmethod
+    def _home_address_fields(cls, data):
+        """``(category, key, [values])`` of every field that may hold the
+        owner's home address: an owner category and a home-address key.
+        Stored names as written; values unwrapped, strings only."""
+        out = []
+        for cat, sub in (data or {}).items():
+            if str(cat).strip().lower() not in _OWNER_CATEGORIES or not isinstance(sub, dict):
+                continue
+            for k, item in sub.items():
+                if not cls._HOME_ADDRESS_KEY.search(str(k).strip().lower()):
+                    continue
+                v = unwrap(item)
+                vals = [x.strip() for x in (v if isinstance(v, list) else [v]) if isinstance(x, str) and x.strip()]
+                if vals:
+                    out.append((cat, k, vals))
+        return out
+
+    @classmethod
+    def home_address_in(cls, data):
+        """§4WL: ``(category, key, value)`` of the owner's home address in a
+        profile dict (raw or unwrapped), or None: a home-address field whose
+        value has a street + house number or a postcode. `address` wins over
+        the other key names, then `root` over the other owner categories; of
+        a list, the value stored last."""
+        from .egress import address_patterns
+        found = []
+        for cat, k, vals in cls._home_address_fields(data):
+            v = next((x for x in reversed(vals) if address_patterns([x])), None)
+            if v is not None:
+                found.append(((str(k).strip().lower() != "address", str(cat).strip().lower() != "root"),
+                              (cat, k, v)))
+        if not found:
+            return None
+        found.sort(key=lambda f: f[0])          # stable: the stored order decides a tie
+        return found[0][1]
+
+    def same_home_address(self, category: str, key: str, value, data=None):
+        """§4WL: ``(category, key)`` of ANOTHER home-address field whose
+        current value is exactly ``value``, or None. Asked before a write to
+        a home-address field that holds NOTHING yet: the same address is not
+        stored a second time. A field that already holds a value is written
+        as ever (review r2: with `home_address` = the new address, the owner's
+        "put it in the address field" was answered "already stored" and the
+        tools stayed on the old suburb)."""
+        try:
+            cat, k = str(category or "").strip().lower(), str(key or "").strip().lower()
+            want = value.strip() if isinstance(value, str) else ""
+            if not want or cat not in _OWNER_CATEGORIES or not self._HOME_ADDRESS_KEY.search(k):
+                return None
+            from .egress import address_patterns
+            if not address_patterns([want]):          # "detached, with a garden" twice is not "this address" (r3)
+                return None
+            fields = self._home_address_fields(data if data is not None else self.load_raw())
+            if any((str(c).strip().lower(), str(kk).strip().lower()) == (cat, k) for c, kk, _ in fields):
+                return None
+            for c, kk, vals in fields:
+                if vals[-1] == want:                 # of a list, the value stored last
+                    return c, kk
+        except Exception:  # noqa: BLE001 — an unreadable profile: no twin known
+            pass
+        return None
+
     def is_on_demand(self, category: str, key: str, fields: set = None, value=None) -> bool:
         f = fields if fields is not None else self.on_demand_fields()
-        k = str(key).lower()
+        k = str(key).strip().lower()         # a hand-written "home " is the key `home` (§4WL r2)
         return (f"{str(category).lower()}.{k}" in f or k.endswith(self.ON_DEMAND_SUFFIXES)
                 or bool(self._ADDRESS_KEY.search(k))
                 or (value is not None and (self._looks_like_street_address(value)
@@ -1185,6 +1553,13 @@ class ProfileMemory:
                 if not _shown:
                     continue
                 lines.append(f"## {label}:")
+                if key == "investments":
+                    # §4WM (memory review 2026-12-06, D7): the plan the owner stated on
+                    # 11-08 was served as current for a month while the portfolio tool
+                    # answered with the plan agreed since — three different splits in
+                    # one day. What the owner said is kept; the live plan is the tool's.
+                    lines.append("(what the owner said, as dated — for the CURRENT plan and holdings "
+                                 "use the `portfolio` tool, which wins where they differ)")
                 for sub_k, sub_v in _shown.items():
                     # Sub-values may now be lists (multi-value merge); flatten
                     # them inline so the LLM sees "language: python, rust"
@@ -1201,8 +1576,14 @@ class ProfileMemory:
             else:
                 lines.append(f"{label}: {self._render_item(key, val)}")
         if hidden:
-            lines.append("(on request only — recall them when the task needs them, never put them in a web search: "
-                         + ", ".join(hidden) + ")")
+            # §4WL: "on file" said outright — the model read the missing value as
+            # "not stored" and told the owner so twice (live 2026-12-06)
+            lines.append("(on request only — ON FILE but not shown here: " + ", ".join(hidden)
+                         # §4WM: the query form is spelled out — the model's own "user home
+                         # address" style queries found nothing (1 of 9 forms worked)
+                         + ". `recall` them by field name (query `user <field name>`, e.g. `user address`) "
+                         "when the task or the owner's question needs them — never answer "
+                         "that one is not stored without a recall — and never put them in a web search)")
         return "\n".join(lines)
 
     @classmethod
