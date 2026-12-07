@@ -201,6 +201,14 @@
   A fix was built and withdrawn: three independent reviews each found new losses or leaks inside it
   (shared work verbs leaking into the do-it-or-answer judges, beat runs eating findings, restored
   working beats) — PROJECT_JOURNAL §4VD; the choice of approach is the operator's.</p>
+  <p><strong>§4WQ (2026-12-07): what a trim removed is logged.</strong> In the agent's detailed log
+  (<code>Data/system/ghost-agent.log</code>) each trim writes
+  <code>reply smoothing removed (narration|pre-tool text): '…'</code> — the sentences and lines of the
+  reply before the trim that are not in the reply after it, at most 500 characters
+  (<code>core/agent._smoothing_removed</code>; a set lookup — a diff took up to 58 s on a long reply). Measured before: 10 of 318 final replies
+  (3 %) were trimmed by 46–221 characters, and only the lengths were logged, so whether the beat
+  rule above drops real content could not be judged. The rule itself is unchanged; the log is
+  there to decide it on live replies.</p>
   <p>The turn loop appends every iteration's visible text (<code>ui_content</code>) to
   <code>final_ai_content</code>, so a multi-tool fix used to arrive as stacked working
   narration ("Let me fix both:", "Now add the resize logic in openWindow:") with the

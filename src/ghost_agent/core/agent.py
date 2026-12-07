@@ -7500,6 +7500,66 @@ TRUNCATED_ANSWER_NOTE = ("⚠️ This answer was cut off — the model server st
 #: FAILED; like every abort marker it is stripped from a channel MEMBER's
 #: copy (the owner's reply and the trajectory keep it)
 UPSTREAM_ABORT_MARKER = "[ATTEMPT_ABORTED_UPSTREAM]"
+
+
+#: §4WQ r1: the replies that mean the MODEL SERVER failed (unreachable, an HTTP
+#: error, empty replies twice) — not every `UPSTREAM_ABORT_MARKER`: the marker
+#: also follows a truncated answer the agent could not finish and any agent-side
+#: exception in the LLM block, which are the agent's own trouble
+_MODEL_SERVER_OUTAGE_TEXTS = ("The upstream LLM server is unreachable",
+                              "the model server could not answer this time",
+                              "the model server returned empty replies")
+
+
+def _mood_upstream_abort(traj, reply=None) -> bool:
+    """§4WQ: the MODEL SERVER ended this turn — a FAILED record whose reply
+    carries `UPSTREAM_ABORT_MARKER` with one of the outage messages. The mood
+    reads such a turn like one cut from outside (11-28: a model change's 500s
+    made the agent "restless" for 7 replies). r3: ``reply`` = the WHOLE reply
+    when the caller has it — the record keeps the last 2,000 characters of a
+    long one, and footers after the marker can push the line's start out."""
+    try:
+        from ..distill.schema import Outcome
+        if getattr(traj, "outcome", None) != Outcome.FAILED.value:
+            return False
+        reply = str((reply if reply else getattr(traj, "final_response", "")) or "")
+        k = reply.rfind(UPSTREAM_ABORT_MARKER)
+        if k < 0:
+            return False
+        # r2: on the MARKER'S OWN LINE, as the agent writes it ("CRITICAL: … [marker]") —
+        # an outage sentence quoted earlier in an answer is not the outage
+        line = reply[reply.rfind("\n", 0, k) + 1:k]
+        return line.lstrip().startswith("CRITICAL:") and any(t in line for t in _MODEL_SERVER_OUTAGE_TEXTS)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _smoothing_removed(before: str, after: str, limit: int = 500) -> str:
+    """§4WQ (§4TE/§4VD open item): WHAT a reply-smoothing pass removed — the
+    sentences and lines of ``before`` that are not in ``after``, joined with
+    " … ", at most ``limit`` characters. Logged to the detailed log so "does
+    smoothing drop real content?" is answered from live replies (the 3 % of
+    finals it trims were unjudgeable: only the lengths were logged). r1/r2:
+    sentences and lines of ``before`` absent from ``after`` (a character diff
+    took 58 s on a 60k reply, a unit diff 18 s on repeated lines — on the
+    loop); never raises."""
+    try:
+        def _units(t):
+            if isinstance(t, bytes):
+                t = t.decode("utf-8", "replace")
+            return [u.strip() for u in re.split(r"(?<=[.!?:])\s+|\n+", str(t or "")) if u.strip()]
+        kept = set(_units(after))
+        gone, seen = [], set()
+        for u in _units(before):            # r2: a set lookup, linear — a diff went quadratic on repeated lines
+            if u not in kept and u not in seen:
+                seen.add(u)
+                gone.append(u)
+        out = " … ".join(gone)
+        return out if len(out) <= limit else out[:limit] + "…"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 #: §4MS: a turn cut by a client disconnect or a process shutdown — not an
 #: attempt that failed (outcome UNKNOWN; `trajectory_may_teach` refuses it)
 from ..distill.outcome_heuristics import TURN_INTERRUPTED_MARKER  # noqa: E402
@@ -30679,6 +30739,8 @@ class GhostAgent:
                         f"{len(final_ai_content)} → {len(_no_pre)} chars",
                         icon=Icons.BRAIN_SUM,
                     )
+                    logger.info("reply smoothing removed (pre-tool text): %r",
+                                _smoothing_removed(final_ai_content, _no_pre))
                     from .reply_tap import reply_tap_context    # §4TE: the tap may not reprint for this
                     _trim_tap = reply_tap_context.get()
                     if _trim_tap is not None:
@@ -30729,6 +30791,8 @@ class GhostAgent:
                     f"{len(final_ai_content)} → {len(_smoothed)} chars",
                     icon=Icons.BRAIN_SUM,
                 )
+                logger.info("reply smoothing removed (narration): %r",
+                            _smoothing_removed(final_ai_content, _smoothed))
                 from .reply_tap import reply_tap_context    # §4TE: the tap may not reprint for this
                 _trim_tap = reply_tap_context.get()
                 if _trim_tap is not None:
@@ -41636,14 +41700,19 @@ class GhostAgent:
                     # the tasks it finished count (`completed` False); a turn whose own record says the
                     # request failed says so (`failed`). The cut's own marker files the row FAILED too:
                     # `mood.turn_events` reads the label for a finished turn only.
+                    # §4WQ (§4VT open item; 11-28: three owner requests failed on the model server's 500s
+                    # during a model change and the agent was "restless" for 7 replies): a turn the MODEL
+                    # SERVER ended (`UPSTREAM_ABORT_MARKER` on its record) is read like one cut from outside —
+                    # the trouble it already had counts, the outage does not
+                    _upstream = _mood_upstream_abort(traj, final_response)
                     if not _mood_turn_already_read(str(req_id or ""), bool(aborted)):
                         _sm_mood.note_owner_turn(
                             self._mood_turn_signals(
                                 msgs, user_request, req_id,
                                 duration_s=float(traj_kwargs.get("duration_s") or 0.0),
                                 lockdown=bool(_plock) and not aborted,
-                                completed=not aborted,
-                                failed=(traj.outcome == Outcome.FAILED.value)),
+                                completed=not aborted and not _upstream,
+                                failed=(traj.outcome == Outcome.FAILED.value) and not _upstream),
                             # read above, before the request's memo entry was dropped
                             shade_heard=_shade_heard)
             elif (not aborted and mood_job_tasks_count(self.context)):

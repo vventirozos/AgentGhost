@@ -73,7 +73,7 @@ INTENSITY_THRESHOLDS = (0.20, 0.45, 0.90)
 #: an intensity already held is given up only below its threshold MINUS this
 INTENSITY_MARGIN = 0.04
 #: §4UD (review r2): a magnitude this close under a threshold is ON it. The events are round numbers (a
-#: correction is −0.20, the first threshold 0.20) and the stored pair keeps 12 decimals, so the same history
+#: correction was −0.20 until §4WQ, the first threshold 0.20) and the stored pair keeps 12 decimals, so the same history
 #: with and without the owner's message tone can stand at 0.2 and at 0.199999999999 — one reads "down, 1",
 #: the other "neutral", and a member would hear a level the tone-free run never had (his fuzz, seeds 300, 943)
 LEVEL_EPS = 1e-9
@@ -371,7 +371,10 @@ CUT_SHORT_CAUSE = "the turn was cut short"
 #: toggling up / down on one turn pumped the energy by +0.05 per "up")
 EV_THUMB_UP = (+0.25, 0.0)
 EV_THUMB_DOWN = (-0.30, 0.0)
-EV_CORRECTION = (-0.20, 0.0)
+#: §4WQ (§4VT open item): −0.20 was leaned to −0.15 at warmth −1 (``character.lean``, ×0.75) — under the first
+#: threshold, so a correction was heard only as the "chastened" shade. −0.27 × 0.75 = −0.2025: heard at the
+#: current warmth, still milder than a thumbs-down (pinned order)
+EV_CORRECTION = (-0.27, 0.0)
 EV_PRAISE = (+0.10, 0.0)
 #: §4US (operator 11-16, a personal AI with few requests a day): the owner coming back after a quiet of at least
 #: ``RETURN_AFTER_S`` is a small lift — glad they are back, a little more awake: "cheerful, 1" on its own, wearing

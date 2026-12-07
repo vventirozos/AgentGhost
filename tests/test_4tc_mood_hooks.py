@@ -718,7 +718,7 @@ async def test_a_confirmed_correction_lowers_the_mood(tmp_path, owner):
     agent = _judge_agent(tmp_path, True)
     await agent._promote_prior_turn_after_judge(HISTORY, "no, he is nine")
     v = _mood(agent)
-    assert (v.p, v.e, v.label, v.intensity) == (-0.20, 0.0, "down", 1)
+    assert (v.p, v.e, v.label, v.intensity) == (-0.27, 0.0, "down", 1)     # §4WQ: was −0.20
     assert v.cause == "the owner corrected one of my replies"
     agent._maybe_promote_prior_turn_via_user_correction.assert_called_once()      # the promotion is untouched
 

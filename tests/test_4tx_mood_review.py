@@ -167,7 +167,7 @@ def test_a_correction_and_the_unhappy_tone_of_the_same_message_are_one_verdict(t
     after, dp, why = sm.note_owner_sentiment("negative", 0.95, request_id="r2")
     assert (dp, why) == (-0.08, "") and after.p == pytest.approx(-0.08)
     sm.note_owner_reaction(M.KIND_CORRECTION, request_id="r2")                # the stronger of the two
-    assert sm.mood().p == pytest.approx(-0.20, abs=1e-3)
+    assert sm.mood().p == pytest.approx(-0.27, abs=1e-3)                      # §4WQ: was −0.20
     _a, dp, why = sm.note_owner_sentiment("negative", 0.99, request_id="r2")  # again: already counted
     assert (dp, why) == (0.0, SelfModel.HELD_ALREADY_COUNTED)
     assert sm.state.mood_events()[-1]["held"] == SelfModel.HELD_ALREADY_COUNTED
@@ -181,7 +181,7 @@ def test_the_sentiment_feed_books_the_tone_against_the_reply_the_message_answers
     sm.note_owner_reaction(M.KIND_CORRECTION, request_id="r2")
     dp, why = S._feed_mood({"label": "negative", "score": 0.95}, sm, False, None, "r2")
     assert (dp, why) == (0.0, SelfModel.HELD_ALREADY_COUNTED)          # the correction already said it
-    assert sm.mood().p == pytest.approx(-0.20, abs=1e-3)
+    assert sm.mood().p == pytest.approx(-0.27, abs=1e-3)
 
 
 def test_a_thumbs_down_and_the_correction_of_the_same_reply_are_one_verdict(tmp_path):
@@ -201,7 +201,7 @@ def test_thanks_and_a_thumbs_up_for_the_same_reply_are_one_verdict_and_mixed_ver
     sm.note_owner_reaction(M.KIND_THUMB_UP, reply_id="r1")
     assert sm.mood().p == pytest.approx(0.25, abs=1e-3)
     sm.note_owner_reaction(M.KIND_CORRECTION, request_id="r2")     # pleased and corrected: both stand
-    assert sm.mood().p == pytest.approx(0.05, abs=1e-3)
+    assert sm.mood().p == pytest.approx(0.25 - 0.27, abs=1e-3)
 
 
 def test_reactions_to_different_replies_each_count(tmp_path):
@@ -565,7 +565,7 @@ def test_a_correction_that_replaces_the_messages_tone_takes_it_out_of_the_privat
             f()
         own = sm.mood(now=T0)
         others = sm.mood(now=T0, audience="others")
-        assert own.p == pytest.approx(-0.20, abs=1e-3), order
+        assert own.p == pytest.approx(-0.27, abs=1e-3), order
         assert (others.label, others.intensity) == (own.label, own.intensity), order
         assert (sm.state._state.mood.private_p, sm.state._state.mood.private_e) == (0.0, 0.0), order
 

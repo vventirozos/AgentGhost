@@ -372,6 +372,48 @@ class _Field:
         return {t for t in re.split(r"[_\s-]+", _fold(self.name)) if t}
 
 
+def _scrub_stored(text: str, patterns, replacement: str):
+    """§4WQ (§4WO r4, pre-existing): the STORE's mask. `egress.scrub_text`
+    decodes a text that matched nothing plainly and re-encodes the WHOLE text
+    — right for an outbound URL argument, wrong for a stored note: "C++" lost
+    its pluses, newlines became %0A, the placeholder itself came out encoded
+    (so the suburb pass never saw it). Here: the plain pass on the whole text;
+    then each URL-like TOKEN (no whitespace, holding "%" or "+") decoded and
+    masked on its own, only that token replaced (an encoded copy beside a
+    plain one is masked too); last, an address split ACROSS tokens
+    ("Kaledonias%20 83") is matched on the decoded whole, which is then kept
+    DECODED, never re-encoded. r1: tokens are matched as ``\S+`` and filtered
+    in the callback (``[^\s]*[%+][^\s]*`` rescanned a long token from every
+    start — 29 s on 60k characters). None when nothing matched."""
+    from urllib.parse import unquote_plus
+    out = _scrub_plain(text, patterns, replacement)
+    cur = text if out is None else out
+    changed = out is not None
+    if "%" in cur or "+" in cur:
+        def _tok(m):
+            nonlocal changed
+            tok = m.group(0)
+            if "%" not in tok and "+" not in tok:
+                return tok
+            dec = unquote_plus(tok)
+            if dec == tok:
+                return tok
+            got = _scrub_plain(dec, patterns, replacement)
+            if got is None:
+                return tok
+            changed = True
+            return got
+        cur = re.sub(r"\S+", _tok, cur)
+        # r2: whenever anything encoded is left (not only when no token matched —
+        # a second, split copy beside a token match survived)
+        if "%" in cur or "+" in cur:
+            dec = unquote_plus(cur)
+            if dec != cur:
+                got = _scrub_plain(dec, patterns, replacement)
+                if got is not None:
+                    return got
+    return cur if changed else None
+
 class OwnerIndex:
     """What the owner's profile holds NOW, in the forms the read side needs:
     the fields (visible / hidden), the mirror names and values, the hidden
@@ -518,11 +560,11 @@ class OwnerIndex:
             if len(v) < 6:
                 continue
             pat = re.compile(r"(?<!\w)" + r"\s+".join(re.escape(w) for w in v.split()) + r"(?!\w)")
-            got = scrub_text(s, [pat], _label(ident))
+            got = _scrub_stored(s, [pat], _label(ident))
             if got is not None:
                 s = got
         if self._addr_pats:
-            got = scrub_text(s, self._addr_pats, "[home address]")
+            got = _scrub_stored(s, self._addr_pats, "[home address]")
             if got is not None:
                 s = got
         if self._area_pats and "[home address]" in s:

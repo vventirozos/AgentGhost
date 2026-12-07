@@ -449,7 +449,7 @@ def test_unreadable_signals_are_no_events(sig):
 @pytest.mark.parametrize("kind,move,cause", [
     (M.KIND_THUMB_UP, (0.25, 0.0), "the owner gave a thumbs-up"),
     (M.KIND_THUMB_DOWN, (-0.30, 0.0), "the owner gave a thumbs-down"),
-    (M.KIND_CORRECTION, (-0.20, 0.0), "the owner corrected one of my replies"),
+    (M.KIND_CORRECTION, (-0.27, 0.0), "the owner corrected one of my replies"),   # §4WQ: was −0.20
     (M.KIND_PRAISE, (0.10, 0.0), "the owner said thanks"),
 ])
 def test_each_reaction_has_its_sign_size_and_cause(tmp_path, kind, move, cause):

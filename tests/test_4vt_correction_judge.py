@@ -65,7 +65,7 @@ async def test_a_ruling_through_the_real_call_lowers_the_mood(tmp_path, owner): 
     agent = _agent(tmp_path, _Client('{"correct": true}'))
     await agent._promote_prior_turn_after_judge(HISTORY, "no, he is nine")
     v = _mood(agent)
-    assert (v.p, v.label, v.intensity) == (-0.20, "down", 1)
+    assert (v.p, v.label, v.intensity) == (-0.27, "down", 1)
     assert v.cause == "the owner corrected one of my replies"
 
 
