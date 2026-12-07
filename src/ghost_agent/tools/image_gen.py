@@ -669,6 +669,19 @@ async def _face_take(plan, render_bytes):
     return head, (1 if face_region.face_unchanged(moved) else 2), moved[0] / max(moved[1], 1e-6)
 
 
+#: §4VQ-b (2026-12-07): the face-only swap's instruction, written by the tool; the
+#: model's `prompt` is the KEEP list after it ("Keep everything else … exactly the
+#: same: the dark blue baseball cap, the thin-framed glasses …"). Measured on the
+#: node: the model's own phrasing applied 2 of 5; this sentence with a generic keep
+#: list swapped 5 of 5 but lost the cap or glasses on 4 — the photo's OWN items,
+#: named, kept them (4 of 5 fully right)
+FACE_SWAP_SENTENCE = (
+    "Replace the face of the person in the left picture with the face of the person in the right "
+    "picture, keeping the facial characteristics of the person in the right picture: the face shape, "
+    "eyes, eyebrows, nose, mouth, any beard or mustache, skin and age.")
+FACE_SWAP_KEEP = " Keep everything else in the left picture exactly the same: "
+
+
 async def _face_only_plan(face_only, photos):
     """§4VQ: (plan, note) for a `keep_first` call. The plan is None when the
     call did not ask for `face_only` or the head cannot be edited on its own;
@@ -687,6 +700,15 @@ async def _face_only_plan(face_only, photos):
         pretty_log("Image Generation", f"face-only edit unavailable ({e.__class__.__name__}: {e}) — editing "
                    "the whole picture", level="WARNING", icon=Icons.WARN)
         got = "the face detector could not run"
+    if isinstance(got, str) and "two or more faces" in got:
+        # §4VQ-b r3: the whole-picture fallback would be told "replace the face of THE person"
+        # with no way to say which (the prompt is only a keep list) — the node would choose
+        pretty_log("Image Generation", f"face-only edit refused ({got})", icon=Icons.IMAGE_GEN)
+        return None, (f"ERROR: `face_only` cannot be used on this picture ({got}): nothing can tell which "
+                      "person should get the new face. Nothing was rendered. To swap one of them, call again "
+                      "WITHOUT `face_only`, with `keep_first` and the same pictures and names, and a prompt that names "
+                      "the person and says the swap (\"Replace the face of the man on the right in the left "
+                      "picture with the face of the person in the right picture; keep everything else the same\").")
     if isinstance(got, str):
         pretty_log("Image Generation", f"face-only edit not possible ({got}) — editing the whole picture",
                    icon=Icons.IMAGE_GEN)
@@ -882,9 +904,14 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
     _face_caveat = ""          # ...the swap may not have applied: replaces the result's closing instructions
     _panels = 0                # photos in the joined reference (the collage check needs > 1)
     _scene = False
-    if _truthy(face_only) and (not ref_paths or len(ref_paths) + len(subj) < 2):
-        _size_drop_note += ("NOTE: `face_only` was ignored: it needs the picture to edit in `reference_images` and "
-                            "one more picture with the face (a second file there, or one name in `subjects`). ")
+    if _truthy(face_only) and (not ref_paths or len(ref_paths) + len(subj) != 2):
+        # §4VQ-b r1: with `face_only` the prompt is only the list of what to KEEP — an edit
+        # of one picture (or a three-panel one) from it cannot swap anything and costs the
+        # node ~6 minutes; say so before rendering
+        return ("ERROR: `face_only` needs exactly two pictures: the picture to edit in `reference_images` and "
+                "one more with the face (a second file there, or one name in `subjects`). "
+                f"This call had {len(ref_paths)} different file(s) (the same file twice counts once) and "
+                f"{len(subj)} name(s). Nothing was rendered.")
     if subj or len(ref_paths) > 1:
         # §4PA (operator 2026-10-14): `subjects` + `reference_images` = the
         # files become panels of the joined reference (live slack-c7: an
@@ -1035,6 +1062,8 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 # never written to disk: nothing reads it later, and it would
                 # outlive the user's private uploads it is made of
                 _face_plan, _face_note = await _face_only_plan(face_only, photos)
+                if _face_note.startswith("ERROR"):
+                    return _face_note
                 if _face_plan is not None:
                     data, _crop_box = _face_plan.strip, _face_plan.crop_box
                 else:
@@ -1075,6 +1104,11 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                     "side by side in the same places. "
                     + (("Left to right: " + ", ".join(names) + ". ") if subj or _panels > 2 else "")
                     + "The change to the left picture: ")
+            if _truthy(face_only) and _panels == 2:
+                # §4VQ-b: the swap sentence is the TOOL's — also on the whole-picture
+                # fallback (r1: the keep list alone was sent as "the change") (the model's own phrasing applied
+                # 2 of 8 on the node); the model's `prompt` is what to keep, named
+                lead += FACE_SWAP_SENTENCE + FACE_SWAP_KEEP
         elif len(names) == 1:
             lead = (f"The reference photo shows {names[0]}. Keep {names[0]} looking exactly as in the "
                     "photo (same face, identity and appearance) and place them in this new scene: ")
@@ -1261,7 +1295,9 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                                   "the second render failed. "))
                             + _face_no_picture(_kept) + " If the user asks again, the same call may work; if it "
                             "keeps failing on this photo, the call without `face_only` edits the whole picture, "
-                            "at a smaller size.")
+                            "at a smaller size — then the prompt must say the swap itself (\"Replace the face of "
+                            "the person in the left picture with the face of the person in the right picture\") "
+                            "and what stays, with `keep_first` set.")
                 _cut = _pasted
                 if _rank < 2:
                     # measured, not known: the picture is shown, with one sentence the model must add
@@ -1502,6 +1538,11 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             "changed and which did not. Do NOT keep retrying — each attempt "
             "occupies the image node for about 6 minutes.\n\n"
         ) if ref_b64 and not subject_note and not _face_caveat else ""
+        if _edit_note and _truthy(face_only):
+            # §4VQ-b r1: the swap instruction is the tool's — only the keep list can be reworded
+            _edit_note = _edit_note.replace(
+                "with a differently-worded instruction",
+                "with a fuller list of what must stay (every hat, glasses, jewellery), never a description of the face")
         # §4MG: an edit sees ONLY its reference. Live 2026-10-07 the agent
         # "fixed" a two-person scene by passing one man's downloaded portrait
         # with "keep everything else the same" — the scene was never sent, and

@@ -821,16 +821,18 @@ async def test_three_pictures_cannot_be_a_face_swap(tmp_path):
     out = await tool_generate_image(prompt="c", reference_images=["a.jpg", "b.jpg", "c.jpg"], face_only=True,
                                     llm_client=llm, sandbox_dir=tmp_path)
     assert "`face_only` needs exactly two pictures" in out and "head area" not in out
+    assert out.startswith("ERROR") and llm.generate_image.await_count == 0        # §4VQ-b r1: refused, not rendered
 
 
-async def test_one_picture_with_face_only_is_a_plain_edit_and_the_flag_is_named(tmp_path):
+async def test_one_picture_with_face_only_is_refused_before_the_node(tmp_path):
+    """§4VQ-b r1 world: with `face_only` the prompt is only what to keep; a one-picture edit from it
+    could swap nothing and cost the node ~6 minutes (it was a plain edit with a note before)."""
     _copy(tmp_path, SCENE, "a.jpg")
     llm = _llm(lambda p, **k: {"data": [{"b64_json": base64.b64encode(_png(Image.new("RGB", (64, 64)))).decode()}]})
-    out = await tool_generate_image(prompt="c", reference_images=["a.jpg"], face_only=True,
+    out = await tool_generate_image(prompt="the cap and the glasses", reference_images=["a.jpg"], face_only=True,
                                     llm_client=llm, sandbox_dir=tmp_path)
-    assert out.startswith("SUCCESS") and "`face_only` was ignored: it needs the picture to edit" in out
-    sent = base64.b64decode(llm.generate_image.call_args_list[0].args[0]["reference_images"][0])
-    assert hashlib.sha256(sent).hexdigest() == _sha(SCENE)                  # the file's own bytes, untouched
+    assert out.startswith("ERROR: `face_only` needs exactly two pictures") and "Nothing was rendered" in out
+    assert llm.generate_image.await_count == 0
 
 
 async def test_a_broken_detector_costs_the_detail_not_the_edit(tmp_path, monkeypatch):
@@ -1177,17 +1179,17 @@ async def test_face_only_with_names_but_no_picture_to_edit_is_said(tmp_path, mon
     llm = _llm(lambda p, **k: _render(p, left=None))
     out = await tool_generate_image(prompt="c", subjects=["Elena Markou", "Markos Elenis"], face_only=True,
                                     llm_client=llm, sandbox_dir=tmp_path)
-    assert "`face_only` was ignored: it needs the picture to edit in `reference_images`" in out
-    # ...and it stays the new scene it was: no "edit the left picture" strip
-    assert "Edit ONLY the LEFT" not in llm.generate_image.call_args_list[0].args[0]["prompt"]
+    # §4VQ-b r1: refused before the node (it rendered a new scene of both from a keep list before)
+    assert out.startswith("ERROR: `face_only` needs exactly two pictures: the picture to edit in `reference_images`")
+    assert "0 different file(s)" in out and "and 2 name(s)" in out and llm.generate_image.await_count == 0
 
 
-async def test_the_ignored_note_does_not_replace_the_size_note(tmp_path):
+async def test_a_refused_face_swap_is_refused_whatever_else_was_asked(tmp_path):
     _copy(tmp_path, SCENE, "a.jpg")
     llm = _llm(lambda p, **k: {"data": [{"b64_json": base64.b64encode(_png(Image.new("RGB", (64, 64)))).decode()}]})
     out = await tool_generate_image(prompt="c", reference_images=["a.jpg"], face_only=True, size="banana",
                                     llm_client=llm, sandbox_dir=tmp_path)
-    assert "`face_only` was ignored" in out and "the requested size" in out
+    assert out.startswith("ERROR: `face_only` needs exactly two pictures") and llm.generate_image.await_count == 0
 
 
 async def test_the_flag_never_ends_up_in_the_prompt(tmp_path):
@@ -1248,3 +1250,116 @@ def test_loading_the_module_does_not_load_the_detector_runtime():
     got = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
                          env={**__import__("os").environ, "PYTHONPATH": src})
     assert got.stdout.strip() == "False", got.stdout + got.stderr
+
+
+# ── §4VQ-b: the tool writes the swap sentence ───────────────────────────────
+
+async def test_the_swap_sentence_is_the_tools_and_the_request_is_what_to_keep(tmp_path):
+    """§4VQ-b world: the model's own phrasing ("…with the bearded man's face…") applied 2 of 5 on
+    the node; the tool's sentence with a generic keep list swapped 5 of 5 but lost the cap or the
+    glasses on 4. The tool writes the swap; the model's prompt is the photo's own items to keep."""
+    out, llm = await _swap(tmp_path)
+    assert out.startswith("SUCCESS"), out
+    sent = llm.generate_image.call_args_list[0].args[0]["prompt"]
+    assert sent.startswith("This image is 2 pictures side by side")
+    assert sent.count(IG.FACE_SWAP_SENTENCE) == 1
+    assert sent.endswith("The change to the left picture: " + IG.FACE_SWAP_SENTENCE
+                         + " Keep everything else in the left picture exactly the same: "
+                         + "put the right face on the left man")
+    assert "the face of the person in the right picture" in IG.FACE_SWAP_SENTENCE
+
+
+async def test_the_second_render_carries_the_same_sentence(tmp_path):
+    out, llm = await _swap(tmp_path, llm=_llm(_sequence(MISS, HIT)), seed=11)
+    assert llm.generate_image.await_count == 2
+    assert all(c.args[0]["prompt"].count(IG.FACE_SWAP_SENTENCE) == 1 for c in llm.generate_image.call_args_list)
+
+
+async def test_a_whole_picture_fallback_still_carries_the_swap_sentence(tmp_path):
+    """r1 world: no face to work on → the whole-picture edit was sent the keep list alone as "the
+    change" (no word of a face). It is still a swap: the same sentence, the whole picture."""
+    _plain(tmp_path, "scene.jpg")
+    _copy(tmp_path, PORTRAIT, "face.jpg")
+    llm = _llm(lambda p, **k: _render(p, left=None))
+    out = await tool_generate_image(prompt="c", reference_images=["scene.jpg", "face.jpg"], face_only=True,
+                                    llm_client=llm, sandbox_dir=tmp_path)
+    assert "`face_only` was not possible" in out
+    sent = llm.generate_image.call_args_list[0].args[0]["prompt"]
+    assert sent.endswith("The change to the left picture: " + IG.FACE_SWAP_SENTENCE + IG.FACE_SWAP_KEEP + "c")
+
+
+async def test_a_plain_keep_first_edit_is_not_told_to_swap_a_face(tmp_path):
+    _copy(tmp_path, SCENE, "scene.jpg")
+    _copy(tmp_path, PORTRAIT, "face.jpg")
+    llm = _llm()
+    await tool_generate_image(prompt="make the cap red", reference_images=["scene.jpg", "face.jpg"],
+                              keep_first=True, llm_client=llm, sandbox_dir=tmp_path)
+    assert IG.FACE_SWAP_SENTENCE not in llm.generate_image.call_args_list[0].args[0]["prompt"]
+
+
+def test_the_tool_description_asks_for_the_items_to_keep():
+    desc = _image_tool()["parameters"]["properties"]["face_only"]["description"]
+    assert "the tool writes the swap instruction itself" in desc and "list of what in the first photo stays" in desc
+    assert "glasses" in desc and "hat" in desc
+
+
+def test_the_main_description_no_longer_asks_for_the_new_face_in_words():
+    """r1 world: the main description still said "in that prompt say what the new face has (beard,
+    eyebrows …)" beside the new keep-list rule — the arm measured no better than today."""
+    desc = _image_tool()["description"]
+    assert "say what the new face has" not in desc
+    assert "the prompt is ONLY what in the first photo stays" in desc
+
+
+async def test_a_swap_that_applied_asks_for_a_fuller_keep_list_not_new_wording(tmp_path):
+    out, _ = await _swap(tmp_path)
+    assert "differently-worded instruction" not in out
+    assert "re-attempt AT MOST ONCE with a fuller list of what must stay" in out
+
+
+async def test_the_whole_picture_fallback_asks_for_a_fuller_keep_list_too(tmp_path):
+    _plain(tmp_path, "scene.jpg")
+    _copy(tmp_path, PORTRAIT, "face.jpg")
+    llm = _llm(lambda p, **k: _render(p, left=None))
+    out = await tool_generate_image(prompt="the cap", reference_images=["scene.jpg", "face.jpg"], face_only=True,
+                                    llm_client=llm, sandbox_dir=tmp_path)
+    assert "fuller list of what must stay" in out and "differently-worded instruction" not in out
+
+
+async def test_a_plain_edit_keeps_the_old_retry_advice(tmp_path):
+    _copy(tmp_path, SCENE, "scene.jpg")
+    _copy(tmp_path, PORTRAIT, "face.jpg")
+    llm = _llm()
+    out = await tool_generate_image(prompt="make the cap red", reference_images=["scene.jpg", "face.jpg"],
+                                    keep_first=True, llm_client=llm, sandbox_dir=tmp_path)
+    assert "differently-worded instruction" in out
+
+
+def test_exact_mode_names_the_face_swap_exception():
+    from ghost_agent.core import prompts as P
+    tool = _image_tool()
+    assert "not with `face_only`: there the prompt is only what stays" in tool["description"]
+    assert "With `face_only` the prompt is ONLY the list" in tool["parameters"]["properties"]["prompt"]["description"]
+    assert any("A face swap with `face_only` is the one exception" in str(v) for v in vars(P).values()
+               if isinstance(v, str))
+
+
+async def test_a_file_named_twice_is_said_to_count_once(tmp_path):
+    _copy(tmp_path, SCENE, "scene.jpg")
+    llm = _llm()
+    out = await tool_generate_image(prompt="the cap", reference_images=["scene.jpg", "scene.jpg"], face_only=True,
+                                    llm_client=llm, sandbox_dir=tmp_path)
+    assert out.startswith("ERROR") and "the same file twice counts once" in out
+
+
+async def test_two_people_in_the_picture_to_edit_are_refused_with_the_way_to_name_one(tmp_path):
+    """§4VQ-b r3 world: the whole-picture fallback was told "replace the face of THE person" in a
+    group photo, and the prompt (only a keep list) could not say which — the node chose."""
+    _two_people(tmp_path, "scene.jpg")
+    _copy(tmp_path, PORTRAIT, "face.jpg")
+    llm = _llm()
+    out = await tool_generate_image(prompt="the grey jacket, the background", reference_images=["scene.jpg", "face.jpg"],
+                                    face_only=True, llm_client=llm, sandbox_dir=tmp_path)
+    assert out.startswith("ERROR: `face_only` cannot be used on this picture (") and "two or more faces" in out
+    assert "WITHOUT `face_only`" in out and "names the person" in out and "Nothing was rendered" in out
+    assert llm.generate_image.await_count == 0
