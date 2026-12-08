@@ -72,7 +72,7 @@
     <li>An <strong>activity log</strong> (append-only JSONL) mirrors the autobiographical log.</li>
     <li>A <strong>state thread</strong> (single JSON file) mirrors the self-state thread.</li>
     <li>A <strong>recognition layer</strong> renders a wake-up prefix spliced into the system prompt on owner turns that have an active project (the selfhood wake-up prefix that used to precede it was removed on 2026-10-11, §4NM).</li>
-    <li>A <strong>narrative summariser</strong> regenerates a "running summary of the workspace" in the idle phase 2.9, immediately after the selfhood narrative phase 2.8.</li>
+    <li>A <strong>narrative summariser</strong> regenerates a "running summary of the workspace" in the idle phase 2.9, right after the selfhood narrative phase 2.8 (that phase is off unless <code>GHOST_SELFHOOD_NARRATIVE=1</code>, which production does not set; phase 2.9 runs on its own).</li>
     <li>A <strong>WorkspaceModel facade</strong> on <code>context.workspace_model</code> is the only object the rest of the agent talks to.</li>
   </ul>
 
@@ -82,8 +82,8 @@
     <tbody>
       <tr><td><code>file_changed</code></td><td>One entry per tracked file whose stat changed since the last scan (newly tracked / modified / appeared / deleted).</td><td>On every <code>build_wakeup_prefix()</code> call: <code>scan_tracked()</code> stats every <code>TrackedFile</code> against its cached <code>FileSnapshot</code>. The diff is what the wake-up prefix surfaces.</td></tr>
       <tr><td><code>task_outcome</code></td><td>One entry per scheduled-task firing: <code>job_id</code>, name, <code>passed</code>/<code>failed</code>, duration, summary, error.</td><td>The APScheduler callback <code>_run_proactive_task</code> in <code>main.py</code> sinks success/failure into <code>WorkspaceModel.record_task_outcome</code> in a try/except so a failing sink can't kill the scheduler.</td></tr>
-      <tr><td><code>research</code></td><td>One entry per unique URL pulled by <code>deep_research</code>; second-and-later occurrences silently dedup against the seen-URL set.</td><td><code>tool_deep_research</code> receives <code>workspace_model</code> via the registry lambda and calls <code>record_research_artifact</code> on every discovered URL.</td></tr>
-      <tr><td><code>command</code></td><td>Significant <code>execute</code>-tool outcomes (long-running, failed, mutating). Caller decides what's significant.</td><td><code>WorkspaceModel.record_command_outcome</code>. Wiring into <code>tool_execute</code> is the next phase.</td></tr>
+      <tr><td><code>research</code></td><td>One entry per unique URL whose page LOADED in <code>deep_research</code>, <code>darkweb_search</code> or a <code>browser</code> visit (&sect;4LP: a failed or refused source is not "pulled"; a probe records nothing); second-and-later occurrences silently dedup against the seen-URL set.</td><td><code>search.record_loaded_sources</code> (called by <code>deep_research</code> and <code>darkweb_search</code> after the pages are gathered) and the browser tool call <code>record_research_artifact</code>.</td></tr>
+      <tr><td><code>command</code></td><td>Significant <code>execute</code>-tool outcomes (long-running, failed, mutating). Caller decides what's significant.</td><td><code>WorkspaceModel.record_command_outcome</code>, called by <code>tool_execute</code> (and, for a promoted job, by the job reaper when it lands, &sect;4PF).</td></tr>
       <tr><td><code>note</code></td><td>Free-form workspace events authored by the agent via the <code>workspace_track</code> tool.</td><td><code>WorkspaceModel.note</code>.</td></tr>
     </tbody>
   </table></div>
@@ -107,8 +107,8 @@
     <li><strong>Lifespan construction</strong> (<code>main.py</code>): <code>context.workspace_model = WorkspaceModel(root=$GHOST_HOME/system/workspace/, …)</code> — same place where <code>context.self_model</code> is built. <code>mark_session_boot()</code> stamps the session.</li>
     <li><strong>Prompt assembly</strong> (<code>core/agent.py</code>): <code>workspace_model.build_wakeup_prefix()</code> is invoked under a strict <code>isinstance</code> gate (defends against MagicMock test contexts) and the resulting block is prepended to <code>base_prompt</code>. Only on owner turns that are not channel replies, and only when a project is active (<code>current_project_id</code>). Empty when disabled or no state.</li>
     <li><strong>Scheduled-task ledger</strong> (<code>main.py::_run_proactive_task</code>): around the existing <code>handle_chat</code> dispatch we record <code>outcome="passed"</code> on success and <code>outcome="failed"</code> with the exception class+message on failure. Both branches are wrapped in try/except so a sink failure can't take down a cron job.</li>
-    <li><strong>Research dedup</strong> (<code>tools/search.py::tool_deep_research</code>): after URL discovery and before page fetching, we record every URL into the workspace. The <code>seen_urls</code> set is what makes the next research call dedup.</li>
-    <li><strong>Idle narrative</strong> (the idle scheduler, <code>core/agent.py::_biological_tick</code> phase 2.9): a new phase added immediately after the selfhood narrative phase 2.8. Same idle window (15-60 min) and cooldown discipline (<code>_WORKSPACE_NARRATIVE_COOLDOWN=3600</code>, overridable via <code>--workspace-narrative-cooldown</code>). <em>2026-07-13:</em> the phase is now idempotent — <code>WorkspaceNarrative.regenerate</code> fingerprints its deterministic template and skips the LLM round-trip + persist when the workspace hasn't changed since the last successful regeneration (a night of logs showed identical hourly rewrites). The <code>_workspace_critique_fn</code> closure also disables thinking (<code>/no_think</code> + <code>enable_thinking=False</code>) — with it on, <code>&lt;think&gt;</code> consumed the 512-token budget and the narrative silently degraded to the raw template every cycle; an empty critique result now logs a WARNING.</li>
+    <li><strong>Research dedup</strong> (<code>tools/search.py::tool_deep_research</code>): after the pages are gathered, <code>record_loaded_sources</code> records every URL whose page loaded (&sect;4LP; before that every discovered URL was booked, failed ones too). The <code>seen_urls</code> set is what makes the next research call dedup.</li>
+    <li><strong>Idle narrative</strong> (the idle scheduler, <code>core/agent.py::_biological_tick</code> phase 2.9): right after the selfhood narrative phase 2.8 (off in production). Same idle window (15-60 min) and cooldown discipline (<code>_WORKSPACE_NARRATIVE_COOLDOWN=3600</code>, overridable via <code>--workspace-narrative-cooldown</code>; the production launcher passes 21600, six hours). <em>2026-07-13:</em> the phase is now idempotent — <code>WorkspaceNarrative.regenerate</code> fingerprints its deterministic template and skips the LLM round-trip + persist when the workspace hasn't changed since the last successful regeneration (a night of logs showed identical hourly rewrites). The <code>_workspace_critique_fn</code> closure (<code>main.py</code>) also disables thinking (<code>/no_think</code> + the model profile's <code>no_think_kwargs()</code>) — with it on, <code>&lt;think&gt;</code> consumed the 512-token budget and the narrative silently degraded to the raw template every cycle; an empty critique result now logs a WARNING.</li>
   </ol>
 
   <h2>CLI flags</h2>
@@ -117,13 +117,13 @@
     <tbody>
       <tr><td><code>--no-workspace-model</code></td><td>off</td><td>Disable the workspace continuity module entirely. Facade is still attached as a no-op so call sites don't branch on availability.</td></tr>
       <tr><td><code>--no-memory</code></td><td>off</td><td>Disables persistent stores (including this one) regardless of the flag above.</td></tr>
-      <tr><td><code>--workspace-narrative-cooldown N</code></td><td>3600</td><td>Seconds between idle-scheduler phase-2.9 workspace-narrative regenerations.</td></tr>
+      <tr><td><code>--workspace-narrative-cooldown N</code></td><td>3600</td><td>Seconds between idle-scheduler phase-2.9 workspace-narrative regenerations (production: 21600).</td></tr>
     </tbody>
   </table></div>
 
   <h2>Agent-callable tools</h2>
   <ul>
-    <li><a href="workspace.html"><code>workspace</code></a> — read-only. Actions: <code>summary</code> (default), <code>stats</code>, <code>files</code>, <code>changes</code>, <code>tasks</code>, <code>research</code>, <code>commands</code>, <code>narrative</code>, <code>recent</code>. Answers "what changed since yesterday?", "what did my scheduled task do?", "did I already pull this URL?".</li>
+    <li><a href="workspace.html"><code>workspace</code></a> — read-only. Actions: <code>summary</code> (default), <code>stats</code>, <code>files</code>, <code>changes</code>, <code>tasks</code>, <code>research</code>, <code>commands</code>, <code>narrative</code>, <code>recent</code>, <code>search</code>. Answers "what changed since yesterday?", "what did my scheduled task do?", "did I already pull this URL?".</li>
     <li><a href="workspace_track.html"><code>workspace_track</code></a> — write. Actions: <code>track</code>, <code>untrack</code>, <code>note</code>, <code>mark_seen</code>. The agent authors the watchlist and records free-form workspace observations.</li>
   </ul>
 

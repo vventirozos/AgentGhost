@@ -62,7 +62,7 @@
 
   <h1>Metacognition — validator logging</h1>
   <p class="subtitle">
-    What <code>--enable-metacog</code> does today: each time the shell or SQL
+    What <code>--enable-metacog</code> does today: each time the shell
     validator blocks a command, it logs one <code>metacog valid</code> line and
     counts it; at shutdown it prints the total. Off by default. The validators
     themselves run whether or not the flag is set.
@@ -104,8 +104,8 @@
     <code>core/metacog.py:MetacogBundle</code> at startup and hangs it on
     <code>GhostContext.metacog</code>. The bundle holds one thing: a counter of
     validator blocks. Without the flag, <code>context.metacog</code> is
-    <code>None</code> and nothing is logged or counted &mdash; but the shell and SQL
-    validators still check every command, so safety does not depend on the flag.
+    <code>None</code> and nothing is logged or counted &mdash; but the shell
+    validator still checks every command, so safety does not depend on the flag.
     The production launcher passes <code>--enable-metacog</code>.
   </p>
   <p>
@@ -206,8 +206,8 @@
     <thead><tr><th>Flag</th><th>Default</th><th>Effect</th></tr></thead>
     <tbody>
       <tr><td><code>--enable-preflight-guard</code> / <code>--no-…</code></td><td><b>on</b></td><td>Pre-flight repeat-failure guard (independent of <code>--enable-metacog</code>). Blocks a tool call whose <code>(tool, target)</code> already failed the same way ≥2× in the recent window. Idempotent setters exempt. See the section above.</td></tr>
-      <tr><td><code>--enable-metacog</code></td><td>off</td><td>Builds <code>MetacogBundle</code> at startup. Each shell/SQL validator block is then logged as a <code>metacog valid</code> line and counted; the shutdown <code>metacog summary</code> line reports the count.</td></tr>
-      <tr><td><code>--metacog-cpu-high</code>, <code>--metacog-mem-high</code>, <code>--metacog-mem-floor-mb</code>, <code>--metacog-mem-warn-free-mb</code>, <code>--metacog-disk-high</code>, <code>--metacog-host-heartbeat-s</code></td><td>&mdash;</td><td><b>Removed §4PT &mdash; accepted and ignored.</b> They were the host-telemetry trip points. They are still accepted so a launcher that passes them keeps starting (the production launcher passes <code>--metacog-mem-high</code>, <code>--metacog-mem-floor-mb</code> and <code>--metacog-cpu-high</code>).</td></tr>
+      <tr><td><code>--enable-metacog</code></td><td>off</td><td>Builds <code>MetacogBundle</code> at startup. Each shell validator block is then logged as a <code>metacog valid</code> line and counted; the shutdown <code>metacog summary</code> line reports the count.</td></tr>
+      <tr><td><code>--metacog-cpu-high</code>, <code>--metacog-mem-high</code>, <code>--metacog-mem-floor-mb</code>, <code>--metacog-mem-warn-free-mb</code>, <code>--metacog-disk-high</code>, <code>--metacog-host-heartbeat-s</code></td><td>&mdash;</td><td><b>Removed §4PT &mdash; accepted and ignored.</b> They were the host-telemetry trip points. They are still accepted so a launcher that passes them keeps starting (the production launcher no longer passes any of them).</td></tr>
     </tbody>
   </table></div>
 
@@ -250,7 +250,7 @@
 
   <h2>Pipeline</h2>
   <ol class="flow">
-    <li><strong>Before a shell or SQL call runs</strong>, the validator checks it. A block returns the reason to the model instead of running the command.</li>
+    <li><strong>Before a shell command runs</strong>, the validator checks it. A block returns the reason to the model instead of running the command.</li>
     <li><strong>If <code>--enable-metacog</code> is on</strong>, the block is also logged as <code>metacog valid</code> and counted.</li>
     <li><strong>At shutdown</strong>, the bundle prints <code>metacog summary validator_blocks=N</code>.</li>
   </ol>

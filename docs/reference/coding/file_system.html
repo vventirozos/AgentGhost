@@ -83,6 +83,8 @@
       <tr><td>download</td><td><code>tool_download_file</code></td><td>curl_cffi (Chrome impersonation) or httpx; 50 MB cap; Tor: a fresh circuit per attempt on 401/403/429/503 (<a href="#download-4un">&sect;4UN-fetch</a>; the identity refresh below is gone) (httpx path used to rotate the identity <em>twice</em> per failed attempt — fixed 2026-07-14, one rotation per attempt). <strong>SSRF-on-redirect closed (2026-07-07):</strong> both clients used to auto-follow redirects, so a non-Tor 302 → 169.254.169.254 / 127.0.0.1 / a LAN host bypassed the original-URL SSRF check. Auto-redirect is now OFF; each hop's <code>Location</code> is resolved (<code>urljoin</code>) and re-validated (<code>_download_redirect_target</code>) before fetching, bounded at <code>_MAX_DOWNLOAD_REDIRECTS</code> (5) against loops.</td></tr>
       <tr><td>copy / rename / move / delete</td><td><code>shutil</code>-backed</td><td>Refuses overwrite on copy — and on rename/move since 2026-07-20 (see below). Since §4GI (2026-09-13) a copy never follows a symlink the sandbox planted: <code>copytree_nofollow</code> recreates in-sandbox links as links, drops links whose target resolves outside the root, and copies files with <code>follow_symlinks=False</code> — the review had copied a host file into the sandbox through a nested link. The repo map also lists a symlinked <code>.py</code> by name only instead of parsing the host file behind it. <code>tests/test_4gi_symlink_class.py</code> executes the reproduction and enumerates every tree operation in this module from the AST.</td></tr>
       <tr><td>list_files (alias <code>list</code>)</td><td><code>tool_list_files</code></td><td>Walks sandbox; extracts AST signatures for <code>.py</code> files. <strong>2026-07-14:</strong> accepts an optional <code>path</code> to list ONE subdirectory (it used to be silently dropped — every "list &lt;subdir&gt;" re-listed the truncated root); walk order is sorted (deterministic across calls); the 200-entry cap now <em>reports</em> how many files were hidden and how to see them, instead of truncating silently; an empty project-scoped listing names root-level files (with their <code>/workspace/...</code> paths) instead of a bare <code>[Empty]</code>. Aliases <code>ls</code>/<code>dir</code>/<code>tree</code>/<code>list_dir</code>/<code>list_directory</code> are healed.</td></tr>
+      <tr><td>versions / restore</td><td><code>tool_file_versions</code> (<code>tools/file_versions.py</code>)</td><td>&sect;4UY C6/C21: list the kept previous versions of a file (oldest first), or put back the newest (or the one <code>version=</code> names), first keeping what it replaces. See <a href="#4uy-versions">below</a>.</td></tr>
+      <tr><td>quarantine_list / quarantine_inspect / quarantine_delete</td><td><a href="quarantine.html"><code>tools/quarantine.py</code></a></td><td>&sect;4NL: the dark-web download quarantine (owner only). A <code>download</code> of a <code>.onion</code> URL lands there.</td></tr>
     </tbody>
   </table></div>
 
@@ -299,7 +301,7 @@ SyntaxError: Unexpected identifier 't'</pre>
     <li><b>Mis-split sanity checks.</b> A parsed block is rejected when its SEARCH text is under 3 chars (a 1–2 char needle is a mangled-parse signature and matches essentially anywhere) or when the SEARCH section itself contains a marker line.</li>
     <li><b>Detection regex.</b> Envelope detection is now <code>&lt;{4,}[ \t]*SEARCH</code> instead of a <code>"&lt;&lt;&lt;&lt; SEARCH"</code> substring test, so no-space variants of either dialect are recognized rather than being treated as literal two-arg search text.</li>
   </ol>
-  <p>Verifier-side companion (see <code>docs/core/verifier.html</code>): WEB-EXEC now probes <em>every</em> html page written or replaced in the turn (was: first entry page only), and the FILE-ARTIFACT check unions the answer's claimed deliverables with the files the turn actually mutated. Covered by the 2026-07-19 sections of <code>tests/test_replace_marker_leak_guard.py</code>, <code>tests/test_verifier_web_exec.py</code>, and <code>tests/test_grounded_file_verify.py</code>.</p>
+  <p>Verifier-side companion (see <a href="../reliability/verifier.html">verifier</a>): WEB-EXEC now probes <em>every</em> html page written or replaced in the turn (was: first entry page only), and the FILE-ARTIFACT check unions the answer's claimed deliverables with the files the turn actually mutated. Covered by the 2026-07-19 sections of <code>tests/test_replace_marker_leak_guard.py</code>, <code>tests/test_verifier_web_exec.py</code>, and <code>tests/test_grounded_file_verify.py</code>.</p>
 
   <h2>Three-stack review fixes (2026-07-20)</h2>
   <p><strong>Explicit <code>projects/&lt;other-id&gt;/</code> paths resolve to THAT project — a behavior change worth flagging for callers.</strong> The guessed-slug heal (2026-06-20 section above) collapsed <em>every</em> foreign <code>projects/&lt;slug&gt;/</code> prefix into the active project's dir. Right for a title-guess with no backing dir — but a slug whose <code>projects/&lt;slug&gt;</code> dir actually EXISTS under the outer root is an <em>explicit</em> reference to another project, and collapsing it silently read/wrote the ACTIVE project's file instead. Such paths now re-anchor to the outer root and resolve to the named project's dir (containment still enforced against that root); only a slug with no backing directory is still healed into the active project, and a <code>.</code>/<code>..</code> slug is never treated as foreign.</p>
@@ -392,6 +394,7 @@ SyntaxError: Unexpected identifier 't'</pre>
   <code>tests/test_missing_file_message_names_directory.py</code>.</p>
 
   <h2>The BATCH macro — <code>paths</code> + the post-edit view (2026-08-04, §4F item 1)</h2>
+  <p><em>History: the macro was removed in &sect;4NN (2026-10-11) &mdash; <code>paths</code> is ignored and a <code>replace</code> returns no post-edit view. The section is kept as the record.</em></p>
   <p class="note"><strong>No longer offered (2026-10-11, §4NN).</strong> The macro only ever shipped as the <code>fs_batch</code> experiment arm, and the experiments registry was removed. Every request now gets the control <code>file_system</code> schema (no <code>paths</code> property), and the unreachable code — the batch read (<code>tool_read_files</code> and its path parser), the post-edit view and the <code>post_edit</code> plumbing through the replace ladder — was deleted from <code>tools/file_system.py</code> in the post-§4NN tidy-up; a <code>paths</code> argument is ignored, as it always was in the control arm. This section is the record of the design.</p>
   <p><b>Why.</b> Turn DEPTH is this project's strongest measured failure predictor (17.8% failure at step 1 rising to 60.6% at step 12) and the risk governor (removed 2026-10-11, §4NM) could not fire before step 6 by construction — both its terms need a turn to have already happened. Removing loop steps therefore attacks the failure RATE, not just latency. Over 1336 live user turns, 1138 <code>file_system</code> calls and 983 of them sat inside runs of ≥2 consecutive calls.</p>
   <p><b>"Batch file_system" is three different macros, not one.</b> The adjacent-pair split with the same-file share is what decides the shape:</p>
@@ -545,7 +548,7 @@ SyntaxError: Unexpected identifier 't'</pre>
   <code>edit</code>, <code>replace</code>, <code>delete</code>, <code>copy</code>, <code>rename</code>, <code>move</code>,
   <code>download</code>. Reads are unaffected, so diagnosis still works.</p>
   <p>This outlived the tool it was written for. The <code>git</code> tool has been removed (see
-  <code>docs/core/coding_loop.html</code>), but <code>execute</code> can still run git inside the sandbox, and
+  <a href="coding_loop.html">coding_loop</a>), but <code>execute</code> can still run git inside the sandbox, and
   <code>.git</code> is a configuration surface that names programs to run: <code>core.hooksPath</code>,
   <code>diff.external</code>, <code>filter.*.clean</code>, <code>core.pager</code>, <code>sequence.editor</code>,
   <code>credential.helper</code>, <code>alias.*</code>. Four review rounds tried to deny those keys one at a time and
@@ -852,7 +855,7 @@ other tools. On real traffic the rate was 15%. The code review found the defects
       <li>An unknown tool now says what to use: a shell-like name (<code>git</code>, <code>bash</code>…) runs through
       <code>execute</code>, anything else gets the tool list.</li>
       <li><em>(History: the lesson store was removed, §4TD.)</em> A lesson that prescribes a tool call that does not exist (a removed tool, a file_system operation it lacks)
-      is refused when written (<code>lesson_quality.unknown_tool_calls</code>). The reflection on the §4KB checks had
+      was refused when written (<code>lesson_quality.unknown_tool_calls</code>, removed with the store). The reflection on the §4KB checks had
       taught "call <code>git(operation=write…)</code>" after the git tool was removed.</li>
     </ul></li>
 </ul>
@@ -1110,6 +1113,7 @@ arguments - Unterminated string", so it regenerated the same full-size write. Th
   normal reply, and a larger limit only makes a drafting reply fail later (~23 tok/s: 32k = ~24 min). The system's
   continuation rounds for a cut write (&sect;4OB, thinking off) keep their own 8k. Pins:
   <code>tests/test_4rf_cut_in_thinking.py</code>, <code>tests/test_4oa_long_turns.py</code>.</p>
+  <p><em>Later (&sect;4SD, 2026-10-29; &sect;4UI):</em> 16k (<code>DEFAULT_TOOL_TURN_MAX_TOKENS</code>) is now the floor, not the limit. A tool turn may take up to <code>TOOL_TURN_MAX_TOKENS_CEIL</code> (64k) when the server's window has the room and the request's time left can hold it (<code>turn_room_fits_time</code>: no deadline, no ceiling, or at least 4,500&nbsp;s left); with less time, <code>turn_tokens_for_time</code> gives what the time left can hold, never under 16k.</p>
 
   <h2 id="4ob">A cut write is continued automatically <span class="tag">2026-10-12 &sect;4OB</span></h2>
   <p>The model cannot know a file's length before writing it, so the parts protocol (decide <code>more_parts</code> up

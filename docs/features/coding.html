@@ -113,7 +113,7 @@
     <li>probe_model takes at most 8 prompts per call and 600 seconds in total; inside your turn it shares the main model, so the conversation is re-read after it.</li>
     <li>Files downloaded from .onion sites go to a quarantine that cannot be opened or run, only inspected.</li>
     <li>When a background job finishes, its follow-up turn runs with nobody watching and stops at 45 minutes, writing its report in the reserved time (<code>GHOST_JOB_WAKE_S</code>; 0 = no clock).</li>
-    <li>Switches: <code>GHOST_SANDBOX_MEM</code> sets the container's memory limit.</li>
+    <li>Switches: <code>GHOST_SANDBOX_MEM</code> sets the container's memory limit (default <code>4g</code>); <code>GHOST_SANDBOX_SERVICE_PORTS</code> the reachable service ports (default <code>8100-8104</code>); <code>GHOST_PAGE_CHECK=0</code> turns off the page check. None of them is set in production, so the defaults apply.</li>
   </ul>
   <p>Deep reference: <a href="../reference/coding/execute.html">execute</a>, <a href="../reference/coding/jobs.html">jobs</a>, <a href="../reference/coding/services.html">services</a>, <a href="../reference/coding/docker.html">Docker sandbox</a>, <a href="../reference/coding/file_system.html">file_system</a>, <a href="../reference/coding/workspace.html">workspace</a>, <a href="../reference/coding/probe_model.html">probe_model</a>, <a href="../reference/coding/experiment_gate.html">experiment gate</a>, <a href="../reference/coding/code_claims.html">code claims</a>, <a href="../reference/coding/quarantine.html">quarantine</a>.</p>
 
@@ -156,7 +156,7 @@
   <p>Reference: <a href="../reference/coding/build_mechanics.html">build mechanics</a>.</p>
 
     <h2 id="guards-4ui">Fewer brakes on a coding turn (§4UI, 2026-11-12)</h2>
-  <p>The main model is now a dense model and codes much better than the MoE model many coding guards were written for. Guards that second-guessed the model were relaxed; guards that protect your data, honest "it works" claims and destructive commands stay.</p>
+  <p>On 2026-11-12 the main model was a dense model and coded much better than the MoE model many coding guards were written for (today's model, Qwen4-35B-A3B, is a mixture-of-experts again; the relaxed guards were kept). Guards that second-guessed the model were relaxed; guards that protect your data, honest "it works" claims and destructive commands stay.</p>
   <ul>
     <li><strong>A failing test run is not a failure strike.</strong> When <code>execute</code> runs your program and the program itself fails (a red test, a traceback), and the output changed since the last such failure, it is logged as "Program Fail" and costs no strike. An output that matches one of the last 8 failures still counts, and after 12 free failures in one request every further one counts again, so a stuck or endlessly varying loop still reaches the cap.</li>
     <li><strong>A refused edit is not a strike.</strong> An edit that would break the file's syntax is still refused (the file stays intact), but the refusal now shows the current lines where the edit began and asks for one edit covering the whole change.</li>
@@ -166,7 +166,7 @@
     <li><strong>The same error line under exit 0 only advises.</strong> A working program that logs the same warning on every run is no longer force-stopped.</li>
     <li><strong>Long program output is not summarised.</strong> <code>execute</code> output keeps its head and tail (a traceback and pytest's summary are at the end), instead of a worker summary of the first 15k characters.</li>
     <li><strong>The tool-turn cap follows the time left</strong>, so a long write near the deadline cannot run past it.</li>
-    <li><strong>Kept:</strong> read-before-rewrite, the "actually run it" check on claims, the write-in-parts guards, the shell deny-list, the Tor-only launch flags for raw Playwright (<code>TOR_PROXY</code> + <code>--host-resolver-rules</code>, so DNS cannot leak) in the <code>execute</code> description, and a rule there never to run a destructive statement (DROP, TRUNCATE, an unbounded DELETE/UPDATE, <code>rm -rf</code> of data) on data the agent did not just create unless you asked and confirmed.</li>
+    <li><strong>Kept:</strong> read-before-rewrite, the "actually run it" check on claims, the write-in-parts guards, the shell deny-list, the Tor-only launch flags for raw Playwright (<code>TOR_PROXY</code> + <code>--host-resolver-rules</code>, so DNS cannot leak) in the <code>execute</code> description, and a rule there never to run a destructive statement (DROP, TRUNCATE, an unbounded DELETE/UPDATE, <code>rm -rf</code> of data) on data the agent did not just create unless you asked for it (then it just does it &mdash; nothing asks for a confirmation, §4UK).</li>
   </ul>
 
 <footer><p>Ghost Agent documentation.</p></footer>

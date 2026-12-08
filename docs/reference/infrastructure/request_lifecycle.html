@@ -71,7 +71,7 @@
       <text x="500" y="165" text-anchor="middle" fill="#e6e9ef">[3] GhostAgent.handle_chat — classify thinking budget, sampling profile</text>
 
       <rect x="40" y="200" width="920" height="40" fill="#1a2030" stroke="#5dd39e" rx="6"/>
-      <text x="500" y="225" text-anchor="middle" fill="#e6e9ef">[4] MemoryBus.hydrate_context — owner facts (graph), experience, history, fused by RRF with hand-tuned intent weights</text>
+      <text x="500" y="225" text-anchor="middle" fill="#e6e9ef">[4] MemoryBus.hydrate_context — owner facts (graph; experience/history only when switched on), RRF</text>
 
       <rect x="40" y="260" width="920" height="40" fill="#1a2030" stroke="#ffb454" rx="6"/>
       <text x="500" y="285" text-anchor="middle" fill="#e6e9ef">[5] tools.registry.get_active_tool_definitions — base tools + dynamic acquired skills</text>
@@ -83,13 +83,13 @@
       <text x="500" y="405" text-anchor="middle" fill="#e6e9ef">[7] LLMClient.chat_completion(stream=True) — circuit-breaker filtered, round-robin pool</text>
 
       <rect x="40" y="440" width="920" height="40" fill="#1a2030" stroke="#5dd39e" rx="6"/>
-      <text x="500" y="465" text-anchor="middle" fill="#e6e9ef">[8] Stream loop — accumulate &lt;tool_call&gt;XML, parse args, dispatch tool</text>
+      <text x="500" y="465" text-anchor="middle" fill="#e6e9ef">[8] Stream loop — native tool_calls (or &lt;tool_call&gt; text), parse args, dispatch tool</text>
 
       <rect x="40" y="500" width="920" height="40" fill="#1a2030" stroke="#ffb454" rx="6"/>
       <text x="500" y="525" text-anchor="middle" fill="#e6e9ef">[9] tool_failure.classify → retry / fatal / diagnostic / unknown — fold result back</text>
 
       <rect x="40" y="560" width="920" height="40" fill="#1a2030" stroke="#b894ff" rx="6"/>
-      <text x="500" y="585" text-anchor="middle" fill="#e6e9ef">[10] Verifier.verify_* (worker pool) — confirm/refute substantive evidence</text>
+      <text x="500" y="585" text-anchor="middle" fill="#e6e9ef">[10] Verifier — mechanical checks (LLM judge off); short repair window</text>
 
       <rect x="40" y="620" width="920" height="40" fill="#1a2030" stroke="#5dd39e" rx="6"/>
       <text x="500" y="645" text-anchor="middle" fill="#e6e9ef">[11] Final SSE chunk + DONE marker</text>
@@ -122,8 +122,8 @@
     <li><strong>Compression</strong> — <a href="../performance/context_manager.html">ContextManager</a> decides how aggressively to summarise, only escalating beyond L0 if the budget is &gt; 60 % full.</li>
     <li><strong>Upstream call</strong> — chat completion streamed back through <a href="../performance/llm.html">LLMClient</a>; circuit breaker skips OPEN nodes.</li>
     <li><strong>Tool dispatch</strong> — XML tool blocks parsed; the registry's bound async lambda runs the tool inside the Docker sandbox.</li>
-    <li><strong>Failure handling</strong> — <a href="../reliability/tool_failure.html">tool_failure.classify</a> + retry/replan/diagnostic; <a href="../reliability/fallback_chains.html">fallback_chains</a> may surface alternative tools.</li>
-    <li><strong>Verification</strong> — only invoked on substantive tool output (skips bookkeeping tools).</li>
+    <li><strong>Failure handling</strong> — <a href="../reliability/tool_failure.html">tool_failure.classify</a> + retry/fatal/diagnostic (the replan tool was removed, §4TB); <a href="../reliability/fallback_chains.html">fallback_chains</a> may surface alternative tools.</li>
+    <li><strong>Verification</strong> — only invoked on substantive tool output (skips bookkeeping tools). In production only the mechanical checks run (page loads, claimed files exist, reply is an answer, image matches); the LLM judge is off (§4OW, <code>GHOST_VERIFIER_JUDGE=1</code> restores it). The reply waits up to <code>GHOST_MECHANICAL_REPAIR_BUDGET</code> (15 s) for them so one repair round can run; the rest finish after the reply (<code>GHOST_CRITIC_ASYNC=1</code>).</li>
     <li><strong>Final response</strong> — streamed as-is. (Until §4NN an <code>UncertaintyTracker</code> risk summary — <em>Assumptions I made</em> — could be appended, and a critical unknown stopped the turn with a clarifying question; both were removed with the tracker.)</li>
     <li><strong>Background</strong> — events appended to the journal; the idle scheduler later files them into memory (memory journal) and, after longer quiet, runs the <a href="../memory/dream_cycle.html">maintenance cycle</a>.</li>
   </ol>

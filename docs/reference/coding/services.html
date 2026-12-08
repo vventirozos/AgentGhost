@@ -265,7 +265,7 @@
     <code>127.0.0.1:&lt;port&gt;</code>.</li>
     <li><strong>Put it on the tailnet (operator, one command).</strong>
     Published ports bind host loopback only — deliberately, since the agent's
-    own API runs authless on this host. Expose one to your tailnet with:
+    own API runs on this host. Expose one to your tailnet with the operator's helper scripts (outside this repository; the agent finds them through <code>GHOST_REMOTE_SERVE_SCRIPT</code> / <code>GHOST_REMOTE_UNSERVE_SCRIPT</code>):
     <pre><code>bin/serve-remote.sh 8100
 # → https://&lt;this-host&gt;.&lt;tailnet&gt;.ts.net:8100/  →  127.0.0.1:8100
 bin/unserve-remote.sh 8100    # tear down (or `… all` to reset every mapping)</code></pre>

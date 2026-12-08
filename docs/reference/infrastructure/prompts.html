@@ -60,12 +60,12 @@
   <div class="scroll"><table>
     <thead><tr><th>Constant</th><th>Use</th></tr></thead>
     <tbody>
-      <tr><td><code>SYSTEM_PROMPT</code> (line 758)</td><td>Main identity, persona rules, anti-hallucination guard, tool-use protocol.</td></tr>
+      <tr><td><code>SYSTEM_PROMPT</code> (line 1032)</td><td>Main identity, persona rules, anti-hallucination guard, tool-use protocol.</td></tr>
       <tr><td><s><code>SPECIALIST_SYSTEM_PROMPT</code></s></td><td><strong>Removed 2026-11-12 (§4UI).</strong> The coding persona was chosen by keywords (it reached 43% of the requests that wrote or ran code), taught an edit method the <code>file_system</code> tool refuses, and carried rules written for the old MoE model. Its sandbox facts now ride the <code>execute</code> tool description; its run-before-claim rules ride the main prompt's EXECUTION line.</td></tr>
-      <tr><td><code>QWEN_TOOL_PROMPT</code> (line 666)</td><td>LEGACY (native-tools-off) path only: Qwen-specific XML tool-call syntax with CDATA escape hatch for <code>&lt;</code> / <code>&gt;</code>.</td></tr>
+      <tr><td><code>QWEN_TOOL_PROMPT</code> (line 877)</td><td>LEGACY (native-tools-off) path only: Qwen-specific XML tool-call syntax with CDATA escape hatch for <code>&lt;</code> / <code>&gt;</code>.</td></tr>
       <tr><td><code>QWEN_TOOL_PROMPT_NATIVE</code> (2026-07-31)</td><td>NATIVE-path tool header: think-discipline rules + the parallel-execution invitation, with <strong>zero XML format instruction</strong> — the chat template owns the call format. See "Native tool_call corruption root cause" below.</td></tr>
-      <tr><td><code>THINK_BUDGET_TIGHT</code> (line 610)</td><td>≤5 sentences; no brainstorming alternatives.</td></tr>
-      <tr><td><code>THINK_BUDGET_EXTENDED</code> (line 624)</td><td>~15 sentences for debugging / SQL / algorithm work; forbid drafting code in the think block.</td></tr>
+      <tr><td><code>THINK_BUDGET_TIGHT</code> (line 841)</td><td>≤5 sentences; no brainstorming alternatives.</td></tr>
+      <tr><td><code>THINK_BUDGET_EXTENDED</code> (line 855)</td><td>~15 sentences for debugging / SQL / algorithm work; forbid drafting code in the think block.</td></tr>
       <tr><td><code>THINK_BUDGET_SELFPLAY</code></td><td><em>Removed.</em> The constant no longer exists in <code>core/prompts.py</code>. Was: ≤6 bullet points for the bounded self-play, later failure-replay, runs; those runs are gone since 2026-11-05 (§4SZ).</td></tr>
     </tbody>
   </table></div>
@@ -81,7 +81,7 @@
   <div class="scroll"><table>
     <thead><tr><th>Function</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>build_project_briefing(store, project_id, max_events=3, max_open_tasks=8, max_open_tasks_listed=30, max_done_tasks=5, max_stuck_tasks=4, max_work_logs=5, max_deliverables=12, suppress_next_task=False, graph_memory=None, request_text="", services=None) -&gt; str</code></td><td>Render the project's cross-turn working memory for prompt injection (line 32): goal, <strong>DESIGN LEDGER</strong>, next/open tasks, <strong>DONE SO FAR</strong> digest, <strong>RESEARCH NOTES</strong>, recent events. Leads with the <strong>ONE TASK AT A TIME</strong> directive. <code>suppress_next_task=True</code> (set by the turn loop once a task closed this request) replaces the <code>NEXT TASK</code> pointer with a hard stop. <strong>OPEN TASKS</strong> (&sect;4QA-d) lists every open task up to <code>max_open_tasks_listed</code>: the first <code>max_open_tasks</code> in full and the rest at 60 characters. Its header counts them by status ("OPEN TASKS (17: 14 NEEDS_USER, 3 PENDING)"). A partial list made the model answer "8 pending" with 17 open. See below.</td></tr>
+      <tr><td><code>build_project_briefing(store, project_id, max_events=3, max_open_tasks=8, max_open_tasks_listed=30, max_done_tasks=5, max_stuck_tasks=4, max_work_logs=5, max_deliverables=12, suppress_next_task=False, graph_memory=None, request_text="", services=None, running=None) -&gt; str</code></td><td>Render the project's cross-turn working memory for prompt injection (line 58): goal, <strong>DESIGN LEDGER</strong>, next/open tasks, <strong>DONE SO FAR</strong> digest, <strong>RESEARCH NOTES</strong>, recent events. Leads with the <strong>ONE TASK AT A TIME</strong> directive. <code>suppress_next_task=True</code> (set by the turn loop once a task closed this request) replaces the <code>NEXT TASK</code> pointer with a hard stop. <strong>OPEN TASKS</strong> (&sect;4QA-d) lists every open task up to <code>max_open_tasks_listed</code>: the first <code>max_open_tasks</code> in full and the rest at 60 characters. Its header counts them by status ("OPEN TASKS (17: 14 NEEDS_USER, 3 PENDING)"). A partial list made the model answer "8 pending" with 17 open. See below.</td></tr>
     </tbody>
   </table></div>
 

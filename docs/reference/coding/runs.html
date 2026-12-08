@@ -67,7 +67,7 @@
 
   <h2 id="status">Status: advertised since the D5 switch <span class="tag">2026-11-04 &sect;4SX D5</span></h2>
   <p><strong>Since D5</strong> <code>run</code> is in the model's tool list and <code>manage_services</code> / <code>jobs</code> are not. See <a href="#4sx-d5">the switch</a> below. The Phase C history follows.</p>
-  <p>Phase C builds <code>run</code> next to <code>manage_services</code> and <code>jobs</code>, which are unchanged. It is <strong>not</strong> in the model's tool list and not in the dispatcher (design review r1 M2: a different tool list re-prefills the prompt head). The Phase D switch advertises it, adds aliases, moves <code>execute</code>'s promotion to <code>job</code> runs and removes the old tools. Until then the only entry is the operator route <code>POST /api/operator/run-probe</code> (probe origin only, refused while a user request is live), used for live acceptance. Design: <code>docs/labs/PHASE_C.md</code>.</p>
+  <p>Phase C builds <code>run</code> next to <code>manage_services</code> and <code>jobs</code>, which are unchanged. It is <strong>not</strong> in the model's tool list and not in the dispatcher (design review r1 M2: a different tool list re-prefills the prompt head). The Phase D switch advertises it, adds aliases, moves <code>execute</code>'s promotion to <code>job</code> runs and removes the old tools. Until then the only entry is the operator route <code>POST /api/operator/run-probe</code> (probe origin only, refused while a user request is live), used for live acceptance. Design: <code>docs/reference/labs/PHASE_C.md</code>.</p>
 
   <h2 id="actions">Actions</h2>
   <ul>

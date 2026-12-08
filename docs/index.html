@@ -43,7 +43,7 @@
   <section class="hero">
     <span class="eyebrow">Documentation</span>
     <h1>Ghost Agent</h1>
-    <p class="subtitle">A personal AI agent that runs on four machines at home. It talks and listens, searches the web and the dark web over Tor, draws pictures, remembers you, writes and runs code in a sandbox, spins up its own lab machines — and has a mood and a picture of itself.</p>
+    <p class="subtitle">A personal AI agent that runs on four machines at home. It talks and listens, searches the web and the dark web over Tor, draws pictures, remembers you, writes and runs code in a sandbox, spins up its own lab machines — and has a mood and a character of its own.</p>
     <div class="hero-meta">
       <span class="badge">Runs at home</span>
       <span class="badge good">Tor-only egress</span>
@@ -115,7 +115,7 @@
       <h4>Mac Studio</h4>
       <span class="spec">M4 Max · 36 GB · "eva"</span>
       <ul>
-        <li>The agent and its main model (Qwen3.8-27B)</li>
+        <li>The agent and its main model (Qwen4-35B-A3B today, one slot, a 524k context)</li>
         <li>Web console, API and Slack bot</li>
         <li>Docker sandbox, Tor, all memory</li>
       </ul>
@@ -153,7 +153,7 @@
       <li><h4>Ghost puts what it knows in front of the model</h4><p>Your profile, the facts it holds about you, the rules you gave it, and — for its own voice — its current mood.</p></li>
       <li><h4>The model answers or reaches for a tool</h4><p>Search, browse, run code, read a file, draw a picture, open a lab. Anything that touches a machine runs in a container; anything that touches the internet goes through Tor.</p></li>
       <li><h4>It repeats until the job is done</h4><p>Each tool result goes back to the model, which picks the next step.</p></li>
-      <li><h4>Program checks look at what it delivered</h4><p>Does the page it built load, are the files it claims on disk, does the picture show what it says? A failure gets one repair round before the reply goes out.</p></li>
+      <li><h4>Program checks look at what it delivered</h4><p>Does the page it built load, are the files it claims on disk, is the reply an answer, does the picture show what it says? A failure found within a few seconds gets one repair round before the reply goes out; the rest are recorded on the turn.</p></li>
     </ol>
   </div>
   <p>The long version: <a href="reference/infrastructure/how_it_works.html">One message, end to end</a>.</p>
@@ -178,7 +178,7 @@
   </div>
 
   <h2 id="costs">What it costs</h2>
-  <p>A local model reasons less well than a frontier API. Search over Tor against scrapers is slower and less accurate than a keyed search API. The checks are mechanical: they catch a broken page or a missing file, not an invented fact — on hand-graded turns about 43% of answers were right and 14% wrong, and invented knowledge is the main open failure. More moving parts means more that can quietly stop, which is why so much of the tooling exists to notice that.</p>
+  <p>A local model reasons less well than a frontier API. Search over Tor against scrapers is slower and less accurate than a keyed search API. The checks are mechanical: they catch a broken page or a missing file, not an invented fact — in a blind-graded replay of 14 real requests in December 2026, about 60% of the grades were right, 38% partly right and 2% wrong (an October sample on an older model: 43% right, 14% wrong), and invented or unsourced specifics are the main open failure. More moving parts means more that can quietly stop, which is why so much of the tooling exists to notice that.</p>
 
   <div class="note good"><strong>Start here.</strong> <a href="start/getting-started.html">Getting started</a> walks through installing and running it, in order. <a href="reference/index.html">All reference pages</a> lists every deep page by feature.</div>
 

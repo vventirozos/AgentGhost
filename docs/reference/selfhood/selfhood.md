@@ -1,5 +1,18 @@
 # Selfhood
 
+> **Read this file as a dated record (last reviewed 2026-12-08).** The current
+> description, with every constant, is `docs/reference/selfhood/selfhood.html`.
+> What changed after the newest note below: the mood's two numbers halve every
+> **four** hours (§4US, 2026-11-16; two before) and the owner's return after a
+> long quiet is an event; a **character** of dials (warmth, humour, directness)
+> sets the tone with the mood and moves by itself from the day records (§4UA,
+> §4UG, §4UH; character replay §4VF; dial signals §4VU); the owner's messages are
+> read by the sentiment and intent services (§4TW, §4VE); the Mirror and its
+> strange loop were **removed** on 2026-11-12 (§4UH-loop); the narrative
+> summariser is off unless `GHOST_SELFHOOD_NARRATIVE=1` (§4UP); and since
+> 2026-12-08 `introspect` reads the agent's own manual, code and changes (§4WU,
+> `self_knowledge.html`).
+
 > **2026-08-21 verdict backfill:** the diary now FOLLOWS the trajectory
 > corpus. Both the late async verifier verdict
 > (`_backfill_trajectory_outcome`) and every human 👍/👎
@@ -7,7 +20,7 @@
 > corpus write is accepted — previously the only live feed was finalize's
 > inline `verifier_backfill`, i.e. the ~15% of verdicts that won a 25s
 > race, leaving 331 diary rows at `unknown` that the corrections sidecar
-> had already labelled. See `docs/algorithms/selfhood.html`, section
+> had already labelled. See `docs/reference/selfhood/selfhood.html`, section
 > "The diary follows the corpus".
 
 > **2026-11-09 §4TX (review of the whole mood and tone system).** Failures
@@ -47,7 +60,7 @@
 > `recent_verdicts`. A mood stored before §4TC is ignored (the mood starts
 > neutral). Sections below that describe the derived mood are the record.
 > The full account, with every constant:
-> `docs/algorithms/selfhood.html#mood`.
+> `docs/reference/selfhood/selfhood.html#mood`.
 
 > **State as of 2026-11-05 (§4TB).** The `self_state` tool is removed.
 > Of what it authored only the mood is kept, as one action of
@@ -60,7 +73,7 @@
 > "stale questions" job, the `curious` rule of the derived mood, the
 > question input of the diary prompt, and `--principle-gate` (still
 > accepted, ignored). Sections below that describe them are the record.
-> The full account: `docs/algorithms/selfhood.html#agent-callable-tools`.
+> The full account: `docs/reference/selfhood/selfhood.html#agent-callable-tools`.
 
 > **State as of 2026-10-11 (§4NM).** The selfhood package, the
 > `self_state` tool and the `introspect` surfaces stay. Two pieces were
@@ -80,7 +93,7 @@
 > every read surface, transitions-only history, and acute-state
 > retirement. Sections of this page that predate the rework (e.g.
 > "every `set_mood` appends to the history") describe the old
-> behaviour — see `docs/algorithms/selfhood.html`, section
+> behaviour — see `docs/reference/selfhood/selfhood.html`, section
 > "Derived mood + staleness — removed", for the record of that mechanism.
 
 A five-component module that stitches the agent's episodic instances

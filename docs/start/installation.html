@@ -46,9 +46,9 @@
   <h2>Hard prerequisites</h2>
   <ul>
     <li>Python 3.10+ (tokenizer + dataclasses + <code>asyncio.to_thread</code>).</li>
-    <li>A running Docker daemon. The sandbox uses the Docker SDK; on macOS it auto-detects OrbStack / Docker Desktop sockets (<code>sandbox/docker.py:13-54</code>).</li>
+    <li>A running Docker daemon. The sandbox uses the Docker SDK; on macOS it auto-detects OrbStack / Docker Desktop sockets (<code>DockerSandbox</code> in <code>sandbox/docker.py</code>).</li>
     <li>An OpenAI-compatible LLM endpoint reachable from the agent (llama.cpp, vLLM, Ollama). Default expectation: <code>http://127.0.0.1:8088</code>.</li>
-    <li><strong>Required</strong>: a Tor SOCKS proxy for outbound traffic (<code>TOR_PROXY=socks5h://127.0.0.1:9050</code>). Ghost Agent fails closed if it is unreachable — see <a href="../reference/infrastructure/safety.html">Safety and privacy</a>.</li>
+    <li><strong>Required</strong>: a Tor SOCKS proxy for outbound traffic (<code>TOR_PROXY</code>, default <code>socks5://127.0.0.1:9050</code>). Ghost Agent fails closed if it is unreachable — see <a href="../reference/infrastructure/safety.html">Safety and privacy</a>.</li>
     <li><strong>Optional</strong>: a labs host for disposable machines, real databases included (<code>GHOST_LABS_HOST</code>); GPU servers for image generation / vision.</li>
   </ul>
 
@@ -66,7 +66,7 @@
       <tr><td><code>transformers</code>, <code>torch</code>, <code>sentencepiece</code>, <code>huggingface-hub</code></td><td>Tokeniser, embeddings, image-gen server</td></tr>
       <tr><td><code>apscheduler</code></td><td>Scheduled background tasks</td></tr>
       <tr><td><code>slack-bolt</code>, <code>slack-sdk</code></td><td>Slack interface</td></tr>
-      <tr><td><code>dspy-ai</code></td><td>Signatures for the tool-description loader (<code>ghost_agent.optim</code>). <code>_require_dspy()</code> surfaces a clear install error if the transitive chain (litellm / asyncer) is broken. The GEPA optimizer that also used it was removed on 2026-10-11 (§4NM).</td></tr>
+      <tr><td><code>dspy-ai</code></td><td>Still listed in <code>requirements.txt</code>, but no agent code imports it: <code>ghost_agent.optim</code> keeps dspy-shaped signatures without the dependency, and the GEPA optimizer that used it was removed on 2026-10-11 (§4NM).</td></tr>
       <tr><td><code>black</code>, <code>pylint</code>, <code>pytest</code>, <code>pytest-asyncio</code></td><td>Dev tooling</td></tr>
     </tbody>
   </table></div>
@@ -86,9 +86,9 @@
       <tr><td><code>TOR_PROXY</code></td><td><code>socks5://127.0.0.1:9050</code></td><td>All outbound HTTP from the agent is routed through this SOCKS proxy; identity rotation uses the companion Tor control port. Unset means the default local Tor port; if Tor is unreachable there, <code>--mandatory-tor</code> (on by default) refuses to start — fail-closed by design.</td></tr>
       <tr><td><code>SLACK_BOT_TOKEN</code> / <code>SLACK_APP_TOKEN</code></td><td>unset</td><td>Slack bot bot/app credentials. Required by <code>interface/externals/slack_bot/main.py</code>.</td></tr>
       <tr><td><code>GHOST_STT_URL</code></td><td>empty</td><td>whisper.cpp <code>whisper-server</code> for speech-to-text (push-to-talk and audio ingest). Production: <code>http://100.64.0.11:8090</code> on nova. When set, the Gemma audio node below is not used. See <a href="../reference/voice/voice_loop.html#4sl">Voice loop §4SL</a>.</td></tr>
-      <tr><td><code>GHOST_TTS_URL</code></td><td>empty</td><td><code>tts-service</code> for English speech (Phonon). Production: <code>http://100.64.0.11:8096</code> on nova. When empty, macOS <code>say</code> speaks everything. See <a href="../reference/voice/voice_loop.html#4tk">the voice loop</a>.</td></tr>
+      <tr><td><code>GHOST_TTS_URL</code></td><td>empty</td><td><code>tts-service</code> for English speech (Phonon). Read by the web UI proxy (<code>interface/voice.py</code>), not by the agent, so it is set in that process's environment, not the agent launcher. Production: <code>http://100.64.0.11:8096</code> on nova. When empty, macOS <code>say</code> speaks everything. See <a href="../reference/voice/voice_loop.html#4tk">the voice loop</a>.</td></tr>
       <tr><td><code>GHOST_SENTIMENT_URL</code></td><td>empty</td><td><code>sentiment-service</code>: the sentiment of the owner's English messages; a confident score nudges the mood a little. Production: <code>http://100.64.0.11:8097</code> on nova. Key in <code>~/Data/AI/.sentiment_service_key</code>. See <a href="../reference/selfhood/selfhood.html#sentiment">selfhood: sentiment</a>.</td></tr>
-      <tr><td><code>GHOST_AUDIO_NODE_URL</code></td><td><code>http://100.64.0.11:8088</code></td><td>Audio node backing speech-to-text when <code>GHOST_STT_URL</code> is unset (Gemma 4 E4B with an audio projector). Replaced <code>PI_VOICE_URL</code> and its dead Raspberry-Pi voice server on 2026-08-02. Text-to-speech is local (<code>say</code>) and needs no URL. Full voice knobs: <a href="../reference/voice/voice_loop.html">Voice loop</a>.</td></tr>
+      <tr><td><code>GHOST_AUDIO_NODE_URL</code></td><td><code>http://100.64.0.11:8088</code></td><td>Audio node backing speech-to-text when <code>GHOST_STT_URL</code> is unset (Gemma 4 E4B with an audio projector). Replaced <code>PI_VOICE_URL</code> and its dead Raspberry-Pi voice server on 2026-08-02. Production sets <code>GHOST_STT_URL</code>, so this node is only the fallback. Text-to-speech is <code>GHOST_TTS_URL</code> above, else local <code>say</code>. Full voice knobs: <a href="../reference/voice/voice_loop.html">Voice loop</a>.</td></tr>
     </tbody>
   </table></div>
 
@@ -118,7 +118,7 @@
         ├── user_profile.json     # Profile facts
         ├── adaptive_threshold.json
         ├── contradiction_log.json   # left over from belief versioning (removed §4NN); nothing reads it
-        ├── self_play_frontier.json + .lock
+        ├── self_play_frontier.json + .lock   # FrontierTracker still writes it; the self-play loop that read it was removed (§4SZ–§4TD)
         ├── library_index.json    # Names of ingested documents
         └── scratchpad.db         # LRU + TTL working memory
 </code></pre>
@@ -129,7 +129,7 @@
     <li>Parse CLI flags + env vars.</li>
     <li>Make sure <code>GHOST_HOME/sandbox</code> and <code>GHOST_HOME/system/memory</code> exist.</li>
     <li><code>setup_logging()</code> wires colourised structured logs (<code>utils/logging.py</code>).</li>
-    <li><code>load_tokenizer()</code> grabs / downloads the Qwen3 tokenizer for token budgeting.</li>
+    <li>The main model profile is chosen (from the LLM server's model file name, then <code>--model</code>; <code>GHOST_MODEL_PROFILE</code> forces one), and <code>load_tokenizer()</code> loads that profile's tokenizer for token budgeting. A profile with none (production's <code>qwen4</code>) loads nothing; counts are then calibrated against the server's own <code>/tokenize</code>.</li>
     <li>Build <code>GhostContext</code> with <code>Scratchpad</code>, <code>MemoryJournal</code>, <code>FrontierTracker</code>.</li>
     <li>Construct the FastAPI app and attach the lifespan coroutine.</li>
     <li>Lifespan startup:
@@ -140,7 +140,7 @@
         <li>Memory stores (vector, graph, profile, episodes, adaptive threshold) — <strong>skipped under <code>--no-memory</code></strong>.</li>
         <li>APScheduler for user-defined cron tasks.</li>
         <li><code>MemoryBus</code>, <code>Verifier</code>. (The <code>UncertaintyTracker</code> was removed on 2026-10-11, §4NN.)</li>
-        <li><code>--deep-reason</code> is accepted and ignored: the <code>HypothesisTester</code> it used to start was removed on 2026-10-11 (§4NN; the MCTS reasoner it paired with went in §4NM). Remove it from the launcher.</li>
+        <li>(History: <code>--deep-reason</code> started a <code>HypothesisTester</code>, removed on 2026-10-11 (§4NN; the MCTS reasoner it paired with went in §4NM); the flag itself was then removed (§4NO), so passing it now fails at argument parsing.)</li>
         <li><code>GhostAgent</code> + the idle-scheduler task (<code>biological_watchdog</code> in code), which logs <code>Idle Scheduler — started; jobs: …</code>.</li>
       </ul>
     </li>
@@ -162,9 +162,9 @@ SLACK_BOT_TOKEN=xoxb-... SLACK_APP_TOKEN=xapp-... \
   python interface/externals/slack_bot/main.py \
     --log-file /var/log/ghost-slack-bot.err
 
-# (No voice server. STT/TTS run inside the web UI proxy above — see
-#  docs/interfaces/voice_server.html. The tts_stt external was deleted
-#  2026-08-03; there is nothing to start.)
+# (No voice server. STT/TTS run inside the web UI proxy above
+#  (interface/voice.py) — see docs/reference/voice/voice_loop.html. The
+#  tts_stt external was deleted 2026-08-03; there is nothing to start.)
 
 # Image gen server (GPU box)
 python interface/externals/image_generation/img_gen_server.py
@@ -185,14 +185,14 @@ python interface/externals/image_generation/img_gen_server.py
 <pre><code>python scripts/run_suite.py             # full suite (-n 8) + the lint gate after it
 python scripts/run_suite.py --no-lint   # tests only — ~5.5 min
 pytest -n 8 --dist loadfile              # the same tests without the runner's timing report
-pytest tests/test_agent_planning.py      # single file
+pytest tests/test_project_plan.py        # single file
 pytest -k "memory and not slack"         # filter
 black src interface tests
 pylint src/ghost_agent
 </code></pre>
-  <p>The suite is <strong>16,200+ tests</strong>. Serially that is ~24 minutes, which is too slow to
+  <p>The suite has <strong>about 26,000 test functions</strong> in some 1,400 files (count of 2026-12-08). When it had 16,200, serially it took ~24 minutes, which is too slow to
   run after every change &mdash; and the whole discipline here depends on running it after every
-  change. <code>pytest-xdist</code> brings it to just over four minutes on a 14-core machine.</p>
+  change. <code>pytest-xdist</code> brought that to just over four minutes on a 14-core machine.</p>
   <p><strong>Memory and time (2026-10-26).</strong> A full run took 10 minutes and swapped hard: every
   worker imported <code>transformers</code> (and with it torch, scipy, sklearn, pandas — 425&nbsp;MB and
   3.4&nbsp;s per process) through <code>utils/token_counter.py</code>, and the pylint gate's 8 jobs ran

@@ -84,7 +84,7 @@ Value := str                      # LEGACY — as_of unknown
   <p>Common synonyms remap at write time: <code>wife → relationships.wife</code>, <code>vehicle → assets.car</code>, etc. The caller receives the rewritten key in the return message so the agent can keep its mental model synced.</p>
 
   <h2>Merge semantics</h2>
-  <p>Scalar → scalar: replace if different, else promote both to a list. Lists are deduped and order-preserved. <strong>Singular keys are exempt</strong> (they replace) and merged lists are now <strong>bounded</strong> — see below.</p>
+  <p>Scalar → scalar: the same fact is a restatement (the newer wording and date are kept); a different value promotes both to a list (the old item keeps its own date). Lists are deduped and order-preserved. A revised amount replaces the scalar it revises (§4WM, below). <strong>Singular keys are exempt</strong> (they replace) and merged lists are now <strong>bounded</strong> — see below.</p>
 
   <h2>Singleton keys — corrections replace, not accumulate (2026-07-22)</h2>
   <p>Singular relationship / possession / identity keys — <code>wife</code>, <code>husband</code>, <code>spouse</code>, <code>son</code>, <code>daughter</code>, <code>car</code>, <code>home</code>, <code>employer</code>, <code>name</code>, … (module-level <code>_SINGLETON_KEYS</code>) — are now SINGLETONS: a second write REPLACES rather than merges. The merge branch exists for facts that genuinely coexist (<code>python</code> AND <code>rust</code> are both interests), but applied to a singular noun it turned every correction into an accumulation: <code>update("relationships","wife","Anna")</code> then <code>(…,"wife","Maria")</code> produced <code>- wife: Anna, Maria</code>, injected into the system prompt every turn for ever with nothing anywhere able to reconcile it. These are exactly the keys the canonicalisation table CREATES, so a correction was guaranteed to hit the merge branch. Rule of thumb: a genuinely multi-valued fact belongs under a PLURAL key (<code>pets</code>, <code>children</code>, <code>languages</code>, <code>topics</code>), which keeps merge semantics untouched.</p>
@@ -121,6 +121,7 @@ Value := str                      # LEGACY — as_of unknown
       <tr><td><code>delete(category, key) -&gt; str</code></td><td>Remove a whole key; status string.</td></tr>
       <tr><td><code>prune_value(category, key, target) -&gt; str</code></td><td>Remove list items / a scalar that <em>mention</em> <code>target</code> (token-boundary match); drops the key/category when emptied. Lets <code>forget</code> reach entities stored as values.</td></tr>
       <tr><td><code>get_context_string() -&gt; str</code></td><td>Format for LLM injection.</td></tr>
+      <tr><td><code>add_only(category, key, value, source=None, as_of=None) -&gt; AddOnlyResult</code></td><td>§4WM: the background extractor's only profile write. Fills an empty field, appends new items to a list under a plural key (refused when the list is full: nothing is evicted), writes nothing for a restatement, refuses anything that differs. Never replaces, removes, re-dates or respells. Returns a status with <code>written</code> and <code>refused</code>. See <a href="attribution.html#4wm">attribution §4WM</a>.</td></tr>
     </tbody>
   </table></div>
 
@@ -185,8 +186,9 @@ Value := str                      # LEGACY — as_of unknown
   distance-based <code>smart_update</code> deleted the sibling key's row). New rows are written first; stale ones go only when
   they landed, and a refused write reports PARTIAL. Measured before: three live HAS_WIFE edges after a correction, the old
   HAS_LOCATION beside the new, a list item's row replaced by the next item's.</p>
+  <p><em>Since §4WM (2026-12-06) the sync after an <strong>extractor</strong> write is additive (<code>sync_owner_mirrors(..., additive=True)</code>): it adds the written values' mirrors and deletes nothing. The equal-to-the-field sync is for the owner's own writes.</em></p>
   <p>The extractor writes an owner-stated <code>profile_update</code> on its own, independent of the fact's score ("remember that
-  I moved" never reached the profile); <code>drop_previous</code> uses the canonical field map.</p>
+  I moved" never reached the profile); <code>drop_previous</code> uses the canonical field map. <em>Since §4WM that write is <code>add_only</code>: it fills empty fields and appends, and a change ("I moved to Patras") stays a dated auto memory until the owner's <code>update_profile</code> replaces the field.</em></p>
   <h2 id="4lb">What every prompt carries <span class="tag">2026-10-03 &sect;4LB</span></h2>
   <p>Measured over 40 owner turns: the profile was relevant to 4 and used by none, yet carried the street address and a
   physical description every time — and the model wrote "Kaledonias 83" into Tor web searches. Now:</p>
@@ -258,7 +260,7 @@ Value := str                      # LEGACY — as_of unknown
 <p>From a review that ran the stores rather than reading them. Each change names what failed.</p>
 <ul>
   <li><strong>A damaged profile is write-protected, not reset.</strong> A torn <code>user_profile.json</code> was moved aside; the next read took the missing file for a fresh install and a write saved <code>name: User</code> plus one field with a success. Now the file stays where it is, one copy per content is kept as <code>user_profile.corrupt-&lt;time&gt;.json</code>, the default identity is served in memory only, and every write is refused until the file reads again. A <em>missing</em> file is refused the same way when the directory is known to have held a profile (<code>store_watch</code>, below); a fresh install still starts empty.</li>
-  <li><strong>A store that went empty is named.</strong> <code>memory/store_watch.py</code> records the size of the profile, graph, episode and fact-history stores at boot and at each idle maintenance. One that held 5 or more rows and is empty (or failed to open) now is logged at ERROR every time, until it is restored (<code>scripts/snapshot_stores.py --restore &lt;snapshot&gt;</code>) or the loss is accepted (<code>--accept-empty &lt;store&gt;</code>). A zero-length <code>.db</code> had booted as an empty store with no word.</li>
+  <li><strong>A store that went empty is named.</strong> <code>memory/store_watch.py</code> records the size of the profile, graph, episode, fact-history and vector stores at boot and at each idle maintenance. One that held 5 or more rows and is empty (or failed to open) now is logged at ERROR every time, until it is restored (<code>scripts/snapshot_stores.py --restore &lt;snapshot&gt;</code>) or the loss is accepted (<code>--accept-empty &lt;store&gt;</code>). A zero-length <code>.db</code> had booted as an empty store with no word.</li>
   <li><strong>Restore is a command.</strong> <code>snapshot_stores.py --restore</code> refuses beside a running agent, refuses a snapshot whose profile does not read, moves the live <code>memory/</code> folder aside whole (never copies into it: §4MR) and puts the snapshot's copy in its place.</li>
   <li><strong>One writer per directory, for every store.</strong> The writer lock covered the vector store only; a second process could write the profile and the graph beside the running agent. Profile and graph writes are now refused while another process holds the lock.</li>
   <li><strong>Two fields with one mirror name.</strong> <code>pet.name</code> and <code>root.pet_name</code> (and <code>work.current project</code> / <code>work.current_project</code> in the graph) each deleted the other's graph edge and vector row on every sync. The mirror of a name is now the visible values of every field that carries it.</li>
@@ -270,6 +272,7 @@ Value := str                      # LEGACY — as_of unknown
   <li><strong>The investments drawer</strong> is rendered under a line saying the <code>portfolio</code> tool holds the current plan and wins where they differ.</li>
 </ul>
 <p>Pins: <code>tests/test_4wm_stores.py</code>. Live clean-up: <code>scripts/repair_4wm_live.py</code> (dry run by default; <code>--apply</code> with the agent stopped).</p>
+<p><strong>§4WO (2026-12-07): postcode restored.</strong> <code>scripts/restore_4wo_postcode.py</code> put the postcode that §4WL had left only in <code>previous</code> back into <code>root.address</code>, after the part it followed. It refuses any other shape, prints shapes only (never the value), needs <code>GHOST_HOME</code>, writes through <code>update()</code> with the agent stopped, and refuses a second run. The address patterns it shares with egress, recall and the stores are described under <a href="#4li">the address detector</a> and in <a href="episodes.html">episodes §4WO</a>.</p>
 
 </body>
 </html>

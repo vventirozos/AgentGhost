@@ -47,6 +47,8 @@
   <h1>tools / search.py</h1>
   <p class="subtitle">Anonymous web search via Tor, racing a <strong>wide engine set with one Tor circuit per engine</strong>, with operator sanitization, a short result cache, reformulated fallbacks and multi-source synthesis.</p>
 
+  <p class="note"><strong>Current state (2026-12-08).</strong> Everything here goes out over Tor; no keyed search API is used. The engines, their circuits and timeouts are one table (<a href="#4va">&sect;4VA</a>: duckduckgo, yandex on three circuits, brave, yahoo, Brave's <em>onion</em> service, Wikipedia beside the wave); deep_research fetches 3 pages at a time and distils them one at a time (<a href="#4uz">&sect;4UZ</a>). The sections below are in date order and each records its own day; where a later section changes an earlier one, the later one wins. The separate Brave <em>API</em> search service on the worker node (&sect;4WK, 2026-12-05) is <strong>not</strong> wired into the agent.</p>
+
   <h2>Tools</h2>
   <div class="scroll"><table>
     <thead><tr><th>Tool</th><th>Purpose</th></tr></thead>

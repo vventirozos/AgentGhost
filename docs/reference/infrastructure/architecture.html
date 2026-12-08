@@ -212,7 +212,7 @@
 
       <g>
         <rect class="card purple" x="60" y="325" width="160" height="40" rx="6"/>
-        <text class="label" x="140" y="349" text-anchor="middle">TaskTree planner</text>
+        <text class="label" x="140" y="349" text-anchor="middle">Project task trees</text>
       </g>
       <g>
         <rect class="card purple" x="230" y="325" width="160" height="40" rx="6"/>
@@ -269,7 +269,7 @@
 
       <g>
         <rect class="card purple" x="620" y="320" width="130" height="35" rx="6"/>
-        <text class="label" x="685" y="342" text-anchor="middle">Skills · JSON</text>
+        <text class="label" x="685" y="342" text-anchor="middle">Custom tools · JSON</text>
       </g>
       <g>
         <rect class="card purple" x="760" y="320" width="130" height="35" rx="6"/>
@@ -325,7 +325,7 @@
 
       <g>
         <rect class="card purple" x="60" y="580" width="200" height="50" rx="7"/>
-        <text class="label"    x="160" y="603" text-anchor="middle">Tool Registry · 50+ tools</text>
+        <text class="label"    x="160" y="603" text-anchor="middle">Tool Registry · ~30 built-ins</text>
         <text class="sublabel" x="160" y="618" text-anchor="middle">execute · file_system · web · db · vision</text>
       </g>
       <g>
@@ -417,23 +417,29 @@
 <pre><code>Agent/
 ├── src/ghost_agent/
 │   ├── main.py             CLI + FastAPI lifespan
-│   ├── api/                routes.py, projects_routes.py, app.py
+│   ├── api/                routes.py, projects_routes.py, app.py, …
 │   ├── core/               agent, llm, planning, dream, owner_rules,
-│   │                       verifier, prompts, bus, context_manager, …
-│   ├── memory/             vector, graph, profile, skills, journal,
-│   │                       scratchpad, episodes, frontier, projects,
-│   │                       adaptive_threshold, snapshot, store_lock, …
-│   ├── tools/              registry + 37 more modules
-│   ├── sandbox/docker.py
+│   │                       verifier, prompts, bus, context_manager,
+│   │                       model_profile, effort, head_saves, …
+│   ├── memory/             vector, graph, profile, journal, experience,
+│   │                       fact_ledger, scratchpad, episodes, frontier,
+│   │                       projects, adaptive_threshold, snapshot, store_lock, …
+│   ├── tools/              registry + 45 more modules
+│   ├── sandbox/            docker.py, services
+│   ├── selfhood/  workspace/  distill/  optim/  eval/
 │   └── utils/              helpers, logging, sanitizer, token_counter
 ├── interface/
 │   ├── server.py           Web UI proxy (port 8080)
+│   ├── voice.py            voice path of the web UI
+│   ├── tts-service/  sentiment-service/  ibkr-service/
+│   │   search-service/  ghost-labs/      separate services on other machines
 │   └── externals/
 │       ├── slack_bot/
-│       ├── tts_stt/
+│       ├── cli/
 │       ├── image_generation/
+│       ├── pot_provider/
 │       └── clockwork_ghost/
-└── Documentation/          (this set)
+└── docs/                   (this set)
 </code></pre>
 
   <h2>Test builders (2026-07-07, #26)</h2>

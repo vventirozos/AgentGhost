@@ -81,9 +81,19 @@
 
   <h2>Configuration constants</h2>
   <p><code>FULL_FIDELITY_TURNS = {0: 999, 1: 6, 2: 4, 3: 2, 4: 1}</code></p>
+  <p>In the agent the budget is the <code>--max-context</code> argument (the live launcher passes 500,000), and the estimator is the loop's own <code>_msg_token_cost</code>, which counts tool calls too. The level is reset at each request boundary (<code>reset_for_request</code>), so every request's first escalation is logged as a <code>Context Compaction</code> line (WARNING from L3).</p>
+  <p>Never compressed: the first user message (the original goal), the current request (the row <code>handle_chat</code> marks <code>_request</code>, else the newest user row), and messages the user sent while the turn ran (<code>_queued</code>, §4RZ). Assistant messages that carry <code>&lt;tool_call&gt;</code> markup are not head/tail truncated at L2. §4OE-3: a successful <code>file_system</code> write/append/edit whose body is over 2,000 characters keeps only its path and the first 240 characters of the body in older history (<code>_compact_written_args</code>); the bytes are on disk.</p>
 
   <h2>Concurrency</h2>
   <p>Synchronous; <code>llm_summarizer</code> can optionally be an async callable for L1 compression of tool outputs.</p>
+
+  <h2 id="budgets">Turn and request budgets (§4SD)</h2>
+  <p>The context budget above bounds the <em>prompt</em>. Two other budgets bound a request, and both are documented in full on <a href="../infrastructure/agent.html#4sd">core.agent</a>:</p>
+  <ul>
+    <li><strong>Output per tool turn.</strong> A tool turn may generate up to <code>min(TOOL_TURN_MAX_TOKENS_CEIL</code> 65,536<code>, window − prompt − TURN_ROOM_MARGIN_TOKENS</code> 4,096<code>)</code>, never under <code>DEFAULT_TOOL_TURN_MAX_TOKENS</code> 16,384 (<a href="../infrastructure/agent.html#4sd-cap">§4SD</a>). The window is read from the main server (524,288 in production), so with <code>--max-context 500000</code> a full 64k turn fits whenever the prompt leaves room. More than the 16k floor is given only when the request's time could hold it (<code>turn_room_fits_time</code>; §4UI scales it to the time left).</li>
+    <li><strong>Time per request.</strong> The server's base cap is <code>GHOST_MAX_REQUEST_S</code> (code default 1,800&nbsp;s; the live launcher sets 3,600), and a request that keeps making progress earns extensions up to <code>GHOST_MAX_REQUEST_EXTENDED_S</code>, which the launcher sets to <code>inf</code>: the web console and the CLI send <code>X-Ghost-Client-Timeout: inf</code>, so a progressing build has no ceiling (<a href="../infrastructure/agent.html#4sd">§4SD</a>). A request with a deadline has no turn count (the 40-turn cap applies only to requests without one, <a href="../infrastructure/agent.html#4sd-turns">§4SD</a>). The Slack bot sends 1,800&nbsp;s (<code>GHOST_SLACK_REQUEST_S</code>), which is a hard limit (<a href="../infrastructure/agent.html#4sd-hard-limit">§4SD</a>).</li>
+    <li>The 200,000-character thinking abort was removed (§4SD); a streamed reply sends an SSE keepalive every 30&nbsp;s so a long silent turn is not cut by a client's read timeout (<a href="../interfaces/api_routes.html#4sd-keepalive">API routes</a>).</li>
+  </ul>
 
   <footer><a href="../../index.html">← Back to index</a></footer>
 

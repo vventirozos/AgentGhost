@@ -77,6 +77,9 @@
   <div class="note warn">
     <strong>Historical record (read 2026-10-11).</strong> Several mechanisms named below — the MCTS reasoner, the PRM, idle reflection, the post-mortem engine, the complexity router and the GEPA optimizer — were removed from the codebase on 2026-10-11 (§4NM). Their rows are kept as the record of what was found and fixed in May 2026; the fixes to modules that still exist stand.
   </div>
+  <div class="note warn">
+    <strong>Also no longer current (read 2026-12-08).</strong> Rows below that describe these as running describe the code as it was then: the LLM judge (<code>verify_claim</code> / <code>verify_code_output</code>, escalations, the objection tier, the claim binder) has been off since 2026-10-14 (&sect;4OW; <code>GHOST_VERIFIER_JUDGE=1</code> turns it back on) &mdash; production runs the mechanical checks only (see <a href="verifier.html">Verifier</a>); the metacog host telemetry, trigger bus and replan bridge (&sect;4PT, 2026-10-17); the SQL validator, with <code>postgres_admin</code> (&sect;4SX E); the failure replay and regression suite (&sect;4SZ, 2026-11-05); the macro engine / composed skills (&sect;4TA); the swarm (&sect;4SI, 2026-10-30); the mirror loop (&sect;4SV, removed 2026-11-12). Since &sect;4UK (2026-11-12) nothing asks the user for confirmation, so fixes below about confirm gates (destructive SQL, forget, project deletes) describe gates that no longer exist.
+  </div>
 
   <div class="note">
     <strong>Scope.</strong> These are correctness and security fixes — no feature changes.

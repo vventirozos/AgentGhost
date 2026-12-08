@@ -167,8 +167,9 @@
 
   <h2>Per-message flow</h2>
   <ol>
-    <li>Generate an 8-char <code>request_id</code>, sent as <code>X-Request-ID</code>.</li>
-    <li>Say who is asking: <code>X-Ghost-Requester: owner | member</code> (§4KJ, 2026-09-24 — <code>requester_role_header(requester, OWNER_ID)</code>, "owner" iff the Slack user id is the resolved owner, else "member", including when the owner is unresolved). The agent withholds the owner's profile, autobiographical handle, smart memory, recall, playbook and every owner-data tool from a member's turn, and tells the member's turn which tools it has (§4KL <code>_MEMBER_CAPABILITY_NOTICE</code>); see <a href="../index.html#4kd-slack">the member rule</a>. This header is the ONLY thing the agent knows about who is asking — it keeps no Slack-specific code — so this request builder is the template for any future multi-user client.</li>
+    <li>Claim the message (<code>claim_message</code>, §4QC below): a second delivery of the same channel + ts is dropped before any download or agent call.</li>
+    <li>Mint the request id <code>slack-&lt;8 hex&gt;</code> (§4KD), sent as <code>X-Request-ID</code>.</li>
+    <li>Say who is asking: <code>X-Ghost-Requester: owner | member</code> (§4KJ, 2026-09-24 — <code>requester_role_header(requester, OWNER_ID)</code>, "owner" iff the Slack user id is the resolved owner, else "member", including when the owner is unresolved). The agent withholds the owner's profile, autobiographical handle, smart memory, recall and every owner-data tool (the lesson playbook it also withheld was removed on 2026-11-06, §4TD) from a member's turn, and tells the member's turn which tools it has (§4KL <code>_MEMBER_CAPABILITY_NOTICE</code>); see <a href="../index.html#4kd-slack">the member rule</a>. This header is the ONLY thing the agent knows about who is asking — it keeps no Slack-specific code — so this request builder is the template for any future multi-user client.</li>
     <li>Spawn <code>tail_logs</code> for live emoji status (below).</li>
     <li>Ingest the owner's attachments via <strong><code>POST /api/upload</code></strong>
     (multipart, <code>X-Ghost-Key</code>) — the old path wrote directly into a
@@ -217,14 +218,8 @@
   <strong>a DM to the owner</strong> — push works out of the box on an
   owner-locked bot.</p>
 
-  <h2>Slash command router — NOT wired</h2>
-  <div class="note warn"><strong>Nothing imports this module</strong> (its only importer is <code>tests/test_slack_project_commands.py</code>, checked §4ML 2026-10-08). The bot has no <code>/project</code> command; the list below describes the router's code, not anything you can type in Slack. Wiring it needs an agent-API-backed store context.</div>
-  <p><code>interface/slack_project_commands.py</code> is a stateless <code>shlex</code>-based router for <code>/project ...</code> commands:</p>
-  <ul>
-    <li><code>list [status]</code> · <code>new &lt;title&gt;</code> · <code>resume &lt;pid&gt;</code> · <code>switch &lt;pid&gt;</code> · <code>exit</code> · <code>status</code></li>
-    <li><code>task add &lt;desc&gt;</code> · <code>task done &lt;tid&gt; [summary]</code> · <code>events [limit]</code></li>
-    <li><code>advance</code> — async-only: the router returns a placeholder response, and a bot handler would have to call <code>advance_async()</code> → <code>core.project_advancer.advance_once()</code>. No bot handler does.</li>
-  </ul>
+  <h2 id="slash-router">Slash command router — removed</h2>
+  <div class="note warn"><strong>History.</strong> <code>interface/slack_project_commands.py</code>, a stateless <code>shlex</code>-based router for <code>/project …</code> commands (<code>list</code>, <code>new</code>, <code>resume</code>, <code>switch</code>, <code>exit</code>, <code>status</code>, <code>task add|done</code>, <code>events</code>, and an <code>advance</code> that only returned a placeholder), was never wired into the bot: its only importer was its own test (checked §4ML, 2026-10-08). The module and <code>tests/test_slack_project_commands.py</code> are no longer in the tree. The bot has no <code>/project</code> command; projects are reached by asking the agent in a message (the <code>manage_projects</code> tool), from the web console or the CLI.</div>
 
   <h2>Launcher (<code>run.sh</code>, fixed 2026-07-11)</h2>
   <p>Runs the bot on the <strong>agent venv's python</strong> (the bare
@@ -260,7 +255,7 @@
   installed as a <strong>system LaunchDaemon</strong>
   (<code>/Library/LaunchDaemons/</code>), so it starts at <strong>boot</strong>
   with no login session — matching the prod agent's job — but runs as
-  <code>vasilis</code> via <code>UserName</code>, <strong>never root</strong>
+  the operator's own user via <code>UserName</code>, <strong>never root</strong>
   (the venv, <code>.env</code> and logs are all user-owned; the bot needs no
   privileges). <code>KeepAlive</code> gives the same ops model as the agent:
   a plain <code>kill</code> is a restart/deploy; to truly stop it,
@@ -338,9 +333,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-slackbot.
     The live-status <code>EMOJI_MAP</code> gained the current request-path icons
     (🧠 🧪 🔗 🧭 🎯 🔒 📣 🐘).</li>
   </ul>
-  <p>Known unwired sibling: <code>interface/slack_project_commands.py</code> is a complete,
-  tested <code>/ghost project …</code> slash-command router that nothing imports — it needs an
-  agent-API-backed store context to wire into this bot. Tests:
+  <p>(The unwired <code>/ghost project …</code> slash-command router noted here at the time has since been deleted; see <a href="#slash-router">Slash command router — removed</a> above.) Tests:
   <code>tests/test_slack_bot_owner_lock.py</code> (poller churn, formatting, upload dedupe,
   emoji map) and <code>tests/test_autonomous_activity.py</code> (no-op watermark writes).</p>
 
@@ -385,11 +378,19 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-slackbot.
 </main>
 
   <h2 id="4kd-slack">Requests are minted <code>slack-…</code> and never teach <span class="tag">2026-09-24 &sect;4KD</span></h2>
-  <p>The bot mints every chat request id as <code>slack-&lt;8 hex&gt;</code>. The agent reads that prefix
-  (<code>is_slack_request_id</code>) as "this turn must not teach" — see
-  the removed lesson store's record, <a href="../index.html">Slack never teaches</a>. Feedback reactions keep correlating on the same id,
-  which is why the prefix is minted here rather than rewritten by the server. Deploy: <code>sudo launchctl kickstart -k
+  <p>The bot mints every chat request id as <code>slack-&lt;8 hex&gt;</code>. Feedback reactions keep correlating on the same id,
+  which is why the prefix is minted here rather than rewritten by the server.</p>
+  <p class="note"><strong>Corrected:</strong> in §4KD the agent read that prefix (<code>is_slack_request_id</code>) as "this turn must not teach". That reading is gone (§4KJ/§4KW): the prefix only names the surface in the agent's log. Whether a turn may teach is decided by <code>turn_may_teach</code> from the turn's origin (probe and internal turns never) and the requester role header (a member's turn never); an owner's Slack turn is an owner turn like any other. With the lesson store removed (§4TD) "teach" now means the conversation archive and the correction machinery. Deploy: <code>sudo launchctl kickstart -k
   system/com.local.ghost-slackbot</code>.</p>
+
+  <h2 id="4qc">One Slack message, one turn <span class="tag">2026-10-20 &sect;4QC</span></h2>
+  <p>A member's single "@Ghost dress this lady … as a witch" with a photo reached <code>handle_mention</code> twice in the same instant (2026-10-19): two downloads, two uploads, two full turns and two pictures in the thread. Slack may redeliver an event it saw no ack for within 3&nbsp;s, or send a mention twice, and nothing dropped the copy. Now:</p>
+  <ul>
+    <li><code>claim_message(channel, ts, event_id)</code> claims a message by <code>channel:ts</code> in one synchronous check-and-record (no await inside), so two concurrent deliveries cannot both pass. It runs before any download or agent call, in the mention and the DM handler.</li>
+    <li>A repeat inside <code>_SEEN_TTL_S</code> (600&nbsp;s) is dropped and logged at INFO: <code>duplicate event dropped channel=… ts=… event_id=… (first seen N s ago, same event id — a redelivery | first event id …)</code>. A message with no channel or ts is never deduplicated. At most <code>_SEEN_MESSAGES_MAX</code> (2048) keys are kept; the map is in memory, so a redelivery across a bot restart is accepted.</li>
+    <li>Every mention or DM that passed the gate logs one INFO line (<code>_log_event</code>: kind, channel, ts, thread_ts, user, event_id, event_time, file count), so a future duplicate can be told apart from a second post.</li>
+  </ul>
+  <p>Pins: <code>tests/test_slack_bot_dedup.py</code>. Deploy: <code>sudo launchctl kickstart -k system/com.local.ghost-slackbot</code>.</p>
 
   <h2 id="4ml">§4ML (2026-10-08)</h2>
   <ul>

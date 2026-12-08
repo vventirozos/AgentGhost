@@ -67,8 +67,8 @@
 
   <h2>Why</h2>
   <p>~57% of real turns end <code>outcome=unknown</code> (§4BC) and every
-  measurement clock — experiment arms, the resolved-rate (and, until the lesson
-  store was removed on 2026-11-06, lesson utility) — is gated on RESOLVED outcomes. The cheapest resolver is
+  measurement clock — the resolved-rate (and, until their removal, the experiment arms (2026-10-11, §4NN) and lesson
+  utility (2026-11-06, §4TD)) — is gated on RESOLVED outcomes. The cheapest resolver is
   the human who just read the reply. This module is the one chokepoint that
   turns "request_id + thumb" into the same overlay record the
   user-correction promoter and the late verifier verdict already write, so
@@ -160,10 +160,15 @@
     From &sect;4EE (2026-09-02) the label also went to <code>CalibrationTracker.record_human_label</code>
     and the Human Feedback line ended <em>calibration relabelled</em> or
     <em>calibration unchanged</em>. The calibration corpus and the composite confidence
-    score it fitted were removed with &sect;4PJ, so a thumb now writes the sidecar record
-    only and the Human Feedback line has no calibration suffix.</li>
-    <li><strong>Reaction removal</strong> — labels only accrete; a changed
-    mind posts the opposite signal and last-write-wins resolves it.</li>
+    score it fitted were removed with &sect;4PJ, so a thumb no longer touches calibration
+    and the Human Feedback line has no calibration suffix.</li>
+    <li><strong>Reaction removal</strong> — the outcome label only accretes; a changed
+    mind posts the opposite signal and last-write-wins resolves it. Since &sect;4UD (G1) a
+    thumb taken back (signal <code>retract:positive</code> / <code>retract:negative</code>,
+    sent by Slack's <code>reaction_removed</code> or any client) goes to
+    <code>retract_human_label</code>: it writes no sidecar record and leaves the turn's label as it is;
+    it only takes the owner's thumb back out of the mood's reaction ledger (owner sources only,
+    in-memory ledger, so a thumb given before the last restart cannot be withdrawn).</li>
   </ul>
 
   <h2>Producers</h2>

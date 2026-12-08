@@ -84,15 +84,15 @@
     need half the value's words in one affirmative sentence; a vector fact needs one shared word (it paraphrases — the check is
     WHO said it).</li>
     <li>A value the owner NEGATED ("im not a doctor") is a correction: <code>GraphMemory.owner_edges_naming</code> finds the
-    owner edges whose other end IS it and they are deleted (archived); nothing "not a doctor" is stored.</li>
+    owner edges whose other end IS it and they are deleted (archived); nothing "not a doctor" is stored. <em>Removed 2026-12-06 (<a href="#4wm">§4WM</a>): the extractor deletes nothing; a correction goes through the owner's <code>update_profile</code> or <code>forget</code>. A negated fact is still never stored.</em></li>
     <li>Predicates naming the agent's or a project's state (PROJECT, SKILL, TASK, SANDBOX, FILES, STAT, LEARNING, CODENAME,
     REQUESTED…) are never owner facts (<code>is_agent_state_predicate</code>); decay no longer protects them either.</li>
   </ul>
   <h2>Around it</h2>
   <ul>
-    <li>The extractor's pre-filter passes "im"/"not" and Greek first-person words — the owner's correction never reached it.</li>
+    <li>The extractor's pre-filter passes "im"/"not" and Greek first-person words — the owner's correction never reached it. <em>(Since <a href="#4wm">§4WM</a> there is no keyword pre-filter: only empty, acknowledgement and pure-question messages are skipped.)</em></li>
     <li>The extractor is given the CURRENT TIME its temporal rule refers to.</li>
-    <li>HAS_PROFESSION / HAS_OCCUPATION / WORKS_AS / HAS_JOB are single-valued: a new profession replaces the old.</li>
+    <li>HAS_PROFESSION / HAS_OCCUPATION / WORKS_AS / HAS_JOB are single-valued: a new profession replaces the old. <em>(Since <a href="#4wm">§4WM</a> only on the owner's own update path: the extractor writes its triplets with <code>supersede=False</code> and never expires a held edge.)</em></li>
     <li>"is not a" / "isn't a" / "am not a" are negation phrases: such a fact is never stored as identity.</li>
     <li><code>update_profile</code> and <code>insert_fact</code> refuse probe (<code>probe-</code>) and background
     (<code>job-</code>/<code>sched-</code>/<code>sub-</code>) turns; the journal gate also names sim and bench.</li>
@@ -142,6 +142,7 @@
   dropped as role-play; "by the way do you remember …" states (the lead-in list is fixed); a role-play cue anywhere
   still empties the turn (§4KZ). The r4 102-sentence probe went 35 → 9 (r4 patch) → 2 wrong (§4QN).</p>
   <h2 id="4sn">Corrections, cessation and the newest message (2026-10-31, §4SN)</h2>
+  <p><em>Superseded in part 2026-12-06 (<a href="#4wm">§4WM</a> r1, D1): <code>_apply_owner_corrections</code> was removed. It matched the value with no subject ("Markos doesn't live in Athens during the week" cleared the owner's home). Negations and removals no longer touch the profile or the graph from the extractor. <code>field_kind</code>, <code>predicate_kind</code>, <code>field_subject</code>, <code>latest_owner_episode</code> and <code>_CLAUSE_SPLIT</code> below are still in use.</em></p>
   <ul>
     <li><code>field_kind(category, key)</code> returns the single-valued kind a profile field holds (<code>LIVES_IN</code> for location/address, <code>MARRIED_TO</code>, <code>HAS_PROFESSION</code> …), or "" for a field with no kind (vehicles, a pet). <code>predicate_kind(p)</code> returns the kind an extractor predicate states (<code>IS_A</code> → <code>HAS_PROFESSION</code>; <code>TRAVELING_TO</code> and <code>SELLING</code> → none).</li>
     <li><strong><code>_apply_owner_corrections</code> (core/agent.py):</strong> the graph leg already honoured the predicate, but the profile leg deleted <em>any</em> field whose value matched. A negated statement now removes only a field of the same kind. "I'm not a doctor" still removes <code>root.role</code> = doctor. A field with no kind is removed only by a <em>removal</em>.</li>

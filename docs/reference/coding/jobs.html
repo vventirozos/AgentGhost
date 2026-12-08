@@ -353,7 +353,10 @@ STDOUT/STDERR:
       "ever".</td></tr>
     <tr><td><code>GHOST_SANDBOX_JOB_MAX</code></td><td><code>3</code></td>
       <td>Concurrent promoted jobs. At the cap a would-be promotion is KILLED
-      instead — an untracked detached process is worse than a timeout.</td></tr>
+      instead — an untracked detached process is worse than a timeout. Bounded to [1, 16].</td></tr>
+    <tr><td><code>GHOST_SANDBOX_JOB_MAX_LOG_MB</code></td><td><code>1024</code></td>
+      <td>Ceiling on one job's log file. Crossing it EXPIRES the job through the same kill path as the
+      lifetime cap (the live log is never truncated in place). <code>0</code> disables it; bounded to [0, 64 GB].</td></tr>
   </table>
   </div>
 

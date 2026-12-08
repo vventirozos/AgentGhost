@@ -79,6 +79,8 @@
       <tr><td>consolidated</td><td>0/1 — legacy: nothing sets or reads it since §4NM (see <a href="#4wr">§4WR</a>)</td></tr>
       <tr><td>access_count</td><td>INT — times surfaced (usage credit)</td></tr>
       <tr><td>last_accessed</td><td>REAL — last time surfaced</td></tr>
+      <tr><td>req_id</td><td>TEXT — the request the episode records (§4LA; a late verdict or a correction relabels by it)</td></tr>
+      <tr><td>topic</td><td>TEXT — what a bare go-ahead turn was about, masked (§4WN)</td></tr>
     </tbody>
   </table></div>
   <p>Indexes on trigger, cluster_id, timestamp, and <code>(access_count, last_accessed)</code>.</p>
@@ -124,7 +126,7 @@
     </tbody>
   </table></div>
 
-  <p><strong>Not in prompts since 2026-10-10 (§4NC).</strong> The bus's episodic tier is gone: <code>MemoryBus._fetch_episodic</code> and the <code>GHOST_BUS_EPISODIC_TIER</code> switch were deleted on 2026-10-11 (§4NM; on 86 real owner requests it was 15% relevant and 19% harmful). Episodes are still recorded and <code>recall</code> still searches them.</p>
+  <p><strong>Not in prompts since 2026-10-10 (§4NC).</strong> The bus's episodic tier is gone: <code>MemoryBus._fetch_episodic</code> and the <code>GHOST_BUS_EPISODIC_TIER</code> switch were deleted on 2026-10-11 (§4NM; on 86 real owner requests it was 15% relevant and 19% harmful). Episodes are still recorded and <code>recall</code> still searches them &mdash; through their vector twins in the vector store, not through <code>search_similar</code>. Today <code>search_similar</code>, <code>search_by_outcome</code>, <code>get_recent_episodes</code>, <code>get_episodes_by_cluster</code> and <code>format_for_context</code> have no caller in <code>src/</code>. The episodes recall shows are credited through <code>credit_surfaced(ids)</code> (§4WM D6: after §4NM nothing moved <code>last_accessed</code>, so eviction read stale usage).</p>
   <h2>Semantic recall wiring (2026-07-07)</h2>
   <p>The write path ingests every episode's trigger into the vector store expressly so this tier can recall episodes by <em>meaning</em>. The <code>MemoryBus._fetch_episodic</code> read path now passes its vector store to <code>search_similar</code>, activating <code>_vector_search</code> (relevance-gated, best-distance-per-episode). Previously the bus called <code>search_similar</code> with no <code>vector_memory</code>, so recall always used the substring fallback over only the 100 most-recent episodes — episodes with no keyword overlap to the query (nearly half the live collection) were unreachable. <code>search_recoveries</code> (System-3 crisis pivots) inherits the same fix wherever it is called with the store.</p>
 
@@ -216,7 +218,7 @@ context    = "tools: a → b(FAILED) → c ; recovered after failures in: b"</pr
 
 
 <h2 id="4mm">§4MM (2026-10-08): moving-target answers</h2>
-<p><code>is_moving_target_question</code> (<code>MOVING_TARGET_QUESTION_RE</code> plus a question shape, EN + GR) recognises a <em>question</em> whose answer changes over time: "what is the latest version of …?", "τελευταία έκδοση", "τιμή bitcoin τώρα;". A task that merely mentions a version ("bump the version now", "set the current learning rate") does not count. On the live store it matches 8 of 286 triggers, all genuine. Such an episode is <strong>never hydrated</strong> (<code>bus._episode_is_hydratable</code>). Recall still shows it, with the marker "⚠ a moving-target answer from &lt;age&gt; — the value may have changed; check a current source". Five episodes asserting "PostgreSQL 18.4, released May 14, 2026" had been hydrated as precedent; one of them had been accessed 223 times. <code>scripts/memory_repair_4mm.py</code> forgot those five.</p>
+<p><code>is_moving_target_question</code> (<code>MOVING_TARGET_QUESTION_RE</code> plus a question shape, EN + GR) recognises a <em>question</em> whose answer changes over time: "what is the latest version of …?", "τελευταία έκδοση", "τιμή bitcoin τώρα;". A task that merely mentions a version ("bump the version now", "set the current learning rate") does not count. On the live store it matches 8 of 286 triggers, all genuine. Such an episode was <strong>never hydrated</strong> (<code>bus._episode_is_hydratable</code>; the bus's episodic tier, and that check with it, were removed on 2026-10-11, §4NM — episodes are not hydrated at all now). Recall still shows it, with the marker "⚠ a moving-target answer from &lt;age&gt; — the value may have changed; check a current source". Five episodes asserting "PostgreSQL 18.4, released May 14, 2026" had been hydrated as precedent; one of them had been accessed 223 times. <code>scripts/memory_repair_4mm.py</code> forgot those five.</p>
 <p>§4MR: the reversed word order is recognised too: "what version of PostgreSQL is current?", "which postgres release is newest?", "what is the price of gold today?".</p>
 
 <h2 id="4mn">§4MN (2026-10-08): the forgotten-episode archive</h2>

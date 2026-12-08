@@ -51,7 +51,7 @@
     <ol class="flow">
       <li>
         <h4>An LLM server</h4>
-        <p>Anything that speaks the OpenAI chat API: llama.cpp's <code>llama-server</code>, vLLM, or Ollama. Ghost runs on <strong>Qwen3.8-27B</strong> (its prompts were developed on Qwen 3.6 35B-A3); a much smaller model will follow the tool-calling format badly and you'll see a lot of failed turns.</p>
+        <p>Anything that speaks the OpenAI chat API: llama.cpp's <code>llama-server</code>, vLLM, or Ollama (llama.cpp is what it is run and measured on). Production today runs <strong>Qwen4-35B-A3B</strong> (one slot, a 524k context). What Ghost knows about the model — sampling, thinking switch, effort levels, tokenizer — comes from a <em>model profile</em>, picked from the server's model file name (built-ins in <code>src/ghost_agent/core/model_profile.py</code>, overrides as JSON files in <code>$GHOST_HOME/system/model_profiles</code>); an unknown model gets a generic profile. A much smaller model will follow the tool-calling format badly and you'll see a lot of failed turns.</p>
         <span class="where">Ghost connects to this via <code>--upstream-url</code>. Default: <code>http://127.0.0.1:8088</code></span>
       </li>
       <li>
@@ -87,7 +87,7 @@ pip install -r requirements.txt</pre>
 
   <pre class="shell">export GHOST_HOME="$HOME/ghost"          # where everything is stored
 export GHOST_API_KEY="&lt;a long random string&gt;"
-export GHOST_MODEL="qwen3.8-27b"     # must match your LLM server's model name
+export GHOST_MODEL="qwen3.8-27b"     # the name Ghost answers to (a label)
 export TOR_PROXY="socks5://127.0.0.1:9050"</pre>
 
   <div class="scroll">
@@ -107,7 +107,7 @@ export TOR_PROXY="socks5://127.0.0.1:9050"</pre>
       <tr>
         <td><code>GHOST_MODEL</code></td>
         <td><code>qwen3.8-27b</code></td>
-        <td>The model name Ghost asks the upstream server for. If this doesn't match what your LLM server serves, every request fails.</td>
+        <td>The model name Ghost answers to (same as <code>--model</code>). A client that sends a different <code>model</code> gets a 404; leaving it out is fine. It is mostly a label — the real model is whatever the LLM server loaded, and the model profile is picked from that server's model file name first (<code>GHOST_MODEL_PROFILE=&lt;name&gt;</code> forces one). Production still passes <code>qwen3.8-27b</code> while serving Qwen4.</td>
       </tr>
       <tr>
         <td><code>TOR_PROXY</code></td>
@@ -146,7 +146,7 @@ export TOR_PROXY="socks5://127.0.0.1:9050"</pre>
   <p>Boot is noisy on purpose — it prints each subsystem as it loads, so a hang tells you exactly which one is stuck. Expect it to take 30–60 seconds the first time while the embedding model loads.</p>
 
   <div class="note">
-    <strong>Binding beyond localhost.</strong> <code>--host 0.0.0.0</code> makes Ghost reachable from your network. It will <em>refuse to start</em> in that mode unless you've either set a real <code>GHOST_API_KEY</code> or passed <code>--api-key ''</code> to knowingly turn auth off. An unset key on a public bind is indistinguishable from a mistake, so Ghost treats it as one.
+    <strong>Binding beyond localhost.</strong> The default <code>--host</code> is <code>0.0.0.0</code> (reachable from your network, which is how production runs); pass <code>--host 127.0.0.1</code> to stay on loopback. On a non-loopback bind it will <em>refuse to start</em> unless you've either set a real <code>GHOST_API_KEY</code> or passed <code>--api-key ''</code> to knowingly turn auth off. An unset key on a public bind is indistinguishable from a mistake, so Ghost treats it as one.
   </div>
 
   <h2>Check that it actually works</h2>
@@ -204,7 +204,7 @@ export TOR_PROXY="socks5://127.0.0.1:9050"</pre>
   </div>
 
   <footer>
-    <p>Checked against <code>src/ghost_agent/main.py</code> on 2026-08-04. For every flag rather than the ones that matter, see <a href="../reference/interfaces/cli_reference.html">the full CLI reference</a>.</p>
+    <p>Checked against <code>src/ghost_agent/main.py</code> on 2026-12-08. For every flag rather than the ones that matter, see <a href="../reference/interfaces/cli_reference.html">the full CLI reference</a>.</p>
   </footer>
 </main>
 </body>

@@ -61,7 +61,7 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>core / task_kind.py</h1>
-  <p class="subtitle">&sect;4SU Phase 2 (2026-11-02): a task may declare its kind when it is planned; the advancer routes it by that kind, not by its wording. The wording keeps its safety role (gate words, the experiment hold).</p>
+  <p class="subtitle">&sect;4SU Phase 2 (2026-11-02): a task may declare its kind when it is planned; the advancer routes it by that kind, not by its wording. The wording keeps its safety role for the experiment hold (the gate words held tasks too until &sect;4UK).</p>
 
   <h2 id="why">Why it exists</h2>
   <p>The 11-02 audit counted about nine wording classifiers deciding what a project task is (build, research, a model experiment, the owner's job). Each took 5&ndash;11 review rounds and still flip-flopped. A CODING project skipped the experiment hold entirely. The model already knows what each task is when it writes the plan, so the plan now says so.</p>
@@ -69,9 +69,9 @@
   <h2 id="kinds">The kinds</h2>
   <div class="scroll"><table>
     <tr><th>kind</th><th>what the advancer does</th><th>route label</th></tr>
-    <tr><td><code>build</code></td><td>the coding executor writes or changes files (code, a site, a script)</td><td><code>coding</code></td></tr>
-    <tr><td><code>write</code></td><td>the coding executor writes a document (a report, notes, a brief)</td><td><code>coding</code></td></tr>
-    <tr><td><code>research</code></td><td>a web search and a research brief (self-analysis when it is about Ghost itself)</td><td><code>research</code></td></tr>
+    <tr><td><code>build</code></td><td>writes or changes files (code, a site, a script); since &sect;4UL in a full task turn (<a href="project_turns.html">project_turns</a>), before that the coding executor</td><td><code>coding</code></td></tr>
+    <tr><td><code>write</code></td><td>writes a document (a report, notes, a brief), in a task turn like <code>build</code>; needs no program run to close unattended</td><td><code>coding</code></td></tr>
+    <tr><td><code>research</code></td><td>a task turn too since &sect;4UL; without one, a web search and a research brief (self-analysis when it is about Ghost itself)</td><td><code>research</code></td></tr>
     <tr><td><code>model_run</code></td><td>never built: held for the owner's turn, where <code>probe_model</code> runs it; the &sect;4ST close gate needs a kept transcript</td><td><code>model_run</code></td></tr>
     <tr><td><code>owner</code></td><td>waits for the owner (NEEDS_USER, wait <code>owner</code>/<code>review</code>; see <a href="task_wait.html">task_wait</a>)</td><td><code>needs_user</code></td></tr>
   </table></div>

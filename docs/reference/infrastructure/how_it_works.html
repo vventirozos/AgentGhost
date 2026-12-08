@@ -155,7 +155,7 @@
       <li>
         <h4>The tool runs, and the result goes back to the model</h4>
         <p>Anything that executes code or touches files runs inside the Docker container, not on your machine directly. Anything that reaches the internet goes through Tor. The result is appended to the conversation, and the model gets another go.</p>
-        <p>This loop repeats up to <strong>40 times</strong> in one turn. Most messages use one or two passes; a real task might use a dozen. If it hits the ceiling, Ghost stops and tells you it ran out of budget rather than looping forever.</p>
+        <p>This loop repeats until the model answers. A conversation request has no pass count since 2026-10-29 (§4SD): its <strong>time budget</strong> ends it (<code>GHOST_MAX_REQUEST_S</code>, default 30 minutes; this machine sets one hour, and a coding request that keeps making progress earns extensions), along with the loop breakers. Work with no deadline — scheduled tasks, jobs — keeps a cap of <strong>40 passes</strong>. Most messages use one or two passes; a real task might use a dozen. When the budget runs out, Ghost stops and reports what it got done rather than looping forever.</p>
         <span class="where">Tool implementations live in src/ghost_agent/tools/</span>
       </li>
 
@@ -206,8 +206,8 @@
       </tr>
       <tr>
         <td>It stopped mid-task</td>
-        <td>Step 4 hit the ceiling</td>
-        <td>A turn-budget message. The task needed more than 40 passes; break it into smaller asks.</td>
+        <td>Step 4 ran out of budget</td>
+        <td>A time-budget report (or, for a scheduled task, a turn-budget message after 40 passes). Break it into smaller asks.</td>
       </tr>
     </tbody>
   </table>

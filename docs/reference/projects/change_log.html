@@ -110,7 +110,7 @@ or an owner-run project task turn (<code>sub-ptask-…</code>, whose <code>sub-j
   </ol>
 
   <h2 id="live">Going live</h2>
-  <p><code>tools/labs.py</code> calls <code>_note_project_push</code> after a successful push into a <strong>kept</strong> lab whose owner is <code>project:&lt;id&gt;</code> (looked up once per lab with <code>GET /v1/labs/{id}</code>), from owner or autopilot turns (not probes, not simulated turns):</p>
+  <p><code>tools/labs.py</code> calls <code>_note_project_push</code> after a successful push into a <strong>kept</strong> lab whose owner is <code>project:&lt;id&gt;</code> (looked up once per lab with <code>GET /v1/labs/{id}</code>), from owner or autopilot turns (not probes, not simulated turns &mdash; except, since &sect;4WF, a task turn of the owner's own request, whose push belongs to the owner's change entry):</p>
   <div class="scroll"><table>
     <tr><th>action</th><th>marks live</th></tr>
     <tr><td><code>lab put</code> of a file</td><td>its project-relative path, only when it goes into the app's member and under its workdir; a put anywhere else marks nothing</td></tr>
@@ -139,9 +139,9 @@ or an owner-run project task turn (<code>sub-ptask-…</code>, whose <code>sub-j
   </ul>
 
   <h2 id="4wf">The owner's batch <span class="tag">2026-12-04 &sect;4WF</span></h2>
-  <p>Request 000fe1a0: the owner's <code>autoadvance</code> batch ran three task turns that wrote three files; change #4 listed the 13 files the model wrote itself afterwards and not those three. A task turn's context is marked simulated (<code>build_leaf_context</code>), and <code>_owner_change_turn</code> returned False for every simulated context, so the task turns' writes were never noted. At the end of the request the folder comparison then dropped the three files as older than the request's first noted write. A task turn of the owner's own request (<code>_owner_task_turn</code>) is now the owner's change; any other simulated turn is still nobody's.</p>
+  <p>Request 000fe1a0: the owner's <code>autoadvance</code> batch ran three task turns that wrote three files; change #4 listed the 13 files the model wrote itself afterwards and not those three. A task turn's context is marked simulated (<code>build_leaf_context</code>), and <code>_owner_change_turn</code> returned False for every simulated context, so the task turns' writes were never noted. At the end of the request the folder comparison then dropped the three files as older than the request's first noted write. A task turn of the owner's own request (<code>_owner_task_turn</code>) is now the owner's change; any other simulated turn is still nobody's. Review r2 found the same test at the three <code>mark_task_write</code> sites, so an unattended task turn after <em>ready</em> never wrote its own entry (no <code>source: task</code> row in the live log); that test is gone.</p>
   <h2 id="tests">Tests</h2>
-  <p><code>tests/test_4um_living_projects.py</code>, <code>tests/test_4um_review.py</code>.</p>
+  <p><code>tests/test_4um_living_projects.py</code>, <code>tests/test_4um_review.py</code>, <code>tests/test_4um_s_summary_and_time.py</code>, <code>tests/test_4wf_project_flow.py</code>.</p>
 </main>
 </body>
 </html>

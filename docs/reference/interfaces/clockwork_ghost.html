@@ -361,7 +361,7 @@
 
   <h3>Voice — repointed 2026-08-02</h3>
   <p>
-    STT/TTS used to target <code>http://192.168.1.103:8000</code>, a Raspberry-Pi
+    STT/TTS used to target <code>a LAN host on port 8000</code>, a Raspberry-Pi
     voice server (<code>faster-whisper</code> + Kokoro) that <strong>no longer exists</strong> — so
     voice on this device had been failing silently against a dead LAN host, which is why it looked
     "unused". Both now use the interface's local endpoints (see
@@ -370,6 +370,7 @@
     the voice change for free — it only ever posts text to <code>/api/tts</code> and plays the WAV
     it gets back, so nothing on the uConsole needed touching.
   </p>
+  <p class="note"><strong>Today:</strong> the interface's endpoints moved on again, and the device still needed no change. Speech-to-text goes to the whisper service on nova (<code>GHOST_STT_URL</code>, §4SL, 2026-10-31); English speech comes from nova's tts-service (Phonon, voice Everly since 2026-12-08, §4TK), with the macOS synthesiser as the fallback and for other languages. See <a href="web_server.html">the web server</a>.</p>
   <p>Two differences from the old Pi server, both load-bearing:</p>
   <ul>
     <li>The endpoints live on the <strong>interface</strong> (port 8080, TLS), not the agent

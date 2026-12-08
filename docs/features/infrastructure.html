@@ -68,14 +68,14 @@
     <div class="machine"><h4>eva</h4><span class="spec">Mac Studio, M4 Max, 36 GB</span>
       <ul>
         <li>The agent itself (launchd daemon, restarted if it dies)</li>
-        <li>Main model: Qwen3.8-27B with MTP on llama-server</li>
+        <li>Main model: llama-server with one slot, 524,288 tokens of context and an MTP draft head; today Qwen4-35B-A3B (a GSQ IQ3_XXS abliterated build). It also answers picture questions (vision). The agent adapts to whatever model is loaded through its model profile (now <code>qwen4</code>)</li>
         <li>Web console, API and Slack bot</li>
         <li>Docker sandbox for code and browsing</li>
         <li>Tor egress and all memory stores</li>
       </ul></div>
     <div class="machine"><h4>nova</h4><span class="spec">Mac mini, M4, 16 GB</span>
       <ul>
-        <li>Helper model: Gemma E4B (side calls, vision, audio input)</li>
+        <li>Helper model: Gemma E4B (small side calls such as search-query rewriting, the correction judge and the live step lines)</li>
         <li>Whisper speech-to-text</li>
         <li>Phonon text-to-speech</li>
         <li>Sentiment service</li>
@@ -113,7 +113,7 @@
     <thead><tr><th>You say or do</th><th>Which machines work</th></tr></thead>
     <tbody>
       <tr><td>“What's new in astronomy this week?”</td><td>eva (model, Tor, browser in the sandbox)</td></tr>
-      <tr><td>Send a photo: “What plant is this?”</td><td>eva and nova (vision on the helper model)</td></tr>
+      <tr><td>Send a photo: “What plant is this?”</td><td>eva (vision runs on the main model)</td></tr>
       <tr><td>“Paint Markos a cat in a raincoat”</td><td>eva and ghost</td></tr>
       <tr><td>“Check your health”</td><td>eva reads its own records, including the state of nova, ghost and the labs</td></tr>
     </tbody>
@@ -132,7 +132,7 @@
   <ul>
     <li>eva has 36 GB of memory shared between the main model, the sandbox and the stores; that is why the model has a single slot.</li>
     <li>If Tor is down, the agent cannot reach the web at all. This is on purpose.</li>
-    <li>Sandbox Tor is controlled by <code>GHOST_TOR</code>; provisioning (apt, pip, browser download) happens before the rules go in.</li>
+    <li>Sandbox Tor has no off switch: its firewall rules live in the container's own <code>GHOST_TOR</code> chain, which code in the sandbox cannot flush. Provisioning (apt, pip, browser download) happens before the rules go in.</li>
     <li>The handheld depends on eva; it does no model work itself.</li>
   </ul>
 

@@ -89,7 +89,7 @@
   <h2>Triggers</h2>
   <ul>
     <li><strong>On demand</strong> — <a href="projects_tool.html"><code>manage_projects</code></a> <code>action=research</code> (a single <code>topic</code>, or omit it to auto-derive several from the goal) and <code>action=research_list</code>.</li>
-    <li><strong>Automatic during auto-advance</strong> — a research-classified task in <a href="project_advancer.html">advance_once</a> that ran a real <code>web_search</code> and got usable output calls <code>persist_research_from_output</code> on that output (no second search), so background ticks leave durable findings, not just a transient <code>tool_call</code> artifact. The synthesised summary becomes the task's <code>result_summary</code>; the brief path is added to the <code>autoadvance_step</code> event and the result summary.</li>
+    <li><strong>Automatic during auto-advance</strong> — (since &sect;4UL a research task normally runs as a full task turn, which writes its own notes; this path is what the one-tool fallback takes) a research-classified task in <a href="project_advancer.html">advance_once</a> that ran a real <code>web_search</code> and got usable output calls <code>persist_research_from_output</code> on that output (no second search), so background ticks leave durable findings, not just a transient <code>tool_call</code> artifact. The synthesised summary becomes the task's <code>result_summary</code>; the brief path is added to the <code>autoadvance_step</code> event and the result summary.</li>
   </ul>
 
   <h2>Awareness</h2>
@@ -115,6 +115,7 @@
   <code>tests/test_research_reuse.py</code>.</p>
 
   <h2>Research reaches the build (2026-06-22)</h2>
+  <p class="note"><em>History.</em> The spec coding executor this section feeds was removed in &sect;4UY C18 (2026-11-18): a coding task now runs as a full task turn (<a href="project_turns.html">project_turns</a>), which sees the RESEARCH NOTES in its project briefing and reads briefs with <code>file_system</code>. <code>_gather_research_briefs</code> is still defined but no production path calls it.</p>
   <p>Awareness alone wasn't enough — the <a href="../coding/coding_executor.html">coding
   executor</a> never saw the research at all: <code>_gather_project_files</code>
   skipped the whole <code>research/</code> tree, so build tasks rebuilt without

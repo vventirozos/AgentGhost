@@ -78,7 +78,7 @@
   <div class="scroll"><table>
     <thead><tr><th>Flag</th><th>Carries</th></tr></thead>
     <tbody>
-      <tr><td><code>--worker-nodes url|model</code></td><td>Conversation compaction/summarization (inline — the most painful blocking call on a 240k-context agent), the mid-turn "shield" summarizer, <em>(follow-up query expansion — removed 2026-10-11, §4NQ)</em>, smart-memory consolidation, the constraint-gate screen, the autoadvance task classifier.</td></tr>
+      <tr><td><code>--worker-nodes url|model</code></td><td>Conversation compaction/summarization (inline — the most painful blocking call on a large-context agent; production runs <code>--max-context 500000</code>), the mid-turn "shield" summarizer, <em>(follow-up query expansion — removed 2026-10-11, §4NQ)</em>, smart-memory consolidation and memory extraction, the knowledge-graph merges and file-manifest backfill at idle, the progress summary, the constraint-gate screen, the project classifier (<code>project-classify</code>), the anonymous search-query rewrite (<code>stylometry.neutralize_query</code>, off main only since §4SC-b) and the research page summaries. In production the worker pool is one Nova server (<code>--worker-nodes</code>, label <code>Nova</code>).</td></tr>
       <tr><td><code>--critic-nodes url|model</code></td><td>The self-evaluation verifier; the post-response gate becomes non-blocking. <em>In production (2026-10-26) this is the same Nova server as the worker pool (no separate critic server since 2026-10-25), and with the LLM judge off since &sect;4OW (2026-10-14) it carried the visual pixel check until 2026-11-07 (<code>GHOST_VISUAL_CHECK_POOL</code> is now unset), so it has no regular work.</em> <em>Caveat: verdicts label turns, so a weak judge degrades that signal — enable, then watch CONFIRMED/REFUTED rates. (Verdicts also fed the calibration corpus until its removal in &sect;4PJ, 2026-10-16, and lesson scrubbing until the lesson store went in &sect;4TD.)</em></td></tr>
       <tr><td><code>--coding-nodes</code> · <code>--visual-nodes</code> · <code>--image-gen-nodes</code></td><td>Code generation, vision, image generation. (The self-play coding practice that once used the coding pool is gone, and so is its switch <code>GHOST_CODING_PRACTICE</code>.)</td></tr>
     </tbody>
@@ -95,7 +95,7 @@
   decision:</p>
   <ul>
     <li><strong>Screen</strong> on the worker pool. The common case — "no
-    violation" — is answered off-main and costs the 35B <em>nothing</em>.</li>
+    violation" — is answered off-main and costs the main model <em>nothing</em>.</li>
     <li>A <strong>"violates" verdict is not trusted on its own</strong>: it is
     re-run and CONFIRMED on the main model before it blocks anything, and the
     main model's constraint/evidence text is what the agent sees. The expensive

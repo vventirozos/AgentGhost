@@ -88,7 +88,7 @@
   <div class="scroll"><table>
     <thead><tr><th>Method</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>add_triplets(triplets) -&gt; int</code></td><td>Bulk insert / reinforce. Functional predicates (see below) auto-expire prior values — each expiry logged via <code>logger.warning</code>. Multi-valued predicates like <code>USES_LIBRARY</code> / <code>USES_TECHNIQUE</code> — the cross-project map (see <a href="../projects/cross_project_map.html">Cross-project map</a>) — plus <code>OWNS</code> / <code>IS</code> / the <code>HAS_*</code> family accumulate instead.</td></tr>
+      <tr><td><code>add_triplets(triplets, as_of=None, raw=False, source=None, supersede=True) -&gt; int</code></td><td>Bulk insert / reinforce. Refused (returns 0, WARNING) while another process holds the memory directory's writer lock (§4WM). With <code>supersede=False</code> (the background extractor, §4WM) a single-valued edge already held to another object is skipped, never expired. Otherwise functional predicates (see below) auto-expire prior values — each expiry logged via <code>logger.warning</code>. Multi-valued predicates like <code>USES_LIBRARY</code> / <code>USES_TECHNIQUE</code> — the cross-project map (see <a href="../projects/cross_project_map.html">Cross-project map</a>) — plus <code>OWNS</code> / <code>IS</code> / the <code>HAS_*</code> family accumulate instead.</td></tr>
       <tr><td><code>delete_by_target(target) -&gt; int</code></td><td><strong>Word-boundary-confirmed deletion (2026-07-22)</strong>, not a raw substring wipe. <code>LIKE %target%</code> is only a cheap prefilter; each candidate is then confirmed by <code>_entity_matches</code> (whole-token, optional plural), so <code>forget("tin")</code> no longer hard-deletes <code>testing</code> / <code>printing</code> — it went from 83 unrelated rows to just the real entity. A forget matching ≥ <code>_FORGET_SOFT_EXPIRE_MIN_ROWS</code> (50) live rows is downgraded to a recoverable temporal EXPIRY (disappears from every read path like a delete, but recoverable via <code>get_expired_triplets</code>) rather than an unbounded hard delete. Covered by <code>tests/test_graph_dataloss_fixes.py</code>.</td></tr>
       <tr><td><code>get_connected_entities(target, limit=8)</code></td><td><em>(Superseded: aliases only (<code>_ALIAS_PREDICATE_RE</code>), exact node — see <a href="#writes-review">below</a>.)</em> Distinct entity names 1 hop from <code>target</code>, fed back into <code>delete_by_target</code> by <a href="memory_tools.html"><code>forget</code></a> to expand a wipe to alias tombstones (<code>mortimer → iguana</code>). As the amplifier of any forget it is now bounded on three axes (2026-07-22): the anchor must match a WHOLE token of the node (not a substring), only CURRENT edges (<code>valid_until IS NULL</code>) are followed, and hub neighbours are skipped by an expanded stoplist (real hubs are operational nouns — <code>assistant</code>, <code>project</code>, <code>system</code>, <code>done</code> — not just pronouns) OR by measured degree &gt; <code>_EXPANSION_MAX_DEGREE</code> (8).</td></tr>
       <tr><td><code>wipe_all()</code></td><td>Truncate.</td></tr>
@@ -152,7 +152,7 @@
   <p><code>prune_stale_edges</code> skips edges about the owner (subject or object <code>user</code>) and family, ownership, residence,
   name and work relations — stated once and never reinforced, they were due to be deleted after 45 days. <code>delete_edge</code>
   removes one archived edge (used when a profile field is deleted). <code>get_connected_entities</code> follows only identity
-  edges (<code>_IDENTITY_PREDICATE_RE</code>; aliases both ways, a class link thing → class only), anchored on the exact node.</p>
+  edges (<code>_IDENTITY_PREDICATE_RE</code>, now <code>_ALIAS_PREDICATE_RE</code>; aliases both ways, a class link thing → class only), anchored on the exact node.</p>
   <h2 id="rereview">Re-review <span class="tag">2026-10-03 re-review</span></h2>
   <p>Decay keeps a durable relation (whole predicate tokens: family, birth, ownership, residence, home, address, pets; plus
   <code>HAS_NAME</code>/<code>NAMED</code>/<code>WORKS_AT</code>/<code>WORKS_FOR</code>) whoever its subject, and any <code>user HAS_*</code> field;
@@ -216,7 +216,7 @@
 <h2 id="4mn">§4MN (2026-10-08): archived edges keep their validity window</h2>
 <p><code>_archive_rows</code> records <code>valid_from</code> and <code>valid_until</code>. Without them, a restored expired edge came back as current.</p>
 <h2 id="4om">§4OM (2026-10-13): what still writes the graph</h2>
-<p>Free-form writes are off (<code>GHOST_GRAPH_FREEFORM=0</code>, operator decision "A"). These are triplets a model extracts from a turn (the smart-memory task) or from a fact given to <code>remember</code>, on both its paths. Owner corrections ("we sold the BMW") still remove edges. Three writers remain:</p>
+<p>Free-form writes are off (<code>GHOST_GRAPH_FREEFORM=0</code>, operator decision "A"). These are triplets a model extracts from a turn (the smart-memory task) or from a fact given to <code>remember</code>, on both its paths. Owner corrections ("we sold the BMW") still removed edges then; since §4WM (2026-12-06) the extractor removes nothing (<code>_apply_owner_corrections</code> was deleted), and only the owner's <code>update_profile</code> or <code>forget</code> removes an owner fact. Three writers remain:</p>
 <ul>
   <li>the mirrors of the owner's profile facts (<code>sync_owner_mirrors</code>);</li>
   <li>project nodes (<code>tools/projects.py</code>);</li>
@@ -249,6 +249,17 @@
   <li><strong>Vector refresh.</strong> Re-adding the same text clears its <code>superseded</code> mark when the new write is newer or untimed, and never moves the timestamp back.</li>
 </ul>
 <p>Pins: <code>tests/test_4wn_consolidation.py</code>.</p>
+
+<h2 id="4wm">§4WM (2026-12-06): the graph keeps what the owner told it</h2>
+<ul>
+  <li><strong>One writer per directory.</strong> <code>add_triplets</code> refuses (returns 0, logs a WARNING) while another process holds the memory directory's writer lock; only the vector store was locked before.</li>
+  <li><strong>The extractor only adds.</strong> Its triplets go in with <code>supersede=False</code> (a held single-valued edge such as <code>LIVES_IN</code> is never expired) and its mirror sync is additive (<code>sync_owner_field(..., additive=True)</code> deletes nothing). Triplets holding a hidden profile value (the street) are dropped. Free-form triplets are still off (§4OM), so in practice the extractor's graph writes are the profile mirrors.</li>
+  <li><strong>Mirror = union.</strong> Two fields with one mirror name (<code>pet.name</code> / <code>root.pet_name</code>) each deleted the other's edge on every sync; a mirror now carries the visible values of every field with that name.</li>
+  <li><strong>The idle prune keeps the mirror predicates of fields the profile holds</strong> (<code>prune_stale_edges(keep_predicates=…)</code>): such edges with a noise word were pruned at 45 days and rewritten by the next resync.</li>
+  <li><strong>Owner-fact word rule.</strong> <code>owner_facts_matching</code> matches a query word to a predicate token by an inflection or a shared 5-letter prefix (<code>_word_names_predicate_token</code>, §4WM r1). §4WN tried to replace it and rolled back; §4WP measured it and kept it (about one stray line in ten recalls; a strict rule loses real owner answers). See <a href="memory_tools.html">memory tools</a> and <code>scripts/recall_scorecard.py</code>.</li>
+  <li><strong><code>owner_edges_naming</code></strong> is kept but has no caller since the extractor's correction path was removed.</li>
+</ul>
+<p>Pins: <code>tests/test_4wm_stores.py</code>, <code>tests/test_4wm_extraction.py</code>, <code>tests/test_4wp_recall_scorecard.py</code>.</p>
 
 </body>
 </html>

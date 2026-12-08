@@ -404,12 +404,14 @@
         &#9492; RAN 0.5h ago and produced nothing &mdash; this loop records an
           OUTCOME, and declining is a healthy outcome-free run.</code></pre>
 
-  <p><code>negative_controls</code> was reclassified
+  <p><em>(History: the negative-controls job and its liveness probe were removed with the other
+  idle learning loops on 2026-10-11, &sect;4NM; neither is in <code>PHASE_EXPECTATION</code> or
+  <code>core/liveness.py</code> today.)</em> <code>negative_controls</code> was reclassified
   <code>EXPECT_PERIODIC &rarr; EXPECT_ON_OUTPUT</code> in the same change: it
   runs on a <strong>seven-day</strong> interval judged against a 24&nbsp;h alarm
   window, so a healthy weekly loop alarmed six days in seven. Its real liveness
-  signal is its own state file, which
-  <code>core/liveness.py::_negative_controls_probe</code> already reads.</p>
+  signal was its own state file, which
+  <code>core/liveness.py::_negative_controls_probe</code> read at the time.</p>
 
   <h2 id="4kw-review4">Internal turns are their own population; a job wake reports <span class="tag">2026-10-02 &sect;4KW</span></h2>
   <ul>
@@ -433,7 +435,7 @@
   build is done" is an ask).</li>
   <li>Scheduled-task pages: see <a href="tasks.html#4ld">tasks §4LD</a>. The Slack bot warns at start when
   <code>GHOST_NOTIFY_SLACK_CHANNEL</code> names a channel (results carry the owner's context).</li>
-  <li><strong>Sub-agents</strong> running at once are capped across calls (<code>MAX_RUNNING_DELEGATES</code> = 8).</li>
+  <li><strong>Sub-agents</strong> running at once were capped across calls (<code>MAX_RUNNING_DELEGATES</code> = 8; removed with the sub-agents on 2026-10-30, &sect;4SI).</li>
   <li><strong>Stopping:</strong> uvicorn now waits at most <code>_HTTP_SHUTDOWN_GRACE_S</code> (6 s) for open requests and
   the watchdog <code>_BIO_SHUTDOWN_GRACE_S</code> (5 s), so the app's shutdown — drains, the abort record of an interrupted
   turn, <code>sched.shutdown</code> — runs inside launchd's 20 s kill (45 of 49 stops died before it).</li>

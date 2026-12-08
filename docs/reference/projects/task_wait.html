@@ -73,7 +73,7 @@
     <tr><td><code>wait_on</code></td><td><code>owner</code></td><td>something only the owner has (a file, a login, an answer); nothing runs it until they give it (&sect;4UK: never an approval)</td></tr>
     <tr><td></td><td><code>owner_turn</code></td><td>a <strong>hold</strong>: never run unattended; the owner's own run takes it back and runs it</td></tr>
     <tr><td></td><td><code>dependency</code></td><td>another task (a failed child, an open <code>depends_on</code>)</td></tr>
-    <tr><td><code>wait_code</code></td><td><code>human_gate</code>, <code>review</code>, <code>rollup_&lt;gate&gt;</code>, a hold kind (<code>unverified_build</code>, <code>model_experiment</code>, <code>gate_form</code>, <code>refused_&lt;gate&gt;</code>, <code>held</code>&hellip;), <code>child_failed</code> (the failure cascade's block, the only one lifted automatically), <code>blocked</code> (any other block), <code>asked</code>, <code>paused</code></td><td>what kind of wait</td></tr>
+    <tr><td><code>wait_code</code></td><td><code>human_gate</code> (only on old rows: nothing parks on a gate since &sect;4UK), <code>review</code>, <code>rollup_&lt;gate&gt;</code>, a hold kind (<code>unverified_build</code>, <code>model_experiment</code>, <code>gate_form</code> (not written since &sect;4UK), <code>refused_&lt;gate&gt;</code>, <code>held</code>&hellip;), <code>child_failed</code> (the failure cascade's block, the only one lifted automatically), <code>blocked</code> (any other block), <code>asked</code>, <code>paused</code></td><td>what kind of wait</td></tr>
     <tr><td><code>wait_why</code></td><td>text, &le; 300 chars</td><td>the short reason the owner reads</td></tr>
   </table></div>
 
@@ -113,7 +113,7 @@
   <h2 id="where">Where it is read and written</h2>
   <ul>
     <li><a href="project_store.html#4su-p3">memory.projects</a>: the columns, the migration, and the clear and default rules in <code>add_task</code> / <code>update_task</code>.</li>
-    <li><a href="planning.html#4su-p3">planning</a>: <code>TaskNode.wait_*</code>, <code>set_wait</code>, <code>update_status(wait=)</code>, <code>settle_waits</code>, the human-gate park, the roll-up refusal (<code>rollup_&lt;gate&gt;</code>) and the failure cascade (<code>dependency</code>/<code>child_failed</code>).</li>
+    <li><a href="planning.html#4su-p3">planning</a>: <code>TaskNode.wait_*</code>, <code>set_wait</code>, <code>update_status(wait=)</code>, <code>settle_waits</code>, the human-gate park (until &sect;4UK), the roll-up refusal (<code>rollup_&lt;gate&gt;</code>) and the failure cascade (<code>dependency</code>/<code>child_failed</code>).</li>
     <li><a href="project_advancer.html#4su-p3">project_advancer</a>: every park or hold names its wait. The owner's take-back and the held pick read <code>wait_on == "owner_turn"</code>.</li>
     <li><a href="projects_tool.html#4su-p3">tools.projects</a>: <code>not_closed[].waiting</code>, <code>task_list</code> state and filter, and the autoadvance gates/holds split.</li>
     <li><a href="projects_routes.html#4su-p3">api.projects_routes</a>: the owner's click over a constraint hold reads <code>wait_code == "rollup_constraints"</code> and the reason from <code>wait_why</code>.</li>

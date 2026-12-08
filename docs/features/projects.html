@@ -140,9 +140,9 @@
   <h2 id="limits">Limits and switches</h2>
   <ul>
     <li>Autopilot is off for every project until you turn it on for that project. It advances only one project per idle tick, and never closes a task that needs you.</li>
-    <li>The idle autopilot loop needs the agent to run with <code>--autoadvance-idle</code>.</li>
+    <li>The idle autopilot loop needs the agent to run with <code>--autoadvance-idle</code> (set in production).</li>
     <li>Watches poll no faster than every 60 seconds. Scheduled-task times are UTC.</li>
-    <li>Background jobs live in memory: they end if the agent restarts. Finished results are kept for a while so a later turn can collect them.</li>
+    <li>Background jobs run in the sandbox and are recorded on the host, so they outlive an agent restart (not a restart of the sandbox container). Each job is stopped after 45 minutes whether it finished or not (<code>GHOST_SANDBOX_JOB_TTL_S</code>), and at most 3 run at once (<code>GHOST_SANDBOX_JOB_MAX</code>). Finished results are kept for a while so a later turn can collect them.</li>
     <li>"Archive" keeps a project and its files; "delete" removes it.</li>
     <li>A task's checks are mechanical. A DONE task proves a real file exists and passed its check, not that the work is perfect.</li>
   </ul>

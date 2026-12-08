@@ -173,7 +173,7 @@ docker info --format '{{.ServerVersion}}'</pre>
   <p><code>ghost_llm_calls</code> tells you how many model calls the turn took. A simple question that made eight calls is doing more work than you asked for.</p>
 
   <h3>One turn takes forever</h3>
-  <p>Watch the log panel in the web UI. A turn can use up to 40 passes through the tool loop, and something like deep research legitimately takes minutes because every page is fetched over Tor. If it's stuck on the same tool repeatedly with the same result, that's a loop and Ghost's own guards should break it after three identical attempts.</p>
+  <p>Watch the log panel in the web UI. A request with a time limit has no fixed count of passes through the tool loop — the clock is the bound (<code>GHOST_MAX_REQUEST_S</code>, 3600&nbsp;s in production; a request that is making progress can be extended, and production sets no ceiling on that, §4SD); one without a clock stops at 40 passes. Something like deep research legitimately takes minutes because every page is fetched over Tor. If it's stuck on the same tool repeatedly with the same result, that's a loop and Ghost's own guards should break it after three identical attempts.</p>
 
   <h3>A configured node stopped being used</h3>
   <p>Look at <code>node_health</code> on the health endpoint. A node that keeps failing gets its circuit breaker opened and is taken out of rotation. The most common cause is an address that moved — point node flags at tailnet addresses or stable hostnames, not DHCP-assigned LAN IPs.</p>
@@ -181,14 +181,14 @@ docker info --format '{{.ServerVersion}}'</pre>
   <h2>The answers are wrong</h2>
 
   <h3>It claims it did something it didn't</h3>
-  <p>The self-check catches only part of this, mechanically: a file the reply says it wrote that is not on disk, a page it built that throws on load, a reply that narrates instead of answering, a picture that does not show what the reply says. When the file, page or reply check fails within about 15 seconds, the reply gets one repair round before it is sent; otherwise the failure is recorded with the turn, and you are generally not shown a correction. Other false claims are not checked: the LLM judge that read answers against the evidence is off since §4OW (2026-10-14). Correct it, or give it a 👎.</p>
+  <p>The self-check catches only part of this, mechanically: a file the reply says it wrote that is not on disk, a page it built that throws on load, a reply that narrates instead of answering, a picture that does not show what the reply says. When the file, page or reply check fails within about 15 seconds (<code>GHOST_MECHANICAL_REPAIR_BUDGET</code>), the reply gets one repair round before it is sent; otherwise the failure is recorded with the turn, and you are generally not shown a correction. Other false claims are not checked: the LLM judge that read answers against the evidence is off since §4OW (2026-10-14). Correct it, or give it a 👎.</p>
   <p>If the mechanical checks seem not to run at all, confirm they are on: <code>--no-verifier</code> disables them.</p>
 
   <h3>It answers a different question than the one asked</h3>
   <p>Tell it. A correction marks the previous turn as failed, and that label is kept with the turn. A correction needs a recognisable correction phrase and real overlap with your previous message, so "no, I asked for the file paths, not the counts" registers where a fresh unrelated question doesn't. The label does not change later answers by itself (the loop that replayed failed turns and proposed a rule was removed on 2026-11-05). If the same mistake keeps coming back, state a rule: <em>"learn this rule: …"</em> puts your sentence into every prompt of yours (<a href="../reference/memory/owner_rules.html">Owner rules</a>).</p>
 
   <h3>It got worse after learning something</h3>
-  <p>Only rules you stated change its behaviour now. Say <em>"show my rules"</em>, then <em>"forget rule N"</em> and <em>"confirm forget rule N"</em> for the one that hurts. <a href="../reference/memory/owner_rules.html">Owner rules →</a></p>
+  <p>Only rules you stated change its behaviour now. Say <em>"show my rules"</em>, then <em>"forget rule N"</em> for the one that hurts — it is removed at once. <a href="../reference/memory/owner_rules.html">Owner rules →</a></p>
 
   <h3>"Your rules file … so I left it exactly as it is"</h3>
   <p>The rules file, <code>$GHOST_HOME/system/owner_rules.json</code>, is damaged or cannot be read. Ghost does not rename, replace or rewrite it. Until it reads again, no rule is in your prompts and every rule command answers with this line, which names what is wrong (for example "is not readable JSON", "holds two rules numbered 3", or "holds more than 10 rules" after an edit by hand). A directory in the file's place counts as damage too ("cannot be read (IsADirectoryError)"). So does a key written twice in the file ("is not readable JSON"), and a row with a blank rule text or a rule number above 999,999 ("holds a row that is not a rule"). The health check's <em>Learning</em> line says <code>owner rules file DAMAGED (…)</code>. Repair the file, or remove it to start with no rules. <a href="../reference/memory/owner_rules.html#damaged">A damaged rules file →</a></p>
@@ -197,7 +197,7 @@ docker info --format '{{.ServerVersion}}'</pre>
   <p>The rules file reads fine, but Ghost could not save a change to it. The line names the error, for example <code>PermissionError</code> (the <code>system</code> folder is read-only) or <code>OSError</code> (the disk is full). The rules you had are intact and nothing was added or removed. Fix the folder or free space, then send the command again. <a href="../reference/memory/owner_rules.html#write-failure">When the file cannot be written →</a></p>
 
   <h3>"delete rule 3" or "add rule: …" did nothing</h3>
-  <p>Those are not commands. Only the exact messages change a rule: <em>"learn this rule: …"</em>, <em>"forget rule N"</em> then <em>"confirm forget rule N"</em>, and <em>"forget all my rules"</em> then <em>"confirm forget all my rules"</em>. A short message about your rules that is none of these ("delete rule 3", "add rule: …", "new rule: …", "erase rule 2", "reset my rules") goes to the model, which is told that nothing was changed and which message to send. To change a rule, say <em>"show my rules"</em> to see its number, send the new one with <em>"learn this rule: …"</em> on one line, then <em>"forget rule N"</em> and <em>"confirm forget rule N"</em> for the old one (with ten rules, forget first). A message in Greek, or one longer than 20 words, reaches the model without that note, unless it starts with "learn this rule". The rules block itself always ends with a line saying the model cannot change a rule and must name the messages to send, which makes a reply with the commands likely for a long "edit this rule, …", though a prompt line cannot guarantee it. The old commands of the replay loop ("learn rule N", "dismiss rule N", "show me all proposed rules") are in the same group: they do nothing. <a href="../reference/memory/owner_rules.html#commands">The commands →</a></p>
+  <p>Those are not commands. Only the exact messages change a rule: <em>"learn this rule: …"</em>, <em>"forget rule N"</em> and <em>"forget all my rules"</em> (each removes at once; the older <em>"confirm forget …"</em> forms still work and do the same). A short message about your rules that is none of these ("delete rule 3", "add rule: …", "new rule: …", "erase rule 2", "reset my rules") goes to the model, which is told that nothing was changed and which message to send. To change a rule, say <em>"show my rules"</em> to see its number, send the new one with <em>"learn this rule: …"</em> on one line, then <em>"forget rule N"</em> for the old one (with ten rules, forget first). A message in Greek, or one longer than 20 words, reaches the model without that note, unless it starts with "learn this rule". The rules block itself always ends with a line saying the model cannot change a rule and must name the messages to send, which makes a reply with the commands likely for a long "edit this rule, …", though a prompt line cannot guarantee it. The old commands of the replay loop ("learn rule N", "dismiss rule N", "show me all proposed rules") are in the same group: they do nothing. <a href="../reference/memory/owner_rules.html#commands">The commands →</a></p>
 
   <h3>"show all rules" did not list my rules</h3>
   <p>The list command needs "my": <em>"show my rules"</em> (also "list my rules", "show all my rules"). "show all rules" and "list all rules" stopped being commands on 2026-11-05 (review r3), because that is also what one says about a firewall or a linter. They go to the model, which is told to answer with the message to send.</p>
@@ -206,10 +206,10 @@ docker info --format '{{.ServerVersion}}'</pre>
   <p>A dictated rule needs a colon after "this rule" (not a comma, a full stop or a dash), has to be one line, the message may not open with a quote mark, and the rule may not hold a question mark anywhere (or end with ";"). A rule that quotes a question, such as "when I ask 'what's new?' give five headlines", is not taken: write it without the question mark. Otherwise the message goes to the model, which is told that nothing was stored. Send the rule alone: <em>"learn this rule: answer in English"</em>. <a href="../reference/memory/owner_rules.html#dictating">The four conditions →</a></p>
 
   <h3>A rule holds more than I meant</h3>
-  <p>One line that states a rule and also asks for something else ("learn this rule: answer in English, and now tell me the weather") is stored whole, and the second request is not answered. The reply quotes what was stored. Say <em>"forget rule N"</em>, then <em>"confirm forget rule N"</em>, and dictate the rule alone.</p>
+  <p>One line that states a rule and also asks for something else ("learn this rule: answer in English, and now tell me the weather") is stored whole, and the second request is not answered. The reply quotes what was stored. Say <em>"forget rule N"</em> and dictate the rule alone.</p>
 
   <h3>I said "yes" and the rule is still there</h3>
-  <p>A forget is confirmed only by the exact message Ghost asks for: <em>"confirm forget rule N"</em> (or <em>"confirm forget all my rules"</em>), within 15 minutes. A bare "yes" or "ok" removes nothing, because it may be answering something else; while the preview is still waiting, the model is told that nothing was removed and to answer with the message to send. <a href="../reference/memory/owner_rules.html#bare-yes">A bare "yes" confirms nothing →</a></p>
+  <p>Nothing asks for a yes any more (§4UK, 2026-11-12): <em>"forget rule N"</em> and <em>"forget all my rules"</em> remove at once, so a bare "yes" or "ok" is just a message to the model and removes nothing. Send the forget message itself. <a href="../reference/memory/owner_rules.html">Owner rules →</a></p>
 
   <h2>Reading the log</h2>
 
@@ -272,7 +272,7 @@ docker info --format '{{.ServerVersion}}'</pre>
 
   <h3>The icons worth recognising</h3>
 
-  <p>There are 94 of them, all deliberately distinct. These carry most of the signal:</p>
+  <p>There are over a hundred of them (109 on 2026-12-08), all deliberately distinct. These carry most of the signal:</p>
 
   <div class="scroll">
   <table>
@@ -378,7 +378,7 @@ grep "\[SYSTEM\]" "$GHOST_HOME/system/ghost-agent.log" | tail -40</pre>
   </div>
 
   <footer>
-    <p>Written against the code as of 2026-08-04. If a symptom here doesn't match what you're seeing, the <a href="../reference/reliability/logging.html">logging reference</a> explains how to read the stream in detail.</p>
+    <p>Written against the code as of 2026-08-04; checked again 2026-12-08. If a symptom here doesn't match what you're seeing, the <a href="../reference/reliability/logging.html">logging reference</a> explains how to read the stream in detail.</p>
   </footer>
 </main>
 </body>

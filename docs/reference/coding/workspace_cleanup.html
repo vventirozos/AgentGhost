@@ -63,7 +63,7 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>core / workspace_cleanup.py</h1>
-  <p class="subtitle">Mark-and-sweep of a finished project's scratch space. When a project completes, registered deliverables are kept and everything else under its workspace is deleted.</p>
+  <p class="subtitle">Mark-and-sweep of a finished project's scratch space. When a project's planned work finishes (or the owner closes it DONE), registered deliverables and the system's own files are kept and everything else under its workspace is moved to the host project trash (kept 30 days, &sect;4SU) &mdash; see the dated sections below.</p>
 
   <h2>Why</h2>
   <p>While a project is in flight the agent litters its workspace
@@ -127,6 +127,7 @@
   hook to <code>sweep_project_workspace</code> when it constructs the store.
   Because every completion path ends at <code>store.update_task</code> →
   rollup, one store-level hook covers them all.</p>
+  <p><strong>Since &sect;4UM (living projects, 2026-11-13)</strong> the roll-up never sets DONE: only the owner closes a project. When every task is DONE, <code>_maybe_rollup_project_status</code> calls <code>_planned_work_finished</code>, which keeps the project ACTIVE ("ready"), marks <code>metadata.planned_done_at</code> and fires the same hook once per finish (open work clears the mark, so the next finish fires it again). An owner's <code>update_project(status="DONE")</code> still fires it on the transition. FAILED / NEEDS_USER fire nothing. The keep-set also holds the files of the owner's recorded changes (<code>store.change_files</code>, &sect;4UM).</p>
 
   <h2>Partial keep-set recovery (2026-07-02)</h2>
   <p>Observed live (the chess-game build): the agent built four files but

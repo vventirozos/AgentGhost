@@ -8,6 +8,13 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+
+## 2026-12-08 — Documentation brought up to date
+
+- Every documentation page (138 pages and the README) was checked against the code and the settings the agent actually runs with, and 104 pages were corrected: names that had been renamed, parts described as running that were removed or are switched off (the idle learning loops, the self-play, the Mirror, sub-agents, confirmation steps), old model and context figures, and recent behaviour the pages had not caught up with.
+- The pages the agent reads about itself (its manual) now describe it as it is: only the owner's facts are added to each request, the answer checks are mechanical with one short repair round, the main model is Qwen4 with a 524k window, and forgetting a rule happens at once.
+- Section §4WV.
+
 ## 2026-12-08 — The agent can read its own manual, code and changes
 - New `introspect` actions, for the owner in a private conversation only: `manual` (what the agent can do and what it is made of, built from its docs and code), `code` (search its own source, or read a file of it) and `changes` (this changelog, plus which files each deploy changed).
 - At every start the agent records a fingerprint of its code. When the code is different from the last start, that counts as a new deploy, and the files it changed are noted.

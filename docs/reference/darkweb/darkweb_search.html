@@ -62,13 +62,13 @@
 
   <h2>Onion-engine registry (<code>_ONION_ENGINES</code>)</h2>
   <p>
-    Onion search-engine endpoints rotate and die far more often than clearnet ones, so the set is <strong>config-driven</strong> and intentionally <strong>wide</strong> — breadth plus circuit rotation wins, the same philosophy as <code>search.py</code>'s <code>_TOR_BACKENDS</code>. The built-in default is:
+    Onion search-engine endpoints rotate and die far more often than clearnet ones, so the set is <strong>config-driven</strong> and intentionally <strong>wide</strong> — breadth plus circuit rotation wins, the same philosophy as <code>search.py</code>'s engine race (its <code>ENGINE_TABLE</code> since &sect;4VA). The built-in default is:
   </p>
   <ul>
     <li><code>ahmia</code> — the clearnet mirror <code>ahmia.fi</code> (still fetched over Tor); indexes onion services and filters known-abuse material at the index level.</li>
     <li><code>ahmia-onion</code> — Ahmia's own <code>.onion</code> endpoint. Listed alongside the clearnet mirror on purpose: the two have <em>independent</em> reachability, so one is often up when the other is blocked. They serve the <em>same</em> search index, though, so both carry <code>index:&nbsp;"ahmia"</code> — reaching Ahmia over two transports must not be mistaken for independent corroboration (see ranking below).</li>
-    <li><code>torch</code> — a broad unfiltered onion index, for reach. Re-pointed 2026-07-29 (see below); the fastest engine in the set at 1.6–6.6&nbsp;s.</li>
-    <li><code>torgle</code> — added 2026-07-29 as a third <em>independent</em> index. Slower (9–25&nbsp;s) and smaller, but its value is not its size: with only Ahmia and Torch alive, one engine having a bad day left corroboration ranking with nothing to corroborate against.</li>
+    <li><code>torch</code> — a broad unfiltered onion index, for reach. Re-pointed 2026-07-29 (see below); the fastest engine in the set at 1.6–6.6&nbsp;s. Since &sect;4LH it is a <em>fallback</em> engine, asked only when the others return too few onions (<a href="#4lh">below</a>).</li>
+    <li><code>torgle</code> — added 2026-07-29 as a third <em>independent</em> index. Slower (9–25&nbsp;s) and smaller, but its value is not its size: with only Ahmia and Torch alive, one engine having a bad day left corroboration ranking with nothing to corroborate against. Known 2026-11-20 (&sect;4VB live run): torgle redirected every search away from itself (an external change, not fixed here; the redirect is refused, <a href="#4pd-review">below</a>).</li>
   </ul>
   <p>
     <strong>On dead endpoints:</strong> <code>haystak</code> was in the initial default set but was dropped after live functional testing — its v3 endpoint failed on <strong>every</strong> attempt across many rotated Tor circuits (SOCKS5 connect / timeout), i.e. the hidden service is down rather than exit-node blocked, and its retry could burn a full <code>_ONION_TIMEOUT</code> and inflate the tail latency of the whole (concurrent) call. It — or any replacement onion engine — can be re-added via <code>GHOST_ONION_ENGINES</code> once a live endpoint is known. This is the expected maintenance mode for onion engines, which rotate and die far more often than clearnet ones.

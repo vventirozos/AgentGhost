@@ -165,6 +165,15 @@
     <li><strong>Pins.</strong> <code>tests/test_face_only_edit.py</code>; battery <code>scripts/mutate_4vq.py</code>.</li>
   </ul>
 
+  <h2 id="4vs-budget">A request's render budget <span class="tag">2026-11-30 &sect;4VS-1</span></h2>
+  <p>The tool result's old "re-attempt at most once" was prose, and the model edited one picture three times and asked for a fourth (22 minutes of the node's one GPU). <code>core/render_budget.py</code>, wired in the turn loop, now counts renders from the image tool's own results in this request:</p>
+  <ul>
+    <li><strong>One picture:</strong> at most <code>edit_tries()</code> renders that start from the same picture (<code>GHOST_IMAGE_EDIT_TRIES</code>, default 2: first try + one re-attempt). The picture a render started from is the first reference of the call's arguments (kept on the result as <code>ToolOutcome.call_args</code>); a render from a render's result is the same lineage; a face swap that rendered and could not be put back counts too.</li>
+    <li><strong>From nothing:</strong> at most <code>fresh_renders()</code> renders that start from no picture (<code>GHOST_IMAGE_FRESH_RENDERS</code>, default 3). <code>0</code> means no limit for either.</li>
+    <li>A call past either number is refused before dispatch (<code>reason_code="render_budget"</code>, no strike; log title <code>Render Budget</code>) and the model is told to show what exists. A new user message is a new budget; a message queued into a running request shares it.</li>
+    <li>Known limits: only the first reference names a render's lineage; three versions of one photo in one message give two lineages. Pins: <code>tests/test_4vs_log_review_fixes.py</code>.</li>
+  </ul>
+
   <h2 id="4pb-review">Fresh-eye review: generation, editing, multi-step edits <span class="tag">2026-10-14 &sect;4PB</span></h2>
   <p>Three independent read-only reviewers (tool, agent loop, node + client) plus a 14-day log corpus lens (44 image turns, 9 with a tool error). Scope, threat model and out-of-scope are in the journal entry. What changed:</p>
   <ul>

@@ -68,12 +68,12 @@
     <tbody>
       <tr><td>CLOSED</td><td>Healthy. Requests dispatched normally.</td><td>3 consecutive failures → OPEN.</td></tr>
       <tr><td>OPEN</td><td>Tripped. Node skipped on round-robin selection.</td><td>After 60 s cooldown → HALF.</td></tr>
-      <tr><td>HALF</td><td>Probing. Single request allowed.</td><td>Success → CLOSED. Failure → OPEN.</td></tr>
+      <tr><td>HALF</td><td>Probing. Not single-flight: every caller that arrives before the next recorded outcome is admitted (a fan-out sends the whole burst).</td><td>Success → CLOSED. Failure → OPEN.</td></tr>
     </tbody>
   </table></div>
 
   <h2>Pool selection</h2>
-  <p>Round-robin across each pool's nodes. <code>get_worker_node()</code>, <code>get_vision_node()</code>, <code>get_coding_node()</code>, <code>get_image_gen_node()</code> all skip nodes whose breaker is OPEN. If every node in a pool is OPEN, the call falls back to the foreground client (with the same circuit-breaker treatment).</p>
+  <p>Round-robin across each pool's nodes. <code>get_worker_node()</code>, <code>get_vision_node()</code>, <code>get_coding_node()</code>, <code>get_critic_node()</code>, <code>get_image_gen_node()</code> all skip nodes whose breaker is OPEN. If every node in a pool is OPEN, the selector still returns the pool's first node (the call goes out and fails, or heals the node); only callers that pass <code>require_healthy=True</code> get <code>None</code> and use their own fallback. With one node per pool (the shipping topology) the breaker therefore mostly records and logs rather than blocks.</p>
 
   <h2>Configuration</h2>
   <pre><code>NodeCircuitBreaker(failure_threshold=3, cooldown_seconds=60.0)</code></pre>

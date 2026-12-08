@@ -67,13 +67,18 @@
       <tr><td><code>execute</code></td><td><a href="../coding/execute.html">execute</a></td><td>Code execution: Python / Node / Bash; stateful Jupyter.</td></tr>
       <tr><td><code>browser</code></td><td><a href="../search/browser.html">browser</a></td><td>Headless browser: open pages, interact with UIs, screenshots.</td></tr>
       <tr><td><code>learn_skill</code> (removed)</td><td>&mdash;</td><td><em>Removed 2026-11-06 (§4TD) with the lesson store.</em> It stored a mistake-and-fix; lessons had been out of prompts since 2026-10-13 (§4ON) and the tool had 0 calls in 30 days. A stale call gets the unknown-tool reply and is never mapped onto a similar tool. <a href="../index.html">What it was</a>.</td></tr>
-      <tr><td><code>web_search</code></td><td><a href="../search/search.html">search</a></td><td>Anonymous DDG search via Tor.</td></tr>
+      <tr><td><code>web_search</code></td><td><a href="../search/search.html">search</a></td><td>Anonymous web search over Tor (keyless scrapers; reads the top pages).</td></tr>
       <tr><td><code>deep_research</code></td><td>search</td><td>Multi-source synthesis (falls back to web_search).</td></tr>
       <tr><td><code>fact_check</code></td><td><a href="../search/search.html#4tb">search</a></td><td>Claim verification using deep_research: a verdict followed by the sources it rested on; the whole call under one wall clock (&sect;4TB).</td></tr>
       <tr><td><code>darkweb_search</code></td><td><a href="../darkweb/darkweb_search.html">darkweb_search</a></td><td>Ranked list of .onion services from onion search engines (does not open them).</td></tr>
       <tr><td><code>darkweb_research</code></td><td><a href="../darkweb/darkweb_search.html">darkweb_search</a></td><td>Searches .onion services and fetches + synthesises the top results.</td></tr>
       <tr><td><code>update_profile</code></td><td>memory tools</td><td>Persistent user facts.</td></tr>
       <tr><td><code>manage_projects</code></td><td><a href="../projects/projects_tool.html">projects</a></td><td>Project lifecycle + tasks.</td></tr>
+      <tr><td><code>notify_operator</code></td><td>notify_tool</td><td>Queue a short notification for the owner (Slack DM, web console; phone push when configured), sent when the request ends; a later call replaces an earlier one.</td></tr>
+      <tr><td><code>probe_model</code></td><td><a href="../coding/probe_model.html">probe_model</a></td><td>Runs prompts on a language model for real and keeps the verbatim transcript (§4QA) — the instrument for any experiment whose data are model outputs.</td></tr>
+      <tr><td><code>lab</code></td><td><a href="../labs/labs_tool.html">labs</a></td><td>Disposable machines on the labs host (templates, create, exec, http, destroy). Dropped from the list when no labs host is configured.</td></tr>
+      <tr><td><code>portfolio</code></td><td><a href="../personal/portfolio.html">portfolio</a></td><td>The owner's holdings from their read-only IBKR service: summary, position, health, forecast.</td></tr>
+      <tr><td><code>checklist</code></td><td>checklist</td><td>A build plan of features, each with a check; only a passing check ticks an item.</td></tr>
       <tr><td><code>manage_tasks</code></td><td><a href="../projects/tasks.html">tasks</a></td><td>Cron / interval background jobs.</td></tr>
       <tr><td><code>run</code></td><td><a href="../coding/runs.html">runs</a></td><td>&sect;4SX D5: everything that keeps running: workspace/lab servers and jobs, kept apps (start/status/logs/stop/restart/collect/url). It replaced <code>manage_services</code> and <code>jobs</code> in the schema. Those names are still dispatched, as aliases mapped onto <code>run</code> (<code>runs.manage_services_alias</code> / <code>jobs_alias</code>), but no longer advertised. <code>delegate</code>, <code>delegate_to_swarm</code> and <code>dream_mode</code> were removed 2026-10-30 (&sect;4SI).</td></tr>
       <tr><td><code>list_lessons</code> (removed)</td><td>&mdash;</td><td><em>Removed 2026-11-06 (§4TD) with the lesson store.</em> It listed the lesson playbook. A stale call gets the unknown-tool reply. <a href="../index.html">What it was</a>.</td></tr>
@@ -274,14 +279,14 @@
   against 1.4% today. If the re-warm loop is removed, the model or context size changes, or that rate climbs past
   ~7.5%, re-read those two numbers — they are two queries, not a new bench. The decision rule to re-apply: keep iff
   measured expected gain &gt; measured expected cost AND the accuracy CI excludes harm beyond &delta;.</p>
-  <p><strong>Retired, not erased.</strong> <code>scripts/tool_head_diet_bench.py</code> stays, and now carries its
+  <p><strong>Retired, then erased (2026-10-11, §4NM):</strong> the bench script below and its harness pins were deleted with the other bench scripts; the paragraph is the record of what was kept until then. <code>scripts/tool_head_diet_bench.py</code> stayed, and carried its
   OWN copy of the construction (<code>CORE</code>, <code>CATALOG_DEFINITION</code>, <code>apply_diet</code>) since
   production no longer has one; it still reads the live <code>TOOL_DEFINITIONS</code> for the full head, so a re-run
   measures today's real tools against the frozen core. Absence pins:
   <code>tests/test_4fx_tool_head_diet_retired.py</code> — the symbols are gone, the advertised head is
   byte-identical with the flag on and off, every static built-in is advertised again, the catalog is not in the
-  handler map, no module reads the flag, and the bench still loads. Bench-harness pins stay in
-  <code>tests/test_4fi_bench_scripts.py</code> and <code>tests/test_4fj_think_probe_and_workspace.py</code>.</p>
+  handler map, and no module reads the flag (the "bench still loads" pin left with the script). Bench-harness pins were in
+  <code>tests/test_4fi_bench_scripts.py</code> (deleted) and <code>tests/test_4fj_think_probe_and_workspace.py</code>.</p>
 
   <h2 id="arg-shapes">Lists and objects that arrive as text (§4VN)</h2>
   <p>A tool call the model writes as text (the <code>&lt;tool_call&gt;</code> form, read by the agent's own parser) carries every parameter as text. For a parameter the tool declares as an array or an object, the model writes JSON there, and the tool used to receive that JSON as a string: the browser's <code>interact</code> answered "requires a non-empty 'actions' list" four times in one request on 2026-11-26. <code>core/arg_shapes.py</code> <code>decode_structured</code> runs where every call's arguments are prepared (<code>shape_call_arguments</code>, which also stores the result back in the call) and replaces such a string with the list or object it describes.</p>

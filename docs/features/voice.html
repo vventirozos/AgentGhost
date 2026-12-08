@@ -83,7 +83,7 @@
   <p>A message sent from the mic is always spoken, even with the button off, and the button stays lit until your next typed message. Turning it on during a reply starts speech with the next reply. Reloading the page does not read out a reply already running.</p>
 
   <h2 id="where">Where it runs</h2>
-  <p>The web console server on the Mac Studio (eva) receives the audio and passes it on. Speech-to-text (Whisper) and English speech (Phonon) run as services on the Mac mini (nova). The macOS <code>say</code> voices used for Greek and as the fallback run on the machine with the console server. Everything travels only over your private network.</p>
+  <p>The web console server on the Mac Studio (eva) receives the audio and passes it on. Speech-to-text (Whisper) and English speech (Phonon) run as services on the Mac mini (nova). The macOS <code>say</code> voices used for Greek (Melina) and as the fallback (Ava (Premium)) run on the machine with the console server. Everything travels only over your private network.</p>
   <p>The separate sentiment service on the Mac mini reads the tone of what you say (in English) and nudges Ghost's mood a little. It does not change the answer itself.</p>
 
   <h2 id="limits">Limits and switches</h2>
@@ -92,7 +92,7 @@
     <li>There is no fallback for speech-to-text: if Whisper is down, voice input fails rather than handing Ghost wrong words.</li>
     <li>Phonon has no emotion or style control; tone is not carried into the voice.</li>
     <li>Talk-over has been tested in the web browser; real rooms and iPhones are less tested.</li>
-    <li>Switches: <code>GHOST_STT_URL</code> (Whisper service), <code>GHOST_TTS_URL</code> (Phonon; empty means macOS <code>say</code> for everything), <code>GHOST_TTS_VOICE</code> and <code>GHOST_TTS_VOICE_EL</code> (the English and Greek <code>say</code> voices), <code>GHOST_TTS_RATE</code>.</li>
+    <li>Switches: <code>GHOST_STT_URL</code> (Whisper service, set in production; unset, speech goes to the audio model of the worker node instead), <code>GHOST_TTS_URL</code> (Phonon; empty means macOS <code>say</code> for everything), <code>GHOST_TTS_VOICE</code> and <code>GHOST_TTS_VOICE_EL</code> (the English and Greek <code>say</code> voices), <code>GHOST_TTS_RATE</code>.</li>
   </ul>
 
   <!-- refs -->

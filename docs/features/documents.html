@@ -70,7 +70,7 @@
       <tr><td>“Summarise this talk: <em>a YouTube link</em>”</td><td>Ghost fetches the captions over Tor (or the audio if there are none), transcribes, and summarises from the full ordered transcript.</td></tr>
       <tr><td>“Keep that transcript.”</td><td>YouTube transcripts are temporary unless you ask to keep them.</td></tr>
       <tr><td>“Research the top 5 home-battery options and give me a PDF report.”</td><td>Ghost researches, then one <code>report_pdf</code> call makes the PDF; the reply has a download card.</td></tr>
-      <tr><td>“What documents do you have?” / “forget the router manual”</td><td><code>list_docs</code>; forgetting shows a preview first and waits for your yes.</td></tr>
+      <tr><td>“What documents do you have?” / “forget the router manual”</td><td><code>list_docs</code>; forgetting happens at once &mdash; nothing asks for a yes (§4UK); ask it to list first if you want to see what would go.</td></tr>
     </tbody>
   </table></div>
 
@@ -89,11 +89,11 @@
   <h2 id="limits">Limits and switches</h2>
   <ul>
     <li>An ingested document is stored as text, not as a file. The original may be gone; the tool's actions are the only way back to it.</li>
-    <li>Recordings longer than <code>GHOST_AUDIO_MAX_S</code> are refused with the reason. Live streams are refused.</li>
+    <li>Recordings longer than <code>GHOST_AUDIO_MAX_S</code> (default 6 hours) are refused with the reason. Live streams are refused.</li>
     <li>YouTube can change its bot check at any time; then every circuit is refused until the tools are updated. The canary reports this.</li>
     <li>Reports are capped at 200 pages; a cut or partial report says so.</li>
     <li>A document added by a test request (a probe) is removed after one day, unless you ingest the same file yourself; then it stays.</li>
-    <li>Switches: <code>GHOST_STT_URL</code> (speech service), <code>GHOST_YT_FETCH_BUDGET_S</code> (time for one YouTube fetch), <code>GHOST_KB_DIST_STRONG</code> / <code>GHOST_KB_DIST_WEAK</code> (how close a passage must be).</li>
+    <li>Switches: <code>GHOST_STT_URL</code> (speech service; set in production to nova's Whisper), <code>GHOST_YT_FETCH_BUDGET_S</code> (time for one YouTube fetch, default 1200 s), <code>GHOST_KB_DIST_STRONG</code> / <code>GHOST_KB_DIST_WEAK</code> (how close a passage must be, defaults 0.30 / 0.34). Only <code>GHOST_STT_URL</code> is set in production.</li>
   </ul>
   <p>Deep reference: <a href="../reference/documents/youtube_ingest.html">YouTube ingest</a>, <a href="../reference/documents/report_pdf.html">report_pdf</a>, <a href="../reference/memory/memory_tools.html">memory tools</a>.</p>
 

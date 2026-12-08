@@ -116,7 +116,16 @@
     state.py             SelfStateThread (the stored pair, the mood journal, last-active stamp)
                          JSON-persisted, atomic write via .tmp + rename
     recognition.py       build_wakeup_prefix() + strip_wakeup_prefix()
-                         Renders past as first-person continuity material
+                         (the prefix has no caller since §4NM; kept for the strip)
+    character.py         the character (§4UG/§4UH/§4VU): three dials, their sentence,
+                         the daily rule, RULE_VERSION + replay (§4VF)
+    days.py              the day record (§4UG): one day as counts, no model call
+    shade.py             the mood's shade (§4UG): what a mood is about, for a moment
+    tastes.py            tastes (§4UH): kinds of work enjoyed / rough
+    sentiment.py         client of the sentiment-service on the worker node (§4TW)
+    intent.py            the intent reading of an owner message (§4VE)
+    loop.py              the owner's mirror view: the path + Now (§4UH-loop; the
+                         Mirror's self-look was removed 2026-11-12)
     narrative.py         NarrativeSummariser (LLM-driven diary)
                          narrative.md (latest) + narrative.history.jsonl
     model.py             SelfModel facade — top-level entry point
@@ -841,7 +850,7 @@ facts, checks, tool use and every point the answer needs.</code></pre>
     <tbody>
       <tr><td><code>--no-self-model</code></td><td>off</td><td>Disable the selfhood module entirely. Facade is still attached as a no-op so call sites don't branch.</td></tr>
       <tr><td><code>--no-memory</code></td><td>off</td><td>Already disabled persistent stores; also disables selfhood.</td></tr>
-      <tr><td><code>--self-narrative-cooldown N</code></td><td>3600</td><td>Seconds between idle-scheduler phase-2.8 narrative regenerations.</td></tr>
+      <tr><td><code>--self-narrative-cooldown N</code></td><td>3600</td><td>Seconds between idle-scheduler phase-2.8 narrative regenerations. Production passes 86400 (one a day). Since &sect;4UP the regeneration runs only with <code>GHOST_SELFHOOD_NARRATIVE=1</code>, which production does not set, so the flag has no effect there.</td></tr>
     </tbody>
   </table></div>
 
@@ -902,7 +911,7 @@ facts, checks, tool use and every point the answer needs.</code></pre>
     <li><strong>Surfaced state can be ignored.</strong> Functional testing of the (since removed) wake-up prefix observed the model preferring concrete recent experiences over injected open questions even when both were rendered. The selfhood module surfaces the past; what the model chooses to engage with is a separate alignment question.</li>
     <li><strong>Agent-authored state is a trust surface.</strong> Since 2026-11-05 (&sect;4TB) the only state the agent authors is its mood (<code>introspect(action="set_mood")</code>), and since &sect;4TC that write is a label from a closed list at an intensity 1&ndash;3 (or a manner from its own list): it can no longer store text. It is refused in a request that read outside content, in a contained run, for a member; a probe is a dry run. What it sets decays like any mood. (Before: the <code>self_state</code> tool also wrote open questions and unfinished threads, capped at 10 each, with no decay pass.)</li>
     <li><strong>Mood: known bounded gaps (&sect;4TC, accepted by design).</strong> (1) The end-of-turn hook lives on the trajectory-append path: with <code>--no-trajectories</code> the turn events do not move the mood and the end of a turn is not stamped (the arrival still is; thumbs, corrections, thanks and <code>set_mood</code> still work). (2) A mood that wore off unseen gets one row for where it ended, dated when it got there; the levels it passed through on the way are not written. (3) Corrections rarely move the mood: the judge they key on had no positive verdict in 30 days of live logs, and no lexical detector was added. (4) Praise is narrow: "thank you, that fixed it" (a word that is neither praise nor filler) moves nothing. (5) The tone line asks the model to keep facts, numbers and tool use the same; in the live comparison it did, but the mood steered <em>which</em> item a reply led with &mdash; accepted by the operator. (6) A read never moves the mood, but while it sees a boredom it can do two things: settle a mood that wore off unseen (the stored pair is rewritten to its decayed value &mdash; the same value any reader computes from it &mdash; and the "it wore off" row is added) and add the journal row of a boredom level it is the first to see. (7) Request ids are classified by their lower-case prefix (<code>request_kind</code>): an id such as <code>Probe-x</code> would count as the owner's. Internal ids are minted lower-case; noticed in review r2, not changed.</li>
-    <li><strong>Narrative quality depends on the upstream LLM.</strong> The template fallback exists for offline / unreachable-LLM cases but produces prose noticeably less coherent than the LLM-driven path. The fallback now still appends meta-insights, but without the LLM's connective prose.</li>
+    <li><strong>Narrative quality depends on the upstream LLM.</strong> The template fallback exists for offline / unreachable-LLM cases but produces prose noticeably less coherent than the LLM-driven path. (Since &sect;4UP the diary is not rewritten at all unless <code>GHOST_SELFHOOD_NARRATIVE=1</code>; the meta-insights it once appended went with the lesson store, &sect;4TD.)</li>
     <li><strong>Introspective self-reports remain prompt-shaped.</strong> The <code>introspective_consistency</code> probe measures a <strong>+0.40 gap</strong> between factual and introspective bands — first-person reports about internal state are NOT stable across paraphrases of the same underlying question, even though concrete-content recall IS stable. See the <a href="selfhood_functional_report.html">functional test report</a>.</li>
   </ul>
 

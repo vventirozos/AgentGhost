@@ -44,7 +44,7 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>interface / voice.py</h1>
-  <p class="subtitle">The local voice loop: speech-to-text on nova's <code>whisper-server</code> (Whisper large-v3, since §4SL; the Gemma 4 audio node when <code>GHOST_STT_URL</code> is unset), text-to-speech on nova's <code>tts-service</code> (Phonon, voice Lottie, since §4TK) for English and the macOS synthesiser for Greek or when the service fails. No extra hardware, no API key, no egress.</p>
+  <p class="subtitle">The local voice loop: speech-to-text on nova's <code>whisper-server</code> (Whisper large-v3, since §4SL; the Gemma 4 audio node when <code>GHOST_STT_URL</code> is unset), text-to-speech on nova's <code>tts-service</code> (Phonon since §4TK; voice Everly since 2026-12-08) for English and the macOS synthesiser for Greek or when the service fails. No extra hardware, no API key, no egress.</p>
 
   <div class="note"><strong>The old Pi voice server is gone.</strong> This page keeps its filename for
   stable links. STT is an HTTP call to <code>whisper-server</code> on the worker node. English TTS is an

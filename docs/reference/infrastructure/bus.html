@@ -54,22 +54,22 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>core / bus.py — MemoryBus</h1>
-  <p class="subtitle">In-memory pub/sub façade over Vector / Graph / Profile / Episodic stores. Hydrates context with Reciprocal Rank Fusion over a fixed weight table; publishes facts in parallel. Three tiers feed a prompt: the owner's facts (graph), experience and history. The owner's rules are read from <code>system/owner_rules.json</code> into their own <code>### OWNER RULES</code> block, outside the bus. The skill tier was removed with the lesson store on 2026-11-06 (&sect;4TD). The other stores are searched only through <code>recall</code>.</p>
+  <p class="subtitle">In-memory pub/sub façade over Vector / Graph / Profile / Episodic stores. Hydrates context with Reciprocal Rank Fusion over a fixed weight table; publishes facts in parallel. Three tiers can feed a prompt: the owner's facts (graph, on a question about the owner), and, only behind their switches, experience (<code>GHOST_EXPERIENCE_TIER=1</code>) and fact history (<code>GHOST_FACT_HISTORY=1</code>). Production sets neither, so only the owner's facts hydrate there. The owner's rules are read from <code>system/owner_rules.json</code> into their own <code>### OWNER RULES</code> block, outside the bus. The skill tier was removed with the lesson store on 2026-11-06 (&sect;4TD). The other stores are searched only through <code>recall</code>.</p>
 
   <h2>Public surface</h2>
   <div class="scroll"><table>
     <thead><tr><th>Member</th><th>Signature</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>__init__</code></td><td><code>(vector_memory, graph_memory, profile_memory, episodic_memory, session_store)</code></td><td>All tiers are optional — missing ones are skipped at fan-out time.</td></tr>
-      <tr><td><code>async hydrate_context</code></td><td><code>(query, *, max_chars=6000, rrf_k=0 (→ _RRF_K=10), context_budget=0, turn_id="", raw_user_text="", exclude_session_id="") -&gt; str</code></td><td>Fetch the live hydration tiers (owner facts + skill, since &sect;4NM) in parallel, fuse with RRF, return sectioned markdown for prompt injection.</td></tr>
-      <tr><td><code>async publish_fact</code></td><td><code>(event_type, fact_data) -&gt; Dict[str, Any]</code></td><td>Fan-out write to vector, graph, profile, skill stores in parallel. Dedup-LRU gate prevents replays.</td></tr>
+      <tr><td><code>__init__</code></td><td><code>(vector_memory, graph_memory, profile_memory, episodic_memory, session_store, experience_memory, fact_ledger)</code></td><td>All tiers are optional — missing ones are skipped at fan-out time.</td></tr>
+      <tr><td><code>async hydrate_context</code></td><td><code>(query, *, max_chars=6000, rrf_k=0 (→ _RRF_K=10), context_budget=0, raw_user_text="", exclude_session_id="") -&gt; str</code></td><td>Fetch the live hydration tiers (owner facts; experience and history behind their switches — the skill tier went in &sect;4TD) in parallel, fuse with RRF, return sectioned markdown for prompt injection.</td></tr>
+      <tr><td><code>async publish_fact</code></td><td><code>(event_type, fact_data) -&gt; Dict[str, Any]</code></td><td>Fan-out write to vector, graph, profile stores in parallel. Dedup-LRU gate prevents replays.</td></tr>
     </tbody>
   </table></div>
 
   <h2>RRF (Reciprocal Rank Fusion)</h2>
-  <p>For each ranker the bus computes (three rankers feed a prompt: <code>graph</code> — the owner's facts, on a question about the owner — and the request-level <code>experience</code> and <code>history</code>; the <code>skill</code> ranker went with the lesson store, §4TD):</p>
+  <p>For each ranker the bus computes (three rankers can feed a prompt: <code>graph</code> — the owner's facts, on a question about the owner — and the request-level <code>experience</code> and <code>history</code>, each off unless its switch is set; the <code>skill</code> ranker went with the lesson store, §4TD):</p>
   <pre><code>score(doc) = Σ_ranker  weight_ranker / (k + rank_in_ranker + 1)</code></pre>
-  <p><code>k = rrf_k</code>: <code>_reciprocal_rank_fusion</code> keeps <strong>60</strong> as its classmethod default, but the hydration path now passes <code>_RRF_K = 10</code> (2026-07-22, see the review section below). Per-source weights depend on a keyword-based query intent classification. <code>MemoryBus._INTENT_WEIGHTS</code> is the <strong>only</strong> table — hand-tuned, and listing just the two live hydration sources; a source not listed fuses at weight 1.0:</p>
+  <p><code>k = rrf_k</code>: <code>_reciprocal_rank_fusion</code> keeps <strong>60</strong> as its classmethod default, but the hydration path now passes <code>_RRF_K = 10</code> (2026-07-22, see the review section below). Per-source weights depend on a keyword-based query intent classification. <code>MemoryBus._INTENT_WEIGHTS</code> is the <strong>only</strong> table — hand-tuned, and listing the three hydration sources; a source not listed fuses at weight 1.0:</p>
 
   <div class="scroll"><table>
     <thead><tr><th>Intent</th><th>graph (owner facts)</th><th>experience</th><th>history</th></tr></thead>
@@ -141,7 +141,7 @@
       <line x1="500" y1="240" x2="490" y2="280" stroke="#7aa7ff" marker-end="url(#bus1)"/>
       <line x1="680" y1="240" x2="520" y2="280" stroke="#7aa7ff" marker-end="url(#bus1)"/>
     </svg>
-    <p class="caption">Figure 5 — Memory-bus hydration as designed: parallel fetch across tiers, RRF fusion at the end. Since &sect;4NM the VectorMemory and EpisodicMemory branches no longer feed hydration; and since &sect;4TD SkillMemory does not exist; GraphMemory (owner facts), experience and history feed it.</p>
+    <p class="caption">Figure 5 — Memory-bus hydration as designed: parallel fetch across tiers, RRF fusion at the end. Since &sect;4NM the VectorMemory and EpisodicMemory branches no longer feed hydration; and since &sect;4TD SkillMemory does not exist; GraphMemory (owner facts) feeds it, plus experience and history when their switches are on (off in production).</p>
   </div>
 
   <h2>Concurrency</h2>
