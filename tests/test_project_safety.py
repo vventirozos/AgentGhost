@@ -12,12 +12,10 @@ import pytest
 from ghost_agent.memory.projects import ProjectStore
 from ghost_agent.core.project_advancer import advance_once
 from ghost_agent.core.project_safety import (
-    BudgetDecision, PromotionSuggestion,
+    BudgetDecision,
     check_budget, record_runtime,
     HUMAN_GATE_PREFIX, is_human_gate_text,
     detect_contradiction,
-    should_suggest_promotion,
-    MIN_TURNS_FOR_SUGGESTION, MIN_PLAN_NODES_FOR_SUGGESTION,
 )
 
 
@@ -187,150 +185,24 @@ async def test_autoadvance_records_contradiction_event(context, store):
     assert ev
 
 
-# --------------------------------------------------------------------- suggestion heuristic
+# --------------------------------------------------------------------- the promotion footer is gone (§4WZ)
 
-def test_suggestion_blocked_when_already_in_project():
-    s = should_suggest_promotion(
-        user_turns=["a"] * 20, assistant_turns=["b"] * 20,
-        sandbox_writes=5, plan_node_count=10,
-        already_in_project=True,
-    )
-    assert s.should_suggest is False
-    assert "already in project" in s.reason
-
-
-def test_suggestion_blocked_when_managing_projects():
-    """No promotion nudge while the user is administering projects (list /
-    delete / switch). Regression: the nudge fired right after a
-    `delete project`, even quoting a stale first-turn as the title."""
-    s = should_suggest_promotion(
-        user_turns=["show me all the projects", "delete project a64a41803358"]
-        + ["x"] * MIN_TURNS_FOR_SUGGESTION,
-        assistant_turns=["b"] * MIN_TURNS_FOR_SUGGESTION,
-        sandbox_writes=3, plan_node_count=5,  # would otherwise strongly trigger
-        already_in_project=False,
-        managing_projects=True,
-    )
-    assert s.should_suggest is False
-    assert "managing projects" in s.reason
+def test_the_promotion_footer_is_removed():
+    """operator 2026-12-08: the "💡 This looks like ongoing work … promote it to a tracked project?" footer
+    is removed — it counted other chats' sandbox writes (one process-wide scratchpad key) and titled the
+    offer with a greeting. Nothing in the agent decides or appends it any more."""
+    import ast
+    import inspect
+    from ghost_agent.core import agent as A
+    from ghost_agent.core import project_safety as PS
+    assert not hasattr(PS, "should_suggest_promotion") and not hasattr(PS, "PromotionSuggestion")
+    names = {getattr(n, "name", None) for n in ast.walk(ast.parse(inspect.getsource(A)))
+             if isinstance(n, ast.alias)} | {n.id for n in ast.walk(ast.parse(inspect.getsource(A)))
+                                              if isinstance(n, ast.Name)}
+    assert "should_suggest_promotion" not in names and "_ssp" not in names
 
 
-def test_suggestion_blocked_below_thresholds():
-    s = should_suggest_promotion(
-        user_turns=["a"], assistant_turns=["b"],
-        sandbox_writes=0, plan_node_count=0,
-        already_in_project=False,
-    )
-    assert s.should_suggest is False
-
-
-def test_turns_alone_no_longer_trigger():
-    # Depth WITHOUT durable output = just a long conversation, not a
-    # project (the "12 turns titled hello" false positive).
-    s = should_suggest_promotion(
-        user_turns=["a"] * MIN_TURNS_FOR_SUGGESTION,
-        assistant_turns=["b"] * MIN_TURNS_FOR_SUGGESTION,
-        sandbox_writes=0, plan_node_count=0,
-        already_in_project=False,
-    )
-    assert s.should_suggest is False
-
-
-def test_suggestion_needs_turns_AND_writes():
-    # Enough turns AND enough writes = a real promotable effort.
-    from ghost_agent.core.project_safety import MIN_WRITES_FOR_SUGGESTION
-    s = should_suggest_promotion(
-        user_turns=["Build a log parser"] * MIN_TURNS_FOR_SUGGESTION,
-        assistant_turns=["b"] * MIN_TURNS_FOR_SUGGESTION,
-        sandbox_writes=MIN_WRITES_FOR_SUGGESTION, plan_node_count=0,
-        already_in_project=False,
-    )
-    assert s.should_suggest is True
-    assert "turns" in s.reason and "sandbox" in s.reason
-
-
-def test_enough_turns_but_too_few_writes_does_not_trigger():
-    from ghost_agent.core.project_safety import MIN_WRITES_FOR_SUGGESTION
-    s = should_suggest_promotion(
-        user_turns=["Build a thing"] * MIN_TURNS_FOR_SUGGESTION,
-        assistant_turns=["b"] * MIN_TURNS_FOR_SUGGESTION,
-        sandbox_writes=MIN_WRITES_FOR_SUGGESTION - 1, plan_node_count=0,
-        already_in_project=False,
-    )
-    assert s.should_suggest is False
-
-
-def test_writes_alone_without_turns_does_not_trigger():
-    # A couple of writes in a 1-turn chat isn't a project either — both
-    # signals are now required (unless the planner built a real plan).
-    s = should_suggest_promotion(
-        user_turns=["Research BGE embeddings"],
-        assistant_turns=["a"],
-        sandbox_writes=2, plan_node_count=0,
-        already_in_project=False,
-    )
-    assert s.should_suggest is False
-
-
-def test_suggestion_triggered_on_plan_depth():
-    s = should_suggest_promotion(
-        user_turns=["Do a thing"], assistant_turns=["ok"],
-        sandbox_writes=0, plan_node_count=MIN_PLAN_NODES_FOR_SUGGESTION,
-        already_in_project=False,
-    )
-    assert s.should_suggest is True
-
-
-def test_suggestion_title_derived_from_first_user_turn():
-    s = should_suggest_promotion(
-        user_turns=(["Build a log parser for Nginx"]
-                    + ["more"] * MIN_TURNS_FOR_SUGGESTION),
-        assistant_turns=["ok"] * 10,
-        sandbox_writes=3, plan_node_count=0,
-        already_in_project=False,
-    )
-    assert s.suggested_title.startswith("Build a log parser")
-
-
-def test_suggestion_title_truncated():
-    s = should_suggest_promotion(
-        user_turns=["x" * 200], assistant_turns=["a"],
-        sandbox_writes=0, plan_node_count=MIN_PLAN_NODES_FOR_SUGGESTION,
-        already_in_project=False,
-    )
-    assert len(s.suggested_title) <= 80
-    assert s.suggested_title.endswith("…")
-
-
-def test_greeting_first_turn_is_skipped_for_title():
-    # The "hello" bug: a greeting first turn must not become the title.
-    s = should_suggest_promotion(
-        user_turns=(["hello!", "hey ghost"]
-                    + ["Build a CSV analyzer"]
-                    + ["tweak it"] * MIN_TURNS_FOR_SUGGESTION),
-        assistant_turns=["ok"] * 12,
-        sandbox_writes=3, plan_node_count=0,
-        already_in_project=False,
-    )
-    assert s.should_suggest is True
-    assert s.suggested_title.startswith("Build a CSV analyzer")
-    assert "hello" not in s.suggested_title.lower()
-
-
-def test_all_greetings_falls_back_to_first_nonempty():
-    # If every early turn is a greeting, don't return empty — use the
-    # first non-empty turn rather than "Untitled effort".
-    s = should_suggest_promotion(
-        user_turns=(["hi", "thanks"] + ["ok"] * MIN_TURNS_FOR_SUGGESTION),
-        assistant_turns=["b"] * 12,
-        sandbox_writes=3, plan_node_count=0,
-        already_in_project=False,
-    )
-    assert s.suggested_title  # non-empty
-    assert s.suggested_title != "Untitled effort"
-
-
-def test_suggestion_never_auto_promotes():
+def test_project_safety_never_mutates_projects():
     """The suggestion heuristic must never create a project — it only
     returns a recommendation. This is a design invariant: if a future
     refactor adds an 'auto_promote' side-effect, this test catches it.

@@ -457,7 +457,7 @@ _TRAILING_NOTE_TAIL_RE = re.compile(
     # finalize with the same `\n\n---\n` seam and was MISSING here — the
     # state-aware judge read it as prose around a strict-JSON answer and
     # refuted a compliant chess turn on the replay corpus (5ef33e14).
-    r"💡 This looks like ongoing work|"
+    r"💡 This looks like ongoing work|"     # (the footer is removed, §4WZ 12-08; stored replies still carry it)
     # §4FY review R1: two more appenders shared the seam and were missing —
     # the principle gate's note and the §4ER label request. The class is now
     # pinned from the SOURCE: every `f"{final_ai_content}\n\n---\n<head>"`

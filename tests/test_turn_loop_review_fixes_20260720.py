@@ -131,11 +131,7 @@ def test_failure_attribution_uses_failing_tool_name():
         or "note_failure(_fail_fname" in src.replace("\n", "").replace(" ", "")
 
 
-def test_promotion_nudge_counts_only_successful_writes():
-    src = inspect.getsource(agent_mod.GhostAgent._finalize_and_return)
-    assert "_is_fs_write" in src
-    # reads (raw content) and errors must not count
-    assert 'startswith("SUCCESS")' in src
+# (the promotion nudge's write-count pin went with the nudge: §4WZ 2026-12-08)
 
 
 def test_scratchpad_injection_is_capped_at_source():

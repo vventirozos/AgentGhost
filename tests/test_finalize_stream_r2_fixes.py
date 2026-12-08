@@ -219,7 +219,9 @@ class TestBleedRefinements:
 
 class TestCopiedCountsAsWrite:
     @pytest.mark.asyncio
-    async def test_three_copies_fire_promotion_nudge(self):
+    async def test_three_copies_no_longer_fire_a_promotion_footer(self):
+        """§4WZ (2026-12-08, operator: "remove it"): the session that used to fire the "promote it to a
+        tracked project?" footer — 9 turns, 3 copies — now gets the reply alone."""
         from tests.test_finalize_stream_pins import FakeScratchpad
         a = make_fin_agent()
         a.context.scratchpad = FakeScratchpad()
@@ -235,4 +237,5 @@ class TestCopiedCountsAsWrite:
         out, _, _ = await a._finalize_and_return(_fs(
             final_ai_content="A fine answer.", messages=msgs,
             tools_run_this_turn=copies))
-        assert "tracked project" in out
+        assert "tracked project" not in out and "ongoing work" not in out
+        assert out.startswith("A fine answer.")

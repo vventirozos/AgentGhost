@@ -10,6 +10,11 @@ Entries before 2026-12-08 were written afterwards from that journal.
 
 
 
+## 2026-12-08 — No more "promote this to a project?" footer
+
+- Replies in a free chat no longer end with "💡 This looks like ongoing work … Want me to promote it to a tracked project?". It counted file writes from other chats, and it used a greeting as the project title. A chat still becomes a project when you ask.
+- Section §4WZ.
+
 ## 2026-12-08 — The health check counts labs from the labs host
 
 - The health check said "6 live labs", but the labs host had 1. Labs that expired stayed "live" in the agent's records whenever the conversation that made them never listed its labs again.

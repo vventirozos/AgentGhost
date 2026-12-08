@@ -61,7 +61,7 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>core / project_safety.py</h1>
-  <p class="subtitle">Budget enforcement, human-gate postconditions, contradiction detection, and chat→project promotion heuristics.</p>
+  <p class="subtitle">Budget enforcement, human-gate postconditions and contradiction detection. (The chat→project promotion heuristic was removed on 2026-12-08, §4WZ.)</p>
 
   <h2 id="no-confirmations">No confirmations <span class="tag">2026-11-12 &sect;4UK</span></h2>
   <p class="note">Operator: "i want all confirmations, everywhere to be removed. i don't wanna be asked for anything. that's why everything is sandboxed" (clarifying questions stay). This supersedes the preview/confirm_token, human-gate and gate-word sections further down.</p>
@@ -79,7 +79,6 @@
       <tr><td><code>check_budget(proj_metadata) -&gt; BudgetDecision</code></td><td>Multi-dimensional budget check — the three axes are labelled <code>steps</code>, <code>runtime</code> and <code>tool_calls</code> (line 41).</td></tr>
       <tr><td><code>is_human_gate_text(pc) -&gt; bool</code></td><td>True for a <code>HUMAN_GATE:</code>-prefixed postcondition (line 120), so the postcondition check never grades it as text. (<code>enforce_human_gate</code>, which made such a task go NEEDS_USER, was removed with &sect;4UK.)</td></tr>
       <tr><td><code>detect_contradiction(new_summary, prior_summary) -&gt; Optional[str]</code></td><td>Textual conflict detection (true↔false, yes↔no, …) (line 149). The project advancer records a hit as a <code>contradiction_detected</code> project event.</td></tr>
-      <tr><td><code>should_suggest_promotion(...)</code></td><td>Decide whether the in-flight chat warrants becoming a tracked project (line 213).</td></tr>
       <tr><td><s><code>route_contradiction</code></s></td><td>Removed 2026-10-11 (§4NN) with the contradiction log (belief versioning) it appended to. Nothing had read that ledger into a prompt since §4KZ; detection is unchanged.</tr>
     </tbody>
   </table></div>
@@ -92,8 +91,8 @@
     <li><code>tool_call_cap</code> / <code>tool_call_used</code></li>
   </ul>
 
-  <h2>Promotion thresholds</h2>
-  <p><code>MIN_TURNS_FOR_SUGGESTION = 8</code>; <code>MIN_WRITES_FOR_SUGGESTION = 3</code>; <code>MIN_PLAN_NODES_FOR_SUGGESTION = 3</code>. Promotion is suggested when (at least 8 user turns <em>and</em> at least 3 sandbox writes) <em>or</em> at least 3 plan nodes, and the conversation isn't already in a project (nor a turn that manages projects).</p>
+  <h2>Promotion footer: removed <span class="tag">2026-12-08 &sect;4WZ</span></h2>
+  <p>A free chat used to end with "💡 This looks like ongoing work (…). Want me to promote it to a tracked project?" once it reached 8 owner turns and 3 sandbox writes (<code>should_suggest_promotion</code>). The operator removed it. The write counter was one process-wide scratchpad key, so other chats' writes fired it; the offer was titled with a greeting ("hello ghost, how are you today ?"); and it asked for a yes, against §4UK. Projects start when the owner asks; <code>manage_projects action=promote_from_context</code> still turns a chat into one. <code>strip_system_notes</code> still removes the footer from stored replies.</p>
 
   <h2>Human gate</h2>
   <p>Off since &sect;4UK (2026-11-12): a <code>HUMAN_GATE:</code> postcondition never parks a task and is never graded as text. The switch (<code>HUMAN_GATES_ENABLED</code>) and <code>enforce_human_gate</code> are gone; only <code>HUMAN_GATE_PREFIX</code> and <code>is_human_gate_text</code> remain. The approval release that came with it was removed in &sect;4UL.</p>

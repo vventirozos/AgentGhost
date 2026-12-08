@@ -204,19 +204,7 @@ def test_a_probes_project_events_never_reach_the_owners_digest(tmp_path):
 
 
 # ── F6: the promotion footer (turn 04) and F7: the not-executed note (47) ──
-def test_the_promotion_footer_is_never_offered_in_public_or_from_member_text():
-    import ast
-    import inspect
-    from ghost_agent.core import agent as A
-    tree = ast.parse(inspect.getsource(A))
-    gate = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
-                and "reply_is_public" in ast.dump(n.test) and "requester_is_member" in ast.dump(n.test)
-                and any(isinstance(c, ast.ImportFrom) and any(a.name == "should_suggest_promotion" for a in c.names)
-                        for c in ast.walk(n)))
-    assert any(isinstance(v, ast.UnaryOp) and "reply_is_public" in ast.dump(v)
-               for v in ast.walk(gate.test))
-    comps = [c for c in ast.walk(gate) if isinstance(c, ast.ListComp) and "user" in ast.dump(c)]
-    assert any("startswith" in ast.dump(c) and "_FML" in ast.dump(c) for c in comps)
+# (F6's footer gate pin is gone with the footer itself: §4WZ, tests/test_project_safety.py)
 
 
 def test_the_not_executed_note_does_not_claim_a_parse_failure():

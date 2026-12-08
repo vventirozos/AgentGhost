@@ -190,7 +190,7 @@
     "test_trajectory_failure_heuristic.py": 2,
     "test_tts_adaptive_bon.py": 1,
     "test_turn_loop_name_resolution.py": 1,
-    "test_turn_loop_review_fixes_20260720.py": 15,
+    "test_turn_loop_review_fixes_20260720.py": 13,
     "test_turn_serialization.py": 2,
     "test_turnloop_r4_fixes.py": 2,
     "test_unacknowledged_failure_gate.py": 4,
@@ -212,5 +212,5 @@
     "test_workspace_cleanup_deletion_guards.py": 1,
     "test_workspace_tidy.py": 3
   },
-  "total_textual": 828
+  "total_textual": 826
 }
