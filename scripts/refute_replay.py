@@ -77,8 +77,9 @@ KEY_FILE = Path("/Users/vasilis/Data/AI/.ghost_api_key")
 _FALLBACK_ARGV = [
     "--upstream-url", "http://127.0.0.1:8088",
     "--visual-nodes", "http://127.0.0.1:8088|Eva",
-    "--worker-nodes", "http://100.83.184.117:8088|Nova",
-    "--critic-nodes", "http://100.83.184.117:8088|Nova",
+    # nova's address is a setting (the tree is published): GHOST_NOVA_URL, e.g. from ~/Data/AI/bin/tailnet.env
+    "--worker-nodes", f"{os.environ.get('GHOST_NOVA_URL', 'http://100.64.0.2:8088')}|Nova",
+    "--critic-nodes", f"{os.environ.get('GHOST_NOVA_URL', 'http://100.64.0.2:8088')}|Nova",
     "--smart-memory", "0.9", "--max-context", "240000",
     "--enable-metacog",
 ]

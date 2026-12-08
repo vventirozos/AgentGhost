@@ -37,7 +37,18 @@ for p in (str(_ROOT), str(_ROOT / "src")):
 from interface import voice  # noqa: E402
 from ghost_agent.memory import audio_ingest as ai  # noqa: E402
 
-URL = "http://100.83.184.117:8090"
+
+@pytest.fixture(autouse=True)
+def _audio_node_placeholder(monkeypatch):
+    """12-08: the audio node's address is a setting (no default — the tree is published); these
+    tests exercise the node path, so they get a placeholder tailnet address."""
+    from interface import voice as _v
+    from ghost_agent.memory import audio_ingest as _ai
+    monkeypatch.setattr(_v, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
+    monkeypatch.setattr(_ai, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
+
+
+URL = "http://100.64.0.2:8090"
 
 
 def _wav(seconds=1.0, rate=16000) -> bytes:
@@ -366,3 +377,56 @@ def test_ingest_sends_whisper_server_field_names(monkeypatch):
     parts = _parse_multipart(rec.requests[0])
     assert set(parts) == {"file", "response_format", "temperature", "language"}
     assert (parts["language"], parts["response_format"], parts["temperature"]) == (b"el", b"json", b"0.0")
+
+
+@pytest.mark.asyncio
+async def test_voice_with_no_speech_service_configured_says_so(monkeypatch):
+    """12-08: no address in the code — with neither setting the voice path refuses with a 503, no request."""
+    monkeypatch.setattr(voice, "STT_URL", "")
+    monkeypatch.setattr(voice, "AUDIO_NODE_URL", "")
+    seen = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(200))) as client:
+        with patch.object(voice, "transcode_to_wav16k", AsyncMock(return_value=_wav())):
+            with pytest.raises(voice.VoiceError) as e:
+                await voice.transcribe(b"raw", client=client)
+    assert e.value.status == 503 and "GHOST_AUDIO_NODE_URL" in str(e.value) and not seen
+
+
+def test_ingest_with_no_audio_node_configured_says_so(monkeypatch):
+    from ghost_agent.memory import audio_ingest as ai
+    monkeypatch.setattr(ai, "STT_URL", "")
+    monkeypatch.setattr(ai, "AUDIO_NODE_URL", "")
+    assert ai.node_slot_ctx() is None
+    with pytest.raises(RuntimeError, match="GHOST_AUDIO_NODE_URL"):
+        ai.transcribe_window(b"RIFF")
+
+
+def test_no_real_tailnet_address_in_the_published_tree():
+    """12-08: tailnet addresses are settings, never in the tree (it is published). The real values
+    are read from the PRIVATE settings file (and the launchers) — never written in this test; on a
+    checkout without them, any tailnet address outside the 100.64.0.x placeholders still fails."""
+    import os, re
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    private = [os.path.expanduser(p) for p in ("~/Data/AI/bin/tailnet.env", "~/Data/AI/bin/start-ghost-agent.sh",
+                                               "~/Data/AI/bin/start-ghost-client.sh")]
+    secrets = set()
+    for p in private:
+        if os.path.exists(p):
+            t = open(p, encoding="utf-8", errors="ignore").read()
+            secrets |= set(re.findall(r"\b100\.(?!64\.0\.)\d{1,3}\.\d{1,3}\.\d{1,3}\b", t))
+            secrets |= {m for m in re.findall(r"\b[a-z0-9-]+\.ts\.net\b", t) if "tailnet-example" not in m}
+    names = {n.split(".")[-3] for n in secrets if n.endswith(".ts.net")}   # the tailnet's own name
+    hits = []
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("__pycache__", "node_modules")]
+        for f in files:
+            pth = os.path.join(d, f)
+            if f.endswith((".key", ".crt", ".pem")) or ".ts.net." in f or os.path.getsize(pth) > 20_000_000:
+                continue
+            try:
+                t = open(pth, "rb").read().decode("utf-8", "ignore")
+            except OSError:
+                continue
+            if any(x in t for x in secrets | names):
+                hits.append(os.path.relpath(pth, root))
+    assert not hits, hits

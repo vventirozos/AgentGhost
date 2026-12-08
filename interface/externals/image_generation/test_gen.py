@@ -22,7 +22,7 @@ import requests
 # on the agent host, 127.0.0.1:8000 is the AGENT's own API — a run with
 # the old default posted there and showed up as an unexplained
 # "auth rejected  path=/v1/images/generations" WARNING (2026-07-30).
-JETSON_IP = os.environ.get("JETSON_IP", "100.122.46.101")
+JETSON_IP = os.environ.get("JETSON_IP", "100.64.0.3")   # set JETSON_IP (the tree is published; 100.64.0.3 is a placeholder)
 URL = f"http://{JETSON_IP}:8000/v1/images/generations"
 
 

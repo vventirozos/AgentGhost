@@ -34,6 +34,17 @@ if str(_ROOT) not in sys.path:
 from interface import voice  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _audio_node_placeholder(monkeypatch):
+    """12-08: the audio node's address is a setting (no default — the tree is published); these
+    tests exercise the node path, so they get a placeholder tailnet address."""
+    from interface import voice as _v
+    from ghost_agent.memory import audio_ingest as _ai
+    monkeypatch.setattr(_v, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
+    monkeypatch.setattr(_ai, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
+
+
+
 def _make_wav(seconds: float, rate: int = 16000) -> bytes:
     """A real, parseable mono PCM WAV of a given duration."""
     buf = io.BytesIO()

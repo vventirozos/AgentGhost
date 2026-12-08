@@ -59,7 +59,7 @@ from .utils.logging import setup_logging, pretty_log, Icons, set_log_redaction
 #
 # The first version of this filter ran uvicorn's access args through all 30
 # built-in rules. That redacts a credential, but it also redacts the CLIENT
-# ADDRESS: `100.93.181.31:54233 - "GET /x"` became
+# ADDRESS: `100.64.0.1:54233 - "GET /x"` became
 # `<REDACTED_IP>:54233 - "GET /x"`. An access log whose whole job is to say
 # WHO reached a server that binds 0.0.0.0 is worthless without the address,
 # and the only records worth reading — the non-loopback ones — are exactly

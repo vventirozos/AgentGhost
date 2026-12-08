@@ -54,10 +54,10 @@ def test_local_and_lan_destinations_bypass_tor(url):
 @pytest.mark.parametrize(
     "url",
     [
-        "http://100.83.184.117:8000",     # the real image-gen node from the repro
+        "http://100.64.0.2:8000",     # the real image-gen node from the repro
         "http://100.64.0.0:8000",         # CGNAT range start
         "http://100.127.255.254:8000",    # CGNAT range end
-        "100.83.184.117:8000",            # scheme-less variant
+        "100.64.0.2:8000",            # scheme-less variant
     ],
 )
 def test_tailscale_cgnat_nodes_bypass_tor(url):

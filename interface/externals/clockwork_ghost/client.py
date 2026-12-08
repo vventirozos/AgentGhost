@@ -119,19 +119,21 @@ def _power(argv):
 # :8080 and collecting the X-Ghost-Key these calls send.
 #
 # The interface now serves a genuine Let's Encrypt cert issued by Tailscale
-# for `eva.taila2b1d.ts.net` (see bin/start-ghost-client.sh). Verification
+# for `eva.tailnet-example.ts.net` (see bin/start-ghost-client.sh). Verification
 # only works against the name in the SAN, hence the FQDN default — the short
 # `eva` would fail hostname matching even though it reaches the same box.
 #
 # ⚠ IF VOICE OR THE TURN-STATUS CAPTION GOES QUIET AFTER A DEPLOY, this is
 # the first thing to check: the FQDN must resolve ON THE DEVICE (Tailscale
-# MagicDNS provides it; `getent hosts eva.taila2b1d.ts.net` confirms it).
+# MagicDNS provides it; `getent hosts eva.tailnet-example.ts.net` confirms it).
 # Both switches are env-overridable, so the escape hatch needs no redeploy —
-# add to ~/bin/launch_ghost.sh before the python3 line:
+# set them in ~/.config/ghost/env on the device (deploy.sh writes GHOST_HOST there from
+# ~/Data/AI/bin/tailnet.env; launch_ghost.sh reads it). The default below is a PLACEHOLDER —
+# the tree is published, so the real tailnet name lives only in that settings file:
 #     export GHOST_HOST=eva
 #     export GHOST_VOICE_VERIFY_TLS=0
 # Chat is unaffected either way: it talks plain HTTP to eva:8000.
-GHOST_HOST = os.environ.get("GHOST_HOST", "eva.taila2b1d.ts.net")
+GHOST_HOST = os.environ.get("GHOST_HOST", "eva.tailnet-example.ts.net")
 VOICE_BASE_URL = os.environ.get("GHOST_VOICE_BASE", f"https://{GHOST_HOST}:8080")
 TTS_SERVER_URL = f"{VOICE_BASE_URL}/api/tts"
 STT_SERVER_URL = f"{VOICE_BASE_URL}/api/stt"
@@ -152,9 +154,9 @@ if VOICE_VERIFY_TLS:
         print(f"[tls] WARNING: {GHOST_HOST} does not resolve here "
               f"({_dns_err}) — voice and the turn-status caption will be "
               f"DEAD (chat still works, it uses eva:8000 over plain HTTP). "
-              f"Fall back without a redeploy by adding to "
-              f"~/bin/launch_ghost.sh:  export GHOST_HOST=eva ; "
-              f"export GHOST_VOICE_VERIFY_TLS=0", flush=True)
+              f"Fall back without a redeploy by putting in "
+              f"~/.config/ghost/env:  GHOST_HOST=eva  and  "
+              f"GHOST_VOICE_VERIFY_TLS=0 (deploy.sh replaces only the GHOST_HOST line)", flush=True)
 
 # ── Live turn status (2026-08-03) ───────────────────────────────────────────
 # The waiting bubble narrates the agent's CURRENT step instead of showing a

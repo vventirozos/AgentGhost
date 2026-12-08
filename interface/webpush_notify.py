@@ -183,7 +183,7 @@ def subscription_count() -> int:
 # `/api/push/subscribe` picks a URL, and every later broadcast makes the
 # host fetch it — with the daemon's network position, not the caller's.
 # `startswith("https://")` was the only check until §4DW (2026-08-29); it
-# accepts `https://100.93.181.31:8000/...` (the tailnet), `https://[::1]/`,
+# accepts `https://100.64.0.1:8000/...` (the tailnet), `https://[::1]/`,
 # and `https://user:pw@evil/` alike.
 #
 # It also matters for the no-identity-egress rule: a push POST is keyed,

@@ -148,8 +148,8 @@ client's TLS cert, and for the sandbox `serve` proxies.
 `/Library/LaunchDaemons/com.local.ghost-agent.plist` (**KeepAlive=true**). Live flags (2026-07-13):
 `--verbose --deep-reason --smart-memory 0.9 --max-context 240000 --mandatory-tor
 --autoadvance-idle --enable-metacog --metacog-mem-high 98 --metacog-mem-floor-mb 300
---visual-nodes http://127.0.0.1:8088|Eva --image-gen-nodes http://100.122.46.101:8000|Ghost
---worker-nodes http://100.83.184.117:8088|Nova`. (Off-main nodes use TAILNET IPs since
+--visual-nodes http://127.0.0.1:8088|Eva --image-gen-nodes http://100.64.0.3:8000|Ghost
+--worker-nodes http://100.64.0.2:8088|Nova`. (Off-main nodes use TAILNET IPs since
 2026-07-17 — macOS Tahoe's Local Network privacy silently drops a system daemon's packets to
 192.168.x before the wire; tailnet/utun is exempt. See §6 that date.)
 Env: `GHOST_HOME=/Users/vasilis/Data/AI/Data/`, `GHOST_CRITIC_ASYNC=1`, `GHOST_CRITIC_NO_THINK=0`,
@@ -223,7 +223,7 @@ default `8100-8104`) AND bind `0.0.0.0` inside the container — `services.py` `
 `127.0.0.1:<port>` → the app (a loopback-bound app is reachable in-sandbox but NOT from the host).
 Wall 2 (operator, one command): published ports bind host loopback only (authless API on this
 host), so expose one to the tailnet with `/Users/vasilis/Data/AI/bin/serve-remote.sh <port>` →
-`https://eva.taila2b1d.ts.net:<port>/` (tailnet-only, real TLS; teardown `unserve-remote.sh
+`https://eva.tailnet-example.ts.net:<port>/` (tailnet-only, real TLS; teardown `unserve-remote.sh
 <port>`|`all`). `manage_services` surfaces the exact command + URL when a service comes up on a
 published port. The agent can't run `tailscale serve` itself (sandboxed; exposure is an operator
 action). See `docs/sandbox/services.html#remote-access`. **Needs a prod restart** (env in `start()`).
@@ -9789,7 +9789,7 @@ the list: `escalated_overturn` was recorded here as "now persisted" and was in f
    instead of mislabelling a report — both mutants caught) + `tests/test_optimize_verifier_arm.py`.
    *Docstring claims corrected while in there (all re-measured):* `verify_bench.py` pointed
    `--base-url` at `127.0.0.1:8080` and documented `nova:8081` — **nothing listens on either**;
-   the live judge is `100.83.184.117:8088` (Nova/E4B) and the main model `127.0.0.1:8088`
+   the live judge is `100.64.0.2:8088` (Nova/E4B) and the main model `127.0.0.1:8088`
    (Qwen 35B). `balanced_score` claimed a "~5:1" refute-heavy trial mix — the T0 bundle it refers
    to is **3.41:1** (75/22), and today's pool is 3.06:1 public / 3.07:1 private. It claimed "~18
    escalation overturns/day" — measured **~8/day** (42 over 5 days); 18 was the peak day quoted
@@ -12729,7 +12729,7 @@ snapshot, the supply state, and a README naming each incomparability.
 
 **THE GATE BASELINE — measured 2026-08-04 12:02 (~75 min, live endpoints, both directions):
 `private_incumbent_balanced = 0.766`.** 29 cases → 220 trials (166 refute / 54 non-refute), step
-**0.0093**, arm `judge+escalation` (worker `100.83.184.117:8088` → main `127.0.0.1:8088`). Raw mean
+**0.0093**, arm `judge+escalation` (worker `100.64.0.2:8088` → main `127.0.0.1:8088`). Raw mean
 0.722; non-refute 0.852 / refute 0.680. 97 CONFIRMED · 120 REFUTED · 3 UNCERTAIN · **0 skipped**;
 71 refute overturns; 17 high-stakes trials, 0 confirms withheld. Templates adjudicate `ef79421a`
 (tuned) / enumerate `c7b9e47a` (baseline) / pool `6666b453`. Stored at
@@ -13754,7 +13754,7 @@ recovery; REAL push delivered to both live device subscriptions, sent:2).
   keep their install-time icon — remove + re-add); status label `SYSTEM ONLINE` → `ONLINE`
   (wrapped to two lines fullscreen).
 - **Operator setup (one-time, documented in docs/interfaces/web_server.html):** open
-  `https://eva.taila2b1d.ts.net:8443/?key=…` in Safari → Add to Home Screen → open the
+  `https://eva.tailnet-example.ts.net:8443/?key=…` in Safari → Add to Home Screen → open the
   installed app → tap once to grant notifications. Version chain ended the session at:
   style 5.0, app/matrix 8.2.
 
@@ -17847,8 +17847,8 @@ Operator report after the later-5 deploy. Three distinct causes, all resolved:
   the tailnet IP** and loopback. Loopback + internet unaffected — which is why only worker/image
   nodes died. Onset ~17:00-17:30 with no reboot/update — Tahoe's policy attribution is opaque;
   mechanism proven even if the trigger moment isn't.
-- **FIX:** `--worker-nodes http://100.83.184.117:8088|Nova` and `--image-gen-nodes
-  http://100.122.46.101:8000|Ghost` (tailnet IPs; `compute_tor_proxy`'s CGNAT rule already
+- **FIX:** `--worker-nodes http://100.64.0.2:8088|Nova` and `--image-gen-nodes
+  http://100.64.0.3:8000|Ghost` (tailnet IPs; `compute_tor_proxy`'s CGNAT rule already
   bypasses Tor for 100.64/10). LIVE-VERIFIED: verify → Nova → CONFIRMED (100%) in 4.3s.
   Alternative left to operator: grant Local Network to the venv python in System Settings and
   revert to LAN IPs. Diagnostic ladder that worked: fresh-process repro (isolate code) →
@@ -18958,7 +18958,7 @@ ablation side, and three built subsystems had no caller. Eight items shipped, or
   - **Only `route()` (query expansion) has a short timeout** (3s); all other worker calls use the
     1200s default, so every ReadTimeout in the logs is a route call — and its fallback is FREE, so
     they were functionally harmless but noisy + wasteful.
-  - **Root cause: nova is a TAILSCALE peer** (`100.83.184.117`, CGNAT range). The first request after
+  - **Root cause: nova is a TAILSCALE peer** (`100.64.0.2`, CGNAT range). The first request after
     the agent (co-)restarts pays Tailscale path-establishment (DERP relay → direct upgrade, ~1-3s),
     which the tight 3s timeout clipped → fell back for no reason. Because the operator restarts
     constantly while iterating, that first-call miss showed up on essentially every session — hence
@@ -32275,7 +32275,7 @@ tailnet client at once, and it is the operator's call.
 
 **A stored SSRF in the push subscriptions.** `add_subscription`'s only check was
 `endpoint.startswith("https://")`. The endpoint arrives from the client and is POSTed to later by
-the daemon, with the daemon's network position — so `https://100.93.181.31:8000/...` (the tailnet)
+the daemon, with the daemon's network position — so `https://100.64.0.1:8000/...` (the tailnet)
 or `https://web.push.apple.com@evil.tld/` were both accepted and both fetched. Now confined to the
 five real push-service host suffixes, rejecting userinfo, explicit ports and suffix confusion
 (`web.push.apple.com.evil.tld`). Enforced at **both** ends: the subscriptions file is plain JSON on
@@ -38402,7 +38402,7 @@ function reads `currentAgentMessageDiv`/`stopTurnTicker` on its way out — firs
 4. **TLS watch** — `_tls_cert_path` (argv `--ssl-certfile`, env), `tls_cert_status` (cryptography, never
    raises, `warn` < 14 d), `_tls_expiry_watch` daily log, `GET /api/interface/health`; status.js polls it
    and `tlsWarning()` turns the chip amber with the renewal command. Current cert: **expires 2026-10-09**
-   — renewal still manual (`tailscale cert eva.taila2b1d.ts.net` + daemon restart).
+   — renewal still manual (`tailscale cert eva.tailnet-example.ts.net` + daemon restart).
 
 **Verification.** `tests/test_interface_batch3_2026_09_11.py`: 42 tests (+1 live-cert skip outside the
 launcher process) — the worker evaluated AS SERVED under node with a recording SW-global stub; routes via
@@ -48804,7 +48804,7 @@ Re-open only if real replies start ending inside an open code span.
 **ClockworkPi deploy (2026-09-29 22:54).** `deploy.sh` → device client sha256 matches the repo (ec2519c5…), one client running (pid 6701), face up; backup `~/bin/client.py.bak-20260929-225427`.
 
 ## §4KR — Web-client TLS cert auto-renewal (2026-09-29, operator: "make the cert renew automatically") — SHIPPED
-**Trigger.** Chip DEGRADED = `tlsWarning()`: `eva.taila2b1d.ts.net` had 10.06 days left (not_after 2026-10-09). Renewed by hand
+**Trigger.** Chip DEGRADED = `tlsWarning()`: `eva.tailnet-example.ts.net` had 10.06 days left (not_after 2026-10-09). Renewed by hand
 (`tailscale cert`, TERM uvicorn pid 384 → launchd respawn pid 29901, served cert verified on the wire) → **2026-12-09**.
 **Automation.** `bin/renew-ghost-cert.sh` + LaunchAgent `com.local.ghost-cert-renew` (daily 04:17 + RunAtLoad; login agent because
 the Tailscale CLI talks to the GUI app). No-op above 30 days; under 30: `tailscale cert --min-validity 744h` into a temp dir →
@@ -57523,7 +57523,7 @@ Deploy (operator: "stop all current requests and deploy when ready" → stopped 
 
 **Rollback.** `interface/face_backups/20261030-pretemperament/` (matrix_graph.js, app.js, index.html, status.js, style.css, sw.js, server.py). Copy back and bump ?v= above 17.6.
 
-**§4SG v1.2/1.3 — the body (operator: "can't say i saw a huge difference").** Confirmed first that the operator's device (100.93.181.31) HAD fetched matrix_graph 17.6 + temperament 1.1 — so the effect was too small, not undeployed. Two causes: every v1.1 effect sat within a few percent (breath ±1.2%, lean 3%, gaze ±0.1), and the gaze steered `_lookTarget`, which the camera-static forms (tesseract — the operator's — and vortex) never read: their idle glances did literally nothing. Fix: temperament BODY outputs (yaw/pitch/roll, offX/offY, scaleMul, bright, glow) applied to the scene on every form after `_applySceneBlend` and taken back off before the per-form code reads it; coil −10%·anticipation → release +8% on the first words; startle shake ~7 Hz; doze sink −0.16 + dim; wake lift + flare; speech brightness + per-chunk bloom glow; intensity knob (default 1.5, `localStorage.ghost_face_intensity`, 0–3). Found by the existing tests: setForm snapshotted the scene WITH the body (first blend frame applied it twice — 0.11 scale jump), the startle flare cancelled the network-error dim (and ignored reduced motion), and a `rnd()` call inside `step` would have tied the random sequence to frame rate. The vortex-law test now compares with the body taken off (`getDebugState().body`). Live headless: glance yaw 0.22 rad at K=1, coil 0.96 → release 1.04, startle bright 1.23; default raised to 1.5 after looking at the stills. Tests 21 (+2: body visible / intensity 0 neutral; no double body through a form switch); mutants B1–B4 killed, B5 (position take-back) EQUIVALENT today — every form sets the scene position absolutely. 1,697 interface tests, lint OK. Versions app/matrix_graph 17.8, temperament 1.3.
+**§4SG v1.2/1.3 — the body (operator: "can't say i saw a huge difference").** Confirmed first that the operator's device (100.64.0.1) HAD fetched matrix_graph 17.6 + temperament 1.1 — so the effect was too small, not undeployed. Two causes: every v1.1 effect sat within a few percent (breath ±1.2%, lean 3%, gaze ±0.1), and the gaze steered `_lookTarget`, which the camera-static forms (tesseract — the operator's — and vortex) never read: their idle glances did literally nothing. Fix: temperament BODY outputs (yaw/pitch/roll, offX/offY, scaleMul, bright, glow) applied to the scene on every form after `_applySceneBlend` and taken back off before the per-form code reads it; coil −10%·anticipation → release +8% on the first words; startle shake ~7 Hz; doze sink −0.16 + dim; wake lift + flare; speech brightness + per-chunk bloom glow; intensity knob (default 1.5, `localStorage.ghost_face_intensity`, 0–3). Found by the existing tests: setForm snapshotted the scene WITH the body (first blend frame applied it twice — 0.11 scale jump), the startle flare cancelled the network-error dim (and ignored reduced motion), and a `rnd()` call inside `step` would have tied the random sequence to frame rate. The vortex-law test now compares with the body taken off (`getDebugState().body`). Live headless: glance yaw 0.22 rad at K=1, coil 0.96 → release 1.04, startle bright 1.23; default raised to 1.5 after looking at the stills. Tests 21 (+2: body visible / intensity 0 neutral; no double body through a form switch); mutants B1–B4 killed, B5 (position take-back) EQUIVALENT today — every form sets the scene position absolutely. 1,697 interface tests, lint OK. Versions app/matrix_graph 17.8, temperament 1.3.
 
 ## §4SH — Files in parts close by their content; `evaluate` as interact; the record keeps code (2026-10-30, operator on req cb27058e: "fix 1 and 3, 1. has been problematic from the begining, come up with a nice and generalized way to fix this. the agent should be able to support large files perfectly." + "also fix the trejectory record")
 
@@ -58161,17 +58161,17 @@ pre-empts autopilot capacity; new task kind `lab` (⚠ `experiment` alias → mo
 **§4SX-c decisions (operator 11-03):** B1–B3 YES; B4 (migration of the one live global binding) explained, recommend drop.
 **§4SX-c B4 (operator 11-03):** YES drop the live global binding, no mapping — at Phase B0 deploy (added to the plan for 11-04).
 **§4SX-d (11-03):** UNIFIED_DESIGN §11 host = runtime setting (labs host, key, agent-api URL as args/env; URLs never composed or stored, ids rendered at read time; guard test; host-side auto; export/import for host moves) + §12 review r1 by the author (independent reviewers hit the usage limit): 16 findings incl. console routes using the last chat key, a phasing hole (services removal before app migration → chess-coach 403), rehearsal wiping app data, code/data split for kept apps, stable per-app ports + rollback, backups, lab-from-workspace hints + lab screenshot, secrets, disk, notifications, labs-down hold. Phasing revised. r2 independent review due before B0.
-**§4SX-e (11-03):** independent review r2 (21 findings: agent API target was the GHOST image node — agent is eva 100.90.234.23; Docker cannot supervise apps under sleep-infinity entrypoint → manager supervision; versions fork projects → lease/data by lineage; narrow path must be an HTTP proxy allowing /api/game only; C ordering would orphan promoted jobs; B0 needs compat setter + RequestScope passed to leaves; kept things need a project owner; teardown unification; capacity; backups via hooks; secret redaction; poller; host_id) folded into UNIFIED §13 + §14 (per-phase acceptance/deploy/rollback); `docs/labs/ghost-labs-contract-v2.md` written as the Phase A spec. Open: autopilot may not create kept/app (proposed).
+**§4SX-e (11-03):** independent review r2 (21 findings: agent API target was the GHOST image node — agent is eva 100.64.0.6; Docker cannot supervise apps under sleep-infinity entrypoint → manager supervision; versions fork projects → lease/data by lineage; narrow path must be an HTTP proxy allowing /api/game only; C ordering would orphan promoted jobs; B0 needs compat setter + RequestScope passed to leaves; kept things need a project owner; teardown unification; capacity; backups via hooks; secret redaction; poller; host_id) folded into UNIFIED §13 + §14 (per-phase acceptance/deploy/rollback); `docs/labs/ghost-labs-contract-v2.md` written as the Phase A spec. Open: autopilot may not create kept/app (proposed).
 **§4SX-f (operator 11-03):** autopilot creates DISPOSABLE machines only, when a task needs one; never kept/app/keep/deploy/switch/rehearse; enforced agent-side + host-side (owner_only 403). No open questions; plan ready for 11-04.
 **§4SX-f (operator 11-03):** autopilot creates DISPOSABLE machines only, when a task needs one; never kept/app/keep/deploy/switch/rehearse; enforced agent-side + host-side (owner_only 403). No open questions; plan ready for 11-04.
 **§4SX-g (11-03):** contract v2 independently reviewed (r3: ready-with-fixes, 23 findings) — all folded into contract v2 §11 (verified on disorder: no --ip on pool subnets; ts-forward precedes DOCKER-USER → raw-table rules Before=docker). Plan READY for 11-04.
 **§4SX-h (11-03):** UNIFIED §15 app exposure: auto tailscale-serve HTTPS per app on the labs host (forwarders bind 127.0.0.1), Apps page at https://<labs-host>/, previews auto-served on eva, optional Tailscale Services names, optional per-app LAN. Decisions X1–X4 pending.
 **§4SX-h decisions (operator 11-03):** X1–X3 YES, X4 most devices on Tailscale → tailnet HTTPS default, LAN opt-in per app; contract v2 §12 added. Day-1: owner admin-console step for Tailscale Services + test.
-**§4SX-i (11-04):** Tailscale Services day-1 test PASSED: tag:labs on disorder (second attempt), labs-test auto-approved, https://labs-test.taila2b1d.ts.net/ 200 + valid cert from eva after ~1 min propagation; ts_services ON. Open: does the tag:labs-app grant alone cover new services (check on first real app).
+**§4SX-i (11-04):** Tailscale Services day-1 test PASSED: tag:labs on disorder (second attempt), labs-test auto-approved, https://labs-test.tailnet-example.ts.net/ 200 + valid cert from eva after ~1 min propagation; ts_services ON. Open: does the tag:labs-app grant alone cover new services (check on first real app).
 
 ## §4SX-j — ghost-labs Phase A BUILT + live on `disorder` (2026-11-04)
 Code: `interface/ghost-labs/` (operator: "put ghost-labs in interface/", not ~/Data/AI). Installed at /opt/ghost-labs by `install.sh`;
-service on <tailnet IP>:8700, Apps page https://disorder.taila2b1d.ts.net/. Unit 49 pass (Docker mocked); integration on the host:
+service on <tailnet IP>:8700, Apps page https://disorder.tailnet-example.ts.net/. Unit 49 pass (Docker mocked); integration on the host:
 egress 9, lifecycle 14, kept 11, agent-api sidecar 12 (echo upstream on eva), reboot pre/post — all PASS.
 Bugs found by the tests (each fixed + pinned): exit code always 0 (`setsid` forks when group leader → `setsid -w`); dash `kill -- -PGID`
 illegal (kills ran under sh → bash); mysql:8 image lacked setsid; mysql readiness passed on the entrypoint's temp server (now TCP login);
@@ -58272,7 +58272,7 @@ parametrize value (`…[browser`) → `battery_cov._argfile_safe` collapses them
 pins → extracted into module-level helpers and tested by behaviour.
 **Suite:** 29,490 passed, lint OK (the run's failures were my icons: narrow glyphs, unmapped in app.js, then the
 clockwork mirror — fixed, drift tests green).
-**Deploy:** launcher `export GHOST_LABS_HOST="100.94.162.61:8700"` (backup `start-ghost-agent.sh.bak-4sx-b-*`); gate
+**Deploy:** launcher `export GHOST_LABS_HOST="100.64.0.4:8700"` (backup `start-ghost-agent.sh.bak-4sx-b-*`); gate
 fg==0, SIGTERM, pid 89843 → 31918, "shutdown complete" 17:38:54, boot `labs host … v2.0.0 ok=True labs=0 ram 0/4928 MB`.
 **Live probe** (X-Ghost-Origin: probe, probe-4sxb-live1): create pg-single lab_524a1e99 (origin probe, conversation
 owner) → exec `psql` exit 2 (role root) → exec `psql -U postgres` exit 0 "PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2)…" →
@@ -61347,3 +61347,14 @@ Trigger: the agent reported "133 episodes pending, all marked passed". Live DB: 
 - **The brief was wrong once and the code won:** "repair budget 0 → no repair before shipping" — with the judge off the wait is `GHOST_MECHANICAL_REPAIR_BUDGET` (15 s); the auditors followed the code. Reviewers then found 6 false sentences the auditors had written (critic pool's job, "the one model the mood hears from", `_learning`→`_rules`, self-play's removal §, the idle scheduler called removed, sub-agents as current) — all fixed. The mechanical count went only 907→879: the rest are names inside dated removal sections, kept on purpose.
 - **Checked:** `docs_site.py build/check` clean, 3,707 tests reading docs/README pass, no real IP/name in any changed line (two auditors removed an old LAN IP and a username they met). The TLS note said "renewed to 2026-12-09"; the served cert runs to 2027-02-03 (renewal works).
 - **Open, for the operator:** real tailnet IPs as code defaults in the published tree (`main.py:62`, `memory/audio_ingest.py:82`, `eval/verify_bench.py:1872`, `interface/webpush_notify.py:186`, `interface/voice.py:72`, plus ghost-labs test fixtures with 100.90.x) — production may rely on some defaults, so not touched in a docs task. Five maintenance pages describe idle/removed modules (frontier, dream, adaptive_threshold, failclosed, readonly) — retire or keep. The CLI's own `/help` still says ratings "train the verifier" (code). `tests/test_spawn_bg.py` still allow-lists the removed swarm/self-play tasks. Home area §4WL has no page under reference/personal/.
+
+## §4WW — Tailnet addresses moved to settings (2026-12-08, operator: "move the tailnet IPs to settings")
+
+- **Found** (whole-tree scan, the §4WV docs sweep's reviewer started it): the nova, eva, image-node, labs and handheld addresses plus the tailnet's name in 2 code defaults (`GHOST_AUDIO_NODE_URL` in `memory/audio_ingest.py` and `interface/voice.py`), 4 script defaults, the handheld client/deploy, 3 code comments, 13 test files, 2 ghost-labs tests and 17 journal lines. The review found a sixth address (a live peer, 100.64.0.6 in placeholders) in `test_4sx_b_lab_tool.py`'s own "no literal" regex.
+- **Settings:** private `~/Data/AI/bin/tailnet.env` (0600, outside the tree): `GHOST_NOVA_URL`, `GHOST_AUDIO_NODE_URL`, `JETSON_IP`, `GHOST_HANDHELD_SSH`, `GHOST_HOST`. Both launchers export `GHOST_AUDIO_NODE_URL` with the old value (backups in the session scratchpad). Code: no default for the audio node — unset + no `GHOST_STT_URL` → `node_slot_ctx` None, ingest `RuntimeError`, voice `VoiceError` 503 (production uses whisper, so the node path is idle). Scripts: env with `100.64.0.x` placeholder defaults.
+- **Handheld:** `deploy.sh` sources `tailnet.env` (`GHOST_TAILNET_ENV` overrides), requires `GHOST_HANDHELD_SSH` + `GHOST_HOST`, and replaces only the `GHOST_HOST=` line of the device's `~/.config/ghost/env` (other lines kept — the TLS escape hatch lives there now); `launch_ghost.sh` sources that file. The device was offline: its running copy keeps the old default until the next deploy, which carries the setting.
+- **Placeholders:** eva 100.64.0.1, nova .2, image node .3, labs .4, handheld .5, the extra peer .6, `tailnet-example`.
+- **Guard:** `test_4sl_whisper_stt::test_no_real_tailnet_address_in_the_published_tree` reads the real values from the PRIVATE files (tailnet.env + both launchers) and scans every file of the tree as bytes — it never writes them (review MAJOR: the first version held them in a regex). Proven: a planted address fails it. `test_4sx_b_lab_tool::test_no_labs_host_literal_in_src` now rejects any tailnet address outside 100.64.0.x.
+- **Review:** 3 MAJOR, all mine — `deploy.sh` did not parse on macOS bash 3.2 (an apostrophe inside `${VAR:?…}`), the guard published the addresses, the extra peer. Minors fixed: the deploy test sourced the real HOME's settings; deploy overwrote the device env file; the client's fallback hint named the launcher.
+- **Checked:** full suite (the 5 deploy failures, fixed and re-run: 635 pass), lint OK, docs OK. **DEPLOYED 14:28**: agent pid 67737 (version 64bae7fedf31), web client pid 67422; both processes carry `GHOST_AUDIO_NODE_URL`.
+- **Not done:** git history — the published repo's history still has the old addresses (the publish path rsyncs then `git add -A` on another machine); rewriting history is the operator's call. Tailnet addresses are reachable only inside the tailnet.

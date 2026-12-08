@@ -46,6 +46,7 @@ headline number is quoted.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -73,7 +74,7 @@ JUDGE_PROMPT = (
 _VERDICT = re.compile(r"\b(yes|no)\b", re.I)
 
 
-def nova_judge_ask(base_url: str = "http://100.83.184.117:8088",
+def nova_judge_ask(base_url: str = os.environ.get("GHOST_NOVA_URL", "http://100.64.0.2:8088"),
                    timeout: float = 90.0) -> Callable[[str], str]:
     """Transport for the INDEPENDENT judge (critic node, Gemma 4 E4B).
 

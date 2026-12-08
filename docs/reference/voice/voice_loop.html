@@ -211,7 +211,7 @@
   <div class="scroll"><table>
     <thead><tr><th>Env var</th><th>Default</th><th>Meaning</th></tr></thead>
     <tbody>
-      <tr><td><code>GHOST_AUDIO_NODE_URL</code></td><td><code>http://100.64.0.11:8088</code></td><td>Audio node. A <strong>tailnet</strong> IP on purpose: macOS Tahoe silently drops a system daemon's packets to <code>192.168.x</code>, and mDNS/dotless names are what stranded the previous backend.</td></tr>
+      <tr><td><code>GHOST_AUDIO_NODE_URL</code></td><td>none (example <code>http://100.64.0.11:8088</code>; since 2026-12-08 the address is a setting only — unset and no <code>GHOST_STT_URL</code> = a 503 "no speech-to-text service is configured")</td><td>Audio node. A <strong>tailnet</strong> IP on purpose: macOS Tahoe silently drops a system daemon's packets to <code>192.168.x</code>, and mDNS/dotless names are what stranded the previous backend.</td></tr>
       <tr><td><code>GHOST_AUDIO_NODE_MODEL</code></td><td><code>gemma</code></td><td>Model field in the chat payload.</td></tr>
       <tr><td><code>GHOST_STT_URL</code></td><td>empty (Gemma path)</td><td>§4SL: base URL of whisper.cpp's <code>whisper-server</code>. <strong>Production: <code>http://100.64.0.11:8090</code></strong>, exported by both launchers (the interface for push-to-talk, the agent for audio ingest). When set, the Gemma node is not called at all — no fallback.</td></tr>
       <tr><td><code>GHOST_STT_LANGUAGE</code></td><td><code>auto</code></td><td>§4SL: the <code>language</code> field sent to Whisper. <code>auto</code> detects once per request from its first 30&nbsp;s — per clip for push-to-talk, per window for ingest (~0.8&nbsp;s on nova); <code>el</code> or <code>en</code> skips detection but would transcribe the other language badly.</td></tr>

@@ -48,7 +48,7 @@ def test_agent_api_url_rejected(kept, url):
 
 
 def test_agent_api_url_ok(kept):
-    kept._validate_agent_api("http://100.90.234.23:8000")
+    kept._validate_agent_api("http://100.64.0.6:8000")
 
 
 def test_keep_requires_project_and_valid_app(kept, env):  # noqa: F811

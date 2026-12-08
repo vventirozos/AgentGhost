@@ -263,7 +263,7 @@ _PUSH_OK = [
 ]
 _PUSH_BAD = [
     "http://web.push.apple.com/x",              # not https
-    "https://100.93.181.31:8000/x",             # the tailnet
+    "https://100.64.0.1:8000/x",             # the tailnet
     "https://127.0.0.1/x",                      # loopback
     "https://[::1]/x",                          # loopback v6
     "https://web.push.apple.com.evil.tld/x",    # suffix confusion

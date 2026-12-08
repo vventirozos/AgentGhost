@@ -1541,7 +1541,8 @@ set -- {pids}; shift $n; echo "$1"
     for name, body in stubs.items():
         (bins / name).write_text(body)
         (bins / name).chmod(0o755)
-    env = dict(os.environ, PATH=f"{bins}:{os.environ['PATH']}")
+    (tmp_path / "tailnet.env").write_text("GHOST_HOST=eva.tailnet-example.ts.net\n")
+    env = dict(os.environ, PATH=f"{bins}:{os.environ['PATH']}", GHOST_TAILNET_ENV=str(tmp_path / "tailnet.env"))
     proc = subprocess.run(["bash", str(tree / "deploy.sh"), "testhost"], env=env, timeout=120,
                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
 

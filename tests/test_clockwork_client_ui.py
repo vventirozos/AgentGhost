@@ -132,11 +132,11 @@ def test_voice_and_log_channels_VERIFY_tls():
 
 def test_the_host_default_MATCHES_THE_CERT_SAN():
     """Verification only works against the name in the certificate. The
-    SAN is `DNS:eva.taila2b1d.ts.net` — the short `eva` reaches the same
+    SAN is `DNS:eva.tailnet-example.ts.net` — the short `eva` reaches the same
     box but fails hostname matching, which was proven live: with
     verify=True, https://eva:8080 is refused while the FQDN returns 200.
     A short-name default here would silently disable voice."""
-    assert _env_default("GHOST_HOST") == "eva.taila2b1d.ts.net"
+    assert _env_default("GHOST_HOST") == "eva.tailnet-example.ts.net"
 
 
 def test_the_ONE_switch_still_governs_BOTH_channels():

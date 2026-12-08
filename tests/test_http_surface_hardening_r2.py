@@ -374,11 +374,11 @@ def test_the_client_address_survives_the_access_filter():
     from ghost_agent.main import _RedactAccessLog
     rec = logging.LogRecord("uvicorn.access", 20, "", 0,
                             '%s - "%s %s HTTP/%s" %d',
-                            ("100.93.181.31:54233", "GET", f"/?key={_K}",
+                            ("100.64.0.1:54233", "GET", f"/?key={_K}",
                              "1.1", 200), None)
     _RedactAccessLog().filter(rec)
     out = rec.getMessage()
-    assert "100.93.181.31" in out, f"client address was redacted: {out}"
+    assert "100.64.0.1" in out, f"client address was redacted: {out}"
     assert _K not in out
 
 

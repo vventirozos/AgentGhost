@@ -380,7 +380,7 @@
     <li>They require <code>X-Ghost-Key</code>, like <code>/api/chat</code> already did. The interface
       serves a real certificate for its tailnet name (<code>tailscale cert</code>, renewed by §4KR), so
       TLS verification is <strong>on</strong> by default (<code>GHOST_VOICE_VERIFY_TLS=0</code> turns it
-      off). The host is <code>GHOST_HOST</code>, default <code>mymac.tailnet-example.ts.net</code> — the name
+      off). The host is <code>GHOST_HOST</code> (a placeholder default; since 2026-12-08 the real tailnet name is a setting: <code>deploy.sh</code> reads <code>GHOST_HOST</code> and <code>GHOST_HANDHELD_SSH</code> from a private <code>tailnet.env</code> outside the repo and writes <code>~/.config/ghost/env</code> on the device, which <code>launch_ghost.sh</code> reads) — the name
       the certificate is for. (Before 2026-09 this page said self-signed, verification off.)</li>
   </ul>
   <p>

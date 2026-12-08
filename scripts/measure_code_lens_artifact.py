@@ -86,7 +86,7 @@ def arm_b_code() -> str:
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-n", type=int, default=10)
-    ap.add_argument("--base-url", default="http://100.83.184.117:8088")
+    ap.add_argument("--base-url", default=os.environ.get("GHOST_NOVA_URL", "http://100.64.0.2:8088"))
     args = ap.parse_args()
 
     response = RESPONSE.read_text()

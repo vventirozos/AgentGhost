@@ -490,7 +490,7 @@ def test_twin_gets_fresh_secrets_and_no_cron(kept, env, monkeypatch):  # noqa: F
 def test_sidecar_rule_dropped_only_when_unused(kept, env):  # noqa: F811
     add_lab(env, "lab_a")
     add_lab(env, "lab_b")
-    url = "http://100.90.234.23:8555"
+    url = "http://100.64.0.6:8555"
     env.store.update_lab("lab_a", agent_api_url=url)
     env.store.update_lab("lab_b", agent_api_url=url)
     n0 = len(env.run.calls)

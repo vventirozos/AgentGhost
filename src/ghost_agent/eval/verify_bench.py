@@ -1869,7 +1869,7 @@ class EscalatingChatClient(HttpChatClient):
     """Two-endpoint client that reproduces PRODUCTION's verify topology.
 
     Production (measured on the live process 2026-08-04: `--worker-nodes
-    http://100.83.184.117:8088|Nova`, `--upstream-url http://127.0.0.1:8088`,
+    http://100.64.0.2:8088|Nova`, `--upstream-url http://127.0.0.1:8088`,
     no `--critic-nodes`) runs verify as TWO models:
 
       1. the CHEAP judge on the worker route — `Verifier._call_llm` calls

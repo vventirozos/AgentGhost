@@ -23,6 +23,17 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../s
 from ghost_agent.memory import audio_ingest as ai
 from ghost_agent.memory import youtube_ingest as yi
 
+
+@pytest.fixture(autouse=True)
+def _audio_node_placeholder(monkeypatch):
+    """12-08: the audio node's address is a setting (no default — the tree is published); these
+    tests exercise the node path, so they get a placeholder tailnet address."""
+    from interface import voice as _v
+    from ghost_agent.memory import audio_ingest as _ai
+    monkeypatch.setattr(_v, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
+    monkeypatch.setattr(_ai, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
+
+
 VID = "UF8uR6Z6KLc"
 
 # Printed on every fetch by yt-dlp 2026.10.21 with deno installed but no EJS solver script.

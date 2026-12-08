@@ -18,10 +18,15 @@
 #      a fake agent), and installed only if that passes. A failed probe leaves
 #      the running client and ~/bin exactly as they were.
 #
-# Usage:  ./deploy.sh [host]     (default host: 100.91.39.52)
+# Usage:  ./deploy.sh [host]     (default host: GHOST_HANDHELD_SSH)
+# The device's address and the agent's tailnet name are SETTINGS (the tree is published):
+# ~/Data/AI/bin/tailnet.env (or $GHOST_TAILNET_ENV) sets GHOST_HANDHELD_SSH and GHOST_HOST.
 set -euo pipefail
 
-HOST="${1:-100.91.39.52}"
+TAILNET_ENV="${GHOST_TAILNET_ENV:-$HOME/Data/AI/bin/tailnet.env}"
+if [ -f "$TAILNET_ENV" ]; then set -a; . "$TAILNET_ENV"; set +a; fi
+HOST="${1:-${GHOST_HANDHELD_SSH:?set GHOST_HANDHELD_SSH in $TAILNET_ENV or pass the host}}"
+: "${GHOST_HOST:?set GHOST_HOST (the agent host tailnet name) in $TAILNET_ENV}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CANON="$HERE/../../static/matrix_graph.js"
 # Every module the client imports. tests/test_clockwork_ux.py walks the
@@ -56,6 +61,7 @@ ssh "$HOST" "rm -rf $STAGE && mkdir -p $STAGE/webface"
 # shellcheck disable=SC2086
 (cd "$HERE" && scp -q $MODULES launch_ghost.sh "$HOST:$STAGE/")
 scp -qr "$HERE/webface/." "$HOST:$STAGE/webface/"
+printf 'GHOST_HOST=%s\n' "$GHOST_HOST" | ssh "$HOST" "cat > $STAGE/ghost_env"
 
 echo "→ compile check + device probe, in staging (venv python — the system one has no httpx)"
 # `timeout`: a probe that hangs must fail the deploy, not hang it (and be left
@@ -77,6 +83,10 @@ cp $STAGE/*.py ~/bin/
 cp $STAGE/launch_ghost.sh ~/bin/.launch_ghost.sh.new && chmod +x ~/bin/.launch_ghost.sh.new
 mv -f ~/bin/.launch_ghost.sh.new ~/bin/launch_ghost.sh
 mkdir -p ~/bin/webface && cp -a $STAGE/webface/. ~/bin/webface/
+mkdir -p ~/.config/ghost && touch ~/.config/ghost/env
+# only GHOST_HOST is ours: keep every other line (an escape hatch such as GHOST_VOICE_VERIFY_TLS=0)
+{ grep -v '^GHOST_HOST=' ~/.config/ghost/env || true; cat $STAGE/ghost_env; } > ~/.config/ghost/env.new
+mv -f ~/.config/ghost/env.new ~/.config/ghost/env && chmod 600 ~/.config/ghost/env
 rm -rf $STAGE
 EOS
 

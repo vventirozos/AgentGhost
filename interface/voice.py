@@ -69,7 +69,8 @@ logger = logging.getLogger(__name__)
 # drops a system daemon's packets to 192.168.x addresses before they hit the
 # wire, and a dotless/mDNS hostname (`disorder`, `raspberrypi.local`) is what
 # stranded the previous voice backend. utun/tailnet is exempt.
-AUDIO_NODE_URL = os.environ.get("GHOST_AUDIO_NODE_URL", "http://100.83.184.117:8088")
+# The address is a SETTING, never a default here: the tree is published (12-08). Unset = no audio node.
+AUDIO_NODE_URL = os.environ.get("GHOST_AUDIO_NODE_URL", "").strip().rstrip("/")
 AUDIO_NODE_MODEL = os.environ.get("GHOST_AUDIO_NODE_MODEL", "gemma")
 # §4SL: whisper.cpp `whisper-server` base URL (nova, tailnet ip, port 8090).
 # Empty = the Gemma path above. STT_LANGUAGE goes to whisper as `language`:
@@ -436,6 +437,9 @@ async def _transcribe(raw: bytes, *, client) -> str:
 
     if STT_URL:
         return await _transcribe_whisper(wav, duration, client=client)
+    if not AUDIO_NODE_URL:
+        raise VoiceError("No speech-to-text service is configured: set GHOST_STT_URL (whisper) "
+                         "or GHOST_AUDIO_NODE_URL (an audio-capable llama-server).", 503)
 
     resp = await client.post(f"{AUDIO_NODE_URL}/v1/chat/completions",
                              json=_audio_message_payload(wav), timeout=STT_TIMEOUT_S)

@@ -9,6 +9,13 @@ for the owner. The section code at the end points to the full record in PROJECT_
 Entries before 2026-12-08 were written afterwards from that journal.
 
 
+
+## 2026-12-08 — Machine addresses moved out of the code
+
+- The private network addresses of the other machines (the worker, the image node, the handheld) and the network's name were written into the code, tests and journal, which are published. They are now settings in a private file outside the code; the code holds only placeholder addresses, and a test fails if a real one appears again.
+- Nothing changes in use: the agent and the web console get the same addresses from their start scripts. The handheld receives its settings with its next deploy.
+- Section §4WW.
+
 ## 2026-12-08 — Documentation brought up to date
 
 - Every documentation page (138 pages and the README) was checked against the code and the settings the agent actually runs with, and 104 pages were corrected: names that had been renamed, parts described as running that were removed or are switched off (the idle learning loops, the self-play, the Mirror, sub-agents, confirmation steps), old model and context figures, and recent behaviour the pages had not caught up with.

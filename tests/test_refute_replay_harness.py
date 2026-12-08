@@ -22,8 +22,8 @@ exec "$PY" -m src.ghost_agent.main \\
     --host "$GHOST_BIND_HOST" \\
     --port 8000 \\
     --upstream-url "http://127.0.0.1:8088" \\
-    --critic-nodes 'http://100.83.184.117:8088|Nova' \\
-    --image-gen-nodes "http://100.122.46.101:8000|Ghost" \\
+    --critic-nodes 'http://100.64.0.2:8088|Nova' \\
+    --image-gen-nodes "http://100.64.0.3:8000|Ghost" \\
     --mandatory-tor \\
     --enable-metacog \\
     "$@"
@@ -34,7 +34,7 @@ def test_parse_launcher_env_and_argv():
     env, argv = rr.parse_launcher(LAUNCHER)
     assert env == {"GHOST_CRITIC_ASYNC": "1", "GHOST_CRITIC_NO_THINK": "0"}
     assert argv == ["--upstream-url", "http://127.0.0.1:8088",
-                    "--critic-nodes", "http://100.83.184.117:8088|Nova",
+                    "--critic-nodes", "http://100.64.0.2:8088|Nova",
                     "--enable-metacog"]
 
 

@@ -596,7 +596,9 @@ async def test_the_registry_execute_and_browser_apply_the_refusal(tmp_path, monk
 def test_no_labs_host_literal_in_src():
     """UNIFIED §11: addresses come from configuration and from the API,
     never from code. A literal of today's hosts in src is a composed address."""
-    bad = re.compile(r"100\.94\.162\.61|100\.90\.234\.23|100\.122\.46\.101|\bdisorder\b")
+    # 12-08: the real addresses are not written here either (the tree is published): any tailnet
+    # address outside the 100.64.0.x placeholders is a composed address
+    bad = re.compile(r"\b100\.(?!64\.0\.)(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|\bdisorder\b")
     hits = [f"{p.relative_to(SRC)}:{i}" for p in SRC.rglob("*.py")
             for i, ln in enumerate(p.read_text(errors="replace").splitlines(), 1) if bad.search(ln)]
     assert hits == []

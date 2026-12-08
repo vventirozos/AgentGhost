@@ -134,11 +134,11 @@ def test_parse_node_list_warns_on_dotless_hostname(caplog):
 def test_parse_node_list_tailnet_and_loopback_are_silent(caplog):
     with caplog.at_level(logging.WARNING, logger="GhostAgent"):
         nodes = _parse_node_list(
-            "http://100.83.184.117:8088|Nova,http://127.0.0.1:8088|Eva", "worker")
+            "http://100.64.0.2:8088|Nova,http://127.0.0.1:8088|Eva", "worker")
     assert len(nodes) == 2
     assert not [r for r in caplog.records if "node" in r.getMessage()]
 
 
 def test_parse_node_list_typo_repair_preserved():
-    nodes = _parse_node_list("http:://100.83.184.117:8088|Nova", "worker")
-    assert nodes[0]["url"] == "http://100.83.184.117:8088"
+    nodes = _parse_node_list("http:://100.64.0.2:8088|Nova", "worker")
+    assert nodes[0]["url"] == "http://100.64.0.2:8088"

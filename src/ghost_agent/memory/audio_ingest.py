@@ -79,7 +79,8 @@ logger = logging.getLogger("GhostAgent")   # §4NV: __name__ reached neither the
 # Transcription backend. Tailnet IP on purpose: macOS Tahoe silently drops a
 # system daemon's packets to 192.168.x, and mDNS/dotless hostnames are exactly
 # what stranded the previous (now-deleted) voice server.
-AUDIO_NODE_URL = os.environ.get("GHOST_AUDIO_NODE_URL", "http://100.83.184.117:8088")
+# The address is a SETTING, never a default here: the tree is published (12-08). Unset = no audio node.
+AUDIO_NODE_URL = os.environ.get("GHOST_AUDIO_NODE_URL", "").strip().rstrip("/")
 AUDIO_NODE_MODEL = os.environ.get("GHOST_AUDIO_NODE_MODEL", "gemma")
 # §4SL (2026-10-31): whisper.cpp `whisper-server` on nova. When set, every
 # window goes to `{STT_URL}/inference` and the Gemma chat path above is not
@@ -415,6 +416,8 @@ def node_slot_ctx() -> Optional[int]:
     ``default_generation_settings.n_ctx``), or None when it cannot be read."""
     import httpx
 
+    if not AUDIO_NODE_URL:
+        return None
     try:
         with httpx.Client(timeout=CONNECT_TIMEOUT_S) as client:
             body = client.get(f"{AUDIO_NODE_URL}/props").json()
@@ -508,6 +511,9 @@ def transcribe_window_full(wav_bytes: bytes, *, post_fn: Optional[Callable] = No
     """
     if STT_URL:
         return _transcribe_window_whisper(wav_bytes, post_fn=post_fn)
+    if post_fn is None and not AUDIO_NODE_URL:
+        raise RuntimeError("no speech-to-text service is configured: set GHOST_STT_URL (whisper) "
+                           "or GHOST_AUDIO_NODE_URL (an audio-capable llama-server)")
     post = post_fn or _post_json
     data = post(f"{AUDIO_NODE_URL}/v1/chat/completions", _for_audio_node(build_payload(wav_bytes)), WINDOW_TIMEOUT_S)
     try:

@@ -47,7 +47,7 @@ class TestLanHostnamesBypassTor:
         "http://127.0.0.1:8088",
         "http://192.168.0.24:8000",
         "http://10.1.2.3:80",
-        "http://100.122.46.101:8000",   # Tailscale CGNAT
+        "http://100.64.0.3:8000",   # Tailscale CGNAT
     ])
     def test_private_ips_go_direct(self, url):
         assert compute_tor_proxy(url, TOR) is None

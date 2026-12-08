@@ -8,6 +8,17 @@ import pytest
 
 from tests.helpers import eval_js, extract_js_function
 
+
+@pytest.fixture(autouse=True)
+def _audio_node_placeholder(monkeypatch):
+    """12-08: the audio node's address is a setting (no default — the tree is published); these
+    tests exercise the node path, so they get a placeholder tailnet address."""
+    from interface import voice as _v
+    from ghost_agent.memory import audio_ingest as _ai
+    monkeypatch.setattr(_v, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
+    monkeypatch.setattr(_ai, "AUDIO_NODE_URL", "http://100.64.0.2:8088")
+
+
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "interface" / "static"
 APP = (STATIC / "app.js").read_text(encoding="utf-8")
