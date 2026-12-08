@@ -254,7 +254,9 @@ def test_a_bool_is_not_a_count(tmp_path):
     assert "fact ledger UNREADABLE (bool)" in by["Memory stores"]
 
 
-def test_episodes_say_how_many_wait_for_consolidation(tmp_path):
+def test_episodes_line_is_the_count_only(tmp_path):
+    """§4WR: no "not yet consolidated" count — nothing consolidates episodes
+    since §4NM, so the old number only grew and was read as a queue."""
     db = tmp_path / "episodes.db"
     with sqlite3.connect(db) as c:
         c.execute("CREATE TABLE episodes (id INTEGER, context TEXT, cluster_id TEXT, outcome_success INTEGER, "
@@ -263,10 +265,8 @@ def test_episodes_say_how_many_wait_for_consolidation(tmp_path):
                       [(1, "", "", 1, 1), (2, "", "", 1, 0), (3, "", "", 0, 0)])
     em = SimpleNamespace(count=lambda: 3, db_path=str(db))
     by, _, _ = _run(_ctx(tmp_path, episodic_memory=em))
-    assert "episodes 3 (2 not yet consolidated)" in by["Memory stores"]
-    done = SimpleNamespace(count=lambda: 5, db_path=str(tmp_path / "absent.db"))
-    by, _, _ = _run(_ctx(tmp_path, episodic_memory=done))
-    assert "episodes 5;" in by["Memory stores"] and "not yet consolidated" not in by["Memory stores"]
+    assert "episodes 3;" in by["Memory stores"]
+    assert "consolidat" not in by["Memory stores"]
 
 
 # ── models ──────────────────────────────────────────────────────────────────
@@ -683,6 +683,20 @@ def test_sections_are_read_side_by_side(tmp_path, monkeypatch):
 
 def _tree(root):
     return sorted((str(p.relative_to(root)), p.read_bytes() if p.is_file() else None) for p in root.rglob("*"))
+
+
+def test_a_missing_profile_file_is_a_problem_with_the_way_to_restore_it(tmp_path):
+    """§4WR: the "file is missing" problem had no pin (mutant H44c survived once its anchor was
+    fixed) — a deleted profile showed MISSING on the stores line and nothing in Problems."""
+    from ghost_agent.memory.profile import ProfileMemory
+    ctx = _ctx(tmp_path)
+    pm = ProfileMemory(Path(ctx.memory_dir))
+    pm.file_path.unlink(missing_ok=True)
+    ctx.profile_memory = pm
+    by, problems, _ = _run(ctx)
+    assert "owner profile file MISSING" in by["Memory stores"]
+    assert any(p.startswith("the owner profile file is missing — restore it with scripts/snapshot_stores.py")
+               for p in problems), problems
 
 
 def test_a_damaged_profile_file_is_named_and_not_set_aside_by_the_check(tmp_path):

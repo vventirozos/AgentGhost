@@ -6,8 +6,8 @@ agent recall "last time I tried X, I did Y and it failed because Z, so
 I switched to W" — causal chains, not just isolated facts.
 
 Episodes are indexed by trigger similarity (vector search on trigger +
-context) and can be consolidated by the dream cycle into generalized
-strategies while keeping the best exemplar intact.
+context). (Dream-cycle consolidation of episodes was removed in §4NM,
+2026-10-11; the `consolidated` column is legacy and nothing sets it.)
 """
 
 from ..utils.json_store import open_append  # torn-tail-safe JSONL appends (§4MF)
@@ -1600,8 +1600,8 @@ class EpisodicMemory:
                 return [dict(row) for row in cursor]
 
     # §4WN (A7): `mark_consolidated` / `get_unconsolidated` are gone — no
-    # caller since §4NM; the `consolidated` column stays (old rows carry it,
-    # learning_health counts it) but nothing orders or selects by it.
+    # caller since §4NM; the `consolidated` column stays (old rows carry it)
+    # but nothing orders, selects or counts by it (§4WR: no report counts it).
 
     @staticmethod
     def _relative_age(timestamp) -> str:

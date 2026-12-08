@@ -60,6 +60,25 @@ def test_collect_sections(tmp_path):
     assert "competence" not in r and "calibration" not in r
 
 
+def test_episodes_report_passed_and_failed_not_pending(tmp_path):
+    """§4WR: the legacy `consolidated` column is not reported — nothing sets it
+    since §4NM, so "pending consolidation" was a number that only grew and the
+    agent read it as a queue of passed episodes (11 of 134 had failed)."""
+    md = tmp_path / "memory"
+    _seed(md)
+    conn = sqlite3.connect(md / "episodic_memory.db")
+    conn.execute("INSERT INTO episodes (context, cluster_id, outcome_success, consolidated) "
+                 "VALUES ('', '', 0, 0)")
+    conn.commit()
+    conn.close()
+    epi = collect_learning_health(md)["episodes"]
+    assert (epi["total"], epi["success"], epi["failed"]) == (3, 2, 1)
+    assert not any("consolidat" in k for k in epi)
+    out = render_learning_health(md)
+    assert "EPISODES: 3 (2 passed, 1 failed)" in out
+    assert "consolidat" not in out.lower()
+
+
 def test_render_is_a_string(tmp_path):
     md = tmp_path / "memory"
     _seed(md)

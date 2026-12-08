@@ -341,15 +341,17 @@ def _episode_stats(db_path: Path) -> Optional[Dict[str, Any]]:
             with_ctx = _c("SELECT COUNT(*) FROM episodes WHERE context != ''")
             with_cluster = _c("SELECT COUNT(*) FROM episodes WHERE cluster_id != ''")
             success = _c("SELECT COUNT(*) FROM episodes WHERE outcome_success = 1")
-            consolidated = _c("SELECT COUNT(*) FROM episodes WHERE consolidated = 1")
+            # §4WR: no "pending consolidation" count. Nothing has consolidated
+            # an episode since §4NM (2026-10-11), so total − consolidated only
+            # grew; the agent read it as a queue ("133 episodes pending, all
+            # passed" — 11 of them were failed). The legacy column stays.
             return {
                 "total": total,
                 "with_context": with_ctx,
                 "with_cluster": with_cluster,
                 "context_coverage_pct": round(100 * with_ctx / total, 1) if total else 0.0,
                 "success": success,
-                "consolidated": consolidated,
-                "pending_consolidation": total - consolidated,
+                "failed": total - success,
             }
         finally:
             conn.close()
@@ -594,8 +596,7 @@ def render_learning_health(memory_dir, args: Any = None) -> str:
     if epi:
         lines.append(
             f"\nEPISODES: {epi['total']} "
-            f"({epi['pending_consolidation']} pending consolidation, "
-            f"{epi['success']} success)")
+            f"({epi['success']} passed, {epi['failed']} failed)")
         # §4M (Lens D F6c): the old single line said "context/cluster"
         # with a context-only numerator — the two counts differ live.
         lines.append(

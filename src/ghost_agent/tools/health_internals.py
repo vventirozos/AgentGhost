@@ -340,15 +340,9 @@ def _memory(context, out: _Parts) -> None:
 
     out.store(context, "fact_ledger", "fact ledger", lambda fl: f"fact ledger {_plural(_int(fl.count()), 'row')}")
 
-    def _episodes(em):
-        total = _int(em.count())
-        from ..core.learning_health import _episode_stats
-        path = getattr(em, "db_path", None)
-        stats = _episode_stats(Path(path)) if isinstance(path, (str, Path)) else None
-        pending = stats.get("pending_consolidation") if isinstance(stats, dict) else None
-        return (f"episodes {total}"
-                + (f" ({pending} not yet consolidated)" if type(pending) is int and pending else ""))
-    out.store(context, "episodic_memory", "episodes", _episodes)
+    # §4WR: no "not yet consolidated" count — nothing consolidates episodes
+    # since §4NM, so the number only grew and was read as a waiting queue.
+    out.store(context, "episodic_memory", "episodes", lambda em: f"episodes {_int(em.count())}")
 
     out.store(context, "experience_memory", "experience",
               lambda xm: f"experience {_plural(_int(xm.count()), 'row')}")

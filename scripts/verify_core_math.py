@@ -228,12 +228,9 @@ def verify_f8_ordering():
         for k in range(6):
             ids.append(em.record_episode(f"episode {k}"))
         db = d / "episodic_memory.db"
-        # Make them all evictable, then give a RANDOM one heavy usage. The
-        # oldest row is ids[0]; if the winner is ids[0] and it is heavily used,
-        # a pure-age eviction would wrongly kill it.
-        with sqlite3.connect(db) as c:
-            c.execute("UPDATE episodes SET consolidated=1, lesson=''")
-            c.commit()
+        # Give the OLDEST row heavy usage: a pure-age eviction would wrongly
+        # kill it. (§4WR: no `consolidated=1` setup — since §4WN eviction is one
+        # tier on credit alone and nothing reads that column.)
         winner = ids[0]                      # oldest == pure-age's first victim
         for _ in range(5):
             em._credit_surfaced_episodes([winner])
