@@ -10,6 +10,13 @@ Entries before 2026-12-08 were written afterwards from that journal.
 
 
 
+## 2026-12-08 — The health check counts labs from the labs host
+
+- The health check said "6 live labs", but the labs host had 1. Labs that expired stayed "live" in the agent's records whenever the conversation that made them never listed its labs again.
+- The health check now asks the labs host for its own list. It reports the host's count, and how many records the host no longer lists. It still changes nothing.
+- At start and every 6 hours, the agent closes the records of labs the host no longer has, for every conversation and project. A record is closed only when the host confirms that lab is gone with nothing left.
+- Section §4WY.
+
 ## 2026-12-08 — A refusal by design gets its own label: "refused"
 
 - A turn that ends because the request may not do something (for example, the owner-only code view asked for in a shared channel), or because the file asked about does not exist, is now booked "refused", no longer "failed". It is counted apart from both ok and failed. A reply that claims success when every call was refused is still booked failed.

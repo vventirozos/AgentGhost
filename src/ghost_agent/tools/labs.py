@@ -2594,6 +2594,66 @@ async def _settle_unlisted(context, origin: str, inv, r) -> str:
     return f"{lid} ({tpl}) — left out of the list; the labs host answered HTTP {st} about it (not retired)"
 
 
+async def unlisted_records(context, origin: str = "autopilot", known_host_ok: bool = False) -> Dict[str, Any]:
+    """§4WY: READ ONLY — the labs host's own list (every owner) beside the live inventory rows it does not list.
+    ``{"asked": bool, "host_labs": int|None, "unlisted": [rows]}``. Not unlisted: a row the host lists, a row made
+    after the list was asked, a row with leftovers, a row of ANOTHER labs host (review 11-05 M2: "not listed" is
+    not "gone" there) — or with NO host id (a create whose /v1/health failed: it may be another host's; r1 m3).
+    ``known_host_ok``: use the host id this process last read (the boot line's) instead of asking /v1/health,
+    which takes ~2 s on the labs host (it checks docker, Tor and the firewall; live 12-08) — the health check's
+    budget. A stale id only makes rows read as another host's, which are skipped. Two GETs (/v1/health, /v1/labs); never raises."""
+    res: Dict[str, Any] = {"asked": False, "host_labs": None, "unlisted": []}
+    try:
+        if not labs_configured(context):
+            return res
+        from ..memory.lab_inventory import inventory_for
+        inv = inventory_for(context)
+        if inv is None:
+            return res
+        host_id = (_LAST_HOST_ID.get("id") if known_host_ok else "") or await _host_id(context, origin)
+        if not host_id:
+            return res
+        t_asked = time.time()
+        st, body = await _call(context, "GET", "/v1/labs", origin=origin, timeout=20)
+        if st != 200 or not isinstance(body, dict) or not isinstance(body.get("labs"), list):
+            return res
+        listed = {str(l.get("lab_id")) for l in body["labs"] if isinstance(l, dict)}
+        res["asked"], res["host_labs"] = True, len(listed)
+        res["unlisted"] = [r for r in inv.rows(live_only=True, strict=True)
+                           if not (r["lab_id"] in listed or float(r["created_at"]) >= t_asked or r.get("leftovers")
+                                   or r.get("host_id") != host_id)]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("labs host list not read: %s: %s", type(e).__name__, e)
+        res["asked"] = False
+    return res
+
+
+async def reconcile_inventory(context, origin: str = "autopilot") -> Dict[str, Any]:
+    """§4WY (operator 12-08: the health check said "6 live labs" over 1 on the labs host): close the records of labs
+    THIS labs host no longer has, for EVERY owner. `lab list` settles only the lister's own rows, so a lab made by
+    a conversation that never listed again stayed "live" in the records for ever (5 of 6 on 12-08). Runs at boot
+    and in the 6-hourly store maintenance — never in the health check, which repairs nothing (§4SY).
+
+    Each unlisted row (`unlisted_records`) goes through `_settle_unlisted`: the host is asked about that lab, and
+    the row is retired only when the host says it is gone with nothing left.
+    Returns ``{"asked", "host_labs", "retired": [ids], "still_open": [ids]}``. Never raises."""
+    seen = await unlisted_records(context, origin)
+    res: Dict[str, Any] = {"asked": seen["asked"], "host_labs": seen["host_labs"], "retired": [], "still_open": []}
+    try:
+        from ..memory.lab_inventory import inventory_for
+        inv = inventory_for(context)
+        for r in seen["unlisted"]:
+            await _settle_unlisted(context, origin, inv, r)
+            after = inv.get(r["lab_id"]) or {}
+            (res["retired"] if after.get("destroyed_at") else res["still_open"]).append(r["lab_id"])
+        if res["retired"]:
+            pretty_log("Labs", f"closed {len(res['retired'])} record(s) of labs the labs host no longer has: "
+                               + ", ".join(res["retired"]), icon=Icons.LAB_DESTROY)
+    except Exception as e:  # noqa: BLE001 — a records pass never breaks its caller
+        logger.warning("labs reconcile skipped: %s: %s", type(e).__name__, e)
+    return res
+
+
 async def kept_destroy_params(context, origin: str, lab_id: str, lineage: str,
                               gone: Any = ()) -> Tuple[Dict[str, str], str]:
     """(query params, note) for the DELETE of a KEPT lab — the ONE place that decides about its data (§4UD F13; it
@@ -3403,6 +3463,7 @@ async def _labs_boot_line(context) -> None:
         if st == 200:
             pretty_log("Labs", f"labs host {host} v{h.get('version')} ok={h.get('ok')} labs={h.get('labs')} "
                                f"ram {h.get('ram_used_mb')}/{h.get('ram_budget_mb')} MB", icon=Icons.LAB_CREATE)
+            await reconcile_inventory(context)          # §4WY: records of labs the host no longer has
         else:
             pretty_log("Labs", f"labs host {host} answered {st}: {str(h)[:160]}", level="WARNING", icon=Icons.WARN)
     except LabsUnreachable as e:

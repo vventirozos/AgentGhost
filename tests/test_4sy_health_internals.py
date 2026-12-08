@@ -441,9 +441,12 @@ def test_live_labs_and_runs_come_from_the_agents_own_records(tmp_path):
                    owner="owner", origin="user", backend="service", backend_ref="old")
     reg.set_state(gone, "stopped")
     assert rid and [r["run_id"] for r in reg.rows(live_only=True)] == [rid], "the fixture's ended run still reads live"
-    by, problems, _ = _run(ctx)
+    lines, problems, unchecked = _report(ctx)
+    by = {ln.split(": ", 1)[0]: ln.split(": ", 1)[1] for ln in lines}
     assert by["Labs and sandbox"].startswith(
-        "labs configured, 2 live labs on record (the lab host was not contacted); 1 live run on record; ")
+        "labs configured, 2 live labs on record (the labs host did not answer); 1 live run on record; ")
+    # §4WY: the host was asked (this fixture's host refuses the key): the count is records, and that is said
+    assert [u for u in unchecked if u.startswith("the labs host (no usable answer")] == unchecked
     assert not [p for p in problems if "lab" in p or "run" in p]
 
 

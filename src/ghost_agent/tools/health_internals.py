@@ -89,6 +89,9 @@ logger = logging.getLogger("GhostAgent")
 
 #: a section (a handful of file / sqlite reads, in a thread) gets this long
 SECTION_TIMEOUT_S = 4.0
+#: §4WY: how long the labs part waits for the labs host (inside the section's own bound). It reads /v1/labs
+#: (0.07 s live) with the host id the boot line kept; /v1/health (~2 s live) only when none is kept
+LABS_HOST_WAIT_S = 2.0    # r1 m1: a slow host must leave the section time for the rest of its line
 #: the idle maintenance takes a snapshot once the newest is 22 h old
 #: (`Dreamer.SNAPSHOT_EVERY_S`); twice that with none taken is overdue
 BACKUP_OVERDUE_FACTOR = 2
@@ -410,8 +413,27 @@ def _labs(context, out: _Parts) -> None:
         inv = inventory_for(context)
         if inv is None:                  # the file is there and did not open: not "0 live labs"
             raise _Unreadable("the inventory did not open")
+        # §4WY: the host's own list is READ (two GETs, nothing changed: this check repairs nothing); the records
+        # it no longer lists are closed by the boot pass and the store maintenance (`labs.reconcile_inventory`)
+        from .labs import unlisted_records
+
+        async def _asked():
+            from ..utils.aio import wait_for
+            try:
+                return await wait_for(unlisted_records(context, known_host_ok=True), LABS_HOST_WAIT_S)
+            except asyncio.TimeoutError:
+                return {"asked": False}
+        rec = asyncio.run(_asked())            # this reader runs in a worker thread: its own loop
         live = inv.rows(live_only=True, strict=True)
-        return f"labs configured, {_plural(len(live), 'live lab')} on record (the lab host was not contacted)"
+        if rec.get("asked"):
+            text = f"labs configured, {_plural(int(rec['host_labs'] or 0), 'lab')} on the labs host"
+            stale = len(rec.get("unlisted") or [])
+            if stale:
+                text += (f"; {_plural(stale, 'record')} of labs the host no longer lists "
+                         "(closed at the next store maintenance)")
+            return text
+        out.unchecked.append("the labs host (no usable answer; the lab count is from my records)")
+        return f"labs configured, {_plural(len(live), 'live lab')} on record (the labs host did not answer)"
     out.read("labs", _labs_part)
 
     if mdir is not None and (mdir / "runs.db").is_file():

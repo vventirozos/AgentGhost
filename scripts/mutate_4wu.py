@@ -15,6 +15,8 @@ OH = "src/ghost_agent/distill/outcome_heuristics.py"
 PA = "src/ghost_agent/core/project_advancer.py"
 PT = "src/ghost_agent/core/project_turns.py"
 RL = "src/ghost_agent/core/reply_language.py"
+LB = "src/ghost_agent/tools/labs.py"
+HI = "src/ghost_agent/tools/health_internals.py"
 
 MUT = [
     ("CONTROL no-op", SK, "_BUILD_DIR_GRACE_S = 600.0", "_BUILD_DIR_GRACE_S = 600.0  # no-op"),
@@ -127,6 +129,24 @@ MUT = [
     ("X16 row-no-tag", AG, '            traj.extra["refused"] = str(refused)', '            pass'),
     ("X17 record-no-refused", AG, "                refused=_turn_refused,\n", "                refused='',\n"),
     ("X18 census-no-column", "src/ghost_agent/core/failure_census.py", '    out["ended_refused"] = bool((traj.get("extra") or {}).get("refused"))', '    out["ended_refused"] = False'),
+    ("Y1 no-host-id-gate", LB, "        if not host_id:\n            return res\n        t_asked", "        t_asked"),
+    ("Y2 other-host-closed", LB, '\n                                   or r.get("host_id") != host_id)]', ')]'),
+    ("Y15 no-host-closed", LB, '                                   or r.get("host_id") != host_id)]', '                                   or (r.get("host_id") and r["host_id"] != host_id))]'),
+    ("Y16 maintenance-unbounded", "src/ghost_agent/core/dream.py", "            await _lwait(reconcile_inventory(self.context), 120.0)", "            await reconcile_inventory(self.context)"),
+    ("Y3 leftovers-closed", LB, ' >= t_asked or r.get("leftovers")', ' >= t_asked'),
+    ("Y4 listed-closed", LB, 'if not (r["lab_id"] in listed or float(r["created_at"]) >= t_asked', 'if not (float(r["created_at"]) >= t_asked'),
+    ("Y11 new-row-closed", LB, ' or float(r["created_at"]) >= t_asked', ''),
+    ("Y5 bad-listing-trusted", LB, '        if st != 200 or not isinstance(body, dict) or not isinstance(body.get("labs"), list):\n            return res', '        if not isinstance(body, dict) or not isinstance(body.get("labs"), list):\n            return res'),
+    ("Y12 no-maintenance", "src/ghost_agent/core/dream.py", "            await _lwait(reconcile_inventory(self.context), 120.0)", "            pass"),
+    ("Y13 health-repairs", HI, "        from .labs import unlisted_records\n", "        from .labs import reconcile_inventory as unlisted_records\n"),
+    ("Y17 health-asks-health", HI, "unlisted_records(context, known_host_ok=True)", "unlisted_records(context)"),
+    ("Y18 reconcile-uses-kept", LB, '(_LAST_HOST_ID.get("id") if known_host_ok else "")', '_LAST_HOST_ID.get("id")'),
+    ("Y6 retired-by-asking", LB, '            (res["retired"] if after.get("destroyed_at") else res["still_open"]).append(r["lab_id"])', '            res["retired"].append(r["lab_id"])'),
+    ("Y7 no-boot-pass", LB, "            await reconcile_inventory(context)          # §4WY", "            pass          # §4WY"),
+    ("Y8 health-records-only", HI, '        if rec.get("asked"):\n            text = f"labs configured', '        if False:\n            text = f"labs configured'),
+    ("Y14 no-stale-count", HI, "            if stale:\n", "            if False:\n"),
+    ("Y9 no-unchecked", HI, '        out.unchecked.append("the labs host (no usable answer; the lab count is from my records)")\n', ''),
+    ("Y10 owner-scoped-list", LB, '        st, body = await _call(context, "GET", "/v1/labs", origin=origin, timeout=20)', '        st, body = await _call(context, "GET", "/v1/labs", origin=origin, timeout=20, params={"owner": "x"})'),
     ("N4 clock-order-by-time", SK, "        if _p is not None and (_d is None or _d <= _p):", "        if False:"),
     ("N5 query-reads-label", SK, "        items.append((str(when), 0, text, f\"{e['date']} {e['title']}\\n{e['body']}\", own))",
      "        items.append((str(when), 0, text, text, own))"),
@@ -144,8 +164,10 @@ ONLY: dict = {"R2 no-flock": ["tests/test_4wu_self_knowledge.py"],
               "X7 rule-ignored": ["tests/test_4wx_answered_refusal.py"],
               "X17 record-no-refused": ["tests/test_4wx_answered_refusal.py"],
               # X20: a module constant, which coverage cannot pick
-              "X20 census-catch": ["tests/test_4wx_answered_refusal.py"]}
-PINS = ["tests/test_4wx_answered_refusal.py", "tests/test_spawn_bg.py", "tests/test_4wu_self_knowledge.py", "tests/test_4ud_mood.py", "tests/test_4tb_set_mood.py",
+              "X20 census-catch": ["tests/test_4wx_answered_refusal.py"],
+              "Y12 no-maintenance": ["tests/test_4wy_lab_records.py"],
+              "Y16 maintenance-unbounded": ["tests/test_4wy_lab_records.py"]}
+PINS = ["tests/test_4wy_lab_records.py", "tests/test_4wx_answered_refusal.py", "tests/test_spawn_bg.py", "tests/test_4wu_self_knowledge.py", "tests/test_4ud_mood.py", "tests/test_4tb_set_mood.py",
         "tests/test_4tc_set_mood.py", "tests/test_4tc_tone_line.py"]
 
 

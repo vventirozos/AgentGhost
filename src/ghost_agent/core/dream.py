@@ -194,6 +194,13 @@ class Dreamer:
                              f"{_xs.get('updated', 0)} relabelled, {_xs.get('removed', 0)} removed)")
         except Exception as _xsx:  # noqa: BLE001
             logger.warning("experience index sync skipped: %s", _xsx)
+        # §4WY: records of labs the labs host no longer has (every owner's; `lab list` closes only the lister's)
+        try:
+            from ..tools.labs import reconcile_inventory
+            from ..utils.aio import wait_for as _lwait
+            await _lwait(reconcile_inventory(self.context), 120.0)   # r1 m4: a hanging host holds up no more
+        except Exception as _lbx:  # noqa: BLE001
+            logger.warning("labs reconcile skipped: %s", _lbx)
         # §4WM: record the store sizes; one that went from rows to none is named
         try:
             from ..memory import store_watch
