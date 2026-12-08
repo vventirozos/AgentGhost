@@ -99,10 +99,19 @@ def test_no_bare_create_task_in_hot_modules():
     allow = {
         ("main.py", "biological_task"),          # lifespan owns + cancels it
         ("core/agent.py", "_pending_background_tasks"),  # context strong-ref set
-        ("tools/swarm.py", "_swarm_tasks"),      # strong-ref set + id registry
-        ("tools/memory.py", "loop_task"),        # self-play loop, stored on ctx
         ("utils/logging.py", "spawn_task"),      # docstring mention, not a call
     }
+    # 12-08: the swarm (§4SI) and self-play (§4NM) entries outlived their code — an entry must name
+    # a file that exists and an anchor it still holds, or the allow-list goes stale silently
+    import ast as _ast
+
+    def _names(path):
+        tree = _ast.parse(path.read_text(errors="replace"))
+        return ({n.id for n in _ast.walk(tree) if isinstance(n, _ast.Name)}
+                | {n.attr for n in _ast.walk(tree) if isinstance(n, _ast.Attribute)}
+                | {n.name for n in _ast.walk(tree) if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))})
+    stale = [a for a in allow if not (src / a[0]).exists() or a[1] not in _names(src / a[0])]
+    assert not stale, f"stale allow-list entries: {stale}"
     offenders = []
     for py in src.rglob("*.py"):
         text = py.read_text(encoding="utf-8", errors="replace")

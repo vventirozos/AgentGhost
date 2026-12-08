@@ -96,7 +96,7 @@
     <li><h4>Checks before the reply</h4><p>The verifier runs mechanical checks on what was delivered: page load, written files, reply shape, turn state, memory claims and image pixels. In production the reply waits up to 15 seconds for these checks (<code>GHOST_MECHANICAL_REPAIR_BUDGET</code>), so a refuted draft can be repaired before it ships. The LLM judge and its claim binder (which compared each figure in the draft with the evidence lines) are off (<code>GHOST_VERIFIER_JUDGE</code>, default 0, §4OW).</p></li>
     <li><h4>Breakers around the helpers</h4><p>Each helper node has a circuit breaker. After repeated faults it opens, and calls go to the main model until the node recovers.</p></li>
     <li><h4>Egress that fails closed</h4><p>In the sandbox, firewall rules send every connection through Tor and reject everything else. The rules go in before Tor has started, so until Tor is up nothing leaves. The model, even as root in the container, cannot remove them.</p></li>
-    <li><h4>Record and count</h4><p>Each owner turn is stored with its tool results and verdicts. The failure census joins these with your thumbs and corrections to show which failure classes really happen now.</p></li>
+    <li><h4>Record and count</h4><p>Each owner turn is stored with its tool results and verdicts. The failure census joins these with your thumbs and corrections to show which failure classes really happen now. A turn that ends on a refusal by design (a request that may not do this, or "that file does not exist") is booked "refused", apart from ok and failed; a reply that claims success when every call was refused is still booked failed.</p></li>
   </ol>
 
   <h2 id="where">Where it runs</h2>

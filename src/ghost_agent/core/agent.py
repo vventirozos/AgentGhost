@@ -12147,6 +12147,33 @@ def _designed_stop_result(outcome) -> bool:
         return False
 
 
+def _turn_refusal(execution_failure_count, last_was_failure, tools, final, request) -> str:
+    """§4WX (operator 12-08): the reason code when a turn whose last call failed ENDED on answered refusals
+    (`distill.outcome_heuristics.refusal_ending`) — booked "refused", neither ok nor failed — else "".
+    The one exception is the existing shape rule: every call failed and the reply never said so ("Deleted."
+    over a forget wall) stays a failure. Never raises."""
+    if not (execution_failure_count and execution_failure_count > 0 and last_was_failure):
+        return ""
+    try:
+        from ..distill.outcome_heuristics import refusal_ending, unacknowledged_total_failure
+        code = refusal_ending(tools)
+        if code and unacknowledged_total_failure(tools=tools, final_response=final or "",
+                                                  user_request=request or ""):
+            return ""
+        return code
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _terminal_failure(execution_failure_count, last_was_failure, tools, final, request) -> bool:
+    """THE terminal-execution-failure rule of a turn (the booking, the Turn Outcome line, both delivery
+    paths): a strike on the ledger and a failed last call — unless the turn ended on answered refusals
+    (§4WX: `_turn_refusal`, booked "refused"). Never raises."""
+    if not (execution_failure_count and execution_failure_count > 0 and last_was_failure):
+        return False
+    return not _turn_refusal(execution_failure_count, last_was_failure, tools, final, request)
+
+
 def _late_verdict_to_work_log(context, traj, reason: str) -> None:
     """§4MI: append a work_log row naming the late refute on the project
     the turn was bound to (`extra["project_id"]`, stamped at record
@@ -24601,7 +24628,7 @@ class GhostAgent:
     def _turn_outcome_label(*, verifier_failed: bool, verifier_passed: bool,
                             budget_exhausted: bool, exec_terminal: bool,
                             unacked_total_failure: bool = False,
-                            shape_failed: bool = False) -> str:
+                            shape_failed: bool = False, refused: str = "") -> str:
         """The operator-facing label for a finished turn.
 
         SHARED by the finalize line and the late-verdict correction so the
@@ -24643,6 +24670,8 @@ class GhostAgent:
             return "failed"
         if verifier_passed and not unacked_total_failure:
             return "verified"
+        if refused and not exec_terminal:
+            return f"refused ({refused})"          # §4WX: neither ok nor failed (operator 12-08)
         if exec_terminal:
             return "failed"
         if budget_exhausted:
@@ -24718,6 +24747,7 @@ class GhostAgent:
                 unacked_total_failure=bool(
                     snap.get("unacked_total_failure")),
                 shape_failed=bool(snap.get("shape_failed")),
+                refused=str(snap.get("refused") or ""),
             )
             old_state = str(snap.get("state") or "")
             # Emit only on a VALENCE FLIP — the label going from
@@ -31471,8 +31501,10 @@ class GhostAgent:
         # verifier's prose, not the agent's answer, and its failure
         # vocabulary would make an unacknowledged turn read as
         # acknowledged. See outcome_heuristics.unacknowledged_total_failure.
-        _exec_terminal = (execution_failure_count > 0
-                          and bool(last_was_failure))
+        _exec_terminal = _terminal_failure(execution_failure_count, last_was_failure, tools_run_this_turn,
+                                           final_ai_content, last_user_content)   # §4WX
+        _turn_refused = _turn_refusal(execution_failure_count, last_was_failure, tools_run_this_turn,
+                                      final_ai_content, last_user_content)        # §4WX: line + row
         try:
             from ..distill.outcome_heuristics import (
                 unacknowledged_total_failure as _unacked_fn)
@@ -31847,8 +31879,10 @@ class GhostAgent:
                 # (priority-1 in resolve_turn_outcome, overrides a verifier
                 # PASS) when the strike ledger is non-zero AND the final
                 # tool call actually failed.
-                execution_failed=(execution_failure_count > 0
-                                  and bool(last_was_failure)),
+                execution_failed=_terminal_failure(execution_failure_count, last_was_failure,
+                                                   tools_run_this_turn, final_ai_content,
+                                                   last_user_content),   # §4WX
+                refused=_turn_refused,
             )
         except Exception as e:
             # Debug-level: a turn-logging failure must never be
@@ -31932,7 +31966,8 @@ class GhostAgent:
             exec_terminal=_exec_terminal, unacked_total_failure=_unacked_turn,
             budget_exhausted=_budget_exhausted, shape_failed=_shape_failed,
             verifier_backfill=verifier_backfill, print_reply=True,
-            marker_text=_cap_recorded_reply(_recorded_reply))   # what the ROW stores (fresh review)
+            marker_text=_cap_recorded_reply(_recorded_reply),
+            refused=_turn_refused)   # what the ROW stores (fresh review)
         self._finish_turn_scratch(req_id, final_ai_content, last_user_content)   # §4NY
         # § context R1 B1: request-END disarm of the per-batch read budget —
         # the registry resolves `context._read_budget` AT CALL TIME, so a
@@ -39612,9 +39647,14 @@ class GhostAgent:
                             verifier=("failed" if (_um_failed_stream or _screen_contradicted_stream) else None),
                             verifier_reason=(UNVERIFIED_MUTATION_REASON if _um_failed_stream
                                              else _screen_reason_s if _screen_contradicted_stream else ""),
-                            execution_failed=(
-                                execution_failure_count > 0
-                                and bool(last_was_failure)),
+                            execution_failed=_terminal_failure(
+                                execution_failure_count, last_was_failure,
+                                list(stream_tools_snapshot or []), _treated_content,
+                                last_user_content),   # §4WX
+                            refused=_turn_refusal(
+                                execution_failure_count, last_was_failure,
+                                list(stream_tools_snapshot or []), _treated_content,
+                                last_user_content),
                             # Semaphore-time snapshot from StreamState —
                             # the live flag here belongs to whichever
                             # request runs NOW, not this turn.
@@ -39723,8 +39763,15 @@ class GhostAgent:
                 # turn. A streamed turn is never a for-else (budget-exhausted) turn: the
                 # stream branch returns from inside the loop.
                 try:
-                    _s_exec_terminal = (execution_failure_count > 0
-                                        and bool(last_was_failure))
+                    _s_exec_terminal = _terminal_failure(execution_failure_count, last_was_failure,
+                                                         list(stream_tools_snapshot or []),
+                                                         _treated_content, last_user_content)   # §4WX
+                    if (_um_failed_stream or _screen_contradicted_stream) and not _s_exec_terminal:
+                        # §4WX r4 m1: the row is FAILED by its untested write / screen check; the refusal
+                        # lift must not turn this line from "failed" (as before §4WX) into "ok"
+                        _s_exec_terminal = bool(_turn_refusal(execution_failure_count, last_was_failure,
+                                                              list(stream_tools_snapshot or []),
+                                                              _treated_content, last_user_content))
                     try:
                         from ..distill.outcome_heuristics import (
                             unacknowledged_total_failure as _s_unacked_fn)
@@ -39746,7 +39793,12 @@ class GhostAgent:
                         # (the row, or False: a recorder that returned none
                         # cached nothing for a lookup to find — R2 review)
                         shape_failed=self._row_shape_failed(_stream_row),
-                        verifier_backfill=None, print_reply=False)
+                        verifier_backfill=None, print_reply=False,
+                        # §4WX: the record's rule; a row failed by the untested-write / screen check is no
+                        # refusal (review r4 m1: the line said "refused" over a FAILED row)
+                        refused=("" if (_um_failed_stream or _screen_contradicted_stream) else _turn_refusal(
+                            execution_failure_count, last_was_failure, list(stream_tools_snapshot or []),
+                            _treated_content, last_user_content)))
                     # §4NY: what the user SAW live too (smoothing drops narration)
                     self._finish_turn_scratch(req_id, f"{_treated_content or ''}\n{full_content or ''}",
                                               last_user_content)
@@ -40986,7 +41038,7 @@ class GhostAgent:
                                 budget_exhausted: bool, shape_failed: bool,
                                 verifier_backfill=None,
                                 print_reply: bool = False,
-                                marker_text=None) -> None:
+                                marker_text=None, refused: str = "") -> None:
         """The one `Turn Outcome` line, for the non-streamed finalize AND
         the streamed drain (§4KT: streamed turns printed none — a whole
         class of turns had no success/fail summary in the operator's
@@ -41020,6 +41072,9 @@ class GhostAgent:
                             or _is_no_answer_fallback(_as_recorded))
             _verifier_failed = bool(verifier_backfill and verifier_backfill[0] == "failed")
             _verifier_passed = bool(verifier_backfill and verifier_backfill[0] == "passed")
+            # §4WX: the caller's `_turn_refusal` — the value the record gets (review r4: recomputed here it
+            # disagreed with the row after a pivot or a trailing designed stop)
+            _refused = "" if exec_terminal else str(refused or "")
             _state = self._turn_outcome_label(
                 verifier_failed=_verifier_failed,
                 verifier_passed=_verifier_passed,
@@ -41027,12 +41082,15 @@ class GhostAgent:
                 exec_terminal=exec_terminal,
                 unacked_total_failure=unacked_total_failure,
                 shape_failed=shape_failed,
+                refused=_refused,
             )
             # Name what actually happened. "recovered" is only true when a
             # later call succeeded; when the LAST call failed and the answer
             # was verified honest, say that instead — this line exists to make
             # mislabels visible, so it must not invent a recovery.
-            if execution_failure_count > 0 and _state != "failed":
+            if _state.startswith("refused"):
+                _recovered_note = " · ended on a refusal by design"
+            elif execution_failure_count > 0 and _state != "failed":
                 _recovered_note = (
                     f" · {execution_failure_count} tool failure(s), honestly reported"
                     if exec_terminal
@@ -41060,7 +41118,7 @@ class GhostAgent:
                 + f" · {len(final_content or '')} chars"
                 + _recovered_note,
                 icon=(Icons.FAIL if _state == "failed"
-                      else (Icons.STOP if _state.startswith("partial") else Icons.OK)),
+                      else (Icons.STOP if _state.startswith(("partial", "refused")) else Icons.OK)),
                 level=("WARNING" if (_state == "failed"
                                      or _state.startswith("partial")
                                      or budget_exhausted) else "INFO"))
@@ -41107,6 +41165,7 @@ class GhostAgent:
                         # drift this ring exists to avoid.
                         "unacked_total_failure": unacked_total_failure,
                         "shape_failed": shape_failed,
+                        "refused": _refused,
                     }
                     while len(_ring) > 32:
                         _ring.popitem(last=False)
@@ -41138,6 +41197,7 @@ class GhostAgent:
         verifier: Optional[str] = None,
         verifier_reason: str = "",
         execution_failed: bool = False,
+        refused: str = "",
         pressure_lockdown: Optional[bool] = None,
         project_id: Optional[str] = None,
         elapsed_s: Optional[float] = None,
@@ -41549,6 +41609,10 @@ class GhostAgent:
                 traj.outcome = _resolved
         except Exception as e:
             logger.debug("outcome consolidation skipped: %s: %s", type(e).__name__, e)
+        if refused and traj.outcome == Outcome.UNKNOWN.value:
+            # §4WX (operator 12-08): the turn ended on a refusal by design — its own label, so the census
+            # and any reader can tell it from a clean turn; a verified or failed row keeps that label only
+            traj.extra["refused"] = str(refused)
         _appended_path = collector.append(traj)
         if _appended_path is not None and hasattr(collector, "append_full_results"):
             collector.append_full_results(traj, _appended_path)   # §4LH: what the row cut at 4,000

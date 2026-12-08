@@ -103,11 +103,6 @@ _GREEKLISH = frozenset({
     "elliniki", "ellinika", "douleia", "spiti", "strato",
 })
 _TOKEN = re.compile(r"[A-Za-z]+")
-#: The runtime's abort notes (`_with_abort_note` in core/agent.py) — the same
-#: marker shape `distill.outcome_heuristics` and `agent.reply_carries_abort_marker`
-#: read; kept local because agent.py imports this module through the
-#: turn-state checker.
-_ABORT_MARKER = re.compile(r"\[ATTEMPT_ABORTED_[A-Z_]+\]")
 
 LANGUAGE_OF = {"latin": "English", "greek": "Greek"}
 
@@ -204,7 +199,8 @@ def reply_language_mismatch(request: str, reply: str,
         if any(_LANGUAGE_ASK.search(str(m or "")) for m in (prior_user_messages or ())):
             return None  # a standing language instruction earlier in the conversation
         from .reply_shape_check import system_authored_reply
-        if _ABORT_MARKER.search(str(reply or "")) or system_authored_reply(reply):
+        from ..distill.outcome_heuristics import abort_marker_in   # §4WX: a marker quoted in code is content
+        if abort_marker_in(str(reply or "")) is not None or system_authored_reply(reply):
             return None  # code-authored abort / fallback / one-task stop — not the model's choice
         prose = prose_lines(reply)
         if _letters(prose) < MIN_REPLY_LETTERS:

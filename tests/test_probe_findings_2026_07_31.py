@@ -47,12 +47,14 @@ def test_turn_outcome_failed_requires_terminal_failure():
     # since 2026-08-04: the assignment moved earlier in finalize so the
     # shape rule can read it, and pinning its exact continuation indent
     # made a reformat look like a behaviour change).
-    import re as _re
-    assert _re.search(
-        r"_exec_terminal\s*=\s*\(execution_failure_count\s*>\s*0\s*"
-        r"and bool\(last_was_failure\)\)", src), (
-            "the Turn Outcome line's terminality must stay coupled to the "
-            "strike ledger AND the last call's failure")
+    # §4WX (2026-12-08): the coupling lives in ONE function, `_terminal_failure`, used by every booking
+    # site — checked by behaviour, not by the text of an expression
+    from ghost_agent.core.agent import _terminal_failure
+    from ghost_agent.tools.outcome import ToolOutcome
+    boom = [{"name": "execute", "content": ToolOutcome.failed("Error: exit 1", reason_code="tool_exception")}]
+    assert _terminal_failure(1, True, boom, "It failed.", "") is True
+    assert _terminal_failure(0, True, boom, "x", "") is False, "no strike on the ledger: not terminal"
+    assert _terminal_failure(1, False, boom, "x", "") is False, "a recovered strike: not terminal"
     # …the finalize line resolves its state through the shared helper…
     assert "_state = self._turn_outcome_label(" in src
     # …and the truthful suffix survives.

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home area (tools.system, memory.egress) — Ghost Agent</title>
+<link rel="stylesheet" href="../../assets/style.css?v=ab96635d7c">
+</head>
+<body>
+<aside class="sidebar">
+  <a class="brand" href="../../index.html"><span class="mark"></span>Ghost Agent</a>
+  <nav>
+    <a href="../../index.html">What it can do</a>
+    <h3>Start</h3>
+    <a href="../../start/getting-started.html">Getting started</a>
+    <a href="../../start/installation.html">Installation</a>
+    <a href="../../start/configuration.html">Settings that matter</a>
+    <a href="../../start/troubleshooting.html">When something breaks</a>
+    <a href="../../start/glossary.html">Glossary</a>
+    <h3>Features</h3>
+    <a href="../../features/interfaces.html">Interfaces</a>
+    <a href="../../features/voice.html">Voice</a>
+    <a href="../../features/search.html">Search &amp; the web</a>
+    <a href="../../features/darkweb.html">Dark-web search</a>
+    <a href="../../features/pictures.html">Pictures</a>
+    <a href="../../features/memory.html">Memory</a>
+    <a href="../../features/documents.html">Documents (RAG)</a>
+    <a href="../../features/coding.html">Coding &amp; sandbox</a>
+    <a href="../../features/projects.html">Projects &amp; autonomy</a>
+    <a href="../../features/labs.html">Labs</a>
+    <a href="../../features/selfhood.html">Selfhood</a>
+    <a href="../../features/performance.html">Performance</a>
+    <a href="../../features/reliability.html">Reliability</a>
+    <a href="../../features/personal.html">Personal services</a>
+    <div class="subnav">
+      <a href="game_routes.html">Games (api.game_routes)</a>
+      <a class="current" href="home_area.html">Home area (tools.system, memory.egress)</a>
+      <a href="portfolio.html">Portfolio (tools.portfolio)</a>
+    </div>
+    <a href="../../features/infrastructure.html">Infrastructure</a>
+    <h3>Reference</h3>
+    <a href="../index.html">All reference pages</a>
+  </nav>
+</aside>
+<main>
+  <p class="ref-banner">Reference page &mdash; written for maintainers.</p>
+
+  <h1>Home area: weather and location from the owner's suburb</h1>
+  <p class="subtitle">How the weather and location tools use the suburb of the owner's hidden home address, and why the address itself never leaves the profile. <span class="tag">§4WL 2026-12-06 · §4WO 2026-12-07</span></p>
+
+  <h2 id="why">Why</h2>
+  <p>Live on 2026-12-06 the profile held both the owner's town and their street address, but the weather and the location check used the town only: the forecast was for the city centre, about 3&nbsp;°C off the owner's suburb. In the same requests the model told the owner twice that no address was on file, and a re-save of an address the profile already held was refused and booked as a failed turn.</p>
+
+  <h2 id="what">What it does</h2>
+  <ul>
+    <li><strong>Weather</strong> (<code>tools/system.py</code>, <code>_weather_place</code>): a call that names no place, or exactly the owner's own town and/or suburb ("Athens", "Athens, Greece", "Kalopetres", "Kalopetres, Athens"), is read as "where the owner lives". The suburb is looked up near the town; any other place is asked as given. The owner's town with a centre word and nothing else ("central Athens", "Athens centre") is the town itself.</li>
+    <li><strong>Which reading it is</strong> (<code>_home_note</code>): line 2 of the report says which place it is for: the owner's home area, or the town when the geocoder did not find the suburb near it, or could not be asked this time. So the model never calls a town reading the suburb's, or the reverse.</li>
+    <li><strong>Location check</strong> (<code>tool_check_location</code>): answers the home area (suburb + town) and says the street address is <em>on file</em>, to be recalled only on request and never put in a web search. A channel member gets "not available for this channel".</li>
+    <li><strong>The suburb stays with the tools.</strong> It is not added to the prompt (operator decision); the home-address field itself stays hidden from the prompt, listed as "on request only — ON FILE" with the recall query to use.</li>
+    <li><strong>Saving the same thing again</strong> (<code>tools/memory.py</code>, <code>update_profile</code>): a value the profile already holds exactly is answered with a <code>NOOP</code> before the outside-content wall (for a hidden field only when a recall in the same request already opened it, §4WM r2, so an exact guess of the address is never confirmed), and the home address is not written a second time under another key (<code>root.home_address</code> beside an identical <code>root.address</code>).</li>
+  </ul>
+
+  <h2 id="how">How the address is read</h2>
+  <ol class="flow">
+    <li><code>ProfileMemory.home_address_in</code> finds the one field that holds the owner's home address as a whole (not a postcode, not a work, billing or e-mail address).</li>
+    <li><code>memory.egress.home_area_parts</code> reads it <strong>accept-only</strong>: the first comma part must be the street (words + house number, or number + words), every later part 1&ndash;4 words of letters with an optional postcode. "Kaledonias 83, Kalopetres 10101, Athens" gives <code>["Kalopetres", "Athens"]</code>. Any other shape &mdash; a second number, a unit, a bracket, a phone number, two postcodes, a line break &mdash; gives <code>[]</code>, and the tools use the town.</li>
+    <li>The suburb is geocoded (Open-Meteo, over Tor) and accepted only within <code>SUBURB_MAX_KM</code> = 75&nbsp;km of the town (<code>_nearest_match</code>); a match under 1&nbsp;km from the town is the town under another name.</li>
+    <li>The forecast is asked for the suburb's coordinates; on any trouble with the suburb, the town's forecast is used and the report says so.</li>
+  </ol>
+
+  <h2 id="limits">Limits</h2>
+  <ul>
+    <li>Reading free-text addresses converged only by <strong>narrowing</strong>: three of five review rounds found a major defect in the previous round's fix, and the answer each time was "when in doubt, use the town". Do not make the parser cleverer; the strict rule applies to the hidden home fields only, and the town is read exactly as before (a strict rule there lost "Tel Aviv" and "Denver, CO").</li>
+    <li>A digit-free part that is not a place but looks like one ("Markos Residence") would be asked of the geocoder as a place name.</li>
+    <li>Words are compared folded (<code>egress.fold</code> respells c&rarr;k), and only as exact word sequences, never as bags of words ("New York" is not "New Earswick" of "York").</li>
+    <li>The postcode was dropped from the stored address by a rewrite on 2026-12-06 and restored on 2026-12-07 (§4WO); after restoring a hidden value, run the repair script's dry run.</li>
+  </ul>
+
+  <h2 id="where">In the code</h2>
+  <p><code>src/ghost_agent/tools/system.py</code> (<code>_weather_place</code>, <code>_home_area</code>, <code>_home_note</code>, <code>_nearest_match</code>, <code>SUBURB_MAX_KM</code>, <code>tool_check_location</code>), <code>src/ghost_agent/memory/egress.py</code> (<code>home_area_parts</code>, <code>place_names</code>, <code>fold</code>), <code>src/ghost_agent/memory/profile.py</code> (<code>home_address_in</code>, the hidden-field line), <code>src/ghost_agent/tools/memory.py</code> (<code>update_profile</code>'s early answer). Tests: <code>tests/test_4wl_home_area.py</code>, <code>tests/test_4wo_address.py</code>.</p>
+</main>
+</body>
+</html>

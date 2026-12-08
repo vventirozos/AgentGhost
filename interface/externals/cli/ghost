@@ -1235,7 +1235,7 @@ HELP = """[bold]conversation[/]
   [you]/resume[/] <id>           continue a session (id prefix is enough)
   [you]/save[/] \\[file.zip]       snapshot workspace (chat + sandbox) to a zip
   [you]/load[/] <file.zip>       restore a workspace zip [dim](replaces agent sandbox)[/]
-[bold]rating[/] [dim]— human outcome labels; this is what trains the verifier[/]
+[bold]rating[/] [dim]— labels the reply (kept with the turn) and moves the agent's mood; nothing is retrained[/]
   [you]/good[/] \\[note]           👍 the last reply
   [you]/bad[/] \\[why…]            👎 the last reply [dim](the reason IS the payload)[/]
   [dim]aliases /+1 /-1 · /good ^2 rates two replies back · switching thumbs
@@ -1247,7 +1247,7 @@ HELP = """[bold]conversation[/]
   [you]/cancel[/] \\[hard]         cancel the turn the agent is running — any client's (hard = force-release)
   [you]/interrupt[/]             stop the tool this conversation's turn is running; the turn goes on
   [you]/notify[/]                show + ack pending autonomous-activity notifications
-  [you]/progress[/] \[on|off]      the agent's steps while it works [dim](bare = show)[/]
+  [you]/progress[/] \\[on|off]      the agent's steps while it works [dim](bare = show)[/]
   [you]/memory fix[/] "old" "new"  correct one vector-memory fragment
   [you]/memory rm[/] "text"        delete one vector-memory fragment
 [bold]files[/]

@@ -10,6 +10,13 @@ Entries before 2026-12-08 were written afterwards from that journal.
 
 
 
+## 2026-12-08 — A refusal by design gets its own label: "refused"
+
+- A turn that ends because the request may not do something (for example, the owner-only code view asked for in a shared channel), or because the file asked about does not exist, is now booked "refused", no longer "failed". It is counted apart from both ok and failed. A reply that claims success when every call was refused is still booked failed.
+- The agent still treats the refusal as a stop while it works: it does not retry a refused action.
+- Smaller fixes: the CLI help no longer says ratings retrain anything. Two readers of the "attempt aborted" marker now ignore one quoted inside code. The home-area weather has its own reference page, and three documentation pages for code that no longer runs were removed.
+- Section §4WX.
+
 ## 2026-12-08 — Machine addresses moved out of the code
 
 - The private network addresses of the other machines (the worker, the image node, the handheld) and the network's name were written into the code, tests and journal, which are published. They are now settings in a private file outside the code; the code holds only placeholder addresses, and a test fails if a real one appears again.

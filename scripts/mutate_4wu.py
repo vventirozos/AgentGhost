@@ -13,6 +13,8 @@ AG = "src/ghost_agent/core/agent.py"
 FS = "src/ghost_agent/tools/file_system.py"
 OH = "src/ghost_agent/distill/outcome_heuristics.py"
 PA = "src/ghost_agent/core/project_advancer.py"
+PT = "src/ghost_agent/core/project_turns.py"
+RL = "src/ghost_agent/core/reply_language.py"
 
 MUT = [
     ("CONTROL no-op", SK, "_BUILD_DIR_GRACE_S = 600.0", "_BUILD_DIR_GRACE_S = 600.0  # no-op"),
@@ -97,7 +99,7 @@ MUT = [
     ("Q2 path-query-ignored", SK, "            if line is None:\n                start = max(1, hits[0] - READ_QUERY_CONTEXT)", "            if False:\n                start = max(1, hits[0] - READ_QUERY_CONTEXT)"),
     ("Q3 tool-drops-query", IN, "_sk.read_code, system_dir, path, line, limit, query)", "_sk.read_code, system_dir, path, line, limit)"),
     ("Q4 query-overrides-line", SK, "            if line is None:\n                start = max(1, hits[0] - READ_QUERY_CONTEXT)", "            if True:\n                start = max(1, hits[0] - READ_QUERY_CONTEXT)"),
-    ("Q5 package-path-miss", SK, "            return _list_dir(snap, cur, d, files)", "            pass"),
+    ("Q5 package-path-miss", SK, "            out = _list_dir(snap, cur, d, files)", "            out = ''"),
     ("Q6 dir-any-name", SK, "    if s and not any(f.startswith(s + \"/\") for f in files):", "    if False:"),
     ("Q7 marker-in-code-counts", OH, "    return _ATTEMPT_ABORTED_RE.search(_CODE_SPAN_RE.sub(\" \", text))", "    return _ATTEMPT_ABORTED_RE.search(text)"),
     ("Q8 own-path-any", SK, "        return rel if p.is_file() and not p.is_symlink() else None", "        return rel"),
@@ -105,6 +107,26 @@ MUT = [
     ("Q10 basename-before-dir", SK, "        if d and _norm_path(path) not in files:", "        if d and resolve_path(snap, path)[0] is None:"),
     ("Q11 cap-no-room", SK, "        if used + len(row) + 1 > READ_MAX_CHARS - 80:", "        if used + len(row) + 1 > READ_MAX_CHARS:"),
     ("Q12 own-any-relative", SK, "    if not (s.startswith((\"src/ghost_agent/\", \"ghost_agent/\"))", "    if False and not (s.startswith((\"src/ghost_agent/\", \"ghost_agent/\"))"),
+    ("X1 no-answered-set", OH, '    "self_knowledge_miss",\n})', '})'),
+    ("X2 any-status", OH, 'and str(getattr(getattr(result, "status", None), "value", "")) in ("rejected", "failed"))', ')'),
+    ("X3 undeclared-counts", OH, 'return (bool(getattr(result, "declared", True))', 'return (True'),
+    ("X4 refusal-ignored", OH, "            if is_answered_refusal(c):\n                code = code or", "            if False:\n                code = code or"),
+    ("X5 wall-hides-failure", OH, "                return \"\"\n            break\n        return code", "                continue\n            break\n        return code"),
+    ("X6 no-shape-exception", AG, "        if code and unacknowledged_total_failure(tools=tools", "        if False and unacknowledged_total_failure(tools=tools"),
+    ("X7 rule-ignored", AG, "    return not _turn_refusal(execution_failure_count, last_was_failure, tools, final, request)", "    return True"),
+    ("X8 quoted-upstream", PT, "    return UPSTREAM_ABORT_MARKER in abort_markers_in(text) and", "    return UPSTREAM_ABORT_MARKER in text and"),
+    ("X9 quoted-language", RL, "        if abort_marker_in(str(reply or \"\")) is not None or system_authored_reply(reply):", "        if \"[ATTEMPT_ABORTED_\" in str(reply or \"\") or system_authored_reply(reply):"),
+    ("X10 markers-whole-text", OH, '    return frozenset(_ATTEMPT_ABORTED_RE.findall(_CODE_SPAN_RE.sub(" ", text)))', '    return frozenset(_ATTEMPT_ABORTED_RE.findall(text))'),
+    ("X11 no-strike-gate", AG, "    if not (execution_failure_count and execution_failure_count > 0 and last_was_failure):\n        return \"\"", "    if not last_was_failure:\n        return \"\""),
+    ("X12 label-ok", AG, '            return f"refused ({refused})"', '            return "ok"'),
+    ("X13 label-over-terminal", AG, "        if refused and not exec_terminal:", "        if refused:"),
+    ("X14 emitter-no-refused", AG, '            _refused = "" if exec_terminal else str(refused or "")', '            _refused = ""'),
+    ("X20 census-catch", "src/ghost_agent/core/failure_census.py", 'NOT_A_CATCH = frozenset({"ended_refused"})', 'NOT_A_CATCH = frozenset()'),
+    ("X21 tag-on-passed", AG, "        if refused and traj.outcome == Outcome.UNKNOWN.value:", "        if refused:"),
+    ("X15 ring-no-refused", AG, '                        "refused": _refused,\n', ''),
+    ("X16 row-no-tag", AG, '            traj.extra["refused"] = str(refused)', '            pass'),
+    ("X17 record-no-refused", AG, "                refused=_turn_refused,\n", "                refused='',\n"),
+    ("X18 census-no-column", "src/ghost_agent/core/failure_census.py", '    out["ended_refused"] = bool((traj.get("extra") or {}).get("refused"))', '    out["ended_refused"] = False'),
     ("N4 clock-order-by-time", SK, "        if _p is not None and (_d is None or _d <= _p):", "        if False:"),
     ("N5 query-reads-label", SK, "        items.append((str(when), 0, text, f\"{e['date']} {e['title']}\\n{e['body']}\", own))",
      "        items.append((str(when), 0, text, text, own))"),
@@ -117,8 +139,13 @@ MUT = [
 
 FORCE: dict = {}
 #: the concurrency pin runs the record in subprocesses, which coverage does not map
-ONLY: dict = {"R2 no-flock": ["tests/test_4wu_self_knowledge.py"]}
-PINS = ["tests/test_4wu_self_knowledge.py", "tests/test_4ud_mood.py", "tests/test_4tb_set_mood.py",
+ONLY: dict = {"R2 no-flock": ["tests/test_4wu_self_knowledge.py"],
+              # an AST pin reads the source; coverage cannot pick it
+              "X7 rule-ignored": ["tests/test_4wx_answered_refusal.py"],
+              "X17 record-no-refused": ["tests/test_4wx_answered_refusal.py"],
+              # X20: a module constant, which coverage cannot pick
+              "X20 census-catch": ["tests/test_4wx_answered_refusal.py"]}
+PINS = ["tests/test_4wx_answered_refusal.py", "tests/test_spawn_bg.py", "tests/test_4wu_self_knowledge.py", "tests/test_4ud_mood.py", "tests/test_4tb_set_mood.py",
         "tests/test_4tc_set_mood.py", "tests/test_4tc_tone_line.py"]
 
 

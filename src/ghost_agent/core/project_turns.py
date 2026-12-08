@@ -782,11 +782,19 @@ def deferral_marks() -> tuple:
     return tuple(f"with the LLM ({c.__name__})" for c in seen)
 
 
+def _abort_markers(reply) -> frozenset:
+    """The runtime abort markers in a reply outside code (§4WX: a quoted one is content)."""
+    from ..distill.outcome_heuristics import abort_markers_in
+    return abort_markers_in(str(reply or ""))
+
+
 def is_deferral_reply(reply) -> bool:
     """Round 9: agent.py's catch-all reply for a deferral raised in the model call — its phrase AND its marker."""
     from .agent import UPSTREAM_ABORT_MARKER
+    from ..distill.outcome_heuristics import abort_markers_in
     text = str(reply or "")
-    return UPSTREAM_ABORT_MARKER in text and any(m in text for m in deferral_marks())
+    # a marker quoted in code (a reply explaining the agent's own code) is not the runtime's (§4WX)
+    return UPSTREAM_ABORT_MARKER in abort_markers_in(text) and any(m in text for m in deferral_marks())
 
 
 def _project_rel(path, project_id: str) -> str:
@@ -1513,7 +1521,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         # slot kept, the owner's request ending before the unwind), never a model-server failure that rests
         # autopilot for the day. Inside an outer request the turn's calls are not background: not a deferral
         exit_kind = "aborted"
-    if not exit_kind and "[ATTEMPT_ABORTED_UPSTREAM]" in str(reply or ""):
+    if not exit_kind and "[ATTEMPT_ABORTED_UPSTREAM]" in _abort_markers(reply):
         # round 6: a deferral only when the owner's request really took the slot — an abort from a model-server
         # error is an upstream failure the advancer scores (no progress → rests), never a free retry every tick.
         # Round 7: inside an outer request (a scheduled or probe batch counts itself in foreground_requests) the

@@ -235,6 +235,8 @@ def unbacked_no_tool(reply: str, request: str, context_text: str, tools_ran: boo
     return None
 
 
+#: §4WX: columns that are NOT failure detectors — counted, never added into "a detector caught it"
+NOT_A_CATCH = frozenset({"ended_refused"})
 #: the detector columns, in report order (name → what it reads; which turns it can fire on)
 DETECTORS = {
     "quote_unverified": "the quote checker could not verify ≥1 quoted claim — over turns with a live quote row "
@@ -249,6 +251,9 @@ DETECTORS = {
     "outcome_failed": "the MACHINE label is FAILED: the newest non-human correction (the late verifier — an LLM until "
                       "2026-10-14 — or an operator script), else the label the turn was written with; a turn whose "
                       "only correction is yours is not measured (your 👎 is what it is compared with)",
+    "ended_refused": "the turn ended on a refusal by design — a who-may-act wall or a self-knowledge miss — and "
+                     "was booked \"refused\", neither ok nor failed (§4WX; rows from 2026-12-08 on, earlier ones "
+                     "were booked failed and read as not refused)",
 }
 _NO_TOOL = ("unbacked_no_tool", "moving_no_lookup", "claimed_check_no_tool")
 _MECH_ROUTES = ("mechanical", "reply-shape", "memory-claim", "turn-state")
@@ -312,6 +317,7 @@ def detect(traj: dict, turn_row: Optional[dict], quote_rows: List[dict], verdict
     except Exception:  # noqa: BLE001
         best = 0
     out["tool_error_streak"] = best >= 2
+    out["ended_refused"] = bool((traj.get("extra") or {}).get("refused"))   # §4WX
     # needs the corrections, so `build` sets it (see `machine_failed`)
     out["outcome_failed"] = None
     return out
@@ -1203,7 +1209,7 @@ def gold_agreement(base: Path, rows: List[dict], today: datetime.date) -> dict:
     # (an LLM), the mechanical task outcome — never folded together
     def sig(r):
         neg = r["owner"] == "negative"
-        return {"detectors": any(v for k, v in r["det"].items() if k != "outcome_failed"),
+        return {"detectors": any(v for k, v in r["det"].items() if k != "outcome_failed" and k not in NOT_A_CATCH),
                 "machine_label": bool(r["det"].get("outcome_failed")),
                 "yours": neg and r["source"] == "human",
                 "judge": neg and r["source"] == "judge",
@@ -1386,8 +1392,10 @@ def build(home=None, days: float = 14.0, today: Optional[datetime.date] = None,
             "detectors": by_det,
             "negatives": {"tool_turns": sum(1 for r in negs if r["tools"]),
                           "no_tool_turns": sum(1 for r in negs if not r["tools"]),
-                          "caught_by_a_detector": sum(1 for r in negs if any(v for v in r["det"].values())),
-                          "uncaught_ids": [r["tid"] for r in negs if not any(v for v in r["det"].values())]}}
+                          "caught_by_a_detector": sum(1 for r in negs if any(
+                              v for k, v in r["det"].items() if k not in NOT_A_CATCH)),
+                          "uncaught_ids": [r["tid"] for r in negs if not any(
+                              v for k, v in r["det"].items() if k not in NOT_A_CATCH)]}}
 
 
 def render(report: dict) -> str:

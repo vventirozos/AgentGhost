@@ -98,10 +98,10 @@ MOVES = {
     "memory/journal.html": "reference/memory/journal.html",
     "memory/scratchpad.html": "reference/memory/scratchpad.html",
     "memory/attribution.html": "reference/memory/attribution.html",
-    "memory/adaptive_threshold.html": "reference/memory/adaptive_threshold.html",
-    "memory/frontier.html": "reference/memory/frontier.html",
+    "memory/adaptive_threshold.html": "features/memory.html",   # page removed 2026-12-08 (§4WX: idle module)
+    "memory/frontier.html": "features/memory.html",   # page removed 2026-12-08 (§4WX: idle module)
     "memory/readonly.html": "reference/memory/readonly.html",
-    "memory/failclosed.html": "reference/memory/failclosed.html",
+    "memory/failclosed.html": "features/memory.html",   # page removed 2026-12-08 (§4WX: idle module)
     "learning-loop.html": "reference/memory/owner_rules.html",
     "core/dream.html": "reference/memory/dream.html",
     "algorithms/dream_cycle.html": "reference/memory/dream_cycle.html",

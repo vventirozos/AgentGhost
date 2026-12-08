@@ -80,6 +80,14 @@ def abort_marker_in(text):
     if not isinstance(text, str) or "[ATTEMPT_ABORTED_" not in text:
         return None
     return _ATTEMPT_ABORTED_RE.search(_CODE_SPAN_RE.sub(" ", text))
+
+
+def abort_markers_in(text) -> frozenset:
+    """Every runtime abort marker in a reply OUTSIDE code (the `abort_marker_in` rule) — for the readers
+    that ask for ONE kind (`[ATTEMPT_ABORTED_UPSTREAM]`), which matched a quoted one as a plain substring."""
+    if not isinstance(text, str) or "[ATTEMPT_ABORTED_" not in text:
+        return frozenset()
+    return frozenset(_ATTEMPT_ABORTED_RE.findall(_CODE_SPAN_RE.sub(" ", text)))
 #: §4MS: a turn cut by a client disconnect or a process shutdown — the agent
 #: did not fail it; it stays UNKNOWN and teaches nothing
 TURN_INTERRUPTED_MARKER = "[TURN_INTERRUPTED]"
@@ -312,6 +320,54 @@ def is_designed_stop(result) -> bool:
         return False
     m = _DESIGNED_STOP_MARK_RE.search(str(result or "")[-80:])
     return bool(m and m.group(1) in DESIGNED_STOP_REASONS)
+
+
+#: 2026-12-08 (§4WX, operator): a turn that ENDS on these is booked "refused", not failed — who-may-act
+#: walls (`tools.outcome.WHO_MAY_ACT_REASONS`, pinned equal) and the self-knowledge miss. They still draw a
+#: strike and the wall advice in the loop (§4UR-w), still count for the shape rules and the repeated-error
+#: rule; only the turn's TERMINAL failure becomes "refused" (`refusal_ending`, `agent._turn_refusal`).
+ANSWERED_REFUSAL_REASONS = frozenset({
+    "who_may_act", "lab_not_allowed", "run_not_allowed", "untrusted_content", "untrusted_egress",
+    "keep_not_asked", "keep_after_untrusted", "forget_not_confirmed", "reset_not_confirmed", "owner_only",
+    "owner_write_not_owner_turn", "owner_data_blocked", "quarantine_owner_only", "question_not_instruction",
+    "plan_only_wall",
+    "self_knowledge_miss",
+})
+
+
+def is_answered_refusal(result) -> bool:
+    """A LIVE tool outcome that is a declared refusal or failure with a code in ``ANSWERED_REFUSAL_REASONS``."""
+    if getattr(result, "status", None) is None:
+        return False
+    return (bool(getattr(result, "declared", True))
+            and str(getattr(result, "reason_code", "") or "") in ANSWERED_REFUSAL_REASONS
+            and str(getattr(getattr(result, "status", None), "value", "")) in ("rejected", "failed"))
+
+
+def refusal_ending(tools) -> str:
+    """§4WX: the reason code when the turn ENDED on answered refusals — after its last successful call, every
+    failed call was an answered refusal (an earlier real failure is not hidden by a wall that follows it,
+    review r1) — else "". Reads the turn's own result list (``{"name", "content"}`` dicts with the live
+    ToolOutcome, or ToolCall rows), newest last. No reply wording is read: three review rounds showed a
+    lie cannot be told from an honest refusal by its words (operator 12-08: book it as its own label,
+    "refused", neither ok nor failed). Never raises."""
+    try:
+        code = ""
+        for t in reversed(list(tools or [])):
+            c = t.get("content") if isinstance(t, dict) else getattr(t, "result", None)
+            if c is None or is_designed_stop(c) or is_unresolved_tool_result(c):
+                continue
+            if is_answered_refusal(c):
+                code = code or str(getattr(c, "reason_code", "") or "")
+                continue
+            name = (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) or ""
+            if _looks_like_tool_error(c if isinstance(c, str) else str(c), name) or \
+                    str(getattr(getattr(c, "status", None), "value", "")) in ("failed", "rejected", "partial"):
+                return ""
+            break
+        return code
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def is_unresolved_tool_result(result) -> bool:
