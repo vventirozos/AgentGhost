@@ -268,6 +268,11 @@ def test_a_long_tool_result_is_kept_in_full_beside_the_row(tmp_path, monkeypatch
 async def test_the_recorder_writes_the_sidecar(agent, tmp_path):
     from ghost_agent.distill.collector import TrajectoryCollector
     agent.context.trajectory_collector = TrajectoryCollector(tmp_path / "trajectories", session_id="s2")
+    # §4WU: the shared fixture's 8,000-token window sits just above the system prompt + this 8,400-char
+    # result; once the prompt grew (+1.3k chars) the turn crossed it, the context pass SUMMARISED the result
+    # before it was recorded and nothing was left cut for the sidecar. This test is about the recorder, not
+    # the context pass: give it room.
+    agent.context.args.max_context = 32000
     agent.available_tools["web_search"] = AsyncMock(return_value="result " * 1200)
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=[
         {"choices": [{"message": {"content": "", "tool_calls": [

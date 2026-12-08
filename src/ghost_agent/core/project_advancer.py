@@ -1228,6 +1228,31 @@ def is_self_referential(description) -> bool:
     return bool(_INTROSPECT_RE.search(d)) and not _HUMAN_SUBJECT_RE.search(d)
 
 
+#: §4WU: what stands before the self-analysis prompt when the manual is there
+SELF_MANUAL_LEAD = ("Your manual, generated from your own docs and code when this version started (the real "
+                    "source of what you are; where it says nothing, say the detail is unknown rather than "
+                    "inventing it):\n\n")
+
+
+def _self_manual_for_prompt(context) -> str:
+    """§4WU: the manual's overview for the self-analysis prompt, or "" (no record yet, switched off, a reply
+    that goes where others read it or a channel member's request — the same wall as `introspect` manual,
+    review r2 — or any failure: the analysis then runs as before)."""
+    try:
+        from ..utils.logging import reply_is_public, requester_is_member
+        if reply_is_public() or requester_is_member():
+            return ""
+        from . import self_knowledge as _sk
+        system_dir = _sk.system_dir_from_memory_dir(getattr(context, "memory_dir", None))
+        if system_dir is None:
+            return ""
+        text = _sk.manual_overview(system_dir, max_chars=_sk.PROMPT_MANUAL_MAX_CHARS)
+        return SELF_MANUAL_LEAD + text + "\n\n" if text else ""
+    except Exception as e:  # noqa: BLE001 — the analysis does not need it to run
+        logger.debug("self-analysis manual unavailable: %s: %s", type(e).__name__, e)
+        return ""
+
+
 async def _generate_self_analysis(context, description: str) -> str:
     """Let the agent answer an introspective task from its own knowledge
     instead of web-searching it. Returns "" on any failure, so the caller
@@ -1235,11 +1260,12 @@ async def _generate_self_analysis(context, description: str) -> str:
     llm = getattr(context, "llm_client", None)
     if llm is None:
         return ""
+    manual = await asyncio.to_thread(_self_manual_for_prompt, context)
     try:
         data = await llm.chat_completion({
             "model": getattr(getattr(context, "args", None), "model", "default"),
             "messages": [{"role": "user",
-                          "content": _SELF_ANALYSIS_PROMPT + str(description)[:800]}],
+                          "content": manual + _SELF_ANALYSIS_PROMPT + str(description)[:800]}],
             "temperature": 0.4,
             "max_tokens": 2048,
             "stream": False,
@@ -1253,7 +1279,7 @@ async def _generate_self_analysis(context, description: str) -> str:
         if text:
             pretty_log(
                 "Self-Analysis",
-                f"introspective task answered from own knowledge "
+                f"introspective task answered from {'my manual' if manual else 'own knowledge (no manual)'} "
                 f"(no web search): {str(description)[:60]}…",
                 icon=Icons.SELF_STATE,
             )

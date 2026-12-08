@@ -172,7 +172,8 @@ def run_ids(ids, timeout=1500):
 #: selections), bin, README.md (test_docs_site)
 TREE_ITEMS = ["src", "tests", "scripts", "interface", "docs", "sandbox", "bin", "README.md",
               "pytest.ini", "requirements.txt",
-              "PROJECT_JOURNAL.md"]   # §4ST: test_cognitive_redesign_doc reads it — killed the no-op
+              "PROJECT_JOURNAL.md",   # §4ST: test_cognitive_redesign_doc reads it — killed the no-op
+              "CHANGELOG.md"]         # §4WU: test_the_real_changelog reads it — killed the no-op
 #: §4ST: tests of the REAL install (ROOT/../bin/ghost → this repo); a tree can never satisfy them,
 #: so a file-level selection carrying them killed every no-op control
 TREE_DESELECT = ["tests/test_ghost_cli.py::TestLocation::test_bin_symlink_points_into_repo",

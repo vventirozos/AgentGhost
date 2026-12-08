@@ -1047,6 +1047,7 @@ class Icons:
     SYSTEM_BOOT  = "⚡"
     SYSTEM_READY = "🚀"
     SYSTEM_SHUT  = "💤"
+    SELF_DEPLOY  = "🪪"   # §4WU: the deploy manifest — this boot's code version and what changed
 
     # --- Request Flow ---
     REQ_START    = "🎬"

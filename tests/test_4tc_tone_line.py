@@ -497,7 +497,8 @@ def test_the_tool_definition_is_static_text():
 
 def test_the_introspect_definition_grew_by_no_more_than_the_allowance():
     size = len(json.dumps(next(t for t in R.TOOL_DEFINITIONS if t["function"]["name"] == "introspect")))
-    assert 3508 < size <= 3508 + 660          # §4TX: + manner_intensity and step; §4UD: + days and undo
+    assert 3508 < size <= 3508 + 660 + 950    # §4TX: + manner_intensity and step; §4UD: + days and undo;
+    #                                           §4WU: + manual / code / changes (measured 902)
 
 
 # ── the state block mechanics (§4RC) ────────────────────────────────────────

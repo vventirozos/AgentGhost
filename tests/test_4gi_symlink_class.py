@@ -349,6 +349,13 @@ TREE_OP_ALLOWLIST = {
         "_profile_holders scans /proc/*/cmdline in the sandbox for the Chromium holding the "
         "shared profile; /proc is kernel-provided, never model-writable, and the bytes read only "
         "answer a substring test that bounds a wait",
+    # §4WU: the deploy record reads the agent's OWN source tree (src/ghost_agent, the docs, CHANGELOG.md) and
+    # its own snapshot under GHOST_HOME/system/self — neither is model-writable (the sandbox mounts /workspace
+    # only); `_code_files` walks with followlinks=False and skips symlinked files and dirs, and `read_code`
+    # resolves a path inside the snapshot and refuses a symlink
+    ("src/ghost_agent/core/self_knowledge.py", "walk-read"):
+        "hashes and copies the agent's own source tree and reads its own snapshot under GHOST_HOME; neither "
+        "is model-writable, the walk does not follow links and skips symlinked files",
 }
 
 #: REAL offences this round did not own (§4GJ round 3 fixed file_system,

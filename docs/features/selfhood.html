@@ -32,6 +32,7 @@
     <a class="current" href="selfhood.html">Selfhood</a>
     <div class="subnav">
       <a href="../reference/selfhood/introspect.html">Introspection (tools.introspect)</a>
+      <a href="../reference/selfhood/self_knowledge.html">Self-knowledge (core.self_knowledge)</a>
       <a href="../reference/selfhood/selfhood.html">Selfhood</a>
       <a href="../reference/selfhood/selfhood_functional_report.html">Selfhood — functional test report</a>
     </div>
@@ -123,6 +124,15 @@
   <h3>The character's resting point</h3>
   <p>The character's dials set where the mood rests when nothing is happening (since 2026-11-12): pleasantness from warmth and humour (their average, never below even), energy following humour and never larger than the pleasantness. The dials are traits, not moods: dryness, seriousness or bluntness never makes the rest gloomy, restless or bored. A warm or playful one rests a little sunny; playful adds a little brisk, serious a little calm; directness sets no rest. This rest is small and only <em>shows</em> in the numbers and in the face's tint. It never <em>tilts</em> which mood is heard or how strong it is. In the other direction, only what lasts reaches the character: a reply written under a strong mood or a manner is never shown to the daily look, and a mood that came back on several of the last seven days reaches it as one note.</p>
 
+  <h3 id="own-code">Its own code, manual and history</h3>
+  <p>Since 2026-12-08 (&sect;4WU) the agent can read what it is made of. Before, nothing it could see described its code or what had changed in it, so a question like "how does your memory work?" was answered from the model's general knowledge. Three <code>introspect</code> actions, for you in a private conversation only:</p>
+  <ul>
+    <li><strong>manual</strong>: what it can do and what it is made of. Every feature in a line (from these feature pages), every package of its code with its modules' names; one feature or package in full on request.</li>
+    <li><strong>code</strong>: its own source. It searches it for a name or a phrase (each hit with its file and line), or reads a file in numbered windows.</li>
+    <li><strong>changes</strong>: what changed in it, newest first. The entries of <code>CHANGELOG.md</code> (plain-language notes written at each deploy) beside the record of which code files each deploy changed.</li>
+  </ul>
+  <p>It reads a copy of the code taken when it started, so it describes the version that is running, not one that is being edited. Where the manual and the code disagree, it is told the code is right.</p>
+
   <h2 id="try">Try it</h2>
   <div class="scroll"><table>
     <thead><tr><th>You say</th><th>What happens</th></tr></thead>
@@ -137,6 +147,9 @@
       <tr><td>“How are you?” / “What did you do while I was away?”</td><td>The introspect overview: mood, self-image, recent activity.</td></tr>
       <tr><td><code>character</code></td><td>The character: its sentence, the three dials, what is pinned and how it got here. <code>character humour up</code>, <code>character warmth -2</code>, <code>character pin warmth</code>, <code>character unpin warmth</code>, <code>character veto</code>, <code>character reset</code> change it. Shown and done by the system, without a model call, in a private conversation only.</td></tr>
       <tr><td><code>mirror</code></td><td>The strange loop's path: each sentence the character has had and what moved it, and where it is now. Shown by the system without a model call.</td></tr>
+      <tr><td>“How does your recall decide what to show?”</td><td>The agent reads its manual and searches its own code for the answer, and says which file it found it in.</td></tr>
+      <tr><td>“What changed in you this week?”</td><td>The changelog entries and the deploys of the last seven days, with the files each deploy changed.</td></tr>
+      <tr><td>“Show me the code that refuses a channel member.”</td><td>A search of its code, then the lines read from the file it names.</td></tr>
       <tr><td>👍 or 👎 on a reply</td><td>Moves pleasantness up or down. Changing your thumb replaces the earlier one. Taking a thumb off on Slack takes its part of the mood back, and giving it again counts again; the label on the turn stays.</td></tr>
     </tbody>
   </table></div>
@@ -163,16 +176,21 @@
   <p>Since &sect;4UG the face shows three more things. <strong>The mood moves continuously:</strong> the look is mixed from the two numbers behind the label, so you can watch a mood build and fade where it used to step between three strengths. <strong>Moments:</strong> when the mood gets a shade, the face plays one gesture a few seconds long &mdash; a release and lift for relief, a warm front running outward for pride, a droop and dim when chastened &mdash; once, and never again for the same shade. <strong>The character:</strong> the dials set how the face carries itself: humour how often it fidgets and with which gestures, warmth its light and tint, directness how hard events land on it. With reduced motion the moments show in light only. To try them by hand in the web console: <code>__ghostFace.playMoment('relieved')</code>, <code>__ghostFace.previewMoodAt(-0.5, 0.6)</code>, <code>__ghostFace.previewCharacter({humour: 2})</code>; each called with no argument goes back.</p>
   <h3>Looking inside: introspect</h3>
   <p>The <code>introspect</code> tool reads back the mood and its cause, the day's timeline, recent experiences, background activity and stats. The first-person diary is no longer rewritten (since 2026-11-14: nothing read it, and its wording had become the prompt's own); asking for it shows the last entry with its date and says it is old. It is the honest answer to "how are you?", read from stored records rather than invented. Where other people read the reply (a public channel) it shows the mood, the manner and their levels only: no cause, no timeline, no diary, no work log, no background activity, and not who set a mood or manner or until when it holds.</p>
+  <h3>The deploy record and the snapshot</h3>
+  <p>At every start the agent takes a fingerprint (sha256) of each Python file of its code; together they make the <em>version</em>. When the version differs from the last start, that start is a new deploy: one row records when, the version before it, the files added, removed and changed, and the changelog entries that are new since. The tree has no version control, so these rows are its code history from 2026-12-08 on; what came before is in the changelog only. The same start copies the code and the changelog to the agent's own data folder and builds the manual from the feature pages and the first line of every module's docstring. The tool reads only that copy. A start on unchanged code adds no row. The log shows one 🪪 <code>Self Manifest</code> line per start.</p>
 
   <h2 id="where">Where it runs</h2>
   <ul>
     <li>The mood, the journal, the character, the day record and introspect live in the agent on the Mac Studio (eva). None of them calls a model.</li>
     <li>The <strong>sentiment service</strong> runs on the Mac mini (nova): three models behind a fastText language check that lets only English through: a RoBERTa sentiment model (the tone), a GoEmotions model (the emotions), and, since 2026-11-20, a zero-shot DeBERTa model (the intent). Each extra model is optional: without it the service answers without that part.</li>
     <li>The face runs in your browser and on the handheld; it reads the mood from the agent's health endpoint.</li>
+    <li>The deploy record, the code snapshot and the manual are kept in the agent's data folder on eva (<code>system/self/</code>), never in the published source tree.</li>
   </ul>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>
+    <li>The agent's manual, code and change record are for you only: a channel member is refused, and in a public channel the agent says they are shown in a private conversation only. The code names every guard and wall, which is why. <code>GHOST_SELF_KNOWLEDGE=0</code> stops the record and the snapshot; the actions then say the record is not available, and the agent is told not to describe its code from memory. The copy is of the code at start: a module first loaded later in the run comes from the working tree, so a later edit can be running without being in the copy until the next start.</li>
+    <li>The changelog is only as good as the notes written into it; a deploy without one still shows which files it changed. History before 2026-12-08 was written afterwards from the project journal, and its deploys have no file lists. Code search is literal text, not meaning; the manual is built from the docs, which can lag the code.</li>
     <li>The character is heard only in replies to you on a private surface, members and public channels hear the mood only. <code>GHOST_CHARACTER=0</code> switches it off: no sentence is heard, the mood rests at even, and the dials do not move; the day record and the shade stay.</li>
     <li>A dial moves at most one step at a time and needs at least three days read whose distances from the agent's own usual add up (see above); a week of ordinary days moves nothing, and neither does a signal that is exactly the same every day. A signal that is steady on average still scatters from day to day, and a run of scatter can pass the bar now and then (the reference gives how often for directness). The one exception is directness's quiet way back: three weeks with no more of the kind of judgment that moved it than before take back one step the rule had made. Tastes need at least eight turns of a kind. A day's thumbs are read from your labels: a thumb you take back still counts for that day, and a thumb changed on a later day counts on both days.</li>
     <li>How a character sounds depends on the model. <code>scripts/character_probe.py</code> runs the same message with and without it as labelled test requests and reports whether a blind reader can tell, whether tool use dropped, and whether any reply named a trait.</li>
@@ -203,6 +221,7 @@
 <p>Written for maintainers: every mechanism, its settings and its history.</p>
 <ul class="ref-list">
     <li><a href="../reference/selfhood/introspect.html">Introspection (tools.introspect)</a></li>
+    <li><a href="../reference/selfhood/self_knowledge.html">Self-knowledge (core.self_knowledge)</a></li>
     <li><a href="../reference/selfhood/selfhood.html">Selfhood</a></li>
     <li><a href="../reference/selfhood/selfhood_functional_report.html">Selfhood — functional test report</a></li>
 </ul>

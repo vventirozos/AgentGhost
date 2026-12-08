@@ -2666,6 +2666,18 @@ def main():
     except StoreLockedError as _lk:
         print(f"⛔ {_lk} — exiting; launchd retries.", file=sys.stderr)
         sys.exit(75)
+
+    # §4WU: this boot's code version → the deploy record + the snapshot of the
+    # running code that `introspect` manual/code/changes read (a daemon thread:
+    # ~1 s of hashing and copying; one 🪪 line when it is done). AFTER the
+    # single-writer lock (review r1): a second process that is about to exit
+    # must not record a version that never served. Never breaks the boot.
+    try:
+        from .core import self_knowledge as _self_knowledge
+        _self_knowledge.record_deploy_in_background(base_dir / "system", Path(__file__).resolve().parents[2])
+    except Exception as _ske:  # noqa: BLE001
+        pretty_log("Self Manifest", f"not started: {type(_ske).__name__}: {_ske}",
+                   icon=Icons.SELF_DEPLOY, level="WARNING")
     
     print(f"👻 Ghost Agent (Ollama Compatible) running on {args.host}:{args.port}")
     enforce_api_key_policy(args.api_key, args.host)

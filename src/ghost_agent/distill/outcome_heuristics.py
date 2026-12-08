@@ -65,6 +65,21 @@ from .schema import Trajectory, Outcome
 
 
 _ATTEMPT_ABORTED_RE = re.compile(r"\[ATTEMPT_ABORTED_[A-Z_]+\]")
+# a fence opens and closes at the start of a line (review: an inline ``` in narration before the marker and one
+# in the wall text after it swallowed a real runtime marker)
+_CODE_SPAN_RE = re.compile(r"(?ms)^[ \t]*```.*?^[ \t]*```|`[^`\n]*`")
+
+
+def abort_marker_in(text):
+    """The first runtime abort marker in a reply OUTSIDE code (a ``` fence or an
+    inline `span`), or None. The runtime writes the marker as plain text; one
+    inside code is a quotation — §4WU live: a reply explaining the loop
+    breaker quoted `[ATTEMPT_ABORTED_NO_PROGRESS]` from the agent's own code
+    and the turn was booked FAILED. Close to, but stricter than, `agent.strip_abort_markers`
+    (fences here only at a line start, so narration cannot hide a runtime marker)."""
+    if not isinstance(text, str) or "[ATTEMPT_ABORTED_" not in text:
+        return None
+    return _ATTEMPT_ABORTED_RE.search(_CODE_SPAN_RE.sub(" ", text))
 #: §4MS: a turn cut by a client disconnect or a process shutdown — the agent
 #: did not fail it; it stays UNKNOWN and teaches nothing
 TURN_INTERRUPTED_MARKER = "[TURN_INTERRUPTED]"
@@ -323,6 +338,12 @@ def is_unresolved_tool_result(result) -> bool:
     _st = getattr(result, "status", None)
     if _st is not None and str(getattr(_st, "value", _st)) == "unresolved":
         return True
+    # §4WU r1: a DECLARED status is the answer (as in `run_text_unresolved`): the one producer of the
+    # promoted banner declares UNRESOLVED (`execute`), so the text below only reads rows whose status was
+    # lost — a declared OK that QUOTES the banner or the old swarm phrases (a read of this very file) is not
+    # a running job
+    if _st is not None and getattr(result, "declared", False):
+        return False
     _t = str(result or "")
     try:                     # §4RZ step 5: a stored stopped call (its status did not survive)
         from ..utils.tool_stop import is_user_interrupted
@@ -361,7 +382,8 @@ from ..tools.fs_ops import FS_MUTATING_OPS as _FS_MUTATING_OPS  # noqa: E402 —
 #: (§4LZ B3: a search snippet "Exceptional performance" was booked failed)
 _CONTENT_TOOLS = frozenset({"file_system", "vision_analysis", "web_search", "deep_research",
                             "recall", "knowledge_base", "darkweb_search", "darkweb_research",
-                            "fact_check", "news_headlines"})
+                            "fact_check", "news_headlines",
+                            "introspect"})   # §4WU r1: its manual / code / changes are source text
 
 
 #: the failure heads the search / memory tools WRITE themselves ("Ingest
@@ -849,8 +871,8 @@ def classify_chat_outcome(
         return FailureClassification(outcome=current, reason="")
 
     # 1. Runtime abort markers — strongest available signal.
-    if traj.final_response and _ATTEMPT_ABORTED_RE.search(traj.final_response):
-        match = _ATTEMPT_ABORTED_RE.search(traj.final_response)
+    match = abort_marker_in(traj.final_response) if traj.final_response else None
+    if match:
         marker = match.group(0) if match else "[ATTEMPT_ABORTED_*]"
         return FailureClassification(
             outcome=Outcome.FAILED.value,

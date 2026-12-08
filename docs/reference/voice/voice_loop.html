@@ -132,7 +132,7 @@
       <tr><td>Capture</td><td>Browser (PWA)</td><td><code>MediaRecorder</code> → WebM/Opus, or MP4/AAC on Safari. Needs a secure context; the tailscale cert on :8443 provides it.</td></tr>
       <tr><td>Transcode</td><td>Interface host</td><td><code>ffmpeg</code> → 16 kHz mono PCM WAV. Temp <em>files</em>, not pipes: a WAV written to a non-seekable pipe carries a placeholder length some decoders reject.</td></tr>
       <tr><td>Transcribe</td><td>nova (Whisper large-v3 q5_0, <code>:8090</code>)</td><td>whisper.cpp <code>whisper-server</code>, multipart <code>POST /inference</code> (<code>file</code>, <code>language</code>, <code>response_format=json</code>, <code>temperature=0.0</code>), Silero VAD on. With <code>GHOST_STT_URL</code> unset: the Gemma 4 E4B llama-server (<code>:8088</code>) with an OpenAI <code>input_audio</code> content part.</td></tr>
-      <tr><td>Speak (English)</td><td>Nova</td><td><code>tts-service</code>: Phonon, voice Maeve → 24 kHz 16-bit WAV. See <a href="#4tk">§4TK</a>.</td></tr>
+      <tr><td>Speak (English)</td><td>Nova</td><td><code>tts-service</code>: Phonon, voice Everly → 24 kHz 16-bit WAV. See <a href="#4tk">§4TK</a>.</td></tr>
       <tr><td>Speak (Greek, or the service failed)</td><td>Interface host</td><td>macOS <code>say</code> in <code>Melina</code> or <code>Ava (Premium)</code> → 22.05 kHz LEI16 WAV, returned as one buffered body. Text is passed by <em>file</em> (<code>-f</code>), never argv.</td></tr>
     </tbody>
   </table></div>
@@ -181,11 +181,11 @@
   <code>tests/test_4sl_whisper_stt.py</code>.</p>
 
   <h2 id="4tk">§4TK — Phonon speaks English (2026-11-07)</h2>
-  <p>The operator chose Phonon 31M's voice Lottie by ear over Ava, Qwen3-TTS 0.6B and Audio8 Realistic Air. Later the same day the operator moved to the voice Maeve.</p>
+  <p>The operator chose Phonon 31M's voice Lottie by ear over Ava, Qwen3-TTS 0.6B and Audio8 Realistic Air. Later the same day the operator moved to the voice Maeve. On 2026-12-08, after an audition of calmer catalogue voices (Maeve's catalogue description is a customer-support voice), the operator moved to Everly ("rounded, soft-edged tone … easy, relaxed delivery"; start script backup <code>start-tts-service.sh.pre-everly</code> on nova).</p>
   <div class="scroll"><table>
     <thead><tr><th>Text</th><th>Spoken by</th></tr></thead>
     <tbody>
-      <tr><td>English</td><td><code>tts-service</code>: Maeve, 24&nbsp;kHz, about 0.03&nbsp;s of work per second of audio on nova's CPU</td></tr>
+      <tr><td>English</td><td><code>tts-service</code>: Everly, 24&nbsp;kHz, about 0.03&nbsp;s of work per second of audio on nova's CPU</td></tr>
       <tr><td>Greek (the rule in <code>tts_voice_for</code>)</td><td><code>say</code> with <code>GHOST_TTS_VOICE_EL</code>: Phonon is English only</td></tr>
       <tr><td>A sentence the service can't speak (HTTP 400, 413 or 422, such as <code>✅</code> alone)</td><td><code>say</code> with <code>GHOST_TTS_VOICE</code>; the next sentence goes back to the service</td></tr>
       <tr><td>Any other service failure (down, bad key, 5xx, not a WAV)</td><td><code>say</code> with <code>GHOST_TTS_VOICE</code>, and the service is skipped for <code>GHOST_TTS_RETRY_S</code>. The client log says <code>tts-service failed</code> with the reason, never the text.</td></tr>

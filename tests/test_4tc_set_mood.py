@@ -538,7 +538,8 @@ def test_the_mood_lines_of_a_view(stats, lines):
 
 def test_the_actions_are_the_reads_the_mood_story_and_the_one_write():
     assert I._VALID_ACTIONS == frozenset({"summary", "stats", "narrative", "recent", "recall", "activity",
-                                          "learning", "overview", "mood", "set_mood"})
+                                          "learning", "overview", "mood", "set_mood",
+                                          "manual", "code", "changes"})   # §4WU: own internals, reads
     assert I.WRITE_ACTIONS == frozenset({"set_mood"})
 
 

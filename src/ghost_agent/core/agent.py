@@ -927,7 +927,7 @@ def _action_failed(content, tool_name: str = "") -> bool:
     # JSONL where no status survives (the offline seeder's whole diet).
     try:
         from ..distill.outcome_heuristics import is_unresolved_tool_result
-        if is_unresolved_tool_result(str(content or "")):
+        if is_unresolved_tool_result(_o if getattr(_o, "declared", False) else str(content or "")):
             return False
     except Exception:  # noqa: BLE001
         pass
@@ -1444,9 +1444,11 @@ def _owner_command_line(kind: str, text, note) -> str:
 
 
 def reply_carries_abort_marker(text) -> bool:
-    """True when a reply carries a runtime abort marker anywhere (the same
-    shape `distill.outcome_heuristics` reads)."""
-    return bool(_ABORT_MARKER_RE.search(str(text or "")))
+    """True when a reply carries a runtime abort marker outside code (THE rule
+    `distill.outcome_heuristics.abort_marker_in`: a marker quoted in a code
+    span is content, §4WU)."""
+    from ..distill.outcome_heuristics import abort_marker_in
+    return abort_marker_in(str(text or "")) is not None
 
 
 def unattended_reply_status(text) -> str:
@@ -1807,6 +1809,31 @@ def _latch_forces_final(task_closed_this_req: bool,
 _SELF_REPORT_TOOLS = frozenset({"introspect"})   # §4TB: `self_state` removed; §4TD: `list_lessons` removed
 
 
+def _loop_result_unresolved(outcome, str_res: str, is_unres) -> bool:
+    """The turn loop's "no verdict yet" for one result: its UNRESOLVED status, or the text form of the
+    third state for an UNDECLARED result. §4WU r1: a declared outcome answers by its status — a code read
+    that quotes a job banner is not a running job."""
+    from ..tools.outcome import OutcomeStatus
+    return bool(getattr(outcome, "status", None) is OutcomeStatus.UNRESOLVED
+                or is_unres(outcome if getattr(outcome, "declared", False) else str_res))
+
+
+def _reads_own_code(row) -> bool:
+    """§4WU (review r1): an `introspect` row that read the agent's own manual, code or changes is NOT a
+    self-report: what the reply says about the code can be checked against what was read, so the in-turn
+    repair verdict is awaited as for any read. The action is the call's own (`call_args` on the outcome)."""
+    try:
+        from ..tools.introspect import SELF_KNOWLEDGE_ACTIONS
+        from ..tools.outcome import OutcomeStatus
+        content = row.get("content") if isinstance(row, dict) else None
+        args = getattr(content, "call_args", None)
+        # a refused or failed read read nothing: it stays a self-report, no wait for a verdict (review r2)
+        return (getattr(content, "status", None) is OutcomeStatus.OK and isinstance(args, dict)
+                and str(args.get("action") or "").strip().lower() in SELF_KNOWLEDGE_ACTIONS)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 #: §4UY image-2 (review r2 #2): every override arm of `_compute_verifier_verdict`,
 #: classified for the loop-exit wait gate. The arms whose refute is repaired
 #: inside the turn and that are cheap and pure run AT the gate on an image-only
@@ -1866,7 +1893,7 @@ def _should_await_repair_verdict(budget: float, lt, unverified: bool, *, tools_r
     # §4LE: a SELF-REPORT (the agent describing its own state) has no outside
     # evidence to repair it from — "good morning ghost" waited 35 s of 60 on
     # this verdict; it still lands through the deferred/late path
-    if str(lt.get("name", "")).lower().strip() in _SELF_REPORT_TOOLS:
+    if str(lt.get("name", "")).lower().strip() in _SELF_REPORT_TOOLS and not _reads_own_code(lt):
         return False
     if not _tool_is_bookkeeping(lt):
         return True
@@ -28254,9 +28281,9 @@ class GhostAgent:
                     try:
                         from ..distill.outcome_heuristics import (
                             is_unresolved_tool_result as _is_unres)
-                        _res_unresolved = bool(
-                            _outcome.status is _OutcomeStatus.UNRESOLVED
-                            or _is_unres(str_res))
+                        # §4WU r1: a DECLARED outcome answers by its status (a code read that quotes a
+                        # job banner is not a running job); the text form is for undeclared results
+                        _res_unresolved = _loop_result_unresolved(_outcome, str_res, _is_unres)
                     except Exception:  # noqa: BLE001 — hot loop, never raise
                         _res_unresolved = (
                             _outcome.status is _OutcomeStatus.UNRESOLVED)

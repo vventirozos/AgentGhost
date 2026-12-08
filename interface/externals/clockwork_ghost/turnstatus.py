@@ -64,6 +64,7 @@ ICON_CLASS = {
     "⚡": "accent",
     "🚀": "accent",
     "🌅": "accent",
+    "🪪": "accent",   # SELF_DEPLOY (§4WU)
     "💽": "accent",   # HEAD_SAVE (§4RO)
     "📀": "accent",   # HEAD_RESTORE
     "🕒": "accent",   # HEAD_DEFER

@@ -74,6 +74,10 @@ SRC = ROOT / "src" / "ghost_agent"
 RID = "web-4tb-mood"
 READ_ACTIONS = ("overview", "summary", "stats", "narrative", "recent", "recall", "activity", "learning",
                 "mood")                                     # §4TC: the mood's story — a read
+#: §4WU: the agent's own manual, code and change record — reads too, listed after the write in the enum
+SELF_KNOWLEDGE_ACTIONS = ("manual", "code", "changes")
+#: §4WU: their three actions, the routing sentence and `path` / `line` (measured 902 characters)
+SELF_KNOWLEDGE_ALLOWANCE = 950
 
 
 @pytest.fixture(autouse=True)
@@ -502,14 +506,14 @@ def test_is_write_call_tells_the_one_write_from_the_reads(args, write):
     assert I.is_write_call(args) is write
 
 
-@pytest.mark.parametrize("action", READ_ACTIONS)
+@pytest.mark.parametrize("action", READ_ACTIONS + SELF_KNOWLEDGE_ACTIONS)
 def test_every_other_action_is_a_read(action):
     assert action in I._VALID_ACTIONS and action not in I.WRITE_ACTIONS
     assert not I.is_write_call({"action": action})
 
 
 def test_the_valid_actions_are_the_reads_plus_the_one_write():
-    assert I._VALID_ACTIONS == frozenset(READ_ACTIONS) | {"set_mood"}
+    assert I._VALID_ACTIONS == frozenset(READ_ACTIONS) | {"set_mood"} | frozenset(SELF_KNOWLEDGE_ACTIONS)
     assert I.WRITE_ACTIONS == frozenset({"set_mood"})
 
 
@@ -735,7 +739,7 @@ def _defn(name):
 def test_the_definition_offers_set_mood_with_its_parameters():
     fn = _defn("introspect")["function"]
     props = fn["parameters"]["properties"]
-    assert props["action"]["enum"] == list(READ_ACTIONS) + ["set_mood"]
+    assert props["action"]["enum"] == list(READ_ACTIONS) + ["set_mood"] + list(SELF_KNOWLEDGE_ACTIONS)
     assert props["mood"]["type"] == "string" and props["evidence"]["type"] == "string"
     assert props["manner"]["type"] == "string" and props["intensity"]["type"] == "integer"     # §4TC
     assert fn["parameters"]["required"] == []
@@ -757,7 +761,8 @@ def test_the_fold_shrinks_what_the_model_is_shown():
     `manner_intensity` and `step`): still far under what the two tools took
     together."""
     size = len(json.dumps(_defn("introspect")))
-    assert size <= 3508 + 660 < 3527 + 1922          # §4UD: + 'days' and 'undo' (160 characters)
+    assert size <= 3508 + 660 + SELF_KNOWLEDGE_ALLOWANCE      # §4UD: + 'days' and 'undo' (160 characters)
+    assert 3508 + 660 < 3527 + 1922          # the fold itself: still under what the two tools took together
 
 
 def test_the_prompt_rule_names_the_write_and_no_removed_surface():

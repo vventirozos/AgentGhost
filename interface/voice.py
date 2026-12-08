@@ -226,7 +226,7 @@ def tts_voice_for(text: str) -> str:
 
 
 TTS_RATE = os.environ.get("GHOST_TTS_RATE", "")  # words/min; "" = voice default; `say` only
-# 2026-11-07 (operator chose Phonon's Maeve by ear): English goes to nova's
+# 2026-11-07 (operator chose Phonon's Maeve by ear; Everly since 2026-12-08): English goes to nova's
 # tts-service when this is set. Greek stays on `say`: Phonon is English only.
 # GHOST_TTS_VOICE is then what speaks when the service fails, so a reply is
 # never silent because nova is down. Empty = `say` for everything.

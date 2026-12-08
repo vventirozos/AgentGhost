@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Self-knowledge (core.self_knowledge) — Ghost Agent</title>
+<link rel="stylesheet" href="../../assets/style.css?v=ab96635d7c">
+</head>
+<body>
+<aside class="sidebar">
+  <a class="brand" href="../../index.html"><span class="mark"></span>Ghost Agent</a>
+  <nav>
+    <a href="../../index.html">What it can do</a>
+    <h3>Start</h3>
+    <a href="../../start/getting-started.html">Getting started</a>
+    <a href="../../start/installation.html">Installation</a>
+    <a href="../../start/configuration.html">Settings that matter</a>
+    <a href="../../start/troubleshooting.html">When something breaks</a>
+    <a href="../../start/glossary.html">Glossary</a>
+    <h3>Features</h3>
+    <a href="../../features/interfaces.html">Interfaces</a>
+    <a href="../../features/voice.html">Voice</a>
+    <a href="../../features/search.html">Search &amp; the web</a>
+    <a href="../../features/darkweb.html">Dark-web search</a>
+    <a href="../../features/pictures.html">Pictures</a>
+    <a href="../../features/memory.html">Memory</a>
+    <a href="../../features/documents.html">Documents (RAG)</a>
+    <a href="../../features/coding.html">Coding &amp; sandbox</a>
+    <a href="../../features/projects.html">Projects &amp; autonomy</a>
+    <a href="../../features/labs.html">Labs</a>
+    <a href="../../features/selfhood.html">Selfhood</a>
+    <div class="subnav">
+      <a href="introspect.html">Introspection (tools.introspect)</a>
+      <a class="current" href="self_knowledge.html">Self-knowledge (core.self_knowledge)</a>
+      <a href="selfhood.html">Selfhood</a>
+      <a href="selfhood_functional_report.html">Selfhood — functional test report</a>
+    </div>
+    <a href="../../features/performance.html">Performance</a>
+    <a href="../../features/reliability.html">Reliability</a>
+    <a href="../../features/personal.html">Personal services</a>
+    <a href="../../features/infrastructure.html">Infrastructure</a>
+    <h3>Reference</h3>
+    <a href="../index.html">All reference pages</a>
+  </nav>
+</aside>
+<main>
+  <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
+
+  <h1>core / self_knowledge.py</h1>
+  <p class="subtitle">What the agent is made of and what changed in it: the deploy record, the snapshot of the running code, the changelog and the manual, read by <code>introspect</code> <code>manual</code> / <code>code</code> / <code>changes</code> (&sect;4WU, 2026-12-08). Owner only, private only.</p>
+
+  <h2 id="why">Why it exists</h2>
+  <p>Until &sect;4WU nothing the agent could see described its own code, architecture or history. The system prompt is hand-written rules; <code>introspect</code> read mood, activity and the diary; <code>check_health</code> reads the machine and the stores. The sandbox mounts only <code>/workspace</code>, so the source was invisible. <code>project_advancer._generate_self_analysis</code> asked the model to answer "from your actual architecture" with no architecture given. The scoping (operator, 2026-12-08) split the idea into three layers: read-only self-knowledge (built here), self-diagnosis that proposes fixes (not built), and a self-modifying loop (not built: Evolve, &sect;4CN, did exactly that in August, refused nearly everything, and was removed in &sect;4NM).</p>
+
+  <h2 id="store">The store: <code>$GHOST_HOME/system/self/</code></h2>
+  <div class="scroll"><table>
+    <thead><tr><th>File</th><th>What it holds</th></tr></thead>
+    <tbody>
+      <tr><td><code>current.json</code></td><td>The running version, the snapshot it reads (<code>content</code>), <code>boot</code> (the id of the process that wrote it), <code>pid</code>, <code>booted_at</code>, and the sha256 of every code file (<code>files</code>) &mdash; the next boot diffs against it. Written atomically.</td></tr>
+      <tr><td><code>.lock</code></td><td>An exclusive <code>flock</code> held for one whole record, so two processes starting at once neither write two rows nor prune each other's build.</td></tr>
+      <tr><td><code>deploys.jsonl</code></td><td>One row per boot whose code version differs from the last: <code>version</code>, <code>at</code>, <code>parent</code>, <code>files_total</code>, <code>added</code> / <code>removed</code> / <code>modified</code> (paths under <code>src/ghost_agent</code>), <code>notes</code> (changelog ids new since every earlier row). The first row also has <code>baseline</code>: the changelog ids that existed before the record began (none of them arrived with that boot). A row after a lost <code>current.json</code> has <code>files_unknown: true</code> and empty lists. When <code>deploys.jsonl</code> itself was lost but <code>current.json</code> survived, the new first row says <code>restarted: true</code> (and, if the code changed, diffs against the surviving file list) instead of claiming a first deploy. Rows are appended (and synced to disk before <code>current.json</code> names the version), never rewritten; a crash between the row and <code>current.json</code> leaves the row on disk and the next start on that version adds none (a new version diffs as "files unknown", with the right parent); only a power loss that reorders the two writes can lose a row: the next deploy then says its files are unknown and carries that start's notes. A row always carries the time of the start that wrote it; a torn last line (no newline) is closed before the next row, and a line that does not parse is skipped.</td></tr>
+      <tr><td><code>snapshots/&lt;content&gt;/</code></td><td>A copy of <code>src/ghost_agent/**/*.py</code>, <code>CHANGELOG.md</code> and <code>manual.json</code>. <code>content</code> is 12 hex over the version, the changelog and the feature pages, so a changelog or docs change makes a new snapshot without a new deploy row. Built in <code>.build-&lt;content&gt;-&lt;pid&gt;</code> from the same bytes that were hashed (the tree is read once) and renamed into place: a reader sees a whole snapshot or none; a snapshot found without its <code>manual.json</code> (cut short) is replaced. Only the current snapshot and the one before it are kept (a reader mid-read keeps its tree); a build directory younger than 10 minutes is spared. A snapshot is renamed to <code>.trash-*</code> before it is deleted, so a kill mid-delete never leaves a half snapshot under its own name; a <code>current.json</code> temp file left by a killed writer is removed at the next record.</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>Version</strong> = the first 12 hex of sha256 over the sorted <code>path\0sha256\n</code> pairs of <code>src/ghost_agent/**/*.py</code>: a rename moves it, the order of the walk does not. <code>__pycache__</code> and symlinks (files and directories) are neither hashed nor copied.</p>
+
+  <h2 id="boot">At boot</h2>
+  <p><code>main()</code> calls <code>record_deploy_in_background($GHOST_HOME/system, repo root)</code> right after the single-writer lock is taken (a second process that is about to exit records nothing), inside a <code>try</code> that logs a WARNING and never stops the boot. A daemon thread hashes the tree (about 0.1 s), builds the snapshot when its content is new (about 0.7 s for the 12.8 MB of code), appends a deploy row when the version changed, prunes old snapshots, and logs one line:</p>
+  <ul>
+    <li>🪪 <code>Self Manifest</code> <code>version 54556efbd7de · first deploy record (history starts here)</code></li>
+    <li>🪪 <code>Self Manifest</code> <code>version … · code unchanged since the last recorded deploy</code> (also when only the changelog or the docs changed)</li>
+    <li>🪪 <code>Self Manifest</code> <code>version … · deploy record restarted (the earlier rows were lost) · 1 file changed since …</code></li>
+    <li>🪪 <code>Self Manifest</code> <code>version … · 3 files changed since … · 1 changelog note</code> (or <code>no changelog note</code>; <code>files changed since …: not known</code> when the previous file list was lost)</li>
+    <li>🪪 <code>Self Manifest</code> (WARNING) <code>not recorded: &lt;Exception&gt;: …</code> &mdash; the boot goes on; the actions then say the record is not available.</li>
+  </ul>
+  <p>A record that fails (a full disk while building the snapshot) writes no row: the version that ran is missing from the history, and the next start compares with the last version on record.</p>
+  <p>The readers serve only the record THIS process made: <code>current.json</code>'s <code>boot</code> must equal the process's <code>BOOT_ID</code>. Until the thread finishes (about a second), after a failed record, or with <code>GHOST_SELF_KNOWLEDGE=0</code> (which records nothing and logs nothing), the actions say the record is not available &mdash; an older start's snapshot is never served as the running code.</p>
+
+  <h2 id="changelog">The changelog</h2>
+  <p><code>CHANGELOG.md</code> at the repo root: <code>## YYYY-MM-DD — Title</code> then a few lines in plain language, newest first, written at each deploy, ending with the journal section code. It is NOT the project journal (the operator's choice: the journal is 6 MB of working notes written for maintainers). <code>parse_changelog</code> takes the entries in file order; a <code>## </code> heading that does not parse is not an entry and its lines join no body; a top-level <code># </code> heading ends the entry before it. A test reads the real file: every heading parses, ids are unique, dates are newest first, every entry has a body. Entries before 2026-12-08 were written afterwards from the journal.</p>
+  <p>An entry is attached to the first deploy row recorded after it appears. After a lost <code>deploys.jsonl</code>, the restarted row compares with the changelog in the previous start's snapshot (still kept), so an entry new with that start still arrives with it &mdash; when the code changed too; on the same version it stays <code>[not deployed yet]</code>, as everywhere else. A note that was pending when the log was lost is in that snapshot, so the restarted row counts it as before the record began. A note written without a code change shows as <code>[not deployed yet]</code> until the next code change. Notes that existed before the record began show as <code>[before my deploy record began]</code>.</p>
+
+  <h2 id="manual">The manual</h2>
+  <p><code>build_manual</code> runs when a snapshot is made: for each <code>docs/features/*.html</code>, the <code>&lt;h1&gt;</code>, the subtitle, and the What it does / How it works / Where it runs / Limits and switches sections (each from its <code>&lt;h2 id&gt;</code> to the next <code>&lt;h2</code>, as plain text with list items as <code>- </code> lines; Try it and the reference block are left out); for each module, the first paragraph of its docstring, cut at 160 characters, grouped by package. <code>manual_overview</code> is the front page (about 7,000 characters live): the features in a line each and the packages with their module names. <code>manual_section</code> gives one feature (cut at 12,000 characters with a mark) or one package (each module with its line); an unknown name lists the parts. The overview says that where the docs and the code disagree, the code is right.</p>
+
+  <h2 id="reading">Reading the code</h2>
+  <ul>
+    <li><code>read_code(path, line, count)</code>: a numbered window, default 150 lines, at most 300 lines and 16,000 characters, each line cut at 300 characters with <code>…</code>; the header names the file, the window, the length and the version; <code>(more: line=N)</code> when the file goes on. <code>resolve_path</code> takes <code>core/agent.py</code>, <code>src/ghost_agent/…</code>, <code>ghost_agent/…</code>, a leading <code>/</code>, <code>./</code>, backticks, a dotted module name, and a bare file name that only one file has; a name several files share lists them; a miss lists the closest five. With a <code>query</code> and no <code>line</code> the window opens 5 lines above the first line that contains it (literal, case-insensitive) and the header lists up to 20 matching lines; a query the file does not contain is said, and the window starts at line 1 (live 2026-12-08: <code>path</code> + <code>query</code> returned lines 1&ndash;150 twice and the loop breaker stopped the turn as "no new information"). A path that names a package (<code>tools</code>, <code>core/</code>, <code>ghost_agent.memory</code>, <code>src/ghost_agent</code>) lists its files with each module's one-line summary (a package path wins over a same-named file elsewhere: <code>memory</code> lists <code>memory/</code>, not <code>tools/memory.py</code>), capped at 16,000 characters (live 2026-12-08: <code>path='tools'</code> was a miss twice and the turn failed). A <code>file_system</code> read that misses on a path naming the agent's own source explicitly (<code>src/ghost_agent/…</code>, <code>ghost_agent/…</code> or <code>ghost_agent.core.x</code>; a bare <code>main.py</code> is the user's project far more often and gets no note) adds a note naming <code>introspect(action='code', path=…)</code> (<code>own_code_path</code>; live, the model tried the sandbox first twice). A changelog entry from before the deploy record is labelled "dated &lt;date&gt;; written before my deploy record began, so no deploy time" (the bare label read as "no date" twice live). Any <code>..</code>, empty part or NUL is no path; the resolved file must lie inside the snapshot and not be a symlink.</li>
+    <li><code>search_code(query, limit)</code>: literal, case-insensitive (no regular expressions, so no runaway pattern), over every file of the snapshot; files whose path matches are named first; one <code>path:line: text</code> line per hit, default 30, at most 80; the rest counted by file (the 12 with most hits). About 0.04 s live.</li>
+  </ul>
+  <p>Every result is a <em>declared</em> <code>ToolOutcome</code>: a read is <code>ok</code>; a miss (no such file, line or part, no <code>query</code>/<code>path</code>) is <code>failed</code> with reason <code>self_knowledge_miss</code>; no record is <code>failed</code> with <code>self_knowledge_not_ready</code>. The text is source code, full of <code>SYSTEM ERROR</code>, <code>Traceback</code>, <code>EXIT CODE</code> and job banners, and several readers scan the whole text (the failure banner looks for <code>SYSTEM ERROR</code> anywhere; the corpus sniffer and the unresolved-call check look for job phrases). The declared status answers them: the failure banner trusts a declared OK, <code>introspect</code> is one of <code>outcome_heuristics._CONTENT_TOOLS</code>, and <code>is_unresolved_tool_result</code> believes a declared status before any text. A fixed header (<code>My code:</code>, <code>Search of my code for …</code>, <code>My manual …</code>, <code>What changed in me …</code>) also keeps the head-only readers (<code>result_is_failure</code>, <code>result_is_rejection</code>, <code>strikes.error_line</code>) off a quoted line. <code>introspect</code> is already one of the turn loop's retrieval surfaces, so code that quotes a shell banner is not read as shell evidence, and its rows are mood-blind. A reply that explains the code may quote <code>[ATTEMPT_ABORTED_*]</code>: the outcome classifier and <code>agent.reply_carries_abort_marker</code> count a marker only outside a code span or fence (<code>outcome_heuristics.abort_marker_in</code>, the rule <code>strip_abort_markers</code> already used; live 2026-12-08 a correct explanation of the loop breaker was booked FAILED). Unlike the other <code>introspect</code> actions, a code read is not a self-report: the turn loop awaits the in-turn repair verdict for it (<code>agent._reads_own_code</code>, from the call's own arguments).</p>
+
+  <h2 id="changes">What changed</h2>
+  <p><code>changes_text(query, limit, hours)</code> makes one timeline, newest first: a line per deploy row (<code>2026-12-10 10:00 deploy &lt;version&gt;: 1 file changed — core/agent.py</code>, at most 10 files named then <code>+N more</code>) followed by the changelog entries that arrived with it, then entries by date. <code>hours</code> keeps the last N hours (a dated-only entry counts until the end of its day); <code>query</code> keeps entries and deploy lines that mention it (a deploy is searched over every file it added, removed or changed, not just the ten named); a note written after the last deploy is at the top; <code>limit</code> defaults to 10, at most 40, and says how many older ones were not shown. <code>hours</code> is capped at a year; a zero, negative or unreadable value is ignored and the header says so. The whole answer is at most 16,000 characters and one entry's body at most 2,000 (cut with <code>… (cut)</code>); <code>query</code> reads an entry's date, title and body, never its <code>[arrived with …]</code> label. Deploys are ordered as they are in the file: a deploy recorded under a clock set back still sorts after the one before it, and a note not deployed yet sorts above every deploy. <code>hours</code> reads the time each line shows (a deploy's own time), not that order. The cap includes the header and the trailer. Any argument echoed back (a path, a section, a query) is cut at 200 characters.</p>
+
+  <h2 id="access">Who may read it</h2>
+  <p>The three actions are in <code>introspect.SELF_KNOWLEDGE_ACTIONS</code> and classified <code>SURFACE_PRIVATE</code> in <code>ACTION_ON_PUBLIC</code>. A channel member is refused by the tool's member block (as every <code>introspect</code> action is); on a public surface the refusal is <code>SELF_KNOWLEDGE_PUBLIC_REFUSAL</code> (reason code <code>owner_data_blocked</code>). The reason is not secrecy of the source &mdash; the tree is published &mdash; but that the code names every guard and wall, and a member reading it in a shared channel is not a use the owner asked for. With no record of this start (switched off, boot not finished, the record failed) the model reads <code>SELF_KNOWLEDGE_NOT_READY</code>, which tells it not to describe its code from memory. A reader that raises is a declared failure (<code>Code read failed: &lt;action&gt;: …</code>).</p>
+
+  <h2 id="self-analysis">The self-analysis prompt</h2>
+  <p><code>project_advancer._generate_self_analysis</code> (a project task that asks the agent to analyse itself) now starts its prompt with <code>SELF_MANUAL_LEAD</code> and the manual overview (at most 6,000 characters). Without a record, on a reply that goes to a public surface, or for a channel member's request (the same wall as the <code>manual</code> action), the prompt is exactly what it was. The log line says which: <code>introspective task answered from my manual</code> or <code>from own knowledge (no manual)</code>.</p>
+
+  <h2 id="limits">Limits</h2>
+  <ul>
+    <li>A changelog note added without a code change is in the snapshot after the next start but shows <code>[not deployed yet]</code>, and is booked with the next code deploy.</li>
+    <li>A read whose stored row lost its status (plain text) is judged by the corpus from the recorder's <code>error</code> flag; the text alone of a miss or a not-ready answer does not read as a failure.</li>
+    <li>History starts at the first boot with &sect;4WU (2026-12-08). Before it, only the changelog, with no file lists.</li>
+    <li>A changelog entry's id is its date and title; when a heading repeats, the oldest (lowest in the file) keeps the plain id and newer ones get <code> #2</code>, <code> #3</code>&hellip; counted from the bottom and skipping any id already taken, so a new entry written on top never takes an old one's deploy. Deleting an older duplicate renumbers the newer ones. Retitling an entry makes it a new entry, which then arrives with the next deploy.</li>
+    <li>The record knows files, not intent: a deploy without a changelog note says only which files changed.</li>
+    <li>The manual is as current as the docs. The prompt and the tool description tell the model the code wins.</li>
+    <li>Only <code>src/ghost_agent</code> is copied: not the interface, the scripts, the tests or the launchers.</li>
+    <li>The snapshot is the tree as it was a moment after boot. A module imported lazily after a later edit (the tree is the deployment for lazy imports) can differ from it until the next restart.</li>
+  </ul>
+
+  <h2 id="tests">Tests</h2>
+  <p><code>tests/test_4wu_self_knowledge.py</code> (the record, the snapshot, the changelog, reading, search, the manual, the timeline, the tool's gates, the self-analysis prompt, the real changelog and feature pages); <code>tests/test_4ud_mood.py</code> runs the three actions through the private-action gate with a recorded fixture repo.</p>
+</main>
+</body>
+</html>

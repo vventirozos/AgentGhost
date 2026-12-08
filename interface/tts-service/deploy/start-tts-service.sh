@@ -19,4 +19,4 @@ fi
 export HF_HOME="$S/hf"
 export HF_HUB_OFFLINE=1
 cd "$S/app" || exit 1
-exec "$S/venv/bin/python" -u tts_service.py --host "$ip" --voice Maeve
+exec "$S/venv/bin/python" -u tts_service.py --host "$ip" --voice Everly

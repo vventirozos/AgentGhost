@@ -1,0 +1,157 @@
+# Changelog
+
+What changed in Ghost, in plain language, newest first. One entry per deploy (or per day when
+several small changes went out together). The agent reads this file through
+`introspect(action="changes")`, beside the record of which code files each deploy changed.
+
+Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what changed and what it means
+for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
+Entries before 2026-12-08 were written afterwards from that journal.
+
+## 2026-12-08 — The agent can read its own manual, code and changes
+- New `introspect` actions, for the owner in a private conversation only: `manual` (what the agent can do and what it is made of, built from its docs and code), `code` (search its own source, or read a file of it) and `changes` (this changelog, plus which files each deploy changed).
+- At every start the agent records a fingerprint of its code. When the code is different from the last start, that counts as a new deploy, and the files it changed are noted.
+- It reads a copy of the code taken when it started, not the working tree. That is the version the agent started with; a module first loaded later in the run is read from the working tree at that moment, so an edit made after the start can be running without being in the copy until the next start.
+- Until the start's own record is made (about a second), or if it fails or is switched off (`GHOST_SELF_KNOWLEDGE=0`), the three actions say the record is not available rather than describe an older copy.
+- A project task that asks the agent to analyse itself now gets the manual instead of answering from nothing.
+- Reading a file of its code with a search word opens the file at the first line that has it (the first live test read the top of the file twice and was stopped by the loop breaker); naming a package as a path lists its files.
+- Reading its own source file through the file tool now points it to the code reader; older change entries say their date plainly.
+- A reply that quotes an internal abort marker inside code (as when explaining the loop breaker) is no longer booked as an aborted turn.
+- (§4WU)
+
+## 2026-12-08 — Spoken replies use the Everly voice
+- The text-to-speech voice changed from Maeve to Everly, after an evaluation of the voices the speech service has. (§4WT)
+
+## 2026-12-08 — Live model: SC117 Qwen4-35B at 512k context
+- The live model is now the SC117 abliterated Qwen4-35B-A3B (IQ3_XXS) with a 524k context window, after a blind comparison against the previous uncensored model (slightly more right answers, fewer wrong). (§4WS)
+
+## 2026-12-07 — Face swap: the tool writes the swap sentence
+- A face swap now asks the image node with the tool's own sentence (the face of the person in the other picture, with their features named) instead of the model's wording, which missed more often. A group photo is refused with the way out, rather than falling back to a whole-picture render. (§4VQ-b)
+
+## 2026-12-07 — Owed checks and small fixes
+- A model-server outage no longer counts against the mood as the agent's own trouble; a correction from the owner moves the mood a little more.
+- A stored note whose text holds an encoded token (for example in a link) is masked in place instead of being re-encoded; reply smoothing now logs the text it removed.
+- The "pending consolidation" counter was removed from the health report (nothing was pending; it only grew). (§4WQ, §4WR)
+
+## 2026-12-07 — Recall's owner-fact word rule measured and kept
+- No code change: a stricter word rule for matching owner facts was tried and lost real owner answers, so the existing rule (which shares a 5-letter prefix) stays. A fixed scorecard of 186 recall checks now guards it. (§4WP)
+
+## 2026-12-07 — Address handling: postcode restored
+- The home address keeps its postcode again; markup between a street and its number no longer lets the address slip past the masking. (§4WO)
+
+## 2026-12-07 — Memory consolidation and cleanup reviewed
+- A review of the existing consolidation, aging, cleanup and episode code: its fixes to consolidation and episodes shipped (unused write-time merge code removed, episode end reasons recorded in one place, stored arguments masked). A new ranking of owner facts in recall was tried for 13 rounds and rolled back to the original. (§4WN)
+
+## 2026-12-06 — Memory pipeline: facts are only added
+- The memory extractor only adds facts, never rewrites or deletes what the owner told it; recall reads hidden fields one way; stores keep what the owner said. (§4WM)
+
+## 2026-12-06 — Weather and location use the home area
+- Weather and location tools can use the suburb of the hidden home address (the full address still never leaves). (§4WL)
+
+## 2026-12-05 — Unusual live requests tested
+- A live run of 57 unusual requests; a test's knowledge-base document is temporary (one day); a probe remembers the site that refused it. (§4WJ)
+
+## 2026-12-05 — Search service on nova (not used by the agent)
+- A Brave-API search service was built on nova and benchmarked against the Tor search path. It is not connected to the agent. (§4WK)
+
+## 2026-12-04 — Project flow fixes
+- Redo after a replan, bulk delete of tasks, a list sent to task_add becomes a decomposition, the file map and change log fixed, probe transcripts registered where they are cited, the failure banner no longer repeats the result's first line. (§4WE–§4WI)
+
+## 2026-12-04 — Effort levels named like the model names them
+- The web, CLI and handheld clients show the model's own effort names (Low / High / X-high); no "Default" entry. (§4WD)
+
+## 2026-12-04 — A named effort level no longer re-reads the whole conversation
+- A request that named an effort level while the server's level was unknown re-read its whole conversation after each probe; fixed. (§4WB)
+
+## 2026-12-04 — Qwen4-35B ready and live
+- Qwen4-35B-A3B with its own llama.cpp build and model profile; a re-run of the answer census on it. (§4WA, §4WC)
+
+## 2026-12-03 — Portfolio advice: honest numbers
+- "Over 1 day" means one finished trading session; the share count says which price it used; a number is never guessed. (§4VZ)
+
+## 2026-12-03 — Outside calls save the conversation first
+- A call from an outside program saves the kept conversation to disk before it takes the model, instead of being refused. (§4VY)
+
+## 2026-12-02 — Replies in shared channels get their own head
+- The owner's reply in a shared Slack channel is built from its own prompt head, so private context stays out of it. (§4VX)
+
+## 2026-12-01 — Long requests re-read only what is new
+- Long state sections are kept once and only changed lines are marked, so a long request does not re-read everything each step. (§4VW)
+
+## 2026-12-01 — Logs show when a request really ends
+- A streamed request's frame closes when the request ends, and a stop that forced a report says why. (§4VV)
+
+## 2026-12-01 — Humour and directness can move again
+- The humour dial reads the agent's own work; directness reads each day as two numbers (faulted / approved). (§4VU)
+
+## 2026-11-30 — The correction judge's ruling is read
+- The judge that decides whether the owner corrected the agent had never been read (zero corrections ever counted); fixed. (§4VT)
+
+## 2026-11-30 — Seven fixes from the live log
+- Render budget, deadlines, the served model in turn records, the age note, a Slack hint and the search step line. (§4VS)
+
+## 2026-11-27 — Face swaps edit only the head
+- `image_generation(face_only=true)` edits the head and pastes it back, with a second head render on a miss. (§4VQ)
+
+## 2026-11-26 — Model profiles
+- What is particular to a model (tokenizer, effort levels, quirks) lives in one profile file per model; an unknown model gets a generic profile. (§4VM–§4VP)
+
+## 2026-11-24 — Screen claims and the job-wake clock
+- A reply that contradicts what the screen showed gets a footer; a finished background job wakes the agent within 45 minutes. (§4VK)
+
+## 2026-11-23 — Pictures at 1152×768; reach and cover checks
+- Images render at 1152×768 (crossed eyes came from the render size). Code that names hosts the agent never reached gets a reach check. (§4VJ, §4VG)
+
+## 2026-11-23 — Portfolio advisor
+- A portfolio advisor over the read-only IBKR data, for a beginner, with no reminders. (§4VH)
+
+## 2026-11-21 — Intent reading
+- The agent reads what the owner wants from a request before acting on it (all owner effects on). (§4VE)
+
+## 2026-11-20 — Research, search and functional fixes
+- One research distillation at a time; search engines over several Tor circuits; image retry from the source; fixes from a live functional run. (§4UZ, §4VA–§4VD)
+
+## 2026-11-19 — Fixes from the four-subsystem review
+- Internet tools, code generation, projects and mid-turn progress: every finding of the review fixed. (§4UY)
+
+## 2026-11-18 — Mood reads batch tasks and cut turns
+- Background task batches and failed or cut turns reach the mood; an undo brings back the matching ledger. (§4UW)
+
+## 2026-11-17 — Builds that check themselves
+- Coding mechanics: a page check, a checklist, "it ran" is told apart from "it passed a syntax check". (§4UU)
+
+## 2026-11-16 — Live steps while the agent works
+- The web and CLI clients show steps as the agent works, like Claude Code. Who-may-act refusals name their reason. (§4UT, §4UR)
+
+## 2026-11-14 — The character system checked against its own data
+- Evaluated end to end from live data and fixed; a job log the model already read does not wake it again. (§4UP, §4UO)
+
+## 2026-11-13 — Living projects; honest internet tools
+- Projects stay open until the owner closes them, with a change log. Web search reads the top pages instead of snippets and fails honestly. (§4UM, §4UN)
+
+## 2026-11-12 — No confirmations; coding guards relaxed
+- Nothing asks the owner for a yes any more (only who-may-act walls remain). Coding and project guards relaxed for the dense model. The Mirror was removed; `mirror` shows the character's path. (§4UK, §4UI, §4UH)
+
+## 2026-11-11 — Ghost Personality: a character that moves by itself
+- Three dials (warmth, humour, directness) and one sentence that says them; they move a step at a time from how the agent's days go. (§4UG, §4UH)
+
+## 2026-11-10 — Documentation by feature
+- The docs were restructured into feature pages with What it does / Try it / How it works / Where it runs / Limits. Mood, tone and self-image designed as one. (§4UC, §4UA)
+
+## 2026-11-09 — Sentiment of the owner's messages; the web face
+- A sentiment model on nova reads the tone of the owner's messages and nudges the mood. The web face got its green rim, nine moods and hypercube. (§4TW, §4TT–§4TV)
+
+## 2026-11-07 — Spoken replies on nova
+- Spoken English replies come from a speech service on nova; a speaker button and talking over a reply in the web client. (§4TK–§4TN)
+
+## 2026-11-06 — Portfolio tool; a real mood
+- A read-only IBKR service and the `portfolio` tool. The mood became automatic, adjustable in chat and audible in replies. The lesson store was removed. (§4TI, §4TC, §4TD)
+
+## 2026-11-05 — The learning system reduced to the owner's rules
+- Only rules the owner dictates remain ("learn this rule: …"); automatic lessons, the replay loop, the regression suite and the macro engine were removed. The health check reports the stores and services. (§4SZ, §4TA, §4SY)
+
+## 2026-11-05 — Labs
+- Disposable lab machines on a separate host (`lab` tool) replace the local Postgres admin tool; a project owns its runs, services, jobs and labs. (§4SX)
+
+## 2026-11-02 — Experiments need evidence
+- A model experiment closes as done only with a kept probe transcript; the projects system audited and redesigned. (§4ST, §4SU)

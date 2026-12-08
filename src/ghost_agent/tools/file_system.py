@@ -1780,9 +1780,18 @@ def _missing_file_message(filename, sandbox_dir) -> str:
         prefix_hint, _hinted = _prefix_hint(_norm, _base, sandbox_dir) if _base else ("", "")
     except Exception:  # noqa: BLE001 — the hint is best-effort; the message is not
         prefix_hint, _hinted = "", ""
+    own_hint = ""
+    try:
+        from ..core.self_knowledge import own_code_path
+        _own = own_code_path(filename)
+        if _own:
+            own_hint = (f" NOTE: '{filename}' is a file of YOUR OWN source code (src/ghost_agent/{_own}), "
+                        f"which is not in the sandbox — read it with introspect(action='code', path='{_own}').")
+    except Exception:  # noqa: BLE001 — the hint is best-effort; the message is not
+        own_hint = ""
     return (
         f"Error: '{filename}' does not exist in {where}."
-        f"{prefix_hint} "
+        f"{own_hint}{prefix_hint} "
         f"{listing} The live sandbox is AUTHORITATIVE — if a workspace narrative, "
         f"memory, prior session, or DYNAMIC SYSTEM STATE hint referenced "
         f"'{filename}', it was written in a DIFFERENT project or session (or has "

@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.37';
+import * as matrixGraphFace from './matrix_graph.js?v=19.38';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.4';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -213,6 +213,7 @@ const ICON_CLASS = {
     '⚡': 'accent',   // SYSTEM_BOOT
     '🚀': 'accent',   // SYSTEM_READY
     '🌅': 'accent',   // BOOT_AWAKE
+    '🪪': 'accent',   // SELF_DEPLOY (§4WU)
     '💽': 'accent',   // HEAD_SAVE (§4RO)
     '📀': 'accent',   // HEAD_RESTORE
     '🕒': 'accent',   // HEAD_DEFER

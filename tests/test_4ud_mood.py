@@ -1726,6 +1726,20 @@ def _full(tmp_path):
     return sm
 
 
+def _record_own_code(tmp_path):
+    """§4WU: a recorded deploy of a small repo whose code, manual and changelog all name the secret, so the
+    self-knowledge actions have something to hide too (the store is $GHOST_HOME/system = tmp_path here)."""
+    from ghost_agent.core import self_knowledge as SK
+    repo = tmp_path / "repo"
+    (repo / "src" / "ghost_agent").mkdir(parents=True)
+    (repo / "src" / "ghost_agent" / "vet.py").write_text('"""Remembers what the vet said about Bruno."""\nVET = "Bruno"\n')
+    (repo / "docs" / "features").mkdir(parents=True)
+    (repo / "docs" / "features" / "pets.html").write_text(
+        '<h1>Pets</h1><p class="subtitle">Bruno and his vet.</p><h2 id="what">What it does</h2><p>Bruno.</p>')
+    (repo / "CHANGELOG.md").write_text("## 2026-12-01 — Bruno's vet notes\n- kept\n")
+    SK.record_deploy(tmp_path, repo)
+
+
 def _working_context(tmp_path, monkeypatch):
     """A context that HAS background work on record (review r2: the first cut's view test ran with no activity
     log and no workspace — both worlds agreed): a ledger with a notify row and a finished job, a loops report
@@ -1738,6 +1752,7 @@ def _working_context(tmp_path, monkeypatch):
     log = ActivityLog(tmp_path / "activity.jsonl")
     assert log.record("job", "job 7 finished: Elena's tax export for project Kosmas-ledger", severity=SEVERITY_NOTIFY)
     assert log.record("dream", "consolidated 3 memories about Bruno")
+    _record_own_code(tmp_path)
     events = [SimpleNamespace(timestamp=_z(dt.datetime.now(UTC)), kind="file_write")] * 3
     wm = SimpleNamespace(enabled=True, activity=SimpleNamespace(recent=lambda limit=200: events))
     return SimpleNamespace(memory_dir=str(tmp_path / "memory"), args=None, activity_log=log, workspace_model=wm,
@@ -1747,7 +1762,7 @@ def _working_context(tmp_path, monkeypatch):
 SECRETS = ("DIARY:", "thumbs-down", "Bruno", "vet said rest", "Elena", "Kosmas-ledger", "file_write", "EPISODES")
 
 
-@pytest.mark.parametrize("action,kw", [(a, ({"query": "Bruno"} if a == "recall" else {"verbose": True}))
+@pytest.mark.parametrize("action,kw", [(a, ({"query": "Bruno"} if a in ("recall", "code") else {"verbose": True}))
                                        for a, v in sorted(I.ACTION_ON_PUBLIC.items()) if v == I.SURFACE_PRIVATE])
 async def test_a_private_action_is_refused_where_other_people_read(tmp_path, owner, monkeypatch, action, kw):
     """The diary is written from the mood journal and the owner's private turns; `summary` and `narrative`

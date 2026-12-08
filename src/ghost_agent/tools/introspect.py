@@ -54,9 +54,13 @@ _VALID_ACTIONS = frozenset({"summary", "stats", "narrative", "recent",
                             "recall", "activity", "learning",
                             "overview",     # §4NN: 'experiments' removed
                             "mood",         # §4TC: the mood, why, today's timeline
-                            "set_mood"})    # §4TB: the one write
+                            "set_mood",     # §4TB: the one write
+                            "manual", "code", "changes"})   # §4WU: own internals (core/self_knowledge)
 #: the actions that WRITE (everything else in `_VALID_ACTIONS` only reads)
 WRITE_ACTIONS = frozenset({"set_mood"})
+#: §4WU: the agent's own manual, code and change record — the OWNER's, in a private conversation only
+#: (a member is refused by `_member_block`, a public surface by `ACTION_ON_PUBLIC` with its own sentence)
+SELF_KNOWLEDGE_ACTIONS = frozenset({"manual", "code", "changes"})
 
 #: §4UD (F2): what each action may show when the reply goes where OTHER people read it (the owner asking in a
 #: public channel) — every action is classified, here and nowhere else:
@@ -74,6 +78,8 @@ ACTION_ON_PUBLIC = {
     "activity": SURFACE_PRIVATE, "learning": SURFACE_PRIVATE,
     "summary": SURFACE_VIEW, "overview": SURFACE_VIEW, "stats": SURFACE_VIEW, "mood": SURFACE_VIEW,
     "set_mood": SURFACE_SAME,
+    # §4WU: the code names every wall and guard; the owner reads it in private only
+    "manual": SURFACE_PRIVATE, "code": SURFACE_PRIVATE, "changes": SURFACE_PRIVATE,
 }
 #: what a public surface gets in place of a private part
 PRIVATE_ONLY = "shown in a private conversation only"
@@ -81,6 +87,10 @@ PUBLIC_REFUSAL = ("SYSTEM BLOCK: this reply goes where other people read it, and
                   "owner's private record (the diary, the work log, what I remember of past requests, the "
                   "background work done for the owner). It is "
                   + PRIVATE_ONLY + ". Say so in one sentence; action='mood' and 'overview' work here.")
+#: §4WU: the refusal of a self-knowledge action on a public surface
+SELF_KNOWLEDGE_PUBLIC_REFUSAL = ("SYSTEM BLOCK: this reply goes where other people read it, and action='{action}' "
+                                 "shows my own code and internals, which only the owner reads. It is "
+                                 + PRIVATE_ONLY + ". Say so in one sentence.")
 #: §4UD (G2): the words that put back what the owner's last set mood replaced
 _MOOD_UNDO_WORDS = frozenset({"undo", "previous", "revert"})
 #: §4UD (G3): the most mood days action='mood' goes back
@@ -1722,6 +1732,51 @@ def mood_tone_text(view, audience: str = "owner") -> str:
     return f'{TONE_SNAPSHOT}"{line}"' if line else TONE_NONE
 
 
+#: §4WU: what the model reads when the record of its own code is missing
+SELF_KNOWLEDGE_NOT_READY = ("My own code is not available to read right now ({why}). The record is made when I start; "
+                            "say so and do not describe my code from memory.")
+
+
+async def _render_self_knowledge(action, context, *, query=None, limit=None, hours=None, section="",
+                                 path=None, line=None):
+    """§4WU: `manual` (overview, or one part with `section`), `code` (`path` [+ `line`, `limit` lines]
+    reads a file, else `query` searches) and `changes` (`query`, `limit`, `hours`).
+    Every result is a DECLARED outcome (review r1): the text is source code, full of "SYSTEM ERROR",
+    "Traceback", "EXIT CODE" and job banners, and the turn loop's and the corpus's text sniffers must
+    read the status, not the words. A read is OK; a miss (no such file, line or part, no argument) and
+    a missing record are failures of the call."""
+    import asyncio as _asyncio
+    from ..core import self_knowledge as _sk
+    from .outcome import ToolOutcome
+    system_dir = _sk.system_dir_from_memory_dir(getattr(context, "memory_dir", None))
+    if system_dir is None:
+        return ToolOutcome.failed(SELF_KNOWLEDGE_NOT_READY.format(why="I cannot find my store"),
+                                  world_changed=False, reason_code="self_knowledge_not_ready")
+    try:
+        if action == "manual":
+            if str(section or "").strip():
+                text = await _asyncio.to_thread(_sk.manual_section, system_dir, section)
+            else:
+                text = await _asyncio.to_thread(_sk.manual_overview, system_dir)
+        elif action == "code":
+            if path is not None and str(path).strip():
+                text = await _asyncio.to_thread(_sk.read_code, system_dir, path, line, limit, query)
+            else:
+                text = await _asyncio.to_thread(_sk.search_code, system_dir, query, limit)
+        else:
+            text = await _asyncio.to_thread(_sk.changes_text, system_dir, query, limit, hours)
+        return ToolOutcome.ok(text, world_changed=False)
+    except _sk.Miss as e:
+        return ToolOutcome.failed(str(e), world_changed=False, reason_code="self_knowledge_miss")
+    except _sk.NotReady as e:
+        return ToolOutcome.failed(SELF_KNOWLEDGE_NOT_READY.format(why=str(e)), world_changed=False,
+                                  reason_code="self_knowledge_not_ready")
+    except Exception as e:  # noqa: BLE001 — never break the turn
+        logger.warning("introspect %s failed: %s: %s", action, type(e).__name__, e)
+        return ToolOutcome.failed(f"Code read failed: {action}: {type(e).__name__}: {e}", world_changed=False,
+                                  reason_code="tool_exception")
+
+
 def _member_block():
     """A channel member never reads the agent's self-model: the overview and
     the autobiography name the owner (2026-09-24, two members were told
@@ -1798,13 +1853,19 @@ async def tool_introspect(
     if public and ACTION_ON_PUBLIC.get(raw_action, SURFACE_PRIVATE) == SURFACE_PRIVATE:
         from .outcome import ToolOutcome
         logger.info("introspect %s refused on a public surface (private record)", raw_action)
-        return ToolOutcome.rejected(PUBLIC_REFUSAL.format(action=raw_action), world_changed=False,
+        _refusal = (SELF_KNOWLEDGE_PUBLIC_REFUSAL if raw_action in SELF_KNOWLEDGE_ACTIONS else PUBLIC_REFUSAL)
+        return ToolOutcome.rejected(_refusal.format(action=raw_action), world_changed=False,
                                     reason_code="owner_data_blocked")
     # §4TB: the one write — after the member block, before every read path
     # (it has its own gates, and must not need a rendered view to refuse)
     if raw_action in WRITE_ACTIONS:
         return _set_mood(self_model, context, mood, evidence, intensity=intensity, manner=manner,
                          manner_intensity=kwargs.get("manner_intensity"), step=kwargs.get("step"))
+    # §4WU: own manual / code / changes — read from the snapshot taken at boot, never from the live tree;
+    # they need no selfhood, so they branch before the self_model gate
+    if raw_action in SELF_KNOWLEDGE_ACTIONS:
+        return await _render_self_knowledge(raw_action, context, query=query, limit=limit, hours=hours,
+                                            section=section, path=kwargs.get("path"), line=kwargs.get("line"))
     # "what did you do while I was away?" lands here.
     if raw_action == "activity":
         # Guarded here (it returns before the selfhood try below): this

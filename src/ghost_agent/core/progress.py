@@ -240,6 +240,9 @@ _VERBS: Dict[str, Tuple[str, str]] = {
     "introspect.recall": _v("looked back at its own history"),
     "introspect.mood": _v("looked at its mood"),
     "introspect.set_mood": _v("set its mood"),
+    "introspect.manual": _v("read its own manual"),
+    "introspect.code": _v("read its own code"),
+    "introspect.changes": _v("looked at what changed in it"),
     # ── manage_projects ──
     "manage_projects": _v("worked on the project"),
     "manage_projects.create": _v("created a project", "created {n} projects"),
