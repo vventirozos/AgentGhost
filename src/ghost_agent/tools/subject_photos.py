@@ -29,13 +29,16 @@ not send the user off to find a photo of someone famous.
 """
 from __future__ import annotations
 
+import errno as _errno_mod
 import asyncio
 import contextvars
 import hashlib
 import io
 import json
-import os
+# tests patch `SP.os`; the promote no longer calls os.replace by path
+import os  # noqa: F401  # pylint: disable=unused-import
 import re
+import stat
 import time
 import unicodedata
 import uuid
@@ -450,12 +453,58 @@ def lookup_photo_url(subject: str, proxy: Optional[str]) -> Optional[Tuple[str, 
     return None
 
 
+#: §4XC: the most bytes the host reads of one photo file (the vision tool's cap)
+PHOTO_READ_CAP = 50 * 1024 * 1024
+
+
+def _photo_sandbox(path: Path) -> Optional[Path]:
+    """The sandbox dir (root or project scope) a `subject_photos/<file>` path
+    belongs to — None for a path outside that layout."""
+    pp = Path(path)
+    return pp.parent.parent if pp.parent.name == PHOTO_DIR else None
+
+
+def _read_photo_file(path: Path, max_bytes: int) -> bytes:
+    """§4XC r1b: every host read of a photo or its record walks from the OUTER
+    sandbox root with O_NOFOLLOW at every folder (`host_paths.read_in_sandbox`).
+    The walk used to start at the folder above `subject_photos/` — the project
+    SCOPE, opened by path, so a scope swapped for a link was followed. A path
+    outside the `subject_photos/` layout is read only when the kernel's path for
+    the opened file is the checked path."""
+    from ..utils.host_paths import read_in_sandbox, read_capped
+    sd = _photo_sandbox(path)
+    if sd is None:
+        # §4XC r2 D: outside the `subject_photos/` layout — read at the path AS GIVEN with the leaf
+        # O_NOFOLLOW (resolving it first followed a leaf link and made the fd check vacuous)
+        return read_capped(Path(path), max_bytes)
+    return read_in_sandbox(sd, path, max_bytes)
+
+
+def _photo_bytes(path: Path) -> bytes:
+    """§4XC: a photo's bytes read once, refusing a symlink (at the file and
+    at `subject_photos/`), a non-regular file, and anything over
+    PHOTO_READ_CAP. Every host decode of a photo in this module starts here —
+    `Image.open(path)` followed a link the container planted, so a host image
+    went to the node as the reference likeness."""
+    data = _read_photo_file(path, PHOTO_READ_CAP + 1)
+    if len(data) > PHOTO_READ_CAP:
+        raise ValueError(f"{Path(path).name}: over {PHOTO_READ_CAP // (1024 * 1024)} MB")
+    return data
+
+
+def _open_photo(path: Path):
+    """`Image.open` on `_photo_bytes` (a context manager like Image.open)."""
+    from PIL import Image
+    from ..utils.host_paths import cap_image_pixels
+    cap_image_pixels()
+    return Image.open(io.BytesIO(_photo_bytes(path)))
+
+
 def photo_is_complete(path: Path) -> bool:
     """The WHOLE file decodes as an image — a download cut off after its
     first megabyte has a valid header and was reused forever (review)."""
     try:
-        from PIL import Image
-        with Image.open(path) as im:
+        with _open_photo(path) as im:
             im.load()
         return True
     except Exception:  # noqa: BLE001
@@ -473,14 +522,23 @@ def _cached(folder: Path, stem: str, subject: str, allow_stale: bool = False) ->
     whose name slugs the same, a truncated or old file) is fetched again.
     §4QG-b: `allow_stale` skips the age test — the fallback when the
     re-fetch of an expired photo fails for a transient reason."""
+    from ..utils.host_paths import lstat_in_sandbox
     for ext in (".jpg", ".png"):
         p = folder / f"{stem}{ext}"
-        if not p.is_file():
+        try:
+            st = lstat_in_sandbox(folder.parent, p)     # §4XC r1b: parents walked, not followed
+        except (OSError, ValueError):
+            continue
+        # §4XC M1: a link the container planted (to a host photo) is not a
+        # cached photo — neither is its record when that is a link
+        if not stat.S_ISREG(st.st_mode):
             continue
         try:
-            meta = json.loads(_meta_path(p).read_text(encoding="utf-8"))
+            meta = json.loads(_read_photo_file(_meta_path(p), 64 * 1024).decode("utf-8"))
+            if not isinstance(meta, dict):
+                continue
             # os.replace keeps the download's mtime: this is the fetch time
-            if not allow_stale and time.time() - p.stat().st_mtime > CACHE_MAX_AGE_S:
+            if not allow_stale and time.time() - st.st_mtime > CACHE_MAX_AGE_S:
                 continue
         except Exception:  # noqa: BLE001
             continue
@@ -493,8 +551,7 @@ def _decoded_format(path: Path) -> str:
     """The format name ("GIF", "TIFF" …) of a file that decodes COMPLETELY
     as an image, else "" (§4QG: a whole GIF is permanent, a cut file is not)."""
     try:
-        from PIL import Image
-        with Image.open(path) as im:
+        with _open_photo(path) as im:
             fmt = str(im.format or "")
             im.load()
         return fmt or "unknown"
@@ -538,10 +595,8 @@ async def fetch_subject_photo(subject: str, sandbox_dir: Path, tor_proxy: Option
 
 async def _fetch_fresh(subject: str, sandbox_dir: Path, tor_proxy: Optional[str], folder: Path,
                        stem: str, *, is_image) -> Tuple[Path, str]:
-    from ..utils.egress_guard import resolve_egress_proxy
-    proxy = resolve_egress_proxy(tor_proxy, "https://en.wikipedia.org/")
-    if proxy and proxy.startswith("socks5://"):
-        proxy = proxy.replace("socks5://", "socks5h://")
+    from ..utils.egress_guard import resolve_egress_proxy, socks5h as _eg_socks5h
+    proxy = _eg_socks5h(resolve_egress_proxy(tor_proxy, "https://en.wikipedia.org/"))   # §4XC: any case
     found = None
     # §4QG: one budget for the whole lookup of this subject — every query,
     # language and attempt (gather runs each subject in its own task, so
@@ -575,8 +630,11 @@ async def _fetch_fresh(subject: str, sandbox_dir: Path, tor_proxy: Optional[str]
     url, title, page = found
     ext = ".png" if url.split("?", 1)[0].lower().endswith(".png") else ".jpg"
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
+        from ..utils.host_paths import makedirs_in_sandbox
+        makedirs_in_sandbox(sandbox_dir, folder)      # §4XC r1b: created relative to pinned fds
+    except (OSError, ValueError) as e:
+        if not isinstance(e, OSError):          # a folder outside the sandbox: the machine's side, not the photo
+            e = OSError(_errno_mod.EXDEV, str(e))
         # §4QG: THIS machine's fault — it used to read "no usable photo …
         # ask the user to upload one"
         pretty_log("Subject Photo", f"{subject} → {_disk_reason(e)}", level="WARNING", icon=Icons.WARN)
@@ -592,9 +650,13 @@ async def _fetch_fresh(subject: str, sandbox_dir: Path, tor_proxy: Optional[str]
     try:
         # §4PB: the article exists — a failed or truncated download is a
         # TRANSIENT fault (PhotoUnavailable), never "no photo of this person"
-        if not str(res).startswith("SUCCESS") or not tmp.is_file():
+        if not str(res).startswith("SUCCESS"):
             raise PhotoUnavailable(f"the photo from {page} could not be downloaded", page, title)
-        head = await asyncio.to_thread(lambda: tmp.open("rb").read(16))
+        from ..utils.host_paths import read_in_sandbox
+        try:
+            head = await asyncio.to_thread(read_in_sandbox, sandbox_dir, tmp, 16)  # §4XC r1b: outer root
+        except (OSError, ValueError):
+            raise PhotoUnavailable(f"the photo from {page} could not be downloaded", page, title)
         if not is_image(head):
             # §4QG: a WHOLE image in a format the node refuses (the lead
             # image of some articles is a GIF) is permanent: "call again
@@ -608,17 +670,30 @@ async def _fetch_fresh(subject: str, sandbox_dir: Path, tor_proxy: Optional[str]
         if not await asyncio.to_thread(photo_is_complete, tmp):
             raise PhotoUnavailable(f"what {page} served is not a complete photo", page, title)
         final = folder / f"{stem}{ext}"
-        os.replace(tmp, final)
-        _meta_path(final).write_text(json.dumps(
-            {"subject": subject, "title": title, "page": page, "url": url}, ensure_ascii=False),
-            encoding="utf-8")
+        # §4XC M1: rename and record write relative to an fd on the folder
+        # opened with O_NOFOLLOW from the sandbox root: `Path.write_text`
+        # followed a link planted at `ref_<key>.jpg.json` (the name is
+        # predictable) and overwrote any host file the agent can write
+        # §4XC r1b: from the OUTER root (`_under_boundary`), not the scope opened by path
+        from ..utils.host_paths import _under_boundary, rename_under, write_text_atomic_under
+        try:
+            _bnd, _tmp_t = _under_boundary(sandbox_dir, tmp)
+            _, _fin_t = _under_boundary(sandbox_dir, final)
+            _, _meta_t = _under_boundary(sandbox_dir, _meta_path(final))
+        except ValueError as _ve:
+            raise PhotoUnavailable(_disk_reason(OSError(_errno_mod.EXDEV, str(_ve))), page, title, kind="disk")
+        rename_under(_bnd, _tmp_t, _fin_t, overwrite=True)
+        write_text_atomic_under(_bnd, _meta_t, json.dumps(
+            {"subject": subject, "title": title, "page": page, "url": url}, ensure_ascii=False))
     except OSError as e:
         pretty_log("Subject Photo", f"{subject} → {_disk_reason(e)}", level="WARNING", icon=Icons.WARN)
         raise PhotoUnavailable(_disk_reason(e), page, title, kind="disk")
     finally:
         try:
-            tmp.unlink()
-        except OSError:
+            from ..utils.host_paths import _under_boundary, unlink_under
+            _bnd2, _tmp_t2 = _under_boundary(sandbox_dir, tmp)
+            unlink_under(_bnd2, _tmp_t2)          # §4XC r1b: never through a swapped parent
+        except (OSError, ValueError):
             pass
     pretty_log("Subject Photo", f"{subject} → {final.name} ({title})", icon=Icons.TOOL_DOWN)
     return final, page
@@ -633,7 +708,8 @@ ASPECT_BAND = (0.25, 4.0)
 def photo_title(photo: Path) -> str:
     """The article title recorded beside a fetched photo ("" if unknown)."""
     try:
-        return str(json.loads(_meta_path(photo).read_text(encoding="utf-8")).get("title") or "")
+        meta = json.loads(_read_photo_file(_meta_path(photo), 64 * 1024).decode("utf-8"))
+        return str(meta.get("title") or "") if isinstance(meta, dict) else ""
     except Exception:  # noqa: BLE001
         return ""
 
@@ -680,8 +756,7 @@ def photo_needs_flatten(path: Path) -> bool:
     """§4QG: the photo cannot go to the node as its own bytes — it has
     transparency (the node turns it black) or 16-bit samples."""
     try:
-        from PIL import Image
-        with Image.open(path) as im:
+        with _open_photo(path) as im:
             return (im.mode in ("RGBA", "LA", "PA", "I", "F") or im.mode.startswith("I;16")
                     or "transparency" in im.info)
     except Exception:  # noqa: BLE001 — unreadable: the raw-bytes path reports it as before
@@ -695,7 +770,7 @@ def combine_side_by_side(paths: List[Path], aspect: Optional[float] = None) -> b
     from PIL import Image, ImageOps
     ims = []
     for p in paths:
-        with Image.open(p) as im:
+        with _open_photo(p) as im:
             im = _on_white(ImageOps.exif_transpose(im))       # §4QG: alpha → white, not black
             w = max(1, round(im.width * COMBINED_HEIGHT / im.height))
             cap = round(COMBINED_HEIGHT * 1.5)
@@ -754,7 +829,7 @@ def combine_keep_first(paths: List[Path]) -> Tuple[bytes, Tuple[float, float, fl
     the JPEG and where the first picture sits in it, as shares of the strip:
     (right edge, top, bottom, gap width); ``crop_first_panel`` cuts it back out."""
     from PIL import Image, ImageOps
-    with Image.open(paths[0]) as im:
+    with _open_photo(paths[0]) as im:
         first = _on_white(ImageOps.exif_transpose(im))
     if not ASPECT_BAND[0] <= first.width / first.height <= ASPECT_BAND[1]:
         raise ValueError("the first picture's shape is outside what the node renders")
@@ -772,7 +847,7 @@ def combine_keep_first(paths: List[Path]) -> Tuple[bytes, Tuple[float, float, fl
     side = max(_OTHER_PANEL_MIN, min(panel0.width, _OTHER_PANEL_MAX))
     ims = [panel0]
     for p in paths[1:]:
-        with Image.open(p) as im:
+        with _open_photo(p) as im:
             im = _on_white(ImageOps.exif_transpose(im))
             ow = max(1, round(im.width * COMBINED_HEIGHT / im.height))
             if ow <= side:
@@ -847,8 +922,8 @@ def crop_first_panel(image_bytes: bytes, box: Tuple[float, float, float, float],
 def pad_photo(path: Path, aspect: Optional[float]) -> bytes:
     """One photo padded to ``aspect`` (a requested render shape); §4QG:
     ``aspect=None`` = its own shape, only flattened onto white."""
-    from PIL import Image, ImageOps
-    with Image.open(path) as im:
+    from PIL import ImageOps
+    with _open_photo(path) as im:
         im = _on_white(ImageOps.exif_transpose(im))
         if aspect:
             im = _pad_to_aspect(im, aspect)

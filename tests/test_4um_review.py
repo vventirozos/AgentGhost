@@ -754,10 +754,19 @@ def test_recovery_writes_the_part_a_kill_left_out(ctx, store, tmp_path):
 
 def test_an_unreadable_folder_is_too_large_never_stuck_taking(store, monkeypatch):
     pid, ws = _built(store)
-    monkeypatch.setattr(MP.os, "walk", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert MP.snapshot_folder(ws) is None
-    MP.watch_project(store, pid, key="req-r3-8")
-    assert MP._PENDING_CHANGES["req-r3-8"][f"{id(store)}:{pid}"]["snap"] == "too_large"
+    # §4XC r2 D: behavioural — a folder the walk cannot list (it was `os.walk` patched to raise; the snapshot
+    # now lists through the pinned fd walk, so the folder is made truly unreadable)
+    locked = ws / "locked"
+    locked.mkdir()
+    (locked / "x.txt").write_text("x")
+    import os
+    os.chmod(locked, 0)
+    try:
+        assert MP.snapshot_folder(ws) is None
+        MP.watch_project(store, pid, key="req-r3-8")
+        assert MP._PENDING_CHANGES["req-r3-8"][f"{id(store)}:{pid}"]["snap"] == "too_large"
+    finally:
+        os.chmod(locked, 0o700)
     MP._TOO_LARGE.clear()
 
 

@@ -83,8 +83,12 @@
       <tr><td><code>--coding-nodes</code> · <code>--visual-nodes</code> · <code>--image-gen-nodes</code></td><td>Code generation, vision, image generation. (The self-play coding practice that once used the coding pool is gone, and so is its switch <code>GHOST_CODING_PRACTICE</code>.)</td></tr>
     </tbody>
   </table></div>
-  <p>LAN / Tailscale nodes work with <code>--mandatory-tor</code> on: the egress
-  guard exempts loopback, RFC1918 and the CGNAT range (100.64.0.0/10).</p>
+  <p>LAN / Tailscale nodes work with <code>--mandatory-tor</code> on: they are reached directly when
+  the node URL's host is a loopback, RFC1918 or tailnet (100.64.0.0/10) address, a bare dotless name
+  (<code>nova</code>) or a name listed in <code>GHOST_LAN_HOSTS</code>. A <em>dotted</em> name such as
+  <code>gpu.lan</code> or <code>box.tailnet-example.ts.net</code> goes through Tor, which cannot reach it;
+  the agent logs one WARNING saying so. Use the node's IP. The rule is
+  <a href="../infrastructure/mandatory_tor.html">one classifier</a> shared by every routing decision (§4XC).</p>
 
   <h2>Screen-then-confirm (the constraint gate, 2026-07-11)</h2>
   <p>The constraint gate is the ideal offload target — it is a

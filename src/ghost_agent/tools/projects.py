@@ -107,6 +107,8 @@ _WALL = "who_may_act"
 # LLM call on the user's turn). The gate itself re-truncates; this just keeps
 # the read cheap.
 _TASK_FILE_MAX_CHARS = 20000
+#: §4XC r2: bytes read per task file (the first _TASK_FILE_MAX_CHARS characters fit in it at any UTF-8 width)
+_TASK_FILE_READ_CAP = 256 * 1024
 
 
 def _files_for_task(store, project_id: str, task_id: str,
@@ -151,18 +153,21 @@ def _files_for_task(store, project_id: str, task_id: str,
     except Exception:  # noqa: BLE001
         _raw = set()
     rels = [r for r in rels if r not in _raw]
-    base = (Path(root) / "projects" / pid).resolve()
+    proj = Path(root) / "projects" / pid
     out: Dict[str, str] = {}
+    from ..utils.host_paths import read_in_sandbox, rel_parts_under
     for rel in rels[:8]:
         try:
-            p = (base / rel).resolve()
-            # Containment: a registered path is model-supplied text.
-            if not str(p).startswith(str(base) + os.sep):
-                continue
-            if not p.is_file():
-                continue
-            out[rel] = p.read_text(encoding="utf-8",
-                                   errors="replace")[:_TASK_FILE_MAX_CHARS]
+            # §4XC r2: a registered path is model-supplied text — judged
+            # LEXICALLY (no `..`, no absolute escape: `rel_parts_under`), then
+            # ONE capped read through the pinned walk from the OUTER root (a
+            # parent swapped for a link, a FIFO or /dev/zero at the name are
+            # refused, never followed or read without end). Never `.resolve()`
+            # then `read_text` by path.
+            target = proj / rel
+            rel_parts_under(proj, target)
+            raw = read_in_sandbox(proj, target, _TASK_FILE_READ_CAP)
+            out[rel] = raw.decode("utf-8", errors="replace")[:_TASK_FILE_MAX_CHARS]
         except Exception:
             continue
     return out
@@ -5427,8 +5432,8 @@ async def tool_manage_projects(
                     # we skip the judgment gate — the evidence gate above
                     # still applies, and auditing someone else's artifact is
                     # exactly the bug.
-                    _task_files = _files_for_task(store, project_id, tid,
-                                                  _audit_rels)
+                    _task_files = await asyncio.to_thread(      # §4XC r2: file reads off the event loop
+                        _files_for_task, store, project_id, tid, _audit_rels)
                     # Audit THIS task's own files. Cache by the file set so a
                     # bulk close with identical file sets still costs one
                     # audit, but a sibling with DIFFERENT files is judged on
@@ -6598,7 +6603,8 @@ async def tool_manage_projects(
                                f"fork: {'; '.join(_skipped[:5])}"
                                f"{'…' if len(_skipped) > 5 else ''}",
                                level="WARNING", icon=Icons.WARN)
-                copied = sum(1 for p in dst_ws.rglob("*") if p.is_file())
+                from ..utils.host_paths import walk_in_sandbox as _wis   # §4XC r2 D: counted pinned
+                copied = sum(len(_fs) for _d, _ds, _fs in _wis(store.sandbox_root or dst_ws, dst_ws))
                 # copytree copies MODE BITS — a fork of a chmod'd-read-only
                 # released workspace would itself be unwritable. Restore.
                 try:
@@ -6890,7 +6896,8 @@ async def tool_manage_projects(
                                f"clone: {'; '.join(_skipped[:5])}"
                                f"{'…' if len(_skipped) > 5 else ''}",
                                level="WARNING", icon=Icons.WARN)
-                copied = sum(1 for p in dst_ws.rglob("*") if p.is_file())
+                from ..utils.host_paths import walk_in_sandbox as _wis   # §4XC r2 D: counted pinned
+                copied = sum(len(_fs) for _d, _ds, _fs in _wis(store.sandbox_root or dst_ws, dst_ws))
                 # copytree copies mode bits — a RELEASED source is a-w.
                 try:
                     store.set_workspace_readonly(new_pid, False)

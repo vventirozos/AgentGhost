@@ -29,9 +29,12 @@ from ghost_agent.sandbox import docker as docker_mod
 from ghost_agent.sandbox import tor_egress as T
 from ghost_agent.sandbox.docker import DockerSandbox
 
-from tests.test_sandbox_tor_egress import _stub, _drive, _cmds
+from tests.test_sandbox_tor_egress import _cmds, _drive, _no_tor_policy, _stub
 
-CHAIN_CREATE = "iptables -t nat -N"
+#: §4XC: the rules are loaded by the network sidecar's entrypoint; what the
+#: agent does per generation is CHECK them and verify the exit — the verification
+#: request is the one exec that only the enforcement makes.
+CHAIN_CREATE = T.CHECK_URL
 
 
 def _stopped(tmp_path, **kw):
@@ -88,8 +91,8 @@ def test_the_flag_is_what_stops_a_re_apply_not_the_readiness_ttl(tmp_path):
     but the second call returned at `_ready_is_fresh()` before reaching the
     enforcement at all, so removing the generation flag left that pin green
     (mutation W3, 2026-09-10). Reset the stamp between the drives and the
-    flag is the only thing left holding the line: without it the rules are
-    re-applied on every command, through a privileged exec.
+    flag is the only thing left holding the line: without it the whole check
+    (rules, bootstrap, a request to the check endpoint) runs on every command.
     """
     sb = _stub(tmp_path)
     first, _ = _drive(sb)
@@ -103,11 +106,23 @@ def test_the_flag_is_what_stops_a_re_apply_not_the_readiness_ttl(tmp_path):
 def test_without_a_tor_policy_a_resume_enforces_nothing(tmp_path):
     """The discriminating negative: the enforcement is policy-gated, so the
     assertions above are not passing on an unconditional call."""
-    sb = _stopped(tmp_path)
-    sb.tor_proxy = None
+    sb = _no_tor_policy(_stopped(tmp_path))
     seen, _ = _drive(sb)
     assert sb.container.start.called
-    assert not any("iptables" in c for c in _cmds(seen))
+    assert not any(T.CHECK_URL in c or "iptables" in c for c in _cmds(seen))
+
+
+def test_a_resume_outside_a_usable_sidecar_is_refused_so_the_caller_recreates(tmp_path):
+    """§4XC: a stopped sandbox can only start inside the running sidecar it was
+    created in. With no sidecar image (none can be made) the resume declines —
+    starting it would put it in a dead namespace — and nothing is enforced."""
+    sb = _stopped(tmp_path)
+    sb.sidecar = None
+    sb.client.images.get.side_effect = RuntimeError("no such image")
+    with patch("ghost_agent.sandbox.docker.pretty_log"), \
+         patch("ghost_agent.sandbox.docker.time.sleep", lambda *_a: None):
+        assert sb._try_resume_stopped() is False
+    assert not sb.container.start.called
 
 
 def test_a_resume_that_never_becomes_ready_enforces_nothing(tmp_path):
@@ -124,11 +139,11 @@ def test_a_resume_that_never_becomes_ready_enforces_nothing(tmp_path):
 
 # --- the class, not the site ----------------------------------------------
 
-_START_METHODS = {"start", "unpause"}
+_START_METHODS = {"start", "unpause", "restart"}
 #: Local names docker.py binds a container handle to. A rename drops the
 #: enumeration's count and reds the assertion below rather than silently
 #: shrinking what it checks.
-_CONTAINER_NAMES = {"c", "container", "old"}
+_CONTAINER_NAMES = {"c", "container", "old", "sc"}
 
 
 def _starts_a_container(fn) -> bool:
@@ -147,24 +162,64 @@ def _starts_a_container(fn) -> bool:
     return False
 
 
-def test_every_path_that_starts_a_container_enforces_the_egress():
-    """The defect, as a rule: creation enforced and resume did not. Any new
-    path that starts or creates the sandbox container must call
-    `_enforce_egress_once` in the same function."""
-    tree = ast.parse(inspect.getsource(docker_mod))
-    starters = []
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+def _start_rule_violations(tree):
+    """(starters, violations) over docker.py. A function that starts or creates
+    a container must, in the same function, EITHER enforce the egress
+    (`_enforce_egress_once`) OR — when it starts the network SIDECAR — wait for
+    the sidecar's own rules (`_wait_sidecar_rules`) OR — when it restarts the
+    sandbox into a sidecar's new namespace — reset the generation flag
+    (`_tor_attempted = False`) and be called only from `_ensure_running_impl`,
+    whose tail enforces. ONE implementation, shared with the fires check."""
+    fns = [fn for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    callers = {}
+    for fn in fns:
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Call):
+                callers.setdefault(getattr(n.func, "attr", ""), set()).add(fn.name)
+    starters, bad = [], []
+    for fn in fns:
         if not _starts_a_container(fn):
             continue
         starters.append(fn.name)
-        calls = {getattr(n.func, "attr", "") for n in ast.walk(fn)
-                 if isinstance(n, ast.Call)}
-        assert "_enforce_egress_once" in calls, (
-            f"{fn.name} starts a container without enforcing the egress")
-    assert set(starters) == {"_try_resume_stopped", "_ensure_running_impl"}, (
-        f"the start-path enumeration no longer sees both paths: {starters}")
+        calls = {getattr(n.func, "attr", "") for n in ast.walk(fn) if isinstance(n, ast.Call)}
+        resets = any(isinstance(n, ast.Assign) and any(ast.unparse(t) == "self._tor_attempted" for t in n.targets)
+                     and isinstance(n.value, ast.Constant) and n.value.value is False for n in ast.walk(fn))
+        if "_enforce_egress_once" in calls or "_wait_sidecar_rules" in calls:
+            continue
+        if resets and callers.get(fn.name) == {"_ensure_running_impl"}:
+            continue
+        bad.append(fn.name)
+    return starters, bad
+
+
+def test_every_path_that_starts_a_container_enforces_the_egress():
+    """The defect, as a rule: creation enforced and resume did not. Any new
+    path that starts or creates a container must keep the egress closed in
+    the same function (see `_start_rule_violations`)."""
+    starters, bad = _start_rule_violations(ast.parse(inspect.getsource(docker_mod)))
+    assert bad == [], f"started a container without enforcing the egress: {bad}"
+    assert set(starters) == {"_try_resume_stopped", "_ensure_running_impl", "_ensure_sidecar",
+                             "_rejoin_sidecar"}, (
+        f"the start-path enumeration no longer sees every path: {starters}")
+
+
+def test_the_start_rule_fires():
+    base = ("class D:\n"
+            "    def _ensure_running_impl(self):\n"
+            "        self.bounce()\n"
+            "    def bounce(self):\n"
+            "        c = self.container\n"
+            "        self._tor_attempted = False\n"
+            "        c.restart()\n")
+    assert _start_rule_violations(ast.parse(base))[1] == []
+    # without the reset
+    assert _start_rule_violations(ast.parse(base.replace("self._tor_attempted = False", "pass")))[1] == ["bounce"]
+    # called from somewhere that does not enforce
+    other = base + "    def elsewhere(self):\n        self.bounce()\n"
+    assert _start_rule_violations(ast.parse(other))[1] == ["bounce"]
+    # a sidecar starter that does not wait for its rules
+    sc = ("class D:\n    def make(self):\n        self.client.containers.run(image='x')\n")
+    assert _start_rule_violations(ast.parse(sc))[1] == ["make"]
 
 
 def test_the_enforcement_entry_point_is_the_only_caller_of_the_worker():

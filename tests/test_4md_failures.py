@@ -19,17 +19,32 @@ from ghost_agent.sandbox.docker import (_container_died_since as _D_died,
 
 # ── C1: a container restarted in place gets Tor-only egress again ──
 
-def _sandbox(tmp_path, started="T1"):
+T1 = "2026-12-09T10:00:05Z"
+T2 = "2026-12-09T10:10:00Z"
+
+
+def _sandbox(tmp_path, started=T1):
+    """A sandbox in the network sidecar's namespace (§4XC); the sidecar started
+    before it and stays up, so only the SANDBOX's StartedAt moves."""
     from ghost_agent.sandbox.docker import DockerSandbox
     cur = {"started": started}
+
+    class S:
+        id = "sc1"
+        status = "running"
+        attrs = {"State": {"StartedAt": "2026-12-09T10:00:00Z", "Status": "running"},
+                 "NetworkSettings": {"Networks": {"bridge": {}}}}
+
+        def reload(self):
+            pass
 
     class C:
         id = "abc"
         status = "running"
 
         def __init__(self):
-            self.attrs = {"State": {"StartedAt": started}, "HostConfig": {"NetworkMode": "bridge"},
-                          "NetworkSettings": {"Networks": {"b": {}}}}
+            self.attrs = {"State": {"StartedAt": started}, "HostConfig": {"NetworkMode": "container:sc1"},
+                          "NetworkSettings": {"Networks": {}}}
 
         def reload(self):
             self.attrs["State"]["StartedAt"] = cur["started"]
@@ -38,6 +53,8 @@ def _sandbox(tmp_path, started="T1"):
             return (0, b"OK")
     d = DockerSandbox.__new__(DockerSandbox)
     d.container = C()
+    d._sidecar = S()
+    d.network_override = "bridge"
     d._lock = threading.RLock()
     d.host_workspace = tmp_path
     d.tor_proxy = "socks5://x"
@@ -63,7 +80,7 @@ def test_egress_is_reapplied_when_the_container_restarts_in_place(tmp_path):
     d._last_ready_ok = 0.0
     d._ensure_running_impl()
     assert calls == ["ENFORCE"]                  # same generation: idempotent no-op
-    cur["started"] = "T2"                        # `docker restart`: same id, new StartedAt
+    cur["started"] = T2                        # `docker restart`: same id, new StartedAt
     d._last_ready_ok = 0.0
     d._ensure_running_impl()
     assert calls == ["ENFORCE", "ENFORCE"]
@@ -411,7 +428,7 @@ def test_a_restart_inside_the_readiness_ttl_is_still_caught(tmp_path):
     d._ensure_running_impl()
     assert calls == ["ENFORCE"]
     d.mark_ready()                                # a command just succeeded: TTL fresh
-    cur["started"] = "T2"
+    cur["started"] = T2
     d._ensure_running_impl()
     assert calls == ["ENFORCE", "ENFORCE"]
 

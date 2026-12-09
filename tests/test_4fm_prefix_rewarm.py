@@ -193,7 +193,7 @@ async def test_loop_skips_busy_and_idle_ticks_and_rewarms_when_the_slot_churned(
 
 async def test_metrics_reader_parses_the_servers_prometheus_text(agent_with_llm, monkeypatch):
     agent, llm = agent_with_llm
-    import urllib.request
+    from ghost_agent.utils import egress_guard   # §4XC: the fetch goes through direct_urlopen (no proxies)
     seen = {}
 
     class R:
@@ -205,7 +205,7 @@ async def test_metrics_reader_parses_the_servers_prometheus_text(agent_with_llm,
     def fake_urlopen(url, timeout=0):
         seen["url"] = url
         return R(b"# HELP x\nllamacpp:prompt_tokens_total 538870\nllamacpp:requests_processing 1\n")
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(egress_guard, "direct_urlopen", fake_urlopen)
     assert await agent._main_slot_metrics() == (1, 538870)
     assert seen["url"] == "http://127.0.0.1:8088/metrics"
     llm.upstream_url = "http://127.0.0.1:8088/v1/chat/completions"
@@ -214,7 +214,7 @@ async def test_metrics_reader_parses_the_servers_prometheus_text(agent_with_llm,
 
     def broken(url, timeout=0):
         raise OSError("down")
-    monkeypatch.setattr(urllib.request, "urlopen", broken)
+    monkeypatch.setattr(egress_guard, "direct_urlopen", broken)
     assert await agent._main_slot_metrics() == (None, None)
 
 

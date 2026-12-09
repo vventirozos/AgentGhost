@@ -153,7 +153,10 @@
     egress guard's LAN-suffix list — a <code>.home</code>/<code>.arpa</code>
     target was called "direct" here but BLOCKED at the socket under
     <code>--mandatory-tor</code>, silently dropping the push. Now both share the
-    guard's constants; (c) the fire-and-forget <code>send_soon</code> task is
+    guard's constants (since §4XC: the guard's one classifier,
+    <code>egress_guard.host_is_local</code> — number-only and 6to4/Teredo/NAT64
+    hosts, which this helper used to call "direct", go through Tor, and every
+    dotted name is public); (c) the fire-and-forget <code>send_soon</code> task is
     retained (asyncio holds only a weak ref → possible GC-drop mid-push).</li>
   </ul>
 

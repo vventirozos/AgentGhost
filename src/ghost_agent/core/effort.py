@@ -173,7 +173,8 @@ def _render(base_url: str, timeout: float, kwargs=None, system: str = "S") -> st
     req = urllib.request.Request(str(base_url).rstrip("/") + "/apply-template",
                                  data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    from ..utils.egress_guard import direct_urlopen   # §4XC: never a system/env proxy
+    with direct_urlopen(req, timeout=timeout) as r:
         prompt = json.loads(r.read().decode("utf-8", "replace")).get("prompt")
     return prompt if isinstance(prompt, str) else ""
 

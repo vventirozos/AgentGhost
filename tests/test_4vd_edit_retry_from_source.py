@@ -44,7 +44,7 @@ def test_the_result_names_the_source_and_that_name_resolves(tmp_path):
 
 
 def test_a_project_scoped_edit_of_a_root_picture_names_it_from_the_root(tmp_path):
-    proj = tmp_path / "projects" / "p1"
+    proj = tmp_path / "projects" / "abcdef012345"   # a real project id: 12 hex (§4XC r1 one scope rule)
     proj.mkdir(parents=True)
     (tmp_path / "gen_root1234.png").write_bytes(_png(768, 512))
     out = _run(proj, ["gen_root1234.png"])
@@ -62,7 +62,7 @@ def test_the_schema_says_a_retry_edits_the_source(mock_context):
 
 
 def test_a_project_scoped_edit_of_a_root_subfolder_picture_names_its_path(tmp_path):
-    proj = tmp_path / "projects" / "p1"
+    proj = tmp_path / "projects" / "abcdef012345"   # a real project id: 12 hex (§4XC r1 one scope rule)
     proj.mkdir(parents=True)
     (tmp_path / "uploads").mkdir()
     (tmp_path / "uploads" / "me.png").write_bytes(_png(768, 512))

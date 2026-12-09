@@ -150,7 +150,9 @@ def _gather_project_files(store, project_id: str, *, budget_chars: int = 400_000
                 if not is_named and len(out) - len(first) >= max_files:
                     continue
                 try:
-                    content = read_text_nofollow(fn, dir_fd=_dfd, errors="replace")
+                    # §4XC leftovers: never more than this file's share (UTF-8 ≤ 4 bytes/char, +1 to see the cut)
+                    content = read_text_nofollow(fn, dir_fd=_dfd, errors="replace",
+                                                 max_bytes=4 * int(per_file_chars) + 4)
                 except (OSError, ValueError):
                     continue
                 if len(content) > per_file_chars:
@@ -221,7 +223,8 @@ def _gather_research_briefs(store, project_id: str, *, max_briefs: int = 4,
                     continue
                 rel = (Path(dirpath) / fn).relative_to(base).as_posix()
                 try:
-                    content = read_text_nofollow(fn, dir_fd=_dfd, errors="replace")
+                    content = read_text_nofollow(fn, dir_fd=_dfd, errors="replace",
+                                                 max_bytes=4 * int(per_brief_chars) + 4)   # §4XC leftovers
                 except (OSError, ValueError):
                     continue
                 excerpt = content[:per_brief_chars].rstrip()
@@ -803,7 +806,13 @@ async def _recheck_held(context, store, plan, project_id, nxt, held_summary):
                 p.resolve().relative_to(ws)   # r1: confined to the workspace
             except ValueError:
                 return None
-            if not p.is_file() or p.is_symlink() or p.stat().st_size == 0:
+            from ..utils.host_paths import stat_agent_path   # §4XC E: pinned lstat
+            import stat as _stat
+            try:
+                _st = stat_agent_path(p, ws)
+            except (OSError, ValueError):
+                return None
+            if not _stat.S_ISREG(_st.st_mode) or _st.st_size == 0:
                 return None
         from .task_deliverable import deliverable_problem, declared_deliverable
         if deliverable_problem(str(ws), nxt.description):

@@ -1308,8 +1308,12 @@ def _host_text(root, key: str) -> Optional[str]:
             return None
         # r4 (review): the workspace is the model's — a FIFO planted at the path would block the open forever, a
         # link would lead out of it: open the final name O_NOFOLLOW|O_NONBLOCK, read only a REGULAR file
-        # (execute.read_status_file's rule)
-        fd = os.open(str(f), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        # (execute.read_status_file's rule). §4XC r2 (host read only): opened relative to the pinned parent,
+        # walked from `root` with O_NOFOLLOW at every folder — the parents were followed
+        from ..utils.host_paths import pinned_parent
+        with pinned_parent(root.resolve(), f) as (_dfd, _nm):
+            fd = os.open(_nm, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                         dir_fd=_dfd)
     except Exception:  # noqa: BLE001
         return None
     try:

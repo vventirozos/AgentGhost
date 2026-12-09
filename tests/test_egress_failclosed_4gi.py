@@ -10,7 +10,12 @@ ERROR, set ``_egress_state = "unavailable"`` and left the container serving
 it is attached to, the state becomes "blocked", and
 ``egress_is_enforced_or_blocked()`` is the one predicate a tool can consult.
 
-Harness: the same exec stub as tests/test_sandbox_tor_egress.py. Every pin
+§4XC (2026-12-09): the namespace now belongs to a network SIDECAR, so the
+container cut off is the sidecar; the branches are "the sidecar is missing or
+the sandbox is not in it", "its rules are not the ones its entrypoint loads",
+a corroborated leak, and an exception before the rules were confirmed.
+
+Harness: the sandbox + sidecar fakes of tests/test_sandbox_tor_egress.py. Every pin
 names the pre-fix world: no disconnect call, state "unavailable", predicate
 False.
 """
@@ -30,26 +35,40 @@ def _disconnects(sb):
     return sb.client.networks.get.return_value.disconnect.call_args_list
 
 
-def test_missing_iptables_disconnects_the_container_and_reads_as_blocked(tmp_path):
+def test_unloaded_rules_disconnect_the_sidecar_from_every_network_and_read_as_blocked(tmp_path):
+    """§4XC: the namespace belongs to the SIDECAR, so the cut-off is the
+    sidecar's — every docker network it is attached to, forced."""
     sb = _stub(tmp_path)
-    sb.container.attrs = {"HostConfig": {"NetworkMode": "bridge"},
-                          "NetworkSettings": {"Networks": {"ghostnet": {}, "bridge": {}}}}
-    seen, plog = _drive(sb, {"command -v iptables && command -v tor": (1, b"")})
+    sb.sidecar.attrs["NetworkSettings"] = {"Networks": {"ghostnet": {}, "bridge": {}}}
+    seen, plog = _drive(sb, {"iptables-nft-save": (0, b"")})
     assert sb._egress_state == "blocked"
     assert sb.egress_is_enforced_or_blocked() is True
     nets = [c.args[0] for c in sb.client.networks.get.call_args_list]
     assert sorted(nets) == ["bridge", "ghostnet"]
     assert len(_disconnects(sb)) == 2
-    assert all(c.kwargs.get("force") is True for c in _disconnects(sb))
+    assert all(c.args[0] is sb.sidecar and c.kwargs.get("force") is True for c in _disconnects(sb))
     assert any("DISCONNECTED" in str(c.args[1]) for c in plog.call_args_list)
 
 
-def test_a_refused_privileged_exec_disconnects_the_container(tmp_path):
+def test_a_rules_read_that_fails_disconnects_the_sidecar(tmp_path):
     sb = _stub(tmp_path)
-    seen, plog = _drive(sb, {"iptables -t nat -N": (2, b"iptables: Permission denied (you must be root).")})
+    seen, plog = _drive(sb, {"iptables-nft-save": (126, b"exec failed")})
     assert sb._egress_state == "blocked"
     assert sb.egress_is_enforced_or_blocked() is True
     assert _disconnects(sb)
+
+
+def test_a_missing_sidecar_reads_as_blocked_without_a_network(tmp_path, monkeypatch):
+    """The sidecar is gone: the sandbox's namespace went with it (loopback
+    only) and it reports no networks of its own — blocked by construction,
+    flagged cut off so the recreate retries."""
+    sb = _stub(tmp_path)
+    sb.sidecar = None
+    monkeypatch.setattr(docker_mod, "pretty_log", MagicMock())
+    sb._enforce_tor_egress()
+    assert sb._egress_state == "blocked" and sb._cut_off is True
+    assert sb.egress_is_enforced_or_blocked() is True
+    assert not _disconnects(sb)
 
 
 def test_an_exception_before_the_rules_land_disconnects_the_container(tmp_path):
@@ -57,7 +76,7 @@ def test_an_exception_before_the_rules_land_disconnects_the_container(tmp_path):
 
     def _boom(cmd):
         raise RuntimeError("daemon wedged")
-    seen, plog = _drive(sb, {"command -v iptables && command -v tor": _boom})
+    seen, plog = _drive(sb, {"iptables-nft-save": _boom})
     assert sb._egress_state == "blocked"
     assert _disconnects(sb)
     assert any("raised before the rules landed" in str(c.args[1]) for c in plog.call_args_list)
@@ -79,7 +98,7 @@ def test_an_exception_after_the_rules_landed_keeps_the_rules_and_does_not_discon
 def test_a_disconnect_that_itself_fails_stays_unavailable_and_screams(tmp_path):
     sb = _stub(tmp_path)
     sb.client.networks.get.return_value.disconnect.side_effect = RuntimeError("API down")
-    seen, plog = _drive(sb, {"command -v iptables && command -v tor": (1, b"")})
+    seen, plog = _drive(sb, {"iptables-nft-save": (0, b"")})
     assert sb._egress_state == "unavailable"
     assert sb.egress_is_enforced_or_blocked() is False
     assert any(c.kwargs.get("level") == "CRITICAL" for c in plog.call_args_list)
@@ -176,27 +195,40 @@ def test_the_setter_enumeration_fires_on_a_bypass():
 
 
 def test_every_egress_state_write_is_enforced_blocked_or_the_two_named_exceptions():
-    """`"unavailable"` may be written in exactly two places: the host-mode
-    branch of `_enforce_tor_egress` (cannot be closed) and the failure tail
-    of `_block_egress_hard` (the disconnect itself failed). Every other
+    """`"unavailable"` may be written in exactly three places: the host-mode
+    branch of `_enforce_tor_egress` (cannot be closed), the failure tail
+    of `_block_egress_hard` (the disconnect itself failed), and its
+    holder-unknown head (§4XC r2: cannot tell what to disconnect). Every other
     write is "enforced" or "blocked". A new branch that writes
     "unavailable" anywhere else reddens this."""
     tree = ast.parse(Path(docker_mod.__file__).read_text())
     writes = _egress_state_assignments(tree)
     assert writes, "no _egress_state writes found — the enumeration lost its subject"
     unavailable = sorted((fn, ln) for fn, val, ln in writes if val == "unavailable")
-    assert [fn for fn, _ in unavailable] == ["_block_egress_hard", "_enforce_tor_egress"], unavailable
+    # §4XC review r2: the third named exception — `_block_egress_hard` cannot tell which
+    # container holds the sandbox's network (its mode unreadable, or a daemon error on the
+    # owner lookup), so nothing can be claimed cut off
+    assert [fn for fn, _ in unavailable] == ["_block_egress_hard", "_block_egress_hard",
+                                             "_enforce_tor_egress"], unavailable
     others = [(fn, val) for fn, val, _ in writes if val != "unavailable"]
     # R3 round 2: `_recreate_if_cut_off` resets the state to "" (a NEW
     # generation is about to be provisioned and enforced) — the one allowed
     # reset, in the one function that drops the container.
     # §4MD C1: `_enforce_egress_once` resets it too, when the container was
     # RESTARTED IN PLACE (a new generation) — and enforces in the same call.
-    _resets = ("_recreate_if_cut_off", "_enforce_egress_once")
+    # §4XC: `_rejoin_sidecar` resets it too — the sandbox is restarted into (or
+    # recreated inside) the sidecar's current namespace, a new generation.
+    # §4XC review r3: `_gate_adopted_sandbox` too — an unconfined adopted container is
+    # removed unstarted; the one created in its place is a new generation.
+    _resets = ("_recreate_if_cut_off", "_enforce_egress_once", "_rejoin_sidecar", "_gate_adopted_sandbox")
     assert others and all(val in ("enforced", "blocked")
                           or (val == "" and fn in _resets)
                           for fn, val in others), others
-    assert sorted(fn for fn, val in others if val == "") == sorted(_resets)
+    # §4XC review r2/r3: `_rejoin_sidecar` resets three times — its normal tail, the branch
+    # where the sandbox's mode could not be read, and an UNKNOWN sidecar probe (nothing is
+    # removed in either; enforcement re-runs)
+    assert sorted(fn for fn, val in others if val == "") == sorted(
+        _resets + ("_rejoin_sidecar", "_rejoin_sidecar"))
     # ⚠ EVERY BRANCH THAT LEARNS EGRESS IS NOT TOR MUST CUT THE CONTAINER
     # OFF — counted, because a count is what catches a new branch that only
     # LABELS the state. §4GK round 4 added the fourth: a verification that
@@ -208,7 +240,10 @@ def test_every_egress_state_write_is_enforced_blocked_or_the_two_named_exception
                    and n.name == "_enforce_tor_egress")
     calls = [n for n in ast.walk(enforce) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Attribute) and n.func.attr == "_block_egress_hard"]
-    assert len(calls) == 4, len(calls)
+    # §4XC: six — not in a sidecar, sidecar missing/not joined, the sandbox's own
+    # privileges could step around the rules (review r1), rules not the
+    # entrypoint's, a corroborated leak, an exception before the rules landed
+    assert len(calls) == 6, len(calls)
     # (Whether the LEAK branch in particular blocks is pinned by execution in
     # tests/test_sandbox_tor_egress.py, which drives the branch and asserts
     # the container was really disconnected — a stronger instrument than any
@@ -218,7 +253,7 @@ def test_every_egress_state_write_is_enforced_blocked_or_the_two_named_exception
 
 def test_the_enumeration_fires_on_a_stray_unavailable_write():
     src = Path(docker_mod.__file__).read_text()
-    needle = '            self._set_egress_state("blocked")\n            if self._exec_run(_te.tor_running_as_expected_cmd())[0] != 0:'
+    needle = '            self._set_egress_state("blocked")\n            pretty_log("Sandbox Egress", "Tor-only rules in place'
     assert src.count(needle) == 1
     broken = src.replace(needle, needle.replace('"blocked"', '"unavailable"'))
     writes = _egress_state_assignments(ast.parse(broken))

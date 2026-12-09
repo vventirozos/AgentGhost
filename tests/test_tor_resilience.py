@@ -203,7 +203,8 @@ async def test_tool_download_file_retry(tmp_path):
         sandbox_mock = MagicMock()
         # §4PE: the body is staged in a real temp file beside the target and moved over it
         with patch("src.ghost_agent.tools.file_system._get_safe_path", return_value=tmp_path / "file.txt"):
-            result = await tool_download_file("http://example.com/file.txt", sandbox_mock, "socks5://127.0.0.1:9050", "file.txt")
+            # §4XC r1: the save walks from a REAL sandbox root (a MagicMock root is refused, nothing saved)
+            result = await tool_download_file("http://example.com/file.txt", tmp_path, "socks5://127.0.0.1:9050", "file.txt")
         
         assert "SUCCESS" in result and (tmp_path / "file.txt").read_bytes() == b"data chunk"
         # §4FS review (2026-09-09): a REFUSAL (the 503) no longer rotates the

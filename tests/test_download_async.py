@@ -50,7 +50,8 @@ async def test_tool_download_file_writes_asynchronously():
             return await real_to_thread(fn, *a, **k)
         with patch("ghost_agent.tools.file_system.asyncio.to_thread", side_effect=_spy):
             with patch("ghost_agent.tools.file_system._get_safe_path", return_value=target):
-                out = await tool_download_file(mock_url, mock_sandbox, None, "file.txt")
+                # §4XC r1: the save walks from the sandbox root, so the target lies inside it
+                out = await tool_download_file(mock_url, tmpdir, None, "file.txt")
         assert "SUCCESS" in out and target.read_bytes() == b"chunk1chunk2"
         writes = [c for c in calls if getattr(c[0], "__name__", "") == "write"]
         assert len(writes) == 1 and writes[0][1][0] == bytearray(b"chunk1chunk2")

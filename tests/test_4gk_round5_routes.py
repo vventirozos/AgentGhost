@@ -281,16 +281,18 @@ async def test_the_restore_still_refuses_to_write_through_a_symlink(tmp_path):
     dst = tmp_path / "restored"
     dst.mkdir()
 
-    real_iterdir, planted = Path.iterdir, []
+    # §4XC r2 D: the wipe lists the sandbox through `host_paths.listdir_in_sandbox` (it was `Path.iterdir`):
+    # the link is planted at that listing, where the wipe cannot remove it
+    from ghost_agent.utils import host_paths as _HP
+    real_listdir, planted = _HP.listdir_in_sandbox, []
 
-    def plant_the_link(self):
-        # planted where the wipe cannot remove it: after the wipe listed
-        items = list(real_iterdir(self))
-        if not planted and self.name == "restored":
+    def plant_the_link(sandbox_dir, path=None):
+        items = real_listdir(sandbox_dir, path)
+        if not planted and Path(str(path if path is not None else sandbox_dir)).name == "restored":
             planted.append((dst / "payload.txt").symlink_to(outside))
-        return iter(items)
+        return items
 
-    with patch.object(Path, "iterdir", plant_the_link):
+    with patch.object(_HP, "listdir_in_sandbox", plant_the_link):
         result = await _load(dst, zip_bytes)
     assert result["status"] == "success"
     assert planted and (dst / "payload.txt").is_symlink(), (

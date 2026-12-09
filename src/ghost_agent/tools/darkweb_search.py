@@ -724,10 +724,8 @@ def _normalize_tor_proxy(tor_proxy: Optional[str]) -> str:
     mandatory for ``.onion``, which has no clearnet DNS. Falls back to the
     ``TOR_PROXY`` env var, then the conventional local Tor port, mirroring
     `helper_fetch_url_content`."""
-    proxy = tor_proxy or os.getenv("TOR_PROXY", "socks5://127.0.0.1:9050")
-    if proxy and proxy.startswith("socks5://"):
-        proxy = proxy.replace("socks5://", "socks5h://")
-    return proxy
+    from ..utils.egress_guard import socks5h
+    return socks5h(tor_proxy or os.getenv("TOR_PROXY", "socks5://127.0.0.1:9050"))
 
 
 def _extract_onion(s: str, engine_hosts: Optional[set] = None) -> Optional[str]:
@@ -1440,8 +1438,9 @@ async def _fetch_raw_html(url: str, proxy: Optional[str], timeout: float,
         import httpx
 
         _tmo = httpx.Timeout(timeout, connect=min(timeout, first_byte)) if first_byte else timeout
-        async with httpx.AsyncClient(proxy=proxy, timeout=_tmo,
-                                     follow_redirects=True) as c:
+        from ..utils.egress_guard import async_client
+        async with async_client(proxy=proxy, timeout=_tmo,
+                                follow_redirects=True) as c:
             async with c.stream("GET", url, headers=headers) as r:
                 buf = bytearray()
                 async for chunk in r.aiter_bytes():

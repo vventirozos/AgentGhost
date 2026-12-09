@@ -7,7 +7,6 @@ import functools
 import json
 import re
 import secrets
-import shutil
 import stat as _stat
 import sys
 import threading
@@ -2466,7 +2465,13 @@ def _archived_mtime(zip_info) -> float | None:
         return None
 
 
-def _restore_file_member(path: Path, data: bytes, zip_info) -> None:
+def _restore_base(path: Path, root) -> Path:
+    """§4XC r2: the folder a restore helper walks from — the sandbox root the
+    route passes, or (a direct caller with no root) the entry's own parent."""
+    return Path(root) if root is not None else Path(path).parent
+
+
+def _restore_file_member(path: Path, data: bytes, zip_info, root=None) -> None:
     """Write one archived file back with its own mode and mtime.
 
     `O_NOFOLLOW` is the enforcement behind the caller's symlink refusal, not
@@ -2474,9 +2479,16 @@ def _restore_file_member(path: Path, data: bytes, zip_info) -> None:
     that is already a link, and this open refuses one planted in the window
     between that check and the write.
     """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
+    # §4XC r2 D: O_NONBLOCK — a FIFO planted at the name fails (ENXIO) instead of
+    # holding the open until a reader appears; a non-regular target is refused
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    from ..utils.host_paths import pinned_parent, _block_if_regular
+    with pinned_parent(_restore_base(path, root), path) as (dfd, name):   # §4XC r2: parents never followed
+        fd = os.open(name, flags, 0o600, dir_fd=dfd)
     try:
+        if not _stat.S_ISREG(_block_if_regular(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
         view = memoryview(data)
         while view:
             view = view[os.write(fd, view):]
@@ -2490,7 +2502,7 @@ def _restore_file_member(path: Path, data: bytes, zip_info) -> None:
         os.close(fd)
 
 
-def _restore_dir_metadata(path: Path, zip_info) -> None:
+def _restore_dir_metadata(path: Path, zip_info, root=None) -> None:
     """Apply an archived DIRECTORY's mode and mtime — after its contents.
 
     Deferred on purpose: a directory archived 0o500 (or 0o555) applied at
@@ -2499,11 +2511,15 @@ def _restore_dir_metadata(path: Path, zip_info) -> None:
     whole archive first and stamping the directories afterwards also gets
     the mtimes right, since writing a member into a directory bumps it.
     """
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    from ..utils.host_paths import pinned_parent
     try:
-        fd = os.open(path, flags)
-    except OSError:
+        with pinned_parent(_restore_base(path, root), path) as (dfd, name):   # §4XC r2
+            fd = os.open(name, flags, dir_fd=dfd)
+    except (OSError, ValueError):
         return                       # gone, or swapped for a link: not ours
+    from ..utils.host_paths import _block_if_regular
+    _block_if_regular(fd)            # §4SD contract (a directory fd: nothing to switch)
     try:
         mode = _archived_mode(zip_info)
         if mode is not None:
@@ -2561,7 +2577,37 @@ def _member_reason(exc: OSError) -> str:
     return f"{name}: {exc.strerror or type(exc).__name__}"
 
 
-def _add_owner_access(path: Path) -> bool:
+def _owner_access_at(pfd: int, name: str) -> bool:
+    """Owner rwx on the directory ``name`` of the directory ``pfd`` — opened
+    O_NOFOLLOW relative to it, or (unreadable) chmod'ed through ``pfd`` by
+    name with follow_symlinks=False after an lstat that refuses a link."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=pfd)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM):
+            return False
+        try:
+            st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+            if not _stat.S_ISDIR(st.st_mode):
+                return False             # a link or a file: not ours to chmod
+            os.chmod(name, _stat.S_IMODE(st.st_mode) | 0o700, dir_fd=pfd, follow_symlinks=False)
+            return True
+        except OSError:
+            return False
+    try:
+        from ..utils.host_paths import _block_if_regular
+        mode = _stat.S_IMODE(_block_if_regular(fd).st_mode)   # §4SD contract (a directory: nothing to switch)
+        if mode & 0o700 != 0o700:
+            os.fchmod(fd, mode | 0o700)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _add_owner_access(path: Path, root=None) -> bool:
     """Give the OWNER rwx on one directory. True if it now has it.
 
     Never follows a link (a symlinked component is not ours to chmod) and
@@ -2583,26 +2629,22 @@ def _add_owner_access(path: Path) -> bool:
     that even a link swapped in during the window is chmod'ed as a link
     rather than through to whatever it points at. That is the same property
     `O_NOFOLLOW` gives the fast path, kept by a different mechanism.
+
+    §4XC r2: done relative to the PARENT's fd, walked from ``root`` (the
+    sandbox root) with O_NOFOLLOW at every component — the parents are never
+    followed either. The root itself is repaired from ITS parent's fd.
     """
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    from ..utils.host_paths import pinned_parent
+    path = Path(path)
+    base = Path(root) if root is not None and path != Path(root) else path.parent
     try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        if exc.errno in (errno.EACCES, errno.EPERM):
-            return _chmod_owner_via_parent(path)
+        with pinned_parent(base, path) as (pfd, name):
+            return _owner_access_at(pfd, name)
+    except (OSError, ValueError):
         return False
-    try:
-        mode = _stat.S_IMODE(os.fstat(fd).st_mode)
-        if mode & 0o700 != 0o700:
-            os.fchmod(fd, mode | 0o700)
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
 
 
-def _chmod_owner_via_parent(path: Path) -> bool:
+def _chmod_owner_via_parent(path: Path, root=None) -> bool:
     """`_add_owner_access` for a directory we cannot open for reading.
 
     Everything here is about NOT following a link: `lstat` decides it is a
@@ -2613,32 +2655,14 @@ def _chmod_owner_via_parent(path: Path) -> bool:
     that, the repair is declined rather than performed unsafely — an
     unrepaired directory is reported by name; a chmod through a link is a
     hole in the sandbox.
+
+    §4XC r2: kept as the name for the fallback; it is `_add_owner_access`
+    now (the fd-relative open and the by-name chmod are one helper).
     """
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if not _stat.S_ISDIR(st.st_mode):
-        return False                     # a link or a file: not ours to chmod
-    if os.chmod not in os.supports_dir_fd \
-            or os.chmod not in os.supports_follow_symlinks:
-        return False                     # pragma: no cover - POSIX has both
-    pflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        pfd = os.open(path.parent, pflags)
-    except OSError:
-        return False
-    try:
-        os.chmod(path.name, _stat.S_IMODE(st.st_mode) | 0o700,
-                 dir_fd=pfd, follow_symlinks=False)
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(pfd)
+    return _add_owner_access(path, root)
 
 
-def _unfreeze_tree(root: Path) -> None:
+def _unfreeze_tree(root: Path, base=None) -> None:
     """Make every real directory under `root` removable, top-down.
 
     `os.walk` needs r+x to list a directory and `rmtree` needs w to unlink
@@ -2647,11 +2671,25 @@ def _unfreeze_tree(root: Path) -> None:
     unfrozen from its parent's listing BEFORE the walk descends into it.
     `followlinks=False` plus the `O_NOFOLLOW` in `_add_owner_access` means a
     symlinked subdirectory is listed and skipped, never chmod'ed through.
+
+    §4XC r2: walked with ``host_paths.walk_fd`` (each folder opened
+    O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK — a link or FIFO is never followed or
+    waited on; os.fwalk opened sub-folders with a plain O_RDONLY) from ``root`` opened through the
+    pinned walk from ``base`` (the sandbox root); each sub-directory is
+    repaired relative to its parent's fd.
     """
-    _add_owner_access(root)
-    for dirpath, dirnames, _files in os.walk(root, topdown=True, followlinks=False):
-        for name in dirnames:
-            _add_owner_access(Path(dirpath) / name)
+    from ..utils.host_paths import pinned_parent
+    root = Path(root)
+    _add_owner_access(root, base)
+    b = Path(base) if base is not None and root != Path(base) else root.parent
+    try:
+        with pinned_parent(b, root) as (pfd, name):
+            from ..utils.host_paths import walk_fd           # §4XC r2 D: never os.fwalk (plain-open subfolders)
+            for _dp, dirnames, _files, dfd in walk_fd(name, pfd, topdown=True):
+                for d in dirnames:
+                    _owner_access_at(dfd, d)
+    except (OSError, ValueError):
+        pass
 
 
 def _unfreeze_chain(path: Path, stop: Path) -> bool:
@@ -2678,11 +2716,43 @@ def _unfreeze_chain(path: Path, stop: Path) -> bool:
         rel = path.resolve().relative_to(root)
     except (ValueError, OSError):
         return False
-    cur, touched = root, _add_owner_access(root)
+    cur, touched = root, _add_owner_access(root, root)
     for part in rel.parts:
         cur = cur / part
-        touched = _add_owner_access(cur) or touched
+        touched = _add_owner_access(cur, root) or touched
     return touched
+
+
+def _pinned_mkdirs(stop: Path, path: Path) -> None:
+    """`mkdir -p` of ``path`` below ``stop``, each folder created and opened
+    O_NOFOLLOW relative to its parent's fd (a link anywhere: ELOOP/ENOTDIR,
+    never followed). A FILE at the last component is EEXIST, at an earlier
+    one ENOTDIR — as `mkdir(parents=True, exist_ok=True)` reported them."""
+    from ..utils.host_paths import rel_parts_under, _DIR_FLAGS
+    stop = Path(stop).resolve()
+    if Path(path) == stop or Path(path).resolve() == stop:
+        return
+    try:
+        parts = rel_parts_under(stop, path)
+    except ValueError:
+        raise OSError(errno.EXDEV, "outside the sandbox") from None
+    fd = os.open(str(stop), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for i, part in enumerate(parts):
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            try:
+                nfd = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except NotADirectoryError:
+                if i == len(parts) - 1 and not _stat.S_ISLNK(os.stat(part, dir_fd=fd, follow_symlinks=False).st_mode):
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
+                raise
+            os.close(fd)
+            fd = nfd
+    finally:
+        os.close(fd)
 
 
 def _mkdir_unfreezing(path: Path, stop: Path) -> str | None:
@@ -2709,7 +2779,7 @@ def _mkdir_unfreezing(path: Path, stop: Path) -> str | None:
     """
     for attempt in (1, 2):
         try:
-            path.mkdir(parents=True, exist_ok=True)
+            _pinned_mkdirs(stop, path)          # §4XC r2: never through a planted link
             return None
         except OSError as exc:
             repairable = exc.errno in (errno.EACCES, errno.EPERM)
@@ -2755,7 +2825,42 @@ async def _read_capped(upload: UploadFile) -> bytes:
     return b"".join(chunks)
 
 
+def _wipe_item(sandbox_dir: Path, item: Path) -> None:
+    """§4XC r2: one top-level entry of the sandbox removed for a workspace LOAD —
+    unfrozen, removed and unlinked through the pinned walk from the sandbox root
+    (`shutil.rmtree`/`unlink` by path followed a parent swapped for a link
+    mid-wipe). A folder that stays is reported by the caller."""
+    from ..utils.host_paths import rmtree_under, unlink_under
+    if item.is_dir() and not item.is_symlink():
+        _unfreeze_tree(item, sandbox_dir)
+        try:
+            rmtree_under(sandbox_dir, item)
+        except OSError:
+            pass             # what stayed is reported by the caller
+    else:
+        unlink_under(sandbox_dir, item)
+
+
+#: §4XC E: one workspace load at a time per sandbox (the wipe and the unpack run in worker threads now;
+#: two loads interleaving would each wipe what the other unpacked)
+_LOAD_LOCKS: dict = {}
+
+
+def _serialised_load(fn):
+    @functools.wraps(fn)
+    async def wrapper(request, *a, **k):
+        try:
+            key = str(get_agent(request).context.sandbox_dir)
+        except Exception:  # noqa: BLE001 — the handler reports a broken agent itself
+            key = ""
+        lock = _LOAD_LOCKS.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await fn(request, *a, **k)
+    return wrapper
+
+
 @router.post("/api/workspace/load", dependencies=[Security(verify_api_key)])
+@_serialised_load
 async def load_workspace(request: Request, file: UploadFile = File(...)):
     """Restores a workspace by cleaning the sandbox and unpacking the provided zip."""
     agent = get_agent(request)
@@ -2795,7 +2900,8 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
             #: `_unfreeze_tree`) survived the wipe with its old contents and
             #: was then presented as the restored workspace (§4GK round 6).
             not_cleared = []
-            for item in sandbox_dir.iterdir():
+            from ..utils.host_paths import listdir_in_sandbox   # §4XC r2 D: the root listed through an fd
+            for item in (sandbox_dir / n for n in sorted(listdir_in_sandbox(sandbox_dir))):
                 if item.name == "acquired_skills":
                     continue
                 # ⚠ UNFREEZING IS NOT UNCONDITIONAL (§4GK round 7). Round 6
@@ -2816,12 +2922,13 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
                         f"restore)")
                     continue
                 try:
-                    if item.is_dir() and not item.is_symlink():
-                        _unfreeze_tree(item)
-                        shutil.rmtree(item, ignore_errors=True)
-                    else:
-                        item.unlink(missing_ok=True)
-                except OSError as _exc:
+                    # §4XC r2: unfrozen, removed and unlinked through the pinned
+                    # walk from the sandbox root — `shutil.rmtree`/`unlink` by
+                    # path followed a parent swapped for a link mid-wipe
+                    # §4XC r2 D: OFF the event loop — a walk of a model-owned tree
+                    # must never be able to hold the whole API
+                    await asyncio.to_thread(_wipe_item, sandbox_dir, item)
+                except (OSError, ValueError) as _exc:
                     # ⚠ AND THE UNLINK BRANCH HAD NO HANDLER (§4GK round 7).
                     # One `chmod 555 /workspace` from inside the container made
                     # a PermissionError abort the whole loop, so nothing was
@@ -2926,7 +3033,7 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
                             continue
                         _payload = zip_ref.read(zip_info.filename)
                         try:
-                            _restore_file_member(extracted_path, _payload, zip_info)
+                            _restore_file_member(extracted_path, _payload, zip_info, sandbox_dir)
                         except OSError as exc:
                             if exc.errno == errno.ELOOP:
                                 # a link planted between the check above and the
@@ -2962,7 +3069,7 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
                             if _unfreeze_chain(extracted_path.parent, sandbox_dir):
                                 try:
                                     _restore_file_member(extracted_path, _payload,
-                                                         zip_info)
+                                                         zip_info, sandbox_dir)
                                     continue
                                 except OSError as retry_exc:
                                     if retry_exc.errno == errno.ELOOP:
@@ -2984,7 +3091,7 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
             # directory's mtime is only final once everything inside it is.
             for _dir_path, _dir_info in sorted(
                     _dir_members, key=lambda pair: len(pair[0].parts), reverse=True):
-                _restore_dir_metadata(_dir_path, _dir_info)
+                _restore_dir_metadata(_dir_path, _dir_info, sandbox_dir)
 
         if not_cleared or unrestored:
             # Said out loud, on the wire, for the same reason the save side
@@ -3667,10 +3774,15 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
     # Read with size cap before writing — same DoS guard as workspace/load.
     body = await _read_capped(file)
 
-    def _write_file():
-        with open(file_path, "wb") as buffer:
-            buffer.write(body)
-    await asyncio.to_thread(_write_file)
+    # §4XC r2: never `open(file_path, "wb")` by path — a link planted at the
+    # name (or a parent swapped for one after the check above) sent the bytes
+    # onto the host. The write is atomic and walked from the OUTER root with
+    # O_NOFOLLOW at every folder; a link at the name is replaced, never followed.
+    from ..utils.host_paths import write_into_sandbox
+    try:
+        await asyncio.to_thread(write_into_sandbox, sandbox_dir, file_path, body)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid filename")
     if _member_upload:
         try:
             agent._note_member_files({stored_name}, member=_member_id_of(request))   # §4QG: the uploader's own
@@ -3730,7 +3842,65 @@ async def download_file(request: Request, filename: str):
             file_path = _uniq
     if not _is_within(sandbox_dir, file_path) or not file_path.exists():
         raise HTTPException(status_code=404, detail="File not found")
-    return FileResponse(path=str(file_path), filename=file_path.name)
+    return _pinned_file_response(sandbox_dir, file_path)
+
+
+def _pinned_file_response(sandbox_dir, file_path: Path):
+    """§4XC r2: serve a sandbox file from an fd opened through the pinned walk
+    from the OUTER root (O_NOFOLLOW at every folder, a regular file only, a
+    FIFO cannot wedge the open) — `FileResponse(path)` re-opened the path
+    after the check, so a parent swapped for a link in between served a host
+    file. The fd is streamed and closed when the send ends (or never starts)."""
+    import mimetypes as _mt
+    from urllib.parse import quote as _quote
+    from starlette.background import BackgroundTask
+    from ..utils.host_paths import open_regular_in_sandbox
+    try:
+        fd = open_regular_in_sandbox(sandbox_dir, file_path)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=404, detail="File not found")
+    holder = {"fd": fd}
+
+    def _close():
+        f = holder.pop("fd", None)
+        if f is not None:
+            try:
+                os.close(f)
+            except OSError:
+                pass
+
+    try:
+        size = os.fstat(fd).st_size
+    except OSError:
+        _close()
+        raise HTTPException(status_code=404, detail="File not found")
+
+    def _chunks():
+        left = size                          # never more than the content-length sent
+        try:
+            while left > 0:
+                f = holder.get("fd")
+                if f is None:
+                    return
+                b = os.read(f, min(1 << 16, left))
+                if not b:
+                    return
+                left -= len(b)
+                yield b
+        finally:
+            _close()
+
+    name = file_path.name
+    media = _mt.guess_type(name)[0] or "application/octet-stream"
+    if _quote(name) != name:
+        disp = f"attachment; filename*=utf-8''{_quote(name)}"
+    else:
+        disp = f'attachment; filename="{name}"'
+    resp = StreamingResponse(_chunks(), media_type=media,
+                             headers={"content-disposition": disp, "content-length": str(size)},
+                             background=BackgroundTask(_close))
+    resp.path = str(file_path)              # as FileResponse had it: the file served (opened pinned AT this path)
+    return resp
 
 
 def unique_sandbox_file(sandbox_dir: Path, name: str):
@@ -3744,7 +3914,8 @@ def unique_sandbox_file(sandbox_dir: Path, name: str):
             return None
         root = Path(sandbox_dir).resolve()
         found = []
-        for m in root.rglob(_glob.escape(base)):
+        from ..utils.host_paths import rglob_in_sandbox   # §4XC r2 D: listed pinned (no host names)
+        for m in rglob_in_sandbox(root, root, _glob.escape(base)):
             if any(part.startswith(".") for part in m.relative_to(root).parts[:-1]):
                 continue
             if m.is_file() and _is_within(root, m.resolve()):

@@ -136,14 +136,17 @@ def test_a_pasted_image_is_the_users_before_never_the_after(tmp_path):
 
 
 def test_an_image_from_another_project_is_never_resolved(tmp_path):
+    # §4XC: project ids are real-shaped (12 hex, `uuid4().hex[:12]`) — the one
+    # scope definition; `p1`/`other` are not project folders at all.
     from ghost_agent.core.agent import _resolve_image_path
-    (tmp_path / "projects" / "p1").mkdir(parents=True)
-    (tmp_path / "projects" / "other").mkdir(parents=True)
-    (tmp_path / "projects" / "other" / "chart.png").write_bytes(b"x")
-    assert _resolve_image_path("chart.png", tmp_path / "projects" / "p1") is None
+    p1, other = "a1b2c3d4e5f6", "0f1e2d3c4b5a"
+    (tmp_path / "projects" / p1).mkdir(parents=True)
+    (tmp_path / "projects" / other).mkdir(parents=True)
+    (tmp_path / "projects" / other / "chart.png").write_bytes(b"x")
+    assert _resolve_image_path("chart.png", tmp_path / "projects" / p1) is None
     (tmp_path / "shots").mkdir()
     (tmp_path / "shots" / "chart.png").write_bytes(b"x")          # the root (shared) still resolves
-    assert _resolve_image_path("chart.png", tmp_path / "projects" / "p1") == str(tmp_path / "shots" / "chart.png")
+    assert _resolve_image_path("chart.png", tmp_path / "projects" / p1) == str(tmp_path / "shots" / "chart.png")
 
 
 @pytest.mark.parametrize("raw,header,ext", [

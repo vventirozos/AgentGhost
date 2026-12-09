@@ -3,7 +3,7 @@ import asyncio
 import base64
 import mimetypes
 import os
-import httpx
+import httpx  # pylint: disable=unused-import  # tests patch `vision.httpx.AsyncClient`
 from pathlib import Path
 from ..utils.logging import Icons, pretty_log
 from .file_system import _get_safe_path, _download_redirect_target, _MAX_DOWNLOAD_REDIRECTS
@@ -149,6 +149,13 @@ def _normalize_for_node(mime_type, file_bytes):
             w, h = img.size
             if w * h > _MAX_PDF_PAGE_PIXELS:
                 scale = (_MAX_PDF_PAGE_PIXELS / (w * h)) ** 0.5
+                # §4XC: a JPEG decodes straight at a reduced scale (draft)
+                # instead of full size first; other formats are bounded by
+                # the process-wide pixel cap (utils.host_paths)
+                try:
+                    img.draft(img.mode, (max(1, int(w * scale)), max(1, int(h * scale))))
+                except Exception:  # noqa: BLE001 — not a JPEG / already loaded
+                    pass
                 img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
             if _has_alpha(img):
                 img = _flatten_alpha(img)
@@ -332,13 +339,12 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
         if is_url:
             # SSRF guard (shared): block internal/metadata hosts before fetch.
             from ..utils.helpers import url_ssrf_reason
-            from ..utils.egress_guard import resolve_egress_proxy
+            from ..utils.egress_guard import resolve_egress_proxy, socks5h as _eg_socks5h, async_client as _eg_client
             # Fail-closed like the download (§4P), and the guard WITHOUT a
             # host-side DNS lookup over Tor (§4LM): resolving first sent the
             # target's name to the local resolver in cleartext.
             proxy_url = resolve_egress_proxy(tor_proxy, target)
-            if proxy_url and proxy_url.startswith("socks5://"):
-                proxy_url = proxy_url.replace("socks5://", "socks5h://")
+            proxy_url = _eg_socks5h(proxy_url)       # §4XC: any case of the scheme (SOCKS5:// slipped past)
             _ssrf_resolve = not bool(proxy_url)
 
             def _url_ssrf_reason(u):
@@ -362,7 +368,7 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
             # 127.0.0.1 / 169.254.169.254 / a LAN host bypassed the original-
             # URL check above — the exact hole closed in tool_download_file
             # (2026-07-07); vision never got that fix until now.
-            async with httpx.AsyncClient(proxy=proxy_url, follow_redirects=False, timeout=60.0) as client:
+            async with _eg_client(proxy=proxy_url, follow_redirects=False, timeout=60.0) as client:   # §4XC
                 cur_url = target
                 for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
                     async with client.stream("GET", cur_url) as resp:
@@ -446,15 +452,23 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
             # (or the model itself) could feed a 1 GB PDF and OOM the host —
             # PyMuPDF's get_pixmap rasterises pages at 2× zoom into JPEG.
             MAX_VISION_BYTES = 50 * 1024 * 1024
+            # §4XC M3: ONE open — no symlink at any component below the
+            # sandbox root, a regular file only, at most cap+1 bytes. The old
+            # `path.stat()` then `path.read_bytes()` re-walked the path: a
+            # container loop swapping `shot.png` for a link between the two
+            # described a host file to the model, or read /dev/zero unbounded.
+            from ..utils.host_paths import read_capped, sandbox_boundary
             try:
-                stat_res = path.stat()
-                file_size = int(stat_res.st_size)
-                if file_size > MAX_VISION_BYTES:
-                    return f"Error: '{target}' is {file_size // (1024*1024)} MB; vision tool refuses files >{MAX_VISION_BYTES // (1024*1024)} MB to avoid host OOM."
-            except (TypeError, ValueError, OSError, AttributeError):
-                # Mocked paths in tests, missing stat, or non-numeric mock — skip the cap.
-                pass
-            file_bytes = await asyncio.to_thread(path.read_bytes)
+                file_bytes = await asyncio.to_thread(
+                    read_capped, path, MAX_VISION_BYTES + 1, root=sandbox_boundary(sandbox_dir))
+            except (OSError, ValueError) as _rx:
+                pretty_log("Vision Error", f"unsafe or unreadable: {str(target)[:60]}",
+                           level="WARNING", icon=Icons.WARN)
+                return (f"Error: '{target}' could not be read as a regular file inside the sandbox "
+                        f"({_rx.__class__.__name__}) — a symbolic link, a device or a FIFO is refused.")
+            if len(file_bytes) > MAX_VISION_BYTES:
+                return (f"Error: '{target}' is over {MAX_VISION_BYTES // (1024*1024)} MB; vision tool "
+                        f"refuses files >{MAX_VISION_BYTES // (1024*1024)} MB to avoid host OOM.")
             is_pdf = (str(path).lower().endswith('.pdf')
                       or (file_bytes or b"")[:5] == b"%PDF-")
             if not is_pdf:

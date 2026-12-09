@@ -458,12 +458,13 @@ def _open_part_line(path) -> str:
     part has not been sent" read as stale to the model, which then ignored it)."""
     name = str(path).rsplit("/", 1)[-1]
     try:
-        with open(path, "rb") as fh:
-            fh.seek(0, 2)
-            size = fh.tell()
-            fh.seek(max(0, size - 160))
-            tail = " ".join(fh.read().decode("utf-8", "replace").split())[-60:]
-    except OSError:
+        # §4XC r2: never `open(path)` — the path is a sandbox file the model
+        # wrote: a link or FIFO planted at it (or a parent swapped for a link)
+        # is refused, the fd must be AT the recorded path, only 160 bytes read
+        from ..utils.host_paths import tail_verified
+        size, raw = tail_verified(path, 160)
+        tail = " ".join(raw.decode("utf-8", "replace").split())[-60:]
+    except (OSError, ValueError):
         return f"`{name}`"
     return f"`{name}` ({size:,} bytes, ends «…{tail}»)"
 

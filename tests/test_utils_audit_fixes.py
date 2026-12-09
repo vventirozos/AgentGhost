@@ -250,9 +250,15 @@ async def test_fetch_url_403_does_not_renew_tor(monkeypatch):
 
     # Patch httpx.AsyncClient AND make curl_cffi import fail so we hit the
     # httpx branch.
+    _eg_patch = monkeypatch
     with patch.object(helpers, "httpx") as mock_httpx, \
          patch.dict("sys.modules", {"curl_cffi.requests": None, "curl_cffi": None}):
         mock_httpx.AsyncClient = MagicMock(return_value=fake_ctx)
+        # §4XC: the client is built by egress_guard.async_client (the one factory),
+        # which calls httpx.AsyncClient from its own module — fake it there too, or
+        # the test sends a REAL request.
+        import httpx as _real_httpx
+        _eg_patch.setattr(_real_httpx, "AsyncClient", MagicMock(return_value=fake_ctx))
         result = await helpers.helper_fetch_url_content("https://example.com/forbidden")
 
     # 403 → no exit rotation of any kind (the daemon-restarting
@@ -285,9 +291,15 @@ async def test_fetch_url_503_rotates_circuit_not_daemon(monkeypatch):
     fake_ctx.__aenter__.return_value = client
     fake_ctx.__aexit__.return_value = None
 
+    _eg_patch = monkeypatch
     with patch.object(helpers, "httpx") as mock_httpx, \
          patch.dict("sys.modules", {"curl_cffi.requests": None, "curl_cffi": None}):
         mock_httpx.AsyncClient = MagicMock(return_value=fake_ctx)
+        # §4XC: the client is built by egress_guard.async_client (the one factory),
+        # which calls httpx.AsyncClient from its own module — fake it there too, or
+        # the test sends a REAL request.
+        import httpx as _real_httpx
+        _eg_patch.setattr(_real_httpx, "AsyncClient", MagicMock(return_value=fake_ctx))
         result = await helpers.helper_fetch_url_content("https://example.com/maybe-tor-blocked")
 
     helpers.request_new_tor_identity.assert_not_called()   # no daemon restart

@@ -246,7 +246,7 @@ async def test_an_unwritable_member_is_reported_not_a_500_after_the_wipe(tmp_pat
     real_open = os.open
 
     def refuse_b(path, flags, *a, **k):
-        if str(path).endswith("/b.txt") and (flags & os.O_CREAT):
+        if (str(path) == "b.txt" or str(path).endswith("/b.txt")) and (flags & os.O_CREAT):   # §4XC r2: the open is dir_fd-relative
             raise PermissionError(13, "Permission denied", str(path))
         return real_open(path, flags, *a, **k)
 

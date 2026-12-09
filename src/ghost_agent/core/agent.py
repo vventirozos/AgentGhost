@@ -6105,9 +6105,14 @@ def _resolve_image_path(token: str, sandbox_dir: Any) -> Optional[str]:
             candidates.append(_get_safe_path(Path(sandbox_dir).parent.parent, t))
     except Exception:
         candidates.append(Path(sandbox_dir) / t)
+    # §4XC r1: every answer must lie inside the OUTER sandbox root — an
+    # absolute token was returned as-is (any existing host image), and the
+    # project-scope checks below compared against the RESOLVED scope, which
+    # resolves into the host once `projects/<id>` is a link.
+    from ..utils.host_paths import within_sandbox as _within
     for c in candidates:
         try:
-            if c.exists() and c.is_file():
+            if c.exists() and c.is_file() and _within(c, sandbox_dir):
                 return str(c)
         except Exception:
             continue
@@ -6118,8 +6123,9 @@ def _resolve_image_path(token: str, sandbox_dir: Any) -> Optional[str]:
         if Path(sandbox_dir).parent.name == "projects":
             roots.append(Path(sandbox_dir).parent.parent)
         matches: List[Path] = []
+        from ..utils.host_paths import rglob_in_sandbox   # §4XC r2 D: listed pinned (no host names)
         for root in roots:
-            matches.extend(root.rglob(base))
+            matches.extend(rglob_in_sandbox(root, root, base))
         # §4LM: never ANOTHER project's file — the root walk descends into
         # every projects/<id>/, and the verifier judged an unrelated
         # project's same-named chart.png as this turn's render.
@@ -6133,9 +6139,10 @@ def _resolve_image_path(token: str, sandbox_dir: Any) -> Optional[str]:
             # project's when another (or none) is active
             r = m.resolve()
             return (_is_project and r.is_relative_to(_scope)) or not r.is_relative_to(_projects)
-        matches = [m for m in matches if m.is_file() and _in_scope(m)]
+        matches = [m for m in matches if m.is_file() and _in_scope(m) and _within(m, sandbox_dir)]
         if matches:
-            matches.sort(key=lambda m: m.stat().st_mtime, reverse=True)
+            from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat, never a host file's stat
+            matches.sort(key=lambda m: _sap(m, sandbox_dir).st_mtime, reverse=True)
             return str(matches[0])
     except Exception:
         pass
@@ -6316,7 +6323,8 @@ def _select_visual_evidence(messages: list, last_user_content: str,
     after_img = None
     if candidates:
         try:
-            after_img = max(candidates, key=lambda p: Path(p).stat().st_mtime)
+            from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat, never a host file's stat
+            after_img = max(candidates, key=lambda p: _sap(p).st_mtime)
         except Exception:
             after_img = candidates[-1]
     return before_img, after_img
@@ -6612,14 +6620,22 @@ def _read_bounded(path, limit: int):
     prompt that shows at most 7 kB of it. Both ends are kept because the
     excerpt is what the auditor sees and the end of a source file is where
     the later definitions live."""
-    size = path.stat().st_size
-    with path.open("rb") as fh:
-        if size <= 2 * limit:
-            raw = fh.read()
-        else:
-            head = fh.read(limit)
-            fh.seek(-limit, os.SEEK_END)
-            raw = head + fh.read(limit)
+    # §4XC r2: the file is opened O_NOFOLLOW|O_NONBLOCK at its RESOLVED path and the kernel's path for the
+    # fd must be that path (a folder swapped for a link between the resolve and the open is refused); a FIFO
+    # is refused, never waited on. Both ends are read from the same fd.
+    from ..utils.host_paths import _open_verified
+    fd, st = _open_verified(os.path.realpath(path))
+    try:
+        size = st.st_size
+        with os.fdopen(os.dup(fd), "rb") as fh:
+            if size <= 2 * limit:
+                raw = fh.read(2 * limit)
+            else:
+                head = fh.read(limit)
+                fh.seek(-limit, os.SEEK_END)
+                raw = head + fh.read(limit)
+    finally:
+        os.close(fd)
     return raw.decode("utf-8", "replace"), size
 
 
@@ -6730,8 +6746,10 @@ def _read_doc_for_check(path: str, roots, limit: int = 2_000_000) -> str:
             target = (base / rel).resolve()
             if not str(target).startswith(str(base) + os.sep) or not target.is_file():
                 continue
-            with target.open("rb") as fh:
-                return fh.read(limit).decode("utf-8", "replace")
+            # §4XC r2: read through the pinned walk from the root it was judged under (no link at any
+            # folder, a FIFO refused) — the by-path open followed a folder swapped after the check
+            from ..utils.host_paths import read_capped
+            return read_capped(target, limit, root=base).decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             continue
     return ""
@@ -12078,11 +12096,11 @@ def _drop_missing_download_links(text, sandbox_root, swept=None) -> tuple:
                 if not base:
                     continue
                 found: List[str] = []
-                for m in root.rglob(_glob.escape(base)):
-                    if m.is_file():
-                        rp = str(m.relative_to(root))
-                        if rp not in found:
-                            found.append(rp)
+                from ..utils.host_paths import regular_files_named   # §4XC E: pinned list + lstat (no oracle)
+                for m, _st in regular_files_named(root, root, _glob.escape(base)):
+                    rp = str(m.relative_to(root))
+                    if rp not in found:
+                        found.append(rp)
                 if found:
                     return r, sorted(found)
             return rel, []
@@ -21010,10 +21028,10 @@ class GhostAgent:
             if not base:
                 return (None, None)
             base = re.sub(r"/v1(/.*)?$", "", base.rstrip("/"))
-            import urllib.request as _ur
 
             def _fetch():
-                with _ur.urlopen(base + "/metrics", timeout=3.0) as r:
+                from ..utils.egress_guard import direct_urlopen   # §4XC: never a system/env proxy
+                with direct_urlopen(base + "/metrics", timeout=3.0) as r:
                     return r.read().decode("utf-8", "replace")
             text = await asyncio.to_thread(_fetch)
             proc = total = None
@@ -21362,21 +21380,16 @@ class GhostAgent:
             return None
         for c in candidates:
             try:
-                matches.extend(m for m in root.rglob(Path(c).name) if m.is_file())
+                from ..utils.host_paths import regular_files_named   # §4XC E: pinned list + lstat (no oracle)
+                matches.extend(regular_files_named(root, root, Path(c).name))
             except Exception:
                 continue
         if matches:
-            try:
-                matches.sort(key=lambda m: m.stat().st_mtime, reverse=True)
-            except Exception:
-                pass
+            matches.sort(key=lambda ms: ms[1].st_mtime, reverse=True)
             cutoff = time.time() - self._WEB_EXEC_FRESH_WINDOW_S
-            for m in matches:
-                try:
-                    if m.stat().st_mtime >= cutoff:
-                        return m
-                except Exception:
-                    continue
+            for m, st in matches:
+                if st.st_mtime >= cutoff:
+                    return m
         return None
 
     # Bound on pages probed per turn — keeps a many-file scaffold turn from
@@ -21560,8 +21573,14 @@ class GhostAgent:
                 except Exception:  # noqa: BLE001
                     continue
                 if f.is_file():
-                    with open(f, "rb") as fh:            # review r2 n13: the head only, not the whole file
-                        files.append((rel, fh.read(400_000).decode("utf-8", errors="replace")))
+                    # review r2 n13: the head only. §4XC r1b: read through the pinned walk from the
+                    # OUTER root (`open(f)` re-opened the checked path — a folder swapped for a link
+                    # in between put a host file into the advisory)
+                    try:
+                        from ..utils.host_paths import read_in_sandbox
+                        files.append((rel, read_in_sandbox(sbx, f, 400_000).decode("utf-8", errors="replace")))
+                    except (OSError, ValueError):
+                        pass
                     break
         return _hr.note_for_written(files)
 
@@ -21634,7 +21653,12 @@ class GhostAgent:
                         except Exception:  # noqa: BLE001
                             continue
                         if f.is_file():
-                            texts.append(f.read_text(encoding="utf-8", errors="replace")[:200_000])
+                            from ..utils.host_paths import read_in_sandbox    # §4XC r1b: pinned, capped
+                            try:
+                                texts.append(read_in_sandbox(sbx, f, 800_000).decode(
+                                    "utf-8", errors="replace")[:200_000])
+                            except (OSError, ValueError):
+                                pass
                             break
                 extra = _pc.local_fetch_note(texts)
                 if extra:
@@ -21711,7 +21735,8 @@ class GhostAgent:
         unserved: set = set()    # fetch-backed pages no running service covers
         for host in hosts:
             try:
-                _head = host.read_text(encoding="utf-8", errors="replace")[:60000]
+                from ..utils.host_paths import read_in_sandbox            # §4XC r1b: pinned, capped
+                _head = read_in_sandbox(sbx, host, 240_000).decode("utf-8", errors="replace")[:60000]
                 if re.search(r"\bfetch\s*\(|XMLHttpRequest|axios[.(]|[\"'`]/api/",
                              _head):
                     _surl = await asyncio.to_thread(
@@ -22571,6 +22596,7 @@ class GhostAgent:
                             after_image=_after_img,
                             before_image=_before_img,
                             likeness_subjects=_likeness,
+                            sandbox_dir=_sbx,          # §4XC r2 D: images read pinned from it
                         )
                     if _vv is not None:
                         _visual_seen = (_vv.confidence >= 0.7 and _vv.verdict in
@@ -23260,7 +23286,8 @@ class GhostAgent:
                     # the soft arm on ANY root — see the docstring.
                     continue
                 try:
-                    for p in root.rglob(_P(rel).name):
+                    from ..utils.host_paths import rglob_in_sandbox   # §4XC r2 D: listed pinned
+                    for p in rglob_in_sandbox(root, root, _P(rel).name):
                         try:
                             hit = _norm_rel(str(p.relative_to(root)))
                         except ValueError:
@@ -23303,8 +23330,9 @@ class GhostAgent:
                     and _fs_norm(name) not in _file_claim_keys):
                 return False
             try:
-                return found.stat().st_size == 0
-            except OSError:
+                from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat, never a host file's stat
+                return _sap(found).st_size == 0
+            except (OSError, ValueError):
                 return False
 
         missing, empty = [], []
@@ -36233,13 +36261,16 @@ class GhostAgent:
                                                         # fallback as a safety net).
                                                         from ..tools.file_system import project_scoped_sandbox
                                                         tmp_path = project_scoped_sandbox(self.context)[0] / filename
-                                                        if not tmp_path.exists():
+                                                        if not os.path.lexists(tmp_path):
                                                             # atomic (§4LM): a write cut short left a
                                                             # truncated file the exists() gate never
-                                                            # rewrote — every later turn shipped it
-                                                            _part = tmp_path.with_name(tmp_path.name + f".part-{os.getpid()}-{id(img_data)}")
-                                                            _part.write_bytes(img_data)
-                                                            os.replace(_part, tmp_path)
+                                                            # rewrote — every later turn shipped it.
+                                                            # §4XC r1b: temp + rename relative to the
+                                                            # folder pinned from the OUTER root (a
+                                                            # project folder swapped for a link wrote
+                                                            # the attachment onto the host)
+                                                            from ..utils.host_paths import write_into_sandbox
+                                                            write_into_sandbox(tmp_path.parent, tmp_path, img_data)
                                                         if requester_is_member():
                                                             # the member's own pasted image is a member file (R10)
                                                             self._note_member_files({filename})
@@ -37816,7 +37847,7 @@ class GhostAgent:
         vv = await verifier.verify_visual(symptom=_queued_current_ask(last_user_content or "", limit=_VISUAL_SYMPTOM_CHARS),
                                           claim=claim_src,
                                           after_image=after, before_image=before,
-                                          likeness_subjects=likeness)
+                                          likeness_subjects=likeness, sandbox_dir=sbx)
         return vv, after
 
     @staticmethod

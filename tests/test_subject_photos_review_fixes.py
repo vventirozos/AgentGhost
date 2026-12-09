@@ -415,7 +415,9 @@ async def test_a_disk_error_blames_the_machine_not_the_photo(tmp_path, web, monk
     if where == "replace":
         monkeypatch.setattr(SP.os, "replace", boom)
     else:
-        monkeypatch.setattr(SP.Path, "mkdir", boom)
+        # §4XC r1b re-pin: the photo folder is made through the pinned walk (`host_paths.makedirs_in_sandbox`)
+        import ghost_agent.utils.host_paths as HP
+        monkeypatch.setattr(HP, "makedirs_in_sandbox", boom)
     llm = _llm()
     out = await tool_generate_image(prompt="x", subjects=["Some One"], llm_client=llm, sandbox_dir=tmp_path)
     assert "could not save the photo" in out and "disk error" in out and "No space left" in out

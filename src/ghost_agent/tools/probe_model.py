@@ -202,7 +202,12 @@ async def tool_probe_model(context, prompts: Any = None, chain: bool = False,
         # the workspace folder as it is NOW, before minutes of model calls: a
         # root swapped for a symlink meanwhile is refused at save (r12 MAJOR)
         try:
-            _st_root = os.stat(str(sandbox_dir))
+            from ..utils.host_paths import open_scope_dir as _osd
+            _rfd = _osd(sandbox_dir)                     # §4XC r1: never through a link
+            try:
+                _st_root = os.fstat(_rfd)
+            finally:
+                os.close(_rfd)
             root_id = (_st_root.st_dev, _st_root.st_ino)
         except OSError as e:
             return ToolOutcome.rejected(f"REJECTED: the workspace is not usable ({e}). Nothing ran.",
@@ -304,7 +309,12 @@ async def tool_probe_model(context, prompts: Any = None, chain: bool = False,
             _rb_now = _released_write_block(getattr(context, "project_store", None), sandbox_dir, target)
             if _rb_now:
                 raise ValueError(_rb_now)
-            dfd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            # §4XC r1: the workspace folder itself is opened from the OUTER
+            # sandbox root with O_NOFOLLOW (`os.open(root)` followed a
+            # `projects/<id>` swapped for a link, and the inode taken at the
+            # start by a following `os.stat` agreed with it)
+            from ..utils.host_paths import open_scope_dir
+            dfd = open_scope_dir(sandbox_dir)
             _st = os.fstat(dfd)
             if (_st.st_dev, _st.st_ino) != root_id:
                 raise ValueError("the workspace folder changed while the probe ran")

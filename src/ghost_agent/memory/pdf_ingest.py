@@ -256,7 +256,13 @@ def iter_pdf_chunks(
     import fitz  # PyMuPDF — imported here so the module is import-safe
 
     st = stats if stats is not None else IngestStats()
-    doc = fitz.open(str(file_path))
+    # §4XC r1b: bytes already read through the pinned walk are parsed from memory
+    # (the caller never hands a sandbox PATH here any more); a path is still accepted
+    # for host-side callers (tests, the KB rebuild of agent-owned files).
+    if isinstance(file_path, (bytes, bytearray, memoryview)):
+        doc = fitz.open(stream=bytes(file_path), filetype="pdf")
+    else:
+        doc = fitz.open(str(file_path))
     try:
         page_count = len(doc)
         if page_count > max_pages:

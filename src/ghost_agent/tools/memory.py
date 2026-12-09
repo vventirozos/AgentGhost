@@ -1095,10 +1095,10 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
             # Try a case-insensitive match or search for the filename in the sandbox
             try:
                 def _resolve_file():
-                    import os
                     # Use a safe os.walk instead of unbounded rglob
                     all_files = []
-                    for root_dir, dirs, fnames in os.walk(sandbox_dir):
+                    from ..utils.host_paths import walk_in_sandbox   # §4XC r2 D: listed pinned (no host names)
+                    for root_dir, dirs, fnames in walk_in_sandbox(sandbox_dir):
                         dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ['node_modules', 'venv', '__pycache__', 'env']]
                         for f in fnames:
                             if not f.startswith('.') and not f.lower().endswith(_INFLIGHT_SUFFIXES):
@@ -1223,7 +1223,8 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
         MAX_INGEST_TEXT_CHARS = 5_000_000           # 5 MB of extracted text (non-PDF)
 
         try:
-            stat_res = file_path.stat()
+            from ..utils.host_paths import stat_agent_path   # §4XC E: pinned lstat (a link is not a file)
+            stat_res = stat_agent_path(file_path, sandbox_dir)
             file_size = int(stat_res.st_size)
             # Audio/video are EXEMPT from the byte cap (2026-08-02). The cap
             # exists to stop a huge text/PDF being pulled into RAM — but a
@@ -1266,9 +1267,22 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                     icon=Icons.MEM_INGEST,
                 )
 
+            # §4XC r1b: the PDF's bytes read ONCE through the pinned walk from the OUTER
+            # sandbox root (O_NOFOLLOW at every folder, regular files only, capped) and
+            # parsed from memory — `fitz.open(path)` re-opened the checked path, so a
+            # folder swapped for a link in between put a host PDF into durable memory.
+            from ..utils.host_paths import read_in_sandbox
+            try:
+                _pdf_bytes = await asyncio.to_thread(
+                    read_in_sandbox, sandbox_dir, file_path, MAX_INGEST_FILE_BYTES + 1)
+            except (OSError, ValueError) as e:
+                return f"Error: Security Error: could not read '{filename}' inside the sandbox ({e}). Refused."
+            if len(_pdf_bytes) > MAX_INGEST_FILE_BYTES:
+                return (f"Error: '{filename}' is larger than {MAX_INGEST_FILE_BYTES // (1024*1024)} MB; "
+                        f"ingest refuses it. Split it into chunks first.")
             try:
                 stats = await asyncio.to_thread(
-                    ingest_pdf_streaming, file_path, filename, memory_system,
+                    ingest_pdf_streaming, _pdf_bytes, filename, memory_system,
                     progress=_progress,
                 )
             except Exception as e:
@@ -1362,13 +1376,24 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                     icon=Icons.MEM_INGEST,
                 )
 
+            # §4XC r1b: ffprobe/ffmpeg get the PINNED file (an fd opened through the walk
+            # from the OUTER root, handed down as /dev/fd/<n>) — given the path, each of
+            # the dozens of window cuts re-opened it, and a folder swapped for a link
+            # sent a host recording to the speech node and into durable memory.
+            from ..utils.host_paths import open_pinned_file
+            try:
+                _pinned = await asyncio.to_thread(open_pinned_file, sandbox_dir, file_path)
+            except (OSError, ValueError) as e:
+                return f"Error: Security Error: could not open '{filename}' inside the sandbox ({e}). Refused."
             try:
                 stats = await asyncio.to_thread(
-                    ingest_audio_streaming, file_path, filename, memory_system,
+                    ingest_audio_streaming, _pinned, filename, memory_system,
                     progress=_audio_progress,
                 )
             except Exception as e:
                 return f"Ingest Error: {e}"
+            finally:
+                _pinned.close()
 
             if not stats.chunks:
                 return (
@@ -1397,8 +1422,21 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                 binary_exts = ['.png', '.jpg', '.jpeg', '.gif', '.zip', '.tar', '.gz', '.sqlite', '.db', '.mp4', '.exe']
                 if any(filename.lower().endswith(ext) for ext in binary_exts):
                     raise ValueError("Cannot ingest binary or media files into text memory.")
-                _why = _binary_content_reason(file_path)
+                # §4XC r1: ONE fd, opened through the pinned walk from the
+                # outer sandbox root (O_NOFOLLOW at every folder, regular files
+                # only); the sniff and the read both use it. `open(file_path)`
+                # by its resolved path followed a parent folder swapped for a
+                # link after the containment check, ingesting a host file.
+                import os as _os
+                from ..utils.host_paths import open_regular_in_sandbox
+                _fd = open_regular_in_sandbox(sandbox_dir, file_path)
+                try:
+                    _why = _binary_head_reason(_os.pread(_fd, 8192, 0))
+                except BaseException:
+                    _os.close(_fd)
+                    raise
                 if _why:
+                    _os.close(_fd)
                     raise ValueError(_why)
                 # Stream the file in chunks rather than `f.read()` so we
                 # can enforce the text-size cap without materialising the
@@ -1407,7 +1445,7 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                 # pollute the first chunk/embedding); errors="replace" keeps
                 # a non-UTF-8 file's mangling visible rather than silently
                 # dropped by errors="ignore".
-                with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
+                with _os.fdopen(_fd, "r", encoding="utf-8-sig", errors="replace") as f:
                     while running_len < MAX_INGEST_TEXT_CHARS:
                         chunk = f.read(min(65536, MAX_INGEST_TEXT_CHARS - running_len))
                         if not chunk:
@@ -1486,16 +1524,22 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                 f"was NOT stored; answers cannot come from beyond that point.")
     return f"SUCCESS: Ingested '{filename}'."
 
-def _binary_content_reason(path) -> str:
+def _binary_content_reason(path, sandbox_dir=None) -> str:
     """Why a file is not text, from its first 8 KB, or "" (KB review 10-30:
     an 11-extension deny-list let .docx/.xlsx/.epub through, read with
     errors="replace" — the stored chunk was "PK\\x03\\x04…��" and the ingest
     said SUCCESS)."""
     try:
-        with open(path, "rb") as fh:
-            head = fh.read(8192)
+        # §4XC r1: an fd checked to be AT the path (a parent swapped for a link is refused)
+        from ..utils.host_paths import read_agent_path   # §4XC r2 D: the pinned walk from its scope
+        head = read_agent_path(path, 8192, sandbox_dir=sandbox_dir)
     except Exception:  # noqa: BLE001 — the sniff never fails an ingest; the read below reports
         return ""
+    return _binary_head_reason(head)
+
+
+def _binary_head_reason(head) -> str:
+    """`_binary_content_reason` for the first bytes already read."""
     if not head or not isinstance(head, bytes):
         return ""
     if head.startswith(b"PK\x03\x04"):
@@ -3937,14 +3981,40 @@ def _execute_item(it, memory_system, profile_memory, graph_memory, project_store
     k, r = it["kind"], it["ref"]
     if k == "file":
         root, path = Path(r["root"]), Path(r["path"])
-        if path.is_symlink() or not _is_within_root(path.resolve(), root.resolve()):
+        # §4XC r1 (reproduced: a confirmed forget deleted a HOST file): the
+        # containment was judged against the RESOLVED scope, which resolves
+        # into the host once `projects/<id>` is a link — both sides moved
+        # together and the check passed. The scope's own folders must be real
+        # directories, and the delete walks from the OUTER sandbox root with
+        # O_NOFOLLOW (`host_paths.unlink_under`): a link anywhere on the way
+        # is refused, never followed.
+        from ..utils.host_paths import scoped_dir_refusal, sandbox_boundary, lstat_under, unlink_under
+        if scoped_dir_refusal(root):
+            return f"⚠️ Refused {it['label']} (its project folder is a link, not a directory)"
+        boundary = sandbox_boundary(root)
+        try:
+            st = lstat_under(boundary, path)
+        except FileNotFoundError:
+            return f"ℹ️ {it['label']} no longer exists"
+        except (OSError, ValueError):
+            return f"⚠️ Refused {it['label']} (link or outside the sandbox)"
+        import stat as _stat
+        if _stat.S_ISLNK(st.st_mode):
             return f"⚠️ Refused {it['label']} (link or outside the sandbox)"
         from .file_system import _released_write_block
-        if _released_write_block(project_store, root, str(path.resolve().relative_to(root.resolve())), removes=True):
+        try:
+            _rel = str(path.relative_to(root))
+        except ValueError:
+            return f"⚠️ Refused {it['label']} (link or outside the sandbox)"
+        if _released_write_block(project_store, root, _rel, removes=True):
             return f"⚠️ Refused {it['label']} — inside a RELEASED project (immutable)"
-        if path.is_file():
-            path.unlink()
-            return f"✅ Deleted {it['label']}"
+        if not _stat.S_ISREG(st.st_mode):
+            return f"ℹ️ {it['label']} no longer exists"
+        try:
+            if unlink_under(boundary, path):
+                return f"✅ Deleted {it['label']}"
+        except (OSError, ValueError):
+            return f"⚠️ Refused {it['label']} (link or outside the sandbox)"
         return f"ℹ️ {it['label']} no longer exists"
     if k == "document":
         memory_system.delete_document_by_name(r["name"])
@@ -4093,7 +4163,12 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
     # the sandbox, prefer exact name / stem matches, only fall back to
     # substring when nothing better matches, and explicitly verify each
     # deletion target stays inside the sandbox root before unlinking.
-    if sandbox_dir is not None:
+    from ..utils.host_paths import scoped_dir_refusal, within_sandbox
+    _scope_bad = scoped_dir_refusal(sandbox_dir) if sandbox_dir is not None else None
+    if _scope_bad:
+        # §4XC C1: a project folder swapped for a link would have walked (and unlinked) the link's target
+        report.append("⚠️ Disk: " + _scope_bad)
+    if sandbox_dir is not None and not _scope_bad:
         try:
             sandbox_root = Path(sandbox_dir).resolve()
             target_basename = Path(clean_target).name.lower()
@@ -4118,7 +4193,8 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
             exact_hits: list[Path] = []
             stem_hits: list[Path] = []
             substr_hits: list[Path] = []
-            for root, dirs, files in os.walk(sandbox_root):
+            from ..utils.host_paths import walk_in_sandbox   # §4XC r2 D: listed pinned (no host names)
+            for root, dirs, files in walk_in_sandbox(sandbox_root):
                 # Skip hidden + heavy dirs
                 dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ('node_modules', 'venv', '__pycache__', 'env', 'acquired_skills')]
                 for fname in files:
@@ -4275,7 +4351,7 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
                     # Hard sandbox containment check before unlink —
                     # path-component-wise, NOT str.startswith (which would
                     # accept a sibling like '…/sandbox_evil').
-                    if not _is_within_root(resolved, sandbox_root):
+                    if not _is_within_root(resolved, sandbox_root) or not within_sandbox(resolved, sandbox_dir):
                         report.append(f"⚠️ Disk: Refused unsafe path '{victim}' (outside sandbox)")
                         continue
                     # §4KW: the RELEASED-project lock, per file the sweep
@@ -4299,7 +4375,8 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
                             _pl.add("file", {"path": str(resolved), "root": str(sandbox_root)},
                                     f"file {resolved.relative_to(sandbox_root)}")
                             continue
-                        resolved.unlink()
+                        from ..utils.host_paths import sandbox_boundary as _sbb, unlink_under as _uu
+                        _uu(_sbb(sandbox_dir), resolved)     # §4XC r1: from the OUTER root, never through a link
                         report.append(f"✅ Disk: Deleted '{resolved.relative_to(sandbox_root)}'")
                 except Exception as de:
                     report.append(f"⚠️ Disk: Could not delete '{victim}': {de}")

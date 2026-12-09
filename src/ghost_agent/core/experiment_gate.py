@@ -76,16 +76,27 @@ def _read(ws: Path, rel: str) -> Optional[str]:
         rel = str(rel or "").strip().lstrip("/")
         if not rel or ".." in rel.split("/"):
             return None
-        target = ws / rel
-        if not target.is_file():
-            return None
-        # a link INSIDE the workspace is read like the file (delivering a
-        # link must not hide a write-up); one leading OUT is never read
-        real_ws = os.path.realpath(ws)
-        if not os.path.realpath(target).startswith(real_ws + os.sep):
-            return None
-        with open(target, "rb") as fh:
-            return fh.read(_MAX_READ).decode("utf-8", errors="replace")
+        data = _read_ws(ws, rel, _MAX_READ)
+        return None if data is None else data.decode("utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+
+
+def _read_ws(ws: Path, rel: str, cap: int):
+    """§4XC r2: the first ``cap`` bytes of the workspace file ``rel`` — None when
+    it is missing, not a regular file, or leads out. A link INSIDE the
+    workspace is read like the file (delivering a link must not hide a
+    write-up): it is resolved, judged inside, and then read through the pinned
+    walk from the outer root at its resolved spelling, so a folder swapped for
+    a link after the judgement is refused, and a FIFO cannot wedge the read."""
+    from ..utils.host_paths import read_in_sandbox
+    target = ws / rel
+    real_ws = os.path.realpath(ws)
+    real = os.path.realpath(target)
+    if not real.startswith(real_ws + os.sep):
+        return None
+    try:
+        return read_in_sandbox(ws, Path(real), cap)
     except (OSError, ValueError):
         return None
 
@@ -97,7 +108,8 @@ def _named_text_files(ws: Path, texts: Iterable[str]) -> List[str]:
     names, paths = _named_tokens(texts)
     out: List[str] = []
     try:
-        for dirpath, _dirs, files in os.walk(ws, topdown=True, followlinks=False):
+        from .workspace_cleanup import _walk            # §4XC r2: listed relative to dir fds (pinned)
+        for dirpath, _dirs, files in _walk(ws, topdown=True):
             if dirpath == str(ws):
                 _dirs[:] = [d for d in _dirs if d != QUARANTINE_DIR]     # a quarantined run is no data
             for f in files:
@@ -268,13 +280,11 @@ QUARANTINE_DIR = "simulated"
 def _holds(ws: Path, rel: str, text: str) -> bool:
     """The workspace file ``rel`` (inside ``ws``, no link out) holds exactly the kept transcript's bytes."""
     try:
-        target = ws / rel
-        if ".." in rel.split("/") or not target.is_file():
-            return False
-        if not os.path.realpath(target).startswith(os.path.realpath(ws) + os.sep):
+        if ".." in rel.split("/"):
             return False
         data = text.encode("utf-8", errors="replace")
-        return target.stat().st_size == len(data) and target.read_bytes() == data
+        got = _read_ws(ws, rel, len(data) + 1)          # §4XC r2: pinned, one byte past: a longer file differs
+        return got is not None and got == data
     except (OSError, ValueError):
         return False
 
@@ -370,7 +380,6 @@ def quarantine(store, project_id: str, rels: Sequence[str]) -> List[str]:
     moved: List[str] = []
     try:
         ws = Path(store.ensure_workspace(project_id))
-        real_ws = os.path.realpath(ws)
     except Exception:  # noqa: BLE001
         return moved
     for rel in rels or ():
@@ -379,25 +388,37 @@ def quarantine(store, project_id: str, rels: Sequence[str]) -> List[str]:
             if not rel or ".." in rel.split("/") or rel.split("/")[0] == QUARANTINE_DIR:
                 continue
             src = ws / rel
-            if os.path.islink(src) or not src.is_file():
-                continue
-            if not os.path.realpath(src).startswith(real_ws + os.sep):
+            from ..utils.host_paths import lstat_in_sandbox, rename_under, sandbox_boundary
+            import stat as _stat
+
+            def _there(r):
+                try:
+                    lstat_in_sandbox(ws, ws / r)
+                    return True
+                except FileNotFoundError:
+                    return False
+            try:
+                if not _stat.S_ISREG(lstat_in_sandbox(ws, src).st_mode):
+                    continue                     # a link, a folder, a FIFO: not moved
+            except (OSError, ValueError):
                 continue
             dest_rel = f"{QUARANTINE_DIR}/{rel}"
             n = 1
             head, _sl, base = rel.rpartition("/")
-            while (ws / dest_rel).exists():
+            while _there(dest_rel):
                 n += 1
                 # the FILE name gets the suffix (r1: "results/v1.0/notes" had
                 # its folder renamed)
                 stem, dot, ext = base.rpartition(".")
                 nb = f"{stem}.{n}.{ext}" if dot and stem else f"{base}.{n}"
                 dest_rel = f"{QUARANTINE_DIR}/{head}/{nb}" if head else f"{QUARANTINE_DIR}/{nb}"
-            dest = ws / dest_rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if not os.path.realpath(dest.parent).startswith(real_ws + os.sep):
-                continue
-            os.replace(src, dest)
+            # §4XC r2: both parents pinned from the outer root, the quarantine
+            # folders created there (never through a link), the rename
+            # relative to the two fds — `mkdir` + `os.replace` by path
+            # followed a folder swapped for a link
+            _ob = sandbox_boundary(getattr(store, "sandbox_root", None) or ws)   # §4XC r2 D: the agent's own root
+            _rel_ws = Path(os.path.realpath(ws))
+            rename_under(_ob, _rel_ws / rel, _rel_ws / dest_rel)
             moved.append(dest_rel)
             # the record follows the move (audit: a stale artifact row kept
             # the fake listed as a deliverable, its manifest line as fact)
@@ -405,7 +426,7 @@ def quarantine(store, project_id: str, rels: Sequence[str]) -> List[str]:
                 store.unregister_file(project_id, rel)
             except Exception:  # noqa: BLE001
                 logger.warning("quarantine: %s moved but its record is stale", rel, exc_info=True)
-        except OSError:
+        except (OSError, ValueError):
             logger.debug("quarantine of %s skipped", rel, exc_info=True)
     return moved
 

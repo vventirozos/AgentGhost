@@ -66,6 +66,7 @@ import json
 import logging
 import math
 import os
+import stat as _stat_mod
 import re
 import secrets
 import shlex
@@ -80,9 +81,40 @@ _REGISTRY_MAX_BYTES = 8 * 1024 * 1024
 _SENTINEL_MAX_BYTES = 4096
 
 from ..tools.file_system import (
-    read_bytes_nofollow as _read_bytes_nofollow,
+    read_bytes_nofollow as _fs_read_bytes_nofollow,
     write_text_nofollow as _write_text_nofollow,
 )
+
+
+#: §4XC r1b: the most a `.jobs` read without its own cap may take
+_JOBS_READ_DEFAULT_CAP = 64 * 1024 * 1024
+
+
+def _in_jobs_dir(path) -> bool:
+    return Path(str(path)).parent.name == ".jobs"
+
+
+def _read_bytes_nofollow(path, *, max_bytes: int = 0, from_start: bool = False) -> bytes:
+    """§4XC r1b: a read of a FIXED name in `<workspace>/.jobs/` walks from the
+    workspace root with O_NOFOLLOW at `.jobs` too (`host_paths.read_in_sandbox`)
+    — `read_bytes_nofollow` refused a link only at the file, so `.jobs`
+    swapped for a link after `host_dir` checked it read `registry.json`,
+    `<jid>.log`, `.pid` or `.exit` from wherever it pointed (the log goes to
+    the model). Stores outside the sandbox (nonces, launches) keep the plain
+    last-component read."""
+    if _in_jobs_dir(path):
+        from ..utils.host_paths import read_in_sandbox
+        pp = Path(str(path))
+        return read_in_sandbox(pp.parent.parent, pp, max_bytes or _JOBS_READ_DEFAULT_CAP,
+                               tail=not from_start and bool(max_bytes))
+    return _fs_read_bytes_nofollow(path, max_bytes=max_bytes, from_start=from_start)
+
+
+def _jobs_lstat(path) -> os.stat_result:
+    """§4XC r1b: `lstat` of a `.jobs` entry with `.jobs` itself walked, not followed."""
+    from ..utils.host_paths import lstat_in_sandbox
+    pp = Path(str(path))
+    return lstat_in_sandbox(pp.parent.parent, pp)
 from typing import Dict, List, Optional, Tuple
 
 from ..utils.logging import Icons, pretty_log
@@ -356,6 +388,27 @@ def _tool_stop_note_killed(tool: str = "") -> None:
         note_killed(tool)
     except Exception:  # noqa: BLE001
         pass
+
+def _host_path_under(root: Path, path, workspace=None) -> Path:
+    """``path`` spelled under the RESOLVED ``root`` (§4XC r1): job paths are
+    built from the unresolved workspace (`/tmp/x` vs `/private/tmp/x`), so a
+    path under the unresolved ``workspace`` spelling is re-spelled under
+    ``root`` — lexically, never by following a link below it. ValueError when
+    ``path`` is under neither."""
+    p = Path(os.path.normpath(str(path)))
+    try:
+        p.relative_to(root)
+        return p
+    except ValueError:
+        pass
+    if workspace is not None:
+        ws = Path(os.path.normpath(str(workspace)))
+        try:
+            return Path(root) / p.relative_to(ws)
+        except ValueError:
+            pass
+    raise ValueError(f"{path!r} is not under {root!r}")
+
 
 class SandboxJobSupervisor:
     """Promote, track, and reap detached long-running sandbox commands.
@@ -708,20 +761,12 @@ class SandboxJobSupervisor:
         # killed, never collectable.
         from .registry_guard import refuse_save_if_unreadable
         refuse_save_if_unreadable(self)              # §4MD M9
-        tmp = self._registry_path.with_suffix(
-            f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            # ⚠ O_NOFOLLOW. The temp file sits in the same
-            # model-writable directory; a symlink there redirects the
-            # registry write onto an arbitrary host file.
-            _write_text_nofollow(tmp, json.dumps(reg, indent=2))
-            os.replace(tmp, self._registry_path)
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+        # §4XC leftovers: the temp write AND the rename relative to ONE fd on `.jobs`, opened O_NOFOLLOW from the
+        # workspace root — `.jobs` swapped for a link after `host_dir` checked it can no longer move the registry
+        # (unique temp name kept: the §4BW concurrent-writer fix).
+        from ..utils.host_paths import write_text_atomic_under
+        write_text_atomic_under(Path(self.sandbox.host_workspace), self._registry_path,
+                                json.dumps(reg, indent=2))
 
     def list_entries(self) -> List[dict]:
         """Read-only snapshot of every tracked job, oldest first."""
@@ -934,18 +979,17 @@ class SandboxJobSupervisor:
     def _read_log(self, jid: str) -> bytes:
         try:
             path = self._paths(jid)["log"]
-            size = path.stat().st_size
-            if size <= _LOG_READ_CAP:
-                # ⚠ O_NOFOLLOW: this log is returned TO THE MODEL, and a
-                # symlink planted at `<jid>.log` inside the (guarded)
-                # .jobs dir made it any host file. The DIRECTORY check
-                # above does not cover the files in it — the same split
-                # services.py had in mirror image.
-                return _read_bytes_nofollow(path)
-            # ⚠ THE OTHER BRANCH OF THE SAME FUNCTION. Round 4 fixed the
-            # small-file path; a symlink to a file OVER the cap routed here
-            # and was read with a plain `open()`. `path.stat()` above also
-            # follows the link, which is how it got here.
+            # §4XC M2: ONE bounded read decides the branch. `path.stat()` then
+            # an uncapped read let the container grow the file in between
+            # (and stat() followed a link).
+            first = _read_bytes_nofollow(path, max_bytes=_LOG_READ_CAP + 1, from_start=True)
+            if len(first) <= _LOG_READ_CAP:
+                return first
+            # ⚠ O_NOFOLLOW on every read: this log is returned TO THE MODEL,
+            # and a symlink planted at `<jid>.log` inside the (guarded) .jobs
+            # dir made it any host file (round 4; the over-cap branch below
+            # once used a plain `open()`).
+            size = max(_jobs_lstat(path).st_size, _LOG_READ_CAP + 1)
             half = _LOG_READ_CAP // 2
             # §4LO: read the two ends, never the whole file — a 1 GB job log
             # read whole cost ~2 GB of host memory to keep 32 MB of it
@@ -1067,7 +1111,7 @@ class SandboxJobSupervisor:
 
     def _log_size(self, jid: str) -> int:
         try:
-            return self._paths(jid)["log"].stat().st_size
+            return _jobs_lstat(self._paths(jid)["log"]).st_size
         except (OSError, ValueError):
             return 0
 
@@ -1089,21 +1133,23 @@ class SandboxJobSupervisor:
             paths = self._paths(jid)
         except ValueError:
             return
-        keys = ["script", "pid", "exit"] + (["log"] if drop_log else [])
-        for key in keys:
-            try:
-                paths[key].unlink()
-            except OSError:
-                pass
+        # §4XC r1 (reproduced: 1,291 host-file deletions in 39,748 cleanups):
+        # every unlink walks from the RESOLVED sandbox root with O_NOFOLLOW
+        # (`host_paths.unlink_under`) — a folder on the way swapped for a link
+        # between the check and the unlink is refused, never followed. A
+        # directory is never removed.
+        from ..utils.host_paths import unlink_under
         try:
-            (self.host_dir / f"{jid}.exit.tmp").unlink()
-        except OSError:
-            pass
-        for extra in self._safe_cleanup_paths(
-                (entry or {}).get("cleanup_paths")):
+            root = Path(self.sandbox.host_workspace).resolve()
+        except Exception:  # noqa: BLE001
+            return
+        keys = ["script", "pid", "exit"] + (["log"] if drop_log else [])
+        targets = [paths[key] for key in keys] + [self.host_dir / f"{jid}.exit.tmp"]
+        targets += self._safe_cleanup_paths((entry or {}).get("cleanup_paths"))
+        for target in targets:
             try:
-                extra.unlink()
-            except OSError:
+                unlink_under(root, _host_path_under(root, target, self.sandbox.host_workspace))
+            except (OSError, ValueError):
                 pass
 
     def _safe_cleanup_paths(self, raw) -> List[Path]:
@@ -1125,18 +1171,35 @@ class SandboxJobSupervisor:
         except Exception:  # noqa: BLE001
             return out
         for item in raw or ():
+            # §4XC r1: judged LEXICALLY (absolute, normalised, no `..`), never
+            # by `.resolve()` — resolving follows a link the container planted
+            # and the verdict then described the link's target. The unlink
+            # itself re-walks from the root with O_NOFOLLOW, so a path through
+            # a link is refused at use.
             try:
-                path = Path(str(item)).resolve()
+                s = str(item)
+                if not os.path.isabs(s) or "\x00" in s:
+                    raise ValueError
+                path = Path(os.path.normpath(s))
+                if ".." in Path(s).parts:
+                    raise ValueError
             except (OSError, ValueError, TypeError):
                 continue
-            if path == root or root not in path.parents:
+            try:
+                path = _host_path_under(root, path, self.sandbox.host_workspace)
+            except ValueError:
+                path = None
+            if path is None or path == root or root not in path.parents:
                 logger.warning(
                     "sandbox job cleanup: refusing to delete %s — outside "
                     "the sandbox root %s (registry row is malformed or "
-                    "tampered with)", path, root)
+                    "tampered with)", item, root)
                 continue
-            if path.is_dir():
-                continue          # unlink() only; never a tree
+            try:                  # unlink() only; never a tree (shipped rule) — lstat: a link is not followed
+                if _stat_mod.S_ISDIR(os.lstat(str(path)).st_mode):
+                    continue
+            except OSError:
+                pass              # missing now: the unlink re-walks and refuses or no-ops
             out.append(path)
         return out
 
@@ -1235,9 +1298,10 @@ class SandboxJobSupervisor:
         self._nonces[jid] = nonce
         self._note_pending_nonce(jid)
         self._save_nonces()
-        # ⚠ The un-migrated sibling of the `.cmd.sh` fix. Random jid plus a
-        # preceding unlink narrows it; the kernel closes it.
-        _write_text_nofollow(paths["script"],
+        # §4XC leftovers: written relative to an O_NOFOLLOW fd on `.jobs` — a directory swapped for a link
+        # after `host_dir` checked it is refused (ELOOP), not followed onto the host.
+        from ..tools.file_system import write_text_nofollow_in_dir
+        write_text_nofollow_in_dir(paths["script"].parent, paths["script"].name,
             "#!/bin/sh\n"
             # $$ under setsid is the session/group leader, so `kill -- -$$`
             # reaps the whole tree (the command may fork children).
@@ -1996,12 +2060,24 @@ class SandboxJobSupervisor:
             # Stale `registry.<pid>.<hex>.tmp` files from a process that died
             # between write and rename. Harmless but they accumulate in a
             # directory the model can list.
-            for stale in self.host_dir.glob("registry.*.tmp"):
-                try:
-                    if time.time() - stale.stat().st_mtime > 3600:
-                        stale.unlink()
-                except OSError:
-                    pass
+            # §4XC r1: listed and removed relative to the PINNED `.jobs` fd
+            # (a glob + unlink by path followed `.jobs` swapped for a link)
+            try:
+                from ..utils.host_paths import pinned_parent as _pp
+                _root = Path(self.sandbox.host_workspace).resolve()
+                with _pp(_root, _host_path_under(_root, self.host_dir / "registry.json",
+                                                  self.sandbox.host_workspace)) as (_dfd, _n):
+                    for _name in os.listdir(_dfd):
+                        if not (_name.startswith("registry.") and _name.endswith(".tmp")):
+                            continue
+                        try:
+                            _st = os.stat(_name, dir_fd=_dfd, follow_symlinks=False)
+                            if time.time() - _st.st_mtime > 3600:
+                                os.unlink(_name, dir_fd=_dfd)
+                        except OSError:
+                            pass
+            except (OSError, ValueError):
+                pass
             if dirty:
                 self._save(reg)
         return changed

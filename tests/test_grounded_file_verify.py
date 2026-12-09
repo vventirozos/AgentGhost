@@ -790,7 +790,10 @@ class TestResolveFailsOpenNotClosed:
         from unittest.mock import patch
         d = Path(tempfile.mkdtemp())
         (d / "out.csv").write_text("real content")
-        with patch("pathlib.Path.rglob",
+        # §4XC r2 D: the basename search lists through the pinned walk
+        # (`host_paths.rglob_in_sandbox`), not `Path.rglob` — the error is
+        # injected at the listing the code actually uses
+        with patch("ghost_agent.utils.host_paths.rglob_in_sandbox",
                    side_effect=RuntimeError("bind mount went away")):
             r = GhostAgent._verify_file_artifacts(["projects/p1/out.csv"],
                                                   str(d))

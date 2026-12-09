@@ -562,7 +562,13 @@ def _keep_versions_before_run(command: str, sandbox_dir, container_workdir: str 
                 if hp is None:
                     continue
                 if any(c in str(hp) for c in "*?["):
-                    removed += [Path(x) for x in _glob.glob(str(hp))[:500]]
+                    # §4XC r2 D (host IO): expanded over the pinned walk from the sandbox root — `glob.glob`
+                    # by path listed a host folder swapped in for a sandbox one
+                    from ..utils.host_paths import glob_in_sandbox
+                    _pp = Path(hp).parts
+                    _gi = next(i for i, x in enumerate(_pp) if any(c in x for c in "*?["))
+                    removed += glob_in_sandbox(sandbox_dir, Path(*_pp[:_gi]), "/".join(_pp[_gi:]), limit=500,
+                                               recursive=False)   # glob.glob's own (non-recursive) semantics
                 else:
                     removed.append(hp)
             for t in _written_paths(head, args, raw):
@@ -655,6 +661,26 @@ _TIMEOUT_KILL_CODES = (124, 137, 143)
 #: the model spent four turns timing imports before guessing memory. A 137
 #: that lands this many seconds before the budget cannot be the timeout.
 _OOM_KILL_MARGIN_S = 30
+#: §4XC: a command that signals its own background processes (`kill $!`, `kill %1`, `kill -9 $P`, `pkill -f x`)
+_OWN_KILL_RE = re.compile(r"\b(?:kill|pkill|killall)\b")
+_KILL_HEADS = frozenset({"kill", "pkill", "killall"})
+
+
+def _sends_own_kill(command: str) -> bool:
+    """§4XC r1: a simple command of ``command`` IS a kill (`kill $!`, `pkill -f srv`) — not a word that merely
+    contains one (`python3 kill-switch.py`, a file called `kill_list.txt`)."""
+    try:
+        return any(h in _KILL_HEADS for h, _a, _r, _x in _shell_segments(str(command or "")))
+    except Exception:  # noqa: BLE001
+        return bool(_OWN_KILL_RE.search(str(command or "")))
+
+
+def _num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
 
 
 def _kill_is_oom(exit_code, elapsed_s) -> bool:
@@ -764,31 +790,42 @@ def read_status_file(host_path, *, delete: bool = True) -> list:
     if not host_path:
         return []
     p = Path(str(host_path))
+    # §4XC r2: everything relative to the status FOLDER's fd, opened from the
+    # workspace root with O_NOFOLLOW (`pinned_parent`): the folder swapped for
+    # a link after a check cannot move the read, the delete or the prune onto
+    # the host (the by-path `os.unlink(e.path)` prune followed it).
+    import stat as _stat
+    from ..utils.host_paths import pinned_parent
     try:
-        import stat as _stat
-        if not _stat.S_ISDIR(os.lstat(p.parent).st_mode):
-            return []
-        if not _stat.S_ISREG(os.lstat(p).st_mode):
-            return []
-        fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
+        pin = pinned_parent(p.parent.parent, p)
+        dfd, name = pin.__enter__()
+    except (OSError, ValueError):
         return []
     try:
-        import stat as _stat
-        from .file_system import _block_if_regular       # §4SD: a regular file reads BLOCKING (virtiofs EAGAIN)
-        if not _stat.S_ISREG(_block_if_regular(fd).st_mode):
+        try:
+            if not _stat.S_ISREG(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+                return []
+            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                         dir_fd=dfd)
+        except OSError:
             return []
-        data = os.read(fd, _STATUS_FILE_MAX)
-    except OSError:
-        return []
+        try:
+            from .file_system import _block_if_regular       # §4SD: a regular file reads BLOCKING (virtiofs EAGAIN)
+            if not _stat.S_ISREG(_block_if_regular(fd).st_mode):
+                return []
+            data = os.read(fd, _STATUS_FILE_MAX)
+        except OSError:
+            return []
+        finally:
+            os.close(fd)
+            if delete:
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    pass
+            _prune_status_dir(dfd)
     finally:
-        os.close(fd)
-        if delete:
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-        _prune_status_dir(p.parent)
+        pin.__exit__(None, None, None)
     return _parse_status(data.decode("utf-8", "replace"))
 
 
@@ -796,16 +833,23 @@ _STATUS_KEEP_S = 24 * 3600
 _STATUS_PRUNE_MAX = 2000          # entries looked at per read (the model can fill the directory)
 
 
-def _prune_status_dir(d) -> None:
-    """Status files a job wrote and nobody read (a timed-out run, a job collected twice) leave after a day."""
+def _prune_status_dir(dfd: int) -> None:
+    """Status files a job wrote and nobody read (a timed-out run, a job collected twice) leave after a day.
+    §4XC r2: listed and unlinked relative to the status folder's pinned fd ``dfd`` (never by path)."""
+    import stat as _stat
     try:
         cut = time.time() - _STATUS_KEEP_S
-        for n, e in enumerate(os.scandir(d)):
+        for n, name in enumerate(os.listdir(dfd)):
             if n >= _STATUS_PRUNE_MAX:
                 break
-            if re.fullmatch(r"[0-9a-f]{32}", e.name) and e.is_file(follow_symlinks=False) \
-                    and e.stat(follow_symlinks=False).st_mtime < cut:
-                os.unlink(e.path)
+            if not re.fullmatch(r"[0-9a-f]{32}", name):
+                continue
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if _stat.S_ISREG(st.st_mode) and st.st_mtime < cut:
+                    os.unlink(name, dir_fd=dfd)
+            except OSError:
+                continue
     except OSError:
         pass
 
@@ -1214,7 +1258,10 @@ _PIPESTATUS_TRAILER = (
     # §4PH (R2-8): the FIRST non-zero stage is the one that failed — the
     # producer's code, not the grep's 1 that followed it
     '__g_r=0; for __g_s in "${__g_ps[@]}"; do [ "$__g_s" -ne 0 ] && [ "$__g_r" -eq 0 ] && __g_r=$__g_s; done; exit $__g_r')
-_PIPESTATUS_LINE_RE = re.compile(r"\n?" + re.escape(_PIPESTATUS_MARK) + r"([0-9 ]*)\n?\s*\Z")
+_PIPESTATUS_LINE_RE = re.compile(r"\n?" + re.escape(_PIPESTATUS_MARK) + r"([0-9 ]*)\n?\s*"
+                                 # §4XC: the sandbox appends its spill pointer AFTER the run's tail when the
+                                 # output was truncated (sandbox/docker.py) — the marker is then not last
+                                 r"(\n?\[Full output \(\d+ KB\) saved to '[^'\n]*'[^\n]*\])?\s*\Z")
 
 
 def _grep_tail_after_pipe(command: str) -> bool:
@@ -1271,7 +1318,7 @@ def _take_pipestatus_only(output):
         codes = [int(x) for x in m.group(1).split()]
     except ValueError:
         codes = None
-    return text[:m.start()], codes
+    return text[:m.start()] + ("\n" + m.group(2).lstrip("\n") if m.group(2) else ""), codes
 
 
 def _normalise_pipe_exit(command: str, exit_code, output: str = "") -> int:
@@ -1885,7 +1932,28 @@ _SELF_OVERWRITE_MSG = (
     "REWRITE '{base}' itself, use file_system write.)")
 
 
-def _self_loading_overwrite(filename, content, host_path) -> str:
+#: §4XC (reader C M2): the largest file the execute path reads whole — a source file, never a 400 MB log
+_READ_CAP = 4 * 1024 * 1024
+
+
+def _read_capped(path, cap: int = None, *, sandbox_dir=None):
+    """The file's text (UTF-8, errors replaced), or None when it is larger than ``cap`` (default `_READ_CAP`) —
+    read at most cap+1 bytes, so a huge file the model points at is never pulled into the agent's memory.
+    §4XC leftovers: ONE open (no stat-then-read), never through a symbolic link at the file, never a FIFO or
+    device (`host_paths.read_capped`); those raise OSError like a missing file.
+    §4XC r1: with ``sandbox_dir`` the walk starts at the OUTER sandbox root with O_NOFOLLOW at every folder (a
+    parent swapped for a link after `_get_safe_path` was followed); without one, the opened file's kernel path must
+    equal the checked path. Outside the root → ValueError."""
+    from ..utils.host_paths import read_capped, read_agent_path, sandbox_boundary
+    cap = _READ_CAP if cap is None else cap
+    raw = (read_capped(path, cap + 1, root=sandbox_boundary(sandbox_dir)) if sandbox_dir is not None
+           else read_agent_path(path, cap + 1))           # §4XC r2 D: the pinned walk from the path's scope
+    if len(raw) > cap:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _self_loading_overwrite(filename, content, host_path, sandbox_dir=None) -> str:
     """ft live 11-18 (w6_rest): `execute(filename='ft/app.py', content=<a test that loads ft/app.py>)` WRITES the
     content to that filename before running it — the model's Flask app was replaced by its own test script. Refused
     only when the new script loads that very file (names its path, or imports its module) AND the file exists with
@@ -1912,9 +1980,11 @@ def _self_loading_overwrite(filename, content, host_path) -> str:
     try:
         if not host_path.is_file():
             return ""
-        old = host_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        old = _read_capped(host_path, sandbox_dir=sandbox_dir)
+    except (OSError, ValueError):
         return ""
+    if old is None:
+        old = "\0(larger than the read cap)"       # §4XC: not the new script, and it exists: the check applies
     if not old.strip() or old.strip() == new.strip():
         return ""
     return _SELF_OVERWRITE_MSG.format(filename=filename, base=base)
@@ -1977,7 +2047,34 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         # the sandbox layer already said the CONTAINER died (§4MD M10): the
         # OOM advice ("reduce peak memory") would send the model to rewrite
         # correct code
-        if _kill_is_oom(exit_code, elapsed_s) and not str(msg or "").lstrip().startswith("[SANDBOX INFRA ERROR]"):
+        _early = (elapsed_s is not None and _num(elapsed_s) is not None
+                  and _num(elapsed_s) < _EXEC_TIMEOUT_S - _OOM_KILL_MARGIN_S)
+        if exit_code == 143 and _early and _sends_own_kill(command):
+            # §4XC: the command signals its own processes (`srv & …; kill $!; wait $!` exits 143) — that kill is
+            # the status, not the budget
+            _code_note = (f" (exit {exit_code} after {float(elapsed_s):.0f}s — a process this command "
+                          f"signalled itself; NOT the {_EXEC_TIMEOUT_S}s budget)")
+            hint = hint
+        elif exit_code == 137 and _early and _sends_own_kill(command) and not str(msg or "").lstrip().startswith(
+                "[SANDBOX INFRA ERROR]"):
+            # §4XC r1: a 137 with a kill in the command is EITHER that kill (`kill -9 $!; wait`) or the OOM killer
+            # (`pkill -f old; python3 train.py`) — say both; the memory advice stays
+            _code_note = (f" (KILLED after {float(elapsed_s):.0f}s — far under the {_EXEC_TIMEOUT_S}s budget: a "
+                          f"kill this command sent itself, or out of memory; not the time limit)")
+            _t_hint = (f"Exit 137 after only {float(elapsed_s):.0f}s: either a `kill -9` in this command ended the "
+                       f"process, or the kernel OOM killer did — the sandbox is capped at {_sandbox_mem_limit()} "
+                       f"of memory. If the killed process was not one your command signalled, reduce PEAK MEMORY: "
+                       f"process in chunks, subsample, `del` large arrays, use float32.")
+            hint = f"{_t_hint}\n\n{hint}" if hint else _t_hint
+        elif exit_code == 143 and _early:
+            # §4XC: SIGTERM far under the budget is not the budget kill (that is `timeout`'s 124 / its -k 137)
+            _code_note = (f" (exit 143 after {float(elapsed_s):.0f}s — terminated by a signal (SIGTERM), "
+                          f"NOT the {_EXEC_TIMEOUT_S}s budget)")
+            _t_hint = (f"Exit 143 after only {float(elapsed_s):.0f}s means something sent the process SIGTERM — "
+                       f"a `kill` in the command or a script, a supervisor, or the program itself. It is not "
+                       f"the sandbox time limit; read the output above for who ended it.")
+            hint = f"{_t_hint}\n\n{hint}" if hint else _t_hint
+        elif _kill_is_oom(exit_code, elapsed_s) and not str(msg or "").lstrip().startswith("[SANDBOX INFRA ERROR]"):
             # §4HZ: a 137 this far under the budget is the OOM killer. Say
             # so — and say "memory", because the timeout advice (fewer
             # iterations, checkpoint) does nothing for a peak-memory kill.
@@ -2067,6 +2164,12 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                 "Either run a script: execute(filename=\"x.py\", content=...) (written, then run), or write the "
                 "file with file_system(operation=\"write\") and then execute(command=...)."),
                 reason_code="execute_ambiguous_args")
+
+        # §4XC D1: THE command the model sent. Every guard below reads THIS, never `command` — the inline `-c`
+        # auto-convert further down rewrites `command` into `printf <base64> | base64 -d > … && bash …`, and the
+        # guards that used to read the rewrite saw only base64 (`bash -c 'cd /workspace; rm -rf projects; echo
+        # x'` ran past the bulk-removal guard, with no version kept). Enumerated by tests/test_4xc_shell_guards.py.
+        _sent = command
 
         # §4UY C1: the leading-`cd` rewrite is gone. It stripped `cd /opt|/home|/root|/app|/sandbox|/usr/src… &&`
         # and ran the rest in the project folder — `cd /opt/scratch && rm -rf *` became `rm -rf *` in the project,
@@ -2311,7 +2414,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         _metacog = kwargs.get("_metacog_bundle")
         try:
             from .validators import validate_shell
-            _shell_ok, _shell_reason = validate_shell(command)
+            _shell_ok, _shell_reason = validate_shell(_sent)
             # Released-workspace shell guard (2026-07-25 round 2): the
             # file-tool write block was bypassable via `execute` (redirects,
             # rm/mv/sed -i). A command that references a RELEASED project's
@@ -2319,16 +2422,16 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
             # create_version steer. Read-only commands pass untouched.
             if _shell_ok:
                 _rb = _released_shell_block(
-                    kwargs.get("project_store"), command, workdir=str(container_workdir or ""))
+                    kwargs.get("project_store"), _sent, workdir=str(container_workdir or ""))
                 if _rb:
                     return _format_error(_rb)
                 # Backgrounded-server guard (2026-07-30, §4G): a detached
                 # server must go through manage_services, or it becomes an
                 # invisible port-holder the registry can't see or stop.
-                _yb = _youtube_download_block(command)          # §4PI (R3-M5)
+                _yb = _youtube_download_block(_sent)          # §4PI (R3-M5)
                 if _yb:
                     return ToolOutcome.rejected(_format_error(_yb), reason_code="youtube_download_blocked")
-                _db = _daemonized_server_block(command) or _foreground_server_block(command)
+                _db = _daemonized_server_block(_sent) or _foreground_server_block(_sent)
                 if _db:
                     # A refusal: the command is not run. Left as a string it
                     # classified OK, so a blocked daemon start booked a
@@ -2337,7 +2440,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                         _format_error(_db),
                         reason_code="daemonized_server_blocked")
                 # §4UY C6/C21: nothing it removes or overwrites is lost (one rule with file_system)
-                await asyncio.to_thread(_keep_versions_before_run, command, sandbox_dir,
+                await asyncio.to_thread(_keep_versions_before_run, _sent, sandbox_dir,
                                         str(container_workdir or ""))
         except Exception as _vexc:
             logging.getLogger("GhostAgent").debug("shell validator crashed: %s", _vexc)
@@ -2384,13 +2487,15 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
             label=command[:120],
             project_id=_project_id_from_workdir(container_workdir),
             spill_large_output=True, **_workdir_kw)
+        _failures = []
         if promoted_job is None:
+            _failures = await _run_failures(cmd_str, sandbox_manager)
             exit_code, output, _pipe_codes = _read_shell_run(                             # §4UY C9/C10
-                command, exit_code, output, await _run_failures(cmd_str, sandbox_manager))
+                command, exit_code, output, _failures)
         else:
             output, _pipe_codes = _take_pipestatus(output)
             exit_code = _normalise_exit(command, exit_code, output)
-        if promoted_job is None and _bg_detached(command):
+        if promoted_job is None and _bg_detached(_sent):
             output = str(output or "") + _BG_NOTE                        # §4PH (R2-4)
         # Root fallback for project-scoped commands. When a project is active
         # the command runs from /workspace/projects/<id>, but the model may
@@ -2413,7 +2518,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         # workdir kwarg, i.e. disabled precisely when this happens. Re-derive
         # the project dir from the workspace-model mirror and retry once
         # from there, with a note naming the actual mechanism.
-        if exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES and not _workdir_kw and _looks_like_file_not_found(output) and _missing_target_named_by(command, output) and not _rerun_unsafe(command):
+        if exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES and not _workdir_kw and _looks_like_file_not_found(output) and _missing_target_named_by(command, output) and not _rerun_unsafe(_sent):
             _flap_pid = ""
             try:
                 _flap_pid = str(getattr(
@@ -2448,7 +2553,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                         f"files either drop stateful, or use the absolute "
                         f"project path.]")
 
-        if exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES and _workdir_kw and _looks_like_file_not_found(output) and _missing_target_named_by(command, output) and not _rerun_unsafe(command):
+        if exit_code != 0 and exit_code not in _TIMEOUT_KILL_CODES and _workdir_kw and _looks_like_file_not_found(output) and _missing_target_named_by(command, output) and not _rerun_unsafe(_sent):
             # Absolute-path variant first: when the command names files under
             # `/workspace/...` a workdir change can't help (absolute paths are
             # cwd-independent) — but the model almost always means the ACTIVE
@@ -2566,6 +2671,16 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                 _tail_toks = _tail_toks[1:]
             _tail_head = Path(_tail_toks[0]).name if _tail_toks else ""
             _grep_no_match = _tail_head in _EXIT1_MEANS_NO_MATCH
+            if _grep_no_match:
+                # §4XC: `python3 build.py > log 2>&1; grep -n WARNING log` — the grep found nothing, but the build
+                # it reads FAILED: that earlier program's status is the run's, as under a final 0 (§4UY C9/C10)
+                _got, _what = _list_failure(command, _failures, output)
+                if _got:
+                    _grep_no_match = False
+                    exit_code = _got
+                    output = str(output or "") + _list_failure_note(_got, _what).replace(
+                        "the shell's own status was 0 (the LAST command of the list succeeded)",
+                        "the last command (a search) only found no match")
 
         # Workspace command-outcome capture: record significant runs so
         # the user can later ask "what commands did I run yesterday?" or
@@ -2641,7 +2756,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
     except ValueError as ve:
         return _format_error(str(ve))
 
-    _clobber = _self_loading_overwrite(filename, content, host_path) if (content and not is_ephemeral) else ""
+    _clobber = _self_loading_overwrite(filename, content, host_path, sandbox_dir) if (content and not is_ephemeral) else ""
     if _clobber:
         pretty_log("Execution Blocked", f"'{filename}' would be overwritten by a script that loads it",
                    level="WARNING", icon=Icons.SHIELD)
@@ -2666,10 +2781,13 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
         # try/except around tool_execute, so a raw UnicodeDecodeError here
         # would propagate out of the tool instead of a formatted error.
         try:
-            content = await asyncio.to_thread(
-                lambda: host_path.read_text(encoding="utf-8", errors="replace"))
-        except OSError as _read_err:
+            content = await asyncio.to_thread(_read_capped, host_path, sandbox_dir=sandbox_dir)
+        except (OSError, ValueError) as _read_err:
             return _format_error(f"SYSTEM ERROR: could not read '{filename}': {_read_err}")
+        if content is None:                                   # §4XC (reader C M2)
+            return _format_error(f"SYSTEM ERROR: '{filename}' is larger than {_READ_CAP // (1024 * 1024)} MB — "
+                                 f"too large to run as a script source. Run it with execute(command=...) "
+                                 f"instead (`python3 {filename}`).")
         is_new_code = False
         # Existing-file source was never seen by the egress guard above
         # (it only vets `command`/inline `content`). Don't block — a legit
@@ -2802,6 +2920,21 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                 "environment": proxy_env
             }
             if sys.platform != "darwin":
+                # §4XC review r3: the same refusal as every sandbox command — under the
+                # network sidecar, Tor's exempt uid/gid would give the kernel DIRECT egress
+                _sm = getattr(sandbox_manager, "_sidecar_mode", None)
+                if callable(_sm) and _sm() is True:  # pylint: disable=not-callable  # checked just before
+                    from ..sandbox import tor_egress as _te
+                    if int(user_id) == _te.TOR_UID or int(group_id) == _te.TOR_GID:
+                        pretty_log("Sandbox Egress",
+                                   f"refusing the Jupyter kernel — the agent's uid:gid {user_id}:{group_id} "
+                                   "is the network sidecar's exempt Tor uid/gid",
+                                   level="CRITICAL", icon=Icons.SHIELD)
+                        return _format_error(
+                            f"Error: the stateful kernel would run as {user_id}:{group_id}, the network "
+                            "sidecar's exempt Tor uid/gid (direct egress) — refused.",
+                            hint="Run the agent as another user.",
+                        )
                 exec_kwargs["user"] = f"{user_id}:{group_id}"
                 
             # Guarded: `container` is None when the sandbox died or was
@@ -2953,7 +3086,7 @@ if has_error:
     sys.exit(1)
 """
         runner_path = _get_safe_path(sandbox_dir, ".jupyter_runner.py")
-        await asyncio.to_thread(runner_path.write_text, jupyter_runner_code)
+        await asyncio.to_thread(_ws_write, sandbox_dir, runner_path, jupyter_runner_code)
         
         exec_content = clean_content
         exec_rel_path = str(Path(rel_path).parent / f"._{Path(rel_path).name}")
@@ -2972,8 +3105,9 @@ if has_error:
         return _format_error(str(ve))
         
     # Stubbornness Guard checks the ORIGINAL file
-    if is_new_code and host_path.exists():
-        if host_path.stat().st_size < 1_000_000:
+    from ..utils.host_paths import stat_agent_path as _sap, is_regular_agent_path as _isreg   # §4XC E: pinned
+    if is_new_code and _isreg(host_path, sandbox_dir):
+        if _sap(host_path, sandbox_dir).st_size < 1_000_000:
             try:
                 # For Python files, indentation is semantic — two scripts that
                 # differ only in internal whitespace are NOT the same program.
@@ -2987,7 +3121,9 @@ if has_error:
                 ext_for_compare = rel_path.split('.')[-1].lower()
                 def _check_same():
                     # errors='replace' keeps this safe on near-binary files.
-                    existing = host_path.read_text(errors="replace")
+                    existing = _read_capped(host_path, max(_READ_CAP, 2 * len(clean_content) + 1024), sandbox_dir=sandbox_dir)
+                    if existing is None:                    # §4XC (reader C M2): larger than the new code
+                        return False
                     if ext_for_compare == "py":
                         return existing.strip() == clean_content.strip()
                     return "".join(existing.split()) == "".join(clean_content.split())
@@ -3010,16 +3146,14 @@ if has_error:
                 await asyncio.to_thread(keep_before_replace, host_path, str(filename), sandbox_dir)
             except Exception:  # noqa: BLE001
                 pass
-        await asyncio.to_thread(host_path.parent.mkdir, parents=True, exist_ok=True)
         try: 
-            await asyncio.to_thread(host_path.write_text, clean_content)
+            await asyncio.to_thread(_ws_write, sandbox_dir, host_path, clean_content)
         except Exception as e: 
             return _format_error(f"Error writing script: {e}")
             
     if stateful and ext == "py":
         try:
-            await asyncio.to_thread(exec_host_path.parent.mkdir, parents=True, exist_ok=True)
-            await asyncio.to_thread(exec_host_path.write_text, exec_content)
+            await asyncio.to_thread(_ws_write, sandbox_dir, exec_host_path, exec_content)
         except Exception as e: 
             return _format_error(f"Error writing stateful wrapper: {e}")
 
@@ -3208,7 +3342,7 @@ if has_error:
         # path is persisted on the job's registry row.
         if is_ephemeral and _promoted_job_landed is None:
             try:
-                await asyncio.to_thread(host_path.unlink, missing_ok=True)
+                await asyncio.to_thread(_ws_unlink, sandbox_dir, host_path)
             except Exception as ce:
                 _logger.debug(f"execute cleanup (ephemeral): {ce}")
         elif is_ephemeral:
@@ -3217,14 +3351,33 @@ if has_error:
                 filename, _promoted_job_landed.get("id"))
         if stateful and ext == "py":
             try:
-                await asyncio.to_thread(exec_host_path.unlink, missing_ok=True)
+                await asyncio.to_thread(_ws_unlink, sandbox_dir, exec_host_path)
             except Exception as ce:
                 _logger.debug(f"execute cleanup (stateful wrapper): {ce}")
             if 'runner_path' in locals() and runner_path:
                 try:
-                    await asyncio.to_thread(runner_path.unlink, missing_ok=True)
+                    await asyncio.to_thread(_ws_unlink, sandbox_dir, runner_path)
                 except Exception as ce:
                     _logger.debug(f"execute cleanup (jupyter runner): {ce}")
+
+
+def _ws_write(sandbox_dir, path, text: str) -> None:
+    """§4XC r2 (host IO only): the script / wrapper / runner is written into the
+    sandbox through the pinned walk from its OUTER root — missing folders made
+    O_NOFOLLOW relative to their parent's fd, the file replaced atomically, an
+    existing file's mode kept. `mkdir(parents=True)` + `write_text` by path
+    followed a folder (or the file) swapped for a link."""
+    from ..utils.host_paths import write_into_sandbox
+    write_into_sandbox(sandbox_dir, path, text.encode("utf-8"))
+
+
+def _ws_unlink(sandbox_dir, path) -> None:
+    """§4XC r2 (host IO only): `unlink(missing_ok=True)` through the pinned walk."""
+    from ..utils.host_paths import sandbox_boundary, unlink_under
+    try:
+        unlink_under(sandbox_boundary(sandbox_dir), Path(path))
+    except FileNotFoundError:
+        pass
 
 
 # ── §4UL (projects hook) ────────────────────────────────────────────────────

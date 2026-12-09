@@ -184,13 +184,17 @@ async def classify(text: str, *, tor_proxy: Optional[str] = None,
         _failed("no key in the key file", now_fn())
         return None
     try:
-        import httpx
         from ..core.llm import compute_tor_proxy
         target = f"{url}/classify"
+        from ..utils.egress_guard import credential_refusal
+        if credential_refusal(target):      # §4XC r2: the key never goes through Tor or to an unlisted name
+            _failed("service URL is not a place the key may go (see GHOST_LAN_HOSTS)", now_fn())
+            return None
         # a tailnet address stays direct and anything public goes through Tor: the agent's normal rule
         proxy = compute_tor_proxy(target, tor_proxy)
         from ..utils.aio import wait_for
-        async with httpx.AsyncClient(proxy=proxy, timeout=TIMEOUT_S, follow_redirects=False) as client:
+        from ..utils.egress_guard import async_client
+        async with async_client(proxy=proxy, timeout=TIMEOUT_S, follow_redirects=False) as client:
             response = await wait_for(client.post(target, json={"text": text[:MAX_TEXT_CHARS]},
                                                   headers={KEY_HEADER: key}), TOTAL_TIMEOUT_S)
         answer = _answer(response.json()) if response.status_code == 200 else None

@@ -45,6 +45,21 @@ _MODULE_IMPORT_RE = re.compile(
     r"(?:\bimport\s+(?:[\w$*{}\s,]+\s+from\s+)?|\bimport\s*\(\s*|\bexport\s+[\w$*{}\s,]+\s+from\s+)"
     r"[\"'`](\.{1,2}/[^\"'`?#]+)")
 
+#: §4XC M2: bytes read of a page or one of its scripts (was a 400k-CHAR slice
+#: taken after reading the whole file)
+_PAGE_READ_CAP = 400_000
+
+
+def read_text_capped(path, cap, root=None):
+    """Bounded read, never through a link. With ``root`` (§4XC r1) the file is
+    re-walked from the OUTER sandbox root with O_NOFOLLOW at every component
+    (`host_paths.read_capped(root=…)`), so a parent swapped for a link after
+    the `_inside` check is refused rather than followed."""
+    from ..utils.host_paths import read_text_capped as _r, sandbox_boundary
+    if root is None:
+        return _r(path, cap)
+    return _r(Path(path).resolve(), cap, root=sandbox_boundary(root))
+
 def enabled() -> bool:
     return os.environ.get("GHOST_PAGE_CHECK", "1").strip().lower() not in ("0", "off", "false", "no")
 
@@ -58,11 +73,14 @@ def is_html_path(path) -> bool:
 
 
 def _inside(p: Path, root: Path) -> bool:
+    """Inside ``root`` AND inside the outer sandbox root (§4XC r1: a resolved
+    project scope resolves into the host once it is a link)."""
     try:
         p.resolve().relative_to(root.resolve())
-        return True
     except (ValueError, OSError):
         return False
+    from ..utils.host_paths import within_sandbox
+    return within_sandbox(p, root)
 
 
 def loaded_names(page: Path, root: Path, *, depth: int = 4) -> set:
@@ -71,8 +89,8 @@ def loaded_names(page: Path, root: Path, *, depth: int = 4) -> set:
     inside `root` are read; a missing file is not named (it never ran)."""
     names = {page.name.casefold()}
     try:
-        html = page.read_text(encoding="utf-8", errors="replace")[:400_000]
-    except OSError:
+        html = read_text_capped(page, _PAGE_READ_CAP, root)   # §4XC M2 + r1: bounded, pinned walk
+    except (OSError, ValueError):
         return names
     frontier = []
     for q, bare in _SCRIPT_SRC_RE.findall(html):
@@ -92,8 +110,8 @@ def loaded_names(page: Path, root: Path, *, depth: int = 4) -> set:
             seen.add(key)
             names.add(f.name.casefold())
             try:
-                text = f.read_text(encoding="utf-8", errors="replace")[:400_000]
-            except OSError:
+                text = read_text_capped(f, _PAGE_READ_CAP, root)  # §4XC M2 + r1: bounded, pinned walk
+            except (OSError, ValueError):
                 continue
             nxt += [f.parent / rel for rel in _MODULE_IMPORT_RE.findall(text)]
         frontier = nxt

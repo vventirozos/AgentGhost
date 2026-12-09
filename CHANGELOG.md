@@ -10,6 +10,16 @@ Entries before 2026-12-08 were written afterwards from that journal.
 
 
 
+## 2026-12-09 — The sandbox's Tor-only rule can no longer be switched off from inside
+
+- The sandbox now gets its network from a separate small container (the "network sidecar") that runs Tor and holds the firewall rules. Commands in the sandbox can no longer see or change those rules, and they are reloaded every time it starts. Before, root inside the sandbox could rewrite them or borrow Tor's user and go out directly.
+- Every command the agent runs inside the sandbox names its user by number (`0:0`), so editing the sandbox's `/etc/passwd` changes nothing. A sandbox the agent finds already running is checked (capabilities, no-new-privileges, user, network) before anything runs in it; one that fails is removed, never started.
+- The first start after this deploy recreates the sandbox inside the sidecar: services on ports 8100–8104 stop and need starting again, and setup now downloads over Tor (slower, only on a fresh image). Docker's own base-image download is unchanged (direct, only when the image is missing), by the owner's decision.
+- The agent's own connections go through one rule for "local or Tor". Keys go only to trusted hosts and never follow a redirect; a `GHOST_LAN_HOSTS` entry must be a host name or a local address (a bad entry is named once in the log).
+- Files: when the agent reads, writes, lists or deletes something in a project folder, it no longer follows a link the sandbox planted. Before, a swapped folder could make it read a host file into the prompt (the background file-description job did this), list host file names in the project briefing, or delete host files during project delete, tidy or workspace load. A folder swapped for a pipe can no longer freeze the agent.
+- Shell commands: a command hidden in base64 or inline code no longer slips past the safety checks. "No match" from a final `grep` no longer hides an earlier failure, and exit 137 names both possible causes.
+- Section §4XC.
+
 ## 2026-12-08 — No more "promote this to a project?" footer
 
 - Replies in a free chat no longer end with "💡 This looks like ongoing work … Want me to promote it to a tracked project?". It counted file writes from other chats, and it used a greeting as the project title. A chat still becomes a project when you ask.

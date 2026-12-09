@@ -30,12 +30,10 @@ Nothing here parses to EDIT. The outline is a map; the edit still goes through
 from __future__ import annotations
 
 import ast
-import os
-import stat
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 #: Files larger than this are outlined by the heuristic reader even when they
 #: are Python: `ast.parse` on a multi-megabyte generated file is seconds of
@@ -229,31 +227,6 @@ def render_outline(symbols: List[Symbol], filename: str, method: str,
 
 # ── Project symbol index ─────────────────────────────────────────────────
 
-def iter_source_files(root: Path, *, cap: int = 4000) -> Iterable[Path]:
-    """Source files under ``root``, skipping vendored and generated trees."""
-    n = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames
-                       if d not in SKIP_DIRS and not d.startswith(".")]
-        for fn in filenames:
-            ext = Path(fn).suffix.lower()
-            if ext in (".py", ".pyi") or ext in HEURISTIC_EXTS:
-                cand = Path(dirpath) / fn
-                # H1: `read_text` on a FIFO blocks FOREVER, so ONE `mkfifo
-                # trap.py` in a workspace permanently disabled `symbols` for
-                # it. `outline` was protected by an `is_file()` check; the
-                # indexer was not.
-                try:
-                    if not stat.S_ISREG(os.stat(cand).st_mode):
-                        continue
-                except OSError:
-                    continue
-                yield cand
-                n += 1
-                if n >= cap:
-                    return
-
-
 #: Sentinel key recording that the walk hit its file cap. `render_definitions`
 #: turns it into an explicit caveat: `render_outline` already warns that
 #: absence is not proof, and "No definition found" printed over a SILENTLY
@@ -261,7 +234,18 @@ def iter_source_files(root: Path, *, cap: int = 4000) -> Iterable[Path]:
 TRUNCATED_KEY = "\x00__index_truncated__"
 
 
-def build_symbol_index(root: Path, *, cap: int = 4000
+def _wanted_source(name: str) -> bool:
+    ext = Path(name).suffix.lower()
+    return ext in (".py", ".pyi") or ext in HEURISTIC_EXTS
+
+
+#: §4XC r1b: the most of ONE source file the index reads (a 40 MB generated
+#: file is not a symbol source, and an unbounded read of a planted file is a
+#: host-memory lever).
+INDEX_FILE_CAP = 2 * 1024 * 1024
+
+
+def build_symbol_index(root: Path, *, cap: int = 4000, sandbox_dir=None
                        ) -> Dict[str, List[Tuple[str, int, str]]]:
     """``{name: [(relative_path, line, kind), ...]}`` over a project tree.
 
@@ -269,27 +253,42 @@ def build_symbol_index(root: Path, *, cap: int = 4000
     agent's own workspace — thousands of files at most — and a stale index
     that says a symbol lives where it no longer does is worse than the
     ripgrep sweep it replaces. Cheap and correct beats cached and drifting.
+
+    §4XC r1b: walked RELATIVE TO DIR FDS (`host_paths.iter_regular_files`):
+    `os.walk` + `read_text` by path followed a folder the container swapped
+    for a link between the listing and the read, so the index read host
+    files. With ``sandbox_dir`` the top folder is opened from the OUTER
+    sandbox root with O_NOFOLLOW at every component (a project scope swapped
+    for a link is refused, never indexed).
     """
+    import os as _os
+    from ..utils.host_paths import iter_regular_files, open_scope_dir
     index: Dict[str, List[Tuple[str, int, str]]] = {}
     root = Path(root)
     seen_files = 0
-    for p in iter_source_files(root, cap=cap + 1):
-        seen_files += 1
-        if seen_files > cap:
-            break               # one file PAST the cap: the tree is larger
-        try:
-            src = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        syms, _method = outline_source(src, p.name)
-        try:
-            rel = str(p.relative_to(root))
-        except ValueError:
-            rel = str(p)
-        for s in syms:
-            index.setdefault(s.name, []).append((rel, s.line, s.kind))
-    if seen_files > cap:
-        index[TRUNCATED_KEY] = [("", cap, "truncated")]
+    try:
+        top = (open_scope_dir(sandbox_dir) if sandbox_dir is not None
+               else _os.open(str(root), _os.O_RDONLY | getattr(_os, "O_DIRECTORY", 0)))
+    except OSError:
+        return index
+    _partial = False
+    try:
+        for rel, data in iter_regular_files(
+                top, keep_dir=lambda d: d not in SKIP_DIRS and not d.startswith("."),
+                keep_file=_wanted_source, max_files=cap + 1, max_bytes=INDEX_FILE_CAP):
+            seen_files += 1
+            if seen_files > cap:
+                break               # one file PAST the cap: the tree is larger
+            src = data.decode("utf-8", errors="replace")
+            syms, _method = outline_source(src, rel.rsplit("/", 1)[-1])
+            for s in syms:
+                index.setdefault(s.name, []).append((rel, s.line, s.kind))
+    except OSError:
+        _partial = True             # §4XC r2: the host ran out of fds/memory mid-walk — say PARTLY scanned
+    finally:
+        _os.close(top)
+    if seen_files > cap or _partial:
+        index[TRUNCATED_KEY] = [("", min(seen_files, cap), "truncated")]
     return index
 
 

@@ -241,7 +241,7 @@ def resolve_binary(name: str) -> Optional[str]:
     return None
 
 
-def _run(cmd: List[str], *, timeout: float) -> subprocess.CompletedProcess:
+def _run(cmd: List[str], *, timeout: float, src=None) -> subprocess.CompletedProcess:
     """Run a binary with no shell. Raises with the tool's own last line."""
     resolved = resolve_binary(cmd[0])
     if not resolved:
@@ -250,8 +250,13 @@ def _run(cmd: List[str], *, timeout: float) -> subprocess.CompletedProcess:
             f"Under launchd the PATH is minimal and excludes Homebrew — set "
             f"GHOST_{cmd[0].upper()}_BIN to an absolute path.")
     cmd = [resolved, *cmd[1:]]
+    # §4XC r1b: a `host_paths.PinnedFile` source is read by the child through its
+    # fd (/dev/fd/<n>), rewound first — never re-opened by path
+    pass_fds = tuple(getattr(src, "pass_fds", ()) or ())
+    if pass_fds and hasattr(src, "rewind"):
+        src.rewind()
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, pass_fds=pass_fds)
     except FileNotFoundError as exc:
         raise RuntimeError(f"'{cmd[0]}' is not installed or not on PATH.") from exc
     except subprocess.TimeoutExpired as exc:
@@ -274,7 +279,7 @@ def probe_duration_seconds(file_path: Path) -> float:
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration:stream=codec_type,duration",
         "-of", "json", str(file_path),
-    ], timeout=60)
+    ], timeout=60, **({"src": file_path} if getattr(file_path, "pass_fds", None) else {}))
     try:
         data = json.loads(proc.stdout or b"{}")
     except ValueError as exc:
@@ -320,7 +325,7 @@ def extract_window_wav(file_path: Path, start: float, duration: float) -> bytes:
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
             "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(file_path),
             "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(out),
-        ], timeout=CUT_TIMEOUT_S)
+        ], timeout=CUT_TIMEOUT_S, **({"src": file_path} if getattr(file_path, "pass_fds", None) else {}))
         if not out.exists() or out.stat().st_size == 0:
             raise RuntimeError(f"ffmpeg produced no audio for window at {start:.0f}s")
         return out.read_bytes()
@@ -340,10 +345,11 @@ def _post_json(url: str, payload: dict, timeout: float) -> dict:
     is down, not slow.
     """
     import httpx
+    from ..utils.egress_guard import client as egress_client
 
     limits = httpx.Timeout(connect=CONNECT_TIMEOUT_S, read=timeout, write=60.0, pool=CONNECT_TIMEOUT_S)
     try:
-        with httpx.Client(timeout=limits) as client:
+        with egress_client(timeout=limits) as client:   # §4XC r1: no env/system proxy, egress hooks
             resp = client.post(url, json=payload)
     except httpx.TransportError as exc:  # timeouts, resets, refused, DNS
         raise TransientNodeError(f"audio node unreachable: {type(exc).__name__}: {exc}") from exc
@@ -372,10 +378,11 @@ def _post_inference(url: str, payload: dict, timeout: float) -> dict:
     injection works for both backends. Transport faults and 429/5xx are
     TRANSIENT (one retry per window), like the chat path."""
     import httpx
+    from ..utils.egress_guard import client as egress_client
 
     limits = httpx.Timeout(connect=CONNECT_TIMEOUT_S, read=timeout, write=60.0, pool=CONNECT_TIMEOUT_S)
     try:
-        with httpx.Client(timeout=limits) as client:
+        with egress_client(timeout=limits) as client:   # §4XC r1: no env/system proxy, egress hooks
             resp = client.post(url, files={"file": ("window.wav", payload["wav"], "audio/wav")},
                                data=payload.get("fields") or {})
     except httpx.TransportError as exc:
@@ -414,12 +421,12 @@ def _for_audio_node(payload: dict) -> dict:
 def node_slot_ctx() -> Optional[int]:
     """The audio node's per-slot context in tokens (llama-server ``/props``
     ``default_generation_settings.n_ctx``), or None when it cannot be read."""
-    import httpx
+    from ..utils.egress_guard import client as egress_client
 
     if not AUDIO_NODE_URL:
         return None
     try:
-        with httpx.Client(timeout=CONNECT_TIMEOUT_S) as client:
+        with egress_client(timeout=CONNECT_TIMEOUT_S) as client:   # §4XC r1
             body = client.get(f"{AUDIO_NODE_URL}/props").json()
         _note_audio_model((body or {}).get("model_path"))
         n = int(((body or {}).get("default_generation_settings") or {}).get("n_ctx") or 0)

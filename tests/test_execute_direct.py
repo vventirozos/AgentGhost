@@ -22,7 +22,11 @@ async def test_execute_direct_python():
         mock_safe_path.return_value = mock_target_script
         
         # Let's cleanly mock asyncio.to_thread so it returns coroutines that evaluate to whatever the function returns
+        from ghost_agent.tools import execute as _X
+
         async def mock_thread_impl(func, *args, **kwargs):
+            if func in (_X._ws_write, _X._ws_unlink):   # §4XC r2: the pinned script IO (sandbox is a mock)
+                return None
             if func == mock_sandbox.execute:
                 return func(*args, **kwargs)
             return func(*args, **kwargs) if callable(func) else None
@@ -50,7 +54,11 @@ async def test_execute_direct_shell():
         mock_target_script.exists.return_value = False
         mock_safe_path.return_value = mock_target_script
         
+        from ghost_agent.tools import execute as _X
+
         async def mock_thread_impl(func, *args, **kwargs):
+            if func in (_X._ws_write, _X._ws_unlink):   # §4XC r2: the pinned script IO (sandbox is a mock)
+                return None
             if func == mock_sandbox.execute:
                 return func(*args, **kwargs)
             return func(*args, **kwargs) if callable(func) else None

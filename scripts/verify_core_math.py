@@ -118,29 +118,52 @@ def verify_bio_scaling():
 
 # ───────────────────────── 2. egress host classification ─────────────────────
 def _independent_is_local(host: str) -> bool:
-    """INDEPENDENT reimplementation from the SPEC, written without reference to
-    the production function: 'allow anything that is not globally routable
-    unicast; block 6to4/Teredo because they wrap public v4'."""
+    """INDEPENDENT reimplementation from the SPEC (§4XC, the closed rule),
+    written without reference to the production function and by a different
+    technique (integer range arithmetic, no ``ip_network`` membership):
+    direct only for loopback, RFC1918, CGNAT 100.64/10, link-local, 0.0.0.0,
+    LOCAL multicast (224.0.0.0/24, 239.255/16; global multicast is public since
+    §4XC r1), ::1, ::, fc00::/7, fe80::/10, ff02::/16 (an IPv4-mapped v6 judged by
+    its v4; 6to4, Teredo, NAT64 never), the name ``localhost`` only (§4XC r2:
+    no ``*.localhost``, no Debian ip6-* names on macOS), a bare
+    dotless name starting with a letter (not http/https). Everything else —
+    every dotted name, number-only hosts — is public. ``""`` = AF_UNIX
+    (the socket guard's local)."""
     if not host:
         return True
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    h = h.rstrip(".")
     try:
-        ip = ipaddress.ip_address(host)
+        ip = ipaddress.ip_address(h)
     except ValueError:
-        h = host.lower().rstrip(".")
-        return (h in ("localhost", "ip6-localhost", "ip6-loopback")
-                or any(h.endswith(s) for s in (".local", ".lan", ".internal", ".localhost")))
-    if ip.is_multicast:
-        return True
+        if h == "localhost":
+            return True
+        return bool(re.fullmatch(r"[a-z][a-z0-9-]*", h)) and h not in ("http", "https")
+    n = int(ip)
+
+    def v4(a, b, c, d, bits):
+        base = (a << 24) | (b << 16) | (c << 8) | d
+        return (n >> (32 - bits)) == (base >> (32 - bits))
+
     if ip.version == 6:
-        if ip in ipaddress.ip_network("2002::/16"):     # 6to4
-            return False
-        if ip in ipaddress.ip_network("2001::/32"):     # Teredo
-            return False
-    return not ip.is_global
+        if (n >> 32) == 0xFFFF:                       # ::ffff:a.b.c.d
+            n = n & 0xFFFFFFFF
+        else:
+            if (n >> 112) == 0x2002 or (n >> 96) == 0x20010000:     # 6to4 /16, Teredo /32
+                return False
+            if (n >> 32) == (0x64FF9B << 64) or (n >> 80) == 0x64FF9B0001:  # NAT64 /96, /48
+                return False
+            return (n == 1 or n == 0 or (n >> 121) == 0x7E      # ::1, ::, fc00::/7
+                    or (n >> 118) == 0x3FA or (n >> 112) == 0xFF02)  # fe80::/10, ff02::/16
+    return any(v4(*r) for r in ((127, 0, 0, 0, 8), (10, 0, 0, 0, 8), (172, 16, 0, 0, 12),
+                                (192, 168, 0, 0, 16), (100, 64, 0, 0, 10), (169, 254, 0, 0, 16),
+                                (0, 0, 0, 0, 32), (224, 0, 0, 0, 24), (239, 255, 0, 0, 16)))
 
 
 def verify_egress_classification():
-    print("\n[2] egress host classification  (§4P)")
+    print("\n[2] egress host classification  (§4P, §4XC one classifier)")
     from ghost_agent.utils.egress_guard import is_allowed_host, resolve_egress_proxy, install
 
     # DIFFERENTIAL: production vs the independent implementation, over an
@@ -153,6 +176,9 @@ def verify_egress_classification():
         "2002:0102:0304::1", "2001::1", "2001:0:5ef5:79fd::1", "2001:db8::1",
         "::ffff:8.8.8.8", "::ffff:127.0.0.1", "64:ff9b::8.8.8.8",
         "localhost", "host.local", "db.internal", "x.lan", "example.com", "",
+        "nova", "ghost-node", "134744072", "0x08080808", "http", "app.localhost",
+        "64:ff9b:1::1", "64:ff9b::808:808", "::ffff:10.0.0.1", "192.0.2.1", "100.127.255.255",
+        "100.128.0.1", "fe80::1", "febf::1", "fec0::1",
     ]
     rnd = random.Random(20260809)
     for _ in range(4000):
@@ -171,8 +197,8 @@ def verify_egress_classification():
             ip = ipaddress.ip_address(h)
         except ValueError:
             continue
-        public = ip.is_global or (ip.version == 6 and (
-            ip in ipaddress.ip_network("2002::/16") or ip in ipaddress.ip_network("2001::/32")))
+        public = ip.is_global or (ip.version == 6 and any(ip in ipaddress.ip_network(w) for w in (
+            "2002::/16", "2001::/32", "64:ff9b::/96", "64:ff9b:1::/48")))
         if public and not ip.is_multicast and is_allowed_host(h):
             leaks.append(h)
     check("NO globally-routable address is ever allowed", not leaks,

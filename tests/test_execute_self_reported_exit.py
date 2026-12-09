@@ -259,4 +259,6 @@ def test_pipe_rule_is_called_only_inside_the_normaliser_and_the_list_rule():
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("_normalise_pipe_exit", "_list_failure"):
                 callers.setdefault(node.func.id, []).append(fn.name)
     assert sorted(callers["_normalise_pipe_exit"]) == ["_list_failure", "_normalise_exit"]
-    assert sorted(callers["_list_failure"]) == ["_normalise_exit", "_read_shell_run"]
+    # §4XC: `tool_execute` asks the list rule once more, before it reads a final grep's exit 1 as "no match" — an
+    # earlier program's failure (`python3 build.py > log; grep -n WARNING log`) is the run's status there too
+    assert sorted(callers["_list_failure"]) == ["_normalise_exit", "_read_shell_run", "tool_execute"]

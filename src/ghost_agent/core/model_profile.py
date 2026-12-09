@@ -35,7 +35,6 @@ import math
 import os
 import re
 import threading
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -684,7 +683,8 @@ def probe_server(base_url: str, timeout: float = 3.0) -> Dict[str, Any]:
     ``MIN_WINDOW``..``MAX_WINDOW``) from ``/props``. Empty when it does not
     answer or its answer names no model. Read-only: ``/props`` touches no slot."""
     try:
-        with urllib.request.urlopen(str(base_url).rstrip("/") + "/props", timeout=timeout) as r:
+        from ..utils.egress_guard import direct_urlopen   # §4XC: never a system/env proxy
+        with direct_urlopen(str(base_url).rstrip("/") + "/props", timeout=timeout) as r:
             p = json.loads(r.read().decode("utf-8", "replace")) or {}
     except Exception:  # noqa: BLE001 — a server that is down is not an error here
         return {}

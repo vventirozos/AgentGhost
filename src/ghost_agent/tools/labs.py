@@ -369,17 +369,6 @@ class LabsKeyRefused(LabsUnreachable):
     """§4UD F14: nothing was sent — the labs key may only go DIRECTLY to a local address."""
 
 
-def _key_nets():
-    import ipaddress
-    return tuple(ipaddress.ip_network(n) for n in (
-        "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "::1/128", "fc00::/7"))
-
-
-#: the only address ranges the labs key is sent to: loopback, RFC1918, the tailnet's CGNAT range, unique-local.
-#: (Link-local is NOT one: 169.254.169.254 is a cloud metadata service, and nobody runs a labs host on fe80::.)
-_KEY_NETS = _key_nets()
-#: a bare local host name: no dot, starts with a letter — and not a scheme word (`http:10.0.0.1` parses as host "http")
-_BARE_HOST_RE = re.compile(r"^(?!https?$)[a-z][a-z0-9-]*$")
 #: the ONE shape a labs URL may have: http(s)://HOST[:PORT][/path] — HOST a dotted quad, a bracketed IPv6 literal or
 #: a bare name; no userinfo, nothing else in the authority
 _KEY_URL_RE = re.compile(r"^https?://(?P<host>\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(?P<port>[0-9]{1,5}))?(?:/[^\s]*)?$", re.I)
@@ -388,7 +377,8 @@ _KEY_URL_RE = re.compile(r"^https?://(?P<host>\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::(?
 def key_refusal(url: str, tor_proxy: Optional[str] = None) -> str:
     """Why the labs key must not be sent to ``url`` ('' = it may). The key goes out only on a DIRECT connection,
     to a URL of ONE exact shape — ``http(s)://HOST[:PORT]/…`` — whose HOST is (a) an IP literal in its canonical
-    spelling inside `_KEY_NETS`, or (b) a bare local name with no dot. Everything else is refused: the rule is
+    spelling that `egress_guard.host_is_local(credential=True)` accepts, or (b) `localhost` or a bare name (no dot) the operator
+    listed in GHOST_LAN_HOSTS (§4XC r1: an unlisted bare name may be a top-level domain the search domain fails to qualify). Everything else is refused: the rule is
     closed, it names what may pass.
     History (§4UD F14): `host.tailnet-example.ts.net` went through the Tor proxy with the key in plain http; the
     Tor classifier let `http://134744072` and `http://0x08080808` through (r2); "not globally routable" let 6to4
@@ -402,6 +392,7 @@ def key_refusal(url: str, tor_proxy: Optional[str] = None) -> str:
     if m.group("port") is not None and not 0 < int(m.group("port")) < 65536:
         return f"port {m.group('port')} is not a port"
     literal = host[1:-1] if host.startswith("[") else host
+    from ..utils.egress_guard import host_is_local
     try:
         ip = ipaddress.ip_address(literal)
     except ValueError:
@@ -410,15 +401,16 @@ def key_refusal(url: str, tor_proxy: Optional[str] = None) -> str:
         # the text must be the address's own canonical spelling (what `ipaddress` prints), IPv6 in brackets
         if str(ip) != literal or (ip.version == 6) != host.startswith("["):
             return f"{host!r} is not a plain IP address"
-        if any(ip.version == n.version and ip in n for n in _KEY_NETS):
+        if host_is_local(literal, credential=True):     # §4XC: the ONE classifier, credential policy
             return ""
         return ("it is not a loopback, private (10/8, 172.16/12, 192.168/16), tailnet (100.64/10) or unique-local "
                 "(fc00::/7) address")
-    if not host.startswith("[") and _BARE_HOST_RE.match(host):
-        return ""                       # a bare local name (no dot: it cannot be a public DNS name)
+    if not host.startswith("[") and host_is_local(host, credential=True):
+        return ""                       # localhost / an operator-listed bare name (§4XC: the classifier's credential rule)
     return ("it is not a local address: only a loopback / tailnet / private IP literal (like 100.64.0.5 or "
-            "[fd7a::5]) or a bare local name (no dots) is accepted — a dotted name, an integer or hex address "
-            "could resolve to a public host")
+            "[fd7a::5]), localhost, or a bare name (no dots) listed in GHOST_LAN_HOSTS is accepted — a dotted "
+            "name, an unlisted bare name (it may be a top-level domain), an integer or hex address could resolve "
+            "to a public host")
 
 
 async def _call(context, method: str, path: str, *, origin: str, json_body=None, params=None,
@@ -437,7 +429,8 @@ async def _call(context, method: str, path: str, *, origin: str, json_body=None,
     headers = {"X-Labs-Key": key, "X-Labs-Origin": origin}
     try:
         # trust_env=False: no proxy from HTTP(S)_PROXY / ALL_PROXY in the agent's environment either
-        async with httpx.AsyncClient(proxy=None, trust_env=False, timeout=timeout, follow_redirects=False) as client:
+        from ..utils.egress_guard import async_client as _egress_async_client
+        async with _egress_async_client(proxy=None, trust_env=False, timeout=timeout, follow_redirects=False) as client:
             r = await client.request(method, url, headers=headers, json=json_body, params=params)
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.UnsupportedProtocol) as e:
         raise LabsUnreachable(f"{type(e).__name__}: {e}"[:200]) from e
@@ -661,7 +654,12 @@ def _sandbox_path(context, rel: str, write: bool = False) -> Tuple[Optional[Path
     rel = str(rel or "").strip()
     if not rel:
         return None, "sandbox_path is required"
-    scoped = Path(project_scoped_sandbox(context)[0] or root).resolve()
+    _scope_raw = project_scoped_sandbox(context)[0] or root
+    from ..utils.host_paths import scoped_dir_refusal, within_sandbox
+    _bad = scoped_dir_refusal(_scope_raw)            # §4XC C1: a project folder swapped for a link is never followed
+    if _bad:
+        return None, _bad
+    scoped = Path(_scope_raw).resolve()
     from .file_system import _deleted_project_block, _get_safe_path
     _gone = _deleted_project_block(scoped, getattr(context, "project_store", None))
     if _gone is not None:
@@ -672,6 +670,8 @@ def _sandbox_path(context, rel: str, write: bool = False) -> Tuple[Optional[Path
         # A re-homed absolute path is shown by where it landed (`shown_path`), never by the spelling given.
         p = _get_safe_path(scoped, rel).resolve()
     except (ValueError, OSError):
+        return None, f"{rel} is outside the workspace"
+    if not within_sandbox(p, root):                  # §4XC C1: against the OUTER root, whatever the scope resolved to
         return None, f"{rel} is outside the workspace"
     why = write_refusal(context, p, rel) if write else _inside_refusal(context, p, rel)
     if why:
@@ -701,7 +701,19 @@ def _inside_refusal(context, p: Path, shown: Optional[str] = None) -> str:
     name = shown if shown is not None else _q(shown_path(context, p), 200)
     if p != root and root not in p.parents:
         return f"{name} is outside the workspace"
-    scoped = Path(project_scoped_sandbox(context)[0] or root).resolve()
+    from ..utils.host_paths import PROJECTS_DIR, scoped_dir_refusal
+    _parts = p.relative_to(root).parts if p != root else ()
+    if len(_parts) >= 2 and _parts[0] == PROJECTS_DIR:
+        # §4XC C1: `p` may arrive unresolved — a project folder swapped for a link is refused here (other links
+        # inside the workspace keep their own, more precise refusals in `_ws_write`/the folder get)
+        _bad = scoped_dir_refusal(root / _parts[0] / _parts[1])
+        if _bad:
+            return _bad
+    _scope_raw = project_scoped_sandbox(context)[0] or root
+    _bad = scoped_dir_refusal(_scope_raw)
+    if _bad:
+        return _bad
+    scoped = Path(_scope_raw).resolve()
     if getattr(context, "confine_writes_to_project", False) is True and p != scoped and scoped not in p.parents:
         return (f"{name} is outside this build's project folder — an unattended build moves files only inside "
                 "its own project (use a path inside it); nothing was sent or written")
@@ -1411,8 +1423,8 @@ def _tar_walk(buf, skipped, total, root, top, max_entries: Optional[int] = None,
     import stat as _stat
     from .file_system import _block_if_regular
     import tarfile
-    walk = (os.fwalk(".", dir_fd=top, follow_symlinks=False) if top is not None
-            else os.fwalk(str(root), follow_symlinks=False))
+    from ..utils.host_paths import walk_fd                       # §4XC r2 D: never os.fwalk (plain-open subfolders)
+    walk = (walk_fd(".", top) if top is not None else walk_fd(str(root), None))
     start = "." if top is not None else str(root)
     n_files = 0
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:

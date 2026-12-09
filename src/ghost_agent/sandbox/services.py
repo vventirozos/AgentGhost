@@ -37,11 +37,9 @@ from __future__ import annotations
 import json
 import logging
 import os
-import uuid
 import re
 import secrets
 import shlex
-import shutil
 import threading
 import time
 from pathlib import Path
@@ -756,8 +754,28 @@ class ServiceSupervisor:
         self._quarantined_rows = quarantined
         return clean
 
+    def _mkdir_in_ws(self, path) -> None:
+        """§4XC r2: `mkdir(parents=True, exist_ok=True)` of a folder inside the
+        workspace, every component created/opened O_NOFOLLOW relative to its
+        parent's fd from the workspace root (a link planted at `.services` or
+        `state/` is refused, never followed)."""
+        from ..utils.host_paths import makedirs_in_sandbox
+        makedirs_in_sandbox(Path(self.sandbox.host_workspace), path)
+
+    def _unlink_pidfile(self, stem: str) -> None:
+        """§4XC r2: ``.services/<stem>.pid`` removed through the pinned walk from
+        the workspace root (a `.services` swapped for a link after `host_dir`
+        checked it is refused, never followed). Never raises."""
+        try:
+            from ..utils.host_paths import unlink_under
+            hd = self.host_dir                           # verified a real folder inside the workspace
+            ws = hd.parent.resolve()
+            unlink_under(ws, ws / hd.name / f"{stem}.pid")
+        except (OSError, ValueError, RuntimeError):
+            pass
+
     def _save(self, reg: Dict[str, dict]) -> None:
-        self.host_dir.mkdir(parents=True, exist_ok=True)
+        self._mkdir_in_ws(self.host_dir)
         # ⚠ UNIQUE temp name (§4BW MAJOR). jobs.py fixed this exact shape and
         # its comment names services.py as the unsafe twin — and it was never
         # applied here. A fixed `registry.tmp` is not safe against a second
@@ -769,24 +787,16 @@ class ServiceSupervisor:
         # coupling gone, `valid_service_token` 403s every sandbox app.
         from .registry_guard import refuse_save_if_unreadable
         refuse_save_if_unreadable(self)              # §4MD M9
-        tmp = self._registry_path.with_suffix(
-            f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            # ⚠ O_NOFOLLOW. The temp file sits in the same
-            # model-writable directory; a symlink there redirects the
-            # registry write onto an arbitrary host file.
-            # §4GI R3: quarantined (invalid, legacy) rows ride along on disk
-            # so an unrelated save cannot erase them; they never enter `reg`.
-            _q = getattr(self, "_quarantined_rows", None) or {}
-            _on_disk = {**{k: v for k, v in _q.items() if k not in reg}, **reg}
-            _write_text_nofollow(tmp, json.dumps(_on_disk, indent=2))
-            os.replace(tmp, self._registry_path)
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+        # §4GI R3: quarantined (invalid, legacy) rows ride along on disk
+        # so an unrelated save cannot erase them; they never enter `reg`.
+        _q = getattr(self, "_quarantined_rows", None) or {}
+        _on_disk = {**{k: v for k, v in _q.items() if k not in reg}, **reg}
+        # §4XC leftovers: unique temp (O_EXCL|O_NOFOLLOW) + rename, both relative to ONE fd on `.services` opened
+        # O_NOFOLLOW from the workspace root — a directory swapped for a link after `host_dir` checked it is
+        # refused, not followed; the temp is removed on failure by the helper.
+        from ..utils.host_paths import write_text_atomic_under
+        write_text_atomic_under(Path(self.sandbox.host_workspace), self._registry_path,
+                                json.dumps(_on_disk, indent=2))
 
     def list_entries(self) -> list:
         """Public read-only snapshot of the registered services
@@ -1610,7 +1620,7 @@ class ServiceSupervisor:
             # well-behaved app does `port = int(os.environ.get("PORT", …))`.
             # Both PORT (the de-facto convention: Flask/Heroku/gunicorn/many
             # frameworks read it) and the explicit GHOST_SERVICE_PORT are set.
-            self.host_dir.mkdir(parents=True, exist_ok=True)
+            self._mkdir_in_ws(self.host_dir)
 
 
             # Strip a redundant leading `cd X && ` when workdir already puts
@@ -1710,14 +1720,14 @@ class ServiceSupervisor:
                 if _state_root.is_symlink():
                     return ("Error: services state dir is a symbolic link; "
                             "refusing to launch.")
-                _state_root.mkdir(parents=True, exist_ok=True)
+                self._mkdir_in_ws(_state_root)
                 if _state_root.resolve().parent != self.host_dir.resolve():
                     return ("Error: services state dir resolves outside the "
                             "services directory; refusing to launch.")
                 if _state_dir.exists() and _state_dir.is_symlink():
                     return (f"Error: service state path {stem!r} is a symbolic "
                             "link; refusing to launch.")
-                _state_dir.mkdir(parents=True, exist_ok=True)
+                self._mkdir_in_ws(_state_dir)
                 if not str(_state_dir.resolve()).startswith(
                         str(_state_root.resolve()) + os.sep):
                     return (f"Error: service state path {stem!r} resolves "
@@ -1828,7 +1838,8 @@ class ServiceSupervisor:
                     # consumes an executor thread. `write_text_nofollow` 200
                     # lines up carries a comment about exactly this hazard;
                     # the read never got it.
-                    _txt = _read_bytes_nofollow(pid_path).decode(
+                    # §4XC M2: and bounded — a 64 GB sparse .pid was read whole, 20×
+                    _txt = _read_bytes_nofollow(pid_path, max_bytes=64, from_start=True).decode(
                         "utf-8", "replace").strip()
                     if _txt.isdigit():
                         pid = int(_txt)
@@ -2202,10 +2213,7 @@ class ServiceSupervisor:
             # The pidfile is the only record of a process that is still
             # running; deleting it after a failed kill orphans it for good.
             _stem = _file_stem(entry_key(entry.get("project_id"), name))
-            try:
-                (self.host_dir / f"{_stem}.pid").unlink()
-            except OSError:
-                pass
+            self._unlink_pidfile(_stem)
         if _survived_any:
             pretty_log("Service Stop",
                        f"'{name or pid}' did NOT stop — its process survived "
@@ -2706,9 +2714,10 @@ class ServiceSupervisor:
         except (OSError, ValueError):
             return False
         try:
-            if p.exists():
-                shutil.rmtree(p, ignore_errors=True)
-                return True
+            # §4XC leftovers: the check above, then the delete, used to be two path walks — `state/` swapped for
+            # a link in between moved the rmtree onto the host. Now every step is relative to an O_NOFOLLOW fd.
+            from ..utils.host_paths import rmtree_under
+            return rmtree_under(Path(self.sandbox.host_workspace), p)
         except Exception:  # noqa: BLE001 — best-effort cleanup
             pass
         return False

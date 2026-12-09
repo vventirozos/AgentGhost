@@ -223,8 +223,11 @@ def test_project_map_write_site_refuses_a_planted_symlink(tmp_path):
 
     assert victim.read_text() == "# real keys\n", (
         "the project-map write followed a planted symlink")
-    assert not (ws / "PROJECT_MAP.md").exists(), (
-        "the write should have been refused, not completed")
+    # §4XC r2: the writer's tmp is a UNIQUE name created O_EXCL|O_NOFOLLOW relative to the pinned folder, so a
+    # link planted at the old fixed `.tmp` name is simply never touched (round 1 refused the write instead). The
+    # property is unchanged — nothing follows the link — and the map is written as a REGULAR file.
+    assert (ws / "PROJECT_MAP.md.tmp").is_symlink()
+    assert not (ws / "PROJECT_MAP.md").is_symlink() and (ws / "PROJECT_MAP.md").is_file()
 
 
 def test_ingest_stem_match_cannot_follow_a_symlink_out(tmp_path):

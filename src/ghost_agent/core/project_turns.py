@@ -489,11 +489,18 @@ def _strip_open_reads(text: str) -> str:
     return text if _EXEC_RE.search(text) else _OPEN_ARG_RE.sub("open(", text)
 
 
-def _names_project_file(text: str, root: Optional[Path], known=()) -> bool:
+def _names_project_file(text: str, root: Optional[Path], known=(), budget=None) -> bool:
     """Some word of ``text`` names a file or folder of the project — on disk, or one this turn wrote (``known``,
-    project-relative) — a path, a glob, an imported module that is a file of it."""
+    project-relative) — a path, a glob, an imported module that is a file of it.
+
+    §4XC F/G: the imports and LITERAL words are checked first — each a lookup of one name, never budget-gated —
+    then the GLOB words, in a fixed (sorted) order, all listing from ONE ``budget`` (a `WalkBudget`, one per
+    `run_touches_project` call). Spent → the remaining globs are skipped (a glob that matches nothing on a
+    25k-file `vendor/` never hides a literal `app.py`; the answer never depends on the hash seed)."""
     if root is None or not str(text or "").strip():
         return False
+    from ..utils.host_paths import WalkBudget, glob_in_sandbox, scope_of   # §4XC r2 D/F: pinned, budgeted
+    budget = budget if budget is not None else WalkBudget()
     known = {str(k) for k in known or ()}
     _kmods = {Path(k).stem for k in known} | {k.split("/")[0] for k in known}
     try:
@@ -506,7 +513,8 @@ def _names_project_file(text: str, root: Optional[Path], known=()) -> bool:
         if mod and (mod in _kmods or any((root / f"{mod}{ext}").exists() for ext in ("", ".py", ".js", ".mjs",
                                                                                       ".ts"))):
             return True
-    for w in set(_PATHLIKE_RE.findall(text)):
+    globs = []
+    for w in sorted(set(_PATHLIKE_RE.findall(text))):
         w = w.strip()
         if not w or w in (".", "..", "/", "~") or len(w) < 2:
             continue
@@ -515,11 +523,21 @@ def _names_project_file(text: str, root: Optional[Path], known=()) -> bool:
             continue
         if rel.rstrip("/") in known or any(k.startswith(rel.rstrip("/") + "/") for k in known):
             return True
+        if any(ch in rel for ch in "*?["):
+            globs.append(rel)
+            continue
         try:
-            if any(ch in rel for ch in "*?["):
-                if any(rroot in p.resolve().parents for p in root.glob(rel)):
-                    return True
-            elif (root / rel).exists() and rroot in (root / rel).resolve().parents:
+            if (root / rel).exists() and rroot in (root / rel).resolve().parents:
+                return True
+        except (OSError, ValueError):
+            continue
+    for rel in globs:
+        if not budget.check():
+            break                                         # spent: the remaining globs are not looked at
+        try:
+            # the pinned walk never enters a link; `skip_links` keeps a linked leaf only when it points inside
+            # the project: a hit IS a file or folder of it (no `.resolve()` of every result)
+            if glob_in_sandbox(scope_of(root) or root, root, rel, limit=1, budget=budget, skip_links=True):
                 return True
         except (OSError, ValueError):
             continue
@@ -644,12 +662,18 @@ def _cmd_heads(command: str) -> set:
 
 
 def run_touches_project(name: str, kwargs: Dict[str, Any], op: str, root: Optional[Path],
-                        project_id: str = "", known=()) -> bool:
+                        project_id: str = "", known=(), budget=None) -> bool:
     """§4UY P6: does this check run (or look at) the project's OWN code? An `execute` that names a file of the
     project (a script, a module its inline code imports, a test folder), runs the project as configured (a test or
     task runner in its folder), or asks a server on this machine (the project's server); a `lab` exec / http /
     screenshot (labs are the project's); `run collect` / `logs`; a browser call on a page of this machine or a file
-    of the project. Not: inline code that names nothing of the project, a page on the internet."""
+    of the project. Not: inline code that names nothing of the project, a page on the internet.
+
+    §4XC F: ONE `WalkBudget` (entries + seconds) for the whole call — a command of 600 glob words once spent
+    a fresh second per word on the event loop; spent → False."""
+    if budget is None:
+        from ..utils.host_paths import WalkBudget
+        budget = WalkBudget()
     if name in ("lab", "run") or root is None:
         return True                                      # (no folder known: a watch built with no project)
     if name == "browser":
@@ -659,7 +683,7 @@ def run_touches_project(name: str, kwargs: Dict[str, Any], op: str, root: Option
         if tgt.startswith("file:"):
             tgt = tgt[5:].lstrip("/")
             tgt = tgt if not tgt.startswith("workspace/") else tgt[len("workspace/"):]
-        return _local_url(tgt) or _names_project_file(tgt, root, known)
+        return _local_url(tgt) or _names_project_file(tgt, root, known, budget)
     if name != "execute":
         return False
     cmd = str(kwargs.get("command") or kwargs.get("cmd") or "")
@@ -669,12 +693,12 @@ def run_touches_project(name: str, kwargs: Dict[str, Any], op: str, root: Option
         if _runs_project_module(cmd, root, known):
             return True
         return _names_project_file(_strip_open_reads(cmd + "\n" + "\n".join(_heredoc_bodies(cmd))),
-                                   root, known)
+                                   root, known, budget)
     fname = kwargs.get("filename") or kwargs.get("file") or kwargs.get("script") or kwargs.get("name")
     code = kwargs.get("content") or kwargs.get("code") or kwargs.get("script_content") or kwargs.get("text")
-    if fname and (code or _names_project_file(str(fname), root, known)):
+    if fname and (code or _names_project_file(str(fname), root, known, budget)):
         return True                                      # the project's file (saved by this very call)
-    return _names_project_file(_strip_open_reads(str(code or "")), root, known)
+    return _names_project_file(_strip_open_reads(str(code or "")), root, known, budget)
 
 
 def _succeeded(res) -> bool:
@@ -841,7 +865,8 @@ class _TurnWatch:
         #: §4UY P6: the project's folder (a check must name something in it), read from the store when unset
         self.root: Optional[Path] = Path(root) if root else None
 
-    def note(self, name: str, kwargs: Dict[str, Any], res) -> None:
+    def note(self, name: str, kwargs: Dict[str, Any], res, touches: Optional[bool] = None,
+             defer_touches: bool = False) -> list:
         """Book one call (§4UL round 3). A CHECK is any allow-listed program that RAN (`shell_check_events`; its
         exit status does not matter), an `execute` of a file or of inline code that does not write files, a
         `lab exec` of an allow-listed command, `lab http` / `lab screenshot`, `run collect` / `run logs`, or a
@@ -900,18 +925,34 @@ class _TurnWatch:
         landed = _write_landed(res) if (wrote or "w" in evs) else False
         # §4UY P6: a CHECK is a run of THIS project's code that succeeded — not any program that ran: an unrelated
         # page, `python3 -c 'print(1)'`, a run that exited 1 passed the unattended DONE gate
-        ran = (_ran(res) and _succeeded(res) and self._touches_project(name, kwargs, op)) if "c" in evs else False
+        # §4XC G: ``defer_touches`` — the call's positions are taken NOW (its writes booked at once); the
+        # positions of its checks are returned, and `book_checks` books them once the (off-loop) touches answer
+        # is in. A write that lands meanwhile has a LATER position, so it still voids the check.
+        succeeded = _ran(res) and _succeeded(res) if "c" in evs else False
+        ran = False
+        if succeeded and not defer_touches:
+            ran = touches if touches is not None else self._touches_project(name, kwargs, op)
+        pending = []
         for k, e in enumerate(evs):
             pos = self.n + (k + 1) / 1000.0
             if e == "w" and landed:
                 self.last_write = pos
             elif e == "c" and ran:
                 self.last_check = pos
+            elif e == "c" and succeeded and defer_touches:
+                pending.append(pos)
         if landed:
             for p in wrote:
                 rel = _project_rel(p, self.project_id)
                 if rel:
                     self.files[rel] = None
+        return pending
+
+    def book_checks(self, positions) -> None:
+        """§4XC G: book the deferred checks of one call at the positions `note` took for them."""
+        for pos in positions or ():
+            if pos > self.last_check:
+                self.last_check = pos
 
     def _root(self) -> Optional[Path]:
         """The project's folder (where the turn's relative paths resolve), None when unknown."""
@@ -1073,10 +1114,25 @@ def _wrap_tools(tools: Dict[str, Any], watch: _TurnWatch) -> Dict[str, Any]:
                         watch.refused_actions.append(act)
                         return _ref
                 res = await _fn(**kwargs)
+                deferred = _name in ("execute", "browser")
+                known = dict(watch.files)                 # what the turn wrote BEFORE this call
+                pending = []
                 try:
-                    watch.note(_name, kwargs, res)
+                    # §4XC G: booked synchronously, right after the call — its writes now, its position taken
+                    # now (a cancel during the walk below can no longer leave the call unbooked)
+                    pending = watch.note(_name, kwargs, res, defer_touches=deferred) or []
                 except Exception:  # noqa: BLE001 — bookkeeping never breaks a call
                     logger.debug("task turn watch skipped", exc_info=True)
+                if pending:
+                    # §4XC F: whether the run touched the project lists its folder (globs, a budgeted walk) —
+                    # OFF the event loop; a cancel here leaves the check unbooked (never a false check)
+                    try:
+                        _op = str(kwargs.get("operation") or kwargs.get("action") or "").strip().lower()
+                        if await asyncio.to_thread(run_touches_project, _name, dict(kwargs), _op,
+                                                   watch._root(), watch.project_id, known):
+                            watch.book_checks(pending)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("task turn touch check skipped", exc_info=True)
                 return res
             _wrapped._ghost_task_turn_wrapped = True
             return _wrapped

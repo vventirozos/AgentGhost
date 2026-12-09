@@ -713,7 +713,10 @@ async def test_a_malformed_url_setting_is_an_error_not_a_raise(monkeypatch, tmp_
     for url in ("http://127.0.0.1:99999", "http://[::1", "http://127.0.0.1:1"):
         monkeypatch.setenv("GHOST_PORTFOLIO_URL", url)
         result = await tool_portfolio(action="status")
-        assert result.startswith("Error: the portfolio service didn't answer ("), result
+        # §4XC r3: a URL with no trusted host is refused before any client is built (the key
+        # check runs for every URL); either way it is an error string, never a raise.
+        assert result.startswith(("Error: the portfolio service didn't answer (",
+                                  "Error: the portfolio service isn't reachable safely")), result
 
 
 async def test_a_proxy_in_the_environment_never_carries_the_key(adv_tool, monkeypatch):

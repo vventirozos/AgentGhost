@@ -132,6 +132,9 @@ _BOT_WALL_RE = re.compile(r"sign in to confirm|not a bot", re.I)
 
 # ── URL handling ────────────────────────────────────────────────────────────
 
+#: §4XC leftovers: the most of one caption file read into memory (a 3-hour talk's json3 is a few MB)
+_CAPTION_MAX_BYTES = 32 * 1024 * 1024
+
 def is_youtube_url(url) -> bool:
     """True for a YouTube watch/short/live/embed URL or a youtu.be link."""
     return youtube_video_id(url) is not None
@@ -183,9 +186,10 @@ def _socks5h(proxy: Optional[str]) -> Optional[str]:
     the video host lookup outside Tor."""
     if not proxy:
         return proxy
+    from ..utils.egress_guard import socks5h
     low = proxy.lower()
-    if low.startswith("socks5://"):
-        return "socks5h://" + proxy[len("socks5://"):]
+    if low.startswith(("socks5://", "socks5h://")):
+        return socks5h(proxy)
     if low.startswith("socks4://"):
         return "socks4a://" + proxy[len("socks4://"):]
     return proxy
@@ -213,10 +217,11 @@ def circuit_proxy(tor_proxy: str, tag: str) -> str:
 
 def pot_ping(timeout: float = 3.0) -> Optional[str]:
     """The helper's version string when it answers ``/ping``, else ``None``."""
-    import httpx
+    from ..utils.egress_guard import client as egress_client
 
     try:
-        r = httpx.get(f"{POT_URL}/ping", timeout=timeout)
+        with egress_client(timeout=timeout) as c:      # §4XC r1: no env/system proxy
+            r = c.get(f"{POT_URL}/ping")
         if r.status_code == 200:
             try:
                 return str(r.json().get("version") or "ok")
@@ -347,10 +352,15 @@ def _run_and_wait(proc, timeout: float) -> Tuple[int, str, str]:
 def ytdlp_base_command(proxy: str) -> List[str]:
     """yt-dlp as a module of THIS interpreter (the venv carries yt-dlp and
     the PO-token plugin), Tor proxy, PO-token helper, deno for the JS
-    challenge. ``--no-playlist``: a watch URL inside a playlist is one video."""
+    challenge. ``--no-playlist``: a watch URL inside a playlist is one video.
+    ``--downloader native`` (§4XC B-MINOR-5): yt-dlp hands HLS/DASH and some
+    other protocols to ffmpeg, and passes the SOCKS proxy to it only as
+    ``HTTP_PROXY`` — which ffmpeg ignores for SOCKS, so it would connect
+    DIRECTLY. The native downloader keeps every byte on ``--proxy``; a
+    protocol it cannot handle fails instead of leaking."""
     cmd = [
         sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-progress",
-        "--socket-timeout", "30", "--proxy", proxy,
+        "--socket-timeout", "30", "--proxy", proxy, "--downloader", "native",
         "--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_URL}",
     ]
     deno = resolve_binary("deno")
@@ -704,7 +714,8 @@ def fetch_captions(url: str, video_id: str, lang_key: str, proxy: str, workdir: 
         cands.sort(key=lambda f: (not f.endswith(".json3"), f))
         if cands:
             chosen = cands[0]
-            text = read_text_nofollow(chosen, dir_fd=dir_fd, encoding="utf-8", errors="replace")
+            text = read_text_nofollow(chosen, dir_fd=dir_fd, encoding="utf-8", errors="replace",
+                                      max_bytes=_CAPTION_MAX_BYTES)          # §4XC leftovers: bounded
         break  # the tempdir is flat; only its top level matters
     if not chosen:
         return False, [], (err.strip().splitlines()[-1] if err.strip() else f"no caption file written (rc={rc})")
@@ -769,7 +780,8 @@ def download_audio(url: str, video_id: str, tor_proxy: str, dest_dir: Path, *, r
             "--print", "after_move:filepath", url,
         ], _bounded(timeout, stats), str(dest_dir))
         path = out.strip().splitlines()[-1].strip() if out.strip() else ""
-        if rc == 0 and path and os.path.isfile(path) and os.path.getsize(path) > 0:
+        from ..utils.host_paths import stat_agent_path as _sap, is_regular_agent_path as _isreg   # §4XC E
+        if rc == 0 and path and _isreg(path, dest_dir) and _sap(path, dest_dir).st_size > 0:
             found["path"] = path
             return True, path
         return False, err
@@ -961,13 +973,15 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
                 f"audio path is capped at {format_timestamp(MAX_AUDIO_SECONDS)} "
                 f"(GHOST_AUDIO_MAX_S). Nothing was stored."), video_id=vid, title=title, fetch=stats)
         dest = Path(sandbox_dir)
-        dest.mkdir(parents=True, exist_ok=True)
+        from ..utils.host_paths import makedirs_in_sandbox      # §4XC r1b: never created through a link
+        makedirs_in_sandbox(sandbox_dir)
         # A previous attempt may have left the audio behind (the node was down
         # after the download): reuse it rather than spend eight circuits again.
         # Named candidates only (no glob/iterdir — the symlink-class ratchet):
         # a planted link in the sandbox must never be "reused" as audio.
+        from ..utils.host_paths import stat_agent_path as _sap, is_regular_agent_path as _isreg   # §4XC E
         leftover = [c for c in (dest / f"{document_stem(vid)}.{ext}" for ext in _AUDIO_EXTS)
-                    if not c.is_symlink() and c.is_file() and c.stat().st_size > 0]
+                    if _isreg(c, sandbox_dir) and _sap(c, sandbox_dir).st_size > 0]
         if leftover:
             path, reason = leftover[0], ""
             say(f"reusing the audio already in the sandbox: {path.name}")
@@ -982,11 +996,32 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
                 f"after {stats.attempts} circuit(s). Last: {reason}.{_pot_hint(stats, pot_up)} "
                 f"Nothing was stored."), video_id=vid, title=title, fetch=stats)
         filename = path.name
-        say(f"audio saved as {filename} ({path.stat().st_size // 1024} KB) — transcribing")
-        do_ingest = audio_ingest or ingest_audio_streaming
-        st = do_ingest(path, filename, memory_system,
-                       progress=lambda s: say(f"{filename}: {s.windows} window(s), "
-                                              f"{format_timestamp(s.seconds)} transcribed"))
+        try:
+            _kb = _sap(path, sandbox_dir).st_size // 1024     # §4XC E: pinned lstat
+        except (OSError, ValueError):
+            _kb = 0
+        say(f"audio saved as {filename} ({_kb} KB) — transcribing")
+        _yt_progress = (lambda s: say(f"{filename}: {s.windows} window(s), "
+                                      f"{format_timestamp(s.seconds)} transcribed"))
+        if audio_ingest is not None:
+            st = audio_ingest(path, filename, memory_system, progress=_yt_progress)
+        else:
+            # §4XC r1b: the downloaded audio sits in the sandbox; ffprobe/ffmpeg read
+            # it through ONE fd opened by the pinned walk from the OUTER root, never
+            # by path (each window cut re-opened the path — a folder swapped for a
+            # link in between sent a host recording to the speech node)
+            from ..utils.host_paths import open_pinned_file
+            try:
+                _src = open_pinned_file(sandbox_dir, path)
+            except (OSError, ValueError) as e:
+                return YoutubeIngestResult(False, (
+                    f"Error: the downloaded audio {filename} could not be opened inside the sandbox "
+                    f"({e}). Nothing was stored."), video_id=vid, title=title, filename=filename,
+                    route="audio", fetch=stats)
+            try:
+                st = ingest_audio_streaming(_src, filename, memory_system, progress=_yt_progress)
+            finally:
+                _src.close()
         passages = list(getattr(st, "transcript", []) or [])
         gaps = list(getattr(st, "gaps", []) or [])
         stopped = str(getattr(st, "aborted", "") or "")

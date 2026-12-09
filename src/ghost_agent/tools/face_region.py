@@ -217,9 +217,21 @@ class FacePlan(NamedTuple):
     reduced_from: Optional[Tuple[int, int]] = None      # the photo's own size when ``scene`` is a reduced copy
 
 
-def _open(path: Path, max_side: int = MAX_SIDE):
+#: §4XC r2: the most bytes of one picture read for a face plan
+_MAX_PHOTO_BYTES = 64 * 1024 * 1024
+
+
+def _open(path: Path, max_side: int = MAX_SIDE, sandbox_dir=None):
     from PIL import Image, ImageOps
-    with Image.open(path) as im:
+    import io
+    from ..utils.host_paths import read_agent_path
+    # §4XC r2 D: the photo (often a sandbox image) is read as capped bytes at the path AS CHECKED — inside the
+    # sandbox through the pinned walk from its outer root, a link or FIFO refused; never re-resolved at use
+    # (PIL's by-path open, then `realpath` at use, both followed a folder swapped for a link)
+    _data = read_agent_path(path, _MAX_PHOTO_BYTES + 1, sandbox_dir=sandbox_dir)
+    if len(_data) > _MAX_PHOTO_BYTES:
+        raise OSError(27, "the picture is over the size cap")
+    with Image.open(io.BytesIO(_data)) as im:
         rgb = _on_white(ImageOps.exif_transpose(im))
     full = rgb.size
     if max(rgb.size) > max_side:
@@ -228,12 +240,12 @@ def _open(path: Path, max_side: int = MAX_SIDE):
     return rgb, full
 
 
-def plan(first: Path, other: Path) -> Union[FacePlan, str]:
+def plan(first: Path, other: Path, sandbox_dir=None) -> Union[FacePlan, str]:
     """The plan for editing only the head of ``first`` with the face of
     ``other`` — or a short reason (a sentence fragment about the picture) why
     this call has to edit the whole picture instead."""
     from PIL import Image
-    (scene, full), (ref, _) = _open(first), _open(other)
+    (scene, full), (ref, _) = _open(first, sandbox_dir=sandbox_dir), _open(other, sandbox_dir=sandbox_dir)
     face = main_face(find_faces(scene), alone=True)
     if isinstance(face, str):
         return f"in the picture to edit {face}"

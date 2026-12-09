@@ -692,7 +692,10 @@ async def test_f13_the_destroy_trusts_the_host_s_answer(tmp_path, fake, scope):
     ("[0:0:0:0:0:0:0:1]:8700", False), ("[FD7A:115C:A1E0::5]:8700", True),      # the canonical spelling only
 ])
 @pytest.mark.parametrize("tor", ["socks5://127.0.0.1:9050", None])
-def test_f14_the_key_goes_only_to_a_local_ip_literal_or_a_bare_name(host, ok, tor):
+def test_f14_the_key_goes_only_to_a_local_ip_literal_or_a_bare_name(host, ok, tor, monkeypatch):
+    # §4XC r1: a bare name takes the key only when the operator LISTED it (an unlisted one may be a TLD);
+    # the rows' bare names are listed here — test_4xc_egress pins the unlisted refusal
+    monkeypatch.setenv("GHOST_LAN_HOSTS", "labhost,lab-host2")
     why = L.key_refusal(L._base_url(host) + "/v1/health", tor)
     assert (why == "") is ok, why
 
@@ -1286,7 +1289,8 @@ async def test_r3_a_leaf_run_that_cannot_be_stopped_is_info_during_a_known_outag
     ("010.0.0.1", False), ("10.0.0.1.", False), ("[::FFFF:10.0.0.1]", False), ("[FD7A::5]", True), ("[fd7a::5]", True),
     ("", False),
 ])
-def test_r3_the_key_rule_is_an_allow_list_and_the_scheme_is_case_insensitive(host, ok):
+def test_r3_the_key_rule_is_an_allow_list_and_the_scheme_is_case_insensitive(host, ok, monkeypatch):
+    monkeypatch.setenv("GHOST_LAN_HOSTS", "labs-box")     # §4XC r1: a bare name for the key must be listed
     url = L._base_url(host) + "/v1/health"
     assert (L.key_refusal(url) == "") is ok, (url, L.key_refusal(url))
     # the rule itself, asked with a URL nobody built through `_base_url`: http and https only

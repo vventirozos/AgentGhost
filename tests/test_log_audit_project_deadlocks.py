@@ -110,7 +110,13 @@ class TestConstraintGateScope:
         # name still appears in the comment explaining why it was removed).
         assert "_gather_project_files(store" not in src
         assert "import _gather_project_files" not in src
-        assert "_files_for_task(store, project_id, tid" in src
+        # §4XC r2: the task's own files are read off the event loop (to_thread) — an AST check: a call
+        # of `_files_for_task`, or `to_thread(_files_for_task, …)`, exists in the module
+        import ast as _ast
+        _calls = [n for n in _ast.walk(_ast.parse(src)) if isinstance(n, _ast.Call)]
+        assert any(getattr(c.func, "id", None) == "_files_for_task"
+                   or (getattr(c.func, "attr", None) == "to_thread" and c.args
+                       and getattr(c.args[0], "id", None) == "_files_for_task") for c in _calls)
 
 
 # ══════════════════════════════════════════════════════════════════════

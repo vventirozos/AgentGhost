@@ -240,8 +240,10 @@ def _read_requirements(workspace_dir: Optional[str]) -> str:
         return ""
     try:
         req = Path(workspace_dir) / "requirements.txt"
-        if req.is_file():
-            return req.read_text(errors="ignore")[:20000]
+        # §4XC r2 D: never resolved — pinned from the sandbox's outer root when the workspace is a sandbox
+        # project (a link at any folder or at the file, or a FIFO, refused), else the leaf O_NOFOLLOW
+        from ..utils.host_paths import read_agent_path
+        return read_agent_path(req, 80000, sandbox_dir=workspace_dir).decode("utf-8", errors="ignore")[:20000]
     except Exception:
         pass
     return ""

@@ -389,8 +389,10 @@ class VectorMemory:
                 "%s cache is likely missing and the model-"
                 "resolution call was blocked (fail-closed Tor) or failed DNS. "
                 "Fix: pre-cache the model by booting ONCE with "
-                "--no-mandatory-tor, or route Hugging Face through the SOCKS "
-                "proxy (HF_HUB_OFFLINE=0). Refusing to serve wrong embeddings.",
+                "--no-mandatory-tor (nothing in the agent routes Hugging Face "
+                "through Tor — HF_HUB_OFFLINE=0 alone only makes a cleartext "
+                "DNS lookup that the guard then blocks). Refusing to serve "
+                "wrong embeddings.",
                 _degraded, EMBED_MODEL_NAME,
             )
             sys.exit(1)

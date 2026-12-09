@@ -89,5 +89,5 @@ async def test_dispatch_whole_file_when_no_range(sandbox):
 
 def test_read_line_range_empty_file(tmp_path):
     (tmp_path / "empty.txt").write_text("")
-    out = _read_line_range(tmp_path / "empty.txt", "empty.txt", 1, 10)
+    out = _read_line_range(tmp_path / "empty.txt", "empty.txt", 1, 10, root=tmp_path)   # §4XC: pinned from its root
     assert "empty" in out.lower()

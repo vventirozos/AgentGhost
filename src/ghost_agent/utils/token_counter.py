@@ -316,7 +316,8 @@ def _server_token_count(base_url: str, text: str, timeout: float) -> int:
     req = urllib.request.Request(str(base_url).rstrip("/") + "/tokenize",
                                  data=json.dumps({"content": text}).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    from .egress_guard import direct_urlopen   # §4XC: never a system/env proxy
+    with direct_urlopen(req, timeout=timeout) as r:
         toks = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("tokens")
     if not isinstance(toks, list) or not toks:
         raise ValueError("no tokens in the /tokenize answer")

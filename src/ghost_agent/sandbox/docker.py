@@ -300,6 +300,106 @@ def _container_died_since(self, t0: float) -> bool:
         return True
 
 
+#: `_network_holder`'s answer when the sandbox's namespace owner no longer exists.
+_OWNER_GONE = object()
+
+
+class _OwnerGone(Exception):
+    pass
+
+
+#: Docker's ParseBool (Go strconv.ParseBool) — the only spellings the daemon accepts.
+_PARSEBOOL_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+_PARSEBOOL_FALSE = frozenset({"0", "f", "F", "FALSE", "false", "False"})
+
+
+def _no_new_privileges(security_opt):
+    """Whether Docker applies no-new-privileges for this SecurityOpt list, parsed the
+    way the daemon parses it (§4XC review r2): a bare ``no-new-privileges`` is true;
+    ``=``/``:`` take a Go ParseBool value (``=0``, ``=f``, ``=False`` … turn it OFF);
+    the LAST entry wins. True / False, or None when an entry cannot be parsed."""
+    seen = False
+    for raw in (security_opt or []):
+        opt = str(raw)
+        name, sep, val = opt, "", ""
+        for i, ch in enumerate(opt):
+            if ch in "=:":
+                name, sep, val = opt[:i], ch, opt[i + 1:]
+                break
+        if name != "no-new-privileges":
+            continue
+        if not sep:
+            seen = True
+        elif val in _PARSEBOOL_TRUE:
+            seen = True
+        elif val in _PARSEBOOL_FALSE:
+            seen = False
+        else:
+            return None
+    return seen
+
+
+#: The user every agent-owned exec INTO THE SANDBOX names (§4XC review r3). NUMERIC:
+#: Docker resolves a user NAME through the container's own /etc/passwd (first match
+#: wins), and the sandbox's root writes that file — ``root:x:101:101`` first makes
+#: ``-u root`` run as Tor's exempt uid, straight past the sidecar's redirect. An
+#: absolute program path does not help either (the sandbox's root owns /bin); only a
+#: number is not looked up. (Execs into the SIDECAR may name ``root``: its image is
+#: the agent's, read-only, and the sandbox cannot write its passwd.)
+SANDBOX_ROOT_USER = "0:0"
+
+_NUMERIC_USER = re.compile(r"[0-9]+(:[0-9]+)?")
+
+
+class SandboxUserRefused(RuntimeError):
+    """An exec into the sandbox named a user that may leave past Tor: a NAME (looked
+    up in the sandbox's own /etc/passwd) or, under the sidecar, Tor's exempt uid/gid."""
+
+
+class SidecarProbeUnknown(RuntimeError):
+    """The running sidecar's rules probe could not run (an exec deadline or a daemon
+    error): UNKNOWN. Nothing is removed and nothing runs; the next command retries."""
+
+
+def _sandbox_exec_user_refusal(user, sidecar_mode: bool) -> str:
+    """Why an exec INTO THE SANDBOX as ``user`` is refused, or ``""``. No user → the
+    container's Config.User (checked on the live inspect before anything runs)."""
+    if user is None:
+        return ""
+    # §4XC review r4: checked EXACTLY as Docker will receive it — never a stripped copy.
+    # Docker reads "0 " as a NAME (rig: a passwd line `0 :x:101:…` ran `-u "0 "` as 101)
+    u = str(user)
+    if not _NUMERIC_USER.fullmatch(u):
+        return (f"user {u!r} is not numeric — a name is resolved through the sandbox's own "
+                "/etc/passwd, which its root can rewrite")
+    if sidecar_mode:
+        from . import tor_egress as _te
+        uid, _, gid = u.partition(":")
+        if int(uid) == _te.TOR_UID or (gid and int(gid) == _te.TOR_GID):
+            return f"user {u!r} is the network sidecar's exempt Tor uid/gid (direct egress)"
+    return ""
+
+
+def _user_is_root(user) -> bool:
+    """True when a container's Config.User makes its processes run as uid 0: empty, or
+    the NUMBER 0 with an optional numeric group that is not Tor's gid (§4XC review r3).
+    A NAME — ``root`` included — is resolved through the container's own /etc/passwd,
+    which the sandbox's root can rewrite to map it to Tor's exempt uid: not root. Read
+    exactly as Docker reads it: " 0" or "0 " (any whitespace) is a name too (§4XC r4)."""
+    u = str(user or "")
+    if not u:
+        return True
+    if not _NUMERIC_USER.fullmatch(u):
+        return False
+    uid, _, gid = u.partition(":")
+    if int(uid) != 0:
+        return False
+    if gid:
+        from . import tor_egress as _te
+        return int(gid) != _te.TOR_GID
+    return True
+
+
 class DockerSandbox:
     # Per-container-generation state, reset whenever a container is
     # (re)created. Class-level defaults so test stubs built via __new__
@@ -460,6 +560,16 @@ class DockerSandbox:
         managers whose __init__ was bypassed in tests."""
         return getattr(self, "_published_service_ports", None)
 
+    def _adopted_published_ports(self) -> set:
+        """The publish set of an ADOPTED container. In sidecar mode the ports belong to
+        the network sidecar (a sandbox in ``container:`` mode has none of its own), so
+        reading the sandbox said "not published" for every reachable service after each
+        deploy (§4XC review r1)."""
+        if self._sidecar_mode():
+            sc = self._current_sidecar()
+            return self._derive_published_ports(sc) if sc is not None else set()
+        return self._derive_published_ports(self.container)
+
     @staticmethod
     def _derive_published_ports(container) -> set:
         """The set of container ports docker actually has published to the host,
@@ -532,7 +642,7 @@ class DockerSandbox:
             except Exception:
                 return False
 
-    def _exec_run(self, cmd, deadline_s: float = None, **kwargs):
+    def _exec_run(self, cmd, deadline_s: float = None, _target=None, **kwargs):
         """``self.container.exec_run`` with a CLIENT-SIDE deadline.
 
         docker-py's exec output read blocks in ``poll.poll()`` with no timeout,
@@ -545,12 +655,14 @@ class DockerSandbox:
         process restarts) and raise, so the caller releases the lock and the
         agent recovers with a clear error instead of a silent infinite hang.
         """
+        if _target is None or _target is getattr(self, "container", None):
+            self._refuse_sandbox_exec_user(kwargs.get("user"))
         deadline = _EXEC_DAEMON_DEADLINE_S if deadline_s is None else deadline_s
         result = {}
 
         def _run():
             try:
-                result["ok"] = self.container.exec_run(cmd, **kwargs)
+                result["ok"] = (_target if _target is not None else self.container).exec_run(cmd, **kwargs)
             except BaseException as e:  # noqa: BLE001 — re-raised on the caller thread
                 result["err"] = e
 
@@ -564,6 +676,15 @@ class DockerSandbox:
         if "err" in result:
             raise result["err"]
         return result["ok"]
+
+    def _refuse_sandbox_exec_user(self, user) -> None:
+        """The one gate every exec INTO THE SANDBOX passes (§4XC review r3): a user
+        NAME, or Tor's exempt uid/gid under the sidecar, raises before anything runs."""
+        why = _sandbox_exec_user_refusal(user, self._sidecar_mode())
+        if why:
+            pretty_log("Sandbox Egress", f"refusing a sandbox exec — {why}",
+                       level="CRITICAL", icon=Icons.SHIELD)
+            raise SandboxUserRefused(f"sandbox exec refused: {why}")
 
     def _provision_exec(self, cmd, **kwargs):
         """A provision-time exec whose CLIENT-side wedge deadline is derived
@@ -590,6 +711,7 @@ class DockerSandbox:
         pathological producer. Runs under the SAME client wedge deadline as
         ``_exec_run`` (a daemon thread joined with a timeout), so a wedged
         daemon can't hang the caller."""
+        self._refuse_sandbox_exec_user(exec_kwargs.get("user"))
         deadline = _EXEC_DAEMON_DEADLINE_S if deadline_s is None else deadline_s
         demux = bool(exec_kwargs.get("demux", False))
         api = self.client.api
@@ -649,17 +771,24 @@ class DockerSandbox:
         # returns a non-zero OCI error, which is exactly the not-ready signal.
         import uuid
         test_file = f".mount_sync_{uuid.uuid4().hex}"
-        test_path = self.host_workspace / test_file
-
+        test_path = Path(self.host_workspace) / test_file
+        # §4XC r3 (host paths): made and removed through the pinned walk from the
+        # outer workspace root — a folder the sandbox swapped for a link is refused,
+        # never written or unlinked through
+        from ..utils import host_paths as _hp
+        written = None
         try:
-            test_path.touch(exist_ok=True)
+            written = _hp.write_into_sandbox(self.host_workspace, test_path, b"")
             code, out = self._exec_run(
                 f"sh -c 'stat {test_file} >/dev/null 2>&1 && echo OK'",
                 workdir=CONTAINER_WORKDIR,
             )
         finally:
-            if test_path.exists():
-                test_path.unlink()
+            if written is not None:
+                try:
+                    _hp.unlink_under(_hp.sandbox_boundary(self.host_workspace), written)
+                except OSError as _ux:
+                    logger.debug("readiness probe file not removed: %s", _ux)
 
         if code != 0:
             return False
@@ -683,6 +812,17 @@ class DockerSandbox:
             return False
         if status not in ("exited", "created", "paused"):
             return False
+        if self._sidecar_mode():
+            # §4XC: the sandbox can only start inside a running sidecar it was created in.
+            # An UNKNOWN probe raises `SidecarProbeUnknown` past the caller's recreate
+            # (§4XC review r3): the stopped sandbox is kept, nothing starts.
+            _sc = self._ensure_sidecar()
+            try:
+                _mode = str(((c.attrs or {}).get("HostConfig") or {}).get("NetworkMode") or "")
+            except Exception:  # noqa: BLE001
+                _mode = ""
+            if _sc is None or _mode != f"container:{_sc.id}":
+                return False
         try:
             if status == "paused":
                 c.unpause()
@@ -700,6 +840,18 @@ class DockerSandbox:
             # attrs go stale, keeps the discriminator honest without a
             # per-liveness-check reload.
             c.reload()
+            if self._sidecar_mode() and not self._joined_current_sidecar():
+                # §4XC review r1: an UNPAUSED sandbox keeps the namespace it was frozen
+                # in — after a sidecar restart that is the old, dead one. Restart it into
+                # the sidecar's current namespace (enforcement would otherwise cut the
+                # healthy sidecar off and recreate both, losing the sandbox's state).
+                pretty_log("Sandbox Egress", "the network sidecar restarted while the sandbox was paused — "
+                           "restarting the sandbox into its current network (running services stop)",
+                           level="WARNING", icon=Icons.WARN)
+                c.restart(timeout=5)
+                c.reload()
+                if not self._joined_current_sidecar():
+                    return False
         except Exception as e:  # noqa: BLE001 — fall through to recreate
             logger.debug("sandbox resume failed (%s); will recreate", e)
             return False
@@ -795,7 +947,10 @@ class DockerSandbox:
                 # back to the configured range, which over-claims when the
                 # survivor was created portless.
                 if getattr(self, "_published_service_ports", None) is None:
-                    self._published_service_ports = self._derive_published_ports(self.container)
+                    self._published_service_ports = self._adopted_published_ports()
+                # §4XC review r3: checked on the live inspect BEFORE anything runs in it
+                # (resume, rejoin restart, readiness probe, provisioning all exec or start)
+                self._gate_adopted_sandbox()
         except self.NotFound:
             pass
 
@@ -803,6 +958,14 @@ class DockerSandbox:
         # previous generation) is recreated so enforcement can be retried —
         # a resumed cut-off container can never bootstrap Tor. Backed off.
         self._recreate_if_cut_off()
+        # §4XC: a sandbox that is not in the running sidecar's current namespace is
+        # restarted into it or recreated inside it (a pre-§4XC container carries the
+        # in-container rules its own root can rewrite)
+        if (self.container is not None and self._sidecar_mode()
+                and self._container_network_mode() != "none"
+                and not self._joined_current_sidecar()):
+            self._rejoin_sidecar()
+            did_work = True
         if not (self.container and self._is_container_ready()):
             # Before destroying + reprovisioning: if the container merely
             # STOPPED (e.g. an RSS-watchdog restart called close(remove=False),
@@ -850,7 +1013,8 @@ class DockerSandbox:
                 # touch fails with PermissionError on every future command
                 # (an unrecoverable recreate loop). Best-effort.
                 try:
-                    Path(self.host_workspace).mkdir(parents=True, exist_ok=True)
+                    from ..utils import host_paths as _hp
+                    _hp.makedirs_in_sandbox(self.host_workspace)     # §4XC r3: never through a link
                 except Exception as mkdir_err:
                     logger.debug(f"Sandbox workspace mkdir skipped: {mkdir_err}")
 
@@ -926,12 +1090,15 @@ class DockerSandbox:
                 # from the live image before this flipped: apt's privilege
                 # drop, tor as debian-tor, chown, pip, Chromium headless, a
                 # node service bind, killing a child — all fine; raw sockets,
-                # mknod, chroot and plain-root iptables refused. The iptables
-                # egress rules are applied through a PRIVILEGED exec, which
-                # carries its own capabilities regardless of this set.
+                # mknod, chroot and plain-root iptables refused.
                 # GHOST_SANDBOX_DROP_CAPS=0 opts OUT (the pre-§4KF opt-in
-                # spelling "1" is accepted as the default it now is).
-                if _os.environ.get("GHOST_SANDBOX_DROP_CAPS", "1").strip().lower() not in ("0", "false", "no", "off"):
+                # spelling "1" is accepted as the default it now is) — EXCEPT
+                # inside the network sidecar (§4XC review r1): there the Tor-only
+                # rules exempt Tor's uid, and a sandbox root with SETUID could
+                # become that uid and send around the redirect (reproduced with
+                # the opt-out: a plain TCP send left directly while the state read
+                # "enforced"). The drop is FORCED there and the opt-out is ignored.
+                if self._caps_must_drop():
                     run_kwargs["cap_drop"] = ["ALL"]
                     run_kwargs["cap_add"] = list(SANDBOX_KEPT_CAPS)
                     run_kwargs["security_opt"] = ["no-new-privileges"]
@@ -970,7 +1137,7 @@ class DockerSandbox:
                 # binds host ports directly). Only takes effect when the
                 # container is (re)created.
                 _published = set()
-                if run_kwargs.get("network_mode") == "bridge":
+                if run_kwargs.get("network_mode") == "bridge" and not self._sidecar_mode():
                     try:
                         from .services import publishable_service_ports
                         # Only ports actually FREE on the host: a second agent
@@ -991,6 +1158,20 @@ class DockerSandbox:
                 # instance) so is_published_port consults reality, not the
                 # configured range (2026-07-15). Host mode publishes none here.
                 self._published_service_ports = _published
+
+                # §4XC: under Tor-only egress the sandbox is created INSIDE the network
+                # sidecar's namespace — its first process already runs under the rules.
+                # No sidecar → no network at all (fail-closed), retried like a cut-off.
+                if self._sidecar_mode():
+                    run_kwargs.pop("ports", None)
+                    run_kwargs.pop("extra_hosts", None)
+                    _sc = self._ensure_sidecar()
+                    if _sc is not None:
+                        run_kwargs["network_mode"] = f"container:{_sc.id}"
+                        self._published_service_ports = self._derive_published_ports(_sc)
+                    else:
+                        run_kwargs["network_mode"] = "none"
+                        self._published_service_ports = set()
 
                 # Check for cached environment image for instant boot.
                 # NB: never mutate self.image — it must stay the pullable
@@ -1093,7 +1274,23 @@ class DockerSandbox:
                         # The adopted container's real publish set is whatever
                         # IT was created with, not our aborted create's — read
                         # it from the container itself.
-                        self._published_service_ports = self._derive_published_ports(self.container)
+                        self._published_service_ports = self._adopted_published_ports()
+                        # §4XC review r3: confinement first, on the live inspect — an
+                        # unconfined one is removed before anything starts or runs in it
+                        if self._gate_adopted_sandbox():
+                            raise RuntimeError(
+                                "the sandbox another process created could step around the network "
+                                "sidecar's rules and was removed — the next command recreates it")
+                        # §4XC review r2: the adopted container goes through the SAME
+                        # join check as a normal adoption — one in its own network is
+                        # restarted into the sidecar or removed, before anything runs in it
+                        if (self._sidecar_mode() and self._container_network_mode() != "none"
+                                and not self._joined_current_sidecar()):
+                            self._rejoin_sidecar()
+                            if self.container is None:
+                                raise RuntimeError(
+                                    "the sandbox another process created was not inside the network "
+                                    "sidecar and was removed — the next command recreates it")
                     else:
                         raise
 
@@ -1523,8 +1720,12 @@ class DockerSandbox:
             if self._egress_state not in ("enforced", "blocked") or self.container is None:
                 return None
             from . import tor_egress as _te
-            code, out = self._exec_run(_te.counters_cmd(), deadline_s=NET_COUNTERS_DEADLINE_S,   # §4UY review
-                                       privileged=True)
+            sc = self._current_sidecar()
+            if sc is None:
+                return None
+            # §4XC: read in the SIDECAR (it owns the namespace and has NET_ADMIN); a
+            # privileged exec in the sandbox ran whatever `iptables` the sandbox planted
+            code, out = self._sidecar_exec(_te.counters_cmd(), deadline_s=NET_COUNTERS_DEADLINE_S)
             if code != 0:
                 return None
             return _te.parse_net_counters(out)
@@ -1542,11 +1743,27 @@ class DockerSandbox:
         that itself fails) stays "unavailable" and is logged at CRITICAL."""
         nets = []
         networks_reported = False
+        owner = self._network_holder()
+        if owner is None:
+            # §4XC review r2: the sandbox's network mode could not be read, or it names a
+            # namespace owner that cannot be found — nothing can be disconnected with
+            # certainty. Not "blocked": the tools refuse network work on "unavailable".
+            self._set_egress_state("unavailable", "cut_off_failed")
+            pretty_log("Sandbox Egress",
+                       f"{why} — AND it could not be told which container holds the sandbox's "
+                       "network, so nothing was cut off. Sandbox egress may be DIRECT: network "
+                       "work is refused until the sandbox is recreated.",
+                       level="CRITICAL", icon=Icons.FAIL)
+            return
         try:
-            self.container.reload()
-            _ns = (self.container.attrs or {}).get("NetworkSettings")
+            if owner is _OWNER_GONE:
+                raise _OwnerGone()
+            owner.reload()
+            _ns = (owner.attrs or {}).get("NetworkSettings")
             networks_reported = isinstance(_ns, dict) and "Networks" in _ns
             nets = list(((_ns or {}).get("Networks") or {}).keys())
+        except _OwnerGone:
+            nets, networks_reported = [], True       # loopback only: already cut off
         except Exception:  # noqa: BLE001 — attrs may be stubbed
             nets = []
         if not nets and not networks_reported:
@@ -1568,7 +1785,7 @@ class DockerSandbox:
         failed = []
         for name in nets:
             try:
-                self.client.networks.get(name).disconnect(self.container, force=True)
+                self.client.networks.get(name).disconnect(owner, force=True)
             except Exception as exc:  # noqa: BLE001
                 failed.append(f"{name}: {type(exc).__name__}: {exc}")
         if failed:
@@ -1657,7 +1874,9 @@ class DockerSandbox:
         fresh one (fresh network, enforcement retried). True when it did.
         Backed off by `_CUT_OFF_RECREATE_BACKOFF_S` so a persistent fault
         does not re-provision on every call."""
-        if (self.container is not None and self._container_cut_off(self.container)
+        if (self.container is not None
+                and (self._holder_cut_off()
+                     or (self._sidecar_mode() and self._container_network_mode() == "none"))
                 and self._cut_off_recreate_due()):
             pretty_log("Sandbox Egress",
                        "the container has no network attached (cut off) — "
@@ -1673,6 +1892,9 @@ class DockerSandbox:
             # resets it; this one did not (§4GK round 4).
             self._tor_attempted = False
             self._privilege_checked = False
+            # §4XC: the cut-off is the SIDECAR's (it owns the namespace) — remove it too, so
+            # the recreate gets a fresh one with its rules loaded by its own entrypoint
+            self._remove_sidecar()
             self.container = None
             # Belt: `_ready_is_fresh` also requires a container, but making the
             # stamp stale here means the ordering holds even if that changes.
@@ -1680,12 +1902,473 @@ class DockerSandbox:
             return True
         return False
 
+    def _holder_cut_off(self) -> bool:
+        """Whether the container holding the sandbox's network has none attached (an
+        owner that is gone counts: the sandbox is loopback-only)."""
+        holder = self._network_holder()
+        if holder is _OWNER_GONE:
+            return True
+        return self._container_cut_off(holder or self._netns_owner())
+
     def _container_network_mode(self) -> str:
         try:
             self.container.reload()
             return str(((self.container.attrs or {}).get("HostConfig") or {}).get("NetworkMode") or "")
         except Exception:  # noqa: BLE001
             return ""
+
+    # ── §4XC network sidecar ────────────────────────────────────────────────
+    # The sandbox lives in the network namespace of a SIDECAR container that loads
+    # the Tor-only rules from its own read-only image before Tor starts, on every
+    # start (sandbox/tor_egress.py says why). These methods find, create, start and
+    # check it; the egress state machine above them is unchanged in meaning.
+
+    _sidecar = None
+
+    def _sidecar_mode(self) -> bool:
+        """True when this sandbox must live in the network sidecar: a Tor proxy is
+        configured (Tor-only egress) and the network is the default bridge. `none`
+        (an isolated replay) and `host` (refused under --mandatory-tor) never use it."""
+        if not getattr(self, "tor_proxy", None):
+            return False
+        net = (getattr(self, "network_override", None)
+               or os.environ.get("GHOST_SANDBOX_NETWORK", "") or "").strip().lower()
+        return net in ("", "bridge")
+
+    @property
+    def _sidecar_name(self) -> str:
+        return f"{self.container_name}-net"
+
+    @property
+    def _sidecar_volume(self) -> str:
+        return f"{self.container_name}-tor"
+
+    def _current_sidecar(self):
+        """The sidecar container object, or None when there is none. Cached; a cached
+        object whose container was removed is dropped on the next failed reload."""
+        sc = getattr(self, "_sidecar", None)
+        if sc is not None:
+            return sc
+        try:
+            sc = self.client.containers.get(self._sidecar_name)
+        except Exception:  # noqa: BLE001 — NotFound or a daemon error: no sidecar known
+            return None
+        self._sidecar = sc
+        return sc
+
+    def _sidecar_network_mode(self) -> str:
+        sc = self._current_sidecar()
+        return f"container:{sc.id}" if sc is not None else ""
+
+    def _network_holder(self):
+        """The container that ACTUALLY holds the sandbox's network — what a cut-off must
+        disconnect (§4XC review r2). Read from the sandbox's own live NetworkMode, never
+        from what sidecar mode expects: a sandbox adopted in its own bridge network (a
+        409 race, a container made outside the agent) holds its network itself, and
+        disconnecting the sidecar left it online while the state read "blocked".
+        ``container:<id>`` → that container (the current sidecar, or whatever that id
+        names); any other mode → the sandbox itself; unreadable, or an owner that cannot
+        be told → None (the caller must not claim a cut-off); the first hop of a sandbox
+        the agent created reported NOT FOUND → `_OWNER_GONE` (loopback only: already cut
+        off); any other hop not found → None (§4XC review r4, see below)."""
+        c = getattr(self, "container", None)
+        if c is None:
+            return None
+        try:
+            c.reload()
+            attrs = c.attrs
+        except Exception:  # noqa: BLE001
+            return None
+        hc = attrs.get("HostConfig") if isinstance(attrs, dict) else None
+        if not isinstance(hc, dict):
+            return c                     # a stub with no HostConfig: its own (pre-§4XC behaviour)
+        mode = str(hc.get("NetworkMode") or "")
+        if not mode.startswith("container:"):
+            return c
+        # §4XC review r3: follow the chain — the sandbox in container:B, B in container:C
+        # → C holds the network (B has none of its own to disconnect). Bounded and
+        # cycle-safe; a hop that cannot be read, a cycle or a chain too long → None
+        # (unknown: never booked "blocked").
+        sc = self._current_sidecar() if self._sidecar_mode() else None
+        seen = {str(getattr(c, "id", "") or "")}
+        # §4XC review r4 (measured on a rig, Docker 29.8.2): `container:B` joins the
+        # namespace B is IN — with B in container:C, that is C's. Removing B then leaves
+        # the sandbox in C's namespace, ONLINE (eth0 up, a GET answered); removing C (the
+        # real holder) leaves it loopback-only. So a gone owner proves loopback-only only
+        # when it was the end of the chain — known only for a sandbox the agent created
+        # (its owner label: the agent creates it directly in a sidecar it made on a
+        # bridge, never chained). Any other gone hop → None (unknown → unavailable).
+        try:
+            _labels = ((attrs.get("Config") or {}).get("Labels") or {}) if isinstance(attrs, dict) else {}
+        except Exception:  # noqa: BLE001
+            _labels = {}
+        agent_made = isinstance(_labels, dict) and "ghost.owner_pid" in _labels
+        for hop in range(self._HOLDER_MAX_HOPS):
+            gone = _OWNER_GONE if (hop == 0 and agent_made) else None
+            owner_id = mode.split(":", 1)[1]
+            if not owner_id or owner_id in seen:
+                return None
+            seen.add(owner_id)
+            if sc is not None and getattr(sc, "id", None) == owner_id:
+                owner = sc
+            else:
+                try:
+                    owner = self.client.containers.get(owner_id)
+                except self.NotFound:
+                    # the namespace's owner is GONE: its endpoint went with it, the sandbox
+                    # keeps a loopback-only namespace (measured, review r1) — nothing to
+                    # disconnect (first hop only — see above)
+                    return gone
+                except Exception:  # noqa: BLE001
+                    return None
+            try:
+                owner.reload()
+                o_attrs = owner.attrs
+            except self.NotFound:
+                return gone                  # removed between the lookup and the reload
+            except Exception:  # noqa: BLE001
+                return None
+            seen.add(str(getattr(owner, "id", "") or ""))
+            o_hc = o_attrs.get("HostConfig") if isinstance(o_attrs, dict) else None
+            if not isinstance(o_hc, dict):
+                return owner             # a stub with no HostConfig: it holds its own
+            mode = str(o_hc.get("NetworkMode") or "")
+            if not mode.startswith("container:"):
+                return owner
+        return None
+
+    #: How many ``container:`` hops `_network_holder` follows before it gives up (unknown).
+    _HOLDER_MAX_HOPS = 8
+
+    def _netns_owner(self):
+        """The container that owns the sandbox's network namespace: the sidecar in
+        sidecar mode, else the sandbox itself. (What a CUT-OFF disconnects is
+        `_network_holder`, read from the sandbox's live mode.)"""
+        if self._sidecar_mode():
+            sc = self._current_sidecar()
+            if sc is not None:
+                return sc
+        return self.container
+
+    def _sidecar_exec(self, cmd, deadline_s: float = None):
+        """Run ``cmd`` (an argv list) IN THE SIDECAR as root — its image is trusted and
+        read-only; the sandbox cannot change what runs there. ``(1, msg)`` when there
+        is no sidecar."""
+        sc = self._current_sidecar()
+        if sc is None:
+            return (1, b"no network sidecar")
+        res = self._exec_run(cmd, deadline_s=deadline_s, _target=sc, user="root")
+        return (res[0], res[1])
+
+    def _joined_current_sidecar(self, sc=None) -> bool:
+        """True when the sandbox is in the RUNNING sidecar's CURRENT namespace: its
+        network mode names this sidecar's id, and the sidecar has not (re)started
+        since the sandbox did — a restarted sidecar has a new namespace the sandbox is
+        not in (it keeps a dead one with loopback only)."""
+        c = getattr(self, "container", None)
+        fresh = sc is not None
+        sc = sc if fresh else self._current_sidecar()
+        if c is None or sc is None:
+            return False
+        try:
+            c.reload()
+            sc.reload()
+        except Exception:  # noqa: BLE001 — cannot tell: not joined
+            if not fresh:
+                self._sidecar = None
+            return False
+        mode = str(((c.attrs or {}).get("HostConfig") or {}).get("NetworkMode") or "")
+        if mode != f"container:{sc.id}" or (getattr(sc, "status", "") or "") != "running":
+            return False
+        s_start = _docker_ts(str(((sc.attrs or {}).get("State") or {}).get("StartedAt") or ""))
+        c_start = _docker_ts(str(((c.attrs or {}).get("State") or {}).get("StartedAt") or ""))
+        return bool(s_start) and bool(c_start) and s_start <= c_start
+
+    #: How long the sidecar's entrypoint gets to load its rules before it is given up.
+    _SIDECAR_RULES_WAIT_S = 15.0
+
+    def _ensure_sidecar(self):
+        """A RUNNING sidecar with its rules loaded, or None (the caller then runs the
+        sandbox with no network at all — fail-closed). Starts a stopped one; replaces
+        one of another image; creates a missing one. Raises `SidecarProbeUnknown` only
+        when a running sidecar's rules probe could not run (unknown, §4XC review r3);
+        never anything else."""
+        from . import tor_egress as _te
+        sc = None
+        try:
+            sc = self.client.containers.get(self._sidecar_name)
+        except self.NotFound:
+            sc = None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("network sidecar lookup failed: %s", exc)
+            return None
+        if sc is not None:
+            try:
+                sc.reload()
+                image_ok = str(((sc.attrs or {}).get("Config") or {}).get("Image") or "") == _te.SIDECAR_IMAGE
+                if image_ok and sc.status != "running":
+                    sc.start()
+                    sc.reload()
+                    self._wait_sidecar_rules(sc)
+                if image_ok and sc.status == "running":
+                    seen = self._sidecar_rules_probe(sc)
+                    for _ in range(self._SIDECAR_PROBE_TRIES - 1):
+                        if seen is not None:
+                            break
+                        time.sleep(1.0)
+                        seen = self._sidecar_rules_probe(sc)
+                    if seen is True:
+                        self._sidecar = sc
+                        return sc
+                    if seen is None:
+                        # §4XC review r2/r3: the probe could not run (daemon slow/wedged) —
+                        # UNKNOWN is neither "rules absent" (keep the sidecar) nor "no
+                        # sidecar" (a caller reading None removes a joined sandbox). Raised:
+                        # nothing is removed, nothing runs, the next command retries.
+                        logger.warning("network sidecar rules probe did not answer; keeping the "
+                                       "sidecar and the sandbox, nothing runs until it answers")
+                        raise SidecarProbeUnknown(
+                            "the network sidecar did not answer its rules check (the docker daemon "
+                            "may be slow) — nothing ran; the next command retries")
+                pretty_log("Sandbox Egress", "network sidecar is not usable (image, state or rules) — replacing it",
+                           level="WARNING", icon=Icons.WARN)
+                sc.remove(force=True)
+            except SidecarProbeUnknown:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("network sidecar could not be started (%s); replacing it", exc)
+                try:
+                    sc.remove(force=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            sc = None
+            self._sidecar = None
+        try:
+            self.client.images.get(_te.SIDECAR_IMAGE)
+        except Exception:  # noqa: BLE001 — ImageNotFound or the daemon: no image
+            pretty_log(
+                "Sandbox Egress",
+                f"the network sidecar image {_te.SIDECAR_IMAGE} is missing — the sandbox runs with NO "
+                "network until it exists. Build it: docker build -f sandbox/Dockerfile.net "
+                f"-t {_te.SIDECAR_IMAGE} sandbox/",
+                level="CRITICAL", icon=Icons.FAIL, no_truncate=True)
+            return None
+        labels = {"ghost.role": "net-sidecar", "ghost.sandbox": self.container_name}
+        try:
+            labels.update({"ghost.owner_pid": str(os.getpid()), "ghost.owner_boot": _owner_boot_id()})
+        except Exception:  # noqa: BLE001
+            pass
+        kwargs = {
+            "image": _te.SIDECAR_IMAGE,
+            "entrypoint": [],
+            "command": _te.sidecar_command(),
+            "name": self._sidecar_name,
+            "detach": True,
+            "init": True,
+            "read_only": True,
+            "tmpfs": {"/tmp": "mode=1777,size=16m"},
+            "volumes": {self._sidecar_volume: {"bind": _te.TOR_DATA, "mode": "rw"}},
+            "cap_drop": ["ALL"],
+            "cap_add": list(_te.SIDECAR_CAPS),
+            "security_opt": ["no-new-privileges"],
+            "network_mode": "bridge",
+            "mem_limit": "256m",
+            "pids_limit": 64,
+            "labels": labels,
+        }
+        published = set()
+        try:
+            from .services import publishable_service_ports
+            ports = publishable_service_ports()
+            if ports:
+                kwargs["ports"] = {f"{p}/tcp": ("127.0.0.1", p) for p in ports}
+            published = set(ports or ())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("service-port publish skipped: %s", exc)
+        try:
+            try:
+                sc = self.client.containers.run(**kwargs)
+            except self.APIError as run_err:
+                if "port is already allocated" in str(run_err).lower() and kwargs.get("ports"):
+                    pretty_log("Sandbox Ports",
+                               "service-port publish conflicted with another process — the network "
+                               "sidecar was created WITHOUT published ports (in-sandbox services are "
+                               "still reachable by browser/execute).", level="WARNING", icon=Icons.WARN)
+                    try:
+                        self.client.containers.get(self._sidecar_name).remove(force=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    kwargs.pop("ports", None)
+                    published = set()
+                    sc = self.client.containers.run(**kwargs)
+                else:
+                    raise
+        except Exception as exc:  # noqa: BLE001
+            pretty_log("Sandbox Egress", f"the network sidecar could not be created ({type(exc).__name__}: "
+                       f"{exc}) — the sandbox runs with NO network", level="CRITICAL", icon=Icons.FAIL)
+            return None
+        if self._wait_sidecar_rules(sc):
+            self._sidecar = sc
+            self._published_service_ports = published
+            pretty_log("Sandbox Egress", "network sidecar started (Tor-only rules loaded by its own image)",
+                       icon=Icons.SANDBOX_BOX)
+            return sc
+        pretty_log("Sandbox Egress", "the network sidecar did not load its rules — removing it; the sandbox "
+                   "runs with NO network", level="CRITICAL", icon=Icons.FAIL)
+        try:
+            sc.remove(force=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _wait_sidecar_rules(self, sc) -> bool:
+        """Poll until the sidecar's entrypoint has loaded its rules (True), it stopped,
+        or the wait ran out (False)."""
+        deadline = time.time() + self._SIDECAR_RULES_WAIT_S
+        while time.time() < deadline:
+            try:
+                sc.reload()
+            except Exception:  # noqa: BLE001
+                return False
+            if sc.status != "running":
+                return False
+            if self._sidecar_rules_loaded(sc):
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _sidecar_rules_loaded(self, sc) -> bool:
+        return self._sidecar_rules_probe(sc) is True
+
+    def _sidecar_rules_probe(self, sc):
+        """True (the entrypoint's rules, exactly), False (the probe ran and they are not
+        there), None (the probe itself failed — an exec deadline or a daemon error:
+        UNKNOWN, never a reason to remove a running sidecar; §4XC review r2)."""
+        from . import tor_egress as _te
+        try:
+            res = self._exec_run(_te.rules_present_cmd(), deadline_s=self._SIDECAR_PROBE_DEADLINE_S,
+                                 _target=sc, user="root")
+        except Exception:  # noqa: BLE001
+            return None
+        return res[0] == 0 and _te.rules_look_loaded(res[1])
+
+    #: A running sidecar whose rules probe could not run is probed this many times
+    #: before the call gives up (it is never removed for it). Held under the sandbox
+    #: lock: tries × deadline + 1 s between ≈ 11 s at most (§4XC review r3; was ~32 s).
+    _SIDECAR_PROBE_TRIES = 2
+    _SIDECAR_PROBE_DEADLINE_S = 5.0
+
+    def _remove_sidecar(self) -> None:
+        """Remove the sidecar (a cut-off is the sidecar's; a recreate gets a fresh one)."""
+        sc = self._current_sidecar()
+        self._sidecar = None
+        if sc is None:
+            return
+        try:
+            sc.remove(force=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("network sidecar remove failed: %s", exc)
+
+    def _rejoin_sidecar(self) -> None:
+        """The adopted/running sandbox is not in the running sidecar's current
+        namespace. Same sidecar, restarted → restart the sandbox into it. Anything
+        else (a pre-§4XC bridge container that carries its own in-container rules, or
+        one joined to a sidecar that is gone) → remove it; the create path makes a new
+        one inside the sidecar. Never raises."""
+        c = self.container
+        try:
+            c.reload()
+            mode = str(((c.attrs or {}).get("HostConfig") or {}).get("NetworkMode") or "")
+        except Exception:  # noqa: BLE001
+            # §4XC review r2: a failed reload is UNKNOWN, not "outside the sidecar" —
+            # never remove a container (and its state) on a transient daemon error.
+            # Enforcement re-runs: it cannot confirm the join, so network work is refused
+            # until the daemon answers.
+            logger.warning("sandbox rejoin skipped: its network mode could not be read")
+            self._tor_attempted = False
+            self._set_egress_state("")
+            self.invalidate_ready()
+            return
+        # Only a sandbox already joined to the CURRENT sidecar (same id) can be restarted
+        # into it; check that before touching the sidecar. Otherwise the old container is
+        # removed FIRST — a pre-§4XC container holds the published service ports, which a
+        # sidecar created before its removal could not publish.
+        sc = None
+        if mode.startswith("container:"):
+            cur = self._current_sidecar()
+            if cur is not None and mode == f"container:{cur.id}":
+                try:
+                    sc = self._ensure_sidecar()
+                except SidecarProbeUnknown:
+                    # §4XC review r3: unknown is not "outside the sidecar" — keep the
+                    # sandbox (it sits in the sidecar's old, loopback-only namespace),
+                    # enforcement re-runs, and nothing runs in it this call
+                    self._tor_attempted = False
+                    self._set_egress_state("")
+                    self.invalidate_ready()
+                    raise
+        try:
+            if sc is not None and mode == f"container:{sc.id}":
+                pretty_log("Sandbox Egress", "the network sidecar restarted — restarting the sandbox into "
+                           "its new network namespace (running services stop)", level="WARNING", icon=Icons.WARN)
+                c.restart(timeout=5)
+                c.reload()
+            else:
+                pretty_log("Sandbox Egress",
+                           "the sandbox is not inside the network sidecar (a container made before the sidecar existed, "
+                           "or its sidecar was replaced) — recreating it inside the sidecar",
+                           level="WARNING", icon=Icons.WARN)
+                c.remove(force=True)
+                self.container = None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("sandbox rejoin failed (%s); recreating", exc)
+            try:
+                c.remove(force=True)
+            except Exception:  # noqa: BLE001
+                pass
+            self.container = None
+        self._tor_attempted = False
+        self._privilege_checked = False
+        self._set_egress_state("")
+        self.invalidate_ready()
+
+    def network_sidecar_state(self) -> str:
+        """For the health check: ``""`` (not sidecar mode / no sandbox), ``"down"`` (the
+        sidecar is missing or not running — the sandbox has no network), ``"not_joined"``
+        (the sandbox is not in the sidecar's current namespace, e.g. after a sidecar
+        restart), ``"ok"``. A read; never raises."""
+        if not self._sidecar_mode() or getattr(self, "container", None) is None:
+            return ""
+        try:
+            # a FRESH lookup (never the cached handle), and the cache is not touched: this
+            # runs from the health check, outside the sandbox lock (§4XC review r2)
+            try:
+                sc = self.client.containers.get(self._sidecar_name)
+            except Exception:  # noqa: BLE001
+                return "down"
+            sc.reload()
+            if (getattr(sc, "status", "") or "") != "running":
+                return "down"
+            if self._container_network_mode() == "none":
+                return "no_network"
+            return "ok" if self._joined_current_sidecar(sc) else "not_joined"
+        except Exception:  # noqa: BLE001
+            return "down"
+
+    def tor_status(self):
+        """``(running, bootstrapped)`` of the sidecar's Tor, or None when unknown (not
+        sidecar mode, no sidecar, exec failed). A read; never raises."""
+        if not self._sidecar_mode():
+            return None
+        from . import tor_egress as _te
+        try:
+            if self._current_sidecar() is None:
+                return None
+            running = self._sidecar_exec(_te.tor_running_cmd(), deadline_s=5.0)[0] == 0
+            booted = running and self._sidecar_exec(_te.bootstrapped_cmd(), deadline_s=5.0)[0] == 0
+            return running, booted
+        except Exception:  # noqa: BLE001
+            return None
 
     def _enforce_egress_once(self) -> None:
         """Enforce Tor-only egress for THIS container generation, once.
@@ -1730,52 +2413,138 @@ class DockerSandbox:
         try:
             c.reload()
             started = ((c.attrs or {}).get("State") or {}).get("StartedAt")
-            return (str(c.id), str(started or ""))
+            gen = (str(c.id), str(started or ""))
         except Exception:  # noqa: BLE001
             return None
+        # §4XC: the sandbox lives in the SIDECAR's network namespace — a sidecar that
+        # restarted (new namespace, rules reloaded by its entrypoint) is a new generation
+        # too, and the sandbox must be restarted into it
+        if self._sidecar_mode():
+            sc = self._current_sidecar()
+            if sc is None:
+                return gen + ("", "", "")
+            try:
+                sc.reload()
+                _st = (sc.attrs or {}).get("State") or {}
+                return gen + (str(sc.id), str(_st.get("StartedAt") or ""), str(_st.get("Status") or ""))
+            except Exception:  # noqa: BLE001
+                self._sidecar = None
+                return gen + ("", "", "")
+        return gen
 
     #: Intended create-time privilege set (§4KF), used to REPORT drift on a
     #: container this process adopted rather than created.
     _privilege_checked = False
     _privilege_drift = ""
 
+    def _caps_must_drop(self) -> bool:
+        """True when the sandbox is created with ``cap_drop ALL`` + the kept set +
+        no-new-privileges: the default, and ALWAYS in sidecar mode (the opt-out is
+        ignored there, with one WARNING naming why)."""
+        opted_out = os.environ.get("GHOST_SANDBOX_DROP_CAPS", "1").strip().lower() in ("0", "false", "no", "off")
+        if not opted_out:
+            return True
+        if self._sidecar_mode():
+            if not getattr(self, "_caps_optout_warned", False):
+                self._caps_optout_warned = True
+                pretty_log("Sandbox Privileges",
+                           "GHOST_SANDBOX_DROP_CAPS=0 is IGNORED under Tor-only egress: a sandbox root "
+                           "with SETUID could take Tor's exempt uid and send around the network sidecar's "
+                           "redirect. The capability drop stays on.", level="WARNING", icon=Icons.WARN)
+            return True
+        return False
+
+    #: capabilities that would let sandbox code reach Tor's exempt uid or touch the
+    #: shared namespace's rules/sockets — a sandbox holding one is NOT confined.
+    _SIDECAR_FORBIDDEN_CAPS = frozenset({"SETUID", "SETGID", "NET_RAW", "NET_ADMIN", "SYS_ADMIN",
+                                         "SYS_PTRACE", "SETPCAP", "ALL"})
+
+    def _gate_adopted_sandbox(self) -> bool:
+        """A container this process did NOT create (adopted by name, or after a 409)
+        is checked BEFORE anything starts, unpauses, restarts or execs in it (§4XC
+        review r3): under the sidecar, one whose live HostConfig/Config could let its
+        processes step around the rules is removed — never started — and True is
+        returned (``self.container`` is None; the create path makes a confined one).
+        An inspect that fails raises: nothing runs in a container that cannot be read,
+        and it is not removed on a transient error. Not sidecar mode → False."""
+        c = getattr(self, "container", None)
+        if c is None or not self._sidecar_mode():
+            return False
+        try:
+            c.reload()
+        except self.NotFound:
+            self.container = None
+            return True
+        except Exception as exc:  # noqa: BLE001
+            # un-adopted: the next command adopts it again and checks again
+            self.container = None
+            raise RuntimeError(f"the adopted sandbox could not be inspected ({exc}) — nothing ran "
+                               "in it; the next command retries") from exc
+        why = self._sandbox_not_confined()
+        if not why:
+            return False
+        pretty_log("Sandbox Egress",
+                   f"the existing sandbox container could step around the network sidecar's rules "
+                   f"({why}) — removing it unstarted; a confined one is created",
+                   level="CRITICAL", icon=Icons.SHIELD)
+        # un-adopted FIRST: a remove that fails leaves nothing that runs it unchecked
+        self.container = None
+        self._tor_attempted = False
+        self._privilege_checked = False
+        self._set_egress_state("")
+        self.invalidate_ready()
+        try:
+            c.remove(force=True)
+        except self.NotFound:
+            pass
+        return True
+
+    def _sandbox_not_confined(self) -> str:
+        """Why the sandbox's own privileges break Tor-only egress in the sidecar, or ""
+        when they do not. Read from the LIVE HostConfig (an adopted container keeps the
+        flags it was created with). Unreadable = not confined (fail-closed)."""
+        c = getattr(self, "container", None)
+        try:
+            hc = (c.attrs or {}).get("HostConfig") if c is not None else None
+        except Exception:  # noqa: BLE001
+            hc = None
+        if not isinstance(hc, dict):
+            return "its privileges could not be read"
+        if hc.get("Privileged") is True:
+            return "it runs privileged"
+        drop = {str(x).upper().replace("CAP_", "") for x in (hc.get("CapDrop") or [])}
+        add = {str(x).upper().replace("CAP_", "") for x in (hc.get("CapAdd") or [])}
+        if "ALL" not in drop:
+            return "it keeps Docker's default capabilities (SETUID, NET_RAW…)"
+        bad = sorted((add & self._SIDECAR_FORBIDDEN_CAPS) | (add - set(SANDBOX_KEPT_CAPS)))
+        if bad:
+            return f"it holds {', '.join(bad)}"
+        if _no_new_privileges(hc.get("SecurityOpt")) is not True:
+            return "it can gain privileges (no-new-privileges is off or unreadable)"
+        # §4XC review r2: the user every command runs as. A container created with
+        # User=101 runs each exec as Tor's exempt uid — straight past the redirect.
+        try:
+            cfg = (c.attrs or {}).get("Config") if c is not None else None
+        except Exception:  # noqa: BLE001
+            cfg = None
+        if not isinstance(cfg, dict):
+            return "its user could not be read"
+        if not _user_is_root(cfg.get("User")):
+            # §4XC review r3: a NAME (even "root") is looked up in the sandbox's own passwd
+            return f"it runs as user {cfg.get('User')!r}, not uid 0"
+        return ""
+
     def _intended_privileges(self) -> dict:
-        drop_on = os.environ.get("GHOST_SANDBOX_DROP_CAPS", "1").strip().lower() not in ("0", "false", "no", "off")
+        drop_on = self._caps_must_drop()
         return {
             "cap_add": list(SANDBOX_KEPT_CAPS) if drop_on else [],
             "cap_drop": ["ALL"] if drop_on else [],
             "security_opt": ["no-new-privileges"] if drop_on else [],
-            "network_mode": (getattr(self, "network_override", None)
-                             or os.environ.get("GHOST_SANDBOX_NETWORK", "").strip().lower()
-                             or "bridge"),
+            "network_mode": (self._sidecar_network_mode() if self._sidecar_mode() else
+                             (getattr(self, "network_override", None)
+                              or os.environ.get("GHOST_SANDBOX_NETWORK", "").strip().lower()
+                              or "bridge")),
         }
-
-    def _tor_integrity_ok(self) -> bool:
-        """Before Tor is (re)started as the exempt uid: no ld.so.preload, and
-        the binary + libraries hash as they did at this agent's first start
-        in this container (digest kept HOST-side, where sandbox code cannot
-        rewrite it). Anything else keeps egress blocked — §4LO."""
-        from . import tor_egress as _te
-        try:
-            _code, out = self._exec_run(_te.integrity_cmd(), user="root")
-            text = (out or b"").decode("utf-8", "replace") if _code == 0 else ""
-        except Exception as exc:  # noqa: BLE001 — a check that could not run is a FAILED check
-            logger.warning("tor integrity check could not run: %s", exc)
-            text = ""
-        if "PRELOAD" in text.splitlines() or not text.strip() or "/usr/bin/tor" not in text:
-            self._block_egress_hard("Tor not started: /etc/ld.so.preload is present or the "
-                                    "integrity check failed — sandbox code may be tampering with Tor")
-            return False
-        cid = str(getattr(self.container, "id", "") or "")
-        known = getattr(self, "_tor_digest", None)
-        if known is None or known[0] != cid:
-            self._tor_digest = (cid, text)
-            return True
-        if known[1] != text:
-            self._block_egress_hard("Tor not restarted: its binary or libraries changed since the "
-                                    "first start — sandbox code may be tampering with Tor")
-            return False
-        return True
 
     def _settle_privileges_once(self) -> None:
         """Once per container generation (§4KF): (1) strip the
@@ -1793,11 +2562,11 @@ class DockerSandbox:
             return
         self._privilege_checked = True
         try:
-            self._exec_run(APT_NO_DROP_CMD, user="root")     # §4LO: apt needs no SETUID
+            self._exec_run(APT_NO_DROP_CMD, user=SANDBOX_ROOT_USER)     # §4LO: apt needs no SETUID
         except Exception as exc:  # noqa: BLE001
             logger.debug("apt no-privdrop config skipped: %s", exc)
         try:
-            _rc, _rout = self._exec_run(SAFE_RM_INSTALL_CMD, user="root")  # §4MF: no rm -rf of a whole project
+            _rc, _rout = self._exec_run(SAFE_RM_INSTALL_CMD, user=SANDBOX_ROOT_USER)  # §4MF: no rm -rf of a whole project
             if _rc != 0 or b"installed" not in (_rout or b""):
                 logger.warning("sandbox rm guard NOT installed (exit %s): whole-project rm is unguarded", _rc)
         except Exception as exc:  # noqa: BLE001
@@ -1807,7 +2576,7 @@ class DockerSandbox:
                 "sh -c " + shlex.quote(
                     "grep -qF 'NOPASSWD: ALL' /etc/sudoers 2>/dev/null && "
                     "sed -i '/NOPASSWD: ALL/d' /etc/sudoers && echo stripped || echo clean"),
-                user="root")
+                user=SANDBOX_ROOT_USER)
             if code == 0 and b"stripped" in (out or b""):
                 pretty_log("Sandbox Privileges", "removed the NOPASSWD sudoers grant left by the cached image",
                            icon=Icons.SANDBOX_BOX)
@@ -1859,15 +2628,15 @@ class DockerSandbox:
             logger.debug("privilege drift check skipped: %s", exc)
 
     def _enforce_tor_egress(self) -> None:
-        """Make every connection the sandbox opens leave through Tor.
+        """Confirm that every connection the sandbox opens leaves through Tor.
 
-        Fail-closed by construction: the rules go in BEFORE Tor is known
-        to be up, so from that moment nothing leaves except through the
-        TransPort; if Tor never bootstraps (or dies later) the sandbox is
-        offline, not exposed. The rules are loaded through a PRIVILEGED
-        exec — the container's own capability set has no NET_ADMIN, so the
-        model, root or not, cannot undo them. Never raises: a sandbox that
-        cannot be enforced logs at ERROR and stays blocked.
+        §4XC: the rules and Tor live in the NETWORK SIDECAR, loaded by its own
+        entrypoint before Tor starts; the sandbox only shares its namespace. This
+        method CHECKS, from inside the sidecar (trusted image), that the sandbox is in
+        the sidecar's current namespace, that the rules are the ones the entrypoint
+        loads, that Tor bootstrapped, and that a plain request is Tor — and closes the
+        network (disconnects the sidecar) when it is not. Never raises: a sandbox that
+        cannot be confirmed logs at ERROR and stays blocked.
         """
         from . import tor_egress as _te
         if self._container_network_mode() == "host":
@@ -1890,41 +2659,53 @@ class DockerSandbox:
                 level="CRITICAL", icon=Icons.FAIL,
             )
             return
+        if not self._sidecar_mode():
+            # `none` (an isolated replay) has no network to confine; anything else that is
+            # not the sidecar mode was refused above or runs without --mandatory-tor
+            if self._container_network_mode() == "none":
+                self._set_egress_state("blocked")
+            else:
+                self._block_egress_hard("Tor-only egress needs the network sidecar, and this "
+                                        "sandbox is not in one")
+            return
+        if self._container_network_mode() == "none":
+            # created with no network because the sidecar was unavailable: blocked by
+            # construction; the cut-off recreate retries (backed off)
+            self._set_egress_state("blocked")
+            self._cut_off = True
+            self._cut_off_at = time.time()
+            pretty_log("Sandbox Egress", "the sandbox has NO network (the network sidecar is unavailable); "
+                       f"retried at most every {int(self._CUT_OFF_RECREATE_BACKOFF_S)}s",
+                       level="ERROR", icon=Icons.FAIL)
+            return
         try:
-            if self._exec_run("sh -c 'command -v iptables && command -v tor'")[0] != 0:
+            sc = self._current_sidecar()
+            if sc is None or not self._joined_current_sidecar():
                 self._block_egress_hard(
-                    "iptables or tor missing in the image — Tor-only egress NOT enforced "
-                    "(provisioning incomplete; the v9 image carries both)")
+                    "the network sidecar is missing, not running, or the sandbox is not in its "
+                    "network namespace — Tor-only egress NOT established")
                 return
-            self._exec_run(_te.write_torrc_cmd(), user="root")
-            self._exec_run(_te.prepare_tor_cmd(), user="root")
-            if self._exec_run(_te.tor_running_as_expected_cmd())[0] != 0 and not self._tor_integrity_ok():
-                return                                      # tampered: stay fail-closed
-            self._exec_run(_te.start_tor_cmd(), user=_te.TOR_USER)       # §4LO: born as debian-tor
-            # Rules first — the fail-closed moment. Privileged exec: the
-            # container has no NET_ADMIN of its own.
-            code, out = self._exec_run(_te.apply_rules_cmd(), privileged=True)
-            if code != 0:
+            _why_not = self._sandbox_not_confined()
+            if _why_not:
+                # cut-off → the recreate builds it with the forced capability drop
                 self._block_egress_hard(
-                    f"iptables rules could not be loaded (exit {code}: "
-                    f"{(out or b'').decode('utf-8', 'replace')[:160]}) — Tor-only egress "
-                    "NOT enforced")
+                    f"the sandbox can step around the network sidecar's rules ({_why_not}) — "
+                    "Tor-only egress NOT established; it is recreated with the capability drop")
+                return
+            # §4XC: every probe runs IN THE SIDECAR, from its own read-only image — nothing
+            # the sandbox's root can write decides what runs or what it answers
+            code, out = self._sidecar_exec(_te.rules_present_cmd())
+            if code != 0 or not _te.rules_look_loaded(out):
+                self._block_egress_hard("the network sidecar's rules are not as loaded by its "
+                                        "entrypoint — Tor-only egress NOT established")
                 return
             self._set_egress_state("blocked")
-            if self._exec_run(_te.tor_running_as_expected_cmd())[0] != 0:
-                pretty_log(
-                    "Sandbox Egress",
-                    f"rules loaded but Tor is not running as {_te.TOR_USER} — the sandbox "
-                    "network is BLOCKED until it does (fail-closed).",
-                    level="WARNING", icon=Icons.WARN,
-                )
-                return
-            pretty_log("Sandbox Egress", "Tor-only rules loaded; waiting for the in-container Tor to bootstrap…",
+            pretty_log("Sandbox Egress", "Tor-only rules in place (network sidecar); waiting for Tor to bootstrap…",
                        icon=Icons.TOOL_DOWN)
             deadline = time.time() + _te.BOOTSTRAP_TIMEOUT_S
             booted = False
             while time.time() < deadline:
-                if self._exec_run(_te.bootstrapped_cmd())[0] == 0:
+                if self._sidecar_exec(_te.bootstrapped_cmd())[0] == 0:
                     booted = True
                     break
                 time.sleep(_te.BOOTSTRAP_POLL_S)
@@ -1936,7 +2717,7 @@ class DockerSandbox:
                     level="WARNING", icon=Icons.WARN,
                 )
                 return
-            code, out = self._exec_run(_te.verify_cmd(), deadline_s=60.0)
+            code, out = self._sidecar_exec(_te.verify_cmd(), deadline_s=60.0)
             _text = (out or b"").decode("utf-8", "replace")
             is_tor, ip = _te.parse_tor_check(_text)
             # Only "don't know" is asked again: the check endpoint gives an unusable answer
@@ -1947,7 +2728,7 @@ class DockerSandbox:
                     break
                 time.sleep(_te.VERIFY_RETRY_S)
                 try:
-                    code, out = self._exec_run(
+                    code, out = self._sidecar_exec(
                         _te.verify_cmd(_te.VERIFY_RETRY_TIMEOUT_S), deadline_s=30.0)
                 except Exception as _rexc:  # noqa: BLE001 — a retry must not leave the state at "blocked"
                     _why.append(type(_rexc).__name__)
@@ -1974,7 +2755,7 @@ class DockerSandbox:
                 # purpose is to preserve those services. A single re-probe costs
                 # one exec and removes the transient false positive; two
                 # independent requests both answering "not Tor" is a leak.
-                _code2, _out2 = self._exec_run(_te.verify_cmd(), deadline_s=60.0)
+                _code2, _out2 = self._sidecar_exec(_te.verify_cmd(), deadline_s=60.0)
                 _is_tor2, _ip2 = _te.parse_tor_check(
                     (_out2 or b"").decode("utf-8", "replace"))
                 # ⚠ ONLY AN EXPLICIT "YES, TOR" CLEARS A MEASURED LEAK
@@ -2087,8 +2868,9 @@ class DockerSandbox:
         return its workspace-relative path (readable via file_system), or None
         on failure. Bounded at 10 MB so a pathological output can't fill disk."""
         try:
-            spill_dir = self.host_workspace / ".ghost_runs"
-            spill_dir.mkdir(parents=True, exist_ok=True)
+            spill_dir = Path(self.host_workspace) / ".ghost_runs"
+            from ..utils import host_paths as _hp
+            _hp.makedirs_in_sandbox(self.host_workspace, spill_dir)  # §4XC r3: never through a link
             # Seed the counter past any run_N.log left by a PRIOR process
             # (routine: plain-kill deploy under KeepAlive resets the class
             # counter to 0). Without this, run_1.log is clobbered and a stale
@@ -2096,7 +2878,11 @@ class DockerSandbox:
             # points at unrelated new content. Seed once per process.
             if not getattr(type(self), "_spill_counter_seeded", False):
                 _existing = 0
-                for _f in spill_dir.glob("run_*.log"):
+                try:                                                  # §4XC r2 D: listed through a pinned fd
+                    _names = _hp.listdir_in_sandbox(self.host_workspace, spill_dir)
+                except (OSError, ValueError):
+                    _names = []
+                for _f in (Path(n) for n in _names if n.startswith("run_") and n.endswith(".log")):
                     _stem = _f.stem[4:]  # strip "run_"
                     if _stem.isdigit():
                         _existing = max(_existing, int(_stem))
@@ -2260,6 +3046,18 @@ class DockerSandbox:
                 "demux": False
             }
             if not is_mac:
+                if self._sidecar_mode():
+                    from . import tor_egress as _te
+                    if int(user_id) == _te.TOR_UID or int(group_id) == _te.TOR_GID:
+                        # §4XC review r2: the sidecar's rules exempt this uid — every
+                        # command run as it would leave directly, past Tor
+                        pretty_log("Sandbox Egress",
+                                   f"refusing command — the agent's uid:gid {user_id}:{group_id} is the "
+                                   "network sidecar's exempt Tor uid/gid; run the agent as another user",
+                                   level="CRITICAL", icon=Icons.SHIELD)
+                        return (f"SYSTEM ERROR: sandbox commands would run as {user_id}:{group_id}, "
+                                "the network sidecar's exempt Tor uid/gid (direct egress) — refused. Run the "
+                                "agent as another user.", 1, None)
                 exec_kwargs["user"] = f"{user_id}:{group_id}"
             
             job_entry = None
@@ -2515,9 +3313,14 @@ class DockerSandbox:
         is treated as "cannot tell → assume live" and spares the container."""
         import json
         try:
-            reg = os.path.join(ws_root, ".jobs", "registry.json")
-            with open(reg, "r") as fh:
-                data = json.load(fh)
+            # §4XC leftovers: bounded, never through a link at `.jobs` or the file, never a FIFO (a planted one
+            # wedged the sweep); "too big to be a registry" is unreadable → assume live
+            from ..utils.host_paths import read_capped
+            _cap = 8 * 1024 * 1024
+            raw = read_capped(os.path.join(ws_root, ".jobs", "registry.json"), _cap + 1, root=ws_root)
+            if len(raw) > _cap:
+                return True
+            data = json.loads(raw.decode("utf-8", "replace"))
         except FileNotFoundError:
             return False           # no registry → no running job
         except Exception:  # noqa: BLE001
@@ -2540,7 +3343,9 @@ class DockerSandbox:
 
         def _probe():
             try:
-                box["res"] = container.exec_run("ps -eo pid,comm --no-headers")
+                # §4XC review r4: another sandbox's root owns its passwd — a numeric user
+                box["res"] = container.exec_run("ps -eo pid,comm --no-headers",
+                                                user=SANDBOX_ROOT_USER)
             except BaseException as e:  # noqa: BLE001 — inspected below
                 box["err"] = e
 
@@ -2668,6 +3473,25 @@ class DockerSandbox:
                     continue
                 if name == getattr(self, "container_name", None):
                     continue
+                _labels = ((c.attrs or {}).get("Config") or {}).get("Labels") or {}
+                if _labels.get("ghost.role") == "net-sidecar":
+                    # §4XC: a sidecar is an orphan only when its sandbox is gone
+                    _owner = str(_labels.get("ghost.sandbox") or "")
+                    if not _owner or _owner == getattr(self, "container_name", None):
+                        continue
+                    try:
+                        self.client.containers.get(_owner)
+                        continue
+                    except self.NotFound:
+                        pass
+                    if self._container_age_s(c) < self._SWEEP_MIN_AGE_S:
+                        continue
+                    if self._owner_is_alive(c):
+                        continue      # its creator still runs (its sandbox may be mid-create)
+                    c.remove(force=True)
+                    self._remove_tor_volume(f"{_owner}-tor")
+                    removed.append(name)
+                    continue
                 sources = [m.get("Source") for m
                            in ((c.attrs or {}).get("Mounts") or [])
                            if m.get("Source")]
@@ -2759,11 +3583,45 @@ class DockerSandbox:
             try:
                 container = self.client.containers.get(self.container_name)
             except self.NotFound:
-                return
+                container = None
             except Exception as e:
                 logger.debug(f"Sandbox close() lookup failed: {e}")
-                return
+                container = None
+        if container is not None:
+            self._close_sandbox_container(container, remove)
+        # §4XC: the network sidecar goes with its sandbox (stopped, or removed with its
+        # Tor volume) — ALSO when there is no sandbox container (review r1: a sidecar
+        # whose sandbox create failed kept holding the service ports)
+        self._close_sidecar(remove)
 
+    def _close_sidecar(self, remove: bool) -> None:
+        try:
+            sc = self.client.containers.get(self._sidecar_name)
+        except Exception as e:  # noqa: BLE001 — NotFound or daemon: nothing to close
+            logger.debug(f"Sandbox close() sidecar lookup: {e}")
+            sc = None
+        try:
+            if sc is not None:
+                if remove:
+                    sc.remove(force=True)
+                else:
+                    sc.reload()
+                    if sc.status == "running":
+                        sc.stop(timeout=5)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Sandbox close() sidecar step: {e}")
+        if remove:
+            self._sidecar = None
+            self._remove_tor_volume(self._sidecar_volume)
+
+    def _remove_tor_volume(self, name: str) -> None:
+        """Remove a sidecar's Tor state volume (its sidecar is gone). Never raises."""
+        try:
+            self.client.volumes.get(name).remove(force=True)
+        except Exception as e:  # noqa: BLE001 — NotFound, in use, daemon
+            logger.debug(f"sidecar volume {name} not removed: {e}")
+
+    def _close_sandbox_container(self, container, remove: bool) -> None:
         try:
             container.reload()
             if container.status == "running":

@@ -54,7 +54,6 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -517,6 +516,17 @@ def fork_workspace(src, *, label: str = "",
     if source is None or not source.is_dir():
         logger.debug("fork_workspace: no source dir at %r — empty fork", src)
         return ForkResult(path=dest, complete=True, reason="no source")
+    # §4XC C1: `rsync src/` and copytree both FOLLOW a source that is itself a symbolic link (a project folder
+    # the container swapped for one), copying the link's target — host files — into the fork. Refuse it, and a
+    # scope whose `projects/` parent is a link.
+    try:
+        from ..utils.host_paths import scoped_dir_refusal
+        _linked = os.path.islink(str(source)) or bool(scoped_dir_refusal(source))
+    except Exception:  # noqa: BLE001
+        _linked = True
+    if _linked:
+        logger.warning("fork_workspace: refusing — the source %r is (or sits under) a symbolic link", str(src))
+        return ForkResult(path=dest, complete=False, reason="source is a symbolic link")
 
     limit = FORK_MAX_BYTES if max_bytes is None else int(max_bytes)
     size, files, ok = _measure_source(source, limit)
@@ -526,61 +536,29 @@ def fork_workspace(src, *, label: str = "",
         logger.warning("fork_workspace: refusing — %s", reason)
         return ForkResult(path=dest, complete=False, reason=reason)
 
-    rsync = shutil.which("rsync")
-    if rsync:
-        cmd = [rsync, "-a"]
-        for pat in FORK_EXCLUDE:
-            cmd += ["--exclude", pat]
-        # Trailing slash on the source: copy the CONTENTS of src into
-        # dest, not src itself as a subdirectory.
-        cmd += [str(source) + os.sep, str(dest) + os.sep]
-        try:
-            proc = subprocess.run(cmd, capture_output=True,
-                                  timeout=FORK_TIMEOUT_S)
-            if proc.returncode == 0:
-                return ForkResult(path=dest, complete=True,
-                                  bytes_copied=size)
-            if proc.returncode in _RSYNC_PARTIAL_OK:
-                err = (proc.stderr or b"").decode("utf-8", "replace")
-                skipped = err.count("\n") or 1
-                logger.warning(
-                    "fork_workspace: rsync exit %s — %d entr(ies) skipped, "
-                    "copy is usable but INCOMPLETE: %s",
-                    proc.returncode, skipped, err[:200])
-                return ForkResult(path=dest, complete=False, skipped=skipped,
-                                  reason=f"rsync exit {proc.returncode}",
-                                  bytes_copied=size)
-            logger.warning(
-                "fork_workspace: rsync exit %s (%s) — falling back to copytree",
-                proc.returncode,
-                (proc.stderr or b"").decode("utf-8", "replace")[:200])
-        except subprocess.TimeoutExpired:
-            logger.warning("fork_workspace: rsync exceeded %.0fs — refusing "
-                           "(the copytree fallback would be slower still)",
-                           FORK_TIMEOUT_S)
-            return ForkResult(path=dest, complete=False,
-                              reason="rsync timeout")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("fork_workspace: rsync failed (%s) — copytree", exc)
-
-    errors: list = []
+    # §4XC r1: the copy itself is fd-based (`file_system.copytree_nofollow`):
+    # `rsync src/` and `shutil.copytree` both re-walked the tree BY PATH after
+    # the link check above, so a folder swapped for a link during the copy was
+    # followed into the host. A project scope's top is opened from the outer
+    # sandbox root with O_NOFOLLOW; nothing below any directory is followed;
+    # links are recreated only when relative and inside the source.
+    from ..tools.file_system import copytree_nofollow
+    from ..utils.host_paths import is_project_scope, sandbox_boundary
     try:
-        shutil.copytree(
-            source, dest, symlinks=True, dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(*FORK_EXCLUDE))
-    except shutil.Error as exc:  # partial copy — per-entry failures
-        errors = list(getattr(exc, "args", [[]])[0] or [])
-        logger.warning("fork_workspace: copytree skipped %d entr(ies): %s",
-                       len(errors), str(errors)[:200])
+        skipped = copytree_nofollow(
+            source, dest, source, ignore=shutil.ignore_patterns(*FORK_EXCLUDE),
+            dirs_exist_ok=True,
+            src_root=sandbox_boundary(source) if is_project_scope(source) else None)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("fork_workspace: copytree failed (%s)", exc)
+        logger.warning("fork_workspace: copy failed (%s)", exc)
         _clear_immutable_tree(dest)
         return ForkResult(path=dest, complete=False, reason=str(exc)[:200])
-    # copytree carries BSD flags (rsync does not): a fork holding a released
-    # workspace would be immutable and never removable (fifth review)
+    if skipped:
+        logger.warning("fork_workspace: %d entr(ies) not copied: %s",
+                       len(skipped), "; ".join(skipped[:3])[:200])
     _clear_immutable_tree(dest)
-    return ForkResult(path=dest, complete=not errors, skipped=len(errors),
-                      reason=("copytree partial" if errors else ""),
+    return ForkResult(path=dest, complete=not skipped, skipped=len(skipped),
+                      reason=("copy partial" if skipped else ""),
                       bytes_copied=size)
 
 
@@ -1106,6 +1084,8 @@ async def isolated_replay_context(
         # installed further down). Raises when the copy will not take it.
         mark_simulated(iso)
         iso.sandbox_dir = workspace
+        from ..utils.host_paths import register_sandbox_root   # §4XC E: the fork's sandbox is a known root
+        register_sandbox_root(workspace)
 
         # ── Detach. `nulled` is what the helper reports it CLEARED, not
         # the constant it was asked to clear.
@@ -1267,6 +1247,10 @@ async def isolated_replay_context(
                    icon=Icons.DREAM_REPLAY)
         yield run
     finally:
+        # §4XC F/G: the fork's root is forgotten FIRST — before any await, so a cancel during the close or the
+        # removal below cannot leave its entry in the registry
+        from ..utils.host_paths import unregister_sandbox_root
+        unregister_sandbox_root(workspace)
         if _resume is not None:
             try:
                 _resume()

@@ -50,6 +50,10 @@ _OFFLINE_FLAGS: dict[str, str] = {
 }
 
 
+#: removed under mandatory-tor (see `ensure_disabled`)
+_NO_PROXY_VARS = ("NO_PROXY", "no_proxy")
+
+
 def _mandatory_tor_requested() -> bool:
     """True when fail-closed Tor is in effect — which is the DEFAULT.
     Checked from argv (populated at import time, before the heavy HF
@@ -59,6 +63,9 @@ def _mandatory_tor_requested() -> bool:
         argv = list(sys.argv)
     except Exception:
         argv = []
+    # Exact tokens only: main.py's parser is built with allow_abbrev=False
+    # (§4XC B-MINOR-9 — `--mandatory` was a valid abbreviation to argparse
+    # and invisible here, so the guard came up with HF ONLINE).
     # LAST occurrence wins, matching argparse's BooleanOptionalAction —
     # main.py resolves the same pair the other way round, so a command
     # line carrying both (the launcher passes `--mandatory-tor` and then
@@ -85,6 +92,15 @@ def ensure_disabled() -> None:
     if _mandatory_tor_requested():
         for key, value in _OFFLINE_FLAGS.items():
             os.environ.setdefault(key, value)
+        # §4XC B-MINOR-3: libcurl reads NO_PROXY/no_proxy even when a proxy
+        # is passed explicitly, and curl_cffi never overrides it — an
+        # inherited `NO_PROXY=*` (or one naming a domain) sent downloads,
+        # page fetches, search, weather and dark-web fetches DIRECT, past
+        # every per-call-site proxy and unseen by the socket guard. Under
+        # fail-closed Tor nothing may opt out of the proxy, so the variables
+        # are removed for this process and everything it starts.
+        for key in _NO_PROXY_VARS:
+            os.environ.pop(key, None)
 
 
 def check_disabled() -> tuple[bool, list[str]]:

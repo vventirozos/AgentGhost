@@ -77,11 +77,11 @@ def test_ranged_read_caps_bytes_not_chars_and_a_single_giant_line(tmp_path):
     5 MB one-line file came back whole."""
     p = tmp_path / "acc.txt"
     p.write_text("".join("é" * 2000 + "\n" for _ in range(100)), encoding="utf-8")
-    out = _read_line_range(p, "acc.txt", 1, 100)
+    out = _read_line_range(p, "acc.txt", 1, 100, root=tmp_path)   # §4XC: the read is pinned from its root
     assert len(out.encode("utf-8")) < FS._LINE_RANGE_MAX_BYTES + 4096 and "range capped" in out
     one = tmp_path / "one.min.js"
     one.write_text("x" * (3 * 1024 * 1024) + "\n")
-    out = _read_line_range(one, "one.min.js", 1, 10)
+    out = _read_line_range(one, "one.min.js", 1, 10, root=tmp_path)
     assert len(out) < FS._LINE_RANGE_MAX_BYTES + 4096 and "line truncated: 3,145,729 bytes" in out
 
 
@@ -90,7 +90,7 @@ def test_ranged_read_is_byte_capped_and_says_where_to_continue(tmp_path):
     chopped it to head+tail with no line numbers (review B MAJOR)."""
     p = tmp_path / "wide.js"
     p.write_text("".join(f"{i}:" + "x" * 1500 + "\n" for i in range(2500)))
-    out = _read_line_range(p, "wide.js", 1, 2000)
+    out = _read_line_range(p, "wide.js", 1, 2000, root=tmp_path)
     assert len(out) < FS._LINE_RANGE_MAX_BYTES + 4096
     shown = FS._LINE_RANGE_MAX_BYTES // 1503
     assert f"range capped at {FS._LINE_RANGE_MAX_BYTES // 1024} KB" in out

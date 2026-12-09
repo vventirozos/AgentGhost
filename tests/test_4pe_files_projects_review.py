@@ -306,7 +306,7 @@ async def test_a_download_lands_atomically_and_never_follows_a_planted_link(tmp_
         yield b"\xff\xd8\xff" + b"a" * 100
         os.symlink(outside, target)                      # planted mid-transfer
         yield b"b" * 100
-    total, overflow, head = await FS._save_download_stream(target, _chunks())
+    total, overflow, head = await FS._save_download_stream(target, _chunks(), root=tmp_path)
     assert total == 203 and not overflow and head.startswith(b"\xff\xd8\xff")
     assert outside.read_text() == "keep me"
     assert not target.is_symlink() and target.is_file() and target.stat().st_size == 203
@@ -322,14 +322,14 @@ async def test_a_cut_transfer_leaves_no_partial_file_and_a_local_error_is_named(
         yield b"x" * 10
         raise ConnectionResetError("peer reset")
     with pytest.raises(ConnectionResetError):
-        await FS._save_download_stream(target, _cut())
+        await FS._save_download_stream(target, _cut(), root=tmp_path)
     assert not target.exists() and not [p for p in tmp_path.iterdir() if p.name.startswith(".dl-")]
     (tmp_path / "imgs").mkdir()
 
     async def _ok():
         yield b"x"
     with pytest.raises(FS._LocalSaveError) as ei:
-        await FS._save_download_stream(tmp_path / "imgs", _ok())
+        await FS._save_download_stream(tmp_path / "imgs", _ok(), root=tmp_path)
     assert "imgs" in str(ei.value)
 
 

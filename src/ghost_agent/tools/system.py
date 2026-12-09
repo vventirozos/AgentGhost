@@ -3,14 +3,14 @@ import datetime
 import logging
 import re
 import urllib.parse
-import httpx
+import httpx  # pylint: disable=unused-import  # tests patch `system.httpx.AsyncClient`
 try:
     from curl_cffi import requests as curl_requests
 except ImportError:
     curl_requests = None
 from ..utils.logging import Icons, pretty_log, requester_is_member
 from ..utils.helpers import request_new_tor_identity
-from ..utils.egress_guard import resolve_egress_proxy
+from ..utils.egress_guard import async_client, resolve_egress_proxy, socks5h
 
 logger = logging.getLogger("GhostAgent")
 
@@ -49,7 +49,7 @@ def _http_client(proxy_url):
     if curl_requests:
         proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
         return curl_requests.AsyncSession(impersonate="chrome110", proxies=proxies, timeout=20.0, verify=True)
-    return httpx.AsyncClient(proxy=proxy_url, timeout=20.0, verify=True)
+    return async_client(proxy=proxy_url, timeout=20.0, verify=True)
 
 
 def _forecast_url(lat, lon, hourly: bool) -> str:
@@ -317,8 +317,7 @@ async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: s
     # 127.0.0.1 literal — otherwise socks5://localhost:9050 silently ran in
     # "WEB" mode (no identity rotation, wrong failure diagnosis).
     mode = "TOR" if proxy_url and any(h in proxy_url for h in ("127.0.0.1", "localhost", "::1")) else "WEB"
-    if proxy_url and proxy_url.startswith("socks5://"):
-        proxy_url = proxy_url.replace("socks5://", "socks5h://")
+    proxy_url = socks5h(proxy_url)
 
     last_error = None
     geo_not_found = False  # geocoder answered 200 but knew no such place
@@ -845,7 +844,7 @@ async def tool_check_health(context=None):
         check_proxy = resolve_egress_proxy(getattr(context, "tor_proxy", None) if context else None)
         mode = "WEB"
         if check_proxy:
-             check_proxy = check_proxy.replace("socks5://", "socks5h://")
+             check_proxy = socks5h(check_proxy)
              if "127.0.0.1" in check_proxy: mode = "TOR"
 
         # §4LV: a 3 s probe over Tor (the Tor check itself gets 5 s+) read a
@@ -862,7 +861,7 @@ async def tool_check_health(context=None):
                     async with curl_requests.AsyncSession(impersonate="chrome110", proxies=proxies, timeout=10.0, verify=True) as client:
                         resp = await client.get("https://1.1.1.1")
                 else:
-                    async with httpx.AsyncClient(timeout=10.0, proxy=check_proxy, verify=True) as client:
+                    async with async_client(timeout=10.0, proxy=check_proxy, verify=True) as client:
                         resp = await client.get("https://1.1.1.1")
                 if resp.status_code in [401, 403, 503] and mode == "TOR" and not _renewed:
                     _renewed = True
@@ -893,7 +892,7 @@ async def tool_check_health(context=None):
         problems.append("the internet was not reached")
         
     if context and context.tor_proxy:
-        check_proxy = context.tor_proxy.replace("socks5://", "socks5h://")
+        check_proxy = socks5h(context.tor_proxy)
         mode = "TOR" if "127.0.0.1" in check_proxy else "WEB"
         for attempt in range(3):
             try:
@@ -912,7 +911,7 @@ async def tool_check_health(context=None):
                             problems.append("Tor answers but the connection is NOT anonymous")
                         break
                 else:
-                    async with httpx.AsyncClient(proxy=check_proxy, timeout=10.0, verify=True) as client:
+                    async with async_client(proxy=check_proxy, timeout=10.0, verify=True) as client:
                         resp = await client.get("https://check.torproject.org/api/ip")
                         if resp.status_code in [401, 403, 503] and mode == "TOR":
                             await asyncio.to_thread(request_new_tor_identity)

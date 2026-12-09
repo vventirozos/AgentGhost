@@ -1,0 +1,19 @@
+# The sandbox's NETWORK SIDECAR image (§4XC, 2026-12-09).
+#
+# The sandbox container lives in this container's network namespace. Its
+# entrypoint (sandbox/tor_egress.py ENTRYPOINT, passed as the command) loads the
+# Tor-only iptables rules and then runs Tor as uid 101 with no capabilities. The
+# sandbox can never write this image: it is NOT ghost-agent-base (which the agent
+# commits from the sandbox), and the sidecar runs with a read-only root filesystem.
+#
+# Preferred build — packages fetched over Tor, no direct egress:
+#   scripts/build_sandbox_net_image.sh
+# Direct build (fetches from deb.debian.org from this machine's own address):
+#   docker build -f sandbox/Dockerfile.net -t ghost-sandbox-net:1 sandbox/
+FROM debian:stable-slim
+RUN export DEBIAN_FRONTEND=noninteractive \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends tor iptables util-linux curl ca-certificates procps \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+LABEL ghost.role=net-sidecar-image
+CMD ["/bin/sh"]

@@ -2522,6 +2522,24 @@ _PLACEHOLDER_ITEM_RE = re.compile(
     re.IGNORECASE)
 
 
+
+import contextvars as _cvars
+#: §4XC r2 D: the sandbox the images of the running `verify_visual` belong to (pinned reads walk from it)
+_IMAGE_SANDBOX: "_cvars.ContextVar" = _cvars.ContextVar("verifier_image_sandbox", default=None)
+
+
+def _read_image_bytes(p, sandbox_dir=None) -> bytes:
+    """§4XC r2 D: an image the verifier looks at, read at the path AS CHECKED — never re-resolved — through
+    `host_paths.read_agent_path`: inside the sandbox of this `verify_visual` (``sandbox_dir`` or the
+    contextvar) via the pinned walk from its outer root, outside it with the leaf O_NOFOLLOW; a link at any
+    component or a FIFO is refused; capped at the visual byte limit (one byte past it: OSError)."""
+    from ..utils.host_paths import read_agent_path
+    sd = sandbox_dir if sandbox_dir is not None else _IMAGE_SANDBOX.get()
+    data = read_agent_path(p, _MAX_VISUAL_BYTES + 1, sandbox_dir=sd)
+    if len(data) > _MAX_VISUAL_BYTES:
+        raise OSError(27, "image over the visual byte limit")
+    return data
+
 class Verifier:
     """Self-evaluation module that uses LLM introspection to check the agent's
     own work before presenting it to the user."""
@@ -4971,12 +4989,15 @@ class Verifier:
                 continue
             try:
                 p = Path(pth)
-                if not p.exists():
+                from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat, never a host file's stat
+                try:
+                    _psz = _sap(p, _IMAGE_SANDBOX.get()).st_size
+                except (OSError, ValueError):
                     continue
-                if p.stat().st_size > _MAX_VISUAL_BYTES:
+                if _psz > _MAX_VISUAL_BYTES:
                     logger.debug("visual verify: skipping oversized image %s", pth)
                     continue
-                data_bytes = await asyncio.to_thread(p.read_bytes)
+                data_bytes = await asyncio.to_thread(_read_image_bytes, p)   # §4XC r2
             except Exception as exc:
                 logger.debug("visual verify: could not read %s: %s", pth, exc)
                 continue
@@ -5147,9 +5168,11 @@ class Verifier:
         ``image_path`` (`image_gen.render_look_for`, by sha256), or ""."""
         try:
             p = Path(str(image_path or ""))
-            if not image_path or not p.is_file() or p.stat().st_size > _MAX_VISUAL_BYTES:
+            from ..utils.host_paths import is_regular_agent_path, stat_agent_path   # §4XC E: pinned
+            if (not image_path or not is_regular_agent_path(p, _IMAGE_SANDBOX.get())
+                    or stat_agent_path(p, _IMAGE_SANDBOX.get()).st_size > _MAX_VISUAL_BYTES):
                 return ""
-            data = await asyncio.to_thread(p.read_bytes)
+            data = await asyncio.to_thread(_read_image_bytes, p)   # §4XC r2
             from ..tools.image_gen import render_look_for
             return render_look_for(data)
         except Exception as exc:  # noqa: BLE001 — no look = the pixel check, as before
@@ -5200,7 +5223,8 @@ class Verifier:
     async def verify_visual(self, *, symptom: str, claim: str,
                             after_image: str,
                             before_image: Optional[str] = None,
-                            likeness_subjects: Optional[str] = None
+                            likeness_subjects: Optional[str] = None,
+                            sandbox_dir=None,
                             ) -> Optional[VerifyResult]:
         """Check whether a reported VISUAL symptom is still present in the
         rendered artifact, by looking at the actual pixels.
@@ -5215,6 +5239,8 @@ class Verifier:
         treats that as *skipped* and applies NO penalty, so the agent is
         never punished for infra it can't control (no browser, headless run).
         """
+        if sandbox_dir is not None:                       # §4XC r2 D: the images' sandbox, for the pinned reads
+            _IMAGE_SANDBOX.set(sandbox_dir)
         if not after_image:
             return None
         claim = _claim_for_pixels(claim)

@@ -33,21 +33,24 @@ class TestExtractMoveText:
 # ------------------------------------------------------- C1-4 egress parity
 
 class TestNotifyEgressParity:
-    def test_lan_suffixes_shared_with_guard(self):
-        import ghost_agent.utils.notify as notify
+    def test_notify_asks_the_guards_classifier(self, monkeypatch):
+        # The whole point of the fix: one source of truth, no divergence
+        # (since §4XC the guard's ONE classifier, not shared constants).
         import ghost_agent.utils.egress_guard as guard
-        # The whole point of the fix: one source of truth, no divergence.
-        assert notify._LAN_SUFFIXES is guard._LOCAL_HOST_SUFFIXES
-        assert notify._LAN_NAMES is guard._LOCAL_HOST_NAMES
-
-    def test_classification_matches_guard_suffixes(self):
         from ghost_agent.utils.notify import url_needs_tor
-        # A suffix the guard allows direct → notify must NOT route via Tor.
-        assert url_needs_tor("http://relay.local/x") is False
-        assert url_needs_tor("http://host.internal/x") is False
-        # Public still needs Tor.
+        monkeypatch.setattr(guard, "host_is_local", lambda *a, **k: True)
+        assert url_needs_tor("http://example.com/x") is False
+        monkeypatch.setattr(guard, "host_is_local", lambda *a, **k: False)
+        assert url_needs_tor("http://127.0.0.1:8090/t") is True
+
+    def test_classification_matches_guard(self):
+        from ghost_agent.utils.egress_guard import is_allowed_host
+        from ghost_agent.utils.notify import url_needs_tor
+        for host in ("relay.local", "host.internal", "example.com", "127.0.0.1",
+                     "100.90.1.2", "nova", "box.home"):
+            assert url_needs_tor(f"http://{host}/x") is (not is_allowed_host(host)), host
+        # Public still needs Tor; loopback / Tailscale stay direct.
         assert url_needs_tor("http://example.com/x") is True
-        # Loopback / Tailscale stay direct.
         assert url_needs_tor("http://127.0.0.1:8090/t") is False
         assert url_needs_tor("http://100.90.1.2:8090/t") is False
 

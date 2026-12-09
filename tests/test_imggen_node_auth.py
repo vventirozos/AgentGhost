@@ -168,9 +168,18 @@ class TestClientSendsKey:
     def test_image_gen_pool_carries_the_key(self):
         from ghost_agent.core.llm import LLMClient
         c = LLMClient("http://main.invalid",
-                      image_gen_nodes=[{"url": "http://img.invalid", "model": "sd"}],
+                      image_gen_nodes=[{"url": "http://10.9.9.9:8000", "model": "sd"}],
                       node_api_key="sekrit")
         assert c.image_gen_clients[0]["client"].headers.get("x-ghost-key") == "sekrit"
+
+    def test_a_node_on_a_public_name_is_sent_no_key(self):
+        """§4XC r2: the fleet key goes only where the credential rule allows —
+        `img.invalid` is a dotted (public) name: through Tor, so no key."""
+        from ghost_agent.core.llm import LLMClient
+        c = LLMClient("http://main.invalid",
+                      image_gen_nodes=[{"url": "http://img.invalid", "model": "sd"}],
+                      node_api_key="sekrit")
+        assert c.image_gen_clients[0]["client"].headers.get("x-ghost-key") is None
 
     def test_no_key_no_header(self):
         from ghost_agent.core.llm import LLMClient

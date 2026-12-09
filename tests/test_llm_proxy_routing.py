@@ -44,7 +44,7 @@ def test_public_hostname_routes_via_tor():
         "http://172.16.0.1:8000",
         "http://169.254.1.1:8000",       # link-local
         "http://[fd00::1]:8000",          # IPv6 ULA
-        "http://gpu-box.local:8000",      # mDNS .local
+        "http://gpu-box:8000",            # bare dotless LAN name (§4XC: .local names are dotted → Tor)
     ],
 )
 def test_local_and_lan_destinations_bypass_tor(url):

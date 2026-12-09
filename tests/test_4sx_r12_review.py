@@ -138,27 +138,28 @@ def test_F5_a_fifo_at_the_target_never_blocks_the_writer(tmp_path):
 
 @pytest.mark.asyncio
 async def test_F6_an_unattended_build_moves_files_only_inside_its_project(tmp_path, fake, scope):
-    ctx = _lab_ctx(tmp_path, pid="p1", conv="")
+    # §4XC: real-shaped project ids (12 hex) — the one scope definition; `p1` is not a project folder
+    ctx = _lab_ctx(tmp_path, pid="a1b2c3d4e5f6", conv="")
     ctx.confine_writes_to_project = True
-    other = ctx.sandbox_dir / "projects" / "p2"
+    other = ctx.sandbox_dir / "projects" / "0f1e2d3c4b5a"
     other.mkdir(parents=True)
     (other / "app.py").write_text("ORIGINAL p2 code")
     (other / ".env").write_text("P2_SECRET=hunter2")
     scope(ctx, "leaf")
-    fake.on("GET", f"/v1/labs/{LAB}", (200, _detail(owner="project:p1", origin="autopilot")))
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _detail(owner="project:a1b2c3d4e5f6", origin="autopilot")))
     fake.on("GET", f"/v1/labs/{LAB}/files", (200, {"content_b64": base64.b64encode(b"clobbered").decode()}))
     fake.on("PUT", f"/v1/labs/{LAB}/files", (200, {"bytes": 17}))
     g = await L.tool_lab(ctx, action="get", lab_id=LAB, member="db", path="/x",
-                         sandbox_path="/workspace/projects/p2/app.py")
+                         sandbox_path="/workspace/projects/0f1e2d3c4b5a/app.py")
     assert g.status is OutcomeStatus.REJECTED and (other / "app.py").read_text() == "ORIGINAL p2 code"
     p = await L.tool_lab(ctx, action="put", lab_id=LAB, member="db", path="/tmp/s",
-                         sandbox_path="/workspace/projects/p2/.env")
+                         sandbox_path="/workspace/projects/0f1e2d3c4b5a/.env")
     assert p.status is OutcomeStatus.REJECTED and not any(c.method == "PUT" for c in fake.calls)
     # its own project still works
-    (ctx.sandbox_dir / "projects" / "p1").mkdir(parents=True, exist_ok=True)
+    (ctx.sandbox_dir / "projects" / "a1b2c3d4e5f6").mkdir(parents=True, exist_ok=True)
     ok = await L.tool_lab(ctx, action="get", lab_id=LAB, member="db", path="/x", sandbox_path="seed.sql")
     assert ok.status is OutcomeStatus.OK
-    assert (ctx.sandbox_dir / "projects" / "p1" / "seed.sql").read_bytes() == b"clobbered"
+    assert (ctx.sandbox_dir / "projects" / "a1b2c3d4e5f6" / "seed.sql").read_bytes() == b"clobbered"
 
 
 @pytest.mark.asyncio

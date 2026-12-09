@@ -70,26 +70,48 @@ def test_vector_memory_does_not_inject_env_vars(mock_embed, mock_client, mock_to
 # --- 3. Docker Sandbox Tests ---
 @patch("docker.from_env")
 def test_docker_sandbox_injects_proxy(mock_docker, mock_tor_proxy, mock_tor_proxy_h):
-    # Setup Mock Container
+    # §4XC: the sandbox lives in a network SIDECAR's namespace; the egress checks
+    # run in the sidecar (argv lists), the provisioning in the sandbox (strings).
+    from tests.test_sandbox_tor_egress import (CONFINED_PRIVILEGES, SANDBOX_STARTED, SAVE_OK, SIDECAR_ID, TOR_OK,
+                                               _sidecar)
+    from ghost_agent.sandbox import tor_egress as T
     mock_container = MagicMock()
+    mock_container.id = "sbx000000001"
     mock_container.status = "running"  # Ensure it's considered ready
-    mock_container.exec_run.return_value = (0, b"")
+    mock_container.attrs = {"HostConfig": {"NetworkMode": f"container:{SIDECAR_ID}", **CONFINED_PRIVILEGES},
+                            "State": {"Status": "running", "StartedAt": SANDBOX_STARTED},
+                            "Config": {"User": ""},
+                            "NetworkSettings": {"Networks": {}}}
+    sidecar = _sidecar()
+    order = []
+
+    def _sidecar_exec(cmd, *args, **kwargs):
+        text = " ".join(cmd)
+        order.append(("sidecar", text))
+        if cmd == T.rules_present_cmd():
+            return (0, SAVE_OK)
+        if T.CHECK_URL in cmd:
+            return (0, TOR_OK.encode())
+        return (0, b"")              # bootstrapped
+    sidecar.exec_run.side_effect = _sidecar_exec
     mock_client = MagicMock()
-    mock_client.containers.get.return_value = mock_container
+    mock_client.containers.get.side_effect = (
+        lambda name: sidecar if name.endswith("-net") else mock_container)
     mock_docker.return_value = mock_client
-    
+
     sandbox = DockerSandbox(host_workspace=MOCK_SANDBOX, tor_proxy=mock_tor_proxy)
+    sandbox.network_override = "bridge"
     sandbox.container = mock_container # Force inject
-    
-    # Switched from positional list to a callable so new install-gate
-    # probes (the pre/post Chromium `find` calls) don't shift every
-    # subsequent entry out of alignment. The contract the test cares
-    # about is unchanged: marker absent → install fires → tor wiring
-    # happens, and apt-get runs with an empty environment dict.
+
+    # A callable so new install-gate probes (the pre/post Chromium `find`
+    # calls) don't shift every subsequent entry out of alignment. The contract
+    # the test cares about: marker absent → install fires with an EMPTY
+    # environment, and Tor-only enforcement follows the provisioning.
     state = {"post_install": False}
 
     def _exec_run(cmd, *args, **kwargs):
-        if "test -f /root/.supercharged.v2" in cmd:
+        order.append(("sandbox", cmd))
+        if "test -f /root/.supercharged" in cmd:
             return (1, b"")       # marker absent → trigger install
         if "find /root/.cache/ms-playwright" in cmd:
             # Pre-install: no binary; post-install: binary present.
@@ -99,37 +121,24 @@ def test_docker_sandbox_injects_proxy(mock_docker, mock_tor_proxy, mock_tor_prox
         if "playwright install" in cmd:
             state["post_install"] = True
             return (0, b"")
-        if "test -f /usr/bin/tor" in cmd:
-            return (1, b"")       # tor binary absent → install tor
-        if cmd.startswith("pgrep -x tor"):
-            return (1, b"")       # tor daemon not running → start it
-        return (0, b"")           # apt, sudoers, pip, touch, rm, tor start
+        return (0, b"")           # apt, sudoers, pip, touch, rm
 
     mock_container.exec_run.side_effect = _exec_run
-    
-    with patch.object(sandbox, "_is_container_ready", return_value=True):
+
+    with patch.object(sandbox, "_is_container_ready", return_value=True), \
+         patch("ghost_agent.sandbox.docker.time.sleep", lambda *_a: None):
         sandbox.ensure_running()
-    
-    # Verify exec_run was called with environment variables
-    # We filter for calls that have environment in kwargs
-    # calls is a list of call objects. 
-    # call.args is tuple, call.kwargs is dict.
-    
-    assert mock_container.exec_run.called
+
     calls = mock_container.exec_run.call_args_list
-    
-    # We expect apt-get to be called with env vars
     apt_calls = [c for c in calls if "apt-get" in str(c.args)]
-    if not apt_calls:
-        # Fallback: maybe it was keyword arg "cmd"?
-        apt_calls = [c for c in calls if "apt-get" in str(c)]
-    
     assert apt_calls, "apt-get was not called"
-    last_apt_call = apt_calls[-1]
-    
-    # Check env in kwargs
-    env_arg = last_apt_call.kwargs.get("environment")
+    env_arg = apt_calls[-1].kwargs.get("environment")
     assert not env_arg, f"Expected no environment variables for installing, got {env_arg}"
+    # enforcement follows the provisioning, in the sidecar, and holds
+    last_apt = max(i for i, (w, c) in enumerate(order) if w == "sandbox" and "apt-get" in c)
+    verify_at = max(i for i, (w, c) in enumerate(order) if w == "sidecar" and T.CHECK_URL in c)
+    assert last_apt < verify_at
+    assert sandbox._egress_state == "enforced"
 
 # --- 4. System Tools Tests ---
 @patch("ghost_agent.tools.system.curl_requests", None)

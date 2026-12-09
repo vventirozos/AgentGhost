@@ -213,11 +213,19 @@ async def tool_portfolio(action: str = "summary", symbol: str = "", amount=None,
     import httpx
     from ..core.llm import compute_tor_proxy
     target = f"{url}/v1/{action}"
+    from ..utils.egress_guard import credential_refusal
+    # §4XC r2/r3: the key never goes through Tor or to an unlisted name — checked for EVERY
+    # URL: one with no readable host (`http://10.0.0.5\@8.8.8.8`) is refused here, since httpx
+    # still reads a host from it and the routing would send the key through Tor.
+    _refused = credential_refusal(target)
+    if _refused:
+        return f"Error: the portfolio service isn't reachable safely: {_refused}."
     try:
         # A tailnet address stays direct and anything public goes through Tor: the agent's normal rule.
         proxy = compute_tor_proxy(target, getattr(context, "tor_proxy", None))
         # trust_env off: a proxy variable in the agent's environment must never carry the key somewhere else
-        async with httpx.AsyncClient(proxy=proxy, timeout=20.0, follow_redirects=False, trust_env=False) as client:
+        from ..utils.egress_guard import async_client
+        async with async_client(proxy=proxy, timeout=20.0, follow_redirects=False, trust_env=False) as client:
             response = await client.get(target, params=params or None,
                                         headers={"X-Ibkr-Service-Key": key})
     except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, OverflowError) as exc:  # a malformed URL setting too

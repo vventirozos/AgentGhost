@@ -110,7 +110,10 @@ class TestTheSolveDoesNotLeakDockerClients:
         # orphan); reading `self.container` directly raises before ever
         # getting there, and the outer handler would swallow it — leaving
         # this test green while orphan cleanup silently stopped.
-        sb.client.containers.get.assert_called_once_with(sb.container_name)
+        # §4XC: close() also looks up the network sidecar by its own name; the
+        # sandbox's by-name lookup must still happen (exactly once).
+        assert [c for c in sb.client.containers.get.call_args_list
+                if c.args == (sb.container_name,)] == [((sb.container_name,),)]
 
     def test_teardown_removes_a_container_it_never_BOUND(self):
         """The old per-solve teardown required `.container` to be truthy,
@@ -123,7 +126,7 @@ class TestTheSolveDoesNotLeakDockerClients:
         sb.client.containers.get.side_effect = None
         sb.client.containers.get.return_value = orphan
         sb.close(remove=True)
-        sb.client.containers.get.assert_called_with(sb.container_name)
+        sb.client.containers.get.assert_any_call(sb.container_name)   # §4XC: the sidecar is looked up too
         assert orphan.remove.called
 
 # ──────────────────────────────────────────────────────────────────────

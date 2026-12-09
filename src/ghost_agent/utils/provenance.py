@@ -393,7 +393,8 @@ def note_agent_write(path, roots=None) -> int:
             cands = [raw]
         else:
             cands = [os.path.join(r, raw[2:] if raw.startswith("./") else raw) for r in roots]
-        aps = [_norm_abs(c) for c in cands if os.path.isfile(c)]
+        from .host_paths import stat_agent_path as _sap, is_regular_agent_path as _isreg, is_dir_agent_path as _isdir   # §4XC E: pinned
+        aps = [_norm_abs(c) for c in cands if _isreg(c)]
         if not aps:
             return 0
         with _LOCK:
@@ -457,11 +458,13 @@ def snapshot_names(root) -> Optional[frozenset]:
     import os
     try:
         root = str(root or "")
-        if not root or not os.path.isdir(root):
+        from .host_paths import is_dir_agent_path as _isdir   # §4XC E: pinned
+        if not root or not _isdir(root):
             return None
         in_project = bool(_PROJECT_DIR_RE.search(_norm_abs(root) + "/"))
         out = set()
-        for dirpath, dirnames, filenames in os.walk(root):
+        from .host_paths import walk_in_sandbox, scope_of   # §4XC r2 D: listed pinned (no host names)
+        for dirpath, dirnames, filenames in walk_in_sandbox(scope_of(root) or root, root):
             dirnames[:] = [d for d in dirnames if d not in _WALK_SKIP_DIRS
                            and not (d == "projects" and dirpath == root and not in_project)]
             for fn in filenames:
@@ -477,7 +480,6 @@ def note_created_files(root, before, source: str = "") -> int:
     """§4UY N6 r3: record the files a run CREATED under its working directory — names absent from the
     ``before`` snapshot. A file that existed is never recorded (the owner's sources a formatter rewrote after
     a `pip install`), nor one the agent wrote itself meanwhile and nothing changed since. Never raises."""
-    import os
     try:
         if before is None:
             return 0
@@ -485,10 +487,11 @@ def note_created_files(root, before, source: str = "") -> int:
         if after is None:
             return 0
         found = []
+        from .host_paths import stat_agent_path as _sap, is_regular_agent_path as _isreg, is_dir_agent_path as _isdir   # §4XC E: pinned
         for fp in sorted(after - before):
             try:
-                ch = file_changed_at(os.stat(fp))
-            except OSError:
+                ch = file_changed_at(_sap(fp, root))
+            except (OSError, ValueError):
                 continue
             if not _agent_wrote_unchanged(_norm_abs(fp), ch):
                 found.append(fp)
@@ -637,7 +640,8 @@ def copy_pairs(command: str, root: str, ws: str) -> list:
                 if not hs or not hd:
                     continue
                 joined = os.path.join(hd, os.path.basename(hs))
-                out.append((hs, joined if os.path.isdir(hd) and os.path.lexists(joined) else hd))
+                from .host_paths import is_dir_agent_path as _isdir   # §4XC E: pinned
+                out.append((hs, joined if _isdir(hd, ws or root) and os.path.lexists(joined) else hd))
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -797,11 +801,13 @@ def note_run_files(root, before, args, t0: float, ws: str = "", source: str = ""
         a = args if isinstance(args, dict) else {}
         found = []
         for hp, dir_ok in named_write_targets(str(a.get("command") or ""), str(root or ""), ws):
-            if os.path.isfile(hp):
+            from .host_paths import stat_agent_path as _sap, is_regular_agent_path as _isreg, is_dir_agent_path as _isdir   # §4XC E
+            if _isreg(hp, ws or root):
                 cands = [hp]
-            elif dir_ok and os.path.isdir(hp):
+            elif dir_ok and _isdir(hp, ws or root):
                 cands = []
-                for dp, dn, fns in os.walk(hp):
+                from .host_paths import walk_in_sandbox as _wis, scope_of as _so   # §4XC r2 D: pinned
+                for dp, dn, fns in _wis(_so(hp) or (ws or root or hp), hp):
                     dn[:] = [d for d in dn if d not in _WALK_SKIP_DIRS]
                     cands += [os.path.join(dp, f) for f in fns]
                     if len(cands) > _WALK_MAX_FILES:
@@ -810,7 +816,7 @@ def note_run_files(root, before, args, t0: float, ws: str = "", source: str = ""
                 continue
             for fp in cands[:_WALK_MAX_FILES]:
                 try:
-                    ch = file_changed_at(os.stat(fp))
+                    ch = file_changed_at(_sap(fp, ws or root))
                 except OSError:
                     continue
                 if ch >= t0f and not _agent_wrote_unchanged(_norm_abs(fp), ch):
@@ -952,7 +958,8 @@ def outside_file_source(path, roots=None) -> Optional[str]:
     for c in cands:
         ap = _norm_abs(c)
         row = rows.get(ap)
-        if row is not None and os.path.isfile(ap):
+        from .host_paths import is_regular_agent_path as _isreg   # §4XC E: pinned
+        if row is not None and _isreg(ap):
             return str(row.get("source") or "outside")
     return None
 
@@ -1063,9 +1070,10 @@ def _folder_holds_rows(tok: str, roots) -> bool:
     rows = _ledger_rows()
     for c in cands:
         ap = _norm_abs(c)
-        if os.path.isdir(ap):
+        from .host_paths import stat_agent_path as _sap, is_regular_agent_path as _isreg, is_dir_agent_path as _isdir   # §4XC E: pinned
+        if _isdir(ap):
             pre = ap.rstrip(os.sep) + os.sep
-            if any(k.startswith(pre) and os.path.isfile(k) for k in rows):
+            if any(k.startswith(pre) and _isreg(k) for k in rows):
                 return True
     return False
 

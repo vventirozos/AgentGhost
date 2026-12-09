@@ -46,30 +46,32 @@ async def test_tool_gain_knowledge_pdf_uses_streaming_ingest(tmp_path):
 
 @pytest.mark.asyncio
 async def test_tool_gain_knowledge_async_extraction_text(tmp_path):
-    # Setup
-    sandbox_dir = tmp_path
+    """A text file is extracted OFF the event loop (asyncio.to_thread), read as
+    utf-8-sig (a BOM is stripped) with errors replaced (non-UTF-8 bytes stay
+    visible as U+FFFD, never dropped). §4XC: re-pinned behaviourally — the read
+    now goes through a pinned descriptor, so the exact ``open(path, ...)`` call
+    the old test asserted no longer exists; the property is the same."""
     filename = "test.txt"
-    file_path = sandbox_dir / filename
-    file_path.write_text("Text Content")
-    
+    (tmp_path / filename).write_bytes(b"\xef\xbb\xbfText Content \xff end")
     mock_memory = MagicMock(spec=VectorMemory)
-    
-    with patch("builtins.open", mock_open(read_data="Text Content")) as mock_file_open, \
-         patch("ghost_agent.tools.memory.recursive_split_text", return_value=["chunk1"]), \
-         patch("asyncio.to_thread", new_callable=AsyncMock) as mock_to_thread:
-         
-        async def side_effect(func, *args, **kwargs):
-            if callable(func):
-                return func(*args, **kwargs)
-            return None
-        mock_to_thread.side_effect = side_effect
+    seen = {}
 
-        # Run tool
-        await tool_gain_knowledge(filename, sandbox_dir, mock_memory)
-        
-        # Verify open was used (utf-8-sig strips a BOM; errors="replace" keeps
-        # non-UTF-8 mangling visible rather than silently dropped).
-        mock_file_open.assert_called_with(file_path, "r", encoding="utf-8-sig", errors="replace")
-        
-        # Verify to_thread was called
-        assert mock_to_thread.call_count >= 2
+    def split(text, *a, **k):
+        seen["text"] = text
+        return ["chunk1"]
+    real_to_thread = asyncio.to_thread
+    threaded = []
+
+    async def spy(func, *args, **kwargs):
+        threaded.append(getattr(func, "__name__", repr(func)))
+        if func == mock_memory.ingest_document:
+            return (True, "ok")
+        return await real_to_thread(func, *args, **kwargs)
+
+    with patch("ghost_agent.tools.memory.recursive_split_text", side_effect=split), \
+         patch("ghost_agent.tools.memory.semantic_split_text", side_effect=split), \
+         patch("asyncio.to_thread", side_effect=spy):
+        await tool_gain_knowledge(filename, tmp_path, mock_memory)
+    assert "_extract_text" in threaded                      # extraction ran in a thread
+    assert seen["text"].startswith("Text Content")          # BOM stripped
+    assert "\ufffd" in seen["text"]                         # bad byte replaced, not dropped

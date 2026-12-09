@@ -30,7 +30,16 @@ async def test_tool_execute_stateful_wrapper():
         mock_safe_path.side_effect = safe_path_side_effect
         
         # When to_thread is called, we just return (b"output", 0) for the exec call
+        from ghost_agent.tools import execute as _X
+
         async def mock_to_thread_impl(func, *args, **kwargs):
+            # §4XC r2: the script / wrapper are written by the pinned `_ws_write(sandbox, path, text)` (was
+            # `path.write_text(text)`): the same property — which file gets which text — read off its args
+            if func is _X._ws_write:
+                args[1].written_content = args[2]
+                return None
+            if func is _X._ws_unlink:
+                return None
             if func == mock_path_original.write_text:
                 mock_path_original.written_content = args[0]
                 return None

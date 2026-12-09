@@ -224,7 +224,125 @@
   already-ran command is no longer re-run) is in
   <code>tests/test_execute_heal_timeout_guard.py</code>.</p>
 
-  <h2>Egress: transparent Tor, enforced in the container <span class="tag">2026-09-09 &sect;4FU</span></h2>
+  <h2 id="network-sidecar">Egress: the network sidecar <span class="tag">2026-12-09 &sect;4XC</span></h2>
+  <p><strong>Why it moved.</strong> Until &sect;4XC the Tor and the iptables rules lived <em>inside</em> the sandbox
+  container and were loaded by privileged <code>docker exec</code>s. A review reproduced on a throwaway copy that every
+  such exec found its programs and names through a filesystem the sandbox's own root can write: a planted
+  <code>/usr/local/bin/iptables</code> ran with every capability (it could flush the rules, and the counters exec ran it
+  before and after every <code>execute</code>); a planted <code>pgrep</code> ran as the Tor uid the firewall exempts;
+  and <code>debian-tor</code> edited to uid 0 in <code>/etc/passwd</code> made the next rule load (every agent restart)
+  exempt root &mdash; a plain <code>curl</code> then answered <code>IsTor: false</code> with the real address. A dead Tor
+  also stayed "enforced": on 2026-12-09 the live sandbox's Tor crashed and every fetch failed as "could not resolve
+  host" while nothing noticed.</p>
+  <p><strong>The design.</strong> A <strong>sidecar container</strong> owns the sandbox's network namespace:</p>
+  <ul>
+    <li>its own image, <code>ghost-sandbox-net:1</code> (<code>sandbox/Dockerfile.net</code>; preferred build
+    <code>scripts/build_sandbox_net_image.sh</code>, which fetches the packages over Tor through a running sidecar). It is
+    never the image the agent commits the sandbox into, and it runs with a <strong>read-only</strong> root filesystem,
+    <code>cap_drop ALL</code> + <code>NET_ADMIN SETUID SETGID CHOWN FOWNER</code>, no-new-privileges, 256 MB, 64 pids;</li>
+    <li>its entrypoint (<code>tor_egress.ENTRYPOINT</code>) loads the v4 and v6 rules with ONE
+    <code>iptables-nft-restore</code> each &mdash; atomic, no flush-then-append window &mdash; <strong>before Tor
+    starts, on every start</strong>. A restarted sidecar has a fresh namespace with no rules; rules loaded by the agent
+    afterwards would leave a window (measured: a sandbox restarted into a rule-less namespace answered
+    <code>IsTor: false</code>). A failed rule load ends the container, which takes the sandbox's network with it;</li>
+    <li>Tor runs under a restart loop as the <strong>numeric</strong> uid 101 via <code>setpriv</code> with no
+    capabilities, and the rules exempt that number (no passwd file decides it). A Tor that dies is back in ~2 s;
+    its state is on a named volume, so a bootstrap takes seconds;</li>
+    <li>the sandbox is created with <code>network_mode=container:&lt;sidecar id&gt;</code>: its first process already
+    runs under the rules, and <strong>nothing privileged ever runs inside the sandbox's filesystem</strong> &mdash; the
+    rule check, the bootstrap check, the verification request (a plain <code>curl</code> as uid 65534, through the same
+    redirect) and the connection counters all run <em>in the sidecar</em>. The sandbox's root cannot reach Tor's exemption
+    <em>because</em> the sandbox has no SETUID/SETGID/NET_RAW (<code>cap_drop ALL</code> + the kept set), runs with
+    no-new-privileges and is never exec'd into as uid 101. That condition is <strong>forced</strong> in the sidecar
+    (<code>GHOST_SANDBOX_DROP_CAPS=0</code> is ignored there, with a WARNING) and <strong>checked</strong> on the live
+    container before every "enforced": review round 1 reproduced, with the opt-out, a sandbox root taking uid 101 and
+    sending a plain TCP packet straight past the redirect while the verification (uid 65534) still answered Tor. A
+    sandbox that fails the check is cut off and recreated with the drop. <strong>Review round 2</strong> found the check
+    itself reading the container's settings too loosely, both reproduced on a throwaway rig: no-new-privileges was
+    taken from the option's name (Docker parses the value with Go's ParseBool, so <code>=0</code>, <code>=f</code>,
+    <code>=False</code> turn it off, and the <em>last</em> entry wins &mdash; a setuid copy of python chowned to uid 101
+    then reached a listener directly), and <code>Config.User</code> was not read (a container created with
+    <code>--user 101</code> runs every command as Tor's exempt uid). Both are parsed the way Docker does now; anything
+    unparseable is "not confined". On Linux, where commands run as the agent's host uid, a host uid equal to Tor's is
+    refused outright. And a cut-off now disconnects the container that <em>actually holds</em> the sandbox's network,
+    read from its live mode: a sandbox adopted in its own bridge network (a 409 create race) used to be "cut off" by
+    disconnecting the sidecar while it stayed online; the 409 adoption also goes through the same join check as any
+    adoption, before anything runs in it. When the holder cannot be told (a daemon error), the state is
+    <code>unavailable</code> (network work refused), never "blocked". <strong>Review round 3</strong>, again reproduced
+    on a rig: Docker resolves a user <em>name</em> through the container's own <code>/etc/passwd</code> (first match
+    wins), and the sandbox's root writes that file &mdash; with <code>root:x:101:101</code> first, <code>-u root</code>
+    and <code>-u root:root</code> ran as uid 101 and reached a listener directly, while <code>-u 0</code> and no user
+    went through Tor. The agent's own settle execs (apt config, the rm guard, the sudoers strip) ran as
+    <code>user="root"</code> on every new container generation, before enforcement, so a planted
+    <code>/usr/local/bin/sh</code> ran as Tor's uid. An absolute path (<code>/bin/sh</code>) would not help: the sandbox's
+    root owns <code>/bin</code> too. <strong>Only a number is not looked up</strong>, so every exec <em>into the
+    sandbox</em> names <code>0:0</code> (<code>SANDBOX_ROOT_USER</code>) or the agent's numeric host uid:gid. One gate in
+    <code>_exec_run</code>/<code>_exec_run_streamed</code> refuses a name, and under the sidecar Tor's uid or gid, before
+    anything reaches Docker. A test walks all of <code>src/</code> for literal users. Execs into the <em>sidecar</em> may
+    still say <code>root</code>, because the sidecar's image is read-only and the sandbox cannot write its passwd.
+    <code>Config.User</code> is accepted only as empty, <code>0</code> or <code>0:&lt;gid&gt;</code> with a numeric gid other
+    than Tor's (the rules key on the uid alone; Tor's gid is refused anyway, so a later gid rule cannot be stepped
+    around); a name, <code>root</code> included, is "not confined". The stateful Jupyter kernel's start refuses Tor's
+    uid/gid like every command. A container the agent did not create (adopted by name, or after a 409) is checked on its
+    live inspect <em>before</em> anything starts, unpauses, restarts or execs in it, and one that fails is removed
+    unstarted. A sandbox whose network is a chain (<code>container:B</code>, B in <code>container:C</code>) has its
+    holder followed to C (at most 8 hops; a cycle or an unreadable hop is "unavailable", never "blocked"). A gone
+    owner proves loopback-only only when it held the namespace. Measured in review round 4:
+    <code>container:B</code> joins the namespace B is <em>in</em>, so with B in <code>container:C</code>, removing B
+    leaves the sandbox online in C's namespace (eth0 up, a GET answered), while removing C takes the network away.
+    So <code>_OWNER_GONE</code> ("blocked") is returned only for the first hop of a sandbox the agent created (it
+    carries the owner label, and the agent creates it directly in a sidecar it made on a bridge, never chained). Any
+    other gone hop reads "unavailable". The user string is checked
+    exactly as Docker receives it: <code>"0 "</code> is a name to Docker, so any whitespace is refused. The orphan
+    sweep's <code>ps</code> into other sandboxes runs as <code>0:0</code> too.
+    The host side of the sandbox follows the same rule as the rest of &sect;4XC's host paths: the workspace root's
+    mkdir, the readiness probe's sync file (made and removed) and the run-output spill folder go through
+    <code>utils/host_paths</code> (walked from the outer workspace root, never through a link), not by path.
+    Published service ports (8100&ndash;8104) belong to the sidecar, and an adopted sandbox reads them from it.</li>
+    <li><strong>Known limit:</strong> the sandbox shares the sidecar's loopback, so in Tor's ~2 s restart gap a sandbox
+    process could bind 127.0.0.1:9040/9050/5353 first and keep Tor from coming back. That denies the sandbox network
+    (redirected traffic loops to the squatter; the TLS verification cannot be faked) but sends nothing around Tor. The
+    health check reports the sidecar DOWN, the sandbox outside the sidecar's current network, and Tor DOWN/starting.</li>
+  </ul>
+  <p><strong>Lifecycle</strong> (<code>sandbox/docker.py</code>, the sidecar block). Create: the sidecar first
+  (<code>_ensure_sidecar</code>: start a stopped one, replace one of another image or without its rules, create a
+  missing one), then the sandbox inside it; no sidecar (image missing &mdash; logged CRITICAL with the build command
+  &mdash; or rules not loaded) &rarr; the sandbox is created with <code>network_mode=none</code>, state
+  <code>blocked</code>, retried like a cut-off. Adopt (after every deploy): a sandbox not in the running sidecar's
+  <em>current</em> namespace (<code>_joined_current_sidecar</code>: same id, and the sidecar did not start after the
+  sandbox) is restarted into it, or &mdash; a container from before &sect;4XC, or one whose sidecar was replaced
+  &mdash; removed first (it holds the service ports) and recreated inside. A sandbox whose network mode cannot be
+  read (a transient daemon error) is never removed for it; a running sidecar whose rule check cannot run (an exec
+  deadline) is never replaced for it &mdash; only a definite "rules are not the entrypoint's" replaces it. Since review
+  round 3 that unknown answer is raised (<code>SidecarProbeUnknown</code>), not returned as "no sidecar": a None had made
+  the rejoin and the resume treat a joined sandbox as outside and remove it. Now the sandbox is kept, nothing runs, the
+  command fails as an infra error and the next one retries. The probe holds the sandbox lock for at most about 11 s
+  (2 tries of 5 s; it was about 32 s). The probe also requires the save's exit code to be 0. The rule
+  check compares, per table, the saved rule lines with the entrypoint's exactly and in order, so an extra exemption
+  (an inserted ACCEPT, a <code>--gid-owner</code>, a rule in another table) is not enforcement. Resume: the sidecar is started first; a
+  sandbox created in another sidecar is recreated. The container generation includes the sidecar's id, start time and
+  status, so a sidecar restart is caught inside the readiness TTL. A sandbox whose own privileges could step around the rules, or a measured leak (two "not Tor" answers), disconnects
+  the <em>sidecar</em> from its networks; the recreate removes it too. <code>close()</code> and the orphan sweep carry
+  the sidecar (an orphan = its sandbox is gone) — <code>close()</code> also when the sandbox container itself was never
+  made — and removing a sidecar for good removes its Tor volume (<code>&lt;name&gt;-tor</code>; a cut-off recreate keeps
+  it so the new Tor bootstraps fast). A <em>paused</em> sandbox whose sidecar restarted is restarted into the current
+  namespace on resume, not cut off. The health check reads the sidecar first (not running = a problem; the sandbox
+  outside its current namespace = "rejoined at the next command"), then its Tor: down is a problem, "starting" while
+  it bootstraps.</p>
+  <p><strong>Measured end to end</strong> with the real <code>DockerSandbox</code> on a throwaway workspace: fresh
+  create 10&ndash;13 s, <code>IsTor: true</code>; the review's attacks replayed from sandbox root (planted
+  <code>iptables</code>/<code>pgrep</code>, <code>debian-tor</code> &rarr; uid 0) never ran; Tor killed &rarr; back by
+  itself; a fresh process adopting after the passwd edit, a sidecar restart, both stopped and resumed, the sandbox
+  restarted in place &rarr; Tor-only every time; UDP refused (EPERM). A container made by the previous code was
+  recreated inside the sidecar on adoption. <strong>Provisioning now runs inside the sidecar's namespace too</strong>,
+  i.e. over Tor (slower, only on a fresh image). Not covered, by the operator's decision (2026-12-09): the Docker daemon's own pull of a base image (<code>python:3.11-slim</code>, <code>debian</code> for the sidecar build) goes out directly, not over Tor, and only when the image is missing on this machine; the agent never routes or blocks it.
+  Pins: <code>tests/test_4xc_sidecar.py</code>, and the older egress pins rewritten for the sidecar.</p>
+
+  <h2>Egress: transparent Tor, enforced in the container <span class="tag">2026-09-09 &sect;4FU &middot; superseded 2026-12-09 &sect;4XC</span></h2>
+  <p class="note"><strong>Superseded.</strong> The section below describes the in-container design that &sect;4XC
+  replaced with the network sidecar above. It is kept for its measurements and history; the mechanisms it names
+  (in-container Tor as <code>debian-tor</code>, privileged exec into the sandbox, the integrity check, the anchored
+  <code>pgrep</code> pattern) no longer exist.</p>
   <p><strong>What was true before.</strong> Measured from inside the live container: a plain request left from the
   operator's real IP &mdash; bridge networking, no proxy variables, no Tor process, DNS through the host's resolver.
   The host's egress guard exempted the sandbox on the belief that "its egress is enforced by the sandbox's internal
@@ -322,7 +440,7 @@
   <div class="scroll"><table>
     <thead><tr><th>Setting</th><th>Before</th><th>Now</th><th>Why</th></tr></thead>
     <tbody>
-      <tr><td>Capabilities</td><td>Docker default set; <code>GHOST_SANDBOX_DROP_CAPS=1</code> opted in to <code>cap_drop=ALL</code></td><td><code>cap_drop=ALL</code> + <code>cap_add</code> of <code>SANDBOX_KEPT_CAPS</code> (CHOWN, DAC_OVERRIDE, FOWNER, FSETID — SETUID, SETGID and KILL removed in <a href="#4lo">&sect;4LO</a>) + <code>no-new-privileges</code>; <code>GHOST_SANDBOX_DROP_CAPS=0</code> opts out</td><td>The opt-in reason ("sudo needs setuid for apt") was stale: exec is root, so nothing needs to <em>gain</em> privilege; jobs need to <em>drop</em> it (<code>_apt</code>, <code>debian-tor</code>), own package files and signal children. Measured on a throwaway container from the live image: apt's drop, tor as debian-tor, chown, pip, Chromium headless, a node service, kill &mdash; all fine; raw sockets, mknod, chroot and plain-root iptables refused. The egress rules go in through a <em>privileged</em> exec, which carries its own capabilities.</td></tr>
+      <tr><td>Capabilities</td><td>Docker default set; <code>GHOST_SANDBOX_DROP_CAPS=1</code> opted in to <code>cap_drop=ALL</code></td><td><code>cap_drop=ALL</code> + <code>cap_add</code> of <code>SANDBOX_KEPT_CAPS</code> (CHOWN, DAC_OVERRIDE, FOWNER, FSETID — SETUID, SETGID and KILL removed in <a href="#4lo">&sect;4LO</a>) + <code>no-new-privileges</code>; <code>GHOST_SANDBOX_DROP_CAPS=0</code> opts out <em>only outside the network sidecar</em> &mdash; under Tor-only egress (&sect;4XC) the drop is forced and the opt-out is ignored with a WARNING</td><td>The opt-in reason ("sudo needs setuid for apt") was stale: exec is root, so nothing needs to <em>gain</em> privilege; jobs need to <em>drop</em> it (<code>_apt</code>, <code>debian-tor</code>), own package files and signal children. Measured on a throwaway container from the live image: apt's drop, tor as debian-tor, chown, pip, Chromium headless, a node service, kill &mdash; all fine; raw sockets, mknod, chroot and plain-root iptables refused. Until &sect;4XC the egress rules went in through a <em>privileged</em> exec; since then they are loaded by the network sidecar's own image and nothing privileged runs in the sandbox.</td></tr>
       <tr><td>Network</td><td><code>host</code> on Linux, <code>bridge</code> elsewhere</td><td><code>bridge</code> everywhere (non-mac gets <code>host.docker.internal</code>); <code>GHOST_SANDBOX_NETWORK=host</code> stays an explicit choice</td><td>The Linux default predates the in-container Tor (§4FU): under host networking that Tor cannot bind and the egress rules do not apply. Unmeasured beyond unit pins &mdash; no Linux deployment exists.</td></tr>
       <tr><td>sudoers</td><td><code>ALL ALL=(ALL) NOPASSWD: ALL</code> appended by the Dockerfile and by provisioning</td><td>Not written anywhere; the <code>sudo</code> package stays</td><td>Root gains nothing from it; a future non-root exec user would get root straight back. Root through Debian's stock sudoers still works for scripts that say <code>sudo apt-get</code>.</td></tr>
     </tbody>

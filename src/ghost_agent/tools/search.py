@@ -3397,11 +3397,10 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
     # the loopback Tor default so the (always-public) search engines are never
     # queried cleartext — the socket guard can't backstop these curl_cffi
     # engine fetches. Outside mandatory-tor the proxy is unchanged.
-    from ..utils.egress_guard import resolve_egress_proxy as _resolve_egress_proxy
+    from ..utils.egress_guard import resolve_egress_proxy as _resolve_egress_proxy, socks5h as _eg_socks5h
     tor_proxy = _resolve_egress_proxy(tor_proxy)
     # Ensure proxy is in correct format for ddgs/httpx
-    if tor_proxy and "socks5://" in tor_proxy and "socks5h://" not in tor_proxy:
-        tor_proxy = tor_proxy.replace("socks5://", "socks5h://")
+    tor_proxy = _eg_socks5h(tor_proxy)   # §4XC: case-insensitive (SOCKS5:// slipped past)
 
     _typed = _typed_original(query)                        # §4UN-web: before the query changes below
     _site_hosts = site_operator_hosts(query)               # §4UN-web: listed first, though not restricted
@@ -5279,11 +5278,10 @@ async def _deep_research_core(query: Optional[str] = None, anonymous: bool = Fal
     # (it does not go through tool_search_ddgs), so it needs the same backstop —
     # under --mandatory-tor a falsy proxy is replaced with the loopback Tor
     # default so the engine fetches + page fetches never leak cleartext.
-    from ..utils.egress_guard import resolve_egress_proxy as _resolve_egress_proxy
+    from ..utils.egress_guard import resolve_egress_proxy as _resolve_egress_proxy, socks5h as _eg_socks5h
     tor_proxy = _resolve_egress_proxy(tor_proxy)
     # Ensure proxy is in correct format for ddgs/httpx
-    if tor_proxy and "socks5://" in tor_proxy and "socks5h://" not in tor_proxy:
-        tor_proxy = tor_proxy.replace("socks5://", "socks5h://")
+    tor_proxy = _eg_socks5h(tor_proxy)   # §4XC: case-insensitive (SOCKS5:// slipped past)
 
     # Strip Google-style operators the scraper backends choke on (runs
     # AFTER the optional anonymous re-authoring above so we sanitize
@@ -6175,10 +6173,9 @@ async def factcheck_counter_search(keywords: str, proxy: Optional[str], anonymou
     if not keywords or not proxy:
         return []
     try:
-        from ..utils.egress_guard import resolve_egress_proxy as _rep
+        from ..utils.egress_guard import resolve_egress_proxy as _rep, socks5h as _eg_socks5h
         proxy = _rep(proxy)
-        if proxy and "socks5://" in proxy and "socks5h://" not in proxy:
-            proxy = proxy.replace("socks5://", "socks5h://")
+        proxy = _eg_socks5h(proxy)   # §4XC: case-insensitive (SOCKS5:// slipped past)
         q = f"{keywords} {FACTCHECK_COUNTER_TERMS}"
         if anonymous:
             try:

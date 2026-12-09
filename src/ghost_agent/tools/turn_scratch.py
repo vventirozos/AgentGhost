@@ -141,33 +141,52 @@ def _inside(path: Path, root: Path) -> bool:
 
 def _move_to_trash(path: Path, root: Path, trash: Path, req_id: str) -> Optional[Path]:
     """Move one regular file from the sandbox into the host trash; None when
-    it was not moved. Re-checks containment right before the move."""
+    it was not moved.
+
+    §4XC: the move is made relative to a directory fd opened component by
+    component from ``root`` with O_NOFOLLOW. The old resolve-then-`os.replace`
+    re-walked the path, so a parent folder swapped for a link in between
+    moved a HOST file into the trash (deleted after 7 days)."""
+    from ..utils.host_paths import _open_dirs_from
+    p, base = Path(path), Path(root)
     try:
-        st = os.lstat(path)
+        rel = p.relative_to(base)
+    except ValueError:
+        try:
+            base = base.resolve()
+            rel = p.relative_to(base)
+        except (OSError, ValueError):
+            return None
+    if not rel.parts or ".." in rel.parts:
+        return None
+    try:
+        dfd = _open_dirs_from(base, rel.parts[:-1])
     except OSError:
         return None
-    if not _stat.S_ISREG(st.st_mode) or not _inside(path, root):
-        return None
     try:
-        src = Path(path).resolve()
-        rel = src.relative_to(Path(root).resolve())
-    except (OSError, ValueError):
-        return None
-    dest = Path(trash) / time.strftime("%Y%m%d") / _safe_id(req_id) / rel
-    try:
-        from ..memory.projects import note_system_path
-        note_system_path(src)       # §4UM round 2: the sweep's move is not the owner's removal
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            dest = dest.with_name(f"{dest.stem}.{int(time.time() * 1000)}{dest.suffix}")
-        os.replace(src, dest)
-        return dest
-    except OSError as e:
-        logger.info("turn scratch: could not move %s: %s", path, e)
-        return None
+        try:
+            st = os.stat(rel.parts[-1], dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            return None
+        if not _stat.S_ISREG(st.st_mode):
+            return None
+        dest = Path(trash) / time.strftime("%Y%m%d") / _safe_id(req_id) / rel
+        try:
+            from ..memory.projects import note_system_path
+            note_system_path(base / rel)  # §4UM round 2: the sweep's move is not the owner's removal
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                dest = dest.with_name(f"{dest.stem}.{int(time.time() * 1000)}{dest.suffix}")
+            os.replace(rel.parts[-1], str(dest), src_dir_fd=dfd)
+            return dest
+        except OSError as e:
+            logger.info("turn scratch: could not move %s: %s", path, e)
+            return None
+    finally:
+        os.close(dfd)
 
 
 def purge_old_trash(trash, now: Optional[float] = None) -> int:
@@ -244,8 +263,9 @@ def finish_turn(req_id: str, reply_text, user_text, root, system_dir,
             out["kept"].append(rel)
             continue
         try:
-            mtime = p.stat().st_mtime
-        except OSError:
+            from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
+            mtime = _sap(p, root).st_mtime
+        except (OSError, ValueError):
             continue
         queue.append({"path": str(p), "req": _safe_id(req_id), "kind": kind,
                       "due": now + DELAY_S, "mtime": mtime})
@@ -277,8 +297,10 @@ def sweep_due(root, system_dir, now: Optional[float] = None) -> list:
                 continue
             p = Path(str(r.get("path") or ""))
             try:
-                unchanged = p.is_file() and abs(p.stat().st_mtime - float(r.get("mtime") or 0)) < 1e-3
-            except OSError:
+                from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
+                _pst = _sap(p, root)
+                unchanged = _stat.S_ISREG(_pst.st_mode) and abs(_pst.st_mtime - float(r.get("mtime") or 0)) < 1e-3
+            except (OSError, ValueError):
                 unchanged = False
             if unchanged and _move_to_trash(p, root, trash, str(r.get("req") or "")):
                 try:

@@ -12,7 +12,7 @@ import shlex
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
-import httpx
+import httpx  # pylint: disable=unused-import  # tests patch `file_system.httpx.AsyncClient`
 from .outcome import ToolOutcome, append_note
 try:
     from curl_cffi import requests as curl_requests
@@ -23,12 +23,74 @@ from ..utils.edit_ledger import record_edit
 from ..utils.helpers import socks_url_with_identity
 # §4UN-fetch: no longer called (each attempt rides its own SOCKS circuit); kept as a patch target for older tests
 from ..utils.helpers import request_new_tor_identity  # noqa: F401  pylint: disable=unused-import
+# §4XC: every host image decode refuses a decompression bomb (> 2×20M px)
+from ..utils.host_paths import cap_image_pixels as _cap_image_pixels
+_cap_image_pixels()
 
-def _read_head(path: Path, max_bytes: int = 8192) -> bytes:
-    """Read the first `max_bytes` of a file. Used by `_looks_like_binary`
-    to sniff before committing to a full text-mode read."""
-    with open(path, "rb") as f:
-        return f.read(max_bytes)
+def _pin_root(sandbox_dir) -> Path:
+    """§4XC r1: the root every host operation on a sandbox entry is pinned to
+    — the RESOLVED outer sandbox root (`host_paths.sandbox_boundary`), never a
+    project scope. Operations walk from it with O_NOFOLLOW
+    (`host_paths.pinned_parent`), so a parent folder swapped for a link
+    between the containment check and the use is refused, not followed."""
+    from ..utils.host_paths import sandbox_boundary
+    return sandbox_boundary(sandbox_dir)
+
+
+def _open_pinned(path: Path, root: Path, mode: str = "rb", **kw):
+    """A file object on the REGULAR file ``path`` opened through the pinned
+    walk from ``root`` (no link at any component; FIFOs/devices refused)."""
+    from ..utils.host_paths import open_regular_under
+    fd = open_regular_under(root, path)
+    try:
+        return os.fdopen(fd, mode, **kw)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _lstat_pinned(root: Path, path: Path) -> os.stat_result:
+    """``lstat`` of a sandbox entry through the pinned walk (§4XC r1)."""
+    from ..utils.host_paths import lstat_under
+    return lstat_under(root, path)
+
+
+_SWAPPED_PARENT_MSG = ("Security Error: a directory on the way to this file is a link (it was "
+                       "swapped for one) — the write was NOT applied (nothing was changed).")
+
+
+def _pinned_write(root: Path, path: Path, payload: bytes):
+    """Atomic write through the pinned walk (`host_paths.write_bytes_atomic_under`,
+    parents created without following a link). Returns None on success, the
+    refusal sentence when a component is a link; EAGAIN/EBUSY propagate for
+    `_retry_transient`."""
+    import errno as _errno
+    from ..utils.host_paths import write_bytes_atomic_under
+    try:
+        write_bytes_atomic_under(root, path, payload, create_dirs=True)
+    except (NotADirectoryError, ValueError):
+        return _SWAPPED_PARENT_MSG
+    except OSError as e:
+        if e.errno in (_errno.ELOOP, _errno.ENOTDIR):
+            return _SWAPPED_PARENT_MSG
+        raise
+    return None
+
+
+def _read_sandbox_text(path: Path, sandbox_dir, cap: int = 64 * 1024 * 1024) -> str:
+    """A sandbox file's text through the pinned walk from the outer root,
+    capped (§4XC r1: the dispatcher's own `_wpath.read_text()` checks
+    followed a parent swapped for a link)."""
+    from ..utils.host_paths import read_text_capped
+    return read_text_capped(path, cap, root=_pin_root(sandbox_dir))
+
+
+def _read_head(path: Path, max_bytes: int = 8192, *, root: Path) -> bytes:
+    """Read the first `max_bytes` of a file through the pinned walk from
+    ``root`` (§4XC r1). Used by `_looks_like_binary` to sniff before
+    committing to a full text-mode read."""
+    from ..utils.host_paths import read_capped
+    return read_capped(path, max_bytes, root=root)
 
 
 # Hard ceiling on a single line-range read so an absurd range (1..1e9) can't
@@ -39,7 +101,7 @@ _LINE_RANGE_MAX_BYTES = 96 * 1024   # review B: 2,000 lines of minified JS/CSV c
 
 
 def _read_line_range(path: Path, filename: str,
-                     start_line: int = None, end_line: int = None) -> str:
+                     start_line: int = None, end_line: int = None, *, root: Path) -> str:
     """Return a 1-based, line-number-prefixed slice ``[start_line, end_line]``.
 
     Streams the file and stops at ``end_line`` (or the line cap), so cost is
@@ -63,7 +125,7 @@ def _read_line_range(path: Path, filename: str,
 
     # Binary sniff first (mirrors the whole-file read path).
     try:
-        if _looks_like_binary(_read_head(path, 8192)):
+        if _looks_like_binary(_read_head(path, 8192, root=root)):
             return (f"Error: '{filename}' appears to be a binary file. You "
                     "cannot read it as text. If it is an image, use "
                     "'vision_analysis'.")
@@ -74,7 +136,7 @@ def _read_line_range(path: Path, filename: str,
     last_lineno = 0
     picked_bytes, byte_capped = 0, False
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with _open_pinned(path, root, "r", encoding="utf-8", errors="replace") as f:
             for lineno, line in enumerate(f, start=1):
                 last_lineno = lineno
                 if lineno < s:
@@ -738,22 +800,12 @@ def walk_nofollow(base: Path):
         stack.clear()
 
 
-def _clear_immutable(path) -> None:
-    """Drop the user-immutable flag a release sets (macOS/BSD) from a COPY.
-    Never raises."""
-    try:
-        import stat as _st
-        _imm = getattr(_st, "UF_IMMUTABLE", 0)
-        if _imm and hasattr(os, "chflags"):
-            _fl = os.lstat(path).st_flags
-            if _fl & _imm:
-                os.chflags(path, _fl & ~_imm, follow_symlinks=False)
-    except Exception:                                       # noqa: BLE001
-        pass
+#: §4XC r1: the deepest a sandbox tree is copied (shared with host_paths)
+from ..utils.host_paths import MAX_TREE_DEPTH as _COPY_MAX_DEPTH  # noqa: E402
 
 
 def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
-                      dirs_exist_ok: bool = False) -> list:
+                      dirs_exist_ok: bool = False, src_root=None, dest_root=None) -> list:
     """Copy a tree the sandbox controls without ever following a symlink.
     Returns the list of skipped entries (each a short reason string).
 
@@ -782,6 +834,16 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
     ``O_NOFOLLOW`` because the caller resolved it through `_get_safe_path`,
     which deliberately follows a link that stays inside the sandbox (pinned
     by the top-level control test). Everything below it is refused.
+
+    §4XC r1: the DESTINATION side is fd-relative too — every directory,
+    file and link of the copy is created relative to its parent's open fd
+    (it was `os.makedirs(dst)` / `open(dst / name, "wb")` by path, so a
+    destination parent swapped for a link moved the copy's writes onto the
+    host). ``src_root`` / ``dest_root`` pin the TOP of the source / the
+    destination's parents to a walk from that root with O_NOFOLLOW
+    (`host_paths.pinned_parent`); the file tools pass the sandbox root for
+    both. Without them the top is opened as before (callers copying into
+    their own private temp dir).
     """
     _require_dir_fd("copy a model-writable tree")
     import stat as _stat
@@ -799,7 +861,11 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
                                      else target))
         return not (real == root_real or root_real in real.parents)
 
-    def _copy_dir(dirpath: Path, dfd: int, dst: Path) -> None:
+    _DFLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+    def _copy_dir(dirpath: Path, dfd: int, dst: Path, dpfd: int, dname: str, depth: int = 0) -> None:
+        """Copy the directory open at ``dfd`` into ``dname`` under the
+        destination parent open at ``dpfd`` (``dst`` is its display path)."""
         names = sorted(os.listdir(dfd))
         ignored = set(ignore(str(dirpath), list(names))) if ignore is not None else set()
         # ⚠ THE DESTINATION-SIDE GUARD MUST COVER THE DIRECTORY TOO (§4GK
@@ -812,7 +878,12 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
         # at 45 levels, `tool_copy_file` returned a bare error over the
         # half-copy, and its own overwrite guard then refused the retry.
         try:
-            os.makedirs(dst, exist_ok=dirs_exist_ok)
+            try:
+                os.mkdir(dname, 0o777, dir_fd=dpfd)
+            except FileExistsError:
+                if not dirs_exist_ok:
+                    raise
+            ofd = os.open(dname, _DFLAGS, dir_fd=dpfd)       # §4XC r1: never a link
         except OSError as e:
             # ⚠ THE TOP-LEVEL DIRECTORY IS NOT "AN ENTRY" (§4GK round 6).
             # Round 5 moved this inside a per-entry guard so one unreachable
@@ -829,6 +900,12 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
                            f"copy ({e.__class__.__name__}) — its contents were "
                            "not copied")
             return
+        try:
+            _copy_entries(dirpath, dfd, dst, ofd, names, ignored, depth)
+        finally:
+            _close_quietly(ofd)
+
+    def _copy_entries(dirpath: Path, dfd: int, dst: Path, ofd: int, names, ignored, depth: int) -> None:
         for name in names:
             if name in ignored:
                 continue
@@ -861,11 +938,19 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
                                    "(recreating it would point back at the source)")
                     continue
                 try:
-                    os.symlink(_target, dst / name)
+                    os.symlink(_target, name, dir_fd=ofd)
                 except OSError as e:
                     skipped.append(f"{dirpath / name}: {e.__class__.__name__}")
                 continue
             if _stat.S_ISDIR(st.st_mode):
+                if depth + 1 > _COPY_MAX_DEPTH:
+                    # §4XC r1: fd-relative, the destination no longer ends at
+                    # ENAMETOOLONG (~45 levels of long names), so the descent
+                    # needs its own bound: two descriptors and two frames per
+                    # level ran into EMFILE / RecursionError, aborting the copy
+                    skipped.append(f"{dirpath / name}: subtree could not be copied "
+                                   f"(deeper than {_COPY_MAX_DEPTH} levels)")
+                    continue
                 try:
                     cfd = _open_dir_nofollow(name, dir_fd=dfd)
                 except OSError:
@@ -883,7 +968,7 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
                     # dead code, and the protocol's rule for a proven
                     # equivalent mutant is to delete the code rather than
                     # carry a line the battery can only ever report green on.
-                    _copy_dir(dirpath / name, cfd, dst / name)
+                    _copy_dir(dirpath / name, cfd, dst / name, ofd, name, depth + 1)
                 finally:
                     _close_quietly(cfd)
                 continue
@@ -912,14 +997,21 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
                 # COPY on disk and its own overwrite guard refused the
                 # retry: "destination already exists. Delete or rename it."
                 try:
-                    with open(dst / name, "wb") as out:
+                    # §4XC r1: created relative to the copy's own dir fd, O_NOFOLLOW
+                    _ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                                   | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=ofd)
+                    try:
                         while True:
                             b = os.read(fd, 1 << 20)
                             if not b:
                                 break
-                            out.write(b)
-                    os.chmod(dst / name, _stat.S_IMODE(fst.st_mode))
-                    os.utime(dst / name, (fst.st_atime, fst.st_mtime))
+                            _v = memoryview(b)
+                            while _v:
+                                _v = _v[os.write(_ofd, _v):]
+                        os.fchmod(_ofd, _stat.S_IMODE(fst.st_mode))
+                        os.utime(_ofd, (fst.st_atime, fst.st_mtime))
+                    finally:
+                        os.close(_ofd)
                 except OSError as e:
                     if e.errno in _COPY_FATAL_ERRNOS:
                         raise
@@ -932,7 +1024,7 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
                     # 1 MB file where the source had 3 MB. Remove the stub, so
                     # the report and the destination agree.
                     try:
-                        os.unlink(dst / name)
+                        os.unlink(name, dir_fd=ofd)
                     except OSError:
                         pass
                     skipped.append(f"{dirpath / name}: could not be written to "
@@ -953,14 +1045,28 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
         # destination we cannot stamp is not a reason to fail the copy.
         try:
             _src_stat = os.fstat(dfd)
-            os.chmod(dst, _stat.S_IMODE(_src_stat.st_mode))
-            os.utime(dst, (_src_stat.st_atime, _src_stat.st_mtime))
+            os.fchmod(ofd, _stat.S_IMODE(_src_stat.st_mode))
+            os.utime(ofd, (_src_stat.st_atime, _src_stat.st_mtime))
         except OSError:
             pass
 
-    top = os.open(str(src_real), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    from ..utils.host_paths import pinned_parent
+    if src_root is not None:
+        with pinned_parent(src_root, src_real) as (_spfd, _sname):
+            top = os.open(_sname, _DFLAGS, dir_fd=_spfd)
+    else:
+        top = os.open(str(src_real), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        _copy_dir(src_real, top, dest)
+        if dest_root is not None:
+            with pinned_parent(dest_root, dest, create_dirs=True) as (_dpfd, _dname):
+                _copy_dir(src_real, top, dest, _dpfd, _dname)
+        else:
+            os.makedirs(dest.parent, exist_ok=True)
+            _dpfd = os.open(str(dest.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                _copy_dir(src_real, top, dest, _dpfd, dest.name)
+            finally:
+                _close_quietly(_dpfd)
     finally:
         _close_quietly(top)
     return skipped
@@ -1009,30 +1115,24 @@ def _parent_swapped(sandbox_dir, path: Path):
         roots = _edit_roots(Path(str(sandbox_dir)))
         if any(real == r or r in real.parents for r in roots):
             return None
-    except Exception:  # noqa: BLE001
-        return None
+    except Exception:  # noqa: BLE001 — §4XC: cannot tell = refuse (a link loop raised and passed)
+        pass
     return ("Security Error: the directory of this file now resolves outside the sandbox "
             "(it was swapped for a link) — the write was NOT applied (nothing was changed).")
 
 
 def _fold(name) -> str:
-    """§4PE (F2): the comparison form of a path component. APFS folds case
-    AND Unicode compatibility forms — `projectſ` (LATIN SMALL LETTER LONG S)
-    opens `projects/` — so every name-based guard compares NFKC + casefold,
-    which maps both to `projects`; `str.lower()` maps neither."""
-    import unicodedata
-    return unicodedata.normalize("NFKC", str(name)).casefold()
+    """§4PE (F2): the comparison form of a path component (NFKC + casefold) —
+    `host_paths.fold_name`, the one definition."""
+    from ..utils.host_paths import fold_name
+    return fold_name(name)
 
 
 def _outer_root(sandbox_dir) -> Path:
-    """The OUTER sandbox root: from an active project the scoped dir is
-    `<root>/projects/<id>`."""
-    sd = Path(str(sandbox_dir))
-    # §4PF: a project workspace has the shape <root>/projects/<12-hex id> —
-    # a sandbox whose parent merely happens to be called "projects" is a root
-    if _fold(sd.parent.name) == "projects" and re.fullmatch(r"[0-9a-f]{12}", _fold(sd.name)):
-        return sd.parent.parent
-    return sd
+    """The OUTER sandbox root — `host_paths.outer_root`, the one definition
+    (§4XC r1: the two used to disagree on which dirs are project scopes)."""
+    from ..utils.host_paths import outer_root
+    return outer_root(sandbox_dir)
 
 
 def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool = True) -> Path:
@@ -1114,8 +1214,9 @@ def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool =
     # e.g. one ``execute`` created with an absolute ``/workspace/...`` path
     # (a git clone). ``anchor`` is the directory the cleaned name is joined
     # to AND the containment root for the final safety check.
-    _outer_root = (sandbox_dir.parent.parent
-                   if sandbox_dir.parent.name == "projects" else None)
+    from ..utils.host_paths import is_project_scope as _is_scope
+    _outer_root = (sandbox_dir.parent.parent        # §4XC r1: the one scope definition
+                   if _is_scope(sandbox_dir) else None)
     anchor = sandbox_dir
 
     # 0. Host-absolute sandbox path → sandbox-relative. The LLM sometimes
@@ -1270,6 +1371,18 @@ def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool =
     # 2. Resolve to absolute path inside the anchor root
     target_path = (anchor / clean_name).resolve()
 
+    # 2b. §4XC C1: the scope's own folders must be real directories, and the
+    # target must lie inside the RESOLVED OUTER root. Step 3 alone contained
+    # against the resolved ANCHOR — a scoped dir the container replaced with a
+    # link to `/` made every host path "inside" it (reproduced: a host file
+    # read and another written through `projects/<id>` -> `../../outside`).
+    from ..utils.host_paths import scoped_dir_refusal, within_sandbox
+    _scope_bad = scoped_dir_refusal(sandbox_dir)
+    if _scope_bad:
+        raise ValueError(_scope_bad)
+    if not within_sandbox(target_path, sandbox_dir):
+        raise ValueError(f"Security Error: Path '{filename}' attempts to access outside sandbox.")
+
     # 3. Ensure it's still inside the anchor root (Robust Pathlib Check).
     # ``anchor`` is the scoped sandbox dir normally, or the OUTER sandbox
     # root for explicitly root-anchored paths — both are inside the true
@@ -1406,6 +1519,12 @@ def project_scoped_sandbox(context, stateful: bool = False, explicit_project_id=
     # is the request's own scope now, which another conversation cannot clear)
     if pid and not stateful and base is not None:
         sub = base / "projects" / pid
+        # §4XC C1: a link the container planted at `projects/` or
+        # `projects/<id>` is removed (the link, never its target) before any
+        # consumer resolves the scope — every surface listed above derives its
+        # host paths from this return value.
+        from ..utils.host_paths import repair_scoped_dir
+        repair_scoped_dir(base, pid)
         try:
             if not sub.is_dir() and _project_row_gone(context, pid):
                 # review 11-05 P-m6: a project deleted DURING a turn scoped to it — never recreate its folder (an
@@ -1413,7 +1532,9 @@ def project_scoped_sandbox(context, stateful: bool = False, explicit_project_id=
                 # `_deleted_project_block` (r12 m1: each write's own mkdir brought the folder back)
                 pass
             else:
-                sub.mkdir(parents=True, exist_ok=True)
+                # §4XC r1: made relative to the outer root's fd, never through a link
+                from ..utils.host_paths import makedirs_in_sandbox
+                makedirs_in_sandbox(sub)
         except Exception:
             pass
         return sub, f"{_CONTAINER_WORKDIR}/projects/{pid}"
@@ -1520,7 +1641,8 @@ def _outer_root_files_hint(sandbox_dir: Path, limit: int = 8) -> str:
     root = sd.parent.parent
     names = []
     try:
-        for entry in sorted(os.listdir(root)):
+        from ..utils.host_paths import listdir_in_sandbox   # §4XC r2 D: the root listed through a pinned fd
+        for entry in sorted(listdir_in_sandbox(root)):
             if entry.startswith(".") or entry in (
                     "projects", "__pycache__", "node_modules", "venv", "env"):
                 continue
@@ -1673,7 +1795,16 @@ def _suffix_match(norm: str, sandbox_dir) -> Optional[str]:
     if len(parts) < 2:
         return None
     try:
+        from ..utils.host_paths import sandbox_boundary, scoped_dir_refusal
+        if scoped_dir_refusal(sandbox_dir):
+            return None              # §4XC: never hint from a planted project link
         root = Path(sandbox_dir).resolve()
+        # §4XC r1 (M11): the boundary from the UNRESOLVED dir. It was
+        # `outer_root(root)` — of the RESOLVED scope, so a scope swapped for a
+        # link after the check above made both tests agree on the host folder
+        # (the second one was an equivalent mutant). From the dir as given,
+        # the outer root stays the sandbox's.
+        boundary = sandbox_boundary(sandbox_dir)
     except Exception:  # noqa: BLE001 — best-effort hint
         return None
     for k in range(max(1, len(parts) - _MAX_TAIL_PARTS), len(parts)):
@@ -1683,7 +1814,7 @@ def _suffix_match(norm: str, sandbox_dir) -> Optional[str]:
         try:
             # r2: per tail — a symlink loop on a long tail must not hide a short one
             target = (root / cand).resolve()
-            if target.is_relative_to(root) and target.exists():
+            if target.is_relative_to(root) and target.is_relative_to(boundary) and target.exists():
                 return cand
         except Exception:  # noqa: BLE001 — best-effort hint
             continue
@@ -1709,7 +1840,8 @@ def _basename_match(base: str, sandbox_dir) -> Optional[str]:
     try:
         import os
         seen = 0
-        for root, dirs, files in os.walk(sandbox_dir):
+        from ..utils.host_paths import walk_in_sandbox as _wis   # §4XC r2 D: listed pinned (no host names)
+        for root, dirs, files in _wis(sandbox_dir):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".")
                              and d not in ("__pycache__", "node_modules", "venv", "env"))
             for f in files:
@@ -1746,7 +1878,8 @@ def _missing_file_message(filename, sandbox_dir) -> str:
     existing = []
     try:
         import os
-        for root, dirs, files in os.walk(sandbox_dir):
+        from ..utils.host_paths import walk_in_sandbox as _wis   # §4XC r2 D: listed pinned (no host names)
+        for root, dirs, files in _wis(sandbox_dir):
             dirs[:] = [d for d in dirs if not d.startswith(".")
                        and d not in ("__pycache__", "node_modules", "venv", "env")]
             for f in sorted(files):
@@ -1932,6 +2065,7 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
 
     try:
         path = _get_safe_path(sandbox_dir, filename)
+        _root = _pin_root(sandbox_dir)          # §4XC r1: every open below walks from here
         _fb_note = ""
         if not path.exists():
             # Project-scoped miss, but the file exists at the sandbox ROOT
@@ -1965,7 +2099,7 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
         # from `rg --line-number` output and the replace-failure snippet.
         if start_line is not None or end_line is not None:
             _rng = await asyncio.to_thread(
-                _read_line_range, path, filename, start_line, end_line)
+                _read_line_range, path, filename, start_line, end_line, root=_root)
             # §4KB: a ranged read grounds an edit. Success is detected by
             # this module's OWN error protocol — every failure return in
             # file_system.py begins with "Error:", the same convention
@@ -1976,7 +2110,7 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
                 _rng = _fb_note + _rng
             return _rng
 
-        file_size = path.stat().st_size
+        file_size = _lstat_pinned(_root, path).st_size   # §4XC r1: never through a link
 
         # Generated/data-shaped file sampling (2026-07-18): embedded data
         # tables (dat_tilesPC.c-style hex arrays, giant JSON blobs, minified
@@ -1993,7 +2127,7 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
         if file_size > 96 * 1024 and not (
                 read_budget is not None and read_budget.remaining <= 0):
             try:
-                _s_head = await asyncio.to_thread(_read_head, path, 8192)
+                _s_head = await asyncio.to_thread(_read_head, path, 8192, root=_root)
             except OSError as oe:
                 return f"Error: failed to read '{filename}': {oe}"
             if not _looks_like_binary(_s_head):
@@ -2079,7 +2213,7 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
         # `read_text` aborts the whole read on a single non-UTF-8 byte. The
         # sniff lets us pick the right branch.
         try:
-            head = await asyncio.to_thread(_read_head, path, 8192)
+            head = await asyncio.to_thread(_read_head, path, 8192, root=_root)
         except OSError as oe:
             return f"Error: failed to read '{filename}': {oe}"
         if _looks_like_binary(head):
@@ -2089,7 +2223,13 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
             # `errors='replace'` keeps content readable when a TEXT file has
             # the occasional non-UTF-8 byte (mixed encodings, Windows source,
             # log-with-binary-noise) instead of aborting the entire read.
-            content = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
+            # §4XC r1: through the pinned walk, capped at the size the checks
+            # above allowed (+1 so growth after the stat is visible, not read).
+            from ..utils.host_paths import read_capped as _rc
+            _raw = await asyncio.to_thread(_rc, path, max_bytes + 1, root=_root)
+            if len(_raw) > max_bytes:
+                return f"Error: File '{filename}' grew past the read limit while it was being read; read it again or use a ranged read."
+            content = _raw.decode("utf-8", "replace")
         except (UnicodeDecodeError, LookupError):
             return f"Error: '{filename}' appears to be a binary file. You cannot read it as text. If it is an image, use the 'vision_analysis' tool."
         except OSError as oe:
@@ -2123,8 +2263,9 @@ def _nonregular_refusal(path: Path, filename: str) -> Optional[str]:
     `TimeoutError` is an `OSError`, so nothing can rescue it afterwards.
     """
     try:
-        st = os.stat(path)
-    except OSError:
+        from ..utils.host_paths import stat_agent_path   # §4XC E: pinned lstat (a link is not regular)
+        st = stat_agent_path(path)
+    except (OSError, ValueError):
         return None                     # missing: the caller's own problem
     if stat_mod.S_ISREG(st.st_mode):
         return None
@@ -2513,11 +2654,13 @@ def _edit_envelope_refusal(filename: str, which: str, text: str):
 
 
 def _edit_roots(sandbox_dir: Path) -> list:
-    sd = Path(sandbox_dir)
-    roots = [sd.resolve()]
-    if _fold(sd.parent.name) == "projects":
-        roots.append(sd.parent.parent.resolve())
-    return roots
+    """The containment roots for an edit: the RESOLVED OUTER sandbox root
+    only (§4XC C1). The scoped project dir used to be listed first, resolved —
+    once the container swapped `projects/<id>` for a link to `/`, every path
+    on the host was "inside" it. The scoped dir lies inside the outer root, so
+    nothing legitimate is lost."""
+    from ..utils.host_paths import sandbox_boundary
+    return [sandbox_boundary(sandbox_dir)]
 
 
 class _InodeDenied(Exception):
@@ -2571,6 +2714,23 @@ def _inode_write_refusal(fd: int, filename: str, sandbox_dir, project_store):
     canon = _canonical_fd_path(fd)
     if not canon:
         return None
+    # §4XC r1: the OPENED inode must lie inside the sandbox. The open was by
+    # (resolved) path, so a parent swapped for a link between the check and
+    # the open handed this edit a HOST file; the kernel's path for the fd is
+    # the one answer a swap cannot fake. Compared folded (APFS).
+    try:
+        from ..utils.host_paths import fold_name, sandbox_boundary
+        _b = fold_name(str(sandbox_boundary(sandbox_dir)))
+        _c = fold_name(canon)
+        if not (_c == _b or _c.startswith(_b.rstrip("/") + "/")):
+            return ToolOutcome.rejected(
+                f"REJECTED: '{filename}' is not inside the sandbox any more (a directory on its "
+                f"path was swapped for a link) — nothing was changed.",
+                reason_code="outside_sandbox")
+    except Exception:  # noqa: BLE001 — cannot tell = refuse
+        return ToolOutcome.rejected(
+            f"REJECTED: where '{filename}' really is could not be confirmed — nothing was changed.",
+            reason_code="outside_sandbox")
     parts = Path(canon).parts
     # Components under the sandbox roots only: a `.git` ABOVE the root is
     # the host's business, not a write into repository internals (r4).
@@ -2709,6 +2869,56 @@ def _retry_transient(fn, *args, **kwargs):
                 raise
         time.sleep(_pause)
     return fn(*args, **kwargs)
+
+
+def _unlink_at(dfd: int, name) -> None:
+    """Best-effort ``unlink(name)`` relative to a pinned dir fd (§4XC r1)."""
+    try:
+        os.unlink(str(name), dir_fd=dfd)
+    except OSError:
+        pass
+
+
+def _read_staged_at(dfd: int, name) -> str:
+    """Read a staging file this module created relative to ``dfd``."""
+    fd = os.open(str(name), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="surrogateescape") as fh:
+        return fh.read()
+
+
+def _commit_replace_at(dfd: int, tmp: str, dst: str) -> None:
+    """`_commit_replace` relative to a pinned dir fd (§4XC r1): EAGAIN/EBUSY
+    retried; a rename the mount reported failed but performed (the tmp's
+    inode now stands at ``dst``) is DONE."""
+    st0 = _retry_transient(os.stat, tmp, dir_fd=dfd, follow_symlinks=False)
+    tmp_id = (st0.st_dev, st0.st_ino)
+
+    def _landed() -> bool:
+        try:
+            os.stat(tmp, dir_fd=dfd, follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        try:
+            st = os.stat(dst, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) == tmp_id
+
+    def _once():
+        try:
+            os.replace(tmp, dst, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except OSError as e:
+            if e.errno in _TRANSIENT_IO_ERRNOS | {_errno.ENOENT} and _landed():
+                return
+            raise
+    try:
+        _retry_transient(_once)
+    except OSError as e:
+        e._ghost_retried = True
+        raise
 
 
 def _commit_replace(tmp, dst) -> None:
@@ -3296,7 +3506,7 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                     level="WARNING",
                     icon=Icons.WARN,
                 )
-                _syn = await _syntax_feedback(path, filename)
+                _syn = await _syntax_feedback(path, filename, root=_pin_root(sandbox_dir))
                 telem["op"] = "replace_promoted_to_write"
                 telem["strategies"] = ["write_promote"]
                 _text = (
@@ -3385,8 +3595,9 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
             return f"Error: '{filename}' not found."
 
         try:
-            file_size = path.stat().st_size
-        except OSError as se:
+            from ..utils.host_paths import lstat_in_sandbox as _lis   # §4XC E: never a host file's size
+            file_size = _lis(sandbox_dir, path).st_size
+        except (OSError, ValueError) as se:
             return f"Error: failed to stat '{filename}': {se}"
         # ⚠ H2 (round 3): the SIZE and BINARY refusals run BEFORE the gate.
         # Hoisting the gate above them turned two actionable errors into
@@ -3402,8 +3613,9 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
         # like `open()` does — so the H2 fix re-introduced the very wedge H1
         # had just closed, one call earlier. One check, before any open.
         try:
-            _st = os.stat(path)
-        except OSError as _e:
+            from ..utils.host_paths import lstat_in_sandbox as _lis   # §4XC E: a link is not followed (not regular)
+            _st = _lis(sandbox_dir, path)
+        except (OSError, ValueError) as _e:
             return f"Error: failed to stat '{filename}': {_e}"
         if not stat_mod.S_ISREG(_st.st_mode):
             return (f"Error: '{filename}' is not a regular file "
@@ -3477,8 +3689,15 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
         # no choice but to read the whole file.
         old_text_has_newline = "\n" in str(old_text)
         if file_size > STREAMING_THRESHOLD and not has_aider_blocks and not old_text_has_newline:
+            # §4XC r1: the staging file is created, read back, chmod'ed and
+            # committed RELATIVE TO THE PINNED PARENT fd (it was a
+            # NamedTemporaryFile in `path.parent` + `os.replace` by path, so a
+            # parent swapped for a link moved the staged edit onto the host)
+            from ..utils.host_paths import pinned_parent as _pp
+            _pin = _pp(_pin_root(sandbox_dir), _real)
+            _pdfd, _leaf = _pin.__enter__()
             try:
-                import tempfile
+                import secrets as _secrets
                 def _streaming_replace():
                     # Stage the result in a sibling tmp file WITHOUT
                     # committing — the guard chain below decides whether it
@@ -3521,11 +3740,12 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                             raise
                         with open(_sfd, 'r', encoding='utf-8', errors='surrogateescape',
                                   newline='') as f_in:                      # endings KEPT (review B)
-                            with tempfile.NamedTemporaryFile(mode='w', dir=path.parent,
-                                                            suffix='.tmp', delete=False,
-                                                            encoding='utf-8', errors='surrogateescape',
-                                                            newline='') as f_out:
-                                tmp_path = Path(f_out.name)
+                            _tname = f".{_leaf}.{os.getpid()}.{_secrets.token_hex(6)}.tmp"
+                            _tfd = os.open(_tname, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                           | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=_pdfd)
+                            tmp_path = _tname
+                            with os.fdopen(_tfd, 'w', encoding='utf-8', errors='surrogateescape',
+                                           newline='') as f_out:
                                 for line in f_in:
                                     if old_text in line:
                                         _nt = new_text
@@ -3538,15 +3758,12 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                                         replaced += 1
                                     f_out.write(line)
                         if replaced == 0:
-                            tmp_path.unlink(missing_ok=True)
+                            _unlink_at(_pdfd, tmp_path)
                             tmp_path = None
                         return replaced, tmp_path, changed_old, changed_new
                     except BaseException:
                         if tmp_path is not None:
-                            try:
-                                tmp_path.unlink(missing_ok=True)
-                            except Exception:
-                                pass
+                            _unlink_at(_pdfd, tmp_path)
                         raise
                 replaced, _tmp, _chg_old, _chg_new = await asyncio.to_thread(
                     _retry_transient, _streaming_replace)                          # §4SD
@@ -3583,8 +3800,7 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                             # replace cap, same as the non-streaming path).
                             _prev_c = await asyncio.to_thread(
                                 _read_text_guarded, _real, _st)
-                            _new_c = await asyncio.to_thread(
-                                _tmp.read_text, encoding="utf-8", errors="surrogateescape")
+                            _new_c = await asyncio.to_thread(_read_staged_at, _pdfd, _tmp)
                             regression = _syntax_regression(_prev_c, _new_c, filename)
                             if not regression:
                                 regression = await _syntax_regression_js_html(
@@ -3604,17 +3820,15 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                         # keep the original's mode: a tmp file is 0600 and
                         # `os.replace` carried that onto a 0644 script (r4)
                         try:
-                            os.chmod(_tmp, stat_mod.S_IMODE(_st.st_mode) & 0o777)
-                        except OSError:
+                            os.chmod(_tmp, stat_mod.S_IMODE(_st.st_mode) & 0o777, dir_fd=_pdfd,
+                                     follow_symlinks=False)
+                        except (OSError, NotImplementedError):
                             pass
-                        await asyncio.to_thread(_commit_replace, _tmp, path)   # §4SD
+                        await asyncio.to_thread(_commit_replace_at, _pdfd, _tmp, _leaf)   # §4SD
                         _committed = True
                     finally:
                         if not _committed:
-                            try:
-                                _tmp.unlink(missing_ok=True)
-                            except Exception:
-                                pass
+                            _unlink_at(_pdfd, _tmp)
                     # §4KB fix (fresh-eye review): this path applied a real
                     # edit and recorded `applied: false` with no strategy,
                     # so every >1 MB edit landed in the ledger's REJECTED
@@ -3640,6 +3854,8 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                     reason_code="file_changed_underneath")
             except Exception as e:
                 return f"Error: Streaming replace failed: {e}"
+            finally:
+                _pin.__exit__(None, None, None)
 
         try:
             # errors="surrogateescape" (not "replace"): a mostly-text file with
@@ -4768,7 +4984,7 @@ def html_page_notes(text: str) -> str:
 
 
 async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = False,
-                           last_rows: Optional[int] = None) -> str:
+                           last_rows: Optional[int] = None, root: Optional[Path] = None) -> str:
     """Best-effort post-write syntax check. Returns "" when clean or unknown.
     ``in_progress``: the file is a PART (more_parts) — not parseable yet by
     design, so the finding is logged as a deferred check, not an error.
@@ -4786,7 +5002,33 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
     """
     ext = str(filename).split(".")[-1].lower()
     err = ""
+    _tmp_dirs: list = []
     try:
+        # §4XC r1: the file is read ONCE — through the pinned walk from
+        # ``root`` when the caller has one, else opened and checked to be at
+        # the path that was checked (`read_capped_verified`) — and every
+        # check below works on that text. It used to be read by path up to
+        # four times and handed to `bash -n` / `node --check` BY PATH, so a
+        # parent swapped for a link fed a host file to the checkers (whose
+        # messages quote source lines). The external checkers now run on a
+        # private copy outside the sandbox.
+        if ext not in ("py", "sh", "bash", "json", "js", "mjs", "cjs", "csv", "tsv", "html", "htm"):
+            return ""
+        from ..utils.host_paths import read_capped as _rc, read_agent_path as _rcv   # §4XC r2 D: scope walk
+        _cap = APPEND_MAX_FILE_BYTES
+        _raw = await asyncio.to_thread(_rc, path, _cap, root=root) if root is not None \
+            else await asyncio.to_thread(_rcv, path, _cap)
+        _text = _raw.decode("utf-8", "replace")
+
+        def _private_copy() -> str:
+            import tempfile as _tf
+            _d = _tf.mkdtemp(prefix="ghost-syntax-")
+            _tmp_dirs.append(_d)
+            _p = os.path.join(_d, Path(str(path)).name or "file")
+            with open(_p, "wb") as _fh:
+                _fh.write(_raw)
+            return _p
+
         # Explicit UTF-8 on every read here: without it read_text() uses the
         # process locale (LANG unset under launchd on this box), and a non-
         # ASCII char in the file raised UnicodeDecodeError — swallowed by the
@@ -4794,8 +5036,7 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
         # Mirrors the same fix already applied to tool_write_file's write.
         if ext == "py":
             import ast
-            _pytext = await asyncio.to_thread(
-                path.read_text, encoding="utf-8", errors="replace")
+            _pytext = _text
             try:
                 ast.parse(_pytext)
             except SyntaxError as se:
@@ -4824,12 +5065,12 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
             # r3 (reader): the host's bash is 3.2 — a script using bash-4
             # constructs the sandbox accepts (`|&`, `;;&`, `${v,,}`) must not
             # be told it is broken
-            _sh_text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
+            _sh_text = _text
             if _bash and re.search(r"\|&|;;&|\$\{\w+(?:,,|\^\^)", _sh_text):
                 _bash = None
             if _bash:
                 proc = await asyncio.create_subprocess_exec(
-                    _bash, "-n", str(path),
+                    _bash, "-n", _private_copy(),
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -4845,8 +5086,7 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
                     err = "\n".join(ln[:200] for ln in lines if ln.strip())[:800]
         elif ext == "json":
             try:
-                json.loads((await asyncio.to_thread(
-                    path.read_text, encoding="utf-8", errors="replace")).lstrip("\ufeff"))   # §4SH r10: as the end check
+                json.loads(_text.lstrip("\ufeff"))   # §4SH r10: as the end check
             except json.JSONDecodeError as je:
                 err = f"{je.msg} (line {je.lineno}, col {je.colno})"
         elif ext in ("js", "mjs", "cjs"):
@@ -4854,7 +5094,7 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
             if not node:
                 return ""
             proc = await asyncio.create_subprocess_exec(
-                node, "--check", str(path),
+                node, "--check", _private_copy(),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -4874,14 +5114,13 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
         elif ext in ("csv", "tsv"):
             # probe-big2 (2026-10-12): a 250-row CSV "looked" fine to the model while
             # 82 rows had an unquoted comma inside a field — nothing checked the shape
-            err = await asyncio.to_thread(_csv_shape_error, path, ext, last_rows)
+            err = await asyncio.to_thread(_csv_shape_error, path, ext, last_rows, text=_text)
         elif ext in ("html", "htm"):
             # A single-file deliverable hides its JS in inline <script> blocks;
             # check each so a typo there (e.g. `content='…'` written `content=`)
             # is named with its HTML line instead of surfacing as a silent
             # blank page the model can only find by re-reading the whole file.
-            html = await asyncio.to_thread(
-                path.read_text, encoding="utf-8", errors="replace")
+            html = _text
             for start_line, src in _inline_js_blocks(html):
                 diag = await _node_check_source(src)
                 if diag:
@@ -4889,6 +5128,11 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
                     break
     except Exception:
         return ""
+    finally:
+        import shutil as _sh
+        for _d in _tmp_dirs:
+            # map the private copy's path back before it is gone
+            _sh.rmtree(_d, ignore_errors=True)
     if not err:
         return ""
     # §4RD: node/bash name the file by the HOST path they were given; the model
@@ -4899,7 +5143,9 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
         _resolved = str(path.resolve()) if path.is_absolute() else ""
     except (OSError, RuntimeError):      # a symlink loop (r2)
         _resolved = ""
-    for _host in sorted({str(path), _resolved} - {""}, key=len, reverse=True):
+    _copies = {os.path.join(_d, Path(str(path)).name or "file") for _d in _tmp_dirs}
+    _copies |= {os.path.realpath(_c) for _c in _copies}
+    for _host in sorted(({str(path), _resolved} | _copies) - {""}, key=len, reverse=True):
         err = err.replace(_host, str(filename))
     _first = err.splitlines()[0] if err.splitlines() else err
     if in_progress:
@@ -4936,7 +5182,7 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
 # Known parse-error traps → the exact fix. Matched as substrings of the
 # lower-cased checker message. Kept tiny and high-precision (same philosophy
 # as tool_failure._FALLBACK_HINTS): a recipe on the wrong error is noise.
-def _csv_shape_error(path: Path, ext: str, last_rows: Optional[int] = None) -> str:
+def _csv_shape_error(path: Path, ext: str, last_rows: Optional[int] = None, *, text: str) -> str:
     """"" when the rows have the header's field count; else which rows do not.
     Line numbers are PHYSICAL (a quoted field may span lines — review 14), so a
     ranged read / edit lands on the row. ``last_rows``: judge only the last N
@@ -4946,7 +5192,8 @@ def _csv_shape_error(path: Path, ext: str, last_rows: Optional[int] = None) -> s
     import csv
     delim = "\t" if ext == "tsv" else ","
     rows = []                                  # (physical start line, field count)
-    with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+    import io as _io
+    with _io.StringIO(text, newline="") as f:      # §4XC r1: the text read once, pinned
         reader = csv.reader(f, delimiter=delim)
         prev_end = 0
         for r in reader:
@@ -5226,7 +5473,7 @@ def _current_snippet(prev_content: str, new_content: str, context: int = 2, span
 async def _write_replace_guarded(path: Path, prev_content: str, new_content: str,
                                  filename: str, success_msg: str, *,
                                  marker_guard: bool = True,
-                                 writer=None) -> str:
+                                 writer) -> str:
     """Apply a replace result with a syntax-regression rollback guard.
 
     If ``new_content`` would introduce a NEW syntax error (see
@@ -5322,7 +5569,9 @@ async def _write_replace_guarded(path: Path, prev_content: str, new_content: str
     # re-checks the target's identity against the read before truncating,
     # so a symlink swapped in after the safe-path check never receives the
     # bytes. `replace` keeps the plain path write (its own review item).
-    if writer is not None:
+    # §4XC r1: ``writer`` is required — the by-path `path.write_bytes` that
+    # stood in its absence (no caller used it) followed a swapped parent
+    if True:
         try:
             await writer(_payload_bytes)
         except _FileChangedUnderneath:
@@ -5337,8 +5586,6 @@ async def _write_replace_guarded(path: Path, prev_content: str, new_content: str
                 f"elsewhere), so the edit was NOT applied — nothing was "
                 f"written. Re-read the file and retry.",
                 reason_code="file_changed_underneath")
-    else:
-        await asyncio.to_thread(path.write_bytes, _payload_bytes)
     # Whole-file defs diff: symbols defined in the previous content but not
     # in the new content were removed by this edit; surviving references to
     # them get named in the result (see _orphaned_symbol_warning).
@@ -5414,6 +5661,9 @@ def _stray_root_prefix_note(sandbox_dir, path) -> str:
     if not project_download_prefix(sandbox_dir):
         return ""
     try:
+        from ..utils.host_paths import scoped_dir_refusal, within_sandbox
+        if scoped_dir_refusal(sandbox_dir) or not within_sandbox(path, sandbox_dir):
+            return ""                        # §4XC: a note never reads through a planted link
         ws = Path(str(sandbox_dir)).resolve()
         parts = Path(path).resolve().relative_to(ws).parts
         if len(parts) < 2 or Path(path).exists():
@@ -5424,9 +5674,10 @@ def _stray_root_prefix_note(sandbox_dir, path) -> str:
         root_dir = ws.parent.parent / head
         if not root_dir.is_dir() or root_dir.is_symlink():
             return ""
-        _ws_st = ws.stat()
+        from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
+        _ws_st = _sap(ws)
         _born = getattr(_ws_st, "st_birthtime", None) or _ws_st.st_ctime
-        if root_dir.stat().st_mtime > _born:
+        if _sap(root_dir).st_mtime > _born:
             return ""                        # the root folder is not from before the project
     except (OSError, ValueError):
         return ""
@@ -5502,8 +5753,10 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
         from .turn_scratch import is_scratch_test_name, note_created
         if is_scratch_test_name(path.name):
             note_created(path, "test")
-        # SELF-HEALING: Auto-create parent directories
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # SELF-HEALING: missing parent directories are created — by the pinned
+        # write below, component by component, never through a link (§4XC r1:
+        # `path.parent.mkdir(parents=True)` followed a swapped parent).
+        _root = _pin_root(sandbox_dir)
         # Always UTF-8: without an explicit encoding, write_text uses the
         # process locale (comma-decimal Greek Macs, LANG unset), which
         # mojibakes non-ASCII content. Encode BEFORE touching the target:
@@ -5522,37 +5775,18 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
                     f"characters and retry.")
 
         def _atomic_write():
-            _swap0 = _parent_swapped(sandbox_dir, path)      # §4PF r4 (F15): judged IN the thread, before mkstemp
+            _swap0 = _parent_swapped(sandbox_dir, path)      # §4PF r4 (F15): the readable refusal, judged first
             if _swap0:
                 return _swap0
-            # tmp-then-rename so a failure mid-write never leaves the target
-            # truncated or half-written.
-            import tempfile
-            fd, _tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(_payload)
-                # mkstemp creates 0600; keep the target's existing mode (or
-                # a normal 0644) so container-side readers aren't locked out.
-                try:
-                    _mode = path.stat().st_mode & 0o7777
-                except OSError:
-                    _mode = 0o644
-                os.chmod(_tmp, _mode)
-                _swap1 = _parent_swapped(sandbox_dir, path)   # …and again right before the replace
-                if _swap1:
-                    os.unlink(_tmp)
-                    return _swap1
-                _commit_replace(_tmp, path)                     # §4SD
-            except BaseException:
-                try:
-                    os.unlink(_tmp)
-                except OSError:
-                    pass
-                raise
+            # §4XC r1: tmp-then-rename relative to the PINNED parent fd — the
+            # old mkstemp/chmod/replace by path followed a parent swapped
+            # between the two `_parent_swapped` checks (reproduced: a host
+            # file replaced). A failure mid-write never leaves the target
+            # truncated or half-written; an existing file keeps its mode.
+            return _pinned_write(_root, path, _payload)
         try:
-            _prev_bytes = path.stat().st_size if path.exists() else -1
-        except OSError:
+            _prev_bytes = _lstat_pinned(_root, path).st_size
+        except (OSError, ValueError):
             _prev_bytes = -1
         _swapped = await asyncio.to_thread(_retry_transient, _atomic_write)      # §4SD; §4PF r4 (F15): a refusal string when the dir was swapped
         if _swapped:
@@ -5572,7 +5806,7 @@ async def tool_write_file(filename: str, content: Any, sandbox_dir: Path, more_p
         except Exception:
             rel_str = str(filename)
         summary = _fixture_summary(content, ext)
-        syntax_note = await _syntax_feedback(path, filename, in_progress=bool(more_parts))
+        syntax_note = await _syntax_feedback(path, filename, in_progress=bool(more_parts), root=_root)
         rewrite_note = note_full_rewrite(request_id_context.get() or "", rel_str, _prev_bytes) if _prev_bytes >= 0 else ""
         _text = (
             f"SUCCESS: Wrote {len(content)} chars to '{filename}'. "
@@ -5670,7 +5904,8 @@ _COVERAGE_MAX_BYTES = 8 * 1024 * 1024
 
 def _file_stamp(path: Path):
     try:
-        st = path.stat()
+        from ..utils.host_paths import stat_agent_path   # §4XC E: pinned lstat
+        st = stat_agent_path(path)
         return (int(st.st_mtime_ns), int(st.st_size))
     except OSError:
         return None
@@ -5685,10 +5920,15 @@ def _line_ranges_coverage(path: Path, ranges) -> float:
     spans = sorted((int(s), int(e)) for s, e in ranges)     # by start: the first still open starts earliest
     seen, total, seen_lines, lines = 0, 0, 0, 0
     try:
-        if path.stat().st_size > _COVERAGE_MAX_BYTES:
+        # §4XC r1: one capped read whose fd is checked to be AT the path (no
+        # root here): a parent swapped for a link is refused, not followed
+        import io as _io
+        from ..utils.host_paths import read_agent_path   # §4XC r2 D: the pinned walk from its scope
+        _raw = read_agent_path(path, _COVERAGE_MAX_BYTES + 1)
+        if len(_raw) > _COVERAGE_MAX_BYTES:
             return 0.0
         i = 0
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with _io.TextIOWrapper(_io.BytesIO(_raw), encoding="utf-8", errors="replace") as fh:
             for lineno, line in enumerate(fh, start=1):
                 total += len(line)
                 lines += 1
@@ -5814,7 +6054,8 @@ def files_left_in_progress(req_id) -> list:
     out = []
     for k in list(_IN_PROGRESS):
         if k and k[0] == rid:
-            if not os.path.exists(str(k[1])):
+            from ..utils.host_paths import is_regular_agent_path as _isreg   # §4XC E: pinned
+            if not _isreg(str(k[1])):
                 _IN_PROGRESS.pop(k, None)       # r2 m6: gone (a case-variant delete, an `rm` in execute) — not "unfinished"
                 continue
             out.append(str(k[1]))
@@ -6074,15 +6315,19 @@ def _first_line(note: str) -> str:
     return next((ln.strip() for ln in str(note or "").splitlines() if ln.strip()), "")[:240]
 
 
-async def finish_parts_file(path: Path, filename: str):
+async def finish_parts_file(path: Path, filename: str, sandbox_dir=None):
     """§4SH: `write` + append=true + empty content on a file open for parts:
     nothing is added, the file is closed and checked whole."""
     _mark_in_progress(path, False)
     try:
-        text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
-    except OSError as e:
+        # §4XC E: the pinned walk from the turn's sandbox (``sandbox_dir``; the registered roots besides)
+        from ..utils.host_paths import read_agent_path
+        text = (await asyncio.to_thread(read_agent_path, path, APPEND_MAX_FILE_BYTES,
+                                        sandbox_dir=sandbox_dir)).decode("utf-8", "replace")
+    except (OSError, ValueError) as e:
         return f"Error: {e}"
-    syn = await _syntax_feedback(path, filename)
+    syn = await _syntax_feedback(path, filename,
+                                 root=_pin_root(sandbox_dir) if sandbox_dir is not None else None)
     is_html = str(filename).lower().endswith((".html", ".htm"))
     page = await asyncio.to_thread(html_page_notes, text) if is_html else ""
     end = ""
@@ -6111,8 +6356,11 @@ async def settle_open_parts(req_id) -> list:
         path, name = Path(p), Path(p).name
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         try:
-            text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
-        except OSError:
+            # §4XC r1: an fd checked to be AT the path (no root here)
+            from ..utils.host_paths import read_agent_path   # §4XC r2 D: the pinned walk from the path's scope
+            text = (await asyncio.to_thread(read_agent_path, path, APPEND_MAX_FILE_BYTES)).decode(
+                "utf-8", "replace")
+        except (OSError, ValueError):
             continue
         finding = _first_line(await _syntax_feedback(path, name))
         if ext in ("html", "htm"):
@@ -6228,8 +6476,9 @@ def keep_before_replace(path: Path, filename: str, sandbox_dir, *, delete: bool 
         if not isinstance(path, Path) or not os.path.lexists(path):
             return ""
         import itertools
-        files = (itertools.islice(path.rglob("*"), _DELETE_WALK_MAX) if path.is_dir() and not path.is_symlink()
-                 else [path])
+        from ..utils.host_paths import rglob_in_sandbox   # §4XC r2 D: listed pinned from the sandbox root
+        files = (itertools.islice(rglob_in_sandbox(sandbox_dir, path, "*"), _DELETE_WALK_MAX)
+                 if path.is_dir() and not path.is_symlink() else [path])
         unseen = (any(_delete_loses(p) for p in files if p.is_file() and not p.is_symlink())
                   if delete else bool(unread_rewrite_refusal(path, filename)))
         from .file_versions import keep_previous, versions_note
@@ -6261,7 +6510,8 @@ def _delete_loses(path: Path) -> bool:
     `execute`, `sed -i`, does: accepted, as `rm` in `execute` is)."""
     if path.name in _SYSTEM_SCRATCH:
         return False
-    st = path.stat()
+    from ..utils.host_paths import stat_agent_path   # §4XC E: pinned lstat
+    st = stat_agent_path(path)
     if st.st_size == 0 or not unread_rewrite_refusal(path, path.name):
         return False
     if _progress_key(path) in _MUTATED:
@@ -6282,12 +6532,17 @@ def _written_this_request(path: Path) -> bool:
     return _progress_key(path) in _WRITTEN
 
 
-def _cut_saved_note(raw_len: int, path: Path, shown_path: str = "") -> str:
+def _cut_saved_note(raw_len: int, path: Path, shown_path: str = "", *, sandbox_dir=None) -> str:
     """The note on a part SAVED from a write the output cap cut (§4NU r4)."""
     try:
         # r5: the END of the file (a story paragraph is one long line — the
-        # first 200 chars of the last lines sent the model back mid-paragraph)
-        shown = path.read_text(encoding="utf-8", errors="replace").rstrip("\n")[-400:]
+        # first 200 chars of the last lines sent the model back mid-paragraph).
+        # §4XC r1: the tail through the pinned walk (or, with no sandbox given,
+        # an fd checked to be at the path) — never `read_text()` by path.
+        from ..utils.host_paths import read_capped, read_agent_path
+        _tail = (read_capped(path, 64 * 1024, tail=True, root=_pin_root(sandbox_dir))
+                 if sandbox_dir is not None else read_agent_path(path, 64 * 1024, tail=True))
+        shown = _tail.decode("utf-8", "replace").rstrip("\n")[-400:]
     except Exception:  # noqa: BLE001
         shown = ""
     return (f"\n⚠ Your write was CUT OFF by the output limit after {raw_len:,} characters — the text up to its "
@@ -6359,7 +6614,8 @@ async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_
                     f"cannot be encoded as UTF-8 (lone surrogate "
                     f"{_c[ue.start:ue.end]!r} at offset {ue.start}). "
                     f"'{filename}' was NOT modified.")
-        if path.stat().st_size + len(_part) > APPEND_MAX_FILE_BYTES:
+        _root = _pin_root(sandbox_dir)          # §4XC r1: the read and the rewrite walk from here
+        if _lstat_pinned(_root, path).st_size + len(_part) > APPEND_MAX_FILE_BYTES:
             return ToolOutcome.rejected(
                 f"SYSTEM INSTRUCTION: '{filename}' would exceed {APPEND_MAX_FILE_BYTES // (1024 * 1024)} MB — "
                 f"too big to grow by appends; build it with a script (execute). Unchanged.",
@@ -6370,8 +6626,22 @@ async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_
             _swap0 = _parent_swapped(sandbox_dir, path)      # §4PF r4 (F15): judged IN the thread, before mkstemp
             if _swap0:
                 return _swap0
-            import tempfile
-            _old = path.read_bytes()
+            from ..utils.host_paths import read_capped as _rc
+            try:
+                # §4XC r1: pinned, regular files only (a FIFO swapped in after
+                # the checks wedged a worker thread), capped at the limit
+                _old = _rc(path, APPEND_MAX_FILE_BYTES + 1, root=_root)
+            except (NotADirectoryError, ValueError):
+                return _SWAPPED_PARENT_MSG
+            except OSError as _oe:
+                import errno as _errno
+                if _oe.errno in (_errno.ELOOP, _errno.ENOTDIR, _errno.EINVAL):
+                    return (f"Error: '{filename}' is no longer a regular file inside the sandbox "
+                            f"(it was swapped for a link, FIFO or device) — nothing was appended.")
+                raise
+            if len(_old) + len(_part) > APPEND_MAX_FILE_BYTES:
+                return (f"Error: '{filename}' grew past the append limit while it was being "
+                        f"appended to — nothing was appended.")
             _new = _part
             if len(_c.strip()) >= APPEND_DUP_MIN_CHARS and _old.rstrip().endswith(_new.rstrip()):
                 _state["dup"] = True
@@ -6383,27 +6653,9 @@ async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_
             if _old and not _old.endswith(b"\n") and not _new.startswith((b"\n", b"\r\n")):
                 _new = (b"\r\n" if b"\r\n" in _old[-4096:] else b"\n") + _new
                 _state["nl"] = True
-            fd, _tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(_old)
-                    f.write(_new)
-                try:
-                    _mode = path.stat().st_mode & 0o7777
-                except OSError:
-                    _mode = 0o644
-                os.chmod(_tmp, _mode)
-                _swap1 = _parent_swapped(sandbox_dir, path)   # …and again right before the replace
-                if _swap1:
-                    os.unlink(_tmp)
-                    return _swap1
-                _commit_replace(_tmp, path)                     # §4SD: the commit point — nothing after it re-runs
-            except BaseException:
-                try:
-                    os.unlink(_tmp)
-                except OSError:
-                    pass
-                raise
+            _refused = _pinned_write(_root, path, _old + _new)   # §4XC r1: tmp+rename on the pinned parent
+            if _refused:
+                return _refused
             return len(_old) + len(_new)
         def _append_and_note():
             r = _retry_transient(_atomic_append)                # §4SD: re-runs only before the commit
@@ -6423,7 +6675,7 @@ async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_
             rel_str = str(path.resolve().relative_to(sandbox_dir.resolve()))
         except Exception:
             rel_str = str(filename)
-        syntax_note = await _syntax_feedback(path, filename, in_progress=bool(more_parts),
+        syntax_note = await _syntax_feedback(path, filename, in_progress=bool(more_parts), root=_root,
                                              last_rows=sum(1 for ln in str(_c).splitlines() if ln.strip()) or None)
         _nl = " A line break was added before it (the file did not end with one)." if _state.get("nl") else ""
         _text = (f"SUCCESS: Appended {len(_c)} chars to '{filename}'. Script-side path "
@@ -6431,9 +6683,10 @@ async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_
         _handler = ""
         if not more_parts and str(filename).lower().endswith((".html", ".htm")):
             try:                                                     # §4OI (iii): the finished page, checked whole
+                from ..utils.host_paths import read_text_capped as _rtc
                 _handler = await asyncio.to_thread(
-                    html_page_notes, path.read_text(encoding="utf-8", errors="replace"))
-            except OSError:
+                    html_page_notes, _rtc(path, APPEND_MAX_FILE_BYTES, root=_root))
+            except (OSError, ValueError):
                 pass
         if syntax_note and more_parts:
             return _text + _PARTS_PENDING_NOTE
@@ -6463,6 +6716,10 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
                "Listing workspace files & mapping repo"
                + (f" [{path}]" if _want_sub else ""),
                icon=Icons.TOOL_FILE_I)
+    from ..utils.host_paths import scoped_dir_refusal
+    _scope_bad = scoped_dir_refusal(sandbox_dir)       # §4XC C1: os.walk followed the planted folder
+    if _scope_bad:
+        return _scope_bad
     try:
         base = Path(sandbox_dir)
         display_prefix = ""
@@ -6492,58 +6749,97 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
         def _build_map():
             import ast
             import os
+            import stat as _stat
             tree_lines = []
             total = 0
+            # §4XC r1: an fd-relative walk from the PINNED top (opened from the
+            # resolved sandbox root with O_NOFOLLOW at every component). It was
+            # `os.walk(base)` by path, so a folder swapped for a link during the
+            # walk was entered, and the host `.py` files there were read for
+            # their signatures. A symlink is listed by name only (never
+            # entered, never read); one fd is held per level, depth-bounded.
+            from ..utils.host_paths import pinned_parent, MAX_TREE_DEPTH, _DIR_FLAGS
+            _root = _pin_root(sandbox_dir)
+            _top = base.resolve()
+            if _top == _root:
+                top_fd = os.open(str(_root), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            else:
+                with pinned_parent(_root, _top) as (_pfd, _nm):
+                    top_fd = os.open(_nm, _DIR_FLAGS, dir_fd=_pfd)
 
-            for root, dirs, files in os.walk(base):
-                # Ignore hidden and virtual env directories; sort so the
-                # listing is deterministic across calls (os.walk's raw dir
-                # order is filesystem-dependent, which made truncated
-                # listings show a DIFFERENT subset each time).
-                dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in ['__pycache__', 'node_modules', 'venv', 'env'])
-
-                rel_root = Path(root).relative_to(base)
-                root_prefix = display_prefix if rel_root == Path(".") else f"{display_prefix}{rel_root.as_posix()}/"
-
-                for f in sorted(files):
-                    if f.startswith('.'): continue
+            def _walk(dfd, rel: Path, depth: int):
+                nonlocal total
+                try:
+                    names = sorted(os.listdir(dfd))
+                except OSError:
+                    return
+                dirs_, files_ = [], []
+                for nm in names:
+                    try:
+                        st = os.stat(nm, dir_fd=dfd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if _stat.S_ISDIR(st.st_mode):
+                        dirs_.append(nm)
+                    elif _stat.S_ISLNK(st.st_mode):
+                        try:   # os.walk listed a link to a directory under dirs (never entered)
+                            if _stat.S_ISDIR(os.stat(nm, dir_fd=dfd).st_mode):
+                                continue
+                        except OSError:
+                            pass
+                        files_.append((nm, None))
+                    else:
+                        files_.append((nm, st))
+                root_prefix = display_prefix if rel == Path(".") else f"{display_prefix}{rel.as_posix()}/"
+                for f, st in files_:
+                    if f.startswith('.'):
+                        continue
                     total += 1
                     if len(tree_lines) >= _LIST_MAX_ENTRIES:
                         # Past the cap: keep COUNTING (for the truncation
                         # report) but skip the expensive AST work.
                         continue
-                    path_ = Path(root) / f
                     line = f"  {root_prefix}{f}"
-
                     # --- REPO MAP: Extract AST Signatures for Python files ---
-                    # §4GI: a symlinked .py is listed by name only — reading
-                    # it would parse (and print the signatures of) whatever
-                    # host file the sandbox pointed it at.
-                    if f.endswith('.py') and not path_.is_symlink():
+                    # a symlinked .py is listed by name only (§4GI); the read
+                    # is relative to this directory's fd, O_NOFOLLOW, regular
+                    # files only, so neither a link nor a FIFO is ever opened
+                    if f.endswith('.py') and st is not None and _stat.S_ISREG(st.st_mode) \
+                            and st.st_size < 100000:
                         try:
-                            # stat() must stay inside the try: a broken
-                            # symlink or a file deleted between os.walk and
-                            # here raises OSError, which would otherwise
-                            # abort the ENTIRE listing.
-                            if path_.stat().st_size < 100000:
-                                # §4GJ round 3: O_NOFOLLOW rather than the
-                                # `is_symlink()` pre-check §4GI added — the
-                                # check and the read were two syscalls, so a
-                                # swap between them still read the target.
-                                code = read_text_nofollow(path_, errors='ignore')
-                                parsed = ast.parse(code)
-                                sigs = []
-                                for node in parsed.body:
-                                    if isinstance(node, ast.FunctionDef):
-                                        sigs.append(f"def {node.name}()")
-                                    elif isinstance(node, ast.ClassDef):
-                                        sigs.append(f"class {node.name}")
-                                if sigs:
-                                    line += f"  [{', '.join(sigs[:5])}{'...' if len(sigs)>5 else ''}]"
+                            code = read_text_nofollow(f, dir_fd=dfd, errors='ignore', max_bytes=100000)
+                            parsed = ast.parse(code)
+                            sigs = []
+                            for node in parsed.body:
+                                if isinstance(node, ast.FunctionDef):
+                                    sigs.append(f"def {node.name}()")
+                                elif isinstance(node, ast.ClassDef):
+                                    sigs.append(f"class {node.name}")
+                            if sigs:
+                                line += f"  [{', '.join(sigs[:5])}{'...' if len(sigs)>5 else ''}]"
                         except Exception:
                             pass
                     tree_lines.append(line)
+                if depth >= MAX_TREE_DEPTH:
+                    return
+                # Ignore hidden and virtual env directories; sorted so the
+                # listing is deterministic across calls
+                for d in dirs_:
+                    if d.startswith('.') or d in ('__pycache__', 'node_modules', 'venv', 'env'):
+                        continue
+                    try:
+                        cfd = os.open(d, _DIR_FLAGS, dir_fd=dfd)
+                    except OSError:
+                        continue                  # swapped for a link/file mid-walk: skipped
+                    try:
+                        _walk(cfd, rel / d, depth + 1)
+                    finally:
+                        os.close(cfd)
 
+            try:
+                _walk(top_fd, Path("."), 0)
+            finally:
+                os.close(top_fd)
             return tree_lines, total
 
         tree_lines, total = await asyncio.to_thread(_build_map)
@@ -6638,20 +6934,37 @@ _BINARY_SUFFIXES = frozenset({
     ".exe", ".dmg", ".iso", ".whl", ".so", ".dylib", ".woff", ".woff2", ".ttf", ".epub", ".docx", ".xlsx"})
 
 
-async def _save_download_stream(target_path: Path, chunks, _max: int = _DOWNLOAD_MAX_BYTES):
+async def _save_download_stream(target_path: Path, chunks, _max: int = _DOWNLOAD_MAX_BYTES, *, root):
     """§4PE (F4/F5): the body goes to a temp file beside the target and is
     moved over it only when ALL of it has arrived — a symlink planted at the
     target during the transfer is replaced as an entry, never followed
     (`open(target, "wb")` followed it: URL-chosen bytes into any host file);
     a connection cut mid-stream leaves no partial file ("NOT COPIED MUST MEAN
     NOT PRESENT"); a LOCAL error is a `_LocalSaveError`. Returns
-    ``(bytes, overflow, first 512 bytes)``."""
-    import tempfile
+    ``(bytes, overflow, first 512 bytes)``.
+
+    §4XC r1: ``root`` (required: the resolved outer sandbox root) — the
+    target's parent is PINNED for the whole transfer — opened from ``root``
+    with O_NOFOLLOW at every component, missing folders created the same way
+    — and the temp file, the rename and the clean-up all happen relative to
+    that fd: `mkdir(parents=True)` + `mkstemp(dir=parent)` + `os.replace` by
+    path followed a parent swapped for a link during a minutes-long
+    download, landing URL-chosen bytes in a host folder."""
+    import secrets as _secrets
+    from ..utils.host_paths import pinned_parent
+    _pin = None
+    dfd = None
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".dl-", dir=str(target_path.parent))
-    except OSError as oe:
-        raise _LocalSaveError(f"{oe.strerror or oe} — '{target_path.name}'") from oe
+        _pin = pinned_parent(root, target_path, create_dirs=True)
+        dfd, leaf = _pin.__enter__()
+        tmp = f".dl-{os.getpid()}.{_secrets.token_hex(6)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                     0o600, dir_fd=dfd)
+    except (OSError, ValueError) as oe:
+        if _pin is not None and dfd is not None:
+            _pin.__exit__(None, None, None)
+        _why = getattr(oe, "strerror", None) or oe
+        raise _LocalSaveError(f"{_why} — '{target_path.name}'") from oe
     total, overflow, head = 0, False, b""
     try:
         with os.fdopen(fd, "wb") as f:
@@ -6679,16 +6992,18 @@ async def _save_download_stream(target_path: Path, chunks, _max: int = _DOWNLOAD
                     raise _LocalSaveError(f"{oe.strerror or oe} while writing '{target_path.name}'") from oe
         if not overflow:
             try:
-                os.replace(tmp, target_path)
+                os.replace(tmp, leaf, src_dir_fd=dfd, dst_dir_fd=dfd)
             except OSError as oe:
                 raise _LocalSaveError(f"{oe.strerror or oe} — '{target_path.name}'") from oe
             tmp = None
     finally:
         if tmp:
             try:
-                os.unlink(tmp)
+                os.unlink(tmp, dir_fd=dfd)
             except OSError:
                 pass
+        if _pin is not None:
+            _pin.__exit__(None, None, None)
     return total, overflow, head
 
 
@@ -7079,8 +7394,9 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
     # saw 35 chars too). Let the stream truncate; the durable log keeps it whole.
     pretty_log(f"Download [{mode}]", url, icon=Icons.TOOL_DOWN)
     
-    if proxy_url and proxy_url.startswith("socks5://"): 
-        proxy_url = proxy_url.replace("socks5://", "socks5h://")
+    # §4XC: any case — a `SOCKS5://` proxy kept the local resolver (a DNS leak beside Tor)
+    from ..utils.egress_guard import socks5h as _eg_socks5h
+    proxy_url = _eg_socks5h(proxy_url)
 
     # §4UY C6/C21: a download over an EXISTING file is a whole-file replacement — its previous version is
     # kept (one rule with write/execute; the §4OE-2 refusal is gone), noted on the receipt. Seam review: kept
@@ -7191,7 +7507,8 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                     await _keep_final(target_path, filename)            # the landed name, before the bytes
                     try:
                         _total, _overflow, _head = await _save_download_stream(
-                            target_path, _guarded_chunks(resp.aiter_content(), url, _clen, _got, _clock))
+                            target_path, _guarded_chunks(resp.aiter_content(), url, _clen, _got, _clock),
+                            root=_pin_root(sandbox_dir))
                     finally:
                         # On the overflow break the transfer is still live —
                         # abort it instead of letting it stream into the
@@ -7207,8 +7524,9 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
             else:
                 # follow_redirects=False + manual hop loop so each Location is
                 # SSRF-validated before the fetch (see _download_redirect_target).
-                async with httpx.AsyncClient(proxy=_attempt_proxy, headers=headers, follow_redirects=False,
-                                             timeout=_DOWNLOAD_STALL_S) as client:
+                from ..utils.egress_guard import async_client as _eg_client      # §4XC: hook on every hop
+                async with _eg_client(proxy=_attempt_proxy, headers=headers, follow_redirects=False,
+                                      timeout=_DOWNLOAD_STALL_S) as client:
                     cur_url = url
                     for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
                         _dial[0] = cur_url
@@ -7241,7 +7559,8 @@ async def tool_download_file(url: str, sandbox_dir: Path, tor_proxy: str, filena
                                 return _nr
                             await _keep_final(target_path, filename)
                             _total, _overflow, _head = await _save_download_stream(
-                                target_path, _guarded_chunks(resp.aiter_bytes(), url, _clen, _got, _clock))
+                                target_path, _guarded_chunks(resp.aiter_bytes(), url, _clen, _got, _clock),
+                                root=_pin_root(sandbox_dir))
                             if _overflow:
                                 return ("Error: download exceeded the 50MB cap (server omitted or exceeded "
                                         "Content-Length). Nothing was saved.")
@@ -7541,7 +7860,11 @@ _BINARY_MAGIC = (
 )
 
 
-def _binary_peek_summary(path: Path, filename: str) -> str:
+#: §4XC r1: the most of a PDF `read_chunked` reads into memory to page it
+_PDF_READ_CAP = 256 * 1024 * 1024
+
+
+def _binary_peek_summary(path: Path, filename: str, *, root: Path) -> str:
     """What `inspect` says about a binary file instead of dumping its bytes.
 
     A factual, non-error line: the file exists, its kind (by magic number)
@@ -7549,14 +7872,14 @@ def _binary_peek_summary(path: Path, filename: str) -> str:
     it is binary). Deliberately does not start with "Error" because the
     strike counter treats that prefix as an execution failure."""
     try:
-        head = _read_head(path, 16)
-    except OSError:
+        head = _read_head(path, 16, root=root)
+    except (OSError, ValueError):
         head = b""
     kind = next((name for magic, name in _BINARY_MAGIC
                  if head.startswith(magic)), "binary file")
     try:
-        size = path.stat().st_size
-    except OSError:
+        size = _lstat_pinned(root, path).st_size
+    except (OSError, ValueError):
         size = -1
     size_s = (f"{size:,} bytes" if size >= 0 else "size unknown")
     hint = (" Use 'vision_analysis' to look at it."
@@ -7594,14 +7917,15 @@ async def tool_inspect_file(filename: str, sandbox_dir: Path, lines: int = 10):
         _nr = _nonregular_refusal(path, filename)       # §4PE (F3): a FIFO wedged the loop here
         if _nr:
             return _nr
+        _root = _pin_root(sandbox_dir)          # §4XC r1: the reads below walk from here
         try:
-            if _looks_like_binary(_read_head(path, 8192)):
-                return _fb_note + _binary_peek_summary(path, filename)
+            if _looks_like_binary(_read_head(path, 8192, root=_root)):
+                return _fb_note + _binary_peek_summary(path, filename, root=_root)
         except OSError as oe:
             return f"Error: failed to read '{filename}': {oe}"
         def _read_peek():
             content = []
-            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            with _open_pinned(path, _root, 'r', encoding='utf-8', errors='replace') as f:
                 for _ in range(lines):
                     line = f.readline()
                     if not line: break
@@ -7621,7 +7945,6 @@ async def tool_copy_file(src_name: str, dest_name: str, sandbox_dir: Path):
     the caller should delete or rename first if overwrite is intentional.
     """
     pretty_log("File Copy", f"{src_name} -> {dest_name}", icon=Icons.TOOL_FILE_W)
-    import shutil
     try:
         src_path = _get_safe_path(sandbox_dir, src_name, allow_root=False)
         dest_path = _get_safe_path(sandbox_dir, dest_name, allow_root=False)
@@ -7632,7 +7955,7 @@ async def tool_copy_file(src_name: str, dest_name: str, sandbox_dir: Path):
                 f"Error: destination '{dest_name}' already exists. Delete or "
                 f"rename it first if you intended to overwrite."
             )
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        _root = _pin_root(sandbox_dir)     # §4XC r1: both sides walk from the sandbox root, never by path
         # §4GI: never follow a symlink the sandbox planted — nested links
         # are recreated as links (or dropped when they escape the root),
         # never materialised as the host files behind them.
@@ -7646,18 +7969,17 @@ async def tool_copy_file(src_name: str, dest_name: str, sandbox_dir: Path):
             # holding one regular file, one escaping link and one FIFO copied
             # one file and reported plain success.
             _skipped = await asyncio.to_thread(
-                copytree_nofollow, src_path, dest_path, sandbox_dir) or []
+                copytree_nofollow, src_path, dest_path, sandbox_dir,
+                src_root=_root, dest_root=_root) or []
         else:
-            # `src_path` already went through `_get_safe_path`, which RESOLVES
-            # a link, so `follow_symlinks=False` is unobservable HERE (its
-            # mutant is equivalent — §4GI battery); it stays because the AST
-            # enumeration holds every copy in this file to the same rule, so a
-            # future copy site that does not resolve first cannot follow.
-            await asyncio.to_thread(shutil.copy2, str(src_path), str(dest_path),
-                                    follow_symlinks=False)
-            # copy2 carries BSD flags on macOS: a copy OUT of a released
-            # workspace would be immutable too (§4KW fourth review)
-            _clear_immutable(dest_path)
+            # §4XC r1: `shutil.copy2(src, dst)` opened both by PATH after the
+            # checks above — a parent swapped for a link copied a host file in
+            # (or out). Both parents are pinned; the source must be a regular
+            # file (FIFO/device refused); mode and times are kept like copy2.
+            # BSD flags are NOT copied, so a copy out of a released (immutable)
+            # workspace is writable without `_clear_immutable`.
+            from ..utils.host_paths import copy_file_under
+            await asyncio.to_thread(copy_file_under, _root, src_path, dest_path)
         _carry_outside(src_path, dest_path)              # §4UY N6 r4: a copy of outside content is outside
         if _skipped:
             # A half-landed write is `ToolOutcome.partial`, never a bare
@@ -7692,15 +8014,14 @@ def _carry_outside(src, dst) -> None:
 
 async def tool_rename_file(old_name: str, new_name: str, sandbox_dir: Path):
     pretty_log("File Rename", f"{old_name} -> {new_name}", icon=Icons.TOOL_FILE_W)
-    import shutil
     try:
         _link = _symlink_itself(sandbox_dir, old_name)
         if _link is not None:
             new_path = _get_safe_path(sandbox_dir, new_name, allow_root=False)
             if new_path.exists() or new_path.is_symlink():
                 return f"Error: destination '{new_name}' already exists."
-            new_path.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(str(_link), str(new_path))
+            from ..utils.host_paths import rename_under
+            rename_under(_pin_root(sandbox_dir), _link, new_path)   # §4XC r1: both parents pinned
             # the shape `_FS_MOVED_RE` parses (the verifier's ground truth)
             return f"SUCCESS: Renamed/Moved '{old_name}' to '{new_name}'. It was a link — its target was not touched."
         old_path = _get_safe_path(sandbox_dir, old_name, allow_root=False)
@@ -7731,9 +8052,13 @@ async def tool_rename_file(old_name: str, new_name: str, sandbox_dir: Path):
                 return (f"Error: destination '{new_name}' already exists. "
                         f"Delete or rename it first if you intended to "
                         f"overwrite.")
-        new_path.parent.mkdir(parents=True, exist_ok=True)
         _old_rp = str(old_path.resolve())
-        await asyncio.to_thread(shutil.move, str(old_path), str(new_path))
+        # §4XC r1: `shutil.move` by path after the checks followed a parent
+        # swapped for a link; the rename is done between the two PINNED
+        # parents (a case-only rename of the same entry is allowed through)
+        from ..utils.host_paths import rename_under
+        await asyncio.to_thread(rename_under, _pin_root(sandbox_dir), old_path, new_path,
+                                overwrite=bool(new_path.exists()))
         _move_parts(_old_rp, new_path)             # §4OI r1 m5: the parts state follows the file
         _carry_outside(old_path, new_path)         # §4UY N6 r4: …and so does its outside-file row
         return f"SUCCESS: Renamed/Moved '{old_name}' to '{new_name}'."
@@ -7778,11 +8103,11 @@ def _protected_dir_refusal(sandbox_dir: Path, path: Path, filename: str):
 
 async def tool_delete_file(filename: str, sandbox_dir: Path):
     pretty_log("File Delete", filename, icon=Icons.TOOL_FILE_W)
-    import shutil
     try:
         _link = _symlink_itself(sandbox_dir, filename)
         if _link is not None:
-            await asyncio.to_thread(_link.unlink)
+            from ..utils.host_paths import unlink_under
+            await asyncio.to_thread(unlink_under, _pin_root(sandbox_dir), _link)   # §4XC r1: parents pinned
             # the shape `_FS_RETIRE_RE` parses (the verifier's ground truth)
             return f"SUCCESS: Deleted '{filename}'. It was a link — its target was not touched."
         path = _get_safe_path(sandbox_dir, filename, allow_root=False)
@@ -7792,10 +8117,17 @@ async def tool_delete_file(filename: str, sandbox_dir: Path):
             return _ref
         # §4UY C6/C21: no refusal (its "ask the user" was a confirmation, §4UK) — the previous version is kept
         _kept_note = await asyncio.to_thread(keep_before_replace, path, filename, sandbox_dir, delete=True)
-        if path.is_dir():
-            await asyncio.to_thread(shutil.rmtree, path)
+        # §4XC r1: `shutil.rmtree(path)` / `path.unlink()` by path after the
+        # checks followed a parent swapped for a link (reproduced: a HOST
+        # folder deleted). Both go through the pinned walk; rmtree is fd-based
+        # and never follows a link below either.
+        from ..utils.host_paths import rmtree_under, unlink_under
+        _r = _pin_root(sandbox_dir)
+        if _lstat_pinned(_r, path).st_mode & 0o170000 == 0o040000:
+            if not await asyncio.to_thread(rmtree_under, _r, path):
+                return f"Error: '{filename}' is no longer a directory inside the sandbox — nothing was deleted."
         else:
-            await asyncio.to_thread(path.unlink)
+            await asyncio.to_thread(unlink_under, _r, path)
         _forget_parts_under(path)                  # §4OI r1 m5: a deleted parts file is not "unfinished"
         return f"SUCCESS: Deleted '{filename}'.{_kept_note}"
     except ValueError as ve: return str(ve)
@@ -7877,6 +8209,8 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
         if _nr:
             return _nr
 
+        _root = _pin_root(sandbox_dir)          # §4XC r1: every read below walks from here
+
         def _extract_chunk():
             # `page` is rebound below (out-of-range single-section files are
             # served as page 1); declare nonlocal so that assignment doesn't
@@ -7888,7 +8222,14 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                 except ImportError:
                     return "Error: PyMuPDF (fitz) is not installed. PDF chunked reading requires it."
                     
-                doc = fitz.open(path)
+                # §4XC r1: the bytes through the pinned walk, then parsed from
+                # memory (`fitz.open(path)` re-opened it by path)
+                from ..utils.host_paths import read_capped as _rc
+                _pdf = _rc(path, _PDF_READ_CAP + 1, root=_root)
+                if len(_pdf) > _PDF_READ_CAP:
+                    return (f"Error: '{filename}' is over {_PDF_READ_CAP // (1024 * 1024)} MB — too large "
+                            f"to page through here; use knowledge_base(action='ingest_document').")
+                doc = fitz.open(stream=_pdf, filetype="pdf")
                 total_pages = len(doc)
                 
                 if page > total_pages:
@@ -7918,7 +8259,7 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                 return f"[PDF Data - Page {page} of {total_pages}]\n{text}{tail}"
             else:
                 # Text-based file reading with overlap
-                file_size = path.stat().st_size
+                file_size = _lstat_pinned(_root, path).st_size
                 overlap = min(200, chunk_size // 4)
                 
                 effective_chunk = chunk_size - overlap
@@ -7953,7 +8294,7 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                 # Read slightly more for overlap and to find a clean break if needed
                 read_amount = chunk_size
 
-                with open(path, "rb") as f:
+                with _open_pinned(path, _root, "rb") as f:
                     f.seek(start_byte)
                     raw_bytes = f.read(read_amount)
                 text = raw_bytes.decode("utf-8", errors="ignore")
@@ -8035,7 +8376,8 @@ def _released_under(project_store, sandbox_dir, target) -> Optional[str]:
         if not root_proj.is_dir() or not (_low(root_proj) == _low(t)
                                           or _low(t) in {_low(x) for x in root_proj.parents}):
             return None
-        for child in root_proj.iterdir():
+        from ..utils.host_paths import listdir_in_sandbox   # §4XC r2 D: pinned listing
+        for child in (root_proj / n for n in listdir_in_sandbox(root_proj.parent, root_proj)):
             if re.fullmatch(r"[0-9a-f]{12}", _fold(child.name)) and str(
                     (project_store.get_project(_fold(child.name)) or {}).get("status", "")).upper() == "RELEASED":
                 return _fold(child.name)
@@ -8338,6 +8680,14 @@ def _template_written_paths(message: str) -> list:
 
 
 async def tool_file_system(operation: str = None, sandbox_dir: Path = None, path: str = None, content: str = None, replace_with: str = None, destination: str = None, pattern: str = None, max_context: int = 8192, read_budget: "ReadBudget | None" = None, **kwargs):
+    # §4XC C1: a project folder the container swapped for a link is refused
+    # for EVERY operation, before any of them looks at the tree (listing and
+    # search walk the folder itself, not a path `_get_safe_path` resolves)
+    if sandbox_dir is not None:
+        from ..utils.host_paths import scoped_dir_refusal
+        _scope_bad = scoped_dir_refusal(sandbox_dir)
+        if _scope_bad:
+            return ToolOutcome.rejected(_scope_bad, world_changed=False, reason_code="unsafe_path")
     _op0 = str(operation or "").strip().lower()
     if _op0 == "download":
         prepare_project_write_hook(sandbox_dir, _download_target(path, kwargs))
@@ -8541,7 +8891,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
         except Exception:  # noqa: BLE001
             _fin = None
         if _fin is not None and _fin.is_file() and _is_in_progress(_fin):
-            return await finish_parts_file(_fin, str(target_path))
+            return await finish_parts_file(_fin, str(target_path), sandbox_dir)
         if _fin is not None and _fin.is_file():
             # r3: information, not a refusal — an extra finish after a part that already closed
             # the file is harmless (a REJECTED read as a failure of the file)
@@ -8800,7 +9150,8 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                             r"\n\[… page \d+ has [\d,]+ chars; the first [\d,]+ are shown", str(_ck)[-400:]):
                         _mark_read(_get_safe_path(sandbox_dir, target_path),
                                    page=int(_pdf.group(1)), pages_total=int(_pdf.group(2)))
-                elif not _looks_like_binary(_read_head(_get_safe_path(sandbox_dir, target_path), 8192)):
+                elif not _looks_like_binary(_read_head(_get_safe_path(sandbox_dir, target_path), 8192,
+                                                       root=_pin_root(sandbox_dir))):
                     # §4TJ: a binary's page is its bytes with half of them dropped: nothing seen
                     _mark_read(_get_safe_path(sandbox_dir, target_path),
                                byte_from=(_pg - 1) * _eff, byte_to=(_pg - 1) * _eff + _cs - 1)
@@ -8823,9 +9174,8 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
         if not _p.exists() or not _p.is_file():
             return _missing_file_message(target_path, sandbox_dir)
         try:
-            _src = await asyncio.to_thread(
-                _p.read_text, encoding="utf-8", errors="replace")
-        except OSError as oe:
+            _src = await asyncio.to_thread(_read_sandbox_text, _p, sandbox_dir)   # §4XC r1
+        except (OSError, ValueError) as oe:
             return f"Error: failed to read '{target_path}': {oe}"
         _syms, _method = await asyncio.to_thread(
             outline_source, _src, str(target_path))
@@ -8844,7 +9194,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                 "symbol you are looking for (a function, class or constant). "
                 "To search for arbitrary TEXT, use operation='search'.",
                 reason_code="missing_symbol_name")
-        _idx = await asyncio.to_thread(build_symbol_index, Path(sandbox_dir))
+        _idx = await asyncio.to_thread(build_symbol_index, Path(sandbox_dir), sandbox_dir=sandbox_dir)   # §4XC r1b: pinned walk
         # M3: `render_definitions` calls difflib.get_close_matches, measured
         # at 24 ms on the real 32,398-name index — blocked loop, 20x the
         # substring scan it augments. The index build was already threaded;
@@ -8870,7 +9220,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             # §4NZ: a cut add-at-end EDIT turned into an append — only if the
             # file really ends with the edit's anchor
             try:
-                _tail_ok = _wpath.read_text(encoding="utf-8", errors="replace").rstrip().endswith(
+                _tail_ok = _read_sandbox_text(_wpath, sandbox_dir).rstrip().endswith(
                     str(_after).rstrip())
             except Exception:  # noqa: BLE001
                 _tail_ok = False
@@ -8879,7 +9229,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                 # already has a line break after the anchor, so the extra's
                 # own leading break would add a blank line (review)
                 try:
-                    _ftail = _wpath.read_text(encoding="utf-8", errors="replace")
+                    _ftail = _read_sandbox_text(_wpath, sandbox_dir)
                     _after_anchor = _ftail[_ftail.rstrip().rfind(str(_after).rstrip()) + len(str(_after).rstrip()):]
                 except Exception:  # noqa: BLE001
                     _after_anchor = ""
@@ -8898,7 +9248,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             # verify: the same two-documents failure on a FINISHED file — an
             # append that opens a second document of the file's own kind
             try:
-                _done_head = _wpath.read_text(encoding="utf-8", errors="replace")[:400]
+                _done_head = _read_sandbox_text(_wpath, sandbox_dir)[:400]
             except Exception:  # noqa: BLE001
                 _done_head = ""
             if restarts_file(_done_head, final_content):
@@ -8915,7 +9265,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             # away, though THIS request had just written that file. A restart
             # of a file this request wrote is the new version (saved as a part).
             try:
-                _restart = restarts_file(_wpath.read_text(encoding="utf-8", errors="replace")[:400],
+                _restart = restarts_file(_read_sandbox_text(_wpath, sandbox_dir)[:400],
                                          final_content)
             except Exception:  # noqa: BLE001
                 _restart = False
@@ -8926,7 +9276,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             # 200-char exact match missed the second and a cut restart was
             # appended onto the first copy: two documents in one file)
             try:
-                _head = _wpath.read_text(encoding="utf-8", errors="replace")[:400]
+                _head = _read_sandbox_text(_wpath, sandbox_dir)[:400]
             except Exception:  # noqa: BLE001
                 _head = ""
             _restart = restarts_file(_head, final_content)
@@ -8939,8 +9289,9 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                     f"new opening part as a plain write (no append). Nothing was changed.",
                     reason_code="file_in_progress")
             try:
-                _saved_n = _wpath.stat().st_size
-            except OSError:
+                from ..utils.host_paths import lstat_in_sandbox as _lis   # §4XC E: pinned, never a host size
+                _saved_n = _lis(sandbox_dir, _wpath).st_size
+            except (OSError, ValueError):
                 _saved_n = 0
             if (_restart and _cut and not _app and _saved_n >= 4096
                     and len(str(final_content or "").encode("utf-8")) < _saved_n * 1.25):
@@ -8982,10 +9333,18 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                     f"kept. Add the NEXT part with append=true (~15 KB).", world_changed=False,
                     reason_code="tool_call_cut_off")
             _app = True
-        if (_wpath is not None and not _app and not _restart and _wpath.exists()
+        from ..utils.host_paths import lstat_in_sandbox as _lis   # §4XC E: pinned stats (no host size/mtime)
+
+        def _reg_size(p):
+            try:
+                _s = _lis(sandbox_dir, p)
+            except (OSError, ValueError):
+                return None
+            return _s.st_size if stat_mod.S_ISREG(_s.st_mode) else None
+        if (_wpath is not None and not _app and not _restart and _reg_size(_wpath) is not None
                 and _is_in_progress(_wpath)):
             # §4NU r4: "Part 2" sent as a plain write replaced Part 1
-            _sz = _wpath.stat().st_size
+            _sz = _reg_size(_wpath) or 0
             if _progress_key(_wpath) not in _WRITTEN:
                 # review B/r2: the file existed BEFORE this request and the model has
                 # been appending parts to it — "delete the file first" would aim at
@@ -9020,10 +9379,11 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             # skeleton through </html>, and its scripts were appended after it.
             try:
                 _x = _wpath.suffix.lower()
-                _big = (_x == ".json" and _wpath.is_file() and _wpath.stat().st_size > DOC_END_JSON_MAX_BYTES)
+                _wsz = _reg_size(_wpath)      # §4XC E: pinned lstat — a link is not a file here
+                _big = (_x == ".json" and _wsz is not None and _wsz > DOC_END_JSON_MAX_BYTES)
                 # r1: only a format with a definite end is read, and off the event loop
-                if _x in (".html", ".htm", ".xhtml", ".svg", ".json") and not _big and _wpath.is_file():
-                    _prior = await asyncio.to_thread(_wpath.read_text, encoding="utf-8", errors="replace")
+                if _x in (".html", ".htm", ".xhtml", ".svg", ".json") and not _big and _wsz is not None:
+                    _prior = await asyncio.to_thread(_read_sandbox_text, _wpath, sandbox_dir)   # §4XC r1
                     _ends = await asyncio.to_thread(document_ends_here, target_path,
                                                     _prior + str(final_content or ""))
             except Exception:  # noqa: BLE001
@@ -9058,7 +9418,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
                     _cut_n = int(_cut)
                 except (TypeError, ValueError):
                     _cut_n = 0
-                _note = _cut_saved_note(_cut_n, _wpath, str(target_path)) + str(kwargs.get("cut_note_extra") or "")
+                _note = _cut_saved_note(_cut_n, _wpath, str(target_path), sandbox_dir=sandbox_dir) + str(kwargs.get("cut_note_extra") or "")
                 from .outcome import with_text as _with_text
                 res = _with_text(res, str(res) + _note)
             if _restart:

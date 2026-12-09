@@ -1443,9 +1443,25 @@ def _deliver_if_seen(sandbox_manager, jid: str, seen, finished_before=frozenset(
         try:
             # counted the way the reader numbers them (text-mode iteration), not `splitlines()`, which also
             # breaks on \f, \x1c, \x85, \u2028 and so out-counts the read's `(lines a-b)` (review r2 nit)
-            with open(sup.host_dir / f"{jid}.log", "r", encoding="utf-8", errors="replace") as _f:
-                _lines = [ln.rstrip("\n") for ln in _f]
-        except OSError:
+            # §4XC M2: bounded and never through a link — a plain `open()`
+            # followed `<jid>.log` -> /dev/zero (one endless line, host memory
+            # without limit). A log over the jobs read cap is not stamped
+            # delivered from here (the wake carries it instead).
+            import io as _io
+            from ..sandbox.jobs import _LOG_READ_CAP
+            from ..utils.host_paths import read_capped
+            # §4XC r1: walked from the RESOLVED workspace with O_NOFOLLOW at
+            # every component (rootless, a `.jobs` swapped for a link was followed)
+            from pathlib import Path
+            from ..sandbox.jobs import _host_path_under
+            _ws_root = Path(sup.sandbox.host_workspace).resolve()
+            _raw = read_capped(_host_path_under(_ws_root, sup.host_dir / f"{jid}.log",
+                                                sup.sandbox.host_workspace),
+                               _LOG_READ_CAP + 1, root=_ws_root)
+            if len(_raw) > _LOG_READ_CAP:
+                return None
+            _lines = [ln.rstrip("\n") for ln in _io.TextIOWrapper(_io.BytesIO(_raw), encoding="utf-8", errors="replace")]
+        except (OSError, ValueError):
             return None
         last = next((ln.strip() for ln in reversed(_lines) if ln.strip()), "")
         if not last or not seen(_lines, last):

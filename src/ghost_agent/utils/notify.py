@@ -27,49 +27,28 @@ push succeeding.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 import os
 import threading
 from typing import Optional
-from urllib.parse import urlsplit
 
 logger = logging.getLogger("GhostAgent")
 
 _TIMEOUT_S = 8.0
-# Share the LAN classification with the egress guard so the two can't
-# diverge: a host this module calls "direct" but the guard BLOCKS under
-# --mandatory-tor was silently dropped after two failed attempts (and vice
-# versa for `.localhost`). The guard is the authority — reuse its lists.
-from .egress_guard import (  # noqa: E402
-    _LOCAL_HOST_SUFFIXES as _LAN_SUFFIXES,
-    _LOCAL_HOST_NAMES as _LAN_NAMES,
-)
-_CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale lives here
 
 
 def url_needs_tor(url: str) -> bool:
-    """True when ``url`` targets a PUBLIC host (must route via Tor under
-    the fail-closed posture); False for loopback/LAN/Tailscale targets
-    that the egress guard allows directly. Unparseable → treat as public
-    (fail toward Tor, never toward a direct public connect)."""
-    try:
-        host = (urlsplit(url).hostname or "").strip("[]").lower()
-        if not host:
-            return True
-        try:
-            ip = ipaddress.ip_address(host)
-            return not (ip.is_loopback or ip.is_private or ip.is_link_local
-                        or ip in _CGNAT)
-        except ValueError:
-            pass  # not an IP literal — classify by hostname shape
-        if host in _LAN_NAMES or host.endswith(_LAN_SUFFIXES):
-            return False
-        if "." not in host:
-            return False  # bare intranet hostname
-        return True
-    except Exception:  # noqa: BLE001
-        return True
+    """True when ``url`` targets a PUBLIC host (must route via Tor under the
+    fail-closed posture); False for the hosts ``egress_guard.host_is_local``
+    lets go direct — the ONE classifier (§4XC: this module's own copy sent
+    number-only hosts and 6to4/Teredo/NAT64 forms of a public address
+    direct). Unparseable/hostless → public (fail toward Tor)."""
+    from .egress_guard import host_is_local, note_lan_name, url_host
+    host = url_host(url)
+    if host and host_is_local(host):
+        return False
+    note_lan_name(host)
+    return True
 
 
 class OutboundNotifier:
@@ -109,11 +88,8 @@ class OutboundNotifier:
         if not url_needs_tor(url):
             return None
         if self.tor_proxy:
-            proxy = self.tor_proxy
-            if proxy.startswith("socks5://"):
-                # socks5h — resolve DNS inside Tor, no cleartext lookup.
-                proxy = proxy.replace("socks5://", "socks5h://", 1)
-            return proxy
+            from .egress_guard import socks5h
+            return socks5h(self.tor_proxy)   # names resolved INSIDE Tor
         raise PermissionError(
             f"public notify target {url!r} with no Tor proxy available")
 
@@ -121,14 +97,12 @@ class OutboundNotifier:
 
     async def _post(self, url: str, *, json_body=None, content=None,
                     headers=None) -> bool:
-        import httpx
+        from .egress_guard import async_client
         proxy = self._proxy_for(url)
         kwargs = {"timeout": self.timeout}
-        if proxy:
-            kwargs["proxy"] = proxy
         if self._transport is not None:
             kwargs["transport"] = self._transport
-        async with httpx.AsyncClient(**kwargs) as client:
+        async with async_client(proxy=proxy, **kwargs) as client:
             r = await client.post(url, json=json_body, content=content,
                                   headers=headers or {})
             return 200 <= r.status_code < 300

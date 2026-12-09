@@ -304,29 +304,19 @@ class TestPerGenerationCaching:
         assert sb.container.exec_run.call_count == first
         assert sb._env_verified is True
 
-    def test_tor_spawn_attempted_once_per_generation(self, tmp_path):
-        sb = _stub(tmp_path, tor_proxy="socks5://127.0.0.1:9050")
-        sb.container = MagicMock()
-        spawns = []
-
-        def _spawn(cmd):
-            spawns.append(cmd)
-            return (0, b"")
-
-        sb.container.exec_run.side_effect = _ready_exec_map({
-            "pgrep -x tor": (1, b""),          # never running (host owns :9050)
-            "RunAsDaemon": _spawn,
-        })
-        sb._is_container_ready = MagicMock(return_value=True)
-
-        with patch("ghost_agent.sandbox.docker.pretty_log"), \
-             patch("ghost_agent.sandbox.docker.time.sleep"):
-            sb.ensure_running()
-            sb.ensure_running()
-            sb.ensure_running()
-        # Pre-fix: the doomed spawn re-ran on EVERY command, flooding the
-        # log with per-command "Environment Ready" lines.
-        assert len(spawns) == 1
+    def test_egress_check_runs_once_per_generation(self, tmp_path):
+        """Pre-fix: the doomed in-sandbox Tor spawn re-ran on EVERY command,
+        flooding the log. §4XC moved Tor into the network sidecar; the same
+        property now holds for the sidecar check: three commands in one
+        generation verify once."""
+        from tests.test_sandbox_tor_egress import _drive, _stub as _egress_stub
+        from ghost_agent.sandbox import tor_egress as T
+        sb = _egress_stub(tmp_path)
+        verifies = 0
+        for _ in range(3):
+            seen, _plog = _drive(sb)
+            verifies += sum(1 for c, _k in seen if T.CHECK_URL in c)
+        assert verifies == 1
         assert sb._tor_attempted is True
 
 

@@ -665,14 +665,16 @@ async def test_a_page_that_cannot_be_read_is_not_loaded_by_file_url(tmp_path, mo
     a bare `except`, and the page went on to a file:// load that read clean."""
     agent, visited = _web_agent(tmp_path, monkeypatch, {"*": _ok(200)},
                                 page="a.html", body=_FETCH_PAGE)
-    real = Path.read_text
+    # §4XC r1b: the page is read through the pinned walk (`host_paths.read_in_sandbox`), not Path.read_text
+    import ghost_agent.utils.host_paths as _hp
+    real = _hp.read_in_sandbox
 
-    def read_text(self, *a, **kw):
-        if self.name == "a.html":
+    def read_text(sandbox_dir, path, *a, **kw):
+        if Path(path).name == "a.html":
             raise PermissionError("denied")
-        return real(self, *a, **kw)
+        return real(sandbox_dir, path, *a, **kw)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(_hp, "read_in_sandbox", read_text)
     assert await agent._execute_web_artifact(["a.html"]) is None
     assert visited == []
 
@@ -722,14 +724,16 @@ async def test_an_unreadable_page_does_not_end_the_probe(tmp_path, monkeypatch):
         {"*": _ok(200, js=["TypeError: boom is not a function"])},
         page="a.html", body=_PLAIN_PAGE)
     (tmp_path / "b.html").write_text(_FETCH_PAGE)
-    real = Path.read_text
+    # §4XC r1b: the page is read through the pinned walk (`host_paths.read_in_sandbox`), not Path.read_text
+    import ghost_agent.utils.host_paths as _hp
+    real = _hp.read_in_sandbox
 
-    def read_text(self, *a, **kw):
-        if self.name == "a.html":
+    def read_text(sandbox_dir, path, *a, **kw):
+        if Path(path).name == "a.html":
             raise PermissionError("denied")
-        return real(self, *a, **kw)
+        return real(sandbox_dir, path, *a, **kw)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(_hp, "read_in_sandbox", read_text)
     page_rel, block = await agent._execute_web_artifact(["a.html", "b.html"])
     assert page_rel == "b.html" and "boom" in block
     assert visited == [_SVC + "/b.html"]            # served, not file://

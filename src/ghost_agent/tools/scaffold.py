@@ -264,7 +264,18 @@ def scaffold(sandbox_dir, folder: str, template: str, safe_path, mark_written=No
         root = safe_path(sandbox_dir, folder)
     except ValueError as e:
         return False, f"SYSTEM INSTRUCTION: {e}", []
-    base = Path(sandbox_dir).resolve()
+    # §4XC r1: anchored on the OUTER sandbox root, resolved — `Path(sandbox_dir)
+    # .resolve()` resolved into the host once `projects/<id>` was a link, and
+    # every template file was then written there. The scope is spelled
+    # lexically under the boundary and must itself be a real directory.
+    from ..utils.host_paths import is_project_scope, sandbox_boundary, scoped_dir_refusal
+    _bad = scoped_dir_refusal(sandbox_dir)
+    if _bad:
+        return False, f"SYSTEM INSTRUCTION: {_bad}", []
+    boundary = sandbox_boundary(sandbox_dir)
+    base = (boundary / "projects" / Path(str(sandbox_dir)).name
+            if is_project_scope(sandbox_dir) else boundary)
+    _scope_rel = base.relative_to(boundary).as_posix()
     try:
         rel_root = root.resolve().relative_to(base).as_posix()
     except ValueError:
@@ -281,7 +292,8 @@ def scaffold(sandbox_dir, folder: str, template: str, safe_path, mark_written=No
     if root.exists() and not root.is_dir():
         return False, f"SYSTEM INSTRUCTION: '{folder}' is a file — template= needs a folder.", []
     if root.is_dir():
-        present = [p for p in root.iterdir() if not p.name.startswith(".")]
+        from ..utils.host_paths import listdir_in_sandbox, scope_of   # §4XC r2 D: pinned listing
+        present = [n for n in listdir_in_sandbox(scope_of(root) or root.parent, root) if not n.startswith(".")]
         if present:
             return False, (f"SYSTEM INSTRUCTION: '{folder}' already holds {len(present)} item(s) — a template only "
                            f"starts a NEW (or empty) folder and never overwrites. Pick a new folder name."), []
@@ -290,8 +302,13 @@ def scaffold(sandbox_dir, folder: str, template: str, safe_path, mark_written=No
     lines: List[str] = []
     for rel, text in files.items():
         target = safe_path(sandbox_dir, f"{folder}/{rel}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        # §4XC: written relative to directory fds opened with O_NOFOLLOW from
+        # the workspace — `mkdir` + `write_text` re-walked the path, so a link
+        # planted at `index.html` (a name known in advance) or at a parent
+        # between the check and the write carried the template onto the host
+        from .file_system import write_bytes_nofollow_rel
+        _rel_from_root = f"{folder}/{rel}" if _scope_rel in ("", ".") else f"{_scope_rel}/{folder}/{rel}"
+        write_bytes_nofollow_rel(boundary, _rel_from_root, text.encode("utf-8"))
         if mark_written is not None:
             try:
                 mark_written(target)                    # this request's own file: a later whole rewrite is allowed
@@ -299,8 +316,12 @@ def scaffold(sandbox_dir, folder: str, template: str, safe_path, mark_written=No
                 pass
         if rel.endswith(".py"):
             try:
-                os.chmod(target, 0o755)
-            except OSError:
+                # §4XC r1: relative to the pinned parent fd (by path, a parent
+                # swapped for a link made a host file executable)
+                from ..utils.host_paths import pinned_parent
+                with pinned_parent(boundary, boundary / _rel_from_root) as (_dfd, _nm):
+                    os.chmod(_nm, 0o755, dir_fd=_dfd, follow_symlinks=False)
+            except (OSError, NotImplementedError, ValueError):
                 pass
         written.append((f"{folder}/{rel}", len(text)))
     lines.append(

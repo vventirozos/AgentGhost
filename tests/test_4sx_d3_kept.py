@@ -21,7 +21,7 @@ from ghost_agent.tools.outcome import OutcomeStatus
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_4sx_b_lab_tool import FakeLabs  # noqa: E402
 
-PID = "p0000000a1b2"
+PID = "c0000000a1b2"          # §4XC: a real-shaped project id (12 hex, `uuid4().hex[:12]`) — the one scope definition
 OWN = f"project:{PID}"
 LAB, LAB2 = "lab_0000c001", "lab_0000c002"
 

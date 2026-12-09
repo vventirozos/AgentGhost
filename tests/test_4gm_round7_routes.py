@@ -233,7 +233,7 @@ async def test_the_reason_on_the_wire_carries_no_HOST_path(tmp_path):
     real_open = os.open
 
     def refuse_b(path, flags, *a, **k):
-        if str(path).endswith("/b.txt") and (flags & os.O_CREAT):
+        if (str(path) == "b.txt" or str(path).endswith("/b.txt")) and (flags & os.O_CREAT):   # §4XC r2: the open is dir_fd-relative
             raise PermissionError(errno.EACCES, "Permission denied", str(path))
         return real_open(path, flags, *a, **k)
 
@@ -463,7 +463,7 @@ async def test_a_member_whose_destination_is_a_link_planted_mid_restore(tmp_path
     real_open = os.open
 
     def loop_on_target(path, flags, *a, **k):
-        if str(path).endswith("/target.txt") and (flags & os.O_CREAT):
+        if (str(path) == "target.txt" or str(path).endswith("/target.txt")) and (flags & os.O_CREAT):   # §4XC r2: the open is dir_fd-relative
             raise OSError(errno.ELOOP, "Too many levels of symbolic links",
                           str(path))
         return real_open(path, flags, *a, **k)

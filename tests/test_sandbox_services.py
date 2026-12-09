@@ -1032,9 +1032,9 @@ class TestRegistrySaveIsConcurrencySafe:
         import ghost_agent.sandbox.services as svc
         real_replace = svc.os.replace
 
-        def _spy(src, dst):
+        def _spy(src, dst, **kw):          # §4XC: the rename is now relative to a dir fd (src_dir_fd/dst_dir_fd)
             seen.append(str(src))
-            return real_replace(src, dst)
+            return real_replace(src, dst, **kw)
 
         import unittest.mock as m
         with m.patch.object(svc.os, "replace", _spy):
@@ -1055,8 +1055,9 @@ class TestRegistrySaveIsConcurrencySafe:
         # `Path.write_text` no longer intercepts it. What is asserted below
         # is unchanged: a failed save leaves no stray temp and does not
         # corrupt the registry that was already there.
-        with m.patch.object(svc, "_write_text_nofollow",
-                            side_effect=OSError("disk full")):
+        # §4XC: the save is `host_paths.write_text_atomic_under` (temp + rename relative to one dir fd); the
+        # failure is injected at its rename — the temp exists by then, so a stray would show
+        with m.patch.object(svc.os, "replace", side_effect=OSError("disk full")):
             with pytest.raises(OSError):
                 sup._save({"b": {"pid": 4243}})
         strays = list(sup.host_dir.glob("*.tmp"))

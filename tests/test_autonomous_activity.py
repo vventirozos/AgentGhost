@@ -384,8 +384,9 @@ class TestUrlNeedsTor:
         ("http://192.168.0.24:8000/hook", False),
         ("http://10.1.2.3/hook", False),
         ("http://100.100.1.5/hook", False),       # Tailscale CGNAT
-        ("http://ghost.lan:8090/t", False),
-        ("http://ghost.local/t", False),
+        ("http://ghost.lan:8090/t", True),        # §4XC: dotted names are public
+        ("http://ghost.local/t", True),
+        ("http://134744072/t", True),             # number-only: 8.8.8.8 to the resolver
         ("http://ghost/t", False),                # bare intranet hostname
         ("https://ntfy.sh/mytopic", True),
         ("http://8.8.8.8/hook", True),
@@ -424,7 +425,7 @@ class TestOutboundNotifier:
 
     def test_ntfy_posts_text_with_title_header(self):
         calls = []
-        n = OutboundNotifier(ntfy_url="http://ghost.lan:8090/agent",
+        n = OutboundNotifier(ntfy_url="http://ghost:8090/agent",
                              transport=self._mock_transport(calls))
         ok = asyncio.run(n.send(title="Ghost — project", body="needs you",
                                 severity="notify"))

@@ -256,7 +256,7 @@ def test_the_rm_guard_is_installed_once_per_container(tmp_path):
     sb._exec_run = lambda cmd, **kw: (calls.append((cmd, kw)), (0, b"installed"))[1]
     sb._settle_privileges_once()
     sb._settle_privileges_once()
-    assert [c for c, kw in calls if c == D.SAFE_RM_INSTALL_CMD and kw.get("user") == "root"] == [D.SAFE_RM_INSTALL_CMD]
+    assert [c for c, kw in calls if c == D.SAFE_RM_INSTALL_CMD and kw.get("user") == D.SANDBOX_ROOT_USER] == [D.SAFE_RM_INSTALL_CMD]   # §4XC: numeric root, never a name
 
 
 def _day(root, day, tid):

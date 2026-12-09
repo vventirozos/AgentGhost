@@ -44,7 +44,7 @@ def guard_cleanup():
     "127.0.0.1", "127.0.0.5", "::1", "0.0.0.0",
     "192.168.0.20", "10.0.0.1", "172.16.5.5",   # RFC1918 private (LAN nodes)
     "169.254.1.1", "fe80::1",                     # link-local
-    "localhost", "myhost.local", "db.internal",   # local names
+    "localhost", "nova",                          # local names (bare dotless = LAN, §4XC; NOT *.localhost, §4XC r1)
     "",                                           # AF_UNIX
 ])
 def test_allowed_hosts(host):
@@ -56,6 +56,8 @@ def test_allowed_hosts(host):
     "2606:4700:4700::1111",                        # public IPv6
     "example.com", "duckduckgo.com",               # bare public hostnames
     "::ffff:8.8.8.8",                              # IPv4-mapped public v4
+    "myhost.local", "db.internal", "x.lan",        # §4XC: every dotted name is public
+    "134744072", "0x08080808",                     # number-only: 8.8.8.8 to the resolver
 ])
 def test_blocked_hosts(host):
     assert is_allowed_host(host) is False
@@ -74,10 +76,12 @@ def test_blocked_transition_addresses(host):
     assert is_allowed_host(host) is False
 
 
-def test_doc_range_not_mistaken_for_teredo():
-    # 2001:db8::/32 (documentation) must stay allowed — the Teredo block is
-    # precisely 2001:0000::/32, a different /32.
-    assert is_allowed_host("2001:db8::1") is True
+def test_unlisted_non_global_ranges_are_not_local():
+    # §4XC: the rule is CLOSED (it lists what goes direct). Before, anything
+    # `ipaddress` called non-global was allowed — documentation, benchmarking
+    # and reserved ranges included. Nothing of ours lives there; Tor refuses them.
+    for h in ("2001:db8::1", "192.0.2.1", "198.18.0.1", "240.0.0.1", "fec0::1"):
+        assert is_allowed_host(h) is False, h
 
 
 def test_extra_allow_passes():

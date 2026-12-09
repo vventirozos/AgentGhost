@@ -144,7 +144,11 @@ def supported(base: str) -> bool:
 def _http(url: str, body: Optional[dict] = None, timeout: float = 5.0) -> Any:
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    # §4XC: never a system/env proxy (the slot save carries the conversation).
+    # A local opener, not egress_guard.direct_urlopen: the launcher runs this
+    # file standalone in isolated mode — no package, no relative imports.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as r:
         raw = r.read().decode("utf-8", "replace")
     return json.loads(raw) if raw.lstrip().startswith(("{", "[")) else raw
 

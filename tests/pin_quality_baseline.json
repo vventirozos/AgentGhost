@@ -164,7 +164,6 @@
     "test_sandbox_marker_upgrade.py": 7,
     "test_sandbox_resume_egress.py": 1,
     "test_sandbox_services.py": 6,
-    "test_sandbox_tor_egress.py": 2,
     "test_self_play_intent_guard.py": 1,
     "test_self_play_redesign.py": 8,
     "test_selfplay_nudge_fixes.py": 5,
@@ -212,5 +211,5 @@
     "test_workspace_cleanup_deletion_guards.py": 1,
     "test_workspace_tidy.py": 3
   },
-  "total_textual": 826
+  "total_textual": 824
 }

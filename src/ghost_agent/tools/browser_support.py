@@ -67,7 +67,7 @@ async def run_action_as_interact(tool_fn, call: dict, reject):
                             f"ran as operation='interact' with your actions. Next time send {form}.")
 
 
-def _overwrite_refusal(host_path) -> str:
+def _overwrite_refusal(host_path, sandbox_dir=None) -> str:
     """Why a screenshot must NOT be written over this existing file, or "".
     A screenshot is a PNG; an existing file that is not one (a user's
     photo.jpg, a document) cannot be an earlier screenshot, and a generated
@@ -77,8 +77,9 @@ def _overwrite_refusal(host_path) -> str:
         p = Path(host_path)
         if not p.exists() or str(p) in _BROWSER_WRITTEN:
             return ""
-        with open(p, "rb") as fh:
-            head = fh.read(8)
+        # §4XC r2 D: at the path as checked, pinned from the sandbox's outer root (a link or FIFO refused)
+        from ..utils.host_paths import read_agent_path
+        head = read_agent_path(p, 8, sandbox_dir=sandbox_dir)
         if head == b"\x89PNG\r\n\x1a\n" and not _PROTECTED_IMAGE_NAME_RE.match(p.name):
             return ""
     except OSError:
@@ -439,8 +440,10 @@ def _runner_first_url(operation, url, actions, sandbox_dir):
             if not name:
                 continue
             try:
-                with open(root / _BROWSER_PROFILE_DIR / name, "r", encoding="utf-8") as fh:
-                    v = fh.read().strip()
+                # §4XC r2: through the pinned walk from the outer root, capped, a link or FIFO refused
+                from ..utils.host_paths import read_capped
+                v = read_capped(root / _BROWSER_PROFILE_DIR / name, 65536,
+                                root=root).decode("utf-8").strip()
                 if v:
                     return v
             except Exception:  # noqa: BLE001
@@ -518,15 +521,19 @@ def ensure_runner_file(path, text: str) -> bool:
     (atomic replace). Returns True when it wrote. Called under the browser
     profile lock — written before it, a batch-mate's rewrite raced the exec
     through the bind mount (`can't open file .browser_runner.py`)."""
-    import os as _os
+    # §4XC: the runner lives under the bind mount — the read is bounded and
+    # refuses links (a sparse multi-GB file was read whole on every browser
+    # call), and the write is a dir-fd atomic replace (a parent swapped for a
+    # link used to carry the temp write and the rename onto the host).
+    from ..utils.host_paths import outer_root, read_capped, write_text_atomic_under
+    data = text.encode("utf-8")
+    root = outer_root(path.parent)
     try:
-        if path.exists() and path.read_text(encoding="utf-8") == text:
+        if read_capped(path, len(data) + 1, root=root) == data:
             return False
-    except Exception:  # noqa: BLE001 — unreadable: rewrite it
+    except (OSError, ValueError):  # missing, a link, not regular: rewrite it
         pass
-    tmp = path.with_name(f"{path.name}.{_os.getpid()}.{id(path)}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    _os.replace(tmp, path)
+    write_text_atomic_under(root, path, text)
     return True
 
 

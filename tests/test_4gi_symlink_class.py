@@ -311,6 +311,11 @@ TREE_OP_ALLOWLIST = {
     ("src/ghost_agent/memory/profile.py", "copy"):
         "§4WM: one copy of a corrupt user_profile.json beside it (GHOST_HOME/system/memory, agent-only "
         "state, not model-writable)",
+    ("src/ghost_agent/utils/host_paths.py", "walk-read"):
+        "§4XC r1b iter_regular_files: the detector matches the `os.scandir` + "
+        "`read` NAMES only; every folder is opened O_DIRECTORY|O_NOFOLLOW and every "
+        "file O_NOFOLLOW relative to its parent's fd (no by-path open at all); "
+        "pinned by test_4xc_host_paths_race's mid-walk swap tests",
     ("src/ghost_agent/memory/profile.py", "walk-read"):
         "§4WM: globs user_profile.corrupt-*.json in the memory dir (agent-only, not model-writable) to keep "
         "one copy per content",
@@ -319,12 +324,6 @@ TREE_OP_ALLOWLIST = {
         "(agent and llama-server state, not model-writable) and only stats/unlinks its own names",
     ("src/ghost_agent/core/dream.py", "walk-read"):
         "§4MN archive retention: globs vector_reset_*.jsonl in the memory dir (agent-only, not model-writable)",
-    ("src/ghost_agent/tools/memory.py", "walk-read"):
-        "tool_gain_knowledge resolves the walked path and REFUSES it when "
-        "`_is_within_root` says it left the sandbox (the resolve-then-"
-        "contain pattern `_get_safe_path` uses), so a link cannot deliver a "
-        "host file. Traced §4GJ round 3; a check-then-open window remains, "
-        "bounded by the containment check",
 
     # ── §4GK round 4: the rule was widened past `os.walk` (rglob/glob/
     # iterdir/scandir/listdir), which surfaced these. Each was traced to the
@@ -383,9 +382,6 @@ TREE_OP_KNOWN_OFFENDERS = {
     # link planted between the check and the write redirects the bytes, and
     # the walk-read rule covers no writes at all. A declared fix, not a
     # derived one.
-    ("src/ghost_agent/api/routes.py", "walk-read"):
-        "load_workspace unpacks an uploaded zip into the sandbox with a "
-        "check-then-write; being fixed under §4GK round 4",
 }
 
 #: Calls that OPEN a walked path by name, so a symlink there is followed.

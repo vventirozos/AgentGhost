@@ -349,6 +349,22 @@ def drop_list_items(cont: str) -> tuple:
     return (text if text.strip() else ""), dropped
 
 
+#: §4XC r2: the most of a continued file read back (the parts are ~15 KB each)
+_READ_BACK_MAX = 16 * 1024 * 1024
+
+
+def _hp_text(host_dir, hp: Path) -> str:
+    """§4XC r2: the file being continued, read through the pinned walk from the
+    sandbox's OUTER root (O_NOFOLLOW at every folder, a FIFO refused, capped):
+    `read_text` by path followed a folder swapped for a link between rounds.
+    OSError/ValueError when it cannot be read that way."""
+    from ..utils.host_paths import read_in_sandbox
+    data = read_in_sandbox(host_dir, hp, _READ_BACK_MAX + 1)
+    if len(data) > _READ_BACK_MAX:
+        raise OSError(27, "the file is over the read-back cap")
+    return data.decode("utf-8", errors="replace")
+
+
 def _canonical_result(path: str, hp: Path, host_dir: Path) -> str:
     """The write tool's own confirmation shape — the ledgers and the
     verifier's FILE-ARTIFACT check parse exactly this."""
@@ -356,16 +372,16 @@ def _canonical_result(path: str, hp: Path, host_dir: Path) -> str:
         rel = str(hp.resolve().relative_to(Path(host_dir).resolve()))
     except Exception:  # noqa: BLE001
         rel = str(path)
-    chars = len(hp.read_text(encoding="utf-8", errors="replace"))
+    chars = len(_hp_text(host_dir, hp))
     return f"SUCCESS: Wrote {chars} chars to '{path}'. Script-side path (from sandbox cwd): '{rel}'."
 
 
-def _in_progress_note(path: str, hp: Path, appended: int, why: str) -> str:
+def _in_progress_note(path: str, hp: Path, appended: int, why: str, host_dir=None) -> str:
     """The note when the rounds stop short — built from the file as it NOW
     ends (review: the original note anchored the model to a tail that was
     mid-file after the appended rounds)."""
     try:
-        shown = hp.read_text(encoding="utf-8", errors="replace").rstrip("\n")[-400:]
+        shown = _hp_text(host_dir if host_dir is not None else hp.parent, hp).rstrip("\n")[-400:]
     except Exception:  # noqa: BLE001
         shown = ""
     _done = (f"the system continued it automatically for {appended} more part(s) and stopped" if appended
@@ -419,7 +435,7 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
                 why = "the request was cancelled"
                 break
             rounds += 1
-            text_now = hp.read_text(encoding="utf-8", errors="replace")
+            text_now = _hp_text(host_dir, hp)
             head, tail = text_now[:_HEAD_CHARS], text_now[-_TAIL_CHARS:]
             stats = _stats_note(req_id, text_now, ask)
             close_only = close_mode_note(text_now, ask)
@@ -523,12 +539,12 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
                         # another round would only add a second </body></html>
                         from ..tools.file_system import document_ends_here
                         try:
-                            done = bool(document_ends_here(path, await asyncio.to_thread(
-                                hp.read_text, encoding="utf-8", errors="replace")))
-                        except OSError:
+                            done = bool(document_ends_here(path, await asyncio.to_thread(_hp_text, host_dir, hp)))
+                        except (OSError, ValueError):
                             pass
             prev_finish = finish
-            size = hp.stat().st_size
+            from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
+            size = _sap(hp, host_dir).st_size
             pretty_log("Write Continued",
                        f"{path} — round {rounds}/{CUT_WRITE_CONTINUATIONS}: +{len(cont):,} chars "
                        f"(now {size:,} bytes){' — file complete' if done else ''}",
@@ -536,9 +552,8 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
         if not done and appended and not last_cut:
             # §4SH r2: a continuation whose text ENDS its document finished it, marker or not
             try:
-                done = bool(document_ends_here(path, await asyncio.to_thread(
-                    hp.read_text, encoding="utf-8", errors="replace")))
-            except OSError:
+                done = bool(document_ends_here(path, await asyncio.to_thread(_hp_text, host_dir, hp)))
+            except (OSError, ValueError):
                 pass
         if done:
             # §4SH r5–r7: "done" is not proof. Not right after a round whose cut dropped text
@@ -547,9 +562,8 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
             # cb27058e; JSON: not truncated — another parse error is the syntax note's to say)
             try:
                 _left = ("the last round was cut and nothing followed it" if last_cut
-                         else _document_left_open(path, await asyncio.to_thread(
-                             hp.read_text, encoding="utf-8", errors="replace")))
-            except OSError:
+                         else _document_left_open(path, await asyncio.to_thread(_hp_text, host_dir, hp)))
+            except (OSError, ValueError):
                 _left = ""
             if _left:
                 if last_cut and not appended:
@@ -563,15 +577,14 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
                 return first
             # an OK result with the note, like the tool's own cut-save: the
             # file GREW — a partial would book a strike (review)
-            return _canonical_result(path, hp, host_dir) + _in_progress_note(path, hp, appended, why)
+            return _canonical_result(path, hp, host_dir) + _in_progress_note(path, hp, appended, why, host_dir)
         _mark_in_progress(hp, False)
         note = await _syntax_feedback(hp, path)      # the finished file, checked like any write
         page = ""
         if str(path).lower().endswith((".html", ".htm")):   # §4SH r2: and its whole-page notes (advisory:
             from ..tools.file_system import html_page_notes  # in the text, never a partial)
             try:
-                page = await asyncio.to_thread(html_page_notes, await asyncio.to_thread(
-                    hp.read_text, encoding="utf-8", errors="replace"))
+                page = await asyncio.to_thread(html_page_notes, await asyncio.to_thread(_hp_text, host_dir, hp))
             except Exception:  # noqa: BLE001 — advice only; the finished file stands (r3)
                 pass
         text = (_canonical_result(path, hp, host_dir)

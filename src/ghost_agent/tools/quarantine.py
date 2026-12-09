@@ -426,10 +426,9 @@ async def quarantine_download(url: str, tor_proxy: Optional[str], *, home: Optio
     if not is_darkweb_url(url):
         return ToolOutcome.rejected("SYSTEM INSTRUCTION: quarantine_download is for dark-web (.onion/.i2p) URLs only.",
                                     reason_code="quarantine_not_darkweb")
-    from ..utils.egress_guard import resolve_egress_proxy
-    proxy = resolve_egress_proxy(tor_proxy, url) or "socks5h://127.0.0.1:9050"
-    if proxy.startswith("socks5://"):
-        proxy = proxy.replace("socks5://", "socks5h://", 1)   # the name is resolved INSIDE Tor
+    from ..utils.egress_guard import resolve_egress_proxy, socks5h
+    # the name is resolved INSIDE Tor (socks5h), whatever the scheme's case
+    proxy = socks5h(resolve_egress_proxy(tor_proxy, url) or "socks5h://127.0.0.1:9050")
     qdir = _ensure_dir(quarantine_dir(home))
     purge_expired(qdir)
     if total_bytes(qdir) >= MAX_TOTAL_BYTES:

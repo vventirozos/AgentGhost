@@ -227,6 +227,61 @@ def _constraint_list(value: Any) -> List[str]:
     return [str(value)]
 
 
+def _ws_boundary(store, ws_path) -> Path:
+    """§4XC r2: the folder every host operation on a project workspace is walked
+    from — the RESOLVED sandbox root (the outer root), or, for a store with no
+    sandbox root (tests, a host-chosen workspace_dir), the workspace's parent."""
+    root = getattr(store, "sandbox_root", None)
+    if root:
+        r = Path(root).resolve()
+        try:
+            from ..utils.host_paths import rel_parts_under
+            rel_parts_under(r, ws_path)
+            return r
+        except ValueError:
+            pass                    # an explicit workspace_dir outside the sandbox: a host-chosen folder
+    return Path(ws_path).resolve().parent
+
+
+def _ws_mkdir(store, ws_path) -> None:
+    """`mkdir(parents=True, exist_ok=True)` of a project workspace, every folder
+    below the boundary created/opened with O_NOFOLLOW from its parent's fd
+    (a planted `projects` link is refused, never followed)."""
+    from ..utils.host_paths import _open_dirs_from, rel_parts_under
+    b = _ws_boundary(store, ws_path)
+    os.makedirs(str(b), exist_ok=True)                  # the agent's own root
+    if Path(ws_path) == b or Path(ws_path).resolve() == b:
+        return
+    os.close(_open_dirs_from(b, rel_parts_under(b, ws_path), create=True))
+
+
+def _ws_read(store, ws_path, name: str, cap: int) -> Optional[bytes]:
+    """A workspace file's first ``cap`` bytes through the pinned walk (a link,
+    FIFO or device refused); None when it does not exist."""
+    from ..utils.host_paths import read_capped
+    try:
+        return read_capped(Path(ws_path) / name, cap, root=_ws_boundary(store, ws_path))
+    except FileNotFoundError:
+        return None
+
+
+def _ws_lstat(store, ws_path, name: str):
+    from ..utils.host_paths import lstat_under
+    try:
+        return lstat_under(_ws_boundary(store, ws_path), Path(ws_path) / name)
+    except FileNotFoundError:
+        return None
+
+
+def _ws_write(store, ws_path, name: str, data: bytes) -> Path:
+    """Atomic write of a workspace file through the pinned walk (tmp O_EXCL|
+    O_NOFOLLOW + rename relative to the pinned parent fd)."""
+    from ..utils.host_paths import write_bytes_atomic_under
+    target = Path(ws_path) / name
+    write_bytes_atomic_under(_ws_boundary(store, ws_path), target, data, create_dirs=True)
+    return target
+
+
 def _contained_workspace(store, ws):
     """Resolve a project workspace and refuse one that escapes the sandbox.
 
@@ -433,6 +488,8 @@ _REQUEST_ASK: Dict[str, str] = {}
 #: §4UY P10: where a PROJECT_CHANGES.md without the header (the model or the owner wrote over it) is kept before
 #: the log is rendered again — appended, never lost
 CHANGES_FOREIGN_NAME = "PROJECT_CHANGES.own.md"
+#: §4XC r2: the most of a written-over change log kept beside it in one go
+CHANGES_KEEP_MAX_BYTES = 8 * 1024 * 1024
 _CHANGE_SKIP_NAMES = {"PROJECT_CHANGES.md", "PROJECT_MAP.md", CHANGES_FOREIGN_NAME}
 #: §4UM review M2: the agent-owned change log file's first line. §4UY P10: a file of that name without it is kept
 #: (moved to CHANGES_FOREIGN_NAME) and the log is written again — before, one overwrite stopped the file for good
@@ -547,8 +604,13 @@ def _project_root(store, project_id: str) -> Optional[Path]:
         return None
 
 
+def _scope_of(p):
+    from ..utils.host_paths import scope_of
+    return scope_of(p)
+
+
 def snapshot_folder(root: Optional[Path], max_files: int = SNAPSHOT_MAX_FILES,
-                    max_seconds: float = SNAPSHOT_MAX_SECONDS) -> Optional[Dict[str, List[int]]]:
+                    max_seconds: float = SNAPSHOT_MAX_SECONDS, sandbox_dir=None) -> Optional[Dict[str, List[int]]]:
     """§4UM review M3: {project-relative path: [size, mtime_ns, ctime_ns]} of the regular files under ``root``
     (no link followed; .git, node_modules, .deps, caches, virtualenvs, target/ and dot-folders skipped; the
     system-written files and debris left out). None when more than ``max_files`` entries (every file and folder
@@ -560,14 +622,38 @@ def snapshot_folder(root: Optional[Path], max_files: int = SNAPSHOT_MAX_FILES,
     seen = 0
     deadline = time.monotonic() + max_seconds
 
-    def _skip_dir(dirpath: str, d: str) -> bool:
+    from ..utils.host_paths import walk_in_sandbox, _DIR_FLAGS
+
+    def _raise(e):                            # an unlistable folder: "too large", never a partial snapshot
+        raise e
+
+    def _skip_dir(dfd: int, d: str) -> bool:
         if d in _SNAPSHOT_SKIP_DIRS or d.startswith("."):
             return True
         marks = _SNAPSHOT_SKIP_IF.get(d)
-        return bool(marks) and any(os.path.lexists(os.path.join(dirpath, d, m)) for m in marks)
+        if not marks:
+            return False
+        try:                                  # §4XC r2 D: the marker probe relative to fds, never by path
+            sfd = os.open(d, _DIR_FLAGS, dir_fd=dfd)
+        except OSError:
+            return False
+        try:
+            for m in marks:
+                try:
+                    os.stat(m, dir_fd=sfd, follow_symlinks=False)
+                    return True
+                except OSError:
+                    pass
+            return False
+        finally:
+            os.close(sfd)
     try:
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = [d for d in dirnames if not _skip_dir(dirpath, d)]
+        # §4XC r2 D: listed through the pinned walk from the sandbox root (`os.walk` by path listed a HOST
+        # folder swapped in mid-walk: its names and sizes went into the change record)
+        for dirpath, dirnames, filenames, dfd in walk_in_sandbox(
+                sandbox_dir if sandbox_dir is not None else (_scope_of(root) or root), root, with_fd=True,
+                onerror=_raise):
+            dirnames[:] = [d for d in dirnames if not _skip_dir(dfd, d)]
             seen += len(dirnames) + len(filenames)
             if seen > max_files or time.monotonic() > deadline:
                 return None
@@ -577,7 +663,7 @@ def snapshot_folder(root: Optional[Path], max_files: int = SNAPSHOT_MAX_FILES,
                 if _skip_change_path(rel):
                     continue
                 try:
-                    st = os.lstat(full)
+                    st = os.stat(f, dir_fd=dfd, follow_symlinks=False)
                 except OSError:
                     continue
                 if not _stat.S_ISREG(st.st_mode):
@@ -666,7 +752,8 @@ def watch_project(store, project_id: str, *, rid: Optional[str] = None, key: Opt
             e["snap_seq"] = _next_seq()         # writes noted before it are not in its "before"
         snap = None
         try:
-            snap = snapshot_folder(_project_root(store, project_id))
+            snap = snapshot_folder(_project_root(store, project_id),
+                                   sandbox_dir=getattr(store, "sandbox_root", None))
         finally:
             with _DEFERRED_LOCK:
                 e["snap"] = snap if snap is not None else "too_large"
@@ -753,7 +840,8 @@ def note_change_write(store, project_id: str, rel: str, *, ask: str = "", rid: O
             kind = "changed" if rel in known else "added"
             if kind == "added" and full is not None:
                 try:
-                    born = getattr(full.stat(), "st_birthtime", None)
+                    from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
+                    born = getattr(_sap(full, getattr(store, "sandbox_root", None)), "st_birthtime", None)
                     if born is not None and float(born) < e["first"] - 5.0:
                         kind = "changed"            # an older file the records never listed
                 except OSError:
@@ -1026,7 +1114,9 @@ def _diffed_files(e: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     files = {r: dict(f) for r, f in e["files"].items() if not _skip_change_path(r)}
     root = _project_root(e["store"], e["pid"])
     snap = e.get("snap")
-    now = snapshot_folder(root, max_seconds=SNAPSHOT_FLUSH_SECONDS) if isinstance(snap, dict) else None
+    now = (snapshot_folder(root, max_seconds=SNAPSHOT_FLUSH_SECONDS,
+                           sandbox_dir=getattr(e["store"], "sandbox_root", None))
+           if isinstance(snap, dict) else None)
     if isinstance(snap, dict) and now is None:
         # round 3 M2: the flush walk failed (too large, too slow, unreadable) — never a silent drop: the entry
         # carries folder_too_large and the paths the tools reported. Round 5: the folder was comparable at the
@@ -1062,7 +1152,11 @@ def _diffed_files(e: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         elif b is None:
             kind = "removed"
             try:                                # when it went: the folder it was in changed then
-                _ps = os.stat((root / rel).parent) if (root / rel).parent.exists() else None
+                from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
+                try:
+                    _ps = _sap((root / rel).parent, getattr(e["store"], "sandbox_root", None))
+                except (OSError, ValueError):
+                    _ps = None
                 t = max(_ps.st_mtime, _ps.st_ctime) if _ps is not None else time.time()
             except OSError:
                 t = time.time()
@@ -1487,7 +1581,13 @@ def folder_layout(store, project_id: str, max_files: int = 60) -> List[str]:
             return []
         out: List[str] = []
         extra = 0
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        # §4XC r2 D: listed through the pinned walk from the sandbox root, at the workspace AS SPELLED (os.walk
+        # of the resolved root listed a HOST folder swapped in mid-walk: its names reached the briefing and
+        # `FILES (on disk now)`)
+        from ..utils.host_paths import walk_in_sandbox
+        _sbr = getattr(store, "sandbox_root", None)
+        root = Path(ws)
+        for dirpath, dirnames, filenames in walk_in_sandbox(_sbr if _sbr else (_scope_of(root) or root), root):
             dirnames[:] = sorted(d for d in dirnames if d not in _LAYOUT_SKIP_DIRS and not d.startswith("."))
             for f in sorted(filenames):
                 if f.startswith(".") or f.endswith((".pyc", ".tmp")):
@@ -1537,6 +1637,25 @@ def _note_trash(store, project_id: str, what: str) -> None:
     while len(d) > 64:
         d.pop(next(iter(d)))
 
+def _set_flags_at(dfd: int, name: str, flags: int) -> None:
+    """§4XC r2: chflags on the entry ``name`` of the directory ``dfd`` without
+    following a link: opened O_NOFOLLOW|O_NONBLOCK relative to the pinned
+    parent, flags set with fchflags (macOS/BSD; `os.chflags` takes neither an
+    fd nor a dir fd). Raises OSError when the entry cannot be opened."""
+    import ctypes as _ct
+    import ctypes.util as _ctu
+    fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
+    try:
+        from ..utils.host_paths import _block_if_regular
+        _block_if_regular(fd)                  # §4SD: a regular file's fd goes back to blocking (no read here)
+        libc = _ct.CDLL(_ctu.find_library("c"), use_errno=True)
+        if libc.fchflags(fd, _ct.c_uint(flags)) != 0:
+            e = _ct.get_errno()
+            raise OSError(e, os.strerror(e))
+    finally:
+        os.close(fd)
+
+
 class ProjectStore:
     """SQLite-backed store for projects, tasks, artifacts, and events.
 
@@ -1557,6 +1676,9 @@ class ProjectStore:
         self.memory_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.memory_dir / db_name
         self.sandbox_root = Path(sandbox_root) if sandbox_root else None
+        if self.sandbox_root is not None:          # §4XC E: a store's root is a KNOWN sandbox root
+            from ..utils.host_paths import register_sandbox_root
+            register_sandbox_root(self.sandbox_root)
         # Optional hook fired exactly when a project *transitions* to DONE
         # (see _fire_project_done). main.py wires this to the workspace
         # cleanup sweep so a finished project's scratch files are removed
@@ -1748,7 +1870,7 @@ class ProjectStore:
                        {"title": title, "kind": kind_norm, "req": _req})
         if workspace:
             try:
-                Path(workspace).mkdir(parents=True, exist_ok=True)
+                _ws_mkdir(self, workspace)          # §4XC r2: never through a planted link
             except Exception as e:
                 logger.warning("Could not create workspace dir %s: %s", workspace, e)
         return project_id
@@ -2157,7 +2279,7 @@ class ProjectStore:
                     # row is already gone at this point, so the
                     # project-id-based helper would no-op.
                     try:
-                        self._chmod_tree(ws_p, False)
+                        self._chmod_tree(ws_p, False, self.sandbox_root)
                     except Exception:
                         pass
                     # §4UY P20: into the host's project trash (purged after PROJECT_TRASH_KEEP_DAYS), never a
@@ -2165,7 +2287,11 @@ class ProjectStore:
                     if self._trash_workspace(project_id, ws_p):
                         _note_trash(self, project_id, "trash")
                     else:
-                        shutil.rmtree(ws_p, ignore_errors=True)
+                        try:                         # §4XC r2: pinned from the outer root, never by path
+                            from ..utils.host_paths import rmtree_under
+                            rmtree_under(root, ws_p)
+                        except (OSError, ValueError) as e:
+                            logger.warning("deleted project %s: its folder could not be removed: %s", project_id, e)
                         _note_trash(self, project_id, "removed")
                     # ⚠ the whole tree just went — stamp the removal mark
                     # (deleted=None = "everything") so a verdict in flight
@@ -2241,7 +2367,7 @@ class ProjectStore:
             return None
         path = Path(path_str)
         try:
-            path.mkdir(parents=True, exist_ok=True)
+            _ws_mkdir(self, path)                   # §4XC r2: never through a planted link
         except Exception as e:
             logger.warning("Could not ensure workspace %s: %s", path, e)
             return None
@@ -2782,15 +2908,36 @@ class ProjectStore:
             while dest.exists():
                 n += 1
                 dest = dest.with_name(f"{dest.name.split('.')[0]}.{n}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(ws_p), str(dest))
+            dest.parent.mkdir(parents=True, exist_ok=True)       # the HOST trash (agent's system dir)
+            # §4XC r2: renamed RELATIVE TO THE PINNED PARENT (walked from the outer
+            # root with O_NOFOLLOW) into the trash folder's fd — `shutil.move`
+            # by path followed a `projects` folder swapped for a link and moved
+            # a host folder into the trash. Across devices: a no-follow copy
+            # from pinned fds, then a pinned delete.
+            from ..utils.host_paths import pinned_parent, rmtree_under
+            _sb = Path(self.sandbox_root).resolve()
+            with pinned_parent(_sb, ws_p) as (_pfd, _nm):
+                _tfd = os.open(str(dest.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                               | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    try:
+                        os.rename(_nm, dest.name, src_dir_fd=_pfd, dst_dir_fd=_tfd)
+                    except OSError as e:
+                        import errno as _errno
+                        if e.errno != _errno.EXDEV:
+                            raise
+                        from ..tools.file_system import copytree_nofollow
+                        copytree_nofollow(ws_p, dest, _sb, src_root=_sb)
+                        rmtree_under(_sb, ws_p)
+                finally:
+                    os.close(_tfd)
             try:
                 purge_project_trash(self)
             except Exception:  # noqa: BLE001
                 pass
             logger.info("deleted project %s: its folder is in the trash at %s", project_id, dest)
             return dest
-        except (OSError, shutil.Error) as e:
+        except (OSError, ValueError, shutil.Error) as e:
             logger.warning("deleted project %s: folder not moved to the trash (removed instead): %s", project_id, e)
             return None
 
@@ -3033,30 +3180,37 @@ class ProjectStore:
             if ws_path is None or not ws_path.is_dir():
                 return None
             target = ws_path / self.CHANGELOG_NAME
-            if target.is_symlink():
+            # §4XC r2: every look at and write of the two files goes through the
+            # pinned walk from the outer root (by-path `open`/`read_text`/
+            # `os.replace` followed a folder swapped for a link)
+            import stat as _stat
+            _tst = _ws_lstat(self, ws_path, self.CHANGELOG_NAME)
+            if _tst is not None and _stat.S_ISLNK(_tst.st_mode):
                 logger.warning("%s: %s is a link — the change log file is not written", project_id, target.name)
                 return None
-            if target.exists():
+            if _tst is not None:
                 try:
-                    with open(target, "r", encoding="utf-8", errors="replace") as fh:
-                        first = fh.readline().strip()
+                    _head = _ws_read(self, ws_path, self.CHANGELOG_NAME, 4096) or b""
+                    first = _head.decode("utf-8", "replace").split("\n", 1)[0].strip()
                 except OSError:
                     first = ""
                 if first != CHANGES_FILE_HEADER:
                     # §4UY P10: written over (by the model, a command, the owner) — what it holds is kept beside
                     # it, and the agent's log takes its name back
                     keep = ws_path / CHANGES_FOREIGN_NAME
-                    if keep.is_symlink():
+                    _kst = _ws_lstat(self, ws_path, CHANGES_FOREIGN_NAME)
+                    if _kst is not None and _stat.S_ISLNK(_kst.st_mode):
                         logger.warning("%s: %s is a link — the change log file is not written", project_id,
                                        keep.name)
                         return None
                     try:
-                        body = target.read_text(encoding="utf-8", errors="replace")
+                        from ..utils.host_paths import append_bytes_under
+                        body = (_ws_read(self, ws_path, self.CHANGELOG_NAME, CHANGES_KEEP_MAX_BYTES) or b"").decode(
+                            "utf-8", "replace")
                         sep = (f"\n\n<!-- kept {time.strftime('%Y-%m-%d %H:%M')} from {target.name} -->\n"
-                               if keep.exists() and keep.stat().st_size else "")
-                        with open(keep, "a", encoding="utf-8") as fh:
-                            fh.write(sep + body)
-                    except OSError:
+                               if _kst is not None and _kst.st_size else "")
+                        append_bytes_under(_ws_boundary(self, ws_path), keep, (sep + body).encode("utf-8"))
+                    except (OSError, ValueError):
                         logger.warning("%s: %s could not be kept — left as it is", project_id, target.name)
                         return None
                     logger.warning("%s: %s had no header — its text kept in %s, the change log written again",
@@ -3092,17 +3246,7 @@ class ProjectStore:
                 lines.append("")
             if len(entries) >= CHANGES_FILE_MAX:
                 lines.append("(older entries: manage_projects action=changes)")
-            import uuid as _uuid
-            tmp = ws_path / f".{self.CHANGELOG_NAME}.{_uuid.uuid4().hex[:12]}.tmp"
-            try:
-                _fs_write_nofollow(tmp, "\n".join(lines).rstrip() + "\n")
-                os.replace(tmp, target)
-            finally:
-                try:
-                    if tmp.exists() or tmp.is_symlink():
-                        tmp.unlink()
-                except OSError:
-                    pass
+            _ws_write(self, ws_path, self.CHANGELOG_NAME, ("\n".join(lines).rstrip() + "\n").encode("utf-8"))
             return str(target)
         except Exception:  # noqa: BLE001
             logger.debug("change log file render skipped for %s", project_id, exc_info=True)
@@ -3765,23 +3909,17 @@ class ProjectStore:
             ws_path = _contained_workspace(self, ws)
             if ws_path is None:
                 return None
-            ws_path.mkdir(parents=True, exist_ok=True)
-            target = ws_path / "PROJECT_MAP.md"
-            tmp = target.with_suffix(".md.tmp")
-            # ⚠ O_NOFOLLOW: a fixed `.tmp` name inside a directory the
-            # model can write to. `os.replace` below does not follow a
-            # link, but this write did — a symlink planted at
-            # `PROJECT_MAP.md.tmp` redirected model-authored text onto an
-            # arbitrary host file. Demonstrated §4DX round 2.
-            _fs_write_nofollow(tmp, text)
-            os.replace(tmp, target)
+            # §4XC r2: folders made, tmp written and renamed through the pinned
+            # walk from the outer root (a unique O_EXCL|O_NOFOLLOW tmp: §4DX's
+            # planted `.tmp` link cannot be followed either)
+            target = _ws_write(self, ws_path, "PROJECT_MAP.md", text.encode("utf-8"))
             return str(target)
         except Exception as e:
             logger.debug("PROJECT_MAP write failed: %s", e)
             return None
 
     @staticmethod
-    def _chmod_tree(ws: Path, readonly: bool) -> int:
+    def _chmod_tree(ws: Path, readonly: bool, sandbox_root=None) -> int:
         """Walk ``ws`` flipping the write bits. Path-direct so callers that
         have already deleted the DB row (hard delete) can still restore
         writability before rmtree."""
@@ -3797,9 +3935,15 @@ class ProjectStore:
             # §4LP: never through a link — `ln -s /Users/…/file x` inside the
             # workspace made release chmod a HOST file read-only (and delete
             # make it writable); rglob also descends symlinked directories
+            # §4XC r2 D: listed through the pinned walk from the SANDBOX ROOT (``sandbox_root``; a caller
+            # without one: the scope the path is spelled in) — `rglob` listed a host folder swapped in
+            from ..utils.host_paths import walk_in_sandbox, scope_of
+            _sbr = Path(sandbox_root) if sandbox_root else (scope_of(ws) or ws)
             _root = ws.resolve()
-            entries = [e for e in [ws, *ws.rglob("*")]
-                       if not e.is_symlink() and e.resolve().is_relative_to(_root)]
+            entries = [ws]
+            for _dp, _dirs, _files in walk_in_sandbox(_sbr, ws):
+                entries += [Path(_dp) / n for n in _dirs + _files]
+            entries = [e for e in entries if not e.is_symlink()]
             # (fifth review) a released app's RUNTIME STATE stays writable:
             # the Jiu Jitsu Calendar keeps its sqlite db next to app.py, and
             # sqlite must also create its journal in that folder. The db and
@@ -3808,34 +3952,50 @@ class ProjectStore:
             # overwriting app.py and an immutable subfolder is refused).
             _state = {p for p in entries if not p.is_symlink() and p.is_file() and _is_runtime_state(p.name)}
             _exempt = _state | {p.parent for p in _state}
+            # §4XC r2: every chmod/chflags is done RELATIVE TO A PINNED PARENT
+            # (walked from the outer sandbox root with O_NOFOLLOW): `p.chmod`
+            # followed a parent folder swapped for a link after the listing,
+            # and chmod'ed the host. Mode bits via fchmodat(AT_SYMLINK_NOFOLLOW);
+            # flags via fchflags on an fd opened O_NOFOLLOW from that parent
+            # (an entry that cannot be opened keeps its flags — the system only
+            # ever SET the flag on an entry it could open).
+            from ..utils.host_paths import pinned_parent, sandbox_boundary
+            _outer = sandbox_boundary(_sbr)
+            if _outer == _root:             # a workspace that is not a project scope: walk from its parent
+                _outer = _outer.parent
             for p in entries:
                 try:
-                    if _imm and not p.is_symlink():
-                        _fl = p.lstat().st_flags
-                        if (not readonly or p in _exempt) and _fl & _imm:
-                            os.chflags(p, _fl & ~_imm, follow_symlinks=False)
-                    mode = p.stat().st_mode
-                    if readonly and p in _exempt:
-                        # writable for real: the a-w bits alone already made
-                        # sqlite refuse ("attempt to write a readonly
-                        # database") — the calendar could not save since its
-                        # release (measured in the sandbox, fifth review)
-                        if not mode & stat.S_IWUSR:
-                            p.chmod(mode | stat.S_IWUSR)
+                    with pinned_parent(_outer, p) as (_dfd, _nm):
+                        _st = os.stat(_nm, dir_fd=_dfd, follow_symlinks=False)
+                        if stat.S_ISLNK(_st.st_mode):
+                            continue
+                        if _imm:
+                            _fl = _st.st_flags
+                            if (not readonly or p in _exempt) and _fl & _imm:
+                                _set_flags_at(_dfd, _nm, _fl & ~_imm)
+                        mode = _st.st_mode
+                        if readonly and p in _exempt:
+                            # writable for real: the a-w bits alone already made
+                            # sqlite refuse ("attempt to write a readonly
+                            # database") — the calendar could not save since its
+                            # release (measured in the sandbox, fifth review)
+                            if not mode & stat.S_IWUSR:
+                                os.chmod(_nm, stat.S_IMODE(mode | stat.S_IWUSR), dir_fd=_dfd,
+                                         follow_symlinks=False)
+                                touched += 1
+                            continue
+                        if readonly:
+                            new_mode = mode & ~(stat.S_IWUSR | stat.S_IWGRP
+                                                | stat.S_IWOTH)
+                        else:
+                            new_mode = mode | stat.S_IWUSR
+                        if new_mode != mode:
+                            os.chmod(_nm, stat.S_IMODE(new_mode), dir_fd=_dfd, follow_symlinks=False)
                             touched += 1
-                        continue
-                    if readonly:
-                        new_mode = mode & ~(stat.S_IWUSR | stat.S_IWGRP
-                                            | stat.S_IWOTH)
-                    else:
-                        new_mode = mode | stat.S_IWUSR
-                    if new_mode != mode:
-                        p.chmod(new_mode)
-                        touched += 1
-                    if _imm and readonly and not p.is_symlink():
-                        _fl = p.lstat().st_flags
-                        if not _fl & _imm:
-                            os.chflags(p, _fl | _imm, follow_symlinks=False)
+                        if _imm and readonly:
+                            _fl = os.stat(_nm, dir_fd=_dfd, follow_symlinks=False).st_flags
+                            if not _fl & _imm:
+                                _set_flags_at(_dfd, _nm, _fl | _imm)
                 except Exception:
                     continue
         except Exception:
@@ -3857,7 +4017,7 @@ class ProjectStore:
         ws = Path(str((proj or {}).get("workspace_dir") or "").strip())
         if not ws.is_absolute() or not ws.is_dir() or not _inside_sandbox(self, ws):
             return 0
-        return self._chmod_tree(ws, readonly)
+        return self._chmod_tree(ws, readonly, self.sandbox_root)
 
     def unregister_file(self, project_id: str, rel_path: str) -> Dict[str, int]:
         """Remove a file from the deliverable record AND the manifest.
@@ -4072,16 +4232,8 @@ class ProjectStore:
             ws_path = _contained_workspace(self, ws)
             if ws_path is None:
                 return None
-            ws_path.mkdir(parents=True, exist_ok=True)
-            target = ws_path / "RELEASE.md"
-            tmp = target.with_suffix(".md.tmp")
-            # ⚠ O_NOFOLLOW: a fixed `.tmp` name inside a directory the
-            # model can write to. `os.replace` below does not follow a
-            # link, but this write did — a symlink planted at
-            # `RELEASE.md.tmp` redirected model-authored text onto an
-            # arbitrary host file. Demonstrated §4DX round 2.
-            _fs_write_nofollow(tmp, "\n".join(lines))
-            os.replace(tmp, target)
+            # §4XC r2: through the pinned walk from the outer root (see PROJECT_MAP)
+            target = _ws_write(self, ws_path, "RELEASE.md", "\n".join(lines).encode("utf-8"))
             return str(target)
         except Exception as e:
             logger.debug("RELEASE.md write failed: %s", e)

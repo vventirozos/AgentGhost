@@ -454,12 +454,16 @@ def test_a_cut_off_container_is_actually_recreated_not_re_adopted(tmp_path):
     # THIS generation was already enforced — the class default is False, so
     # without setting it the flag assertion below passes in both worlds.
     sb._tor_attempted = True
-    sb.container.attrs = {"HostConfig": {"NetworkMode": "bridge"},
-                          "NetworkSettings": {"Networks": {}}}   # cut off
+    # §4XC: the namespace (and so the cut-off) belongs to the network sidecar
+    sb.sidecar.attrs["NetworkSettings"] = {"Networks": {}}   # cut off
     sb.mark_ready()                       # a FRESH readiness stamp
     assert sb._ready_is_fresh()
+    sidecar = sb.sidecar
     with patch("ghost_agent.sandbox.docker.pretty_log"):
         sb._recreate_if_cut_off()
+    # the cut-off sidecar goes too: the recreate gets a fresh namespace whose
+    # rules its own entrypoint loads (a kept one stays disconnected for ever)
+    assert sidecar.remove.called and sidecar.remove.call_args.kwargs.get("force") is True
     # it dropped the container AND reset the per-generation enforcement flag:
     # without the reset the replacement comes up with no Tor rules at all,
     # because `_enforce_egress_once` is a no-op while the flag is set.
@@ -1022,7 +1026,9 @@ def test_the_cut_off_flag_is_cleared_by_a_new_container_generation(tmp_path):
                     and n.targets[0].attr == "_cut_off"
                     and isinstance(n.value, ast.Constant)):
                 (setters if n.value.value is True else clearers).append(fn.name)
-    assert set(setters) == {"_block_egress_hard"}, setters
+    # §4XC: `_enforce_tor_egress` raises it for a sandbox created with NO network
+    # (the sidecar was unavailable) — no disconnect to make, the same retry owed
+    assert set(setters) == {"_block_egress_hard", "_enforce_tor_egress"}, setters
     # every generation boundary must clear it, not just the recreate
     assert "_recreate_if_cut_off" in clearers, clearers
     assert "_ensure_running_impl" in clearers, (

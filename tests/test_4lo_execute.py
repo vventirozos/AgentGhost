@@ -38,13 +38,15 @@ def test_apt_is_told_not_to_drop_privileges_once_per_container():
     calls = []
     sb._exec_run = lambda cmd, **kw: (calls.append((cmd, kw)), (0, b"clean"))[1]
     sb._settle_privileges_once()
-    assert any(c == D.APT_NO_DROP_CMD and kw.get("user") == "root" for c, kw in calls)
+    assert any(c == D.APT_NO_DROP_CMD and kw.get("user") == "0:0" for c, kw in calls)  # §4XC r3: numeric
     assert "APT::Sandbox::User root" in D.APT_NO_DROP_CMD
 
 
 def test_the_torrc_never_asks_tor_to_change_user():
+    # §4XC: the sidecar's entrypoint STARTS Tor as the numeric uid (setpriv, no caps)
     from ghost_agent.sandbox import tor_egress as T
-    assert "\nUser " not in T.TORRC and "chown -R" in T.prepare_tor_cmd()
+    assert "\nUser " not in T.TORRC
+    assert f"setpriv --reuid={T.TOR_UID} --regid={T.TOR_GID} --clear-groups --inh-caps=-all" in T.ENTRYPOINT
 
 
 # ── F1: a broken pipe is forgiven only where a reader can close early ──
@@ -264,24 +266,9 @@ def test_a_later_file_read_is_not_part_of_the_run_above_it():
     assert find_conflicting_line(ev, "Accuracy: 0.91", "accuracy is 0.91") == "Accuracy: 0.87"
 
 
-def _sandbox_for_integrity(outputs):
-    from ghost_agent.sandbox import docker as D
-    sb = D.DockerSandbox.__new__(D.DockerSandbox)
-    sb.container = MagicMock(id="c1")
-    it = iter(outputs)
-    sb._exec_run = lambda cmd, **kw: (0, next(it).encode())
-    sb.blocked = []
-    sb._block_egress_hard = lambda why: sb.blocked.append(why)
-    return sb
-
-
-def test_tor_is_not_started_over_a_preload_or_a_changed_binary():
-    sb = _sandbox_for_integrity(["abc  /usr/bin/tor\n", "abc  /usr/bin/tor\n", "zzz  /usr/bin/tor\n"])
-    assert sb._tor_integrity_ok() is True          # first start records the digest
-    assert sb._tor_integrity_ok() is True          # unchanged
-    assert sb._tor_integrity_ok() is False and "changed" in sb.blocked[-1]
-    pre = _sandbox_for_integrity(["PRELOAD\nabc  /usr/bin/tor\n"])
-    assert pre._tor_integrity_ok() is False and "ld.so.preload" in pre.blocked[-1]
+# (§4XC: the in-sandbox Tor integrity check — preload / binary digest — went with
+# the in-sandbox Tor: Tor runs in the network sidecar's own read-only image, which
+# the sandbox's root cannot write. tests/test_4xc_sidecar.py pins that container.)
 
 
 def test_a_container_that_keeps_setuid_is_a_critical_drift(monkeypatch):
@@ -319,19 +306,6 @@ def test_a_detached_job_labelled_with_the_wrapped_command_is_still_read():
 @pytest.mark.parametrize("cmd", ["gen |& head -1", "gen | /usr/bin/head -1"])
 def test_more_early_reader_shapes_are_forgiven(cmd):
     assert _normalise_exit(cmd, 1, "BrokenPipeError: [Errno 32] Broken pipe") == 0
-
-
-def test_an_integrity_check_that_cannot_run_keeps_tor_down():
-    from ghost_agent.sandbox import docker as D
-    sb = D.DockerSandbox.__new__(D.DockerSandbox)
-    sb.container = MagicMock(id="c1")
-    sb.blocked = []
-    sb._block_egress_hard = lambda why: sb.blocked.append(why)
-
-    def boom(cmd, **kw):
-        raise RuntimeError("exec failed")
-    sb._exec_run = boom
-    assert sb._tor_integrity_ok() is False and sb.blocked
 
 
 # ── §4LP follow-up: the seven open §4LO items ──

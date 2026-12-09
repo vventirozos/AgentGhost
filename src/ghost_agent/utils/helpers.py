@@ -4,7 +4,7 @@ import os
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
-import httpx
+import httpx  # pylint: disable=unused-import  # tests patch `helpers.httpx` (§4XC: the client comes from egress_guard)
 import subprocess
 import platform
 import ipaddress
@@ -26,8 +26,14 @@ def _ip_is_internal(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
+    # §4XC B-MINOR-7: the tailnet's 100.64/10 (CGNAT) is neither "private"
+    # nor "global" to `ipaddress`, so it passed this test — with
+    # --no-mandatory-tor a fetch could reach tailnet services. Everything
+    # the egress classifier calls LOCAL is internal here as well.
+    from .egress_guard import host_is_local
     return (
-        ip.is_private or ip.is_loopback or ip.is_link_local
+        host_is_local(ip_str)
+        or ip.is_private or ip.is_loopback or ip.is_link_local
         or ip.is_reserved or ip.is_multicast or ip.is_unspecified
     )
 
@@ -383,9 +389,8 @@ async def helper_fetch_url_content(
     """
     # 1. Setup Tor Proxy (computed BEFORE the SSRF guard so the guard knows
     # whether to do a host-side DNS lookup — see below).
-    proxy_url = proxy_override or os.getenv("TOR_PROXY", "socks5://127.0.0.1:9050")
-    if proxy_url and proxy_url.startswith("socks5://"):
-        proxy_url = proxy_url.replace("socks5://", "socks5h://")
+    from .egress_guard import socks5h
+    proxy_url = socks5h(proxy_override or os.getenv("TOR_PROXY", "socks5://127.0.0.1:9050"))
 
     # --- URL VALIDATION (shared SSRF guard) ---
     # Reject non-http(s) schemes and any host that is/resolves to an
@@ -508,7 +513,8 @@ async def helper_fetch_url_content(
                         await aclose_curl_response(resp)
             else:
                 # Fallback to httpx if curl_cffi is missing for some reason
-                async with httpx.AsyncClient(proxy=_attempt_proxy, timeout=20.0, follow_redirects=True) as client:
+                from .egress_guard import async_client
+                async with async_client(proxy=_attempt_proxy, timeout=20.0, follow_redirects=True) as client:
                     async with client.stream("GET", url, headers=headers or {"User-Agent": "Mozilla/5.0"}) as resp:
                         content_type = resp.headers.get("content-type", "").lower()
                         status_code = resp.status_code

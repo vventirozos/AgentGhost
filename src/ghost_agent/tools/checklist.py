@@ -359,10 +359,18 @@ async def _run_one(check: str, *, run_execute, page_probe, sandbox_dir) -> Tuple
             from .file_system import _get_safe_path
             p = _get_safe_path(sandbox_dir, target)
             if p.is_dir():
-                n = sum(1 for _ in p.iterdir())
+                from ..utils.host_paths import listdir_in_sandbox   # §4XC r2 D: pinned listing
+                n = len(listdir_in_sandbox(sandbox_dir, p))
                 return n > 0, f"{target}/: a folder with {n} item(s)"
-            ok = p.is_file() and p.stat().st_size > 0
-            return ok, (f"{target}: {p.stat().st_size} bytes" if p.is_file() else f"{target}: missing")
+            from ..utils.host_paths import stat_agent_path   # §4XC E: pinned lstat (never a host file's size)
+            import stat as _stat
+            try:
+                _st = stat_agent_path(p, sandbox_dir)
+            except (OSError, ValueError):
+                _st = None
+            reg = _st is not None and _stat.S_ISREG(_st.st_mode)
+            ok = reg and _st.st_size > 0
+            return ok, (f"{target}: {_st.st_size} bytes" if reg else f"{target}: missing")
         except Exception as e:  # noqa: BLE001
             return False, f"{target}: {e}"
     if run_execute is None:

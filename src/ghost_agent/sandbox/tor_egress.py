@@ -1,53 +1,59 @@
-"""Transparent Tor for the sandbox (§4FU, 2026-09-09).
+"""Transparent Tor for the sandbox — the network-namespace sidecar (§4FU 2026-09-09, §4XC 2026-12-09).
 
-The sandbox container was a direct-egress island. Measured from inside the
-live container on 2026-09-09: ``{"IsTor": false, "IP": <the operator's real
-address>}`` — bridge networking, no proxy variables, no Tor process, DNS
-through the host's resolver. The host's egress guard exempts the sandbox
-on the belief that "its egress is enforced by the sandbox's internal Tor
-daemon"; that daemon never ran. Across the trajectory corpus the model had
-reached the network from the sandbox 161 times (125 curl/wget, 19 pip, 12
-Python requests, 3 apt, 2 git), each from the real IP — and a fetched page
-can tell the model to run a command that posts data somewhere, which then
-leaves from the real IP past every host-side guard.
+The sandbox reaches the internet only through Tor. §4FU did that with a Tor and
+iptables rules INSIDE the sandbox container, loaded by privileged ``docker exec``.
+§4XC (reader A, reproduced on a throwaway replica) showed that every such exec
+resolved its programs and names through a filesystem the sandbox's own root can
+write: a planted ``/usr/local/bin/iptables`` ran with every capability, a planted
+``pgrep`` ran as the Tor uid the firewall exempts, and ``debian-tor`` edited to uid 0
+in ``/etc/passwd`` made the next rule load exempt ROOT — a plain curl then left with
+the host's real address. And a dead Tor stayed "enforced" (the live Tor died on
+2026-12-09 and nothing noticed).
 
-The operator chose transparent enforcement (option 1, hybrid):
+So egress moved out of the sandbox's filesystem. A SIDECAR container owns the
+network namespace:
 
-  * an in-container Tor, run as the unprivileged ``debian-tor`` user, with a
-    ``TransPort`` and a ``DNSPort`` beside its ``SocksPort``;
-  * iptables rules in the container's OWN network namespace — the only
-    place the original destination of a redirected connection survives —
-    that send every TCP connection to the TransPort and every DNS query to
-    the DNSPort, exempt only Tor's own traffic (matched by uid) and
-    loopback, and REJECT everything else (other UDP, ICMP, all IPv6);
-  * applied through a PRIVILEGED ``docker exec``: the container itself
-    runs with Docker's default capability set, which lacks ``NET_ADMIN``,
-    so a command the model runs (even as root) cannot flush the rules;
-  * provisioning stays direct — apt, pip and the Chromium download run
-    BEFORE the rules go in (the reason the old design gave for direct
-    egress), so a full provision is not paid over Tor;
-  * fail-closed: the rules are loaded before Tor has bootstrapped. Until it
-    does, and if it ever dies, nothing leaves the sandbox at all.
+  * its own image (``SIDECAR_IMAGE``, never committed from the sandbox), read-only
+    root filesystem, no shell the sandbox can reach (separate mount and pid
+    namespaces — the sandbox only SHARES the network namespace);
+  * its entrypoint loads the v4 and v6 rules with ONE ``iptables-nft-restore`` each
+    (atomic — no flush-then-append window) BEFORE Tor starts, on EVERY start of the
+    sidecar (a restarted sidecar has a fresh namespace with no rules; rules loaded
+    later by the agent would leave a window — measured in the trial: a sandbox
+    restarted into a rule-less namespace answered ``IsTor: false``);
+  * Tor runs under a restart loop as the NUMERIC uid ``TOR_UID`` via ``setpriv`` with
+    no capabilities; the rules exempt that number, never a name;
+  * the sandbox is created with ``network_mode=container:<sidecar>``: its first
+    process already runs under the rules, and nothing privileged ever runs inside
+    the sandbox's filesystem. Published service ports belong to the sidecar.
 
-The spike that settled the design, on the live container: bootstrap in
-16 s; ``curl`` and raw ``urllib`` both ``IsTor: true`` on different exits;
-``host example.com`` resolved through the DNSPort; UDP to port 123 and
-IPv6 blocked; ``iptables -F`` as the container's root: "needs NET_ADMIN";
-``pip download six`` succeeded over Tor.
+The sandbox's root cannot reach uid ``TOR_UID`` BECAUSE the sandbox is created with
+``cap_drop ALL`` + the kept set (no SETUID/SETGID/NET_RAW), no-new-privileges, and is
+never exec'd into as that uid. That condition is FORCED in sidecar mode (the
+``GHOST_SANDBOX_DROP_CAPS=0`` opt-out is ignored there) and CHECKED on the live
+container before every "enforced" (docker.py ``_sandbox_not_confined``): with SETUID a
+sandbox root took uid 101 and sent around the redirect (§4XC review r1). Known limit:
+the sandbox shares the sidecar's loopback, so in Tor's ~2 s restart gap it could bind
+Tor's ports first — that denies service (traffic loops to the squatter, the TLS check
+cannot be faked) but does not leak.
 
-This module holds the CONFIGURATION as data — the torrc, the rule script,
-the probes — so it can be pinned without a container. ``sandbox/docker.py``
-owns the sequencing.
+This module holds the CONFIGURATION as data — the torrc, the rules, the entrypoint,
+the probes — so it can be pinned without a container. ``sandbox/docker.py`` owns
+the sequencing.
 """
 from __future__ import annotations
 
 import json
+import os
 import shlex
 from typing import Optional, Tuple
 
-TOR_USER = "debian-tor"
-TORRC_PATH = "/etc/tor/torrc.ghost"
-TOR_LOG = "/var/log/tor/notices.log"
+#: The sidecar's image. Built by ``sandbox/Dockerfile.net`` (or frozen once from a
+#: verified image); NEVER a tag the agent commits the sandbox into.
+SIDECAR_IMAGE = os.environ.get("GHOST_SANDBOX_NET_IMAGE", "ghost-sandbox-net:1")
+#: Tor's uid and gid inside the sidecar — numeric, so no passwd file decides them.
+TOR_UID = 101
+TOR_GID = 103
 SOCKS_PORT = 9050
 TRANS_PORT = 9040
 DNS_PORT = 5353
@@ -58,6 +64,13 @@ VIRTUAL_NET = "10.192.0.0/10"
 NAT_CHAIN = "GHOST_TOR"
 FILTER_CHAIN = "GHOST_TOR_F"
 V6_CHAIN = "GHOST_TOR6"
+#: Where Tor's state lives in the sidecar (a named volume: a restart keeps the
+#: consensus, so a bootstrap takes seconds, not minutes).
+TOR_DATA = "/var/lib/tor"
+#: Tor's notice log — on the sidecar's tmpfs, truncated before every Tor start so
+#: "Bootstrapped 100" always describes the Tor that is running now.
+TOR_LOG = "/tmp/tor-notices.log"
+TORRC_PATH = "/tmp/torrc"
 BOOTSTRAP_TIMEOUT_S = 75.0
 BOOTSTRAP_POLL_S = 2.0
 #: An UNUSABLE verification answer (no connection, HTML, another schema) is asked
@@ -65,142 +78,152 @@ BOOTSTRAP_POLL_S = 2.0
 VERIFY_RETRIES = 2
 VERIFY_RETRY_S = 3.0
 VERIFY_RETRY_TIMEOUT_S = 10
+#: Capabilities of the sidecar's entrypoint (root): load the rules, own Tor's data
+#: dir, and drop to TOR_UID. Tor itself runs with none.
+SIDECAR_CAPS = ("NET_ADMIN", "SETUID", "SETGID", "CHOWN", "FOWNER")
+#: The uid the verification request runs as — any uid other than TOR_UID goes
+#: through the redirect exactly like sandbox code does.
+VERIFY_UID = 65534
 
-# §4LO: NO `User` line. Tor is STARTED as {TOR_USER} (a docker exec with that
-# user) instead of starting as root and dropping to it — which needed
-# SETUID/SETGID in the container, and with those ANY sandbox code could
-# setuid({TOR_USER}) and inherit the firewall's exemption for Tor's own
-# traffic: a direct, un-Torified connection (verified live, 2026-10-05).
-TORRC = f"""# Written by ghost_agent (sandbox/tor_egress.py). Do not edit by hand.
-DataDirectory /var/lib/tor
+TORRC = f"""DataDirectory {TOR_DATA}
 SocksPort 127.0.0.1:{SOCKS_PORT}
 TransPort 127.0.0.1:{TRANS_PORT}
 DNSPort 127.0.0.1:{DNS_PORT}
 AutomapHostsOnResolve 1
 VirtualAddrNetworkIPv4 {VIRTUAL_NET}
 Log notice file {TOR_LOG}
+Log notice stdout
 """
 
-#: Idempotent: (re)creates the three chains, hooks them into OUTPUT once.
-#: §4UY N6: the SOCKS-port rule decides nothing (the next rule RETURNs all
-#: loopback anyway) — it COUNTS the connections sandbox code opens to Tor's
-#: SocksPort, the one way out the redirect rules below never see. Together
-#: with the REDIRECT counters it is how `net_connections` knows whether a
-#: run reached the network (`counters_cmd`, `parse_net_counters`).
-#: Order inside the nat chain is the contract — Tor's own traffic and
-#: loopback must be exempted BEFORE the redirects, or Tor would be sent to
-#: itself.
-RULES_SCRIPT = f"""set -e
-iptables -t nat -N {NAT_CHAIN} 2>/dev/null || iptables -t nat -F {NAT_CHAIN}
-iptables -t nat -A {NAT_CHAIN} -m owner --uid-owner {TOR_USER} -j RETURN
-iptables -t nat -A {NAT_CHAIN} -o lo -p tcp --dport {SOCKS_PORT} -j RETURN
-iptables -t nat -A {NAT_CHAIN} -o lo -j RETURN
-iptables -t nat -A {NAT_CHAIN} -d 127.0.0.0/8 -j RETURN
-iptables -t nat -A {NAT_CHAIN} -p udp --dport 53 -j REDIRECT --to-ports {DNS_PORT}
-iptables -t nat -A {NAT_CHAIN} -p tcp --dport 53 -j REDIRECT --to-ports {DNS_PORT}
-iptables -t nat -A {NAT_CHAIN} -p tcp -j REDIRECT --to-ports {TRANS_PORT}
-iptables -t nat -C OUTPUT -j {NAT_CHAIN} 2>/dev/null || iptables -t nat -A OUTPUT -j {NAT_CHAIN}
-iptables -N {FILTER_CHAIN} 2>/dev/null || iptables -F {FILTER_CHAIN}
-iptables -A {FILTER_CHAIN} -m owner --uid-owner {TOR_USER} -j ACCEPT
-iptables -A {FILTER_CHAIN} -o lo -j ACCEPT
-iptables -A {FILTER_CHAIN} -d 127.0.0.0/8 -j ACCEPT
-iptables -A {FILTER_CHAIN} -m state --state ESTABLISHED,RELATED -j ACCEPT
-iptables -A {FILTER_CHAIN} -j REJECT --reject-with icmp-port-unreachable
-iptables -C OUTPUT -j {FILTER_CHAIN} 2>/dev/null || iptables -A OUTPUT -j {FILTER_CHAIN}
-ip6tables -N {V6_CHAIN} 2>/dev/null || ip6tables -F {V6_CHAIN}
-ip6tables -A {V6_CHAIN} -o lo -j ACCEPT
-ip6tables -A {V6_CHAIN} -j REJECT
-ip6tables -C OUTPUT -j {V6_CHAIN} 2>/dev/null || ip6tables -A OUTPUT -j {V6_CHAIN}
+#: iptables-restore input. Order inside the nat chain is the contract — Tor's own
+#: traffic and loopback must be exempted BEFORE the redirects, or Tor would be sent
+#: to itself. §4UY N6: the SOCKS-port rule decides nothing (the next rule RETURNs all
+#: loopback anyway) — it COUNTS the connections sandbox code opens to Tor's SocksPort,
+#: the one way out the redirect rules never see (`counters_cmd`, `parse_net_counters`).
+RULES_V4 = f"""*nat
+:{NAT_CHAIN} - [0:0]
+-A OUTPUT -j {NAT_CHAIN}
+-A {NAT_CHAIN} -m owner --uid-owner {TOR_UID} -j RETURN
+-A {NAT_CHAIN} -o lo -p tcp -m tcp --dport {SOCKS_PORT} -j RETURN
+-A {NAT_CHAIN} -o lo -j RETURN
+-A {NAT_CHAIN} -d 127.0.0.0/8 -j RETURN
+-A {NAT_CHAIN} -p udp -m udp --dport 53 -j REDIRECT --to-ports {DNS_PORT}
+-A {NAT_CHAIN} -p tcp -m tcp --dport 53 -j REDIRECT --to-ports {DNS_PORT}
+-A {NAT_CHAIN} -p tcp -j REDIRECT --to-ports {TRANS_PORT}
+COMMIT
+*filter
+:{FILTER_CHAIN} - [0:0]
+-A OUTPUT -j {FILTER_CHAIN}
+-A {FILTER_CHAIN} -m owner --uid-owner {TOR_UID} -j ACCEPT
+-A {FILTER_CHAIN} -o lo -j ACCEPT
+-A {FILTER_CHAIN} -d 127.0.0.0/8 -j ACCEPT
+-A {FILTER_CHAIN} -m state --state RELATED,ESTABLISHED -j ACCEPT
+-A {FILTER_CHAIN} -j REJECT --reject-with icmp-port-unreachable
+COMMIT
+"""
+
+RULES_V6 = f"""*filter
+:{V6_CHAIN} - [0:0]
+-A OUTPUT -j {V6_CHAIN}
+-A {V6_CHAIN} -o lo -j ACCEPT
+-A {V6_CHAIN} -j REJECT
+COMMIT
+"""
+
+#: The sidecar's whole program. `set -eu`: a rule load that fails ends the
+#: container — the sandbox, which lives in this namespace, then has no network at
+#: all (fail-closed by construction). Absolute paths only; the image is trusted.
+ENTRYPOINT = f"""set -eu
+/usr/sbin/iptables-nft-restore <<'GHOST_RULES_V4'
+{RULES_V4}GHOST_RULES_V4
+/usr/sbin/ip6tables-nft-restore <<'GHOST_RULES_V6'
+{RULES_V6}GHOST_RULES_V6
+/bin/mkdir -p {TOR_DATA}
+/bin/chown {TOR_UID}:{TOR_GID} {TOR_DATA}
+/bin/chmod 700 {TOR_DATA}
+/usr/bin/printf '%s' {shlex.quote(TORRC)} > {TORRC_PATH}
+echo GHOST_RULES_LOADED
+# From here on nothing may end the container: the rules are in, and a sidecar that
+# exits takes the sandbox's whole network with it. Tor is simply started again.
+set +e
+while :; do
+  /bin/rm -f {TOR_LOG}
+  : > {TOR_LOG}
+  /bin/chown {TOR_UID}:{TOR_GID} {TOR_LOG}
+  /usr/bin/setpriv --reuid={TOR_UID} --regid={TOR_GID} --clear-groups --inh-caps=-all --no-new-privs \
+    /usr/bin/tor --defaults-torrc /dev/null -f {TORRC_PATH} --__ReloadTorrcOnSIGHUP 0 || true
+  echo "GHOST_TOR_EXITED"
+  /bin/sleep 2
+done
 """
 
 #: The one address whose answer is a verdict, not just an echo.
 CHECK_URL = "https://check.torproject.org/api/ip"
 
 
-def write_torrc_cmd() -> str:
-    """A shell command that writes the torrc and prepares the log dir."""
-    return ("sh -c " + shlex.quote(
-        f"mkdir -p /var/log/tor && chown {TOR_USER}:{TOR_USER} /var/log/tor && "
-        f"printf '%s' {shlex.quote(TORRC)} > {TORRC_PATH}"))
+def sidecar_command() -> list:
+    """The sidecar container's command (the entrypoint script, run by /bin/sh of the
+    trusted image)."""
+    return ["/bin/sh", "-c", ENTRYPOINT]
 
 
-#: ⚠ ANCHORED. `pgrep -f` matches against whole command lines, and the
-#: `sh -c "pgrep -f 'tor -f …' …"` wrapper that runs these commands carries
-#: the pattern in its own command line — so an unanchored pattern matched
-#: the wrapper (running as root), the start was skipped as "already
-#: running", and the running-check reported "root". Live on 2026-09-09:
-#: the rules went in, Tor never started, the sandbox sat fail-closed. Tor's
-#: own command line begins with `tor -f`; the wrapper's begins with `sh`.
-# both launch forms: the hardened one, and the `tor -f …` a container started
-# before §4LO is still running (it must be recognised, not double-started)
-TOR_PROC_PATTERN = f"^(/usr/bin/)?tor (--defaults-torrc /dev/null )?-f {TORRC_PATH}"
+def rules_present_cmd() -> list:
+    """Run IN THE SIDECAR as root: prints the loaded v4 ruleset."""
+    return ["/usr/sbin/iptables-nft-save"]
 
 
-def prepare_tor_cmd() -> str:
-    """As ROOT (CHOWN is kept): the dirs and log Tor writes, owned by
-    {TOR_USER}, so Tor can run as that user from its first instruction."""
-    return ("sh -c " + shlex.quote(
-        f"mkdir -p /var/lib/tor /var/log/tor && chmod 700 /var/lib/tor && "
-        f"chown -R {TOR_USER}:{TOR_USER} /var/lib/tor /var/log/tor"))
+#: every rule line of RULES_V4, as `iptables-nft-save` prints it back.
+def _rule_lines_by_table(text: str) -> dict:
+    """``{table: [rule line, …]}`` in order, from iptables-save format (``*table`` …
+    ``COMMIT``). Comments, chain declarations and policies are not rule lines."""
+    tables, cur = {}, None
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("*"):
+            cur = line[1:].strip()
+            tables.setdefault(cur, [])
+        elif line == "COMMIT":
+            cur = None
+        elif line.startswith(("-A ", "-I ")):
+            tables.setdefault(cur or "", []).append(line)
+    return tables
 
 
-def start_tor_cmd() -> str:
-    """Start Tor with the ghost torrc unless one is already running on it.
-    Run it AS {TOR_USER} (`exec_run(..., user=TOR_USER)`, §4LO): the uid
-    exemption in the rules then covers Tor and nothing else can reach it.
-
-    A FRESH start truncates the notice log first: the container's
-    filesystem outlives a restart while its processes do not, so the log
-    of the previous Tor still says "Bootstrapped 100%" and the bootstrap
-    poll would pass before this Tor has a circuit (seen on the live
-    container: two 100% lines from two starts)."""
-    return ("sh -c " + shlex.quote(
-        f"pgrep -f '{TOR_PROC_PATTERN}' >/dev/null 2>&1 || "
-        f"{{ : > {TOR_LOG}; {TOR_LAUNCH}; }}"))
+#: The rule lines RULES_V4 loads, per table, in order — what iptables-nft-save prints
+#: back (measured identical on the sidecar image, iptables v1.8.11).
+_RULES_V4_BY_TABLE = _rule_lines_by_table(RULES_V4)
 
 
-#: §4LO hardening — the uid the firewall exempts must not be reachable from
-#: what the sandbox's root can write. Absolute binary, a clean environment,
-#: no defaults torrc and no SIGHUP reload (a root-writable torrc re-read as
-#: debian-tor ran root's choice of code as that uid). Root has no KILL either
-#: (it cannot signal or kill this process). What remains is a RESTART after
-#: tampering, which `integrity_cmd` + a host-side digest guard.
-TOR_BIN = "/usr/bin/tor"
-TOR_LAUNCH = (f"env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin {TOR_BIN} --defaults-torrc /dev/null "
-              f"-f {TORRC_PATH} --__ReloadTorrcOnSIGHUP 0 --RunAsDaemon 1")
+def rules_look_loaded(output) -> bool:
+    """True only when the saved IPv4 ruleset is EXACTLY what the entrypoint loads: per
+    table, the same rule lines in the same order, and no rule anywhere else (§4XC review
+    r2). Presence alone let an extra exemption pass — an ``ACCEPT``/``RETURN`` inserted
+    before the redirect, a ``--gid-owner`` or another ``--uid-owner`` exemption, a rule
+    in another table. Anything else is not enforcement."""
+    if isinstance(output, (bytes, bytearray)):
+        output = output.decode("utf-8", "replace")
+    have = _rule_lines_by_table(str(output or ""))
+    have = {t: lines for t, lines in have.items() if lines}
+    return bool(have) and have == _RULES_V4_BY_TABLE
 
 
-def integrity_cmd() -> str:
-    """Prints `PRELOAD` when /etc/ld.so.preload exists, then sha256 lines of
-    the Tor binary and every library it loads — compared host-side with the
-    digest from the first start before Tor is (re)started."""
-    return ("sh -c " + shlex.quote(
-        "[ -e /etc/ld.so.preload ] && echo PRELOAD; "
-        f"sha256sum {TOR_BIN} $(ldd {TOR_BIN} | grep -o '/[^ ]*' | sort -u) 2>/dev/null"))
+def tor_running_cmd() -> list:
+    """Run IN THE SIDECAR: exit 0 when a Tor process runs as TOR_UID."""
+    return ["/bin/sh", "-c",
+            f"/usr/bin/pgrep -u {TOR_UID} -x tor >/dev/null"]
 
 
-def tor_running_as_expected_cmd() -> str:
-    """Exit 0 when a Tor started from the ghost torrc is running AS the
-    unprivileged user (a root-owned Tor would be exempted from nothing and
-    redirected into itself)."""
-    return ("sh -c " + shlex.quote(
-        f"pid=$(pgrep -f '{TOR_PROC_PATTERN}' | head -1) && [ -n \"$pid\" ] && "
-        f"[ \"$(ps -o user= -p $pid | tr -d ' ')\" = {TOR_USER} ]"))
+def bootstrapped_cmd() -> list:
+    """Run IN THE SIDECAR: exit 0 once the RUNNING Tor has bootstrapped."""
+    return ["/bin/grep", "-q", "Bootstrapped 100", TOR_LOG]
 
 
-def apply_rules_cmd() -> str:
-    """Must be run with ``privileged=True`` — the container has no NET_ADMIN."""
-    return "sh -c " + shlex.quote(RULES_SCRIPT)
-
-
-def bootstrapped_cmd() -> str:
-    return "sh -c " + shlex.quote(f"grep -q 'Bootstrapped 100' {TOR_LOG}")
-
-
-def verify_cmd(timeout_s: int = 30) -> str:
-    """No proxy flags on purpose: the point is that a plain request is
-    transparently Tor."""
-    return f"curl -s -m {int(timeout_s)} {CHECK_URL}"
+def verify_cmd(timeout_s: int = 30) -> list:
+    """Run IN THE SIDECAR as root: a plain request (no proxy flags) from an uid that
+    is not Tor's, so it takes the same transparent redirect sandbox code takes."""
+    return ["/usr/bin/setpriv", f"--reuid={VERIFY_UID}", f"--regid={VERIFY_UID}",
+            "--clear-groups", "--inh-caps=-all", "--no-new-privs",
+            "/usr/bin/curl", "-s", "-m", str(int(timeout_s)), CHECK_URL]
 
 
 def parse_tor_check(output: str) -> Tuple[Optional[bool], str]:
@@ -235,11 +258,10 @@ def describe_unusable(code, output: str) -> str:
     return f"curl exit {code}, {shape}, {len(text)} chars"
 
 
-def counters_cmd() -> str:
-    """§4UY N6: the nat chain's rules with their exact packet counters. Run it
-    ``privileged=True`` (reading counters needs NET_ADMIN, which the container
-    lacks)."""
-    return f"iptables -t nat -L {NAT_CHAIN} -v -x -n"
+def counters_cmd() -> list:
+    """§4UY N6: the nat chain's rules with their exact packet counters. Run IN THE
+    SIDECAR (it has NET_ADMIN; the sandbox does not)."""
+    return ["/usr/sbin/iptables-nft", "-t", "nat", "-L", NAT_CHAIN, "-v", "-x", "-n"]
 
 
 def parse_net_counters(output) -> Optional[Tuple[int, bool]]:

@@ -1108,67 +1108,48 @@ def test_the_keeper_list_stays_honest():
 
 
 # ------------------------------------------------------------------ #
-# rsync exit codes (the mutant that survived R2's first batch)       #
+# the fork copy (§4XC r1: fd-based, no rsync, no shutil.copytree)    #
 # ------------------------------------------------------------------ #
+# The three rsync pins that stood here (exit 23 kept, exit 1 falls back,
+# timeout refuses) described a copy that walked the workspace BY PATH: a
+# folder swapped for a link mid-copy was followed, pulling host files into
+# the fork. The copy is now `copytree_nofollow` (every component opened
+# O_NOFOLLOW relative to its parent's fd, depth-bounded, the size ceiling
+# above still bounds the work). What the pins protected is kept below:
+# a partial copy is KEPT and the caller is TOLD it is partial.
 
-def test_a_partial_rsync_is_kept_not_redone(tmp_path, monkeypatch):
-    """macOS 15+ ships openrsync, and exit 23 ("partial transfer due to
-    error") is the ROUTINE outcome of one unreadable file — which is the
-    normal case on Linux, where the sandbox writes into the bind mount as
-    root. Treating it as failure threw away a 99%-complete copy and
-    re-did the whole tree through the slower, unbounded fallback."""
-    import subprocess as _sp
+def test_a_partial_copy_is_kept_and_reported_partial(tmp_path):
     src = tmp_path / "ws"
     src.mkdir()
     (src / "f.txt").write_text("payload")
-    calls = {"rsync": 0, "copytree": 0}
-
-    real_run = _sp.run
-
-    def _fake_run(cmd, **kw):
-        # The owner stamp shells out to `sysctl` for the boot id — count
-        # rsync ONLY, or this test measures the wrong subprocess.
-        if not str(cmd[0]).endswith("rsync"):
-            return real_run(cmd, **kw)
-        calls["rsync"] += 1
-        # Simulate rsync having copied everything but one entry.
-        (Path(cmd[-1]) / "f.txt").write_text("payload")
-        return _sp.CompletedProcess(cmd, 23, b"", b"rsync: link_stat failed\n")
-
-    def _boom(*a, **kw):
-        calls["copytree"] += 1
-        raise AssertionError("copytree must not run after a usable rsync")
-
-    monkeypatch.setattr("shutil.which", lambda n: "/usr/bin/rsync")
-    monkeypatch.setattr("subprocess.run", _fake_run)
-    monkeypatch.setattr("shutil.copytree", _boom)
-
+    (src / "fifo").mkdir()
+    os.mkfifo(src / "fifo" / "pipe")              # not copyable: skipped, named
     fork = fork_workspace(src)
     try:
-        assert calls == {"rsync": 1, "copytree": 0}
         assert (fork.path / "f.txt").read_text() == "payload"
-        # …but the caller is TOLD it is not a faithful copy.
-        assert fork.complete is False
-        assert "23" in fork.reason
+        assert fork.complete is False and fork.skipped == 1
+        assert fork.reason == "copy partial"
     finally:
         import shutil
         shutil.rmtree(fork.path, ignore_errors=True)
 
 
-def test_a_real_rsync_failure_still_falls_back(tmp_path, monkeypatch):
-    """Exit 1 (syntax/usage) is not a partial transfer — the fallback is
-    what makes this work at all, so it must still fire."""
+def test_the_fork_neither_shells_out_to_rsync_nor_copies_by_path(tmp_path, monkeypatch):
     import subprocess as _sp
     src = tmp_path / "ws"
     src.mkdir()
     (src / "f.txt").write_text("payload")
     _real = _sp.run
-    monkeypatch.setattr("shutil.which", lambda n: "/usr/bin/rsync")
-    monkeypatch.setattr(
-        "subprocess.run",
-        lambda cmd, **kw: (_sp.CompletedProcess(cmd, 1, b"", b"usage: rsync")
-                           if str(cmd[0]).endswith("rsync")
-                           else _real(cmd, **kw)))
+
+    def _no_rsync(cmd, **kw):
+        assert not str(cmd[0]).endswith("rsync"), "the fork shelled out to rsync"
+        return _real(cmd, **kw)
+
+    def _boom(*a, **k):
+        raise AssertionError("shutil.copytree walks by path")
+
+    monkeypatch.setattr("subprocess.run", _no_rsync)
+    monkeypatch.setattr("shutil.copytree", _boom)
     fork = fork_workspace(src)
     try:
         assert fork.complete is True
@@ -1178,37 +1159,18 @@ def test_a_real_rsync_failure_still_falls_back(tmp_path, monkeypatch):
         shutil.rmtree(fork.path, ignore_errors=True)
 
 
-def test_an_rsync_timeout_refuses_instead_of_falling_back(tmp_path,
-                                                          monkeypatch):
-    """The fallback has no timeout of its own, so falling back after a
-    300 s rsync timeout means an unbounded second attempt at the same
-    tree — on the event loop's thread pool, at night, unattended."""
-    import subprocess as _sp
+def test_the_fork_never_copies_through_a_folder_that_is_a_link(tmp_path):
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "secret.txt").write_text("HOST")
     src = tmp_path / "ws"
     src.mkdir()
     (src / "f.txt").write_text("payload")
-    monkeypatch.setattr("shutil.which", lambda n: "/usr/bin/rsync")
-
-    _real = _sp.run
-
-    def _timeout(cmd, **kw):
-        if not str(cmd[0]).endswith("rsync"):
-            return _real(cmd, **kw)
-        raise _sp.TimeoutExpired(cmd, kw.get("timeout", 300))
-
-    calls = {"copytree": 0}
-
-    def _count(*a, **k):
-        calls["copytree"] += 1
-
-    monkeypatch.setattr("subprocess.run", _timeout)
-    monkeypatch.setattr("shutil.copytree", _count)
+    os.symlink(str(host), src / "d")
     fork = fork_workspace(src)
     try:
-        assert calls["copytree"] == 0, (
-            "the fallback ran anyway — a second, UNBOUNDED attempt at the "
-            "same tree is exactly what the timeout was protecting against")
-        assert fork.complete is False and "rsync timeout" == fork.reason
+        assert not (fork.path / "d").exists()          # neither a copy of the host folder nor a live link to it
+        assert (fork.path / "f.txt").read_text() == "payload"
     finally:
         import shutil
         shutil.rmtree(fork.path, ignore_errors=True)

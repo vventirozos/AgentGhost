@@ -51,6 +51,20 @@ class SkillNameError(ValueError):
     """Raised when a skill name fails the identifier-shape check."""
 
 
+#: §4XC r2: a legacy registry / skill file read from the sandbox is capped
+_LEGACY_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _rm_test_file(sandbox_dir, test_file) -> None:
+    """§4XC r2: the TDD test file is removed through the pinned walk from the sandbox's outer root (by-path
+    unlink followed a parent swapped for a link). Never raises."""
+    try:
+        from ..utils.host_paths import sandbox_boundary, unlink_under
+        unlink_under(sandbox_boundary(sandbox_dir), Path(test_file))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _validate_skill_name(name: str) -> str:
     """Return `name` if it is a safe identifier; raise otherwise.
 
@@ -183,7 +197,7 @@ class AcquiredSkillManager:
                 inst.memory_system = memory_system
             return inst
 
-    def _migrate_from_legacy_sandbox(self, legacy_sandbox_dir: Path):
+    def _migrate_from_legacy_sandbox(self, legacy_sandbox_dir: Path):  # noqa: C901
         """Move skills from ``<legacy_sandbox_dir>/acquired_skills/``
         into the new ``self.skills_dir`` if the new location is empty.
 
@@ -211,7 +225,11 @@ class AcquiredSkillManager:
             return  # new store already populated; don't clobber
 
         try:
-            legacy_data = json.loads(legacy_registry.read_text() or "{}")
+            # §4XC r2: the legacy store sits IN the sandbox — read through the pinned walk from its outer root,
+            # capped, a link or FIFO refused (a by-path read followed a link to any host file)
+            from ..utils.host_paths import read_in_sandbox
+            legacy_data = json.loads(read_in_sandbox(legacy_sandbox_dir, legacy_registry, _LEGACY_MAX_BYTES)
+                                     .decode("utf-8") or "{}")
         except Exception:
             return
         if not isinstance(legacy_data, dict) or not legacy_data:
@@ -231,7 +249,11 @@ class AcquiredSkillManager:
                 continue
             dst = self.skills_dir / f"{name}.py"
             try:
-                _shutil.copy2(src, dst)
+                # §4XC r2: copied as BYTES read through the pinned walk (copy2 followed a planted link)
+                _data = read_in_sandbox(legacy_sandbox_dir, src, _LEGACY_MAX_BYTES + 1)
+                if len(_data) > _LEGACY_MAX_BYTES:
+                    raise OSError(27, "legacy skill over the size cap")
+                dst.write_bytes(_data)
                 migrated_names.append(name)
             except Exception as e:
                 logger.warning(
@@ -949,10 +971,7 @@ async def tool_create_skill(sandbox_dir: Path = None, memory_dir: Path = None, m
         # unfinished run; unlinking its script on the way out is the hazard
         # the ephemeral-cleanup path exists to avoid.
         if not _is_promoted(execution_result):
-            try:
-                test_file.unlink()
-            except Exception:
-                pass
+            _rm_test_file(sandbox_dir, test_file)
         # §4NV: the full test output goes to the durable record (it was a
         # logger.warning that printed the whole blob into the watched stream
         # next to the line below); the stream shows the one-line cause. The
@@ -970,11 +989,8 @@ async def tool_create_skill(sandbox_dir: Path = None, memory_dir: Path = None, m
             return ToolOutcome.failed(f"Skill creation failed: The script executed successfully but printed absolutely NOTHING to stdout. You MUST print the final result so the system can read it, and ensure you actually parse sys.argv[1] and call your function inside an 'if __name__ == \"__main__\":' block.", world_changed=False, reason_code="skill_creation_failed")
         return ToolOutcome.failed(f"Skill creation failed: {execution_result}. Fix the code and try again.", world_changed=False, reason_code="skill_creation_failed")
         
-    try:
-        test_file.unlink()
-    except Exception:
-        pass
-        
+    _rm_test_file(sandbox_dir, test_file)
+
     logger.info(f"TDD passed for '{name}'")
     pretty_log("TEST PASSED", f"Skill '{name}' successfully completed TDD verification.", icon=Icons.OK)
 

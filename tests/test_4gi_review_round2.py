@@ -119,8 +119,8 @@ def test_ensure_running_asks_the_cut_off_check_before_the_readiness_short_circui
     # regimes (see the sibling pin below).
     sb._set_egress_state("blocked")
     sb._cut_off = True                       # we cut it off this process
-    sb.container.attrs = {"NetworkSettings": {"Networks": {}},
-                          "HostConfig": {"NetworkMode": "bridge"}}
+    # §4XC: the cut-off is the network sidecar's (it owns the namespace)
+    sb.sidecar.attrs["NetworkSettings"] = {"Networks": {}}
     sb.mark_ready()                          # …and it has been answering since
     assert sb._ready_is_fresh() is True
 
@@ -129,6 +129,7 @@ def test_ensure_running_asks_the_cut_off_check_before_the_readiness_short_circui
         short-circuit was passed, which only happens if the container was
         dropped before it."""
 
+    sb._sidecar = sb.sidecar                 # known this process (the lookup below is the provision)
     sb.client.containers.get.side_effect = _Provisioned()
     with patch("ghost_agent.sandbox.docker.pretty_log"):
         with pytest.raises(_Provisioned):

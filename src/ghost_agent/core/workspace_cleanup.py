@@ -355,7 +355,7 @@ def _named_by_project(store, project_id: str, root: Path) -> Set[str]:
     found: Set[str] = set()
     if not names:
         return found
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
             fpath = base / fname
@@ -451,7 +451,7 @@ def _recover_deliverables(store, project_id: str, root: Path,
     any future sweep. Symlinks are never recovered — a symlink is scratch and
     could point outside the tree, so it is left for the normal pass to delete."""
     keep: Set[str] = set()
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
             fpath = base / fname
@@ -502,7 +502,7 @@ def _recover_unregistered_sources(store, project_id: str, root: Path,
     renders) this sweep exists to remove."""
     found: Set[str] = set()
     _keep_low = _lower_keys(keep)
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
             fpath = base / fname
@@ -784,7 +784,7 @@ def sweep_project_workspace(store, project_id: str, *,
     # recurring tidy runs; symlinks stay deletable (a symlink is scratch).
     media_candidates: List[str] = []
     _keep_low = _lower_keys(keep)
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
             fpath = base / fname
@@ -810,7 +810,7 @@ def sweep_project_workspace(store, project_id: str, *,
     # walk out of the project tree.
     _keep_low = _lower_keys(keep)
     _ref_low = _lower_keys(referenced)
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
             fpath = base / fname
@@ -826,9 +826,9 @@ def sweep_project_workspace(store, project_id: str, *,
             try:
                 # A symlink is scratch too: remove the link, never its target,
                 # and never charge its target's size to freed bytes.
-                size = 0 if fpath.is_symlink() else fpath.stat().st_size
-            except OSError:
-                size = 0
+                _is_link, size = _lsize(root, fpath)      # §4XC r2: pinned, never fpath.stat()
+            except (OSError, ValueError):
+                continue                                   # gone, or its parent is no longer a real folder
             if dry_run:
                 deleted.append(rel)
                 freed += size
@@ -839,20 +839,20 @@ def sweep_project_workspace(store, project_id: str, *,
                 # deliverables (.zip, fonts, audio, weights); a symlink is
                 # scratch and is only unlinked
                 _note_swept(fpath)          # §4UM round 2: the sweep's removal is not the owner's change
-                if not fpath.is_symlink() and _to_project_trash(store, project_id, root, fpath, rel, _trash_stamp):
+                if not _is_link and _to_project_trash(store, project_id, root, fpath, rel, _trash_stamp):
                     _moved.append(rel)
                 else:
-                    fpath.unlink()
+                    _rm_file(root, fpath)                 # §4XC r2: pinned, a link is removed, never followed
                 deleted.append(rel)
                 freed += size
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 logger.debug("workspace cleanup: could not unlink %s: %s", fpath, e)
 
     # Pass 2 — prune directories left empty (bottom-up), keeping the project
     # dir itself so a fresh resume still has a workspace.
     dirs_removed: List[str] = []
     if not dry_run:
-        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False, followlinks=False):
+        for dirpath, _dirnames, _filenames in _walk(root, topdown=False):
             d = Path(dirpath)
             if d == root:
                 continue
@@ -863,14 +863,11 @@ def sweep_project_workspace(store, project_id: str, *,
             if _in_git_tree(drel):
                 continue  # git keeps legitimately-empty dirs (refs/tags, …)
             try:
-                next(d.iterdir())
-            except StopIteration:
-                try:
-                    d.rmdir()
+                # §4XC r2: rmdir relative to the pinned parent's fd — ENOTEMPTY
+                # when it is not empty, ENOTDIR/ELOOP when a link sits there
+                if _rmdir_if_empty(root, d):
                     dirs_removed.append(drel)
-                except OSError:
-                    pass
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     summary.update(deleted=deleted, kept=kept,
@@ -914,6 +911,67 @@ PROJECT_TRASH_DIRNAME = "project_trash"
 PROJECT_TRASH_KEEP_DAYS = 30
 
 
+def _outer(root) -> Path:
+    """§4XC r2: the OUTER sandbox root every action below is walked from (a
+    project dir is ``<root>/projects/<id>``)."""
+    from ..utils.host_paths import sandbox_boundary
+    return sandbox_boundary(root)
+
+
+def _lsize(root, fpath) -> tuple:
+    """``(is_link, size)`` of a workspace entry, parents walked with O_NOFOLLOW
+    (never ``fpath.stat()`` — a parent swapped for a link was followed)."""
+    import stat as _st
+    from ..utils.host_paths import lstat_under
+    st = lstat_under(_outer(root), fpath)
+    link = _st.S_ISLNK(st.st_mode)
+    return link, (0 if link else st.st_size)
+
+
+def _rm_file(root, fpath) -> None:
+    """Unlink one workspace entry through a pinned parent (a link is removed,
+    never followed; a directory is refused)."""
+    from ..utils.host_paths import unlink_under
+    unlink_under(_outer(root), fpath)
+
+
+def _rmdir_if_empty(root, d) -> bool:
+    """Remove an EMPTY directory through a pinned parent (``rmdir`` relative to
+    the parent's fd: a link there is ENOTDIR, a non-empty dir ENOTEMPTY)."""
+    from ..utils.host_paths import pinned_parent
+    with pinned_parent(_outer(root), d) as (dfd, name):
+        os.rmdir(name, dir_fd=dfd)
+    return True
+
+
+def _walk(root, *, topdown: bool = True):
+    """§4XC r2: `os.walk(root)` without a path in sight — the project folder is
+    opened through the pinned walk from the outer root and listed with
+    ``host_paths.walk_fd`` relative to dir fds (§4XC r2 D: each folder opened
+    O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK — a folder swapped for a link or a FIFO
+    mid-walk is skipped, never followed or waited on; ``os.fwalk`` opened
+    sub-folders with a plain O_RDONLY, which a link to a FIFO wedged). Yields ``(dirpath, dirnames, filenames)`` spelled
+    under ``root`` as os.walk did. Nothing (no error) when the folder is gone
+    or refused."""
+    from ..utils.host_paths import pinned_parent
+    root = Path(root)
+    base = _outer(root)
+    if base == root.resolve():               # not a project scope: it is its own outer root — walk from its parent
+        base = base.parent
+    try:
+        ctx = pinned_parent(base, root)
+        dfd, name = ctx.__enter__()
+    except (OSError, ValueError):
+        return
+    try:
+        from ..utils.host_paths import walk_fd             # §4XC r2 D: never os.fwalk (plain-open subfolders)
+        for dirpath, dirnames, filenames, _fd in walk_fd(name, dfd, topdown=topdown):
+            rel = dirpath[len(name):].lstrip("/")
+            yield (str(root / rel) if rel else str(root)), dirnames, filenames
+    finally:
+        ctx.__exit__(None, None, None)
+
+
 def project_trash_dir(store) -> Optional[Path]:
     md = getattr(store, "memory_dir", None)
     return (Path(md).parent / PROJECT_TRASH_DIRNAME) if md else None
@@ -929,24 +987,37 @@ def _note_swept(fpath) -> None:
 
 def _to_project_trash(store, project_id: str, root: Path, fpath: Path, rel: str, stamp: str) -> bool:
     """Move one regular workspace file to the host project trash; False when
-    it could not be moved (the caller then deletes it, as before)."""
+    it could not be moved (the caller then deletes it — through a pinned
+    parent, so a refusal here never turns into a path-based delete).
+
+    §4XC r2: the source is OPENED through the pinned walk from the outer root
+    (a link or a parent swapped for one is refused, a FIFO cannot wedge it),
+    copied into the host trash (a host folder the agent owns), then unlinked
+    through the same pinned walk — never `shutil.move` by path."""
     trash = project_trash_dir(store)
     if trash is None:
         return False
+    from ..utils.host_paths import open_regular_under, unlink_under
+    fd = None
+    dest = None
     try:
-        if not fpath.is_file() or Path(root).resolve() not in fpath.resolve().parents:
-            return False
         if trash.is_symlink():
             return False
+        fd = open_regular_under(_outer(root), fpath)
         dest = trash / stamp / re.sub(r"[^0-9A-Za-z_-]", "_", str(project_id)) / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         n = 1
-        while dest.exists():
+        while os.path.lexists(str(dest)):
             n += 1
             dest = dest.with_name(f"{Path(rel).stem}.{n}{Path(rel).suffix}")
-        shutil.move(str(fpath), str(dest))       # r1: a cross-device trash (EXDEV) still moves
+        with os.fdopen(fd, "rb") as src, open(str(dest), "xb") as out:
+            fd = None
+            shutil.copyfileobj(src, out, 1024 * 1024)
+        unlink_under(_outer(root), fpath)
         return True
-    except (OSError, shutil.Error) as e:
+    except (OSError, ValueError, shutil.Error) as e:
+        if fd is not None:
+            os.close(fd)
         logger.warning("workspace sweep: could not move %s to the trash (deleted instead): %s", rel, e)
         return False
 
@@ -1052,7 +1123,8 @@ def _scan_for_basenames(fpath: Path, basenames: Dict[str, str],
     overlap = max(len(n.encode("utf-8")) for n in wanted.values())
     found: Set[str] = set()
     from ..tools.file_system import read_text_nofollow
-    size = fpath.stat().st_size
+    from ..utils.host_paths import stat_agent_path   # §4XC E: pinned lstat
+    size = stat_agent_path(fpath).st_size
     pos = 0
     while pos < size and wanted:
         # Step back by the overlap in BYTES and re-read that seam, rather than
@@ -1096,7 +1168,7 @@ def _referenced_media(root: Path, media_rels: List[str]) -> Set[str]:
     #: Source files the scan could not read at all. Their silence is not
     #: evidence, so an unmatched candidate is kept when any exist.
     partial: List[str] = []          # kept for the report shape; no longer filled
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
             fpath = base / fname
@@ -1208,7 +1280,7 @@ def tidy_project_workspace(store, project_id: str, *,
     debris: List[str] = []
     media_candidates: List[str] = []
     _keep_low = _lower_keys(keep)
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
             fpath = base / fname
@@ -1240,7 +1312,8 @@ def tidy_project_workspace(store, project_id: str, *,
                 # debris (a tool's live dotfile state, a log being written)
                 # must not vanish under the build; symlinks stay deletable.
                 try:
-                    if fpath.is_symlink() or fpath.stat().st_mtime <= age_cutoff:
+                    from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
+                    if fpath.is_symlink() or _sap(fpath).st_mtime <= age_cutoff:
                         debris.append(rel)
                 except OSError:
                     pass
@@ -1251,7 +1324,8 @@ def tidy_project_workspace(store, project_id: str, *,
             dot = name.rfind(".")
             if dot > 0 and name[dot:] in _MEDIA_SUFFIXES:
                 try:
-                    if fpath.is_symlink() or fpath.stat().st_mtime <= age_cutoff:
+                    from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
+                    if fpath.is_symlink() or _sap(fpath).st_mtime <= age_cutoff:
                         media_candidates.append(rel)
                 except OSError:
                     continue
@@ -1271,25 +1345,25 @@ def tidy_project_workspace(store, project_id: str, *,
     for rel in to_delete:
         fpath = root / rel
         try:
-            size = 0 if fpath.is_symlink() else fpath.stat().st_size
-        except OSError:
-            size = 0
+            _is_link, size = _lsize(root, fpath)          # §4XC r2: pinned, never fpath.stat()
+        except (OSError, ValueError):
+            continue                                       # gone, or its parent is no longer a real folder
         if dry_run:
             deleted.append(rel)
             freed += size
             continue
         try:
             _note_swept(fpath)              # §4UM round 2: the tidy's removal is not the owner's change
-            fpath.unlink()
+            _rm_file(root, fpath)           # §4XC r2: pinned unlink — a parent swapped for a link is refused
             deleted.append(rel)
             freed += size
-        except OSError as e:
+        except (OSError, ValueError) as e:
             logger.debug("workspace tidy: could not unlink %s: %s", fpath, e)
 
     # Prune dirs left empty (never the project root), mirroring the sweep.
     dirs_removed: List[str] = []
     if not dry_run and deleted:
-        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False, followlinks=False):
+        for dirpath, _dirnames, _filenames in _walk(root, topdown=False):
             d = Path(dirpath)
             if d == root:
                 continue
@@ -1300,14 +1374,11 @@ def tidy_project_workspace(store, project_id: str, *,
             if _in_git_tree(drel):
                 continue  # git keeps legitimately-empty dirs (refs/tags, …)
             try:
-                next(d.iterdir())
-            except StopIteration:
-                try:
-                    d.rmdir()
+                # §4XC r2: rmdir relative to the pinned parent's fd — ENOTEMPTY
+                # when it is not empty, ENOTDIR/ELOOP when a link sits there
+                if _rmdir_if_empty(root, d):
                     dirs_removed.append(drel)
-                except OSError:
-                    pass
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     summary.update(deleted=deleted, dirs_removed=dirs_removed,

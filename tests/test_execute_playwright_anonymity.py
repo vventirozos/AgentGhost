@@ -41,7 +41,12 @@ def _run_stateful(content, tor_proxy):
             return wrapper if str(fn) == ".jupyter_runner.py" else orig
         msp.side_effect = _safe
 
+        from ghost_agent.tools import execute as _X
+
         async def _tt(func, *a, **k):
+            # §4XC r2: the script / wrapper IO is the pinned `_ws_write` / `_ws_unlink` (was path.write_text)
+            if func in (_X._ws_write, _X._ws_unlink):
+                return None
             if func == sm.execute:
                 return ("hello", 0)
             if func in (orig.write_text, wrapper.write_text,

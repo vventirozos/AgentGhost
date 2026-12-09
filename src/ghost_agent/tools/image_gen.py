@@ -547,7 +547,17 @@ def _resolve_reference(name, sandbox_dir) -> Path:
     if dl and raw.startswith(dl):
         raw = raw[len(dl):]
     raw = raw.lstrip("/")
-    root = Path(sandbox_dir).resolve()
+    # §4XC r1: the boundary is the OUTER sandbox root, resolved — never the
+    # resolved project scope, which resolves into the host once
+    # `projects/<id>` is a link (reproduced: a host picture resolved and was
+    # about to be read and sent to the image node). The scope is spelled
+    # lexically under the boundary; its own folders must be real directories.
+    from ..utils.host_paths import is_project_scope, sandbox_boundary, scoped_dir_refusal
+    if scoped_dir_refusal(sandbox_dir):
+        raise ValueError(f"reference image {name!r}: the project folder is a link, not a directory")
+    boundary = sandbox_boundary(sandbox_dir)
+    _sd = Path(str(sandbox_dir))
+    root = boundary / "projects" / _sd.name if is_project_scope(_sd) else boundary
 
     # A downloaded file may sit under its PERCENT-ENCODED name while every
     # readable reference to it uses the decoded one (or the reverse) — live
@@ -565,14 +575,13 @@ def _resolve_reference(name, sandbox_dir) -> Path:
     # §4PB: a picture made before a project was opened (or after it was
     # closed) lives one level up — the agent's own resolver already fell
     # back to the root sandbox; the tool refused the same name.
-    roots = [root]
-    if root.parent.name == "projects" and root.parent.parent.is_dir():
-        roots.append(root.parent.parent.resolve())
+    roots = [root] + ([boundary] if root != boundary else [])
     for base in roots:
         for cand in candidates:
             target = (base / cand).resolve()
             try:
                 target.relative_to(base)
+                target.relative_to(boundary)
             except ValueError:
                 raise ValueError(f"reference image {name!r} is outside the sandbox")
             if target.is_file():
@@ -626,10 +635,13 @@ def _face_no_picture(kept: str) -> str:
 async def _save_render(sandbox_dir, name: str, data: bytes) -> None:
     """One render written into the sandbox the way the main save does it."""
     from .file_system import note_project_write_hook, prepare_project_write_hook
+    from ..utils.host_paths import write_into_sandbox
     path = Path(sandbox_dir) / name
-    await asyncio.to_thread(lambda: Path(sandbox_dir).mkdir(parents=True, exist_ok=True))
     prepare_project_write_hook(sandbox_dir, path)
-    await asyncio.to_thread(path.write_bytes, data)
+    # §4XC r1: folders made and the file written through the pinned walk from
+    # the outer root (a `mkdir` + `write_bytes` by path followed a folder
+    # swapped for a link onto the host)
+    await asyncio.to_thread(write_into_sandbox, sandbox_dir, path, data)
     note_project_write_hook(sandbox_dir, path, reopen=False)
 
 
@@ -642,8 +654,8 @@ def _face_keep_on_cancel(sandbox_dir, plan, head, render_bytes) -> None:
         from . import face_region
         data, name = ((face_region.paste_back(plan, head), f"gen_{uuid.uuid4().hex[:8]}.png") if head else
                       (render_bytes, f"joined_{uuid.uuid4().hex[:8]}.png"))
-        Path(sandbox_dir).mkdir(parents=True, exist_ok=True)
-        (Path(sandbox_dir) / name).write_bytes(data)
+        from ..utils.host_paths import write_into_sandbox
+        write_into_sandbox(sandbox_dir, Path(sandbox_dir) / name, data)     # §4XC r1: never by path
         pretty_log("Image Generation", f"cancelled during a face-only edit — the render so far is saved as "
                    f"{name}, unrecorded", level="WARNING", icon=Icons.WARN)
     except Exception:  # noqa: BLE001
@@ -682,7 +694,7 @@ FACE_SWAP_SENTENCE = (
 FACE_SWAP_KEEP = " Keep everything else in the left picture exactly the same: "
 
 
-async def _face_only_plan(face_only, photos):
+async def _face_only_plan(face_only, photos, sandbox_dir=None):
     """§4VQ: (plan, note) for a `keep_first` call. The plan is None when the
     call did not ask for `face_only` or the head cannot be edited on its own;
     the note then tells the model the WHOLE picture was edited and why. A
@@ -695,7 +707,7 @@ async def _face_only_plan(face_only, photos):
                       "face); the whole first picture was edited instead. ")
     try:
         from . import face_region
-        got = await asyncio.to_thread(face_region.plan, photos[0], photos[1])
+        got = await asyncio.to_thread(face_region.plan, photos[0], photos[1], sandbox_dir)   # §4XC r2 D: pinned reads
     except Exception as e:  # noqa: BLE001 — a missing detector must not cost the edit
         pretty_log("Image Generation", f"face-only edit unavailable ({e.__class__.__name__}: {e}) — editing "
                    "the whole picture", level="WARNING", icon=Icons.WARN)
@@ -845,12 +857,17 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 # try/except, so a MemoryError on a huge file (execute output
                 # is not size-capped) escaped the tool entirely — and the node
                 # rejects anything over 12 MB anyway, after it crossed the LAN.
-                _sz = await asyncio.to_thread(lambda p=_ref_path: p.stat().st_size)
-                if _sz > MAX_REFERENCE_BYTES:
-                    return (f"ERROR: reference image {name!r} is {_sz // (1024*1024)} MB; "
+                # §4XC r1: ONE capped read through the pinned walk from the
+                # outer sandbox root (a stat then `read_bytes` by path followed
+                # a parent swapped in between, and blocked on a FIFO)
+                from ..utils.host_paths import read_capped, sandbox_boundary
+                data = await asyncio.to_thread(read_capped, _ref_path, MAX_REFERENCE_BYTES + 1,
+                                               root=sandbox_boundary(sandbox_dir))
+                if len(data) > MAX_REFERENCE_BYTES:
+                    return (f"ERROR: reference image {name!r} is over "
+                            f"{MAX_REFERENCE_BYTES // (1024*1024)} MB; "
                             f"the node accepts at most {MAX_REFERENCE_BYTES // (1024*1024)} MB. "
                             f"Use a smaller image.")
-                data = await asyncio.to_thread(_ref_path.read_bytes)
                 if not _is_supported_image(data):
                     return (f"ERROR: reference image {name!r} is empty or not a PNG/JPEG/WEBP "
                             f"({len(data)} bytes). Pass an image file.")
@@ -1061,7 +1078,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             if _keep:
                 # never written to disk: nothing reads it later, and it would
                 # outlive the user's private uploads it is made of
-                _face_plan, _face_note = await _face_only_plan(face_only, photos)
+                _face_plan, _face_note = await _face_only_plan(face_only, photos, sandbox_dir)
                 if _face_note.startswith("ERROR"):
                     return _face_note
                 if _face_plan is not None:
@@ -1071,20 +1088,24 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 _strip_bytes = data
             elif len(photos) == 1 and aspect is None \
                     and not await asyncio.to_thread(photo_needs_flatten, photos[0]):
-                data = await asyncio.to_thread(photos[0].read_bytes)
+                # §4XC r1: through the pinned walk from the outer root (the
+                # photo is an upload or a subject photo, both in the sandbox)
+                from ..utils.host_paths import read_capped, sandbox_boundary
+                data = await asyncio.to_thread(read_capped, photos[0], MAX_REFERENCE_BYTES + 1,
+                                               root=sandbox_boundary(sandbox_dir))
                 ref_name = f"{PHOTO_DIR}/{photos[0].name}"
             else:
                 data = await asyncio.to_thread(
                     (lambda: combine_side_by_side(photos, aspect)) if len(photos) > 1
                     else (lambda: pad_photo(photos[0], aspect)))
                 ref_name = f"{PHOTO_DIR}/ref_combined_{uuid.uuid4().hex[:8]}.jpg"
-                await asyncio.to_thread(lambda: (Path(sandbox_dir) / PHOTO_DIR).mkdir(parents=True, exist_ok=True))
                 try:            # §4UM round 3: the joined reference is a working file, never a project change
                     from ..memory.projects import note_system_path
                     note_system_path(Path(sandbox_dir) / ref_name)
                 except Exception:  # noqa: BLE001
                     pass
-                await asyncio.to_thread((Path(sandbox_dir) / ref_name).write_bytes, data)
+                from ..utils.host_paths import write_into_sandbox
+                await asyncio.to_thread(write_into_sandbox, sandbox_dir, Path(sandbox_dir) / ref_name, data)
         except Exception as e:  # noqa: BLE001 — a corrupt photo must be a result, not a crash
             return f"ERROR: could not prepare the reference pictures ({e.__class__.__name__}). Nothing was rendered."
         if len(data) > MAX_REFERENCE_BYTES:
@@ -1429,14 +1450,17 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         # mkdir first: a fresh project scope may not have created the dir yet,
         # and without this a FileNotFoundError would discard an image the GPU
         # node already spent a minute or more producing.
-        await asyncio.to_thread(
-            lambda: Path(sandbox_dir).mkdir(parents=True, exist_ok=True))
         from .file_system import note_project_write_hook, prepare_project_write_hook
+        from ..utils.host_paths import write_into_sandbox
         _saved = [file_path] + ([Path(sandbox_dir) / _whole_name] if _whole_name else [])
         prepare_project_write_hook(sandbox_dir, *_saved)    # §4UM round 3: a render saved in a project is a change
-        await asyncio.to_thread(file_path.write_bytes, image_bytes)
+        # §4XC r1: the folders are made and the files written through the
+        # pinned walk from the outer root (`mkdir` + `write_bytes` by path
+        # followed a project folder swapped for a link onto the host)
+        await asyncio.to_thread(write_into_sandbox, sandbox_dir, file_path, image_bytes)
         if _whole_name:
-            await asyncio.to_thread((Path(sandbox_dir) / _whole_name).write_bytes, _whole_bytes)
+            await asyncio.to_thread(write_into_sandbox, sandbox_dir,
+                                    Path(sandbox_dir) / _whole_name, _whole_bytes)
         for _sp in _saved:      # round 4: logged, but a render alone never reopens a project the owner closed
             note_project_write_hook(sandbox_dir, _sp, reopen=False)
         # §4QP: a render with no scene yet gets ONE look, time permitting —

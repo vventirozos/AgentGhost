@@ -90,7 +90,7 @@ async def test_edit_ftruncate_ebusy_is_retried(ws, monkeypatch):
 async def test_write_rename_eagain_is_retried_and_leaves_no_tmp(ws, monkeypatch):
     # world: the write op is not wrapped, or a retried attempt leaks its .tmp
     f = ws / "style.css"                        # new file: a write over an unread one is refused
-    calls = _flaky(monkeypatch, "replace", fails=2, when=lambda s, d, *a: str(d) == str(f))
+    calls = _flaky(monkeypatch, "replace", fails=2, when=lambda s, d, *a: str(d) in (str(f), f.name))   # §4XC: dir_fd-relative names
     res = await tool_file_system(operation="write", path="style.css", sandbox_dir=ws,
                                  content="body { color: red; }\n")
     assert "SUCCESS" in str(res), res
@@ -103,7 +103,7 @@ async def test_append_rename_eagain_is_retried_once_not_doubled(ws, monkeypatch)
     # world: append is not wrapped, or a retry appends the part twice
     f = ws / "os.js"
     f.write_text("const a = 1;\n")
-    _flaky(monkeypatch, "replace", fails=1, when=lambda s, d, *a: str(d) == str(f))
+    _flaky(monkeypatch, "replace", fails=1, when=lambda s, d, *a: str(d) in (str(f), f.name))   # §4XC: dir_fd-relative names
     res = await tool_file_system(operation="write", path="os.js", sandbox_dir=ws,
                                  content="const b = 2;\n", append=True)
     assert "SUCCESS" in str(res), res
@@ -166,7 +166,7 @@ async def test_streaming_replace_rename_eagain_is_retried(ws, monkeypatch):
     from ghost_agent.tools.file_system import tool_replace_text
     f = ws / "big.py"
     f.write_text(_big_body("VALUE = 1"))
-    calls = _flaky(monkeypatch, "replace", fails=1, when=lambda s, d, *a: str(d) == str(f))
+    calls = _flaky(monkeypatch, "replace", fails=1, when=lambda s, d, *a: str(d) in (str(f), f.name))   # §4XC: dir_fd-relative names
     res = await tool_replace_text("big.py", "VALUE = 1", "VALUE = 2", ws)
     assert "Streaming replace" in str(res), res
     assert "VALUE = 2" in f.read_text() and calls["n"] == 2
@@ -178,8 +178,11 @@ import ast
 import pathlib
 
 _SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "ghost_agent"
+# §4XC r2: core/task_deliverable.py left this list — its head read is `host_paths.read_capped_verified`
+# now, which opens O_NONBLOCK and switches back to blocking inside host_paths (pinned by host_paths' own
+# entry and tests/test_4xc_r2_host_sites.py::test_a_regular_files_fd_is_handed_back_blocking)
 _KNOWN_NONBLOCK_MODULES = ["tools/file_system.py", "api/routes.py", "core/project_research.py",
-                           "core/task_deliverable.py", "tools/labs.py",
+                           "tools/labs.py", "utils/host_paths.py",
                            "tools/execute.py", "core/code_claims.py"]       # §4UY: the status file, a host page
 
 
@@ -292,8 +295,8 @@ async def test_append_whose_rename_reported_eagain_lands_once(ws, monkeypatch):
     real, n = os.replace, {"k": 0}
 
     def did_it_then_eagain(a, b, *k, **kw):
-        real(a, b)
-        if str(b) == str(f) and n["k"] == 0:
+        real(a, b, *k, **kw)                    # §4XC: the commit passes src_dir_fd/dst_dir_fd
+        if str(b) in (str(f), f.name) and n["k"] == 0:
             n["k"] += 1
             raise OSError(errno.EAGAIN, "EAGAIN")
     monkeypatch.setattr(os, "replace", did_it_then_eagain)
@@ -349,17 +352,19 @@ async def test_streaming_open_closes_its_fd_when_fstat_fails(ws, monkeypatch):
 async def test_append_tmp_build_eagain_is_retried(ws, monkeypatch):
     # world: only the commit is retried — an EAGAIN while the temp copy is
     # built (before the commit) fails the append (battery r3 P5)
-    import tempfile
+    # §4XC r1: the temp copy is created O_CREAT|O_EXCL relative to the PINNED
+    # parent fd (no `tempfile.mkstemp` by path any more) — the same property,
+    # failed at that create
     f = ws / "os.js"
     f.write_text("const a = 1;\n")
-    real, n = tempfile.mkstemp, {"k": 0}
+    real, n = os.open, {"k": 0}
 
-    def flaky_mkstemp(*a, **kw):
-        if n["k"] == 0:
+    def flaky_create(path, flags, *a, **kw):
+        if n["k"] == 0 and flags & os.O_CREAT and kw.get("dir_fd") is not None:
             n["k"] += 1
             raise OSError(errno.EAGAIN, "EAGAIN")
-        return real(*a, **kw)
-    monkeypatch.setattr(tempfile, "mkstemp", flaky_mkstemp)
+        return real(path, flags, *a, **kw)
+    monkeypatch.setattr(os, "open", flaky_create)
     res = await tool_file_system(operation="write", path="os.js", sandbox_dir=ws,
                                  content="const b = 2;\n", append=True)
     assert n["k"] == 1
@@ -432,7 +437,7 @@ def test_a_tmp_gone_with_the_old_file_still_in_place_is_not_done(tmp_path, monke
 async def test_a_failing_commit_is_not_rerun_by_the_writers_retry(ws, monkeypatch):
     # world: nested retries — six whole writes of six renames (~27 s, six tmps)
     f = ws / "os.js"
-    calls = _flaky(monkeypatch, "replace", fails=99, when=lambda s, d, *a: str(d) == str(f))
+    calls = _flaky(monkeypatch, "replace", fails=99, when=lambda s, d, *a: str(d) in (str(f), f.name))   # §4XC: dir_fd-relative names
     res = await tool_file_system(operation="write", path="os.js", sandbox_dir=ws, content="const a = 1;\n")
     assert "SUCCESS" not in str(res), res
     assert calls["n"] == len(fs._TRANSIENT_IO_BACKOFF_S) + 1
@@ -486,7 +491,7 @@ def test_a_transient_read_error_is_retried_not_returned_as_a_short_file(tmp_path
     f.write_text("hello world\n" * 100)
     calls = _flaky(monkeypatch, "read", fails=2)
     if reader == "regular":
-        data, _st = fs._read_regular_nofollow(f)
+        data, _st = fs._read_regular_nofollow(f, sandbox_dir=tmp_path)   # §4XC r1: no sandbox → refused
         assert data == f.read_bytes()
     else:
         assert fs._read_text_guarded(f, os.stat(f)) == f.read_text()

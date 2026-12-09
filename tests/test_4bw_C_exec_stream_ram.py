@@ -54,6 +54,10 @@ class _Stub:
     execute = _real.execute
     _execute_impl = _real._execute_impl
     _exec_run_streamed = _real._exec_run_streamed
+    _refuse_sandbox_exec_user = _real._refuse_sandbox_exec_user   # §4XC: the user gate runs first
+
+    def _sidecar_mode(self):          # §4XC: production runs in the network sidecar
+        return True
     supports_job_promotion = True
 
     def __init__(self, container, api, buffered_out=b"BUFFERED", buffered_code=9):

@@ -136,6 +136,9 @@ def _available_files_hint(sandbox_dir: Path) -> str:
     lived under ``research/`` with different names. Never raises.
     """
     try:
+        from ..utils.host_paths import scoped_dir_refusal, within_sandbox
+        if scoped_dir_refusal(sandbox_dir):
+            return ""                       # §4XC C1: never list through a project folder swapped for a link
         root = Path(sandbox_dir).resolve()
         if not root.is_dir():
             return ""
@@ -144,10 +147,13 @@ def _available_files_hint(sandbox_dir: Path) -> str:
         # materialize EVERY path in the tree (node_modules-scale sandboxes)
         # before the 40-file break could fire.
         matches = []
-        for p in root.rglob("*"):
+        from ..utils.host_paths import walk_in_sandbox   # §4XC r2 D: listed pinned (no host names)
+        for p in (Path(_d) / _n for _d, _ds, _fs in walk_in_sandbox(sandbox_dir, root) for _n in _fs):
             if len(matches) >= 10_000:  # pathological-tree scan bound
                 break
             if not p.is_file() or p.suffix.lower() not in (".md", ".txt", ".rst"):
+                continue
+            if not within_sandbox(p, sandbox_dir):
                 continue
             matches.append(p)
         for p in sorted(matches):
@@ -230,15 +236,16 @@ def _sections_from_files(sandbox_dir: Path, files: Any) -> tuple[list[dict], lis
                 if fp != _sb_root and not str(fp).startswith(str(_sb_root) + "/"):
                     missing.append(p)
                     continue
-            if not fp.exists() or not fp.is_file():
-                missing.append(p)
-                continue
-            # Reject an oversized file BEFORE read_text pulls it all into
-            # memory (the total-chars cap downstream can't help post-read).
-            if fp.stat().st_size > _MAX_SOURCE_FILE_BYTES:
+            # §4XC r2: ONE capped read through the pinned walk from the OUTER
+            # root (a parent swapped for a link after `_get_safe_path`, a
+            # FIFO or /dev/zero planted at the name — all refused as missing);
+            # cap+1 bytes read, so an oversized file is refused, never buffered.
+            from ..utils.host_paths import read_in_sandbox
+            raw = read_in_sandbox(sandbox_dir, fp, _MAX_SOURCE_FILE_BYTES + 1)
+            if len(raw) > _MAX_SOURCE_FILE_BYTES:
                 missing.append(f"{p} (too large, >{_MAX_SOURCE_FILE_BYTES // (1024*1024)} MB)")
                 continue
-            text = fp.read_text(encoding="utf-8", errors="replace")
+            text = raw.decode("utf-8", errors="replace")
         except Exception:
             missing.append(p)
             continue
@@ -503,7 +510,11 @@ async def tool_generate_pdf(
         return "SYSTEM ERROR: report_pdf requires a sandbox_dir (none was wired by the registry)."
 
     sandbox_dir = Path(sandbox_dir)
-    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    from ..utils.host_paths import makedirs_in_sandbox, write_into_sandbox
+    try:
+        makedirs_in_sandbox(sandbox_dir)         # §4XC r2: never created through a link
+    except (OSError, ValueError) as e:
+        return f"SYSTEM ERROR: the workspace folder is not usable ({e})."
 
     # Caller may supply a `filename` (or hallucinate it as `name`/
     # `output`/`path`). Sanitize it through `_sanitize_filename` to
@@ -539,28 +550,32 @@ async def tool_generate_pdf(
         # inside the try so an unexpected _build_html failure surfaces as a
         # SYSTEM ERROR string rather than a raw exception.
         full_html = await asyncio.to_thread(_build_html, title, subtitle, author, secs)
-        pages, _pdf_truncated = await asyncio.to_thread(_render_to_pdf, full_html, out_path)
+        # §4XC r2: fitz wrote `out_path` BY PATH inside the sandbox (a planted
+        # link at the name or a swapped parent overwrote a host file). Render
+        # into a private HOST temp folder, then write the bytes once, atomically,
+        # through the pinned walk from the outer root.
+        import tempfile as _tf
+        with _tf.TemporaryDirectory(prefix="ghost_pdf_") as _td:
+            _tmp_out = Path(_td) / final_name
+            pages, _pdf_truncated = await asyncio.to_thread(_render_to_pdf, full_html, _tmp_out)
+            try:
+                _pdf_bytes = _tmp_out.read_bytes()
+            except OSError as e:
+                return f"SYSTEM ERROR: PDF render reported success but the file is missing ({e})."
+        await asyncio.to_thread(write_into_sandbox, sandbox_dir, out_path, _pdf_bytes)
     except ImportError as e:
         return (
             f"SYSTEM ERROR: PDF engine unavailable ({e}). PyMuPDF (fitz) is "
             "a hard dependency — reinstall via `pip install -r requirements.txt`."
         )
     except Exception as e:
-        # Wipe a half-written file so the link below never points at
-        # a corrupt artefact.
-        try:
-            if out_path.exists():
-                out_path.unlink()
-        except Exception:
-            pass
+        # Nothing half-written can be in the sandbox: the render goes to a
+        # private temp folder and the sandbox write is atomic (§4XC r2).
         return f"SYSTEM ERROR: PDF render failed: {type(e).__name__}: {e}"
 
     # stat() is outside the render try/except — guard it so a "successful"
     # render that produced no file surfaces a clean error, not a raw crash.
-    try:
-        size_kb = out_path.stat().st_size / 1024
-    except OSError as e:
-        return f"SYSTEM ERROR: PDF render reported success but the file is missing ({e})."
+    size_kb = len(_pdf_bytes) / 1024
     _miss_note = (
         f"\n\n(Note: {len(file_missing)} source file(s) could not be read and "
         f"were skipped: {file_missing}.)"

@@ -201,7 +201,7 @@ def test_the_cached_images_sudoers_grant_is_stripped_in_place_once_per_generatio
     strips = [k for k in c.exec_run.call_args_list if "NOPASSWD" in str(k[0][0])]
     assert len(strips) == 1, strips
     cmd = str(strips[0][0][0])
-    assert "sed -i" in cmd and "/etc/sudoers" in cmd and strips[0].kwargs.get("user") == "root"
+    assert "sed -i" in cmd and "/etc/sudoers" in cmd and strips[0].kwargs.get("user") == "0:0"  # §4XC r3: numeric, never a name
     # a new generation (resume/recreate resets the flag) strips again
     sb._privilege_checked = False
     sb._enforce_egress_once()
@@ -221,24 +221,35 @@ def test_binds_host_netns_reads_the_adopted_container_not_the_default(tmp_path, 
     assert sb_u.binds_host_netns() is True, "no mode on the container → the configured decision"
 
 
-def test_the_egress_rules_do_not_rely_on_the_container_capability_set():
-    """The rules are applied through a PRIVILEGED exec, which is what makes
-    `cap_drop=ALL` safe for enforcement — and what keeps NET_ADMIN out of
-    the model's reach. PARSED pin: the exec that applies the rules passes
-    privileged=True."""
+def _privileged_execs(tree):
+    """Every call in the tree that passes ``privileged=True``, as (function, line)."""
+    import ast
+    return [(fn.name, n.lineno) for fn in ast.walk(tree)
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for n in ast.walk(fn)
+            if isinstance(n, ast.Call)
+            and any(k.arg == "privileged" and getattr(k.value, "value", None) is True for k in n.keywords)]
+
+
+def test_no_exec_is_privileged_and_net_admin_lives_only_in_the_sidecar():
+    """§4XC supersedes the privileged rule-load exec: a privileged exec into the
+    sandbox ran whatever `iptables` its root had planted, with every capability
+    (reader B, B1). The rules are now loaded by the network SIDECAR's own
+    entrypoint; NO exec in docker.py may be privileged, NET_ADMIN is the
+    sidecar's, never the sandbox's. PARSED enumeration (+ fires check below)."""
     import ast, inspect
     from ghost_agent.sandbox import docker as dmod
-    tree = ast.parse(inspect.getsource(dmod))
-    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_enforce_tor_egress")
-    privileged_calls = [
-        n for n in ast.walk(fn)
-        if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "_exec_run"
-        and any(k.arg == "privileged" and getattr(k.value, "value", None) is True for k in n.keywords)
-    ]
-    applies_rules = [
-        n for n in privileged_calls
-        if any(isinstance(a, ast.Call) and getattr(a.func, "attr", "") == "apply_rules_cmd" for a in n.args)
-    ]
-    assert applies_rules, "the exec that APPLIES the rules is not the privileged one — under cap_drop=ALL it would fail"
+    from ghost_agent.sandbox import tor_egress as T
+    assert _privileged_execs(ast.parse(inspect.getsource(dmod))) == []
     from ghost_agent.sandbox.docker import SANDBOX_KEPT_CAPS
     assert "NET_ADMIN" not in SANDBOX_KEPT_CAPS
+    assert "NET_ADMIN" in T.SIDECAR_CAPS
+
+
+def test_the_privileged_exec_enumeration_fires():
+    import ast
+    planted = ("class D:\n"
+               "    def load(self):\n"
+               "        self._exec_run('iptables-restore', privileged=True)\n")
+    assert _privileged_execs(ast.parse(planted)) == [("load", 3)]
+    assert _privileged_execs(ast.parse(planted.replace("privileged=True", "user='root'"))) == []

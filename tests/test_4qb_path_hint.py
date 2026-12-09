@@ -329,7 +329,7 @@ def test_only_the_last_tails_are_tried(tmp_path, monkeypatch):
     monkeypatch.setattr(fs.Path, "resolve", counting)
     deep = "/".join(["d"] * 200) + "/nothing.md"
     assert fs._suffix_match(deep, proj) is None
-    assert len(calls) <= fs._MAX_TAIL_PARTS + 1      # + the sandbox root itself
+    assert len(calls) <= fs._MAX_TAIL_PARTS + 2      # + the sandbox root and (§4XC r1) its outer root
 
 
 

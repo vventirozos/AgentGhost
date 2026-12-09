@@ -80,6 +80,10 @@ _PLAIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,79}")
 _BRIEF_MAX_BYTES = 4 * 1024 * 1024
 
 
+#: §4XC M2: the most bytes read of one research note / findings file — they
+#: live in the sandbox, where the container can grow them without limit
+_RESEARCH_READ_CAP = 2 * 1024 * 1024
+
 def _sha_nofollow(path: Path) -> Optional[str]:
     """sha256 of a regular file read without following a final symlink;
     "" when it does not exist, None when it cannot be judged (a link, a
@@ -148,11 +152,17 @@ def backfill_legacy_brief_shas(store, project_id: str, dry_run: bool = False) ->
         rel = e.get("path") if isinstance(e, dict) else None
         if not isinstance(rel, str) or e.get("origin") or rel in known or rel in done:
             continue
-        digest = _sha_nofollow(Path(ws) / rel)
-        if not digest:
-            continue
+        # §4XC r2: ONE capped read through the pinned walk from the outer
+        # root — the sha and the text are of the same bytes (a hash then a
+        # `read_text` by path re-opened the name: a FIFO planted in between
+        # hung the migration, a swapped parent read a host file)
         try:
-            text = (Path(ws) / rel).read_text(encoding="utf-8", errors="strict")
+            from ..utils.host_paths import read_in_sandbox
+            raw = read_in_sandbox(ws, Path(ws) / rel, _BRIEF_MAX_BYTES + 1)
+            if len(raw) > _BRIEF_MAX_BYTES:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            text = raw.decode("utf-8", errors="strict")
         except (OSError, ValueError):
             continue
         if text.startswith("# Research: ") and text.rstrip().endswith(_BRIEF_FOOTER):
@@ -372,14 +382,15 @@ def reconcile_research_dir(store, project_id: str) -> int:
                 if rel in known_paths:
                     continue
                 try:
-                    text = read_text_nofollow(fn, dir_fd=_dfd, errors="replace")
+                    text = read_text_nofollow(fn, dir_fd=_dfd, errors="replace",
+                                              max_bytes=_RESEARCH_READ_CAP)   # §4XC M2
                 except (OSError, ValueError):
                     continue
                 entry = {
                     "topic": _heading_or_topic(text, Path(fn).stem),
                     "slug": _slugify(rel[:-3]),          # path-based → unique
                     "path": rel,
-                    "ts": (Path(dirpath) / fn).stat().st_mtime,
+                    "ts": os.stat(fn, dir_fd=_dfd, follow_symlinks=False).st_mtime,   # §4XC E: through the fd
                     "summary_preview": _first_line(text)[:160],
                     "sources_count": 0,
                     "origin": "direct_write",
@@ -664,7 +675,8 @@ def record_main_loop_findings(store, project_id: str, query: str, output: str,
         path = rdir / MAIN_LOOP_FINDINGS_FILE
         from ..tools.file_system import read_bytes_nofollow, write_text_nofollow_in_dir
         try:
-            existing = read_bytes_nofollow(path).decode("utf-8", "replace") if path.exists() else ""
+            existing = (read_bytes_nofollow(path, max_bytes=_RESEARCH_READ_CAP, from_start=True)   # §4XC M2
+                        .decode("utf-8", "replace") if path.exists() else "")
         except ValueError:             # a symlink planted at the findings file
             return None
         entries = [e for e in _split_findings(existing)

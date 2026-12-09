@@ -470,9 +470,45 @@ def _labs(context, out: _Parts) -> None:
             egress = "egress NOT confined"
         else:
             egress = {"enforced": "Tor-only egress enforced", "blocked": "direct egress blocked"}.get(state, "")
+        # §4XC: the sandbox's Tor runs in the network sidecar and is restarted there when
+        # it dies — but while it is down every sandbox fetch fails ("could not resolve
+        # host"), so its state is PROBED here (two execs in the sidecar, a few ms)
+        tor = ""
+        # the sidecar itself first (review r1): Tor "up" in a sidecar the sandbox is not
+        # in, or no sidecar at all, is not a working sandbox network
+        _side = getattr(sbx, "network_sidecar_state", None)
+        side = _side() if callable(_side) else ""
+        side = side if isinstance(side, str) else ""
+        seen = None
+        if side == "down":
+            out.problem("the sandbox's network sidecar is not running: the sandbox has no network until the "
+                        "next command recreates it")
+            tor = "network sidecar DOWN"
+        elif side == "no_network":
+            # §4XC review r2: made with no network because the sidecar was unavailable (or
+            # cut off) — say what will actually happen, not "rejoined at the next command"
+            out.problem("the sandbox has no network (its network sidecar was unavailable or it was cut "
+                        "off): it is recreated at most every 5 minutes, and network work fails until then")
+            tor = "sandbox has no network (recreate pending)"
+        elif side == "not_joined":
+            tor = "sandbox not in the network sidecar's current network (rejoined at the next command)"
+        else:
+            _probe = getattr(sbx, "tor_status", None)
+            seen = _probe() if callable(_probe) else None
+        if isinstance(seen, tuple) and len(seen) == 2:
+            running, booted = seen
+            if running is not True:
+                out.problem("the sandbox's Tor is not running: its network work fails until the network "
+                            "sidecar restarts it")
+                tor = "sandbox Tor DOWN"
+            elif booted is not True:
+                tor = "sandbox Tor starting (not bootstrapped yet)"
+            else:
+                tor = "sandbox Tor up"
         # the handle outlives a stopped container, and a probe may re-create
         # one: this is what the agent last knew, said as such
-        return "sandbox container started earlier (not probed now)" + (f", {egress}" if egress else "")
+        return ("sandbox container started earlier (not probed now)" + (f", {egress}" if egress else "")
+                + (f"; {tor}" if tor else ""))
     out.read("sandbox", _container)
 
     def _jobs():

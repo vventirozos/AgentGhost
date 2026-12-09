@@ -60,29 +60,44 @@ def test_counters_sum_redirects_and_socks_but_not_tor_or_loopback():
 
 
 def test_the_socks_counting_rule_decides_nothing_and_sits_before_the_loopback_return():
-    rules = [l for l in T.RULES_SCRIPT.splitlines() if l.startswith(f"iptables -t nat -A {T.NAT_CHAIN}")]
+    rules = [l for l in T.RULES_V4.split("*filter")[0].splitlines() if l.startswith(f"-A {T.NAT_CHAIN} ")]
     socks = [i for i, r in enumerate(rules) if f"--dport {T.SOCKS_PORT}" in r]
     lo = [i for i, r in enumerate(rules) if r.endswith("-o lo -j RETURN")]
     assert socks and lo and socks[0] < lo[0]
     assert rules[socks[0]].endswith("-j RETURN") and "-o lo" in rules[socks[0]]
-    assert T.counters_cmd().startswith(f"iptables -t nat -L {T.NAT_CHAIN} -v -x -n")
+    assert T.counters_cmd() == ["/usr/sbin/iptables-nft", "-t", "nat", "-L", T.NAT_CHAIN, "-v", "-x", "-n"]
 
 
 def test_the_manager_reads_counters_only_under_the_tor_rules():
+    """§4XC: read IN THE SIDECAR (it owns the namespace and the NET_ADMIN), as
+    root, never privileged, never in the sandbox."""
     from ghost_agent.sandbox.docker import DockerSandbox as SandboxManager
     sm = SandboxManager.__new__(SandboxManager)
     calls = []
 
-    class _C:
+    class _Side:
+        id = "sc1"
+
         def exec_run(self, cmd, **kw):
-            calls.append((cmd, kw.get("privileged")))
+            calls.append((cmd, kw))
             return 0, LISTING.format(socks=1, dns=2, tcp=3).encode()
-    sm.container = _C()
+
+    class _Sandbox:
+        def exec_run(self, cmd, **kw):
+            raise AssertionError("the counters were read in the sandbox")
+    sm.container = _Sandbox()
+    sm._sidecar = _Side()
     sm._egress_state = "enforced"
-    assert sm.net_connections() == (6, True) and calls[-1] == (T.counters_cmd(), True)
+    assert sm.net_connections() == (6, True)
+    assert calls[-1][0] == T.counters_cmd()
+    assert calls[-1][1].get("user") == "root" and not calls[-1][1].get("privileged")
     sm._egress_state = ""                                    # no Tor rules: nothing to read
     assert sm.net_connections() is None
-    sm._egress_state = "enforced"; sm.container = None
+    sm._egress_state = "enforced"; sm._sidecar = None
+    sm.client = type("C", (), {"containers": type("G", (), {"get": staticmethod(lambda n: (_ for _ in ()).throw(KeyError(n)))})()})()
+    sm.container_name = "n"
+    assert sm.net_connections() is None                      # no sidecar: nothing to read
+    sm._sidecar = _Side(); sm.container = None
     assert sm.net_connections() is None
 
 

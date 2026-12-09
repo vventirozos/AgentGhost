@@ -32,15 +32,24 @@ class TestLanHostnamesBypassTor:
     def test_bare_hostname_goes_direct(self, url):
         assert compute_tor_proxy(url, TOR) is None
 
+    def test_localhost_goes_direct(self):
+        assert compute_tor_proxy("http://localhost:8000", TOR) is None
+
+    # §4XC: a DOTTED LAN-looking name is public (the agent never resolves a
+    # name to find out, and many routers forward .lan/.home to the ISP's
+    # resolver). It goes direct only when the operator lists it.
     @pytest.mark.parametrize("url", [
-        "http://localhost:8000",
         "http://nova.local:8088",
         "http://ghost.lan:8080",
         "http://box.home:9000",
         "http://svc.internal:80",
         "http://x.home.arpa:80",
     ])
-    def test_lan_names_go_direct(self, url):
+    def test_dotted_lan_names_go_through_tor_unless_listed(self, url, monkeypatch):
+        monkeypatch.delenv("GHOST_LAN_HOSTS", raising=False)
+        assert compute_tor_proxy(url, TOR) == TOR_H
+        from ghost_agent.utils.egress_guard import url_host
+        monkeypatch.setenv("GHOST_LAN_HOSTS", url_host(url))
         assert compute_tor_proxy(url, TOR) is None
 
     @pytest.mark.parametrize("url", [

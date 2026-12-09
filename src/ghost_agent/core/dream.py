@@ -552,6 +552,7 @@ class Dreamer:
         except Exception:
             return 0
         contributing = 0
+        _sb = getattr(store, "sandbox_root", None)      # §4XC r2 D: the walk starts at the agent's own root
         for proj in projects:
             pid = proj.get("id")
             ws = (proj.get("workspace_dir") or "").strip()
@@ -564,9 +565,21 @@ class Dreamer:
                     if rel in manifest:
                         continue
                     host = Path(ws) / rel
-                    if host.is_file():
-                        candidates.append((pid, rel, host))
-                        found_here += 1
+                    # §4XC r2 D: looked at through the pinned walk (a link is NOT a file here: `is_file`
+                    # followed a planted leaf link to a host file, whose bytes then reached the prompt)
+                    try:
+                        import stat as _st
+                        from ..utils.host_paths import lstat_in_sandbox
+                        try:
+                            _lst = lstat_in_sandbox(_sb or ws, host)
+                        except ValueError:          # a host-chosen workspace outside the sandbox
+                            _lst = os.lstat(host)
+                        if not _st.S_ISREG(_lst.st_mode):
+                            continue
+                    except (OSError, ValueError):
+                        continue
+                    candidates.append((pid, rel, host))
+                    found_here += 1
                     if len(candidates) >= max_files:
                         break
             except Exception as e:
@@ -585,8 +598,11 @@ class Dreamer:
             # the whole file into RAM to keep 1.5 KB of it — a registered
             # 483 KB minified bundle costs 483 KB to describe.
             try:
-                with host.open("rb") as fh:
-                    raw = fh.read(4096)
+                # §4XC r2 D: read through the pinned walk from the sandbox root, never resolved — a leaf link
+                # to a host file (the CRIT: `read_capped_verified(realpath(...))` read it) is refused, a
+                # folder swapped for a link too, a FIFO never waited on
+                from ..utils.host_paths import read_agent_path
+                raw = read_agent_path(host, 4096, sandbox_dir=_sb or Path(ws))
             except Exception:
                 continue
             # A NUL byte means binary (registered deliverables include

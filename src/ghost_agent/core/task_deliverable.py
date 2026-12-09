@@ -140,35 +140,29 @@ def elided_document_reason(text, path) -> Optional[str]:
             f"actual text")
 
 
-def _read_head(path: Path, limit: int = 65536) -> Optional[str]:
-    """First ``limit`` bytes of a REGULAR file that is not itself a symlink
-    (a symlinked FOLDER on the way is refused by :func:`deliverable_problem`)."""
+def _read_head(path: Path, limit: int = 65536, ws=None) -> Optional[str]:
+    """First ``limit`` bytes of a REGULAR file that is not itself a symlink.
+
+    §4XC r2 D: read at the path AS CHECKED through the pinned walk from the
+    outer root of ``ws`` (the workspace; default: the outermost project scope in the path, §4XC E) —
+    O_NOFOLLOW at every folder and at the leaf, a FIFO refused. The r2 version
+    re-resolved the folder at the moment of use, so a folder swapped for a link
+    after :func:`deliverable_problem` looked was followed."""
+    from ..utils.host_paths import read_agent_path, scope_of
+    if ws is None:                       # §4XC E: no workspace — the path's OUTERMOST scope, never its own folder
+        ws = scope_of(path)              # (the registered sandbox roots apply besides, in read_agent_path)
     try:
-        st = os.lstat(path)
-    except OSError:
+        return read_agent_path(path, limit, sandbox_dir=ws).decode("utf-8", errors="replace")
+    except (OSError, ValueError):
         return None
-    import stat as _stat
-    if not _stat.S_ISREG(st.st_mode):
-        return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(str(path), flags)
-    except OSError:
-        return None
-    try:
-        from ..tools.file_system import _block_if_regular
-        if not _stat.S_ISREG(_block_if_regular(fd).st_mode):   # §4SD: virtiofs EAGAIN; the fd, not the path
-            return None
-        return os.read(fd, limit).decode("utf-8", errors="replace")
-    finally:
-        os.close(fd)
 
 
 def _find_elsewhere(ws: Path, rel: str, max_files: int = 5000) -> Optional[str]:
     """A file under ``ws`` whose path ENDS with ``/rel`` (written one or more
     folders deeper — the stray-prefix case). Symlinked dirs are not entered."""
     seen = 0
-    for root, dirs, files in os.walk(ws, followlinks=False):
+    from .workspace_cleanup import _walk      # §4XC r2 D: listed relative to pinned fds (no host names)
+    for root, dirs, files in _walk(ws):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         for f in files:
             seen += 1
@@ -200,7 +194,7 @@ def deliverable_problem(ws, description) -> Optional[str]:
             return f"the declared deliverable {rel} is reached through a symbolic link out of the workspace"
     except (OSError, ValueError):
         return None
-    text = _read_head(target)
+    text = _read_head(target, ws=ws)
     if text is None:
         other = _find_elsewhere(ws, rel)
         if other:
@@ -321,8 +315,15 @@ def stale_deliverable_problem(ws, description, *, since: Optional[float], touche
         return None
     target = Path(ws) / rel
     try:
-        mt = os.stat(target).st_mtime
-    except OSError:
+        # §4XC E: pinned lstat from the workspace's outer root — `os.stat` by path followed a planted link and
+        # put a HOST file's mtime ("last written 2017-…") in the refusal
+        from ..utils.host_paths import lstat_in_sandbox
+        import stat as _stat
+        _st = lstat_in_sandbox(ws, target)
+        if not _stat.S_ISREG(_st.st_mode):
+            return None
+        mt = _st.st_mtime
+    except (OSError, ValueError):
         return None
     if mt >= float(since) - DELIVERABLE_SINCE_SLACK_S:
         return None
@@ -427,7 +428,7 @@ def quote_problem_of(ws, description, memory_dir, project_id=None, stored_descri
         target = ws / rel
         if os.path.islink(target):
             continue
-        text = _read_head(target, _QUOTE_READ)
+        text = _read_head(target, _QUOTE_READ, ws=ws)
         if text and len(text.encode("utf-8", errors="replace")) >= _QUOTE_READ:
             text = text.rsplit("\n", 1)[0]       # r30: never a word cut in half
         if text:

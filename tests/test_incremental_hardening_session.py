@@ -36,25 +36,23 @@ async def test_execute_ephemeral_script():
 
 
 @pytest.mark.asyncio
-async def test_execute_empty_stdout_success():
-    """Test that empty stdout from a successful script generates the correct safe fallback text."""
+async def test_execute_empty_stdout_success(tmp_path):
+    """Test that empty stdout from a successful script generates the correct safe fallback text.
+
+    §4XC r1: the script is read through an fd opened by the pinned walk, so it
+    is a REAL file in a real sandbox (patching `Path.read_text` no longer feeds it)."""
     sandbox_manager = MagicMock()
     sandbox_manager.execute = MagicMock(return_value=(" \n  ", 0)) # Empty stdout, exit 0
-    
-    with pytest.MonkeyPatch.context() as mp:
-        from pathlib import Path
-        mp.setattr(Path, "exists", MagicMock(return_value=True))
-        mp.setattr(Path, "is_file", MagicMock(return_value=True))
-        mp.setattr(Path, "read_text", MagicMock(return_value="print('test')"))
-        ans = await tool_execute(
-            sandbox_dir=Path("/tmp"),
-            sandbox_manager=sandbox_manager,
-            memory_dir=Path("/tmp"),
-            content="",
-            filename="test.py",
-            command=""
-        )
-    
+    (tmp_path / "test.py").write_text("print('test')")
+    ans = await tool_execute(
+        sandbox_dir=tmp_path,
+        sandbox_manager=sandbox_manager,
+        memory_dir=tmp_path,
+        content="",
+        filename="test.py",
+        command=""
+    )
+
     assert "(Process executed successfully, but no output was printed to stdout." in ans
 
 

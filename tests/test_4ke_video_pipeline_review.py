@@ -690,7 +690,7 @@ def test_post_json_splits_connect_from_read_and_classifies_transient_status(monk
     captured = {}
 
     class FakeClient:
-        def __init__(self, timeout):
+        def __init__(self, timeout, **kw):      # §4XC r1: egress_guard.client adds hooks/trust_env/proxy
             captured["timeout"] = timeout
         def __enter__(self):
             return self

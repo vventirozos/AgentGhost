@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import partial
 from typing import List, Dict, Any, Optional
+from ..utils.egress_guard import async_client as _egress_async_client   # §4XC: hook sees every request (uvloop-proof)
 import httpx
 from ..utils.logging import (Icons, pretty_log, request_id_context,
                              verify_purpose_context)
@@ -51,22 +52,11 @@ _STREAM_ERROR_BODY_TIMEOUT = env_positive(
     "GHOST_STREAM_ERROR_BODY_TIMEOUT", 15.0)
 
 
-# Hostname suffixes that denote LAN infrastructure (never globally routable).
-# Kept in sync with utils/notify.py's `url_needs_tor`, which makes the same
-# call for outbound push targets.
-_LAN_SUFFIXES = (".local", ".lan", ".home", ".internal", ".arpa")
-
-
 def _bg_during_image_wait_enabled() -> bool:
     """GHOST_BG_DURING_IMAGE_WAIT (default on): may a parked background LLM
     call run while the foreground request is blocked on the image node?"""
     return os.getenv("GHOST_BG_DURING_IMAGE_WAIT", "1").strip().lower() not in (
         "0", "false", "no", "off")
-
-
-def _socks5h(tor_proxy: str) -> str:
-    """socks5h → DNS resolves inside Tor, never on the host."""
-    return tor_proxy.replace("socks5://", "socks5h://")
 
 
 # Ceiling for a `route()` call. It was awaited on the user's CRITICAL PATH
@@ -209,75 +199,42 @@ def with_probe_effort(payload: Dict[str, Any]) -> Dict[str, Any]:
 def compute_tor_proxy(url: str, tor_proxy: Optional[str]) -> Optional[str]:
     """Decide whether traffic to ``url`` must egress via Tor.
 
-    Returns the (socks5h-normalised) proxy URL for genuinely public
-    destinations, or ``None`` when ``url`` is local/LAN infrastructure that
-    should be reached directly.
+    Returns the socks5h-normalised proxy URL for public destinations, or
+    ``None`` when ``url`` is local/LAN infrastructure reached directly.
 
-    "Local" is defined as *not globally routable* — the same predicate
-    ``egress_guard.is_allowed_host`` uses. This deliberately covers more than
-    RFC1918+loopback: it also exempts CGNAT / Tailscale (100.64.0.0/10),
-    link-local, and IPv6 ULA. The older `is_private or is_loopback` test
-    missed those, so a tailnet compute node (e.g. an image-gen GPU at
-    ``100.x.x.x``) was forced through a Tor exit that cannot route a tailnet
-    address — every connect failed with "All connection attempts failed".
+    The decision is ``utils.egress_guard.host_is_local`` — the ONE
+    classifier (§4XC): IP literals inside the local nets (loopback, RFC1918,
+    the tailnet's 100.64/10, link-local, ULA), ``localhost``, a bare dotless
+    name (``nova``) and names listed in ``GHOST_LAN_HOSTS`` go direct;
+    everything else — number-only hosts (``http://134744072/`` is 8.8.8.8 to
+    the resolver), 6to4/Teredo/NAT64 wrappers of a public address, every
+    dotted name incl. ``.lan``/``.local`` — goes through Tor. Before §4XC
+    this function kept its own copy and sent the first three DIRECT. A
+    LAN-looking dotted name is logged once with the fix (use its IP).
     """
     if not tor_proxy:
         return None
-    try:
-        import urllib.parse
-        import ipaddress
+    from ..utils.egress_guard import host_is_local, note_lan_name, socks5h, url_host
+    host = url_host(url)
+    if host and host_is_local(host):
+        return None
+    note_lan_name(host)
+    return socks5h(tor_proxy)
 
-        # Robustly handle URLs missing the http:// scheme
-        if not url.startswith("http://") and not url.startswith("https://"):
-            url = "http://" + url
 
-        # Check the parsed HOSTNAME, not a substring of the whole URL — the
-        # old `"localhost" in url` shortcut bypassed Tor for a PUBLIC host like
-        # `http://localhost.attacker.example/` (real-IP leak).
-        hostname = (urllib.parse.urlparse(url).hostname or "").lower()
-        if hostname:
-            if hostname == "localhost" or hostname.endswith(_LAN_SUFFIXES):
-                return None  # local name → bypass Tor (can't route via exit anyway)
-            # IP literals are classified by the address itself. This MUST be
-            # tried before the dotless-hostname rule below: an IPv6 literal
-            # (`2606:4700:4700::1111`) has colons and no dots, and would
-            # otherwise be misread as a LAN name and leak OUTSIDE Tor.
-            try:
-                ip = ipaddress.ip_address(hostname)
-            except ValueError:
-                pass
-            else:
-                # loopback / RFC1918 / CGNAT-Tailscale / link-local / ULA
-                return None if not ip.is_global else _socks5h(tor_proxy)
-
-            # Not an IP literal. A DOTLESS hostname cannot be a public DNS
-            # name — a globally resolvable name needs a TLD. So `nova`,
-            # `ghost`, `raspberrypi` are LAN infrastructure resolved via
-            # /etc/hosts, mDNS or the LAN search domain, and a Tor exit can no
-            # more route to them than to a 192.168.x address.
-            #
-            # This was a REAL, SILENT bug (found live 2026-07-11): a worker
-            # node configured as `--worker-nodes http://nova:8088|Nova` was
-            # forced through the SOCKS proxy, so EVERY offloaded call died with
-            # `ProxyError` and fell back to the main model — the log said
-            # "Routing background task to Worker Node (Nova)" and then "All
-            # worker nodes failed", so offloading appeared configured while
-            # silently doing nothing. Same for an image-gen node at
-            # `http://ghost:8000`. The IP branch above already covered this
-            # class for Tailscale/RFC1918 ADDRESSES; bare hostnames were the
-            # remaining hole.
-            if "." not in hostname:
-                return None
-
-            # A dotted, non-IP hostname: assume PUBLIC → route via Tor. We
-            # deliberately do NOT resolve it to check for a private answer:
-            # that would leak a cleartext DNS query for every node URL, which
-            # is exactly what mandatory-tor exists to prevent. A LAN node on a
-            # dotted custom domain must be given as an IP or a _LAN_SUFFIXES
-            # name.
-    except Exception:
-        pass
-    return tor_proxy.replace("socks5://", "socks5h://")
+def _fleet_key_headers(url: str, node_api_key: Optional[str]):
+    """The fleet-key header for an image node, or None. §4XC r2: the key goes only
+    where `egress_guard.credential_refusal` allows (a local IP, localhost, a listed
+    bare name) — never through Tor over plain http, never to an unlisted name. A
+    refused node is sent no key (it answers 401: fail closed), said once at WARNING."""
+    if not node_api_key:
+        return None
+    from ..utils.egress_guard import credential_refusal
+    refused = credential_refusal(url)
+    if refused:
+        logger.warning("image node: %s", refused)
+        return None
+    return {"X-Ghost-Key": node_api_key}
 
 
 class BackgroundDeferred(RuntimeError):
@@ -1473,7 +1430,7 @@ class LLMClient:
         # configured string, so a normalised key would silently never match
         # and the whole verdict would be dead code.
         self._inflight_by_url: Dict[str, int] = {}
-        self.http_client = httpx.AsyncClient(
+        self.http_client = _egress_async_client(
             base_url=upstream_url,
             timeout=1200.0,
             limits=limits,
@@ -1488,7 +1445,7 @@ class LLMClient:
 
         if worker_nodes:
             for node in worker_nodes:
-                client = httpx.AsyncClient(
+                client = _egress_async_client(
                     base_url=node["url"],
                     timeout=1200.0,
                     limits=limits,
@@ -1508,7 +1465,7 @@ class LLMClient:
 
         if visual_nodes:
             for node in visual_nodes:
-                client = httpx.AsyncClient(
+                client = _egress_async_client(
                     base_url=node["url"],
                     timeout=1200.0,
                     limits=limits,
@@ -1527,7 +1484,7 @@ class LLMClient:
         self._coding_index = 0
         if coding_nodes:
             for node in coding_nodes:
-                client = httpx.AsyncClient(
+                client = _egress_async_client(
                     base_url=node["url"],
                     timeout=1200.0,
                     limits=limits,
@@ -1546,17 +1503,20 @@ class LLMClient:
         self._image_gen_index = 0
         if image_gen_nodes:
             for node in image_gen_nodes:
-                client = httpx.AsyncClient(
+                client = _egress_async_client(
                     base_url=node["url"],
                     timeout=IMAGE_NODE_TIMEOUT_S,
                     limits=limits,
                     proxy=get_proxy(node["url"]),
                     trust_env=False,
-                    follow_redirects=True,
+                    # §4XC r3: never follow a redirect from a keyed client — httpx strips only
+                    # `Authorization` across origins, so `X-Ghost-Key` rode every hop to hosts
+                    # the credential rule refuses (169.254.169.254, 0.0.0.0, multicast …).
+                    follow_redirects=False,
                     http2=False,
                     # The image node checks the fleet key (it binds 0.0.0.0 on
                     # the LAN); llama.cpp pools don't, so only this pool sends it.
-                    headers={"X-Ghost-Key": node_api_key} if node_api_key else None,
+                    headers=_fleet_key_headers(node["url"], node_api_key),
                 )
                 self.image_gen_clients.append({
                     "client": client,
@@ -1576,7 +1536,7 @@ class LLMClient:
         self._critic_index = 0
         if critic_nodes:
             for node in critic_nodes:
-                client = httpx.AsyncClient(
+                client = _egress_async_client(
                     base_url=node["url"],
                     timeout=1200.0,
                     limits=limits,

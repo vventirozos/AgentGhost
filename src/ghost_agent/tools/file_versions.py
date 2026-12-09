@@ -77,6 +77,10 @@ def _inside(child: str, parent: str) -> bool:
 
 
 def _relative(path: Path, root: Path) -> Optional[Path]:
+    return _rel_of(path, root)
+
+
+def _rel_of(path: Path, root: Path) -> Optional[Path]:
     """The workspace-relative path of ``path`` — its PARENT resolved (a symlinked folder is judged by where it
     really is), the entry itself not (a link is versioned as a link). None when outside ``root`` or skipped."""
     try:
@@ -141,18 +145,37 @@ def _safe_dir(store: Path, rel_parent: Path) -> Optional[Path]:
         return None
 
 
-def _copy_one(src: Path, dest: Path) -> int:
-    """Copy ``src`` (never following it if it is a link) to a NEW ``dest``. Returns bytes copied; raises
-    OSError on failure."""
-    st = os.lstat(src)
+def _copy_one(src: Path, dest: Path, *, src_root=None) -> int:
+    """Copy ``src`` (never following it if it is a link) to a NEW ``dest`` in the store. Returns bytes copied;
+    raises OSError on failure.
+
+    §4XC r2: ``src_root`` (the workspace's real root) — the source is a SANDBOX file: it is looked at, its
+    link text read and its bytes opened through the pinned walk from that root (O_NOFOLLOW at every folder,
+    a FIFO refused): a leaf-only O_NOFOLLOW open followed a parent swapped for a link."""
+    from ..utils.host_paths import lstat_under, open_regular_under, pinned_parent
+    st = lstat_under(src_root, src) if src_root is not None else os.lstat(src)
     if stat.S_ISLNK(st.st_mode):
-        os.symlink(os.readlink(src), dest)          # a link is kept as a link: its target is never read
+        if src_root is not None:
+            with pinned_parent(src_root, src) as (_pfd, _nm):
+                text = os.readlink(_nm, dir_fd=_pfd)
+        else:
+            text = os.readlink(src)
+        os.symlink(text, dest)                      # a link is kept as a link: its target is never read
         return 0
     if not stat.S_ISREG(st.st_mode):
         raise OSError(errno.EINVAL, "not a regular file")
-    flags_r = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     flags_w = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fi = os.open(src, flags_r)
+    if src_root is not None:
+        fi = open_regular_under(src_root, src)
+    else:
+        fi = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            from ..utils.host_paths import _block_if_regular
+            if not stat.S_ISREG(_block_if_regular(fi).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+        except BaseException:
+            os.close(fi)
+            raise
     try:
         fo = os.open(dest, flags_w, 0o600)
         n = 0
@@ -186,14 +209,23 @@ def _prune(folder: Path, name: str) -> None:
         real = _real_store(store) if store.exists() else None
         if real is None or folder.is_symlink() or not _inside(os.path.realpath(folder), real):
             return
-        olds = sorted(p for p in folder.iterdir() if p.name.startswith(name + "@"))
-    except OSError:
+        # §4XC r2: listed and unlinked relative to ONE fd on the folder, opened through the pinned walk from
+        # GHOST_HOME (a folder swapped for a link after the check is refused, never listed or emptied)
+        from ..utils.host_paths import _open_dirs_from, rel_parts_under
+        fd = _open_dirs_from(Path(real), rel_parts_under(Path(real), Path(os.path.realpath(folder))))
+    except (OSError, ValueError):
         return
-    for p in olds[:-KEEP_PER_FILE]:
-        try:
-            os.unlink(p)                                # unlink never follows a link
-        except OSError:
-            pass
+    try:
+        olds = sorted(n for n in os.listdir(fd) if n.startswith(name + "@"))
+        for n in olds[:-KEEP_PER_FILE]:
+            try:
+                os.unlink(n, dir_fd=fd)                 # unlink never follows a link
+            except OSError:
+                pass
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def sweep(now: Optional[float] = None, force: bool = False) -> int:
@@ -207,37 +239,55 @@ def sweep(now: Optional[float] = None, force: bool = False) -> int:
     store = store_root()
     if not store.is_dir() or _real_store(store) is None:
         return 0
+    # §4XC r2: walked with host_paths.walk_fd (every folder O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK) from the store's real path and every entry removed RELATIVE TO ITS
+    # FOLDER'S fd (by name, by inode check) — a by-path unlink after a by-path walk followed a folder swapped
+    # for a link in between. The fds stay open only during the walk, so the removal re-opens the folder
+    # through the pinned walk from the store root.
+    from ..utils.host_paths import unlink_under
+    real = Path(_real_store(store))
     entries = []
-    for d, dirs, names in os.walk(store, followlinks=False):
-        for n in names + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
-            p = os.path.join(d, n)
-            try:
-                st = os.lstat(p)
-            except OSError:
-                continue
-            entries.append((st.st_mtime if "@" not in n else _stamp_time(n, st.st_mtime), st.st_size, p))
+    try:
+        from ..utils.host_paths import walk_fd                 # §4XC r2 D: never os.fwalk (plain-open subfolders)
+        for d, dirs, names, dfd in walk_fd(str(real), None):
+            for n in names + [x for x in dirs if _is_link_at(dfd, x)]:
+                try:
+                    st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+                except OSError:
+                    continue
+                entries.append((st.st_mtime if "@" not in n else _stamp_time(n, st.st_mtime), st.st_size,
+                                os.path.join(d, n)))
+    except OSError:
+        return 0
+
+    def _rm(p) -> bool:
+        try:
+            unlink_under(real, Path(p))
+            return True
+        except (OSError, ValueError):
+            return False
     removed = 0
     keep = []
     for t, size, p in entries:
         if now - t > MAX_AGE_S:
-            try:
-                os.unlink(p)
+            if _rm(p):
                 removed += 1
-            except OSError:
-                pass
         else:
             keep.append((t, size, p))
     total = sum(s for _, s, _ in keep)
     for t, size, p in sorted(keep):
         if total <= MAX_STORE_BYTES:
             break
-        try:
-            os.unlink(p)
+        if _rm(p):
             removed += 1
             total -= size
-        except OSError:
-            pass
     return removed
+
+
+def _is_link_at(dfd: int, name: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
 
 
 def _stamp_time(name: str, default: float) -> float:
@@ -258,6 +308,24 @@ def _carry_outside_row(src, dst) -> None:
         carry_outside_rows(src, dst)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _walk_pinned(p: Path, root):
+    """§4XC r2: `os.walk(p)` relative to dir fds — ``p`` opened through the pinned walk from the workspace's
+    real root, then ``host_paths.walk_fd`` (each folder opened O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK: a folder swapped
+    for a link — or a FIFO — is never descended or waited on; os.fwalk opened sub-folders with a plain O_RDONLY). Yields ``(dirpath under p,
+    dirnames, filenames, dir fd)``; ``dirnames`` may be edited in place (topdown)."""
+    from ..utils.host_paths import pinned_parent
+    real_root = Path(os.path.realpath(root))
+    rel = _rel_of(p, root)                    # the folder itself is no FILE looked at
+    if rel is None:
+        return
+    target = real_root / rel
+    with pinned_parent(real_root, target) as (pfd, name):
+        from ..utils.host_paths import walk_fd                 # §4XC r2 D: never os.fwalk (plain-open subfolders)
+        for dp, dirs, names, dfd in walk_fd(name, pfd, topdown=True):
+            sub = dp[len(name):].lstrip("/")
+            yield (os.path.join(str(p), sub) if sub else str(p)), dirs, names, dfd
 
 
 def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
@@ -314,8 +382,8 @@ def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
             skipped.append(f"{rel.as_posix()}: the version folder is not safe to write")
             return
         try:
-            _copy_one(p, dest)
-        except OSError as e:
+            _copy_one(Path(os.path.realpath(root)) / rel, dest, src_root=Path(os.path.realpath(root)))
+        except (OSError, ValueError) as e:
             skipped.append(f"{rel.as_posix()}: {type(e).__name__}")
             return
         _carry_outside_row(p, dest)                     # §4UY N6: a kept version of outside bytes is outside
@@ -338,11 +406,15 @@ def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
                 if p.name in SKIP_DIRS:
                     continue                          # `rm -rf node_modules build`: rebuilt, never written
                 taken: List[str] = []                 # folders the filter matched: everything under them goes
-                for d, dirs, names in os.walk(p, followlinks=False):
+                for d, dirs, names, _dfd in _walk_pinned(p, root):
+                    def _is_link(x, _dfd=_dfd):
+                        try:
+                            return stat.S_ISLNK(os.stat(x, dir_fd=_dfd, follow_symlinks=False).st_mode)
+                        except OSError:
+                            return False
+                    links = sorted(x for x in dirs if _is_link(x) and x not in names)
                     dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and x not in _SKIP_PARTS
-                                     and not os.path.islink(os.path.join(d, x)))
-                    links = sorted(x for x in os.listdir(d) if os.path.islink(os.path.join(d, x))
-                                   and x not in names)
+                                     and not _is_link(x))
                     drel = os.path.relpath(d, p)
                     drel = "" if drel == "." else drel
                     whole = match is None or any(d == t or d.startswith(t + os.sep) for t in taken)
@@ -425,6 +497,45 @@ def version_path(version_id: str, root) -> Optional[Path]:
     return p
 
 
+def _restore_into(src: Path, real_root: Path, target: Path) -> None:
+    """Write the stored version ``src`` (a host store file, or a kept LINK) to ``target`` in the workspace:
+    a link is recreated as a link, a file atomically with the version's mtime — all relative to the pinned
+    parent of ``target`` (missing folders created there, never through a link)."""
+    import secrets
+    from ..utils.host_paths import pinned_parent, _block_if_regular
+    st = os.lstat(src)
+    with pinned_parent(real_root, target, create_dirs=True) as (dfd, name):
+        tmp = f".{name}.restore-{os.getpid()}.{secrets.token_hex(4)}"
+        try:
+            if stat.S_ISLNK(st.st_mode):
+                os.symlink(os.readlink(src), tmp, dir_fd=dfd)
+            else:
+                fi = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    if not stat.S_ISREG(_block_if_regular(fi).st_mode):
+                        raise OSError(errno.EINVAL, "not a regular file")
+                    fo = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                                 0o600, dir_fd=dfd)
+                    try:
+                        while True:
+                            buf = os.read(fi, 1 << 20)
+                            if not buf:
+                                break
+                            os.write(fo, buf)
+                        os.utime(fo, (st.st_atime, st.st_mtime))
+                    finally:
+                        os.close(fo)
+                finally:
+                    os.close(fi)
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+
+
 def restore_version(path, root, version: str = "") -> Tuple[bool, str]:
     """Put a kept version of ``path`` back (the newest, or ``version`` — a stamp or a full id). The file it
     replaces is kept as a version first. Returns (ok, message)."""
@@ -441,21 +552,21 @@ def restore_version(path, root, version: str = "") -> Tuple[bool, str]:
     rel = _relative(Path(path) if Path(path).is_absolute() else root / path, root)
     if src is None or rel is None:
         return False, f"version '{pick}' is not readable"
-    target = Path(os.path.realpath(root)) / rel      # rel came from _relative: its folder is inside root
-    target.parent.mkdir(parents=True, exist_ok=True)
-    kept, _sk = keep_previous([target], root) if os.path.lexists(target) else ([], [])
-    tmp = target.parent / f".{target.name}.restore-{os.getpid()}"
+    real_root = Path(os.path.realpath(root))
+    target = real_root / rel                          # rel came from _relative: its folder is inside root
+    from ..utils.host_paths import lstat_under
     try:
-        if os.path.lexists(tmp):
-            os.unlink(tmp)
-        _copy_one(src, tmp)
-        os.replace(tmp, target)
+        lstat_under(real_root, target)
+        _exists = True
+    except (OSError, ValueError):
+        _exists = False
+    kept, _sk = keep_previous([target], root) if _exists else ([], [])
+    try:
+        # §4XC r2: the workspace side — folders made, the version written and renamed — goes through the
+        # pinned walk from the workspace's real root (by-path mkdir/os.replace followed a swapped folder)
+        _restore_into(src, real_root, target)
         _carry_outside_row(src, target)                 # §4UY N6: restored outside bytes keep their row
-    except OSError as e:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    except (OSError, ValueError) as e:
         return False, f"restore failed: {type(e).__name__}: {e}"
     return True, (f"restored '{rel.as_posix()}' from version {pick.rsplit('@', 1)[1]}"
                   + (f" (the content it replaced is kept as {kept[0]})" if kept else ""))

@@ -257,7 +257,8 @@ def test_pad_to_aspect_refuses_outside_the_band():
 # ── 5. a picture from the root sandbox is found from a project scope ──
 
 async def test_a_picture_made_at_the_root_is_still_an_edit_reference_inside_a_project(tmp_path):
-    root = tmp_path; proj = root / "projects" / "p1"; proj.mkdir(parents=True)
+    # §4XC r1b re-pin: a project scope is `projects/<12-hex id>` (ONE scope rule, §4XC r1) — `p1` is a plain folder
+    root = tmp_path; proj = root / "projects" / "0123456789ab"; proj.mkdir(parents=True)
     (root / "gen_old.png").write_bytes(_png())
     assert IG._resolve_reference("gen_old.png", proj) == (root / "gen_old.png").resolve()
     assert IG._resolve_reference("/api/download/gen_old.png", proj) == (root / "gen_old.png").resolve()

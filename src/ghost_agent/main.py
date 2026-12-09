@@ -314,7 +314,10 @@ def audit_source_newer_than_process():
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Ghost Agent: Autonomous AI Service")
+    # allow_abbrev=False (§4XC B-MINOR-9): `_env` decides HF-offline at import
+    # from EXACT argv tokens; an abbreviation argparse accepted (`--mandatory`,
+    # `--no-mandatory`) turned the guard on with Hugging Face still online.
+    parser = argparse.ArgumentParser(description="Ghost Agent: Autonomous AI Service", allow_abbrev=False)
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default 0.0.0.0 — reachable over the network, e.g. a Tailscale host). Use 127.0.0.1 to restrict to loopback. A non-loopback bind refuses to boot without an explicit API key.")
     parser.add_argument("--port", type=int, default=8000)
     # One home for the default (§4DF CRIT-1): 8080 is the TLS web
@@ -1251,6 +1254,11 @@ def _wire_experience_memory(context) -> None:
 async def lifespan(app):
     args = app.state.args
     context = app.state.context
+    try:    # §4XC: the decoded-pixel cap process-wide at boot, not only once `tools.file_system` is imported
+        from .utils.host_paths import cap_image_pixels
+        cap_image_pixels()
+    except Exception:  # noqa: BLE001
+        logger.debug("image pixel cap at boot skipped", exc_info=True)
     try:    # §4NL: the dark-web quarantine's 7-day purge, once per boot
         from .tools.quarantine import purge_expired, quarantine_dir
         purge_expired(quarantine_dir())
@@ -2635,6 +2643,8 @@ def main():
                   f"(evidence: {_ev}) — revert via pruned.json", flush=True)
     base_dir = Path(os.getenv("GHOST_HOME", Path.home() / "ghost_llamacpp"))
     sandbox_dir = base_dir / "sandbox"
+    from .utils.host_paths import register_sandbox_root as _reg_sb   # §4XC E: the configured root, resolved once
+    _reg_sb(sandbox_dir)
     memory_dir = base_dir / "system" / "memory"
     log_file = base_dir / "system" / "ghost-agent.log"
     tor_proxy = os.getenv("TOR_PROXY", "socks5://127.0.0.1:9050")

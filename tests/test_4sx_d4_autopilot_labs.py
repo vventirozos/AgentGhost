@@ -278,6 +278,8 @@ async def test_a_batch_stops_on_a_lab_wait_with_its_own_reason(store, monkeypatc
 
 async def test_destroy_leaf_labs_destroys_only_the_leafs_disposable_labs(tmp_path, monkeypatch):
     from ghost_agent.memory.lab_inventory import inventory_for
+    # §4XC: the labs key goes to a bare host name only when the operator lists it
+    monkeypatch.setenv("GHOST_LAN_HOSTS", "h")
     ctx = SimpleNamespace(memory_dir=tmp_path, args=SimpleNamespace(labs_host="h", labs_key_file="k"))
     monkeypatch.setattr(L, "labs_configured", lambda c: True)
     inv = inventory_for(ctx)
