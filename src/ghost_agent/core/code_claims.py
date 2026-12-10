@@ -1459,6 +1459,41 @@ def _run_tool_ok(tool: dict) -> Optional[bool]:
     return None
 
 
+#: §4XE: `run` and the old names it answers
+_RUN_TOOLS = ("run", "jobs", "manage_services")
+_PROMOTED_JOB_RE = re.compile(r"promoted to background job (job-[0-9a-f]{6,16})")
+
+
+def _promoted_job(tool: dict) -> str:
+    """§4XE: the job id an `execute` was promoted to ("" when it was not) — the result is UNRESOLVED (or carries
+    the promotion banner) and names the job."""
+    c = tool.get("content")
+    st = str(getattr(getattr(c, "status", None), "value", "") or "")
+    text = str(c or "")
+    try:
+        from ..sandbox.jobs import is_promoted_result
+        banner = is_promoted_result(text)
+    except Exception:  # noqa: BLE001
+        banner = False
+    if not (banner or st == "unresolved"):
+        return ""
+    m = _PROMOTED_JOB_RE.search(text[:2000])
+    return m.group(1) if m else ""
+
+
+def _row_command(name: str, args: dict) -> tuple:
+    """§4XE: (command, lifetime) a run row stored for a run this request did not start — read from the run
+    registry of the request's own context; ("", "") when unknown (a stored transcript outside its request)."""
+    try:
+        from .project_turns import run_row_of
+        row = run_row_of(name, args)
+    except Exception:  # noqa: BLE001
+        row = None
+    if not row or str(row.get("place") or "workspace") != "workspace":
+        return "", ""
+    return str(row.get("command") or ""), str(row.get("lifetime") or "")
+
+
 # ── the ledger ───────────────────────────────────────────────────────
 
 def _new_rec(path, i, via) -> dict:
@@ -1581,13 +1616,29 @@ def code_evidence(tools_run: Optional[list]) -> dict:
     write."""
     led: dict = {}
     texts: dict = {_BUILDS_KEY: {}, _ROOTS_KEY: _host_roots(tools_run)}                    # key → text of a written shell script / web page
-    run_cmds: dict = {}                                   # `run` name → command (a job's collect reads it)
+    run_cmds: dict = {}                       # job name → (command, index of its start) — its collect reads it
+    servers: dict = {}                        # §4XE r4: port → (command, start index, name) of a started server
+    own = None                                # §4XE r5: the caller's own server ports (`own_server_ports`)
     for i, t in enumerate(tools_run or []):
         if not isinstance(t, dict) or t.get("_synthetic"):
             continue
         n = _name(t)
         args = _args_of(t)
         texts[_INDEX_KEY] = i
+        if servers and n in ("execute", "browser"):
+            from .project_turns import _result_of, own_server_ports, reaches_local
+            res = _result_of(t.get("content"))
+            if own is None:
+                # §4XE r5: read once — the caller's own servers; r5 B: ended ones too (a `run stop` after the
+                # request, at the end of the turn, keeps its credit: it was live AT the request)
+                own = own_server_ports(live_only=False)
+            for port, (scmd, si, _rn) in servers.items():
+                if res in ("ok", "fail") and reaches_local(n, args, {port} & own.keys()) \
+                        and (n != "browser" or res == "ok"):
+                    # §4XE r4: a request to the server is the run of what its command ran (the writes before its
+                    # start), by its exit (a browser error ran nothing). The DONE gate reads the same call
+                    _credit({k: r for k, r in led.items() if r["write_idx"] < si},
+                            _command_credits(scmd, "", texts)[0], i, res == "ok")
         if n in ("file_system", "filesystem", "file"):
             if str(args.get("operation") or "").lower() == "delete" and \
                     str(t.get("content") or "").lstrip().upper().startswith("SUCCESS"):
@@ -1612,6 +1663,10 @@ def code_evidence(tools_run: Optional[list]) -> dict:
             continue
         if n == "execute":
             ok = _exec_ok(t)
+            jid = _promoted_job(t)
+            if jid:
+                # §4XE: a command promoted to a background job — its `run collect name=<job id>` is its run
+                run_cmds[jid] = (str(args.get("command") or ""), i)
             if ok:
                 cwd: Optional[str] = ""
                 for words in _shell_segments(str(args.get("command") or "")):
@@ -1649,21 +1704,33 @@ def code_evidence(tools_run: Optional[list]) -> dict:
             if fn and args.get("content") and _norm(fn, "") in led and led[_norm(fn, "")]["write_idx"] == i:
                 led[_norm(fn, "")]["run_idx"], led[_norm(fn, "")]["run_ok"] = i, ok
             continue
-        if n == "run":
-            # §4UY C2: the foreground-server block sends servers here — a started server and a collected job
-            # are runs of what their command runs (in the project folder)
-            act = str(args.get("action") or "").strip().lower()
-            name = str(args.get("name") or "").strip()
-            where = str(args.get("where") or "workspace").strip().lower()
-            if act == "start" and args.get("command") and where == "workspace":
-                run_cmds[name] = (str(args.get("command")), str(args.get("lifetime") or "").strip().lower())
-            cmd, life = run_cmds.get(name, ("", "")) if act in ("start", "restart", "collect") else ("", "")
-            if not cmd or where != "workspace" or (act != "collect" and life == "job"):
-                continue                                         # a started job is not a result yet
-            ok = _run_tool_ok(t)
-            if ok is None:
-                continue
-            _credit(led, _command_credits(cmd, "", texts)[0], i, ok)
+        if n in _RUN_TOOLS:
+            # §4XE r4 EXIT CODES ONLY: a job's `run collect` backs what its command ran (the writes before its
+            # start) by its exit; a server's start / restart backs nothing — the execute / browser call that reaches
+            # its port does (`servers`, read above). The old names (`jobs`, `manage_services`) read as `run`
+            from .project_turns import run_call
+            act, name, start_cmd = run_call(n, args)
+            if str(args.get("where") or "workspace").strip().lower() != "workspace":
+                continue                                         # a lab's run is not the workspace's file
+            life = "server" if n == "manage_services" else str(args.get("lifetime") or "").strip().lower()
+            if act == "start" and start_cmd and life == "job":
+                run_cmds[name] = (start_cmd, i)
+            elif act in ("start", "restart") and _run_tool_ok(t) is not False:
+                cmd = start_cmd if act == "start" else _row_command(n, args)[0]
+                port = re.search(r"\bport (\d+)|:(\d+)\b", str(t.get("content") or "")[:300])
+                if cmd and port:
+                    servers[port.group(1) or port.group(2)] = (cmd, i, name)
+            elif act == "stop":
+                # r5 B: a stopped server answers nothing after this call — its later requests are not its runs
+                for p_ in [p_ for p_, v in servers.items() if v[2] == name]:
+                    servers.pop(p_)
+            elif act == "collect" and name in run_cmds:
+                cmd, since = run_cmds[name]
+                ok = _run_tool_ok(t)
+                if ok is not None:
+                    # §4XE M6: a collect backs only the writes BEFORE its job started (the job ran them)
+                    _credit({k: r for k, r in led.items() if r["write_idx"] < since},
+                            _command_credits(cmd, "", texts)[0], i, ok)
             continue
         if n == "checklist":
             for ok, cr in _checklist_runs(t, args, texts):

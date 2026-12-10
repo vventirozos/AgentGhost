@@ -814,7 +814,27 @@ def _join_dir(base: str, rel: str) -> str:
     return posixpath.normpath(rel if rel.startswith("/") else posixpath.join(base, rel))
 
 
+def _start_outcome_failed(out) -> bool:
+    """§4XE r2 m1: a start's result is a failure — its status (a ToolOutcome FAILED, REJECTED or UNRESOLVED: e.g.
+    alive but not listening) or the legacy "Error: …" text."""
+    st = getattr(out, "status", None)
+    return getattr(st, "value", st) in ("failed", "rejected", "unresolved") or str(out or "").startswith("Error:")
+
+
 _CD_PREFIX_RE = re.compile(r"""^\s*cd\s+("[^"]*"|'[^']*'|[^\s;&|]+)\s*&&\s*""")
+
+
+def run_dir(entry: dict) -> str:
+    """§4XE r1: the folder the stored command RUNS in — the workdir moved by every leading `cd X &&` (absolute in the
+    container). `served_dir` goes further (a static server's `--directory`)."""
+    wd = str(entry.get("workdir") or CONTAINER_WORKDIR).rstrip("/") or "/"
+    cmd = str(entry.get("command") or "")
+    while True:
+        m = _CD_PREFIX_RE.match(cmd)
+        if not m:
+            return wd
+        wd = _join_dir(wd, m.group(1))
+        cmd = cmd[m.end():]
 
 
 def served_dir(entry: dict) -> str:
@@ -937,6 +957,11 @@ class ServiceSupervisor:
         # can't slip into the stop→start window (review 2026-07-22).
         self._lock = threading.RLock()
         self._tl = threading.local()
+        #: §4XE r2 m2: keys (old and new) of a promotion move between its stop and its start — the copy runs
+        #: OUTSIDE the lock; start/stop/restart of THESE keys answer "being moved" meanwhile (other keys never wait)
+        self._moving: Dict[str, str] = {}
+        #: §4XE r4: `_moving` is read and written only under this lock (a snapshot is read)
+        self._moving_lock = threading.Lock()
 
     # -- paths / registry ---------------------------------------------------
 
@@ -1347,7 +1372,11 @@ class ServiceSupervisor:
         """Liveness for decisions where "unknown" must count as ALIVE —
         leasing its port to someone else, refusing to start a twin, counting
         the cap. An infra fault used to read as "dead" here, and a live
-        service's port was re-issued (R3 review of the 2026-09-13 fixes)."""
+        service's port was re-issued (R3 review of the 2026-09-13 fixes).
+        §4XE r4: a row this process is moving (kept stopped for the copy) is TAKEN — its port and its place under
+        the cap."""
+        if isinstance(entry, dict) and entry.get("moving") and self.is_moving(entry["moving"]):
+            return True
         return self._entry_state(entry) is not False
 
     def _holder_pid(self, port) -> Optional[int]:
@@ -1565,7 +1594,9 @@ class ServiceSupervisor:
         any start, and is moved (and told) when it was taken. Holders are
         NEVER killed. Returns ``(None, notes)`` when nothing is grantable."""
         notes = []
-        alive_map = {k: self._entry_alive_or_unknown(e) for k, e in reg.items()
+        # §4XE r3 F2: a row being moved (stopped, between its stop and its start under the project) keeps its lease
+        alive_map = {k: (True if (isinstance(e, dict) and e.get("moving") and self.is_moving(k))
+                         else self._entry_alive_or_unknown(e)) for k, e in reg.items()
                      if k != self_key}
         if requested is not None:
             why = self._port_block_reason(requested, reg, alive_map,
@@ -1595,6 +1626,37 @@ class ServiceSupervisor:
 
     # -- operations ----------------------------------------------------------
 
+    def is_moving(self, key) -> bool:
+        """§4XE r3: is ``key`` (old or new) being moved by a promotion in THIS process right now? A registry row
+        still marked "moving" with no move in this process (the agent stopped mid-move) is read as what it is: a
+        stopped row (no pid), restartable by `run restart`."""
+        return str(key).lower() in self._moving_snapshot()
+
+    def _moving_snapshot(self) -> set:
+        """§4XE r4: the moving keys (lower case), copied under `_moving_lock`."""
+        lk = getattr(self, "_moving_lock", None)
+        if lk is None:
+            return {x.lower() for x in (getattr(self, "_moving", None) or {})}
+        with lk:
+            return {x.lower() for x in self._moving}
+
+    def _row_moving(self, key, entry) -> bool:
+        """§4XE r4: the row ``key`` is being moved by THIS process now (kept stopped for the copy)."""
+        return isinstance(entry, dict) and bool(entry.get("moving")) and self.is_moving(key)
+
+    def _moving_refusal(self, name, project_id=None) -> Optional[str]:
+        """§4XE r2 m2: the refusal for a key a promotion is moving right now (None otherwise, and always None for
+        the move's own calls)."""
+        if getattr(self._tl, "in_move", False):
+            return None
+        moving = self._moving_snapshot()
+        if not moving:
+            return None
+        k = str(name) if ":" in str(name) else entry_key(project_id, name)
+        if k.lower() in moving:
+            return f"Error: service '{name}' is being moved to a project — try again shortly."
+        return None
+
     def start(self, name: str, command: str, *, port=None,
               workdir: Optional[str] = None, project_id=None, _asked=None) -> str:
         """§4SK: a start that REPLACED a running service says so on every
@@ -1608,7 +1670,13 @@ class ServiceSupervisor:
         (r4: a stop between the run and the verdict was undone).
         ``_asked``: (command, port) as originally asked — restart carries
         them, so a restart does not forget a moved port."""
+        _mv = self._moving_refusal(name, project_id)
+        if _mv:
+            return _mv
         with self._lock:
+            _mv = self._moving_refusal(name, project_id)     # §4XE r5: again under the lock (a raced move_stop)
+            if _mv:
+                return _mv
             _REPLACE_TLS.done = None
             self._stale_note = ""
             try:
@@ -2492,6 +2560,9 @@ class ServiceSupervisor:
         a row read dead gets its ``dead_since`` in place."""
         out = {}
         for k, e in reg.items():
+            if self._row_moving(k, e):
+                out[k] = (True, None)          # §4XE r4: being moved — never read dead, never dated or aged
+                continue
             ident, st = self._entry_verdict(e, provision=provision)
             self._record_reading(e, st)
             out[k] = (ident, st)
@@ -2722,14 +2793,20 @@ class ServiceSupervisor:
             except (OSError, ValueError, RuntimeError):
                 pass                              # missing (no log yet / no state) or refused
 
-    def rekey(self, old_key, new_project_id, token) -> Optional[str]:
+    def rekey(self, old_key, new_project_id, token, *, workdir=None, command=None,
+              snapshot: Optional[dict] = None) -> Optional[str]:
         """§4XD r2 M3 / r4: move ONE DEAD row to another project's key — its
         log, pidfile and saved-state folder move with it. Returns the new key,
         or None — nothing changed — for an invalid key, a row whose token is
         not ``token``, a row whose process runs or whose state is unknown (a
         running process keeps the paths it was started with: a LIVE server
         moves by `move_by_restart`), a new key that already exists, or two
-        saved-state folders that both hold data."""
+        saved-state folders that both hold data.
+
+        §4XE: ``workdir`` / ``command`` — where (and what) the moved row starts next time, when a promotion moved
+        its files into the project's folder (a dead row's next `restart` runs its STORED command in its STORED
+        workdir). Not given = kept. §4XE r2 m4: ``snapshot`` — an entry snapshot whose ``workdir`` and ``command``
+        the moved row takes back exactly (a key it lacks is removed): putting a row back after a failed move."""
         t = self._move_target(old_key, new_project_id)
         if t is None:
             return None
@@ -2741,11 +2818,23 @@ class ServiceSupervisor:
                 return None
             if self._name_taken(reg, old_key, new_project_id) is not None or self._entry_state(entry) is not False:
                 return None
-            if self._both_hold_data(old_stem, new_stem):
-                return None
+            if self._row_moving(str(old_key), entry) or self._both_hold_data(old_stem, new_stem):
+                return None                      # (§4XE r4: a row this process is moving is not re-keyed under it)
             self._move_files(old_stem, new_stem)
             reg.pop(str(old_key), None)
-            reg[new_key] = dict(entry, project_id=str(new_project_id))
+            moved = dict(entry, project_id=str(new_project_id))
+            if workdir:
+                moved["workdir"] = str(workdir)
+            if command:
+                moved["command"] = str(command)
+            moved.pop("moving", None)            # §4XE r4: a stale mark never travels with a re-keyed row
+            if snapshot is not None:
+                for _k in ("workdir", "command"):
+                    if _k in snapshot:
+                        moved[_k] = snapshot[_k]
+                    else:
+                        moved.pop(_k, None)
+            reg[new_key] = moved
             self._save(reg)
         pretty_log("Service Row Moved", f"{old_key} → {new_key} · port {entry.get('port')} · dead row, files moved",
                    icon=Icons.SANDBOX_BOX)
@@ -2761,7 +2850,8 @@ class ServiceSupervisor:
         return next((k for k in reg if k != str(old_key) and k.lower() in names), None)
 
     def move_by_restart(self, old_key, new_project_id, token, *, command=None, port=None,
-                        workdir=None, asked=None) -> dict:
+                        workdir=None, asked=None, before_start=None, rollback: bool = False,
+                        original=None) -> dict:
         """§4XD r4 (coordinator): a RUNNING server moves to a project by a
         restart — its state folder is in the running process's environment,
         so it cannot move under it. Stopped (verified), its files moved as a
@@ -2773,6 +2863,22 @@ class ServiceSupervisor:
         r5 m4: ``command``/``port``/``workdir``/``asked`` — what to start,
         passed in by `run` (rebuilt from the run's own command); the
         registry's copy (sandbox-writable) is used only when not given.
+        §4XE r1 (operator: promotion copies, servers follow): ``before_start``
+        — called once the old process is verifiably stopped and before the
+        new one starts (a promotion copies the server's folder then: a
+        consistent copy, nothing writes it meanwhile). ``rollback``: when it
+        returns False or raises, or the start under the project fails, what
+        that start launched is stopped and the ORIGINAL is started again
+        under its old key (``original``: its command/port/workdir/asked from
+        the run's own row — §4XE r2 m3; the registry copy only without it) —
+        ``{"moved": False, "rolled_back": True, "restored": bool, "why",
+        "text", "restore_text"}``. Without ``rollback`` a raising hook is
+        logged and the start still runs.
+
+        §4XE r2 m2: three parts — `move_stop` (under the lock), the hook
+        (NOT under the lock: a long copy never makes other keys wait; the
+        moving keys answer "being moved" meanwhile), `move_finish` (under
+        the lock).
 
         Returns ``{"moved": bool, "why": str, "new_key", "text", "downtime_s",
         "raised"}``. Not moved (nothing touched): an invalid key, another
@@ -2781,25 +2887,42 @@ class ServiceSupervisor:
         failed (the process runs as before). ``moved`` with ``text``: the
         start's result, possibly a failure; ``raised``: the start raised
         (r5 m1) — the row is registered DEAD under the project either way."""
+        h = self.move_stop(old_key, new_project_id, token)
+        if not h.get("ok"):
+            return {"moved": False, "why": h.get("why", "not moved")}
+        ready = True
+        if before_start is not None:
+            try:
+                ready = before_start() is not False
+            except Exception:  # noqa: BLE001
+                ready = not rollback
+                logger.warning("move_by_restart: the before-start step for %s raised", h["new_key"], exc_info=True)
+        return self.move_finish(h, command=command, port=port, workdir=workdir, asked=asked, ready=ready,
+                                rollback=rollback, original=original)
+
+    def move_stop(self, old_key, new_project_id, token) -> dict:
+        """§4XE r2 m2: the first part of a move — every check, then the verified stop (a dead row is only taken out
+        of the registry), under the lock. ``{"ok": True, …handle}`` — the old and new keys are then MOVING until
+        `move_finish` — or ``{"ok": False, "why"}`` with nothing touched."""
         t = self._move_target(old_key, new_project_id)
         if t is None:
-            return {"moved": False, "why": "its key cannot be moved"}
+            return {"ok": False, "why": "its key cannot be moved"}
         new_key, old_stem, new_stem = t
         with self._lock:
             reg = self._load()
             entry = reg.get(str(old_key))
             if not isinstance(entry, dict) or token is None or entry.get("token") != token:
-                return {"moved": False, "why": "it is no longer this run's service"}
+                return {"ok": False, "why": "it is no longer this run's service"}
             taken = self._name_taken(reg, old_key, new_project_id)
             if taken is not None:
-                return {"moved": False, "why": (
+                return {"ok": False, "why": (
                     f"the project already has '{split_key(taken)[1]}'" if ":" in taken else
                     f"a service named '{taken}' already exists outside the project (legacy, unscoped)")}
             st = self._entry_state(entry)
             if st is None:
-                return {"moved": False, "why": "its state is unknown (the sandbox did not answer) — not touched"}
+                return {"ok": False, "why": "its state is unknown (the sandbox did not answer) — not touched"}
             if self._both_hold_data(old_stem, new_stem):
-                return {"moved": False, "why": "it and the project's service of that name both hold saved data"}
+                return {"ok": False, "why": "it and the project's service of that name both hold saved data"}
             t0 = time.time()
             if st is True:
                 self._last_kill_survived = False
@@ -2807,52 +2930,177 @@ class ServiceSupervisor:
                 out = self.stop(str(old_key))
                 if (getattr(self, "_last_kill_survived", False) or getattr(self, "_last_kill_unknown", False)
                         or str(old_key) in self._load()):
-                    return {"moved": False, "why": f"it could not be stopped for the move ({str(out)[:160]})"}
+                    return {"ok": False, "why": f"it could not be stopped for the move ({str(out)[:160]})"}
             else:
                 reg.pop(str(old_key), None)
                 self._save(reg)
-            _, nm = split_key(old_key)
-            out, raised = None, ""
+            with self._moving_lock:
+                self._moving[str(old_key)] = new_key
+                self._moving[new_key] = str(old_key)
+            # §4XE r3 F1/F2: the row STAYS for the copy — stopped (no pid), its port still leased, its token kept,
+            # marked "moving": a probe reads "being moved" (never gone), no start is granted its port
+            reg3 = self._load()
+            reg3[str(old_key)] = dict(entry, pid=None, moving=new_key)
+            self._save(reg3)
+        return {"ok": True, "old_key": str(old_key), "new_key": new_key, "old_stem": old_stem,
+                "new_stem": new_stem, "entry": entry, "t0": t0, "new_project_id": str(new_project_id)}
+
+    def move_finish(self, h: dict, *, command=None, port=None, workdir=None, asked=None, ready: bool = True,
+                    rollback: bool = False, original=None) -> dict:
+        """§4XE r2 m2: the second part of a move (under the lock) — its files follow the key, it starts under the
+        project; with ``rollback`` a start that failed (or ``ready=False``: its folder was not copied) restarts the
+        ORIGINAL instead. The keys stop being MOVING."""
+        old_key, new_key, entry = h["old_key"], h["new_key"], h["entry"]
+        old_stem, new_stem, t0 = h["old_stem"], h["new_stem"], h["t0"]
+        new_project_id = h["new_project_id"]
+        with self._lock:
+            self._tl.in_move = True
             try:
-                self._move_files(old_stem, new_stem)
-                if command is None:
-                    command = entry.get("command") or ""
-                    port = 0 if entry.get("portless") else entry.get("port")
-                    workdir = entry.get("workdir")
-                    asked = (entry.get("asked"), entry.get("asked_port")) if entry.get("asked") else None
-                out = self.start(nm, command, port=port, workdir=workdir, project_id=str(new_project_id),
-                                 _asked=asked)
-            except Exception as ex:  # noqa: BLE001 — stopped already: never leave it without a registration
-                raised = type(ex).__name__
-                logger.warning("move_by_restart: the start under %s raised", new_key, exc_info=True)
-            # the start wrote `new_key` itself: every other spelling of the name was refused above (r5 M1)
-            reg2 = self._load()
-            cur = reg2.get(new_key)
-            if raised and isinstance(cur, dict) and cur.get("token") != entry.get("token"):
-                # r6: the start saved its row (and maybe launched) BEFORE it raised — stop what it launched: by its
-                # pid after the stamp check (the registry is sandbox-writable), else by the holder of the port it
-                # was leased (no pid to check ownership against: the lease was this start's); then the DEAD row
-                # with the old token goes back, so `run restart` reaches it
+                self._drop_moving_row(old_key)
+                _, nm = split_key(old_key)
+                out, raised = None, ""
+                if rollback and not ready:
+                    return self._roll_back_move(old_key, new_key, old_stem, new_stem, entry, out, raised, ready,
+                                                t0, original=original, files_moved=False)
                 try:
-                    if cur.get("pid"):
-                        _ident, _st = self._entry_verdict(cur, provision=False)
-                        if _ident is True and _st is not False:
-                            self._kill_pgroup(cur["pid"])
-                    elif cur.get("port") is not None:
-                        self._kill_port_holder(cur["port"])
-                except Exception:  # noqa: BLE001
-                    logger.error("move_by_restart: what the raised start under %s launched could not be stopped",
-                                 new_key, exc_info=True)
-                reg2.pop(new_key, None)
-            if new_key not in reg2 and (raised or str(out).startswith("Error:")):
-                # its registration under the project (reads DEAD, the old token) — `run restart` brings it back
-                reg2[new_key] = dict(entry, project_id=str(new_project_id))
-                self._save(reg2)
-            dt = time.time() - t0
+                    self._move_files(old_stem, new_stem)
+                    h["files_moved"] = True
+                    if command is None:
+                        command = entry.get("command") or ""
+                        port = 0 if entry.get("portless") else entry.get("port")
+                        workdir = entry.get("workdir")
+                        asked = (entry.get("asked"), entry.get("asked_port")) if entry.get("asked") else None
+                    out = self.start(nm, command, port=port, workdir=workdir, project_id=new_project_id,
+                                     _asked=asked)
+                except Exception as ex:  # noqa: BLE001 — stopped already: never leave it without a registration
+                    raised = type(ex).__name__
+                    logger.warning("move_by_restart: the start under %s raised", new_key, exc_info=True)
+                # the start wrote `new_key` itself: every other spelling of the name was refused above (r5 M1)
+                reg2 = self._load()
+                cur = reg2.get(new_key)
+                if raised and isinstance(cur, dict) and cur.get("token") != entry.get("token"):
+                    # r6: the start saved its row (and maybe launched) BEFORE it raised — stop what it launched: by
+                    # its pid after the stamp check (the registry is sandbox-writable), else by the holder of the
+                    # port it was leased (no pid to check ownership against: the lease was this start's); then the
+                    # DEAD row with the old token goes back, so `run restart` reaches it
+                    try:
+                        if cur.get("pid"):
+                            _ident, _st = self._entry_verdict(cur, provision=False)
+                            if _ident is True and _st is not False:
+                                self._kill_pgroup(cur["pid"])
+                        elif cur.get("port") is not None:
+                            self._kill_port_holder(cur["port"])
+                    except Exception:  # noqa: BLE001
+                        logger.error("move_by_restart: what the raised start under %s launched could not be "
+                                     "stopped", new_key, exc_info=True)
+                    reg2.pop(new_key, None)
+                    if rollback:
+                        self._save(reg2)             # (what it launched is stopped; its row goes with the rollback)
+                if rollback and (raised or self._start_failed(new_key, entry, out)):
+                    return self._roll_back_move(old_key, new_key, old_stem, new_stem, entry, out, raised, ready,
+                                                t0, original=original)
+                if new_key not in reg2 and (raised or str(out).startswith("Error:")):
+                    # its registration under the project (reads DEAD, the old token) — `run restart` brings it back
+                    reg2[new_key] = dict(entry, project_id=str(new_project_id))
+                    self._save(reg2)
+                dt = time.time() - t0
+            finally:
+                self._tl.in_move = False
+                with self._moving_lock:
+                    self._moving.pop(old_key, None)
+                    self._moving.pop(new_key, None)
         pretty_log("Service Row Moved", f"{old_key} → {new_key} · port {entry.get('port')} · restarted "
                    f"({dt:.1f} s)" + (f" · the start raised {raised}" if raised else ""), icon=Icons.SANDBOX_BOX)
         return {"moved": True, "why": "", "new_key": new_key, "text": out, "downtime_s": dt,
                 "raised": raised}
+
+    def _drop_moving_row(self, old_key) -> None:
+        """§4XE r3: the stopped row kept for the copy goes — the start under the project (or the original's) takes
+        its port now."""
+        reg0 = self._load()
+        if isinstance(reg0.get(str(old_key)), dict) and reg0[str(old_key)].get("moving"):
+            reg0.pop(str(old_key), None)
+            self._save(reg0)
+
+    def move_abort(self, h: dict, *, original=None, why: str = "") -> dict:
+        """§4XE r3 F4: a move that failed in the middle (an error after `move_stop`, inside or after `move_finish`):
+        whatever the start under the project launched is stopped, the files go back if they moved, and the
+        ORIGINAL starts again under its old key (as a rollback). The keys stop being MOVING. Never raises."""
+        old_key, new_key = h["old_key"], h["new_key"]
+        with self._lock:
+            self._tl.in_move = True
+            try:
+                return self._roll_back_move(old_key, new_key, h["old_stem"], h["new_stem"], h["entry"], None,
+                                            why or "an error", True, h["t0"], original=original,
+                                            files_moved=bool(h.get("files_moved")))
+            except Exception as ex:  # noqa: BLE001
+                logger.error("move abort of %s failed", old_key, exc_info=True)
+                return {"moved": False, "rolled_back": True, "restored": False, "why": why,
+                        "restore_text": f"Error: the rollback raised {type(ex).__name__}"}
+            finally:
+                self._tl.in_move = False
+                with self._moving_lock:
+                    self._moving.pop(old_key, None)
+                    self._moving.pop(new_key, None)
+
+    def _start_failed(self, new_key, entry, out) -> bool:
+        """§4XE r1: did the start under the project fail — an error and nothing of this start alive? (Alive but not
+        listening yet is a slow server, not a failure: the caller reports it.)"""
+        if not _start_outcome_failed(out):
+            return False
+        cur = self._load().get(new_key)
+        if not isinstance(cur, dict) or cur.get("token") == entry.get("token"):
+            return True
+        return self._entry_state(cur, provision=False) is not True
+
+    def _roll_back_move(self, old_key, new_key, old_stem, new_stem, entry, out, raised, ready, t0, *,
+                        original=None, files_moved: bool = True) -> dict:
+        """§4XE r1 (operator): the server did not start from the project's copy — stop what that start launched,
+        bring its files back under the old key and start the ORIGINAL again (same command, folder, port)."""
+        why = ("its folder could not be copied (it runs as before)" if not ready else
+               f"the start from the project's copy raised {raised}" if raised else
+               f"the start from the project's copy failed ({str(out)[:200]})")
+        cur = self._load().get(new_key)
+        if isinstance(cur, dict) and cur.get("token") != entry.get("token"):
+            try:
+                self.stop(new_key)
+            except Exception:  # noqa: BLE001
+                logger.warning("move rollback: stop of %s raised", new_key, exc_info=True)
+            cur = self._load().get(new_key)
+            if isinstance(cur, dict) and self._entry_state(cur, provision=False) is not False:
+                self._drop_moving_row(old_key)   # §4XE r4: the server is the one under the project now
+                return {"moved": False, "rolled_back": False, "restored": False, "new_key": new_key, "text": out,
+                        "why": f"{why}; what it launched could not be stopped — the original was not restarted",
+                        "downtime_s": time.time() - t0}
+        reg = self._load()
+        reg.pop(new_key, None)
+        if isinstance(reg.get(str(old_key)), dict) and reg[str(old_key)].get("moving"):
+            reg.pop(str(old_key), None)                      # r3: the stopped row kept for the copy
+        self._save(reg)
+        if files_moved:
+            self._move_files(new_stem, old_stem)
+        old_pid, nm = split_key(old_key)
+        if original is not None:
+            # §4XE r2 m3: the run's own guarded command/folder/port — never the registry's (sandbox-writable) copy
+            o_cmd, o_port, o_wd, o_asked = (original.get("command") or "", original.get("port"),
+                                            original.get("workdir"), original.get("asked"))
+        else:
+            o_cmd, o_port, o_wd = (entry.get("command") or "", 0 if entry.get("portless") else entry.get("port"),
+                                   entry.get("workdir"))
+            o_asked = (entry.get("asked"), entry.get("asked_port")) if entry.get("asked") else None
+        try:
+            back = self.start(nm, o_cmd, port=o_port, workdir=o_wd, project_id=old_pid, _asked=o_asked)
+        except Exception as ex:  # noqa: BLE001
+            back = f"Error: the restart raised {type(ex).__name__}"
+        reg = self._load()
+        if str(old_key) not in reg:                          # never left without a registration: DEAD, `run restart`
+            reg[str(old_key)] = dict(entry)
+            self._save(reg)
+        restored = not _start_outcome_failed(back)          # §4XE r2 m1: its status, not only the "Error:" prefix
+        pretty_log("Service Move Rolled Back", f"{new_key} → {old_key} · {why[:120]} · original "
+                   + ("restarted" if restored else "NOT restarted"), icon=Icons.SANDBOX_BOX)
+        return {"moved": False, "rolled_back": True, "restored": restored, "why": why, "text": out,
+                "restore_text": back, "downtime_s": time.time() - t0}
 
     @staticmethod
     def _state_has_data(ws, path) -> bool:
@@ -3192,10 +3440,13 @@ class ServiceSupervisor:
         # sanitises the stem so a traversing key cannot reach the
         # filesystem either way; this refuses it up front instead of
         # silently rewriting it into a name that matches nothing.
-        err = self._validate_key(name)
+        err = self._validate_key(name) or self._moving_refusal(name, project_id)
         if err:
             return err
         with self._lock:
+            _mv = self._moving_refusal(name, project_id)     # §4XE r5: again under the lock (a raced move_stop)
+            if _mv:
+                return _mv
             reg = self._load()
             key, _err = self._resolve_or_error(reg, name, project_id)
             if _err:
@@ -3258,6 +3509,12 @@ class ServiceSupervisor:
                     return owner == project_id
                 return all_projects or not owner
             scope = {nm: e for nm, e in reg.items() if _in_scope(e)}
+            # §4XE r4: a server being moved to a project is not stopped (its move finishes it, said below)
+            _mv = sorted(nm for nm, e in scope.items() if self._row_moving(nm, e))
+            for nm in _mv:
+                scope.pop(nm, None)
+            if not scope and _mv:
+                return (f"Not stopped: {', '.join(_mv)} — being moved to a project; try again shortly.")
             if not scope:
                 return ("No services in scope — nothing stopped. "
                         + (f"Project {project_id} has none; " if project_id else "")
@@ -3284,6 +3541,8 @@ class ServiceSupervisor:
         if cleared:
             parts.append(f"Already dead: {', '.join(cleared)}.")
         parts.append("Project services keep their entries — action='restart' brings one back.")
+        if _mv:
+            parts.append(f"Not stopped (being moved to a project — try again shortly): {', '.join(_mv)}.")
         if survivors:
             parts.append(
                 f"⚠ Did NOT stop (survived TERM+KILL, still holding their "
@@ -3319,7 +3578,7 @@ class ServiceSupervisor:
         # sanitises the stem so a traversing key cannot reach the
         # filesystem either way; this refuses it up front instead of
         # silently rewriting it into a name that matches nothing.
-        err = self._validate_key(name)
+        err = self._validate_key(name) or self._moving_refusal(name, project_id)
         if err:
             return err
         # Hold the (reentrant) lock across the whole stop→start pair: no
@@ -3419,6 +3678,11 @@ class ServiceSupervisor:
         _seen: Dict[str, tuple] = {}
         for n, e in entries.items():
             _show_full = False
+            if isinstance(e, dict) and e.get("moving") and self.is_moving(n):
+                # §4XE r3 F1: stopped for a promotion's copy — neither dead nor gone, its port held
+                lines.append(f"- {e.get('name') or n}: BEING MOVED to a project (port {e.get('port')} held) — "
+                             f"try again shortly")
+                continue
             _st = self._entry_state(e)
             _seen[n] = (e, _st)
             alive = _st is True
@@ -3507,7 +3771,7 @@ class ServiceSupervisor:
         # sanitises the stem so a traversing key cannot reach the
         # filesystem either way; this refuses it up front instead of
         # silently rewriting it into a name that matches nothing.
-        err = self._validate_key(name)
+        err = self._validate_key(name) or self._moving_refusal(name, project_id)
         if err:
             return err
         _reg = self._load()

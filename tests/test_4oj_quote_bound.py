@@ -809,3 +809,35 @@ def test_the_stream_ending_on_a_closing_fence_keeps_the_line_outside_code():
     evs = [e for c in asyncio.run(run()) for e in c.decode().split("\n\n") if e.startswith("data: ")]
     txt = "".join((_j.loads(e[6:])["choices"][0]["delta"].get("content") or "") for e in evs if e[6:].strip() != "[DONE]")
     assert txt.count("```") == 2 and txt.endswith("”._")
+
+
+def test_a_found_quote_that_is_the_sentences_content_stays_as_text():
+    """live check 12-10: "it refused — [src: "ERROR: …"]." lost its quote and read "it refused —."; a found quote
+    after a lead-in, with the sentence ending right after it, is shown in quotes (its figure rule does not apply:
+    the quote IS the claim)"""
+    from ghost_agent.core.quote_bound import apply_quotes, evidence_text
+    src = evidence_text(["ERROR: project is ACTIVE, not RELEASED — verify_release only checks released projects"])
+    out, st = apply_quotes('**1. verify_release:** it refused — [src: "project is ACTIVE, not RELEASED"]. Next.', src)
+    assert out == '**1. verify_release:** it refused — "project is ACTIVE, not RELEASED". Next.'
+    assert st["found"] == 1 and st.get("inlined") == 1
+    out, _ = apply_quotes('It said: [src: "verify_release only checks released projects"]\n- next', src)
+    assert out == 'It said: `verify_release only checks released projects`\n- next'
+
+
+def test_a_backing_quote_still_goes_and_a_missing_content_quote_is_never_shown():
+    from ghost_agent.core.quote_bound import apply_quotes, evidence_text
+    src = evidence_text(["port 8102 answered with exit 0 today"])
+    assert apply_quotes('It answered on port 8102 [src: "port 8102 answered with exit 0"] and is fine.', src)[0] \
+        == "It answered on port 8102 and is fine."
+    out, st = apply_quotes('it refused — [src: "made up words that are not there"].', src)
+    assert "made up" not in out and st.get("inlined") is None
+
+
+def test_a_shown_quote_keeps_the_figure_booking_and_cannot_open_markdown():
+    """review: a shown quote whose figures differ from the clause is still counted; markdown in it is a code span"""
+    from ghost_agent.core.quote_bound import apply_quotes, evidence_text
+    src = evidence_text(["Total cost was $5,400 last month", "It uses **bold** and _x_ here"])
+    out, st = apply_quotes('Cost was $9,999 — [src: "Total cost was $5,400 last month"].', src)
+    assert '"Total cost was $5,400 last month"' in out and st["figure_mismatch"] == 1
+    out, _ = apply_quotes('It printed: [src: "It uses **bold** and _x_ here"].', src)
+    assert out == "It printed: `It uses **bold** and _x_ here`."

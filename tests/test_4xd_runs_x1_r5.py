@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ghost_agent.memory.run_registry import registry_for  # noqa: E402
 from ghost_agent.tools import runs as R  # noqa: E402
 from ghost_agent.tools.outcome import OutcomeStatus  # noqa: E402
-from test_4xd_runs_x1 import CMD, _ctx, _sandbox, _services, _start  # noqa: E402
+from test_4xd_runs_x1 import APP_CMD, CMD, _app_dir, _ctx, _sandbox, _services, _start  # noqa: E402
 from test_4xd_runs_x1_r3 import Slow, _sd, _sup, scope  # noqa: E402,F401
 
 OTHER = "python3 -m http.server $PORT --directory /workspace/projX"
@@ -104,7 +104,8 @@ async def test_a_start_that_raises_after_the_stop_leaves_a_restartable_registrat
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path, Slow()), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     ckey = next(iter(_services(tmp_path)))
     tok = _services(tmp_path)[ckey]["token"]
     (_sd(tmp_path) / "state" / ckey.replace(":", "--") / "db.sqlite").write_text("DATA")
@@ -115,17 +116,19 @@ async def test_a_start_that_raises_after_the_stop_leaves_a_restartable_registrat
     monkeypatch.setattr(ServiceSupervisor, "_start_impl", boom)
     res = json.loads(await P.tool_manage_projects(c, action="promote_from_context", title="W"))
     pid = res["promoted"]
-    assert "stopped for the move but the restart raised OSError" in res["runs"], res
-    assert "`run restart name=api` in the project" in res["runs"]
-    ent = _services(tmp_path)[f"{pid}:api"]
-    assert ent["token"] == tok and ent["project_id"] == pid                 # dead, the old token
-    row = registry_for(c).latest_by_name(f"project:{pid}", "api")
-    assert row["state"] == "failed" and "restart raised OSError" in row["state_note"]
+    # §4XE r1: the start from the copy raised → rollback; the original's restart raised too → its registration
+    # (DEAD, the old token) is back under the conversation, the run row failed — `run restart` there
+    assert "rolled back: the start from the project's copy raised OSError" in res["runs"], res
+    assert "the original could NOT be restarted" in res["runs"] and "`run restart name=api`" in res["runs"]
+    assert res["runs"].count("api (") == 1                                  # said once (not again as "ended")
+    assert f"{pid}:api" not in _services(tmp_path)
+    ent = _services(tmp_path)[ckey]
+    assert ent["token"] == tok                                              # dead, the old token
+    row = registry_for(c).latest_by_name("conversation:conv9", "api")
+    assert row["state"] == "failed" and "restart failed" in row["state_note"]
     monkeypatch.setattr(ServiceSupervisor, "_start_impl", real)
-    c.current_project_id = pid
-    scope(c)
     assert (await R.tool_run(c, action="restart", name="api")).status is OutcomeStatus.OK
-    assert (_sd(tmp_path) / "state" / f"{pid}--api" / "db.sqlite").read_text() == "DATA"
+    assert (_sd(tmp_path) / "state" / ckey.replace(":", "--") / "db.sqlite").read_text() == "DATA"
 
 
 # ---------------------------------------------------------------- m3 / m4: the note and the command
@@ -223,7 +226,8 @@ async def test_a_start_that_raised_after_saving_its_row_is_stopped_and_the_old_r
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path, h), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     tok = next(iter(_services(tmp_path).values()))["token"]
     launches, kills = [], []
     real_exec = ServiceSupervisor._exec
@@ -244,17 +248,21 @@ async def test_a_start_that_raised_after_saving_its_row_is_stopped_and_the_old_r
     monkeypatch.setattr(ServiceSupervisor, "_kill_port_holder",
                         lambda self, port, owner_pid=None: (kills.append(port) if launches else None)
                         or real_kph(self, port, owner_pid))
+    ckey = next(iter(_services(tmp_path)))
     res = json.loads(await P.tool_manage_projects(c, action="promote_from_context", title="W"))
     pid = res["promoted"]
-    assert launches and "restart raised OSError" in res["runs"], res
-    assert kills == [8100]                                  # after the launch: what it launched was stopped
-    ent = _services(tmp_path)[f"{pid}:api"]
-    assert ent["token"] == tok                                            # the DEAD row with the old token
+    assert launches and "the start from the project's copy raised OSError" in res["runs"], res
+    assert kills[:1] == [8100]                              # after the launch: what it launched was stopped
+    assert f"{pid}:api" not in _services(tmp_path)          # §4XE r1: rolled back to the conversation
     monkeypatch.setattr(ServiceSupervisor, "_pid_state", real_ps)
-    c.current_project_id = pid
-    scope(c)
-    r = await R.tool_run(c, action="restart", name="api")
-    assert r.status is OutcomeStatus.OK, str(r)
+    ent = _services(tmp_path)[ckey]
+    row = registry_for(c).latest_by_name("conversation:conv9", "api")
+    if ent["token"] == tok:                                 # the original's restart failed too: DEAD, `run restart`
+        assert row["state"] == "failed"
+        r = await R.tool_run(c, action="restart", name="api")
+        assert r.status is OutcomeStatus.OK, str(r)
+    else:
+        assert row["backend_token"] == ent["token"]
 
 
 async def test_url_never_starts_a_stopped_sandbox(tmp_path, scope, monkeypatch):

@@ -24,6 +24,7 @@ import asyncio
 import contextvars
 import hashlib
 import logging
+import os
 import re
 import shlex
 import time
@@ -123,6 +124,7 @@ RUN_REASON_CLASS: Dict[str, str] = {
     "labs_unconfigured": "refused", "run_shell_blocked": "refused", "run_released_blocked": "refused",
     "run_youtube_blocked": "refused", "run_daemon_blocked": "refused", "run_agent_port": "refused",
     "run_stopped_by_user": "refused", "run_replaced": "refused", "run_name_taken": "refused",
+    "run_being_moved": "refused",
     "run_not_restartable": "refused", "run_all_unsupported": "refused",
     "run_not_allowed": "wall",
     "run_start_failed": "failed", "run_stop_failed": "failed", "run_restart_failed": "failed",
@@ -218,6 +220,11 @@ async def _probe(context, row: Dict[str, Any], origin: str) -> Tuple[str, str, D
         e = ents.get(ref)
         if e is None:
             return "lost", "its service row is gone (stopped outside `run`)", {}
+        if e.get("moving") and callable(getattr(svc, "is_moving", None)) and svc.is_moving(ref):
+            # §4XE r3 F1: stopped for a promotion's copy, between its stop and its start under the project — the
+            # run row is left as it is (unknown never writes a state)
+            return "unknown", "it is being moved to a project — try again shortly", {"port": e.get("port"),
+                                                                                    "moving": True}
         if row["backend_token"] and str(e.get("token") or "") != row["backend_token"]:
             return "replaced", "another start reused the name (manage_services?)", {"port": e.get("port")}
         alive = await asyncio.to_thread(svc._entry_state, e)
@@ -2414,7 +2421,9 @@ async def _stop(context, reg, row, origin) -> ToolOutcome:
     be = row["backend"]
     # probe FIRST (review r1 M1, minor 1): a run that already ended is reported as it is,
     # never "stopped" over its real end, and nothing is sent by name to a backend
-    state, note, _ = await _probe(context, row, origin)
+    state, note, _pd = await _probe(context, row, origin)
+    if _pd.get("moving"):
+        return _refuse(f"{row['name']!r}: {note}", "run_being_moved")
     if state == "replaced":
         reg.set_state(row["run_id"], "replaced", note)
         return _refuse(f"{row['name']!r} was replaced by a start outside `run` — not stopping that one",
@@ -2525,7 +2534,9 @@ async def _restart(context, reg, row, origin) -> ToolOutcome:
         if _blocked is not None:
             return _blocked
         from ..sandbox.services import split_key
-        state, note, _ = await _probe(context, row, origin)
+        state, note, _pd = await _probe(context, row, origin)
+        if _pd.get("moving"):
+            return _refuse(f"{row['name']!r}: {note}", "run_being_moved")
         key = str(row["backend_ref"] or "")
         if state == "replaced" or (state == "lost" and ":" not in key):
             # a `lost` run is started again only under its own FULL key (a bare name could reach another
@@ -2701,11 +2712,19 @@ def follow_service_change(context, key: str, old_token: str, verdict=None, how: 
     return n
 
 
-def reown_conversation_runs(context, project_id: str) -> list:
+def reown_conversation_runs(context, project_id: str, files=None) -> list:
     """§4XD A-M2: a conversation PROMOTED to a project — its live runs move with it (owner computed per call, so the
     rows were left behind: the orphan kept its port and a second start of the name took the next port). Workspace
     runs and lab jobs move; a kept app stays (its host owner decides where it is probed). A name the project already
-    runs stays the conversation's. Returns ``[(name, run_id, moved: bool, why)]``. Never raises."""
+    runs stays the conversation's. Returns ``[(name, run_id, moved: bool, why)]``. Never raises.
+
+    §4XE r1 (operator: promotion COPIES, servers follow): ``files`` — the promotion's `tools.projects.PromotionCopy`.
+    A server's WHOLE folder is copied into the project (same relative path) and the server follows the copy: stopped
+    (verified), the copy made, started from it on the same port; a start from the copy that fails restarts the
+    ORIGINAL under the conversation. A server running from the workspace root, outside it, over the copy bound,
+    refused or in an unknown state stays with the conversation, untouched. Servers that ENDED (a sandbox rebuild above
+    all) are listed with how to start them again — from the copy when their folder was copied. ``files=None``: the
+    §4XD behaviour (moved keeping their folder)."""
     out: list = []
     try:
         conv = str(getattr(context, "conversation_key", "") or "")
@@ -2716,33 +2735,130 @@ def reown_conversation_runs(context, project_id: str) -> list:
         if reg is None:
             return out
         dest = f"project:{project_id}"
-        for r in reg.rows(f"conversation:{conv}", live_only=True):
+        plans: list = []
+        live = list(reg.rows(f"conversation:{conv}", live_only=True))
+        if files is not None:
+            _note_job_folders(context, files, live)
+        for r in live:
+            if files is not None and r["backend"] == "jobs":
+                # §4XE r4 F2: a live job keeps writing the conversation's folder — it never follows a copy
+                out.append((r["name"], r["run_id"], False,
+                            f"job {r['name']} is still running in the conversation; collect it there"))
+                continue
             if r["lifetime"] == "app":
                 out.append((r["name"], r["run_id"], False, "a kept app stays where it was kept"))
             elif reg.live_by_name(dest, r["name"]) is not None:
                 out.append((r["name"], r["run_id"], False, "the project already has a live run of that name"))
+            elif r["backend"] == "services" and files is not None:
+                p = _plan_follow(context, r, files)          # §4XE: servers follow a copy — planned, then by folder
+                if isinstance(p, dict):
+                    plans.append(p)
+                else:
+                    out.append(p)
             elif r["backend"] == "services":
                 out.append(_reown_service_run(context, reg, r, dest, project_id))
             else:
                 out.append((r["name"], r["run_id"], reg.set_owner(r["run_id"], dest), ""))
-            if out[-1][2]:
+        if plans:
+            out.extend(_follow_groups(context, reg, dest, project_id, files, plans))
+        for name, rid, moved, _why in list(out):
+            if moved:
                 # §4XD r3 minor: the conversation's ENDED rows of a moved name never offer to start it again here
                 for old in reg.rows(f"conversation:{conv}"):
-                    if old["name"] == r["name"] and old["ended_at"] is not None:
-                        reg.set_meta(old["run_id"], moved_to={"project": project_id, "run_id": r["run_id"]})
+                    if old["name"] == name and old["ended_at"] is not None and old["run_id"] != rid:
+                        reg.set_meta(old["run_id"], moved_to={"project": project_id, "run_id": rid})
+        if files is not None:
+            said = {o[1] for o in out}                          # (a rolled-back server is said once, above)
+            out.extend(x for x in _ended_conversation_servers(context, reg, conv, files) if x[1] not in said)
     except Exception:  # noqa: BLE001
         logger.warning("conversation runs not moved to the project", exc_info=True)
     return out
 
 
+def _note_job_folders(context, files, live: list) -> None:
+    """§4XE r4 F2: the workspace folder each live conversation job runs in (its workdir moved by its leading `cd`s,
+    the same reader as a server's) — the promotion copies none of them. A job from the workspace root names no
+    folder. Never raises."""
+    _svc, jobs = _supervisors(context)
+    try:
+        ents = {str(e.get("id")): e for e in (jobs.list_entries() if jobs is not None else [])}
+    except Exception:  # noqa: BLE001
+        ents = {}
+    for r in live:
+        if r["backend"] != "jobs":
+            continue
+        try:
+            e = ents.get(str(r["backend_ref"] or "")) or {}
+            jf = _server_folder(files, str(e.get("workdir") or "") or None, str(r["command"] or e.get("command") or ""))
+        except Exception:  # noqa: BLE001
+            jf = None
+        if jf:
+            files.job_folders.setdefault(jf, f"job {r['name']}")
+
+
+def _ended_conversation_servers(context, reg, conv: str, files) -> list:
+    """§4XE (review m2): the conversation's servers that ENDED in the last days (a sandbox rebuild above all — they
+    are kept for `run restart`) and run nowhere now: listed by a promotion with how to start them again — from the
+    project's copy when their folder was copied (by another server's follow), else in the conversation.
+    ``[(name, run_id, False, hint)]``."""
+    out: list = []
+    now = time.time()
+    live = {r["name"] for r in reg.rows(f"conversation:{conv}", live_only=True)}
+    seen: set = set()
+    svc, _ = _supervisors(context)
+    ents = {}
+    try:
+        ents = {x.get("key"): x for x in (svc.list_entries() if svc is not None else [])}
+    except Exception:  # noqa: BLE001
+        ents = {}
+    for r in sorted(reg.rows(f"conversation:{conv}"), key=lambda x: float(x["ended_at"] or 0), reverse=True):
+        if (r["backend"] != "services" or r["lifetime"] != "server" or r["ended_at"] is None
+                or r["name"] in live or r["name"] in seen or r["state"] not in _RESTARTABLE_ENDED
+                or now - float(r["ended_at"] or 0) > ENDED_SERVER_SHOWN_S or _meta(r).get("moved_to")):
+            continue
+        seen.add(r["name"])
+        e = ents.get(str(r["backend_ref"] or ""))
+        wd = (e or {}).get("workdir") or _meta(r).get("svc_workdir") or files.CONTAINER_ROOT
+        cmd = str(r["command"] or "")
+        srel = _server_folder(files, wd, cmd)
+        why = f"ended ({r['state_note'] or r['state']})"
+        if srel and files.copied_folder(srel):
+            out.append((r["name"], r["run_id"], False,
+                        f"{why}; its folder was copied to the project — start it there: `run start name={r['name']} "
+                        f"lifetime=server command={files.rewrite(cmd, srel)!r}` (from "
+                        f"{_follow_workdir(files, wd, srel)}); `run restart name={r['name']}` here starts the "
+                        f"original"))
+        else:
+            out.append((r["name"], r["run_id"], False,
+                        f"{why}; it stays with the conversation — `run restart name={r['name']}` there"))
+    return out
+
+
+def _server_folder(files, wd: Optional[str], cmd: str) -> Optional[str]:
+    """§4XE r1: the workspace folder a promoted server follows (copied whole): the folder it RUNS in — its workdir
+    moved by its leading `cd`s. "" = the root (it stays), None = outside the workspace's own files."""
+    from ..sandbox.services import run_dir
+    return files.workspace_rel(run_dir({"workdir": wd or files.CONTAINER_ROOT, "command": cmd}))
+
+
+def _follow_workdir(files, wd: Optional[str], srel: str) -> Optional[str]:
+    """Where a server whose folder ``srel`` was copied starts: its workdir's copy when the workdir is the root (a
+    relative `cd` then reaches the copy) or inside the copied folder; else its workdir as it was (its command reaches
+    the copy by an absolute path, rewritten)."""
+    wrel = files.workspace_rel(wd or files.CONTAINER_ROOT)
+    if wrel == "" or (wrel is not None and files._under(wrel, srel)):
+        return files.container_dir(wrel)
+    return wd
+
+
 def _reown_service_run(context, reg, r, dest: str, project_id: str) -> tuple:
     """§4XD r2 M3 / r4: a workspace server moves WITH its service entry — or not at all (a row moved without its
     entry was invisible to every project services reader, and its old key blocked the name in the conversation).
-    A DEAD server's entry is re-keyed (its files move with it). A RUNNING one moves by a restart under the project's
-    key (stopped, its files moved, started with its stored command on the same port): its state folder is in the
-    running process's environment and its log is the file it writes, so they cannot move under it (r3's recorded
-    paths were dropped: every reader had to know them, and a stop or a reuse of the name lost or crossed the data).
-    UNKNOWN state: not touched, it stays with the conversation. Returns ``(name, run_id, moved, note)``."""
+    A DEAD server's entry is re-keyed. A RUNNING one moves by a restart under the project's key (stopped, started
+    with its stored command on the same port): its state folder is in the running process's environment and its
+    log is the file it writes, so they cannot move under it. UNKNOWN state: not touched, it stays with the
+    conversation. (A promotion — §4XE — goes through `_plan_follow` / `_follow_groups`: its servers follow a COPY.)
+    Returns ``(name, run_id, moved, note)``."""
     name, rid = r["name"], r["run_id"]
     svc, _ = _supervisors(context)
     key = str(r["backend_ref"] or "")
@@ -2753,13 +2869,17 @@ def _reown_service_run(context, reg, r, dest: str, project_id: str) -> tuple:
         e = next((x for x in svc.list_entries() if x.get("key") == key), None)
         if e is None or str(e.get("token") or "") != tok:
             return (name, rid, False, "its service entry is gone or another start's")
-        if svc._entry_state(e) is False:                     # running or UNKNOWN: the supervisor decides (unknown
-            #                                                    → not touched, it says so)
+        # A-MINOR 1: an old row with no `svc_workdir` keeps its RECORDED folder (never the empty project folder)
+        _wd_now = str(e.get("workdir") or "") or None
+        _cmd, _port, _kw = _relaunch_args(r)
+        new_wd = _kw.get("workdir") or _wd_now
+        if svc._entry_state(e) is False:
             new_key = svc.rekey(key, project_id, tok)
             if not new_key:
                 return (name, rid, False, "its service entry could not be moved (the project already has a service "
                                           "of that name, or both hold saved data)")
             if reg.set_owner(rid, dest, backend_ref=new_key):
+                reg.set_meta(rid, svc_workdir=new_wd)
                 return (name, rid, True, "moved (it was not running)")
             try:                                           # the row did not move: put the entry back
                 svc.rekey(new_key, key.partition(":")[0], tok)
@@ -2767,15 +2887,266 @@ def _reown_service_run(context, reg, r, dest: str, project_id: str) -> tuple:
                 pass
             return (name, rid, False, "the run row could not be moved")
         # r5 m4: the command rebuilt from the run's own (the one the guard checked), never the registry's copy
-        _cmd, _port, _kw = _relaunch_args(r)
-        res = svc.move_by_restart(key, project_id, tok, command=_cmd, port=_port, workdir=_kw.get("workdir"),
+        res = svc.move_by_restart(key, project_id, tok, command=_cmd, port=_port, workdir=new_wd,
                                   asked=_kw.get("_asked"))
     except Exception as ex:  # noqa: BLE001
         return (name, rid, False, f"its service entry could not be moved ({type(ex).__name__})")
+    return _after_move(context, reg, r, dest, res, tok, svc)
+
+
+def _plan_follow(context, r, files):
+    """§4XE (operator: promotion copies, servers follow): how the live server row ``r`` would follow a copy of its
+    folder — a plan dict — or why it stays with the conversation, untouched (a result tuple). Nothing is stopped or
+    copied here.
+
+    r2 M1: after the rewrite the folders its NEW command (in its new workdir) resolves to — the folder it runs in
+    and the folder it serves (`run_dir`, `served_dir`) — must all lie inside the copy; a command that still reaches
+    another folder (`cd /workspace && cd app`, `--directory ../static`) does not follow."""
+    name, rid = r["name"], r["run_id"]
+    svc, _ = _supervisors(context)
+    key = str(r["backend_ref"] or "")
+    tok = str(r["backend_token"] or "")
+    if svc is None or ":" not in key or not callable(getattr(svc, "move_stop", None)):
+        return (name, rid, False, "its service entry could not be moved (no sandbox)")
+    try:
+        e = next((x for x in svc.list_entries() if x.get("key") == key), None)
+        if e is None or str(e.get("token") or "") != tok:
+            return (name, rid, False, "its service entry is gone or another start's")
+        _wd_now = str(e.get("workdir") or "") or None
+        _cmd, _port, _kw = _relaunch_args(r)
+        wd = _kw.get("workdir") or _wd_now          # A-MINOR 1: an old row keeps its RECORDED folder
+        srel = _server_folder(files, wd, _cmd)
+        stay = files.plan_folder(srel)
+        alive = svc._entry_state(e, provision=False) if stay is None else None
+        if stay is None and alive is None:
+            stay = "its state is unknown (the sandbox did not answer) — not touched"
+        if stay is None:
+            new_wd = _follow_workdir(files, wd, srel)
+            new_cmd = files.rewrite(_cmd, srel)
+            outside = _reaches_outside(files, new_wd, new_cmd, srel)
+            if outside:
+                stay = f"its command also reaches {outside} outside the copy"
+    except Exception as ex:  # noqa: BLE001
+        return (name, rid, False, f"its service entry could not be moved ({type(ex).__name__})")
+    if stay is not None:
+        files.servers.append(f"{name} stayed ({stay})")
+        return (name, rid, False, f"stays with the conversation ({stay}); its files are untouched")
+    asked = _kw.get("_asked")
+    if asked:
+        asked = (files.rewrite(asked[0], srel), asked[1])
+    files.reserve(srel)                              # r3 F5: the next folder is planned against what is left
+    return {"r": r, "name": name, "rid": rid, "key": key, "tok": tok, "entry": dict(e), "srel": srel,
+            "alive": alive, "new_wd": new_wd, "new_cmd": new_cmd, "port": _port, "asked": asked,
+            "row_cmd": files.rewrite(str(r["command"] or ""), srel),
+            "orig": {"command": _cmd, "port": _port, "workdir": wd, "asked": _kw.get("_asked")}}
+
+
+def _reaches_outside(files, new_wd, new_cmd, srel: str) -> Optional[str]:
+    """§4XE r2 M1: the first folder the rewritten command resolves to (where it runs, what it serves) that is NOT
+    inside the copy of ``srel``; None when every one is."""
+    from ..sandbox.services import run_dir, served_dir
+    copy = files.container_dir(srel).rstrip("/")
+    e = {"workdir": new_wd or files.CONTAINER_ROOT, "command": new_cmd}
+    for d in (run_dir(e), served_dir(e)):
+        d = os.path.normpath(str(d))
+        if d != copy and not d.startswith(copy + "/"):
+            return d
+    return None
+
+
+def _follow_groups(context, reg, dest: str, project_id: str, files, plans: list) -> list:
+    """§4XE r2 M2: the planned servers, by folder — outermost first. Every promoted server whose folder lies inside
+    (or is) the folder to copy is stopped first (verified), THEN the folder is copied once, then each starts from
+    the copy (each with its own rollback to its original). A server that cannot be stopped: nothing of that folder
+    is copied and the ones already stopped start again from their originals — all stay, said so. A dead server is
+    re-keyed onto the copy once it exists.
+
+    r3 F4: every server `move_stop` stopped ends started from the copy or rolled back to its original — an error
+    while finishing one rolls that one back (`move_abort`) and the others go on."""
+    out: list = []
+    svc, _ = _supervisors(context)
+    done: set = set()
+    for p in sorted(plans, key=lambda x: (x["srel"].count("/"), len(x["srel"]))):
+        if p["rid"] in done:
+            continue
+        folder = p["srel"]
+        members = [q for q in plans if q["rid"] not in done and files._under(q["srel"], folder)]
+        done.update(q["rid"] for q in members)
+        handles: dict = {}
+        try:
+            out.extend(_follow_one_folder(context, reg, dest, project_id, files, svc, folder, members, handles))
+        finally:
+            for q in members:                       # r3 F4: never left stopped, never left "being moved"
+                h = handles.pop(q["rid"], None)
+                if h is not None:
+                    out.append(_abort_one(context, reg, svc, files, q, h, "an error while it was moved"))
+    return out
+
+
+def _follow_one_folder(context, reg, dest, project_id, files, svc, folder, members, handles) -> list:
+    """One folder of `_follow_groups`. ``handles``: the stopped servers not finished yet (run_id → `move_stop`
+    handle) — an entry is taken out the moment its finish begins; what is left on an error is rolled back by the
+    caller."""
+    out: list = []
+    blocked = None
+    for q in members:
+        if q["alive"] is not True:
+            continue
+        try:
+            h = svc.move_stop(q["key"], project_id, q["tok"])
+        except Exception as ex:  # noqa: BLE001
+            h = {"ok": False, "why": f"its stop raised {type(ex).__name__}"}
+        if not h.get("ok"):
+            blocked = (q, str(h.get("why") or "it could not be stopped"))
+            break
+        handles[q["rid"]] = h
+    if blocked is not None:
+        bq, bwhy = blocked
+        for q in members:
+            if q["rid"] == bq["rid"]:
+                files.servers.append(f"{q['name']} stayed ({bwhy})")
+                out.append((q["name"], q["rid"], False, f"stays with the conversation ({bwhy})"))
+                continue
+            why = f"{bq['name']} in the same folder could not be moved ({bwhy}) — nothing of {folder}/ copied"
+            if q["rid"] in handles:
+                out.append(_finish_one(context, reg, dest, files, svc, q, handles, why, ready=False))
+            else:
+                files.servers.append(f"{q['name']} stayed ({why})")
+                out.append((q["name"], q["rid"], False, f"stays with the conversation ({why})"))
+        return out
+    try:
+        why = files.copy_folder(folder)               # (no supervisor lock held: other keys never wait)
+    except Exception as ex:  # noqa: BLE001
+        why = f"the copy raised {type(ex).__name__}"
+    for q in members:
+        if q["rid"] in handles:
+            out.append(_finish_one(context, reg, dest, files, svc, q, handles, why, ready=why is None))
+        elif why is not None:
+            files.servers.append(f"{q['name']} stayed ({why})")
+            out.append((q["name"], q["rid"], False, f"stays with the conversation ({why}); its files are "
+                                                    f"untouched"))
+        else:
+            out.append(_follow_dead(reg, q, dest, project_id, files, svc))
+    return out
+
+
+def _finish_one(context, reg, dest, files, svc, q, handles, why, *, ready: bool) -> tuple:
+    """Start one stopped server from the copy (``ready``) or back from its original — an error anywhere in it rolls
+    it back (`_abort_one`)."""
+    h = handles.pop(q["rid"])
+    try:
+        if ready:
+            res = svc.move_finish(h, command=q["new_cmd"], port=q["port"], workdir=q["new_wd"], asked=q["asked"],
+                                  rollback=True, original=q["orig"])
+        else:
+            res = svc.move_finish(h, ready=False, rollback=True, original=q["orig"])
+        return _after_move(context, reg, q["r"], dest, res, q["tok"], svc, files=files, new_wd=q["new_wd"],
+                           copy_why=why, row_cmd=q.get("row_cmd"))
+    except Exception as ex:  # noqa: BLE001
+        logger.warning("promotion: finishing the move of %s raised", q["key"], exc_info=True)
+        return _abort_one(context, reg, svc, files, q, h, f"an error while it was moved ({type(ex).__name__})")
+
+
+def _abort_one(context, reg, svc, files, q, h, why: str) -> tuple:
+    """r3 F4: a stopped server whose move broke off — what the start under the project launched is stopped and the
+    ORIGINAL starts again under the conversation. Never raises."""
+    try:
+        res = svc.move_abort(h, original=q["orig"], why=why)
+    except Exception as ex:  # noqa: BLE001
+        res = {"restored": False, "restore_text": f"Error: the rollback raised {type(ex).__name__}"}
+    try:
+        follow_service_change(context, q["key"], q["tok"], None if res.get("restored") else res.get("restore_text"),
+                              "a promotion's rollback")
+    except Exception:  # noqa: BLE001
+        logger.warning("promotion: the run row of %s did not follow the rollback", q["key"], exc_info=True)
+    back = _restored_text(q["name"], q["port"], res, svc, q["key"])
+    if not res.get("restored"):
+        try:                                       # r4: as `_after_move` does — the run says it is down
+            reg.set_state(q["rid"], "failed", f"stopped for a promotion; the original's restart failed: "
+                                              f"{str(res.get('restore_text') or '')[:120]} — `run restart "
+                                              f"name={q['name']}`")
+        except Exception:  # noqa: BLE001
+            logger.warning("promotion: the run row of %s not marked failed", q["key"], exc_info=True)
+    files.servers.append(f"{q['name']} rolled back ({why}; {back})")
+    return (q["name"], q["rid"], False, f"rolled back: {why} — {back}")
+
+
+def _restored_text(name, port, res, svc, key) -> str:
+    """r3: what the rollback left — the original running again (on WHICH port: "same port" only when it is), or not
+    restarted."""
+    if not res.get("restored"):
+        return (f"the original could NOT be restarted ({str(res.get('restore_text') or '')[:160]}) — "
+                f"`run restart name={name}`")
+    try:
+        now = next((x.get("port") for x in svc.list_entries() if x.get("key") == key), None)
+    except Exception:  # noqa: BLE001
+        now = None
+    if port and now and int(now) != int(port):
+        return f"the original runs again under the conversation — NOW ON PORT {now}, was {port}"
+    return "the original runs again under the conversation (same port)"
+
+
+def _follow_dead(reg, q, dest: str, project_id: str, files, svc) -> tuple:
+    """§4XE: a DEAD server whose folder was copied — its entry is re-keyed into the project, pointing at the copy
+    (its next `run restart` starts it there). r2 m4: a re-key or a row move that fails leaves the original entry as
+    it was (its own workdir and command, from the snapshot), and the result says the copy was made but it stays."""
+    name, rid, key, tok, e = q["name"], q["rid"], q["key"], q["tok"], q["entry"]
+    try:
+        new_key = svc.rekey(key, project_id, tok, workdir=q["new_wd"], command=q["new_cmd"])
+    except Exception:  # noqa: BLE001
+        new_key = None
+    if not new_key:
+        files.servers.append(f"{name} stayed (its folder was copied; its entry could not be moved)")
+        return (name, rid, False, "its folder was copied, but it stays with the conversation: its service entry "
+                                  "could not be moved (the project already has a service of that name, or both "
+                                  "hold saved data)")
+    if reg.set_owner(rid, dest, backend_ref=new_key, command=q.get("row_cmd")):
+        reg.set_meta(rid, svc_workdir=q["new_wd"])
+        files.servers.append(f"{name} follows the copy (not running; starts from {q['new_wd']})")
+        return (name, rid, True, f"moved (it was not running) — its folder was copied; `run restart name={name}` "
+                                 f"starts it from the copy in {q['new_wd']}")
+    try:                                           # the row did not move: the entry goes back exactly as it was
+        svc.rekey(new_key, key.partition(":")[0], tok, snapshot=e)
+    except Exception:  # noqa: BLE001
+        pass
+    files.servers.append(f"{name} stayed (its folder was copied; its run row could not be moved)")
+    return (name, rid, False, "its folder was copied, but it stays with the conversation: the run row could not "
+                              "be moved")
+
+
+def _after_move(context, reg, r, dest: str, res: dict, tok: str, svc, *, files=None, new_wd=None,
+                copy_why=None, row_cmd=None) -> tuple:
+    """What a move's supervisor result means for the run row ``r`` (and the promotion's summary): moved and
+    running from the copy, slow, rolled back to the original, or failed. ``(name, run_id, moved, note)``."""
+    name, rid = r["name"], r["run_id"]
+    key = str(r["backend_ref"] or "")
+    if not res.get("moved") and "restored" in res and not res.get("rolled_back"):
+        # the start from the copy failed and what it launched could not be stopped: the row follows it (tracked)
+        nk = str(res.get("new_key") or "")
+        if nk and reg.set_owner(rid, dest, backend_ref=nk, command=row_cmd):
+            follow_service_change(context, nk, tok, res.get("text"), "a promotion")
+        if files is not None:
+            files.servers.append(f"{name} failed from the copy ({res.get('why')})")
+        return (name, rid, True, f"{res.get('why')} — `run status name={name}` in the project")
+    if res.get("rolled_back"):
+        # §4XE r1: the start from the copy failed (or the copy was not made) — the ORIGINAL started again under the
+        # conversation
+        follow_service_change(context, key, tok, None if res.get("restored") else res.get("restore_text"),
+                              "a promotion's rollback")
+        back = _restored_text(name, r["port"], res, svc, key)
+        if not res.get("restored"):
+            reg.set_state(rid, "failed", f"stopped for a promotion; the original's restart failed: "
+                                         f"{str(res.get('restore_text') or '')[:120]} — `run restart name={name}`")
+        _why = (f"its folder was not copied: {copy_why}" if copy_why else res.get("why"))
+        if files is not None:
+            files.servers.append(f"{name} rolled back ({_why}; {back})")
+        return (name, rid, False, f"rolled back: {_why} — {back}")
     if not res.get("moved"):
+        if files is not None:
+            files.servers.append(f"{name} stayed ({res.get('why') or 'not moved'})")
         return (name, rid, False, str(res.get("why") or "not moved"))
     new_key, text = res["new_key"], res.get("text")
-    if not reg.set_owner(rid, dest, backend_ref=new_key):
+    if not reg.set_owner(rid, dest, backend_ref=new_key, command=row_cmd):
         return (name, rid, False, f"the run row could not be moved — the server now runs as service {new_key}")
     if res.get("raised"):
         # r5 m1: stopped for the move, then the start raised — registered DEAD under the project (old token)
@@ -2795,6 +3166,10 @@ def _reown_service_run(context, reg, r, dest: str, project_id: str) -> tuple:
         reg.set_meta(rid, **_launch_meta(e2), listen_pending_since=(time.time() if slow else None))
         _moved_port = (f" — NOW ON PORT {e2.get('port')}, was {r['port']}"      # r5 m3: a port the lease moved
                        if r["port"] and e2.get("port") and int(e2["port"]) != int(r["port"]) else "")
+        if files is not None:
+            files.servers.append(f"{name} follows the copy (restarted from {new_wd}"
+                                 + (", not listening yet" if slow else "") + ")")
+            _moved_port += f" — it runs from the project's copy ({new_wd}); the original folder is unchanged"
         return (name, rid, True, f"moved (restarted, ~{max(1, round(float(res.get('downtime_s') or 0)))} s downtime"
                 + (", not listening yet — `run status`" if slow else "") + ")" + _moved_port)
     if new_tok and alive is not False:

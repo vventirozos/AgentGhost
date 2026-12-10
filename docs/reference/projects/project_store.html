@@ -208,14 +208,16 @@
   future changes into versioned copies.</p>
   <p><strong>The release flow</strong> (<code>manage_projects action=release</code>): requires the
   project DONE (or <em>ready</em>, &sect;4UM) + model-written <code>directions</code> (the usage runbook prose). The tool then
-  (1) tidies the workspace, (2) runs a <em>deterministic release rehearsal</em> — cold-restarts every
-  registered service via the ServiceSupervisor and TCP-probes its port (or, for service-less
-  projects, verifies every registered deliverable exists post-tidy — which also catches keep-set
-  gaps), and (3) only on a passing rehearsal composes the <strong>release dossier</strong>
+  (1) tidies the workspace, (2) runs a <em>deterministic release rehearsal</em> — first checks every
+  registered deliverable exists post-tidy (which also catches keep-set gaps; a missing one fails the
+  release before any server is touched, &sect;4XE), then cold-restarts every registered service via the
+  ServiceSupervisor and probes its port inside the sandbox (a server alive but not listening yet gets
+  up to 60&nbsp;s; the whole rehearsal is bounded at 180&nbsp;s, and services not reached are "not checked" and fail it), off the event loop, one release of a project at a time, and (3) only on a passing rehearsal composes the <strong>release dossier</strong>
   (<code>metadata.release</code>: directions, verified service commands/ports, URLs, deliverables
   with manifest descriptions, config, rehearsal transcript) and renders <code>RELEASE.md</code> in
   the workspace (dual pattern, like the manifest's PROJECT_MAP.md). A failed rehearsal leaves the
-  project DONE with the failure detail. The rollup can never set RELEASED; neither can
+  project as it was with the failure detail, and its servers as the attempt found them: a server that ran
+  before keeps running, only one the rehearsal started anew (it had ended) is stopped again (&sect;4XE). The rollup can never set RELEASED; neither can
   <code>action=update</code>.</p>
   <p><strong>Immutability (hard guards, not convention):</strong> every mutating tool action on a
   RELEASED project (task_add/update/decompose, ledger/config/describe_file writes, artifact_add,
@@ -261,8 +263,8 @@
   <code>tests/test_projects_round1_fixes.py</code>.</p>
 
   <h2>Round-2/3 hardening + features (2026-07-25)</h2>
-  <p><strong>Services follow the lifecycle:</strong> hard delete, archive, and a failed release rehearsal all
-  stop the project's services (no more orphaned processes under an rmtree'd workspace, or a retired release's
+  <p><strong>Services follow the lifecycle:</strong> hard delete and archive
+  stop the project's services (a failed release rehearsal no longer does: &sect;4XE) (no more orphaned processes under an rmtree'd workspace, or a retired release's
   services running forever). <strong>OS-level immutability:</strong> release chmods the workspace read-only <em>and sets the user-immutable
   flag</em> on everything but its runtime state &mdash; a sqlite db and the db's folder stay writable (fifth review:
   the Jiu Jitsu Calendar keeps <code>data.db</code> next to <code>app.py</code>); a project without a workspace path, or one outside the
@@ -274,8 +276,10 @@
   the tool briefing for RELEASED is runbook-shaped (release + versions + routing; no task tree, no
   workspace-write note); <code>task_tree</code> renders capped at 3500 chars; <code>get</code> returns a slim
   summary. <strong>Round-3 actions:</strong> <code>unrelease</code> (sanctioned demote → DONE, dossier retained,
-  workspace writable, re-release bumps the dossier <em>revision</em>); <code>verify_release</code> (re-runs the
-  rehearsal, reports drift vs the dossier, logs <code>release_health</code>, warns on degraded, never demotes);
+  workspace writable, re-release bumps the dossier <em>revision</em>); <code>verify_release</code> (read-only since
+  &sect;4XE: probes each released service — alive? listening? — and the deliverables, reports drift vs the dossier,
+  logs <code>release_health</code>, warns on degraded, never demotes, never restarts or starts anything; an ended
+  service is reported with <code>run restart</code>);
   <code>task_delete</code> (finally exposed, released-guarded). Plus title-resolution for
   release/create_version and the <code>update kind=GENERAL</code> fix. Tests:
   <code>tests/test_projects_round23_fixes.py</code>.</p>

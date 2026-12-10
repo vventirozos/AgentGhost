@@ -216,7 +216,8 @@ DELIVERABLE_SINCE_SLACK_S = 5.0
 _TOUCHED: Dict[str, set] = {}
 TOUCHED_MAX = 256
 _TOUCHED_LOCK = threading.Lock()
-_WORD_RE = re.compile(r"[\w.~/*-]+")
+#: a path-like word of a command (§4XE r2: was a second `_WORD_RE`, which replaced the word count's)
+_PATH_WORD_RE = re.compile(r"[\w.~/*-]+")
 
 
 def note_touched(request_id: str, paths) -> None:
@@ -260,45 +261,148 @@ def _call_succeeded(name: str, res) -> bool:
     return not result_is_failure(head.split("\n", 1)[0] if not m else head)
 
 
+def _word_hits(words, root: Path, base: Path) -> list:
+    """The files of ``root`` the words name (each word on its own, read in ``base`` then ``root``)."""
+    from .project_turns import project_rel
+    hits = []
+    rroot = root.resolve()
+    for w in [str(w) for w in words if w]:
+        try:
+            rel = project_rel(w, root)
+            if not rel:
+                continue
+            for d in ((base, root) if base != root else (root,)):
+                f = d / rel
+                if f.is_file() and rroot in f.resolve().parents:
+                    hits.append(str(f))
+                    break
+        except (OSError, ValueError):
+            continue                             # ENAMETOOLONG and the like: this word only
+    return hits
+
+
+#: an address in a command (inside quotes or code too): a scheme URL, or a local host with a path
+_ADDR_RE = re.compile(r"https?://[^\s'\"<>()`]+|\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?/[^\s'\"<>()`]*")
+
+
+def _url_paths(values) -> list:
+    """§4XE M3: the path of each address of this machine (``http://localhost:8000/dash/index.html`` →
+    ``dash/index.html``) — a word `_word_hits` resolves EXACTLY in the project folder (m2: never by suffix); a
+    folder address (``…/``, no path) is the folder's ``index.html``."""
+    from urllib.parse import urlsplit
+    from .project_turns import _local_url
+    out = []
+    for v in values:
+        v = str(v or "").strip().strip("'\"")
+        if not v or not _local_url(v):
+            continue
+        try:
+            path = urlsplit(v if "://" in v else "http://" + v).path
+        except ValueError:
+            continue
+        path = path.lstrip("/")
+        out.append(path + "index.html" if not path or path.endswith("/") else path)   # r2 m4: a folder's page
+    return out
+
+
+def _file_url_words(values) -> list:
+    """``file:///workspace/projects/<id>/index.html`` → its path; a plain path as it is."""
+    out = []
+    for v in values:
+        v = str(v or "").strip()
+        if v.lower().startswith("file:"):
+            p = v[5:]
+            while p.startswith("//"):
+                p = p[1:]
+            out.append(p)
+        elif v and "://" not in v:
+            out.append(v)
+    return out
+
+
+def _touch_file_system(kwargs, res, root, _name) -> list:
+    if not _call_succeeded("file_system", res):
+        return []
+    return _word_hits([kwargs.get(k) for k in ("path", "filename", "file", "destination", "source")], root, root)
+
+
+def _touch_execute(kwargs, res, root, _name) -> list:
+    if not _call_succeeded("execute", res):
+        return []
+    from .project_turns import leading_cd
+    cmd = str(kwargs.get("command") or kwargs.get("cmd") or "")
+    words = [kwargs.get("filename"), kwargs.get("file"), kwargs.get("script")] + _PATH_WORD_RE.findall(cmd)
+    base = leading_cd(cmd, root) if cmd else root
+    return _word_hits(words + _url_paths(_ADDR_RE.findall(cmd)), root, base)
+
+
+def _touch_browser(kwargs, res, root, _name) -> list:
+    op = str(kwargs.get("action") or kwargs.get("operation") or "").strip().lower()
+    if op == "close" or not _call_succeeded("browser", res):
+        return []
+    vals = [kwargs.get(k) for k in ("url", "path", "file", "target", "page")]
+    acts = kwargs.get("actions")
+    if isinstance(acts, list):
+        vals += [a.get("url") for a in acts if isinstance(a, dict)]
+    vals = [str(v) for v in vals if isinstance(v, str) and v]
+    return _word_hits(_file_url_words(vals) + _url_paths(vals), root, root)
+
+
+def _touch_run(kwargs, res, root, name) -> list:
+    """A `run start` / `restart` that came up, or a `run collect` that exited 0, whose COMMAND names the file (a
+    restart / collect: the command its run row stored). A lab's run: its files are the lab's."""
+    from .project_turns import leading_cd, run_call, run_row_of, run_start_ok
+    act, _rn, cmd = run_call(name, kwargs)
+    if act in ("start", "restart"):
+        if not run_start_ok(name, kwargs, res):
+            return []
+    elif act == "collect":
+        from ..distill.outcome_heuristics import run_ran_nothing
+        if getattr(getattr(res, "status", None), "value", None) != "ok" or run_ran_nothing(res, "run"):
+            return []
+    else:
+        return []
+    if act == "start":
+        if str(kwargs.get("where") or "workspace").strip().lower() != "workspace":
+            return []
+    else:
+        row = run_row_of(name, kwargs)
+        if row is None or str(row.get("place") or "") != "workspace":
+            return []
+        cmd = str(row.get("command") or "")
+    return _word_hits(_PATH_WORD_RE.findall(cmd), root, leading_cd(cmd, root)) if cmd else []
+
+
+#: §4XE M3: what counts as THIS request touching a declared file that already existed — ONE table: the tools the
+#: registry wraps (`EVIDENCE_TOOLS`), what each books (`note_tool_evidence`) and what the stale refusal says
+#: (`stale_deliverable_problem` lists every entry; a test checks it names each one). (tools, phrase, booking)
+DELIVERABLE_TOUCHES = (
+    (("file_system",), "a file_system call on it (read, write, edit …)", _touch_file_system),
+    (("execute",), "an execute whose command names it or fetches its address on this machine "
+                   "(curl http://localhost:<port>/<file>)", _touch_execute),
+    (("browser",), "opening it in the browser (its file:// path, or its address on this machine)",
+     _touch_browser),
+    (("run", "manage_services", "jobs"), "a `run start` / `run restart` that came up, or a `run collect` that "
+                                         "exited 0, whose command names it", _touch_run),
+)
+EVIDENCE_TOOLS = tuple(t for tools, _p, _f in DELIVERABLE_TOUCHES for t in tools)
+
+
 def note_tool_evidence(request_id: str, name: str, kwargs: dict, res, folder) -> None:
     """§4UY P7 (review): after a tool call — the files of ``folder`` (the project's working folder) a SUCCESSFUL
-    `file_system` call named (any operation: a read is evidence it was looked at) or a successful `execute` named
-    (its file, or a word of its command that is a file there) are this request's own evidence. Review 2: the
-    words go through the one normalisation (`project_turns.project_rel`: `/workspace/…`, `./…`,
-    `projects/<id>/…`), a command's words are read in the folder its leading `cd` moved to, each word is tried on
-    its own (an over-long word is skipped, not the call), success is the outcome / header, never the file's
-    content. Never raises."""
+    call touched are this request's own evidence, by `DELIVERABLE_TOUCHES` (§4XE M3: `file_system` any operation,
+    `execute` naming it, the browser opening it, a run whose folder holds it / whose command names it). Words go
+    through the one normalisation (`project_turns.project_rel`), a command's words are read in the folder its
+    leading `cd` moved to, each word is tried on its own, success is the outcome / header, never the file's content.
+    Never raises."""
     try:
-        if not folder or name not in ("file_system", "execute"):
+        if not folder:
             return
-        if not _call_succeeded(name, res):
-            return
-        from .project_turns import leading_cd, project_rel
         root = Path(str(folder))
-        base = root
-        words: list = []
-        if name == "file_system":
-            words = [kwargs.get(k) for k in ("path", "filename", "file", "destination", "source")]
-        else:
-            cmd = str(kwargs.get("command") or kwargs.get("cmd") or "")
-            words = [kwargs.get("filename"), kwargs.get("file"), kwargs.get("script")]
-            words += _WORD_RE.findall(cmd)
-            if cmd:
-                base = leading_cd(cmd, root)
-        hits = []
-        rroot = root.resolve()
-        for w in [str(w) for w in words if w]:
-            try:
-                rel = project_rel(w, root)
-                if not rel:
-                    continue
-                for d in ((base, root) if base != root else (root,)):
-                    f = d / rel
-                    if f.is_file() and rroot in f.resolve().parents:
-                        hits.append(f)
-                        break
-            except (OSError, ValueError):
-                continue                             # ENAMETOOLONG and the like: this word only
+        hits: list = []
+        for tools, _phrase, book in DELIVERABLE_TOUCHES:
+            if name in tools:
+                hits += book(kwargs or {}, res, root, name)
         if hits:
             note_touched(request_id, hits)
     except Exception:  # noqa: BLE001
@@ -307,9 +411,9 @@ def note_tool_evidence(request_id: str, name: str, kwargs: dict, res, folder) ->
 
 def stale_deliverable_problem(ws, description, *, since: Optional[float], touched=()) -> Optional[str]:
     """§4UY P7: why the declared file (it exists, with content) is not this task's work — None when it was written
-    after the task was created (``since``), when this request's own successful tool calls wrote, read or ran it
-    (``touched``: resolved paths, `touched_in`), or when nothing is known. Review: the close's `result` prose is
-    not evidence (live, 14 of 16 DONE results named their file)."""
+    after the task was created (``since``), when this request's own successful tool calls touched it
+    (``touched``: `touched_in`, booked by `DELIVERABLE_TOUCHES`), or when nothing is known. Review: the close's
+    `result` prose is not evidence (live, 14 of 16 DONE results named their file)."""
     rel = declared_deliverable(description)
     if not rel or ws is None or not since:
         return None
@@ -332,10 +436,11 @@ def stale_deliverable_problem(ws, description, *, since: Optional[float], touche
             return None
     except (OSError, ValueError):
         pass
+    ways = "; ".join(p for _t, p, _f in DELIVERABLE_TOUCHES)
     return (f"the declared deliverable {rel} already existed before this task (last written "
-            f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(mt))}) and nothing in this task wrote, read or ran "
-            f"it — write what the task asks into it, or, if it already does that, open or run {rel} to check it "
-            f"and close again")
+            f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(mt))}) and nothing in this task touched it — write "
+            f"what the task asks into it, or, if it already does that, check it and close again. What counts: "
+            f"{ways}")
 
 
 #: the owner's ledger line — fixed text, no transcript words (r32: the ledger

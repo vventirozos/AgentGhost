@@ -142,8 +142,9 @@ def _foreground_busy(context) -> bool:
 
 # ── §4UL re-review M1 (round 3: simplified) — the CHECK an unattended DONE needs, and the WRITE that voids it ───
 # The gate guards an honest model's OMISSION (it built and never ran anything), never an adversary: a check is
-# any allow-listed program that RAN after the last write — its exit status, `|| true`, `; echo $?`, `| tail`
-# and loop / if bodies do not matter. Looking (`ls`, `cat`, `echo`) and installing are not checks.
+# any allow-listed program that RAN after the last write (`|| true`, `; echo $?`, `| tail` and loop / if bodies do
+# not change that) and SUCCEEDED (§4UY P6: the call's exit / outcome — `_succeeded`). Looking (`ls`, `cat`,
+# `echo`) and installing are not checks (§4XE: an install is the run of a task that edits nothing).
 _PY_RE = re.compile(r"(?:python|pypy)[0-9.]*")
 #: interpreters: any run (a script, inline code, stdin) — but `perl -pi` / `ruby -i` edit files in place
 _INTERPRETERS = frozenset({"node", "nodejs", "deno", "ruby", "php", "perl", "lua", "julia", "Rscript", "tsx",
@@ -200,7 +201,8 @@ _GIT_MUTATING = frozenset({"apply", "checkout", "restore", "reset", "stash", "pu
 #: shell words that open or close a compound command: the command after them is the one that runs
 _SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}",
                              "esac"})
-_NO_WRITE_TARGETS = ("/dev/",)
+#: §4XE m5: a device or a scratch file outside the project is not a write of it
+_NO_WRITE_TARGETS = ("/dev/", "/tmp/", "/var/tmp/", "/private/tmp/")
 #: prose: writing it after a check does not void the check (§4QB-c precedent)
 _PROSE_EXT = (".md", ".markdown", ".txt", ".rst", ".adoc")
 #: inline code that writes files (a generator, a fix script) — a write, not a check
@@ -232,6 +234,15 @@ def _local_url(arg: str) -> bool:
     if host in _LOCAL_HOSTS or host.startswith("127."):
         return True
     return bool(m.group(1)) and "." not in host            # a scheme and a single-label (container) name
+
+
+def _asks_local(arg: str) -> bool:
+    """§4XE r2 m2: a word that ASKS a service of this machine — an address with a scheme, a port or a path; a bare
+    bind address (`--host 0.0.0.0`, `--bind 0.0.0.0:8000`) serves, it asks nothing."""
+    a = str(arg or "").strip("'\"")
+    if "://" not in a and (a.split(":")[0].split("/")[0] == "0.0.0.0" or not re.search(r"[:/]", a)):
+        return False
+    return _local_url(a)
 
 
 def _local_script(head: str) -> bool:
@@ -401,6 +412,14 @@ def _mutates(words: list) -> bool:
     return head == "git" and bool(ops) and ops[0] in _GIT_MUTATING
 
 
+def _moves_away(words: list) -> bool:
+    """§4XE r2 m7: `mv` takes its sources away — a write of them wherever the destination is (prose aside)."""
+    if not words or os.path.basename(words[0]) != "mv":
+        return False
+    ops = [a for a in words[1:] if not a.startswith("-")]
+    return len(ops) >= 2 and any(not is_prose_path(o) for o in ops[:-1])
+
+
 def _events(command: str, depth: int = 0) -> list:
     """§4UL re-review M1: the ordered events of a shell command — ``"c"`` for every simple command that runs an
     allow-listed program (in a pipeline, after ``;`` / ``||``, inside a ``for`` / ``if`` body, ``bash -c``,
@@ -451,7 +470,7 @@ def _events(command: str, depth: int = 0) -> list:
                     if not t.startswith(_NO_WRITE_TARGETS) and not is_prose_path(t)]
             if head == "mkdir" or (head == "tee" and prev_ran and prev_sep in ("|", "|&")):
                 tgts = []                                # a directory is not content; a program's tee is its log
-            if tgts or _mutates(w):
+            if tgts or _mutates(w) or _moves_away(ww):
                 evs.append("w")
         if w:
             prev_ran, prev_sep = bool(prog), sep
@@ -662,7 +681,7 @@ def _cmd_heads(command: str) -> set:
 
 
 def run_touches_project(name: str, kwargs: Dict[str, Any], op: str, root: Optional[Path],
-                        project_id: str = "", known=(), budget=None) -> bool:
+                        project_id: str = "", known=(), budget=None, ports=frozenset()) -> bool:
     """§4UY P6: does this check run (or look at) the project's OWN code? An `execute` that names a file of the
     project (a script, a module its inline code imports, a test folder), runs the project as configured (a test or
     task runner in its folder), or asks a server on this machine (the project's server); a `lab` exec / http /
@@ -670,11 +689,24 @@ def run_touches_project(name: str, kwargs: Dict[str, Any], op: str, root: Option
     of the project. Not: inline code that names nothing of the project, a page on the internet.
 
     §4XC F: ONE `WalkBudget` (entries + seconds) for the whole call — a command of 600 glob words once spent
-    a fresh second per word on the event loop; spent → False."""
+    a fresh second per word on the event loop; spent → False.
+
+    §4XE r5: a request to a server of this machine touches the project only on a port of the caller's own LIVE
+    server (``ports``, `own_server_ports`); on any other port the request asks nothing of it."""
     if budget is None:
         from ..utils.host_paths import WalkBudget
         budget = WalkBudget()
-    if name in ("lab", "run") or root is None:
+    if name in ("execute", "browser") and reaches_local(name, kwargs):
+        if reaches_local(name, kwargs, ports):
+            return True                                  # its own live server
+        if name == "browser":
+            return False
+        # an execute: what else the command runs decides — the request's words left out
+        kwargs = {"command": re.sub(r"[^\s'\"]+", lambda m: "" if _asks_local(m.group(0)) else m.group(0),
+                                    str(kwargs.get("command") or kwargs.get("cmd") or ""))}
+        if root is None:
+            return "c" in shell_check_events(kwargs["command"])
+    elif name == "lab" or root is None:
         return True                                      # (no folder known: a watch built with no project)
     if name == "browser":
         tgt = str(kwargs.get("url") or kwargs.get("path") or kwargs.get("file") or "")
@@ -683,12 +715,12 @@ def run_touches_project(name: str, kwargs: Dict[str, Any], op: str, root: Option
         if tgt.startswith("file:"):
             tgt = tgt[5:].lstrip("/")
             tgt = tgt if not tgt.startswith("workspace/") else tgt[len("workspace/"):]
-        return _local_url(tgt) or _names_project_file(tgt, root, known, budget)
+        return _names_project_file(tgt, root, known, budget)
     if name != "execute":
         return False
     cmd = str(kwargs.get("command") or kwargs.get("cmd") or "")
     if cmd:
-        if _cmd_heads(cmd) & _PROJECT_RUN_HEADS or any(_local_url(a) for a in re.split(r"\s+", cmd)):
+        if _cmd_heads(cmd) & _PROJECT_RUN_HEADS:
             return True
         if _runs_project_module(cmd, root, known):
             return True
@@ -699,6 +731,211 @@ def run_touches_project(name: str, kwargs: Dict[str, Any], op: str, root: Option
     if fname and (code or _names_project_file(str(fname), root, known, budget)):
         return True                                      # the project's file (saved by this very call)
     return _names_project_file(_strip_open_reads(str(code or "")), root, known, budget)
+
+
+#: §4XE M2: what the unattended DONE gate takes as a check — ONE sentence, said by the task prompt and the refusal
+UNATTENDED_CHECK_RULE = (
+    "The LAST run of the project's code after the task's last edit must have SUCCEEDED (its exit code): the "
+    "program or its tests (`execute`, exit 0), its server — started after the edit — reached with curl -f (fail on "
+    "HTTP errors) or the browser, `run collect` of a job started after the edit, lab http / lab exec. A started "
+    "server is not a check. A task that edits "
+    "nothing needs one such run during the task (its install counts).")
+
+#: §4XE r4: the hold kind of a task whose last run after its last edit FAILED (not in `HOLD_KINDS_RECHECKED`)
+FAILED_CHECK_HOLD = "failed_check"
+
+#: §4XE: the event a task keeps its first-claim and last-edit times in, across its turns (`_TurnWatch`)
+TASK_EDITS_EVENT = "task_edits"
+
+#: §4XE: the run tools — `run` and the two old names it still answers (`manage_services`, `jobs`), read as `run`
+RUN_TOOLS = ("run", "jobs", "manage_services")
+_JOB_ID_RE = re.compile(r"job-[0-9a-f]{6,16}")
+#: §4XE r2 M3: a job ended by a call (`run stop`, a restart's replacement, its expiry) — not a result of its code
+_ENDED_BY_A_CALL = frozenset({"stopped", "replaced", "expired"})
+_PROMOTED_RE = re.compile(r"promoted to background job (job-[0-9a-f]{6,16})")
+#: §4XE r7: the sandbox layer's own infra marker, at the START of a program output body (after its banner line)
+_INFRA_HEAD_RE = re.compile(r"(?:STDOUT/STDERR:|EXIT CODE: *-?\d+)[ \t]*\n\[SANDBOX INFRA ERROR")
+#: §4XE r3 M2: `run` failures of the sandbox / the host, not of the code (`tools.runs.RUN_REASON_CLASS`)
+_INFRA_CODES = frozenset({"sandbox_unavailable", "egress_unavailable", "run_registry_unavailable", "run_internal",
+                          "run_stop_failed", "run_unreachable", "run_no_answer"})
+
+
+def reaches_local(name: str, kwargs: Dict[str, Any], ports=None) -> bool:
+    """§4XE r4/r5: an `execute` (curl, wget, a script's request) or a browser call that asks a server of this
+    machine (localhost / 127.x / 0.0.0.0 / [::1]) — with ``ports``, only on one of them (the URL's port; none
+    given = 80). ONE reader for the DONE gate (`run_touches_project`) and the claim check (`code_claims`), given
+    the caller's own live servers (`own_server_ports`)."""
+    if name == "browser":
+        words = [str(kwargs.get("url") or kwargs.get("path") or "")]
+    elif name == "execute":
+        words = re.split(r"[\s'\"]+", str(kwargs.get("command") or kwargs.get("cmd") or ""))
+    else:
+        return False
+    for w in words:
+        if _asks_local(w) if name == "execute" else _local_url(w):
+            if ports is None:
+                return True
+            m = re.match(r"(?i)(?:https?://)?(?:\[[^\]]*\]|[^/:@?#\s]+):(\d+)", w.strip("'\""))
+            if (m.group(1) if m else "80") in ports:
+                return True
+    return False
+
+
+def own_server_ports(context=None, live_only: bool = True) -> Dict[str, tuple]:
+    """§4XE r5: port → (started_at, run name) of the caller's LIVE workspace servers (the run registry's rows of
+    the same owner — the project, or the conversation); r5 B ``live_only=False``: ended ones too (the newest
+    row of a port). Empty when not known: a request to a port no own server holds is no check."""
+    try:
+        if context is None:
+            from .request_scope import current_scope
+            sc = current_scope()
+            context = getattr(sc, "context", None) if sc is not None else None
+        if context is None:
+            return {}
+        from ..memory.run_registry import registry_for
+        from ..tools.runs import _caller
+        reg = registry_for(context)
+        _o, owner, refusal = _caller(context)
+        if reg is None or not owner or refusal:
+            return {}
+        return {str(r["port"]): (float(r.get("started_at") or 0.0), str(r.get("name") or ""))
+                for r in reg.rows(owner, live_only=live_only)
+                if r.get("lifetime") == "server" and r.get("place") == "workspace" and r.get("port")}
+    except Exception:  # noqa: BLE001 — unknown, never a false check
+        logger.debug("own server ports not read", exc_info=True)
+        return {}
+
+
+def _promoted_job_of(res) -> str:
+    """§4XE r2 M2: the job an `execute` was promoted to ("" when it was not): UNRESOLVED, naming the job."""
+    if getattr(getattr(res, "status", None), "value", None) != "unresolved":
+        return ""
+    m = _PROMOTED_RE.search(str(res or "")[:2000])
+    return m.group(1) if m else ""
+
+
+def run_call(name: str, kwargs: Dict[str, Any]) -> tuple:
+    """§4XE: (action, run name, command) of a run-tool call the way `run` reads it — the aliases' own argument
+    names and action words mapped (`tools.runs.manage_services_alias` / `jobs_alias`); ("", "", "") for another
+    tool."""
+    kw = kwargs or {}
+    if name == "run":
+        return (str(kw.get("action") or "").strip().lower(), str(kw.get("name") or "").strip(),
+                str(kw.get("command") or ""))
+    if name == "manage_services":
+        act = str(kw.get("action") or kw.get("operation") or kw.get("op") or "").strip().lower()
+        act = {"list": "status", "ls": "status", "": "status", "log": "logs", "tail": "logs"}.get(act, act)
+        raw = kw.get("name") or kw.get("service") or kw.get("service_name")
+        try:
+            from ..tools.runs import _alias_name
+            nm = _alias_name(raw) if raw else ""
+        except Exception:  # noqa: BLE001
+            nm = ""
+        cmd = str(kw.get("command") or kw.get("cmd") or kw.get("script") or "")
+        if act == "start" and kw.get("workdir") and cmd:
+            cmd = f"cd {shlex.quote(str(kw.get('workdir')))} && {cmd}"
+        return act, nm, cmd
+    if name == "jobs":
+        act = str(kw.get("action") or kw.get("operation") or "status").strip().lower()
+        act = {"result": "collect", "get": "collect", "fetch": "collect", "cancel": "stop",
+               "list": "status"}.get(act, act)
+        return act, str(kw.get("job_id") or kw.get("id") or kw.get("job") or "").strip(), ""
+    return "", "", ""
+
+
+def run_row_of(name: str, kwargs: Dict[str, Any], context=None) -> Optional[Dict[str, Any]]:
+    """§4XE M1: the run row a run-tool call reached — the caller's newest row of that name, else (a job id) its row
+    by backend id — read from the run registry (read-only). ``context`` defaults to the request's own. None when it
+    cannot be known (no registry, no owner, no such row): the caller treats that as "not a check"."""
+    try:
+        _act, nm, _cmd = run_call(name, kwargs)
+        if not nm:
+            return None
+        if context is None:
+            from .request_scope import current_scope
+            sc = current_scope()
+            context = getattr(sc, "context", None) if sc is not None else None
+        if context is None:
+            return None
+        from ..memory.run_registry import registry_for
+        from ..tools.runs import _caller
+        reg = registry_for(context)
+        _o, owner, refusal = _caller(context)
+        if reg is None or not owner or refusal:
+            return None
+        row = reg.latest_by_name(owner, nm)
+        if row is None and _JOB_ID_RE.fullmatch(nm):
+            refs = [r for r in reg.rows(owner) if r.get("backend") == "jobs" and r.get("backend_ref") == nm]
+            row = refs[-1] if refs else None
+        return row
+    except Exception:  # noqa: BLE001 — unknown, never a false check
+        logger.debug("run row not read", exc_info=True)
+        return None
+
+
+def _job_start(name: str, kwargs: Dict[str, Any]) -> bool:
+    """A `run start … lifetime=job`: a job launched, no result yet (its `collect` is the run that counts)."""
+    return (name == "run" and run_call(name, kwargs)[0] == "start"
+            and str((kwargs or {}).get("lifetime") or "").strip().lower() == "job")
+
+
+def run_start_ok(name: str, kwargs: Dict[str, Any], res) -> bool:
+    """§4XE: a `run start` / `run restart` (or its old names) that came up — OK. A started JOB is not one (no
+    result yet), nor a slow start (UNRESOLVED: no result yet) or a failed one."""
+    act, _nm, _cmd = run_call(name, kwargs)
+    if act not in ("start", "restart") or _job_start(name, kwargs):
+        return False
+    from ..distill.outcome_heuristics import run_ran_nothing
+    return not run_ran_nothing(res, "run") and getattr(getattr(res, "status", None), "value", None) == "ok"
+
+
+#: §4XE M2: installs — for a task that edits no file, a successful install IS the task's run ("install the
+#: dependencies"); after an edit it is not a check (it never runs the project's code — §4UY P6)
+_INSTALL_SUBS = {"pip": {"install"}, "pip3": {"install"}, "npm": {"install", "i", "ci", "add"},
+                 "yarn": {"install", "add"}, "pnpm": {"install", "i", "add"}, "bun": {"install", "i", "add"},
+                 "poetry": {"install", "add"}, "pipenv": {"install"}, "uv": {"sync", "add"}}
+
+
+def installs_something(command: str) -> bool:
+    """§4XE M2: the command runs a package install (`pip install -r requirements.txt`, `python -m pip install x`,
+    `uv pip install`, `npm ci`) whose exit is the command's: nothing but `&&` after it (m5: `|| true`,
+    `; true`, `| tail` mask its exit)."""
+    try:
+        from ..tools.execute import _SEPARATORS, _shell_tokens, strip_command_prefixes
+        toks = _shell_tokens(command) or []
+    except Exception:  # noqa: BLE001
+        return False
+    segs, seg = [], []
+    for t in toks:
+        if t in _SEPARATORS:
+            segs.append((seg, t))
+            seg = []
+        else:
+            seg.append(t)
+    segs.append((seg, ""))
+    for i, (words, _sep) in enumerate(segs):
+        w = _strip_keywords(strip_command_prefixes(_strip_keywords(words)))
+        if not w:
+            continue
+        head = os.path.basename(w[0])
+        rest = [a for a in w[1:] if not a.startswith("-")]
+        if _PY_RE.fullmatch(head) and len(w) >= 3 and w[1] == "-m":
+            head, rest = w[2], [a for a in w[3:] if not a.startswith("-")]
+        if head == "uv" and rest[:1] == ["pip"]:
+            head, rest = "pip", rest[1:]
+        if rest[:1] and rest[0] in _INSTALL_SUBS.get(head, ()):
+            return all(sep in ("&&", "") or not any(ww for ww, _s in segs[j + 1:])
+                       for j, (_w, sep) in enumerate(segs[i:], i))
+    return False
+
+
+def _exit_of(res) -> Optional[int]:
+    try:
+        from ..tools.tool_failure import exec_exit_code
+        code = exec_exit_code(str(res or ""))
+        return int(code) if code is not None else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _succeeded(res) -> bool:
@@ -715,6 +952,17 @@ def _succeeded(res) -> bool:
         return not result_is_failure(str(res or ""))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _result_of(res) -> Optional[str]:
+    """§4XE: a run's result by its OUTCOME status first (§4WG): None — refused before it ran; "pending" — no result
+    yet (UNRESOLVED: a promoted job still running, a slow start); else "ok" / "fail" by its exit (`_succeeded`)."""
+    st = getattr(getattr(res, "status", None), "value", None)
+    if st == "rejected" or not _ran(res):
+        return None
+    if st == "unresolved":
+        return "pending"
+    return "ok" if _succeeded(res) else "fail"
 
 
 def _ran(res) -> bool:
@@ -840,10 +1088,28 @@ class _TurnWatch:
     project and task, and whether it runs unattended (then a DONE waits for a check run after the last write)."""
 
     def __init__(self, project_id: str = "", task_id: str = "", *, unattended: bool = False,
-                 classification: str = "", description: str = "", store=None, kind: str = "", root=None):
+                 classification: str = "", description: str = "", store=None, kind: str = "", root=None,
+                 context=None):
         self.kept_refused = ""
+        #: positions in THIS turn (call number + event / 1000): the last write, the last check of any result
         self.last_write = -1.0
         self.last_check = -1.0
+        #: §4XE: the LAST check — (position, "ok" | "fail" | "pending", what ran); the DONE rule reads only it
+        self.last: Optional[tuple] = None
+        #: §4XE: a read of a run that cannot check the code (it started before the last edit / is not on record)
+        self.stale: Optional[tuple] = None
+        #: the request context (the run registry); None → the request scope's own
+        self.context = context
+        self._rows: Dict[str, Any] = {}
+        #: §4XE r2 m6: the run name whose row the wrapper just read off the event loop (`prefetch_row`)
+        self._fresh: Optional[str] = None
+        #: §4XE r2 M2: job id → (position of the promoted execute's run, its command)
+        self._promoted: Dict[str, tuple] = {}
+        #: §4XE r5: the caller's live servers (`own_server_ports`), read once until a `run` call
+        self.ports: Optional[Dict[str, tuple]] = None
+        #: §4XE r4 / r6: the last server start / restart that came up, or job started — (position, kind, name); never
+        #: a check, only the refusal's wording
+        self.started: Optional[tuple] = None
         self.n = 0
         self.refused_actions: list = []
         self.project_id = str(project_id or "")
@@ -864,16 +1130,72 @@ class _TurnWatch:
         self.files: Dict[str, None] = {}
         #: §4UY P6: the project's folder (a check must name something in it), read from the store when unset
         self.root: Optional[Path] = Path(root) if root else None
+        #: §4XE: per TASK, not per turn — the wall clock of the task's last edit (any turn) and of its first claim,
+        #: kept on the task (`TASK_EDITS_EVENT`) and read back by its next turn
+        self.first_claim_at, self.last_write_at = time.time(), None
+        #: wall clock of the last check (r3 D: kept with the task's edit times — turn 2 sees turn 1's run)
+        self.last_at: Optional[float] = None
+        self._kept = (None, None, None)
+        if store is not None and self.project_id and self.task_id:
+            try:
+                ev = store.latest_task_event(self.project_id, self.task_id, (TASK_EDITS_EVENT,)) or {}
+                pay = ev.get("payload") or {}
+                if pay.get("first_claim_at"):
+                    self.first_claim_at = float(pay["first_claim_at"])
+                if pay.get("last_write_at"):
+                    self.last_write_at = float(pay["last_write_at"])
+                last = pay.get("last_check")
+                if last:
+                    # r3 D: the task's last check after its last edit (`keep_task_edits` keeps no other) — position
+                    # 0 (before this turn's calls; a write of this turn comes after it)
+                    self.last, self.last_at = (0.0, str(last[0]), str(last[1])), float(last[2])
+                self._kept = (pay.get("first_claim_at"), pay.get("last_write_at"), pay.get("last_check"))
+            except Exception:  # noqa: BLE001
+                logger.debug("task edits not read", exc_info=True)
+
+    def keep_task_edits(self) -> None:
+        """§4XE: write the task's first-claim and last-edit times and (r3 D) its last check after that edit back to
+        it (at the turn's end, every path), so the next turn of the same task judges from the same events — only
+        when they changed, and only the newest copy is kept (r2 m5). A closed task keeps none (the store drops them
+        at its close). Never raises."""
+        if self.store is None or not self.task_id:
+            return
+        try:
+            row = self.store.get_task(self.task_id) or {}
+            if str(row.get("status") or "").upper() in ("DONE", "FAILED", "CANCELLED"):
+                return
+            last = None
+            if self.last is not None and self.last[0] > self.last_write and self.last_at is not None:
+                last = [self.last[1], self.last[2], self.last_at]
+            now = (self.first_claim_at, self.last_write_at, last)
+            if now == self._kept:
+                return
+            eid = self.store.log_event(self.project_id, self.task_id, TASK_EDITS_EVENT,
+                                       {"first_claim_at": self.first_claim_at, "last_write_at": self.last_write_at,
+                                        "last_check": last})
+            self.store.prune_task_events(self.project_id, self.task_id, TASK_EDITS_EVENT, keep_id=eid)
+            self._kept = now
+        except Exception:  # noqa: BLE001
+            logger.debug("task edits not kept", exc_info=True)
+
+    def wrote_nothing(self) -> bool:
+        """The TASK has no edit, in this turn or an earlier one."""
+        return self.last_write < 0 and self.last_write_at is None
 
     def note(self, name: str, kwargs: Dict[str, Any], res, touches: Optional[bool] = None,
-             defer_touches: bool = False) -> list:
-        """Book one call (§4UL round 3). A CHECK is any allow-listed program that RAN (`shell_check_events`; its
-        exit status does not matter), an `execute` of a file or of inline code that does not write files, a
-        `lab exec` of an allow-listed command, `lab http` / `lab screenshot`, `run collect` / `run logs`, or a
-        browser call (not ``close``). A WRITE is any file_system operation that is not a read and landed, or an
-        `execute` that writes a file (redirect, `tee`, `cp`, `sed -i`, `rm`, a formatter, inline code that
-        writes). Prose (.md / .txt / .rst …) is never a write that voids a check. Order inside one command
-        counts: ``echo x > a.py && python a.py`` checks after its write."""
+             defer_touches: bool = False, started_at: Optional[float] = None):
+        """Book one call. §4XE THE RULE (`UNATTENDED_CHECK_RULE`): the LAST run of the project's code after the
+        task's last edit must have SUCCEEDED. A CHECK is a run of the project's code with its result (`_result_of`:
+        ok / fail / pending = no result yet): an allow-listed program that ran (`shell_check_events`), an `execute`
+        of a file or of inline code that does not write files, a `lab exec` of an allow-listed command, `lab http` /
+        `lab screenshot`, a browser call (not ``close``), a `run` call (`_run_check`); each must touch the project
+        (`run_touches_project`). A task that wrote nothing: an install too. A WRITE is any file_system operation
+        that is not a read and landed, or an `execute` that writes a file (redirect, `tee`, `cp`, `sed -i`, `rm`, a
+        formatter, inline code that writes). Prose (.md / .txt / .rst …) is never a write that voids a check. Order
+        inside one command counts: ``echo x > a.py && python a.py`` checks after its write.
+        ``defer_touches`` (§4XC G): positions are taken now, the checks come back as {"events", "touch"} and
+        `book_checks` books them once the (off-loop) touch answer is in. ``started_at`` (§4XE r2 M2): the wall
+        clock the call STARTED — the time of its edits (a job promoted from it started after them)."""
         from ..tools.execute import _shell_write_targets
         self.n += 1
         text = str(res or "")
@@ -887,9 +1209,12 @@ class _TurnWatch:
                     self.turn_set[i] = st
                     if st in _DROPS_HOLD:
                         self.held.pop(i, None)  # rounds 4–5: FAILED / BLOCKED / … after a refused DONE stands
-            return
+            return []
         evs: list = []
         wrote: list = []
+        touch: Optional[tuple] = (name, kwargs)          # what the touch test reads (None: no test)
+        result = None
+        cmd = ""
         if name == "file_system":
             from ..tools.file_system import QUARANTINE_OPS, _READ_ONLY_OPS
             if op and op not in _READ_ONLY_OPS and op not in QUARANTINE_OPS:
@@ -902,10 +1227,19 @@ class _TurnWatch:
             if cmd:
                 evs = shell_check_events(cmd)
                 wrote = _shell_write_targets(cmd) if "w" in evs else []
+                if "w" not in evs and self.wrote_nothing() and installs_something(cmd):
+                    # a task that wrote nothing: its install is its run, by the command's exit (r3 M3: a `&&`
+                    # sanity check after it too)
+                    evs, touch = ["c"], None
+                jid = _promoted_job_of(res)
+                if jid:
+                    # §4XE r2 M2: promoted to a background job — its `run collect` is this run's result
+                    self._promoted[jid] = (self.n + (len(evs) or 1) / 1000.0, cmd)
             else:
                 fname = kwargs.get("filename") or kwargs.get("file") or kwargs.get("script") or kwargs.get("name")
                 code = (kwargs.get("content") or kwargs.get("code") or kwargs.get("script_content")
                         or kwargs.get("text"))
+                cmd = str(fname or "")
                 if fname and code:
                     wrote = [fname]
                     evs = [] if is_prose_path(fname) else ["w"]
@@ -914,46 +1248,173 @@ class _TurnWatch:
         elif name == "lab":
             if op == "exec":
                 # what a lab command writes is on the lab, not in the workspace the DONE delivers
-                evs = [e for e in shell_check_events(str(kwargs.get("cmd") or kwargs.get("command") or ""))
-                       if e == "c"]
+                cmd = str(kwargs.get("cmd") or kwargs.get("command") or "")
+                evs = [e for e in shell_check_events(cmd) if e == "c"]
             elif op in ("http", "screenshot"):
-                evs = ["c"]
-        elif name == "run" and op in ("collect", "logs"):
-            from ..distill.outcome_heuristics import run_ran_nothing
-            evs = [] if run_ran_nothing(res, name) else ["c"]     # §4XD r1 M2: no such run / ended: no check
+                evs, cmd = ["c"], f"lab {op}"
+        elif name in RUN_TOOLS:
+            evs, result, touch, cmd = self._run_check(name, kwargs, res)
+            self._fresh = None
+            self.ports = None                            # r5: a start / stop changes the live servers
         elif name == "browser" and op != "close":
-            evs = ["c"]
+            evs, cmd = ["c"], str(kwargs.get("url") or kwargs.get("path") or "the page")
         landed = _write_landed(res) if (wrote or "w" in evs) else False
-        # §4UY P6: a CHECK is a run of THIS project's code that succeeded — not any program that ran: an unrelated
-        # page, `python3 -c 'print(1)'`, a run that exited 1 passed the unattended DONE gate
-        # §4XC G: ``defer_touches`` — the call's positions are taken NOW (its writes booked at once); the
-        # positions of its checks are returned, and `book_checks` books them once the (off-loop) touches answer
-        # is in. A write that lands meanwhile has a LATER position, so it still voids the check.
-        succeeded = _ran(res) and _succeeded(res) if "c" in evs else False
+        if "c" in evs and result is None:
+            result = _result_of(res)
+            if name == "browser" and result != "ok":
+                result = None                            # r3 M2: a browser call that erred ran nothing of the code
+            elif name == "execute" and result == "fail" and _INFRA_HEAD_RE.search(text):
+                result = None                            # r6/r7: the sandbox failed, not the code — nothing ran
+        if name in ("execute", "browser") and result is not None and reaches_local(name, kwargs):
+            self._old_server(name, kwargs)
+        what = (cmd.strip().splitlines() or [name])[0][:80]
+        if result == "fail":
+            code = _exit_of(res)
+            what = f"`{what}`" + (f" (exit {code})" if code is not None else "")
+        elif name == "execute" and result == "pending" and _promoted_job_of(res):
+            what = f"`{_promoted_job_of(res)}` (`{what}`)"   # r2 M2: its result is `run collect` of the job
+        else:
+            what = f"`{what}`"
         ran = False
-        if succeeded and not defer_touches:
-            ran = touches if touches is not None else self._touches_project(name, kwargs, op)
+        if result is not None and not defer_touches:
+            ran = True if touch is None else (touches if touches is not None
+                                              else self._touches_project(touch[0], touch[1], op))
         pending = []
         for k, e in enumerate(evs):
             pos = self.n + (k + 1) / 1000.0
             if e == "w" and landed:
                 self.last_write = pos
-            elif e == "c" and ran:
-                self.last_check = pos
-            elif e == "c" and succeeded and defer_touches:
-                pending.append(pos)
+                self.last_write_at = started_at if started_at is not None else time.time()
+            elif e == "c" and result is not None:
+                if defer_touches and touch is not None:
+                    pending.append((pos, result, what))
+                elif ran or (defer_touches and touch is None):
+                    self._book(pos, result, what)
         if landed:
             for p in wrote:
                 rel = _project_rel(p, self.project_id)
                 if rel:
                     self.files[rel] = None
-        return pending
+        return {"events": pending, "touch": touch} if pending else []
 
-    def book_checks(self, positions) -> None:
+    def _old_server(self, name: str, kwargs: Dict[str, Any]) -> None:
+        """§4XE r5 A: a request that reached an own server started before the last edit ran the OLD code — noted
+        (`stale`) for the refusal, never a check."""
+        fresh = self.fresh_ports()
+        for port, (_st, rn) in self.server_ports().items():
+            if port not in fresh and reaches_local(name, kwargs, {port}):
+                when = "your last edit" if not self.wrote_nothing() else "this task"
+                self.stale = (self.n + 0.001, f"the server on :{port} was started before {when} — restart it (run "
+                                              f"restart name={rn}), then reach it again")
+                return
+
+    def _book(self, pos: float, result: str, what: str) -> None:
+        """§4XE: the LAST check wins (a later failure after a success, a later success after a failure)."""
+        self.last_check = max(self.last_check, pos)
+        if pos > self.last_write and (self.last is None or pos > self.last[0]):
+            self.last, self.last_at = (pos, result, what), time.time()
+
+    def book_checks(self, events) -> None:
         """§4XC G: book the deferred checks of one call at the positions `note` took for them."""
-        for pos in positions or ():
-            if pos > self.last_check:
-                self.last_check = pos
+        for ev in events or ():
+            self._book(*ev)
+
+    def prefetch_row(self, name: str, kwargs: Dict[str, Any]) -> None:
+        """§4XE r2 m6: read the run row of a `run` call (sqlite) — called by the wrapper OFF the event loop, right
+        before `note`. Never raises."""
+        try:
+            act, rn, _cmd = run_call(name, kwargs)
+            if rn and act in ("collect", "logs", "status"):
+                self._rows[rn] = run_row_of(name, kwargs, self.context)
+                self._fresh = rn
+        except Exception:  # noqa: BLE001
+            logger.debug("run row not prefetched", exc_info=True)
+
+    def _row(self, name: str, kwargs: Dict[str, Any], fresh: bool = False):
+        """§4XE m4: the run row a call reads — the one the wrapper just read (`prefetch_row`), else ONE lookup per
+        run name per turn (`run_row_of`); logs / status read it fresh (they change it). A start / restart drops the
+        name (r2 M1: the job is new — its next collect reads its new row)."""
+        rn = run_call(name, kwargs)[1]
+        if self._fresh == rn:
+            self._fresh = None
+            return self._rows.get(rn)
+        if fresh or rn not in self._rows:
+            self._rows[rn] = run_row_of(name, kwargs, self.context)
+        return self._rows[rn]
+
+    def _since(self) -> float:
+        """The wall clock a run must have STARTED after: the task's last edit, or (none) its first claim."""
+        return self.last_write_at if self.last_write_at is not None else self.first_claim_at
+
+    def _job_check(self, cmd: str) -> tuple:
+        """§4XE r2 m1: (counts, touch) of a job's command — the project test of a start (`run_touches_project`)
+        when it runs a program; an install only when the task wrote nothing; anything else (`sleep; echo`) never."""
+        if "c" in shell_check_events(cmd):
+            return True, ("execute", {"command": cmd})
+        if installs_something(cmd):
+            return self.wrote_nothing(), None
+        return False, None
+
+    def _run_check(self, name: str, kwargs: Dict[str, Any], res) -> tuple:
+        """§4XE: (events, result, touch, what) of a `run` call (or its old names). r4 EXIT CODES ONLY: a JOB is a
+        check by its exit — its `collect`, or `status` / `logs` once it finished (r3 F) — when it STARTED after the
+        task's last edit (or is the job a promoted execute of this turn became, with no write after that execute,
+        r2 M2) and its command is the project's (r2 m1). A SERVER (start, restart, status, logs) is never a check:
+        a start that came up is only remembered for the refusal's wording. A job stopped by a call, a failure of
+        the sandbox / the host (r3 M2), a refusal, nothing ran: nothing. An older or unknown job is noted (`stale`)
+        for the refusal."""
+        from ..distill.outcome_heuristics import run_ran_nothing
+        act, rn, _cmd = run_call(name, kwargs)
+        st = getattr(getattr(res, "status", None), "value", None)
+        none = ([], None, None, "")
+        if act in ("start", "restart") and rn:
+            self._rows.pop(rn, None)                     # r2 M1: a new run of the name — read its row afresh
+        if st == "rejected" or run_ran_nothing(res, "run") or not rn \
+                or getattr(res, "reason_code", None) in _INFRA_CODES:
+            return none                                  # r3 M2: the sandbox / host failed — no run of the code
+        label = f"run {act} name={rn}"
+        if act in ("start", "restart"):
+            if _result_of(res) in ("ok", "pending"):     # r4: not a check — the refusal says how to check it
+                self.started = (self.n + 0.001, "job" if _job_start(name, kwargs) else "server", rn)
+            return none
+        if act not in ("collect", "logs", "status"):
+            return none
+        if act == "collect" and rn in self._promoted:
+            pos, pcmd = self._promoted[rn]
+            if pos <= self.last_write:
+                self.stale = (self.n + 0.001, f"`{label}` read a run that started before your last edit — run it "
+                                              "again")
+                return none
+            counts, touch = self._job_check(pcmd)
+            return (["c"], _result_of(res), touch, label) if counts else none
+        row = self._row(name, kwargs, fresh=act != "collect")
+        when = "your last edit" if not self.wrote_nothing() else "this task"
+        if row is None:
+            self.stale = (self.n + 0.001, f"`{label}` read a run that is not on record here, so it is not known "
+                                          f"whether it started after {when} — run it again")
+            return none
+        rcmd, state = str(row.get("command") or ""), str(row.get("state") or "")
+        if self.started is not None and self.started[1:] == ("job", rn) and state != "running":
+            self.started = None                          # r7 M1: the job finished and was read — not "still running"
+        if row.get("lifetime") != "job" or state in _ENDED_BY_A_CALL or not rcmd:
+            return none                                  # a server; a job stopped by a call (r3 C)
+        try:
+            started = float(row.get("started_at") or 0.0)
+        except (TypeError, ValueError):
+            started = 0.0
+        if started <= self._since():
+            self.stale = (self.n + 0.001, f"`{label}` read a run that started before {when} — run it again")
+            return none
+        counts, touch = self._job_check(rcmd)
+        if not counts:
+            return none
+        if act == "collect":
+            return ["c"], _result_of(res), touch, label
+        # r3 F: `status` / `logs` of a FINISHED job is its exit, as its collect; a running one is no result
+        m = re.search(r"\bexit (-?\d+)", str(row.get("state_note") or ""))
+        if m is None:                                    # running: no exit yet
+            return none
+        return ["c"], ("ok" if m.group(1) == "0" else "fail"), touch, label + f" (exit {m.group(1)})"
 
     def _root(self) -> Optional[Path]:
         """The project's folder (where the turn's relative paths resolve), None when unknown."""
@@ -965,14 +1426,51 @@ class _TurnWatch:
                 self.root = None
         return self.root
 
+    def server_ports(self) -> Dict[str, tuple]:
+        """§4XE r5: the caller's live servers, read once (the wrapper reads them off the loop, before `note`)
+        until a `run` call changes them."""
+        if self.ports is None:
+            self.ports = own_server_ports(self.context)
+        return self.ports
+
+    def fresh_ports(self) -> frozenset:
+        """§4XE r5 A: the ports of the own live servers that STARTED after the task's last edit (the code a request
+        reaches is the edited one) — as a job's start is compared."""
+        since = self._since()
+        return frozenset(p for p, (started, _n) in (self.ports or {}).items() if started > since)
+
     def _touches_project(self, name: str, kwargs: Dict[str, Any], op: str) -> bool:
         """§4UY P6: the call runs (or looks at) this project's own code — `run_touches_project`."""
-        return run_touches_project(name, kwargs, op, self._root(), self.project_id, known=self.files)
+        return run_touches_project(name, kwargs, op, self._root(), self.project_id, known=self.files,
+                                   ports=self.fresh_ports())
 
     @property
     def verified(self) -> bool:
-        """A run of the project's code that succeeded, after the last write."""
-        return self.last_check > self.last_write
+        """§4XE: the LAST check after the task's last edit SUCCEEDED."""
+        return self.last is not None and self.last[1] == "ok" and self.last[0] > self.last_write
+
+    def unverified_reason(self) -> tuple:
+        """§4XE: (why no DONE yet, it FAILED) — by the case: the last run FAILED, has no result yet, read an old
+        run, or nothing of the project ran since the last edit / during the task."""
+        since = "during this task" if self.wrote_nothing() else "since your last edit"
+        after = "during this task" if self.wrote_nothing() else "after your last edit"
+        if self.last is not None and self.last[0] > self.last_write:
+            if self.last[1] == "fail":
+                return f"the last run {after} FAILED: {self.last[2]}", True
+            if self.last[1] == "pending":
+                return (f"{self.last[2]} has no result yet — check it again with `run status` / `run collect` "
+                        f"before you close"), False
+        started = self.started if self.started is not None and self.started[0] > self.last_write else None
+        if self.stale is not None and self.stale[0] > self.last_write and (started is None
+                                                                            or self.stale[0] > started[0]):
+            return self.stale[1], False                  # r6: the newest event wins (a restart drops its note)
+        if started is not None and started[1] == "job":
+            return f"job {started[2]} is still running — collect it (run collect name={started[2]}) when it finishes", \
+                False
+        if started is not None:
+            return (f"a server was started {after}, but a started server is not a check — reach it with curl -f "
+                    "(fail on HTTP errors) or the browser, or run its tests"), False
+        return f"nothing of this project ran {since}", False
 
     def _own(self, tid: str) -> bool:
         """``tid`` is the turn's task or a subtask under it — ids compared the way the handler resolves them
@@ -1032,9 +1530,24 @@ class _TurnWatch:
 
     def close_verdict(self, tid: str):
         """`_unattended_close` (status, note) for an unattended DONE of task ``tid``."""
-        from .project_advancer import _unattended_close
+        st, note, _kind = self._verdict(tid)
+        return st, note
+
+    def _verdict(self, tid: str):
+        """(status, note, hold kind) — §4XE M2: an unverified build's note says what really happened (a failed run
+        is not "no verification command ran"); its kind stays the advancer's."""
+        from .project_advancer import _HELD_MARK, _hold_kind_of, _unattended_close
         desc, unverified = self._close_rule(tid)
-        return _unattended_close(False, desc, unverified_build=unverified)
+        st, note = _unattended_close(False, desc, unverified_build=unverified)
+        kind = _hold_kind_of(note)
+        if kind == "unverified_build":
+            reason, failed = self.unverified_reason()
+            note = f"{reason} — {_HELD_MARK}"
+            if failed:
+                # r4: a build whose last run FAILED is no recheck hold (`HOLD_KINDS_RECHECKED`): the owner's next
+                # run never closes it on its files — only a successful run or the owner does
+                kind = FAILED_CHECK_HOLD
+        return st, note, kind
 
     def _close_rule(self, tid: str):
         """(description, unverified_build) for `_unattended_close` on task ``tid``: a check that ran clears the
@@ -1064,30 +1577,32 @@ class _TurnWatch:
             return None
         if _norm_status(kwargs.get("status")) != "DONE":
             return None
-        from .project_advancer import _hold_kind_of
         from .planning import TaskStatus
         ids = _task_ids(kwargs) or [_canon(self.task_id)]
-        verdicts = {i: self.close_verdict(i) for i in ids}
-        if all(st == TaskStatus.DONE for st, _ in verdicts.values()):
+        verdicts = {i: self._verdict(i) for i in ids}
+        if all(st == TaskStatus.DONE for st, _n, _k in verdicts.values()):
             for i in ids:
                 self.held.pop(i, None)          # checked since: the DONE goes through the close gates
             return None
+        reason, failed = self.unverified_reason()
         for i in ids:                           # round 4 m2: each id by its OWN verdict
-            st, _w = verdicts[i]
+            st, _w, kind = verdicts[i]
             if st != TaskStatus.DONE:
-                self.held[i] = {"kind": _hold_kind_of(_w), "why": _w,
+                self.held[i] = {"kind": kind, "why": _w,
                                 "result": str(kwargs.get("result") or "")[:600], "kwargs": dict(kwargs),
                                 "at": float(self.n)}
         from ..tools.outcome import ToolOutcome
         return ToolOutcome.rejected(
-            "Not closed yet: this run is unattended and nothing was run since your last edit. Run the program or its tests (execute), open the "
-            "page (browser), or check the lab (lab http / lab exec), then close DONE again. If it cannot be "
-            "checked here, end the turn without closing: the task then waits for the owner's look with what you "
-            "did.", world_changed=False, reason_code="task_turn_unverified_done")
+            f"Not closed yet: this run is unattended and {reason}. "
+            + ("Fix it and run it again, or close the task FAILED with the reason. " if failed else "")
+            + f"{UNATTENDED_CHECK_RULE} Then close DONE again. If it cannot be checked here, end the turn without "
+            "closing: the task then waits for the owner's look with what you did.",
+            world_changed=False, reason_code="task_turn_unverified_done")
 
     def checked_since(self, held: Dict[str, Any]) -> bool:
-        """A check ran after this refused DONE and after the last write (but the turn never closed it again)."""
-        return self.verified and self.last_check > float(held.get("at") or 0.0)
+        """A check ran after this refused DONE and after the last write (but the turn never closed it again). A DONE
+        is held only while the turn is not verified, and only a later successful check verifies it: `verified`."""
+        return self.verified
 
 
 def _refusal(action: str):
@@ -1114,24 +1629,34 @@ def _wrap_tools(tools: Dict[str, Any], watch: _TurnWatch) -> Dict[str, Any]:
                     if _ref is not None:
                         watch.refused_actions.append(act)
                         return _ref
+                _t_call = time.time()                    # §4XE r2 M2: the call's edits happen from here
                 res = await _fn(**kwargs)
-                deferred = _name in ("execute", "browser")
+                deferred = _name in ("execute", "browser") or _name in RUN_TOOLS
+                try:                                      # §4XE r2 m6 / r5: registry reads (sqlite) off the loop
+                    if _name in RUN_TOOLS:
+                        await asyncio.to_thread(watch.prefetch_row, _name, dict(kwargs))
+                    elif _name in ("execute", "browser") and reaches_local(_name, kwargs):
+                        await asyncio.to_thread(watch.server_ports)
+                except Exception:  # noqa: BLE001
+                    logger.debug("run registry prefetch skipped", exc_info=True)
                 known = dict(watch.files)                 # what the turn wrote BEFORE this call
-                pending = []
+                pending = None
                 try:
                     # §4XC G: booked synchronously, right after the call — its writes now, its position taken
                     # now (a cancel during the walk below can no longer leave the call unbooked)
-                    pending = watch.note(_name, kwargs, res, defer_touches=deferred) or []
+                    pending = watch.note(_name, kwargs, res, defer_touches=deferred, started_at=_t_call) or None
                 except Exception:  # noqa: BLE001 — bookkeeping never breaks a call
                     logger.debug("task turn watch skipped", exc_info=True)
                 if pending:
                     # §4XC F: whether the run touched the project lists its folder (globs, a budgeted walk) —
                     # OFF the event loop; a cancel here leaves the check unbooked (never a false check)
                     try:
-                        _op = str(kwargs.get("operation") or kwargs.get("action") or "").strip().lower()
-                        if await asyncio.to_thread(run_touches_project, _name, dict(kwargs), _op,
-                                                   watch._root(), watch.project_id, known):
-                            watch.book_checks(pending)
+                        _tn, _tkw = pending["touch"]
+                        _op = str(_tkw.get("operation") or _tkw.get("action") or "").strip().lower()
+                        if await asyncio.to_thread(run_touches_project, _tn, dict(_tkw), _op,
+                                                   watch._root(), watch.project_id, known,
+                                                   ports=watch.fresh_ports()):
+                            watch.book_checks(pending["events"])
                     except Exception:  # noqa: BLE001
                         logger.debug("task turn touch check skipped", exc_info=True)
                 return res
@@ -1179,8 +1704,7 @@ def task_turn_prompt(proj: Dict[str, Any], nxt, classification: str, origin: str
     if origin != "owner":
         lines.append("This run is unattended: kept (production) machines are the owner's. If the task needs one "
                      "(a deploy to a kept lab), do everything else it needs, then end WITHOUT closing it — it "
-                     "waits for the owner's run. A DONE is taken only after you ran something after your last edit "
-                     "(the program, its tests, the page in the browser, lab http) — run it before you close.")
+                     f"waits for the owner's run. {UNATTENDED_CHECK_RULE} Run it before you close.")
     return "\n".join(x for x in lines if x is not None).replace("\n\n\n", "\n\n").strip()
 
 
@@ -1603,6 +2127,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         res = AdvanceResult(True, tid, "blocked", f"the task's turn ended but its outcome was not recorded "
                                                   f"({type(e).__name__}: {e}) — task left open")
     finally:
+        watch.keep_task_edits()                 # §4XE: the task's edit times for its next turn
         _release_subtasks()
         _flush_idle()
     # round 5 M3: the advancer books the daily allowance from this, once — any call ran = the turn worked

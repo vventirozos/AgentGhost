@@ -10,6 +10,40 @@ Entries before 2026-12-08 were written afterwards from that journal.
 
 
 
+## 2026-12-10 — Project tasks: DONE means the code ran; promotion copies
+
+- An unattended task now closes DONE only when the last run of the project's code after its last edit
+  succeeded, and only exit codes count: a command such as `python app.py`, `pytest` or `npm test`, a
+  collected job, or `curl -f` / the browser reaching the project's own server started after the edit.
+  Starting a server, or reading its status or logs, is not a check. The refusal says which case it is
+  (failed with the exit code, no result yet, an old run, a server started before the edit, nothing
+  ran), and only a real failure suggests closing the task FAILED. This is tracked per task, across turns.
+- A task whose last run failed is held showing the failure; the owner's next run no longer closes it
+  just because its files are on disk.
+- The reply check ("I tested it") reads the same runs as the task check, so the two no longer disagree.
+- Promoting a conversation into a project now COPIES: each server's whole folder and the files the
+  conversation wrote go into the project folder; the originals are never changed. A server follows the
+  copy (short restart, same port) only when everything it runs and serves lies inside the copy;
+  otherwise, and for servers run from the workspace root or folders with a running job, it stays with
+  the conversation and the answer says why. A failed start restarts the original. Links are recreated,
+  never followed; links into other parts of the workspace are left out and listed.
+- Releasing checks the deliverables before touching any server, waits for slow servers, and on failure
+  stops only what it started. `verify_release` only looks — it never restarts production. Both run off
+  the main loop, one release per project at a time.
+- After a promotion, `run status` and `run restart` use the copy's command, and `verify_release` is
+  listed so the agent can find it (both found by the live check).
+- Files the agent names by their sandbox path (`/workspace/...`) are recorded too, so a promotion copies
+  them and project writes reach the change log (was: silently unrecorded).
+- A quote the agent uses as the sentence itself ("it refused — [quote]") is shown when it is found in the
+  tool output, instead of removed (replies read "it refused —."); non-streamed replies (Slack).
+- Autopilot: a project resting for the day no longer blocks the others, and every project takes its turn.
+- Two small fixes: the document check counts words again (a list of numbers or an empty table is
+  hollow), and the project status no longer shows internal bookkeeping events.
+
+§4XE
+
+
+
 ## 2026-12-10 — Servers and jobs in the sandbox: honest answers, nothing left behind
 
 - `run` no longer reports a server as started when nothing is listening. A server whose process died

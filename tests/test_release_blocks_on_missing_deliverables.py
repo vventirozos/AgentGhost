@@ -99,8 +99,11 @@ class TestTheGateIsNotSkippedForServiceProjects:
                                 "name": "web", "command": "python app.py"}],
             raising=False)
 
+        restarts = []
+
         class _Sup:
             def restart(self, *_a, **_k):
+                restarts.append(_a)
                 return "ok"
 
             def list_entries(self):
@@ -115,11 +118,13 @@ class TestTheGateIsNotSkippedForServiceProjects:
 
         r = _release_rehearsal(ctx, st, pid)
 
-        assert r["services"], (
-            "precondition: the SERVICE branch must actually run")
+        assert tp._project_service_entries(ctx, pid), (
+            "precondition: the project HAS a service")
         assert "ghost.md" in r["detail"], (
             "a service-bearing project skipped the deliverable check")
         assert r["ok"] is False
+        # §4XE B-M2: the deliverables are checked FIRST — a missing one fails the release before any server restarts
+        assert restarts == [] and r["services"] == []
 
 
 class TestTheGateNormalisesThePath:

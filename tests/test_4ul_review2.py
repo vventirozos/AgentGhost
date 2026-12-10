@@ -61,7 +61,7 @@ def _after_write(name, kwargs, res=OK):
     "env python a.py", "python -m pytest -q", "ls && pytest", "cd x && npm test",
     "python -m pytest 2>&1 | tail -20", "pytest || exit 1", "sudo -u www python app.py", "timeout 60 node s.js",
     "./run_tests.sh", "bash -c 'pytest -q'", "uv run pytest", "go test ./...", "cargo test", "make",
-    "(cd app && pytest)", "python - <<'EOF'\nimport app\nEOF", "curl -s http://localhost:8000/",
+    "(cd app && pytest)", "python - <<'EOF'\nimport app\nEOF",
     "python app.py & sleep 2; curl 127.0.0.1:8000", "pytest > out.txt", "python app.py 2>&1 | tee run.log",
     "npm run build && npm test", "docker exec -it web pytest", "psql -c 'select 1'",
     # round 3 A: what an honest model writes — none of these was a check before
@@ -73,6 +73,30 @@ def _after_write(name, kwargs, res=OK):
 ])
 def test_a_run_that_checks_the_build_counts(cmd):
     assert _after_write("execute", {"command": cmd}).verified, cmd
+
+
+def test_a_curl_of_this_machine_counts_on_the_callers_own_live_server(tmp_path):
+    """§4XE r5: `curl -s http://localhost:8000/` is a check only when the caller's own LIVE server holds :8000."""
+    from types import SimpleNamespace
+    from ghost_agent.core import request_scope as RS
+    from ghost_agent.memory.run_registry import registry_for
+    cmd = {"command": "curl -s http://localhost:8000/"}
+    assert not _after_write("execute", cmd).verified
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    c = SimpleNamespace(args=SimpleNamespace(labs_host="", labs_key_file=""), memory_dir=mem,
+                        sandbox_dir=tmp_path / "sbx", sandbox_manager=None, tor_proxy=None,
+                        current_project_id="p1", conversation_key="", project_store=None, scratchpad=None)
+    registry_for(c).add(name="web", place="workspace", lifetime="server", command="python3 app.py", port=8000,
+                        owner="project:p1", origin="autopilot", backend="services", backend_ref="web")
+    import sqlite3
+    with sqlite3.connect(str(registry_for(c).path)) as db:   # §4XE r5 A: started after the test's edit
+        db.execute("UPDATE runs SET started_at = started_at + 60")
+    tok = RS.install(RS.RequestScope(project_id="p1", origin="unattended", context=c))
+    try:
+        assert _after_write("execute", cmd).verified
+    finally:
+        RS.reset(tok)
 
 
 @pytest.mark.parametrize("cmd", [
@@ -182,11 +206,17 @@ def test_execute_of_a_file_or_inline_code_and_the_other_tools():
                             ).verified                             # §4UY P6: a failing response is no check
     assert _after_write("lab", {"action": "screenshot"}, ToolOutcome.ok("png")).verified
     assert not _after_write("lab", {"action": "http"}, ToolOutcome.rejected("LAB ERROR (not_allowed): no")).verified
-    assert _after_write("run", {"action": "collect"}).verified
-    assert _after_write("run", {"action": "logs"}, ToolOutcome.ok("log lines")).verified
+    # §4XE M1: a collect / logs counts only for a run that STARTED after the write (its run row) — none known here
+    assert not _after_write("run", {"action": "collect"}).verified
+    assert not _after_write("run", {"action": "logs"}, ToolOutcome.ok("log lines")).verified
+    # §4XE: a restart is judged by the command its run row stored — none on record here
+    assert not _after_write("run", {"action": "restart", "name": "web"}).verified
     assert not _after_write("run", {"action": "list"}).verified
-    assert _after_write("browser", {"operation": "screenshot", "url": "http://localhost:8080"},
+    assert _after_write("browser", {"operation": "screenshot", "url": "file:///workspace/index.html"},
                         ToolOutcome.ok("png")).verified
+    # §4XE r5: a local address with no own live server (none here) is no check
+    assert not _after_write("browser", {"operation": "screenshot", "url": "http://localhost:8080"},
+                            ToolOutcome.ok("png")).verified
     assert not _after_write("browser", {"operation": "close"}, ToolOutcome.ok("closed")).verified
 
 

@@ -348,15 +348,44 @@ def test_a_run_that_failed_is_not_a_check(tmp_path):
     ("execute", {"command": "pytest -q"}),
     ("execute", {"command": "npm test"}),
     ("execute", {"content": "import app\nprint(app.x)"}),
-    ("execute", {"command": "curl -s http://localhost:8080/"}),
     ("execute", {"command": "node index.html"}),                     # a file this turn wrote
-    ("browser", {"operation": "screenshot", "url": "http://localhost:8080/"}),
     ("lab", {"action": "http", "path": "/"}),
 ])
 def test_a_successful_run_of_the_project_is_a_check(tmp_path, name, kw):
     w = _watch(tmp_path)
     w.note(name, kw, OK)
     assert w.verified, (name, kw)
+
+
+@pytest.mark.parametrize("name,kw", [
+    ("execute", {"command": "curl -s http://localhost:8080/"}),
+    ("browser", {"operation": "screenshot", "url": "http://localhost:8080/"}),
+])
+def test_a_request_to_this_machine_is_a_check_on_the_callers_own_live_server(tmp_path, name, kw):
+    """§4XE r5: only a port the caller's own LIVE server holds (the run registry) — none known: no check."""
+    from types import SimpleNamespace
+    from ghost_agent.core import request_scope as RS
+    from ghost_agent.memory.run_registry import registry_for
+    w = _watch(tmp_path)
+    w.note(name, kw, OK)
+    assert not w.verified, (name, kw)
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    c = SimpleNamespace(args=SimpleNamespace(labs_host="", labs_key_file=""), memory_dir=mem,
+                        sandbox_dir=tmp_path / "sbx", sandbox_manager=None, tor_proxy=None,
+                        current_project_id="p1", conversation_key="", project_store=None, scratchpad=None)
+    registry_for(c).add(name="web", place="workspace", lifetime="server", command="python3 app.py", port=8080,
+                        owner="project:p1", origin="autopilot", backend="services", backend_ref="web")
+    import sqlite3
+    with sqlite3.connect(str(registry_for(c).path)) as db:   # §4XE r5 A: started after the test's edit
+        db.execute("UPDATE runs SET started_at = started_at + 60")
+    tok = RS.install(RS.RequestScope(project_id="p1", origin="unattended", context=c))
+    try:
+        w = _watch(tmp_path)
+        w.note(name, kw, OK)
+        assert w.verified, (name, kw)
+    finally:
+        RS.reset(tok)
 
 
 # ── P7: the declared file must be this task's work ──────────────────────────
@@ -902,12 +931,19 @@ def _p6_watch(tmp_path):
 @pytest.mark.parametrize("cmd", [
     "python3 -m pytest -q", "python -m pytest", "python3 -m unittest discover", "bash run.sh -n 5",
     "cd /workspace/projects/proj && python3 -m pytest -q",
-    "uvicorn app:app --port 8000 & sleep 2; curl -s localhost:8000",
 ])
 def test_a_real_run_of_the_project_is_a_check(tmp_path, cmd):
     w = _p6_watch(tmp_path)
     w.note("execute", {"command": cmd}, OK)
     assert w.verified, cmd
+
+
+def test_a_curl_of_a_server_the_command_backgrounded_is_no_check(tmp_path):
+    """§4XE r5 (operator): a request counts only on a port the caller's own LIVE server run holds — a server
+    started with `&` inside the command is no run on record, and starting a server is no check."""
+    w = _p6_watch(tmp_path)
+    w.note("execute", {"command": "uvicorn app:app --port 8000 & sleep 2; curl -s localhost:8000"}, OK)
+    assert not w.verified
 
 
 @pytest.mark.parametrize("cmd", ["bash -n run.sh", "python3 -m py_compile app.py", "python3 -m json.tool x.json"])

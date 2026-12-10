@@ -100,8 +100,21 @@ def _services(tmp_path) -> dict:
     return json.loads(p.read_text()) if p.exists() else {}
 
 
-async def _start(ctx, name="web", **kw):
-    return await R.tool_run(ctx, action="start", name=name, command=CMD, where="workspace", lifetime="server", **kw)
+async def _start(ctx, name="web", command=CMD, **kw):
+    return await R.tool_run(ctx, action="start", name=name, command=command, where="workspace", lifetime="server",
+                            **kw)
+
+
+#: §4XE r1 (operator): a promoted server follows a COPY of the folder it runs in — one running from the workspace
+#: root stays with the conversation. The promotion tests run their server from its own folder.
+APP_CMD = "cd /workspace/app && python3 -m http.server $PORT"
+
+
+def _app_dir(tmp_path):
+    d = tmp_path / "ws" / "app"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "main.py").write_text("# app\n")
+    return d
 
 
 # ---------------------------------------------------------------- B-A (CRIT): the supervisor's FAILED verdict
@@ -199,6 +212,8 @@ def _supervisor_mutations(tree: ast.AST) -> list:
 #: every supervisor start/restart/stop outside runs.py, and how its run rows stay right
 SUPERVISOR_CALLERS = {
     ("tools/projects.py", "_release_rehearsal", "restart"): "follows",          # runs.follow_service_change
+    # §4XE B-M2: a failed rehearsal stops again only what IT started anew (rows follow)
+    ("tools/projects.py", "_release_rehearsal", "stop"): "follows",
     ("tools/projects.py", "_stop_project_services", "stop"): "runs_first",     # teardown step 1 stops the run rows
     ("tools/sandbox_services.py", "tool_manage_services", "start"): "not_dispatched",
     ("tools/sandbox_services.py", "tool_manage_services", "stop"): "not_dispatched",
@@ -256,7 +271,8 @@ async def test_promote_moves_the_conversation_runs_to_the_project(tmp_path, scop
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path), conv="conv9", store=store)
     scope(c)
-    assert (await _start(c, name="api")).status is OutcomeStatus.OK
+    _app_dir(tmp_path)
+    assert (await _start(c, name="api", command=APP_CMD)).status is OutcomeStatus.OK
     res = json.loads(await tool_manage_projects(c, action="promote_from_context", title="API work"))
     pid = res["promoted"]
     assert "api" in res.get("runs", "") and "now belong to the project" in res["runs"]

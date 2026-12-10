@@ -280,6 +280,7 @@ _VERBS: Dict[str, Tuple[str, str]] = {
     "manage_projects.create_version": _v("started a new project version"),
     "manage_projects.constraint_retire": _v("retired a project constraint", "retired {n} project constraints"),
     "manage_projects.promote_from_context": _v("made a project from the conversation"),
+    "manage_projects.verify_release": _v("checked the project's release"),
     # ── manage_tasks ──
     "manage_tasks": _v("worked with the scheduled tasks"),
     "manage_tasks.create": _v("scheduled a task", "scheduled {n} tasks"),

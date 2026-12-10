@@ -489,6 +489,27 @@ def _mask_markers(text: str):
     return "".join(out), marks
 
 
+#: a lead-in that hands the sentence to what follows ("it said:", "refused —", "it returned")
+_LEAD_IN_RE = re.compile(r"(?:[:\u2014\u2013]|\s-|\b(?:said|says|reads|read|returned|returns|answered|printed|"
+                         r"replied|reported|showed|shows))\s*$", re.I)
+#: what may follow a marker that IS the content: the sentence ends, or the line does
+_CONTENT_END_RE = re.compile(r"^[ \t]*(?:$|\n|[.,;!?)]|\s[\u2014\u2013-]\s)")
+
+
+def _shown_quote(q: str) -> str:
+    """The quote as reply text: plain in quotes, or a code span when markdown in it would start emphasis or code."""
+    if not re.search(r"[*_`]", q):
+        return f'"{q}"'
+    fence = "``" if "`" in q else "`"
+    return f"{fence} {q} {fence}" if fence == "``" else f"`{q}`"
+
+
+def _quote_is_the_content(before: str, after: str) -> bool:
+    """A marker the sentence cannot do without: a lead-in right before it (no claim text of its own between) and
+    the sentence or line ending right after it. Removing it would leave "it refused —." with nothing said."""
+    return bool(_LEAD_IN_RE.search(before or "")) and bool(_CONTENT_END_RE.match(after or ""))
+
+
 def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
     """(reply with markers removed, stats). Code spans are left untouched.
     A failed quote — not in any source, or not carrying the figures of the
@@ -522,11 +543,19 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
                 stats["quotes"] += 1
                 q = marks[int(ph.group(1))].group(1)
                 found, figs_ok = marker_ok(q, claim_of.get(int(ph.group(1)), ""), sources)
-                ok = found and figs_ok
-                if found and not figs_ok:
+                inline = found and _quote_is_the_content(part[pos:ph.start()], part[ph.end():])
+                ok = found and (figs_ok or inline)     # the quote IS the claim: no clause figures to carry
+                if found and not figs_ok:                 # review: still booked when shown (the reader sees both)
                     stats["figure_mismatch"] += 1
                 if ok:
                     stats["found"] += 1
+                    if inline:
+                        # live check 12-10: "it refused — [src: "ERROR: …"]." — the quote WAS the answer;
+                        # removed, the reply read "it refused —." (only a FOUND quote is shown: it is tool output)
+                        stats["inlined"] = stats.get("inlined", 0) + 1
+                        buf.append(_shown_quote(q))
+                        pos = ph.end()
+                        continue
                     buf.append(_OK)
                 else:
                     stats["missing"].append(q[:120])

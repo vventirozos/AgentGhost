@@ -250,9 +250,11 @@ async def test_a_project_turn_books_no_check_on_a_run_that_ran_nothing(tmp_path,
         w.note("run", {"action": "logs", "name": "nope"}, r, touches=True)
         w.note("run", {"action": "collect", "name": "nope"}, r, touches=True)
     assert w.last_check == -1.0
-    w.note("run", {"action": "logs", "name": "web"}, ToolOutcome("[run web logs]\nok", status=OutcomeStatus.OK),
-           touches=True)
-    assert w.last_check > -1.0
+    # §4XE r4 (operator: exit codes only): a real log of a server that started during the turn is no check either
+    c = RS.current_scope().context
+    assert (await _start(c, name="web")).status is OutcomeStatus.OK
+    w.note("run", {"action": "logs", "name": "web"}, await R.tool_run(c, action="logs", name="web"), touches=True)
+    assert w.last_check == -1.0 and w.last is None
 
 
 async def test_the_digest_and_launched_jobs_skip_a_run_that_ran_nothing(tmp_path, scope):
@@ -299,7 +301,7 @@ RUN_SITES = {
     ("core/code_claims.py", "_script_words"): "shell words",
     ("core/code_claims.py", "_segment_credits"): "shell words",
     ("core/code_claims.py", "_command_credits"): "shell words",
-    ("core/code_claims.py", "code_evidence"): "guard:_run_tool_ok",
+    ("core/code_claims.py", "_RUN_TOOLS"): "guard:_run_tool_ok",     # §4XE: run + its old names, read in code_evidence
     ("core/coding_loop.py", "LEAF_ALLOWED_TOOLS"): "name: the tools a build may call",
     ("core/evidence_gate.py", "EVIDENCE_TOOLS"): "guard:_empty_reason",
     ("core/evidence_gate.py", "_empty_reason"): "guard",
@@ -309,8 +311,14 @@ RUN_SITES = {
     ("core/progress.py", "RUN_NOTHING_KEY"): "the guard's own step key (result_key)",
     ("core/project_turns.py", "_SUBCOMMAND_RUNS"): "shell words",
     ("core/project_turns.py", "_runs_program"): "shell words",
-    ("core/project_turns.py", "run_touches_project"): "args",
-    ("core/project_turns.py", "_TurnWatch.note"): "guard",
+    ("core/project_turns.py", "RUN_TOOLS"): "guard:_TurnWatch._run_check",   # §4XE: run + its old names
+    ("core/project_turns.py", "run_call"): "args: an alias read as `run`",
+    ("core/project_turns.py", "run_start_ok"): "guard",
+    ("core/project_turns.py", "_TurnWatch._run_check"): "guard",
+    ("core/project_turns.py", "_job_start"): "args: a started job has no result yet",
+    ("core/task_deliverable.py", "DELIVERABLE_TOUCHES"): "guard:_touch_run",  # §4XE M3: the one touch table
+    ("core/task_deliverable.py", "_touch_run"): "guard",
+    ("core/project_turns.py", "_TurnWatch.note"): "guard:_TurnWatch._run_check",
     ("core/request_effects.py", "call_may_change_workspace"): "args",
     ("core/request_effects.py", "change_label"): "args (label shown only with changed_world)",
     ("core/strikes.py", "_RUN_LIKE_TOOLS"): "head: only a collect head is program output",

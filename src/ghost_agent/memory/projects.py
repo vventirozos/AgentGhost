@@ -182,6 +182,18 @@ CREATE TABLE IF NOT EXISTS project_changes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_changes_project ON project_changes(project_id, ts);
+
+-- §4XE (operator): the files a conversation wrote (or read) OUTSIDE projects/ — workspace-relative paths, recorded
+-- by the file/execute hooks. A promotion COPIES what this conversation wrote into the project's folder (r1: copy,
+-- never move — originals untouched).
+-- owner = 'conversation:<key>'; kind = 'write' | 'read'.
+CREATE TABLE IF NOT EXISTS workspace_paths (
+    owner TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (owner, path, kind)
+);
 """
 
 
@@ -1901,6 +1913,36 @@ class ProjectStore:
             ).fetchone()
             return self._row_to_project(row) if row else None
 
+    # ------------------------------------------------ workspace paths per conversation (§4XE promotion)
+
+    #: rows kept per owner — a long conversation's ledger stays bounded; READ rows go first (oldest first), then
+    #: the oldest writes (§4XE r1 D5: a burst of reads evicted the write evidence a promotion copies from)
+    WORKSPACE_PATHS_PER_OWNER = 2000
+
+    def note_workspace_path(self, owner: str, path: str, kind: str = "write") -> bool:
+        """Record that ``owner`` wrote (or read) the workspace-relative ``path``. Idempotent (the time refreshes)."""
+        owner, path = str(owner or ""), str(path or "").strip().lstrip("/")
+        kind = "read" if str(kind) == "read" else "write"
+        if not owner or not path or ".." in Path(path).parts:
+            return False
+        with self._lock, self._connect() as conn:
+            conn.execute("INSERT INTO workspace_paths(owner, path, kind, ts) VALUES (?,?,?,?) "
+                         "ON CONFLICT(owner, path, kind) DO UPDATE SET ts = excluded.ts",
+                         (owner, path[:1000], kind, _now()))
+            conn.execute("DELETE FROM workspace_paths WHERE owner = ? AND rowid NOT IN (SELECT rowid FROM "
+                         "workspace_paths WHERE owner = ? ORDER BY (kind = 'write') DESC, ts DESC LIMIT ?)",
+                         (owner, owner, self.WORKSPACE_PATHS_PER_OWNER))
+            conn.commit()
+        return True
+
+    def workspace_paths(self, owner: str) -> Dict[str, set]:
+        """``{path: {"write", "read"}}`` recorded for ``owner``."""
+        out: Dict[str, set] = {}
+        with self._lock, self._connect() as conn:
+            for r in conn.execute("SELECT path, kind FROM workspace_paths WHERE owner = ?", (str(owner or ""),)):
+                out.setdefault(r["path"], set()).add(r["kind"])
+        return out
+
     # ------------------------------------------------ conversation focus (§4SX B0)
 
     #: a focus row unused this long is pruned (UNIFIED_DESIGN §10.3)
@@ -2645,6 +2687,10 @@ class ProjectStore:
             cur = conn.execute(
                 f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", values
             )
+            if new_status in ("DONE", "FAILED", "CANCELLED"):
+                # §4XE r3: a closed task's kept edit times (`task_edits`, the DONE check's bookkeeping) go — on
+                # EVERY close path (a task turn, the owner's console, the advancer)
+                conn.execute("DELETE FROM project_events WHERE task_id = ? AND type = 'task_edits'", (task_id,))
             row = conn.execute(
                 "SELECT project_id FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
@@ -3364,6 +3410,9 @@ class ProjectStore:
                 "DELETE FROM tasks WHERE id = ?",
                 [(tid,) for tid in to_delete],
             )
+            # §4XE r4: a deleted task's kept edit times (the DONE check's bookkeeping) go with it
+            conn.executemany("DELETE FROM project_events WHERE task_id = ? AND type = 'task_edits'",
+                             [(tid,) for tid in to_delete])
             conn.commit()
         self.log_event(project_id, task_id, "task_deleted",
                        {"cascaded": len(to_delete) - 1})
@@ -4516,6 +4565,16 @@ class ProjectStore:
         except Exception:  # noqa: BLE001
             d["payload"] = {}
         return d
+
+    def prune_task_events(self, project_id: str, task_id: str, event_type: str,
+                          keep_id: Optional[int] = None) -> int:
+        """§4XE r2 m5: delete ONE task's events of ``event_type`` but ``keep_id`` (None: all of them) — a
+        bookkeeping event that only its newest copy is read from. The number deleted."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM project_events WHERE project_id = ? AND task_id = ? AND type = ? AND id != ?",
+                (_canon_id(project_id), _canon_id(task_id), str(event_type), int(keep_id or -1)))
+            return int(cur.rowcount or 0)
 
     def list_events(self, project_id: str, limit: int = 50,
                     event_type: Optional[str] = None, since_id: Optional[int] = None,

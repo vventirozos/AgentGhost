@@ -26,7 +26,7 @@ from ghost_agent.core import request_scope as RS  # noqa: E402
 from ghost_agent.memory.run_registry import registry_for  # noqa: E402
 from ghost_agent.tools import runs as R  # noqa: E402
 from ghost_agent.tools.outcome import OutcomeStatus, ToolOutcome  # noqa: E402
-from test_4xd_runs_x1 import CMD, _ctx, _sandbox, _services, _start  # noqa: E402
+from test_4xd_runs_x1 import APP_CMD, CMD, _app_dir, _ctx, _sandbox, _services, _start  # noqa: E402
 from test_sandbox_services import happy_handler  # noqa: E402
 
 
@@ -172,7 +172,8 @@ async def test_a_promoted_server_moves_with_its_service_entry(tmp_path, scope):
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     before = next(iter(_services(tmp_path).values()))
     log_old = tmp_path / "ws" / ".services" / f"{next(iter(_services(tmp_path))).replace(':', '--')}.log"
     log_old.write_text("hello from the app\n")
@@ -205,20 +206,21 @@ async def test_a_server_whose_project_already_has_that_service_stays_and_says_so
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     svc, _ = R._supervisors(c)
-    real_move = type(svc).move_by_restart
+    real_move = type(svc).move_stop
     taken = []
 
     def move(self, old, pid, token, **kw):                 # the project holds `api` (started outside run)
         taken.append(pid)
-        return {"moved": False, "why": "its service entry could not be moved: the project already has a service "
-                                       "of that name"}
-    type(svc).move_by_restart = move
+        return {"ok": False, "why": "its service entry could not be moved: the project already has a service "
+                                    "of that name"}
+    type(svc).move_stop = move                              # (§4XE r2: a promotion stops by `move_stop`)
     try:
         res = json.loads(await P.tool_manage_projects(c, action="promote_from_context", title="API work"))
     finally:
-        type(svc).move_by_restart = real_move
+        type(svc).move_stop = real_move
     assert taken and "Not moved (still the conversation's): api" in res.get("runs", ""), res
     assert "could not be moved" in res["runs"]
     assert registry_for(c).live_by_name("conversation:conv9", "api") is not None

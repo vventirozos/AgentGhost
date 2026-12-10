@@ -131,7 +131,8 @@ class RunRegistry:
             logger.warning("run registry: retarget not recorded", exc_info=True)
             return False
 
-    def set_owner(self, run_id: str, owner: str, backend_ref: Optional[str] = None) -> bool:
+    def set_owner(self, run_id: str, owner: str, backend_ref: Optional[str] = None,
+                  command: Optional[str] = None) -> bool:
         """§4XD A-M2: a LIVE row moves to another owner (a conversation promoted to a project). An ended row keeps
         its owner (history). ``backend_ref``: its backend key moved with it (r2 M3: the service entry re-keyed to
         the project). True when a row was moved."""
@@ -143,6 +144,10 @@ class RunRegistry:
                 else:
                     cur = c.execute("UPDATE runs SET owner=?, backend_ref=? WHERE run_id=? AND ended_at IS NULL",
                                     (owner or "", backend_ref, run_id))
+                if cur.rowcount > 0 and command:
+                    # §4XE live check: a server that follows a promotion's copy — its row's command (what `run
+                    # status` shows and `run restart` rebuilds from) names the copy, not the original folder
+                    c.execute("UPDATE runs SET command=? WHERE run_id=?", (command, run_id))
                 return cur.rowcount > 0
         except Exception:  # noqa: BLE001
             logger.warning("run registry: owner not moved", exc_info=True)

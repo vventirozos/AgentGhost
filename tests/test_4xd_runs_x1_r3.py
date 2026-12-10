@@ -26,7 +26,7 @@ from ghost_agent.core import request_scope as RS  # noqa: E402
 from ghost_agent.memory.run_registry import registry_for  # noqa: E402
 from ghost_agent.tools import runs as R  # noqa: E402
 from ghost_agent.tools.outcome import OutcomeStatus  # noqa: E402
-from test_4xd_runs_x1 import CMD, _ctx, _sandbox, _services, _start  # noqa: E402
+from test_4xd_runs_x1 import APP_CMD, CMD, _app_dir, _ctx, _sandbox, _services, _start  # noqa: E402
 from test_sandbox_services import happy_handler  # noqa: E402
 
 @pytest.fixture
@@ -77,7 +77,8 @@ async def _promoted(tmp_path, scope, *, data="kept"):
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     ckey = next(iter(_services(tmp_path)))
     stem = ckey.replace(":", "--")
     if data:
@@ -149,7 +150,8 @@ async def test_a_server_whose_state_is_unknown_is_not_touched_and_stays(tmp_path
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     before = dict(_services(tmp_path))
     flag["unknown"] = True
     res = json.loads(await P.tool_manage_projects(c, action="promote_from_context", title="W"))
@@ -164,7 +166,8 @@ async def test_a_server_whose_saved_data_would_collide_stays_running(tmp_path, s
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     ckey = next(iter(_services(tmp_path)))
     (_sd(tmp_path) / "state" / ckey.replace(":", "--") / "a").write_text("1")
     svc, _ = R._supervisors(c)
@@ -186,22 +189,21 @@ async def test_a_failed_restart_under_the_project_is_said_and_recorded(tmp_path,
 
     def start(self, name, command, **kw):
         calls.append(kw.get("project_id"))
-        if len(calls) > 1:
+        if "/workspace/projects/" in command and "/projects/c-" not in command:      # the start from the copy
             return "Error: the sandbox refused the launch."
         return real(self, name, command, **kw)
     monkeypatch.setattr(ServiceSupervisor, "start", start)
-    c, res, pid, stem, _ = await _promoted(tmp_path, scope)
-    assert "restart under the project failed: service_failed" in res["runs"], res
-    assert "`run restart name=api` in the project" in res["runs"]
-    row = registry_for(c).latest_by_name(f"project:{pid}", "api")
-    assert row["state"] == "failed" and row["backend_ref"] == f"{pid}:api"
-    assert f"{pid}:api" in _services(tmp_path)                                   # its registration, restartable
-    monkeypatch.setattr(ServiceSupervisor, "start", real)
-    c.current_project_id = pid
-    scope(c)
-    r = await R.tool_run(c, action="restart", name="api")
-    assert r.status is OutcomeStatus.OK, str(r)
-    assert (_sd(tmp_path) / "state" / f"{pid}--api" / "save.db").exists()
+    c, res, pid, stem, before = await _promoted(tmp_path, scope)
+    # §4XE r1 (operator): a start from the project's copy that fails restarts the ORIGINAL under the conversation
+    assert "rolled back: the start from the project's copy failed" in res["runs"], res
+    assert "the original runs again under the conversation (same port)" in res["runs"]
+    ckey = next(k for k in _services(tmp_path) if not k.startswith(pid))
+    ent = _services(tmp_path)[ckey]
+    assert f"{pid}:api" not in _services(tmp_path) and ent["port"] == before["port"]
+    assert ent["token"] != before["token"] and calls[-1] == ckey.partition(":")[0]
+    row = registry_for(c).live_by_name("conversation:conv9", "api")
+    assert row is not None and row["backend_token"] == ent["token"]
+    assert (_sd(tmp_path) / "state" / stem / "save.db").read_text() == "kept"    # its data came back with it
 
 
 def test_rekey_moves_only_a_dead_row(tmp_path):
@@ -307,9 +309,9 @@ async def test_the_promotion_moves_runs_off_the_event_loop(tmp_path, scope, monk
     seen = []
     real = R.reown_conversation_runs
 
-    def spy(context, pid):
+    def spy(context, pid, *rest):
         seen.append(threading.current_thread() is threading.main_thread())
-        return real(context, pid)
+        return real(context, pid, *rest)
     monkeypatch.setattr(R, "reown_conversation_runs", spy)
     await P.tool_manage_projects(c, action="promote_from_context", title="API work")
     assert seen == [False]
@@ -334,11 +336,12 @@ async def test_an_ended_row_of_a_moved_name_refuses_a_restart(tmp_path, scope):
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path), conv="conv9", store=store)
     scope(c)
-    await _start(c)
+    _app_dir(tmp_path)
+    await _start(c, command=APP_CMD)
     reg = registry_for(c)
     old = reg.live_by_name("conversation:conv9", "web")["run_id"]
     await R.tool_run(c, action="stop", name="web")
-    await _start(c)
+    await _start(c, command=APP_CMD)
     live = reg.live_by_name("conversation:conv9", "web")["run_id"]
     res = json.loads(await P.tool_manage_projects(c, action="promote_from_context", title="W"))
     pid = res["promoted"]
@@ -420,7 +423,8 @@ async def test_a_promoted_server_keeps_its_own_port(tmp_path, scope):
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path), conv="conv9", store=store)
     scope(c)
-    assert (await _start(c, name="api", port=8105)).status is OutcomeStatus.OK
+    _app_dir(tmp_path)
+    assert (await _start(c, name="api", port=8105, command=APP_CMD)).status is OutcomeStatus.OK
     res = json.loads(await P.tool_manage_projects(c, action="promote_from_context", title="W"))
     assert _services(tmp_path)[f"{res['promoted']}:api"]["port"] == 8105
 
@@ -432,7 +436,8 @@ async def test_a_promoted_server_that_is_not_running_is_moved_without_a_start(tm
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path, h), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     tok = next(iter(_services(tmp_path).values()))["token"]
     h.alive = False                                                       # died; its run row not probed since
     res = json.loads(await P.tool_manage_projects(c, action="promote_from_context", title="W"))
@@ -459,7 +464,8 @@ async def test_a_server_slow_after_the_move_is_moved_and_marked(tmp_path, scope)
     store = ProjectStore(tmp_path / "pmem", sandbox_root=tmp_path / "ws")
     c = _ctx(tmp_path, sandbox=_sandbox(tmp_path, h), conv="conv9", store=store)
     scope(c)
-    await _start(c, name="api")
+    _app_dir(tmp_path)
+    await _start(c, name="api", command=APP_CMD)
     h.listens = False
     res = json.loads(await P.tool_manage_projects(c, action="promote_from_context", title="W"))
     assert "moved (restarted" in res["runs"] and "not listening yet" in res["runs"], res

@@ -1535,9 +1535,11 @@ def get_available_tools(context):
     for _name in PROJECT_FOLDER_WRITERS:
         if _name in tools:
             tools[_name] = with_project_write_watch(tools[_name], context, lambda: _proj_ws()[0])
-    # §4UY P7 (review): what this request's own calls wrote, read or ran — a task's evidence for an existing file
+    # §4UY P7 (review): what this request's own calls wrote, read or ran — a task's evidence for an existing file;
+    # §4XE M3: every tool of the one table (`task_deliverable.DELIVERABLE_TOUCHES`: + browser, run and its aliases)
     from .projects import with_task_evidence
-    for _name in ("file_system", "execute"):
+    from ..core.task_deliverable import EVIDENCE_TOOLS
+    for _name in EVIDENCE_TOOLS:
         if _name in tools:
             tools[_name] = with_task_evidence(_name, tools[_name], context, lambda: _proj_ws()[0])
         

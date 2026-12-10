@@ -21,6 +21,25 @@ from ghost_agent.core import code_claims as C
 from ghost_agent.tools.outcome import OutcomeStatus, ToolOutcome
 
 
+@pytest.fixture
+def own_server(tmp_path):
+    """§4XE r5: a request scope whose caller has a LIVE server on :8000 (the run registry) — a curl of that port is
+    a request to its own server."""
+    from types import SimpleNamespace
+    from ghost_agent.core import request_scope as RS
+    from ghost_agent.memory.run_registry import registry_for
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    c = SimpleNamespace(args=SimpleNamespace(labs_host="", labs_key_file=""), memory_dir=mem,
+                        sandbox_dir=tmp_path / "sbx", sandbox_manager=None, tor_proxy=None,
+                        current_project_id="p1", conversation_key="", project_store=None, scratchpad=None)
+    registry_for(c).add(name="web", place="workspace", lifetime="server", command="python3 app.py", port=8000,
+                        owner="project:p1", origin="autopilot", backend="services", backend_ref="web")
+    tok = RS.install(RS.RequestScope(project_id="p1", origin="unattended", context=c))
+    yield c
+    RS.reset(tok)
+
+
 def _w(path, content=None):
     args = {"operation": "write", "path": path}
     if content is not None:
@@ -52,9 +71,10 @@ def _b(url, ok=True, extra=""):
 # ── C2: real runs are credited ────────────────────────────────────────
 
 @pytest.mark.parametrize("rows", [
-    # the `run` tool: a started server ran its file
+    # the `run` tool: a started server ran its file once a request reached it (§4XE r4: the start alone does not)
     [_w("app.py"), _run("start", "web", "python3 app.py",
-                        text="[run web started — server in the workspace, port 8000, r1]")],
+                        text="[run web started — server in the workspace, port 8000, r1]"),
+     _x("curl -sf http://localhost:8000/")],
     # a job, collected green
     [_w("app.py"), _run("start", "j", "python3 app.py", lifetime="job"),
      _run("collect", "j", text="[run j exited exit=0]\nEXIT CODE: 0\nok", lifetime="job")],
@@ -68,7 +88,7 @@ def _b(url, ok=True, extra=""):
     [_w("run.sh", "#!/bin/sh\npython3 app.py\n"), _w("app.py"), _x("bash run.sh")],
     [_x("cat > run.sh <<'EOF'\nnode app.js\nEOF"), _w("app.js"), _x("./run.sh")],
 ])
-def test_c2_real_runs_are_credited(rows):
+def test_c2_real_runs_are_credited(rows, own_server):
     assert C.unbacked_code_writes(rows) == ([], [])
 
 
@@ -166,13 +186,14 @@ def test_c4_guard_honest_and_conditional_text_is_not_a_claim(text):
     assert not C.claims_code_works(text)
 
 
-def test_c4_and_c2_together_probe_shape():
+def test_c4_and_c2_together_probe_shape(own_server):
     """probe-75a957e4: the last run was a 600 s kill, the reply said "verified working" — the note names it."""
     rows = [_w("server.py"), _x("timeout 600 python3 server.py", code=124)]
     note, failed = C.unbacked_claim_note("Done — verified working.", rows)
     assert failed and "server.py" in note
     rows_ok = [_w("server.py"), _run("start", "srv", "python3 server.py",
-                                     text="[run srv started — server in the workspace, port 8000, r1]")]
+                                     text="[run srv started — server in the workspace, port 8000, r1]"),
+               _x("curl -s http://127.0.0.1:8000/health")]
     assert C.unbacked_claim_note("All 12 tests pass.", rows_ok) == ("", False)
 
 

@@ -777,7 +777,10 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
         )
 
     try:
-        events = store.list_events(project_id, limit=max_events)
+        # §4XE r2 m5: a task's kept edit times are the DONE check's bookkeeping, not an event to show — filtered
+        # BEFORE the limit (r3: fetched with room for them, then cut), so they never take a shown event's place
+        events = [e for e in store.list_events(project_id, limit=max_events + 50)
+                  if e.get("type") != "task_edits"][:max_events]
     except Exception:
         events = []
     if events:

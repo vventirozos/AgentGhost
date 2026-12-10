@@ -2180,6 +2180,7 @@ class AdvanceManyResult:
     held: list = field(default_factory=list)    # §4SR r3: ids held for the owner's own run
     not_run: list = field(default_factory=list)  # gated + held before running
     experiments: list = field(default_factory=list)  # §4SU Phase 5: model experiments gone past
+    detail: str = ""          # §4XE minor: a budget_or_inactive stop's own words (WHICH cap, or why not ACTIVE)
 
     @property
     def count(self) -> int:
@@ -2321,9 +2322,22 @@ def idle_candidates(store) -> list:
     opt in. Every ACTIVE project used to be, and that is how a released
     app's unasked fork got built."""
     # §4UM: a "ready" project (every planned task done — it stays open for changes) has nothing to run
-    return [p for p in (store.list_projects("ACTIVE") or [])
-            if (p.get("metadata") or {}).get("autopilot")
-            and _project_state(store, p) != "ready"]
+    # §4XE B-M1: nor has one RESTING today (a daily cap, the no-progress streak, the runtime cap, an owner cap) —
+    # it was the least-recently-stamped pick every tick, never stamped by its rest, and starved every other project
+    out = []
+    for p in (store.list_projects("ACTIVE") or []):
+        m = p.get("metadata") or {}
+        if not m.get("autopilot"):
+            continue
+        rest = rest_reason(m)
+        if rest is not None:
+            # §4XE r2 m6: the day's "resting" line, once per project per day per kind (the gate that wrote it is
+            # never reached now that the pick skips the project)
+            _rest_today(store, p.get("id"), *rest)
+            continue
+        if _project_state(store, p) != "ready":
+            out.append(p)
+    return out
 
 
 def _project_state(store, proj) -> str:
@@ -2374,6 +2388,32 @@ def daily_cap(meta) -> int:
         return DAILY_UNATTENDED_TASKS if v is None else max(0, int(v))
     except (TypeError, ValueError):
         return DAILY_UNATTENDED_TASKS
+
+
+def rest_reason(meta) -> Optional[tuple]:
+    """§4XE B-M1: ``(kind, detail)`` when an autopilot project rests NOW — read from its metadata alone (no store,
+    no clock but the day): the no-progress streak, the daily task allowance, an owner cap, the unattended runtime
+    cap. A count recorded on another day is not today's (`_roll_day` resets it at the next step). None = may run.
+    The ONE reading both the unattended gate and the idle pick use."""
+    m = dict(meta or {})
+    today = m.get("unattended_day") == _today()
+    if today and int(m.get("no_progress_streak") or 0) >= NO_PROGRESS_PAUSE_AT:
+        return "no_progress", f"{NO_PROGRESS_PAUSE_AT} steps in a row moved nothing forward"
+    _cap = daily_cap(m)
+    if today and int(m.get("unattended_steps_today") or 0) >= _cap:
+        return "daily_cap", f"the daily cap of {_cap} unattended tasks is reached (action=budget unattended_per_day)"
+    try:
+        from .project_safety import check_budget as _check_budget
+        # the lifetime step counter is no cap any more (§4UL); the owner's own runtime / tool-call caps are
+        _sec = _check_budget({k: v for k, v in m.items() if k not in ("steps_cap", "steps_used")})
+        if not _sec.allowed:
+            return "owner_cap", _sec.reason
+    except Exception:  # noqa: BLE001
+        logger.debug("owner cap not read", exc_info=True)
+    if today and float(m.get("unattended_runtime_seconds") or 0) >= _unattended_cap_s(m):
+        return "runtime", (f"the daily runtime cap of {_unattended_cap_s(m) / 3600:.1f} h of unattended work today "
+                           f"is reached")
+    return None
 
 
 def _rest_today(store, project_id, kind: str, detail: str) -> "AdvanceResult":
@@ -2510,6 +2550,12 @@ async def advance_unattended(context, project_id: str, **kwargs):
         return await _advance_unattended_body(context, project_id, **kwargs)
     finally:
         _eoc.reset(_tok)
+        # §4XE B-M1: EVERY unattended run on a project rotates it to the back of the idle round-robin — a rest (the
+        # daily cap, the no-progress streak, the runtime or an owner cap), "another step is running", autopilot
+        # off: each returned unstamped, so the project stayed the least-recently-advanced pick and starved the rest
+        _store = getattr(context, "project_store", None)
+        if _store is not None:
+            _stamp_autoadvanced(_store, project_id)
 
 
 async def _with_leaf_deadline(coro, deadline: float):
@@ -2547,6 +2593,9 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
     _claim = {"lost": False, "busy": False}
 
     def _enter(m):
+        if _owner_batch_live(m):
+            _claim["busy"] = "owner"            # §4XE minor: the owner's batch is building this project now
+            return m
         prev = m.get("step_in_flight")
         if isinstance(prev, dict) and prev.get("boot") == _BOOT_ID:
             # §4PG (R1-6): a same-boot marker older than the step cap plus
@@ -2562,7 +2611,8 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
         return m
     meta = _bump_meta(store, project_id, lambda m: _roll_day(_enter(m)))
     if _claim["busy"]:
-        return AdvanceResult(True, None, "blocked", "another unattended step on this project is running")
+        return AdvanceResult(True, None, "blocked", "another unattended step on this project is running"
+                             + (" (the owner's own batch)" if _claim["busy"] == "owner" else ""))
     try:
         if _claim["lost"]:
             _increment_budget(store, project_id)
@@ -2573,20 +2623,10 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
                 pass
         # §4UL (decision 3B): every unattended limit is a REST until tomorrow — autopilot stays on, nobody
         # is asked to look or raise anything. The owner's own runs are never limited here.
-        if int(meta.get("no_progress_streak") or 0) >= NO_PROGRESS_PAUSE_AT:
-            return _rest_today(store, project_id, "no_progress",
-                               f"{NO_PROGRESS_PAUSE_AT} steps in a row moved nothing forward")
-        _cap = daily_cap(meta)
-        if int(meta.get("unattended_steps_today") or 0) >= _cap:
-            return _rest_today(store, project_id, "daily_cap", f"{_cap} unattended tasks today")
-        from .project_safety import check_budget as _check_budget
-        # the lifetime step counter is no cap any more (§4UL); the owner's own runtime / tool-call caps are
-        _sec = _check_budget({k: v for k, v in meta.items() if k not in ("steps_cap", "steps_used")})
-        if not _sec.allowed:
-            return _rest_today(store, project_id, "owner_cap", _sec.reason)
-        if float(meta.get("unattended_runtime_seconds") or 0) >= _unattended_cap_s(meta):
-            return _rest_today(store, project_id, "runtime",
-                               f"{_unattended_cap_s(meta) / 3600:.1f} h of unattended work today")
+        # (`meta` is rolled to today above, so a count from another day reads 0 here)
+        _rest = rest_reason(meta)
+        if _rest is not None:
+            return _rest_today(store, project_id, *_rest)
         t0 = time.time()
         timeout = UNATTENDED_STEP_TIMEOUT_S if step_timeout_s is None else float(step_timeout_s)
         claimed: list = []
@@ -2605,8 +2645,17 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
             # leaves a tracked claim to this caller: reopened and charged
             try:                                   # r6 m3: nothing here replaces the cancel
                 _after_abort(store, project_id, claimed, t0, "stopped", "step was stopped")
-                _bump_meta(store, project_id, lambda m: {**m, "unattended_runtime_seconds": float(   # r5 m3
-                    m.get("unattended_runtime_seconds") or 0) + (time.time() - t0)})
+
+                def _book_stopped(m):
+                    m = _roll_day(m)
+                    m["unattended_runtime_seconds"] = float(m.get("unattended_runtime_seconds") or 0) + (
+                        time.time() - t0)                                                   # r5 m3
+                    if claimed:
+                        # §4XE minor: a stopped step that worked on a task spends the daily allowance like a
+                        # timed-out one (a batch cancelled at its limit every step used to run without a count)
+                        m["unattended_steps_today"] = int(m.get("unattended_steps_today") or 0) + 1
+                    return m
+                _bump_meta(store, project_id, _book_stopped)
             except Exception:  # noqa: BLE001
                 logger.warning("stopped unattended step not booked", exc_info=True)
             raise
@@ -2810,6 +2859,74 @@ def unattended_step_live(store, project_id) -> str:
     return ""
 
 
+#: §4XE minor: metadata key of the owner's batch running on a project (``{"boot", "ts", "id"}``, ts refreshed per step
+#: and by a heartbeat while a step runs)
+OWNER_BATCH_KEY = "owner_batch_in_flight"
+
+
+def _owner_batch_live(m) -> bool:
+    """A fresh same-boot owner-batch marker: its last step started within a step's cap (+ grace). A marker of
+    another boot is a batch that died with its process."""
+    cur = (m or {}).get(OWNER_BATCH_KEY)
+    return (isinstance(cur, dict) and cur.get("boot") == _BOOT_ID
+            and time.time() - float(cur.get("ts") or 0) <= UNATTENDED_STEP_TIMEOUT_S + 600)
+
+
+def _owner_batch_enter(store, project_id) -> Optional[dict]:
+    """§4XE minor: the owner's batch marks itself in flight (an unattended step does not start beside it, a second
+    owner batch on the project is refused). Returns the marker, or None when another live owner batch holds it."""
+    mine = {"boot": _BOOT_ID, "ts": time.time(), "id": os.urandom(4).hex()}
+    got = {"ok": False}
+
+    def _enter(m):
+        if _owner_batch_live(m):
+            return m
+        m[OWNER_BATCH_KEY] = mine
+        got["ok"] = True
+        return m
+    try:
+        _bump_meta(store, project_id, _enter)
+    except Exception:  # noqa: BLE001 — a store that keeps no metadata: the batch runs unmarked (as before)
+        logger.debug("owner batch marker not set", exc_info=True)
+        return mine
+    return mine if got["ok"] else None
+
+
+def _owner_batch_touch(store, project_id, mine) -> None:
+    def _t(m):
+        cur = m.get(OWNER_BATCH_KEY)
+        if isinstance(cur, dict) and cur.get("id") == mine["id"]:
+            m[OWNER_BATCH_KEY] = dict(cur, ts=time.time())
+        return m
+    try:
+        _bump_meta(store, project_id, _t)
+    except Exception:  # noqa: BLE001
+        logger.debug("owner batch marker not refreshed", exc_info=True)
+
+
+#: §4XE r1: how often a running owner batch refreshes its marker (well inside the freshness window)
+OWNER_BATCH_HEARTBEAT_S = 120.0
+
+
+async def _owner_batch_heartbeat(store, project_id, mine) -> None:
+    """Refresh the owner batch's marker every `OWNER_BATCH_HEARTBEAT_S` until cancelled (the batch's end)."""
+    while True:
+        await asyncio.sleep(OWNER_BATCH_HEARTBEAT_S)
+        await asyncio.to_thread(_owner_batch_touch, store, project_id, mine)
+
+
+def _owner_batch_leave(store, project_id, mine) -> None:
+    def _l(m):
+        cur = m.get(OWNER_BATCH_KEY)
+        if isinstance(cur, dict) and cur.get("id") == mine["id"]:
+            m[OWNER_BATCH_KEY] = None
+        return m
+    try:
+        _bump_meta(store, project_id, _l)
+    except Exception:  # noqa: BLE001
+        logger.warning("owner batch marker not cleared on %s", project_id, exc_info=True)
+
+
 def _after_abort(store, project_id, claimed, t0, kind, why) -> AdvanceResult:
     """A step that timed out or raised: ITS leaf (only — r2 M2) goes back to
     READY, and the step is charged — unless it had in fact finished in the
@@ -2917,6 +3034,37 @@ async def advance_many(
     advanced: list = []
     if store is None:
         return AdvanceManyResult(advanced, "no_store", max_tasks)
+    if not owner_requested:
+        return await _advance_many_body(context, project_id, store, max_tasks=max_tasks, owner_requested=False,
+                                        tool_runner=tool_runner, llm_classifier=llm_classifier,
+                                        code_generator=code_generator, coding_executor=coding_executor,
+                                        stop_on_fail=stop_on_fail, max_consecutive_fails=max_consecutive_fails,
+                                        hard_cap=hard_cap)
+    # §4XE minor: the owner's batch is in flight for its whole run — a scheduled batch's step does not start beside
+    # it (it only checked `step_in_flight`, which the owner's steps never set), and a second owner batch on the
+    # same project is refused
+    mine = _owner_batch_enter(store, project_id)
+    if mine is None:
+        return AdvanceManyResult(advanced, "batch_running", max_tasks)
+    # §4XE r1: a heartbeat keeps the marker fresh DURING a step too (a step longer than the freshness window let a
+    # scheduled step start beside it)
+    beat = asyncio.ensure_future(_owner_batch_heartbeat(store, project_id, mine))
+    try:
+        return await _advance_many_body(context, project_id, store, max_tasks=max_tasks, owner_requested=True,
+                                        tool_runner=tool_runner, llm_classifier=llm_classifier,
+                                        code_generator=code_generator, coding_executor=coding_executor,
+                                        stop_on_fail=stop_on_fail, max_consecutive_fails=max_consecutive_fails,
+                                        hard_cap=hard_cap, owner_mark=mine)
+    finally:
+        beat.cancel()
+        _owner_batch_leave(store, project_id, mine)
+
+
+async def _advance_many_body(context, project_id, store, *, max_tasks, owner_requested, tool_runner,
+                             llm_classifier, code_generator, coding_executor, stop_on_fail,
+                             max_consecutive_fails, hard_cap, owner_mark=None) -> AdvanceManyResult:
+    advanced: list = []
+    _cap_detail = {"text": ""}
 
     def _final_reason(default: str) -> str:
         """When the loop ends naturally, report completion-with-failures
@@ -2986,6 +3134,8 @@ async def advance_many(
             stop_reason = "deadline"
             break
         _step_t0 = time.time()
+        if owner_mark is not None:
+            _owner_batch_touch(store, project_id, owner_mark)
         _kw = dict(tool_runner=tool_runner, llm_classifier=llm_classifier,
                    code_generator=code_generator, coding_executor=coding_executor)
         if owner_requested:
@@ -3131,6 +3281,7 @@ async def advance_many(
                     "project_failed" if _ledger_failed() else "needs_user")
             else:
                 stop_reason = "budget_or_inactive"
+                _cap_detail["text"] = str(res.summary or "")[:300]    # §4XE minor: WHICH cap (or why not ACTIVE)
             break
         # The tick targeted a task — record it with its persisted status.
         status = None
@@ -3185,7 +3336,8 @@ async def advance_many(
         # keeps its stop; the experiments are listed beside it
         stop_reason = "model_experiment"
     return AdvanceManyResult(advanced, stop_reason, max_tasks,
-                             list(_gated), list(_held), sorted(_not_run), list(_experiments))
+                             list(_gated), list(_held), sorted(_not_run), list(_experiments),
+                             detail=(_cap_detail["text"] if stop_reason == "budget_or_inactive" else ""))
 
 
 def _looks_like_failure(output: str) -> bool:

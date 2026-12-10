@@ -508,6 +508,32 @@ def unlink_under(root, path) -> bool:
         return True
 
 
+def readlink_under(root, path) -> str:
+    """§4XE r4: the TEXT of the link at ``path`` (read through a pinned parent; the link is never followed).
+    OSError (EINVAL) when it is not a link."""
+    with pinned_parent(root, path) as (dfd, name):
+        return os.readlink(name, dir_fd=dfd)
+
+
+def symlink_under(root, path, target: str) -> None:
+    """§4XE r4: create the link ``path`` → ``target`` (the text as given; nothing is opened or followed) through a
+    pinned parent; its parent folders are created (never through a link). An existing entry is refused
+    (FileExistsError)."""
+    with pinned_parent(root, path, create_dirs=True) as (dfd, name):
+        os.symlink(str(target), name, dir_fd=dfd)
+
+
+def rmdir_under(root, path) -> bool:
+    """§4XE r5: remove the EMPTY folder ``path`` through a pinned parent (a link is never followed; a folder with
+    anything in it stays). False when it is missing or not empty."""
+    with pinned_parent(root, path) as (dfd, name):
+        try:
+            os.rmdir(name, dir_fd=dfd)
+        except (FileNotFoundError, OSError):
+            return False
+        return True
+
+
 def rename_under(root, src, dst, *, overwrite: bool = False) -> None:
     """Rename ``src`` to ``dst`` (both under ``root``) with both parents
     pinned; ``dst``'s parent folders are created (never through a link). An

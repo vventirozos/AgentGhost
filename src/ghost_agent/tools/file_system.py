@@ -8586,6 +8586,21 @@ def download_target_name(target_path, url) -> str:
     return path_name if path_name else "download.bin"
 
 
+def _hook_full_path(sandbox_dir, path) -> Path:
+    """The host path a tool's ``path`` names. live check 12-10: the model often names files by their SANDBOX path
+    (``/workspace/…``, the same folder as ``sandbox_dir``) — read as a host path it lay outside the workspace and
+    the hooks recorded nothing (a promotion then copied none of the files the conversation wrote)."""
+    p = Path(str(path))
+    if p.is_absolute() and p.parts[:2] == ("/", "workspace"):
+        # review: the SAME resolution the write used (a pinned project's scoped folder, a repeated
+        # projects/<id>/ stripped) — never a rebuilt one that names a different file
+        try:
+            return Path(_get_safe_path(Path(sandbox_dir), str(path))).resolve()
+        except Exception:  # noqa: BLE001
+            pass
+    return (p if p.is_absolute() else Path(sandbox_dir) / p).resolve()
+
+
 def _hook_context(sandbox_dir, path):
     """(request context, workspace-relative path) when ``path`` lies inside ``projects/<id>/``, else (None, "")."""
     if not path:
@@ -8596,12 +8611,36 @@ def _hook_context(sandbox_dir, path):
     root = getattr(ctx, "sandbox_dir", None) if ctx is not None else None
     if not root or sandbox_dir is None:
         return None, ""
-    p = Path(str(path))
-    full = (p if p.is_absolute() else Path(sandbox_dir) / p).resolve()
+    full = _hook_full_path(sandbox_dir, path)
     rel = full.relative_to(Path(root).resolve())
     if len(rel.parts) >= 3 and rel.parts[0] == "projects":
         return ctx, rel.as_posix()
     return None, ""
+
+
+def note_workspace_path_hook(sandbox_dir, path, kind: str = "write") -> None:
+    """§4XE: a successful write (or read) of a file OUTSIDE ``projects/`` — recorded for the request's conversation
+    (`tools.projects.note_workspace_path`), so a promotion can move what the conversation wrote. Guarded."""
+    try:
+        if not path:
+            return
+        from ..core.request_scope import current_scope
+        sc = current_scope()
+        ctx = getattr(sc, "context", None) if sc is not None else None
+        root = getattr(ctx, "sandbox_dir", None) if ctx is not None else None
+        if not root or sandbox_dir is None:
+            return
+        full = _hook_full_path(sandbox_dir, path)
+        rel = full.relative_to(Path(root).resolve())
+        if not rel.parts or rel.parts[0] == "projects":
+            return
+        from . import projects as _pj
+        fn = getattr(_pj, "note_workspace_path", None)
+        if fn is not None:
+            fn(ctx, rel.as_posix(), kind)
+    except Exception:  # noqa: BLE001 — bookkeeping never breaks a write
+        import logging as _logging
+        _logging.getLogger("GhostAgent").debug("workspace path not recorded", exc_info=True)
 
 
 def prepare_project_write_hook(sandbox_dir, *paths) -> None:
@@ -8632,6 +8671,7 @@ def note_project_write_hook(sandbox_dir, path, reopen: bool = True) -> str:
     try:
         ctx, rel = _hook_context(sandbox_dir, path)
         if ctx is None:
+            note_workspace_path_hook(sandbox_dir, path)          # §4XE: a file outside projects/ — the conversation's
             return ""
         from . import projects as _pj
         fn = getattr(_pj, "note_project_write", None)
@@ -8654,6 +8694,8 @@ def note_project_writes_hook(sandbox_dir, paths) -> str:
             if c is not None:
                 ctx = c
                 rels.append(rel)
+            else:
+                note_workspace_path_hook(sandbox_dir, p)             # §4XE: outside projects/ — the conversation's
         if ctx is None or not rels:
             return ""
         from . import projects as _pj
@@ -8731,6 +8773,11 @@ async def tool_file_system(operation: str = None, sandbox_dir: Path = None, path
         import logging as _logging
         _logging.getLogger("GhostAgent").debug("project write hook skipped", exc_info=True)
     _note_agent_wrote(_op0, sandbox_dir, path, res, kwargs)                  # §4UY review (N6 ledger)
+    if _op0 == "read" and path:
+        _st = getattr(getattr(res, "status", None), "value", None)
+        if (_st in ("ok", "partial")) if _st is not None else \
+                not str(res or "").lstrip().lower().startswith(("error", "system instruction")):
+            note_workspace_path_hook(sandbox_dir, path, "read")              # §4XE: a promotion lists it, never moves it
     return res
 
 

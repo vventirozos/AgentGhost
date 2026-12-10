@@ -8001,8 +8001,8 @@ def _run_call_depends(name, a, act, prev_name, pa, pact) -> bool:
     # prev_name == "run"
     if _rd(pa):
         return False
-    if name == "execute":
-        return True
+    if name in ("execute", "browser"):
+        return True                      # §4XE r6: a browser call after `run start` loads the page it serves
     if name == "lab":
         m = _RUN_LAB_RE.match(str(pa.get("where") or ""))
         lid = str(a.get("lab_id") or "").strip()
@@ -8056,7 +8056,8 @@ def _wire_batch_waits(exec_coros, tool_call_metadata):
     seq = [(k, *_batch_as_run(tool_call_metadata[i][0],
                               tool_call_metadata[i][9] if len(tool_call_metadata[i]) > 9 else {}))
            for k, (i, _) in enumerate(out)
-           if tool_call_metadata[i][0] in ("execute", "lab", "run", "manage_services", "jobs", "checklist")]
+           if tool_call_metadata[i][0] in ("execute", "lab", "run", "manage_services", "jobs", "checklist",
+                                           "browser")]
     dep_of = {k: [pk for (pk, pn, pa) in seq[:j] if _batch_call_depends(nm, ar, pn, pa)]
               for j, (k, nm, ar) in enumerate(seq)}
     waited = {pk for v in dep_of.values() for pk in v}

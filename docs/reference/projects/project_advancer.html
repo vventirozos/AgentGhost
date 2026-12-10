@@ -377,6 +377,15 @@
   <li><code>LAB_GAVE_UP_PREFIX</code>: a task that waited <code>MAX_ROUNDS</code> times goes to NEEDS_USER. Its result no longer starts with <code>LAB_WAIT_PREFIX</code>, so the batch stops with <code>stop_reason</code> <code>lab_gave_up</code> (the blurb says it waits for the user), and the no-progress scoring treats it as any other result.</li>
   <li>Host: when the LAST version of a probe app retires, every data volume of that app (found by the labels <code>ghost.data.lineage</code> and <code>ghost.data.app</code>: any member, any version, shared or fresh) goes with it. The retire takes the app lock for at most 5&nbsp;s; a busy lock is logged and retried on the next tick. The row is re-read inside the lock, so a switch that made the version serve again wins.</li>
 </ul>
+
+<h2 id="4xe">A resting project no longer starves the others; the owner's batch is in flight <span class="tag">2026-12-10 &sect;4XE</span></h2>
+<ul>
+  <li><strong>Resting projects leave the idle pick.</strong> The idle loop advances the autopilot project advanced least recently (<code>last_autoadvance_ts</code>). A project resting for the day (the daily task cap, <code>NO_PROGRESS_PAUSE_AT</code> steps that moved nothing, the unattended runtime cap, an owner cap) returned without that stamp, so it stayed the pick on every tick and no other project ran. <code>rest_reason(meta)</code> is now the one reading of "rests now" (counts from another day are not today's); <code>idle_candidates</code> leaves resting projects out (and writes the day's <code>autopilot_resting</code> event for each, once per project per day per kind, so the "resting today" line is still there), the unattended gate rests with the same words, and <code>advance_unattended</code> stamps the project after every run, whatever it returned (a rest, another step running, autopilot off).</li>
+  <li><strong>A stopped step counts.</strong> An unattended step cancelled from outside (a scheduled batch at its limit, a Stop) after it claimed a task spends one of the day's tasks, as a timed-out step does. A step that claimed nothing spends nothing.</li>
+  <li><strong>The owner's batch is in flight.</strong> <code>advance_many(owner_requested=True)</code> sets <code>metadata.owner_batch_in_flight</code> (boot, time, id; refreshed at every step and every <code>OWNER_BATCH_HEARTBEAT_S</code> (120&nbsp;s) while a step runs, cleared at the end). An unattended step does not start beside it ("another unattended step on this project is running (the owner's own batch)"), and a second owner batch on the same project stops at once with <code>batch_running</code>. A marker from another process is ignored.</li>
+  <li><strong>The cap stop names the cap.</strong> A <code>budget_or_inactive</code> stop carries the gate's own words in <code>AdvanceManyResult.detail</code> ("the daily cap of 30 unattended tasks is reached (action=budget unattended_per_day)"), and the batch instruction repeats them.</li>
+</ul>
+<p>Tests: <code>tests/test_4xe_y2_autopilot.py</code>.</p>
 </main>
 </body>
 </html>

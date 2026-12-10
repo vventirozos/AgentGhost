@@ -3623,13 +3623,31 @@ def _note_execute_project_writes(kwargs, result) -> str:
                     paths.append(str(full))
             sandbox_dir = _root
         else:
+            _outside: list = []             # §4XE: what it wrote OUTSIDE projects/ — the conversation's files
+            _base = _leading_cd_base(command) if command else ""
             if command:                     # §4UL review M6: the paths it WRITES, never ones it reads
                 for tgt in _shell_write_targets(command):
                     m = _PROJECT_PATH_RE.fullmatch(workspace_relative(tgt))
                     if m:
                         paths.append(m.group(1))
+                    elif str(tgt).startswith(("/", "~")):
+                        _outside.append(workspace_relative(tgt))
+                    elif _base is not None:
+                        # §4XE r1 D4: a relative target resolves from the command's leading `cd` (`cd sub && echo >
+                        # out.txt` writes sub/out.txt); a cd the command makes later = unknown, nothing recorded
+                        _outside.append(f"{_base}/{tgt}" if _base else str(tgt))
             if fname and (kwargs.get("content") or kwargs.get("code")) and _PROJECT_PATH_RE.fullmatch(fname):
                 paths.append(_PROJECT_PATH_RE.fullmatch(fname).group(1))
+            elif fname and (kwargs.get("content") or kwargs.get("code")):
+                _outside.append(workspace_relative(fname))
+            if _outside and sandbox_dir is not None:
+                from .file_system import note_workspace_path_hook
+                for w in list(dict.fromkeys(_outside))[:40]:
+                    if w.startswith(("/", "~", "$")) or ".." in Path(w).parts or not w.strip("./"):
+                        continue
+                    _full = Path(sandbox_dir) / (w[2:] if w.startswith("./") else w)
+                    if _full.is_file():                 # only what exists after the run (a cd may have moved it)
+                        note_workspace_path_hook(sandbox_dir, str(_full))
         if not paths:
             return ""
         from .file_system import note_project_write_hook
@@ -3638,6 +3656,39 @@ def _note_execute_project_writes(kwargs, result) -> str:
     except Exception:  # noqa: BLE001 — bookkeeping never breaks a run
         logging.getLogger("GhostAgent").debug("execute project-write note skipped", exc_info=True)
     return ""
+
+
+_LATER_CD_RE = re.compile(r"(?:^|[;&|(\n]|\bthen|\bdo)\s*(?:builtin\s+)?(?:cd|pushd|popd)\b")
+
+
+def _leading_cd_base(command: str) -> Optional[str]:
+    """§4XE r1 D4: the workspace-relative folder a root run's command is in after its LEADING `cd X &&` chain ("" =
+    the root) — where its relative write targets land. None when unknown: a cd outside the workspace, through ~ or
+    a variable, with `..`, or a cd/pushd/popd later in the command (it may change folder between writes)."""
+    from ..sandbox.services import _CD_PREFIX_RE
+    cmd, base = str(command or ""), ""
+    while True:
+        m = _CD_PREFIX_RE.match(cmd)
+        if not m:
+            break
+        t = m.group(1).strip("'\"").rstrip("/")
+        cmd = cmd[m.end():]
+        if t in ("/workspace", ""):
+            base = ""
+        elif t.startswith("/workspace/"):
+            base = t[len("/workspace/"):]
+        elif t.startswith(("/", "~", "$")) or "$" in t or "`" in t:
+            return None
+        else:
+            base = f"{base}/{t}" if base else t
+        if ".." in Path(base).parts:
+            return None
+        base = base.strip("/")
+        if base.startswith("./"):
+            base = base[2:]
+    if _LATER_CD_RE.search(cmd):
+        return None
+    return base
 
 
 _PROJECT_ID_IN_RE = re.compile(r"(?:^|[\s'\"=:/(])(?:\./|/workspace/)?projects/([0-9a-f]{12})(?=/|\s|$|['\";|&)])")

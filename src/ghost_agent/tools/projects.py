@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1254,6 +1255,8 @@ _ADVANCE_STOP_BLURB = {
                         "complete; tell the user which tasks are open and what holds them.",
     "busy": "Not run: another unattended step on this project is still running — "
             "try again when it has finished.",
+    "batch_running": "Not run: the owner's own batch is already building this project (another autoadvance "
+                     "call) — two batches never build one project at once; wait for it to finish.",
     "out_of_time": "Stopped: the build ran out of time before the task was done — the task "
                    "is open again (READY). Any file it finished is on disk, not verified yet; "
                    "a file it had not finished is written again from the start next time. "
@@ -1297,6 +1300,8 @@ _ADVANCE_STOP_BLURB = {
 
 def _advance_batch_instruction(batch, max_tasks) -> str:
     blurb = _ADVANCE_STOP_BLURB.get(batch.stop_reason, batch.stop_reason)
+    if batch.stop_reason == "budget_or_inactive" and str(getattr(batch, "detail", "") or "").strip():
+        blurb += f" This stop: {str(batch.detail).strip()}."        # §4XE minor: which cap (the owner may raise it)
     done = sum(1 for a in batch.advanced if (a.get("status") or "") == "DONE")
     failed = sum(1 for a in batch.advanced if (a.get("status") or "") == "FAILED")
     tail = f", {failed} FAILED" if failed else ""
@@ -1328,7 +1333,7 @@ def _advance_batch_instruction(batch, max_tasks) -> str:
     # manual build thrashed ~700s and broke project scoping).
     stopped_early = batch.stop_reason in (
         "failed", "repeated_failures", "budget_or_inactive", "needs_user", "project_closed",
-        "project_failed", "autopilot_paused", "autopilot_off", "busy", "step_crashed", "model_server_failed", "out_of_time",
+        "project_failed", "autopilot_paused", "autopilot_off", "busy", "batch_running", "step_crashed", "model_server_failed", "out_of_time",
         "in_progress", "open_but_waiting", "labs_down", "lab_capacity", "lab_gave_up", "lab_owner_hold")
     if batch.stop_reason == "model_experiment":
         # §4SU Phase 5: the batch carries on past an experiment — name IT,
@@ -2263,6 +2268,505 @@ def note_project_write(context, path, reopen: bool = True) -> str:
     except Exception:  # noqa: BLE001
         logger.warning("project write not noted for %s", path, exc_info=True)
         return ""
+
+
+#: §4XE: first path components that are never a conversation's own files (the project folders, the supervisors'
+#: state) — never recorded, never copied by a promotion
+_NOT_CONVERSATION_TOPS = frozenset({"projects", ".services", ".jobs", ".ghost", ".ghost_tmp"})
+
+
+def note_workspace_path(context, rel, kind: str = "write") -> None:
+    """§4XE (operator: promotion COPIES the files the conversation wrote): record a workspace path OUTSIDE projects/
+    that this request's conversation wrote (or read) — the durable record a later `promote_from_context` reads.
+    The owner is the run owner's rule (`labs._caller`): ``project:<id>`` for a project-pinned turn,
+    ``conversation:<key>`` otherwise; no owner (a probe or a background turn without a conversation) = nothing.
+    Never raises."""
+    try:
+        store = _resolve_store(context)
+        rel = str(rel or "").strip().lstrip("/")
+        if store is None or not rel or rel.split("/", 1)[0] in _NOT_CONVERSATION_TOPS:
+            return
+        from .labs import _caller
+        _origin, owner, refusal = _caller(context)
+        if refusal or not owner:
+            return
+        store.note_workspace_path(owner, rel, kind)
+    except Exception:  # noqa: BLE001 — bookkeeping never breaks a write
+        logger.debug("workspace path not recorded", exc_info=True)
+
+
+#: §4XE r1 (operator): one promotion copies at most this much (files + bytes, every folder and file together); a
+#: folder that would pass it is not copied at all (its server stays, said so)
+PROMOTION_COPY_MAX_FILES = 20_000
+PROMOTION_COPY_MAX_BYTES = 500 * 1024 * 1024
+#: … and one folder's listing may take this long (a planted huge tree never ties the promotion up)
+PROMOTION_COPY_WALK_S = 30.0
+
+
+class PromotionCopy:
+    """§4XE r1 (operator decision: promotion COPIES, servers follow). Nothing in the conversation's workspace is moved
+    or changed: a promoted server's WHOLE folder is copied into ``projects/<pid>/<same relative path>`` (the server
+    then restarts from the copy — `run`'s `_reown_service_run`), and the files the conversation wrote (its
+    `workspace_paths` record) that lie outside those folders are copied the same way. Ownership no longer matters:
+    the originals stay where they are, for the conversation and anyone else.
+
+    Every walk, check and copy goes through `utils.host_paths` (the pinned walk from the outer sandbox root,
+    O_NOFOLLOW at each component — §4XC): a link is never followed (skipped and listed), a path outside the
+    workspace never reached; ``projects/``, ``.services``, ``.jobs``, ``.ghost``, ``.ghost_tmp`` are never copied.
+    One bound for the whole promotion (`PROMOTION_COPY_MAX_FILES` / `_BYTES`): a folder that would pass it is not
+    copied at all. Sync (file operations): callers run it off the event loop."""
+
+    CONTAINER_ROOT = "/workspace"
+
+    def __init__(self, store, conversation_key: str, project_id: str):
+        self.owner = f"conversation:{conversation_key}" if conversation_key else ""
+        self.pid = str(project_id)
+        self.store = store
+        root = getattr(store, "sandbox_root", None)
+        self.root = Path(str(root)).resolve() if root else None
+        self.files_left = PROMOTION_COPY_MAX_FILES
+        self.bytes_left = PROMOTION_COPY_MAX_BYTES
+        #: §4XE r3 F5: folders a server will follow (reserved at planning) → (files, bytes) — the bound is the
+        #: promotion's, so a later folder is planned against what the earlier ones leave
+        self.planned: Dict[str, tuple] = {}
+        self._sized: Dict[str, tuple] = {}
+        #: §4XE r4 F2: folders a live conversation JOB runs in — never copied (it keeps writing the original)
+        self.job_folders: Dict[str, str] = {}
+        #: §4XE r4 F1: copied folders whose files name the original folder's path (a virtualenv)
+        self.path_notes: List[str] = []
+        self.folders: List[str] = []              # folders copied whole
+        self.copied: List[str] = []               # every file copied (workspace-relative)
+        self.skipped: Dict[str, str] = {}         # path → why it was not copied (a link, over the bound, …)
+        self.servers: List[str] = []              # one line per server: followed / stayed / rolled back
+        try:
+            rows = store.workspace_paths(self.owner) if (self.owner and self.root is not None) else {}
+        except Exception:  # noqa: BLE001 — no record readable = no extra files (said so by the caller)
+            logger.warning("conversation file record not read", exc_info=True)
+            rows = {}
+        self.written = sorted(p for p, k in rows.items() if "write" in k)
+        self.read_only = sorted(p for p, k in rows.items() if "write" not in k)
+        self.recorded = bool(self.written)
+
+    # -- paths ---------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _under(rel: str, wrel: str) -> bool:
+        return wrel == "" or rel == wrel or rel.startswith(wrel.rstrip("/") + "/")
+
+    def container_dir(self, wrel: str) -> str:
+        """Where the workspace folder ``wrel`` is copied, as the container sees it ("" = the project folder)."""
+        base = f"{self.CONTAINER_ROOT}/projects/{self.pid}"
+        return f"{base}/{wrel.strip('/')}" if wrel.strip("/") else base
+
+    @classmethod
+    def workspace_rel(cls, container_path) -> Optional[str]:
+        """``/workspace/a/b`` → ``a/b`` ("" for the root); None for a path outside the workspace, inside projects/
+        or a supervisor folder, or with ``..``."""
+        p = str(container_path or "").strip()
+        if not p:
+            return None
+        p = os.path.normpath(p) if ".." not in p.split("/") else p
+        if p.rstrip("/") == cls.CONTAINER_ROOT:
+            return ""
+        if not p.startswith(cls.CONTAINER_ROOT + "/"):
+            return None
+        rel = p[len(cls.CONTAINER_ROOT) + 1:].strip("/")
+        parts = Path(rel).parts
+        if ".." in parts or (parts and parts[0] in _NOT_CONVERSATION_TOPS):
+            return None
+        return rel
+
+    def rewrite(self, command: str, wrel: str) -> str:
+        """EVERY occurrence of the folder ``wrel``'s absolute container path in ``command`` (a cd anywhere, a script
+        path, `--directory X`, `X/sub`) → the copy's path. A longer name (`/workspace/app2` for `app`) or a path
+        that merely ends in it (`/x/workspace/app`) is not touched."""
+        if not wrel or not command:
+            return command
+        old = f"{self.CONTAINER_ROOT}/{wrel.strip('/')}"
+        pat = re.compile(r"(?<![\w./~-])" + re.escape(old) + r"(?![\w.-])")
+        return pat.sub(lambda _m: self.container_dir(wrel), str(command))
+
+    def copied_folder(self, wrel: Optional[str]) -> bool:
+        return wrel is not None and any(self._under(wrel, f) for f in self.folders)
+
+    # -- copying -------------------------------------------------------------------------------------------
+
+    def _list_folder(self, wrel: str):
+        """``(files, dirs, links, why)``: the regular files (with sizes) and folders under ``wrel`` (pinned walk,
+        nothing followed); ``why`` set when the folder cannot be copied whole (missing, a link, over the bound)."""
+        import stat as _stat
+        from ..utils.host_paths import WalkBudget, pinned_parent, walk_fd
+        files: List[tuple] = []
+        dirs: List[str] = []
+        links: List[str] = []
+        budget = WalkBudget(self.files_left + 1, PROMOTION_COPY_WALK_S)
+        total = 0
+        parent = str(Path(wrel).parent)
+        errs: List[str] = []
+        try:
+            with pinned_parent(self.root, self.root / wrel) as (dfd, name):
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return [], [], [], "its folder is gone"
+                if not _stat.S_ISDIR(st.st_mode):
+                    return [], [], [], "its folder is a link or not a folder — never followed"
+                for dirpath, _dn, fnames, fd in walk_fd(name, dfd, budget=budget,
+                                                        onerror=lambda e: errs.append(str(e))):
+                    rel_dir = dirpath if parent in ("", ".") else f"{parent}/{dirpath}"
+                    dirs.append(rel_dir)
+                    for f in fnames:
+                        rel = f"{rel_dir}/{f}"
+                        try:
+                            fst = os.stat(f, dir_fd=fd, follow_symlinks=False)
+                        except OSError:
+                            continue                                  # vanished meanwhile
+                        if _stat.S_ISLNK(fst.st_mode):
+                            links.append(rel)
+                        elif _stat.S_ISREG(fst.st_mode):
+                            files.append((rel, fst.st_size))
+                            total += fst.st_size
+                        else:
+                            self.skipped[rel] = "not a regular file"
+        except (OSError, ValueError, RuntimeError):
+            return [], [], [], "its folder is outside the workspace or behind a link — never followed"
+        if budget.exhausted or len(files) > self.files_left:
+            return [], [], [], (f"its folder has more than {self.files_left} files (or took too long to list) — "
+                                f"over the promotion's copy bound")
+        if total > self.bytes_left:
+            return [], [], [], (f"its folder holds {total // (1024 * 1024)} MB — over the promotion's copy bound "
+                                f"({self.bytes_left // (1024 * 1024)} MB left)")
+        if errs:
+            return [], [], [], "part of its folder could not be read"
+        return files, dirs, links, None
+
+    def plan_folder(self, wrel: Optional[str]) -> Optional[str]:
+        """None when the folder ``wrel`` can be copied whole now; else why not (nothing is copied here)."""
+        if wrel is None:
+            return "it runs outside the workspace's own files"
+        if wrel == "":
+            return "it runs from the workspace root"
+        if self.root is None:
+            return "no workspace"
+        for jf, jname in self.job_folders.items():           # r4 F2: a live job writes it
+            if self._under(jf, wrel) or self._under(wrel, jf):
+                return f"a job is still running in {jf}/ ({jname})"
+        if self.copied_folder(wrel) or any(self._under(wrel, w) for w in self.planned):
+            return None
+        # r3 F5: what the OTHER reserved folders take is not left for this one (a folder inside this one is
+        # part of it)
+        other = [v for w, v in self.planned.items() if not self._under(w, wrel)]
+        f0, b0 = self.files_left, self.bytes_left
+        self.files_left -= sum(v[0] for v in other)
+        self.bytes_left -= sum(v[1] for v in other)
+        try:
+            files, _d, _l, why = self._list_folder(wrel)
+        finally:
+            self.files_left, self.bytes_left = f0, b0
+        if why is None:
+            self._sized[wrel] = (len(files), sum(sz for _r, sz in files))
+        return why
+
+    def reserve(self, wrel: str) -> None:
+        """§4XE r3 F5: a server WILL follow the folder ``wrel`` (planned just before) — its size counts against
+        the bound for every folder planned after it."""
+        if wrel in self._sized and not any(self._under(wrel, w) for w in self.planned):
+            for w in [w for w in self.planned if self._under(w, wrel)]:
+                self.planned.pop(w)
+            self.planned[wrel] = self._sized[wrel]
+
+    def _copy_one(self, rel: str) -> Optional[str]:
+        """Copy one regular file to the project folder; None or why it was not."""
+        from ..utils.host_paths import copy_file_under
+        try:
+            copy_file_under(self.root, self.root / rel, self.root / "projects" / self.pid / rel)
+        except FileExistsError:
+            return None if rel in self.copied else "the project folder already has a file at that path"
+        except (OSError, ValueError, RuntimeError) as e:
+            return f"could not be copied ({type(e).__name__}: a link or not a regular file is never followed)"
+        self.copied.append(rel)
+        return None
+
+    def copy_folder(self, wrel: Optional[str]) -> Optional[str]:
+        """Copy the folder ``wrel`` WHOLE (files, folders; links skipped and listed). None = copied (or already);
+        else why nothing was copied — a file that failed undoes what this call copied, so a server never starts
+        from a partial copy. Never raises."""
+        why = self.plan_folder(wrel)
+        if why is not None or self.copied_folder(wrel):
+            return why
+        try:
+            from ..utils.host_paths import pinned_parent, readlink_under, symlink_under
+            files, dirs, links, why = self._list_folder(wrel)
+            if why is not None:
+                return why
+            made = self._missing_dirs(dirs)                     # r5: only these are removed again on a failure
+            now: List[tuple] = []
+            try:
+                for d in dirs:                                  # empty folders too (a server may write into one)
+                    with pinned_parent(self.root, self.root / "projects" / self.pid / d / ".x", create_dirs=True):
+                        pass
+                for rel, size in files:
+                    if rel in self.copied:
+                        continue
+                    err = self._copy_one(rel)
+                    if err is not None:
+                        self._undo_copy(now, made)
+                        return f"{rel} {err} — the folder was not copied"
+                    now.append((rel, size))
+                    self.files_left -= 1
+                    self.bytes_left -= size
+            except Exception:
+                self._undo_copy(now, made)
+                raise
+            for ln in links:
+                # r4 F1: a link is RECREATED (its text; never opened, never followed) when it points inside this
+                # folder or outside the workspace (node_modules/.bin/*, .venv/bin/python) — else skipped, listed
+                try:
+                    tgt = self._link_target(ln, readlink_under(self.root, self.root / ln), wrel)
+                except (OSError, ValueError, RuntimeError):
+                    tgt = None
+                if tgt is None:
+                    self.skipped[ln] = "a link into another part of the workspace — not copied"
+                    continue
+                try:
+                    symlink_under(self.root, self.root / "projects" / self.pid / ln, tgt)
+                except FileExistsError:
+                    self.skipped[ln] = "the project folder already has an entry at that path"
+                    continue
+                except (OSError, ValueError, RuntimeError) as e:
+                    self.skipped[ln] = f"a link that could not be recreated ({type(e).__name__})"
+                    continue
+                self.files_left -= 1
+            self.folders.append(wrel)
+            self._note_original_paths(wrel, [r for r, _sz in files])
+            return None
+        except Exception as e:  # noqa: BLE001
+            logger.warning("promotion folder copy failed for %s", wrel, exc_info=True)
+            return f"its folder could not be copied ({type(e).__name__})"
+
+    #: r5: a link resolved through more links than this is not recreated (the kernel's own bound is 40)
+    LINK_HOPS_MAX = 40
+
+    def _link_target(self, rel: str, target: str, wrel: str) -> Optional[str]:
+        """r4 F1: the text the copy of the link ``rel`` gets, or None (not recreated). r5: the target is RESOLVED
+        as the kernel would, over the ORIGINAL tree — component by component, every link on the way read (pinned,
+        never opened; at most LINK_HOPS_MAX), repeated slashes collapsed — then judged: a RELATIVE target that
+        never climbs out of the copied folder and ends inside it keeps its text (the layout is kept, so the copy
+        resolves it the same way); an ABSOLUTE one ending inside the folder points at the project's copy of that
+        place; an absolute one ending outside /workspace (a system path) keeps its text. Anything else — another
+        part of the workspace, a relative one leaving the folder, a resolution that cannot be checked — None."""
+        root = self.CONTAINER_ROOT
+        base = f"{root}/{wrel.strip('/')}"
+        got = self._resolve_link(rel, target, base)
+        if got is None:
+            return None
+
+        def _inside(p: str, top: str) -> bool:
+            return p == top or p.startswith(top + "/")
+        if not target.startswith("/"):
+            return target if _inside(got, base) else None
+        if _inside(got, base):
+            return self.container_dir(wrel) + got[len(base):]
+        if _inside(got, root):
+            return None
+        return target
+
+    def _resolve_link(self, rel: str, target: str, base: str) -> Optional[str]:
+        """r5: the container path the link ``rel`` → ``target`` reaches, or None when it cannot be told safely: a
+        relative target that climbs (`..`) out of ``base``; a `..` after a component that could not be checked
+        (no tree to read); more than LINK_HOPS_MAX links; a component that cannot be read. Components inside
+        /workspace are read from the original tree (lstat + readlink, pinned); outside it nothing is read."""
+        import stat as _stat
+        from ..utils.host_paths import lstat_under, readlink_under
+        root = self.CONTAINER_ROOT
+        tree = getattr(self, "root", None)
+        relative = not target.startswith("/")
+        cur = [c for c in f"{root}/{rel}".split("/") if c][:-1] if relative else []
+        checked = len(cur)                     # the link's own folder is real (the walk follows no link)
+        todo = [c for c in target.split("/") if c]
+        hops = 0
+
+        def _path(parts) -> str:
+            return "/" + "/".join(parts)
+
+        def _in(p: str, top: str) -> bool:
+            return p == top or p.startswith(top + "/")
+        while todo:
+            c = todo.pop(0)
+            if c == ".":
+                continue
+            if c == "..":
+                if len(cur) > checked and tree is None and _in(_path(cur), root):
+                    return None                # a `..` after a name that might be a link: not judged
+                if cur:
+                    cur.pop()
+                checked = min(checked, len(cur))
+                if relative and not _in(_path(cur), base):
+                    return None                # it climbs out of the folder: the copy would resolve elsewhere
+                continue
+            cur.append(c)
+            p = _path(cur)
+            if tree is None or not _in(p, root) or p == root:
+                continue
+            try:
+                st = lstat_under(tree, Path(tree) / p[len(root) + 1:])
+            except FileNotFoundError:
+                continue                       # (missing: the rest is read as written)
+            except (OSError, ValueError, RuntimeError):
+                return None
+            if not _stat.S_ISLNK(st.st_mode):
+                continue
+            hops += 1
+            if hops > self.LINK_HOPS_MAX:
+                return None
+            try:
+                t2 = readlink_under(tree, Path(tree) / p[len(root) + 1:])
+            except (OSError, ValueError, RuntimeError):
+                return None
+            cur.pop()
+            if t2.startswith("/"):
+                cur, checked = [], 0
+            todo = [x for x in t2.split("/") if x] + todo
+        return _path(cur)
+
+    #: r4 F1: at most this many files are read for the original folder's path (first 512 bytes each)
+    PATH_NOTE_CHECKS = 64
+
+    def _note_original_paths(self, wrel: str, rels: List[str]) -> None:
+        """r4 F1: does a copied virtualenv (pyvenv.cfg, a bin/ script's shebang) name the ORIGINAL folder? Never
+        rewritten — one line in the result says so. Bounded; never raises."""
+        from ..utils.host_paths import read_capped
+        orig = f"{self.CONTAINER_ROOT}/{wrel.strip('/')}"
+        pat = re.compile(re.escape(orig) + r"(?![\w.-])")
+        n = 0
+        for rel in rels:
+            parts = Path(rel).parts
+            if not (parts[-1] == "pyvenv.cfg" or (len(parts) > 1 and parts[-2] == "bin")):
+                continue
+            n += 1
+            if n > self.PATH_NOTE_CHECKS:
+                return
+            try:
+                head = read_capped(self.root / rel, 512, root=self.root).decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                continue
+            text = head if parts[-1] == "pyvenv.cfg" else head.split("\n", 1)[0]
+            if (parts[-1] == "pyvenv.cfg" or text.startswith("#!")) and pat.search(text):
+                self.path_notes.append(wrel)
+                return
+
+    def _missing_dirs(self, dirs: List[str]) -> List[str]:
+        """r5: the project folders (and their parents under projects/<id>/) that do not exist yet, outermost first."""
+        from ..utils.host_paths import lstat_under
+        out: List[str] = []
+        for d in dirs:
+            parts = Path(d).parts
+            for i in range(1, len(parts) + 1):
+                p = "/".join(parts[:i])
+                if p in out:
+                    continue
+                try:
+                    lstat_under(self.root, self.root / "projects" / self.pid / p)
+                except (OSError, ValueError, RuntimeError):
+                    out.append(p)
+        return out
+
+    def _undo_copy(self, now: List[tuple], made: List[str]) -> None:
+        """r5: a folder copy that failed part-way — its files go (the bound gets them back) and the folders it
+        created go, innermost first, each only if empty (never one that existed before). Never raises."""
+        from ..utils.host_paths import rmdir_under, unlink_under
+        for rel, size in now:
+            try:
+                unlink_under(self.root, self.root / "projects" / self.pid / rel)
+            except (OSError, ValueError, RuntimeError):
+                pass
+            if rel in self.copied:
+                self.copied.remove(rel)
+            self.files_left += 1
+            self.bytes_left += size
+        for p in sorted(made, key=lambda x: x.count("/"), reverse=True):
+            try:
+                rmdir_under(self.root, self.root / "projects" / self.pid / p)
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+    def copy_written(self) -> None:
+        """Copy each file the conversation wrote that no copied folder holds (links and non-files skipped, listed)."""
+        import stat as _stat
+        from ..utils.host_paths import lstat_under
+        if self.root is None:
+            return
+        for rel in self.written:
+            parts = Path(rel).parts
+            if not parts or Path(rel).is_absolute() or ".." in parts or parts[0] in _NOT_CONVERSATION_TOPS:
+                continue
+            if rel in self.copied or any(self._under(rel, f) for f in self.folders):
+                continue
+            _job = next((f"{jf}/ ({jn})" for jf, jn in self.job_folders.items() if self._under(rel, jf)), None)
+            if _job:
+                self.skipped[rel] = f"a job is still running in {_job}"         # r4 F2: it keeps writing it
+                continue
+            try:
+                st = lstat_under(self.root, self.root / rel)
+            except FileNotFoundError:
+                continue                                                      # deleted since: nothing to copy
+            except (OSError, ValueError, RuntimeError):
+                self.skipped[rel] = "outside the workspace or behind a link — never followed"
+                continue
+            if _stat.S_ISLNK(st.st_mode):
+                self.skipped[rel] = "a link — never followed"
+                continue
+            if not _stat.S_ISREG(st.st_mode):
+                self.skipped[rel] = "not a regular file"
+                continue
+            if self.files_left < 1 or st.st_size > self.bytes_left:
+                self.skipped[rel] = "over the promotion's copy bound"
+                continue
+            err = self._copy_one(rel)
+            if err is not None:
+                self.skipped[rel] = err
+            else:
+                self.files_left -= 1
+                self.bytes_left -= st.st_size
+
+    def finish(self, ask: str = "") -> Dict[str, Any]:
+        """Copy the written files the folders did not hold, write the project's change-log entry. The summary."""
+        try:
+            self.copy_written()
+        except Exception:  # noqa: BLE001
+            logger.warning("promotion file copy failed", exc_info=True)
+        extra = [p for p in self.copied if not any(self._under(p, f) for f in self.folders)]
+        skipped = [f"{p} ({why})" for p, why in sorted(self.skipped.items())]
+        try:
+            if self.copied or self.skipped or self.servers:
+                self.store.add_change(
+                    self.pid, ask=ask or "promote this conversation to a project", added=self.copied[:500],
+                    summary=(f"Promoted from the conversation: copied {len(self.folders)} folder(s) and "
+                             f"{len(extra)} more file(s) it wrote into the project folder ({len(self.copied)} file(s) "
+                             f"in all, layout kept; the originals are untouched)"
+                             + (f"; {len(skipped)} not copied" if skipped else "")
+                             + (". Servers: " + "; ".join(self.servers) if self.servers else "") + "."),
+                    meta={"promotion": True, "copied_folders": self.folders[:50], "skipped": skipped[:50],
+                          "read_only": self.read_only[:50], "servers": self.servers[:20]})
+        except Exception:  # noqa: BLE001
+            logger.warning("promotion change log not written", exc_info=True)
+        out: Dict[str, Any] = {}
+        if self.folders:
+            out["copied_folders"] = self.folders[:40]
+        if extra:
+            out["copied_files"] = extra[:40] + ([f"(+{len(extra) - 40} more)"] if len(extra) > 40 else [])
+        if self.copied:
+            out["files_note"] = (f"{len(self.copied)} file(s) copied into projects/{self.pid}/ (layout kept); the "
+                                 f"originals stay where they were, unchanged.")
+        if skipped:
+            out["not_copied"] = skipped[:40]
+        if self.read_only:
+            out["files_read_only"] = self.read_only[:40]
+        if self.path_notes:
+            out["original_path_note"] = " ".join(
+                f"some files in {w}/ name the original path (e.g. a virtualenv) — recreate it in the project if the "
+                f"app must not use the original." for w in self.path_notes[:5])
+        return out
 
 
 def note_project_writes(context, paths) -> str:
@@ -3643,101 +4147,17 @@ async def _release_app_gate(context, project_id: str) -> Optional[Dict[str, Any]
                                             "(`run status`, `lab deploy`/`lab app op=start`)")}
 
 
-def _release_rehearsal(context, store: ProjectStore, project_id: str) -> Dict[str, Any]:
-    """Cold-start the project from its own recorded operational facts and
-    verify it comes up — the release gate that keeps the dossier honest.
+#: §4XE B-M2: how long the release rehearsal waits for a restarted server that is ALIVE but not listening yet (an
+#: install, a compile, a JVM) before it fails — the supervisor's own bind check gives up after ~6 s
+REHEARSAL_LISTEN_WAIT_S = 60.0
+_REHEARSAL_POLL_S = 2.0
 
-    Service projects: restart every registered service and TCP-probe its
-    port. Static/GENERAL projects (no services): verify every registered
-    deliverable exists on disk (rehearsal-after-tidy also catches
-    deliverables the cleanup keep-set missed). Deterministic, no LLM.
-    Returns {ok, services, checks, detail}.
-    """
-    from ..sandbox.services import get_service_supervisor
-    entries = _project_service_entries(context, project_id)
-    services: list = []
-    checks: list = []
+
+def _deliverables_check(store: ProjectStore, project_id: str) -> tuple:
+    """``(ok, checks)`` for the project's recorded deliverables — read-only (§4XE B-M2: checked BEFORE anything is
+    restarted, so a missing file never costs a running server its process)."""
     ok = True
-    if entries:
-        sup = get_service_supervisor(getattr(context, "sandbox_manager", None))
-        for e in entries:
-            name = str(e.get("name") or "")
-            _addr = str(e.get("key") or name)
-            port = e.get("port")
-            cmd_str = str(e.get("command") or "")
-            try:
-                _r_out = sup.restart(_addr)
-            except Exception as ex:
-                ok = False
-                checks.append(f"{name}: restart raised {type(ex).__name__}")
-                continue
-            # §4XD A-M1: the run row that pointed at the old process follows the restarted one (new token, port)
-            # — else it probed `replaced` and the server was out of reach of every `run` action
-            from .runs import follow_service_change
-            follow_service_change(context, _addr, str(e.get("token") or ""), _r_out, "the release rehearsal")
-            # The supervisor reports failures as "Error: …" strings, not
-            # exceptions — a failed restart must fail the rehearsal
-            # (review 2026-07-30: a portless service's failed restart
-            # passed as `alive=True`).
-            # …and a DECLARED failure is one too: the bind failures are
-            # `ToolOutcome.failed` with a "Service 'x' started …" head, which
-            # the prefix check let through to a host probe (§4LR M5).
-            from .outcome import OutcomeStatus as _OS
-            if ((isinstance(_r_out, str) and _r_out.startswith("Error:"))
-                    or getattr(_r_out, "status", None) in (_OS.FAILED, _OS.REJECTED)):
-                ok = False
-                checks.append(f"{name}: restart failed — {str(_r_out)[:120]}")
-                continue
-            # The lease may have MOVED the port on restart (preference
-            # semantics), and the substituted command moved with it — read
-            # BOTH from the fresh registry entry so the dossier records
-            # what actually runs, not the pre-restart snapshot (review
-            # 2026-07-30: dossier stored old-port command + new port).
-            try:
-                _fresh = next((e2 for e2 in sup.list_entries()
-                               if e2.get("key") == _addr), None)
-                if _fresh is not None:
-                    if _fresh.get("port") is not None:
-                        if port is not None and _fresh["port"] != port:
-                            checks.append(f"{name}: port moved "
-                                          f"{port}→{_fresh['port']} (lease)")
-                        port = _fresh.get("port")
-                    if _fresh.get("command"):
-                        cmd_str = str(_fresh["command"])
-            except Exception:
-                pass
-            # Reachability INSIDE the container: a host probe is answered by
-            # anything on that port — OrbStack holds every published port on
-            # the host (§4LR M5).
-            if not port:
-                alive = True
-            elif callable(getattr(sup, "_port_listening", None)):
-                try:
-                    alive = bool(sup._port_listening(port))
-                    # …and bound where the HOST can reach it: a loopback-only
-                    # app in bridge mode answers inside, not to the user (N4)
-                    if alive and callable(getattr(sup, "_host_unreachable_bind", None)) \
-                            and sup._host_unreachable_bind(port):
-                        alive = False
-                except Exception:  # noqa: BLE001
-                    alive = False
-            else:
-                alive = _probe_tcp(port)
-            services.append({"name": name,
-                             "command": cmd_str,
-                             "port": port})
-            if port and not alive:
-                ok = False
-                checks.append(f"{name}: port {port} unreachable after restart")
-            else:
-                checks.append(f"{name}: up"
-                              + (f" · port {port} reachable" if port else ""))
-    else:
-        if not store.list_deliverables(project_id):
-            ok = False
-            checks.append("no services registered AND no deliverables — "
-                          "nothing to release")
-
+    checks: list = []
     # ── deliverables must EXIST, whether or not the project has services ──
     # Two defects fixed here on operator instruction (2026-08-22):
     #
@@ -3786,8 +4206,216 @@ def _release_rehearsal(context, store: ProjectStore, project_id: str) -> Dict[st
         checks.append(
             f"all {len(store.list_deliverables(project_id))} "
             f"deliverable(s) present")
-    return {"ok": ok, "services": services, "checks": checks,
-            "detail": "; ".join(checks)}
+    return ok, checks
+
+
+_RELEASES_RUNNING: set = set()
+_RELEASES_LOCK = threading.Lock()
+
+
+def _release_lock_take(project_id: str) -> bool:
+    """§4XE r1: claim the project's release (False — another release of it is running)."""
+    with _RELEASES_LOCK:
+        if str(project_id) in _RELEASES_RUNNING:
+            return False
+        _RELEASES_RUNNING.add(str(project_id))
+        return True
+
+
+def _release_lock_give(project_id: str) -> None:
+    with _RELEASES_LOCK:
+        _RELEASES_RUNNING.discard(str(project_id))
+
+
+#: §4XE r1 (review minor): the whole rehearsal's bound — the services not reached by then are reported not checked
+#: (and the release fails: nothing unproven is released)
+REHEARSAL_TOTAL_S = 180.0
+
+
+def _wait_listening(sup, key: str, port, deadline: Optional[float] = None) -> tuple:
+    """§4XE B-M2: ``(listening, alive)`` for a restarted server, polled up to `REHEARSAL_LISTEN_WAIT_S` while its
+    process lives — a slow start is not a failed one (§4XD r2 M1). Sync (the rehearsal runs on a worker thread)."""
+    alive = None
+    for _ in range(max(1, int(REHEARSAL_LISTEN_WAIT_S / _REHEARSAL_POLL_S))):
+        if deadline is not None and _rehearsal_clock() > deadline:
+            break
+        try:
+            e = next((x for x in sup.list_entries() if x.get("key") == key), None)
+            alive = sup._entry_state(e) if e is not None else False
+            if alive is False:
+                return False, False
+            if sup._port_listening(port):
+                return True, alive
+        except Exception:  # noqa: BLE001
+            return False, None
+        _rehearsal_sleep(_REHEARSAL_POLL_S)
+    return False, alive
+
+
+def _rehearsal_sleep(s: float) -> None:
+    time.sleep(s)
+
+
+def _rehearsal_clock() -> float:
+    return time.monotonic()
+
+
+def _service_reachable(sup, port) -> bool:
+    """In-container reachability, bound where the HOST can reach it (§4LR M5 / N4)."""
+    if not port:
+        return True
+    if callable(getattr(sup, "_port_listening", None)):
+        try:
+            alive = bool(sup._port_listening(port))
+            # …and bound where the HOST can reach it: a loopback-only app in bridge mode answers inside, not to
+            # the user (N4)
+            if alive and callable(getattr(sup, "_host_unreachable_bind", None)) and sup._host_unreachable_bind(port):
+                alive = False
+            return alive
+        except Exception:  # noqa: BLE001
+            return False
+    return _probe_tcp(port)
+
+
+def _release_rehearsal(context, store: ProjectStore, project_id: str) -> Dict[str, Any]:
+    """Cold-start the project from its own recorded operational facts and
+    verify it comes up — the release gate that keeps the dossier honest.
+
+    §4XE B-M2: the deliverables are checked FIRST — a missing file fails the release before anything is
+    restarted. Then every registered service is restarted and its port probed in the container; a restarted
+    server that is alive but not listening yet gets up to `REHEARSAL_LISTEN_WAIT_S` before it fails. A failed
+    rehearsal leaves the services as the attempt found them as far as it can: a server that was running keeps
+    running (nothing else is stopped because one failed — the old failure path stopped EVERY project server); only
+    a server this rehearsal started ANEW (it had ended before) is stopped again. A running server whose own
+    restart failed is named, with `run restart`.
+
+    Sync and blocking (docker execs, waits): callers run it off the event loop (`asyncio.to_thread`, §4XE B-M4).
+    Deterministic, no LLM. Returns {ok, services, checks, detail}.
+    """
+    from ..sandbox.services import get_service_supervisor
+    ok, checks = _deliverables_check(store, project_id)
+    entries = _project_service_entries(context, project_id)
+    if not entries and not store.list_deliverables(project_id):
+        ok = False
+        checks.append("no services registered AND no deliverables — nothing to release")
+    services: list = []
+    if not ok or not entries:
+        return {"ok": ok, "services": services, "checks": checks, "detail": "; ".join(checks)}
+    sup = get_service_supervisor(getattr(context, "sandbox_manager", None))
+    started_anew: list = []
+    from .outcome import OutcomeStatus as _OS
+    from .runs import follow_service_change
+    deadline = _rehearsal_clock() + REHEARSAL_TOTAL_S
+    for i, e in enumerate(entries):
+        name = str(e.get("name") or "")
+        if _rehearsal_clock() > deadline:
+            # §4XE r1: the rehearsal's overall bound — the rest are NOT checked (nothing restarted), and the
+            # release fails: a service that was not proven up is not released
+            ok = False
+            rest = [str(x.get("name") or x.get("key") or "?") for x in entries[i:]]
+            checks.append(f"not checked (the rehearsal's {int(REHEARSAL_TOTAL_S)} s bound was reached): "
+                          + ", ".join(rest))
+            break
+        _addr = str(e.get("key") or name)
+        port = e.get("port")
+        cmd_str = str(e.get("command") or "")
+        try:
+            was = sup._entry_state(e)                   # True running · False ended · None unknown
+        except Exception:  # noqa: BLE001
+            was = None
+        try:
+            _r_out = sup.restart(_addr)
+        except Exception as ex:
+            ok = False
+            checks.append(f"{name}: restart raised {type(ex).__name__}"
+                          + (" — it was running before; `run restart` it" if was is True else ""))
+            continue
+        _fresh = next((e2 for e2 in sup.list_entries() if e2.get("key") == _addr), None)
+        _new_tok = bool(_fresh and _fresh.get("token") and _fresh.get("token") != e.get("token"))
+        if was is False and _new_tok:
+            started_anew.append((_addr, str(_fresh.get("token"))))
+        if _fresh is not None:
+            # The lease may have MOVED the port on restart (preference semantics), and the substituted command
+            # moved with it — read BOTH from the fresh registry entry (review 2026-07-30)
+            if _fresh.get("port") is not None:
+                if port is not None and _fresh["port"] != port:
+                    checks.append(f"{name}: port moved {port}→{_fresh['port']} (lease)")
+                port = _fresh.get("port")
+            if _fresh.get("command"):
+                cmd_str = str(_fresh["command"])
+        _bad = ((isinstance(_r_out, str) and _r_out.startswith("Error:"))
+                or getattr(_r_out, "status", None) in (_OS.FAILED, _OS.REJECTED))
+        _slow = (_bad and _new_tok and port and getattr(_r_out, "reason_code", "") == "service_failed_to_bind")
+        if _slow:
+            # §4XE B-M2: alive but not listening after the supervisor's ~6 s — wait for it (a slow start)
+            listening, alive = _wait_listening(sup, _addr, port, deadline)
+            _bad = not listening
+            if listening:
+                checks.append(f"{name}: slow start — listening after a wait")
+        # §4XD A-M1: the run row that pointed at the old process follows the restarted one (new token, port)
+        follow_service_change(context, _addr, str(e.get("token") or ""), (_r_out if _bad else None),
+                              "the release rehearsal")
+        if _bad:
+            ok = False
+            checks.append(f"{name}: restart failed — {str(_r_out)[:120]}"
+                          + (f" (it was running before the release; `run restart name={name}` starts it again)"
+                             if was is True else ""))
+            continue
+        alive = _service_reachable(sup, port)
+        services.append({"name": name, "command": cmd_str, "port": port})
+        if port and not alive:
+            ok = False
+            checks.append(f"{name}: port {port} unreachable after restart")
+        else:
+            checks.append(f"{name}: up" + (f" · port {port} reachable" if port else ""))
+    if not ok and started_anew:
+        # only what THIS attempt started anew goes back to how it was (ended); a server that ran before keeps running
+        for _addr, _tok in started_anew:
+            try:
+                sup.stop(_addr)
+                checks.append(f"{split_service_name(_addr)}: stopped again (it had ended before the release)")
+            except Exception:  # noqa: BLE001
+                logger.warning("release rehearsal: %s not stopped again", _addr, exc_info=True)
+            follow_service_change(context, _addr, _tok, None, "the failed release")
+    return {"ok": ok, "services": services, "checks": checks, "detail": "; ".join(checks)}
+
+
+def split_service_name(key: str) -> str:
+    return str(key).partition(":")[2] or str(key)
+
+
+def release_health_probe(context, store: ProjectStore, project_id: str) -> Dict[str, Any]:
+    """§4XE B-M3: `verify_release` — READ-ONLY. Each released service is probed (its process alive? its port
+    listening?) and the deliverables are checked; nothing is restarted, started or stopped (the old check ran the
+    rehearsal: every service of a released project restarted from a "read" any task turn could call). An ended
+    service is reported with `run restart`. The container is never resumed or created to answer (unknown = said
+    so). Sync: callers run it off the event loop. Returns {ok, services, checks, detail}."""
+    from ..sandbox.services import get_service_supervisor
+    ok, checks = _deliverables_check(store, project_id)
+    services: list = []
+    entries = _project_service_entries(context, project_id)
+    sup = get_service_supervisor(getattr(context, "sandbox_manager", None)) if entries else None
+    for e in entries:
+        name = str(e.get("name") or "")
+        port = e.get("port")
+        try:
+            st = sup._entry_state(e, provision=False)
+        except Exception:  # noqa: BLE001
+            st = None
+        services.append({"name": name, "command": str(e.get("command") or ""), "port": port})
+        if st is False:
+            ok = False
+            checks.append(f"{name}: ENDED — not running (`run restart name={name}` starts it again; this check "
+                          f"starts nothing)")
+        elif st is None:
+            ok = False
+            checks.append(f"{name}: unknown — the sandbox did not answer (or is not running); nothing was started")
+        elif port and not _service_reachable(sup, port):
+            ok = False
+            checks.append(f"{name}: running but port {port} is not reachable")
+        else:
+            checks.append(f"{name}: running" + (f" · port {port} reachable" if port else ""))
+    return {"ok": ok, "services": services, "checks": checks, "detail": "; ".join(checks)}
 
 
 #: §4UM: what each project state means for the next request (status/get/switch briefings)
@@ -3842,7 +4470,8 @@ def _briefing(store: ProjectStore, project_id: str) -> Dict[str, Any]:
         }
     plan = ProjectPlan(store, project_id)
     nxt = plan.next_ready_leaf()
-    events = store.list_events(project_id, limit=5)
+    # §4XE: the per-task edit marks are bookkeeping, not news
+    events = [e for e in store.list_events(project_id, limit=10) if e.get("type") != "task_edits"][:5]
     try:
         from ..core.project_research import get_research_index
         research = [
@@ -6377,119 +7006,134 @@ async def tool_manage_projects(
             proj = store.get_project(project_id)
             if not proj:
                 return _err(f"project not found: {project_id}")
-            _status = str(proj.get("status", "")).upper()
-            if _status == "RELEASED":
-                return _ok({"status": "RELEASED",
-                            "note": "already released",
-                            "release": store.get_release(project_id)})
-            # §4UM: a project whose planned work is finished stays open ("ready") — that is releasable too
-            if _status != "DONE" and not store.planned_work_done(project_id):
-                return _err(
-                    f"project is {store.project_state(project_id)}, not ready — finish its planned "
-                    f"tasks first (all of them DONE), then release.")
-            _dirs = " ".join((directions or "").split())
-            if len(_dirs) < 30:
-                return _err(
-                    "release needs `directions`: a usage runbook for the "
-                    "USER (what this project is, how to use it, what the "
-                    "features are, any known limitations). Write it from "
-                    "what you know of the project and retry — the tool "
-                    "adds the verified service commands/ports itself.")
-            # (1) tidy so the rehearsal validates the KEPT file set.
-            from ..core.workspace_cleanup import tidy_project_workspace
+            # §4XE r1 (review minor): one release of a project at a time — two concurrent ones rehearsed the same
+            # servers against each other (each restart broke the other's probe) and both could stamp RELEASED
+            if not _release_lock_take(project_id):
+                return _err("a release of this project is running — wait for its result, then retry if needed")
+            _reh_job: list = []
             try:
-                tidy_project_workspace(store, project_id, min_age_hours=0.0)
-            except Exception as e:
-                logger.debug("release tidy skipped: %s", e)
-            # (2) rehearse. §4SX D3 (design r1 H5): a project with a kept app is gated on that app being UP on
-            # its serving lab — never on `/rehearse` of the live lab (it stops production)
-            reh = await _release_app_gate(context, project_id)
-            if reh is None:
-                reh = _release_rehearsal(context, store, project_id)
-            if not reh.get("ok"):
-                store.log_event(project_id, None, "release_rehearsal_failed",
-                                {"detail": reh.get("detail", "")[:400]})
-                # WARNING pretty: a failed release attempt is exactly the
-                # actionable class per the chat-noise policy — and stop
-                # whatever the rehearsal restarted (don't leave half-started
-                # services of a NOT-released project running).
-                pretty_log("Release Failed",
-                           f"{proj.get('title')}: rehearsal failed — "
-                           f"{reh.get('detail', '')[:120]}",
-                           icon=Icons.FAIL, level="WARNING")
-                _stop_project_services(context, project_id)
-                return _err(
-                    f"release rehearsal FAILED — the project is not released (it stays {store.project_state(project_id)}). "
-                    f"{reh.get('detail', '')}. Fix the issue (or register "
-                    f"the missing deliverables) and retry.")
-            # (3) compose the dossier from REHEARSED facts.
-            mf = store.get_file_manifest(project_id)
-            meta = (proj.get("metadata") or {})
-            # Re-release after an unrelease bumps the dossier REVISION
-            # (fork numbering owns "version"; a same-project re-test is a
-            # revision of the same version).
-            _prior = meta.get("release") or {}
-            _revision = int(_prior.get("revision") or 0) + 1 \
-                if _prior.get("unreleased_at") else int(_prior.get("revision") or 1)
-            release = {
-                "version": int(meta.get("version") or 1),
-                "revision": _revision,
-                "released_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "directions": _dirs[:4000],
-                "services": reh.get("services") or [],
-                "urls": [f"http://127.0.0.1:{s['port']}/"
-                         for s in (reh.get("services") or [])
-                         if s.get("port")] + [a["url"] for a in (reh.get("apps") or []) if a.get("url")],
-                "apps": reh.get("apps") or [],
-                "deliverables": [
-                    {"path": p, "desc": (mf.get(p) or {}).get("desc", "")}
-                    for p in store.list_deliverables(project_id)[:30]
-                ],
-                "config": (meta.get("config") or {}),
-                "rehearsal": reh.get("detail", "")[:600],
-            }
-            if not store.set_release(project_id, release):
-                return _err("failed to persist the release dossier")
-            # Seed config.port from the REHEARSED service (2026-07-25): the
-            # first live fork served on the released version's port because
-            # the parent never recorded one, so create_version's bump had
-            # nothing to bump. The rehearsal's discovered port is the
-            # authoritative value — record it so every future fork can
-            # allocate around it.
-            try:
-                _svc_ports = [s["port"] for s in release["services"]
-                              if s.get("port")]
-                if _svc_ports and not str(
-                        (meta.get("config") or {}).get("port", "")).strip():
-                    store.set_config_value(project_id, "port",
-                                           str(_svc_ports[0]))
-            except Exception as e:
-                logger.debug("release port seed skipped: %s", e)
-            store.update_project(project_id, status="RELEASED")
-            # OS-level immutability (round 2): mode bits catch what the
-            # tool guards can't see (shell writes). AFTER RELEASE.md — the
-            # dossier render needs the last write.
-            try:
-                store.set_workspace_readonly(project_id, True)
-            except Exception:
-                logger.debug("release chmod skipped", exc_info=True)
-            store.log_event(project_id, None, "project_released",
-                            {"version": release["version"],
-                             "services": len(release["services"]),
-                             "rehearsal": release["rehearsal"][:200]})
-            _rel_title = re.sub(r"\s+v\d+$", "", str(proj.get("title") or ""))
-            pretty_log("Project Released",
-                       f"{_rel_title} v{release['version']} — "
-                       f"rehearsal passed ({release['rehearsal'][:80]})",
-                       icon=Icons.OK)
-            return _ok({
-                "status": "RELEASED",
-                "version": release["version"],
-                "rehearsal": release["rehearsal"],
-                "release_md": "RELEASE.md written to the workspace",
-                "note": ("This project is now immutable. Changes fork a new "
-                         "version via action=create_version."),
-            })
+                _status = str(proj.get("status", "")).upper()
+                if _status == "RELEASED":
+                    return _ok({"status": "RELEASED",
+                                "note": "already released",
+                                "release": store.get_release(project_id)})
+                # §4UM: a project whose planned work is finished stays open ("ready") — that is releasable too
+                if _status != "DONE" and not store.planned_work_done(project_id):
+                    return _err(
+                        f"project is {store.project_state(project_id)}, not ready — finish its planned "
+                        f"tasks first (all of them DONE), then release.")
+                _dirs = " ".join((directions or "").split())
+                if len(_dirs) < 30:
+                    return _err(
+                        "release needs `directions`: a usage runbook for the "
+                        "USER (what this project is, how to use it, what the "
+                        "features are, any known limitations). Write it from "
+                        "what you know of the project and retry — the tool "
+                        "adds the verified service commands/ports itself.")
+                # (1) tidy so the rehearsal validates the KEPT file set.
+                from ..core.workspace_cleanup import tidy_project_workspace
+                try:
+                    tidy_project_workspace(store, project_id, min_age_hours=0.0)
+                except Exception as e:
+                    logger.debug("release tidy skipped: %s", e)
+                # (2) rehearse. §4SX D3 (design r1 H5): a project with a kept app is gated on that app being UP on
+                # its serving lab — never on `/rehearse` of the live lab (it stops production)
+                reh = await _release_app_gate(context, project_id)
+                if reh is None:
+                    # §4XE B-M4: docker execs and listen waits — off the event loop (it froze every other request)
+                    # §4XE r2 m5: shielded — a cancelled release does not end the rehearsal's thread, so the
+                    # release lock is let go only when that thread is done (below)
+                    _reh_job.append(asyncio.ensure_future(
+                        asyncio.to_thread(_release_rehearsal, context, store, project_id)))
+                    reh = await asyncio.shield(_reh_job[0])
+                if not reh.get("ok"):
+                    store.log_event(project_id, None, "release_rehearsal_failed",
+                                    {"detail": reh.get("detail", "")[:400]})
+                    # WARNING pretty: a failed release attempt is exactly the actionable class per the chat-noise
+                    # policy. §4XE B-M2: NOTHING else is stopped here — the rehearsal already put back what it started
+                    # anew; a server that ran before the attempt keeps running (this used to stop every project server)
+                    pretty_log("Release Failed",
+                               f"{proj.get('title')}: rehearsal failed — "
+                               f"{reh.get('detail', '')[:120]}",
+                               icon=Icons.FAIL, level="WARNING")
+                    return _err(
+                        f"release rehearsal FAILED — the project is not released (it stays {store.project_state(project_id)}). "
+                        f"{reh.get('detail', '')}. Fix the issue (or register "
+                        f"the missing deliverables) and retry.")
+                # (3) compose the dossier from REHEARSED facts.
+                mf = store.get_file_manifest(project_id)
+                meta = (proj.get("metadata") or {})
+                # Re-release after an unrelease bumps the dossier REVISION
+                # (fork numbering owns "version"; a same-project re-test is a
+                # revision of the same version).
+                _prior = meta.get("release") or {}
+                _revision = int(_prior.get("revision") or 0) + 1 \
+                    if _prior.get("unreleased_at") else int(_prior.get("revision") or 1)
+                release = {
+                    "version": int(meta.get("version") or 1),
+                    "revision": _revision,
+                    "released_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "directions": _dirs[:4000],
+                    "services": reh.get("services") or [],
+                    "urls": [f"http://127.0.0.1:{s['port']}/"
+                             for s in (reh.get("services") or [])
+                             if s.get("port")] + [a["url"] for a in (reh.get("apps") or []) if a.get("url")],
+                    "apps": reh.get("apps") or [],
+                    "deliverables": [
+                        {"path": p, "desc": (mf.get(p) or {}).get("desc", "")}
+                        for p in store.list_deliverables(project_id)[:30]
+                    ],
+                    "config": (meta.get("config") or {}),
+                    "rehearsal": reh.get("detail", "")[:600],
+                }
+                if not store.set_release(project_id, release):
+                    return _err("failed to persist the release dossier")
+                # Seed config.port from the REHEARSED service (2026-07-25): the
+                # first live fork served on the released version's port because
+                # the parent never recorded one, so create_version's bump had
+                # nothing to bump. The rehearsal's discovered port is the
+                # authoritative value — record it so every future fork can
+                # allocate around it.
+                try:
+                    _svc_ports = [s["port"] for s in release["services"]
+                                  if s.get("port")]
+                    if _svc_ports and not str(
+                            (meta.get("config") or {}).get("port", "")).strip():
+                        store.set_config_value(project_id, "port",
+                                               str(_svc_ports[0]))
+                except Exception as e:
+                    logger.debug("release port seed skipped: %s", e)
+                store.update_project(project_id, status="RELEASED")
+                # OS-level immutability (round 2): mode bits catch what the
+                # tool guards can't see (shell writes). AFTER RELEASE.md — the
+                # dossier render needs the last write.
+                try:
+                    store.set_workspace_readonly(project_id, True)
+                except Exception:
+                    logger.debug("release chmod skipped", exc_info=True)
+                store.log_event(project_id, None, "project_released",
+                                {"version": release["version"],
+                                 "services": len(release["services"]),
+                                 "rehearsal": release["rehearsal"][:200]})
+                _rel_title = re.sub(r"\s+v\d+$", "", str(proj.get("title") or ""))
+                pretty_log("Project Released",
+                           f"{_rel_title} v{release['version']} — "
+                           f"rehearsal passed ({release['rehearsal'][:80]})",
+                           icon=Icons.OK)
+                return _ok({
+                    "status": "RELEASED",
+                    "version": release["version"],
+                    "rehearsal": release["rehearsal"],
+                    "release_md": "RELEASE.md written to the workspace",
+                    "note": ("This project is now immutable. Changes fork a new "
+                             "version via action=create_version."),
+                })
+            finally:
+                if _reh_job and not _reh_job[0].done():
+                    _reh_job[0].add_done_callback(
+                        lambda _f, _p=project_id: (_release_lock_give(_p), _f.cancelled() or _f.exception()))
+                else:
+                    _release_lock_give(project_id)
 
         if act == "create_version":
             # Fork a RELEASED project into a fresh development line. The
@@ -6721,10 +7365,10 @@ async def tool_manage_projects(
                                  "dossier revision will bump.")})
 
         if act == "verify_release":
-            # Release health-check (round 3): re-run the rehearsal against
-            # today's reality and report drift vs the dossier. Read-only on
-            # the record (no status change); restarting a dead service is
-            # sanctioned operational healing per the runbook.
+            # Release health-check (round 3): probe today's reality and report drift vs the dossier. §4XE B-M3:
+            # READ-ONLY — nothing is restarted, started or stopped (it ran the rehearsal: every service of the
+            # released project restarted from a read any task turn could call); an ended service is reported with
+            # `run restart`.
             if not project_id and title:                                  # §4PE r3: title-addressed
                 project_id, _verr = _resolve_project_ref(store, None, title)
                 if _verr:
@@ -6738,7 +7382,7 @@ async def tool_manage_projects(
                 return _err(f"project is {proj.get('status')}, not RELEASED "
                             f"— verify_release only checks released projects.")
             rel = store.get_release(project_id)
-            reh = _release_rehearsal(context, store, project_id)
+            reh = await asyncio.to_thread(release_health_probe, context, store, project_id)   # §4XE B-M4
             drift = []
             _now_names = {s.get("name") for s in (reh.get("services") or [])}
             for s in (rel.get("services") or []):
@@ -7270,12 +7914,38 @@ async def tool_manage_projects(
                 store.log_event(pid, root, "context_snapshot",
                                 {"summary": context_summary[:2000]})
             _set_current(context, pid)
+            # §4XE r1 (operator: promotion COPIES, servers follow): each promoted server's whole folder is copied into
+            # the project and the server restarts from the copy; the files the conversation wrote are copied too.
+            # Nothing of the conversation's is moved or changed.
             # §4XD A-M2: the conversation's live runs move with it to the project (they were left behind: the orphan
             # kept its port and a second start of the name took the next one)
-            from .runs import reown_conversation_runs
-            # §4XD r3 minor: off the event loop (the service move reads the sandbox and takes the registry lock)
-            _moved = await asyncio.to_thread(reown_conversation_runs, context, pid)
+            from . import runs as _runs_mod
+            _conv = str(getattr(context, "conversation_key", "") or "")
+
+            def _promote_body():
+                # §4XE r3 F3: ONE worker thread for the copy, the server moves and the change-log entry, awaited
+                # SHIELDED — a stopped turn no longer cuts it between the server moves and the copy of the files
+                # the conversation wrote (the thread ran on; `finish` never did)
+                f = PromotionCopy(store, _conv, pid)
+                moved = _runs_mod.reown_conversation_runs(context, pid, f)
+                return f, moved, f.finish(str(goal or title))
+
+            _job = asyncio.ensure_future(asyncio.to_thread(_promote_body))
+            try:
+                _files, _moved, _fsum = await asyncio.shield(_job)
+            except asyncio.CancelledError:
+                _job.add_done_callback(lambda _f, _p=pid: pretty_log(
+                    "Promotion Kept Going",
+                    f"project {_p}: the copy and the change-log entry completed after the request was stopped"
+                    if not _f.cancelled() and _f.exception() is None else
+                    f"project {_p}: the promotion's copy raised after the request was stopped",
+                    icon=Icons.WARN, level="WARNING"))
+                raise
             _pr = {"promoted": pid, "briefing": _briefing(store, pid)}
+            _pr.update(_fsum)
+            if not _files.copied:
+                _pr["files_note"] = ("Nothing was copied into the project folder (no file recorded as written by "
+                                     "this conversation, and no server's folder copied).")
             if _moved:
                 # §4XD r4: each server says how it moved (restarted, its downtime) or why its restart failed
                 _yes = [f"{n} ({r})" + (f": {why}" if why else "") for n, r, ok_, why in _moved if ok_]
@@ -7304,7 +7974,7 @@ _VISIBLE_ACTIONS = (
     "replan", "task_decompose", "task_add", "task_update", "task_delete", "task_list",
     "autoadvance", "autopilot", "budget", "ledger", "config", "describe_file",
     "unregister_file", "artifact_list", "research", "release", "unrelease", "create_version",
-    "constraint_retire", "promote_from_context",
+    "constraint_retire", "promote_from_context", "verify_release",
 )
 
 MANAGE_PROJECTS_TOOL_DEF = {
@@ -7340,8 +8010,8 @@ MANAGE_PROJECTS_TOOL_DEF = {
             "task_update · task_delete (both: task_ids=[…] for many) · task_list · autoadvance · "
             "autopilot (enabled) · budget · ledger · config · describe_file (when you create or work out a "
             "file) · unregister_file · artifact_list · research (topic/topics) · release (DONE→RELEASED "
-            "when the user says it works or asks for it; directions) · unrelease (editable again) · create_version (change a RELEASED project) · "
-            "constraint_retire · promote_from_context (after the user accepted the offer)."
+            "when the user says it works or asks for it; directions) · verify_release (read-only) · unrelease (editable) · create_version (change a RELEASED project) · "
+            "constraint_retire · promote_from_context (user asked/accepted)."
         ),
         "parameters": {
             "type": "object",

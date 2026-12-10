@@ -195,6 +195,8 @@ def test_a_look_only_command_is_not_a_check():
     assert w.verified                                              # a script it wrote and ran
     w.note("file_system", {"operation": "edit"}, ToolOutcome.ok("e"))
     w.note("browser", {"action": "navigate", "url": "http://localhost:8080"}, ToolOutcome.ok("page"))
+    assert not w.verified                                          # §4XE r5: no own live server holds :8080
+    w.note("browser", {"action": "navigate", "url": "file:///workspace/index.html"}, ToolOutcome.ok("page"))
     assert w.verified
 
 
