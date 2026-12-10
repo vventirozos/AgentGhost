@@ -102,7 +102,6 @@
     "test_interface_voice.py": 15,
     "test_introspective_no_websearch.py": 3,
     "test_isolation_replay.py": 2,
-    "test_job_landing_report_drain.py": 1,
     "test_kb_query_footer.py": 3,
     "test_kv_pin_stable_prefix.py": 4,
     "test_label_noise_leaks_4be.py": 2,
@@ -211,5 +210,5 @@
     "test_workspace_cleanup_deletion_guards.py": 1,
     "test_workspace_tidy.py": 3
   },
-  "total_textual": 824
+  "total_textual": 823
 }

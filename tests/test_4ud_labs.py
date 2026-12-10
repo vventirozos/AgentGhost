@@ -295,19 +295,26 @@ async def test_f4_only_the_owner_s_turn_sees_and_stops_other_conversations_runs(
         plain = await R.tool_run(b, action="status")
         everything = await R.tool_run(b, action="status", all=True)
         stop_name = await R.tool_run(b, action="stop", name="site")
-        # r2: the run id reaches across owners for `stop` ONLY — logs/restart/collect/url of another
-        # conversation's run stay refused for everyone, the owner included, and nothing is read or stopped
+        # §4XD A-M3 (was r2: stop ONLY): in the OWNER's turn a run id reaches logs/url (and status, restart,
+        # collect) of another conversation's run as `stop` does; every other turn is refused and reads nothing
         n0 = len(fake.calls)
-        for act in ("logs", "restart", "collect", "url"):
+        for act in ("logs", "url"):
             other = await R.tool_run(b, action=act, name=rid)
-            assert other.status is OutcomeStatus.REJECTED, act
-        assert len(fake.calls) == n0 and registry_for(a).get(rid)["ended_at"] is None
+            if allowed:
+                assert other.status is not OutcomeStatus.REJECTED and "a run of conversation:convA" in other, act
+            else:
+                assert other.status is OutcomeStatus.REJECTED, act
+        if not allowed:
+            assert len(fake.calls) == n0
+        assert registry_for(a).get(rid)["ended_at"] is None
         stop_id = await R.tool_run(b, action="stop", name=rid)
     finally:
         if tok is not None:
             W.LEAF_ID.reset(tok)
     if origin != "member":
-        assert "site" not in plain and stop_name.status is OutcomeStatus.REJECTED     # by name: still its own only
+        # by name: still its own only — nothing of that name here is an answer (§4XD A-M4), which names the owner
+        assert "site" not in plain and stop_name.reason_code == "run_unknown"
+        assert registry_for(a).get(rid)["state"] != "stopped" or allowed
 
     deletes = [x for x in fake.calls if x.method == "DELETE"]
     if allowed:
@@ -334,7 +341,8 @@ async def test_f4_the_all_view_asks_no_backend(tmp_path, fake, scope):
     ended = _row(c, "conversation:other", "old", place=f"{LAB}/app", backend="labs_job", backend_ref=f"{LAB}/job_2")
     registry_for(c).set_state(ended, "exited", "exit 0")
     r2 = await R.tool_run(c, action="stop", name=ended)
-    assert r2.status is OutcomeStatus.REJECTED and r2.reason_code == "run_ended" and "exited" in r2
+    # §4XD minor: an already-ended run's stop is the OK "already …" answer, by name and by run id alike
+    assert r2.status is OutcomeStatus.OK and r2.reason_code == "run_ended" and "exited" in r2
     assert fake.calls == [] and registry_for(c).get(ended)["state"] == "exited"
 
 
@@ -370,7 +378,7 @@ async def test_f5_run_url_reads_a_published_lab_port_from_the_lab(tmp_path, fake
     assert "not published" in n and "port 9000" in n and "lab http" in n
     fake.on("GET", f"/v1/labs/{LAB}", (404, {"error": "unknown_lab"}))
     g = await R.tool_run(c, action="url", name="api")
-    assert g.status is OutcomeStatus.REJECTED and "is gone" in g
+    assert g.status is OutcomeStatus.OK and g.reason_code == "run_ended" and "is gone" in g      # §4XD: an answer
 
 
 # ================================================================== F8: lab status of a kept lab
@@ -580,7 +588,8 @@ async def test_f11_logs_and_collect_of_a_run_whose_lab_is_gone_say_so(tmp_path, 
     rid = _lab_job_row(c)
     fake.on("GET", f"/v1/labs/{LAB}/jobs/job_0123456789", (404, {"error": "unknown_lab", "message": "no lab"}))
     lg = await R.tool_run(c, action="logs", name="bench")
-    assert lg.status is OutcomeStatus.REJECTED and "its lab was destroyed" in lg and str(lg).startswith("RUN ERROR")
+    # §4XD A-M4: a truthful answer (never the empty OK F11 fixed): OK, headed RUN NOTE, says the lab went
+    assert lg.status is OutcomeStatus.OK and "its lab was destroyed" in lg and str(lg).startswith("RUN NOTE")
     co = await R.tool_run(c, action="collect", name="bench")
     assert co.status is OutcomeStatus.FAILED and "its lab was destroyed — the job's output went with the lab" in co
     assert registry_for(c).get(rid)["state"] == "lost"
@@ -591,7 +600,7 @@ async def test_f11_logs_and_collect_of_a_run_whose_lab_is_gone_say_so(tmp_path, 
     co2 = await R.tool_run(c, action="collect", name="done")
     assert "[run done exited exit=0]" in co2 and "output went with the lab" in co2
     lg2 = await R.tool_run(c, action="logs", name="done")
-    assert lg2.status is OutcomeStatus.REJECTED and "the run had ended: exited, exit 0" in lg2
+    assert lg2.status is OutcomeStatus.OK and "the run had ended: exited, exit 0" in lg2          # §4XD: an answer
 
 
 async def test_f11_the_gone_note_comes_from_the_status_code_not_from_prose(tmp_path, fake, scope):

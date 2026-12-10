@@ -3671,6 +3671,10 @@ def _release_rehearsal(context, store: ProjectStore, project_id: str) -> Dict[st
                 ok = False
                 checks.append(f"{name}: restart raised {type(ex).__name__}")
                 continue
+            # §4XD A-M1: the run row that pointed at the old process follows the restarted one (new token, port)
+            # — else it probed `replaced` and the server was out of reach of every `run` action
+            from .runs import follow_service_change
+            follow_service_change(context, _addr, str(e.get("token") or ""), _r_out, "the release rehearsal")
             # The supervisor reports failures as "Error: …" strings, not
             # exceptions — a failed restart must fail the rehearsal
             # (review 2026-07-30: a portless service's failed restart
@@ -4668,10 +4672,18 @@ async def tool_manage_projects(
             # workspace note on an immutable workspace (round-2 M5).
             _note = (_b.get("note") if isinstance(_b, dict) and _b.get("release")
                      else _workspace_note(rid))
-            return _ok({"switched_to": rid,
-                        "workspace": f"projects/{rid}",
-                        "note": _note,
-                        "briefing": _b})
+            _sw = {"switched_to": rid, "workspace": f"projects/{rid}", "note": _note, "briefing": _b}
+            # §4XD A-M2: the conversation's own live runs stay ITS runs (not the project's) — named with their run
+            # ids, the one way to reach them from inside the project
+            from .runs import conversation_live_runs
+            _cr = conversation_live_runs(context)
+            if _cr:
+                _sw["conversation_runs"] = (
+                    "This conversation's live runs stay the conversation's, not the project's: "
+                    + ", ".join(f"{n} ({rid_} {st})" for n, rid_, st in _cr[:12])
+                    + ". `run status` in the project lists them too; in the owner's own turn reach one by its run "
+                    "id (`run status|logs|url|stop|restart name=<run id>`).")
+            return _ok(_sw)
 
         if act == "exit":
             prev = getattr(context, "current_project_id", None)
@@ -7258,7 +7270,20 @@ async def tool_manage_projects(
                 store.log_event(pid, root, "context_snapshot",
                                 {"summary": context_summary[:2000]})
             _set_current(context, pid)
-            return _ok({"promoted": pid, "briefing": _briefing(store, pid)})
+            # §4XD A-M2: the conversation's live runs move with it to the project (they were left behind: the orphan
+            # kept its port and a second start of the name took the next one)
+            from .runs import reown_conversation_runs
+            # §4XD r3 minor: off the event loop (the service move reads the sandbox and takes the registry lock)
+            _moved = await asyncio.to_thread(reown_conversation_runs, context, pid)
+            _pr = {"promoted": pid, "briefing": _briefing(store, pid)}
+            if _moved:
+                # §4XD r4: each server says how it moved (restarted, its downtime) or why its restart failed
+                _yes = [f"{n} ({r})" + (f": {why}" if why else "") for n, r, ok_, why in _moved if ok_]
+                _no = [f"{n} ({r}): {why or 'not moved'}" for n, r, ok_, why in _moved if not ok_]
+                _pr["runs"] = ((f"This conversation's live runs now belong to the project: {'; '.join(_yes)}."
+                                if _yes else "")
+                               + (f" Not moved (still the conversation's): {'; '.join(_no)}." if _no else "")).strip()
+            return _ok(_pr)
 
     except ValueError as e:
         return _err(str(e))

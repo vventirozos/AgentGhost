@@ -748,8 +748,6 @@ class SandboxJobSupervisor:
         # terminal transition already reaches this chokepoint, so syncing
         # here closes the class that four scattered `_drop_nonce` calls left
         # half-open. Persisted only when something actually changed.
-        if self._sync_nonces(reg):
-            self._save_nonces()
         self.host_dir.mkdir(parents=True, exist_ok=True)
         # UNIQUE temp name. A fixed `registry.tmp` (the shape inherited from
         # services.py) is not safe against a second process sharing this
@@ -767,6 +765,11 @@ class SandboxJobSupervisor:
         from ..utils.host_paths import write_text_atomic_under
         write_text_atomic_under(Path(self.sandbox.host_workspace), self._registry_path,
                                 json.dumps(reg, indent=2))
+        # §4XD r2 M-1: the nonces follow the state the registry HOLDS — synced only after the write landed. Synced
+        # before it, a write that failed (and a landing rolled back) still dropped the running job's nonce, and
+        # the next sweep refused its genuine exit file: an exit-0 job landed LOST.
+        if self._sync_nonces(reg):
+            self._save_nonces()
 
     def list_entries(self) -> List[dict]:
         """Read-only snapshot of every tracked job, oldest first."""
@@ -802,7 +805,7 @@ class SandboxJobSupervisor:
         # a bare-id stamp let the TTL reaper aim `_kill_pgroup` (a
         # SESSION-wide kill) at a recycled pid within its 45-min window
         # (§4BW CRITICAL-1). StartedAt changes on every restart; a legacy
-        # id-only stamp mismatches this form and `_generation_ok` reads it
+        # id-only stamp mismatches this form and `_generation_verdict` reads it
         # dead — the safe direction for a kill primitive.
         try:
             container = getattr(self.sandbox, "container", None)
@@ -850,16 +853,33 @@ class SandboxJobSupervisor:
         :meth:`_pid_state` and handle None."""
         return self._pid_state(pid) is True
 
-    def _generation_ok(self, entry: dict) -> bool:
-        """False only on a POSITIVE container-generation mismatch: the pid
-        recorded for this entry belonged to a container that no longer
-        exists, so the number must never be trusted OR signalled. An
-        unstamped entry, or an unknown current generation, gets the benefit
-        of the doubt and falls through to the pid check."""
+    def _identity_now(self) -> Optional[str]:
+        """The CURRENT container identity, read only once a container EXISTS
+        (§4XD M3): with no container object the stamp check used to be
+        skipped and the bare pid probed through an exec that itself created
+        or resumed the container — a pid stamped in an OLD container read
+        alive as whatever process now has that number, and the reaper or
+        cancel would signal that process's SESSION. None = still unknown."""
+        if getattr(self.sandbox, "container", None) is None:
+            try:
+                _ens = getattr(self.sandbox, "ensure_running", None)
+                if callable(_ens):
+                    _ens()
+                else:
+                    self._exec("true", timeout=10)
+            except Exception:  # noqa: BLE001 — unknown, never "same container"
+                return None
+        return self._container_generation()
+
+    def _generation_verdict(self, entry: dict) -> Optional[bool]:
+        """True: the row's pid belongs to the container that exists now.
+        False: a POSITIVE mismatch — the pid belonged to a container that no
+        longer exists, so the number must never be trusted OR signalled.
+        None: the current identity could not be read (§4XD M3: never "same
+        container" by default — nothing is signalled or landed on it)."""
         if not isinstance(entry, dict):
             return False
         stamped = entry.get("container_id")
-        gen = self._container_generation()
         if not stamped:
             # ⚠ NOT "benefit of the doubt" any more. The registry lives on
             # the bind mount, so a supervised command can write a row naming
@@ -872,15 +892,82 @@ class SandboxJobSupervisor:
             # unstamped row is either forged or predates the stamp — neither
             # earns a signal. Only trusted when the generation is itself
             # unknown (a stub manager with no container).
-            return gen is None
-        return not (gen and gen != stamped)
+            # §4XD r2 m-4: a REAL manager (one that provisions: `ensure_running`)
+            # whose container is not there yet is not "unknown generation,
+            # trust the pid" — probing the bare pid would create the container
+            # and read whatever has that number now. A stub with no container
+            # and no way to make one keeps the old trust.
+            if (callable(getattr(self.sandbox, "ensure_running", None))
+                    and getattr(self.sandbox, "container", None) is None):
+                return None
+            return self._container_generation() is None
+        gen = self._identity_now()
+        if not gen:
+            return None
+        return gen == stamped
+
+    def _stamped_state(self, entry: dict) -> tuple:
+        """``(identity, state)`` — THE liveness check for a registry row
+        (§4XD M3): the identity verdict, then the pid probe, then the identity
+        read AGAIN — a container recreated during the probe makes the stamped
+        process gone, whatever the probe saw. A pid is signalled only when
+        identity is True and state is not False."""
+        ident = self._generation_verdict(entry)
+        if ident is not True:
+            return ident, (False if ident is False else None)
+        st = self._pid_state(entry.get("pid"))
+        if entry.get("container_id"):
+            g2 = self._container_generation()
+            if not g2:
+                return None, None
+            if g2 != entry.get("container_id"):
+                return False, False
+        return True, st
 
     def _entry_alive(self, entry: dict) -> bool:
         if not isinstance(entry, dict):
             return False
-        if not self._generation_ok(entry):
+        return self._stamped_state(entry) == (True, True)
+
+    def _land(self, jid: str, entry: dict, reg: dict, state: str, *, notify: bool = True,
+              **fields) -> bool:
+        """THE terminal transition of a job (§4XD M4): RUNNING → ``state``,
+        SAVED, its files cleaned, then the finish hook fired EXACTLY once (the
+        workspace ledger books the real outcome). ``notify``: queue the report
+        + wake (``reported_at``/``woken_at`` present and null). A row that is
+        not RUNNING is left alone (False) — a second landing never fires
+        twice. §4XD r1: the landing is on disk BEFORE the hook fires; a save
+        that fails puts the row back as it was and raises (the job's nonce is
+        untouched: `_save` syncs nonces only after the write), so the hook
+        fires on the landing that does reach the disk, once.
+
+        AT-MOST-ONCE, deliberately (§4XD r2 m-4): the hook (the workspace
+        ledger's `record_job_finished`) appends an outcome row and is not
+        idempotent, so it is never re-fired; an agent crash between the save
+        and the hook leaves that one outcome unbooked. Every terminal state
+        write in this module goes through here
+        (tests/test_4xd_x2_services_jobs.py enumerates them)."""
+        if not isinstance(entry, dict) or entry.get("state") != STATE_RUNNING:
             return False
-        return self._pid_alive(entry.get("pid"))
+        if state not in _STATES or state == STATE_RUNNING:
+            raise ValueError(f"not a terminal job state: {state!r}")
+        before = dict(entry)
+        now = time.time()
+        entry["state"] = state
+        entry["finished_at"] = now
+        entry.update(fields)
+        if notify:
+            entry["reported_at"] = None
+            entry["woken_at"] = None
+        try:
+            self._save(reg)
+        except Exception:
+            entry.clear()
+            entry.update(before)
+            raise
+        self._cleanup_files(jid, entry=entry)
+        _fire_finish(entry)
+        return True
 
     def _kill_pgroup(self, pid) -> bool:
         """TERM then KILL the whole process group (``setsid`` made the job's
@@ -1950,13 +2037,7 @@ class SandboxJobSupervisor:
                     continue
                 code = self._read_exit(jid)
                 if code is not None:
-                    entry["state"] = STATE_DONE
-                    entry["exit_code"] = int(code)
-                    entry["finished_at"] = time.time()
-                    entry["reported_at"] = None
-                    entry["woken_at"] = None
-                    self._cleanup_files(jid, entry=entry)
-                    _fire_finish(entry)                                  # §4PF (W7)
+                    self._land(jid, entry, reg, STATE_DONE, exit_code=int(code))      # §4PF (W7)
                     changed.append(entry)
                     dirty = True
                     continue
@@ -1968,13 +2049,16 @@ class SandboxJobSupervisor:
                 # ("PID recycling across a container recreate … pointed
                 # stop() at innocents"); the expiry branch below used to
                 # kill before asking, which is the same defect.
-                gen_ok = self._generation_ok(entry)
-                if not gen_ok:
-                    entry["state"] = STATE_LOST
-                    entry["finished_at"] = time.time()
-                    entry["reported_at"] = None
-                    entry["woken_at"] = None
-                    self._cleanup_files(jid, entry=entry)
+                # §4XD M3: the identity is read AFTER the container exists;
+                # unreadable → the row is left for the next sweep (neither
+                # landed nor signalled). §4XD M4: LOST here fires the finish
+                # hook like every other landing — the ledger read "still
+                # running" for good.
+                gen_ok = self._generation_verdict(entry)
+                if gen_ok is None:
+                    continue
+                if gen_ok is False:
+                    self._land(jid, entry, reg, STATE_LOST)
                     changed.append(entry)
                     dirty = True
                     continue
@@ -1988,23 +2072,22 @@ class SandboxJobSupervisor:
                     # process). The live log is kept, NOT truncated in place:
                     # the writer holds its offset, and _read_log already
                     # head+tails it for the model.
-                    if self._pid_state(entry.get("pid")) is not False:
+                    _id, _st = self._stamped_state(entry)
+                    if _id is None:
+                        continue
+                    if _id is True and _st is not False:
                         self._kill_pgroup(entry.get("pid"))
-                    entry["state"] = STATE_EXPIRED
-                    entry["finished_at"] = time.time()
-                    entry["expired_reason"] = "log_size_cap"
-                    self._cleanup_files(jid, entry=entry)
-                    _fire_finish(entry)                                  # §4PF r4
-                    entry["reported_at"] = None
-                    entry["woken_at"] = None
+                    self._land(jid, entry, reg, STATE_EXPIRED if _id else STATE_LOST,  # §4PF r4
+                               **({"expired_reason": "log_size_cap"} if _id else {}))
                     changed.append(entry)
                     dirty = True
-                    pretty_log(
-                        "Job Log Cap",
-                        f"{jid} exceeded the {maxlog // (1024 * 1024)}MB "
-                        f"job-log cap and was killed: "
-                        f"{str(entry.get('command'))[:70]}",
-                        level="WARNING", icon=Icons.STOP)
+                    if _id:
+                        pretty_log(
+                            "Job Log Cap",
+                            f"{jid} exceeded the {maxlog // (1024 * 1024)}MB "
+                            f"job-log cap and was killed: "
+                            f"{str(entry.get('command'))[:70]}",
+                            level="WARNING", icon=Icons.STOP)
                     continue
                 if time.time() >= float(entry.get("deadline_at") or 0):
                     # Probe BEFORE signalling. A generation match only says
@@ -2014,25 +2097,24 @@ class SandboxJobSupervisor:
                     # otherwise have its recycled pid signalled, and the blast
                     # radius is now a whole SESSION (services launch under
                     # setsid too, so that could be an entire service tree).
-                    if self._pid_state(entry.get("pid")) is not False:
+                    _id, _st = self._stamped_state(entry)
+                    if _id is None:
+                        continue
+                    if _id is True and _st is not False:
                         self._kill_pgroup(entry.get("pid"))
-                    entry["state"] = STATE_EXPIRED
-                    entry["finished_at"] = time.time()
-                    self._cleanup_files(jid, entry=entry)
-                    _fire_finish(entry)                                  # §4PF r4
-                    entry["reported_at"] = None
-                    entry["woken_at"] = None
+                    self._land(jid, entry, reg, STATE_EXPIRED if _id else STATE_LOST)   # §4PF r4
                     changed.append(entry)
                     dirty = True
-                    pretty_log(
-                        "Job Expired",
-                        f"{jid} hit its {int(job_ttl_s() / 60)}min lifetime "
-                        f"cap and was killed: "
-                        f"{str(entry.get('command'))[:70]}",
-                        level="WARNING", icon=Icons.STOP)
+                    if _id:
+                        pretty_log(
+                            "Job Expired",
+                            f"{jid} hit its {int(job_ttl_s() / 60)}min lifetime "
+                            f"cap and was killed: "
+                            f"{str(entry.get('command'))[:70]}",
+                            level="WARNING", icon=Icons.STOP)
                     continue
-                state = self._pid_state(entry.get("pid"))
-                if state is not False:
+                _id, state = self._stamped_state(entry)
+                if _id is None or (_id is True and state is not False):
                     # Alive, or UNKNOWN (the probe failed, not the job).
                     # Leaving the row RUNNING costs one more sweep; calling
                     # it LOST on a docker hiccup would stop tracking a live
@@ -2044,15 +2126,9 @@ class SandboxJobSupervisor:
                 # its exit code destroyed), so re-read before concluding.
                 late = self._wait_for_sentinel(jid, _SENTINEL_GRACE_S)
                 if late is not None:
-                    entry["state"] = STATE_DONE
-                    entry["exit_code"] = int(late)
+                    self._land(jid, entry, reg, STATE_DONE, exit_code=int(late))     # §4PF (W7)
                 else:
-                    entry["state"] = STATE_LOST
-                entry["finished_at"] = time.time()
-                self._cleanup_files(jid, entry=entry)
-                _fire_finish(entry)                                      # §4PF (W7)
-                entry["reported_at"] = None
-                entry["woken_at"] = None
+                    self._land(jid, entry, reg, STATE_LOST)
                 changed.append(entry)
                 dirty = True
             if self._trim_terminal(reg):
@@ -2124,11 +2200,16 @@ class SandboxJobSupervisor:
                 return False, (f"Job {jid} is already {entry.get('state')} "
                                f"— nothing to cancel.")
             # Same rule as reap: never signal a pid from a dead container
-            # generation — it belongs to an unrelated process now.
-            if not self._generation_ok(entry):
-                entry["state"] = STATE_LOST
-                entry["finished_at"] = time.time()
-                self._cleanup_files(jid, entry=entry)
+            # generation — it belongs to an unrelated process now (§4XD M3:
+            # judged against the identity read after the container exists).
+            _id, _st = self._stamped_state(entry)
+            if _id is None:
+                return False, (
+                    f"Error: could not read the sandbox container's identity, so "
+                    f"job {jid}'s pid {entry.get('pid')} cannot be verified as its "
+                    f"process — nothing was signalled; it stays RUNNING. Retry.")
+            if _id is False:
+                self._land(jid, entry, reg, STATE_LOST, notify=False)               # §4XD M4
                 self._save(reg)
                 return False, (
                     f"Job {jid} is gone — its container was recreated, so "
@@ -2141,10 +2222,7 @@ class SandboxJobSupervisor:
                     f"{entry.get('pid')} still alive after TERM+KILL). "
                     f"Left RUNNING — reporting a cancel that did not happen "
                     f"would hide a live process.")
-            entry["state"] = STATE_CANCELLED
-            entry["finished_at"] = time.time()
-            self._cleanup_files(jid, entry=entry)
-            _fire_finish(entry)                                          # §4PF r4
+            self._land(jid, entry, reg, STATE_CANCELLED, notify=False)              # §4PF r4
             self._save(reg)
         pretty_log("Job Cancelled", f"{jid} killed on request", icon=Icons.STOP)
         return True, (f"Job {jid} cancelled (process group killed). Output so "

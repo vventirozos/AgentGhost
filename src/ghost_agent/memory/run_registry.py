@@ -91,10 +91,12 @@ class RunRegistry:
             logger.warning("run registry: start not recorded", exc_info=True)
             return None
 
-    def set_state(self, run_id: str, state: str, note: str = "", *, only_live: bool = False,
+    def set_state(self, run_id: str, state: str, note: str = "", *, only_live: bool = True,
                   revive: bool = False) -> None:
-        """Write a PROBED state back. An ended state stamps ``ended_at`` once. ``only_live``: never over a row
-        that already ended (review r2: a landed-job write-back racing a `run stop` turned "stopped" into "exited").
+        """Write a PROBED state back. An ended state stamps ``ended_at`` once. A row that already ENDED keeps its
+        recorded end: no later write changes its state or note (review r2: a landed-job write-back racing a `run
+        stop` turned "stopped" into "exited"; §4XD: a late probe wrote "replaced" over a recorded "stopped" — every
+        caller now gets the only-live rule; ``only_live`` stays accepted and is the only behaviour).
         A LIVE state never lands on an ended row (review 11-05 R-m8: a probe that read before a concurrent stop wrote
         "running" over "stopped", and the row was live by state, ended by timestamp) — except ``revive``: the caller
         KNOWS the process runs again (a restart that could not stop it), which clears ``ended_at``."""
@@ -103,8 +105,7 @@ class RunRegistry:
             with self._lock, contextlib.closing(self._connect()) as c, c:
                 if state in ENDED:
                     c.execute("UPDATE runs SET state=?, state_note=?, last_probe_at=?, "
-                              "ended_at=COALESCE(ended_at, ?) WHERE run_id=?"
-                              + (" AND ended_at IS NULL" if only_live else ""),
+                              "ended_at=COALESCE(ended_at, ?) WHERE run_id=? AND ended_at IS NULL",
                               (state, (note or "")[:300], now, now, run_id))
                 elif revive:
                     c.execute("UPDATE runs SET state=?, state_note=?, last_probe_at=?, ended_at=NULL WHERE run_id=?",
@@ -114,6 +115,38 @@ class RunRegistry:
                               "AND ended_at IS NULL", (state, (note or "")[:300], now, run_id))
         except Exception:  # noqa: BLE001
             logger.warning("run registry: state not recorded", exc_info=True)
+
+    def retarget(self, run_id: str, *, token: str, port: Optional[int], note: str = "") -> bool:
+        """§4XD A-M1: the row follows its service when something other than `run` restarted it (the release
+        rehearsal): the new token and port, and live again — the process the row points at runs (a restart of a
+        server whose row had ended brings the row back with it). True when a row was updated."""
+        try:
+            now = time.time()
+            with self._lock, contextlib.closing(self._connect()) as c, c:
+                cur = c.execute("UPDATE runs SET backend_token=?, port=?, state='running', state_note=?, "
+                                "last_probe_at=?, ended_at=NULL WHERE run_id=?",
+                                (token or "", port, (note or "")[:300], now, run_id))
+                return cur.rowcount > 0
+        except Exception:  # noqa: BLE001
+            logger.warning("run registry: retarget not recorded", exc_info=True)
+            return False
+
+    def set_owner(self, run_id: str, owner: str, backend_ref: Optional[str] = None) -> bool:
+        """§4XD A-M2: a LIVE row moves to another owner (a conversation promoted to a project). An ended row keeps
+        its owner (history). ``backend_ref``: its backend key moved with it (r2 M3: the service entry re-keyed to
+        the project). True when a row was moved."""
+        try:
+            with self._lock, contextlib.closing(self._connect()) as c, c:
+                if backend_ref is None:
+                    cur = c.execute("UPDATE runs SET owner=? WHERE run_id=? AND ended_at IS NULL",
+                                    (owner or "", run_id))
+                else:
+                    cur = c.execute("UPDATE runs SET owner=?, backend_ref=? WHERE run_id=? AND ended_at IS NULL",
+                                    (owner or "", backend_ref, run_id))
+                return cur.rowcount > 0
+        except Exception:  # noqa: BLE001
+            logger.warning("run registry: owner not moved", exc_info=True)
+            return False
 
     def set_meta(self, run_id: str, **fields) -> bool:
         """Merge ``fields`` into the row's ``meta`` JSON (None removes a key). §4SX D3: the down-notice period of an

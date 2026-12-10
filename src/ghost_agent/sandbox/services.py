@@ -80,6 +80,18 @@ MAX_SERVICES = 5
 #: §4UY C13: at the cap, on the OWNER's own turn, a conversation's (project-less) server IDLE this long (no start,
 #: status/logs by name, or line in its log) is stopped to make room
 STALE_SERVER_S = 24 * 3600
+#: §4XD M2 (operator): a row DEAD this long (best-known death: its last sign of life) is removed by maintenance
+DEAD_ROW_MAX_AGE_S = 7 * 86400
+#: §4XD M2: a dead row's $GHOST_SERVICE_TOKEN still authenticates this long after the death became KNOWN (the
+#: crash → restart window); refused after that, and at once when the row is removed
+DEAD_TOKEN_GRACE_S = 600
+#: §4XD r1: the reaper records every service row's liveness this often (dead_since / its clearing), so the token
+#: check — which does NO container work — answers from a reading at most this old
+LIVENESS_SWEEP_EVERY_S = 300.0
+#: §4XD r2 m-2: how long a launching row (no pid recorded yet) authenticates its token from its start
+LAUNCH_TOKEN_WINDOW_S = 120.0
+#: §4XD r1: the most a shutdown spends reading service liveness; rows not read in time count as live (keep)
+_LIVE_COUNT_BUDGET_S = 20.0
 # ⚠ `--` IS ILLEGAL IN A BARE NAME. `_file_stem` maps `project:service` to
 # `project--service`, so a bare name containing `--` collides with a scoped
 # key: `acme:api` and `acme--api` both validate and both derive the stem
@@ -189,6 +201,8 @@ def unpublished_port_warning(port: int, published_ports: Optional[set] = None,
         span = spec or os.environ.get("GHOST_SANDBOX_SERVICE_PORTS", SUGGESTED_PORTS)
     else:
         span = "none"
+    _suggest = (span if published_ports else
+                os.environ.get("GHOST_SANDBOX_SERVICE_PORTS", SUGGESTED_PORTS))   # live probe 12-10: the configured range
     _stored = ""
     if command:
         _stored = (f"\nStored command: {command}"
@@ -199,7 +213,7 @@ def unpublished_port_warning(port: int, published_ports: Optional[set] = None,
         f"INSIDE the sandbox — the user's browser can't open it and "
         f"`{REMOTE_SERVE_SCRIPT} {port}` would map the tailnet onto an empty "
         f"port. For user/remote access it has to MOVE to a published port "
-        f"(one of {SUGGESTED_PORTS}): action='stop', then action='start' "
+        f"(one of {_suggest}): action='stop', then action='start' "
         f"with the new port and the same command and workdir — and if the "
         f"command itself names {port}, change it there too, or make the app "
         f"bind $PORT. A restart KEEPS port {port}." + _stored
@@ -474,12 +488,274 @@ def add_default_port(command, port, *, loopback: bool = False):
     return prefix + shlex.join(new), note
 
 
+#: §4XD r2 M-3: shell operators end a word outside quotes (`8100||true` → `8100`)
+_SHELL_OPS = frozenset(";&|()")
+#: hosts whose `host:PORT` is this service's own listen/loopback address
+_LOCAL_HOSTS = frozenset({"", "localhost", "127.0.0.1", "0.0.0.0", "[::]", "[::1]", "::1", "::", "*"})
+#: shells whose `-c` argument is itself a command line (re-scanned)
+_C_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh"})
+
+
+def _heredoc_delim(word: str) -> Optional[str]:
+    """The terminator a ``<<WORD`` / ``<<-'WORD'`` redirection names (up to a
+    following redirection, ``<<'EOF'>a``), or None (``<<<`` is a
+    here-string)."""
+    if not word.startswith("<<") or word.startswith("<<<"):
+        return None
+    d = word[2:].lstrip("-")
+    if d[:1] in ("'", '"'):
+        j = d.find(d[0], 1)
+        return (d[1:j] if j > 0 else None) or None
+    k = next((i for i, c in enumerate(d) if c in "<>"), len(d))
+    return d[:k].replace("\\", "") or None
+
+
+def _shell_words(cmd: str):
+    """``(start, end, new_segment)`` of each shell word: whitespace and the
+    operators ``; & | ( )`` end a word outside quotes, quotes and backslash
+    escapes stay inside it; ``new_segment`` marks the first word after an
+    operator or a newline. A here-document's BODY is opaque text (§4XD r3:
+    an apostrophe in ``<<'EOF'`` … ``EOF`` used to open a quote that swallowed
+    the rest of the command); scanning resumes after its terminator line.
+    One linear pass — no regex, no backtracking (§4XD r1 m-2)."""
+    i, n = 0, len(cmd)
+    seg = True
+    pending = []                      # heredoc terminators whose bodies start at the next newline
+    prev_heredoc_op = False
+    arith = 0                         # inside $(( … )) / (( … )): `<<` is a shift, not a here-document
+    while i < n:
+        while i < n and (cmd[i].isspace() or cmd[i] in _SHELL_OPS):
+            if cmd.startswith("((", i):
+                arith += 1
+                i += 2
+                continue
+            if arith and cmd.startswith("))", i):
+                arith -= 1
+                i += 2
+                continue
+            if cmd[i] == "\n" and pending:
+                i += 1
+                for d in pending:     # skip each body up to its terminator line
+                    while i < n:
+                        j = cmd.find("\n", i)
+                        line = cmd[i:j if j >= 0 else n]
+                        i = (j + 1) if j >= 0 else n
+                        if line.strip() == d:
+                            break
+                pending = []
+                seg = True
+                continue
+            if cmd[i] in _SHELL_OPS or cmd[i] == "\n":
+                seg = True
+            i += 1
+        if i >= n:
+            return
+        start, quote = i, None
+        while i < n:
+            ch = cmd[i]
+            if quote:
+                if ch == quote:
+                    quote = None
+                elif ch == "\\" and quote == '"':
+                    i += 1
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "\\":
+                i += 1
+            elif ch.isspace() or ch in _SHELL_OPS:
+                break
+            i += 1
+        end = min(i, n)
+        word = cmd[start:end]
+        # the redirection may be glued to the word before it (`cat<<EOF`); quotes before it are not ours
+        hd = word.find("<<")
+        hd_part = word[hd:] if hd >= 0 and not any(c in word[:hd] for c in "'\"\\") else ""
+        if arith:
+            prev_heredoc_op = False
+        elif prev_heredoc_op:
+            d = _heredoc_delim("<<" + word)
+            if d:
+                pending.append(d)
+            prev_heredoc_op = False
+        elif hd_part in ("<<", "<<-"):
+            prev_heredoc_op = True
+        elif hd_part:
+            d = _heredoc_delim(hd_part)
+            if d:
+                pending.append(d)
+        yield start, end, seg
+        seg = False
+
+
+def _host_is_local(prefix: str) -> bool:
+    """The host part of ``prefix`` (what precedes ``:PORT``): after a scheme,
+    a ``/``, ``@``, ``=``, ``,`` or a last ``:`` (``TCP:127.0.0.1``);
+    ``[v6]`` kept whole."""
+    p = prefix
+    if p.endswith("]") and "[" in p:
+        host = p[p.rindex("["):]
+    else:
+        cut = max(p.rfind(c) for c in "/@=,:")
+        host = p[cut + 1:]
+    return host.lower() in _LOCAL_HOSTS
+
+
+def _rewrite_port_word(word: str, old: str, new: str) -> str:
+    """One shell word with the port ``old`` replaced: the whole word is the
+    port; its value after a final ``=`` is; or it carries ``:PORT`` (end of
+    word, or before a ``/`` path) on a LOCAL host (``:8100``,
+    ``0.0.0.0:8100``, ``http://localhost:8100/x``) — never another host's
+    port (``http://other:8100``). Quotes kept. Digits inside a word never
+    match."""
+    core = word
+    q = ""
+    if len(core) >= 4 and core.startswith('\\"') and core.endswith('\\"'):
+        q, core = '\\"', core[2:-2]                        # §4XD r3: \"8100\" inside a "…" script
+    elif len(core) >= 2 and core[0] == core[-1] and core[0] in "'\"":
+        q, core = core[0], core[1:-1]
+    if core == old:
+        return q + new + q
+    eq = core.rfind("=")
+    if eq >= 0:
+        val = core[eq + 1:]
+        for vq in ("", '"', "'", '\\"'):
+            if val == f"{vq}{old}{vq}":
+                return q + core[:eq + 1] + vq + new + vq + q
+    needle = ":" + old
+    out, i, changed = [], 0, False
+    while True:
+        j = core.find(needle, i)
+        if j < 0:
+            break
+        after = j + len(needle)
+        if (after == len(core) or core[after] in "/?#") and _host_is_local(core[:j]):
+            out.append(core[i:j] + ":" + new)
+            changed = True
+        else:
+            out.append(core[i:after])
+        i = after
+    if not changed:
+        return word
+    out.append(core[i:])
+    return q + "".join(out) + q
+
+
+#: wrappers that run the command after them — and how many argument words each option takes
+_WRAPPERS = {"exec": {}, "command": {}, "nohup": {}, "setsid": {}, "env": {"-u": 1, "-C": 1, "-S": 1},
+             "nice": {"-n": 1}, "stdbuf": {"-i": 1, "-o": 1, "-e": 1}, "timeout": {"-s": 1, "-k": 1},
+             "ionice": {"-c": 1, "-n": 1}, "chrt": {}, "taskset": {}}
+_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+#: wrappers that take one positional before the command (`timeout 3600 …`)
+_WRAPPER_POSITIONALS = {"timeout": 1, "chrt": 1, "taskset": 1}
+
+
+def _segment_program(words) -> Optional[str]:
+    """The program a segment runs: past ``VAR=…`` assignments and the wrapper
+    commands above with their options and positionals (§4XD r3 m-1:
+    ``timeout 3600 sh -c '…'``, ``setsid bash -c '…'``)."""
+    i, n = 0, len(words)
+    while i < n:
+        w = words[i]
+        base = w.rsplit("/", 1)[-1]
+        if _ASSIGN_RE.fullmatch(w):
+            i += 1
+            continue
+        if base in _WRAPPERS:
+            opts, pos = _WRAPPERS[base], _WRAPPER_POSITIONALS.get(base, 0)
+            i += 1
+            while i < n and words[i].startswith("-") and words[i] != "--":
+                i += 1 + opts.get(words[i], 0)
+            if i < n and words[i] == "--":
+                i += 1
+            i += pos
+            continue
+        return w
+    return None
+
+
+def _rewrite_ports(cmd: str, old: str, new: str, changes: list, depth: int = 0) -> str:
+    parts, last = [], 0
+    seg_words: list = []
+    script_next = False
+    for start, end, seg in _shell_words(cmd):
+        if seg:
+            seg_words, script_next = [], False
+        word = cmd[start:end]
+        if script_next and depth < 3:
+            script_next = False
+            q = word[0] if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"" else ""
+            inner = word[1:-1] if q else word
+            new_inner = _rewrite_ports(inner, old, new, changes, depth + 1)
+            nw = q + new_inner + q
+        else:
+            nw = _rewrite_port_word(word, old, new)
+            if nw != word:
+                changes.append((word, nw))
+            prog = _segment_program(seg_words)
+            if (prog is not None and prog.rsplit("/", 1)[-1] in _C_SHELLS
+                    and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word)):
+                script_next = True
+        seg_words.append(word)
+        if nw != word:
+            parts += [cmd[last:start], nw]
+            last = end
+    parts.append(cmd[last:])
+    return "".join(parts)
+
+
+def rewrite_command_port(command, old_port, new_port):
+    """``(command, rewritten, left)``: the command with the port ``old_port``
+    moved to ``new_port`` (see `substitute_command_port`), the ``(before,
+    after)`` of every word rewritten, and every word still carrying the old
+    number as written — so a partial or missed rewrite is said, not silent
+    (§4XD r2 M-3)."""
+    cmd = str(command or "")
+    old, new = str(int(old_port)), str(int(new_port))
+    changes: list = []
+    out = _rewrite_ports(cmd, old, new, changes)
+    left = []
+    for m in re.finditer(rf"(?<!\d){old}(?!\d)", out):
+        a = max(out.rfind(c, 0, m.start()) for c in " \t\n") + 1
+        bs = [out.find(c, m.end()) for c in " \t\n"]
+        b = min([x for x in bs if x >= 0] or [len(out)])
+        w = out[a:b]
+        if w not in left:
+            left.append(w)
+    return out, changes, left
+
+
+def _port_rewrite_note(old, new, rewritten, left) -> str:
+    """The start/restart note for a moved port: every word rewritten, and —
+    whenever any remain, a partial rewrite included — every word still
+    carrying the old number, left as written (§4XD r2 M-3)."""
+    bits = []
+    if rewritten:
+        bits.append(f"rewrote the hardcoded {old} in the command to {new}: "
+                    + ", ".join(f"`{a}` → `{b}`" for a, b in rewritten[:8]))
+    if left:
+        bits.append(f"the command still contains {old} in "
+                    + ", ".join(f"`{w[:80]}`" for w in left[:8])
+                    + f" — left as written (not a local port this supervisor rewrites); the service "
+                    f"was given port {new} ($PORT): make sure the app binds it")
+    return "; ".join(bits)
+
+
 def substitute_command_port(command, old_port, new_port) -> str:
-    """Rewrite a hardcoded port literal when the lease lands elsewhere —
+    """Rewrite a hardcoded port when the lease lands elsewhere —
     ``http.server 8102`` must become ``http.server 8103`` or the app binds
-    the port the report doesn't name. Word-boundary, all occurrences."""
-    return re.sub(rf"\b{int(old_port)}\b", str(int(new_port)),
-                  str(command or ""))
+    the port the report doesn't name.
+
+    At the shell-WORD level (§4XD r1 M-C, r2 M-3). Words end at whitespace
+    and at ``; & | ( )`` outside quotes. A word that IS the port
+    (``python app.py 8100``, ``serve -l 8100``, ``--port 8100||true`` —
+    also ``sleep 8100``: the note names every rewrite), whose value after a
+    final ``=`` is (``-Dserver.port=8100``, ``APP_PORT=8100``), or that
+    carries ``:PORT`` on a LOCAL host (``--bind :8100``, ``0.0.0.0:8100``,
+    ``http://localhost:8100/``) is rewritten; another host's port
+    (``http://other:8100``) and digits inside a word (``build-8101``,
+    ``v8100x``) never are. The script argument of ``sh/bash/zsh -c`` is
+    re-scanned the same way, its quotes kept."""
+    return rewrite_command_port(command, old_port, new_port)[0]
 
 
 def _norm_cmd(c) -> str:
@@ -660,6 +936,7 @@ class ServiceSupervisor:
         # of which also acquires it) so a concurrent start of the same name
         # can't slip into the stop→start window (review 2026-07-22).
         self._lock = threading.RLock()
+        self._tl = threading.local()
 
     # -- paths / registry ---------------------------------------------------
 
@@ -833,8 +1110,9 @@ class ServiceSupervisor:
         # 8 for one service restart. They go to the durable record here
         # (the manager's `quiet` path keeps its own line off the stream AND
         # out of the file), so a kill or relaunch is still on record.
-        pretty_log("Sandbox Exec", f"service supervisor: {cmd}", icon=Icons.TOOL_SHELL,
-                   durable_only=True)
+        if not getattr(getattr(self, "_tl", None), "quiet", False):
+            pretty_log("Sandbox Exec", f"service supervisor: {cmd}", icon=Icons.TOOL_SHELL,
+                       durable_only=True)
         if _rg.accepts_quiet(self.sandbox.execute):
             out, code = self.sandbox.execute(cmd, timeout=timeout, quiet=True)
         else:                      # a manager without the `quiet` switch
@@ -987,18 +1265,83 @@ class ServiceSupervisor:
         to the plain pid check."""
         return self._entry_state(entry) is True
 
-    def _entry_state(self, entry) -> Optional[bool]:
+    def _identity_now(self) -> Optional[str]:
+        """The CURRENT container identity, read only once a container EXISTS
+        (§4XD M3). With no container object yet, the old check skipped the
+        stamp and probed the bare pid through an exec that itself created
+        (or resumed) the container — so a pid stamped in an old container
+        read ALIVE as whatever process now has that number. The container is
+        made to exist first (``ensure_running``, else one no-op exec), then
+        its identity is read. None = still unknown."""
+        if getattr(self.sandbox, "container", None) is None:
+            try:
+                _ens = getattr(self.sandbox, "ensure_running", None)
+                if callable(_ens):
+                    _ens()
+                else:
+                    self._exec("true", timeout=10)
+            except Exception:  # noqa: BLE001 — unknown, never "same container"
+                return None
+        return self._container_generation()
+
+    def _entry_verdict(self, entry, *, provision: bool = True) -> tuple:
+        """``(identity, state)`` for one row — THE stamp check (§4XD M3).
+
+        ``identity``: True = the row's stamp matches the container that
+        exists now (or the row is a legacy unstamped one), False = the row
+        belongs to another container generation, None = the current identity
+        could not be read. ``state``: the three-valued liveness. A stamped row
+        is never judged by its bare pid: the identity is read AFTER the
+        container exists and again AFTER the pid probe — a container
+        recreated in between makes the stamped process gone, whatever the
+        probe saw.
+
+        ``provision=False`` (§4XD r2: shutdown's count, the reaper sweep,
+        ageing): a container that is not there AND running is never resumed
+        or created to answer — every row reads unknown."""
+        if not isinstance(entry, dict):
+            return False, False
+        if not provision and not self._container_running_now():
+            return None, None
+        stamped = entry.get("container_id")
+        if not stamped:
+            return True, self._pid_state(entry.get("pid"))      # legacy row
+        g1 = self._identity_now()
+        if not g1:
+            return None, None
+        if g1 != stamped:
+            return False, False
+        st = self._pid_state(entry.get("pid"))
+        g2 = self._container_generation()
+        if not g2:
+            return None, None
+        if g2 != g1:
+            return False, False
+        return True, st
+
+    def _entry_state(self, entry, *, provision: bool = True) -> Optional[bool]:
         """Three-valued entry liveness (§4GI): ``False`` on a generation
         mismatch or a dead/invalid pid, ``None`` when the probe itself
-        failed, ``True`` when the pid is alive in THIS container."""
+        failed or the container identity is unknown, ``True`` when the pid
+        is alive in THIS container. A row read dead gets ``dead_since`` (when
+        the death became known) in place — persisted by `_note_states`."""
+        st = self._entry_verdict(entry, provision=provision)[1]
+        self._record_reading(entry, st)
+        return st
+
+    def _record_reading(self, entry, st) -> None:
+        """§4XD r1: a reading is RECORDED where it is made — a row read dead
+        gets ``dead_since`` (once), a row read ALIVE loses a stale one (m-1: a
+        single false-dead reading used to stick and refuse a live service's
+        token for good). Unknown changes nothing."""
         if not isinstance(entry, dict):
-            return False
-        stamped = entry.get("container_id")
-        if stamped:
-            gen = self._container_generation()
-            if gen and gen != stamped:
-                return False
-        return self._pid_state(entry.get("pid"))
+            return
+        if st is False and not entry.get("dead_since"):
+            entry["dead_since"] = time.time()
+            self._note_states({"?": (entry, st)}, by_row=True)
+        elif st is True and entry.get("dead_since"):
+            self._note_states({"?": (dict(entry), st)}, by_row=True)
+            entry.pop("dead_since", None)
 
     def _entry_alive_or_unknown(self, entry) -> bool:
         """Liveness for decisions where "unknown" must count as ALIVE —
@@ -1213,12 +1556,14 @@ class ServiceSupervisor:
         ``requested`` is a PREFERENCE — honored when grantable, otherwise
         the allocator falls through the published range and the notes say
         who was in the way (the report must explain a moved port, never
-        silently relocate). Ports claimed by other REGISTERED entries are
-        skipped even when those entries are dead — a dead service's port is
-        its restart contract — unless nothing else is free, in which case
-        the first reassignable dead claim in range order is taken (noted).
-        Holders are NEVER killed. Returns ``(None, notes)`` when nothing
-        is grantable."""
+        silently relocate). §4XD M5 (operator): a DEAD entry holds NO
+        lease — its port is as free as any other (the bind probe still
+        decides). It used to be "deferred" as the dead row's restart
+        contract, and once dead rows filled the range every new start was
+        granted a port another row still claimed (8100/8101 double-leased).
+        A restart of the dead row asks for its old port as a preference like
+        any start, and is moved (and told) when it was taken. Holders are
+        NEVER killed. Returns ``(None, notes)`` when nothing is grantable."""
         notes = []
         alive_map = {k: self._entry_alive_or_unknown(e) for k, e in reg.items()
                      if k != self_key}
@@ -1226,45 +1571,17 @@ class ServiceSupervisor:
             why = self._port_block_reason(requested, reg, alive_map,
                                           self_key)
             if why is None:
-                # An explicit request may land on a DEAD entry's reserved
-                # port — grant it (the request wins), but SAY SO: silently
-                # double-claiming left the port map naming the dead entry
-                # as owner while another service ran there (review
-                # 2026-07-30).
-                _dead_owner = next(
-                    (k for k, e in reg.items()
-                     if k != self_key and not alive_map.get(k)
-                     and e.get("port") == int(requested)), None)
-                if _dead_owner is not None:
-                    notes.append(
-                        f"port {int(requested)} had been reserved by an earlier, now dead, run of "
-                        f"'{reg[_dead_owner].get('name') or _dead_owner}' — it is yours now")
                 return int(requested), notes
             notes.append(f"requested port {int(requested)} is "
                          f"unavailable: {why}")
         span = default_service_ports()
-        dead_claims = {int(e["port"]): k for k, e in reg.items()
-                       if k != self_key and not alive_map.get(k)
-                       and isinstance(e.get("port"), int)}
-        deferred = []
         for cand in span:
             if requested is not None and cand == int(requested):
-                continue
-            if cand in dead_claims:
-                deferred.append(cand)     # a dead service's restart contract
                 continue
             why = self._port_block_reason(cand, reg, alive_map, self_key)
             if why is None:
                 notes.append(f"assigned free port {cand}"
                              + (" instead" if requested is not None else ""))
-                return cand, notes
-        for cand in deferred:
-            why = self._port_block_reason(cand, reg, alive_map, self_key)
-            if why is None:
-                notes.append(
-                    f"assigned port {cand} (was reserved for dead service "
-                    f"'{reg[dead_claims[cand]].get('name') or dead_claims[cand]}' — "
-                    f"its restart will be granted a new port)")
                 return cand, notes
         _span_txt = (os.environ.get("GHOST_SANDBOX_SERVICE_PORTS",
                                     SUGGESTED_PORTS)
@@ -1523,7 +1840,17 @@ class ServiceSupervisor:
                 # (whose bind probe would read the old process's port as taken)
                 _old_key, _old_entry, _dir, _why = _replace
                 self._last_kill_survived = False
+                self._last_kill_unknown = False
                 self._kill_service(_old_entry, others=reg.values())
+                if getattr(self, "_last_kill_unknown", False):
+                    # §4XD r2 m-1: as restart — never launch over an instance whose state is unknown
+                    reg[_old_key] = _old_entry
+                    self._save(reg)
+                    return ToolOutcome.failed(
+                        f"Service '{name}' could NOT be replaced — its state is UNKNOWN (the sandbox "
+                        f"container's identity could not be read), so its process could not be checked; "
+                        f"nothing was signalled or launched and the registry entry is kept. Retry once the "
+                        f"sandbox answers.", world_changed=False, reason_code="service_state_unknown")
                 if getattr(self, "_last_kill_survived", False):
                     reg[_old_key] = _old_entry
                     self._save(reg)
@@ -1592,14 +1919,13 @@ class ServiceSupervisor:
                     _rewrite_from = _requested
                 elif _blocked_cmd_port is not None:
                     _rewrite_from = _blocked_cmd_port
-                if _rewrite_from is not None \
-                        and re.search(rf"\b{int(_rewrite_from)}\b",
-                                      str(command)):
-                    command = substitute_command_port(
+                if _rewrite_from is not None:
+                    _rewritten, _rw, _left = rewrite_command_port(
                         command, _rewrite_from, port)
-                    _alloc_notes.append(
-                        f"rewrote the hardcoded {_rewrite_from} in the "
-                        f"command to {port}")
+                    _rw_note = _port_rewrite_note(_rewrite_from, port, _rw, _left)
+                    command = _rewritten
+                    if _rw_note:
+                        _alloc_notes.append(_rw_note)
                 try:
                     _loopback = bool(self._binds_host_netns())
                 except Exception:  # noqa: BLE001
@@ -2055,11 +2381,14 @@ class ServiceSupervisor:
         # over a process that survived TERM+KILL — pidfile unlinked, row
         # dropped, process still holding its port. The jobs sibling has
         # always re-probed; this one did not.
-        return _rg.kill_tree(
+        _oc: dict = {}
+        ok = _rg.kill_tree(
             self._exec, pid,
             log=lambda msg: pretty_log("Service Kill", msg,
                                        level="ERROR", icon=Icons.SHIELD),
-            timeout=30)
+            timeout=30, outcome=_oc)
+        self._last_kill_infra = _oc.get("unknown")       # §4XD r3 m-6: nothing known, not "survived"
+        return ok
 
     def _kill_port_holder(self, port, owner_pid=None) -> bool:
         """Kill whatever is LISTENING on <port> in the container — the safety
@@ -2117,11 +2446,509 @@ class ServiceSupervisor:
         try:
             with self._lock:
                 reg = self._load()
-                if key in reg:
+                if key in reg and not reg[key].get("dead_since"):   # §4XD r3 m-7: never on a dead row
                     reg[key]["used_at"] = time.time()
                     self._save(reg)
         except Exception:  # noqa: BLE001 — bookkeeping only
             logger.debug("services: use not recorded", exc_info=True)
+
+    # -- dead rows (§4XD M2/M5) ---------------------------------------------
+    #
+    # A dead row is the stored command/port/workdir `restart` brings back. It
+    # holds NO port lease (M5), its token authenticates only for
+    # DEAD_TOKEN_GRACE_S after the death is known, and it is removed by
+    # `forget` (the `run stop` of an ended server) or by maintenance once dead
+    # for DEAD_ROW_MAX_AGE_S (`age_dead_entries`).
+
+    def _died_at(self, key, entry) -> float:
+        """Best-known time of death: the row's LAST SIGN OF LIFE — its start,
+        a use, its log's last line, or the last time maintenance saw it alive.
+        A lower bound on the death, so a row is never kept alive by not
+        having been looked at."""
+        try:
+            ds = float(entry.get("dead_since") or 0)
+            ua = float(entry.get("used_at") or 0)
+        except (TypeError, ValueError):
+            ds, ua = 0.0, 0.0
+        if ds and ua > ds:
+            entry = {**entry, "used_at": None}             # §4XD r3 m-7: a look after death is no life
+        t = self._last_use(key, entry)
+        try:
+            t = max(t, float(entry.get("alive_seen_at") or 0))
+        except (TypeError, ValueError):
+            pass
+        return t
+
+    @staticmethod
+    def _dead_reason(entry, ident) -> str:
+        if ident is False:
+            return "sandbox recreated"
+        if not entry.get("pid"):
+            return "launch never recorded a pid"
+        return "process exited"
+
+    def _verdicts(self, reg, *, provision: bool = True) -> Dict[str, tuple]:
+        """``{key: (identity, state)}`` for every row (see `_entry_verdict`);
+        a row read dead gets its ``dead_since`` in place."""
+        out = {}
+        for k, e in reg.items():
+            ident, st = self._entry_verdict(e, provision=provision)
+            self._record_reading(e, st)
+            out[k] = (ident, st)
+        return out
+
+    def _note_states(self, observed, *, by_row: bool = False) -> None:
+        """Persist what readings found (``{key: (row as read, state)}``):
+        ``dead_since`` for a row read dead, its removal for a row read alive.
+        A row is matched by token, pid AND container stamp (and by key unless
+        ``by_row``) — a row restarted, or a provisional row (pid None) whose
+        launch finished meanwhile, is a different row and is left alone.
+        Never raises."""
+        try:
+            now = time.time()
+            with self._lock:
+                reg = self._load()
+                dirty = False
+                for k, (seen, st) in observed.items():
+                    if not isinstance(seen, dict) or st is None:
+                        continue
+                    keys = [k] if not by_row else list(reg)
+                    for k2 in keys:
+                        e = reg.get(k2)
+                        if not isinstance(e, dict) or any(
+                                e.get(f) != seen.get(f) for f in ("token", "pid", "container_id")):
+                            continue
+                        if st is False and not e.get("dead_since"):
+                            e["dead_since"] = seen.get("dead_since") or now
+                            dirty = True
+                        elif st is True and e.get("dead_since"):
+                            e.pop("dead_since", None)
+                            dirty = True
+                if dirty:
+                    self._save(reg)
+        except Exception:  # noqa: BLE001 — bookkeeping only
+            logger.debug("services: states not recorded", exc_info=True)
+
+    def entry_states(self, *, provision: bool = True) -> Dict[str, Optional[bool]]:
+        """``{key: True | False | None}`` — every row's liveness now (None =
+        unknown: probe failed or container identity unreadable, counted as
+        LIVE wherever a lease or a kept container depends on it). The boot
+        line, the shutdown keep rule and `run`'s "outside run" count all read
+        THIS, so they agree (§4XD)."""
+        reg = self._load()
+        v = self._verdicts(reg, provision=provision)
+        self._note_states({k: (reg[k], st) for k, (_i, st) in v.items()})
+        return {k: st for k, (_i, st) in v.items()}
+
+    def live_count(self, budget_s: float = _LIVE_COUNT_BUDGET_S) -> int:
+        """Rows that are alive or unknown — the services a container stop
+        would kill (§4XD: shutdown keeps the container for THESE only).
+
+        §4XD r2: never resumes or creates the container (not running → every
+        row unknown → counted), and HARD-bounded: the readings run on a
+        worker thread and the count returns at ``budget_s`` whatever a probe
+        is doing; rows not read by then count as live."""
+        rows = [e for e in self._load().values()]
+        if not rows:
+            return 0
+        read: list = []
+
+        def work():
+            with self._quiet_probes():
+                for e in rows:
+                    read.append(self._entry_state(e, provision=False))
+        t = threading.Thread(target=work, daemon=True, name="ghost-svc-live-count")
+        t.start()
+        t.join(max(0.0, float(budget_s)))
+        got = list(read)
+        return sum(1 for st in got if st is not False) + (len(rows) - len(got))
+
+    def _container_running_now(self) -> bool:
+        """Is the container object there AND running — read without
+        `ensure_running` (§4XD r1 m-4: maintenance and the liveness sweep
+        must never resume or provision a stale container)."""
+        c = getattr(self.sandbox, "container", None)
+        if c is None:
+            return False
+        try:
+            if hasattr(c, "reload"):
+                c.reload()
+            st = getattr(c, "status", None)
+        except Exception:  # noqa: BLE001
+            return False
+        return st is None or str(st) == "running"          # a stub without a status: running
+
+    def record_liveness(self) -> Dict[str, Optional[bool]]:
+        """The reaper's periodic reading of every row (§4XD r1 M-B): records
+        deaths and recoveries for the token check, which reads only what is
+        recorded. Nothing when the container is not running (it is never
+        resumed for this). §4XD r2 m-3: the probes are quiet — one
+        "Service Liveness" line per sweep, only when a row changed; a
+        launching row (no pid yet) is not reported dead (r3 m-4). While the
+        sandbox's Tor egress is down every exec is refused (and logged as an
+        ERROR by the sandbox): nothing is probed, and one line says so per
+        outage (r3 m-5)."""
+        if not self._container_running_now():
+            return {}
+        reg0 = {k: e for k, e in self._load().items() if isinstance(e, dict)}
+        if self._egress_down():
+            if reg0 and not getattr(self, "_sweep_outage_logged", False):
+                self._sweep_outage_logged = True
+                pretty_log("Service Liveness",
+                           f"{len(reg0)} row(s) unknown: sandbox egress unavailable — not probed "
+                           f"until it is back", level="WARNING", icon=Icons.SANDBOX_BOX)
+            return {k: None for k in reg0}
+        self._sweep_outage_logged = False
+        before = {k: bool(e.get("dead_since")) for k, e in reg0.items()}
+        with self._quiet_probes():
+            states = self.entry_states(provision=False)
+        died = sorted(k for k, st in states.items()
+                      if st is False and not before.get(k) and (reg0.get(k) or {}).get("pid") is not None)
+        back = sorted(k for k, st in states.items() if st is True and before.get(k))
+        if died or back:
+            pretty_log("Service Liveness",
+                       (f"read dead: {', '.join(died)}" if died else "")
+                       + ("; " if died and back else "")
+                       + (f"alive again: {', '.join(back)}" if back else ""),
+                       icon=Icons.SANDBOX_BOX)
+        return states
+
+    def _egress_down(self) -> bool:
+        """The sandbox refuses every command right now (Tor egress configured
+        and neither enforced nor blocked) — `egress_gate.network_refusal`."""
+        try:
+            from .egress_gate import network_refusal
+            return network_refusal(self.sandbox) is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _quiet_probes(self):
+        """Within: this thread's supervisor execs write no durable line each
+        (§4XD r2 m-3: the 5-minute sweep would add one per row per sweep)."""
+        import contextlib
+        tl = self.__dict__.setdefault("_tl", threading.local())
+
+        @contextlib.contextmanager
+        def cm():
+            prev = getattr(tl, "quiet", False)
+            tl.quiet = True
+            try:
+                yield
+            finally:
+                tl.quiet = prev
+        return cm()
+
+    def dead_entries(self) -> list:
+        """Every row read DEAD now: ``[{key, name, project_id, port, command,
+        died_at, dead_since, reason}]``. ``died_at`` is the best-known death
+        (last sign of life), ``dead_since`` when the death became known,
+        ``reason`` "sandbox recreated" / "process exited" / "launch never
+        recorded a pid". Stable interface for `tools/runs.py` (§4XD)."""
+        reg = self._load()
+        v = self._verdicts(reg)
+        self._note_states({k: (reg[k], st) for k, (_i, st) in v.items()})
+        out = []
+        for k, (ident, st) in v.items():
+            if st is not False:
+                continue
+            e = reg[k]
+            out.append({
+                "key": k, "name": e.get("name") or split_key(k)[1],
+                "project_id": e.get("project_id"), "port": e.get("port"),
+                "command": e.get("command"), "died_at": self._died_at(k, e),
+                "dead_since": e.get("dead_since"), "reason": self._dead_reason(e, ident),
+            })
+        return out
+
+    def forget(self, key, token=None) -> bool:
+        """Remove ONE dead row by its exact registry key — its token stops
+        authenticating and its port is nobody's (§4XD M2; `run stop` of an
+        ended server calls this). Refuses (False) a row that is alive or
+        whose liveness is unknown, an unknown key, or an invalid key — and,
+        given ``token``, a row whose token is another (a later start of the
+        same name). The log and saved state are kept (as `stop` keeps them)."""
+        if self._validate_key(key):
+            return False
+        key = str(key)
+        with self._lock:
+            reg = self._load()
+            entry = reg.get(key)
+            if not isinstance(entry, dict):
+                return False
+            if token is not None and entry.get("token") != token:
+                return False
+            if self._entry_state(entry) is not False:
+                return False
+            reg.pop(key, None)
+            self._save(reg)
+        self._unlink_pidfile(_file_stem(key))
+        pretty_log("Service Row Removed", f"{key} · port {entry.get('port')} · dead row forgotten",
+                   icon=Icons.SANDBOX_BOX)
+        return True
+
+    def _move_target(self, old_key, new_project_id):
+        """(new_key, old_stem, new_stem) of a move to another project, or None for an invalid key."""
+        if self._validate_key(old_key):
+            return None
+        _, nm = split_key(old_key)
+        new_key = entry_key(new_project_id, nm)
+        if ":" not in new_key or self._validate_key(new_key) or new_key == str(old_key):
+            return None
+        return new_key, _file_stem(old_key), _file_stem(new_key)
+
+    def _both_hold_data(self, old_stem, new_stem) -> bool:
+        """Do the moved server's saved-state folder AND the target's hold data? (Never merged or overwritten.)"""
+        hd = self.host_dir
+        ws = hd.parent.resolve()
+        return (self._state_has_data(ws, ws / hd.name / "state" / old_stem)
+                and self._state_has_data(ws, ws / hd.name / "state" / new_stem))
+
+    def _move_files(self, old_stem, new_stem) -> None:
+        """A STOPPED service's log, pidfile and saved-state folder follow its key (through the pinned walk)."""
+        from ..utils.host_paths import rename_under, rmtree_under
+        hd = self.host_dir
+        ws = hd.parent.resolve()
+        st_src, st_dst = ws / hd.name / "state" / old_stem, ws / hd.name / "state" / new_stem
+        if self._state_has_data(ws, st_src) and not self._state_has_data(ws, st_dst):
+            try:
+                rmtree_under(ws, st_dst)          # an EMPTY folder left at the target (a start creates one)
+            except (OSError, ValueError, RuntimeError):
+                pass
+        for sub, ext in (("", ".log"), ("", ".pid"), ("state", "")):
+            base = ws / hd.name / sub if sub else ws / hd.name
+            try:
+                # a dead service's old log/pidfile at the target is replaced; a state folder never is
+                rename_under(ws, base / f"{old_stem}{ext}", base / f"{new_stem}{ext}", overwrite=not sub)
+            except (OSError, ValueError, RuntimeError):
+                pass                              # missing (no log yet / no state) or refused
+
+    def rekey(self, old_key, new_project_id, token) -> Optional[str]:
+        """§4XD r2 M3 / r4: move ONE DEAD row to another project's key — its
+        log, pidfile and saved-state folder move with it. Returns the new key,
+        or None — nothing changed — for an invalid key, a row whose token is
+        not ``token``, a row whose process runs or whose state is unknown (a
+        running process keeps the paths it was started with: a LIVE server
+        moves by `move_by_restart`), a new key that already exists, or two
+        saved-state folders that both hold data."""
+        t = self._move_target(old_key, new_project_id)
+        if t is None:
+            return None
+        new_key, old_stem, new_stem = t
+        with self._lock:
+            reg = self._load()
+            entry = reg.get(str(old_key))
+            if not isinstance(entry, dict) or token is None or entry.get("token") != token:
+                return None
+            if self._name_taken(reg, old_key, new_project_id) is not None or self._entry_state(entry) is not False:
+                return None
+            if self._both_hold_data(old_stem, new_stem):
+                return None
+            self._move_files(old_stem, new_stem)
+            reg.pop(str(old_key), None)
+            reg[new_key] = dict(entry, project_id=str(new_project_id))
+            self._save(reg)
+        pretty_log("Service Row Moved", f"{old_key} → {new_key} · port {entry.get('port')} · dead row, files moved",
+                   icon=Icons.SANDBOX_BOX)
+        return new_key
+
+    def _name_taken(self, reg, old_key, new_project_id) -> Optional[str]:
+        """§4XD r5 M1: a row OTHER than the moved one that a start of its name in the project could resolve to —
+        the exact key, a case variant (`p2:Web`; start resolves case-insensitively and would REPLACE it), or an
+        unscoped legacy row of that name in any spelling (start adopts a dead one and deletes it). A superset of
+        `_resolve_for_start`'s matches. Its key, or None."""
+        _, nm = split_key(old_key)
+        names = (entry_key(new_project_id, nm).lower(), str(nm).lower())
+        return next((k for k in reg if k != str(old_key) and k.lower() in names), None)
+
+    def move_by_restart(self, old_key, new_project_id, token, *, command=None, port=None,
+                        workdir=None, asked=None) -> dict:
+        """§4XD r4 (coordinator): a RUNNING server moves to a project by a
+        restart — its state folder is in the running process's environment,
+        so it cannot move under it. Stopped (verified), its files moved as a
+        dead row's, then started under the project's key on the same port (a
+        normal start: the result is the supervisor's own). The launch clears
+        the log (``rm -f <stem>.log``, as every restart does): the moved log
+        does not survive the new start — the saved state does.
+
+        r5 m4: ``command``/``port``/``workdir``/``asked`` — what to start,
+        passed in by `run` (rebuilt from the run's own command); the
+        registry's copy (sandbox-writable) is used only when not given.
+
+        Returns ``{"moved": bool, "why": str, "new_key", "text", "downtime_s",
+        "raised"}``. Not moved (nothing touched): an invalid key, another
+        token, a name the project already has in any spelling (r5 M1), an
+        UNKNOWN state, both saved-state folders holding data; or the stop
+        failed (the process runs as before). ``moved`` with ``text``: the
+        start's result, possibly a failure; ``raised``: the start raised
+        (r5 m1) — the row is registered DEAD under the project either way."""
+        t = self._move_target(old_key, new_project_id)
+        if t is None:
+            return {"moved": False, "why": "its key cannot be moved"}
+        new_key, old_stem, new_stem = t
+        with self._lock:
+            reg = self._load()
+            entry = reg.get(str(old_key))
+            if not isinstance(entry, dict) or token is None or entry.get("token") != token:
+                return {"moved": False, "why": "it is no longer this run's service"}
+            taken = self._name_taken(reg, old_key, new_project_id)
+            if taken is not None:
+                return {"moved": False, "why": (
+                    f"the project already has '{split_key(taken)[1]}'" if ":" in taken else
+                    f"a service named '{taken}' already exists outside the project (legacy, unscoped)")}
+            st = self._entry_state(entry)
+            if st is None:
+                return {"moved": False, "why": "its state is unknown (the sandbox did not answer) — not touched"}
+            if self._both_hold_data(old_stem, new_stem):
+                return {"moved": False, "why": "it and the project's service of that name both hold saved data"}
+            t0 = time.time()
+            if st is True:
+                self._last_kill_survived = False
+                self._last_kill_unknown = False
+                out = self.stop(str(old_key))
+                if (getattr(self, "_last_kill_survived", False) or getattr(self, "_last_kill_unknown", False)
+                        or str(old_key) in self._load()):
+                    return {"moved": False, "why": f"it could not be stopped for the move ({str(out)[:160]})"}
+            else:
+                reg.pop(str(old_key), None)
+                self._save(reg)
+            _, nm = split_key(old_key)
+            out, raised = None, ""
+            try:
+                self._move_files(old_stem, new_stem)
+                if command is None:
+                    command = entry.get("command") or ""
+                    port = 0 if entry.get("portless") else entry.get("port")
+                    workdir = entry.get("workdir")
+                    asked = (entry.get("asked"), entry.get("asked_port")) if entry.get("asked") else None
+                out = self.start(nm, command, port=port, workdir=workdir, project_id=str(new_project_id),
+                                 _asked=asked)
+            except Exception as ex:  # noqa: BLE001 — stopped already: never leave it without a registration
+                raised = type(ex).__name__
+                logger.warning("move_by_restart: the start under %s raised", new_key, exc_info=True)
+            # the start wrote `new_key` itself: every other spelling of the name was refused above (r5 M1)
+            reg2 = self._load()
+            cur = reg2.get(new_key)
+            if raised and isinstance(cur, dict) and cur.get("token") != entry.get("token"):
+                # r6: the start saved its row (and maybe launched) BEFORE it raised — stop what it launched: by its
+                # pid after the stamp check (the registry is sandbox-writable), else by the holder of the port it
+                # was leased (no pid to check ownership against: the lease was this start's); then the DEAD row
+                # with the old token goes back, so `run restart` reaches it
+                try:
+                    if cur.get("pid"):
+                        _ident, _st = self._entry_verdict(cur, provision=False)
+                        if _ident is True and _st is not False:
+                            self._kill_pgroup(cur["pid"])
+                    elif cur.get("port") is not None:
+                        self._kill_port_holder(cur["port"])
+                except Exception:  # noqa: BLE001
+                    logger.error("move_by_restart: what the raised start under %s launched could not be stopped",
+                                 new_key, exc_info=True)
+                reg2.pop(new_key, None)
+            if new_key not in reg2 and (raised or str(out).startswith("Error:")):
+                # its registration under the project (reads DEAD, the old token) — `run restart` brings it back
+                reg2[new_key] = dict(entry, project_id=str(new_project_id))
+                self._save(reg2)
+            dt = time.time() - t0
+        pretty_log("Service Row Moved", f"{old_key} → {new_key} · port {entry.get('port')} · restarted "
+                   f"({dt:.1f} s)" + (f" · the start raised {raised}" if raised else ""), icon=Icons.SANDBOX_BOX)
+        return {"moved": True, "why": "", "new_key": new_key, "text": out, "downtime_s": dt,
+                "raised": raised}
+
+    @staticmethod
+    def _state_has_data(ws, path) -> bool:
+        """Does a saved-state folder hold anything? Through the pinned walk (a link is never followed); missing →
+        False; any error → True (fail closed: the caller then leaves the row where it is)."""
+        from ..utils.host_paths import pinned_parent
+        try:
+            with pinned_parent(ws, path) as (dfd, name):
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+                except FileNotFoundError:
+                    return False
+                try:
+                    return bool(os.listdir(fd))
+                finally:
+                    os.close(fd)
+        except (OSError, ValueError, RuntimeError):
+            return True
+
+    def age_dead_entries(self, max_age_s: float = DEAD_ROW_MAX_AGE_S) -> list:
+        """Maintenance (§4XD M2, operator): remove every row DEAD for more than
+        ``max_age_s`` (best-known death, `_died_at`), one log line per removal
+        (key, port, age). Rows read alive are stamped ``alive_seen_at`` — the
+        next death is then dated from the last time it was seen running.
+        Unknown rows are never touched. Returns the removed rows."""
+        removed = []
+        now = time.time()
+        # §4XD r2 m-4: probe OUTSIDE the lock (a launch holds it for seconds), never resuming the container;
+        # then, under the lock, act only on a row that is still the one read (token, pid, stamp)
+        seen = self._load()
+        with self._quiet_probes():
+            v = self._verdicts(seen, provision=False)
+        _same = ("token", "pid", "container_id")
+        with self._lock:
+            reg = self._load()
+            dirty = False
+            for k, (ident, st) in v.items():
+                e, e0 = reg.get(k), seen.get(k)
+                if not isinstance(e, dict) or not isinstance(e0, dict) \
+                        or any(e.get(f) != e0.get(f) for f in _same):
+                    continue                                  # restarted / removed meanwhile
+                if st is True:
+                    e["alive_seen_at"] = now
+                    e.pop("dead_since", None)
+                    dirty = True
+                    continue
+                if st is not False:
+                    continue
+                if not e.get("dead_since"):
+                    e["dead_since"] = e0.get("dead_since") or now
+                    dirty = True
+                age = now - self._died_at(k, e)
+                if age <= max_age_s:
+                    continue
+                reg.pop(k, None)
+                dirty = True
+                removed.append({"key": k, "port": e.get("port"), "age_s": age,
+                                "reason": self._dead_reason(e, ident)})
+            if dirty:
+                self._save(reg)
+        for r in removed:
+            self._unlink_pidfile(_file_stem(r["key"]))
+            pretty_log("Service Row Aged",
+                       f"removed dead row {r['key']} · port {r['port']} · dead {r['age_s'] / 86400:.1f} d "
+                       f"({r['reason']})", icon=Icons.SANDBOX_BOX)
+        return removed
+
+    def token_usable(self, key, entry) -> bool:
+        """May the row's token still authenticate? From RECORDED state only
+        (§4XD r1 M-B: this runs on the event loop — no container work, never
+        the supervisor lock): a launching row (pid None) or a row with no
+        recorded death, yes; a dead row only within DEAD_TOKEN_GRACE_S of the
+        death becoming known. Deaths are recorded by every liveness reading
+        (status, reconcile, the reaper's sweep every LIVENESS_SWEEP_EVERY_S,
+        maintenance); an alive reading clears them."""
+        if not isinstance(entry, dict):
+            return False
+        ds = entry.get("dead_since")
+        if "pid" in entry and entry["pid"] is None and entry.get("started_at"):
+            # full suite 12-10: only a row the supervisor wrote as LAUNCHING (pid recorded None, started_at set)
+            # is judged by the window — a row with no pid field at all records no death, like any other
+            # §4XD r2 m-2: a launching row is valid for the launch window only; after it, a row that never
+            # recorded a pid is judged like a dead one (its death known at the window's end at the latest)
+            try:
+                started = float(entry.get("started_at") or 0)
+            except (TypeError, ValueError):
+                started = 0.0
+            if time.time() - started <= LAUNCH_TOKEN_WINDOW_S:
+                return True
+            ds = ds or (started + LAUNCH_TOKEN_WINDOW_S)
+        if not ds:
+            return True
+        try:
+            return time.time() - float(ds) <= DEAD_TOKEN_GRACE_S
+        except (TypeError, ValueError):
+            return False
 
     def _reclaim_stale(self, reg, keep_key) -> str:
         """§4UY C13: stop the longest-IDLE project-less service idle past STALE_SERVER_S (its row removed);
@@ -2148,9 +2975,10 @@ class ServiceSupervisor:
         _age, k2 = max(stale)
         entry = reg.pop(k2)
         self._last_kill_survived = False
+        self._last_kill_unknown = False
         self._kill_service(entry, others=reg.values())
-        if getattr(self, "_last_kill_survived", False):
-            reg[k2] = entry
+        if getattr(self, "_last_kill_survived", False) or getattr(self, "_last_kill_unknown", False):
+            reg[k2] = entry                     # §4XD r2 m-1: unknown is kept like a survivor
             return ""
         self._save(reg)
         name = str(entry.get("name") or k2)
@@ -2189,14 +3017,29 @@ class ServiceSupervisor:
         # unknown counts as alive here: the user asked to stop, the pid is
         # floor-checked inside the kill, and a survivor is worse than a
         # signal to a gone process
-        was_alive = bool(pid) and self._entry_alive_or_unknown(entry)
+        # §4XD M3: only a row whose stamp matches the container that exists
+        # NOW (identity read after it exists) is signalled — a pid from
+        # another generation, or an unreadable identity, is never touched,
+        # and neither is the port holder it would be judged against
+        _ident, _st = self._entry_verdict(entry)
+        # §4XD r1 m-3: an unreadable identity is UNKNOWN — nothing signalled,
+        # and the callers keep the row and say so (never "already dead")
+        self._last_kill_unknown = bool(pid) and _ident is None
+        self._last_kill_unknown_why = ("the sandbox container's identity could not be read, so its "
+                                       "process could not be checked")
+        was_alive = bool(pid) and _ident is True and _st is not False
         survived = False
         if was_alive:
             # `False` here means the tree is STILL RUNNING (or nothing could
             # be sent) — not "there was nothing to kill" (§4GK round 4).
+            self._last_kill_infra = None
             survived = not self._kill_pgroup(pid)
+            if survived and getattr(self, "_last_kill_infra", None):
+                survived = False                       # §4XD r3 m-6: unknown, said as unknown
+                self._last_kill_unknown = True
+                self._last_kill_unknown_why = f"{self._last_kill_infra}"
         reclaimed = False
-        if port is not None and self._port_listening(port):
+        if port is not None and _ident is True and not self._last_kill_unknown and self._port_listening(port):
             _other_owns = any(
                 isinstance(o, dict) and o is not entry
                 and o.get("port") == port and self._entry_alive_or_unknown(o)
@@ -2209,7 +3052,7 @@ class ServiceSupervisor:
         # unlinked — the record of a process that is still running.
         _survived_any = bool(survived) or bool(
             getattr(self, "_last_kill_survived", False))
-        if name and not _survived_any:
+        if name and not _survived_any and not self._last_kill_unknown:
             # The pidfile is the only record of a process that is still
             # running; deleting it after a failed kill orphans it for good.
             _stem = _file_stem(entry_key(entry.get("project_id"), name))
@@ -2367,12 +3210,19 @@ class ServiceSupervisor:
             self._last_kill_survived = False
             was_alive = self._kill_service(entry, others=reg.values())
             _survived = bool(getattr(self, "_last_kill_survived", False))
-            if _survived:
+            _unknown = bool(getattr(self, "_last_kill_unknown", False))
+            if _survived or _unknown:
                 # Put the row BACK: a process that survived the kill still
                 # holds its port, and dropping its row leaves it orphaned
                 # with nothing to retry from (§4GK round 5).
                 reg[key] = entry
             self._save(reg)
+        if _unknown:
+            return ToolOutcome.failed(
+                f"Service '{_disp}': its state is UNKNOWN — "
+                f"{getattr(self, '_last_kill_unknown_why', '') or 'the sandbox did not answer'}; NOT stopped, "
+                f"the registry entry is kept. Retry the stop once the sandbox answers.",
+                world_changed=False, reason_code="service_state_unknown")
         if _survived:
             # a FAILURE, declared (§4LR minor: booked ok, it also reset the
             # pre-flight guard's world-changed state)
@@ -2412,12 +3262,14 @@ class ServiceSupervisor:
                 return ("No services in scope — nothing stopped. "
                         + (f"Project {project_id} has none; " if project_id else "")
                         + "pass all_projects=true only when the user asked to stop EVERY service.")
-            killed, cleared, survivors = [], [], []
+            killed, cleared, survivors, unknown = [], [], [], []
             for nm, entry in list(scope.items()):
                 _others = [e for n2, e in reg.items() if n2 != nm]
                 self._last_kill_survived = False
                 _acted = self._kill_service(entry, others=_others)
-                if getattr(self, "_last_kill_survived", False):
+                if getattr(self, "_last_kill_unknown", False):
+                    unknown.append(nm)            # §4XD r1 m-3: kept, never "already dead"
+                elif getattr(self, "_last_kill_survived", False):
                     survivors.append(nm)          # keeps its row below
                 else:
                     (killed if _acted else cleared).append(nm)
@@ -2438,6 +3290,11 @@ class ServiceSupervisor:
                 f"ports, rows kept): {', '.join(survivors)}.")
             return ToolOutcome.failed(" ".join(parts), world_changed=bool(killed),
                                       reason_code="service_kill_survived")
+        if unknown:
+            parts.append(f"⚠ State UNKNOWN (the sandbox container's identity could not be read — "
+                         f"NOT stopped, rows kept): {', '.join(unknown)}.")
+            return ToolOutcome.failed(" ".join(parts), world_changed=bool(killed),
+                                      reason_code="service_state_unknown")
         return " ".join(parts)
 
     def restart(self, name: str, project_id=None, port=None) -> str:
@@ -2506,7 +3363,11 @@ class ServiceSupervisor:
             # answered "already running … use action='restart'" — advice to do
             # the thing that had just failed. Say what happened instead.
             self._last_kill_survived = False
+            self._last_kill_unknown = False
             _stop_out = self.stop(key)
+            if getattr(self, "_last_kill_unknown", False):
+                # §4XD r1 m-3: never launch a second instance over one whose state is unknown
+                return (f"Error: cannot restart '{name}' — {_stop_out}")
             if getattr(self, "_last_kill_survived", False):
                 return (f"Error: cannot restart '{name}' — its current process "
                         f"survived TERM+KILL and still holds its port, so a new "
@@ -2545,7 +3406,6 @@ class ServiceSupervisor:
             if _err:
                 return _err
             entries = {key: reg.get(key)}
-            self._touch(key)                       # §4UY C13: a look by name is a use
         else:
             entries = reg
         if not entries:
@@ -2556,9 +3416,11 @@ class ServiceSupervisor:
             return out + ("\n" + _orph if _orph else "")
         lines = []
         _dead = 0
+        _seen: Dict[str, tuple] = {}
         for n, e in entries.items():
             _show_full = False
             _st = self._entry_state(e)
+            _seen[n] = (e, _st)
             alive = _st is True
             if _st is False:
                 _dead += 1
@@ -2596,7 +3458,9 @@ class ServiceSupervisor:
                                  "keeps the port)")
                         _show_full = True
                 else:
-                    part += f", port {e['port']} (kept for restart)"
+                    # §4XD M5: a dead row holds no lease
+                    part += (f", last port {e['port']} (not held — a restart asks for it "
+                             f"and is moved if it was taken)")
             up = time.time() - float(e.get("started_at") or 0)
             if alive and up > 0:
                 part += f", up {int(up // 60)}m"
@@ -2614,7 +3478,15 @@ class ServiceSupervisor:
             # released apps' rows (§4LR M4); a dead row holds no port
             lines.append(f"({_dead} dead — action='restart' brings one back "
                          f"(a taken port is reassigned automatically); "
-                         f"action='stop' name=<service> removes one you no longer want.)")
+                         f"action='stop' name=<service> removes one you no longer want; "
+                         f"a row dead for more than {DEAD_ROW_MAX_AGE_S // 86400} days is "
+                         f"removed by maintenance.)")
+        self._note_states(_seen)                   # §4XD M2: a death seen here is known from now
+        if name and len(_seen) == 1:
+            # §4UY C13: a look by name is a use — AFTER the reading, so a row just read dead has its
+            # `dead_since` and `_touch` leaves it alone (§4XD r3 m-7: a look at a dead row is no sign of
+            # life; it would push back its 7-day removal)
+            self._touch(next(iter(_seen)))
         out = "Services:\n" + "\n".join(lines)
         if name is None:
             _map = self._port_map_text(reg)
@@ -2731,13 +3603,18 @@ class ServiceSupervisor:
         listeners on watched ports (the published range + any registered
         port) that no RUNNING registered service accounts for — the class
         that held port 8102 invisibly in the solar-sim incident. Never
-        starts, stops, or mutates anything."""
+        starts or stops anything; the one write is ``dead_since`` on a row
+        newly read dead (§4XD — when its death became known)."""
         reg = self._load()
-        alive_map = {k: self._entry_alive(e) for k, e in reg.items()}
+        # §4XD: three buckets (unknown is not "dead" — the boot line, the
+        # shutdown keep rule and `run`'s count read the same states)
+        _v = self._verdicts(reg)
+        self._note_states({k: (reg[k], st) for k, (_i, st) in _v.items()})
+        states = {k: st for k, (_i, st) in _v.items()}
         watch = set(default_service_ports())
         watch.update(e.get("port") for e in reg.values()
                      if isinstance(e.get("port"), int))
-        alive_ports = {reg[k].get("port") for k, a in alive_map.items() if a}
+        alive_ports = {reg[k].get("port") for k, st in states.items() if st is not False}
         orphans = []
         for p, pid in self._listeners():
             if p not in watch or p in alive_ports:
@@ -2747,8 +3624,9 @@ class ServiceSupervisor:
                 o["cmdline"] = self._proc_cmdline(pid)
                 o["project_hint"] = self._proc_project_hint(pid)
             orphans.append(o)
-        return {"alive": sorted(k for k, a in alive_map.items() if a),
-                "dead": sorted(k for k, a in alive_map.items() if not a),
+        return {"alive": sorted(k for k, st in states.items() if st is True),
+                "dead": sorted(k for k, st in states.items() if st is False),
+                "unknown": sorted(k for k, st in states.items() if st is None),
                 "orphans": orphans}
 
     def reconcile_summary(self) -> Optional[str]:
@@ -2760,12 +3638,15 @@ class ServiceSupervisor:
             r = self.reconcile()
         except Exception:  # noqa: BLE001 — awareness must never break boot
             return None
-        if not r["alive"] and not r["dead"] and not r["orphans"]:
+        _unk = r.get("unknown") or []
+        if not r["alive"] and not r["dead"] and not _unk and not r["orphans"]:
             return None
         bits = []
-        if r["alive"] or r["dead"]:
-            bits.append(f"{len(r['alive'])} running, {len(r['dead'])} dead "
-                        f"(registry kept — restart on demand)")
+        if r["alive"] or r["dead"] or _unk:
+            bits.append(f"{len(r['alive'])} running, {len(r['dead'])} dead"
+                        + (f", {len(_unk)} unanswered" if _unk else "")
+                        + f" (dead rows kept for restart, removed after "
+                          f"{DEAD_ROW_MAX_AGE_S // 86400} days)")
         for o in r["orphans"]:
             b = f"ORPHAN listener :{o['port']}"
             if o.get("pid"):
@@ -2815,25 +3696,20 @@ class ServiceSupervisor:
             # is the truth; naming the dead one made the map lie about who
             # actually runs there (review 2026-07-30).
             claims = [(k, e) for k, e in reg.items() if e.get("port") == p]
-            claim, alive = None, False
+            claim = None
             for k, e in claims:
                 if self._entry_alive_or_unknown(e):
-                    claim, alive = (k, e), True
+                    claim = (k, e)
                     break
-            if claim is None and claims:
-                claim = claims[0]
+            # §4XD M5: a dead row holds no lease — it is only NAMED as the
+            # port's last user, the port itself reads free (or occupied)
+            _last = next((e.get("name") or k for k, e in claims), None) if claim is None else None
+            _last_txt = f" (last used by dead '{_last}')" if _last else ""
             if claim is not None:
                 k, e = claim
                 _proj = e.get("project_id")
-                _b = (f"  {p}: "
-                      + ("RUNNING" if alive else "reserved by dead")
-                      + f" '{e.get('name') or k}'"
-                      + (f" · project {_proj}" if _proj else ""))
-                if not alive and p in listeners:
-                    _sq = listeners[p]
-                    _b += (f" · currently OCCUPIED by unregistered"
-                           + (f" pid {_sq}" if _sq else ""))
-                lines.append(_b)
+                lines.append(f"  {p}: RUNNING '{e.get('name') or k}'"
+                             + (f" · project {_proj}" if _proj else ""))
             elif p in listeners:
                 pid = listeners[p]
                 b = f"  {p}: OCCUPIED by unregistered"
@@ -2845,9 +3721,9 @@ class ServiceSupervisor:
                     hint = self._proc_project_hint(pid)
                     if hint:
                         b += f" · project {hint}"
-                lines.append(b)
+                lines.append(b + _last_txt)
             else:
-                lines.append(f"  {p}: free")
+                lines.append(f"  {p}: free{_last_txt}")
         return "\n".join(lines)
 
     def adopt(self, name: str, port, *, project_id=None) -> str:
@@ -2940,15 +3816,65 @@ def active_service_ports(sandbox_manager) -> FrozenSet[int]:
         return frozenset()
 
 
+def sandbox_has_live_work(sandbox_mgr):
+    """(keep_running, why): running background jobs or LIVE services in the
+    sandbox container — the rule for leaving the container up when the agent
+    stops (shutdown, §4MD M11) or re-execs (the memory watchdog). §4XD:
+    services count by liveness (alive or unknown): a registry of dead rows
+    kept the container up on every shutdown. An exception on one side counts
+    nothing for that side."""
+    if sandbox_mgr is None:
+        return False, ""
+    jobs, svcs = 0, 0
+    try:
+        from .jobs import get_job_supervisor
+        jsup = get_job_supervisor(sandbox_mgr)
+        _j = jsup.list_entries() if jsup else []
+        jobs = len([e for e in (_j if isinstance(_j, list) else [])
+                    if isinstance(e, dict) and str(e.get("state") or "") == "running"])
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ssup = get_service_supervisor(sandbox_mgr)
+        if ssup is not None:
+            if callable(getattr(ssup, "live_count", None)):
+                svcs = int(ssup.live_count())
+            else:                                    # a supervisor without liveness: every row
+                _s = ssup.list_entries()
+                svcs = len([e for e in (_s if isinstance(_s, list) else []) if isinstance(e, dict)])
+    except Exception:  # noqa: BLE001
+        pass
+    if jobs or svcs:
+        return True, f"{jobs} running job(s), {svcs} live service(s)"
+    return False, ""
+
+
+def age_dead_services(sandbox_manager, max_age_s: float = DEAD_ROW_MAX_AGE_S) -> list:
+    """The maintenance hook (§4XD M2): remove service rows dead for more than
+    ``max_age_s``. Never raises; no sandbox or no registry → []."""
+    try:
+        sup = get_service_supervisor(sandbox_manager)
+        if sup is None or not sup._registry_path.exists():
+            return []
+        if not sup._container_running_now():
+            return []          # §4XD r1 m-4: never resume/provision a container to judge rows; the next pass will
+        return sup.age_dead_entries(max_age_s)
+    except Exception as e:  # noqa: BLE001 — maintenance never breaks on this
+        logger.warning("dead service rows not aged: %s: %s", type(e).__name__, e)
+        return []
+
+
 def valid_service_token(sandbox_manager, token) -> bool:
     """True when ``token`` matches a REGISTERED service's minted
     ``$GHOST_SERVICE_TOKEN`` (2026-07-30). The registry is the root of
     trust, exactly like ``active_service_ports``: only the supervisor
-    mints tokens, and stop()/stop-all revoke by removing the entry. Alive
-    or dead doesn't matter — a service that just crashed mid-game should
-    not flip auth for its own restart window. Constant-time comparison per
-    candidate; iterates ALL entries (no early exit) so timing doesn't
-    reveal which entry matched. Never raises; no sandbox → False."""
+    mints tokens, and stop()/forget()/ageing revoke by removing the entry.
+    §4XD M2: a DEAD row's token authenticates only for DEAD_TOKEN_GRACE_S
+    after the death became known (a service that just crashed mid-game
+    keeps auth for its restart window, not for weeks). Constant-time
+    comparison per candidate; iterates ALL entries (no early exit) so
+    timing doesn't reveal which entry matched. Never raises; no sandbox →
+    False."""
     try:
         if not token:
             return False
@@ -2956,13 +3882,15 @@ def valid_service_token(sandbox_manager, token) -> bool:
         if sup is None:
             return False
         tok_b = str(token).encode("utf-8", "ignore")
-        ok = False
+        hit = None
         for e in sup.list_entries():
             t = e.get("token")
             if t and secrets.compare_digest(
                     str(t).encode("utf-8", "ignore"), tok_b):
-                ok = True
-        return ok
+                hit = e
+        if hit is None:
+            return False
+        return bool(sup.token_usable(hit.get("key"), hit))
     except Exception:  # noqa: BLE001 — auth helper: fail closed
         return False
 
@@ -2976,5 +3904,6 @@ __all__ = [
     "loopback_only", "loopback_bind_warning",
     "REMOTE_SERVE_SCRIPT", "REMOTE_UNSERVE_SCRIPT",
     "entry_key", "split_key", "extract_command_port",
-    "substitute_command_port", "valid_service_token",
+    "substitute_command_port", "rewrite_command_port", "valid_service_token",
+    "DEAD_ROW_MAX_AGE_S", "DEAD_TOKEN_GRACE_S", "age_dead_services", "sandbox_has_live_work",
 ]

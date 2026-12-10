@@ -10,6 +10,34 @@ Entries before 2026-12-08 were written afterwards from that journal.
 
 
 
+## 2026-12-10 — Servers and jobs in the sandbox: honest answers, nothing left behind
+
+- `run` no longer reports a server as started when nothing is listening. A server whose process died
+  is a failed start with the reason; one that is still coming up (npm install, a compile) or listens on
+  another port is reported as "not listening yet" and is never killed — `run status` checks the port
+  until it answers.
+- Run ids now work for status, logs, url and restart (not only stop) in the owner's own turn, and a name
+  that lives in another conversation or project is answered with where it is and the exact call to reach
+  it. Answers like "not found", "already stopped" or "already running" no longer count as failed tool
+  calls, so a correct reply is no longer booked failed and no longer moves the mood — and they never
+  count as a program having run.
+- After a sandbox rebuild, stopped servers stay visible for 7 days with the reason and
+  `run restart name=X`; nothing restarts on its own. Restart works for stopped and crashed servers.
+- Dead service entries no longer hold ports, keep a working API token (10-minute grace), or block names.
+  `run stop` of a dead server removes its entry, and entries dead for more than 7 days are removed by
+  maintenance (this clears the November test leftovers).
+- A project release and promoting a conversation into a project keep their servers tracked: a running
+  server is moved by a short restart on the same port with its files; when that is not safe it stays
+  with the conversation and the answer says why.
+- A sandbox that does not answer (for example while Tor is down) is never read as "everything died":
+  nothing is removed, stopped or expired on that reading. Shutdown keeps the sandbox up while live work
+  is inside, and never wakes a stopped one to check. A job lost to a rebuild now closes in the ledger.
+- A moved port is rewritten in the command (also inside `bash -c "…"` and behind `timeout`/`nice`),
+  never inside other words or another host's address, and the result lists what was and wasn't
+  rewritten.
+
+§4XD
+
 ## 2026-12-09 — The sandbox's Tor-only rule can no longer be switched off from inside
 
 - The sandbox now gets its network from a separate small container (the "network sidecar") that runs Tor and holds the firewall rules. Commands in the sandbox can no longer see or change those rules, and they are reloaded every time it starts. Before, root inside the sandbox could rewrite them or borrow Tor's user and go out directly.

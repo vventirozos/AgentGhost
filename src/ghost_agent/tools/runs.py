@@ -21,6 +21,7 @@ the backend at the time it is shown.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import logging
 import re
@@ -99,10 +100,58 @@ def _start_lock(owner: str, name: str) -> asyncio.Lock:
 
 
 def _out(text: str, status: OutcomeStatus, *, changed: Optional[bool], code: str = None) -> ToolOutcome:
+    # §4XD r1 M2: EVERY answered result (nothing ran: not found / already ended / already running) carries the one
+    # head a stored row is read by (`outcome_heuristics.run_ran_nothing`) — here, the one constructor, not per site
+    if code is not None and RUN_REASON_CLASS.get(code) == "answered" and not str(text).startswith(_ANSWER_HEAD):
+        text = f"{_ANSWER_HEAD}: {text}"
     return ToolOutcome(text, status=status, reason_code=code, world_changed=changed)
 
 
+#: §4XD A-M4: EVERY reason code a `run` result carries → its class, ONE table (a test enumerates every code in this
+#: module and fails on one missing here). The class decides the status:
+#:   answered    — the call truthfully answered (nothing by that name here, it already ended, it is already
+#:                 running): OK, nothing changed; a turn that ends on it is not a failed turn
+#:   refused     — the arguments or the route are wrong / the action cannot be done to that run: REJECTED
+#:   wall        — who may act (outcome.WHO_MAY_ACT_REASONS): REJECTED
+#:   failed      — the backend did not do it: FAILED
+#:   unresolved  — no verdict yet (still running, no answer to the check): UNRESOLVED
+#:   no_answer   — a host/sandbox that did not answer: FAILED before anything was sent, UNRESOLVED after
+RUN_REASON_CLASS: Dict[str, str] = {
+    "run_unknown": "answered", "run_ended": "answered", "run_exists": "answered",
+    "run_bad_request": "refused", "run_name_required": "refused", "run_no_owner": "refused",
+    "run_app_via_keep": "refused", "run_app_staged": "refused", "run_alias_refused": "refused",
+    "labs_unconfigured": "refused", "run_shell_blocked": "refused", "run_released_blocked": "refused",
+    "run_youtube_blocked": "refused", "run_daemon_blocked": "refused", "run_agent_port": "refused",
+    "run_stopped_by_user": "refused", "run_replaced": "refused", "run_name_taken": "refused",
+    "run_not_restartable": "refused", "run_all_unsupported": "refused",
+    "run_not_allowed": "wall",
+    "run_start_failed": "failed", "run_stop_failed": "failed", "run_restart_failed": "failed",
+    "run_registry_unavailable": "failed", "run_internal": "failed", "run_job_failed": "failed",
+    "run_app_not_up": "failed", "sandbox_unavailable": "failed", "egress_unavailable": "failed",
+    "run_service_failed": "failed",
+    "run_still_running": "unresolved", "run_unverified": "unresolved", "run_exit_unknown": "unresolved",
+    "run_not_listening_yet": "unresolved",
+    "run_unreachable": "no_answer", "run_no_answer": "no_answer",
+}
+#: the statuses each class may carry (the enumeration test checks every constant-status site against it)
+RUN_CLASS_STATUSES = {
+    "answered": {OutcomeStatus.OK}, "refused": {OutcomeStatus.REJECTED}, "wall": {OutcomeStatus.REJECTED},
+    "failed": {OutcomeStatus.FAILED}, "unresolved": {OutcomeStatus.UNRESOLVED},
+    "no_answer": {OutcomeStatus.FAILED, OutcomeStatus.UNRESOLVED},
+}
+#: the head of an answered result (never `RUN ERROR`: a stored row is graded from its head)
+_ANSWER_HEAD = "RUN NOTE"
+#: §4XD r1 M2: the codes of a result that RAN NOTHING — OK, but never a run, a check or evidence
+#: (`outcome_heuristics.run_ran_nothing` is the one reader every consumer asks)
+RUN_NOTHING_RAN_CODES = frozenset(c for c, k in RUN_REASON_CLASS.items() if k == "answered")
+
+
 def _refuse(text: str, code: str = "run_bad_request") -> ToolOutcome:
+    """A result that did not do what was asked: REJECTED — unless its code's class is ``answered`` (§4XD A-M4: a
+    read that truthfully finds nothing, a stop of a run that already ended, a start of one already running), which
+    is an OK answer that changed nothing. An unknown code fails closed as a refusal."""
+    if RUN_REASON_CLASS.get(code) == "answered":
+        return _out(f"{_ANSWER_HEAD}: {text}", OutcomeStatus.OK, changed=False, code=code)
     return _out(f"RUN ERROR: {text}", OutcomeStatus.REJECTED, changed=False, code=code)
 
 
@@ -173,10 +222,17 @@ async def _probe(context, row: Dict[str, Any], origin: str) -> Tuple[str, str, D
             return "replaced", "another start reused the name (manage_services?)", {"port": e.get("port")}
         alive = await asyncio.to_thread(svc._entry_state, e)
         if alive is True:
+            pend = _listen_pending(row)
+            if pend is not None and e.get("port"):
+                # §4XD r3 M2b: started alive but not listening — one TCP check until its port answers
+                if await asyncio.to_thread(svc._port_listening, e.get("port")):
+                    return "running", "", {"port": e.get("port"), "listen_ok": True}
+                return "running", _not_listening_note(row, e.get("port"), pend), \
+                    {"port": e.get("port"), "not_listening": True}
             return "running", "", {"port": e.get("port")}
         if alive is None:
             return "unknown", "the sandbox did not answer the probe", {"port": e.get("port")}
-        return "exited", "its process is not running", {"port": e.get("port")}
+        return "exited", await asyncio.to_thread(_dead_service_note, svc, e), {"port": e.get("port")}
     if be == "jobs":
         if jobs is None:
             return "unknown", "the sandbox is not running", {}
@@ -233,6 +289,48 @@ async def _probe(context, row: Dict[str, Any], origin: str) -> Tuple[str, str, D
     if be == "labs_app":
         return await _probe_app(context, row, origin)
     return "unknown", f"unknown backend {be}", {}
+
+
+#: §4XD r1 minor 6: one status call's memo — the supervisor's `dead_entries()` is read ONCE per status (it was read
+#: per dead row: each read checks every row's process)
+_STATUS_MEMO: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("runs_status_memo", default=None)
+
+
+def _dead_reasons(svc) -> Dict[str, str]:
+    """``{key: reason}`` from the supervisor's `dead_entries()` — once per status call (the memo), else read now."""
+    memo = _STATUS_MEMO.get()
+    if memo is not None and "dead" in memo:
+        return memo["dead"]
+    out: Dict[str, str] = {}
+    dead = getattr(svc, "dead_entries", None)
+    if callable(dead):
+        for d in dead() or []:
+            if isinstance(d, dict) and d.get("key") and d.get("reason"):
+                out[str(d["key"])] = str(d["reason"])[:160]
+    if memo is not None:
+        memo["dead"] = out
+    return out
+
+
+def _dead_service_note(svc, entry) -> str:
+    """Why a service row's process is gone (§4XD, operator: a server ended by a sandbox REBUILD stays visible with
+    that reason): the supervisor's own reason when it has one (`dead_entries`), else a container-generation
+    mismatch = the sandbox was rebuilt, else "its process is not running". Never raises."""
+    try:
+        why = _dead_reasons(svc).get(str(entry.get("key") or ""))
+        if why:
+            return why
+        stamped = str(entry.get("container_id") or "")
+        gen = svc._container_generation()
+        if stamped and gen and stamped != gen:
+            return SANDBOX_REBUILT_NOTE
+    except Exception:  # noqa: BLE001
+        pass
+    return "its process is not running"
+
+
+#: the end reason of a server whose process went with a rebuilt sandbox container
+SANDBOX_REBUILT_NOTE = "the sandbox was rebuilt — its process went with the old container"
 
 
 #: a kept app's host state → the run state (§4SX D3 r1 H4: none of these END the row while its lab lives)
@@ -313,7 +411,8 @@ async def _app_op(context, reg, row, origin, op: str) -> ToolOutcome:
                     changed=False, code="run_unreachable")
     if state in _ENDED:
         reg.set_state(row["run_id"], state, note)
-        return _refuse(f"{row['name']!r} is {state} ({note}) — keep a lab again to bring it back", "run_ended")
+        return _refuse(f"{row['name']!r} is {state} ({note}) — keep a lab again to bring it back",
+                       "run_ended" if op == "stop" else "run_not_restartable")
     if state == "staged":
         return _refuse(f"{row['name']!r}: {note}", "run_app_staged")
     lab_id = detail["lab_id"]
@@ -351,11 +450,82 @@ async def _app_op(context, reg, row, origin, op: str) -> ToolOutcome:
                 code=None if ok else "run_app_not_up")
 
 
+#: §4XD r3 M2b: how long a running server may stay not-listening before its status says to look and act
+LISTEN_PENDING_BOUND_S = 600
+
+
+def _listen_pending(row) -> Optional[float]:
+    """When a live server row was started (or restarted) alive but not listening on its port — None when it is not
+    marked (or the mark is unreadable)."""
+    try:
+        v = _meta(row).get("listen_pending_since")
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _not_listening_note(row, port, since: float) -> str:
+    age = max(0, int(time.time() - since))
+    if age >= LISTEN_PENDING_BOUND_S:
+        return (f"still not listening on :{port} after {age // 60} min — `run logs name={row['name']}`, then fix it "
+                f"or `run stop` it")
+    return f"NOT listening on :{port} yet ({age} s)"
+
+
 async def _probed(context, reg, row, origin) -> Tuple[str, str, Dict[str, Any]]:
     state, note, detail = await _probe(context, row, origin)
+    if detail.get("listen_ok"):
+        reg.set_meta(row["run_id"], listen_pending_since=None)     # §4XD r3 M2b: its port answers now
     if state != "unknown":
         reg.set_state(row["run_id"], state, note)
+    _keep_app_address(reg, row, detail)
     return state, note, detail
+
+
+def _keep_app_address(reg, row, detail) -> None:
+    """§4XD minor: an `app` run's tailnet address (or a kept database's host:port) as last probed, kept on the row —
+    `status all=true` reads local records only and showed none."""
+    try:
+        if row.get("backend") != "labs_app" or not (detail.get("url") or detail.get("address")):
+            return
+        m = _meta(row)
+        url, addr = str(detail.get("url") or ""), str(detail.get("address") or "")
+        if m.get("url") != url or m.get("address") != addr:
+            reg.set_meta(row["run_id"], url=url or None, address=addr or None)
+    except Exception:  # noqa: BLE001
+        logger.debug("app address not kept", exc_info=True)
+
+
+def _meta(row) -> Dict[str, Any]:
+    from ..memory.run_registry import RunRegistry
+    return RunRegistry.meta_of(row)
+
+
+def _launch_meta(entry) -> Dict[str, Any]:
+    """§4XD r1 M1: how the services supervisor launched the run — workdir and the portless opt-out — kept on the run
+    row for a restart after the service row is gone. Never its COMMAND (r2 m2: the registry is sandbox-writable;
+    the command that runs again is rebuilt from the run's own `command`, the one the guards check)."""
+    e = entry or {}
+    return {"svc_workdir": e.get("workdir") or None, "svc_portless": bool(e.get("portless")) or None}
+
+
+def _relaunch_args(row) -> Tuple[str, Any, Dict[str, Any]]:
+    """§4XD r1 M1 / r2 m2: ``(command, port, kwargs)`` to start a gone service row's server again — REBUILT from the
+    run's own command (as asked — what the shell guard checks), on its granted port: a hardcoded port that differs
+    is rewritten to it (the supervisor rewrote it so at the start; re-sending the literal with the new port bound
+    the old one). The original ask goes with it (`_asked`), as the supervisor's own restart keeps it."""
+    from ..sandbox.services import extract_command_port, substitute_command_port
+    m = _meta(row)
+    port = 0 if m.get("svc_portless") else row["port"]
+    asked = str(row["command"] or "")
+    lit = extract_command_port(asked)
+    cmd = asked
+    if lit is not None and port and int(lit) != int(port):
+        cmd = substitute_command_port(asked, lit, port)
+    kw: Dict[str, Any] = {"_asked": (asked, lit)} if asked else {}
+    if m.get("svc_workdir"):
+        kw["workdir"] = m["svc_workdir"]
+    return cmd, port, kw
 
 
 def _line(row, state, note, detail) -> str:
@@ -454,8 +624,7 @@ async def _job_by_id(context, action: str, job_id: str) -> ToolOutcome:
         logger.debug("job %s not resolved", job_id, exc_info=True)
         job = None
     if job is None:
-        return _refuse(f"no background job {job_id} (finished jobs are kept for a while only; `run status` lists "
-                       "this conversation's/project's runs)", "run_unknown")
+        return _refuse(f"no background job {job_id} (finished jobs are kept for a while only)", "run_unknown")
     if not job_visible_to_caller(job):
         return _refuse(f"job {job_id} was started by another request — it is not yours to read or stop",
                        "run_not_allowed")
@@ -499,20 +668,30 @@ async def _tool_run(context=None, action: str = None, name: str = None, command:
         return _refuse(refusal, "run_not_allowed")
     _jn = str(name or "").strip()
     from .labs import _truthy
-    _all = action == "status" and _truthy(kwargs.get("all"))
-    if _all or (action == "stop" and _RUN_ID_RE.match(_jn)):
-        # §4UD F4: the two things that reach ACROSS conversations and projects — the owner's own turn only (a
-        # member is refused above; an autopilot build, a probe and scheduled work are refused here)
+    _all = _truthy(kwargs.get("all"))
+    if _all and action not in ("status", "stop"):
+        # §4XD minor: `all` was silently ignored on every other action
+        return _refuse(f"`all=true` works with `status` (every conversation's and project's runs) and `stop` (every "
+                       f"live run of THIS conversation/project) only — `run {action}` takes one run by `name`",
+                       "run_all_unsupported")
+    _by_id = bool(_RUN_ID_RE.match(_jn)) and action != "start"
+    if _all or _by_id:
+        # §4UD F4 / §4XD A-M3: what reaches ACROSS conversations and projects (`status all=true`, a run id) and the
+        # stop of everything here — the owner's own turn only (a member is refused above; an autopilot build, a
+        # probe and scheduled work are refused here)
         if not _owner_turn(origin):
-            return _refuse("`run status all=true` and `run stop name=<run id>` reach every conversation's and "
-                           "project's runs — only the owner's own turn uses them; stop a run of this "
+            return _refuse("`all=true` and a run id (`run_…`) are the owner's own turn only — reach a run of this "
                            "conversation/project by its name", "run_not_allowed")
         from ..memory.run_registry import registry_for as _rf
         _reg = _rf(context)
         if _reg is None:
             return _out("RUN ERROR: the run registry is unavailable — nothing was read or changed.",
                         OutcomeStatus.FAILED, changed=False, code="run_registry_unavailable")
-        return _status_all(_reg) if _all else await _stop_by_run_id(context, _reg, owner, origin, _jn)
+        if _all and action == "status":
+            return _status_all(_reg, context)
+        if _all:
+            return await _stop_all_here(context, _reg, owner, origin)
+        return await _by_run_id(context, _reg, owner, origin, action, _jn, lines)
     if not owner:
         # review: a job's wake turn and a scheduled task run with no project and no conversation — they still read,
         # collect and cancel the workspace jobs THEY may reach (the jobs tool's own §4NS rule: the owner's turn, or
@@ -541,9 +720,9 @@ async def _tool_run(context=None, action: str = None, name: str = None, command:
             # id answered "not running" while it ran) is handled on its own run row, whatever its run name now is
             _by_ref = _mine[-1]
         elif _refs:
-            # review 11-05 r12 F4: filed under another owner — reached by id it was stopped / collected from here
-            return _refuse(f"{_jn} is a run of {_refs[-1]['owner']} — runs are read and stopped only from the "
-                           "conversation or project that started them", "run_not_allowed")
+            # review 11-05 r12 F4: filed under another owner — reached by id it was stopped / collected from here.
+            # §4XD minor: the wall names the one route that does reach it (the run id, in the owner's own turn)
+            return _refuse(_other_owner_wall(_jn, _refs[-1], origin), "run_not_allowed")
         elif action != "logs":
             # review 11-05 W-M2: a background job with no run row (promoted before the switch) is read and stopped by
             # its job id through `run` — the one route the results name (never `jobs`)
@@ -578,30 +757,43 @@ async def _tool_run(context=None, action: str = None, name: str = None, command:
             pass
     row = reg.live_by_name(owner, name) if action in ("stop", "restart", "url") else reg.latest_by_name(owner, name)
     if row is None and action == "restart":
-        # review r2 minor 5: a crashed server restarts whether or not a status probed it first
+        # review r2 minor 5: a crashed server restarts whether or not a status probed it first; §4XD: a STOPPED one
+        # too (a sandbox rebuild, a `run stop`, a failed start) — with its stored command
         last = reg.latest_by_name(owner, name)
-        if last is not None and last["state"] in ("exited", "failed") and last["lifetime"] == "server":
+        if last is not None and last["lifetime"] == "server" and last["state"] in _RESTARTABLE_ENDED:
+            _why = _restart_block(context, last)
+            if _why:
+                return _refuse(f"{name!r} is {last['state']} — it cannot be restarted: {_why}",
+                               "run_not_restartable")
             row = last
     if row is None:
         last = reg.latest_by_name(owner, name)
         if last is not None:
-            code = "run_replaced" if last["state"] == "replaced" else "run_ended"
+            if last["state"] == "replaced":
+                return _refuse(f"{name!r} is not running — it is replaced"
+                               + (f" ({last['state_note']})" if last["state_note"] else "")
+                               + ". A start outside `run` took its name; that one is not stopped or restarted here",
+                               "run_replaced")
+            if action == "stop":
+                # §4XD r1 minor 1: the who-may-change wall FIRST — the stop of an ended run removes its dead
+                # service entry (a probe / a build removed the owner's)
+                _wall = _change_wall(last, origin, action)
+                return _wall if _wall is not None else await _stop_ended(context, last)
+            if action == "restart":
+                return _refuse((f"{name!r} is a job — a job is not restarted; `run start` it again (a job runs once)"
+                                if last["lifetime"] == "job" else
+                                f"{name!r} is {last['state']}"
+                                + (f" ({last['state_note']})" if last["state_note"] else "")
+                                + " — it is not restarted here"), "run_not_restartable")
             return _refuse(f"{name!r} is not running — it is {last['state']}"
                            + (f" ({last['state_note']})" if last["state_note"] else "")
-                           + (". A start outside `run` took its name; that one is not stopped or restarted here"
-                              if code == "run_replaced" else ""), code)
-        return _refuse(f"no run named {name!r} here — `run status` lists them", "run_unknown")
-    if origin == "probe" and row["origin"] != "probe" and action in ("stop", "restart"):
-        return _refuse(f"{name!r} was started by {row['origin'] or 'the owner'} — a probe changes only its own runs",
-                       "run_not_allowed")
-    if row["lifetime"] == "app" and origin == "autopilot" and action in ("stop", "restart"):
-        return _refuse(_AUTOPILOT_APP, "run_not_allowed")
-    _leaf = str(_leaf_meta().get("leaf") or "")
-    if _leaf and action in ("stop", "restart") and _leaf not in (_row_leaf(row), _row_started_leaf(row)):
-        # review: an autopilot build (leaf) stops/restarts only the runs IT started — the owner's servers and jobs,
-        # and another build's, are read (`status/logs/collect/url`), never changed
-        return _refuse(f"{name!r} was not started by this build — a build reads it, never stops or restarts it",
-                       "run_not_allowed")
+                           + (" — it has no address now" if action == "url" else "")
+                           + (f"; {_restart_hint(context, last, name)}" if _restart_hint(context, last, name)
+                              else ""), "run_ended")
+        return _refuse(_no_run_here(reg, owner, origin, name, action), "run_unknown")
+    _wall = _change_wall(row, origin, action)
+    if _wall is not None:
+        return _wall
     if row["lifetime"] == "app":
         if action == "url":
             return await _app_url(context, reg, row, origin)
@@ -620,6 +812,27 @@ async def _tool_run(context=None, action: str = None, name: str = None, command:
         # stayed "running" and the next probe booked "stopped outside `run`"
         return await asyncio.shield(_stop(context, reg, row, origin))
     return await _locked(owner, name, _restart(context, reg, row, origin))
+
+
+def _change_wall(row, origin, action) -> Optional[ToolOutcome]:
+    """Who may CHANGE (stop / restart) a run of this owner — ONE check for live and ended rows (§4XD r1 minor 1: the
+    ended-row stop returned before it): a probe only its own runs; an autopilot never an app; a build (leaf) only
+    the runs it started. None when the change is allowed."""
+    if action not in ("stop", "restart"):
+        return None
+    name = row["name"]
+    if origin == "probe" and row["origin"] != "probe":
+        return _refuse(f"{name!r} was started by {row['origin'] or 'the owner'} — a probe changes only its own runs",
+                       "run_not_allowed")
+    if row["lifetime"] == "app" and origin == "autopilot":
+        return _refuse(_AUTOPILOT_APP, "run_not_allowed")
+    _leaf = str(_leaf_meta().get("leaf") or "")
+    if _leaf and _leaf not in (_row_leaf(row), _row_started_leaf(row)):
+        # review: an autopilot build (leaf) stops/restarts only the runs IT started — the owner's servers and jobs,
+        # and another build's, are read (`status/logs/collect/url`), never changed
+        return _refuse(f"{name!r} was not started by this build — a build reads it, never stops or restarts it",
+                       "run_not_allowed")
+    return None
 
 
 def _owner_turn(origin: Optional[str]) -> bool:
@@ -657,47 +870,242 @@ def _old_conv_server_note(row, now: Optional[float] = None) -> str:
             "longer needed")
 
 
-def _status_all(reg) -> ToolOutcome:
+def _status_all(reg, context=None) -> ToolOutcome:
     """`run status all=true` (owner only): every owner's LIVE rows from the local registry — the state each had
-    when last checked. Nothing is probed (one call must not touch every lab and the sandbox N times)."""
+    when last checked — and (§4XD, operator) the servers that ended in the last 7 days. Nothing is probed (one call
+    must not touch every lab and the sandbox N times)."""
     rows = reg.rows(live_only=True)
-    if not rows:
+    ended = _recent_ended_servers(reg, None)
+    if not rows and not ended:
         return _out("No live runs in any conversation or project.", OutcomeStatus.OK, changed=False)
     from .labs import _when
     by_owner: Dict[str, list] = {}
     for r in rows:
         by_owner.setdefault(str(r.get("owner") or "(no owner)"), []).append(r)
     out = [f"RUNS of every conversation and project: {len(rows)} live (local records — the state each had when "
-           "last checked, NOT probed now). Stop one with `run stop name=<run id>`:"]
+           "last checked, NOT probed now). Any run by its id: `run status|logs|url|stop|restart|collect name=<run "
+           "id>`:"]
     for o in sorted(by_owner):
         out.append(f"{o}:")
         for r in by_owner[o]:
             note = "; ".join(x for x in (r["state_note"], _PAST_LIMIT_NOTE if _past_limit(r) else "") if x)
-            out.append(_line(r, r["state"], note, {}) + f"  started {_when(r.get('started_at'))}"
+            m = _meta(r) if r["lifetime"] == "app" else {}
+            out.append(_line(r, r["state"], note, {"url": m.get("url"), "address": m.get("address")})
+                       + f"  started {_when(r.get('started_at'))}"
                        + (f", checked {_when(r['last_probe_at'])}" if r.get("last_probe_at") else "")
                        + _old_conv_server_note(r))
+    if ended:
+        out.append("ENDED servers (last 7 days — not running):")
+        out.extend(f"{_ended_server_line(r, r['run_id'], context)}  ({r['owner']})" for r in ended)
     return _out("\n".join(out), OutcomeStatus.OK, changed=False)
 
 
-async def _stop_by_run_id(context, reg, owner, origin, run_id) -> ToolOutcome:
-    """`run stop name=run_xxxxxxxx` (owner only): stop that row, whichever conversation or project started it."""
+#: ended server states `run restart` brings back with the stored command (§4XD: `stopped` too — a sandbox rebuild,
+#: a `run stop`, a failed start; never `replaced`: another start holds the name)
+_RESTARTABLE_ENDED = frozenset({"stopped", "exited", "failed", "lost", "expired"})
+#: §4XD (operator): ended SERVER runs stay visible in `run status`, `status all=true` and the briefing this long
+ENDED_SERVER_SHOWN_S = 7 * 86400
+
+
+def _already_ended(row) -> ToolOutcome:
+    """§4XD minor: a stop of a run that already ended — ONE answer by name, by run id and by job id: OK, nothing
+    changed (it was "already stopped" by one route and a refusal by another)."""
+    return _out(f"[run {row['name']}] already {row['state']}"
+                + (f" ({row['state_note']})" if row["state_note"] else "") + " — nothing to stop.",
+                OutcomeStatus.OK, changed=False, code="run_ended")
+
+
+async def _forget_dead_service(context, row) -> str:
+    """§4XD (X2's `forget`): the stop of a SERVICES server that is dead or already ended removes its dead row from
+    the supervisor — by the row's exact key, only while that registry row is still THIS run's (same token): its
+    token stops authenticating and its port is nobody's. Returns the sentence for the answer ("" when there was
+    no row of this run to remove). Never raises."""
+    if row.get("backend") != "services":
+        return ""
+    svc, _ = _supervisors(context)
+    key = str(row.get("backend_ref") or "")
+    if svc is None or ":" not in key or not callable(getattr(svc, "forget", None)):
+        return ""
+    try:
+        e = {x.get("key"): x for x in await asyncio.to_thread(svc.list_entries)}.get(key)
+        if e is None:
+            return ""
+        tok = str(row.get("backend_token") or "")
+        if not tok or str(e.get("token") or "") != tok:
+            return ""                                     # another start holds the key — not this run's row
+        # r1 minor 2: the token goes WITH the removal — the supervisor checks it under its lock (a start between
+        # the read above and this call is never removed)
+        if await asyncio.to_thread(svc.forget, key, token=tok):
+            return f" Its dead service entry {key} was removed (its port and token are released)."
+        e = {x.get("key"): x for x in await asyncio.to_thread(svc.list_entries)}.get(key)
+        if e is None or str(e.get("token") or "") != tok:
+            return ""                                     # gone, or taken by another start meanwhile
+        st = await asyncio.to_thread(svc._entry_state, e)
+        why = "its process is running" if st is True else "the sandbox did not answer the check"
+        return f" Its service entry {key} was NOT removed: {why}."
+    except Exception as ex:  # noqa: BLE001
+        return f" Its service entry {key} was NOT removed ({type(ex).__name__})."
+
+
+async def _stop_ended(context, row) -> ToolOutcome:
+    """`_already_ended` plus the dead service entry's removal (by name, by run id)."""
+    out = _already_ended(row)
+    note = await _forget_dead_service(context, row)
+    return _out(str(out) + note, out.status, changed=bool(note and "was removed" in note), code=out.reason_code) \
+        if note else out
+
+
+def _owner_word(owner: str) -> str:
+    return "project" if str(owner or "").startswith("project:") else "conversation"
+
+
+def _other_owner_wall(ref: str, row, origin) -> str:
+    """The wall for a run (or job) filed under ANOTHER owner, naming the route that does reach it (§4XD minor: the
+    text said runs are reached "only from the conversation or project that started them" — false: the owner's own
+    turn reaches any run by its run id)."""
+    rid = row["run_id"]
+    if not _owner_turn(origin):
+        # r1 minor 6: never another owner's key or run id to a probe / build / scheduled turn
+        return (f"{ref} is a run of another conversation or project — it is reached from there, or in the owner's "
+                "own turn")
+    return (f"{ref} is a run of {row['owner']} ({rid}) — from here it is reached only by its run id, in the owner's "
+            f"own turn (`run stop name={rid}`, or status/logs/collect with `name={rid}`); otherwise from that "
+            f"{_owner_word(row['owner'])}")
+
+
+def _elsewhere(reg, owner: str, name: str, action: str, origin) -> str:
+    """§4XD A-M3: a name that misses here but is a run of another owner — say whose, its run id and the exact call
+    (never a listing that will not show it)."""
+    try:
+        others = [r for r in reg.rows(None) if r["name"] == name and r["owner"] != owner]
+    except Exception:  # noqa: BLE001
+        others = []
+    if not others:
+        return ""
+    live = [r for r in others if r["ended_at"] is None]
+    r = (live or others)[-1]
+    if not _owner_turn(origin):
+        # r1 minor 6: a probe / build / scheduled turn is never told another owner's key or run id (those are the
+        # owner's to reach)
+        return " (Runs of other conversations and projects are reached from there, or in the owner's own turn.)"
+    what = f"{r['owner']} ({r['run_id']}, {r['state']})"
+    return (f" A run of that name belongs to {what} — in your own turn reach it by its run id: "
+            f"`run {action} name={r['run_id']}`.")
+
+
+def _no_run_here(reg, owner: str, origin, name: str, action: str) -> str:
+    """The text of a name that is not a run of this owner: what this owner DOES have (inline — `run status` would
+    not list another owner's run) and where that name lives, if anywhere."""
+    try:
+        mine = sorted({r["name"] for r in reg.rows(owner, live_only=True)})
+    except Exception:  # noqa: BLE001
+        mine = []
+    here = f"this {_owner_word(owner)}"
+    have = (f" ({here}'s live runs: {', '.join(mine[:12])})" if mine else f" ({here} has no live runs)")
+    return f"no run named {name!r} in {here}{have}." + _elsewhere(reg, owner, name, action, origin)
+
+
+async def _by_run_id(context, reg, owner, origin, action, run_id, lines) -> ToolOutcome:
+    """`run <action> name=run_xxxxxxxx` (owner's own turn only — checked by the caller; §4XD A-M3: status, logs, url,
+    restart and collect too, as `stop` already was): that row, whichever conversation or project started it."""
     row = reg.get(run_id)
     if row is None:
-        return _refuse(f"no run {run_id} — `run status all=true` lists every live run with its id", "run_unknown")
-    whose = f" (a run of {row['owner']})" if str(row.get("owner") or "") != owner else ""
-    if row["ended_at"] is not None:
-        return _refuse(f"{run_id} ({row['name']}){whose} is not running — it is {row['state']}"
-                       + (f" ({row['state_note']})" if row["state_note"] else ""), "run_ended")
-    async with _start_lock(str(row["owner"]), str(row["name"])):
-        pass                                   # a start of that name still in flight (review 11-05 R-m9)
-    if row["lifetime"] == "app":           # an app's ops run under its name lock, as the named path's do
-        out = await _locked(str(row["owner"]), str(row["name"]), _stop(context, reg, row, origin))
+        return _refuse(f"no run {run_id} — a run id is the `[run_…]` a `run status` line ends with", "run_unknown")
+    whose = f" a run of {row['owner']}" if str(row.get("owner") or "") != owner else ""
+    ended = row["ended_at"] is not None
+    if action == "stop":
+        if ended:
+            out = await _stop_ended(context, row)
+            newer = reg.live_by_name(str(row["owner"]), str(row["name"]))
+            if newer is not None and newer["run_id"] != run_id:
+                out = _out(f"{out}\nA newer run of that name is live: {newer['run_id']} — `run stop "
+                           f"name={newer['run_id']}` stops it.", out.status, changed=False, code=out.reason_code)
+        else:
+            async with _start_lock(str(row["owner"]), str(row["name"])):
+                pass                                   # a start of that name still in flight (review 11-05 R-m9)
+            if row["lifetime"] == "app":           # an app's ops run under its name lock, as the named path's do
+                out = await _locked(str(row["owner"]), str(row["name"]), _stop(context, reg, row, origin))
+            else:
+                out = await asyncio.shield(_stop(context, reg, row, origin))
+    elif action == "status":
+        out = await _status_rows(context, reg, origin, [row], one=True, by_id=True)
+    elif action == "restart":
+        newer = reg.live_by_name(str(row["owner"]), str(row["name"]))
+        if ended and newer is not None and newer["run_id"] != run_id:
+            out = _refuse(f"{run_id} ({row['name']}) ended; a newer run of that name is live: {newer['run_id']} — "
+                          f"`run restart name={newer['run_id']}` restarts that one", "run_not_restartable")
+        elif ended and not (row["lifetime"] == "server" and row["state"] in _RESTARTABLE_ENDED):
+            out = _refuse(f"{run_id} ({row['name']}) is {row['state']} — "
+                          + ("a job is not restarted; `run start` it again" if row["lifetime"] == "job"
+                             else "it is not restarted here"), "run_not_restartable")
+        elif ended and _restart_block(context, row):
+            # r1 minor 4: its lab is gone / its project archived or deleted — nothing to start it on
+            out = _refuse(f"{run_id} ({row['name']}) is {row['state']} — it cannot be restarted: "
+                          f"{_restart_block(context, row)}", "run_not_restartable")
+        elif row["lifetime"] == "app":
+            out = await _locked(str(row["owner"]), str(row["name"]), _app_op(context, reg, row, origin, "restart"))
+        else:
+            out = await _locked(str(row["owner"]), str(row["name"]), _restart(context, reg, row, origin))
+    elif row["lifetime"] == "app":
+        out = (await _app_url(context, reg, row, origin) if action == "url"
+               else await _app_logs(context, row, origin, lines) if action == "logs"
+               else _refuse(f"{run_id} ({row['name']}) is an app — `collect` reads a finished job; use `logs`"))
+    elif action == "logs":
+        out = await _logs(context, row, origin, lines)
+    elif action == "collect":
+        out = await _collect(context, reg, row, origin)
+    elif ended:                                   # url of an ended run
+        out = _refuse(f"{run_id} ({row['name']}) is not running — it is {row['state']}"
+                      + (f" ({row['state_note']})" if row["state_note"] else "") + " — it has no address now"
+                      + (f"; {_restart_hint(context, row, run_id)}" if _restart_hint(context, row, run_id) else ""),
+                      "run_ended")
     else:
-        out = await asyncio.shield(_stop(context, reg, row, origin))
+        out = await _url(context, row, origin)
     if not whose:
         return out
-    return ToolOutcome(f"{out}\n{run_id} was{whose}.", status=out.status, world_changed=out.world_changed,
+    return ToolOutcome(f"{out}\n{run_id} is{whose}.", status=out.status, world_changed=out.world_changed,
                        reason_code=out.reason_code)
+
+
+async def _stop_all_here(context, reg, owner, origin) -> ToolOutcome:
+    """§4XD minor ("stop everything"): `run stop all=true` (owner's own turn) stops every live run of THIS
+    conversation/project — never another owner's, never a kept app (production: stopped by name)."""
+    if not owner:
+        return _refuse("this request has no project and no conversation — `stop all=true` stops the runs of one",
+                       "run_no_owner")
+    rows = [r for r in reg.rows(owner, live_only=True)]
+    apps = [r["name"] for r in rows if r["lifetime"] == "app"]
+    rows = [r for r in rows if r["lifetime"] != "app"]
+    here = f"this {_owner_word(owner)} ({owner})"
+    tail = (" Other conversations' and projects' runs were NOT touched (`run status all=true` lists them)."
+            + (f" Kept apps are production and are stopped only by name: {', '.join(apps)}." if apps else ""))
+    if not rows:
+        return _out(f"[run stop all] {here} has no live runs — nothing to stop.{tail}", OutcomeStatus.OK,
+                    changed=False)
+    done, already, unsure, bad = [], [], [], []
+    for r in rows:
+        async with _start_lock(owner, str(r["name"])):
+            pass
+        out = await asyncio.shield(_stop(context, reg, r, origin))
+        # r1 minor 5: by the outcome's KIND (the class table), never one code — an answered stop (already ended,
+        # nothing ran) of any code, an unconfirmed one reported as such, per run
+        _first = str(out).splitlines()[0][:160] if str(out) else ""
+        if out.status is OutcomeStatus.OK:
+            (already if RUN_REASON_CLASS.get(str(out.reason_code or "")) == "answered" else done).append(r["name"])
+        elif out.status is OutcomeStatus.UNRESOLVED:
+            unsure.append(f"{r['name']}: {_first}")
+        else:
+            bad.append(f"{r['name']}: {_first}")
+    text = (f"[run stop all — {here} only] stopped: {', '.join(done) or 'none'}"
+            + (f"; already ended: {', '.join(already)}" if already else "")
+            + ("\nNOT CONFIRMED (sent, no answer to the check — `run status` settles it): " + "; ".join(unsure)
+               if unsure else "")
+            + ("\nNOT stopped: " + "; ".join(bad) if bad else "") + f"\n{tail.strip()}")
+    if bad:
+        return _out(f"RUN ERROR: {text}", OutcomeStatus.FAILED, changed=bool(done) or None, code="run_stop_failed")
+    if unsure:
+        return _out(f"RUN UNRESOLVED — {text}", OutcomeStatus.UNRESOLVED, changed=None, code="run_unverified")
+    return _out(text, OutcomeStatus.OK, changed=bool(done))
 
 
 async def _job_row_op(context, reg, row, origin, action, lines) -> ToolOutcome:
@@ -714,8 +1122,7 @@ async def _job_row_op(context, reg, row, origin, action, lines) -> ToolOutcome:
         return await _collect(context, reg, row, origin)
     # stop
     if row["ended_at"] is not None:
-        return _refuse(f"{row['backend_ref']} is not running — it is {row['state']}"
-                       + (f" ({row['state_note']})" if row["state_note"] else ""), "run_ended")
+        return _already_ended(row)
     if origin == "probe" and row["origin"] != "probe":
         return _refuse(f"{row['backend_ref']} was started by {row['origin'] or 'the owner'} — a probe changes only "
                        "its own runs", "run_not_allowed")
@@ -895,10 +1302,16 @@ async def _start(context, reg, owner, origin, name, command, where, lifetime, po
         return _refuse("`port` must be 1–65535")
     existing = reg.live_by_name(owner, name)
     if existing is not None:
-        state, _, _ = await _probed(context, reg, existing, origin)
-        if state in ("running", "unknown"):
-            return _refuse(f"a run named {name!r} is already {state} ({existing['place']}) — stop or restart it",
+        state, _note, _ = await _probed(context, reg, existing, origin)
+        if state == "running":
+            return _refuse(f"a run named {name!r} is already running ({existing['place']}) — stop or restart it",
                            "run_exists")
+        if state == "unknown":
+            # §4XD r2 m1: no answer about the run of that name — not "already running" (an OK answer that ran
+            # nothing); nothing was started, and whether that name runs is not known
+            return _out(f"RUN UNRESOLVED — a run named {name!r} exists but its state is unknown ({_note}) — "
+                        f"nothing was started. `run status name={name}` checks it again.", OutcomeStatus.UNRESOLVED,
+                        changed=False, code="run_no_answer")
     if where == "workspace":
         # review: the guards `execute` runs first — a workspace command naming the labs HOST (its address or
         # name in a network shape; `lab_reach_refusal` matches the host only, it does not look for the key) and
@@ -939,11 +1352,11 @@ async def _start_ws_server(context, reg, owner, origin, name, command, port) -> 
     if before is not None and await asyncio.to_thread(svc._entry_state, before) is not False:
         # design r1 H3: never replace a service `run` did not start
         return _refuse(f"a service {name!r} is already registered here (started outside `run`) — pick another name",
-                       "run_exists")
+                       "run_name_taken")
     if name in ents:
         # review r1 minor 4: a start would re-key the legacy unscoped row into ours (deleting it)
         return _refuse(f"a legacy service {name!r} is registered (manage_services, no project) — pick another name",
-                       "run_exists")
+                       "run_name_taken")
 
     async def _go():
         # shielded (review r1 M3): a cancelled turn still records what it started;
@@ -958,18 +1371,37 @@ async def _start_ws_server(context, reg, owner, origin, name, command, port) -> 
             return _NOT_STARTED, None, None, False
         text = await asyncio.to_thread(svc.start, name, command, port=port, project_id=half)
         row = {e.get("key"): e for e in await asyncio.to_thread(svc.list_entries)}.get(key)
-        ok = (row is not None and row.get("pid") and row.get("token")
-              and (before is None or row.get("token") != before.get("token"))
-              and await asyncio.to_thread(svc._entry_state, row) is not False)
+        launched = (row is not None and row.get("pid") and row.get("token")
+                    and (before is None or row.get("token") != before.get("token")))
+        verdict = _supervisor_failure(text)
+        if launched and verdict == "service_failed_to_bind" \
+                and await asyncio.to_thread(svc._entry_state, row) is True:
+            # §4XD r2 M1: nothing answered the port YET but OUR process is alive — a slow start (an install, a
+            # compile, a JVM, a model load). Nothing is killed: the run is recorded running, the answer UNRESOLVED
+            verdict = ""
+            _slow.append(True)
+        if launched and verdict:
+            # §4XD B-A (CRIT): the supervisor said it FAILED (nothing listens on the port / another process answers
+            # it) — a live pid is not a started server. Recorded, then ended with that reason; the process is
+            # stopped (nothing is left running that no live run points at)
+            return text, row, await _record_failed_start(reg, svc, key, name, command, owner, origin, row, verdict,
+                                                         meta=_leaf_meta()), False
+        ok = launched and await asyncio.to_thread(svc._entry_state, row) is not False
         if not ok:
             return text, row, None, False
+        _where = await asyncio.to_thread(_reach, svc, row)
         rid = reg.add(name=name, place="workspace", lifetime="server", command=command, port=row.get("port"),
                       owner=owner, origin=origin, backend="services", backend_ref=key,
-                      backend_token=str(row.get("token")), meta=_leaf_meta())
+                      backend_token=str(row.get("token")),
+                      meta=dict(_leaf_meta(), reach=_where or None, **_launch_meta(row),
+                                **({"listen_pending_since": time.time()} if _slow else {})))
         if rid is None:                     # not recorded → not left running untracked
             return text, row, ("undone" if await _svc_undo(svc, key) else "kept"), True
         return text, row, rid, True
+    _slow: list = []
     text, row, rid, ok = await asyncio.shield(_go())
+    if not ok and isinstance(rid, dict):
+        return _failed_start_result(name, text, rid, "start")
     if not ok:
         return _out(f"RUN ERROR: the server did not start.\n{_cap(str(text))}", OutcomeStatus.FAILED,
                     changed=None, code="run_start_failed")
@@ -978,11 +1410,107 @@ async def _start_ws_server(context, reg, owner, origin, name, command, port) -> 
                 f"and stopping it again FAILED — it may still run as service {key}")
         return _out(f"RUN ERROR: the run registry did not record the start, {what}.",
                     OutcomeStatus.FAILED, changed=None, code="run_registry_unavailable")
-    pretty_log("Run Start", f"{name} server workspace :{row.get('port')} [{rid}] by {origin} {owner}",
-               icon=Icons.SANDBOX_BOX)
+    pretty_log("Run Start", f"{name} server workspace :{row.get('port')} [{rid}] by {origin} {owner}"
+               + (" — not listening yet" if _slow else ""), icon=Icons.SANDBOX_BOX)
+    if _slow:
+        return _not_listening_yet(name, row.get("port"), rid, text, "started")
     return _out(f"[run {name} started — server in the workspace, port {row.get('port')}, {rid}]\n"
                 f"Still running: this is not a result. `run status`/`run logs name={name}` show it.\n"
                 f"{_cap(str(text))}", OutcomeStatus.OK, changed=True)
+
+
+def _not_listening_yet(name, port, rid, text, how: str) -> ToolOutcome:
+    """§4XD r2 M1 (coordinator's decision): a server whose process RUNS but whose port did not answer within the
+    supervisor's check — kept running, UNRESOLVED (not FAILED: a slow start is not a failed one; killing it made
+    every `npm install && node` / JVM / compile start fail, and every restart repeat it)."""
+    body = re.sub(r"action='(\w+)' name='[^']*'", lambda m: f"`run {m.group(1)} name={name}`", str(text))
+    other = _ports_elsewhere(text)
+    # live probe 12-10: the supervisor's failure advice ("It likely FAILED to bind … Fix the cause … then restart")
+    # under this UNRESOLVED head invited a restart of a server that is only slow — keep only its log tail
+    _tail = re.search(r"--- [^\n]* log tail ---\n.*?(?=\nFix the cause|\Z)", body, re.S)
+    if _tail and not other:
+        body = _tail.group(0).rstrip()
+    what = (f"listening on {other} but not on :{port} yet — if {other} is the app, make it bind $PORT, then "
+            f"`run restart name={name}`" if other else f"NOT listening on :{port} yet after ~6 s")
+    return _out(f"[run {name} {how} — server in the workspace, port {port}, {rid}] {what}; its process is running "
+                f"(still starting?). Nothing was stopped. `run logs name={name}` once, then `run status name={name}` "
+                f"— not a result yet.\n{_cap(body)}", OutcomeStatus.UNRESOLVED,
+                changed=True, code="run_not_listening_yet")
+
+
+def _supervisor_failure(text) -> str:
+    """The services supervisor's own FAILURE verdict on a start/restart ("" when none): a declared failed/rejected
+    outcome (`service_failed_to_bind`, `service_port_hijacked`, …) or its `Error:` head. §4XD B-A: `run` booked a
+    start from "the row has a pid and the process is alive" and ignored this."""
+    st = getattr(text, "status", None)
+    if st in (OutcomeStatus.FAILED, OutcomeStatus.REJECTED):
+        return str(getattr(text, "reason_code", "") or "service_failed")
+    if str(text or "").lstrip().startswith(("Error:", "ERROR:")):
+        return "service_failed"
+    return ""
+
+
+def _ports_elsewhere(text) -> str:
+    """§4XD r4: the ports the supervisor saw the process listening on INSTEAD of its own ("" when none). Not a
+    failure on its own — a helper port (a debugger, a live-reload, a side redis) is no proof the app bound the wrong
+    one — so the start stays UNRESOLVED with the ports named, never killed for it."""
+    m = re.search(r"\bIS listening on port ([\d, ]+?) instead", str(text or ""))
+    return m.group(1).strip() if m else ""
+
+
+_VERDICT_NOTE = {"service_failed_to_bind": "nothing listened on its port after the start",
+                 "service_port_hijacked": "another process answers its port — it did not bind it"}
+
+
+async def _record_failed_start(reg, svc, key, name, command, owner, origin, entry, verdict, *, meta) -> Dict[str, Any]:
+    """§4XD B-A: a start the supervisor declared FAILED while its process exists — recorded as a run (so `run status`
+    shows why and `run restart` runs the stored command again), the process stopped, the row ENDED `failed` with the
+    supervisor's reason. When the stop fails the row stays live (the process runs: `run stop` reaches it)."""
+    why = f"{verdict}: {_VERDICT_NOTE.get(verdict, 'the supervisor reported the start failed')}"
+    rid = reg.add(name=name, place="workspace", lifetime="server", command=command, port=entry.get("port"),
+                  owner=owner, origin=origin, backend="services", backend_ref=key,
+                  backend_token=str(entry.get("token") or ""), meta=dict(meta or {}, **_launch_meta(entry)))
+    gone = await _svc_undo(svc, key)
+    if rid is not None:
+        if gone:
+            reg.set_state(rid, "failed", why)
+        else:
+            reg.set_state(rid, "running", f"{why}; stopping it FAILED — it may still run")
+    return {"rid": rid, "gone": gone, "why": why, "port": entry.get("port"), "verdict": verdict}
+
+
+def _failed_start_result(name, text, info, how: str) -> ToolOutcome:
+    """The model-facing result of a start/restart the supervisor declared failed (§4XD B-A): the real cause first,
+    what was done about it, the supervisor's own report (its old `action=` advice rewritten to the `run` calls)."""
+    port = info.get("port")
+    rid = info.get("rid")
+    if info.get("gone"):
+        done = (f"Its process was stopped and the run {rid or '(not recorded)'} is recorded as FAILED — `run status "
+                f"name={name}` shows why. Fix the cause, then `run restart name={name}` runs the stored command "
+                f"again (or `run start` it with a corrected command).")
+    else:
+        done = (f"Stopping its process FAILED — it may still run (run {rid or '(not recorded)'}); `run stop "
+                f"name={name}` before anything else.")
+    body = re.sub(r"action='(\w+)' name='[^']*'", lambda m: f"`run {m.group(1)} name={name}`", str(text))
+    return _out(f"RUN ERROR: the server {name} did not come up ({how}) — {info.get('why')}"
+                + (f" (port {port})" if port else "") + f".\n{done}\n{_cap(body)}", OutcomeStatus.FAILED,
+                changed=True, code="run_service_failed")
+
+
+def _reach(svc, entry) -> str:
+    """Where a just-started workspace server is reachable, as its start said (§4XD minor: `run url` said "not
+    published" for a server the start reported published to the host): "host" (the host network, or a port docker
+    publishes) or "sandbox". "" when unknown."""
+    try:
+        port = entry.get("port")
+        if not port:
+            return ""
+        from ..sandbox.services import is_published_port
+        if svc._binds_host_netns() or is_published_port(int(port), published_ports=svc._published_ports()):
+            return "host"
+        return "sandbox"
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 async def _egress_refusal(context) -> Optional[ToolOutcome]:
@@ -1247,26 +1775,153 @@ async def _lab_server_started(context, reg, origin, name, lab_id, member, port, 
                 OutcomeStatus.OK, changed=True)
 
 
-async def _status(context, reg, owner, origin, name) -> ToolOutcome:
-    rows = reg.rows(owner)
-    if name:
-        rows = [r for r in rows if r["name"] == str(name).strip()]
-        if not rows:
-            return _refuse(f"no run named {name!r} here", "run_unknown")
-        rows = rows[-1:]
-    else:
-        rows = [r for r in rows if r["ended_at"] is None]
-    if not rows:
-        return _out("No runs here. (`run start name=… command=… where=workspace|lab_<id>/<member> "
-                    "lifetime=job|server`)", OutcomeStatus.OK, changed=False)
+def _when_s(t, now=None) -> str:
+    try:
+        from .labs import _when
+        return _when(t, now) if now is not None else _when(t)
+    except Exception:  # noqa: BLE001
+        return "recently"
+
+
+def _recent_ended_servers(reg, owner: Optional[str], now: Optional[float] = None) -> list:
+    """§4XD (operator): the ended SERVER runs still shown — ended within ENDED_SERVER_SHOWN_S, the newest row of
+    each (owner, name), none whose name has a live run, never `replaced` (another start holds the name). Local
+    records only. Nothing restarts them: the listing says how."""
+    now = time.time() if now is None else now
+    try:
+        rows = reg.rows(owner)
+    except Exception:  # noqa: BLE001
+        return []
+    latest: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for r in rows:
+        latest[(str(r["owner"]), str(r["name"]))] = r          # rows() is oldest-first: the last one wins
+    out = [r for r in latest.values()
+           if r["ended_at"] is not None and r["lifetime"] == "server" and r["state"] in _RESTARTABLE_ENDED
+           and now - float(r["ended_at"] or 0) <= ENDED_SERVER_SHOWN_S]
+    return sorted(out, key=lambda r: float(r["ended_at"] or 0), reverse=True)[:12]
+
+
+def _restart_block(context, row) -> str:
+    """§4XD r1 minor 4: why an ENDED server cannot be started again from its record ("" when it can): its lab is
+    gone (destroyed, or past its lifetime), or its project is archived or deleted. Local records only. The listing
+    then gives no `run restart` hint, and a restart of it is refused."""
+    if row.get("ended_at") is None:
+        return ""
+    _mv = _meta(row).get("moved_to")
+    if isinstance(_mv, dict) and _mv.get("project"):
+        # §4XD r3 minor: the conversation was promoted and this name's server went with it
+        return f"this server moved to project {_mv['project']} as {_mv.get('run_id') or 'a run there'}"
+    if str(row.get("backend") or "").startswith("labs"):
+        lab = str(row.get("place") or "").partition("/")[0]
+        m = _meta(row)
+        if ("lab was destroyed" in str(row.get("state_note") or "")
+                or row.get("state") == "expired"):
+            return f"its lab {lab} is gone"
+        try:
+            if m.get("expires_at") and time.time() > float(m["expires_at"]):
+                return f"its lab {lab} is past its lifetime"
+        except (TypeError, ValueError):
+            pass
+    owner = str(row.get("owner") or "")
+    if owner.startswith("project:"):
+        known = _project_known(context, owner)
+        if known is False:
+            return "its project was deleted"
+        if known:
+            try:
+                p = context.project_store.get_project(owner[len("project:"):]) or {}
+                st = str(getattr(p.get("status"), "value", p.get("status")) or "").upper()
+            except Exception:  # noqa: BLE001
+                st = ""
+            if st == "ARCHIVED":
+                return "its project is archived (`manage_projects action=resume` brings it back first)"
+    return ""
+
+
+def _restart_hint(context, row, ref: str) -> str:
+    """The `run restart` sentence for an ended server — or why it cannot be (§4XD r1 minor 4)."""
+    if not (row.get("lifetime") == "server" and row.get("state") in _RESTARTABLE_ENDED):
+        return ""
+    why = _restart_block(context, row)
+    if why:
+        return f"it cannot be restarted: {why}"
+    return f"`run restart name={ref}` starts it again with its stored command"
+
+
+def _ended_server_line(r, ref: str, context=None) -> str:
+    from .labs import _when
+    return (_line(r, r["state"], r["state_note"], {}) + f"  ended {_when(r['ended_at'])} — NOT running; "
+            f"{_restart_hint(context, r, ref)} (nothing restarts it on its own)")
+
+
+async def _status_rows(context, reg, origin, rows, *, one: bool = False, by_id: bool = False) -> ToolOutcome:
+    tok = _STATUS_MEMO.set({})                # r1 minor 6: the supervisor's dead rows read once for all of them
+    try:
+        return await _status_rows_in(context, reg, origin, rows, one=one, by_id=by_id)
+    finally:
+        _STATUS_MEMO.reset(tok)
+
+
+async def _status_rows_in(context, reg, origin, rows, *, one: bool, by_id: bool) -> ToolOutcome:
     out = []
     for r in rows:
         if r["ended_at"] is not None:
-            out.append(_line(r, r["state"], r["state_note"], {}))
-            continue
-        state, note, detail = await _probed(context, reg, r, origin)
-        out.append(_line(r, state, note, detail))
+            if r["lifetime"] == "server" and r["state"] in _RESTARTABLE_ENDED:
+                out.append(_ended_server_line(r, r["run_id"] if by_id else r["name"], context))
+            else:
+                out.append(_line(r, r["state"], r["state_note"], {}))
+        else:
+            state, note, detail = await _probed(context, reg, r, origin)
+            out.append(_line(r, state, note, detail))
+        if one and r.get("command"):
+            # §4XD: one run's status shows its stored command (what `run restart` runs again)
+            out.append(f"      command: {_cap(str(r['command']))[:400]}")
     return _out("RUNS (probed now):\n" + "\n".join(out), OutcomeStatus.OK, changed=False)
+
+
+def _conversation_runs_note(context, reg, owner: str, origin) -> str:
+    """§4XD A-M2 (switch): in a project, the live runs of the conversation it was switched into from stay that
+    conversation's — say they exist, with their run ids (they are not this project's and `run status` here would
+    otherwise never show them)."""
+    conv = str(getattr(context, "conversation_key", "") or "")
+    if not owner.startswith("project:") or not conv:
+        return ""
+    try:
+        rows = reg.rows(f"conversation:{conv}", live_only=True)
+    except Exception:  # noqa: BLE001
+        rows = []
+    if not rows:
+        return ""
+    how = ("in your own turn reach one by its run id (`run status|logs|url|stop|restart name=<run id>`)"
+           if _owner_turn(origin) else "they are reached from the conversation (exit the project) or by run id in "
+           "the owner's own turn")
+    _own = _owner_turn(origin)
+    return ("\nThis conversation also has live runs of its OWN (started before it switched to this project — they "
+            f"stay the conversation's, not the project's; {how}):\n"
+            + "\n".join((lambda ln: ln if _own else ln.rsplit("  [", 1)[0])(_line(r, r["state"], r["state_note"], {}))
+                        for r in rows[:12]))
+
+
+async def _status(context, reg, owner, origin, name) -> ToolOutcome:
+    rows = reg.rows(owner)
+    if name:
+        name = str(name).strip()
+        rows = [r for r in rows if r["name"] == name]
+        if not rows:
+            return _refuse(_no_run_here(reg, owner, origin, name, "status"), "run_unknown")
+        return await _status_rows(context, reg, origin, rows[-1:], one=True)
+    live = [r for r in rows if r["ended_at"] is None]
+    ended = _recent_ended_servers(reg, owner)
+    conv = _conversation_runs_note(context, reg, owner, origin)
+    if not live and not ended:
+        return _out("No runs here. (`run start name=… command=… where=workspace|lab_<id>/<member> "
+                    "lifetime=job|server`)" + conv, OutcomeStatus.OK, changed=False)
+    out = await _status_rows(context, reg, origin, live) if live else None
+    text = str(out) if out is not None else "RUNS: none live."
+    if ended:
+        text += ("\nENDED servers (last 7 days — not running):\n"
+                 + "\n".join(_ended_server_line(r, r["name"], context) for r in ended))
+    return _out(text + conv, OutcomeStatus.OK, changed=False)
 
 
 def _lines(lines) -> int:
@@ -1643,14 +2298,83 @@ async def _app_logs(context, row, origin, lines) -> ToolOutcome:
                 + _cap(str(body.get("logs") or "")), OutcomeStatus.OK, changed=False)
 
 
+async def _ws_server_state(svc, row) -> Optional[bool]:
+    """§4XD r5 m6: a workspace server's process — True running, False exited or its service row gone (or another
+    start's), None unknown (no sandbox, no answer)."""
+    if svc is None:
+        return None
+    try:
+        e = {x.get("key"): x for x in await asyncio.to_thread(svc.list_entries)}.get(row["backend_ref"])
+        if e is None or (row["backend_token"] and str(e.get("token") or "") != row["backend_token"]):
+            return False
+        # r6: never resume or create the sandbox for a url (no container running → unknown)
+        return await asyncio.to_thread(lambda: svc._entry_state(e, provision=False))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _listening_or_unknown(svc, row) -> Optional[bool]:
+    """§4XD r4: does a workspace server's port answer? None when it cannot be told (no sandbox, the process's state
+    unknown, the check itself failed)."""
+    if svc is None:
+        return None
+    try:
+        e = {x.get("key"): x for x in await asyncio.to_thread(svc.list_entries)}.get(row["backend_ref"])
+        if e is not None and await asyncio.to_thread(lambda: svc._entry_state(e, provision=False)) is None:
+            return None
+        return bool(await asyncio.to_thread(svc._port_listening, row["port"]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def _url(context, row, origin) -> ToolOutcome:
     if row["lifetime"] != "server":
         return _refuse(f"{row['name']!r} is a {row['lifetime']} — only a server has an address")
     if not row["port"]:
         return _out(f"{row['name']}: a portless server — it has no address.", OutcomeStatus.OK, changed=False)
     if row["place"] == "workspace":
+        svc, _ = _supervisors(context)
+        live = await _ws_server_state(svc, row)
+        if live is None:
+            return _out(f"{row['name']}: whether it runs is UNKNOWN (the sandbox did not answer) — `run status "
+                        f"name={row['name']}` checks again.", OutcomeStatus.UNRESOLVED, changed=False,
+                        code="run_unreachable")
+        if live is False:
+            # r5 m6: no port probe — the port may be someone else's now; the mark is kept
+            return _refuse(f"{row['name']!r} is not running (its process exited or its service row is gone) — it "
+                           f"has no address now; `run restart name={row['name']}` starts it again", "run_ended")
+        pend = _listen_pending(row)
+        if pend is not None:
+            # §4XD r3 M2b: never an address that does not answer, without saying so
+            ok = await _listening_or_unknown(svc, row)
+            if ok is None:
+                return _out(f"{row['name']}: http://127.0.0.1:{row['port']}/ — whether it answers is UNKNOWN (the "
+                            f"sandbox did not answer the check); it was not listening when last seen. `run status "
+                            f"name={row['name']}` checks again.", OutcomeStatus.UNRESOLVED, changed=False,
+                            code="run_unreachable")
+            if ok:
+                from ..memory.run_registry import registry_for
+                _rg = registry_for(context)
+                if _rg is not None:
+                    _rg.set_meta(row["run_id"], listen_pending_since=None)
+            else:
+                return _out(f"{row['name']}: http://127.0.0.1:{row['port']}/ is NOT answering — "
+                            f"{_not_listening_note(row, row['port'], pend)}; its process runs. Do not hand this "
+                            f"address on yet: `run status name={row['name']}` says when it answers.",
+                            OutcomeStatus.UNRESOLVED, changed=False, code="run_not_listening_yet")
+        reach = str(_meta(row).get("reach") or "")
+        if not reach:
+            svc, _ = _supervisors(context)
+            reach = await asyncio.to_thread(_reach, svc, {"port": row["port"]}) if svc is not None else ""
+        if reach == "host":
+            # §4XD minor: the address the START gave (published to the host), not "not published"
+            from ..sandbox.services import REMOTE_SERVE_SCRIPT
+            return _out(f"{row['name']}: http://127.0.0.1:{row['port']}/ — inside the workspace (the browser tool "
+                        f"reaches it) and on the host at the same address (published). From another device on the "
+                        f"tailnet: run `{REMOTE_SERVE_SCRIPT} {row['port']}` ON THE HOST.", OutcomeStatus.OK,
+                        changed=False)
         return _out(f"{row['name']}: http://127.0.0.1:{row['port']}/ inside the workspace (the browser tool "
-                    "reaches it; it is not published on the tailnet).", OutcomeStatus.OK, changed=False)
+                    "reaches it; it is not published to the host or the tailnet).", OutcomeStatus.OK, changed=False)
     # §4UD F5: a lab port its template publishes HAS a tailnet URL (the lab's own detail lists it) — this said
     # "not exposed" for every lab server
     from .labs import LabsNoAnswer, LabsUnreachable, _call
@@ -1697,8 +2421,9 @@ async def _stop(context, reg, row, origin) -> ToolOutcome:
                        "run_replaced")
     if state in _ENDED:
         reg.set_state(row["run_id"], state, note)
-        return _out(f"[run {row['name']}] already {state}" + (f" ({note})" if note else "") + " — nothing to stop.",
-                    OutcomeStatus.OK, changed=False)
+        gone = await _forget_dead_service(context, row) if be == "services" else ""
+        return _out(f"[run {row['name']}] already {state}" + (f" ({note})" if note else "") + " — nothing to stop."
+                    + gone, OutcomeStatus.OK, changed=bool(gone and "was removed" in gone), code="run_ended")
     if be == "labs_app":
         if state in ("app_stopped", "staged"):
             return _out(f"[run {row['name']}] already {state} — nothing to stop.", OutcomeStatus.OK, changed=False)
@@ -1775,6 +2500,16 @@ async def _stop(context, reg, row, origin) -> ToolOutcome:
 
 
 async def _restart(context, reg, row, origin) -> ToolOutcome:
+    # §4XD r1 minor 6: read the row AGAIN under the name lock — a second restart queued behind the first got the
+    # row as it was before (then probed it `replaced` by its own restart: "not restarting by name — it could reach
+    # another project's service")
+    cur = reg.get(row["run_id"]) or row
+    if cur["ended_at"] is not None:
+        newer = reg.live_by_name(str(cur["owner"]), str(cur["name"]))
+        if newer is not None and newer["run_id"] != cur["run_id"]:
+            return _refuse(f"{cur['name']!r} is already running again as {newer['run_id']} (started after this "
+                           f"run ended) — nothing was restarted; `run restart name={cur['name']}` restarts that one",
+                           "run_exists")
     if row["backend"] == "labs_app":
         return await _app_op(context, reg, row, origin, "restart")
     if row["lifetime"] == "job":
@@ -1789,33 +2524,70 @@ async def _restart(context, reg, row, origin) -> ToolOutcome:
         _blocked = _shell_guard_refusal(context, row["owner"], row["command"] or "") or await _egress_refusal(context)
         if _blocked is not None:
             return _blocked
+        from ..sandbox.services import split_key
         state, note, _ = await _probe(context, row, origin)
-        if state in ("replaced", "lost"):
-            reg.set_state(row["run_id"], state, note)
+        key = str(row["backend_ref"] or "")
+        if state == "replaced" or (state == "lost" and ":" not in key):
+            # a `lost` run is started again only under its own FULL key (a bare name could reach another
+            # project's service); `replaced`: another start holds the key
+            if row["ended_at"] is None:
+                reg.set_state(row["run_id"], state, note)
             return _refuse(f"{row['name']!r} is {state} ({note}) — not restarting by name (it could reach "
-                           "another project's service)", "run_replaced" if state == "replaced" else "run_ended")
+                           "another project's service)", "run_replaced")
+        if state == "lost" and row["ended_at"] is None:
+            reg.set_state(row["run_id"], state, note)
+
         async def _go():
             # shielded (review r2 M2): restart → record completes even if the turn is cancelled
             if _stop_asked():
                 return "not_started", _NOT_STARTED, None
             try:
-                text = await asyncio.to_thread(svc.restart, row["backend_ref"])
-                e = {x.get("key"): x for x in await asyncio.to_thread(svc.list_entries)}.get(row["backend_ref"])
+                ents = {x.get("key"): x for x in await asyncio.to_thread(svc.list_entries)}
+                if key in ents:
+                    # r2 m2: the supervisor re-runs ITS stored command (a sandbox-writable registry) — the guard
+                    # checks that command too, not only the run's own
+                    _ec = str(ents[key].get("command") or "")
+                    _b2 = _shell_guard_refusal(context, row["owner"], _ec) if _ec.strip() else None
+                    if _b2 is not None:
+                        return "blocked", _b2, None
+                    text = await asyncio.to_thread(svc.restart, key)
+                else:
+                    # §4XD: the service row is gone (a `run stop`, a failed start, the supervisor forgot a dead
+                    # row): start the STORED command again under the run's own key, on its old port if free
+                    # r1 M1: the command the supervisor LAUNCHED (its hardcoded port rewritten to the granted
+                    # one), never the command as asked — that bound the old literal while the lease moved
+                    half, nm = split_key(key)
+                    _cmd, _port, _kw = _relaunch_args(row)
+                    text = await asyncio.to_thread(svc.start, nm, _cmd, port=_port, project_id=half, **_kw)
+                e = {x.get("key"): x for x in await asyncio.to_thread(svc.list_entries)}.get(key)
                 alive = await asyncio.to_thread(svc._entry_state, e) if e is not None else False
             except Exception as ex:  # noqa: BLE001
                 return "error", f"{type(ex).__name__}: {ex}", None
             live_row = row["ended_at"] is None          # r4 minor 3: never rewrite a recorded end
             new_token = bool(e and e.get("token") and str(e.get("token")) != row["backend_token"])
+            verdict = _supervisor_failure(text)
+            slow = bool(new_token and verdict == "service_failed_to_bind" and alive is True)
+            if slow:
+                verdict = ""                         # r2 M1: alive, not listening yet — kept, never killed
+            if new_token and verdict:
+                # §4XD B-A (CRIT): the supervisor declared the relaunch FAILED — never "restarted"
+                info = await _record_failed_start(reg, svc, key, row["name"], row["command"], row["owner"], origin,
+                                                  e, verdict, meta={"leaf": _restart_leaf(row)})
+                if live_row:
+                    reg.set_state(row["run_id"], "stopped", f"restarted as {info.get('rid')}; that start failed")
+                return "verdict", text, info
             if new_token and alive is not False:
+                _where = await asyncio.to_thread(_reach, svc, e)
                 rid = reg.add(name=row["name"], place="workspace", lifetime="server", command=row["command"],
                               port=e.get("port"), owner=row["owner"], origin=origin, backend="services",
-                              backend_ref=row["backend_ref"], backend_token=str(e.get("token")),
+                              backend_ref=key, backend_token=str(e.get("token")),
                               # review: a leaf's server keeps its leaf tag across a restart (else its end
                               # skipped it — a workspace server has no TTL)
-                              meta={"leaf": _restart_leaf(row)})
+                              meta={"leaf": _restart_leaf(row), "reach": _where or None, **_launch_meta(e),
+                                    **({"listen_pending_since": time.time()} if slow else {})})
                 if rid is None:
                     # r3 minor 2: never left running untracked
-                    gone = await _svc_undo(svc, row["backend_ref"])
+                    gone = await _svc_undo(svc, key)
                     if live_row:
                         reg.set_state(row["run_id"], "stopped" if gone else "lost",
                                       "restarted, then stopped: not recorded" if gone
@@ -1823,7 +2595,7 @@ async def _restart(context, reg, row, origin) -> ToolOutcome:
                     return "unrecorded", text, gone
                 if live_row:
                     reg.set_state(row["run_id"], "stopped", f"restarted as {rid}")
-                return "ok", text, (e, rid)
+                return ("slow" if slow else "ok"), text, (e, rid)
             if not new_token and alive is True:
                 # r2 M1: the old process survived the kill — the run is still RUNNING, nothing changed
                 if row["ended_at"] is None:
@@ -1835,10 +2607,17 @@ async def _restart(context, reg, row, origin) -> ToolOutcome:
                 reg.set_state(row["run_id"], "failed", "the restart did not come up")
             return "failed", text, None
         kind, text, extra = await asyncio.shield(_go())
+        if kind == "blocked":
+            return text
+        if kind == "slow":
+            e, rid = extra
+            return _not_listening_yet(row["name"], e.get("port"), rid, text, "restarted")
         if kind == "ok":
             e, rid = extra
             return _out(f"[run {row['name']} restarted — port {e.get('port')}, {rid}]\n{_cap(str(text))}",
                         OutcomeStatus.OK, changed=True)
+        if kind == "verdict":
+            return _failed_start_result(row["name"], text, extra, "restart")
         if kind == "survived":
             return _out(f"RUN ERROR: the restart could not stop the running server — it is still running as "
                         f"before.\n{_cap(str(text))}", OutcomeStatus.FAILED, changed=False, code="run_restart_failed")
@@ -1886,6 +2665,162 @@ async def _restart(context, reg, row, origin) -> ToolOutcome:
     return started
 
 
+# ------------------------------------------------------------------ rows that follow their backend (§4XD A-M1/A-M2)
+
+def follow_service_change(context, key: str, old_token: str, verdict=None, how: str = "") -> int:
+    """§4XD A-M1: the services supervisor restarted (or stopped) ``key`` OUTSIDE `run` (the release rehearsal) — the
+    run row that pointed at the old process follows it: the new token and port (live again: the process runs), or
+    ended when the service row is gone. Without this the row probed `replaced` and the server became unreachable from
+    every `run` action. ``verdict``: the supervisor's result (a declared failure is written into the note). Sync (the
+    rehearsal is); returns rows updated. Never raises."""
+    n = 0
+    try:
+        from ..memory.run_registry import registry_for
+        reg = registry_for(context)
+        svc, _ = _supervisors(context)
+        if reg is None or svc is None or not key or not old_token:
+            return 0
+        rows = [r for r in reg.rows(None) if r["backend"] == "services" and r["backend_ref"] == key
+                and r["backend_token"] == old_token]
+        if not rows:
+            return 0
+        row = rows[-1]
+        e = {x.get("key"): x for x in svc.list_entries()}.get(key)
+        bad = _supervisor_failure(verdict) if verdict is not None else ""
+        if e is None:
+            reg.set_state(row["run_id"], "stopped", f"stopped by {how or 'a call outside `run`'}")
+            return 1
+        tok = str(e.get("token") or "")
+        if tok and tok != old_token:
+            note = f"restarted by {how or 'a call outside `run`'}" + (f"; its check failed ({bad})" if bad else "")
+            n += int(reg.retarget(row["run_id"], token=tok, port=e.get("port"), note=note))
+            # r1 M1: what now runs under the row; r4: a new process — the old not-listening mark is not its
+            reg.set_meta(row["run_id"], listen_pending_since=None, **_launch_meta(e))
+    except Exception:  # noqa: BLE001
+        logger.warning("run row did not follow its service", exc_info=True)
+    return n
+
+
+def reown_conversation_runs(context, project_id: str) -> list:
+    """§4XD A-M2: a conversation PROMOTED to a project — its live runs move with it (owner computed per call, so the
+    rows were left behind: the orphan kept its port and a second start of the name took the next port). Workspace
+    runs and lab jobs move; a kept app stays (its host owner decides where it is probed). A name the project already
+    runs stays the conversation's. Returns ``[(name, run_id, moved: bool, why)]``. Never raises."""
+    out: list = []
+    try:
+        conv = str(getattr(context, "conversation_key", "") or "")
+        if not conv or not project_id:
+            return out
+        from ..memory.run_registry import registry_for
+        reg = registry_for(context)
+        if reg is None:
+            return out
+        dest = f"project:{project_id}"
+        for r in reg.rows(f"conversation:{conv}", live_only=True):
+            if r["lifetime"] == "app":
+                out.append((r["name"], r["run_id"], False, "a kept app stays where it was kept"))
+            elif reg.live_by_name(dest, r["name"]) is not None:
+                out.append((r["name"], r["run_id"], False, "the project already has a live run of that name"))
+            elif r["backend"] == "services":
+                out.append(_reown_service_run(context, reg, r, dest, project_id))
+            else:
+                out.append((r["name"], r["run_id"], reg.set_owner(r["run_id"], dest), ""))
+            if out[-1][2]:
+                # §4XD r3 minor: the conversation's ENDED rows of a moved name never offer to start it again here
+                for old in reg.rows(f"conversation:{conv}"):
+                    if old["name"] == r["name"] and old["ended_at"] is not None:
+                        reg.set_meta(old["run_id"], moved_to={"project": project_id, "run_id": r["run_id"]})
+    except Exception:  # noqa: BLE001
+        logger.warning("conversation runs not moved to the project", exc_info=True)
+    return out
+
+
+def _reown_service_run(context, reg, r, dest: str, project_id: str) -> tuple:
+    """§4XD r2 M3 / r4: a workspace server moves WITH its service entry — or not at all (a row moved without its
+    entry was invisible to every project services reader, and its old key blocked the name in the conversation).
+    A DEAD server's entry is re-keyed (its files move with it). A RUNNING one moves by a restart under the project's
+    key (stopped, its files moved, started with its stored command on the same port): its state folder is in the
+    running process's environment and its log is the file it writes, so they cannot move under it (r3's recorded
+    paths were dropped: every reader had to know them, and a stop or a reuse of the name lost or crossed the data).
+    UNKNOWN state: not touched, it stays with the conversation. Returns ``(name, run_id, moved, note)``."""
+    name, rid = r["name"], r["run_id"]
+    svc, _ = _supervisors(context)
+    key = str(r["backend_ref"] or "")
+    tok = str(r["backend_token"] or "")
+    if svc is None or ":" not in key or not callable(getattr(svc, "move_by_restart", None)):
+        return (name, rid, False, "its service entry could not be moved (no sandbox)")
+    try:
+        e = next((x for x in svc.list_entries() if x.get("key") == key), None)
+        if e is None or str(e.get("token") or "") != tok:
+            return (name, rid, False, "its service entry is gone or another start's")
+        if svc._entry_state(e) is False:                     # running or UNKNOWN: the supervisor decides (unknown
+            #                                                    → not touched, it says so)
+            new_key = svc.rekey(key, project_id, tok)
+            if not new_key:
+                return (name, rid, False, "its service entry could not be moved (the project already has a service "
+                                          "of that name, or both hold saved data)")
+            if reg.set_owner(rid, dest, backend_ref=new_key):
+                return (name, rid, True, "moved (it was not running)")
+            try:                                           # the row did not move: put the entry back
+                svc.rekey(new_key, key.partition(":")[0], tok)
+            except Exception:  # noqa: BLE001
+                pass
+            return (name, rid, False, "the run row could not be moved")
+        # r5 m4: the command rebuilt from the run's own (the one the guard checked), never the registry's copy
+        _cmd, _port, _kw = _relaunch_args(r)
+        res = svc.move_by_restart(key, project_id, tok, command=_cmd, port=_port, workdir=_kw.get("workdir"),
+                                  asked=_kw.get("_asked"))
+    except Exception as ex:  # noqa: BLE001
+        return (name, rid, False, f"its service entry could not be moved ({type(ex).__name__})")
+    if not res.get("moved"):
+        return (name, rid, False, str(res.get("why") or "not moved"))
+    new_key, text = res["new_key"], res.get("text")
+    if not reg.set_owner(rid, dest, backend_ref=new_key):
+        return (name, rid, False, f"the run row could not be moved — the server now runs as service {new_key}")
+    if res.get("raised"):
+        # r5 m1: stopped for the move, then the start raised — registered DEAD under the project (old token)
+        why = f"stopped for the move but the restart raised {res['raised']}"
+        reg.set_state(rid, "failed", why)
+        return (name, rid, True, f"{why} — `run restart name={name}` in the project")
+    try:
+        e2 = next((x for x in svc.list_entries() if x.get("key") == new_key), None)
+        alive = svc._entry_state(e2) if e2 is not None else False
+    except Exception:  # noqa: BLE001
+        e2, alive = None, None
+    verdict = _supervisor_failure(text)
+    new_tok = bool(e2 and e2.get("token") and str(e2.get("token")) != tok)
+    slow = new_tok and verdict == "service_failed_to_bind" and alive is True
+    if new_tok and (not verdict or slow) and alive is not False:
+        reg.retarget(rid, token=str(e2.get("token")), port=e2.get("port"), note="moved to the project (restarted)")
+        reg.set_meta(rid, **_launch_meta(e2), listen_pending_since=(time.time() if slow else None))
+        _moved_port = (f" — NOW ON PORT {e2.get('port')}, was {r['port']}"      # r5 m3: a port the lease moved
+                       if r["port"] and e2.get("port") and int(e2["port"]) != int(r["port"]) else "")
+        return (name, rid, True, f"moved (restarted, ~{max(1, round(float(res.get('downtime_s') or 0)))} s downtime"
+                + (", not listening yet — `run status`" if slow else "") + ")" + _moved_port)
+    if new_tok and alive is not False:
+        try:
+            svc.stop(new_key)                                  # a failed start leaves nothing running untracked
+        except Exception:  # noqa: BLE001
+            pass
+    why = verdict or "it did not start"
+    reg.set_state(rid, "failed", f"restart under the project failed: {why}")
+    return (name, rid, True, f"restart under the project failed: {why} — `run restart name={name}` in the project")
+
+
+def conversation_live_runs(context) -> list:
+    """The live runs of this request's conversation (``[(name, run_id, state)]``) — for the switch result (§4XD
+    A-M2: they stay the conversation's when it switches into a project). Never raises."""
+    try:
+        conv = str(getattr(context, "conversation_key", "") or "")
+        from ..memory.run_registry import registry_for
+        reg = registry_for(context)
+        if not conv or reg is None:
+            return []
+        return [(r["name"], r["run_id"], r["state"]) for r in reg.rows(f"conversation:{conv}", live_only=True)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 # ------------------------------------------------------------------ reconcile + boot line (design C3/C5)
 
 async def reconcile(context) -> Dict[str, Any]:
@@ -1896,7 +2831,7 @@ async def reconcile(context) -> Dict[str, Any]:
     `run`-started jobs (``started_via="run"``) no live run points at."""
     from ..memory.run_registry import registry_for
     out: Dict[str, Any] = {"live": 0, "probed": 0, "unknown": 0, "ended": {}, "labs": 0,
-                           "untracked_services": [], "orphan_run_jobs": []}
+                           "untracked_services": [], "orphan_run_jobs": [], "running_after_end": []}
     reg = registry_for(context)
     if reg is None:
         out["error"] = "the run registry is unavailable"
@@ -1921,12 +2856,27 @@ async def reconcile(context) -> Dict[str, Any]:
     # service row — that row is the run's own, not one "outside run")
     # (r2: plus the rows live NOW — a `run start` that landed during this pass is its own run, not a stray)
     live_refs = {(r["backend"], r["backend_ref"]) for r in rows + reg.rows(live_only=True)}
+    # §4XD minor: "outside run" = a service NO run row points at — an ENDED run's own (dead) service row is the
+    # run's (it was counted as outside run on every boot after a sandbox rebuild). Same key and same token; a
+    # different token is a start outside `run` that took the key
+    run_svc = {(r["backend_ref"], r["backend_token"]) for r in reg.rows(None) if r["backend"] == "services"}
     if svc is not None:
         try:
+            # running or unknown only (X2's `entry_states`, the supervisor line's own reading): a dead row outside
+            # run is the supervisor's to age out, not a service "outside run"
+            _states = (await asyncio.to_thread(svc.entry_states)
+                       if callable(getattr(svc, "entry_states", None)) else {})
             for e in await asyncio.to_thread(svc.list_entries):
                 k = str(e.get("key") or "")
-                if k and ("services", k) not in live_refs:
+                if _states.get(k, None) is False:
+                    continue
+                if not k or ("services", k) in live_refs:
+                    continue
+                if (k, str(e.get("token") or "")) not in run_svc:
                     out["untracked_services"].append(k)
+                elif _states.get(k, None) is True:
+                    # r2 m3: an ENDED run's own row whose process RUNS — never hidden behind the ended run
+                    out["running_after_end"].append(k)
         except Exception as e:  # noqa: BLE001
             out["error"] = f"services: {type(e).__name__}: {e}"
     if jobs is not None:
@@ -1952,6 +2902,9 @@ def reconcile_line(rep: Dict[str, Any]) -> str:
             f"lab {rep['labs']} not probed"]
     if rep["untracked_services"]:
         bits.append(f"{len(rep['untracked_services'])} service(s) outside run")
+    if rep.get("running_after_end"):
+        bits.append(f"{len(rep['running_after_end'])} service(s) running although their run ended: "
+                    + ", ".join(rep["running_after_end"][:4]))
     if rep["orphan_run_jobs"]:
         bits.append(f"run job(s) with no run row: {', '.join(rep['orphan_run_jobs'][:4])}")
     if rep.get("error"):
@@ -2091,6 +3044,7 @@ async def app_down_sweep(context) -> Dict[str, Any]:
             out["unknown"] += 1
             continue
         reg.set_state(row["run_id"], state, note)
+        _keep_app_address(reg, row, detail)
         m = RunRegistry.meta_of(row)
         if _app_is_down(state, detail):
             polls = int(m.get("down_polls") or 0) + 1
@@ -2168,9 +3122,15 @@ RUN_TOOL_DEFINITION = {
             "start: a `server` gets a port (the command reads $PORT — in the workspace and on a lab; it must "
             "listen on 0.0.0.0, not 127.0.0.1); a `job` runs to its end (45 min at most) and `collect` reads its "
             "result; a server on a lab runs until stopped or its lab goes. An `app` is made by `lab keep` and is "
-            "started/stopped/restarted here by name. status: every run with its probed state (or one by "
-            "`name`). logs: the run's recent output. url: where a server/app answers. A start is NOT proof the "
-            "work is done — check its logs/collect/url before saying it works."
+            "started/stopped/restarted here by name. status: this conversation's/project's live runs with their "
+            "probed state, plus servers that ended in the last 7 days (one run by `name` also shows its stored "
+            "command). logs: the run's recent output. url: where a server/app answers. restart: a server again "
+            "with its stored command — also one that ended (stopped, exited, failed), unless its lab is gone or its "
+            "project is archived. A start is NOT proof the "
+            "work is done — check its logs/collect/url before saying it works; a workspace server that died without "
+            "listening on its port is a failed start; one still starting (alive, not listening yet — or listening "
+            "only on other ports: the app must bind $PORT) is kept and reported unresolved — read its logs, then "
+            "its status, which says when its port answers."
         ),
         "parameters": {
             "type": "object",
@@ -2178,8 +3138,9 @@ RUN_TOOL_DEFINITION = {
                 "action": {"type": "string", "enum": list(ACTIONS)},
                 "name": {"type": "string",
                          "description": "The run's name, ^[a-z][a-z0-9-]{0,30}$ (e.g. `api`, `bench-1`). Required "
-                                        "except for status. stop also takes a run id (run_xxxxxxxx) from "
-                                        "`status all=true`."},
+                                        "except for status. In the owner's own turn every action but start also "
+                                        "takes a run id (run_xxxxxxxx, the `[run_…]` a status line ends with) — "
+                                        "it reaches a run of any conversation or project."},
                 "command": {"type": "string",
                             "description": "start: the foreground shell command, e.g. 'python3 -m http.server "
                                            "$PORT' or 'cd app && node server.js'."},
@@ -2194,8 +3155,10 @@ RUN_TOOL_DEFINITION = {
                                         "and reported if it is taken); the command reads $PORT. A server on a "
                                         "lab: REQUIRED — $PORT is set to it."},
                 "all": {"type": "boolean",
-                        "description": "status: the live runs of EVERY conversation and project, from local "
-                                       "records (the owner's own turn only)."},
+                        "description": "The owner's own turn only. status: the live runs of EVERY conversation and "
+                                       "project (and servers ended in the last 7 days), from local records. stop: "
+                                       "every live run of THIS conversation/project (never another's; kept apps "
+                                       "are stopped by name). Refused on other actions."},
                 "lines": {"type": "integer", "description": "logs: how many recent lines (default 60)."},
             },
             "required": ["action"],
@@ -2353,8 +3316,7 @@ async def jobs_alias(context=None, action: str = None, job_id=None, **kwargs) ->
             _theirs, _mine = [], False
         if _theirs and not _mine:
             # r13 M2: the r12 F4 rule — another owner's job is not reached through the old name either
-            return _refuse(f"{job_id} is a run of {_theirs[-1]['owner']} — runs are read and stopped only from the "
-                           "conversation or project that started them", "run_not_allowed")
+            return _refuse(_other_owner_wall(job_id, _theirs[-1], _o), "run_not_allowed")
     rn = run_name_for_job(context, job_id, _owner) if job_id and _owner and not _r else ""
     if not rn:
         row = _job_row(context, job_id, _owner) if job_id and _owner and not _r else None
@@ -2463,15 +3425,40 @@ def project_running_summary(context, project_id: str) -> list:
                     _rows = reg.rows(owner, live_only=True)
         except Exception:  # noqa: BLE001
             logger.debug("running summary: job states not read", exc_info=True)
+        # §4XD r1 minor 6: a row does not cover a SERVICES entry (which the briefing then lists under RUNNING only)
+        # that ANOTHER start holds under its key (another token) — a same-key service started outside `run`, or after
+        # the row ended, stays visible under SERVICES. A local registry read, no exec; unread → as before.
+        _tokens: Dict[str, str] = {}
+        try:
+            _svc, _ = _supervisors(context)
+            if _svc is not None:
+                _tokens = {str(e.get("key")): str(e.get("token") or "") for e in _svc.list_entries()}
+        except Exception:  # noqa: BLE001
+            _tokens = {}
+
+        def _covers(r) -> str:
+            k = str(r["backend_ref"] or "") if r["backend"] == "services" else ""
+            if k and k in _tokens and _tokens[k] != str(r["backend_token"] or ""):
+                return ""                       # another start holds the key: its SERVICES line stays
+            return k
         # review: the NEWEST twelve (oldest-first hid a new run behind old ones)
         _now = time.time()
         for r in sorted(_rows, key=lambda x: float(x.get("started_at") or 0), reverse=True)[:12]:
             out.append({"kind": "run", "name": r["name"], "lifetime": r["lifetime"], "place": r["place"],
                         "state": r["state"], "at": r.get("last_probe_at"), "port": r.get("port"),
-                        "service_key": r["backend_ref"] if r["backend"] == "services" else "",
+                        "service_key": _covers(r),
                         # §4UD F10: a lab run weeks past its 45 minutes read "running" here until someone ran
                         # `run status` — the record's own limit marks it, with no host call
                         "note": _PAST_LIMIT_NOTE if _past_limit(r, _now) else ""})
+        # §4XD (operator): a server that ended in the last 7 days (a sandbox rebuild above all) stays in the block,
+        # marked ENDED with its reason and the call that brings it back — nothing restarts it on its own
+        for r in (_recent_ended_servers(reg, owner, _now) if reg is not None else [])[:8]:
+            out.append({"kind": "run", "name": r["name"], "lifetime": r["lifetime"], "place": r["place"],
+                        "state": f"ENDED {r['state']}", "at": None, "port": r.get("port"),
+                        "service_key": _covers(r),
+                        "note": ((r["state_note"] + "; ") if r["state_note"] else "")
+                        + f"ended {_when_s(r.get('ended_at'), _now)} — NOT running; "
+                        + _restart_hint(context, r, r["name"])})
     except Exception:  # noqa: BLE001 — the briefing never breaks a turn
         logger.debug("running summary: runs skipped", exc_info=True)
     try:

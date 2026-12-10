@@ -919,7 +919,8 @@ class _TurnWatch:
             elif op in ("http", "screenshot"):
                 evs = ["c"]
         elif name == "run" and op in ("collect", "logs"):
-            evs = ["c"]
+            from ..distill.outcome_heuristics import run_ran_nothing
+            evs = [] if run_ran_nothing(res, name) else ["c"]     # §4XD r1 M2: no such run / ended: no check
         elif name == "browser" and op != "close":
             evs = ["c"]
         landed = _write_landed(res) if (wrote or "w" in evs) else False

@@ -1437,6 +1437,9 @@ def _run_tool_ok(tool: dict) -> Optional[bool]:
     exited 0 pass; a failed start / a non-zero exit fail; a started job (no result yet), a refusal or an unknown
     exit is no run."""
     c = tool.get("content")
+    from ..distill.outcome_heuristics import run_ran_nothing
+    if run_ran_nothing(c):
+        return None                     # §4XD r1 M2: already running / not found / already ended — nothing ran
     st = str(getattr(getattr(c, "status", None), "value", "") or "")
     text = str(c or "")
     if st == "rejected" or st == "unresolved":

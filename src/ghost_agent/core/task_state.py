@@ -628,6 +628,9 @@ def evidence_heads(tools_run, *, limit_chars: int = EVIDENCE_MAX_CHARS) -> str:
         content = str(raw)
         if not content.strip() or error_line(raw, tool=n or None):     # the OBJECT, not its text
             continue
+        from ..distill.outcome_heuristics import run_ran_nothing
+        if run_ran_nothing(raw, n):
+            continue                     # §4XD r1 M2: a run answer that ran nothing is not evidence
         flat = " ".join(content.split())
         # an `execute` output's head is the banner — its TAIL holds the result
         from .strikes import is_program_output

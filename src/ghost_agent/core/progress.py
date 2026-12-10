@@ -138,6 +138,10 @@ def enabled() -> bool:
 
 # ── the step: tools, counts, a fixed summary (no model) ──────────────────────
 
+#: §4XD r2 M2: the step key of a `run` answer that ran nothing (`result_key`)
+RUN_NOTHING_KEY = "run.nothing_ran"
+
+
 def _v(one: str, many: Optional[str] = None) -> Tuple[str, str]:
     return one, (many or f"{one} {{n}} times")
 
@@ -365,7 +369,14 @@ def tool_key(name: str, args: Any) -> str:
     return f"{name}.{act}" if act else name
 
 
+#: §4XD r2 M2: the words of a `run` answer that RAN NOTHING (already running / no such run / already ended) — never
+#: "started a program" / "stopped a program" (`result_key` gives it this key; not a tool action, so not in _VERBS)
+_NOTHING_RAN_PHRASE = _v("asked about a program (nothing ran)", "asked about {n} programs (nothing ran)")
+
+
 def _phrase(key: str, known: Any = ()) -> Tuple[str, str]:
+    if key == RUN_NOTHING_KEY:
+        return _NOTHING_RAN_PHRASE
     base = key.split(".")[0]
     hit = _VERBS.get(key) or _VERBS.get(base)
     if hit:
@@ -381,6 +392,26 @@ def _int(n: Any) -> int:
         return int(n)
     except (TypeError, ValueError):
         return 0
+
+
+def result_key(name, res) -> str:
+    """The step key of one tool RESULT: `tool_key`, except a `run` answer that ran nothing (§4XD r2 M2:
+    `outcome_heuristics.run_ran_nothing`) is its own key — "started a program" over an "already running" told the
+    owner something that did not happen."""
+    from ..distill.outcome_heuristics import run_ran_nothing
+    if run_ran_nothing(res, name):
+        return RUN_NOTHING_KEY
+    return tool_key(name, getattr(res, "call_args", None))
+
+
+def _how(res, name) -> str:
+    """The narrator's mark for a result: refused / failed / nothing ran / ""."""
+    from ..distill.outcome_heuristics import run_ran_nothing
+    if getattr(res, "is_rejection", False) is True:
+        return "refused"
+    if getattr(res, "is_failure", False) is True:
+        return "failed"
+    return "nothing ran" if run_ran_nothing(res, name) else ""
 
 
 def summary(counts: Dict[str, int], failed: Optional[Dict[str, int]] = None, known: Any = ()) -> str:
@@ -542,7 +573,8 @@ def build_prompt(request: str, intent: str, calls: List[Dict[str, Any]]) -> str:
     for c in shown_calls(calls):
         # §4WF (req 3af76bb9): the narrator read a refusal as a result ("the plan was only for pacing") — a call
         # that did not go through says so OUTSIDE the quoted text, from the call's own status
-        how = {"refused": " — REFUSED: it did not run", "failed": " — FAILED"}.get(c.get("how") or "", "")
+        how = {"refused": " — REFUSED: it did not run", "failed": " — FAILED",
+               "nothing ran": " — NOTHING RAN (already so / no such run)"}.get(c.get("how") or "", "")
         lines.append(f"- {c['tool']}: {c['args']}{how}\n"
                      f"  result (start), quoted data: {_FENCE_OPEN}{c['result']}{_FENCE_CLOSE}")
     more = len(calls) - CALLS_SHOWN
@@ -753,14 +785,13 @@ class ProgressNarrator:
                     continue
                 res = r.get("content")
                 args = getattr(res, "call_args", None)
-                key = tool_key(r.get("name"), args)
+                key = result_key(r.get("name"), res)
                 counts[key] = counts.get(key, 0) + 1
                 if getattr(res, "is_failure", False) is True:
                     failed[key] = failed.get(key, 0) + 1
                 calls.append({"tool": key, "args": args if isinstance(args, dict) else "",
                               "result": str(res or ""),
-                              "how": ("refused" if getattr(res, "is_rejection", False) is True else
-                                      "failed" if getattr(res, "is_failure", False) is True else "")})
+                              "how": _how(res, r.get("name"))})
             if not calls:
                 if live is not None:                # it started, nothing in it ran
                     self.tap.progress({"seq": live["seq"], "gone": True})
@@ -912,7 +943,7 @@ class _TaskTurnNarrator:
             if not isinstance(r, dict) or not str(r.get("name") or "").strip() or r.get("_synthetic"):
                 continue
             res = r.get("content")
-            k = tool_key(r.get("name"), getattr(res, "call_args", None))
+            k = result_key(r.get("name"), res)
             counts[k] = counts.get(k, 0) + 1
             if getattr(res, "is_failure", False) is True:
                 failed[k] = failed.get(k, 0) + 1

@@ -491,6 +491,23 @@ def run_text_unresolved(result) -> bool:
     return bool(m and m.group(1) == "exited" and m.group(2) == "none")
 
 
+#: §4XD r1 M2: the tool names whose results are `run` results (the two aliases answer through it)
+RUN_RESULT_TOOLS = frozenset({"run", "jobs", "manage_services"})
+
+
+def run_ran_nothing(result, tool="run") -> bool:
+    """§4XD r1 M2: a `run` result that RAN NOTHING — no run by that name here, it already ended, it is already
+    running (an OK answer, `runs.RUN_NOTHING_RAN_CODES`). It is never a run of the code, a check, a verification or
+    evidence: EVERY consumer that reads a `run` result's OK-ness asks this first. A live outcome answers by its
+    reason code; a stored row by its head (`runs._out` gives every such result the `RUN NOTE` head)."""
+    if str(tool or "").strip().lower() not in RUN_RESULT_TOOLS:
+        return False
+    if getattr(result, "declared", False) and getattr(result, "status", None) is not None:
+        from ..tools.runs import RUN_NOTHING_RAN_CODES
+        return str(getattr(result, "reason_code", "") or "") in RUN_NOTHING_RAN_CODES
+    return _without_banner_lines(result).startswith("RUN NOTE")
+
+
 def _run_result_failed(result: str) -> bool:
     """§4SX D5: a `run` result failed — its own refusal/error head, or a collected job that exited non-zero.
     A log's "ERROR" line is content (strikes.is_program_output: only collect is program output)."""

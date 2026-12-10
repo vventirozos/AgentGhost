@@ -41,6 +41,10 @@ _FOLLOWING_OPS = {"read_text", "read_bytes", "write_text", "write_bytes",
 _REVIEWED_EXEMPTIONS = {
     # A distinctive substring of the call -> why it is safe.
     # Adding an entry is a REVIEW DECISION, not a formality.
+    # §4XD (12-10): ServiceSupervisor._state_has_data opens the state folder with O_NOFOLLOW|O_DIRECTORY
+    # RELATIVE to the dir fd that utils.host_paths.pinned_parent walked without following a link — the
+    # same pinned-walk pattern §4XC requires; a link at the last component fails ELOOP (→ fail closed).
+    'os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd': "pinned_parent dir fd + O_NOFOLLOW (§4XD)",
 }
 
 

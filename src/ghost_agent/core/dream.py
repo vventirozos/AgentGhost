@@ -201,6 +201,16 @@ class Dreamer:
             await _lwait(reconcile_inventory(self.context), 120.0)   # r1 m4: a hanging host holds up no more
         except Exception as _lbx:  # noqa: BLE001
             logger.warning("labs reconcile skipped: %s", _lbx)
+        # §4XD M2 (operator): sandbox service rows dead for more than 7 days are removed (one line each)
+        try:
+            from ..sandbox.services import age_dead_services
+            _aged = await asyncio.to_thread(age_dead_services,
+                                            getattr(self.context, "sandbox_manager", None))
+            if _aged:
+                self._maint_counts["dead_services"] = len(_aged)
+                note += f" ({len(_aged)} dead service row(s) removed)"
+        except Exception as _dsx:  # noqa: BLE001
+            logger.warning("dead service ageing skipped: %s", _dsx)
         # §4WM: record the store sizes; one that went from rows to none is named
         try:
             from ..memory import store_watch

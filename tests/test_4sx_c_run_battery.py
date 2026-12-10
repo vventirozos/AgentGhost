@@ -175,7 +175,8 @@ async def test_an_unanswered_live_run_still_blocks_its_name(tmp_path, scope, fak
     await R.tool_run(c, action="start", name="j", command="x", where=f"{LAB}/db", lifetime="job")
     fake.on("GET", f"/v1/labs/{LAB}/jobs/job_1000000001", L.LabsNoAnswer("ReadTimeout"))
     r = await R.tool_run(c, action="start", name="j", command="x", where=f"{LAB}/db", lifetime="job")
-    assert r.reason_code == "run_exists" and "already unknown" in r
+    # §4XD r2 m1: still blocks the name (nothing started), but UNRESOLVED — not an "already running" answer
+    assert r.reason_code == "run_no_answer" and r.status is OutcomeStatus.UNRESOLVED and "state is unknown" in r
     assert sum(1 for x in fake.calls if x.method == "POST") == 1
 
 
@@ -603,11 +604,15 @@ async def test_start_runs_boot_line_schedules_one_held_task(tmp_path, monkeypatc
 
 
 async def test_a_service_left_by_a_run_that_ended_earlier_is_outside_run(tmp_path, scope, sups):
-    """r2: only runs live in THIS pass own their services; history does not."""
+    """§4XD minor (was r2): an ENDED run still owns its own (dead) service row — "outside run" is a service no run
+    row points at with its token. A start outside `run` that took the key (another token) is outside run."""
     c = _ctx(tmp_path)
     scope(c)
     await _web(c)
     sups.svc.alive = [False]
     await R.reconcile(c)                                           # pass 1: web reads exited (its row stays)
-    rep = await R.reconcile(c)                                     # pass 2: web is history now
-    assert rep["live"] == 0 and rep["untracked_services"] == [KEY]
+    rep = await R.reconcile(c)                                     # pass 2: web is history now — still its own
+    assert rep["live"] == 0 and rep["untracked_services"] == []
+    sups.svc.ents[KEY]["token"] = "someone-else"
+    rep = await R.reconcile(c)
+    assert rep["untracked_services"] == [KEY]

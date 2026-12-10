@@ -522,6 +522,28 @@ async def _reaper_pause(stop, seconds) -> bool:
     return stop.is_set()
 
 
+async def _sweep_service_liveness(context, every_s=None):
+    """§4XD r1 M-B / r2 m-3: record every service row's liveness (deaths,
+    recoveries) every LIVENESS_SWEEP_EVERY_S — the token check reads only what
+    is recorded and does no container work on the event loop. Its own loop:
+    services exist whether or not background jobs are enabled. Never resumes
+    a stopped container (``record_liveness``)."""
+    from .sandbox.services import LIVENESS_SWEEP_EVERY_S, get_service_supervisor
+    stop = getattr(context, "_reaper_stop", None)
+    every = every_s or LIVENESS_SWEEP_EVERY_S
+    pause = min(60.0, every)                     # the first reading a minute after boot
+    while True:
+        if await _reaper_pause(stop, pause):
+            return
+        pause = every
+        try:
+            _ssup = get_service_supervisor(getattr(context, "sandbox_manager", None))
+            if _ssup is not None:
+                await asyncio.to_thread(_ssup.record_liveness)
+        except Exception:  # noqa: BLE001
+            logging.getLogger("GhostAgent").debug("service liveness sweep failed", exc_info=True)
+
+
 async def _reap_sandbox_jobs(context):
     """Periodic reaper for promoted sandbox commands (:mod:`sandbox.jobs`).
 
@@ -616,24 +638,10 @@ async def _reap_sandbox_jobs(context):
 # reports a transition ONCE (it is the sole writer of terminal states), so
 # this is belt-and-braces against a reaper restart re-reading the registry.
 def _sandbox_has_live_work(sandbox_mgr):
-    """(keep_running, why): running background jobs or registered services
-    in the sandbox container (§4MD M11). Unknown → stop as before."""
-    if sandbox_mgr is None:
-        return False, ""
-    try:
-        from .sandbox.jobs import get_job_supervisor
-        from .sandbox.services import get_service_supervisor
-        jsup, ssup = get_job_supervisor(sandbox_mgr), get_service_supervisor(sandbox_mgr)
-        _j = jsup.list_entries() if jsup else []
-        _s = ssup.list_entries() if ssup else []
-        jobs = [e for e in (_j if isinstance(_j, list) else [])
-                if isinstance(e, dict) and str(e.get("state") or "") == "running"]
-        svcs = [e for e in (_s if isinstance(_s, list) else []) if isinstance(e, dict)]
-        if jobs or svcs:
-            return True, f"{len(jobs)} running job(s), {len(svcs)} registered service(s) (liveness not checked)"
-    except Exception:  # noqa: BLE001
-        pass
-    return False, ""
+    """(keep_running, why) — see `sandbox.services.sandbox_has_live_work`
+    (§4MD M11, §4XD: live services only; the watchdog restart shares it)."""
+    from .sandbox.services import sandbox_has_live_work
+    return sandbox_has_live_work(sandbox_mgr)
 
 
 _RESUMED_JOBS: set = set()
@@ -1455,11 +1463,18 @@ async def lifespan(app):
         # the lifetime cap would then be enforced only when something
         # happened to call the `jobs` tool, i.e. the unbounded wait would be
         # back, just relocated. The loop no-ops while no supervisor exists.
+        # §4XD r3 m-3: ONE fresh stop event per lifespan, armed before either loop starts — an event left SET
+        # by a previous lifespan's shutdown would end the new loops at once
+        _arm_reaper_stop(context)
+        try:
+            from .utils.logging import spawn_bg as _spawn_bg_svc
+            _spawn_bg_svc(_sweep_service_liveness(context), name="service-liveness-sweep")
+        except Exception:
+            logging.getLogger("GhostAgent").debug("service liveness sweep not started", exc_info=True)
         try:
             from .sandbox.jobs import jobs_enabled as _jobs_on
             if _jobs_on():
                 from .utils.logging import spawn_bg as _spawn_bg_jobs
-                _arm_reaper_stop(context)
                 _spawn_bg_jobs(_reap_sandbox_jobs(context),
                                name="sandbox-job-reaper")   # a WRITER (stamps + ledger): never cancelled mid-tick
         except Exception:
@@ -2610,7 +2625,8 @@ async def lifespan(app):
         # so the next run resumes the already-provisioned environment
         # without re-installing the deep-learning stack.
         sandbox_mgr = getattr(context, 'sandbox_manager', None)
-        _keep, _why_keep = _sandbox_has_live_work(sandbox_mgr)
+        # §4XD r2 M-2: off the event loop (the count execs into the container; bounded 20 s)
+        _keep, _why_keep = await asyncio.to_thread(_sandbox_has_live_work, sandbox_mgr)
         if _keep:
             # Background jobs and in-sandbox services LIVE in the container:
             # stopping it on every deploy killed them all, and the next boot

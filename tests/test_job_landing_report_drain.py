@@ -129,12 +129,19 @@ class TestReapStampsNewTransitions:
         (done / lost / expired-by-log-cap / expired-by-TTL / late-exit), and
         one that forgets the stamp is a landing that can never be reported.
         Counted against `changed.append`, which every branch must also do."""
-        src = Path(sbx_jobs.__file__).read_text()
-        body = src.split("    def reap(self)", 1)[1].split("\n    def ", 1)[0]
-
-        assert body.count("changed.append(entry)") >= 4
-        assert (body.count('entry["reported_at"] = None')
-                == body.count("changed.append(entry)"))
+        # §4XD M4: every landing goes through `_land`, which stamps the marker
+        # unless told `notify=False` — reap never says that. The behaviour per
+        # branch is pinned in test_4xd_x2_services_jobs.py
+        # (test_each_reap_landing_fires_the_finish_hook_exactly_once).
+        import ast
+        tree = ast.parse(Path(sbx_jobs.__file__).read_text())
+        reap = next(n for n in ast.walk(tree)
+                    if isinstance(n, ast.FunctionDef) and n.name == "reap")
+        lands = [c for c in ast.walk(reap) if isinstance(c, ast.Call)
+                 and getattr(c.func, "attr", None) == "_land"]
+        assert len(lands) >= 5
+        assert not [c for c in lands
+                    if any(k.arg == "notify" for k in c.keywords)]
 
 
 # ──────────────────────────────────────────────────────────────────────

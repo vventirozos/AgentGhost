@@ -114,7 +114,9 @@ async def test_bad_calls_are_refused_before_anything_runs(tmp_path, scope, fake,
     c = _ctx(tmp_path)
     scope(c)
     r = await R.tool_run(c, **args)
-    assert r.status is OutcomeStatus.REJECTED and r.reason_code == code, str(r)
+    # §4XD A-M4: "no run of that name here" is a truthful ANSWER (OK, nothing changed), not a refusal
+    want = OutcomeStatus.OK if code == "run_unknown" else OutcomeStatus.REJECTED
+    assert r.status is want and r.reason_code == code, str(r)
     assert fake.calls == [] and r.world_changed is False
 
 
@@ -122,6 +124,9 @@ async def test_bad_calls_are_refused_before_anything_runs(tmp_path, scope, fake,
 
 async def test_a_workspace_server_is_a_services_row_under_the_conversations_key(tmp_path, scope):
     sb = SvcSandbox(tmp_path / "ws", happy_handler())
+    # §4XD r6: `run url` reads the server's state without provisioning — the container must be there and running
+    sb.container = SimpleNamespace(id="c1", status="running", attrs={"State": {"StartedAt": "2026-12-09T10:00:00Z"}},
+                                   reload=lambda: None)
     c = _ctx(tmp_path, sandbox=sb)
     scope(c)
     r = await R.tool_run(c, action="start", name="web", command="python3 -m http.server 8100",
@@ -156,7 +161,7 @@ async def test_a_service_run_did_not_start_is_never_replaced(tmp_path, scope):
     n = len(sb.calls)
     r = await R.tool_run(c, action="start", name="web", command="python3 other.py", where="workspace",
                          lifetime="server")
-    assert r.reason_code == "run_exists" and not any("nohup" in x for x in sb.calls[n:])
+    assert r.reason_code == "run_name_taken" and not any("nohup" in x for x in sb.calls[n:])
 
 
 async def test_a_start_outside_run_that_reuses_the_name_reads_as_replaced(tmp_path, scope):
@@ -415,7 +420,8 @@ def test_the_phase_c_operator_probe_route_is_gone():
 
 
 async def test_a_lost_service_run_never_reaches_another_projects_service_by_name(tmp_path, scope):
-    """r1 M1: with its own key gone, stop/restart/logs refuse — the name would resolve to B's `web`."""
+    """r1 M1: with its own key gone, nothing reaches B's `web` by name. §4XD: `logs` answers (OK) that the log is not
+    this run's; `restart` starts the STORED command under the run's own full key (never B's)."""
     sb = SvcSandbox(tmp_path / "ws", happy_handler())
     c = _ctx(tmp_path, sandbox=sb)
     scope(c)
@@ -427,13 +433,17 @@ async def test_a_lost_service_run_never_reaches_another_projects_service_by_name
     reg.pop(f"{R.services_key_half('conversation:conv1')}:web")
     sup._save(reg)
     n = len(sb.calls)
-    for act in ("logs", "restart"):
-        r = await R.tool_run(c, action=act, name="web")
-        assert r.status is OutcomeStatus.REJECTED, (act, str(r))
+    b_tok = sup._load()["bbb222:web"]["token"]
+    lg = await R.tool_run(c, action="logs", name="web")
+    assert lg.reason_code == "run_ended" and "not this run's" in str(lg)
     r = await R.tool_run(c, action="stop", name="web")
     assert ("already lost" in r or r.reason_code == "run_ended") and r.world_changed is False
     assert not any("kill" in x or "nohup" in x for x in sb.calls[n:])
-    assert "bbb222:web" in sup._load()
+    rs = await R.tool_run(c, action="restart", name="web")
+    assert rs.status is OutcomeStatus.OK, str(rs)
+    own = f"{R.services_key_half('conversation:conv1')}:web"
+    assert sup._load()[own]["command"] == "python3 a.py"
+    assert sup._load()["bbb222:web"]["token"] == b_tok                     # B's web untouched
 
 
 async def test_a_restart_that_did_not_restart_is_failed(tmp_path, scope, monkeypatch):
@@ -476,7 +486,9 @@ async def test_two_starts_of_one_name_at_once_start_one(tmp_path, scope):
     scope(c)
     a, b = await asyncio.gather(*(R.tool_run(c, action="start", name="web", command="python3 a.py",
                                              where="workspace", lifetime="server") for _ in range(2)))
-    assert sorted([a.status.value, b.status.value]) == ["ok", "rejected"]
+    # §4XD A-M4: the second is the truthful "already running" answer (OK, nothing changed)
+    assert sorted([a.world_changed is True, b.world_changed is True]) == [False, True]
+    assert {a.reason_code, b.reason_code} == {None, "run_exists"}
     from ghost_agent.memory.run_registry import registry_for
     assert len(registry_for(c).rows("conversation:conv1")) == 1
 
@@ -514,7 +526,7 @@ async def test_a_legacy_unscoped_service_is_never_taken_over(tmp_path, scope):
     from ghost_agent.sandbox.services import get_service_supervisor
     get_service_supervisor(sb).start("web", "python3 legacy.py")
     r = await R.tool_run(c, action="start", name="web", command="python3 a.py", where="workspace", lifetime="server")
-    assert r.reason_code == "run_exists" and "web" in get_service_supervisor(sb)._load()
+    assert r.reason_code == "run_name_taken" and "web" in get_service_supervisor(sb)._load()
 
 
 async def test_a_probe_starts_lab_runs_only_on_a_probes_lab_and_other_owners_are_named(tmp_path, scope, fake):

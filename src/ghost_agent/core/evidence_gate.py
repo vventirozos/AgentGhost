@@ -170,9 +170,12 @@ def _empty_reason(name: str, args: Dict[str, Any], content: str,
             return f"{name}: no answer"       # r3 minor 5: unresolved is not evidence
         return None if text.strip() else f"{name}: empty"
     if name == "run":
-        from ..distill.outcome_heuristics import _run_result_failed, _without_banner_lines, run_text_unresolved
+        from ..distill.outcome_heuristics import (_run_result_failed, _without_banner_lines, run_ran_nothing,
+                                                  run_text_unresolved)
         if _run_result_failed(text):
             return f"{name}: error"
+        if run_ran_nothing(text, name):
+            return f"{name}: nothing ran"     # §4XD r1 M2: logs/url/collect of no such run, an ended one
         _h = _without_banner_lines(text)
         # review r8 M2: `runs._headed` writes an UNRESOLVED result as `RUN UNRESOLVED …` (was `RUN ERROR …`, read
         # as an error above) — an unanswered run is not evidence either

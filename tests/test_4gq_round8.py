@@ -57,6 +57,7 @@ def sup(tmp_path):
     ServiceSupervisor.host_dir = property(lambda self: tmp_path)
     s = ServiceSupervisor.__new__(ServiceSupervisor)
     s._entry_alive_or_unknown = lambda e: True
+    s._entry_verdict = lambda e: (True, True)   # §4XD: _kill_service reads the stamp check
     s._kill_pgroup = lambda pid: True            # a clean kill
     s._port_listening = lambda port: False
     s._holder_pid = lambda port: None

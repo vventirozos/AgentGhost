@@ -99,27 +99,59 @@ def valid_name(name) -> bool:
     return isinstance(name, str) and bool(NAME_RE.match(name))
 
 
-def probe_inconclusive(out, code) -> bool:
-    """True when a probe's non-zero exit says "the PROBE failed", not "the
-    process is gone".
+#: §4XD r1 M-A: every text the sandbox's execute path returns INSTEAD of
+#: running the command (docker.py `_execute_impl` and the egress gate). Each
+#: means "nothing ran" — for a liveness probe UNKNOWN, for a kill "nothing was
+#: signalled". `tests/test_4xd_x2_services_jobs.py` collects the marker texts
+#: docker.py / egress_gate.py can return and fails on one not listed here.
+SANDBOX_REFUSAL_MARKERS = (
+    "[SANDBOX INFRA ERROR",                       # daemon fault, container died, provision backoff
+    "[SANDBOX EGRESS UNAVAILABLE]",               # Tor egress not established: EVERY command refused
+    "SYSTEM ERROR: sandbox commands would run as",  # the sidecar's exempt uid refused
+)
+#: The one text the execute path writes for a command that RAN, failed, and
+#: printed nothing — which is exactly what a `kill -0` of a gone pid looks like.
+_RAN_SILENT_RE = re.compile(r"\A\[SYSTEM ERROR\]: Process failed \(Exit \d{1,3}\) with no output\.\Z")
+#: exit codes that are the wrapper's or the OCI runtime's, never the probe's
+_INFRA_CODES = (124, 126, 127, 128, 137, 143)
 
-    Two shapes, both measured: ``sandbox.execute`` reports an infra fault
-    (wedged daemon, container restart, provision backoff) as exit 1 with an
-    ``[SANDBOX INFRA ERROR]`` body — and it wraps every probe in its own
-    ``timeout -k 5s 15s``, whose expiry surfaces as exit 124 with the generic
-    ``[SYSTEM ERROR]: Process failed`` line and NO infra marker. Reading
-    either as death is how a live job got exit 137 with its log deleted, and
-    how a service registry dropped a live row and re-issued its port.
+
+def sandbox_refused(out) -> bool:
+    """The execute path refused or failed to run the command (a known marker)."""
+    text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out or "")
+    return any(m in text for m in SANDBOX_REFUSAL_MARKERS)
+
+
+def probe_inconclusive(out, code) -> bool:
+    """True when a SILENT probe's non-zero exit says "the PROBE failed", not
+    "the process is gone".
+
+    The liveness probe prints nothing (every stderr is redirected), so the only
+    answers it can give are exit 0, or a non-zero exit with no output (or the
+    execute path's own "Process failed … with no output" line). ANY other text
+    did not come from the probe — an infra marker, the egress refusal (§4XD r1
+    M-A: "[SANDBOX EGRESS UNAVAILABLE]" exit 1 read every live service DEAD
+    while Tor was down), a marker added later — and is UNKNOWN. A closed list
+    of conclusive shapes, so a new refusal text cannot read as death. The
+    wrapper's own exits (timeout 124/137/143, OCI 126/127/128) are unknown too.
     """
-    text = str(out or "")
-    return ("SANDBOX INFRA ERROR" in text
-            or int(code or 0) in (124, 137, 143))
+    text = (out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out or "")).strip()
+    try:
+        c = int(code or 0)
+    except (TypeError, ValueError):
+        return True
+    if c in _INFRA_CODES:
+        return True
+    return bool(text) and not _RAN_SILENT_RE.match(text)
 
 
 def pid_state_cmd(pid: int) -> str:
     """Liveness probe: ``kill -0`` AND not a zombie. State is the first field
     after the LAST ``)`` in ``/proc/<pid>/stat`` (comm may contain spaces
-    and parens)."""
+    and parens).
+
+    EPERM (a pid owned by another uid) also fails ``kill -0`` and reads dead;
+    left as is (§4XD r2): every sandbox process runs as the one exec user."""
     return (f"sh -c 'kill -0 {int(pid)} 2>/dev/null && "
             f"[ \"$(sed \"s/^.*) //\" /proc/{int(pid)}/stat 2>/dev/null "
             f"| cut -d\" \" -f1)\" != Z ]'")
@@ -213,7 +245,7 @@ def kill_tree_script(pid: int) -> str:
     )
 
 
-def kill_tree(exec_fn: Exec, pid, *, log=None, timeout: int = 30) -> bool:
+def kill_tree(exec_fn: Exec, pid, *, log=None, timeout: int = 30, outcome: Optional[dict] = None) -> bool:
     """Run :func:`kill_tree_script` for ``pid`` and report whether the tree is
     actually GONE. ``False`` means nothing was sent, the exec itself failed,
     or the process is still alive afterwards.
@@ -245,7 +277,18 @@ def kill_tree(exec_fn: Exec, pid, *, log=None, timeout: int = 30) -> bool:
             log(f"kill for pid {p} could not be issued: "
                 f"{type(exc).__name__}: {exc}")
         return False
-    if _code != 0 and not probe_inconclusive(_out, _code):
+    if sandbox_refused(_out):
+        # §4XD r1 M-A: the execute path refused (egress down, daemon fault):
+        # the script never ran, nothing was signalled — never "stopped".
+        # §4XD r3 m-6: with exit 137 the container died DURING the kill —
+        # the process's state is unknown, not "survived TERM+KILL"
+        if outcome is not None:
+            outcome["unknown"] = ("the sandbox container stopped during the kill" if _code == 137
+                                  else "the sandbox refused the kill")
+        if log is not None:
+            log(f"kill for pid {p} was not run by the sandbox — nothing was signalled")
+        return False
+    if _code != 0 and _code not in (124, 137, 143):        # the wrapper's timeout: verdict below
         if log is not None:
             log(f"kill for pid {p} exited {_code} — nothing was signalled")
         return False
@@ -296,7 +339,7 @@ def validate_row(entry, *, require_pid: bool, port_range=None) -> Optional[str]:
 
 __all__ = [
     "PID_MAX", "NAME_RE", "valid_pid", "valid_port", "valid_name",
-    "probe_inconclusive", "pid_state_cmd", "pid_state", "kill_tree_script",
+    "probe_inconclusive", "sandbox_refused", "SANDBOX_REFUSAL_MARKERS", "pid_state_cmd", "pid_state", "kill_tree_script",
     "kill_tree", "validate_row",
 ]
 

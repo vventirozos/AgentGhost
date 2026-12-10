@@ -405,7 +405,8 @@ async def test_the_down_notice_needs_two_polls_and_fires_once_per_period(ctx, fa
     assert len(sent) == 1                                                 # same period
     _serving(fake, "up")
     await R.app_down_sweep(ctx)
-    assert _reg(ctx).meta_of(_reg(ctx).get(rid)) == {}
+    # the down period is closed (§4XD: the app's last probed address stays on the row for `status all=true`)
+    assert not {k for k in _reg(ctx).meta_of(_reg(ctx).get(rid)) if k.startswith("down_")}
     _serving(fake, "crashloop")
     await R.app_down_sweep(ctx)
     await R.app_down_sweep(ctx)

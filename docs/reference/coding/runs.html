@@ -67,13 +67,14 @@
 
   <h2 id="status">Status: advertised since the D5 switch <span class="tag">2026-11-04 &sect;4SX D5</span></h2>
   <p><strong>Since D5</strong> <code>run</code> is in the model's tool list and <code>manage_services</code> / <code>jobs</code> are not. See <a href="#4sx-d5">the switch</a> below. The Phase C history follows.</p>
-  <p>Phase C builds <code>run</code> next to <code>manage_services</code> and <code>jobs</code>, which are unchanged. It is <strong>not</strong> in the model's tool list and not in the dispatcher (design review r1 M2: a different tool list re-prefills the prompt head). The Phase D switch advertises it, adds aliases, moves <code>execute</code>'s promotion to <code>job</code> runs and removes the old tools. Until then the only entry is the operator route <code>POST /api/operator/run-probe</code> (probe origin only, refused while a user request is live), used for live acceptance. Design: <code>docs/reference/labs/PHASE_C.md</code>.</p>
+  <p><em>History (before D5):</em> Phase C built <code>run</code> next to <code>manage_services</code> and <code>jobs</code>, which were unchanged then. Until the D5 switch it was not in the model's tool list and not in the dispatcher (design review r1 M2: a different tool list re-prefills the prompt head). The Phase D switch advertises it, adds aliases, moves <code>execute</code>'s promotion to <code>job</code> runs and removes the old tools. Until then the only entry is the operator route <code>POST /api/operator/run-probe</code> (probe origin only, refused while a user request is live), used for live acceptance. Design: <code>docs/reference/labs/PHASE_C.md</code>.</p>
 
   <h2 id="actions">Actions</h2>
   <ul>
     <li><code>start name command where lifetime [port]</code> &mdash; <code>where</code> is required (<code>workspace</code> or <code>lab_&lt;8 hex&gt;/&lt;member&gt;</code>; no default). <code>lifetime</code> is <code>job</code> (runs once) or <code>server</code> (keeps serving). <code>app</code> is refused: an app run is made by <code>lab keep</code> (&sect;4SX D3), and <code>run</code> then starts, stops and restarts it by name. A start is never a result: the reply says "Still running: this is not a result".</li>
-    <li><code>status [name]</code> &mdash; every live run, or the newest of that name, <strong>probed now</strong> from its backend; the probe is written back to the registry.</li>
-    <li><code>logs name [lines]</code>, <code>collect name</code> (a finished job: output plus <code>EXIT CODE</code>; <code>unresolved</code> while it runs), <code>stop name</code>, <code>restart name</code> (servers only; a job is started again), <code>url name</code>.</li>
+    <li><code>status [name]</code> &mdash; every live run, <strong>probed now</strong> from its backend (the probe is written back to the registry), plus the servers that ended in the last 7 days (&sect;4XD); or the newest run of that name, with its stored command.</li>
+    <li><code>logs name [lines]</code>, <code>collect name</code> (a finished job: output plus <code>EXIT CODE</code>; <code>unresolved</code> while it runs), <code>stop name</code>, <code>restart name</code> (servers only, also one that ended &mdash; stopped, exited, failed, lost &mdash; with its stored command; a job is started again), <code>url name</code>.</li>
+    <li>In the owner's own turn every action but <code>start</code> also takes a run id (<code>run_xxxxxxxx</code>) as <code>name</code>, for a run of any conversation or project; <code>all=true</code> works on <code>status</code> (every owner) and <code>stop</code> (this conversation/project only) and is refused elsewhere (&sect;4XD).</li>
   </ul>
 
   <h2 id="where">Where a run lives decides who runs it</h2>
@@ -93,7 +94,7 @@
   <h2 id="r1">Code review r1 <span class="tag">2026-11-04</span></h2>
   <ul>
     <li>The probe route sets the probe's request id and origin, not only the scope: a job's <code>started_by</code> is read from them, and an empty one woke the model as an owner turn and wrote the owner's activity ledger when the job landed (CRITICAL).</li>
-    <li>Every service call after a start uses the run's full services key, and a run whose row is <code>lost</code> or <code>replaced</code> is never stopped, restarted or read by name: by name the services lookup falls back to another project's service.</li>
+    <li>Every service call after a start uses the run's full services key, and a run whose row is <code>lost</code> or <code>replaced</code> is never stopped, restarted or read by name: by name the services lookup falls back to another project's service. (&sect;4XD: a <code>lost</code> server is restarted under its own full key &mdash; its stored command started again as <code>&lt;key half&gt;:&lt;name&gt;</code> &mdash; never by bare name; a <code>replaced</code> one still is not.)</li>
     <li>A restart counts only when the token changed. A start is recorded under a shield and, if the registry did not record it, undone (service stopped, job cancelled, lab job killed) &mdash; never left running untracked. One start at a time per owner and name.</li>
     <li><code>stop</code> probes first: a run that already ended is reported as it ended, never "stopped". A lab stop is decided by the DELETE answer (a later GET never says <code>killed</code>). A lab job the host no longer knows is <code>lost</code>, so its name can be started again.</li>
     <li>A legacy unscoped service of that name is never taken over. On a lab, a probe starts runs only on a probe's lab, and another owner's lab is named in the result. A start that raises (a missing project folder) is a failed start, not a crash. The sweeper's landing line names <code>run collect</code> for a run job.</li>
@@ -130,7 +131,7 @@
     <li>Lab runs are only <b>counted</b>, never read. Reading a lab touches it and keeps a disposable lab alive (design r1 M4).</li>
     <li>Rows of the old tools are <b>reported, never adopted</b>: services that no run points at (for example a <code>manage_services</code> start), and jobs started by <code>run</code> that no live run points at.</li>
   </ul>
-  <p>At startup, after the labs line, one <code>Runs</code> line is logged in the background. Example: <code>3 live run(s) · workspace 2 re-probed (1 ended: run_… lost (…)) · lab 1 not probed · 4 service(s) outside run</code>. The line is a WARNING when a run has ended, a run job has no row, or a supervisor could not be read (<code>partial: …</code>). A service whose run ended in an EARLIER pass counts as outside run; one whose run is live, or started during the pass, does not. Nothing is restarted or adopted at boot.</p>
+  <p>At startup, after the labs line, one <code>Runs</code> line is logged in the background. Example: <code>3 live run(s) · workspace 2 re-probed (1 ended: run_… lost (…)) · lab 1 not probed · 4 service(s) outside run</code>. The line is a WARNING when a run has ended, a run job has no row, or a supervisor could not be read (<code>partial: …</code>). Since &sect;4XD a service counts as outside run only when NO run row (live or ended) points at it with its token; a run's own dead row after a sandbox rebuild is not outside run. Nothing is restarted or adopted at boot.</p>
 
   <h2 id="4sx-d3">App runs <span class="tag">2026-11-04 &sect;4SX D3</span></h2>
   <p>A kept lab's app shows up as a run with lifetime <code>app</code> (backend <code>labs_app</code>, ref <code>&lt;lineage&gt;/&lt;app&gt;</code>). <code>run</code> cannot make one; you get one from <code>lab keep</code> ("run_app_via_keep"). The lab that serves it is looked up at probe time (<code>_app_serving</code>): the owner's kept labs of that lineage are listed, and the one with the app mounted serves. Staged versions are named in the note.</p>
@@ -324,12 +325,99 @@
   <h2 id="4ud">Review &sect;4UD <span class="tag">2026-11-11 &sect;4UD</span></h2>
   <ul>
     <li><strong>Lab servers:</strong> <code>$PORT</code> is set, the port is asked once after the start, and the result says what answered. No 45-minute limit. <code>run url</code> reads a published port's address.</li>
-    <li><strong>Across owners:</strong> <code>run status all=true</code> (local records, unprobed) and <code>run stop name=&lt;run id&gt;</code>, in the owner's own turn only. Nothing automatic ends a conversation's workspace server; the all-owners view names one older than 24 h with the stop command.</li>
+    <li><strong>Across owners:</strong> <code>run status all=true</code> (local records, unprobed) and <code>run stop name=&lt;run id&gt;</code> (since &sect;4XD every action but start by run id), in the owner's own turn only. Nothing automatic ends a conversation's workspace server; the all-owners view names one older than 24 h with the stop command.</li>
     <li><strong>Kept apps:</strong> autopilot reads an app run's status and address, not its logs (<code>labs.kept_touch_refusal</code>, the rule <code>lab logs</code> uses).</li>
     <li><strong>Output and expiry:</strong> a cut lab log says so and names the file; a run whose lab is gone says "its lab was destroyed" on <code>logs</code> and <code>collect</code>; the briefing marks a lab run past its recorded time limit without asking the host.</li>
     <li><strong>Background loop:</strong> <code>watch_kept_apps</code> runs <code>background_sweep</code> every 300 s: the kept-app check and the ended-leaf sweep.</li>
   </ul>
   <p>Mechanisms and the compatibility notes: <a href="../labs/labs_tool.html#4ud">the lab tool, review &sect;4UD</a>. Tests: <code>tests/test_4ud_labs.py</code>.</p>
+
+  <h2 id="4xd">Review &sect;4XD <span class="tag">2026-12-09 &sect;4XD</span></h2>
+  <ul>
+    <li><strong>A start the supervisor declared failed is failed.</strong> A workspace start or restart whose supervisor verdict is a failure (<code>service_failed_to_bind</code>: nothing listens on the port; <code>service_port_hijacked</code>: another process answers it) is <code>RUN ERROR</code> (<code>run_service_failed</code>), never "started" because a pid was alive. The run is recorded, its process stopped, and the row ended <code>failed</code> with the supervisor's reason; the result gives the real cause and <code>run restart name=X</code>. If the stop fails the row stays live so <code>run stop</code> reaches it.</li>
+    <li><strong>Rows follow the services they point at.</strong> The release rehearsal restarts a project's services directly; the run row then takes the new token and port (<code>runs.follow_service_change</code>, <code>RunRegistry.retarget</code>) instead of probing <code>replaced</code> and becoming unreachable. A test enumerates (AST) every supervisor <code>start/restart/stop/stop_all/adopt</code> outside <code>runs.py</code> and fails on one with no stated way of keeping the row right.</li>
+    <li><strong>Promote and switch.</strong> <code>promote_from_context</code> moves the conversation's live runs (workspace runs, lab jobs; not kept apps; not a name the project already runs) to the new project and says so in its result. <code>switch</code> leaves them the conversation's, names them with their run ids in its result, and <code>run status</code> in the project lists them in a block of their own.</li>
+    <li><strong>Across owners.</strong> In the owner's own turn a run id reaches status, logs, url, restart and collect as well as stop. A name that is not a run here but is one of another owner is answered with that owner, the run id and the exact call. A job-id wall names the run id route. <code>stop all=true</code> stops every live run of this conversation/project only (never another owner's, never a kept app).</li>
+    <li><strong>One reason table.</strong> <code>runs.RUN_REASON_CLASS</code> maps every reason code to answered / refused / wall / failed / unresolved / no_answer. Answered codes (<code>run_unknown</code>, <code>run_ended</code>, <code>run_exists</code>) are OK results headed <code>RUN NOTE</code>, so a turn that answers "there is no such run" or "it already stopped" is not booked failed. A test enumerates (AST) every code in <code>runs.py</code> and its status.</li>
+    <li><strong>Ended servers stay visible.</strong> <code>run status</code>, <code>status all=true</code> and the briefing's RUNNING block list servers that ended in the last 7 days (the newest row per name, never <code>replaced</code>), with the reason (a sandbox rebuild: the supervisor's <code>dead_entries</code> reason, or a container-generation mismatch) and <code>run restart name=X</code>. Nothing restarts them on its own.</li>
+    <li><strong>Dead service rows.</strong> A <code>run stop</code> of a workspace server that is dead or already ended (by name, by run id, or in <code>stop all=true</code>) removes its dead supervisor row with <code>ServiceSupervisor.forget</code>. It uses the row's exact key, and only while that row still carries the run's own token, so the port and token are released. The answer says so, or why not (the process runs; the sandbox did not answer). The boot count "service(s) outside run" reads <code>entry_states()</code>: only running or unknown rows that no run row (live or ended) points at by token, so it agrees with the supervisor's own line.</li>
+    <li><strong>Smaller fixes.</strong> A second stop of a run is OK "already stopped" by name, run id and job id alike. <code>status all=true</code> shows an app's tailnet address as last probed. <code>url</code> of a workspace server published to the host says so, as its start did. <code>set_state</code> never rewrites an ended row (only <code>revive</code> and <code>retarget</code> bring one back).</li>
+  </ul>
+  <h3 id="review-4xd-r1">Review §4XD, round 1</h3>
+  <ul>
+    <li><strong>Restart runs what was launched.</strong> When the supervisor moves a server to another port, it rewrites a port number written in the command. The run row keeps the command as asked (the guards and <code>run status</code> read it). A <code>run restart</code> after the service row is gone rewrites the command's hardcoded port to the granted one, and runs it on that port with the original ask, the kept workdir and the portless opt-out, as the supervisor's own restart does. Before this, the restart sent the old number with the new port, the app bound the old port, and every such restart was booked <code>service_failed_to_bind</code>. The release rehearsal's retarget records the new workdir too.</li>
+    <li><strong>An answer that ran nothing is never a run.</strong> Some answers are OK but run nothing: the name is already running, there is no run by that name, or the run already ended. These codes are <code>RUN_NOTHING_RAN_CODES</code>, which is the "answered" class. Every one of these answers starts with <code>RUN NOTE</code>, set in the one constructor. <code>outcome_heuristics.run_ran_nothing</code> reads a live outcome by its code and a stored row by that head. Every consumer of a <code>run</code> result's OK-ness asks it first:
+      <ul>
+        <li>the code-claims ledger (a refused start was "ran OK after the write");</li>
+        <li>the evidence gate and the evidence heads (<code>logs</code> of no such run was evidence);</li>
+        <li>the project turn's check;</li>
+        <li>the digest's last clean output;</li>
+        <li>the launched-jobs list;</li>
+        <li>the edit-churn verify reset;</li>
+        <li>the project work counter.</li>
+      </ul>
+      A test lists every place that names the <code>run</code> tool and fails on a new one that is not classified.</li>
+    <li><strong>Who may change it, first.</strong> The probe / build / autopilot wall comes before the stop of an ended run. Without it, a probe's stop removed the owner's dead service entry. The removal passes the run's token to <code>forget</code>, so the supervisor checks it under its own lock.</li>
+    <li><strong>No restart where nothing can start.</strong> These ended servers get no <code>run restart</code> hint in status, <code>status all=true</code>, <code>url</code> or the briefing. Their restart is refused (<code>run_not_restartable</code>) by name and by id. Instead, the answer says why. They are:
+      <ul>
+        <li>a server whose lab is gone (destroyed, expired, or past its lifetime);</li>
+        <li>a server of an archived or deleted project.</li>
+      </ul></li>
+    <li><strong>Stop all, per run.</strong> Each stop is sorted by its outcome's kind. If a stop got no answer, the run is listed as NOT CONFIRMED and the answer is UNRESOLVED, not FAILED. A real failure still fails it.</li>
+    <li><strong>Smaller.</strong>
+      <ul>
+        <li>One status reads the supervisor's dead rows once.</li>
+        <li>A run row no longer hides a briefing SERVICES line held by another start (another token). A service started outside <code>run</code> under the same key stays listed.</li>
+        <li>A second restart queued behind the first is told the name is already running again. It is no longer refused as "could reach another project's service".</li>
+        <li>A probe, build or scheduled turn is never told another owner's key or run id.</li>
+      </ul></li>
+  </ul>
+  <h3 id="review-4xd-r2">Review §4XD, round 2</h3>
+  <ul>
+    <li><strong>A slow start is not a failed one.</strong> Some servers take longer than the supervisor's port check (about 6 s) to answer: <code>npm install &amp;&amp; node</code>, a JVM, a compile, a model load. If the port has not answered but the server's own process is alive, nothing is stopped. The run is recorded running and the answer is UNRESOLVED (<code>run_not_listening_yet</code>): "NOT listening on :N yet … <code>run logs</code> once, then <code>run status</code>". This applies to start and restart alike. The start is FAILED, and its process stopped, only when that process is dead, or when another process answers the port (<code>service_port_hijacked</code>).</li>
+    <li><strong>The live step.</strong> A <code>run</code> answer that ran nothing shows as "Asked about a program (nothing ran)", never "Started a program". Its narrator line is marked NOTHING RAN (<code>progress.result_key</code>). The consumer test now finds every string constant <code>"run"</code> or <code>"run.…"</code> in the source, including dict keys and f-string parts.</li>
+    <li><strong>Promotion moves the service entry.</strong> When a conversation is promoted to a project, a workspace server moves with its supervisor entry. <code>ServiceSupervisor.rekey</code> re-keys the entry to <code>&lt;project&gt;:&lt;name&gt;</code>; the process, port, token and pid are untouched. Its log and pidfile follow the new key. So the release rehearsal and the project's service list find it, and the name is free again in the conversation.
+      <ul>
+        <li>A server stays the conversation's, and the promote result says so, when the project already has a service of that name. (Round 3: a running server's files no longer follow the key; see below.)</li>
+      </ul></li>
+    <li><strong>Smaller.</strong>
+      <ul>
+        <li>A <code>run start</code> over a run that does not answer is UNRESOLVED (<code>run_no_answer</code>), not an "already running" answer.</li>
+        <li>A restart runs a command the shell guard checked. With the service entry gone, the command is rebuilt from the run's own <code>command</code>, never a copy from the sandbox-writable registry. With the entry present, the supervisor's stored command is checked too.</li>
+        <li>The boot line counts a service whose process runs while its run ended: "running although their run ended".</li>
+      </ul></li>
+  </ul>
+  <h3 id="review-4xd-r3">Review §4XD, rounds 3 to 5</h3>
+  <ul>
+    <li><strong>A running server moves by a restart.</strong> Every start creates the server's state folder and exports it as <code>GHOST_SERVICE_STATE_DIR</code>; its log is the open file it writes. Neither can move under a running process. So when a conversation is promoted, a running server (<code>ServiceSupervisor.move_by_restart</code>) is stopped (a verified stop), its log, pidfile and state folder move to the project's key, and it is started again under that key with its stored command on the same port. The state folder is always the one its key names: a stop and start, a restart, or the conversation reusing the name never lose or cross the saved data.
+      <ul>
+        <li>The promote result says, for each server: "moved (restarted, ~N s downtime)"; "Not moved (still the conversation's): &lt;why&gt;"; or "restart under the project failed: &lt;verdict&gt; — <code>run restart name=X</code> in the project". A failed restart leaves its run ended <code>failed</code> in the project, and its registration there, so <code>run restart</code> works.</li>
+        <li>A server whose state is unknown is not touched; it stays with the conversation. So does one whose state folder and the project's both hold data (nothing is merged), and one whose name the project already has.</li>
+        <li><code>rekey</code> moves only a DEAD row, with its files.</li>
+        <li>Round 5: a project service of the same name in another spelling (<code>p2:Web</code>), or an unscoped legacy row of that name, is never replaced or adopted. The server stays with the conversation and the note names the row.</li>
+        <li>Round 5: the move starts the run's own command, rebuilt as for a restart from the record, never the registry's sandbox-writable copy.</li>
+        <li>Round 5: a start that raises after the stop leaves the server registered (dead, old token) under the project. The run is ended <code>failed</code>: "stopped for the move but the restart raised &lt;Type&gt; — <code>run restart name=X</code> in the project".</li>
+        <li>Round 5: a port the lease moved is in the note: "— NOW ON PORT 8101, was 8100".</li>
+        <li>The launch clears the log, as every restart does: the saved state survives the move, the old log does not.</li>
+        <li>Round 3 first kept the old paths on the moved row instead. That was removed: every reader had to know them, and a stop or a reuse of the name lost or crossed the data.</li>
+      </ul></li>
+    <li><strong>Listening only on another port is not a failure on its own.</strong> When the supervisor sees the process listening on other ports but not on its own ("It IS listening on port N instead"), the process is kept and the answer is UNRESOLVED, with the ports named: "listening on 5000 but not on :8100 yet — if 5000 is the app, make it bind $PORT, then <code>run restart</code>". A helper port (a debugger, a live-reload, a side redis) is no proof the app bound the wrong one. The not-listening check below settles it. Only a dead process or a hijacked port is FAILED.</li>
+    <li><strong>A server not listening yet is checked.</strong> A start or restart kept as "not listening yet" marks its run (<code>listen_pending_since</code>).
+      <ul>
+        <li><code>run status</code> then checks its port once per look. It shows "running (NOT listening on :N yet (Ns))" until the port answers, then clears the mark.</li>
+        <li>After 10 minutes it says "still not listening … after N min — <code>run logs</code>, then fix it or <code>run stop</code> it".</li>
+        <li><code>run url</code> never gives an address that does not answer without saying so: the answer is UNRESOLVED, "NOT answering". When the sandbox does not answer the check, it says the state is UNKNOWN instead.</li>
+        <li>A restart from outside <code>run</code> (the release rehearsal) clears the mark: the new process has not been seen not listening.</li>
+        <li>Round 5: <code>run url</code> of a server whose process exited or whose service row is gone answers "not running — <code>run restart</code>", with no port probe (the port may be someone else's now); the mark is kept. Unknown state → UNKNOWN.</li>
+      </ul></li>
+    <li><strong>Smaller.</strong>
+      <ul>
+        <li>Promotion moves the runs off the event loop.</li>
+        <li>The switch note shows the conversation's run ids only in the owner's own turn.</li>
+        <li>After promotion, the conversation's older ENDED run of a moved name offers no restart. A restart of it, by name or by id, is refused: "this server moved to project &lt;id&gt; as run_…".</li>
+      </ul></li>
+  </ul>
+  <p>Tests: <code>tests/test_4xd_runs_x1.py</code>, <code>tests/test_4xd_runs_x1_r1.py</code>, <code>tests/test_4xd_runs_x1_r2.py</code>, <code>tests/test_4xd_runs_x1_r3.py</code>, <code>tests/test_4xd_runs_x1_r5.py</code>.</p>
 
   <h2 id="tests">Tests</h2>
   <p><code>tests/test_4sx_d5_review.py</code> (D5 review r1) drives each review finding through the real supervisors.</p>

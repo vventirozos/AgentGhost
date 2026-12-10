@@ -972,6 +972,7 @@ async def test_the_drain_cancels_service_loops_and_names_only_writers():
 _SPAWN_SITES = {
     "node-warmup": True, "node-keepalive": True, "kept-app-watch": True,
     "sandbox-job-reaper": False,      # review r3 #3: stamps jobs reported + writes the ledger
+    "service-liveness-sweep": False,  # §4XD r2: records dead_since / its clearing in the service registry
     "temp-sweep": True, "main-prefix-warmup": True, "hard-limit": True, "progress-narrator": True,
     # writers: each lands a record the drain must wait for, and names when it cannot
     "graph-extract": False, "graph-extract-legacy": False, "late-verdict-outcome-backfill": False,

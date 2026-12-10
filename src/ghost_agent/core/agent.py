@@ -1669,8 +1669,9 @@ def evidence_digest(tools_run, *, ask: str = "") -> str:
                 errors[key] = 0
                 order.append(key)
             errors[key] += 1
-        elif str(t.get("name") or "") in ("execute", "browser", "web_search", "search",
-                                          "deep_research", "vision_analysis", "lab", "run"):
+        elif (str(t.get("name") or "") in ("execute", "browser", "web_search", "search",
+                                           "deep_research", "vision_analysis", "lab", "run")
+              and not _run_ran_nothing(content, t.get("name"))):      # §4XD r1 M2: nothing ran is no output
             last_clean = t
     if order:
         top = sorted(order, key=lambda k: -errors[k])[:5]
@@ -7608,6 +7609,7 @@ def _smoothing_removed(before: str, after: str, limit: int = 500) -> str:
 #: §4MS: a turn cut by a client disconnect or a process shutdown — not an
 #: attempt that failed (outcome UNKNOWN; `trajectory_may_teach` refuses it)
 from ..distill.outcome_heuristics import TURN_INTERRUPTED_MARKER  # noqa: E402
+from ..distill.outcome_heuristics import run_ran_nothing as _run_ran_nothing  # noqa: E402 — §4XD r1 M2
 
 #: §4IB — the strike line showed the HEAD of a failing command's output (an
 #: `ls` listing) while the failure sat in the tail. The preview is the first
@@ -10994,7 +10996,8 @@ def _launched_background_jobs(tools_run) -> list:
     ids = []
     for t in tools_run or []:
         if isinstance(t, dict) and str(t.get("name") or "") in (
-                "execute", "jobs", "run", "file_system"):
+                "execute", "jobs", "run", "file_system") \
+                and not _run_ran_nothing(t.get("content"), t.get("name")):   # §4XD r1 M2: "no job job-…" is no launch
             for jid in _JOB_ID_RE.findall(str(t.get("content") or "")):
                 if jid not in ids:
                     ids.append(jid)
@@ -16258,12 +16261,24 @@ class GhostAgent:
             import sys
             # Best-effort: stop the sandbox container cleanly so the restart
             # doesn't orphan it. Other resources are reclaimed by the exec.
+            # §4XD: the SHUTDOWN rule — a container holding running jobs or
+            # live services is left up (stopping it killed them; the next
+            # boot adopts it by name).
             sm = getattr(self.context, "sandbox_manager", None)
             if sm is not None:
                 try:
-                    sm.close(remove=False)
-                except Exception:
-                    pass
+                    from ..sandbox.services import sandbox_has_live_work
+                    _keep, _why = sandbox_has_live_work(sm)
+                except Exception:  # noqa: BLE001
+                    _keep, _why = False, ""
+                if _keep:
+                    pretty_log("Sandbox Shutdown", f"container left running — {_why}",
+                               icon=Icons.SANDBOX_BOX)
+                else:
+                    try:
+                        sm.close(remove=False)
+                    except Exception:
+                        pass
             sys.stdout.flush()
             sys.stderr.flush()
             # ⚠ Derive the module spelling from THIS module's own name
@@ -28784,7 +28799,8 @@ class GhostAgent:
                                 _churn["counts"].pop(_ck, None)
                     elif (fname in _EDIT_CHURN_VERIFY_TOOLS and not _intr      # §4RZ step 5: not a run
                             and not (fname == "checklist" and not _checklist_runs_checks(_recorded_args))
-                            and not getattr(_outcome, "is_rejection", False)):
+                            and not getattr(_outcome, "is_rejection", False)
+                            and not _run_ran_nothing(_outcome, fname)):    # §4XD r1 M2: nothing ran, no verify
                         # §4OA (probe-oa-py): a run that FAILED is still a
                         # verification — debugging is mostly failing runs.
                         # Counting only passing runs force-stopped an
@@ -29142,7 +29158,8 @@ class GhostAgent:
                             if ((fname in ("execute", "browser",
                                            "vision_analysis", "lab", "run")
                                  or (fname == "file_system" and is_mutating))
-                                    and not _pf_promoted):
+                                    and not _pf_promoted
+                                    and not _run_ran_nothing(_outcome, fname)):   # §4XD r1 M2: no work done
                                 # …but not a run that is still going: this
                                 # counter is "work performed on the project".
                                 _wt = getattr(self.context,

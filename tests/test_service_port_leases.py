@@ -145,9 +145,13 @@ class TestIdentityHelpers:
         assert substitute_command_port(
             "python3 -m http.server 8102", 8102, 8103) == \
             "python3 -m http.server 8103"
-        # Word boundary: 18102 must not be mangled.
-        assert substitute_command_port("x 18102 8102", 8102, 9999) == \
-            "x 18102 9999"
+        # Word boundary: 18102 must not be mangled. §4XD r1: a word that IS
+        # the port is rewritten (`python app.py 8102`); digits inside a word
+        # (`build-8102`, `18102`) never are.
+        assert substitute_command_port("x 18102 --port 8102", 8102, 9999) == \
+            "x 18102 --port 9999"
+        assert substitute_command_port("x 18102 8102 build-8102", 8102, 9999) == \
+            "x 18102 9999 build-8102"
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -198,16 +202,16 @@ class TestPortLeases:
         assert sup._load()["b"]["port"] != 8100
         assert "claimed by RUNNING service 'a'" in out
 
-    def test_dead_services_port_is_preserved_until_range_exhausts(self, tmp_path):
-        # A dead entry's port is its restart contract — the allocator
-        # prefers untouched ports and only reassigns a dead claim when
-        # nothing else is free (and says so).
+    def test_a_dead_services_port_is_free_for_a_new_start(self, tmp_path):
+        # §4XD M5 (operator): a dead entry holds NO lease — it used to be
+        # its "restart contract", deferred until the range exhausted, and
+        # dead rows filling the range double-leased every new start.
         sup, sb = _sup(tmp_path)
         sup.start("dead1", "cmd", port=8100)
         reg = sup._load()
         sb.alive.discard(reg["dead1"]["pid"])
         sup.start("fresh", "cmd")
-        assert sup._load()["fresh"]["port"] == 8101   # skipped dead1's 8100
+        assert sup._load()["fresh"]["port"] == 8100
 
     def test_exhausted_range_reports_port_map(self, tmp_path):
         sup, sb = _sup(tmp_path)
@@ -482,7 +486,8 @@ class TestReviewFixes:
         sb.alive.discard(sup._load()["dead1"]["pid"])
         out = sup.start("fresh", "cmd", port=8100)
         assert "RUNNING" in out
-        assert "reserved by an earlier, now dead, run of 'dead1'" in out      # §4PE wording: it is yours now
+        # §4XD M5: a dead row reserves nothing, so there is nothing to note
+        assert "dead1" not in out
         assert "8100: RUNNING 'fresh'" in sup.status()
 
     def test_ambiguity_reported_for_restart_status_logs(self, tmp_path):

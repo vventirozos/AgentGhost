@@ -62,7 +62,7 @@ class TestReapExpiresARunawayJob:
         jid = "job-000000aa"
         _write_row(sup, jid, deadline_at=time.time() + 10_000)  # TTL NOT due
         _write_log(sup, jid, job_max_log_bytes() + 5_000)
-        sup._generation_ok = lambda e: True
+        sup._generation_verdict = lambda e: True      # §4XD: the three-valued stamp check
         sup._pid_state = lambda pid: True             # alive
         sup._kill_pgroup = MagicMock(return_value=True)
 
@@ -83,7 +83,7 @@ class TestReapExpiresARunawayJob:
         jid = "job-000000bb"
         _write_row(sup, jid, deadline_at=time.time() + 10_000)
         _write_log(sup, jid, 10)                       # well under the cap
-        sup._generation_ok = lambda e: True
+        sup._generation_verdict = lambda e: True      # §4XD: the three-valued stamp check
         sup._pid_state = lambda pid: True
         sup._kill_pgroup = MagicMock(return_value=True)
 
@@ -99,7 +99,7 @@ class TestReapExpiresARunawayJob:
         jid = "job-000000cc"
         _write_row(sup, jid, deadline_at=time.time() + 10_000)
         _write_log(sup, jid, 5_000_000)
-        sup._generation_ok = lambda e: True
+        sup._generation_verdict = lambda e: True      # §4XD: the three-valued stamp check
         sup._pid_state = lambda pid: True
         sup._kill_pgroup = MagicMock(return_value=True)
 
