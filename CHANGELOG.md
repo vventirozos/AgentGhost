@@ -36,6 +36,15 @@ Entries before 2026-12-08 were written afterwards from that journal.
   them and project writes reach the change log (was: silently unrecorded).
 - A quote the agent uses as the sentence itself ("it refused — [quote]") is shown when it is found in the
   tool output, instead of removed (replies read "it refused —."); non-streamed replies (Slack).
+- DONE reads the real exit of a check whose status the command hides: `check; echo "exit=$?"` with exit=1 is a
+  failure; `check || true` or `check; ls` with no printed code is no check (operator 12-10).
+- A project create or switch runs first in its batch: files written in the same step land in the new project
+  (they went to the shared workspace).
+- A quote of JSON or with inner quotation marks no longer leaves `"]` in a reply; a comma inside a code span no
+  longer splits a stored constraint ("`assert 1 == 2, 'x'`" was stored cut at its comma).
+- Reply finishing audit: each step that removes text from a finished reply is recorded (step, characters, a
+  short excerpt; census `kind: finish`, owner turns). The streamed quote filter balances brackets like the
+  finished reply; `(src: "…")` and `[label](src: "…")` markers are removed too.
 - Autopilot: a project resting for the day no longer blocks the others, and every project takes its turn.
 - Two small fixes: the document check counts words again (a list of numbers or an empty table is
   hollow), and the project status no longer shows internal bookkeeping events.

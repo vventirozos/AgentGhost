@@ -841,3 +841,63 @@ def test_a_shown_quote_keeps_the_figure_booking_and_cannot_open_markdown():
     assert '"Total cost was $5,400 last month"' in out and st["figure_mismatch"] == 1
     out, _ = apply_quotes('It printed: [src: "It uses **bold** and _x_ here"].', src)
     assert out == "It printed: `It uses **bold** and _x_ here`."
+
+
+def test_a_quote_of_json_or_with_inner_quotes_leaves_no_bracket_behind():
+    """live check 12-10: `[src: ""closed": ["036a"]"]` ended at the first `"]` — the reply read `confirmed"], and`"""
+    from ghost_agent.core.quote_bound import apply_quotes, evidence_text
+    src = evidence_text(['{"updated": ["036a"], "closed": ["036a"], "count": 1}', 'ERROR: permission "denied" for x'])
+    out, _ = apply_quotes('the tool confirmed [src: ""closed": ["036a"]"], and more.', src)
+    assert out == "the tool confirmed, and more."
+    out, st = apply_quotes('it refused — [src: "ERROR: permission "denied" for x"].', src)
+    assert out == 'it refused — "ERROR: permission "denied" for x".' and st["found"] == 1
+    assert "[src" not in apply_quotes('x [src: "a ["b"] c"] y', src)[0]
+
+
+def test_review_an_unbalanced_bracket_in_a_quote_never_swallows_the_reply():
+    """review r1 MAJOR: `[src: "a [b"] text [see](http://u) "z"]` took the prose and the link as one marker"""
+    from ghost_agent.core.quote_bound import apply_quotes, evidence_text
+    out, _ = apply_quotes('A [src: "a [b"] text [see](http://u) "z"] end.', evidence_text(["a [b c"]))
+    assert "text [see](http://u)" in out
+
+
+def test_a_quote_after_a_colon_is_the_content_even_mid_sentence():
+    """live 12-10: "`rm -rf probe4r4` exited 0 with: [src: "…"] and the follow-up…" read "with: and the follow-up\""""
+    from ghost_agent.core.quote_bound import apply_quotes, evidence_text
+    src = evidence_text(["probe4r4 no longer exists in the workspace"])
+    out, _ = apply_quotes('It exited 0 with: [src: "probe4r4 no longer exists"] and that was all.', src)
+    assert out == 'It exited 0 with: "probe4r4 no longer exists" and that was all.'
+
+
+def test_link_and_paren_source_shapes_are_removed_like_markers():
+    """12-10 audit: `["label"](src: "q")` (12-04) and `(src: "q")` (11-05) reached the user verbatim"""
+    from ghost_agent.core.quote_bound import apply_quotes, evidence_text, strip_leftover_markers
+    src = evidence_text(["fibonacci(30) = 832040 computed", "Problems found: none — every check below came back fine"])
+    out, _ = apply_quotes('- **fibonacci(30) = 832040** (src: "fibonacci(30) = 832040")\n\nSaved.', src)
+    assert "src:" not in out and "832040**" in out
+    out, _ = apply_quotes('It came back with ["Problems found: none"](src: "Problems found: none — every check '
+                          'below came back fine").', src)
+    assert "src:" not in out and "Problems found: none" in out
+    assert "src:" not in strip_leftover_markers('x (src: "q here") y')
+    assert strip_leftover_markers("`(src: \"kept in code\")`") == "`(src: \"kept in code\")`"
+
+
+def test_the_streamed_filter_balances_brackets_like_the_finished_reply():
+    """12-10: streamed, `[src: ""closed": ["036a"]"]` ended at the first `"]` and showed `"]`"""
+    from ghost_agent.core.quote_bound import MarkerFilter
+
+    def run(t):
+        f = MarkerFilter()
+        return "".join(f.feed(t[i:i + 3]) for i in range(0, len(t), 3)) + f.finish()
+    assert run('It closed them [src: ""closed": ["036a"]"].') == "It closed them."
+    assert run('A [src: "a [b"] text [see](http://u) "z"] end.') == 'A text [see](http://u) "z"] end.'
+    assert run('Plain [src: "simple quote here"] ok.') == "Plain ok."
+
+
+def test_review_a_newline_after_an_inner_bracket_leaks_nothing():
+    from ghost_agent.core.quote_bound import MarkerFilter
+    for step in (1, 2, 3, 7):
+        f = MarkerFilter()
+        t = 'A [src: "a ["b"]\nnext line'
+        out = "".join(f.feed(t[i:i + step]) for i in range(0, len(t), step)) + f.finish()
+        assert out == "A\nnext line", (step, out)

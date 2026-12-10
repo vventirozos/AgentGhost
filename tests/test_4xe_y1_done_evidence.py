@@ -1723,7 +1723,8 @@ def test_r5_a_foreign_request_naming_a_project_file_is_still_no_check(ctx, tmp_p
                ToolOutcome("SUCCESS: Wrote index.html", status=S.OK, world_changed=True))
         w.note("execute", {"command": "curl -s http://localhost:9999/index.html"}, _ex(0))
         assert not w.verified, root
-        w.note("execute", {"command": "python3 -m pytest -q; curl -s http://localhost:9999/index.html"}, _ex(0))
+        # §4XE-b: `&&` — with `;` the pytest exit is hidden by the curl and the run is no check
+        w.note("execute", {"command": "python3 -m pytest -q && curl -s http://localhost:9999/index.html"}, _ex(0))
         assert w.verified, root
 
 
@@ -2027,3 +2028,62 @@ def test_r7_an_exit_0_run_with_the_marker_at_its_head_is_the_programs_result():
     w.note("execute", {"command": "pytest -q"},
            ToolOutcome("EXIT CODE: 0\n[SANDBOX INFRA ERROR] retried once; 3 passed", status=S.OK), touches=True)
     assert w.verified
+
+
+# ── §4XE-b live check (operator 12-10: "read the real exit") — a masked exit is not a passing check ──────────────
+
+def _ex_out(code: int, out: str):
+    return ToolOutcome(f"EXIT CODE: {code}\n{out}", status=S.OK if code == 0 else S.FAILED)
+
+
+def test_a_check_whose_exit_is_echoed_reads_the_printed_exit():
+    """live 12-10: `python3 app/bad_check.py; echo "exit=$?"` exited 0 and the task closed DONE on exit=1"""
+    w = _watch()
+    w.note(*WRITE)
+    w.note("execute", {"command": 'python3 app.py; echo "exit=$?"'}, _ex_out(0, "AssertionError\nexit=1"),
+           touches=True)
+    ref = _refusal(w)
+    assert not w.verified and "FAILED: `python3 app.py; echo \"exit=$?\"` (exit 1)" in ref
+    w2 = _watch()
+    w2.note(*WRITE)
+    w2.note("execute", {"command": 'python3 app.py; echo "exit=$?"'}, _ex_out(0, "ok\nexit=0"), touches=True)
+    assert w2.verified and _refusal(w2) == ""
+
+
+def test_a_check_whose_exit_is_swallowed_is_not_a_check():
+    for cmd in ("python3 app.py || true", "python3 app.py; ls"):
+        w = _watch()
+        w.note(*WRITE)
+        w.note("execute", {"command": cmd}, _ex_out(0, "x"), touches=True)
+        assert not w.verified, cmd
+
+
+def test_visible_exits_are_unchanged():
+    for cmd in ("python3 app.py", "python3 app.py && echo ok", "pytest -q 2>&1 | tail -3", "python3 app.py || exit 1"):
+        w = _watch()
+        w.note(*WRITE)
+        w.note("execute", {"command": cmd}, _ex_out(0, "ok"), touches=True)
+        assert w.verified, cmd
+
+
+@pytest.mark.parametrize("cmd,out,want", [
+    ('sh c.sh; echo "a: $?"; python3 t.py; echo "b: $?"', "a: 0\nb: 1", ("fail", "1")),
+    ('pytest -q 2>&1 | tail -3; echo "rc=$?"', "1 failed\nrc=1", ("fail", "1")),
+    ("cd app && python3 t.py; echo $?", "out\n0\n", ("ok", "")),
+    ('python3 t.py; echo "rc=$?"', "no code printed", ("unknown", "")),
+])
+def test_masked_exit_reader(cmd, out, want):
+    assert PT.masked_exit(cmd, out) == want
+
+
+@pytest.mark.parametrize("cmd,out,want", [
+    ("pytest -q; echo $?", "3 passed\n42\n0\n", ("ok", "")),
+    ('python t.py; echo "exit=$?"', "retrying... exit=1 from child\nall ok\nexit=0\n", ("ok", "")),
+    ('python t.py; echo "code: $?"', "code: 5 tests\nok\ncode: 0\n", ("ok", "")),
+    ("python -c 'print(1)'; echo $?", "1\n0\n", ("ok", "")),
+    ("node t.js 2>&1; echo $?", "Error\n1\n", ("fail", "1")),
+    ("set -e; pytest; echo ok", "ok", None),
+])
+def test_review_the_printed_code_is_read_from_the_end(cmd, out, want):
+    """review r1 MAJOR: the program's own numbers came first and were taken for the exit code"""
+    assert PT.masked_exit(cmd, out) == want

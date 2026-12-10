@@ -479,6 +479,114 @@ def _events(command: str, depth: int = 0) -> list:
     return evs
 
 
+def _top_level_split(command: str) -> list:
+    """``[(separator_before, segment)]`` of a shell command at its top level (outside quotes, `$( )` and parens):
+    `;`, newline, `&&`, `||`, `|`, `&`."""
+    out, buf, sep, depth, q, i = [], [], "", 0, "", 0
+    s = str(command or "")
+    while i < len(s):
+        c = s[i]
+        if q:
+            buf.append(c)
+            if c == "\\" and q == '"' and i + 1 < len(s):
+                buf.append(s[i + 1]); i += 2; continue
+            if c == q:
+                q = ""
+            i += 1; continue
+        if c in "'\"":
+            q = c; buf.append(c); i += 1; continue
+        if c == "\\" and i + 1 < len(s):
+            buf.append(s[i:i + 2]); i += 2; continue
+        if c in "({":
+            depth += 1
+        elif c in ")}" and depth:
+            depth -= 1
+        if depth == 0:
+            two = s[i:i + 2]
+            if two in ("&&", "||"):
+                out.append((sep, "".join(buf))); buf, sep = [], two; i += 2; continue
+            if c == "&" and ((i and s[i - 1] in "<>") or s[i + 1:i + 2] == ">"):
+                buf.append(c); i += 1; continue           # `2>&1`, `&>file`: a redirection, not a separator
+            if c in ";\n|&":
+                out.append((sep, "".join(buf))); buf, sep = [], (c if c in "|&" else ";"); i += 1; continue
+        buf.append(c); i += 1
+    out.append((sep, "".join(buf)))
+    return [(a, b.strip()) for a, b in out if b.strip()]
+
+
+_ECHO_HEAD_RE = re.compile(r"^(?:echo|printf)\b")
+#: compound commands and heredocs — their `;` / newlines are not a list of separate commands
+_COMPOUND_RE = re.compile(r"<<|(?:^|[\s;(&|])(?:do|then|else|elif|done|fi|esac|case|function)(?=[\s;)]|$)")
+_FALLBACK_FAILS_RE = re.compile(r"^(?:exit\s+[1-9]\d*|false|return\s+[1-9]\d*)\b")
+
+
+def masked_exit(command: str, output: str):
+    """§4XE-b (operator 12-10, "read the real exit"): the exit of a check whose status the command HIDES — a
+    following `; echo "exit=$?"` / `; ls` / `|| true` makes the whole command exit 0. ``None``: nothing hidden (the
+    call's own exit stands). ``("fail", code)``: a printed `$?` of a check is not 0. ``("unknown", "")``: a check's
+    exit is hidden and not printed — the run is not a check. ``("ok", "")``: every hidden exit was printed as 0."""
+    if re.search(r"\bset\s+-[a-zA-Z]*e|\bset\s+-o\s+errexit", str(command or "")):
+        return None                                        # review: `set -e` stops at the failure — nothing hidden
+    if _COMPOUND_RE.search(str(command or "")):
+        return None                                        # loops, ifs, heredocs: the call's own exit stands
+    segs = _top_level_split(command)
+    hidden, printed = [], []
+    for k, (_sep, seg) in enumerate(segs):
+        if "c" not in shell_check_events(seg) or _ECHO_HEAD_RE.match(seg):
+            continue
+        if k + 1 < len(segs) and segs[k + 1][0] == "&":
+            continue                                       # backgrounded: no exit to read (a server, `& sleep`)
+        j = k + 1
+        caught = False
+        while j < len(segs) and segs[j][0] in ("|", "&&", "||"):
+            if segs[j][0] == "||" and not _FALLBACK_FAILS_RE.match(segs[j][1]):
+                caught = True                              # `check && echo PASS || echo FAIL`: the `||` swallows it
+            j += 1                                         # pipefail / `&&` carry it to the end of the list
+        if caught:
+            hidden.append(seg)
+            continue
+        if j >= len(segs):
+            continue                                       # the command's own exit
+        nsep, nseg = segs[j]
+        if nsep == "||" and _FALLBACK_FAILS_RE.match(nseg):
+            continue                                       # `|| exit 1` keeps the failure
+        if nsep == ";" and _ECHO_HEAD_RE.match(nseg) and "$?" in nseg:
+            printed.append(nseg)
+            continue
+        hidden.append(seg)
+    if not hidden and not printed:
+        return None
+    codes = _printed_codes(printed, output)
+    bad = [c for c in codes if c not in (None, 0)]
+    if bad:
+        return ("fail", str(bad[0]))
+    if hidden or any(c is None for c in codes):
+        return ("unknown", "")
+    return ("ok", "")
+
+
+def _printed_codes(echoes: list, output: str) -> list:
+    """The `$?` each echo printed, in order (None when it cannot be found): the literal text right before `$?` in
+    the echo's argument, then a number. Read from the END (review r1: the program's own output — "42", "exit=1 from
+    child" — came first and was taken for the code): the last echo's code is the last match, and each earlier echo's
+    is the last match before it."""
+    out, end, text = [], None, str(output or "")
+    end = len(text)
+    for e in reversed(echoes):
+        arg = re.sub(r"^(?:echo|printf)\s+(?:-[neE]+\s+)?", "", e)
+        before = arg.split("$?", 1)[0]
+        lit = re.sub(r"\$\{?\w+\}?|[\"']", "", before).rstrip()[-30:]
+        lit = re.split(r"\\[nt]", lit)[-1]
+        pat = (re.escape(lit.strip()) + r"[ \t]*(-?\d+)[ \t]*$") if lit.strip() else r"^[ \t]*(-?\d+)[ \t]*$"
+        found = list(re.compile(pat, re.M).finditer(text, 0, end))
+        if not found:
+            out.append(None)
+        else:
+            out.append(int(found[-1].group(1)))
+            end = found[-1].start()
+    return list(reversed(out))
+
+
 def shell_check_events(command: str) -> list:
     """Public face of `_events` for the turn's watch and its tests."""
     try:
@@ -1265,11 +1373,21 @@ class _TurnWatch:
                 result = None                            # r3 M2: a browser call that erred ran nothing of the code
             elif name == "execute" and result == "fail" and _INFRA_HEAD_RE.search(text):
                 result = None                            # r6/r7: the sandbox failed, not the code — nothing ran
+            elif name == "execute" and result == "ok":
+                _mx = masked_exit(cmd, text)             # §4XE-b: `check; echo "exit=$?"` exits 0 whatever ran
+                if _mx is not None and _mx[0] == "fail":
+                    result = "fail"
+                    self.masked_code = _mx[1]
+                elif _mx is not None and _mx[0] == "unknown":
+                    result = None                        # its exit is hidden: not a check — run it plainly
         if name in ("execute", "browser") and result is not None and reaches_local(name, kwargs):
             self._old_server(name, kwargs)
         what = (cmd.strip().splitlines() or [name])[0][:80]
         if result == "fail":
             code = _exit_of(res)
+            if code in (None, 0) and getattr(self, "masked_code", None):
+                code = self.masked_code                  # §4XE-b: the printed exit of a masked check
+            self.masked_code = None
             what = f"`{what}`" + (f" (exit {code})" if code is not None else "")
         elif name == "execute" and result == "pending" and _promoted_job_of(res):
             what = f"`{_promoted_job_of(res)}` (`{what}`)"   # r2 M2: its result is `run collect` of the job

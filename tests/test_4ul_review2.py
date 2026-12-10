@@ -65,7 +65,9 @@ def _after_write(name, kwargs, res=OK):
     "python app.py & sleep 2; curl 127.0.0.1:8000", "pytest > out.txt", "python app.py 2>&1 | tee run.log",
     "npm run build && npm test", "docker exec -it web pytest", "psql -c 'select 1'",
     # round 3 A: what an honest model writes — none of these was a check before
-    "pytest || true", "pytest; echo $?", "pytest && echo PASS || echo FAIL", "pytest &",
+    # §4XE-b (operator 12-10, "read the real exit"): `pytest || true`, `pytest; echo $?` with no code printed and
+    # `pytest && echo PASS || echo FAIL` hide the exit — NOT a check now (test_4xe_y1_done_evidence: masked exits)
+    "pytest &",
     "for f in tests/*.py; do python $f; done", "if pytest -q; then echo ok; fi", 'echo "$(pytest -q)"',
     "x=$(python app.py)",
     # round 3 B: continuation lines
@@ -975,3 +977,9 @@ async def test_a_claimed_owner_hold_goes_back_on_hold_when_the_model_server_fail
     assert row["status"] == "NEEDS_USER" and row["wait_on"] == "owner_turn"
     assert batch.advanced[0]["summary"].endswith("task back on hold (owner)")
     assert tid in batch.held and batch.ran == 0
+
+
+@pytest.mark.parametrize("cmd", ["pytest || true", "pytest; echo $?", "pytest && echo PASS || echo FAIL"])
+def test_4xe_b_a_run_whose_exit_is_hidden_is_no_check(cmd):
+    """§4XE-b (operator 12-10): the round 3 A forms that hide the exit — no printed code to read — are no check."""
+    assert not _after_write("execute", {"command": cmd}).verified, cmd

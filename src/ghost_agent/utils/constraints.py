@@ -134,13 +134,27 @@ def _clauses(text: str) -> List[str]:
     capture would return the whole message and dilute the signal.
     """
     out: List[str] = []
+    # live check 12-10: a comma or `;` INSIDE a code span split it — "exactly one line `assert 1 == 2, 'x'`" became
+    # the constraint "… one line `assert 1 == 2", and the constraint gate refused the right file. Code spans are
+    # masked while splitting, then put back.
+    spans: List[str] = []
+
+    def _hide(m):
+        spans.append(m.group(0))
+        return f"\x00{len(spans) - 1}\x00"
+
+    masked = re.sub(r"```.*?```|`[^`\n]+`", _hide, text or "", flags=re.S)
+
+    def _show(t: str) -> str:
+        return re.sub(r"\x00(\d+)\x00", lambda m: spans[int(m.group(1))], t)
+
     # §4N MINOR-2: split sentences on .!? only at a real boundary (followed
     # by whitespace or end), plus \n and ; — a bare `.` inside a token
     # (``sniffer_probe.txt``, ``3.5``, ``/data/input.csv``) used to split a
     # filename across two constraint bullets on the operator's own requests.
-    for sentence in re.split(r"(?:[.!?]+(?=\s|$)|[\n;]+)", text or ""):
+    for sentence in re.split(r"(?:[.!?]+(?=\s|$)|[\n;]+)", masked):
         for clause in re.split(r",\s+", sentence):
-            clause = clause.strip()
+            clause = _show(clause).strip()
             if clause:
                 out.append(clause)
     return out

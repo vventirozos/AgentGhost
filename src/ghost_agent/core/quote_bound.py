@@ -468,12 +468,64 @@ def _finish(done: str, at_start: bool = True) -> str:
 _PH_RE = re.compile("\x02(\\d+)\x03")
 
 
+class _Span:
+    """A marker found by `_balanced_markers` — the slice of `re.Match` the masking and the checks read."""
+    def __init__(self, text: str, a: int, b: int, inner: str):
+        self._t, self._a, self._b, self._q = text, a, b, inner
+
+    def start(self):
+        return self._a
+
+    def end(self):
+        return self._b
+
+    def group(self, n=0):
+        return self._t[self._a:self._b] if n == 0 else self._q
+
+
+_SRC_OPEN_RE = re.compile(r"\[src:[ \t]*", re.IGNORECASE)
+
+
+def _balanced_markers(text: str) -> list:
+    """live check 12-10: a quote of JSON — `[src: ""closed": ["036a"]"]` — ended at the FIRST `"]` and left `"]` in
+    the reply (and a quote with inner `"` never matched at all). A marker whose quote holds `"` or brackets ends where
+    its own `[` closes (brackets balanced, on one line), its quote between the outer quote marks."""
+    out = []
+    for m in _SRC_OPEN_RE.finditer(text):
+        i, depth = m.start() + 1, 1
+        while i < len(text) and text[i] != "\n" and i - m.end() <= 400:
+            if text[i] == "[":
+                depth += 1
+            elif text[i] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0 or i >= len(text) or text[i] != "]":
+            continue
+        body = text[m.end():i].rstrip(" \t")
+        if len(body) < 3 or body[0] not in "\"“”" or body[-1] not in "\"“”":
+            continue
+        inner = body[1:-1]
+        if not re.search(r"[\"“”\[\]]", inner):
+            continue                                       # a plain quote: `_QUOTED_RE` takes it
+        if "](" in inner or "[src:" in inner.lower() or re.search(r"[\"“”]\][ \t]*[^\s,}\]\"“”]", inner):
+            continue                                       # review: a `"]` before prose ended the real marker there
+                                                           # (an unbalanced `[` in the quote) — never swallow text
+        out.append(_Span(text, m.start(), i + 1, inner))
+    return out
+
+
 def _mask_markers(text: str):
     """(masked text, markers): every closed marker is replaced by a
     placeholder BEFORE code spans are found (r3 M5: a backtick inside a quote —
     `run \`make install\` and` — split the marker and leaked its tail)."""
-    found = list(_QUOTED_RE.finditer(text))
+    found = list(_balanced_markers(text))
     taken = [(m.start(), m.end()) for m in found]
+    for m in _QUOTED_RE.finditer(text):
+        if not any(m.start() < b and a < m.end() for a, b in taken):
+            found.append(m)
+            taken.append((m.start(), m.end()))
     for m in _BARE_RE.finditer(text):
         if not any(m.start() < b and a < m.end() for a, b in taken):     # r4 M2: no overlap at all
             found.append(m)
@@ -507,6 +559,8 @@ def _shown_quote(q: str) -> str:
 def _quote_is_the_content(before: str, after: str) -> bool:
     """A marker the sentence cannot do without: a lead-in right before it (no claim text of its own between) and
     the sentence or line ending right after it. Removing it would leave "it refused —." with nothing said."""
+    if re.search(r"[:\u2014\u2013]\s*$", before or ""):
+        return True                                        # live 12-10: "exited 0 with: [src: …] and the check…"
     return bool(_LEAD_IN_RE.search(before or "")) and bool(_CONTENT_END_RE.match(after or ""))
 
 
@@ -518,7 +572,7 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
     if isinstance(sources, str):
         sources = [sources]
     stats = {"quotes": 0, "found": 0, "missing": [], "figure_mismatch": 0}
-    text = str(reply or "")
+    text = _normalise_shapes(str(reply or ""))
     if "[src:" not in text.lower() or "\x02" in text or _OK in text or _BAD in text:
         return (strip_leftover_markers(text) if "[src:" in text.lower() else text), stats
     masked, marks = _mask_markers(text)
@@ -608,11 +662,30 @@ def tool_contents(tools_run: Iterable, messages: Iterable = ()) -> List[str]:
     return out
 
 
+#: 12-10 audit of stored replies: two shapes the model also writes were never removed — a link to the source
+#: `["label"](src: "quote")` and a parenthesised `(src: "quote")` (11-05, 12-04)
+_LINK_SRC_RE = re.compile(r"\[([^\]\n]{1,400})\]\(src:[ \t]*([\"“][^\n]{1,400}?[\"”])[ \t]*\)", re.IGNORECASE)
+_PAREN_SRC_RE = re.compile(r"\(src:[ \t]*([\"“][^\n]{1,400}?[\"”])[ \t]*\)", re.IGNORECASE)
+
+
+def _normalise_shapes(text: str) -> str:
+    """`[label](src: "q")` → `label [src: "q"]`; `(src: "q")` → `[src: "q"]` — outside code spans."""
+    if "src:" not in text.lower():
+        return text
+    parts = _FENCE_RE.split(text)
+    for i in range(0, len(parts), 2):
+        p = _LINK_SRC_RE.sub(lambda m: f"{m.group(1).strip()} [src: {m.group(2)}]", parts[i])
+        parts[i] = _PAREN_SRC_RE.sub(lambda m: f"[src: {m.group(1)}]", p)
+    return "".join(parts)
+
+
 def strip_leftover_markers(text):
     """Safety net (§4OJ-b): a reply that left the turn without the check (the
     system's own reply, a cancelled turn's partial, a failed check) must never
     show `[src: …]` to the user. Removes the markers, marks nothing, never
     touches code spans."""
+    if isinstance(text, str):
+        text = _normalise_shapes(text)
     if not isinstance(text, str) or "[src:" not in text.lower():
         return text
     clean = text.replace("\x02", "").replace("\x03", "").replace(_OK, "").replace(_BAD, "")
@@ -670,6 +743,8 @@ class MarkerFilter:
         self.line_has_text = False     # r8: a fence opens only at the start of a line
         self.ticks_at_start = False
         self.markers: List[Tuple[str, int, bool]] = []
+        self.depth = 0                 # 12-10: `[` opened inside a quoted marker (a JSON quote `["036a"]`)
+        self.cand = -1                 # 12-10: index in buf just after a `"]` that closed an inner `[`
 
     # ── output ─────────────────────────────────────────────────────────
     def _emit(self, t: str) -> None:
@@ -714,12 +789,16 @@ class MarkerFilter:
         self.paren_lead = self.pending.split("(")[0] if had_paren else ""   # spaces before a kept "("
         self.pending, self.buf, self.state = "", "", "text"
         self.quoted, self.last_close = None, -1
+        self.depth, self.cand = 0, -1
         self.after_paren = "" if had_paren else None
 
     def _abandon(self, then: str = "") -> None:
         """End an unfinished marker; replay what follows its closed quote."""
         buf = self.buf
-        if self.quoted and self.last_close >= 0:
+        if self.quoted and self.cand >= 0:
+            body, rest = buf[:self.cand], buf[self.cand:]              # review: the inner `"]` ended it
+            self._drop(body, abandoned=False)
+        elif self.quoted and self.last_close >= 0:
             body, rest = buf[:self.last_close + 1], buf[self.last_close + 1:]
             self._drop(body, abandoned=False)                      # a closed quote: check it
         else:
@@ -813,8 +892,27 @@ class MarkerFilter:
             if c == "]":
                 self._drop(self.buf, abandoned=False)
             return
+        if self.cand >= 0 and c not in " \t":
+            # 12-10 (review r1 of the non-streamed fix): an inner `"]` followed by prose ended the REAL marker
+            # there (an unbalanced `[` in the quote) — give the rest back as text; JSON punctuation continues
+            if c in ',}]"“”':
+                self.cand = -1
+            else:
+                body, rest = self.buf[:self.cand], self.buf[self.cand:]
+                self._drop(body, abandoned=False)
+                for ch in rest:
+                    self._feed_char(ch)
+                return
         if c in self.closers:                                  # r8: only the opener's kind closes —
             self.last_close = len(self.buf) - 1                # an apostrophe never ends a "…" quote
+            return
+        if c == "[":
+            self.depth += 1                                    # 12-10: a JSON quote — `["036a"]` inside
+            return
+        if c == "]" and self.depth > 0:
+            self.depth -= 1
+            if self.last_close == len(self.buf) - 2:
+                self.cand = len(self.buf)                      # `"]` inside: decided by what follows
             return
         if c == "]" and self.last_close >= 0:
             self._drop(self.buf, abandoned=False)                  # `"…"]` or `"Title" p. 3]` — complete
@@ -827,6 +925,11 @@ class MarkerFilter:
 
     def finish(self) -> str:
         n = len(self.out)
+        if self.state == "marker" and self.cand >= 0:
+            body, rest = self.buf[:self.cand], self.buf[self.cand:]
+            self._drop(body, abandoned=False)
+            for ch in rest:
+                self._feed_char(ch)
         if self.state == "marker":
             self._abandon()
         if self.ticks:

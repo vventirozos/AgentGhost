@@ -127,3 +127,12 @@ class TestFurnitureAndSplitting4N:
         cons = extract_constraints("Build X. Do NOT delete Y. Never touch Z")
         assert any("Do NOT delete Y" in c for c in cons)
         assert any("Never touch Z" in c for c in cons)
+
+
+def test_a_comma_inside_a_code_span_does_not_split_the_constraint():
+    """live check 12-10: "`assert 1 == 2, 'deliberate'`" was cut at its comma — the stored constraint demanded
+    `assert 1 == 2` and the constraint gate refused the right file"""
+    from ghost_agent.utils.constraints import extract_constraints
+    got = extract_constraints("write a.py containing exactly `assert 1 == 2, 'x'; y = 1` and do NOT change it, "
+                              "then stop.")
+    assert got == ["write a.py containing exactly `assert 1 == 2, 'x'; y = 1` and do NOT change it"]

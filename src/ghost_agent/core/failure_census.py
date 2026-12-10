@@ -124,6 +124,23 @@ def record_quote(req_id: str, stats: dict, home=None, path: str = "finalize") ->
         return False
 
 
+def record_finish(req_id: str, audit_row: dict, home=None, path: str = "finalize") -> bool:
+    """12-10: the reply finishing audit (`core.finish_audit`) — which step removed what. Only a turn where some step
+    removed text writes a row. Never raises; not the owner's turn → no write."""
+    try:
+        if not isinstance(audit_row, dict) or not audit_row.get("steps") or not _owner_request(req_id):
+            return False
+        row = {"kind": "finish", "req_id": str(req_id), "path": path,
+               "at": datetime.datetime.utcnow().isoformat() + "Z",
+               "start_chars": int(audit_row.get("start_chars") or 0), "end_chars": int(audit_row.get("end_chars") or 0),
+               "steps": [{"step": str(s.get("step")), "removed": int(s.get("removed") or 0),
+                          "excerpt": _redact(str(s.get("excerpt") or ""))} for s in audit_row["steps"][:20]]}
+        return _append(row, home)
+    except Exception as e:  # noqa: BLE001 — the census never costs a turn
+        logger.debug("failure census: finish row not recorded: %s", e)
+        return False
+
+
 def record_turn(req_id: str, reply: str, request: str, context_text: str, tools_ran: bool,
                 tool_names: Iterable[str] = (), home=None, path: str = "finalize",
                 tools: Iterable[dict] = (), delivered_reply: Optional[str] = None) -> bool:

@@ -10771,6 +10771,36 @@ def _fallback_head_key(content, looks_failed: bool) -> str:
     return "failed" if looks_failed else "success"
 
 
+#: live check 12-10: `manage_projects` actions that change which project's folder the turn's tools use
+_SCOPE_ACTIONS = frozenset({"create", "promote_from_context", "switch", "resume", "exit"})
+
+
+def _is_scope_change(name, action) -> bool:
+    return name == "manage_projects" and str(action or "").strip().lower() in _SCOPE_ACTIONS
+
+
+def _batch_has_scope_change(tool_calls) -> bool:
+    """A batch that creates/switches a project AND does other work: the other calls must see the NEW folder."""
+    calls = list(tool_calls or [])
+    hit = False
+    for t in calls:
+        fn = (t.get("function") or {}) if isinstance(t, dict) else {}
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:  # noqa: BLE001
+                args = {}
+        if _is_scope_change(fn.get("name"), args.get("action") if isinstance(args, dict) else None):
+            hit = True
+    return hit and len(calls) > 1
+
+
+async def _deferred_call(fn, kwargs):
+    """The tool's call is MADE when this runs (its folder is read then), not when the batch is dispatched."""
+    return await fn(**kwargs)
+
+
 async def _gather_stoppable(items, stop) -> list:
     """`gather(*coros, return_exceptions=True)` over ``[(idx, coro)]`` that a
     §4RZ step-5 tool stop can cut short: calls that finished keep their
@@ -26989,6 +27019,7 @@ class GhostAgent:
             except Exception:  # noqa: BLE001
                 _batch_writes_ws = True
             _batch_msg_start = len(messages)    # §4UY image-4: the batch's results go in call order
+            _scope_batch = _batch_has_scope_change(tool_calls)
             for _tc_idx, tool in enumerate(tool_calls):
                 # Strike cap inside the per-tool loop. The outer cap
                 # at the top of the turn loop only runs at turn
@@ -27906,7 +27937,12 @@ class GhostAgent:
                                     _dispatch_kwargs["cut_off_saved"] = tool["_cut_off_saved"]
                                 if tool.get("_append_after") is not None:
                                     _dispatch_kwargs["append_after"] = tool["_append_after"]
-                            _coro = self.available_tools[fname](**_dispatch_kwargs)
+                            if _scope_batch and not _is_scope_change(fname, t_args.get("action")):
+                                # live check 12-10: `create` + 4 writes in one batch — the writes' folder was read
+                                # at dispatch, before the project existed, and they landed in the shared workspace
+                                _coro = _deferred_call(self.available_tools[fname], _dispatch_kwargs)
+                            else:
+                                _coro = self.available_tools[fname](**_dispatch_kwargs)
                             if (_cname == "file_system" and tool.get("_cut_off_saved")
                                     and str(t_args.get("operation") or "").strip().lower() == "write"):
                                 # §4OB: the saved part is continued by the SYSTEM,
@@ -28040,10 +28076,30 @@ class GhostAgent:
                 # CRITICAL FIX: Run mutating tools (like file writes) BEFORE execution tools to prevent race conditions
                 results = [None] * len(tool_tasks)
 
+                # Phase 0 (live check 12-10): a project create/switch runs BEFORE the rest of its batch — the file
+                # writes of Phase 1 ran first and landed in the shared workspace. The others' calls were deferred
+                # at dispatch (`_deferred_call`), so they read the new project's folder when they start.
+                _scope_done = set()
+                if _scope_batch:
+                    _scope_first = [(i, t if _tstop is None else _stoppable_call(i, m[0], t, _tstop))
+                                    for i, (t, m) in enumerate(zip(tool_tasks, tool_call_metadata))
+                                    if t is not None and _is_scope_change(m[0], m[6])]
+                    if _scope_first:
+                        pretty_log("Batch Order", "a project create/switch runs first — the rest of the batch "
+                                                  "works in its folder", icon=Icons.TOOL_DEEP)
+                    for i, c in _scope_first:
+                        try:
+                            results[i] = await c
+                        except asyncio.CancelledError:
+                            raise
+                        except BaseException as e:  # noqa: BLE001 — gather(return_exceptions) parity
+                            results[i] = e
+                        _scope_done.add(i)
+
                 # Phase 1: Mutations
                 mutation_coros = []
                 for i, (task, meta) in enumerate(zip(tool_tasks, tool_call_metadata)):
-                    if task is None:
+                    if task is None or i in _scope_done:
                         continue  # batch-dedup placeholder, filled below
                     if meta[0] == "file_system":
                         mutation_coros.append((i, task))
@@ -28071,7 +28127,7 @@ class GhostAgent:
                 # Phase 2: Executions
                 exec_coros = []
                 for i, (task, meta) in enumerate(zip(tool_tasks, tool_call_metadata)):
-                    if task is None:
+                    if task is None or i in _scope_done:
                         continue  # batch-dedup placeholder, filled below
                     if meta[0] != "file_system":
                         exec_coros.append((i, task if _tstop is None
@@ -28111,6 +28167,7 @@ class GhostAgent:
                 # `execute` and `lab` (§4LO, §4SX B): written order where one
                 # call depends on another, side by side where it does not
                 exec_coros = _wire_batch_waits(exec_coros, tool_call_metadata)
+
 
                 if exec_coros:
                     # Producer→consumer ordering inside the batch (2026-07-31,
@@ -30699,6 +30756,9 @@ class GhostAgent:
         # helper (§ R1 A-F3) — a lone `# Tools` heading or a quoted tool-
         # schema example no longer destroys the reply.
         final_ai_content = _truncate_prompt_bleed(final_ai_content)
+        from .finish_audit import FinishAudit as _FinishAudit       # 12-10: which step removed what
+        _faud = _FinishAudit(fs.final_ai_content)
+        _faud.note("prompt_bleed", final_ai_content)
 
         # Last-resort scrub on final_ai_content. Must match the
         # widened mid-flow ui_content scrub (agent.py:~3149) shape
@@ -30741,8 +30801,10 @@ class GhostAgent:
             final_ai_content,
             flags=_UI_SCRUB_RE.flags,
         )
+        _faud.note("call_markup_scrub", final_ai_content)
         final_ai_content = re.sub(r'<tool_response.*?>.*?(?:</tool_response.*?>|\Z)', '', final_ai_content, flags=re.DOTALL | re.IGNORECASE)
         final_ai_content = re.sub(r'--- EXECUTION RESULT ---.*?(?:------------------------|$)', '', final_ai_content, flags=re.DOTALL)
+        _faud.note("tool_response_scrub", final_ai_content)
         # §4VC: the task-tree scrubs are GONE (both sites). They guarded against the model copying the
         # agent's internal plan ("ACTIVE STRATEGY & PLAN") into its reply; no prompt carries that plan any
         # more — the only rendered task tree is `manage_projects get`'s, the owner's own project — and they
@@ -30752,6 +30814,7 @@ class GhostAgent:
         # owner got an EMPTY code fence). Only the label strips below remain. The project BRIEFING still puts
         # the owner's own task ids and statuses in the owner's prompt — showing them to the owner is fine.
         final_ai_content = re.sub(r'(?m)^\s*(?:FOCUS TASK|ACTIVE STRATEGY & PLAN|PLAN|THOUGHT):\s*', '', final_ai_content)
+        _faud.note("label_strip", final_ai_content)
         # Strip leaked Qwen Generative-Reward-Model JSON. These keys
         # are not produced anywhere in Ghost — verified via grep,
         # zero hits across the codebase. They are an upstream
@@ -30767,6 +30830,7 @@ class GhostAgent:
             final_ai_content,
             flags=re.DOTALL,
         )
+        _faud.note("grm_json_strip", final_ai_content)
         final_ai_content = final_ai_content.strip()
 
         # Collapse consecutive duplicate paragraphs. When the
@@ -30790,6 +30854,7 @@ class GhostAgent:
                 deduped.append(p)
                 prev_key = key
             final_ai_content = "\n\n".join(deduped)
+        _faud.note("paragraph_dedupe", final_ai_content)
 
         # Multi-turn reply smoothing (2026-07-17, operator-picked option):
         # a turn that ran several tool batches accumulates each
@@ -30928,6 +30993,7 @@ class GhostAgent:
                 pretty_log("Missing File Link",
                            f"removed {len(_dl_missing)} link(s) to files that do not exist: "
                            + ", ".join(_dl_missing[:3]), level="WARNING", icon=Icons.WARN)
+        _faud.note("smoothing_links_files", final_ai_content)       # steps that log their own removals too
         from . import quote_bound as _qb
         _fc_quote_stats = None
         if _qb.active():                                                    # §4OJ-b: non-streamed replies
@@ -30951,6 +31017,7 @@ class GhostAgent:
             except Exception as _qb_exc:  # noqa: BLE001
                 logger.warning("quote-bound check skipped: %s", _qb_exc)
                 final_ai_content = _qb.strip_leftover_markers(final_ai_content)   # r2 m7: never raw markers
+        _faud.note("quote_markers", final_ai_content)
         # §4PL: the silent failure census — two LIVE rows, owner turns only,
         # off the event loop, never able to change the reply: the quote
         # checker's full result (the log line keeps 3 items) and the no-tool
@@ -31053,6 +31120,16 @@ class GhostAgent:
                  if _p and _rssw_fn(final_ai_content, _p)), None)
         except Exception as _sw_exc:
             logger.debug("start-with enforcement skipped: %s", _sw_exc)
+        _faud.note("start_with_hoist", final_ai_content)
+        try:                                                                # 12-10: the finishing audit row
+            from . import failure_census as _fcm
+            _faud_row = _faud.row()
+            if _faud_row["steps"]:
+                await asyncio.to_thread(_fcm.record_finish, str(req_id or request_id_context.get() or ""), _faud_row)
+                pretty_log("Reply Finish", "; ".join(f"{x['step']} −{x['removed']}" for x in _faud_row["steps"][:6]),
+                           icon=Icons.BRAIN_CTX, durable_only=True)
+        except Exception as _faud_exc:  # noqa: BLE001
+            logger.debug("finish audit not recorded: %s", _faud_exc)
 
         def _head_insert(block: str, reply: str) -> str:
             # §4EC: the fence walk lives in the pure module-level function so it
