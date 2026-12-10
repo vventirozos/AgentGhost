@@ -1421,6 +1421,43 @@ def _slack_escape(text) -> str:
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
+
+
+def _tables_to_code(text: str) -> str:
+    """12-10 §4XG: Slack cannot draw a Markdown table (12 stored replies arrived as raw pipes). A table — a
+    header row, a |---| separator, body rows — outside a code fence becomes a fixed-width code block with
+    aligned columns; inline **bold** / `code` markers are dropped inside it (a code block would show them)."""
+    lines = text.split("\n")
+    out, i, fence = [], 0, False
+    while i < len(lines):
+        ln = lines[i]
+        if ln.count("```") % 2:                        # review r1: a fence opened mid-line counts too
+            fence = not fence
+            out.append(ln)
+            i += 1
+            continue
+        if (not fence and "|" in ln and i + 1 < len(lines) and _TABLE_SEP_RE.match(lines[i + 1])):
+            j = i + 2
+            while j < len(lines) and "|" in lines[j] and lines[j].strip():
+                j += 1
+            rows = [lines[i]] + lines[i + 2:j]
+            cells = [[re.sub(r"\*\*|__|`|(?<![\w*])\*(?=\S)|(?<=\S)\*(?![\w*])", "", c).replace("\x00", "|").strip()
+                      for c in r.replace("\\|", "\x00").strip().strip("|").split("|")] for r in rows]   # r1: \| kept
+            n = max(len(r) for r in cells)
+            cells = [r + [""] * (n - len(r)) for r in cells]
+            _vis = lambda c: len(re.sub(r"&(?:amp|lt|gt);", "x", c))     # r1: Slack shows an entity as 1 char
+            w = [max(_vis(r[k]) for r in cells) for k in range(n)]
+            fmt_row = lambda r: "  ".join(r[k] + " " * (w[k] - _vis(r[k])) for k in range(n)).rstrip()
+            body = [fmt_row(cells[0]), "  ".join("-" * w[k] for k in range(n))] + [fmt_row(r) for r in cells[1:]]
+            out.append("```\n" + "\n".join(body) + "\n```")
+            i = j
+            continue
+        out.append(ln)
+        i += 1
+    return "\n".join(out)
+
+
 def format_for_slack(text: str) -> str:
     """Translates standard Markdown to Slack's mrkdwn format, ignoring code blocks.
 
@@ -1428,10 +1465,13 @@ def format_for_slack(text: str) -> str:
     model text can never become a control sequence — a member could have the
     bot echo `<!channel>` and ping everyone, or `<@UOWNER>`. The link
     conversion below then builds the only `<…>` the reply carries."""
-    text = _slack_escape(text)
+    text = _tables_to_code(_slack_escape(text))
     parts = re.split(r'(```.*?```|`.*?`)', text, flags=re.DOTALL)
     for i in range(len(parts)):
         if i % 2 == 0:
+            # 12-10 §4XG: Markdown italic *text* -> Slack italic _text_ (Slack's *…* is BOLD: 472 italics in
+            # 383 stored replies were posted bold). Before the bold rule, which then makes **text** -> *text*.
+            parts[i] = re.sub(r'(?<![*\w/:])\*(?![*\s])([^*\n]+?)(?<!\s)\*(?![*\w/])', r'_\1_', parts[i])
             # Bold: **text** -> *text*
             parts[i] = re.sub(r'\*\*(.*?)\*\*', r'*\1*', parts[i])
             # Links: [Text](URL) -> <URL|Text> — ONLY for a web/mail URL

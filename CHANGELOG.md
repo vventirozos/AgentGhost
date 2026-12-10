@@ -45,6 +45,8 @@ Entries before 2026-12-08 were written afterwards from that journal.
 - Reply finishing audit: each step that removes text from a finished reply is recorded (step, characters, a
   short excerpt; census `kind: finish`, owner turns). The streamed quote filter balances brackets like the
   finished reply; `(src: "…")` and `[label](src: "…")` markers are removed too.
+- Slack: Markdown italics are posted as Slack italics (they showed bold) and tables as an aligned
+  fixed-width block (they showed raw pipes). A missing-file check the reply reports is no longer a failed turn.
 - Autopilot: a project resting for the day no longer blocks the others, and every project takes its turn.
 - Two small fixes: the document check counts words again (a list of numbers or an empty table is
   hollow), and the project status no longer shows internal bookkeeping events.

@@ -12223,6 +12223,12 @@ def _terminal_failure(execution_failure_count, last_was_failure, tools, final, r
     (§4WX: `_turn_refusal`, booked "refused"). Never raises."""
     if not (execution_failure_count and execution_failure_count > 0 and last_was_failure):
         return False
+    try:                                   # 12-10: a read that found the file missing, and the reply says so
+        from ..distill.outcome_heuristics import absence_answered
+        if absence_answered(tools, final or "", request or ""):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
     return not _turn_refusal(execution_failure_count, last_was_failure, tools, final, request)
 
 
@@ -39798,6 +39804,10 @@ class GhostAgent:
                         _s_exec_terminal = bool(_turn_refusal(execution_failure_count, last_was_failure,
                                                               list(stream_tools_snapshot or []),
                                                               _treated_content, last_user_content))
+                        if not _s_exec_terminal and execution_failure_count and last_was_failure:
+                            from ..distill.outcome_heuristics import absence_answered as _s_abs   # r1 M2
+                            _s_exec_terminal = _s_abs(list(stream_tools_snapshot or []),
+                                                      _treated_content or "", last_user_content or "")
                     try:
                         from ..distill.outcome_heuristics import (
                             unacknowledged_total_failure as _s_unacked_fn)

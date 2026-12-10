@@ -370,6 +370,72 @@ def refusal_ending(tools) -> str:
         return ""
 
 
+_ABSENCE_RE = re.compile(r"^\s*Error: '[^'\n]{1,300}' does not exist in ")
+
+
+_ABSENCE_SAID_RE = re.compile(
+    r"(does\s*n[o']?t\s+exist|isn'?t\s+there|is\s+not\s+there|no\s+such\s+file|not\s+found|"
+    r"could\s*n[o']?t\s+find|can'?t\s+find|cannot\s+find|\bmissing\b|there(?:'s|\s+is)\s+no\b|\bhas\s+no\b|"
+    r"was\s+not\s+created|nowhere)", re.I)
+
+
+def absence_answered(tools, final_response: str, user_request: str = "") -> bool:
+    """12-10 (§4XF): a LOOKUP turn — only file_system reads/lists, nothing changed (no "SUCCESS:" result, no
+    other tool; review r1 M1: a build whose last read missed a file must stay failed) — that ended on
+    ``absence_ending`` and whose reply says the file is absent. Never raises."""
+    try:
+        rows = [t for t in (tools or []) if not (isinstance(t, dict) and t.get("_synthetic"))]
+        if not rows or not absence_ending(rows):
+            return False
+        for t in rows:
+            name = (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) or ""
+            c = t.get("content") if isinstance(t, dict) else getattr(t, "result", None)
+            text = c if isinstance(c, str) else str(c or "")
+            if name != "file_system" or text.lstrip().startswith("SUCCESS:") or getattr(c, "world_changed", False):
+                return False
+        final = str(final_response or "")
+        names = set()
+        for t in rows:
+            c = t.get("content") if isinstance(t, dict) else getattr(t, "result", None)
+            m = _ABSENCE_RE.match(c if isinstance(c, str) else str(c or ""))
+            if m:
+                full = re.match(r"\s*Error: '([^'\n]+)'", m.group(0)).group(1)
+                names.add(full.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower())
+        low = final.lower()
+        for n in names:                    # review r2: the absence wording must be about the missing file
+            for hit in re.finditer(re.escape(n), low):
+                if _ABSENCE_SAID_RE.search(final[max(0, hit.start() - 80):hit.end() + 80]):
+                    return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def absence_ending(tools) -> bool:
+    """12-10 (§4XF functional run): True when the turn ENDED on file reads that found the file absent — after
+    its last successful call, every failed call is file_system's "Error: '<name>' does not exist in …". Checking
+    that a file is missing is an answer, not a failed turn; the caller still keeps a turn whose reply never
+    said so a failure (``unacknowledged_total_failure``). Never raises."""
+    try:
+        seen = False
+        for t in reversed(list(tools or [])):
+            c = t.get("content") if isinstance(t, dict) else getattr(t, "result", None)
+            if c is None or is_designed_stop(c) or is_unresolved_tool_result(c):
+                continue
+            name = (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) or ""
+            text = c if isinstance(c, str) else str(c)
+            if name == "file_system" and _ABSENCE_RE.match(text):
+                seen = True
+                continue
+            if _looks_like_tool_error(text, name) or \
+                    str(getattr(getattr(c, "status", None), "value", "")) in ("failed", "rejected", "partial"):
+                return False
+            break
+        return seen
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def is_unresolved_tool_result(result) -> bool:
     """A tool call with NO OUTCOME YET — neither success nor failure.
 
