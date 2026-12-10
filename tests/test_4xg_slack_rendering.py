@@ -1,16 +1,18 @@
 """§4XG Slack layer review (12-10): Markdown italics and tables render in Slack."""
-import importlib.util, sys
+import os
+import sys
 from pathlib import Path
 
-_P = Path(__file__).resolve().parents[1] / "interface/externals/slack_bot/main.py"
+_BOT = Path(__file__).resolve().parents[1] / "interface/externals/slack_bot"
 
 
 def _fmt():
-    src = _P.read_text()
-    ns = {}
-    exec(compile("import re\n" + src[src.index("_TABLE_SEP_RE"):src.index("def reply_surface_header")], "fmt", "exec"), ns)
-    exec(compile(src[src.index("def _slack_escape"):src.index("_TABLE_SEP_RE")], "esc", "exec"), ns)
-    return ns["format_for_slack"]
+    """The bot's real `format_for_slack` (imported: no Slack connection is made at import)."""
+    os.environ.setdefault("SLACK_BOT_TOKEN", "xoxb-test-only")
+    if str(_BOT) not in sys.path:
+        sys.path.insert(0, str(_BOT))
+    import main as bot
+    return bot.format_for_slack
 
 
 def test_italic_becomes_slack_italic_and_bold_stays_bold():

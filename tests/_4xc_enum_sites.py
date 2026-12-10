@@ -618,6 +618,20 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/youtube_canary.py', 'save_state', 'os.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/search_canary.py', 'clearnet_tally', 'open'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/search_canary.py', 'clearnet_tally', 'os.path.exists (stat)'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/search_canary.py', 'clearnet_tally', 'os.path.getmtime (stat)'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/search_canary.py', 'load_state', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/search_canary.py', 'save_state', '.mkdir'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/search_canary.py', 'save_state', '.write_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/search_canary.py', 'save_state', 'os.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('optim/loader.py', '_snapshot', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('sandbox/docker.py', '_owner_boot_id', '.read_text'):

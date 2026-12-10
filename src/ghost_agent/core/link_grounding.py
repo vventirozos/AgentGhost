@@ -303,6 +303,8 @@ def reply_takes_sources(reply: str, request: str = "") -> bool:
     text = str(reply or "").strip()
     if len(text) < SOURCES_MIN_REPLY_CHARS:
         return False
+    if "[ATTEMPT_ABORTED_UPSTREAM]" in text or text.startswith("CRITICAL:"):   # §4XK: an error reply has no
+        return False                                                          # sources (12-10 news_headlines)
     if (text[0] in "{[" and text[-1] in "}]") or (text.startswith("```") and text.endswith("```")):
         return False
     return not OUTPUT_FORM_RE.search(str(request or ""))

@@ -47,6 +47,9 @@ Entries before 2026-12-08 were written afterwards from that journal.
   finished reply; `(src: "…")` and `[label](src: "…")` markers are removed too.
 - Slack: Markdown italics are posted as Slack italics (they showed bold) and tables as an aligned
   fixed-width block (they showed raw pipes). A missing-file check the reply reports is no longer a failed turn.
+- Dark-web search works on all four engines again (torgle moved address; torch rejected the browser-like
+  client). A daily search canary checks every engine, adopts a moved onion address automatically and tells
+  you once when an engine fails or recovers. Refused test/member writes are booked "refused", not "failed".
 - Autopilot: a project resting for the day no longer blocks the others, and every project takes its turn.
 - Two small fixes: the document check counts words again (a list of numbers or an empty table is
   hollow), and the project status no longer shows internal bookkeeping events.

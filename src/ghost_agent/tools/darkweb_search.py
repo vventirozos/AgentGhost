@@ -189,6 +189,9 @@ _DEFAULT_ONION_ENGINES: List[Dict[str, str]] = [
         # "no matches", 34 timeouts at the 38 s deadline), so it is a FALLBACK:
         # asked only when the other engines come back thin.
         "name": "torch",
+        # 12-10 §4XK: torch answers a plain client and returns an EMPTY reply to the Chrome-impersonating one
+        # (curl 52, every query since October: 0 results); measured both ways, 2/2 each
+        "plain_client": True,
         "url": "http://xmh57jrknzkhv6y3ls3ubitzfqnkrwxhopf5aygthi7d6rplyvk3noyd.onion"
                "/cgi-bin/omega/omega?P={q}&HITSPERPAGE=100",
         "index": "torch",
@@ -200,8 +203,10 @@ _DEFAULT_ONION_ENGINES: List[Dict[str, str]] = [
         # or ahmia is having a bad day. Measured 4/4 reachable, 19-20 results,
         # but slow (9-25s), which is why it is worth having and not worth
         # relying on alone.
+        # 12-10 §4XK: the old address (no6m4wzd…gafad.onion) answers 301 → this one ("Submarine", same form
+        # and `term` parameter); every December query came back as its search page (27 × 0 results)
         "name": "torgle",
-        "url": "http://no6m4wzdexe3auiupv2zwif7rm6qwxcyhslkcnzisxgeiw6pvjsgafad.onion"
+        "url": "http://submariwvjhyg7acbrw3thxjxxsatwpieoioenyd4lde6y2rrnzkcwad.onion"
                "/search.php?term={q}",
         "index": "torgle",
     },
@@ -656,7 +661,14 @@ def _load_engines() -> List[Dict[str, str]]:
     hidden form field (see `_form_token`)."""
     raw = os.getenv("GHOST_ONION_ENGINES")
     if not raw:
-        return [dict(e) for e in _DEFAULT_ONION_ENGINES]
+        try:                                    # §4XK: addresses / client mode the search canary adopted
+            from ..memory.search_canary import engine_overrides
+            _ov = engine_overrides()
+        except Exception:  # noqa: BLE001
+            _ov = {}
+        return [{**dict(e), **{k: v for k, v in (_ov.get(e["name"]) or {}).items()
+                               if k in ("url", "plain_client") and (k != "url" or "{q}" in str(v))}}
+                for e in _DEFAULT_ONION_ENGINES]
     try:
         parsed = json.loads(raw)
         engines = []
@@ -1322,7 +1334,8 @@ def _record_final_url(meta: Optional[Dict[str, Any]], response: Any) -> None:
 async def _fetch_raw_html(url: str, proxy: Optional[str], timeout: float,
                           *, meta: Optional[Dict[str, Any]] = None,
                           first_byte: Optional[float] = None,
-                          body_deadline: Optional[float] = None) -> Tuple[Optional[int], str]:
+                          body_deadline: Optional[float] = None,
+                          impersonate: Optional[str] = "chrome110") -> Tuple[Optional[int], str]:
     """Fetch RAW HTML (tags intact) through the Tor SOCKS proxy.
 
     Unlike `helper_fetch_url_content`, this does NOT strip tags — the search
@@ -1389,7 +1402,7 @@ async def _fetch_raw_html(url: str, proxy: Optional[str], timeout: float,
             creq = None
 
         if creq is not None:
-            async with creq.AsyncSession(impersonate="chrome110",
+            async with creq.AsyncSession(**({"impersonate": impersonate} if impersonate else {}),   # §4XK
                                          proxies=proxies, timeout=timeout) as c:
                 if first_byte:
                     from ..utils.aio import wait_for as _wait_for
@@ -1627,7 +1640,9 @@ async def _query_engine(
                 # §4UN-dark: a per-attempt CLOCK — curl's timeout is a low-speed limit, so a stalled first
                 # attempt could spend the whole engine deadline and the second circuit never ran
                 status, body = await _wait_for(
-                    _fetch_raw_html(url, proxy, _ONION_TIMEOUT, meta=meta), _ONION_TIMEOUT + 2.0)
+                    _fetch_raw_html(url, proxy, _ONION_TIMEOUT, meta=meta,
+                                    **({"impersonate": None} if engine.get("plain_client") else {})),
+                    _ONION_TIMEOUT + 2.0)
                 _final = str(meta.get("final_url") or "")
                 _away = bool(_final) and _redirected_away(url, _final)
                 if status == 200 and body and not _away:

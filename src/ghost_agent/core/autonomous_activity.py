@@ -71,6 +71,7 @@ _PHASE_LABELS = {
     # §4DE: the epoch swap of tuned prompt artifacts (optim/loader).
     "gepa_autonomy": "GEPA autonomy",
     "youtube_canary": "YouTube route canary",
+    "search_canary": "Search engine canary",
 }
 
 # ── LIVENESS REGISTRY ───────────────────────────────────────────────────────

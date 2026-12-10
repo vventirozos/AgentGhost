@@ -16711,6 +16711,12 @@ class GhostAgent:
             _ytc.maybe_run(self)
         except Exception as _yce:  # noqa: BLE001 — never break the tick
             logger.debug("youtube canary tick skipped: %s", _yce)
+        # §4XK: the search-engine canary (daily; dark-web engines self-repair a move / client refusal)
+        try:
+            from ..memory import search_canary as _scy
+            _scy.maybe_run(self)
+        except Exception as _sce:  # noqa: BLE001 — never break the tick
+            logger.debug("search canary tick skipped: %s", _sce)
 
         if not getattr(ctx, 'memory_system', None):
             return

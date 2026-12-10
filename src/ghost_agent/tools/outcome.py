@@ -124,6 +124,7 @@ WHO_MAY_ACT_REASONS = frozenset({
     "forget_not_confirmed", "reset_not_confirmed",   # memory forget / reset_all walls
     "owner_only",                                    # introspect set_mood / manner
     "owner_write_not_owner_turn",                    # owner facts from a probe / background turn
+    "not_owner_write",                               # §4XK: scratchpad / workspace_track / skills, probe or member
     "owner_data_blocked", "quarantine_owner_only",   # a channel member on the owner's data / quarantine
     "question_not_instruction",                      # §4UY P5: a deploy to the live site in a request that only asked
     "plan_only_wall",                                # §4WF: autoadvance re-sent after a stated plan-only (the user's new message lifts it)

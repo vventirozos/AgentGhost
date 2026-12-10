@@ -332,6 +332,7 @@ ANSWERED_REFUSAL_REASONS = frozenset({
     "owner_write_not_owner_turn", "owner_data_blocked", "quarantine_owner_only", "question_not_instruction",
     "plan_only_wall",
     "self_knowledge_miss",
+    "not_owner_write",            # 12-10 §4XK: scratchpad / workspace_track / skills refuse a probe or member write
 })
 
 
@@ -808,6 +809,11 @@ _FAILURE_ACK_RE = re.compile(
     | already\s+(?:removed|deleted|gone) | never\s+created
     | hard\s+limit | gave\s+up | did\s+not\s+complete | \bcrash(?:ed|es)?\b
     | \bbroke(?:n)?\b | \brefused\b | \brejected\b
+    # 12-10 §4XK: plain "it was not done" wording (an honest wall reply read as unacknowledged)
+    | \brefusals?\b | \bbounced\b
+    | ^\s*Not\s+done:                # the code's own dead-end reply (core/agent._dead_end_reply)
+    # review r1: anchored to the thing itself — "I haven't changed anything else" in a success reply is not one
+    | \b(?:it|that|this)\s+(?:wasn't|was\s+not|hasn't\s+been|has\s+not\s+been|was\s+never)\s+(?:saved|written|stored|recorded|sent|delivered|created)\b
     | (?:is|was|were|are|returned|came\s+back|came\s+up)\s+empty
     | empty\s+(?:result|response|output|set|list|string|file|director)
     | exit\s+code | non-?zero
