@@ -1610,6 +1610,7 @@ async def _query_engine(
     query: str,
     tor_proxy: str,
     exclude_hosts: Optional[set] = None,
+    bypass_breaker: bool = False,
 ) -> List[Dict[str, str]]:
     """Query one onion engine with per-attempt circuit rotation, under an
     overall wall-clock deadline (`_ONION_ENGINE_DEADLINE`) so one slow or dead
@@ -1758,7 +1759,7 @@ async def _query_engine(
     # shrinks the deadline still gets a proportionally small total.
     # Breaker check BEFORE any work — the whole point is to not pay the
     # deadline for an engine measured to be failing.
-    if _breaker_should_skip(name):
+    if not bypass_breaker and _breaker_should_skip(name):   # §4XK: the canary tests an engine whatever its breaker
         logger.debug("onion engine %s skipped (breaker open)", name)
         return _BreakerSkipped(name)
     deadline = _ONION_ENGINE_DEADLINE

@@ -115,3 +115,40 @@ def test_an_upstream_error_reply_gets_no_sources_footer():
     assert not reply_takes_sources(err, "get today's top 3 headlines")
     assert reply_takes_sources("Here are today's top three headlines, with what each story says. " * 3,
                                "get today's top 3 headlines")
+
+
+def test_live_the_canary_bypasses_open_breakers_and_retries_a_miss(monkeypatch, tmp_path):
+    """Live 12-10 22:40: open circuit breakers made three engines report 0 results in 0.05 s."""
+    from ghost_agent.tools import darkweb_search as d
+    monkeypatch.setenv("GHOST_HOME", str(tmp_path))
+    monkeypatch.delenv("GHOST_ONION_ENGINES", raising=False)
+    monkeypatch.setattr(d, "_DEFAULT_ONION_ENGINES", [{"name": "e", "url": f"http://{OLD}/s?q={{q}}", "index": "e"}])
+    calls = []
+
+    async def qe(e, q, proxy, bypass_breaker=False):
+        calls.append(bypass_breaker)
+        return [1] if len(calls) == 2 else []          # first try misses, the retry answers
+    out = asyncio.run(sc._probe_darkweb("socks5h://x", query_engine=qe, redirect_target=lambda *a: asyncio.sleep(0, "")))
+    assert out["e"]["results"] == 1 and calls == [True, True]
+    monkeypatch.setattr(d, "_breaker_should_skip", lambda name: True)
+    seen = []
+
+    async def fake_attempts(*a, **k):
+        seen.append(1)
+        return []
+    r = asyncio.run(d._query_engine({"name": "e", "url": "http://x/?q={q}", "index": "e"}, "q", "socks5h://x"))
+    assert isinstance(r, d._BreakerSkipped)            # ordinary searches still honour the breaker
+
+
+def test_live_the_canary_routes_dns_through_tor(monkeypatch, tmp_path):
+    """Live 12-10 23:04: the agent's proxy is socks5:// (local DNS) — onions never resolved, all engines 0."""
+    monkeypatch.setenv("GHOST_HOME", str(tmp_path))
+    seen = []
+
+    async def fake(proxy, *a, **k):
+        seen.append(proxy)
+        return {}
+    monkeypatch.setattr(sc, "_probe_darkweb", fake)
+    monkeypatch.setattr(sc, "clearnet_tally", lambda *a, **k: {})
+    asyncio.run(sc.run_once_async("socks5://127.0.0.1:9050"))
+    assert seen and seen[0].startswith("socks5h://")

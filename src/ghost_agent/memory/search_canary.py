@@ -145,10 +145,19 @@ async def _probe_darkweb(proxy: str, query_engine=None, redirect_target=None) ->
     redirect_target = redirect_target or _redirect_target
 
     async def _count(e: Dict) -> int:
-        try:
-            return len(await query_engine(e, QUERY, proxy) or [])
-        except Exception:  # noqa: BLE001
-            return 0
+        """Results for ``e``; the circuit breaker is bypassed (live 12-10 22:40: open breakers made three engines
+        "0 results" in 0.05 s) and a miss is retried once on a fresh circuit (one slow exit is not a verdict)."""
+        for _ in range(2):
+            try:
+                try:
+                    n = len(await query_engine(e, QUERY, proxy, bypass_breaker=True) or [])
+                except TypeError:                     # a test double without the keyword
+                    n = len(await query_engine(e, QUERY, proxy) or [])
+            except Exception:  # noqa: BLE001
+                n = 0
+            if n:
+                return n
+        return 0
 
     builtin = {b["name"]: dict(b) for b in dws._DEFAULT_ONION_ENGINES}
 
@@ -306,6 +315,8 @@ async def run_once_async(tor_proxy: str, record=None) -> List[str]:
     """One full check ON THE CALLER'S LOOP (review r1: a private loop in a thread re-bound the shared onion
     fetch limiter `_onion_gate`); file and log work goes to worker threads."""
     st = await asyncio.to_thread(load_state)
+    from ..tools.darkweb_search import _normalize_tor_proxy
+    tor_proxy = _normalize_tor_proxy(tor_proxy)   # §4XK live 23:04: the agent's socks5:// resolved onions locally → all 0
     dark = await _probe_darkweb(tor_proxy)
     clear = clearnet_verdicts(await asyncio.to_thread(clearnet_tally))
     msgs = apply_run(st, dark, clear, now=time.time(), record=record)
