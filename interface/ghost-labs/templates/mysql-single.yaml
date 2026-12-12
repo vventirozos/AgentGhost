@@ -1,5 +1,5 @@
 name: mysql-single
-description: One MySQL 8.0 server (root / lab), Tor egress
+description: One MySQL 8.0 server (root / lab), Tor egress. Disposable use only (it cannot be kept)
 egress: tor
 members:
   - {name: db1, image: "ghost-lab/mysql:8", mem_mb: 768, cpus: 1.0, ready: "mysqladmin ping -h127.0.0.1 -uroot -plab --silent"}

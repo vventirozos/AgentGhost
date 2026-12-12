@@ -184,10 +184,11 @@ def test_mysql_and_web_and_http_probe(labs):  # noqa: F811
 
 
 def test_budget_exceeded_numbers(labs):  # noqa: F811
+    # an OWNER create: a custom composition is an owner action (autopilot creates from a template as it is)
     h = labs.ok("GET", "/v1/health")
     free = h["ram_budget_mb"] - h["kept_mb"] - h["disposable_mb_used"]
     st, out = labs.call("POST", "/v1/labs", {"members": [{"name": "a", "image": "ghost-lab/base:1", "mem_mb": free + 1}],
-                                             "egress": "none", "owner": "conversation:itest"}, origin="autopilot")
+                                             "egress": "none", "owner": "conversation:itest"})
     assert st == 409 and out["error"] == "budget_exceeded" and out["pool"] == "disposable"
     assert out["needed_mb"] == free + 1 and out["available_mb"] == free
 
@@ -202,6 +203,20 @@ def test_reaper_gc(labs):  # noqa: F811
     assert st == 404 and "idle_ttl" in err["message"]
 
 
+def _fill_with_autopilot(labs, made):
+    """Autopilot labs from a template as it is (the only create autopilot has), until one more does not fit.
+    Fills the caller's list as it goes, so a failure in here leaves nothing behind (the caller's finally)."""
+    for _ in range(4):
+        st, out = labs.call("POST", "/v1/labs", {"template": "blank-dev", "owner": "conversation:auto"},
+                            origin="autopilot")
+        if st >= 300:
+            assert out["error"] in ("budget_exceeded", "lab_limit"), (st, out)
+            break
+        made.append(out["lab_id"])
+    assert len(made) >= 2, made
+    return made
+
+
 def test_owner_active_and_preemption(labs):  # noqa: F811
     mine = labs.create(members=[{"name": "a", "image": "ghost-lab/base:1", "mem_mb": 128}], egress="none")
     try:
@@ -209,18 +224,48 @@ def test_owner_active_and_preemption(labs):  # noqa: F811
         assert st == 409 and out["error"] == "owner_active"
     finally:
         labs.destroy(mine["lab_id"])
-    h = labs.ok("GET", "/v1/health")
-    free = h["ram_budget_mb"] - h["kept_mb"] - h["disposable_mb_used"]
-    auto = labs.ok("POST", "/v1/labs", {"members": [{"name": "a", "image": "ghost-lab/base:1", "mem_mb": free - 200}],
-                                        "egress": "none", "owner": "conversation:auto"}, origin="autopilot")
+    made, own = [], None
     try:
-        own = labs.create(members=[{"name": "a", "image": "ghost-lab/base:1", "mem_mb": 400}], egress="none")
-        assert own["evicted"] == [{"lab_id": auto["lab_id"], "owner": "conversation:auto"}]
-        st, err = labs.call("GET", f"/v1/labs/{auto['lab_id']}")
+        _fill_with_autopilot(labs, made)
+        own = labs.create(template="blank-dev")
+        assert own["evicted"] == [{"lab_id": made[0], "owner": "conversation:auto"}]      # the oldest
+        st, err = labs.call("GET", f"/v1/labs/{made[0]}")
         assert "evicted" in err["message"]
-        labs.destroy(own["lab_id"])
     finally:
-        labs.destroy(auto["lab_id"])
+        for lid in made + ([own["lab_id"]] if own else []):
+            labs.destroy(lid)
+
+
+def test_a_lab_the_owner_used_is_not_evicted_nor_destroyed_by_autopilot(labs):  # noqa: F811
+    """§4XL L3: an autopilot lab the owner used is the owner's from then on."""
+    made, own = [], None
+    try:
+        _fill_with_autopilot(labs, made)
+        labs.ok("GET", f"/v1/labs/{made[0]}", origin="autopilot")             # autopilot's own reads do not count
+        for lid in made[:-1]:
+            labs.sh(lid, "dev", "true")                                        # the owner used all but the newest
+        own = labs.create(template="blank-dev")
+        assert own["evicted"] == [{"lab_id": made[-1], "owner": "conversation:auto"}]    # not the oldest: the unused
+        labs.destroy(own["lab_id"])
+        own = None
+        used = made[:-1]                                                       # what must survive everything below
+        st, out = labs.call("DELETE", f"/v1/labs/{made[0]}", origin="autopilot")
+        assert st == 409 and out["error"] == "owner_active"
+        # every remaining autopilot lab is owner-used: one more owner create finds nothing to evict
+        st, out = labs.call("POST", "/v1/labs", {"template": "blank-dev", "owner": "conversation:auto"},
+                            origin="autopilot")
+        if st < 300:
+            made.append(out["lab_id"])
+            labs.sh(out["lab_id"], "dev", "true")
+        st, out = labs.call("POST", "/v1/labs", {"template": "blank-dev", "owner": "conversation:itest"})
+        if st < 300:
+            made.append(out["lab_id"])                                         # a wrong answer leaves nothing behind
+        assert st == 409 and out["error"] in ("budget_exceeded", "lab_limit") and "evicted" not in out, (st, out)
+        for lid in used:
+            assert labs.ok("GET", f"/v1/labs/{lid}")["lab_id"] == lid
+    finally:
+        for lid in made + ([own["lab_id"]] if own else []):
+            labs.destroy(lid)
 
 
 def test_firewall_missing_refuses_creates(labs):  # noqa: F811

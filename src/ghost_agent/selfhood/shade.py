@@ -140,24 +140,38 @@ class ShadeStore:
             self._load_locked()
             self._cur = {"shade": shade, "at": self._iso(now), "cause": str(cause or "")[:160]}
             self._save_locked()
-            if self.enabled:
-                try:
-                    from ..utils.json_store import open_append
-                    from .schema import read_jsonl_rows
-                    path = self.root / SHADES_LOG
-                    with open_append(path) as f:
-                        f.write(json.dumps(self._cur, ensure_ascii=False) + "\n")
-                    # the file is read back only when it is big enough to need cutting (~110 bytes a row)
-                    rows = (read_jsonl_rows(path, what="shades")
-                            if path.stat().st_size > SHADES_LOG_MAX_ROWS * 110 else [])
-                    if len(rows) > SHADES_LOG_MAX_ROWS:
-                        tmp = path.with_name(path.name + ".tmp")
-                        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n"
-                                               for r in rows[-SHADES_LOG_KEEP_ROWS:]), encoding="utf-8")
-                        tmp.replace(path)
-                except Exception as e:  # noqa: BLE001
-                    logger.debug("shade: log row not written (%s)", type(e).__name__)
+            self._log_locked(self._cur)
         return True
+
+    def journal(self, shade: str, cause: str = "", *, now=None) -> bool:
+        """§4XN: a row of the shade journal for a shade a reply already CARRIED (the pride of a task the turn
+        closed, heard mid-turn) — the journal only: the current shade is not replaced (one waiting unheard stays
+        the next reply's, and the face does not show "proud" after a turn that ended in trouble)."""
+        if shade not in SHADES:
+            return False
+        with self._lock:
+            self._log_locked({"shade": shade, "at": self._iso(now), "cause": str(cause or "")[:160], "heard": True})
+        return True
+
+    def _log_locked(self, row) -> None:
+        """One row of ``shades.jsonl`` (cut to its newest rows when long). Never raises."""
+        if self.enabled:
+            try:
+                from ..utils.json_store import open_append
+                from .schema import read_jsonl_rows
+                path = self.root / SHADES_LOG
+                with open_append(path) as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                # the file is read back only when it is big enough to need cutting (~110 bytes a row)
+                rows = (read_jsonl_rows(path, what="shades")
+                        if path.stat().st_size > SHADES_LOG_MAX_ROWS * 110 else [])
+                if len(rows) > SHADES_LOG_MAX_ROWS:
+                    tmp = path.with_name(path.name + ".tmp")
+                    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n"
+                                           for r in rows[-SHADES_LOG_KEEP_ROWS:]), encoding="utf-8")
+                    tmp.replace(path)
+            except Exception as e:  # noqa: BLE001
+                logger.debug("shade: log row not written (%s)", type(e).__name__)
 
     def current(self, *, now=None) -> Optional[Dict[str, str]]:
         """{"shade", "at", "cause"} while it is at most ``TTL_S`` old, else None."""
@@ -173,6 +187,26 @@ class ShadeStore:
         if at is None or not (-60.0 <= (now - at).total_seconds() <= TTL_S):
             return None
         return cur
+
+    def give_back(self, shade: str, *, at: str = "", now=None) -> bool:
+        """§4XN: un-take — the request that took ``shade`` was cut before it answered, so no reply heard it.
+        Only the CURRENT shade, only while it is still fresh (``TTL_S``) and marked heard; with ``at`` (the
+        stamp ``taken_at`` gave) only that very shade — a later one of the same name is another reply's. True
+        when it is heard-able again."""
+        cur = self.current(now=now)
+        if not cur or cur["shade"] != shade or (at and cur["at"] != at):
+            return False
+        with self._lock:
+            if self._heard_at != cur["at"]:
+                return False
+            self._heard_at = None
+            self._save_locked()
+        return True
+
+    def taken_at(self) -> str:
+        """The stamp of the shade last taken ("" = none): its identity, for ``give_back``."""
+        with self._lock:
+            return str(self._heard_at or "")
 
     def take(self, *, now=None) -> str:
         """The shade for ONE reply: the current shade the first time it is asked for, "" after that."""

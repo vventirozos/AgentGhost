@@ -23,6 +23,10 @@ def _origin(value: Optional[str]) -> str:
 
 
 MIN_KEY_LEN = 16
+#: §4XL: the second-version route of kept apps (rehearse, switch, rollback) is gone; its paths answer 410 `removed`
+REMOVED_HINT = ("deploy to the kept lab updates it in place and puts the previous version back if the new one does "
+                "not come up; keeping the same lab again (PUT app/config) changes cmd, health, port, workdir, build and "
+                "subdir")
 
 
 def create_app(svc: Service, api_key: str) -> FastAPI:
@@ -219,28 +223,13 @@ def create_app(svc: Service, api_key: str) -> FastAPI:
         return kept_call(lab_id, "deploy", x_origin, lambda o: svc.kept.deploy(lab_id, body))
 
     @app.post("/v1/labs/{lab_id}/rehearse")
-    def rehearse(lab_id: str, x_origin: Optional[str] = O):
-        return kept_call(lab_id, "rehearse", x_origin, lambda o: svc.kept.rehearse(lab_id))
-
     @app.post("/v1/labs/{lab_id}/switch")
-    def switch(lab_id: str, body: Dict[str, Any] = Body(...), x_origin: Optional[str] = O):
-        def _sw(o):
-            fl = str(body.get("from_lab") or "")
-            # agent §4SX D3 code r1 #1: the version switched OUT is touched too
-            if o != "owner" and fl and not mgr.may_touch_kept(mgr.get(fl), o):
-                raise LabError("owner_only", "switch away from a lab this caller may not touch", field="from_lab")
-            return svc.kept.switch(lab_id, fl)
-        return kept_call(lab_id, "switch", x_origin, _sw)
-
     @app.post("/v1/labs/{lab_id}/rollback")
-    def rollback(lab_id: str, body: Dict[str, Any] = Body(default={}), x_origin: Optional[str] = O):
-        def _rb(o):
-            prev = str((svc.kept._app(lab_id) or {}).get("switched_from") or "")
-            # agent §4SX D3 code r1 #1: the version rolled back TO is touched too
-            if o != "owner" and prev and mgr.store.lab(prev) and not mgr.may_touch_kept(mgr.get(prev), o):
-                raise LabError("owner_only", "roll back to a lab this caller may not touch", field="lab_id")
-            return svc.kept.rollback(lab_id, bool(body.get("restore_snapshot")))
-        return kept_call(lab_id, "rollback", x_origin, _rb)
+    def removed_route(lab_id: str, request: Request):
+        """§4XL: rehearse, switch and rollback were removed. An old client gets a refusal that names what replaced
+        them, not a bare 404."""
+        gone = request.url.path.rstrip("/").rsplit("/", 1)[-1]
+        raise LabError("removed", f"{gone} was removed from the labs service", hint=REMOVED_HINT, action=gone)
 
     @app.get("/v1/labs/{lab_id}/backups")
     def backups(lab_id: str):

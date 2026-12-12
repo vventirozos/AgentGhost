@@ -71,7 +71,8 @@ MUT = [
     ('X4 connect-is-no-answer', L, '        raise LabsUnreachable(f"{type(e).__name__}: {e}"[:200]) from e\n    except (httpx.TimeoutException', '        raise LabsNoAnswer(f"{type(e).__name__}: {e}"[:200]) from e\n    except (httpx.TimeoutException'),
     ('X5 extras-dropped', L, '        if body.get(k) not in (None, "", [], {}):', '        if False:'),
     ('X6 fastapi-detail-dropped', L, '    if not msg and body.get("detail") is not None:          # FastAPI\'s own 404/422', '    if False:'),
-    ('X7 4xx-is-failed', L, '    rejected = status in (400, 401, 403, 404) or code in ("owner_only", "bad_request")', '    rejected = False'),
+    ('X7 4xx-is-failed', L, '    rejected = status in (400, 401, 403, 404, 410) or code in ("owner_only", "bad_request", "app_exists",', '    rejected = False and status in (400, 401, 403, 404, 410) or code in ("zz", "zz", "zz",'),
+    ('XL new-refusals-failed', L, '    rejected = status in (400, 401, 403, 404, 410) or code in ("owner_only", "bad_request", "app_exists",\n                                                               "not_keepable", "removed")', '    rejected = status in (400, 401, 403, 404) or code in ("owner_only", "bad_request")'),
     # destroy / list / inventory
     ('D1 destroy-not-recorded', L, '            inv.record_destroy(lab_id, by=owner or origin)', '            pass'),
     ('D2 other-owner-unnamed', L, '        note = f" It belonged to {theirs}." if theirs and theirs != owner else ""', '        note = ""'),

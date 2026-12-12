@@ -38,6 +38,21 @@ def _stated_shifts(days):
             if d.get("pulls")}
 
 
+_REAL_WINDOW_STANDINGS = C._window_standings
+
+
+def _stated_standings(ordered, dial, since, usual_from=""):
+    """§4XN: warmth and humour no longer read ``day_shifts`` — the rule sets the days since the dial's last change
+    against the three weeks before them (``_window_standings``). The same seam, one level in: a day that states
+    its pulls stands at ±1.0 for that dial, over the same evidence (after ``since``, the last ``EVIDENCE_DAYS``
+    records); records that state nothing go to the real rule."""
+    if not any(isinstance(d, dict) and "pulls" in d for d in ordered or []):
+        return _REAL_WINDOW_STANDINGS(ordered, dial, since)
+    recent = [d for d in ordered[-C.EVIDENCE_DAYS:] if not (since and str(d.get("date") or "") <= since)]
+    got = {str(d["date"]): float(d["pulls"][dial]) for d in recent if dial in (d.get("pulls") or {})}
+    return got, [""] * len(got)
+
+
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     # the same seam as test_4ug_character: each day states its pulls, read as one spread each
@@ -45,6 +60,9 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(C, "day_pulls", _stated_pulls)
     monkeypatch.setattr(C, "day_shifts", _stated_shifts)
     monkeypatch.setattr(C, "SHIFT_OUT", C.SHIFT_IN)
+    # §4XN: … and the one bar of warmth and humour at the same lead, so three stated days still make a step
+    monkeypatch.setattr(C, "_window_standings", _stated_standings)
+    monkeypatch.setattr(C, "SHIFT_STEP", C.SHIFT_IN)
     C._MEMO.clear()
     yield
 
@@ -88,8 +106,8 @@ def test_a_path_made_by_the_old_rule_is_worked_out_again_under_the_current_one(t
                      through="2026-11-03", changed={"humour": "2026-11-03"})
     assert C.load(home)["rule"] == 0 and C.needs_replay(C.load(home), C.log_rows(home))
     said = C.replay(home, days, now=datetime.datetime(2026, 11, 22, 10, tzinfo=UTC))
-    assert C.RULE_VERSION == 3                                # §4VU: bump this pin with the rule, on purpose
-    assert said.startswith("the rule that moves the dials changed (now rule 3)")
+    assert C.RULE_VERSION == 5                                # §4XN: bump this pin with the rule, on purpose
+    assert said.startswith("the rule that moves the dials changed (now rule 5)")
     assert "1 automatic move of the old rule replaced by 2" in said
     state = C.load(home)
     # the current rule over the same three days: humour back toward 0, directness away from it
@@ -103,10 +121,10 @@ def test_a_path_made_by_the_old_rule_is_worked_out_again_under_the_current_one(t
     # each move in the current rule's own words: humour's by the size of the days, directness's by which kind of
     # judgment there was more of (§4VU)
     assert [r["dial"] for r in moves] == ["humour", "directness"]
-    assert moves[0]["why"].startswith("3 days read worse than its usual")
+    assert moves[0]["why"].startswith("3 days read worse than the usual days before them")
     assert moves[1]["why"].startswith("3 days read: more of its answers corrected or thumbed down than its usual")
     assert "OLD RULE WORDS" not in (home / C.SELFHOOD_REL / C.LOG_FILENAME).read_text()
-    kept = list((home / C.SELFHOOD_REL).glob("character.log.before-rule3.*.jsonl"))
+    kept = list((home / C.SELFHOOD_REL).glob("character.log.before-rule5.*.jsonl"))
     assert len(kept) == 1 and "OLD RULE WORDS" in kept[0].read_text()
     # the move is stamped at the close of the day it read, as the daily rule would have written it
     assert C._mood_day(datetime.datetime.fromisoformat(moves[0]["at"].replace("Z", "+00:00"))) == "2026-11-04"
@@ -122,7 +140,7 @@ def test_mirror_shows_the_replayed_path_and_never_the_old_reasons(tmp_path):
     b = LOOP.banner(home)
     assert "OLD RULE WORDS" not in b and "humour +1 → +2" not in b
     assert "(2 moves by itself so far)" in b
-    assert "humour +1 → 0, directness 0 → -1, by itself" in b and "3 days read worse than its usual" in b
+    assert "humour +1 → 0, directness 0 → -1, by itself" in b and "3 days read worse than the usual days before them" in b
     assert ("the rule that moves the dials changed, so the path was worked out again under the current one "
             "(humour +2 → 0, directness 0 → -1)") in b
     assert C.story(home).count("moved by itself") == 2 and "worked out again" in C.story(home)
@@ -188,6 +206,9 @@ def test_a_replay_cut_short_is_done_whole_at_the_next_try(tmp_path, monkeypatch)
     monkeypatch.setattr(C, "day_pulls", _stated_pulls)
     monkeypatch.setattr(C, "day_shifts", _stated_shifts)
     monkeypatch.setattr(C, "SHIFT_OUT", C.SHIFT_IN)
+    # §4XN: … and the one bar of warmth and humour at the same lead, so three stated days still make a step
+    monkeypatch.setattr(C, "_window_standings", _stated_standings)
+    monkeypatch.setattr(C, "SHIFT_STEP", C.SHIFT_IN)
     assert (home / C.SELFHOOD_REL / C.LOG_FILENAME).read_text() == before
     assert C.needs_replay(C.load(home), C.log_rows(home))
     C.replay(home, days)

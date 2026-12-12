@@ -1,3 +1,5 @@
+> Design record, not a description of the running system: the second-version route for kept apps (rehearse / switch / rollback / twin) was removed on 2026-12-11 (§4XL). What the system does now: docs/features/labs.html.
+
 # Unified design: workspace, labs, running things, projects (§4SX-b)
 
 Status: **APPROVED 2026-11-03; reviewed r1 (author) + r2 (independent), all findings folded in (§12, §13)**. Names: the run lifetimes are `job | server | app` everywhere (older text saying task/preview is superseded).

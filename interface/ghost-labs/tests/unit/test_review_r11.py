@@ -118,38 +118,37 @@ def test_a_probe_keeps_into_its_own_namespace_and_retires_exactly_it(kept, env, 
     kept.keep("lab_p1", {"app": {"name": "site", "member": "m1", "port": 80}, "secret_values": {"K": "probe-value-1"}},
               "probe")
     vol = _owner_left_volume(m, "pp", "site")                # what its /data would be (made by the probe's keep)
-    add_lab(m, "lab_p2", owner="project:pp", origin="probe")
-    _spec(m, "lab_p2")
     other = _owner_left_volume(m, "pp", "other")             # another app of the lineage: not the probe's
     m.store.set_secret("pp", "other", "X", "owner-other-1")
-    # a second probe version of its own app is allowed (the namespace is the probe's)
-    kept.keep("lab_p2", {"app": {"name": "site", "member": "m1", "port": 80}}, "probe")
     m.store.x("INSERT INTO ports VALUES (?,?,?,?,?,?)", (20052, "lab_p1", "m1", 80, "pp/site", 0))
-    for lid in ("lab_p1", "lab_p2"):
-        m.store.update_lab(lid, retire_at=time.time() - 1)
-    kept.retire_probe_lab("lab_p2")
+    m.store.update_lab("lab_p1", retire_at=time.time() - 1)
     out = kept.retire_probe_lab("lab_p1")
     assert vol in out["data_volumes_removed"] and vol not in m.docker._volumes
     assert m.store.secrets("pp", "site") == {} and m.store.q("SELECT 1 FROM ports WHERE lease_key='pp/site'") == []
     assert other in m.docker._volumes and m.store.secrets("pp", "other") == {"X": "owner-other-1"}
 
 
-def test_probe_retirement_keeps_a_namespace_the_owner_took_over(kept, env, monkeypatch):  # noqa: F811
-    """A probe made pp/site; then the OWNER kept a version of it: from then on no probe retirement deletes it."""
+def test_a_namespace_the_owner_took_over_is_no_longer_a_probes(kept, env, monkeypatch):  # noqa: F811
+    """A probe made pp/site; its lab went without its data; then the OWNER kept the app: the probe's claim on the
+    namespace ends there, so no later probe keeps into it (and no probe retirement can delete it)."""
     m = env
     _stub_keep_steps(kept, monkeypatch)
     add_lab(m, "lab_p1", owner="project:pp", origin="probe")
     _spec(m, "lab_p1")
     kept.keep("lab_p1", {"app": {"name": "site", "member": "m1", "port": 80}}, "probe")
     vol = _owner_left_volume(m, "pp", "site")
+    assert kept._claimed("app", "pp/site") and kept._claimed("svc", "site")
+    m.destroy("lab_p1", include_kept=True)                   # the lab goes, its data and claims stay (§11.3)
     add_lab(m, "lab_o1", owner="project:pp", origin="owner")
     _spec(m, "lab_o1")
     kept.keep("lab_o1", {"app": {"name": "site", "member": "m1", "port": 80}}, "owner")
+    assert not kept._claimed("app", "pp/site") and not kept._claimed("svc", "site")
     m.destroy("lab_o1", include_kept=True)                   # the owner's version goes, its data stays (§11.3)
-    m.store.update_lab("lab_p1", retire_at=time.time() - 1)
-    out = kept.retire_probe_lab("lab_p1")
-    assert out["data_volumes_removed"] == [] and vol in m.docker._volumes
-    assert out.get("kept_back")
+    add_lab(m, "lab_p2", owner="project:pp", origin="probe")
+    _spec(m, "lab_p2")
+    with pytest.raises(LabError) as e:
+        kept.keep("lab_p2", {"app": {"name": "site", "member": "m1", "port": 80}}, "probe")
+    assert e.value.code == "owner_only" and vol in m.docker._volumes
 
 
 def test_probe_retirement_never_deletes_an_unclaimed_namespace(kept, env):  # noqa: F811

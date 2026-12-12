@@ -2014,3 +2014,13 @@ def test_r6_the_kill_script_removes_both_files_once_the_group_is_gone(env, tmp_p
         assert not (tmp_path / "abc123.stdin").exists() and not (tmp_path / "abc123.pid").exists()
     finally:
         p.kill()
+
+
+def test_a_hard_links_copy_is_redacted_like_the_file_it_names(env):  # noqa: F811
+    """Battery UD3 (its mutant survived every run until 12-11: nothing pinned this). A second name of a file that
+    holds a secret is sent as a copy of the REDACTED bytes, never of the bytes in the member's archive."""
+    env.store.set_secret("p", "app", "TOK", "s3cr3t-token-abcdef")
+    r, got, _ = _get_tree_of(env, [("app", None), ("app/conf.txt", b"key=s3cr3t-token-abcdef"),
+                                   ("app/alias.txt", ("hard", "app/conf.txt"))])
+    assert got == [("conf.txt", b"key=<secret:TOK>"), ("alias.txt", b"key=<secret:TOK>")]
+    assert r["bytes"] == 2 * len(b"key=<secret:TOK>")

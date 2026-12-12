@@ -512,8 +512,15 @@ def test_says_correcting():
     # only nominates to the correction judge: correcting as the TOP label at its floor (0.90)
     assert I.says_correcting({"intent": _only("correcting")})
     assert I.says_correcting({"intent": {"correcting": 0.90, "instruction": 0.5}})
-    assert not I.says_correcting({"intent": {"correcting": 0.89}})
-    assert not I.says_correcting({"intent": {"correcting": 0.95, "instruction": 0.97}})   # high, but not the top
+    # §4XN: … or its score at CORRECTING_NOMINATE_MIN under another top label (a correction is nearly always an
+    # instruction too: in 265 live readings it was never the top label, its best scores 0.89 / 0.87 / 0.83)
+    assert I.says_correcting({"intent": {"correcting": 0.89}})
+    assert I.says_correcting({"intent": {"correcting": 0.95, "instruction": 0.97}})
+    assert I.CORRECTING_NOMINATE_MIN == 0.50
+    assert I.says_correcting({"intent": {"correcting": I.CORRECTING_NOMINATE_MIN, "instruction": 0.99}})
+    assert not I.says_correcting({"intent": {"correcting": I.CORRECTING_NOMINATE_MIN - 0.01, "instruction": 0.99}})
+    assert not I.says_correcting({"intent": {"instruction": 0.99}}) and not I.says_correcting({})
+    assert not I.says_correcting({"intent": {"correcting": "high", "instruction": 0.99}})
 
 
 # ── the class: every label has a decided outcome ────────────────────────────

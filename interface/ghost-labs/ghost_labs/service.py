@@ -21,7 +21,7 @@ log = logging.getLogger("ghost_labs")
 #:   drop_data_guard — DELETE ?drop_data=1 keeps the data volumes while another kept version of the app exists
 #:   exec_free_lock  — destroy and member ops do not wait behind a running foreground exec
 #:   job_env         — a detached exec passes body.env to the job (it always did; named for clients that probe)
-FEATURES = ("drop_data_guard", "exec_free_lock", "job_env", "exec_cancel", "member_ready", "tree")
+FEATURES = ("drop_data_guard", "exec_free_lock", "job_env", "exec_cancel", "member_ready", "tree", "no_switch")
 
 
 class ActionLog:

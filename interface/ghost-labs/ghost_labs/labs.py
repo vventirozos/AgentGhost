@@ -11,8 +11,8 @@ caller gets while a command runs on the lab:
                                                          containers go, its exec answers unknown_lab
     member stop/start/restart/kill/pause/unpause/isolate/rejoin ............ goes ahead
     a second foreground exec, screenshot .................................. waits 30 s, then busy
-    kept actions (keep, deploy, rehearse, switch, rollback, backup,
-      restore, app ops, destroy with drop_data), the kept supervisor tick .. wait, then busy / skip the tick
+    kept actions (keep, deploy, backup, restore, app ops,
+      destroy with drop_data), the kept supervisor tick ................... wait, then busy / skip the tick
     eviction by an owner's create ......................................... the lab is not a victim
     the reaper retiring a kept version .................................... skipped this tick
     the reaper's idle TTL .................................................. not idle: skipped this tick
@@ -518,7 +518,7 @@ class Manager:
         pre-empts the oldest autopilot disposable labs first (returns them).
 
         Lock order (review r12 F4): create_lock, THEN a lab's lock — and here a victim's lock is only ever
-        TRIED (non-blocking). /keep, switch etc. hold a lab lock and then wait on create_lock; a blocking wait
+        TRIED (non-blocking). /keep holds a lab lock and then wait on create_lock; a blocking wait
         on that same lab's lock here would be the other half of an ABBA deadlock (it ended as a misleading
         "busy" after 30 s, with earlier victims already evicted). A victim whose lock is held is skipped.
         Every victim's lock is taken BEFORE anyone is evicted, so the plan is decided once: when the lockable
@@ -543,7 +543,10 @@ class Manager:
             return frees[l["lab_id"]]
         if origin == "owner":
             b, used, live = self.budgets(), self._used(), self._disposable_labs()
-            for l in sorted((l for l in live if l["origin"] == "autopilot"), key=lambda l: l["created_at"]):
+            # §4XL L3: a lab the owner has used is the owner's from then on — never a victim (touch() sets
+            # last_owner_use_at for origin owner only; an autopilot create stores 0)
+            for l in sorted((l for l in live if l["origin"] == "autopilot" and not float(l["last_owner_use_at"] or 0)),
+                            key=lambda l: l["created_at"]):
                 if self.lock(l["lab_id"]).acquire(blocking=False):   # (False while a command runs on it too)
                     held.append(l["lab_id"])
                     auto.append(l)
@@ -1106,10 +1109,10 @@ class Manager:
                 raise LabError("bad_request", f"lab {lab_id} is kept (production)",
                                hint="kept labs are removed only with include_kept=1", field="include_kept")
             return
-        if origin == "autopilot" and not force \
-                and time.time() - float(row["last_owner_use_at"] or 0) < self.cfg.owner_grace_s:
-            raise LabError("owner_active", f"the owner used lab {lab_id} in the last {self.cfg.owner_grace_s // 60} min",
-                           hint="leave it; the owner is working with it")
+        if origin == "autopilot" and not force and float(row["last_owner_use_at"] or 0) > 0:
+            # §4XL L3: for good, not for a grace period — the reaper's TTL (force) still ends the lab
+            raise LabError("owner_active", f"the owner has used lab {lab_id}: it is the owner's now",
+                           hint="leave it; its idle or maximum lifetime ends it")
 
     def leftovers(self, lab_id: str) -> List[str]:
         flt = {"label": [f"ghost.lab.id={lab_id}"]}
@@ -2157,7 +2160,7 @@ class Manager:
                 log.append(f"kept {lid} has no containers: flagged containers_missing")
                 continue
             if lab["state"] in ("switching", "rehearsing"):
-                # the operation died with the old process; kept.recover_moves() puts the data back
+                # states of the removed switch/rehearse route (§4XL), still possible in a stored row
                 self.store.update_lab(lid, state="ready")
                 log.append(f"{lid} was {lab['state']} at restart: marked ready")
             if self.pool_of(lab) == "kept" and lab["lifetime"] != "kept" and lab["state"] != "destroying":

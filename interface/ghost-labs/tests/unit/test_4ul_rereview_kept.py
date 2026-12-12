@@ -1,7 +1,7 @@
 """§4UL labs RE-review fixes: a saved build unpacks whatever its single top folder is called (workdir renamed),
 postgres stops for every /data copy (hook or not) and a restore runs the hook after postgres is back, the revert's
 pip reinstall and data note, the build-not-saved note, the db keeper after restarts, HTTP→TCP unserves the name,
-set restores name the failed member, the twin seeds its own /data, the -I note."""
+set restores name the failed member, the -I note."""
 import io
 import os
 import subprocess
@@ -14,7 +14,6 @@ import pytest
 
 from ghost_labs.errors import LabError
 from ghost_labs.kept import ISOLATED_PY_RE, Kept
-from ghost_labs.store import dumps
 
 from .fakes import TAR  # noqa: E402
 from .test_core import ROOT, env  # noqa: F401
@@ -459,29 +458,6 @@ def test_set_restore_failing_with_a_docker_error_names_the_member(kept, env, mon
     assert "member 'app'" in a["last_error"] and "bk_pre_db" in a["last_error"] and a["stopped_by_owner"]
 
 
-# ---------------------------------------------------------------- MINOR 7: the twin's own /data
-def test_twin_seeds_its_own_data(kept, env, monkeypatch):  # noqa: F811
-    cmds = []
-    monkeypatch.setattr(env, "container", lambda lab, m: None)
-    monkeypatch.setattr(env, "_put_bytes", lambda c, path, data, mode: cmds.append(f"put {path}"))
-    monkeypatch.setattr(kept, "_must", lambda lab, m, cmd, what, *a, **k: cmds.append(cmd) or _ok())
-    monkeypatch.setattr(kept, "_sh", lambda lab, m, cmd, *a, **k: cmds.append(cmd) or _ok())
-    notes = kept._twin_seeds("lab_t", {"member": "m1", "workdir": "/app"}, b"tgz", ["saves"])
-    assert notes == []
-    link = next(c for c in cmds if "ln -s" in c)
-    assert link.index("rm -f /app/saves") < link.index("cp -a /tmp/twin-seed/saves /app/saves") < link.index("ln -s")
-    assert "put /tmp/twin-seed.tgz" in cmds and cmds[-1].startswith("rm -rf /tmp/twin-seed")
-
-
-def test_twin_lists_a_seed_it_could_not_make(kept, env, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(env, "container", lambda lab, m: None)
-    monkeypatch.setattr(env, "_put_bytes", lambda *a: None)
-    monkeypatch.setattr(kept, "_must", lambda *a, **k: _ok())
-    monkeypatch.setattr(kept, "_sh", lambda lab, m, cmd, *a, **k: {
-        "exit_code": 8 if "ln -s" in cmd else 0, "stdout": "", "stderr": "seed path is in neither"})
-    assert kept._twin_seeds("lab_t", {"member": "m1", "workdir": "/app"}, b"t", ["saves"])[0].startswith("saves:")
-
-
 # ---------------------------------------------------------------- the -I note
 @pytest.mark.parametrize("cmd,hit", [("python3 -I -m http.server", True), ("/opt/venv/bin/python3 -I app.py", True),
                                      ("python -u -I x.py", True), ("python3 -X dev -I a.py", True),
@@ -564,46 +540,6 @@ def test_undo_of_an_app_member_snapshot_never_runs_the_hook(kept, env, monkeypat
     _restore_stubs(kept, env, monkeypatch, order)
     out = kept.restore("lab_a", "bk_preapp")
     assert "hook" not in order and "hook restore skipped" in out["hook_note"]
-
-
-def test_rollback_with_a_hook_never_runs_it_and_undoes_db_first(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    from .test_kept_fixes import _two_versions
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a1 = app_of(env, "lab_v1")
-    a1["backup"] = {"cmd": "dump", "restore_cmd": "pg_restore_it"}
-    kept._save("lab_v1", a1)
-    env.store.put_member({"lab_id": "lab_v1", "name": "db", "ip": "10.89.9.12", "image": "ghost-lab/pg:19",
-                          "mem_mb": 512, "cpus": 1.0, "cap_add": "[]", "ports_json": "[]", "isolated": 0})
-    for bid, mem in (("bk_sdb", "db"), ("bk_sapp", "m1")):
-        (tmp_path / f"{bid}.tar").write_bytes(TAR)
-        env.store.x("INSERT INTO backups VALUES (?,?,?,?,?,?,?)", (bid, "p", "chess", mem, 1.0,
-                                                                   str(tmp_path / f"{bid}.tar"), "pre_switch"))
-    a = app_of(env, "lab_v2")
-    a.update(mounted=True, state="up", switched_from="lab_v1", switch_snapshot="bk_sapp",
-             switch_snapshots=["bk_sdb", "bk_sapp"])
-    env.store.update_lab("lab_v2", app_json=dumps(a))
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, arch: ({"ok": True}, app_of(env, to)))
-    order = []
-    _restore_stubs(kept, env, monkeypatch, order)
-    out = kept.rollback("lab_v2", restore_snapshot=True)
-    assert out["lab_id"] == "lab_v1" and "hook" not in order
-
-    # the undo after a failed rollback restores in the restore order: db first, the app member last
-    seen = []
-
-    def restore(lab, bid, snapshot=True, start=True, **k):
-        seen.append(bid)
-        if bid == "bk_sapp":
-            raise LabError("internal", "put failed", pre_restore="bk_pre_app")
-        return {"pre_restore": "bk_pre_db" if snapshot else None, "probe": {"ok": None}}
-    a = app_of(env, "lab_v2")
-    a.update(mounted=True, state="up", switched_from="lab_v1", switch_snapshot="bk_sapp",
-             switch_snapshots=["bk_sdb", "bk_sapp"])
-    env.store.update_lab("lab_v2", app_json=dumps(a))
-    monkeypatch.setattr(kept, "_restore_locked", restore)
-    monkeypatch.setattr(kept, "_reverse", lambda *a: {"ok": True})
-    kept.rollback("lab_v2", restore_snapshot=True)
-    assert seen == ["bk_sdb", "bk_sapp", "bk_pre_db", "bk_pre_app"]
 
 
 def test_snapshot_of_a_non_app_member_runs_no_hook(kept, env, monkeypatch, tmp_path):  # noqa: F811
@@ -836,20 +772,6 @@ def test_deploy_on_a_held_app_installs_without_starting(kept, env, monkeypatch):
     monkeypatch.setattr(kept, "_sh", lambda *a, **k: _ok())
     out = kept.deploy("lab_a", {"archive_b64": "TkVX"})
     assert seen == [False] and "not started" in out["held"] and "reinit" in out["held"]
-
-
-def test_rehearse_and_switch_refuse_a_held_app(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _held_incomplete(env)
-    a = app_of(env, "lab_a")
-    a["archive_ts"] = kept._keep_archive("p", "chess", b"OLD", {}, [])
-    kept._save("lab_a", a)
-    with pytest.raises(LabError) as e:
-        kept.rehearse("lab_a")
-    assert "held" in e.value.message and "reinit" in e.value.hint
-    make_kept(env, "lab_b", state="staged", mounted=False, data="shared")
-    with pytest.raises(LabError) as e:
-        kept.switch("lab_b", "lab_a")
-    assert "held" in e.value.message
 
 
 def test_a_failed_final_backup_puts_every_service_back(kept, env, monkeypatch):  # noqa: F811

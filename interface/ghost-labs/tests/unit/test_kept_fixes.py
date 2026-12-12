@@ -73,35 +73,6 @@ def _stub_keep_steps(kept, monkeypatch):
     return calls
 
 
-def test_second_version_fresh_refused(kept, env, monkeypatch):  # noqa: F811
-    _stub_keep_steps(kept, monkeypatch)
-    make_kept(env, "lab_live")
-    add_lab(env, "lab_v2", owner="project:p")
-    with pytest.raises(LabError) as e:
-        kept.keep("lab_v2", {"app": {"name": "chess", "member": "m1", "port": 8080}, "data": "fresh"})
-    assert e.value.extra["field"] == "data" and e.value.extra["live_lab"] == "lab_live"
-
-
-def test_second_version_other_member_refused(kept, env, monkeypatch):  # noqa: F811
-    _stub_keep_steps(kept, monkeypatch)
-    make_kept(env, "lab_live", member="web")
-    add_lab(env, "lab_v2", owner="project:p")
-    with pytest.raises(LabError) as e:
-        kept.keep("lab_v2", {"app": {"name": "chess", "member": "m1", "port": 8080}})
-    assert e.value.extra["field"] == "app.member"
-
-
-def test_second_version_staged_even_without_volume(kept, env, monkeypatch):  # noqa: F811
-    calls = _stub_keep_steps(kept, monkeypatch)
-    make_kept(env, "lab_live")
-    add_lab(env, "lab_v2", owner="project:p")
-    kept.keep("lab_v2", {"app": {"name": "chess", "member": "m1", "port": 8080}})
-    a = app_of(env, "lab_v2")
-    assert a["state"] == "staged" and a["mounted"] is False
-    assert calls["lease"] == [("lab_v2", False)]
-    assert all(mount is False for _, _, mount in calls["recreate"])
-
-
 def test_first_version_mounted(kept, env, monkeypatch):  # noqa: F811
     calls = _stub_keep_steps(kept, monkeypatch)
     add_lab(env, "lab_v1", owner="project:p")
@@ -354,138 +325,6 @@ def test_seed_never_removes_existing_data_and_marker_is_read_back(kept, env, mon
     assert e.value.code == "data_exists"
 
 
-# ---------------------------------------------------------------- K1/K2 switch, rollback, rehearse
-def _two_versions(env, kept, monkeypatch, tmp_path):
-    make_kept(env, "lab_v1", archive_ts=1.0)
-    make_kept(env, "lab_v2", mounted=False, state="staged", archive_ts=2.0)
-    env.store.update_lab("lab_v2", retire_at=time.time() + 50)
-    for ts, name in ((1.0, "v1"), (2.0, "v2")):
-        p = tmp_path / f"{name}.tgz"
-        p.write_bytes(name.encode())
-        env.store.x("INSERT INTO archives VALUES (?,?,?,?,?,?)", ("p", "chess", ts, str(p), "{}", "[]"))
-    monkeypatch.setattr(kept, "_backup_locked", lambda lab, kind, **k: {"backup_id": "bk_snap",
-                                                                        "members": [{"backup_id": "bk_snap"}]})
-    monkeypatch.setattr(kept, "_lease", lambda *a, **k: None)
-
-
-def test_switch_success_clears_retire_on_new(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-
-    def move(to, fr, archive):
-        a = app_of(env, to)
-        a.update(mounted=True, state="up")
-        env.store.update_lab(to, app_json=dumps(a))
-        return {"ok": True}, a
-    monkeypatch.setattr(kept, "_move_data", move)
-    out = kept.switch("lab_v2", "lab_v1")
-    assert out["switched"] is True
-    assert env.store.lab("lab_v2")["retire_at"] is None and env.store.lab("lab_v1")["retire_at"]
-    assert env.store.lab("lab_v2")["state"] == "ready"
-
-
-def test_switch_raise_reverses_and_resets_state(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    moves = []
-
-    def move(to, fr, archive):
-        moves.append((to, archive[0]))
-        if to == "lab_v2":
-            raise LabError("internal", "pip install failed")
-        a = app_of(env, to)
-        a.update(mounted=True, state="up")
-        env.store.update_lab(to, app_json=dumps(a))
-        return {"ok": True}, a
-    monkeypatch.setattr(kept, "_move_data", move)
-    out = kept.switch("lab_v2", "lab_v1")
-    assert out["switched"] is False and out["reversed"] is True and "pip" in out["error"]
-    assert moves == [("lab_v2", b"v2"), ("lab_v1", b"v1")]
-    assert env.store.lab("lab_v2")["state"] == "ready"
-    assert env.store.lab("lab_v1")["retire_at"] is None
-
-
-def test_switch_refuses_when_live_has_no_archive(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    env.store.x("DELETE FROM archives WHERE ts=1.0")
-    with pytest.raises(LabError) as e:
-        kept.switch("lab_v2", "lab_v1")
-    assert e.value.code == "not_ready"
-
-
-def test_rollback_prechecks(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v2")
-    a.update(mounted=True, state="up", switched_from="lab_v1", switch_snapshot="bk_gone")
-    env.store.update_lab("lab_v2", app_json=dumps(a))
-    with pytest.raises(LabError) as e:
-        kept.rollback("lab_v2", restore_snapshot=True)
-    assert e.value.code == "unknown_backup"
-    env.store.x("DELETE FROM archives WHERE ts=1.0")
-    with pytest.raises(LabError) as e:
-        kept.rollback("lab_v2", restore_snapshot=False)
-    assert e.value.code == "no_rollback"
-
-
-def test_rollback_failure_puts_new_back(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v2")
-    a.update(mounted=True, state="up", switched_from="lab_v1")
-    env.store.update_lab("lab_v2", app_json=dumps(a))
-    moves = []
-
-    def move(to, fr, archive):
-        moves.append(to)
-        if to == "lab_v1":
-            return {"ok": False, "error": "probe"}, app_of(env, to)
-        b = app_of(env, to)
-        b.update(mounted=True, state="up")
-        env.store.update_lab(to, app_json=dumps(b))
-        return {"ok": True}, b
-    monkeypatch.setattr(kept, "_move_data", move)
-    out = kept.rollback("lab_v2", restore_snapshot=False)
-    assert out["rolled_back"] is False and out["reversed"] is True and moves == ["lab_v1", "lab_v2"]
-    assert app_of(env, "lab_v2")["switched_from"] == "lab_v1"
-    assert env.store.lab("lab_v2")["state"] == "ready"
-
-
-def test_rehearse_failure_records_error_and_resets_state(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    monkeypatch.setattr(kept, "_stop_proc", lambda *a: None)
-    monkeypatch.setattr(kept, "_recreate", lambda *a, **k: None)
-
-    def bad(*a, **k):
-        raise LabError("internal", "apt failed")
-    monkeypatch.setattr(kept, "_deploy_into", bad)
-    with pytest.raises(LabError):
-        kept.rehearse("lab_v1")
-    a = app_of(env, "lab_v1")
-    assert env.store.lab("lab_v1")["state"] == "ready"
-    assert a["state"] == "stopped" and "apt failed" in a["last_error"] and "bk_snap" in a["last_error"]
-
-
-# ---------------------------------------------------------------- twin
-def test_twin_gets_fresh_secrets_and_no_cron(kept, env, monkeypatch):  # noqa: F811
-    env.store.set_secret("p", "chess", "APP_KEY", "real-secret")
-    app = make_kept(env, "lab_a", secrets=["APP_KEY"], cron=["* * * * * root echo hi"])
-    add_lab(env, "lab_t")
-    monkeypatch.setattr(env, "create", lambda body, origin, pool: {"lab_id": "lab_t"})
-    destroyed = []
-    monkeypatch.setattr(env, "destroy", lambda lab, **k: destroyed.append(lab))
-    monkeypatch.setattr(kept, "_must", lambda *a, **k: {"exit_code": 0})
-    seen = {}
-
-    def dep(tid, tapp, *a, **k):
-        seen["env"] = kept._env(tid, tapp)
-        seen["cron"] = tapp["cron"]
-        return {"ok": None}
-    monkeypatch.setattr(kept, "_deploy_into", dep)
-    monkeypatch.setattr(kept, "_start_app", lambda *a, **k: None)
-    monkeypatch.setattr(kept, "wait_up", lambda *a, **k: {"ok": True})
-    kept._twin(env.store.lab("lab_a"), loads(env.store.lab("lab_a")["spec_json"]), app, b"x", {})
-    assert seen["cron"] == [] and seen["env"]["APP_KEY"] != "real-secret" and len(seen["env"]["APP_KEY"]) > 20
-    assert env.store.q("SELECT * FROM secrets WHERE lineage LIKE 'twin-%'") == []
-    assert destroyed == ["lab_t"]
-
-
 # ---------------------------------------------------------------- sidecar rule
 def test_sidecar_rule_dropped_only_when_unused(kept, env):  # noqa: F811
     add_lab(env, "lab_a")
@@ -580,25 +419,6 @@ def test_destroy_mounted_removes_volumes_inside_one_lock(kept, env, monkeypatch)
     assert out["data_volumes_removed"] == ["ghost-labdata-p-chess-m1"] and not env.store.lab("lab_a")
 
 
-def test_switch_refused_from_a_fresh_live_version(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v1")
-    a["data"] = "fresh"
-    env.store.update_lab("lab_v1", app_json=dumps(a))
-    with pytest.raises(LabError) as e:
-        kept.switch("lab_v2", "lab_v1")
-    assert e.value.extra["field"] == "from_lab"
-
-
-def test_second_version_refused_when_live_is_fresh(kept, env, monkeypatch):  # noqa: F811
-    _stub_keep_steps(kept, monkeypatch)
-    make_kept(env, "lab_live", data="fresh")
-    add_lab(env, "lab_v2", owner="project:p")
-    with pytest.raises(LabError) as e:
-        kept.keep("lab_v2", {"app": {"name": "chess", "member": "m1", "port": 8080}})
-    assert e.value.extra["field"] == "data"
-
-
 def test_app_name_unique_across_projects(kept, env, monkeypatch):  # noqa: F811
     _stub_keep_steps(kept, monkeypatch)
     make_kept(env, "lab_p1", lineage="p1")
@@ -629,8 +449,10 @@ def test_app_lock_serialises(kept):
     t.join()
 
 
-def test_keep_switch_rollback_destroy_take_the_app_lock(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
+def test_keep_and_destroy_take_the_app_lock(kept, env, monkeypatch):  # noqa: F811
+    make_kept(env, "lab_v1")
+    monkeypatch.setattr(kept, "_backup_locked", lambda lab, kind, **k: {"backup_id": "bk_snap",
+                                                                        "members": [{"backup_id": "bk_snap"}]})
     names = []
     real = kept._app_locked
 
@@ -638,37 +460,10 @@ def test_keep_switch_rollback_destroy_take_the_app_lock(kept, env, monkeypatch, 
         names.append(name)
         return real(name, timeout)
     monkeypatch.setattr(kept, "_app_locked", spy)
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, a: ({"ok": False}, app_of(env, to)))
-    monkeypatch.setattr(kept, "_reverse", lambda *a: {"ok": True})
-    kept.switch("lab_v2", "lab_v1")
-    a = app_of(env, "lab_v1")
-    a["switched_from"] = "lab_v2"
-    env.store.update_lab("lab_v1", app_json=dumps(a))
-    kept.rollback("lab_v1", restore_snapshot=False)
     with pytest.raises(LabError):
         kept.keep("lab_v1", {"app": {"name": "chess2", "member": "m1", "port": 1}})   # already kept
-    kept.destroy_with_data("lab_v2", "owner")
-    assert names == ["chess", "chess", "chess2", "chess"]
-
-
-def test_move_marker_set_then_cleared(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    monkeypatch.setattr(kept, "_stop_proc", lambda *a: None)
-    seen = []
-    monkeypatch.setattr(kept, "_recreate", lambda lab, m, mount: seen.append(app_of(env, "lab_v1").get("moving_to")))
-    monkeypatch.setattr(kept, "_deploy_into", lambda *a, **k: {"ok": True})
-    kept._move_data("lab_v2", "lab_v1", (b"v2", {}, []))
-    assert seen[0] == "lab_v2" and app_of(env, "lab_v1")["moving_to"] == "lab_v2"   # until the lease moved
-    kept._clear_marks("lab_v1", "lab_v2")
-    assert "moving_to" not in app_of(env, "lab_v1")
-    assert app_of(env, "lab_v2")["mounted"] and not app_of(env, "lab_v1")["mounted"]
-
-
-def test_start_all_runs_recovery_first(kept, monkeypatch):
-    order = []
-    monkeypatch.setattr(kept, "recover_moves", lambda: order.append("recover") or [])
-    kept.start_all("t")
-    assert order == ["recover"]
+    kept.destroy_with_data("lab_v1", "owner")
+    assert names == ["chess2", "chess"]
 
 
 def test_reconcile_resets_interrupted_switch_state(env):  # noqa: F811
@@ -676,46 +471,6 @@ def test_reconcile_resets_interrupted_switch_state(env):  # noqa: F811
     env.docker.containers.run("img", name="c", labels={"ghost.labs": "1", "ghost.lab.id": "lab_s", "ghost.lab.member": "m1"})
     env.reconcile()
     assert env.store.lab("lab_s")["state"] == "ready"
-
-
-def test_rollback_restore_failure_undoes_the_restore_then_reverses(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    bk = tmp_path / "s.tar"
-    bk.write_bytes(TAR)
-    env.store.x("INSERT INTO backups VALUES (?,?,?,?,?,?,?)", ("bk_snap", "p", "chess", "m1", 1.0, str(bk), "pre_switch"))
-    a = app_of(env, "lab_v2")
-    a.update(mounted=True, state="up", switched_from="lab_v1", switch_snapshot="bk_snap", switch_snapshots=["bk_snap"])
-    env.store.update_lab("lab_v2", app_json=dumps(a))
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, arch: ({"ok": True}, app_of(env, to)))
-    restores = []
-
-    def restore(lab, bid, snapshot=True, start=True, **k):
-        restores.append((lab, bid, snapshot))
-        if bid == "bk_snap":
-            raise LabError("internal", "put_archive failed", pre_restore="bk_pre")
-        return {"pre_restore": None, "probe": {"ok": None}}
-    monkeypatch.setattr(kept, "_restore_locked", restore)
-    rev = []
-    monkeypatch.setattr(kept, "_reverse", lambda live, other, arch, why: rev.append(live) or {"ok": True})
-    out = kept.rollback("lab_v2", restore_snapshot=True)
-    assert restores == [("lab_v1", "bk_snap", True), ("lab_v1", "bk_pre", False)]
-    assert rev == ["lab_v2"] and out["reversed"] and "undone" in out["data_note"]
-    assert "undone" in app_of(env, "lab_v2")["last_error"]
-
-
-def test_snapshot_ids_put_the_app_member_last():
-    assert Kept._snapshot_ids(None, {"switch_snapshot": "a", "switch_snapshots": ["a", "b", "c"]}) == ["b", "c", "a"]
-    assert Kept._snapshot_ids(None, {"switch_snapshot": "a"}) == ["a"]
-
-
-def test_switch_stores_every_member_snapshot(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    kinds = []
-    monkeypatch.setattr(kept, "_backup_locked", lambda lab, kind, **k: kinds.append(k.get("all_members")) or
-                        {"backup_id": "bk_a", "members": [{"backup_id": "bk_a"}, {"backup_id": "bk_db"}]})
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, a: ({"ok": True}, app_of(env, to)))
-    kept.switch("lab_v2", "lab_v1")
-    assert kinds == [True] and app_of(env, "lab_v2")["switch_snapshots"] == ["bk_a", "bk_db"]
 
 
 def test_restore_snapshots_the_restored_member(kept, env, monkeypatch, tmp_path):  # noqa: F811
@@ -784,45 +539,7 @@ def test_backup_without_restart_leaves_app_stopped(kept, env, monkeypatch):  # n
     assert started == [1]
 
 
-
 # ================================================================ review r3 pins
-def test_failed_reverse_leaves_no_marker(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-
-    def move(to, fr, archive):
-        a = app_of(env, fr)
-        a.update(mounted=False, state="staged", moving_to=to)
-        env.store.update_lab(fr, app_json=dumps(a))
-        raise LabError("internal", "pip over tor failed")
-    monkeypatch.setattr(kept, "_move_data", move)
-    out = kept.switch("lab_v2", "lab_v1")
-    assert out["reversed"] is False
-    assert "moving_to" not in app_of(env, "lab_v1") and "moving_to" not in app_of(env, "lab_v2")
-    assert kept.recover_moves() == []
-
-
-def test_rollback_undo_failure_does_not_reverse(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    bk = tmp_path / "s.tar"
-    bk.write_bytes(TAR)
-    env.store.x("INSERT INTO backups VALUES (?,?,?,?,?,?,?)", ("bk_snap", "p", "chess", "m1", 1.0, str(bk), "pre_switch"))
-    a = app_of(env, "lab_v2")
-    a.update(mounted=True, state="up", switched_from="lab_v1", switch_snapshot="bk_snap", switch_snapshots=["bk_snap"])
-    env.store.update_lab("lab_v2", app_json=dumps(a))
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, arch: ({"ok": True}, app_of(env, to)))
-    monkeypatch.setattr(kept, "_stop_proc", lambda *a: None)
-
-    def restore(lab, bid, snapshot=True, start=True, **k):
-        raise LabError("internal", "disk full", pre_restore="bk_pre" if snapshot else None)
-    monkeypatch.setattr(kept, "_restore_locked", restore)
-    monkeypatch.setattr(kept, "_reverse", lambda *a: pytest.fail("must not reverse onto wiped data"))
-    out = kept.rollback("lab_v2", restore_snapshot=True)
-    assert out["reversed"] is False and out["pre_restore"] == ["bk_pre"]
-    v1 = app_of(env, "lab_v1")
-    assert v1["state"] == "stopped" and "bk_pre" in v1["last_error"]
-    assert env.store.lab("lab_v2")["state"] == "ready"
-
-
 def test_staged_post_swap_failure_stays_staged(kept, env, monkeypatch):  # noqa: F811
     app = make_kept(env, "lab_a", mounted=False, state="staged")
     _deploy_stubs(kept, env, monkeypatch)
@@ -894,83 +611,7 @@ def test_destroy_with_data_on_adopted_row(kept, env):  # noqa: F811
     assert out["destroyed"] and out["data_volumes_removed"] == [] and "ghost-labdata-p-x-m1" in env.docker._volumes
 
 
-def test_reverse_failure_itself_clears_markers(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-
-    def move(to, fr, archive):
-        a = app_of(env, fr)
-        a["moving_to"] = to
-        env.store.update_lab(fr, app_json=dumps(a))
-        raise LabError("internal", "boom")
-    monkeypatch.setattr(kept, "_move_data", move)
-    assert kept._reverse("lab_v1", "lab_v2", (b"v1", {}, []), "why")["ok"] is False
-    assert "moving_to" not in app_of(env, "lab_v2")
-
-
-def test_switch_clears_markers_even_if_reverse_does_not(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-
-    def move(to, fr, archive):
-        a = app_of(env, fr)
-        a["moving_to"] = to
-        env.store.update_lab(fr, app_json=dumps(a))
-        raise LabError("internal", "boom")
-    monkeypatch.setattr(kept, "_move_data", move)
-    monkeypatch.setattr(kept, "_reverse", lambda *a: {"ok": False})
-    kept.switch("lab_v2", "lab_v1")
-    assert "moving_to" not in app_of(env, "lab_v1")
-
-
-
 # ================================================================ review r4 pins
-def test_recover_only_reports_and_moves_nothing(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    for lab, mark in (("lab_v1", "lab_v2"), ("lab_v2", "lab_v1")):        # markers on both labs
-        a = app_of(env, lab)
-        a.update(mounted=False, state="staged", moving_to=mark)
-        env.store.update_lab(lab, app_json=dumps(a))
-    monkeypatch.setattr(kept, "_recreate", lambda *a, **k: pytest.fail("nothing may move at start"))
-    monkeypatch.setattr(kept, "_deploy_into", lambda *a, **k: pytest.fail("nothing may move at start"))
-    out = kept.recover_moves()
-    assert out and kept.recover_moves() == []
-    for lab in ("lab_v1", "lab_v2"):
-        a = app_of(env, lab)
-        assert "moving_to" not in a and "interrupted" in a["last_error"] and "switch" in a["last_error"]
-
-
-def test_switch_brings_a_version_back_when_none_is_live(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v1")
-    a.update(mounted=False, state="staged")
-    env.store.update_lab("lab_v1", app_json=dumps(a))
-    moved = []
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, arch: moved.append(to) or ({"ok": True}, app_of(env, to)))
-    assert kept.switch("lab_v2", "lab_v1")["switched"] is True and moved == ["lab_v2"]
-
-
-def test_switch_from_unmounted_refused_while_another_is_live(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v1")
-    a.update(mounted=False, state="staged")
-    env.store.update_lab("lab_v1", app_json=dumps(a))
-    make_kept(env, "lab_v3")                                    # the live one
-    with pytest.raises(LabError) as e:
-        kept.switch("lab_v2", "lab_v1")
-    assert e.value.extra["field"] == "from_lab"
-
-
-def test_switch_refuses_a_different_seed_list(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    for lab, seeds in (("lab_v1", ["saves"]), ("lab_v2", ["saves/slot1"])):
-        a = app_of(env, lab)
-        a["data_seed"] = seeds
-        env.store.update_lab(lab, app_json=dumps(a))
-    monkeypatch.setattr(kept, "_move_data", lambda *a: pytest.fail("must refuse before moving"))
-    with pytest.raises(LabError) as e:
-        kept.switch("lab_v2", "lab_v1")
-    assert e.value.extra["field"] == "data_seed"
-
-
 def test_staged_seed_must_equal_the_live_list(kept, env, monkeypatch):  # noqa: F811
     make_kept(env, "lab_v1", data_seed=["saves"])
     app = make_kept(env, "lab_v2", mounted=False, state="staged")
@@ -980,15 +621,6 @@ def test_staged_seed_must_equal_the_live_list(kept, env, monkeypatch):  # noqa: 
     assert e.value.code == "data_exists"
     kept._deploy_into("lab_v2", app, b"t", {}, ["saves"])
     assert app["data_seed"] == ["saves"]
-
-
-def test_mount_keeps_its_own_seed_list(kept, env, monkeypatch):  # noqa: F811
-    make_kept(env, "lab_v1", mounted=False, state="staged", data_seed=["saves"])
-    monkeypatch.setattr(kept, "_recreate", lambda *a, **k: None)
-    got = {}
-    monkeypatch.setattr(kept, "_deploy_into", lambda lab, a, *x, **k: got.setdefault("seed", list(a["data_seed"])) and {"ok": True})
-    kept._mount("lab_v1", (b"t", {}, []), ["other"])
-    assert got["seed"] == ["saves"]
 
 
 def test_failed_restore_is_held_against_restarts(kept, env, monkeypatch, tmp_path):  # noqa: F811
@@ -1005,55 +637,6 @@ def test_failed_restore_is_held_against_restarts(kept, env, monkeypatch, tmp_pat
     assert not Kept._startable(app_of(env, "lab_a"), "m1")
 
 
-def test_rollback_undo_failure_is_held(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    bk = tmp_path / "s.tar"
-    bk.write_bytes(TAR)
-    env.store.x("INSERT INTO backups VALUES (?,?,?,?,?,?,?)", ("bk_snap", "p", "chess", "m1", 1.0, str(bk), "pre_switch"))
-    a = app_of(env, "lab_v2")
-    a.update(mounted=True, state="up", switched_from="lab_v1", switch_snapshot="bk_snap", switch_snapshots=["bk_snap"])
-    env.store.update_lab("lab_v2", app_json=dumps(a))
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, arch: ({"ok": True}, app_of(env, to)))
-    monkeypatch.setattr(kept, "_stop_proc", lambda *a: None)
-
-    def restore(lab, bid, snapshot=True, start=True, **k):
-        raise LabError("internal", "disk full", pre_restore="bk_pre" if snapshot else None)
-    monkeypatch.setattr(kept, "_restore_locked", restore)
-    kept.rollback("lab_v2", restore_snapshot=True)
-    v1 = app_of(env, "lab_v1")
-    v1["mounted"] = True
-    assert not Kept._startable(v1, "m1")
-
-
-def test_lease_failure_keeps_a_finished_switch(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, a: ({"ok": True}, app_of(env, to)))
-
-    def bad_lease(*a, **k):
-        raise TimeoutError("tailscale serve hung")
-    monkeypatch.setattr(kept, "_lease", bad_lease)
-    out = kept.switch("lab_v2", "lab_v1")
-    assert out["switched"] is True and "hung" in out["lease_error"]
-    v2 = app_of(env, "lab_v2")
-    assert v2["switched_from"] == "lab_v1" and "did not move" in v2["last_error"]
-    assert env.store.lab("lab_v1")["retire_at"]
-
-
-def test_lease_failure_keeps_a_finished_rollback(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v2")
-    a.update(mounted=True, state="up", switched_from="lab_v1")
-    env.store.update_lab("lab_v2", app_json=dumps(a))
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, arch: ({"ok": True}, app_of(env, to)))
-
-    def bad_lease(*a, **k):
-        raise TimeoutError("systemctl hung")
-    monkeypatch.setattr(kept, "_lease", bad_lease)
-    out = kept.rollback("lab_v2", restore_snapshot=False)
-    assert out["rolled_back_from"] == "lab_v2" and "hung" in out["lease_error"]
-    assert app_of(env, "lab_v2")["switched_from"] is None and env.store.lab("lab_v2")["retire_at"]
-
-
 def test_seed_command_refuses_symlinks_and_missing_paths(kept, env, monkeypatch):  # noqa: F811
     app = make_kept(env, "lab_a", state="stopped")
     cmds = _deploy_stubs(kept, env, monkeypatch)
@@ -1063,39 +646,7 @@ def test_seed_command_refuses_symlinks_and_missing_paths(kept, env, monkeypatch)
     assert c.index("exit 9") < c.index("mkdir -p")
 
 
-def test_recover_tells_the_other_version_too(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v1")
-    a.update(mounted=False, state="staged", moving_to="lab_v2")
-    env.store.update_lab("lab_v1", app_json=dumps(a))
-    kept.recover_moves()
-    assert "interrupted" in app_of(env, "lab_v2")["last_error"]
-
-
-def test_switch_records_itself_before_the_lease_moves(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, a: ({"ok": True}, app_of(env, to)))
-    seen = []
-    monkeypatch.setattr(kept, "_lease", lambda lab, app, move: seen.append(
-        (app_of(env, "lab_v2").get("switched_from"), env.store.lab("lab_v1")["retire_at"] is not None)))
-    kept.switch("lab_v2", "lab_v1")
-    assert seen == [("lab_v1", True)]
-
-
-
 # ================================================================ review r5 pins
-def test_recovery_switch_works_with_nothing_mounted(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v1")
-    a.update(mounted=False, state="staged")
-    env.store.update_lab("lab_v1", app_json=dumps(a))
-    real_backup = Kept._backup_locked
-    monkeypatch.setattr(kept, "_backup_locked", lambda *a, **k: real_backup(kept, *a, **k))   # the REAL one refuses unmounted
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, arch: ({"ok": True}, app_of(env, to)))
-    out = kept.switch("lab_v2", "lab_v1")
-    assert out["switched"] is True and out["snapshot"] is None
-
-
 def test_restore_hold_is_saved_before_data_is_cleared(kept, env, monkeypatch, tmp_path):  # noqa: F811
     make_kept(env, "lab_a", state="up")
     bk = tmp_path / "b.tar"
@@ -1139,23 +690,6 @@ def test_tick_runs_ensure_leases(kept, monkeypatch):
     assert calls == [1]
 
 
-def test_recover_unmounts_stops_and_unretires_both(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v1")
-    a.update(mounted=False, state="staged", moving_to="lab_v2")
-    env.store.update_lab("lab_v1", app_json=dumps(a), retire_at=time.time() + 100)
-    b = app_of(env, "lab_v2")
-    b.update(mounted=True, state="up")
-    env.store.update_lab("lab_v2", app_json=dumps(b))
-    stopped = []
-    monkeypatch.setattr(kept, "_stop_proc", lambda lab, app: stopped.append(lab))
-    kept.recover_moves()
-    assert sorted(stopped) == ["lab_v1", "lab_v2"]
-    for lab in ("lab_v1", "lab_v2"):
-        x = app_of(env, lab)
-        assert x["mounted"] is False and x["state"] == "staged" and env.store.lab(lab)["retire_at"] is None
-
-
 def test_missing_seed_refused_before_the_app_stops(kept, env, monkeypatch):  # noqa: F811
     app = make_kept(env, "lab_a", state="up", data_seed=["saves"], build="")     # §4UL: no build step here
     _deploy_stubs(kept, env, monkeypatch)
@@ -1174,8 +708,8 @@ def test_partial_lease_failure_is_retried(kept, env, monkeypatch):  # noqa: F811
     def half(lab, a, move):
         raise TimeoutError("systemctl hung")
     monkeypatch.setattr(kept, "_lease", half)
-    assert kept._lease_or_note("lab_new", app, "switched")
-    assert app_of(env, "lab_new")["lease_pending"] is True
+    app["lease_pending"] = True                            # a move that failed after the row moved
+    env.store.update_lab("lab_new", app_json=dumps(app))
     kept.ensure_leases()                                   # still failing: throttled, reason on the app
     a = app_of(env, "lab_new")
     assert a["lease_retry_at"] > time.time() + 50 and "did not move" in a["last_error"]
@@ -1188,25 +722,3 @@ def test_partial_lease_failure_is_retried(kept, env, monkeypatch):  # noqa: F811
     kept.ensure_leases()
     a = app_of(env, "lab_new")
     assert calls == ["lab_new"] and "lease_pending" not in a and a["last_error"] is None
-
-
-def test_recover_keeps_a_restore_diagnosis(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v1")
-    a.update(moving_to="lab_v2", last_error="restore of bk_s in progress (pre-restore snapshot bk_pre)")
-    env.store.update_lab("lab_v1", app_json=dumps(a))
-    monkeypatch.setattr(kept, "_stop_proc", lambda *a: None)
-    kept.recover_moves()
-    e = app_of(env, "lab_v1")["last_error"]
-    assert "interrupted" in e and "bk_pre" in e
-
-
-def test_failed_recovery_switch_does_not_reverse(kept, env, monkeypatch, tmp_path):  # noqa: F811
-    _two_versions(env, kept, monkeypatch, tmp_path)
-    a = app_of(env, "lab_v1")
-    a.update(mounted=False, state="staged")
-    env.store.update_lab("lab_v1", app_json=dumps(a))
-    monkeypatch.setattr(kept, "_move_data", lambda to, fr, arch: ({"ok": False, "error": "probe"}, app_of(env, to)))
-    monkeypatch.setattr(kept, "_reverse", lambda *a: pytest.fail("no automatic choice in a recovery"))
-    out = kept.switch("lab_v2", "lab_v1")
-    assert out["switched"] is False and out["reversed"] is False and "no version is live" in app_of(env, "lab_v2")["last_error"]

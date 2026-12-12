@@ -1,6 +1,6 @@
 """§4UL labs review fixes: the automatic revert after a backed-up app, no rebuild on a recreate (saved built folder,
 <workdir>.prev), postgres stopped for backups/restores and every member backed up, readable deploys, TCP apps,
-the twin's env, update_app ordering, template budgets, wait_for/watch."""
+update_app ordering, template budgets, wait_for/watch."""
 import io
 import tarfile
 import time
@@ -147,18 +147,6 @@ def test_too_big_built_folder_saves_nothing(kept, env, monkeypatch, tmp_path):  
     dst = tmp_path / "x.built.tar"
     assert kept._save_built("lab_a", app_of(env, "lab_a"), dst) is False and not dst.exists()
     assert not list(tmp_path.glob("*.part"))
-
-
-def test_switch_mount_unpacks_the_saved_build(kept, env, monkeypatch):  # noqa: F811
-    make_kept(env, "lab_a", state="staged", mounted=False)
-    monkeypatch.setattr(kept, "_recreate", lambda *a, **k: None)
-    seen = {}
-    monkeypatch.setattr(kept, "_deploy_into", lambda lab, app, data, req, seed, start=True, built=None:
-                        seen.update(built=built) or {"ok": True})
-    kept._mount("lab_a", (b"x", {}, [], "/b.built.tar"), [])
-    assert seen["built"] == "/b.built.tar"
-    kept._mount("lab_a", (b"x", {}), [])            # an old-style tuple: built again
-    assert seen["built"] is None
 
 
 # ---------------------------------------------------------------- MAJOR 2: postgres-safe backups and restores
@@ -309,19 +297,6 @@ def test_restart_reconcile_republishes_a_tcp_lease_as_tcp():
 
 
 # ---------------------------------------------------------------- MINORs
-def test_twin_carries_member_env_ready_and_ports(kept, env, monkeypatch):  # noqa: F811
-    spec = {"members": [{"name": "app", "image": "ghost-lab/python-app:1", "mem_mb": 256, "cpus": 1.0, "cap_add": [],
-                         "env": {"DATABASE_URL": "postgresql://postgres:lab@db:5432/postgres"}, "ports": [8080]},
-                        {"name": "db", "image": "ghost-lab/pg:19", "mem_mb": 512, "cpus": 1.0, "cap_add": [],
-                         "ready": "pg_isready -q"}], "egress": "tor", "readiness": None}
-    seen = {}
-    monkeypatch.setattr(env, "create", lambda body, origin, pool=None: seen.update(body=body) or
-                        (_ for _ in ()).throw(LabError("busy", "stop here")))
-    with pytest.raises(LabError):
-        kept._twin({"lab_id": "lab_a", "owner": "project:p"}, spec, {"secrets": []}, b"", {})
-    m = {x["name"]: x for x in seen["body"]["members"]}
-    assert m["app"]["env"]["DATABASE_URL"].endswith("@db:5432/postgres") and m["app"]["ports"] == [8080]
-    assert m["db"]["ready"] == "pg_isready -q"
 
 
 def _upd(kept, env, monkeypatch, sh_exit=0):  # noqa: F811

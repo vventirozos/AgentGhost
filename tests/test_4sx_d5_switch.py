@@ -167,12 +167,14 @@ def test_a_runs_output_is_outside_content_its_records_are_not():
      {"action": "put", "lab_id": "lab_0000aa01"}, True),
     ("run", {"action": "start", "name": "a", "where": "lab_0000aa01/web"}, "lab",
      {"action": "put", "lab_id": "lab_0000bb02"}, False),
-    ("run", {"action": "stop", "name": "shop"}, "lab", {"action": "switch", "lab_id": "lab_0000aa01"}, True),
+    # a kept-app action that is no file action (§4XL: was `switch`, which is gone; `deploy` would also pass as a
+    # file action) — the run on the app it changes waits for it, and it for the run
+    ("run", {"action": "stop", "name": "shop"}, "lab", {"action": "restore", "lab_id": "lab_0000aa01"}, True),
     ("lab", {"action": "destroy", "lab_id": "lab_0000aa01"}, "run",
      {"action": "start", "name": "a", "where": "lab_0000aa01/web"}, True),
     ("lab", {"action": "exec", "lab_id": "lab_0000bb02"}, "run",
      {"action": "start", "name": "a", "where": "lab_0000aa01/web"}, False),
-    ("lab", {"action": "switch", "lab_id": "lab_0000bb02"}, "run", {"action": "stop", "name": "shop"}, True),
+    ("lab", {"action": "restore", "lab_id": "lab_0000bb02"}, "run", {"action": "stop", "name": "shop"}, True),
     ("lab", {"action": "destroy", "lab_id": "lab_0000aa01"}, "run", {"action": "logs", "name": "a"}, False),
 ])
 def test_a_run_waits_for_what_it_depends_on(name, args, prev, pargs, want):

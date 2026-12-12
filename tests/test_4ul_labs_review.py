@@ -118,7 +118,11 @@ async def test_backup_and_restore_replies_name_every_member(ctx, fake, scope):
 def test_description_claims_match_the_host():
     d = L.LAB_TOOL_DEFINITION["function"]["description"]
     assert "host:port" in d and "credentials" in d and "postgres is stopped for the copy" in d
-    assert "-I/-E ignore it" in d and "no rebuild" in d and len(d) < 2169
+    # §4XL: the "`switch` … (no rebuild)" claim went with the action; what the description claims now is the one
+    # route that exists (fails where a removed action is offered again, or the update route is not named)
+    assert "-I/-E ignore it" in d and "by `deploy` to its lab" in d and "one kept lab per app" in d
+    assert not [w for w in ("switch", "rehearse", "`rollback`", "from_lab") if w in d]
+    assert len(d) < 2169
 
 
 async def test_run_url_of_a_kept_database_is_host_and_port(ctx, fake, scope):

@@ -17,7 +17,7 @@ from ghost_labs.kept import PG_QUIESCE, Kept
 from .fakes import TAR  # noqa: E402
 from .test_core import ROOT, env  # noqa: F401
 from .test_kept_fixes import app_of, make_kept
-from .test_4ul_rereview_kept import (_bk, _held_incomplete, _ok, _pg_single, _restore_stubs, _run_pg_script,  # noqa: F401
+from .test_4ul_rereview_kept import (_bk, _held_incomplete, _ok, _pg_single, _restore_stubs,  # noqa: F401
                                      kept)
 
 
@@ -189,36 +189,6 @@ def test_mysql_script_honours_the_marker(tmp_path):
 
 
 # ---------------------------------------------------------------- MINORs
-def test_rollback_of_a_held_app_needs_restore_snapshot(kept, env, monkeypatch):  # noqa: F811
-    make_kept(env, "lab_v1", state="stopped", mounted=False)
-    make_kept(env, "lab_v2", state="stopped", held=True, stopped_by_owner=True, switched_from="lab_v1")
-    monkeypatch.setattr(kept, "_archive_for", lambda lab: (b"x", {}, [], None))
-    monkeypatch.setattr(kept, "_move_data", lambda *a: pytest.fail("nothing moves"))
-    with pytest.raises(LabError) as e:
-        kept.rollback("lab_v2", restore_snapshot=False)
-    assert e.value.code == "not_ready" and "restore_snapshot" in e.value.message
-
-
-def test_switch_rechecks_the_hold_inside_the_locks(kept, env, monkeypatch):  # noqa: F811
-    """A restore that failed (and held) while the switch waited for the locks stops it there."""
-    import contextlib
-    make_kept(env, "lab_a", state="up", data="shared")
-    make_kept(env, "lab_b", state="staged", mounted=False, data="shared")
-    monkeypatch.setattr(kept, "_archive_for", lambda lab: (b"x", {}, [], None))
-    real = kept._app_locked
-
-    @contextlib.contextmanager
-    def locked(name, *a, **k):
-        a_ = app_of(env, "lab_a")
-        a_.update(held=True, hold_reason="restore of bk_x into m1 failed")
-        kept._save("lab_a", a_)
-        with real(name, *a, **k):
-            yield
-    monkeypatch.setattr(kept, "_app_locked", locked)
-    monkeypatch.setattr(kept, "_switch_locked", lambda *a: pytest.fail("no switch on a held app"))
-    with pytest.raises(LabError) as e:
-        kept.switch("lab_b", "lab_a")
-    assert "held" in e.value.message and e.value.extra["hold_reason"].startswith("restore of bk_x")
 
 
 def test_a_held_app_rotates_no_backups(kept, env, monkeypatch, tmp_path):  # noqa: F811

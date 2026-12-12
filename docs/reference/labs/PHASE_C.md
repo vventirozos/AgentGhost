@@ -1,3 +1,5 @@
+> Design record, not a description of the running system: the second-version route for kept apps (rehearse / switch / rollback / twin) was removed on 2026-12-11 (§4XL). What the system does now: docs/features/labs.html.
+
 # Phase C — the `run` module, built ALONGSIDE services/jobs (design, 2026-11-04)
 
 Source of truth: UNIFIED_DESIGN.md §3.2, §4, §12 (code facts), §13 finding 6, §14 row C. This note pins the build.

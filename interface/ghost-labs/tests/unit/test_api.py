@@ -45,7 +45,7 @@ def test_kept_actions_owner_only(client):
     c, m = client
     add_lab(m, "lab_1", owner="project:p")
     h = {"X-Labs-Key": "k" * 64}
-    for path in ("keep", "deploy", "rehearse", "switch", "rollback", "restore"):
+    for path in ("keep", "deploy", "restore"):
         r = c.post(f"/v1/labs/lab_1/{path}", json={}, headers=h)      # no origin header = autopilot
         assert r.status_code in (403, 501), path
     r = c.post("/v1/gc", headers=h)

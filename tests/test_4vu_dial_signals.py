@@ -101,7 +101,7 @@ OWNER_SET = _owner(-1)
 def test_humour_reads_its_own_work_whether_or_not_the_day_was_read_for_intent(intent):
     # catches: the joking share still read on an intent day; the work read only with the switch off
     day = _intent_day(0, read=10, banter=0, clean=7, trouble=1, shades={"proud": 1})
-    work = (7 + 1 - 2 * 1) / 8
+    work = 7 / 8                         # §4XN: the share of the turns that went through clean (no pride, no doubling)
     assert C.day_signals(day, intent=intent)["humour"] == pytest.approx(work)
     assert C.signal_scales(day, intent=intent)["humour"] == ""
     # … and the count of joking messages changes nothing about it
@@ -118,30 +118,33 @@ def test_a_day_of_trouble_pulls_humour_down_on_an_intent_day(monkeypatch):
     days = usual + [bad]
     assert C.day_pulls(days)[bad["date"]]["humour"] == -1
     shift = C.day_shifts(days)[bad["date"]]["humour"]
-    # (4 − 6)/7 = −0.29 against a usual of 1.0, spread floor 0.25, a 7-turn day counts 0.7; clamped at 2.5
-    assert shift == pytest.approx(max(-C.SHIFT_CLAMP, (-2 / 7 - 1.0) / 0.25 * 0.7))
+    # §4XN: 4 of 7 turns clean against 21 usual days that were all clean — worse than every one of them, and a
+    # 7-turn day counts in full: it stands at −1
+    assert shift == pytest.approx(-1.0)
     line = C.pull_line(days, bad["date"])
-    assert "humour lower (-0.3 vs 1.0), pulls down" in line
+    assert "humour lower (0.57 vs 1.00), pulls down" in line
 
 
 def test_humour_moves_on_days_read_for_intent(monkeypatch):
     # catches: a humour dial that can only move on days without an intent reading
     monkeypatch.setenv("GHOST_INTENT", "1")
     days = ([_intent_day(i, read=10, clean=10, trouble=0) for i in range(C.BASE_DAYS)]
-            + [_intent_day(C.BASE_DAYS + i, read=10, clean=4, trouble=6) for i in range(4)])
+            + [_intent_day(C.BASE_DAYS + i, read=10, clean=4, trouble=6) for i in range(8)])
     at, moves = _walk(days, dial="humour", start=1)
-    assert at == 0 and [m[1:] for m in moves] == [(1, 0)]
+    # §4XN: the last fortnight against the days before it — eight bad days of fourteen read 8 / √14 = 2.14
+    assert at == 0 and moves == [(C.BASE_DAYS + 7, 1, 0)]
     # and its move says what it read: the work, never the joking
     state = {"dials": {"warmth": 0, "humour": 1, "directness": 0}, "pins": ["warmth", "directness"], "changed": {}}
-    (mv,) = C.propose(days[:C.BASE_DAYS + 3], state, [], days[C.BASE_DAYS + 2]["date"])
+    (mv,) = C.propose(days, state, [], days[-1]["date"])
     assert mv["why"].endswith("in " + C.SIGNAL_WORDS["humour"]) and "joke" not in mv["why"]
 
 
 def test_nothing_names_a_joking_scale_any_more():
     # catches: half a removal — a scale name, floor or word left for a signal no dial reads
     assert not hasattr(C, "SCALE_BANTER")
-    assert set(C.INTENT_SIGNAL_WORDS) == {"warmth"} and set(C.INTENT_ONE_MESSAGE) == {C.SCALE_INTENT}
-    assert C.SPREAD_FLOOR["humour"] == 0.25
+    assert set(C.INTENT_SIGNAL_WORDS) == {"warmth"}
+    # §4XN: … and no spread floor or one-message bound for a dial that reads a standing
+    assert set(C.SPREAD_FLOOR) == {"faulted", "approved"} and not hasattr(C, "INTENT_ONE_MESSAGE")
     # a scale name of the old rule (a stored row, another process) is read as the work's
     assert C.signal_words("humour", ["banter/2/emotions", ""]) == C.SIGNAL_WORDS["humour"]
 
@@ -912,7 +915,9 @@ def test_a_count_that_is_not_a_number_never_stops_the_rule():
     bad["shades"] = {"proud": float("inf")}
     bad["praise"] = float("inf")
     sig = C.day_signals(bad)
-    assert sig["humour"] is None and sig["faulted"] == 0.0
+    # §4XN review round 1 (m2): … and it is not read as 0 turns either: the day says nothing about the work or
+    # about how the answers were judged (it read "no fault among six answers")
+    assert sig["humour"] is None and sig["faulted"] is None and sig["approved"] is None and sig["warmth"] is None
     assert C._day_weight(bad, "humour") in (0.0, 1.0)
     days = [_day(i, msgs=6) for i in range(30)]
     days[5] = bad
@@ -948,13 +953,15 @@ def test_its_own_kind_falling_below_the_usual_brings_it_back(monkeypatch):
 def test_the_other_dials_move_as_they_did():
     # catches: directness's rule applied to a dial with one number
     good = ([_day(i, clean=5, trouble=5) for i in range(C.BASE_DAYS)]
-            + [_day(C.BASE_DAYS + i, clean=10, trouble=0) for i in range(4)])
+            + [_day(C.BASE_DAYS + i, clean=10, trouble=0) for i in range(8)])
     at, moves = _walk(good, dial="humour", start=0)
-    assert at == 1 and [m[1:] for m in moves] == [(0, 1)]
+    assert at == 1 and moves == [(C.BASE_DAYS + 7, 0, 1)]
     state = {"dials": {"warmth": 0, "humour": 0, "directness": 0}, "pins": ["warmth", "directness"], "changed": {}}
-    (mv,) = C.propose(good[:C.BASE_DAYS + 3], state, [], good[C.BASE_DAYS + 2]["date"])
-    assert mv["why"] == ("14 days read better than its usual (2.0 of a day's spread; 3 clearly better, 0 the other "
-                         "way), in " + C.SIGNAL_WORDS["humour"])
+    assert C.propose(good[:-1], state, [], good[-2]["date"]) == []                    # seven of fourteen: 1.87
+    (mv,) = C.propose(good, state, [], good[-1]["date"])
+    assert mv["why"] == ("14 days read better than the usual days before them (their standing among those days adds "
+                         "up to 2.1, a step needs 2.0; 8 clearly better, 0 the other way), in "
+                         + C.SIGNAL_WORDS["humour"])
     # and three weeks of the same never bring a humour dial back by themselves
     flat = [_day(i, clean=6) for i in range(70)]
     assert _walk(flat, dial="humour", start=1, rows=[{**RULE_MOVED[0], "dial": "humour", "to": 1}]) == (1, [])
@@ -988,9 +995,9 @@ def _write_character(home, *, rule, dials, rows, through):
     return root
 
 
-def test_a_character_of_rule_two_is_replayed_under_rule_three(tmp_path):
+def test_a_character_of_rule_two_is_replayed_under_the_current_rule(tmp_path):
     # catches: a rule change that leaves the live path as the old rule made it (the version not bumped)
-    assert C.RULE_VERSION == 3
+    assert C.RULE_VERSION == 5
     start = {"at": "2027-01-01T10:00:00Z", "kind": C.KIND_START, "dials": dict(C.START), "why": "the starting character"}
     old_move = {"at": "2027-01-20T03:00:00Z", "kind": C.KIND_MOVE, "rule": 2, "dial": "humour", "from": 1, "to": 2,
                 "why": "4 days read better than its usual, in how often the owner joked with it",
@@ -1000,14 +1007,14 @@ def test_a_character_of_rule_two_is_replayed_under_rule_three(tmp_path):
                             rows=[start, old_move], through=days[-1]["date"])
     assert C.needs_replay(C.load(tmp_path), C.log_rows(tmp_path))
     said = C.replay(tmp_path, days, now=datetime.datetime(2027, 2, 1, 10, tzinfo=UTC))
-    assert said.startswith("the rule that moves the dials changed (now rule 3)")
+    assert said.startswith("the rule that moves the dials changed (now rule 5)")
     state = C.load(tmp_path)
-    # 25 ordinary days move nothing under rule 3: the joking move is gone, the dials are the start's
-    assert state["rule"] == 3 and state["dials"] == dict(C.START)
+    # 25 ordinary days move nothing under rule 4: the joking move is gone, the dials are the start's
+    assert state["rule"] == 5 and state["dials"] == dict(C.START)
     rows = C.log_rows(tmp_path)
     assert [r["kind"] for r in rows] == [C.KIND_START, C.KIND_REPLAY]
     assert "joked" not in (root / C.LOG_FILENAME).read_text()
-    kept = list(root.glob("character.log.before-rule3.*.jsonl"))
+    kept = list(root.glob("character.log.before-rule5.*.jsonl"))
     assert len(kept) == 1 and "joked" in kept[0].read_text()
     assert not C.needs_replay(C.load(tmp_path), C.log_rows(tmp_path))
 
@@ -1018,7 +1025,7 @@ def test_the_daily_rule_replays_a_rule_two_character_before_it_runs(tmp_path):
     _write_character(tmp_path, rule=2, dials=dict(C.START), rows=[start], through=days[-2]["date"])
     assert C.daily(tmp_path, days, now=datetime.datetime(2027, 1, 11, 10, tzinfo=UTC)) == []
     state = C.load(tmp_path)
-    assert state["rule"] == 3 and state["daily_through"] == days[-1]["date"] and state["dials"] == dict(C.START)
+    assert state["rule"] == 5 and state["daily_through"] == days[-1]["date"] and state["dials"] == dict(C.START)
     assert C.log_rows(tmp_path)[-1]["kind"] == C.KIND_REPLAY
 
 
@@ -1180,14 +1187,15 @@ def test_the_three_weeks_are_compared_over_the_days_that_have_a_number(monkeypat
     assert len(C.propose(days, _state(-1, changed), [{**RULE_MOVED[0], "usual": now + 0.002}], days[-1]["date"])) == 1
 
 
-def test_a_count_no_day_can_have_is_read_as_a_very_large_one():
+def test_a_count_no_day_can_have_says_nothing_and_stops_nothing():
     # review r6 (older than this change, and in the new numbers too): a count of 10**400 made a share that is
     # no number, and the daily rule did nothing while that record was in the file
     bad = _day(5, msgs=10 ** 400, corrections=10 ** 400, up=3)
     bad["own"] = {"clean_turns": 10 ** 400, "trouble": 10 ** 400}
     bad["shades"] = {"proud": 10 ** 400, "relieved": 2}
     sig = C.day_signals(bad)
-    assert sig["faulted"] == 0.5 and 0.0 < sig["approved"] <= 1e-5 and -2.0 <= sig["humour"] <= 1.0
+    # §4XN review round 1 (m2): it was capped and BELIEVED (half the answers faulted, at full weight)
+    assert sig == {"warmth": None, "humour": None, "faulted": None, "approved": None}
     assert C._day_weight(bad, "humour") == 1.0 and C._day_weight(bad, "faulted") == 1.0
     days = [_day(i, msgs=6) for i in range(30)]
     days[5] = bad
@@ -1196,7 +1204,8 @@ def test_a_count_no_day_can_have_is_read_as_a_very_large_one():
 
 def test_the_words_the_owner_reads_are_these(tmp_path):
     # the words themselves (a test that compares a reason with the table it was built from pins nothing)
-    assert C.SIGNAL_WORDS["humour"] == "how its own work went (clean turns, relief and pride against trouble)"
+    assert C.SIGNAL_WORDS["humour"] == ("how its own work went (the share of its turns that went through clean, "
+                                        "against the ones that ran into trouble)")
     assert C.SIGNAL_WORDS["directness"] == ("how its answers were judged (the share of a day's answers thumbed up, and "
                                             "the share corrected or thumbed down, each against its own usual)")
     v = C.view(tmp_path)

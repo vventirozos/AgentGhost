@@ -24,7 +24,7 @@ from ghost_agent.utils import provenance as PV
 from ghost_agent.utils.logging import request_id_context
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_4sx_d3_kept import LAB, LAB2, PID, _app, _det, _lab, ctx, fake, scope  # noqa: E402,F401
+from test_4sx_d3_kept import LAB, PID, _app, _det, _lab, ctx, fake, scope  # noqa: E402,F401
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "ghost_agent"
 CODE = "question_not_instruction"
@@ -287,10 +287,6 @@ def _routes(fake, lifetime="kept"):
     fake.on("PUT", f"/v1/labs/{LAB}/files", (200, {"bytes": 17}))
     fake.on("PUT", f"/v1/labs/{LAB}/tree", (200, {"entries": 3, "bytes": 40}))
     fake.on("POST", f"/v1/labs/{LAB}/deploy", (200, {"lab_id": LAB, "app": _app(), "probe": {"ok": True}}))
-    fake.on("POST", f"/v1/labs/{LAB}/switch", (200, {"switched": True, "from_lab": LAB2, "app": _app(),
-                                                     "probe": {"ok": True}}))
-    fake.on("POST", f"/v1/labs/{LAB}/rollback", (200, {"lab_id": LAB, "rolled_back_from": LAB2, "app": _app(),
-                                                       "probe": {"ok": True}}))
     fake.on("POST", f"/v1/labs/{LAB}/restore", (200, {"restored": "b1", "app": _app(), "probe": {"ok": True}}))
     fake.on("POST", f"/v1/labs/{LAB}/keep", (200, _det(app=_app(state="stopped"))))
 
@@ -306,8 +302,6 @@ PUBLISH_CALLS = {
                    ("PUT", f"/v1/labs/{LAB}/tree")),
     "deploy": (dict(action="deploy", lab_id=LAB, params={"folder": f"/workspace/{_F}"}),
                ("POST", f"/v1/labs/{LAB}/deploy")),
-    "switch": (dict(action="switch", lab_id=LAB, params={"from_lab": LAB2}), ("POST", f"/v1/labs/{LAB}/switch")),
-    "rollback": (dict(action="rollback", lab_id=LAB), ("POST", f"/v1/labs/{LAB}/rollback")),
     "restore": (dict(action="restore", lab_id=LAB, params={"backup_id": "b1"}),
                 ("POST", f"/v1/labs/{LAB}/restore")),
     "keep": (dict(action="keep", lab_id=LAB, params={"app": {"name": "shop", "member": "web", "port": 8080,
@@ -552,7 +546,9 @@ def _called(node):
     return getattr(node.func, "id", None) or getattr(node.func, "attr", None)
 
 
-#: the last path segment of a host route that changes what a kept lab serves
+#: the last path segment of a host route that changes what a kept lab serves. `switch` / `rollback`: the agent's
+#: actions are gone (§4XL) and no code calls those routes — they stay listed so a call to one, put back anywhere
+#: outside the action table, still fails the walk below
 _PUBLISH_ROUTES = {"files", "tree", "deploy", "switch", "rollback", "restore", "keep"}
 
 

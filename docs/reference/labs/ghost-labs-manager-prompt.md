@@ -1,3 +1,5 @@
+> Design record, not a description of the running system: the second-version route for kept apps (rehearse / switch / rollback / twin) was removed on 2026-12-11 (§4XL). What the system does now: docs/features/labs.html.
+
 # Build `ghost-labs`: a disposable lab-container manager for a Raspberry Pi 5
 
 You are building a small, deterministic service that runs on a dedicated Raspberry Pi 5

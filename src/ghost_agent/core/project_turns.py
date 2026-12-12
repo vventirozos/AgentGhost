@@ -47,6 +47,14 @@ from ..utils.logging import Icons, pretty_log
 logger = logging.getLogger("GhostAgent")
 
 TASK_TURN_RID_PREFIX = "sub-ptask-"
+
+
+def task_leaf_id(task_id) -> str:
+    """§4XL L1: the leaf id of ONE attempt of a task's turn: ``ptask-<task>-a<hex>``. Every reader keyed by leaf
+    (the run stop at leaf end, the lab leaf tag, the boot reaper) means the attempt; the build key
+    (`lab_waits.BUILD_KEY`) is the part before the last ``-a``."""
+    import secrets
+    return f"ptask-{str(task_id)[:12]}-a{secrets.token_hex(4)}"
 #: §4UY P15: an owner-run task turn ended with its task still open — reopened, and the batch stops on it
 TASK_TURN_UNCLOSED_PREFIX = "task turn ended unclosed"
 TASK_TURN_LABEL = "ptask"
@@ -2049,6 +2057,41 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         except Exception:  # noqa: BLE001
             logger.debug("task turn: idle sweep flush skipped", exc_info=True)
 
+    #: §4XL L2: [wait code, needed_mb] of this attempt's refused `lab create` (set after the turn)
+    _lab_seen: list = ["", 0]
+
+    def _lab_wait(plan, head: str, _event) -> AdvanceResult:
+        """§4XL L2: the unattended turn ended with its task open after the labs host could not make a lab (down,
+        full, Tor or firewall not up). That is not the task failing: it goes back to PENDING with a hold the
+        unattended pick honours until `/v1/health` has room (`lab_waits.held_ids`); after MAX_ROUNDS waits it
+        goes to the owner. (This was built for the old one-shot executor and never wired to task turns.)"""
+        from .lab_waits import MAX_ROUNDS, clear_holds, clear_rounds, rounds_of, set_hold
+        from .project_advancer import LAB_GAVE_UP_PREFIX, LAB_NO_LAB_HELD_PREFIX, LAB_WAIT_PREFIX
+        code, need = str(_lab_seen[0]), int(_lab_seen[1] or 0)
+        said = head[:200] or "(no reply)"
+        if rounds_of(store, project_id, tid) >= MAX_ROUNDS:
+            _why = f"{code}: no lab after {MAX_ROUNDS} waits for the labs host — {said[:160]}"
+            plan.update_status(tid, TaskStatus.NEEDS_USER, result=_why, wait=("owner", code, _why))
+            store.log_event(project_id, tid, "autoadvance_lab_wait_gave_up", {"code": code, "via": "task_turn"})
+            clear_rounds(store, project_id, tid)          # the owner's retry gets its waits again
+            _work_log_step(store, project_id, nxt, outcome="held", note=_why[:300])
+            _event("held", {"hold": "lab_gave_up"})
+            return AdvanceResult(True, tid, "blocked", f"{LAB_GAVE_UP_PREFIX} [{code}]: {_why}")
+        set_hold(store, project_id, tid, code, said, need)     # the hold BEFORE the claim is released
+        _back = _release(f"waiting for the labs host ({code}): {said}"[:300]) or "PENDING"
+        if _back not in ("PENDING", "READY"):
+            clear_holds(store, project_id, [tid])         # a claimed owner hold went back to its hold
+        store.log_event(project_id, tid, "autoadvance_lab_wait", {"code": code, "via": "task_turn",
+                                                                  "reason": said})
+        _work_log_step(store, project_id, nxt, outcome="reopened",
+                       note=(f"{code}: back to PENDING until the labs host has room: {said}"
+                             if _back in ("PENDING", "READY") else
+                             f"{code}: no lab; back to the owner's hold ({_back}): {said}"))
+        _event("lab_wait", {"code": code, "reopened": _back})
+        if _back not in ("PENDING", "READY"):
+            return AdvanceResult(True, tid, "coding", f"{LAB_NO_LAB_HELD_PREFIX} [{code}]: {said} (back to {_back})")
+        return AdvanceResult(True, tid, "coding", f"{LAB_WAIT_PREFIX} [{code}]: {said}")
+
     async def _finish(reply, exit_kind, exc):
         elapsed = max(0.0, time.time() - t0)
         _h = _settle_holds()                    # round 5: the holds first — a charge that fails cannot lose them
@@ -2162,6 +2205,8 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             _event("unclosed", {"reopened": _back})
             return AdvanceResult(True, tid, "blocked", f"{TASK_TURN_UNCLOSED_PREFIX} on '{tid}' — task back to "
                                                        f"{_back}: {head[:200] or '(no reply)'}")
+        if status == "IN_PROGRESS" and unattended and _lab_seen[0]:
+            return _lab_wait(plan, head, _event)
         if status == "IN_PROGRESS":
             _why = f"the task's turn ended without closing it: {head or '(no reply)'}"
             plan.update_status(tid, TaskStatus.FAILED, failure_reason=_why[:500])
@@ -2177,6 +2222,18 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
     exit_kind = ""
     exc: Optional[BaseException] = None
     _change_key = ""
+    # §4XL L1: one leaf id per ATTEMPT ("<build>-a<hex>": `run_leaf_turn` cuts the build key at the last "-a").
+    # The id was the same for every attempt of a task, so the first attempt's end (`runs._LEAF_ENDED`, the boot
+    # reaper's list) named the second attempt too and stopped every run it started.
+    _leaf_id = task_leaf_id(tid)
+    if unattended:
+        # review: the note is keyed by the TASK (the build), and a cancelled attempt re-raises before it is taken
+        # below — so it is dropped here, before this attempt can write its own
+        try:
+            from .lab_waits import take_seen as _drop_stale
+            _drop_stale(_leaf_id.rsplit("-a", 1)[0])
+        except Exception:  # noqa: BLE001
+            logger.debug("task turn: stale lab wait not dropped", exc_info=True)
     try:
         # §4UM review: what the turn changes is a change once the first plan was finished — inside the owner's
         # request, part of that request's entry (the owner's message is its ask); unattended, an entry of its own
@@ -2194,7 +2251,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         reply = await run_leaf_turn(
             # review m1: the background lane (yield to every foreground request) only for idle autopilot — a
             # scheduled or probe batch IS a request, and its own turn waited on itself there
-            context, leaf_id=f"ptask-{str(tid)[:12]}", prompt=prompt, is_background=(unattended and not outer),
+            context, leaf_id=_leaf_id, prompt=prompt, is_background=(unattended and not outer),
             max_turns=TASK_TURN_MAX_TURNS, timeout_s=budget_s, project_id=project_id,
             allowed_tools=None, origin=origin, request_id=rid, label=TASK_TURN_LABEL,
             leaf_end=unattended, prepare_agent=_prepare(watch))
@@ -2227,6 +2284,22 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         # turn's model calls are not background — an owner's request never aborts them, so it is the server.
         # The owner's own run too (round 7): reopened, never FAILED over a server error
         exit_kind = "aborted" if (not outer and _foreground_busy(context)) else "upstream"
+    if unattended:
+        # §4XL L2: the "no lab right now" answer this attempt's `lab create` got and no later create cleared
+        # (`lab_waits.note_outcome`, keyed by the build). Taken on EVERY exit, so a later attempt never reads it.
+        try:
+            from .lab_waits import take_seen
+            _lab_seen[0], _lab_seen[1] = take_seen(_leaf_id.rsplit("-a", 1)[0])
+            if not _lab_seen[0] and not exit_kind:
+                # review: the three waits are CONSECUTIVE — an attempt that RAN TO ITS OWN END without a lab wait
+                # (it got its lab, or never asked) starts the count again. Not a deferred, aborted, timed-out or
+                # crashed attempt: those say nothing about the labs host, and clearing on them let a task
+                # alternate wait / deferral for ever without reaching the owner (second review).
+                from .lab_waits import clear_rounds, rounds_of
+                if rounds_of(store, project_id, tid):
+                    clear_rounds(store, project_id, tid)
+        except Exception:  # noqa: BLE001
+            logger.debug("task turn: lab wait not read", exc_info=True)
     if _change_key:
         try:
             from ..memory.projects import flush_change_log

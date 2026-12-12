@@ -895,8 +895,23 @@ class SelfStateThread:
         if not (base.source == M.SOURCE_OWNER and n and label == base.label):
             cur.source = M.SOURCE_AUTO
         self._store_locked(cur)
-        self._append_history_locked(cur, M.KIND_DECAY, prev=self._describe(base))
+        self._append_history_locked(self._as_at(stored, cur, cur.set_at), M.KIND_DECAY, prev=self._describe(base))
         return cur
+
+    def _as_at(self, stored: Optional[Mood], row: Mood, at_iso: str) -> Mood:
+        """§4XN: ``row`` for the JOURNAL, with the pair as it stood at ``at_iso`` — the instant the row is dated.
+        A decay row is dated when the mood wore off and carried the pair of the later moment somebody looked
+        (a row dated 20:46 held the numbers of 21:30). The label and level are the row's own; only the two
+        numbers are worked out for its date. ``row`` itself (what is stored) is not touched. Never raises."""
+        try:
+            at = M.parse_iso_utc(at_iso)
+            if stored is None or at is None:
+                return row
+            p, e = self._evolve(stored, at)[:2]
+            import dataclasses
+            return dataclasses.replace(row, p=p, e=e)
+        except Exception:  # noqa: BLE001
+            return row
 
     def settle(self, *, now: Optional[datetime.datetime] = None) -> MoodView:
         """Write down what time did to the mood (a step down, a wearing

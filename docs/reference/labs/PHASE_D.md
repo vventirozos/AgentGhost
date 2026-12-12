@@ -1,3 +1,5 @@
+> Design record, not a description of the running system: the second-version route for kept apps (rehearse / switch / rollback / twin) was removed on 2026-12-11 (§4XL). What the system does now: docs/features/labs.html.
+
 # Phase D — projects on the inventory, kept machines, the switch (design, 2026-11-04)
 
 Source of truth: UNIFIED_DESIGN.md §3.2–§3.4, §4, §5, §12 findings 3–7/11–13, §14 row D; PHASE_C.md for what C built.

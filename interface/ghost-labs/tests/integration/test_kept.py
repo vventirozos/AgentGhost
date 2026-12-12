@@ -181,39 +181,47 @@ def test_backup_restore(labs, kept):  # noqa: F811
     assert st == 404 and out["error"] == "unknown_backup"
 
 
-def test_rehearse_keeps_data_and_port(labs, kept):  # noqa: F811
+def test_removed_routes_answer_410(labs, kept):  # noqa: F811
+    """§4XL: rehearse / switch / rollback are gone; the kept app is not touched by a call to them."""
     port = app_state(labs, kept)["host_port"]
     n = int(get(labs, kept, "/count"))
-    out = labs.ok("POST", f"/v1/labs/{kept}/rehearse")
-    assert out["recreated"]["ok"] is True and out["twin"]["probe"]["ok"] is True, out
-    assert leftovers(out["twin"]["lab_id"]) == []
-    assert app_state(labs, kept)["host_port"] == port
+    for path, body in (("rehearse", None), ("switch", {"from_lab": kept}), ("rollback", {"restore_snapshot": False})):
+        st, out = labs.call("POST", f"/v1/labs/{kept}/{path}", body)
+        assert st == 410 and out["error"] == "removed" and out["action"] == path, (path, st, out)
+        assert "deploy to the kept lab updates it in place" in out["hint"]
+    assert "no_switch" in labs.ok("GET", "/v1/health")["features"]
+    a = app_state(labs, kept)
+    assert a["state"] == "up" and a["host_port"] == port
     assert get(labs, kept, "/count") == str(n + 1)
 
 
-def test_switch_and_rollback(labs, kept, project):  # noqa: F811
-    port = app_state(labs, kept)["host_port"]
+def test_second_kept_lab_of_the_app_is_refused(labs, kept, project):  # noqa: F811
+    """§4XL: one kept lab per app — a second lab of the same app stays disposable and the live one keeps serving."""
     n = int(get(labs, kept, "/count"))
     v2 = labs.create(template="python-app", owner=f"project:{project}", label="itest-v2")["lab_id"]
     try:
-        out = labs.ok("POST", f"/v1/labs/{v2}/keep", {
+        st, out = labs.call("POST", f"/v1/labs/{v2}/keep", {
             "app": {"name": APP, "member": "app", "cmd": "python3 app.py", "port": 8080, "health": {"http": "/"}},
             "secrets": ["APP_TOKEN"]})
-        assert out["app"]["state"] == "staged"
-        d = labs.ok("POST", f"/v1/labs/{v2}/deploy", {"archive_b64": archive("v2")})
-        assert d["app"]["state"] == "staged"
-        assert get(labs, kept, "/") == "ok v1b"                  # v1 still serving
-        sw = labs.ok("POST", f"/v1/labs/{v2}/switch", {"from_lab": kept})
-        assert sw["switched"] is True, sw
-        assert get(labs, v2, "/") == "ok v2"
-        assert get(labs, v2, "/count") == str(n + 1)              # shared data moved over
-        assert app_state(labs, v2)["host_port"] == port
-        r = subprocess.run(["curl", "-sS", "-m", "20", app_state(labs, v2)["url"]], capture_output=True, text=True)
-        assert r.stdout == "ok v2"
-        rb = labs.ok("POST", f"/v1/labs/{v2}/rollback", {"restore_snapshot": False})
-        assert rb["probe"]["ok"] is True, rb
-        assert get(labs, kept, "/") == "ok v1b"
-        assert get(labs, kept, "/count") == str(n + 2)
-        assert app_state(labs, kept)["host_port"] == port
+        assert st == 409 and out["error"] == "app_exists" and out["kept_lab"] == kept, (st, out)
+        assert labs.ok("GET", f"/v1/labs/{v2}")["lifetime"] == "disposable"
+        assert get(labs, kept, "/") == "ok v1b"                  # still serving, same data
+        assert get(labs, kept, "/count") == str(n + 1)
+        st, out = labs.call("POST", f"/v1/labs/{kept}/keep", {     # the same lab again: the update path's answer
+            "app": {"name": APP, "member": "app", "cmd": "python3 app.py", "port": 8080}})
+        assert st == 409 and out["error"] == "already_kept"
     finally:
-        labs.destroy(v2, include_kept=1)
+        labs.destroy(v2)
+
+
+def test_a_mysql_lab_is_not_keepable(labs, project):  # noqa: F811
+    """§4XL K3: MySQL and Patroni labs are for disposable use only."""
+    db = labs.create(template="mysql-single", owner=f"project:{project}", label="itest-mysql-keep")["lab_id"]
+    try:
+        st, out = labs.call("POST", f"/v1/labs/{db}/keep", {"app": {"name": "itest-db-" + project[-4:], "member": "db1",
+                                                                    "port": 3306, "health": {"tcp": True}}})
+        assert st == 409 and out["error"] == "not_keepable" and out["members"] == ["db1"], (st, out)
+        assert labs.ok("GET", f"/v1/labs/{db}")["lifetime"] == "disposable"
+    finally:
+        labs.destroy(db)
+        assert leftovers(db) == []

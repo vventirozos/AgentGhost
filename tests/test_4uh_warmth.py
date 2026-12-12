@@ -314,8 +314,9 @@ def test_ordinary_new_days_do_not_read_worse_than_an_old_norm_of_good_days():
 
 
 def test_a_new_day_is_judged_against_new_days():
-    days = _dated([_rec(msgs_rated=6, msgs_warm=1)] * 6 + [_rec(msgs_rated=6, msgs_warm=3)])
+    days = _dated([_rec(msgs_rated=6, msgs_warm=1)] * C.STAND_MIN_DAYS + [_rec(msgs_rated=6, msgs_warm=3)])
     assert C.day_pulls(days) == {days[-1]["date"]: {"warmth": 1}}
+    assert C.day_pulls(days[1:]) == {}                         # §4XN: one usual day short of a standing
     assert C.signal_scales(days[0])["warmth"] == "emotions" and C.signal_scales(_rec())["warmth"] == "counts"
     assert C.signal_scales({"msgs_rated": True})["warmth"] == "counts"
 
@@ -358,11 +359,12 @@ def test_the_day_record_line_says_how_the_owner_talked_in_counts():
 
 
 def test_the_pull_line_matches_the_rule_and_says_when_there_is_no_norm():
-    days = _dated([_rec(msgs_rated=6, msgs_warm=1)] * 6 + [_rec(msgs_rated=6, msgs_warm=3)])
+    days = _dated([_rec(msgs_rated=6, msgs_warm=1)] * C.STAND_MIN_DAYS + [_rec(msgs_rated=6, msgs_warm=3)])
     line = C.pull_line(days, days[-1]["date"])
     assert line.startswith(days[-1]["date"] + " vs usual: ")
+    assert "warmth 0.50, not enough days yet to compare (needs 10)" in C.pull_line(days[1:], days[-1]["date"])
     # §4VU: six answers and nothing judged is an ordinary day for directness (0 against a usual of 0)
-    assert "warmth higher (0.5 vs 0.2), pulls up" in line and ("directness: corrected or thumbed down about usual (0% of answers vs 0%); "
+    assert "warmth higher (0.50 vs 0.17), pulls up" in line and ("directness: corrected or thumbed down about usual (0% of answers vs 0%); "
                                                                "thumbed up about usual (0% of answers vs 0%)") in line
     # §4VU review r5: two answers and nothing judged is a day too — an ordinary one, counted for a third
     thin = _dated([_rec(msgs_rated=6, msgs_warm=1)] * 6 + [_rec(msgs_rated=2, msgs_warm=2)])
@@ -372,9 +374,10 @@ def test_the_pull_line_matches_the_rule_and_says_when_there_is_no_norm():
     assert "directness no signal today" in C.pull_line(none, none[-1]["date"])    # no answer at all
     assert C.day_pulls(days) == {days[-1]["date"]: {"warmth": 1}}
     first = C.pull_line(days, days[0]["date"])
-    assert "warmth 0.2, not enough days yet to compare (needs 5)" in first
-    usual = C.pull_line(days, days[5]["date"])
-    assert "warmth about usual (0.2 vs 0.2)" in usual
+    assert "warmth 0.17, not enough days yet to compare (needs 10)" in first
+    more = _dated([_rec(msgs_rated=6, msgs_warm=1)] * (C.STAND_MIN_DAYS + 1))
+    usual = C.pull_line(more, more[-1]["date"])
+    assert "warmth about usual (0.17 vs 0.17)" in usual
 
 
 def test_the_pull_line_never_raises():

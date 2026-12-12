@@ -504,8 +504,11 @@ async def test_too_little_turn_time_is_an_outcome_never_a_crash(tmp_path, lfake,
             raise L._NoTurnTime()
         monkeypatch.setattr(L, "_time_left_s", lambda: None)
         monkeypatch.setattr(L, "_long_call", boom)
-        out = await L.tool_lab(ctx, action="rehearse", lab_id="lab_0000aa03")
-        assert "no_time" in str(out)
+        # the escape path: the up-front check let it through (no turn clock), the long call itself ran out
+        # (§4XL: this was `rehearse`, which is gone; `backup` goes straight to `_long_call` the same way)
+        out = await L.tool_lab(ctx, action="backup", lab_id="lab_0000aa03")
+        assert "LAB ERROR (no_time)" in str(out) and "too little time left" in str(out)
+        assert out.reason_code == "lab_no_time" and out.world_changed is False
     finally:
         RS.reset(tok)
 

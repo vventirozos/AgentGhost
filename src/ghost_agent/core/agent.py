@@ -7921,15 +7921,12 @@ def _batch_call_depends(name: str, args: dict, prev_name: str, prev_args: dict) 
         # `deploy B folder=app` packed the folder before the get wrote it)
         return True
     if act in _LAB_LINEAGE_ACTIONS and pact in _LAB_LINEAGE_ACTIONS:
-        # versions of one app share a data volume and a lineage: keep / switch / destroy / backup of two labs in one
+        # versions of one app share a data volume and a lineage: keep / destroy / backup of two labs in one
         # batch run in written order (review 11-05 M4: a destroy decided drop_data while a keep of the next version
         # landed; r12 m2: two destroys side by side each saw the other still kept, so neither dropped the shared
         # volume — both said "KEPT: the other shares it")
         return True
     lid, plid = str(a.get("lab_id") or "").strip(), str(pa.get("lab_id") or "").strip()
-    flab, pflab = _lab_from_lab(a), _lab_from_lab(pa)
-    if (flab and flab == plid) or (pflab and pflab == lid):
-        return True                      # `switch B from_lab=A` and a call on A (review 11-05 M4)
     if lid and plid:
         return lid == plid
     # no lab id on one side: a `list` reports what the earlier changes left;
@@ -7956,17 +7953,6 @@ from ..tools.labs import LINEAGE_ACTIONS as _LAB_LINEAGE_ACTIONS  # noqa: E402
 from ..tools.labs import FILE_ACTIONS as _LAB_FILE_ACTIONS, WORKSPACE_WRITE_ACTIONS as _LAB_WS_WRITERS  # noqa: E402
 
 
-def _lab_from_lab(a: dict) -> str:
-    """``params.from_lab`` of a `lab` call (a dict, or JSON text), or ""."""
-    p = a.get("params")
-    if isinstance(p, str):
-        try:
-            p = json.loads(p) if p.strip() else {}
-        except ValueError:
-            p = {}
-    return str(p.get("from_lab") or "").strip() if isinstance(p, dict) else ""
-
-
 _RUN_LAB_RE = re.compile(r"^\s*(lab_[0-9a-f]{8})/")
 #: lab actions that change a kept app or which version of it serves (a `run` on that app follows / precedes them)
 _LAB_APP_ACTIONS = _LAB_LINEAGE_ACTIONS
@@ -7980,10 +7966,10 @@ def _run_call_depends(name, a, act, prev_name, pa, pact) -> bool:
     * run after run — the same name (start, then logs), or a nameless `status`
       after any changing run;
     * run on ``lab_x/…`` after a lab call on lab_x; a run after a lab
-      keep/deploy/switch/rollback/restore (the app it names);
+      keep/deploy/restore (the app it names);
     * lab after a changing run — on the run's lab (`run start` there, then
       `lab exec`/`destroy`), or a kept-app lab action after any changing run
-      (`run stop shop`, then `lab switch`)."""
+      (`run stop shop`, then `lab deploy`)."""
     from ..tools.runs import is_read_call as _rd
     if name == "run":
         if prev_name == "execute":
@@ -14296,7 +14282,26 @@ def mood_is_heard_on_this_request(context) -> bool:
 
 #: §4TC (review): refusals that are the system working as designed — a tool
 #: row carrying one of these reason codes is not "trouble" for the mood
-MOOD_BLIND_REASONS = frozenset({"untrusted_content", "owner_data_blocked", "owner_only"})
+#: §4XN (review 12-12): EVERY who-may-act wall (`tools.outcome.WHO_MAY_ACT_REASONS`), not the three codes that
+#: existed on 11-06 — the walls added since (a deploy the owner only asked about, keep after outside content, an
+#: unconfirmed forget, outside-content egress, plan-only) were booked as the agent's own failed calls: one wall
+#: tried twice read "2 tool calls failed" (−0.24) and took the clean turn's reward. One set, so a new wall code
+#: is blind the day it is added
+from ..tools.outcome import WHO_MAY_ACT_REASONS as _WHO_MAY_ACT_REASONS
+MOOD_BLIND_REASONS = frozenset({"untrusted_content", "owner_data_blocked", "owner_only"}) | _WHO_MAY_ACT_REASONS
+
+
+def _mood_row_text(text) -> str:
+    """§4XN: a stored tool row as the TOOL wrote it — without the loop's `[FAILURE BANNER]` line(s). The loop
+    puts that mark on top of a failure-shaped result before it is stored; the mood's end-of-turn readers read
+    the stored row, so a failed batch's JSON did not parse (0 tasks done, 0 failed, one "failed call") and a
+    refusal's head no longer matched (`result_is_rejection` is anchored). The mid-turn reader gets the result
+    before the mark: both must read the same thing."""
+    try:
+        from ..distill.outcome_heuristics import _without_banner_lines
+        return _without_banner_lines(text)
+    except Exception:  # noqa: BLE001
+        return str(text or "")
 
 
 def mood_write_changed(m) -> bool:
@@ -14312,6 +14317,41 @@ def mood_write_changed(m) -> bool:
     raw = m.get("content")
     return (isinstance(raw, _TO) and bool(getattr(raw, "declared", False)) and raw.status == _OS.OK
             and raw.world_changed is not False)
+
+
+def _is_loop_hint_row(m) -> bool:
+    """A `user` row the LOOP wrote (it opens "SYSTEM HINT (…"), not the person."""
+    return (isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+            and m["content"].lstrip().startswith("SYSTEM HINT ("))
+
+
+def correction_prior_pair(messages) -> Tuple[str, str]:
+    """``(the prior user request, the prior assistant reply)`` that the current user message may be correcting:
+    walking back from just before the CURRENT user turn. The current turn is the last row that is not one of the
+    loop's own hint rows — §4XN: the repro-first hint is appended as a `user` row before the judge is started;
+    with it there, "everything but the last row" still held the user's message, which was then taken for the
+    PRIOR request and compared with itself (jaccard 1.00 → the prior turn FAILED whenever the judge gave no
+    ruling). Pure."""
+    msgs = list(messages or [])
+    while msgs and _is_loop_hint_row(msgs[-1]):
+        msgs.pop()
+    prev_assistant = prev_user = ""
+    for m in reversed(msgs[:-1] if msgs else []):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            content = " ".join(i.get("text", "") for i in content
+                               if isinstance(i, dict) and i.get("type") == "text")
+        content = str(content or "")
+        if role == "assistant" and not prev_assistant:
+            prev_assistant = content
+        elif role == "user" and not prev_user:
+            prev_user = content
+        if prev_assistant and prev_user:
+            break
+    return prev_user, prev_assistant
 
 
 def _mood_blind_row(m) -> bool:
@@ -14333,6 +14373,12 @@ def mood_excuses_failure(text, reason_code=None) -> bool:
     whose tests failed (finding them is the work), and a result that reads
     "SUCCESS…" though the row was booked a failure (one live row: a file
     write)."""
+    # §4XN, decided after two review rounds: the row is read AS STORED, with the loop's failure mark. Under the
+    # mark the anchored refusal heads below do not match, so a marked refusal counts — as it has since the mark
+    # went on refusals. Reading under it re-opened the excuse for every refusal head, and the heads do not say
+    # whose trouble a refusal was (a guard's "REJECTED" and a bad argument's "REJECTED" are one head; two rounds
+    # of head lists each excused or blamed the wrong ones). Whose trouble it was is DECLARED instead: a wall's
+    # reason code is blind (`MOOD_BLIND_REASONS`), a transient one is RETRYABLE.
     t = str(text or "")
     if not t.strip():
         return False
@@ -14383,7 +14429,7 @@ def _mood_tool_json(text):
     mid-turn marker and the end-of-turn count) must read the same thing (review r1: one took the note for
     broken JSON, so the reply heard the pride of a task the mood then never booked)."""
     try:
-        return json.JSONDecoder().raw_decode(str(text or "").lstrip())[0]
+        return json.JSONDecoder().raw_decode(_mood_row_text(text).lstrip())[0]     # §4XN: under the mark
     except (TypeError, ValueError):
         return None
 
@@ -14579,7 +14625,10 @@ def _mood_tone_block(context) -> str:
                 while len(_MOOD_TONE_BY_REQ) > _MOOD_MEMO_MAX:
                     _MOOD_TONE_BY_REQ.popitem(last=False)
         return (line + "\n\n") if isinstance(line, str) and line else ""
-    except Exception:  # noqa: BLE001 — a state block never breaks a turn
+    except Exception as _e:  # noqa: BLE001 — a state block never breaks a turn
+        # §4XN: … but it says so. A reply that heard no tone because this raised left the same record as a
+        # neutral mood (no `mood_tone`): the two could not be told apart
+        logger.warning("mood tone block failed (%s: %s) — this reply hears no mood", type(_e).__name__, _e)
         return ""
 
 
@@ -14694,6 +14743,27 @@ def _self_image_block(context) -> str:
 _MOOD_SHADE_BY_REQ: "collections.OrderedDict[str, Tuple[str, str, float]]" = collections.OrderedDict()
 
 
+#: §4XN: per request, the shade it TOOK from the store (not the pride of its own task, which was never stored)
+_MOOD_SHADE_TAKEN: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()     # req → (name, stamp)
+
+
+def mood_shade_hand_back(context, req_id: str, *, cut: bool) -> bool:
+    """§4XN: the request is over. If it was CUT before it answered (``cut``) and it had taken the stored shade,
+    the shade goes back to the store — it is heard once by a REPLY, and no reply carried it (a cancelled request
+    used it up: the re-sent one heard nothing). Always forgets the request's entry. Never raises."""
+    try:
+        with _MOOD_MEMO_LOCK:
+            took = _MOOD_SHADE_TAKEN.pop(str(req_id or ""), None)
+        name, at = (took if isinstance(took, tuple) else (took or "", ""))
+        if not (cut and name):
+            return False
+        sm = _mood_model(context)
+        store = getattr(sm, "shade", None) if sm is not None else None
+        return bool(store is not None and store.give_back(name, at=at))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def mood_shade_heard(req_id: str) -> str:
     """The shade the reply of request ``req_id`` heard ("" = none)."""
     with _MOOD_MEMO_LOCK:
@@ -14738,6 +14808,11 @@ def _mood_shade_block(context) -> str:
             from ..selfhood import shade as _shade
             name = store.take()
             text = _shade.line(name)
+            if text:
+                with _MOOD_MEMO_LOCK:                 # §4XN: taken from the store — handed back if this request is cut
+                    _MOOD_SHADE_TAKEN[req_id] = (name, str(getattr(store, "taken_at", lambda: "")() or ""))
+                    while len(_MOOD_SHADE_TAKEN) > _MOOD_MEMO_MAX:
+                        _MOOD_SHADE_TAKEN.popitem(last=False)
             if not text and mood_tasks_done_so_far(req_id) > 0 and sm.may_shade_now():
                 name = _shade.PROUD
                 text = _shade.line(name)
@@ -38098,6 +38173,9 @@ class GhostAgent:
             if not isinstance(m, dict):
                 continue
             role, content = m.get("role"), m.get("content")
+            if isinstance(content, list):         # §4XN: a request with a picture is a request (its text parts)
+                content = " ".join(i.get("text", "") for i in content
+                                   if isinstance(i, dict) and i.get("type") == "text")
             if not isinstance(content, str) or not content.strip():
                 continue
             if role == "assistant" and not prev_assistant:
@@ -38250,29 +38328,7 @@ class GhostAgent:
         if not cache:
             return
 
-        # Walk messages[:-1] (everything before the current user turn)
-        # in reverse to find the most recent assistant + user contents.
-        prev_assistant = ""
-        prev_user = ""
-        msgs = list(messages or [])
-        scope = msgs[:-1] if msgs else []
-        for m in reversed(scope):
-            if not isinstance(m, dict):
-                continue
-            role = m.get("role")
-            content = m.get("content", "")
-            if isinstance(content, list):
-                content = " ".join(
-                    i.get("text", "") for i in content
-                    if isinstance(i, dict) and i.get("type") == "text"
-                )
-            content = str(content or "")
-            if role == "assistant" and not prev_assistant:
-                prev_assistant = content
-            elif role == "user" and not prev_user:
-                prev_user = content
-            if prev_assistant and prev_user:
-                break
+        prev_user, prev_assistant = correction_prior_pair(messages)
 
         if not prev_assistant:
             return
@@ -41009,6 +41065,8 @@ class GhostAgent:
                                    else bool(getattr(self.context, "_pressure_lockdown", False))),
                 project_id=project_id, elapsed_s=elapsed_s,
                 trajectory_id=trajectory_id, temperature=temperature,
+                # §4XN: no text of the reply existed (`_content` is then the marker note alone, never empty)
+                cut_unanswered=not str(partial or "").strip(),
                 aborted=True)        # §4TC: the cut is not something that happened to me (§4UW: what came before it is)
         except Exception as _exc:  # noqa: BLE001 — recording must never break the unwind
             logger.warning("aborted-turn record skipped for %s: %s: %s",
@@ -41245,6 +41303,7 @@ class GhostAgent:
         elapsed_s: Optional[float] = None,
         temperature: Optional[float] = None,
         aborted: bool = False,
+        cut_unanswered: bool = False,
     ) -> Optional["Trajectory"]:
         """Build and persist a Trajectory for the turn that just finished.
         Returns the row it wrote (None when the collector is not wired), so
@@ -41417,6 +41476,7 @@ class GhostAgent:
         intent_register_end(req_id or "", reading=False)        # … read once: the same id again finds none
         with _MOOD_MEMO_LOCK:                                  # the request is over: a client that sends the
             _MOOD_SHADE_BY_REQ.pop(str(req_id or ""), None)     # same id again starts a new one (review r3)
+            _MOOD_TONE_BY_REQ.pop(str(req_id or ""), None)      # §4XN: the tone memo too (it was read just above)
             _MOOD_TASK_DONE_REQ.pop(str(req_id or ""), None)    # §4UW: … and has closed no task yet
         # §4OG-2 (b): the DELIVERABLE decides before any shape rule — a green
         # last run, or a file this turn wrote that the reply hands over
@@ -41813,6 +41873,10 @@ class GhostAgent:
         # trajectory_collector is wired: the early return at the top of this
         # method gates both).
         try:
+            # §4XN: a request cut before it answered hands back the shade it took (heard by no reply). Whoever
+            # took it, and before the gate below: the shutdown stamp records outside any request's context
+            _unanswered = bool(aborted) and bool(cut_unanswered)
+            mood_shade_hand_back(self.context, str(req_id or ""), cut=_unanswered)
             if mood_moves_on_this_request(self.context):
                 _sm_mood = _mood_model(self.context)
                 if _sm_mood is not None:
@@ -41847,7 +41911,9 @@ class GhostAgent:
                                 completed=not aborted and not _upstream,
                                 failed=(traj.outcome == Outcome.FAILED.value) and not _upstream),
                             # read above, before the request's memo entry was dropped
-                            shade_heard=_shade_heard)
+                            # §4XN (review r2): … and no reply carried the pride of a task this request
+                            # closed when it was cut unanswered — the turn's pride is then the next reply's
+                            shade_heard=("" if _unanswered else _shade_heard))
             elif (not aborted and mood_job_tasks_count(self.context)):
                 # §4UB (evaluation: project work a job finished never registered): the wake-up of a job the
                 # OWNER started that closed project tasks DONE — that event only; the job's own failures and

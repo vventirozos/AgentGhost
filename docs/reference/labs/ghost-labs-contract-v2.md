@@ -1,3 +1,5 @@
+> Design record, not a description of the running system: the second-version route for kept apps (rehearse / switch / rollback / twin) was removed on 2026-12-11 (§4XL). What the system does now: docs/features/labs.html.
+
 # ghost-labs contract v2: delta over `ghost-labs-manager-prompt.md` (v1)
 
 Status: **the Phase A spec, 2026-11-03; independently reviewed (r3), all 23 findings folded into §11, which overrides §1–§10.** Where v2 and v1 differ, **v2 wins**. Sources: PLAN.md §3/§3b, UNIFIED_DESIGN.md §6/§11/§12/§13.

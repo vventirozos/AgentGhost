@@ -112,30 +112,6 @@ def test_content_renamed_into_place_after_a_push_is_not_live(ctx, store):
     assert e["changed"] == ["index.html"] and not e["deployed"]
 
 
-@pytest.mark.parametrize("switch_in", ["the same request", "a later request"])
-def test_content_renamed_into_place_after_a_staged_deploy_is_not_in_the_switch(ctx, store, switch_in):
-    """Review r2 MAJOR: a staged deploy cuts the version a later `lab switch` serves — not a push, still a cut."""
-    pid, ws = _built(store)
-    ctx.current_project_id = pid
-    with _Owner(ctx, "req-s-7", "try a new page"):
-        TP.prepare_project_write(ctx, project_id=pid)
-        _sh(ws, "echo '<h1>new design</h1>' > draft.html")
-        time.sleep(1.1)
-        MP.note_change_stage(store, pid, "lab_00000001")               # the staged version: the old index.html
-        time.sleep(1.1)
-        _sh(ws, "mv draft.html index.html")
-        if switch_in == "the same request":
-            time.sleep(1.1)
-            MP.note_change_push(store, pid, None, url="https://lab.example/", lab_id="lab_00000001",
-                                how="switch", rid="req-s-7", before_t=MP.staged_at(store, pid, "lab_00000001"))
-    MP.flush_change_log("req-s-7", reply="Swapped.")
-    if switch_in == "a later request":
-        store.record_deploy(pid, url="https://lab.example/", files=None, how="switch", lab_id="lab_00000001",
-                            before_ts=MP.staged_at(store, pid, "lab_00000001"))
-    (e,) = store.list_changes(pid, kind="change")
-    assert e["changed"] == ["index.html"] and not e["deployed"]
-
-
 def test_a_file_moved_in_with_an_older_content_time_is_dated_by_its_move(ctx, store, tmp_path):
     pid, ws = _built(store)
     ctx.current_project_id = pid

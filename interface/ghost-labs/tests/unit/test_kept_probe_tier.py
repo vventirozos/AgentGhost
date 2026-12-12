@@ -108,50 +108,8 @@ def test_a_probe_cannot_join_a_lineage_where_the_owner_keeps_a_lab_of_the_same_p
     with pytest.raises(LabError) as e:
         kept.keep("lab_pr", {"app": {"name": "chess", "member": "m1", "port": 80}}, "probe")
     assert e.value.code == "owner_only"
-    kept.keep("lab_pr", {"app": {"name": "chess", "member": "m1", "port": 80}}, "owner")   # the owner may
-
-
-def test_a_probe_cannot_switch_away_from_or_roll_back_to_an_owners_lab(env):  # noqa: F811
-    from fastapi.testclient import TestClient
-    from ghost_labs.api import create_app
-    from .test_api import Svc
-    m = env
-    svc = Svc(m)
-    seen = []
-
-    class _K:
-        def switch(self, lab_id, from_lab):
-            seen.append(("switch", lab_id, from_lab))
-            return {"switched": True}
-
-        def rollback(self, lab_id, snap):
-            seen.append(("rollback", lab_id))
-            return {"rolled_back": True}
-
-        def _app(self, lab_id):
-            return {"switched_from": "lab_own"}
-    svc.kept = _K()
-    c = TestClient(create_app(svc, "k" * 64))
-    add_lab(m, "lab_own", owner="project:p", origin="owner", lifetime="kept")
-    add_lab(m, "lab_prb", owner="project:p", origin="probe", lifetime="kept")
-    add_lab(m, "lab_prb2", owner="project:p", origin="probe", lifetime="kept")
-    h = {"X-Labs-Key": "k" * 64, "X-Labs-Origin": "probe"}
-    assert c.post("/v1/labs/lab_prb/switch", json={"from_lab": "lab_own"}, headers=h).json()["error"] == "owner_only"
-    assert c.post("/v1/labs/lab_prb/rollback", json={}, headers=h).json()["error"] == "owner_only"
-    assert seen == []
-    assert c.post("/v1/labs/lab_prb/switch", json={"from_lab": "lab_prb2"}, headers=h).json() == {"switched": True}
-    ho = {"X-Labs-Key": "k" * 64, "X-Labs-Origin": "owner"}
-    assert c.post("/v1/labs/lab_prb/rollback", json={}, headers=ho).json() == {"rolled_back": True}
-
-
-def test_a_served_probe_version_keeps_its_retire_date(kept, env):  # noqa: F811
-    """agent §4SX D3 code r1 #2."""
-    m = env
-    add_lab(m, "lab_p1", owner="project:q", origin="probe", lifetime="kept")
-    add_lab(m, "lab_o1", owner="project:o", origin="owner", lifetime="kept")
-    assert kept._live_retire("lab_p1") > time.time() + 86000
-    assert kept._live_retire("lab_o1") is None
-
+    # the owner may join the lineage (another app: one kept lab per app, §4XL)
+    kept.keep("lab_pr", {"app": {"name": "chess-two", "member": "m1", "port": 80}}, "owner")
 
 
 def test_the_reaper_retires_a_probe_kept_lab_with_its_lease_and_secrets_and_no_backup(kept, env, monkeypatch):  # noqa: F811

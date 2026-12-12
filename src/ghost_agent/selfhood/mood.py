@@ -234,12 +234,48 @@ def rest_clamp(rest) -> Tuple[float, float]:
     return (max(-REST_MAX, min(REST_MAX, clamp(rp))), max(-REST_MAX, min(REST_MAX, clamp(re_))))
 
 
+def keep_audible(own, leaned):
+    """§4XN: ``leaned`` (``own`` after the character's lean), kept just over the first threshold when ``own`` was
+    audible by itself, is one of ``AUDIBLE_ALONE_KINDS`` and the lean took it under. Scaled as a whole (the pair
+    keeps its direction); done ON ARRIVAL like the lean itself, so the ledger books what really moved. Any other
+    event, a lean that made it stronger, and an event that was never audible alone are returned as they are."""
+    try:
+        if own is None or leaned is None or leaned is own or getattr(own, "kind", "") not in AUDIBLE_ALONE_KINDS:
+            return leaned
+        first = INTENSITY_THRESHOLDS[0]
+        m0 = max(abs(own.dp), abs(own.de))
+        m1 = max(abs(leaned.dp), abs(leaned.de))
+        # the kept size: a little over the threshold, by the event's own size (so a thumbs-down stays heavier
+        # than a correction and a correction than a thumbs-up, at every warmth), never over that size
+        target = min(m0, first + AUDIBLE_EPS * min(1.0, m0 / AUDIBLE_REF))
+        if m0 < first or m1 >= target or m1 <= 0:
+            return leaned
+        k = target / m1
+        import dataclasses
+        return dataclasses.replace(leaned, dp=round(leaned.dp * k, 4), de=round(leaned.de * k, 4))
+    except Exception:  # noqa: BLE001
+        return leaned
+
+
 def read_off(p: float, e: float, *, held_label: str = "", held_intensity: int = 0,
              novelty: bool = False) -> Tuple[str, int, bool]:
     """``(label, intensity, novelty)`` for a pair, given what was held."""
-    n = level_for(max(abs(p), abs(e)), held_intensity)
+    mag = max(abs(p), abs(e))
+    n = level_for(mag, held_intensity)
     if n == 0:
         return NEUTRAL, 0, False
+    raw = level_for(mag, 0)
+    if n > raw:
+        # §4XN: a level is held by the margin only for the mood that EARNED it — the margin exists so that a mood
+        # which only decays reads the same whenever it is looked at. A pair that left the held mood's region
+        # (a thumbs-down changed to a thumbs-up: −0.225 → +0.1875) read "content, 1" on the level the opposite
+        # mood had earned; the same thumbs-up on a fresh state reads neutral
+        kept = held_region(p, e, held_label if held_label != NEUTRAL else "")
+        was = _CURIOUS_BASE if held_label == CURIOUS else held_label
+        if not was or was == NEUTRAL or kept != was:
+            n = raw
+            if n == 0:
+                return NEUTRAL, 0, False
     # the novelty tag: "curious" wherever the pair is pleasant AND energetic.
     # Trouble wins the sign of P — once P is not positive (or the energy is
     # gone) the tag is dropped and the plain region is read. (WHO keeps the
@@ -381,6 +417,16 @@ EV_PRAISE = (+0.10, 0.0)
 #: off within about an hour and a half unless the visit brings more. Replayed over 11-11..11-16 with the 4 h
 #: half-life: 73 of 79 owner replies heard a mood (58 without it); on the two quiet days 11-15/16, 10 of 12 (was 1)
 EV_RETURN = (+0.20, +0.10)
+#: §4XN: the owner's single reactions that are meant to be heard ON THEIR OWN (a thumb, a correction, the owner
+#: back after a long quiet). The character's lean may make one land lighter, never silent: at warmth −1 (the
+#: live dial, ×0.75) the return lift was 0.15 and a thumbs-up 0.1875, both under the first threshold — 19 of 29
+#: returns since 11-22 left the mood neutral, while the unpleasant side (a correction, raised for this in §4WQ;
+#: a thumbs-down) was still heard alone
+AUDIBLE_ALONE_KINDS = ("thumb_up", "thumb_down", "correction", "return")
+#: how far over the first threshold such an event is kept
+AUDIBLE_EPS = 0.02
+#: … for an event of this size (a thumbs-down); a smaller one gets its share of the room
+AUDIBLE_REF = 0.30
 #: the same quiet that makes the face read "bored" (``BOREDOM_AFTER_S``)
 RETURN_AFTER_S = 6 * 3600.0
 #: §4TW: the tone of any owner message, whatever it is about (operator 11-09: "option 1" — the mood feels WITH
@@ -853,7 +899,8 @@ REMARKED_LEVEL_SENTENCE = {
 _LIMITS = ("WHAT you say stays exactly as it would be: the same facts, numbers, tool use and every point "
            "the answer needs (a manner trims only padding), no new topics or asides; "
            "the mood changes no answer and no refusal. Code, file contents, tool "
-           "arguments and commands carry no tone. Precedence: the owner's rules, then correctness, then the "
+           "arguments and commands carry no tone, nor does text written for someone else to use (a drafted "
+           "message, a translation, requested data). Precedence: the owner's rules, then correctness, then the "
            "manner, then the mood. This applies to every reply, serious ones included.")
 #: §4TX: who asks why — the owner is pointed at the real cause, anyone else is told it is not about them
 WHY_OWNER = 'Asked why, call introspect(action="mood") first - never guess a cause.'
@@ -895,11 +942,20 @@ def tone_line(label: str, intensity: int, manner: str = "", manner_intensity: in
     if has_mood:
         level = REMARKED_LEVEL_SENTENCE.get(n, LEVEL_SENTENCE[n]) if remarked else LEVEL_SENTENCE[n]
         why = {"others": WHY_OTHERS, "public": WHY_PUBLIC}.get(audience, WHY_OWNER)
+        # §4XN: with a manner too, the manner gets its OWN level sentence (a strong manner over a faint mood
+        # was told only "At 1 … word choice only", and only to "speak in that mood")
+        m_level = ""
+        if man:
+            ms = (MANNER_REMARKED_SENTENCE.get(mn, MANNER_LEVEL_SENTENCE[mn]) if remarked
+                  else MANNER_LEVEL_SENTENCE[mn])
+            m_level = " The manner, " + ms[0].lower() + ms[1:]
+            level = "The mood, " + level[0].lower() + level[1:]
         return (f"YOUR MOOD RIGHT NOW: {label}, {n} of 3."
                 + (" " + _manner_head(man, mn, gloss, audience) if man else "")
-                + " Speak in that mood: it must be audible in HOW you phrase this reply - "
+                + (" Speak in that mood and that manner: both" if man else " Speak in that mood: it")
+                + " must be audible in HOW you phrase this reply - "
                   "word choice, rhythm - the way a person in that mood would say the same thing. "
-                + level + " " + why
+                + level + m_level + " " + why
                 + ((" " + (MANNER_WHY_OWNER if audience == "owner" else MANNER_WHY_OTHERS)) if man else "")
                 + " " + _LIMITS)
     if man:

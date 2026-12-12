@@ -207,26 +207,13 @@ async def test_deploy_on_a_held_app_installs_without_starting(ctx, fake, scope):
     assert "NOT started" in out and "reinit" in out and "WARNING" in out and "pre_deploy backup hook" in out
 
 
-async def test_rehearse_on_a_held_app_is_refused_with_the_release(ctx, fake, scope):
+async def test_restore_warns_about_a_failed_hook(ctx, fake, scope):
+    # (§4XL: the `switch` case went with the action)
     scope(ctx)
-    fake.on("POST", f"/v1/labs/{LAB}/rehearse", (409, {
-        "error": "not_ready", "message": "the app is held after a failed restore — rehearse refused",
-        "hint": "restore a good backup, or app start with reinit: true", "state": "held"}))
-    out = await _lab(ctx, action="rehearse", lab_id=LAB)
-    assert out.status == OutcomeStatus.REJECTED or "LAB ERROR" in out
-    assert "held" in out and "reinit" in out
-
-
-@pytest.mark.parametrize("action,path,params,body", [
-    ("switch", "switch", {"from_lab": "lab_0000bb02"},
-     {"switched": True, "from_lab": "lab_0000bb02", "app": None, "probe": {"ok": True}}),
-    ("restore", "restore", {"backup_id": "bk_x"},
-     {"restored": "bk_x", "pre_restore": "bk_p", "app": None, "probe": {"ok": True}}),
-])
-async def test_switch_and_restore_warn_about_a_failed_hook(ctx, fake, scope, action, path, params, body):
-    scope(ctx)
-    fake.on("POST", f"/v1/labs/{LAB}/{path}", (200, dict(body, lab_id=LAB, hook_error="the hook failed (exit 3)")))
-    out = await _lab(ctx, action=action, lab_id=LAB, params=params)
+    fake.on("POST", f"/v1/labs/{LAB}/restore", (200, {
+        "restored": "bk_x", "pre_restore": "bk_p", "app": None, "probe": {"ok": True}, "lab_id": LAB,
+        "hook_error": "the hook failed (exit 3)"}))
+    out = await _lab(ctx, action="restore", lab_id=LAB, params={"backup_id": "bk_x"})
     assert "WARNING" in out and "exit 3" in out
 
 

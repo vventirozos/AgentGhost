@@ -70,8 +70,19 @@ PUT_MAX_BYTES = 8 * 1024 * 1024
 ACTIONS = ("templates", "create", "list", "status", "exec", "put", "get", "member", "logs",
            "http", "extend", "destroy", "spec", "cancel", "screenshot",
            # §4SX D3: kept machines (production) — the owner's; a probe only on a lab it made (host-side rule)
-           "keep", "deploy", "rehearse", "switch", "rollback", "backup", "backups", "restore", "app")
-KEPT_ACTIONS = frozenset({"keep", "deploy", "rehearse", "switch", "rollback", "backup", "backups", "restore", "app"})
+           "keep", "deploy", "backup", "backups", "restore", "app")
+KEPT_ACTIONS = frozenset({"keep", "deploy", "backup", "backups", "restore", "app"})
+#: §4XL: actions that are gone, and what does their job now (said to a caller that still asks for one — never
+#: "unknown action"). The second-version route (a second kept lab, rehearsed on a twin, switched in, rolled back)
+#: was removed with its host routes: nobody used it, and its rehearse rebuilt the live app's own containers.
+REMOVED_ACTIONS = {
+    "rehearse": "`lab deploy` builds the new version next to the running one and puts the previous one back "
+                "if it does not come up; test a risky change on a disposable lab first",
+    "switch": "`lab deploy` to the kept lab updates the app in place (the previous version is put back if the "
+              "new one does not come up); `lab keep` on the same lab changes its settings",
+    "rollback": "`lab deploy` the earlier folder again (a deploy that does not come up is put back by "
+                "itself), and `lab restore` (params.backup_id) puts earlier data back",
+}
 #: the biggest deploy archive (the host's own file_max_bytes, raw bytes)
 DEPLOY_MAX_BYTES = 20 * 1024 * 1024
 #: never shipped to a lab (secrets in .env*, caches, VCS)
@@ -166,13 +177,13 @@ ORDER_CLASSES = {"read": READ_ACTIONS, "lineage": LINEAGE_ACTIONS, "files": FILE
 
 #: §4UY P5 (req eb25d165): WHAT each action does to a KEPT lab's live site — ONE table over every action, read by
 #: the ONE gate (`_question_wall`). A new action that is in neither set fails at import.
-#:   publish — changes what the live site SERVES: its files (`put`, `deploy`), its version (`switch`,
-#:             `rollback`), its data (`restore`), or makes the lab the live site / changes the kept app (`keep`);
+#:   publish — changes what the live site SERVES: its files (`put`, `deploy`), its data (`restore`), or makes
+#:             the lab the live site / changes the kept app (`keep`);
 #:   other   — reads, disposable-lab work, and operations that change no served content (`app` start/stop,
-#:             `backup`, `rehearse`, `exec`, `member`, `destroy` … — each keeps its own walls).
-PUBLISH_ACTIONS = frozenset({"put", "deploy", "switch", "rollback", "restore", "keep"})
+#:             `backup`, `exec`, `member`, `destroy` … — each keeps its own walls).
+PUBLISH_ACTIONS = frozenset({"put", "deploy", "restore", "keep"})
 NOT_PUBLISH_ACTIONS = frozenset({"templates", "create", "list", "status", "exec", "get", "member", "logs", "http",
-                                 "extend", "destroy", "spec", "cancel", "screenshot", "rehearse", "backup",
+                                 "extend", "destroy", "spec", "cancel", "screenshot", "backup",
                                  "backups", "app"})
 if (PUBLISH_ACTIONS | NOT_PUBLISH_ACTIONS) != set(ACTIONS) or (PUBLISH_ACTIONS & NOT_PUBLISH_ACTIONS):
     raise RuntimeError("lab: every action must be in exactly one of PUBLISH_ACTIONS / NOT_PUBLISH_ACTIONS")
@@ -512,7 +523,10 @@ def _service_reply(status: int, reply: Any, context=None, lab_id: str = "") -> T
             extra = "\nIt is gone from the labs host (labs expire after their TTL)."
         extra += " Create a new lab (from the recipe, if one is saved) instead of retrying this id."
     text = f"LAB ERROR ({code}): {msg}{extra}" + (f"\nHINT: {hint}" if hint else "")
-    rejected = status in (400, 401, 403, 404) or code in ("owner_only", "bad_request")
+    # §4XL: the host's new refusals change nothing there either — a second kept lab of an app (`app_exists`), a
+    # MySQL/Patroni lab asked to be kept (`not_keepable`), a removed route (`removed`, HTTP 410)
+    rejected = status in (400, 401, 403, 404, 410) or code in ("owner_only", "bad_request", "app_exists",
+                                                               "not_keepable", "removed")
     # a lab that is still starting / busy is IN FLUX: booked as possibly
     # changing, so the pre-flight repeat guard never freezes a poll on it
     # (review r2 MAJOR E)
@@ -828,6 +842,9 @@ async def tool_lab(context, action: str = "", lab_id: str = "", template: str = 
                    method: str = "GET", tail: Any = None, ttl_idle_s: Any = None,
                    all_owners: bool = False, **kwargs) -> str:
     action = str(action or "").strip().lower()
+    if action in REMOVED_ACTIONS:
+        return ToolOutcome(f"LAB ERROR (removed): `lab {action}` is gone — {REMOVED_ACTIONS[action]}. Nothing was "
+                           "sent.", status=OutcomeStatus.REJECTED, reason_code="lab_removed", world_changed=False)
     if action not in ACTIONS:
         _sql = ("" if not ({"query", "sql", "connection_string"} & set(kwargs)) else
                 ". There is no local database: SQL runs on a lab machine — `lab create template=pg-single`, then "
@@ -903,7 +920,11 @@ async def tool_lab(context, action: str = "", lab_id: str = "", template: str = 
             plain = rel and rel not in (".",) and not rel.startswith(("~", "..")) and "\\" not in rel and ":" not in rel
             where = f"the kept app serves from {wd} on `{member}`"
             return ToolOutcome(f"LAB ERROR (bad_request): path must be absolute (a path on the member) — {where}"
-                               + (f", so {rel} is {wd.rstrip('/')}/{rel}." if plain else "."),
+                               + (f", so {rel} is {wd.rstrip('/')}/{rel}." if plain else ".")
+                               # §4XL U1: the refusal taught the hand-copy route only (five single-file puts and
+                               # a copy into /data on 12-04, with no deploy since 11-14)
+                               + " To publish a whole new version use `lab deploy` (params.folder) instead of "
+                                 "putting files one by one; nothing needs copying into /data.",
                                status=OutcomeStatus.REJECTED, reason_code="lab_bad_request", world_changed=False)
     if origin == "autopilot":
         # §4SX D4 review r2 #1: unattended work (a leaf runs model output over build input) touches only labs of
@@ -954,6 +975,8 @@ async def tool_lab(context, action: str = "", lab_id: str = "", template: str = 
                           reason_code="lab_no_time", world_changed=False)
     if origin == "autopilot":
         _note_lab_wait(out, action)
+        out = _lab_wait_steer(out, action)
+    out = _gone_is_the_answer(context, out, action, lab_id, owner or origin)   # the name a destroy is recorded under
     if member_note and isinstance(out, str) and not str(out).lstrip().startswith("LAB ERROR"):
         # appended, never prepended: the head of a lab result is what the failure / no-answer readers match
         from .outcome import with_text as _with_text
@@ -1004,6 +1027,13 @@ async def _autopilot_owner_refusal(context, lab_id: str, owner: str, action: str
             return f"{lab_id} was not made by a probe — a probe touches only labs it made."
         if not theirs:
             return ""                              # unknown everywhere: the action's own 404 answers
+        if (action == "destroy" and row.get("destroyed_at")
+                and not str(row.get("destroyed_by") or "").startswith("host_changed")):
+            # §4XM-d (seen live): a `destroy` of a lab the host no longer has and this agent's record says was
+            # destroyed — the project's own delete had just removed it, and "belongs to …" booked the turn
+            # "refused". Nothing is left to protect or to act on: the destroy answers "already gone", naming
+            # no one. Every other action, a row still open (leftovers too), and a host_changed close keep the wall
+            return ""
     if theirs != owner:
         if who == "probe":
             return f"{lab_id} belongs to {theirs or 'someone else'} — a probe touches only labs it made."
@@ -1028,6 +1058,66 @@ def kept_touch_refusal(origin: str, action: str) -> str:
     return ("unattended work reads a production machine's status only (`lab status`, `run status`/`run url`): it "
             "never runs commands on it, reads its logs, files or pages, or changes it; use a disposable lab of "
             "the project")
+
+
+#: §4XL L2: what an unattended build is told when the labs host cannot make its lab right now
+LAB_WAIT_STEER = ("\nThis is the labs host, not your task: do NOT close the task as FAILED and do not work around "
+                  "it. Stop here and leave the task open — it goes back to the queue and starts again by itself "
+                  "when the labs host has room.")
+
+
+def _gone_is_the_answer(context, out, action: str, lab_id, caller: str = ""):
+    """§4XM-d: `lab status` / `lab destroy` on a lab this agent's own record says WAS DESTROYED is answered, not
+    failed. Seen live: a turn that created, used and destroyed a lab, then asked its status to confirm it was
+    gone, was booked "failed"; a `lab destroy` sent beside the project delete that had already removed the lab
+    booked a successful turn "refused". Decided from the inventory ROW, never from the reply's wording:
+      · the host said unknown_lab AND the row is closed (`destroyed_at`), and not by a `host_changed` close
+        (that lab may still run on the host that made it). A closed row has nothing left on the host: a row is
+        closed only after the host answered 200 with no leftovers, or unknown_lab (a `leftovers` text on a
+        closed row is the stale note of leftovers since cleared — `mark_leftovers` writes open rows only);
+      · `destroy`: whoever closed it, nothing is left to destroy — the answer names no one;
+      · `status`: only when it was destroyed under the CALLER's own name (its owner key; its origin if it has
+        none). A lab that expired, was evicted, or that another owner removed is one the caller expected to
+        find: that stays the error it was.
+    A row still open (the host reaped the lab unseen), an id with no row, and every other action stay errors."""
+    try:
+        if action not in ("status", "destroy") or str(getattr(out, "reason_code", "") or "") != "lab_unknown_lab":
+            return out
+        from ..memory.lab_inventory import inventory_for
+        inv = inventory_for(context)
+        row = inv.get(lab_id) if inv is not None and lab_id else None
+        if not row or not row.get("destroyed_at"):
+            return out
+        by = str(row.get("destroyed_by") or "")
+        if by.startswith("host_changed"):
+            return out
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["destroyed_at"]))
+        if action == "destroy":
+            text = (f"{lab_id} is GONE — nothing to destroy: the labs host has no such lab, and its record "
+                    f"here was closed {at}.")
+        elif by and by == str(caller or ""):
+            text = f"{lab_id} is GONE — it no longer exists: it was destroyed {at} by {by}."
+        else:
+            return out
+        return ToolOutcome(text, status=OutcomeStatus.OK, world_changed=False)
+    except Exception:  # noqa: BLE001
+        logger.debug("gone-lab answer skipped", exc_info=True)
+    return out
+
+
+def _lab_wait_steer(out, action: str):
+    """§4XL L2: a refused `lab create` whose code is a lab wait (`lab_waits.REASON_TO_WAIT`) says so to the build,
+    appended (the head of a lab result is what the failure readers match). The turn that then ends with its task
+    open is put back with a hold (`project_turns._lab_wait`); FAILED is never retried unattended."""
+    try:
+        from ..core.lab_waits import BUILD_KEY, REASON_TO_WAIT
+        if (action == "create" and BUILD_KEY.get()
+                and str(getattr(out, "reason_code", "") or "") in REASON_TO_WAIT):
+            from .outcome import with_text as _with_text
+            return _with_text(out, str(out) + LAB_WAIT_STEER)
+    except Exception:  # noqa: BLE001
+        logger.debug("lab wait steer skipped", exc_info=True)
+    return out
 
 
 def _note_lab_wait(out, action: str) -> None:
@@ -1194,7 +1284,7 @@ async def _end_app_runs(context, lab_owner: str, origin: str) -> None:
 
 
 #: the actions whose missing-lab_id error may name the project's live (KEPT) lab: deploying to it or reading it.
-#: Never destroy/extend/exec/member/keep/switch/rollback/restore — the hint must not invite a change to production.
+#: Never destroy/extend/exec/member/keep/restore — the hint must not invite a change to production.
 _LIVE_HINT_ACTIONS = frozenset({"deploy", "status", "logs", "backups"})
 
 #: keys a model invents for a per-file deploy (req 6043a546: params.files) — deploy has no file list
@@ -1512,7 +1602,7 @@ def _tar_walk(buf, skipped, total, root, top, max_entries: Optional[int] = None,
 
 
 def _long_timeout() -> Optional[float]:
-    """deploy/switch/rollback/rehearse install and probe for minutes: the turn's time left less 15 s, at most 900 s;
+    """deploy/keep/restore/backup install, copy and probe for minutes: the turn's time left less 15 s, at most 900 s;
     None when less than 60 s would be left (code r1 #11: the call must not outlive the turn)."""
     left = _time_left_s()
     if left is None:
@@ -1561,16 +1651,15 @@ def _app_view(a: Dict[str, Any]) -> str:
 
 def _app_status_line(a: Dict[str, Any]) -> str:
     """The app line of a KEPT lab's `lab status` (§4UD F8: the status showed nothing of the app, and every
-    no-answer hint after keep/deploy/switch sends the model there). The lab's own detail only: whether THIS version
-    serves (its data is mounted) or is staged, where the app listens, and the version it was switched in from."""
+    no-answer hint after keep/deploy sends the model there). The lab's own detail only: whether THIS version
+    serves (its data is mounted) and where the app listens. A lab kept before §4XL as a second, STAGED version
+    can no longer be switched in: it is said so."""
     bits = [_app_view(a),
             "this version SERVES (the data is mounted here)" if a.get("mounted")
-            else "this version is STAGED — not serving, no data mounted (`lab switch` brings it in)"]
+            else "this version is STAGED — not serving, no data mounted; a second version can no longer be "
+                 "switched in: `lab deploy` to the lab that serves, and `lab destroy` this one"]
     if a.get("member") or a.get("port"):
         bits.append(f"member {a.get('member')} port {a.get('port')}")
-    if a.get("switched_from"):
-        bits.append(f"switched in from {a['switched_from']}"
-                    + (f" (rollback until {_when(a['rollback_until'])})" if a.get("rollback_until") else ""))
     if a.get("restarts"):
         bits.append(f"{a['restarts']} restart(s)")
     if a.get("name"):
@@ -1672,10 +1761,10 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
     def no_answer(what, e):
         return ToolOutcome(f"LAB ERROR (no_answer): the labs host did not answer the {what} ({e}) — its outcome is "
                            f"UNKNOWN; check with `lab status lab_id={lab_id}` (it shows the app: its state, and "
-                           "whether this version serves or is staged) before retrying.",
+                           "whether this version serves) before retrying.",
                            status=OutcomeStatus.UNRESOLVED, reason_code="lab_no_answer", world_changed=None)
 
-    if action in ("keep", "deploy", "rehearse", "switch", "rollback", "restore", "backup") \
+    if action in ("keep", "deploy", "restore", "backup") \
             and _long_timeout() is None:
         return ToolOutcome(f"LAB ERROR (no_time): `lab {action}` can take minutes and this turn has under 75 s "
                            "left — nothing was sent; do it in a new turn.", status=OutcomeStatus.REJECTED,
@@ -1803,7 +1892,8 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
         sec = list(a2.get("secrets") or [])
         pretty_log("Lab Kept", f"{lab_id} app {a2.get('name')} ({a2.get('state')}) by {origin}", icon=Icons.LAB_CREATE)
         return ToolOutcome(f"{lab_id} is now KEPT (production, no expiry): {_app_view(a2)}{note}."
-                           + (" It is a STAGED next version — `lab deploy` it, then `lab switch` it in."
+                           + (" This is a second, STAGED version: it can no longer be switched in — `lab deploy` "
+                              "to the lab that serves, and `lab destroy` this one."
                               if a2.get("state") == "staged" else " Next: `lab deploy` the app's folder.")
                            + (f" Secrets {', '.join(sec)} hold generated values; the operator sets real ones."
                               if sec else "")
@@ -1900,8 +1990,8 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
         _a2 = out.get("app") if isinstance(out.get("app"), dict) else {}
         _staged = _a2.get("state") == "staged" or _a2.get("mounted") is False
         if out.get("still_starting") or not isinstance(probe, dict) or probe.get("ok") is not False:
-            # §4UM: the version that serves now is this folder; a STAGED version goes live at `lab switch` (its
-            # deploy time is kept for it)
+            # §4UM: the version that serves now is this folder (a legacy STAGED second version never serves:
+            # nothing is marked live for it)
             await _note_project_push(context, origin, lab_id, _root0, how="deploy", whole=True, staged=_staged)
         if out.get("still_starting"):
             return ToolOutcome(f"{lab_id}: deployed {shipped} ({len(data)} bytes) — still starting (the host keeps "
@@ -1918,52 +2008,20 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                            status=OutcomeStatus.OK if ok else OutcomeStatus.FAILED,
                            reason_code=None if ok else "lab_app_not_up", world_changed=True)
 
-    if action in ("rehearse", "switch", "rollback", "backup", "restore"):
-        if action == "switch":
-            frm = str(p.get("from_lab") or "").strip()
-            if not _LAB_ID_RE.match(frm):
-                return bad("switch needs params.from_lab — the lab that serves now (call it on the NEW version)")
-            path, body = "switch", {"from_lab": frm}
-        elif action == "rollback":
-            path, body = "rollback", {"restore_snapshot": bool(_truthy(p.get("restore_snapshot")))}
-        elif action == "restore":
+    if action in ("backup", "restore"):
+        if action == "restore":
             bid = str(p.get("backup_id") or "").strip()
             if not bid:
                 return bad("restore needs params.backup_id (`lab backups` lists them)")
             path, body = "restore", {"backup_id": bid}
-        elif action == "backup":
-            path, body = "backups", None
         else:
-            path, body = "rehearse", None
+            path, body = "backups", None
         try:
             st, out = await _long_call(context, "POST", f"/v1/labs/{lab_id}/{path}", origin, body)
         except LabsNoAnswer as e:
             return no_answer(action, e)
         if st != 200:
             return _service_reply(st, out, context, lab_id)
-        if action == "switch":
-            if not out.get("switched"):
-                return ToolOutcome(f"LAB ERROR (switch_failed): {lab_id}: the switch FAILED and was "
-                                   + ("reversed — the old version serves again" if out.get("reversed")
-                                      else f"NOT reversed — check `lab status lab_id={lab_id}` and `lab status "
-                                           f"lab_id={frm}` now (each shows whether that version serves)")
-                                   + f": {str(out.get('error') or _probe_view(out.get('probe')))[:300]}",
-                                   status=OutcomeStatus.FAILED, reason_code="lab_switch_failed", world_changed=True)
-            await _note_project_push(context, origin, lab_id, None, how="switch", whole=True)   # §4UM
-            return ToolOutcome(f"{lab_id} serves now (from {out.get('from_lab')}): {_app_view(out.get('app'))}; "
-                               f"{_probe_view(out.get('probe'))}. `lab rollback lab_id={lab_id}` returns to the old "
-                               f"version until {_when(out.get('rollback_until'))}."
-                               + (f" WARNING: {str(out['hook_error'])[:300]}" if out.get("hook_error") else ""),
-                               status=OutcomeStatus.OK, world_changed=True)
-        if action == "rollback":
-            if out.get("rolled_back") is False:
-                return ToolOutcome(f"LAB ERROR (rollback_failed): {lab_id}: the rollback FAILED"
-                                   + (" and was reversed" if out.get("reversed") else "")
-                                   + f": {str(out.get('error') or '')[:300]}", status=OutcomeStatus.FAILED,
-                                   reason_code="lab_rollback_failed", world_changed=True)
-            return ToolOutcome(f"rolled back: {out.get('lab_id')} serves again (from {out.get('rolled_back_from')}): "
-                               f"{_app_view(out.get('app'))}; {_probe_view(out.get('probe'))}.",
-                               status=OutcomeStatus.OK, world_changed=True)
         if action == "backup":
             mems = [m for m in (out.get("members") or []) if isinstance(m, dict)]
             return ToolOutcome(f"{lab_id}: backup {out.get('backup_id')} ({out.get('kind')}, {out.get('bytes')} bytes)"
@@ -1971,31 +2029,22 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                                                                     for m in mems) if len(mems) > 1 else "")
                                + (f". WARNING: {str(out['hook_error'])[:300]}" if out.get("hook_error") else ""),
                                status=OutcomeStatus.OK, world_changed=True)
-        if action == "restore":
-            per = out.get("pre_restore_by_member") if isinstance(out.get("pre_restore_by_member"), dict) else {}
-            pre1 = (out.get('pre_restore') or {}).get('backup_id') if isinstance(out.get('pre_restore'), dict) \
-                else out.get('pre_restore')
-            # round-3 MINOR 1: a set restore names each member's pre-restore snapshot and how to undo it
-            snaps = (" (pre-restore snapshots, one per member: "
-                     + ", ".join(f"{m} {b}" for m, b in per.items())
-                     + " — each was taken alone, so to undo, restore EACH of those ids, the app member's last)"
-                     if len(per) > 1 else f" (a pre-restore backup {pre1} was taken)")
-            return ToolOutcome(f"{lab_id}: restored {out.get('restored')}"
-                               + (f" with the backups taken with it ({', '.join(map(str, out['restored_set']))}; "
-                                  "the app member last)" if len(out.get("restored_set") or []) > 1 else "")
-                               + snaps
-                               + (f". {str(out['hook_note'])[:300]}" if out.get("hook_note") else "")
-                               + (f". WARNING: {str(out['hook_error'])[:300]}" if out.get("hook_error") else "")
-                               + f" — {_app_view(out.get('app'))}; {_probe_view(out.get('probe'))}",
-                               status=OutcomeStatus.OK, world_changed=True)
-        twin = out.get("twin") if isinstance(out.get("twin"), dict) else {}
-        tp = twin.get("probe")
-        ok = isinstance(tp, dict) and tp.get("ok") is True
-        return ToolOutcome(("" if ok else "LAB ERROR (rehearsal_failed): ")
-                           + f"{lab_id}: rehearsal {'PASSED' if ok else 'FAILED'} (members recreated, redeployed, a "
-                           f"throwaway twin probed: {_probe_view(tp)}) — {_app_view(out.get('app'))}",
-                           status=OutcomeStatus.OK if ok else OutcomeStatus.FAILED,
-                           reason_code=None if ok else "lab_rehearsal_failed", world_changed=True)
+        per = out.get("pre_restore_by_member") if isinstance(out.get("pre_restore_by_member"), dict) else {}
+        pre1 = (out.get('pre_restore') or {}).get('backup_id') if isinstance(out.get('pre_restore'), dict) \
+            else out.get('pre_restore')
+        # round-3 MINOR 1: a set restore names each member's pre-restore snapshot and how to undo it
+        snaps = (" (pre-restore snapshots, one per member: "
+                 + ", ".join(f"{m} {b}" for m, b in per.items())
+                 + " — each was taken alone, so to undo, restore EACH of those ids, the app member's last)"
+                 if len(per) > 1 else f" (a pre-restore backup {pre1} was taken)")
+        return ToolOutcome(f"{lab_id}: restored {out.get('restored')}"
+                           + (f" with the backups taken with it ({', '.join(map(str, out['restored_set']))}; "
+                              "the app member last)" if len(out.get("restored_set") or []) > 1 else "")
+                           + snaps
+                           + (f". {str(out['hook_note'])[:300]}" if out.get("hook_note") else "")
+                           + (f". WARNING: {str(out['hook_error'])[:300]}" if out.get("hook_error") else "")
+                           + f" — {_app_view(out.get('app'))}; {_probe_view(out.get('probe'))}",
+                           status=OutcomeStatus.OK, world_changed=True)
 
     # app start|stop|restart
     op = str(a.get("op") or "").strip().lower()
@@ -2046,7 +2095,7 @@ async def _question_wall(context, action: str, origin: str, lab_id: str) -> Opti
 
         the request                              | a publish action (`PUBLISH_ACTIONS`)
         the owner's turn, an instruction in it   | runs (as before)
-        the owner's turn, only questions         | deploy / switch / rollback / restore / keep: REFUSED, nothing sent
+        the owner's turn, only questions         | deploy / restore / keep: REFUSED, nothing sent
                                                  | put: refused when its lab is KEPT; a disposable lab: runs;
                                                  |   the host cannot say (no usable answer): refused, and says so
         any other origin or kind of turn         | this wall does not apply (its own walls do)"""
@@ -2092,9 +2141,7 @@ async def _note_project_push(context, origin: str, lab_id: str, src: Optional[Pa
         push                                   | what it marks
         deploy of a folder inside the project  | every change made before it (the version is built from the
           (``whole``; the project or a subfolder)|   project, whatever folder or build output it ships)
-        deploy into a STAGED version (``staged``)| nothing yet: the time is kept for its `lab switch`
-        switch (``src`` None, ``whole``)       | the changes made up to the staged version's deploy (unknown:
-                                               |   none), and where it is live
+        deploy into a STAGED version (``staged``)| nothing: a legacy second version never serves (§4XL)
         put of a file / folder                 | only into the app member's workdir (else not live, nothing);
                                                |   the changes whose files it carried (a folder as "dir/")
         anything sent from outside the project | no change; the deploy entry and the URL only
@@ -2129,9 +2176,8 @@ async def _note_project_push(context, origin: str, lab_id: str, src: Optional[Pa
         if not owner.startswith("project:"):
             return
         pid = owner.split(":", 1)[1]
-        from ..memory.projects import note_change_push, note_change_stage, staged_at
+        from ..memory.projects import note_change_push
         if staged:
-            note_change_stage(store, pid, lab_id)
             return
         if how == "put" and ((app_member and member and member != app_member)
                              or not _in_app_workdir(path, app_workdir)):
@@ -2139,10 +2185,7 @@ async def _note_project_push(context, origin: str, lab_id: str, src: Optional[Pa
         before_t = None
         files: Optional[List[str]] = []
         ws = store._default_workspace(pid) if hasattr(store, "_default_workspace") else ""
-        if whole and src is None:               # a switch: the version staged earlier
-            before_t = staged_at(store, pid, lab_id)
-            files = None if before_t is not None else []
-        elif ws and src is not None:
+        if ws and src is not None:
             try:
                 rel = Path(src).resolve().relative_to(Path(ws).resolve()).as_posix()
             except (ValueError, OSError):
@@ -3402,10 +3445,10 @@ LAB_TOOL_DEFINITION = {
             "package.json → npm ci + npm run build (params.build: a command, or \"none\"); a failed build changes "
             "nothing. A new version that exits or answers an HTTP error while the old one was up is rolled back "
             "automatically. params.requirements {pip, apt} install into the machine. A repeated keep with changed app "
-            "fields updates it. Also `rollback`, `backup`/`backups`/`restore` "
-            "(params.backup_id), `app` op=start|stop|restart (a failed restore: restore a good backup, or "
-            "params.reinit: true = use /data as it is), `rehearse`; `switch` (params.from_lab) moves the app "
-            "to another kept lab (no rebuild)."),
+            "fields updates it. Also `backup`/`backups`/`restore` "
+            "(params.backup_id) and `app` op=start|stop|restart (a failed restore: restore a good backup, or "
+            "params.reinit: true = use /data as it is). Update a kept app by `deploy` to its lab (one kept lab "
+            "per app; of the databases only pg-single can be kept)."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -3415,7 +3458,7 @@ LAB_TOOL_DEFINITION = {
                              "description": "create: the machine template"},
                 "params": {"type": "object", "description": "create: the template's params (`templates` lists "
                            "them) — the owner also mem_mb/ports/cap_add/cpus/egress/members; "
-                           "keep/deploy/switch/rollback/restore: that action's inputs"},
+                           "keep/deploy/restore: that action's inputs"},
                 "label": {"type": "string"},
                 "purpose": {"type": "string", "description": "create: one line, why this lab exists"},
                 "member": {"type": "string", "description": "exec/put/get/logs/http/member/screenshot: the member name"},

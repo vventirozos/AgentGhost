@@ -224,8 +224,11 @@ def test_a_mood_that_wore_off_unseen_is_dated_when_it_did_with_a_rest(tmp_path):
     want = T0 + datetime.timedelta(seconds=M.decay_step_s(0.5, 0))      # the rest does not move the dating
     rows = st.mood_history(limit=5)
     assert rows[-1]["at"] == want.replace(microsecond=0, tzinfo=None).isoformat() + "Z"
-    # the journal row carries the pair as read
-    assert rows[-1]["p"] == pytest.approx(round(0.12 + M.decay(0.5, 10 * 3600), 3), abs=1e-3)
+    # §4XN: the journal row carries the pair as it stood WHEN THE ROW IS DATED (the moment it wore off: the
+    # lowered bound of level 1, on the rest) — it carried the pair of the later read (0.12 + 0.016 here)
+    assert rows[-1]["p"] == pytest.approx(0.12 + M.INTENSITY_THRESHOLDS[0] - M.INTENSITY_MARGIN, abs=2e-3)
+    assert rows[-1]["p"] != pytest.approx(round(0.12 + M.decay(0.5, 10 * 3600), 3), abs=1e-3)
+    assert st.state.mood.p == pytest.approx(M.decay(0.5, 10 * 3600), abs=1e-3)     # what is STORED is as of the read
 
 
 def test_a_rest_that_cannot_be_read_is_no_rest(tmp_path):

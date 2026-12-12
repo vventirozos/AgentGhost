@@ -95,10 +95,15 @@ def test_a_day_counts_for_humour_in_proportion_to_its_turns():
 
 
 def test_a_thin_bad_day_moves_humour_less_than_a_full_one():
-    base = [_day(f"2026-11-0{i}", 9, 1) if i % 2 else _day(f"2026-11-0{i}", 8, 2) for i in range(1, 8)]
-    thin = C.day_shifts(base + [_day("2026-11-08", 2, 1)])["2026-11-08"]["humour"]
-    full = C.day_shifts(base + [_day("2026-11-08", 20, 10)])["2026-11-08"]["humour"]
-    assert full < thin < 0 and abs(thin) <= abs(full) * 0.5
+    # §4XN: a standing needs ``STAND_MIN_DAYS`` usual days; the bad day is worse than each of them, and each
+    # comparison counts by the thinner of the two days — 3 turns of ``WORK_FULL_TURNS`` against full days
+    base = [_day(f"2026-11-{i:02d}", 9, 1) if i % 2 else _day(f"2026-11-{i:02d}", 8, 2) for i in range(1, 11)]
+    thin = C.day_shifts(base + [_day("2026-11-11", 2, 1)])["2026-11-11"]["humour"]
+    full = C.day_shifts(base + [_day("2026-11-11", 20, 10)])["2026-11-11"]["humour"]
+    assert (full, thin) == (-1.0, pytest.approx(-3 / C.WORK_FULL_TURNS)) and C.WORK_FULL_TURNS == 5
+    # … and a full day set against THIN usual days counts thin as well (the comparison is one, seen from either)
+    thin_base = [_day(f"2026-11-{i:02d}", 3, 0) for i in range(1, 11)]
+    assert C.day_shifts(thin_base + [_day("2026-11-11", 20, 10)])["2026-11-11"]["humour"] == pytest.approx(-0.6)
 
 
 # ── 3. a mood a few visits a day can hear ───────────────────────────────────
@@ -173,6 +178,9 @@ def test_an_owner_job_through_the_night_does_not_hide_that_the_owner_was_away(tm
 
 
 def test_the_log_line_says_a_thin_day_counts_less():
-    base = [_day(f"2026-11-0{i}", 9, 1) if i % 2 else _day(f"2026-11-0{i}", 8, 2) for i in range(1, 8)]
-    line = C.pull_line(base + [_day("2026-11-08", 2, 1)], "2026-11-08")
-    assert "(a thin day: counts 0.3)" in line and "humour" in line
+    base = [_day(f"2026-11-{i:02d}", 9, 1) if i % 2 else _day(f"2026-11-{i:02d}", 8, 2) for i in range(1, 11)]
+    line = C.pull_line(base + [_day("2026-11-11", 2, 1)], "2026-11-11")
+    assert "humour lower (0.67 vs 0.85), pulls down (a thin day: counts 0.6)" in line
+    # fewer than ``STAND_MIN_DAYS`` usual days: said, with the number it needs
+    assert "humour 0.67, not enough days yet to compare (needs 10)" in C.pull_line(
+        base[:7] + [_day("2026-11-08", 2, 1)], "2026-11-08")

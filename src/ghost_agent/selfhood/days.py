@@ -10,6 +10,8 @@ written once the day is over, from the two files the mood already keeps:
 * ``mood.events.jsonl`` — every event that moved or tried to move the pair, with its kind and size. Counted
   BY KIND, so what the agent's own work did and what the owner did stay apart;
 * ``mood.history.jsonl`` — the label changes, for how long each mood was held (the arc) and the day's peak;
+* ``sentiment.jsonl`` (§4XN) — how each of the owner's messages SOUNDED, as counts: ``said_read`` /
+  ``said_upbeat`` / ``said_unhappy`` (``owner_said``; what the warmth dial reads since rule 4);
 * ``sentiment.jsonl`` (§4UH-warmth) — the emotion labels of the owner's rated messages, counted as messages
   that sounded warm (gratitude, admiration, approval…) and messages that sounded annoyed (annoyance, anger,
   disapproval…): ``msgs_rated`` / ``msgs_warm`` / ``msgs_cold`` / ``msgs_thanks``. Counts only — never a word of a message.
@@ -22,8 +24,8 @@ A row holds numbers, labels, manner names and the events' own cause sentences (t
 calls failed (of 5) in this turn"). It never holds a message, a task name or a subject, so it can be shown
 to the character's rules and, later, to a model without carrying the owner's work along.
 
-Storage: ``$GHOST_HOME/system/selfhood/days.jsonl``, append-only, one row per day, written by
-``close_days`` from the idle window. Reading never writes.
+Storage: ``$GHOST_HOME/system/selfhood/days.jsonl``, one row per day, appended by ``close_days`` from the idle
+window (which also, once, gives older rows the ``said_*`` counts: ``fill_said``). Reading never writes.
 """
 
 from __future__ import annotations
@@ -73,8 +75,20 @@ def _root(home) -> Optional[Path]:
     return Path(home) / SELFHOOD_REL if home else None
 
 
+def _moment(ts) -> Optional[datetime.datetime]:
+    """``mood.parse_iso_utc`` for a stamp read from a file: None too for one at the edge of the calendar. Review
+    round 1 (m3): "0001-01-01T00:00:00+05:00" parses and then cannot be moved to another time zone, and the
+    OverflowError stopped the day's close. Years 1971 to 9998 only (the mood day of every one can be taken).
+    Never raises."""
+    try:
+        at = M.parse_iso_utc(ts)
+    except OverflowError:
+        return None
+    return at if at is not None and 1971 <= at.year <= 9998 else None
+
+
 def _when(row) -> Optional[datetime.datetime]:
-    return M.parse_iso_utc(str((row or {}).get("at") or ""))
+    return _moment(str((row or {}).get("at") or ""))
 
 
 def _own_counts(cause: str) -> Dict[str, int]:
@@ -106,7 +120,7 @@ def owner_thumbs(home, day: datetime.date, *, tz=None) -> Tuple[int, int]:
             last[str(r.get("trajectory_id") or "")] = (str(r.get("outcome")), str(r.get("timestamp") or ""))
     up = down = 0
     for outcome, ts in last.values():
-        at = M.parse_iso_utc(ts)
+        at = _moment(ts)
         if at is None or M.mood_day(at, tz=tz) != day:
             continue
         if outcome == "passed":
@@ -240,7 +254,7 @@ def owner_tones(home, day: datetime.date, *, tz=None) -> Tuple[int, int, int, in
         held = str(r.get("held") or "")
         if not isinstance(emo, dict) or held == HELD_TASK:
             continue
-        at = M.parse_iso_utc(str(r.get("ts") or ""))
+        at = _moment(str(r.get("ts") or ""))
         if at is None or M.mood_day(at, tz=tz) != day:
             continue
 
@@ -366,7 +380,7 @@ def owner_intents(home, day: datetime.date, *, tz=None) -> Optional[Dict[str, ob
         for r in rows:
             if not isinstance(r, dict):
                 continue
-            at = M.parse_iso_utc(str(r.get("ts") or ""))
+            at = _moment(str(r.get("ts") or ""))
             if at is None or M.mood_day(at, tz=tz) != day:
                 continue
             held = str(r.get("held") or "")
@@ -432,6 +446,170 @@ def owner_intents(home, day: datetime.date, *, tz=None) -> Optional[Dict[str, ob
         return out
     except Exception as e:  # noqa: BLE001
         logger.debug("day records: intent readings not counted (%s)", type(e).__name__)
+        return None
+
+
+#: §4XN: the version of the counting rules behind the ``said_*`` counts (``owner_said``), written into every record
+#: that has them (``said_version``) and part of the name of warmth's scale (``character.signal_scales``), so days
+#: counted under different rules never share a usual. BUMP IT whenever what ``owner_said`` counts changes: these
+#: rules, ``_warm_routes``, ``mood.has_praise``, the emotion sides and their cut in ``sentiment`` / ``mood``.
+#: 1 = shipped 2026-12-12
+SAID_COUNT_VERSION = 2
+
+
+def _said_row(r) -> Optional[Tuple[bool, bool]]:
+    """§4XN: how ONE journal row sounded, as (upbeat, unhappy) — None when the service could not read the message
+    (the language gate's "unknown", a row without a tone label) or it was held as the wording of a task. Pure.
+
+    * UNHAPPY — an annoyed emotion felt (``sentiment.COLD_EMOTIONS``), or a NEGATIVE tone label that is not the
+      owner's own bad news: a negative label beside sadness, grief, fear and their kin (``mood.SENTIMENT_UNHAPPY``
+      less the cold ones) and no annoyance is the owner telling of trouble, not how they are with the agent
+      (the principle warmth has had since §4UP);
+    * UPBEAT — a POSITIVE tone label, a warm emotion felt, or thanks (gratitude felt, or the praise check on the
+      words) — each only by the routes ``_warm_routes`` leaves open (nothing warm about trouble that is not gone
+      but thanks; under a negative label thanks only), and never on a row the live path held as possible sarcasm.
+
+    A message can be both (thanks beside annoyance): it then counts on both sides and nets to nothing."""
+    from .sentiment import COLD_EMOTIONS, EMOTION_COUNT_MIN, HELD_SARCASM, HELD_TASK, WARM_EMOTIONS, doubtful
+    if not isinstance(r, dict) or r.get("label") not in _READABLE:
+        return None
+    held = str(r.get("held") or "")
+    emo = r.get("emotions") if isinstance(r.get("emotions"), dict) else None
+    label, text = r.get("label"), r.get("text")
+    # Review round 1 (MINOR 3): the live path writes "the wording of a task" / "possible sarcasm" into ``held``
+    # only for a label that passed the mood's confidence gate with an emotion behind it — below the gate it
+    # returns earlier and ``held`` says "below 0.85". The counts here read EVERY label, so the doubt is asked
+    # here too (``sentiment.doubtful`` on the words; what the agent was doing just before is not known at day
+    # close and not asked). Measured on the live journal: 7 of 32 negative labels were a task's wording and 1
+    # carried the mark
+    doubt = doubtful(label, text if isinstance(text, str) else "")
+    if HELD_TASK in (held, doubt):
+        return None
+    if doubt == HELD_SARCASM:
+        held = HELD_SARCASM
+
+    def felt(names) -> bool:
+        return emo is not None and any(isinstance(emo.get(k), (int, float)) and not isinstance(emo.get(k), bool)
+                                       and emo[k] >= EMOTION_COUNT_MIN for k in names)
+    cold = felt(COLD_EMOTIONS)
+    # (with nothing annoyed felt, an emotion of ``mood.SENTIMENT_UNHAPPY`` felt is one of the sad ones)
+    unhappy = cold or (label == "negative" and not felt(M.SENTIMENT_UNHAPPY))
+    feeling, thanked = _warm_routes(label, text)
+    upbeat = held != HELD_SARCASM and str(r.get("intent_held") or "") != HELD_SARCASM and (
+        (feeling and (label == "positive" or felt(WARM_EMOTIONS)))
+        or (thanked and (felt(("gratitude",)) or M.has_praise(text))))
+    return bool(upbeat), bool(unhappy)
+
+
+def owner_said(home, day: datetime.date, *, tz=None, rows: Optional[List[dict]] = None) -> Dict[str, int]:
+    """§4XN: how the owner's messages of mood day ``day`` SOUNDED, as counts — what the warmth dial reads
+    (measured 2026-12-12 on 21 real days: the share of warm messages it read before was 0 on most days and could
+    not move it; the tone of the messages is non-zero on 17 days of 19).
+
+    * ``said_read`` — the messages the sentiment service read (a tone label of positive, negative or neutral) and
+      did not hold as the wording of a task. A day the service was down has none: it is UNREAD, never cold;
+    * ``said_upbeat`` / ``said_unhappy`` — of those, how many sounded each way (``_said_row``);
+    * ``said_version`` — ``SAID_COUNT_VERSION``.
+
+    Reads ``sentiment.jsonl`` and its rotated ``.1`` (``rows``: the journal already read). Counts only, never a
+    word. Never raises: an unreadable journal is a day with nothing read."""
+    out = {"said_read": 0, "said_upbeat": 0, "said_unhappy": 0, "said_version": SAID_COUNT_VERSION}
+    try:
+        for r in (_sentiment_rows(home) if rows is None else rows):
+            at = _moment(str(r.get("ts") or "")) if isinstance(r, dict) else None
+            if at is None or M.mood_day(at, tz=tz) != day:
+                continue
+            got = _said_row(r)
+            if got is None:
+                continue
+            out["said_read"] += 1
+            out["said_upbeat"] += 1 if got[0] else 0
+            out["said_unhappy"] += 1 if got[1] else 0
+    except Exception as e:  # noqa: BLE001
+        logger.debug("day records: the messages' tone not counted (%s)", type(e).__name__)
+        return {"said_read": 0, "said_upbeat": 0, "said_unhappy": 0, "said_version": SAID_COUNT_VERSION}
+    return out
+
+
+def _sentiment_rows(home) -> List[dict]:
+    """The sentiment journal, its rotated file first ([] without a home)."""
+    from .sentiment import JOURNAL_FILENAME
+    if not home:
+        return []
+    path = Path(home) / SELFHOOD_REL / JOURNAL_FILENAME
+    return (read_jsonl_rows(path.with_name(path.name + ".1"), what="sentiment journal")
+            + read_jsonl_rows(path, what="sentiment journal"))
+
+
+def fill_said(home, *, tz=None, now: Optional[datetime.datetime] = None) -> List[str]:
+    """§4XN: give the days recorded BEFORE the ``said_*`` counts existed those counts, from the sentiment journal
+    while it still holds them — so warmth has a usual on its new scale the day the rule changes, and the replay
+    of the character's path (``character.replay``) reads the days it reads. A record is filled when it has no
+    ``said_version`` and its day is AFTER the journal's first day (that first day may be cut by a rotation; a day
+    before it cannot be counted and stays as it was: warmth reads its older scale there). Every other key of a
+    record is left as it was; the file is rewritten once, atomically, and a second call finds nothing to do.
+    The dates filled. The caller holds ``_LOCK``. Never raises."""
+    root = _root(home)
+    if root is None:
+        return []
+    try:
+        path = root / DAYS_FILENAME
+        recs = read_jsonl_rows(path, what="day records")
+        # … and the ones counted under an older version of the rules (review round 1: version 2), once
+        want = [r for r in recs if isinstance(r, dict) and _date_of(r.get("date")) is not None
+                and not (_is_int(r.get("said_version")) and r.get("said_version") == SAID_COUNT_VERSION)]
+        if not want:
+            return []
+        rows = _sentiment_rows(home)
+        first = next((M.mood_day(at, tz=tz) for at in (_moment(str(r.get("ts") or ""))
+                                                      for r in rows if isinstance(r, dict)) if at is not None), None)
+        if first is None:
+            return []
+        stamp = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(
+            datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        filled = []
+        before = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs)
+        for r in want:
+            day = _date_of(r.get("date"))
+            if day <= first:
+                continue
+            r.update(owner_said(home, day, tz=tz, rows=rows))
+            r["said_filled_at"] = stamp
+            filled.append(day.isoformat())
+        if filled:
+            # review round 1: the records as they were, kept once per count version beside the file, and both
+            # files on the disk before the rename (the replay of the character keeps its old log the same way)
+            keep = path.with_name(f"{path.name}.before-said{SAID_COUNT_VERSION}")
+            if not keep.exists():
+                _write_synced(keep, before)
+            tmp = path.with_name(path.name + ".tmp")
+            _write_synced(tmp, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs))
+            tmp.replace(path)
+        return sorted(set(filled))
+    except Exception as e:  # noqa: BLE001 — the idle window never breaks on a diary
+        logger.warning("day records: the messages' tone not filled in (%s: %s)", type(e).__name__, e)
+        return []
+
+
+def _write_synced(path: Path, text: str) -> None:
+    """``text`` at ``path``, flushed to the disk before it returns."""
+    import os
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _date_of(value) -> Optional[datetime.date]:
+    try:
+        s = str(value or "")
+        d = datetime.date.fromisoformat(s)
+        return d if d.isoformat() == s else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -504,6 +682,7 @@ def build_day(home, day: datetime.date, *, tz=None, now: Optional[datetime.datet
     rec["by_kind"] = by_kind
     rec["thumbs_up"], rec["thumbs_down"] = owner_thumbs(home, day, tz=tz)
     rec["msgs_rated"], rec["msgs_warm"], rec["msgs_cold"], rec["msgs_thanks"] = owner_tones(home, day, tz=tz)
+    rec.update(owner_said(home, day, tz=tz))            # §4XN: how the messages sounded (what warmth reads)
     # §4VE: only on a day with an intent reading — a record without one is exactly what it was before
     talk = owner_intents(home, day, tz=tz)
     if talk:
@@ -591,6 +770,8 @@ def close_days(home, *, now: Optional[datetime.datetime] = None, tz=None) -> Lis
     try:
         today = M.mood_day(now, tz=tz)
         with _LOCK:
+            # §4XN: before anything reads the records — the days recorded before the ``said_*`` counts get them
+            fill_said(home, tz=tz, now=now)
             have = {str(r.get("date")) for r in load_days(home)}
             first = _first_journal_day(root, tz)
             if first is None:

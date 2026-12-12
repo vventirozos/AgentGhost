@@ -179,8 +179,8 @@ def test_max_labs_counts_disposable_only(env):
 
 def test_owner_preempts_oldest_autopilot_only(env):
     m = env
-    add_lab(m, "lab_auto_old", mem=1000, origin="autopilot", age=100)
-    add_lab(m, "lab_auto_new", mem=1000, origin="autopilot", age=10)
+    add_lab(m, "lab_auto_old", mem=1000, origin="autopilot", age=100, owner_use=0)
+    add_lab(m, "lab_auto_new", mem=1000, origin="autopilot", age=10, owner_use=0)
     add_lab(m, "lab_owner", mem=400, origin="owner", age=200)
     with pytest.raises(LabError):
         m._check_capacity(800, "autopilot")          # autopilot never pre-empts
@@ -232,7 +232,7 @@ def test_reaper_retires_switched_out_kept(env):
 def test_destroy_guard(env):
     m = env
     add_lab(m, "lab_busy", origin="owner", owner_use=time.time() - 60)
-    add_lab(m, "lab_quiet", origin="owner", owner_use=time.time() - 4000)
+    add_lab(m, "lab_quiet", origin="autopilot", owner_use=0)      # never used by the owner
     add_lab(m, "lab_k", lifetime="kept")
     with pytest.raises(LabError) as e:
         m.destroy("lab_busy", origin="autopilot", by="autopilot")
@@ -403,7 +403,7 @@ def test_bad_owner_and_adhoc_images(env):
 # ---------------------------------------------------------------- review r1 core pins
 def test_owner_preemption_infeasible_evicts_nothing(env):
     m = env
-    add_lab(m, "lab_auto", mem=500, origin="autopilot")
+    add_lab(m, "lab_auto", mem=500, origin="autopilot", owner_use=0)     # evictable (§4XL: never owner-used)
     add_lab(m, "lab_own", mem=1900, origin="owner")
     with pytest.raises(LabError) as e:
         m._check_capacity(700, "owner")          # 2400-500+700 > 2500 even after evicting all autopilot labs

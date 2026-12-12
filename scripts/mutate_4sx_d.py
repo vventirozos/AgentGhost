@@ -25,7 +25,13 @@ MUT = [
     ('C4 preview-no-text', P, '            _also = f" It would also stop/destroy: {_txt}." if _txt else ""', '            _also = ""'),
     # (C5 grew-any-act is EQUIVALENT: only a delete preview stores `inventory` in its plan)
     # runs step
-    ('R1 archive-stops-app', P, '            if not hard and row["lifetime"] == "app":', '            if False:'),
+    ('R1 archive-stops-app', P, '            if row["lifetime"] == "app":\n                # archive: production stays up.', '            if False:\n                # archive: production stays up.'),
+    # §4XL L5: a delete destroys production last, and only when nothing else is left
+    ('XL kept-lab-in-first-loop', P, '        if str(lab.get("lifetime") or "") != "kept" or not hard:\n            await _one(lab)', '        if True:\n            await _one(lab)'),
+    ('XL kept-destroyed-despite-left', P, '            if rep["live_left"]:\n                rep["notes"].append(f"kept lab {lab.get(\'lab_id\')}: left running', '            if False:\n                rep["notes"].append(f"kept lab {lab.get(\'lab_id\')}: left running'),
+    ('XL app-not-counted', P, '                    if _state not in _runs._ENDED:\n                        rep["live_left"].append(', '                    if False:\n                        rep["live_left"].append('),
+    ('XL app-check-error-passes', P, '            rep["live_left"].append("app runs (could not be checked)")', '            pass'),
+    ('XL archive-app-not-kept-up', P, '                if not hard:\n                    rep["kept_up"].append(label)\n                continue', '                continue'),
     ('R2 run-fail-not-left', P, '                rep["failed"].append(f"{label}: {str(out)[:200]}")\n                rep["live_left"].append(label)', '                rep["failed"].append(f"{label}: {str(out)[:200]}")'),
     ('R3 sandbox-down-blocks', P, '            elif getattr(out, "reason_code", None) == "sandbox_unavailable":', '            elif False:'),
     ('R4 lost-not-recorded', P, '                reg.set_state(row["run_id"], "lost", "the sandbox was not running at project teardown")', '                pass'),
@@ -49,7 +55,7 @@ MUT = [
     ('L8 drop-never', 'src/ghost_agent/tools/labs.py', '    if others == []:\n        params["drop_data"] = "1"\n        return params, ""', '    if False:\n        params["drop_data"] = "1"\n        return params, ""'),
     ('L9 sibling-is-self', 'src/ghost_agent/tools/labs.py', '                   and str(x.get("lab_id")) != lab_id and str(x.get("lifetime") or "") == "kept"', '                   and str(x.get("lifetime") or "") == "kept"'),
     ('L10 sibling-any-lineage', 'src/ghost_agent/tools/labs.py', '                   and lineage and str(x.get("lineage") or "") == lineage]', '                   and lineage]'),
-    ('L11 lab-fail-not-left', P, '            rep["failed"].append(f"lab {lid}: HTTP {st} {b.get(\'error\') or \'\'}".rstrip())\n            rep["live_left"].append(f"lab {lid}")\n    for r in local:', '            rep["failed"].append(f"lab {lid}: HTTP {st} {b.get(\'error\') or \'\'}".rstrip())\n    for r in local:'),
+    ('L11 lab-fail-not-left', P, '            rep["failed"].append(f"lab {lid}: HTTP {st} {b.get(\'error\') or \'\'}".rstrip())\n            rep["live_left"].append(f"lab {lid}")\n\n    # §4XL L5:', '            rep["failed"].append(f"lab {lid}: HTTP {st} {b.get(\'error\') or \'\'}".rstrip())\n\n    # §4XL L5:'),
     ('L12 any-404-ok', P, '        if st == 200 or (st == 404 and b.get("error") == "unknown_lab"):', '        if st in (200, 404):'),
     ('L13 destroy-not-recorded', P, '                inv.record_destroy(lid, by=f"project teardown {project_id}")', '                pass'),
     ('L14 lab-origin-dropped', P, '            st, b = await _call(context, "DELETE", f"/v1/labs/{lid}", origin=origin, params=params, timeout=120)', '            st, b = await _call(context, "DELETE", f"/v1/labs/{lid}", origin="autopilot", params=params, timeout=120)'),
@@ -106,7 +112,7 @@ MUT = [
     ('Q5 archive-note-no-live', P, '                                   "teardown) — tell the owner." if _td["live_left"] else "")})', '                                   "teardown) — tell the owner." if False else "")})'),
     ('Q6 silent-host-covers', P, '    if host_labs is None and _labs_host_configured(context) and _project_inventory(context, rid)["labs"]:', '    if False:'),
     ('Q7 soft-delete-silent', PR, '    if _left is not None:\n        return JSONResponse(_left, status_code=200)', '    if False:\n        return JSONResponse(_left, status_code=200)'),
-    ('Q8 unlisted-error-gone', P, '            rep["failed"].append(f"lab {lid}: HTTP {st} {b.get(\'error\') or \'\'}".rstrip())\n            rep["live_left"].append(f"lab {lid}")\n\n\ndef _teardown_summary', '            rep["failed"].append(f"lab {lid}: HTTP {st} {b.get(\'error\') or \'\'}".rstrip())\n\n\ndef _teardown_summary'),
+    ('Q8 unlisted-error-gone', P, '            rep["failed"].append(f"lab {lid}: HTTP {st} {b.get(\'error\') or \'\'}".rstrip())\n            rep["live_left"].append(f"lab {lid}")\n    for lab in mine:\n        if str(lab.get("lifetime") or "") == "kept" and hard:', '            rep["failed"].append(f"lab {lid}: HTTP {st} {b.get(\'error\') or \'\'}".rstrip())\n    for lab in mine:\n        if str(lab.get("lifetime") or "") == "kept" and hard:'),
     # review r5
     ('Z1 unknown-host-ok', P, '        if r.get("host_id") and r["host_id"] != host_now:', '        if r.get("host_id") and host_now and r["host_id"] != host_now:'),
     ('Z2 preview-row-no-host', P, '                                  template=str(h.get("template") or ""), label="recorded at a delete preview",\n                                  host_id=hid)', '                                  template=str(h.get("template") or ""), label="recorded at a delete preview",\n                                  host_id="")'),

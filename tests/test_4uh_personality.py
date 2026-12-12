@@ -407,7 +407,7 @@ def test_rough_is_at_least_twice_the_average_exactly():
 
 
 def test_humour_needs_three_turns_of_work():
-    assert C.day_signals({"own": {"clean_turns": 2, "trouble": 1}})["humour"] == pytest.approx(0.0)
+    assert C.day_signals({"own": {"clean_turns": 2, "trouble": 1}})["humour"] == pytest.approx(2 / 3)   # §4XN: a share
     assert C.day_signals({"own": {"clean_turns": 2, "trouble": 0}})["humour"] is None
 
 

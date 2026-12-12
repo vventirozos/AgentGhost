@@ -1,6 +1,6 @@
 """§4UM living projects: only the owner closes a project; a finished plan leaves it OPEN ("ready"); every owner
 change is one change-log entry (asked, files added/changed/removed, summary, live or not) mirrored to the
-project's PROJECT_CHANGES.md; a push into the project's kept lab (deploy / switch / put) is a deploy entry and marks
+project's PROJECT_CHANGES.md; a push into the project's kept lab (deploy / put) is a deploy entry and marks
 the changes it carried; the briefing shows recent changes, the folder as it is on disk, and where it is live;
 a backfill script adds a change made before the log existed."""
 from __future__ import annotations
@@ -325,8 +325,10 @@ async def test_no_record_for_a_disposable_lab_another_owner_a_probe_or_a_simulat
     assert store.list_changes(pid) == [] and store.live_info(pid) is None
 
 
-async def test_a_switch_marks_the_changes_up_to_the_staged_deploy_and_a_deploy_marks_all(ctx, store,
-                                                                                           monkeypatch):
+async def test_a_deploy_into_a_staged_version_marks_nothing_and_a_deploy_marks_all(ctx, store, monkeypatch):
+    """§4XL: `lab switch` is gone, so a version that is STAGED (a second kept lab from before) never serves — a
+    deploy into it is no push at all: no change marked, no deploy entry, no "Live at". (It kept a time for the
+    switch to mark by; that bookkeeping went with the switch.) Fails where a staged deploy is booked as live."""
     pid, ws = _built(store)
 
     async def fake_call(context, method, path, **kw):
@@ -334,17 +336,10 @@ async def test_a_switch_marks_the_changes_up_to_the_staged_deploy_and_a_deploy_m
     monkeypatch.setattr(LB, "_call", fake_call)
     _owner_write(ctx, ws, "a.js", "1", "a", "req-w1")
     MP.flush_change_log("req-w1", reply="ok")
-    await LB._note_project_push(ctx, "owner", "lab_0000000f", None, how="switch", whole=True)
-    assert not store.list_changes(pid, kind="change")[0]["deployed"]     # no staged deploy known: nothing marked
     await LB._note_project_push(ctx, "owner", "lab_0000000f", ws, how="deploy", whole=True, staged=True)
-    assert not store.list_changes(pid, kind="change")[0]["deployed"]     # staged: not live yet
-    import time as _t
-    _t.sleep(0.02)
-    _owner_write(ctx, ws, "late.js", "1", "late", "req-w1b")             # made after the staged deploy
-    MP.flush_change_log("req-w1b", reply="ok")
-    await LB._note_project_push(ctx, "owner", "lab_0000000f", None, how="switch", whole=True)
-    by = {e["num"]: e["deployed"] for e in store.list_changes(pid, kind="change")}
-    assert by == {1: True, 2: False}
+    assert not store.list_changes(pid, kind="change")[0]["deployed"]     # staged: not live
+    assert store.list_changes(pid, kind="deploy") == [] and store.live_info(pid) is None
+    assert "staged_deploys" not in (store.get_project(pid).get("metadata") or {})
     _owner_write(ctx, ws, "b.js", "1", "b", "req-w2")
     MP.flush_change_log("req-w2", reply="ok")
     await LB._note_project_push(ctx, "owner", "lab_0000000f", ws, how="deploy", whole=True)

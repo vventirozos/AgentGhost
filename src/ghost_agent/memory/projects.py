@@ -928,30 +928,6 @@ def note_change_push(store, project_id: str, files=None, *, url: str = "", lab_i
         logger.warning("lab push not noted for %s", project_id, exc_info=True)
 
 
-def note_change_stage(store, project_id: str, lab_id: str, at: Optional[float] = None) -> None:
-    """§4UM review: a deploy into a STAGED version (not serving yet) — when it was made; `lab switch` of that
-    lab serves the changes made up to then."""
-    try:
-        at = float(at or time.time())
-
-        def _mut(meta):
-            st = dict(meta.get("staged_deploys") or {})
-            st[str(lab_id)] = at
-            meta["staged_deploys"] = dict(sorted(st.items(), key=lambda kv: kv[1])[-8:])
-            return meta
-        store._atomic_metadata_update(_canon_id(project_id), _mut)
-    except Exception:  # noqa: BLE001
-        logger.debug("staged deploy not noted for %s", project_id, exc_info=True)
-
-
-def staged_at(store, project_id: str, lab_id: str) -> Optional[float]:
-    try:
-        v = (((store.get_project(project_id) or {}).get("metadata") or {}).get("staged_deploys") or {}).get(lab_id)
-        return float(v) if v else None
-    except (TypeError, ValueError):
-        return None
-
-
 def pending_change_files(store, project_id: str) -> set:
     """Paths a running request added or changed in ``project_id`` (not yet in the log) — kept by a sweep."""
     out: set = set()
@@ -3181,6 +3157,27 @@ class ProjectStore:
                                deployed_at=ts, changed=flist or [],
                                meta={"how": how, "lab_id": lab_id, "app": app, "through": through,
                                      "marked": marked, "whole": files is None})
+
+    def clear_live(self, project_id: str, lab_id: str = "") -> bool:
+        """§4XL L6: the project's kept app is gone from the labs host (the host answered that no kept lab of it
+        is left) — forget where it was live. ``metadata.live`` was written at every deploy and cleared by
+        nothing, so the briefing said "Live at <url>" for good. ``lab_id``: only when the record is of that lab
+        (the record's writer always has the lab id; one without goes too) — another kept app of the same project
+        that is the live one keeps its record. True when a record was removed. The change log keeps its entries."""
+        project_id = _canon_id(project_id)
+        done = {"n": False}
+
+        def _mut(meta):
+            live = meta.get("live")
+            if isinstance(live, dict) and (not lab_id or not live.get("lab_id")
+                                           or str(live.get("lab_id")) == str(lab_id)):
+                meta.pop("live", None)
+                done["n"] = True
+            return meta
+        if not self.get_project(project_id):
+            return False
+        self._atomic_metadata_update(project_id, _mut)
+        return done["n"]
 
     def live_info(self, project_id: str) -> Optional[Dict[str, Any]]:
         """§4UM: where the project is live and which changes are not there yet: ``{url, lab_id, app, at, how,

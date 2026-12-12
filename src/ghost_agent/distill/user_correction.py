@@ -219,7 +219,35 @@ def is_correction_candidate(current_user_text, prev_assistant_response, *, displ
         return False
     return (has_correction_phrase(current_user_text)
             or rebuttal_clause(current_user_text, prev_assistant_response) is not None
+            or correction_phrase_inside(current_user_text)
             or bool(displeased))
+
+
+#: the phrases that count INSIDE a message: the lexical list without the ones that are ordinary sentence openers
+#: there (review: "Thanks! No need to …", "Book the vet. Actually, make it Thursday.", "1. no onions") — a
+#: bare "no" counts only as an answer by itself ("No, …", "No - …", "No."), "actually" not at all
+_INSIDE_DROPPED = (r"no\b", r"actually\b", r"actually,?\s+", r"[όο]χι\b")
+_CORRECTION_INSIDE_RE = re.compile(
+    r"(?:" + "|".join(tuple(p for p in _CORRECTION_PHRASES if p not in _INSIDE_DROPPED)
+                      + (r"(?:no|nope|[όο]χι)\s*(?:[,.!]|[-—–]\s)",)) + r")", re.IGNORECASE)
+#: where a later sentence starts: after . ! ? … (and a closing quote / bracket) AND white space, or on a new line
+#: (so not inside "example.no/page", "v1.no", and not after a colon: "translate this: I said hello")
+_SENTENCE_START_RE = re.compile(r"(?:(?<=[.!?…])|(?<=[.!?…]['\")\]]))[ \t]+|\n\s*")
+
+
+def correction_phrase_inside(text) -> bool:
+    """§4XN: a correction phrase that opens a LATER sentence of the message ("thanks. no, that's wrong — the
+    port is 8080"): it never reached the judge. JUDGE-ONLY like ``displeased`` and the rebuttal clause: it lets the message in front of the judge;
+    ``classify_user_correction`` still reads only the message's own opening, so this never relabels a turn by
+    itself. The pre-§4US phrases only (``_CORRECTION_RE_LEXICAL``: the wide §4US openers — "well", "ok no" —
+    are too common mid-message), within ``REBUTTAL_SCAN_CHARS``."""
+    t = (text if isinstance(text, str) else "")[:REBUTTAL_SCAN_CHARS]
+    if not t.strip():
+        return False
+    for m in _SENTENCE_START_RE.finditer(t):                         # (the opening itself is Signal A)
+        if _CORRECTION_INSIDE_RE.match(t, m.end()):
+            return True
+    return False
 
 
 def has_correction_phrase(text) -> bool:

@@ -81,6 +81,21 @@ def _stated_shifts(days):
     return _REAL_DAY_SHIFTS(days)
 
 
+_REAL_WINDOW_STANDINGS = C._window_standings
+
+
+def _stated_standings(ordered, dial, since, usual_from=""):
+    """§4XN: warmth and humour no longer read ``day_shifts`` — the rule sets the days since the dial's last change
+    against the three weeks before them (``_window_standings``). The same seam, one level in: a day that states
+    its pulls stands at ±1.0 for that dial, over the same evidence (after ``since``, the last ``EVIDENCE_DAYS``
+    records); records that state nothing go to the real rule."""
+    if not any(isinstance(d, dict) and "pulls" in d for d in ordered or []):
+        return _REAL_WINDOW_STANDINGS(ordered, dial, since)
+    recent = [d for d in ordered[-C.EVIDENCE_DAYS:] if not (since and str(d.get("date") or "") <= since)]
+    got = {str(d["date"]): float(d["pulls"][dial]) for d in recent if dial in (d.get("pulls") or {})}
+    return got, [""] * len(got)
+
+
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     monkeypatch.delenv("GHOST_CHARACTER", raising=False)
@@ -90,6 +105,9 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(C, "day_pulls", _stated_pulls)
     monkeypatch.setattr(C, "day_shifts", _stated_shifts)
     monkeypatch.setattr(C, "SHIFT_OUT", C.SHIFT_IN)
+    # §4XN: … and the one bar of warmth and humour at the same lead, so three stated days still make a step
+    monkeypatch.setattr(C, "_window_standings", _stated_standings)
+    monkeypatch.setattr(C, "SHIFT_STEP", C.SHIFT_IN)
     C._MEMO.clear()
     A._SELF_IMAGE_BY_REQ.clear()
     A._MOOD_SHADE_BY_REQ.clear()
@@ -212,8 +230,9 @@ def test_a_dial_moves_one_step_when_the_days_lead_by_three(tmp_path):
     days = _days(["playful"], ["sarcastic"], [], ["playful"])
     moves = C.propose(days, C.load(home), [], "2026-11-04")
     assert [(m["dial"], m["from"], m["to"]) for m in moves] == [("humour", 1, 2)]
-    assert moves[0]["why"].startswith("3 days read better than its usual (1.7 of a day's spread; 3 clearly better, 0 the "
-                                      "other way), in how its own work went")
+    assert moves[0]["why"].startswith("3 days read better than the usual days before them (their standing among those "
+                                      "days adds up to 1.7, a step needs 1.5; 3 clearly better, 0 the other way), in "
+                                      "how its own work went")
     assert (moves[0]["shift"], moves[0]["days_read"]) == (1.73, 3)
     # two days are not enough; a day pulling the other way cancels one
     assert C.propose(days[:3], C.load(home), [], "2026-11-03") == []
@@ -245,8 +264,9 @@ def test_the_daily_rule_runs_once_per_recorded_day_and_logs_what_it_counted(tmp_
     home = _home(tmp_path)
     days = _days(["playful"], ["playful"], ["playful"])
     said = C.daily(home, days)
-    assert said and said[0].startswith("humour +1 → +2: 3 days read better than its usual (1.7 of a day's spread; 3 "
-                                       "clearly better, 0 the other way)")
+    assert said and said[0].startswith("humour +1 → +2: 3 days read better than the usual days before them (their "
+                                       "standing among those days adds up to 1.7, a step needs 1.5; 3 clearly better, "
+                                       "0 the other way)")
     assert C.load(home)["dials"]["humour"] == 2 and C.load(home)["daily_through"] == "2026-11-03"
     assert C.daily(home, days) == []                           # the same days again: nothing
     row = [r for r in C.log_rows(home) if r["kind"] == C.KIND_MOVE][0]
@@ -581,8 +601,8 @@ def test_health_carries_the_dials_the_numbers_and_the_shade(tmp_path, monkeypatc
 @pytest.mark.asyncio
 async def test_the_idle_phase_closes_the_days_and_moves_a_dial_without_a_model(tmp_path, monkeypatch):
     home = _home(tmp_path)
-    monkeypatch.setattr(C, "day_pulls", lambda days: {str(d["date"]): {"humour": 1} for d in C._by_date(days)})
-    monkeypatch.setattr(C, "day_shifts", lambda days: {str(d["date"]): {"humour": 1.0} for d in C._by_date(days)})
+    monkeypatch.setattr(C, "_window_standings", lambda ordered, dial, since, usual_from="": (
+        ({str(d["date"]): 1.0 for d in ordered}, [""] * len(ordered)) if dial == "humour" else ({}, [])))
     today = M.mood_day()
     rows = []
     for back in (3, 2, 1):
@@ -1280,13 +1300,53 @@ def test_a_broken_file_is_warned_about_once_not_at_every_poll(tmp_path, caplog):
     assert sum("unreadable" in r.getMessage() for r in caplog.records) == 1
 
 
-def test_a_move_whose_log_row_fails_still_stands_and_is_said(tmp_path, monkeypatch):
+def test_a_move_whose_log_row_fails_is_not_made_and_the_rule_asks_again(tmp_path, monkeypatch):
+    # §4XN (it was "still stands and is said"): a move without its row is one the owner cannot see in the story
+    # and `veto` cannot find. The world this fails in: the dial at +2 with no move row, and "character veto"
+    # answering that there is no automatic move to take back.
     home = _home(tmp_path)
     now = datetime.datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
     C.ensure(home, now=now)
+    real_log = C._log
     monkeypatch.setattr(C, "_log", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
-    said = C.daily(home, _days(["playful"], ["playful"], ["playful"]), now=now)
+    days = _days(["playful"], ["playful"], ["playful"])
+    assert C.daily(home, days, now=now) == []
+    state = C.load(home)
+    assert state["dials"]["humour"] == 1 and "humour" not in state["changed"]     # the dial and its evidence: as before
+    assert state["daily_through"] == "2026-11-03"                                  # the day is done; no retry storm
+    assert not [r for r in C.log_rows(home) if r["kind"] == C.KIND_MOVE]
+    assert C.veto(home, now=now)[1] == "there is no automatic move to take back" and C.load(home)["dials"]["humour"] == 1
+    # the log can be written again: the next closed day reads the same days and makes the move, with its row
+    monkeypatch.setattr(C, "_log", real_log)
+    said = C.daily(home, days + _days([], start=datetime.date(2026, 11, 4)), now=now)
     assert said and said[0].startswith("humour +1 → +2") and C.load(home)["dials"]["humour"] == 2
+    assert C.veto(home, now=now)[1].startswith("humour +2 → +1") and C.load(home)["dials"]["humour"] == 1
+
+
+def test_a_lost_move_row_takes_back_only_its_own_dial_and_keeps_an_older_clock(tmp_path, monkeypatch):
+    # three moves in one run, one row fails: the other two stand with their rows, that one is taken back
+    home, home2 = _home(tmp_path), _home(tmp_path / "b")
+    C.set_dial(home, "directness", 1, now=datetime.datetime(2026, 10, 30, 9, 0, tzinfo=UTC))
+    C.set_dial(home2, "humour", 0, now=datetime.datetime(2026, 10, 30, 9, 0, tzinfo=UTC))
+    now = datetime.datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
+    real_log, n = C._log, []
+
+    def second_fails(home_, row):
+        n.append(row)
+        if row.get("dial") == "humour":
+            raise OSError("disk full")
+        real_log(home_, row)
+    monkeypatch.setattr(C, "_log", second_fails)
+    said = C.daily(home, _days(["playful", "terse"], ["playful", "terse"], ["playful", "terse"]), now=now)
+    state = C.load(home)
+    assert [x.split(":")[0] for x in said] == ["warmth -1 → -2", "directness +1 → +2"]
+    assert len(n) == 3 and [r["dial"] for r in n] == ["warmth", "humour", "directness"]
+    assert state["dials"] == {"warmth": -2, "humour": 1, "directness": 2}
+    assert state["changed"] == {"warmth": "2026-11-03", "directness": "2026-11-03"}
+    # … and a dial that had a clock (the owner's setting) gets THAT clock back when its own row is the lost one
+    was = C.load(home2)["changed"]["humour"]
+    C.daily(home2, _days(["playful"], ["playful"], ["playful"]), now=now)
+    assert C.load(home2)["dials"]["humour"] == 0 and C.load(home2)["changed"]["humour"] == was == "2026-10-30"
 
 
 def test_the_request_s_shade_entry_leaves_with_its_record(tmp_path):
@@ -1347,7 +1407,8 @@ def test_each_dial_listens_to_one_number_of_the_day():
     s = C.day_signals(_rec("d", thumbs_up=2, praise=1, tone_up=1, thumbs_down=1, clean_turns=5, trouble=1, relieved=1))
     # §4VU: directness is two numbers over the day's ANSWERS (here the 6 turns that did something), not over what
     # was judged: the answers faulted (thumbs down, corrections) and the answers approved (thumbs up)
-    assert s == {"warmth": 2.0, "humour": (5 + 1 - 2) / 6, "faulted": 1 / 6, "approved": 2 / 6}
+    # §4XN: humour is the share of the turns that went through clean — no relief or pride added, no trouble twice
+    assert s == {"warmth": 2.0, "humour": 5 / 6, "faulted": 1 / 6, "approved": 2 / 6}
     quiet = C.day_signals(_rec("d"))
     assert quiet == {"warmth": None, "humour": None, "faulted": None, "approved": None}   # a day that says nothing
     assert C.day_signals(_rec("d", praise=40))["warmth"] == C.WARMTH_CAP      # one very good day is a good day
@@ -1376,7 +1437,10 @@ def test_each_dial_listens_to_one_number_of_the_day():
     assert C.day_signals(_rec("d", msgs_rated=9, msgs_cold=9))["warmth"] == -2.0
     assert C.day_signals(_rec("d", msgs_rated=2, msgs_warm=2))["warmth"] is None   # too few messages to say
     assert C.day_signals(_rec("d", msgs_rated=0, praise=1))["warmth"] == 1.0  # none read: the older counts
-    assert C.day_signals({"own": "x", "shades": 3, "thumbs_up": True, "praise": "2", "tone_up": None})["warmth"] == 2.0
+    # §4XN review round 1 (m2): a count that is no whole number is not read as 0 — the day says nothing
+    assert C.day_signals({"own": "x", "shades": 3, "thumbs_up": True, "praise": "2", "tone_up": None}) == {
+        "warmth": None, "humour": None, "faulted": None, "approved": None}
+    assert C.day_signals({"own": {}, "shades": 3, "praise": 2, "tone_up": 0})["warmth"] == 2.0
     assert set(C.SIGNAL_WORDS) == set(C.DIALS)
     # the manners the owner asks for move no dial: they are not in any signal
     assert C.day_signals(_rec("d", manners=["playful", "sarcastic"])) == quiet and not hasattr(C, "MANNER_PULL")
@@ -1389,30 +1453,45 @@ def test_a_day_counts_only_against_the_agents_own_norm(monkeypatch):
                 _rec("d", tone_down=1, thumbs_down=1, clean_turns=1, trouble=3),
                 _rec("d"), _rec("d", praise=1, thumbs_up=1, clean_turns=4))
     pulls = C.day_pulls(days)
-    assert pulls == {"2026-10-07": {"warmth": 1}, "2026-10-08": {"warmth": -1, "humour": -1, "faulted": 1, "approved": -1}}
+    # §4XN: six usual days are a usual for directness's two numbers (``BASE_MIN``) and not yet for warmth and
+    # humour, which read a standing among ``STAND_MIN_DAYS`` usual days at least
+    assert pulls == {"2026-10-08": {"faulted": 1, "approved": -1}}
+    ten = _run(*usual * 2, _rec("d", praise=3, thumbs_up=1, clean_turns=4),
+               _rec("d", tone_down=1, thumbs_down=1, clean_turns=1, trouble=3),
+               _rec("d"), _rec("d", praise=1, thumbs_up=1, clean_turns=4))
+    assert C.day_pulls(ten) == {"2026-10-13": {"warmth": 1},
+                                "2026-10-14": {"warmth": -1, "humour": -1, "faulted": 1, "approved": -1}}
     # the same good day means nothing to an agent whose days are all like it …
-    always = _run(*[_rec("d", praise=3, clean_turns=4)] * 8)
+    always = _run(*[_rec("d", praise=3, clean_turns=4)] * 14)
     assert C.day_pulls(always) == {}
-    # … and nothing before it has ``BASE_MIN`` days to compare with
+    # … and nothing before it has enough days to compare with
     assert C.day_pulls(_run(*usual[:4], _rec("d", praise=3))) == {}
+    nine = C.day_pulls(_run(*(usual * 2)[:C.STAND_MIN_DAYS - 1], _rec("d", praise=3, clean_turns=4)))
+    assert not any(n in C.STANDING for day in nine.values() for n in day)
     # only the ``BASE_DAYS`` before a day are its norm: an old stretch of bad days is forgotten
     old_bad = _run(*[_rec("d", tone_down=2)] * 6, *[_rec("d", praise=1)] * C.BASE_DAYS, _rec("d", praise=1))
     assert old_bad[-1]["date"] not in C.day_pulls(old_bad)
     assert C.day_pulls([]) == {} and C.day_pulls([None, "x", {"date": "zzz"}]) == {}
 
 
-def test_a_step_away_from_zero_needs_a_longer_lead_than_a_step_back(monkeypatch):
-    monkeypatch.setattr(C, "SHIFT_OUT", 2.0)
-    # §4UP: one spread a day for n days reads √n — 3 days reach SHIFT_IN, 4 reach SHIFT_OUT, as the old leads did
-    assert (C.SHIFT_IN, C.SHIFT_OUT, C.SHIFT_MIN_DAYS) == (1.5, 2.0, 3)
+def test_a_step_away_from_zero_needs_the_same_lead_as_a_step_back(monkeypatch):
+    # §4XN (it was "needs a longer lead than a step back": 2.0 away from 0, 1.5 toward it — a steady owner wore
+    # humour +1 down to 0 in every simulated half-year and it could not come back). Warmth and humour have ONE
+    # bar. The world this fails in: three days that move −1 → 0 and do not move +1 → +2 or 0 → +1.
+    monkeypatch.setattr(C, "SHIFT_STEP", 2.0)
+    assert (C.SHIFT_STEP, C.SHIFT_IN, C.SHIFT_OUT) == (2.0, 1.5, 1.5)      # the fixture's SHIFT_OUT: not read here
     three = _days(["playful"], ["playful"], ["playful"])
     four = _days(["playful"], ["playful"], ["playful"], ["playful"])
+    down4 = _days(["formal"], ["formal"], ["formal"], ["formal"])
     at = lambda h: {"dials": {"warmth": 0, "humour": h, "directness": 0}, "pins": []}   # noqa: E731
-    assert C.propose(three, at(1), [], "2026-11-03") == []                 # +1 → +2: away from 0
-    assert [(m["from"], m["to"]) for m in C.propose(four, at(1), [], "2026-11-04")] == [(1, 2)]
-    assert [(m["from"], m["to"]) for m in C.propose(three, at(-1), [], "2026-11-03")] == [(-1, 0)]   # back toward 0
-    assert C.propose(three, at(0), [], "2026-11-03") == []                 # 0 → +1 is away too
-    assert [(m["from"], m["to"]) for m in C.propose(four, at(0), [], "2026-11-04")] == [(0, 1)]
+    for h in (-2, -1, 0, 1):
+        assert C.propose(three, at(h), [], "2026-11-03") == []             # √3 = 1.73: under the bar, wherever it is
+        assert [(m["from"], m["to"]) for m in C.propose(four, at(h), [], "2026-11-04")] == [(h, h + 1)]
+    hum = lambda moves: [(m["from"], m["to"]) for m in moves if m["dial"] == "humour"]   # noqa: E731 ("formal" also pulls directness)
+    for h in (2, 1, 0, -1):
+        assert hum(C.propose(down4[:3], at(h), [], "2026-11-03")) == []
+        assert hum(C.propose(down4, at(h), [], "2026-11-04")) == [(h, h - 1)]
+    assert C.propose(four, at(2), [], "2026-11-04") == [] and hum(C.propose(down4, at(-2), [], "2026-11-04")) == []
 
 
 def test_the_real_rule_moves_a_dial_from_a_run_of_better_days(tmp_path, monkeypatch):
@@ -1421,12 +1500,18 @@ def test_the_real_rule_moves_a_dial_from_a_run_of_better_days(tmp_path, monkeypa
     monkeypatch.setattr(C, "SHIFT_OUT", 2.0)
     home = _home(tmp_path)
     now = datetime.datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
-    days = _run(*[_rec("d", msgs_rated=4, msgs_warm=1)] * 6, *[_rec("d", msgs_rated=4, msgs_warm=3)] * 3)
-    said = C.daily(home, days, now=now)
-    assert [x.split(":")[0] for x in said] == ["warmth -1 → +0"]            # three better days: a step back toward 0
+    monkeypatch.setattr(C, "_window_standings", _REAL_WINDOW_STANDINGS)
+    monkeypatch.setattr(C, "SHIFT_STEP", 2.0)
+    # §4XN: the last fortnight against the days before it. Days clearly better than every usual day stand at +1,
+    # the usual days among them at 0: seven better days of fourteen read 7 / √14 = 1.87, eight read 2.14
+    usual = [_rec("d", msgs_rated=4, msgs_warm=1)] * 24
+    assert C.daily(home, _run(*usual, *[_rec("d", msgs_rated=4, msgs_warm=3)] * 7), now=now) == []
+    said = C.daily(home, _run(*usual, *[_rec("d", msgs_rated=4, msgs_warm=3)] * 8), now=now)
+    assert [x.split(":")[0] for x in said] == ["warmth -1 → +0"]            # eight better days: a step
     assert f"in {C.SIGNAL_WORDS['warmth']}" in said[0] and "thumbs" not in said[0]
     row = [r for r in C.log_rows(home) if r["kind"] == C.KIND_MOVE][0]
-    assert row["days_up"] == ["2026-10-07", "2026-10-08", "2026-10-09"] and row["days_down"] == []
+    assert row["days_up"] == [f"2026-10-{d}" for d in range(25, 32)] + ["2026-11-01"] and row["days_down"] == []
+    assert (row["shift"], row["days_read"], row["rule"]) == (2.14, 14, C.RULE_VERSION)
     assert "moves by itself" in C.view(home) and "manner" not in C.view(home).split("How it got here")[0]
 
 
@@ -1466,6 +1551,7 @@ def test_a_set_mood_day_still_counts_its_corrections_tones_and_turns(tmp_path):
     ])
     rec = D.build_day(home, datetime.date(2026, 11, 10), tz=UTC,
                       now=datetime.datetime(2026, 11, 11, 12, tzinfo=UTC))
+    assert rec["said_read"] == 0                                     # no sentiment journal: warmth reads the tones
     assert rec["held"] == 7 and rec["events"] == 1                   # what MOVED the mood is still the owner's
     assert rec["corrections"] == 2 and rec["tone_down"] == 2 and rec["tone_up"] == 0
     assert rec["own"]["trouble"] == 1 and rec["own"]["clean_turns"] == 1

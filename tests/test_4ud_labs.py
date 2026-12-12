@@ -387,11 +387,19 @@ def test_f8_lab_status_shows_the_app_and_whether_this_version_serves():
             "origin": "owner", "members": []}
     serving = L._render_lab({**base, "app": {"name": "shop", "state": "crashloop", "url": "https://shop.example/",
                                              "mounted": True, "last_error": "boom", "member": "app", "port": 8080,
-                                             "switched_from": LAB2}})
+                                             "switched_from": LAB2, "rollback_until": 1_900_000_000}})
     assert "app shop crashloop" in serving and "https://shop.example/" in serving and "last error: boom" in serving
-    assert "SERVES" in serving and LAB2 in serving and "`run status name=shop`" in serving
+    assert "SERVES" in serving and "member app port 8080" in serving and "`run status name=shop`" in serving
+    # §4XL: `lab switch` / `lab rollback` are gone — a host record that still carries the fields of an old switch
+    # is not shown as one (fails where the status says "switched in from <lab> (rollback until …)": the model
+    # then calls the rollback that no longer exists)
+    assert LAB2 not in serving and "switched" not in serving and "rollback" not in serving
     staged = L._render_lab({**base, "app": {"name": "shop", "state": "staged", "mounted": False}})
-    assert "STAGED" in staged and "lab switch" in staged and "SERVES" not in staged
+    assert "STAGED" in staged and "SERVES" not in staged
+    # §4XL: a legacy staged version is told the way out that exists (fails where the line still sends the model
+    # to the removed `lab switch`, or names no way out at all)
+    assert "can no longer be switched in" in staged and "`lab deploy` to the lab that serves" in staged
+    assert "`lab destroy` this one" in staged and "`lab switch`" not in staged and "lab switch " not in staged
     assert "app shop" not in L._render_lab({**base, "lifetime": "disposable"}) and "SERVES" not in L._render_lab(base)
 
 
@@ -405,9 +413,6 @@ async def test_f8_the_no_answer_hints_name_a_call_that_shows_the_app(tmp_path, f
 
 
 # ================================================================== F9: the batch order table
-_FROM_LAB = {"switch"}
-
-
 def _lab_call(action, lab):
     a = {"action": action}
     if action not in ("templates", "create", "list"):
@@ -417,7 +422,7 @@ def _lab_call(action, lab):
 
 def _expected(act, lab, pact, plab):
     """The table, written out: must `lab act` (on lab) wait for an EARLIER `lab pact` (on plab)?"""
-    lineage = {"keep", "deploy", "rehearse", "switch", "rollback", "backup", "restore", "app", "destroy"}
+    lineage = {"keep", "deploy", "backup", "restore", "app", "destroy"}
     files = set(L.FILE_ACTIONS)
     assert files == {"put", "get", "deploy", "screenshot"}             # screenshot writes a workspace file too
     reads = {"templates", "list", "status", "logs", "http", "spec", "backups"}
@@ -478,10 +483,15 @@ def test_f9_a_run_on_a_kept_app_is_ordered_with_every_lineage_action_both_ways()
     # the reviewer's three cells
     assert dep("lab", {"action": "app", "lab_id": LAB, "op": "stop"}, "run", {"action": "restart", "name": "shop"})
     assert dep("run", {"action": "status", "name": "shop"}, "lab", {"action": "app", "lab_id": LAB, "op": "stop"})
-    assert dep("lab", {"action": "rollback", "lab_id": LAB2}, "lab", {"action": "app", "lab_id": LAB, "op": "stop"})
-    # switch names the lab it switches away from
-    assert dep("lab", {"action": "exec", "lab_id": LAB}, "lab", {"action": "switch", "lab_id": LAB2,
-                                                               "params": {"from_lab": LAB}})
+    # (§4XL: the third cell was `lab rollback` of another version — that action is gone; the cell is now the
+    # surviving cross-lab lineage pair: a restore on one kept lab waits for an app stop on another)
+    assert dep("lab", {"action": "restore", "lab_id": LAB2}, "lab", {"action": "app", "lab_id": LAB, "op": "stop"})
+    # §4XL: a removed action orders nothing — it is answered "removed" before any host call, so no run and no
+    # lab call waits for it (fails where rehearse / switch / rollback are put back into LINEAGE_ACTIONS)
+    for gone in L.REMOVED_ACTIONS:
+        assert gone not in L.ACTIONS and gone not in L.LINEAGE_ACTIONS
+        assert dep("run", {"action": "status", "name": "shop"}, "lab", _lab_call(gone, LAB)) is False, gone
+        assert dep("lab", _lab_call(gone, LAB), "run", {"action": "restart", "name": "shop"}) is False, gone
 
 
 # ================================================================== F10: records carry their expiry

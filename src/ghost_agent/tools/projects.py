@@ -3833,8 +3833,12 @@ async def _teardown_project(context, project_id: str, *, hard: bool, origin: str
             rep["live_left"].append("runs (the run registry could not be read)")
         for row in live_runs:
             label = f"run {row['name']} ({row['lifetime']} @ {row['place']})"
-            if not hard and row["lifetime"] == "app":
-                rep["kept_up"].append(label)
+            if row["lifetime"] == "app":
+                # archive: production stays up. §4XL L5: a DELETE does not stop it here either — its kept lab is
+                # destroyed last, only when nothing else is left running (`_teardown_labs`), and the re-probe at
+                # the end settles this row; a delete that is refused leaves the app serving
+                if not hard:
+                    rep["kept_up"].append(label)
                 continue
             try:
                 out = await _runs._stop(context, reg, row, origin)
@@ -3899,6 +3903,20 @@ async def _teardown_project(context, project_id: str, *, hard: bool, origin: str
                 rep["live_left"].append(f"job {e['id']}")
     except Exception as e:  # noqa: BLE001
         rep["notes"].append(f"jobs: {type(e).__name__}: {e}")
+    # §4XL L5: the schedules are READ here, before the labs step — an unreadable task store refuses a delete, and
+    # that must be known before the kept (production) lab is destroyed (the removal itself stays step 5)
+    _scheds_read: Optional[list] = None
+    try:
+        from .tasks import project_schedules
+        try:
+            _scheds_read = project_schedules(project_id, strict=True)
+        except Exception as e:  # noqa: BLE001 — unread is never "none"
+            _scheds_read = []
+            if hard:
+                rep["failed"].append(f"scheduled tasks: {type(e).__name__}: {e}")
+                rep["live_left"].append("scheduled tasks (the task store could not be read)")
+    except Exception as e:  # noqa: BLE001
+        rep["notes"].append(f"scheduled tasks: {type(e).__name__}: {e}")
     # 4. labs
     try:
         await _teardown_labs(context, project_id, owner, hard=hard, origin=origin, rep=rep)
@@ -3913,17 +3931,31 @@ async def _teardown_project(context, project_id: str, *, hard: bool, origin: str
                 rep["live_left"].append(f"lab {r['lab_id']}")
         except Exception:  # noqa: BLE001
             rep["live_left"].append("labs (could not be checked)")
+    if hard:
+        # §4SX D3: an `app` run ends only when its kept lab is gone — re-probe them now the labs step ran.
+        # §4XL L5: a delete no longer stops the app in the runs step, so an app that is still there (its kept lab
+        # was left, was never on record here, or the labs host did not answer) is counted as still running HERE —
+        # before the schedules step reads `live_left`. Only the host's own "no kept lab of it is left" ends it.
+        try:
+            from ..memory.run_registry import registry_for
+            from . import runs as _runs
+            reg = registry_for(context)
+            for row in (reg.rows(owner, live_only=True) if reg is not None else []):
+                if row["backend"] == "labs_app":
+                    _state, _note, _d = await _runs._probed(context, reg, row, origin)
+                    if _state not in _runs._ENDED:
+                        rep["live_left"].append(
+                            f"run {row['name']} (app @ {row['place']}: "
+                            + (f"its kept lab could not be checked — {str(_note)[:120]}" if _state == "unknown"
+                               else "its kept lab is still there") + ")")
+        except Exception as e:  # noqa: BLE001
+            rep["notes"].append(f"app runs: {type(e).__name__}: {e}")
+            rep["live_left"].append("app runs (could not be checked)")
     # 5. scheduled tasks the project owns (§4SX D4): a delete removes them; an archive keeps them (resume undoes
     # an archive, and a removed schedule would not come back)
     try:
-        from .tasks import project_schedules, remove_project_schedule
-        try:
-            scheds = project_schedules(project_id, strict=True)
-        except Exception as e:  # noqa: BLE001 — unread is never "none"
-            scheds = []
-            if hard:
-                rep["failed"].append(f"scheduled tasks: {type(e).__name__}: {e}")
-                rep["live_left"].append("scheduled tasks (the task store could not be read)")
+        from .tasks import remove_project_schedule
+        scheds = _scheds_read or []
         for t in scheds:
             label = f"scheduled task {t['name']} ({t['id']})"
             if not hard or rep["live_left"]:
@@ -3939,17 +3971,6 @@ async def _teardown_project(context, project_id: str, *, hard: bool, origin: str
                 rep["live_left"].append(label)
     except Exception as e:  # noqa: BLE001
         rep["notes"].append(f"scheduled tasks: {type(e).__name__}: {e}")
-    if hard:
-        # §4SX D3: an `app` run ends only when its kept lab is gone — re-probe them now the labs step ran
-        try:
-            from ..memory.run_registry import registry_for
-            from . import runs as _runs
-            reg = registry_for(context)
-            for row in (reg.rows(owner, live_only=True) if reg is not None else []):
-                if row["backend"] == "labs_app":
-                    await _runs._probed(context, reg, row, origin)
-        except Exception as e:  # noqa: BLE001
-            rep["notes"].append(f"app runs: {type(e).__name__}: {e}")
     return rep
 
 
@@ -3980,7 +4001,6 @@ async def _teardown_labs(context, project_id, owner, *, hard, origin, rep) -> No
         if not local:
             rep["notes"].append(f"labs host did not answer ({e}); no lab of this project is on record")
         return
-    seen = set()
     _destroyed: set = set()                # labs this pass destroyed: they no longer hold a lineage (review r2 #1)
     try:
         from .labs import _host_id
@@ -3990,13 +4010,14 @@ async def _teardown_labs(context, project_id, owner, *, hard, origin, rep) -> No
     # §4SX D3 code r1 #8: the version holding the data (app mounted) goes LAST, so the drop_data it gets as the
     # lineage's last kept lab lands on the version that has the data
     mine = sorted(mine, key=lambda x: (str(x.get("lifetime") or "") == "kept", bool(x.get("app_mounted"))))
-    for lab in mine:
+    seen = {str(x.get("lab_id") or "") for x in mine}
+
+    async def _one(lab) -> None:
         lid = str(lab.get("lab_id") or "")
-        seen.add(lid)
         kept = str(lab.get("lifetime") or "") == "kept"
         if kept and not hard:
             rep["kept_up"].append(f"kept lab {lid}")
-            continue
+            return
         params = {}
         if kept:
             # §4UD F13: the ONE decision (tools/labs.kept_destroy_params) — the host keeps the data while another
@@ -4011,7 +4032,7 @@ async def _teardown_labs(context, project_id, owner, *, hard, origin, rep) -> No
         except Exception as e:  # noqa: BLE001
             rep["failed"].append(f"lab {lid}: {type(e).__name__}: {e}")
             rep["live_left"].append(f"lab {lid}")
-            continue
+            return
         b = b if isinstance(b, dict) else {}
         if st == 200 and b.get("leftovers"):
             # the host destroyed it but could not remove everything (review r3 m4)
@@ -4020,7 +4041,7 @@ async def _teardown_labs(context, project_id, owner, *, hard, origin, rep) -> No
             rep["live_left"].append(f"lab {lid} (leftovers)")
             if inv is not None:
                 inv.mark_leftovers(lid, ", ".join(map(str, b.get("leftovers"))))   # r5: lab list keeps it
-            continue
+            return
         if st == 200 or (st == 404 and b.get("error") == "unknown_lab"):
             if params.get("drop_data"):
                 # the host decides: it drops only volumes it backed up (review r2 #8) — say what it did
@@ -4036,6 +4057,13 @@ async def _teardown_labs(context, project_id, owner, *, hard, origin, rep) -> No
         else:
             rep["failed"].append(f"lab {lid}: HTTP {st} {b.get('error') or ''}".rstrip())
             rep["live_left"].append(f"lab {lid}")
+
+    # §4XL L5: a delete destroys the kept (production) labs LAST, and only when nothing else was left running.
+    # They went in this same loop, before the rows of another labs host were counted, so a delete that was then
+    # refused ("still running") had already destroyed production and its data, and kept the project.
+    for lab in mine:
+        if str(lab.get("lifetime") or "") != "kept" or not hard:
+            await _one(lab)
     for r in local:
         lid = str(r["lab_id"])
         if lid in seen:
@@ -4066,6 +4094,13 @@ async def _teardown_labs(context, project_id, owner, *, hard, origin, rep) -> No
         else:
             rep["failed"].append(f"lab {lid}: HTTP {st} {b.get('error') or ''}".rstrip())
             rep["live_left"].append(f"lab {lid}")
+    for lab in mine:
+        if str(lab.get("lifetime") or "") == "kept" and hard:
+            if rep["live_left"]:
+                rep["notes"].append(f"kept lab {lab.get('lab_id')}: left running with its data — the delete is "
+                                    "refused while something else still runs")
+                continue
+            await _one(lab)
 
 
 def _teardown_summary(rep: Dict[str, list]) -> str:

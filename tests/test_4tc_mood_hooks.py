@@ -308,7 +308,10 @@ def test_a_refusal_of_another_kind_is_an_excused_call_and_a_real_failure_still_c
     denied = ToolOutcome.rejected("SYSTEM BLOCK: that path is outside the project.", reason_code="path_denied")
     sig = agent._mood_turn_signals(_turn([("file_system", denied), ("execute", BAD)]), ASK, OWNER_RID)
     assert (sig.tool_calls, sig.failures, sig.excused) == (2, 1, 1)
-    assert A.MOOD_BLIND_REASONS == frozenset({"untrusted_content", "owner_data_blocked", "owner_only"})
+    # §4XN: every who-may-act wall is blind (was the three codes of 11-06)
+    from ghost_agent.tools.outcome import WHO_MAY_ACT_REASONS
+    assert A.MOOD_BLIND_REASONS >= frozenset({"untrusted_content", "owner_data_blocked", "owner_only"})
+    assert A.MOOD_BLIND_REASONS >= WHO_MAY_ACT_REASONS and "path_denied" not in A.MOOD_BLIND_REASONS
 
 
 def _set_call(i, args):

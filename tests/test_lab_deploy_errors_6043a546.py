@@ -98,9 +98,11 @@ def test_change_line_names_the_action_and_the_lab():
 async def test_a_destructive_action_never_names_the_live_lab(ctx, fake, scope):
     scope(ctx)
     ctx.project_store = _LiveStore(LAB)
-    for action in ("destroy", "extend", "exec", "keep", "switch", "rollback", "restore"):
+    for action in ("destroy", "extend", "exec", "keep", "restore"):
         s = str(await _lab(ctx, action=action))
         assert LAB not in s and "`lab list` shows yours" in s, action
+    for action in L.REMOVED_ACTIONS:             # §4XL: switch / rollback / rehearse — gone, and name no lab either
+        assert LAB not in str(await _lab(ctx, action=action)), action
     assert "KEPT production lab" in str(await _lab(ctx, action="logs"))
 
 

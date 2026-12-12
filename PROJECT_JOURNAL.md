@@ -61643,3 +61643,270 @@ Trigger: the agent reported "133 episodes pending, all marked passed". Live DB: 
 - **Incident 21:44:** llama-server aborted (`ggml_metal_device_event_synchronize: failed to wait for event`, first in the log) while the full suite ran -n 8 beside live probes, swap 4 GB; launchd restarted it in ~1 min; 3 probe requests failed. Suite stopped, orphaned test shells killed; suite re-run at -n 4 with no live traffic (memory note updated).
 - Tests: test_4xk_search_canary.py, test_4xk_probe_walls_are_refused.py; test_4xg_slack_rendering.py made behavioural (imports the bot; pin ratchet); canary sites listed in tests/_4xc_enum_sites.py. Full suite -n 4: 44,528 passed; failures = 3 known + 3 fixed after; outcome-rule tests 2,997 pass.
 - **§4XK-b canary live fixes (pid 19218, 7363):** run 1 (22:40) counted open circuit breakers as 0 results → canary bypasses breakers + retries a miss once; run 2 (23:04) used the agent's raw `socks5://` proxy (local DNS, onions never resolve) → normalised with `_normalize_tor_proxy`; 4 false "failing" notify rows queued (operator told; states cleared so no "recovered"). Run 3 (23:23): ahmia 100, ahmia-onion 100, torch 54, torgle 26, yandex 108, brave_onion 17, yahoo 5 — all ok, no overrides.
+
+## §4XL — labs reviewed end to end: findings only (2026-12-11, operator: "review 'labs' end to end, look for weaknesses, faults, gaps, usecase holes")
+- **Method.** Read-only; nothing was fixed, no suite or battery run. Scope and properties set first (§R.R0): host service `interface/ghost-labs`, the agent `lab` tool + inventory + waits, lab paths in `run`/projects/autopilot, the owner client, the docs; properties = a call does what was asked or says truthfully why not, a lab reaches only Tor, who-may-act holds, nothing leaks (labs, volumes, ports, rows), kept data survives failure. Six independent readers by area (host core, kept apps, isolation boundary, agent tool ×2, seams), no network, temp GHOST_HOME; the lead read the live inventory, runs registry, logs (10-07 → 12-11) and the labs host (GET + read-only ssh). ✔ = the lead re-read the cited code or checked the host; the rest is one reader's trace.
+- **Live use (the measure for everything below).** 23 labs since 11-05: 13 probes, 10 owner (2 one-off pg queries, 5 `web` previews on 11-06, 1 kept app `webos`); no owner lab since 11-23; no patroni, mysql, node-app or python-pg lab outside tests; no run ever started on a lab (40 workspace runs). Host today: 1 kept lab, 0 disposable, 2 volumes, 562 MB state, 97 GB free, units active. kept.py (2,886 lines) serves one static site.
+- **Across the areas.** (a) Promised automatic behaviour that is not wired: the autopilot lab wait (L2), the kept-app-down notice during a host outage (L4), "a lab you used is yours" (L3). (b) The agent drops host answer fields that carry the way back (`evicted`, `lease_error`, `data_note`/`pre_restore` on rollback, restore `touched`). (c) Disk is the unbounded resource: members, backups, logs (K2, B3). (d) Rules keyed on a fixed name list (deploy credentials, T5) or on tool prose (kept-refusal marks).
+
+### §4XL-1 — seams (agent ↔ labs)
+- **L1 ✔ MAJOR bug (executed by the reader).** An unattended task's leaf id is `ptask-<task id>` for every attempt (`core/project_turns.py:2197`); `stop_leaf_runs` leaves `_LEAF_ENDED[leaf]` set (`tools/runs.py:1196`, never cleared at a new start), so from the second attempt on every `run start`/`restart` is stopped by its own done-callback (`runs.py:1274-1288`). Same id also exposes a re-run to the boot reaper's 300 s pass (`core/leaf_reaper.py:147`).
+- **L2 ✔ MAJOR bug.** The lab wait is dead code: `lab_waits.take_seen` has no caller in `src`, `cres.lab_wait` (`core/project_advancer.py:1103`) has no producer (`coding_executor.py:68` is a field nobody sets), `project_turns.py` never reads lab_waits. Host down / pool full / Tor not ready ⇒ the unattended task ends FAILED, never retried. Docs promise "waits and starts again by itself; after three waits it asks you". `scripts/mutate_4sx_d34.py:76` anchors on the removed line.
+- **L3 ✔ MAJOR bug.** "A build's lab that you used belongs to you" holds only at leaf end. Host eviction takes every lockable lab with `origin == "autopilot"` (`ghost_labs/labs.py:544-550`, destroy with `_force`), `last_owner_use_at` is read only by the autopilot destroy guard (`:1110`); so the owner's next create can evict the lab they just used. `_autopilot_owner_refusal` compares only the owner key (`tools/labs.py:1007`): a later unattended task of the project may exec on, change, and after 30 min destroy an owner-made disposable lab of that project; the destroy is recorded as by `project:<id>` and the owner's list skips the row.
+- **L4 ✔ MAJOR gap.** With the labs host unreachable, the 5-minute sweep skips every `unknown` probe (`tools/runs.py:3418`): no kept-app-down notice, rows stay `running`, one WARNING per sweep (no once-per-outage latch).
+- **L5 ✔ MAJOR bug.** Hard project delete destroys kept labs with their data inside `_teardown_labs` (`tools/projects.py:3992+`) and only afterwards adds other-host/unknown-host rows to `live_left` (`:4039-4048`); the delete is then refused "still running" (`:5471`). Production gone, project kept. Schedules are protected against exactly this order in the same function.
+- **L6 ✔ MAJOR bug.** `metadata.live` is written at one place (`memory/projects.py:3172`) and never cleared: the briefing says "LIVE AT: <url>" every turn after the kept lab is gone.
+- **L7 MINOR.** The unattended DONE check books `lab http`/`lab screenshot` as a passed check for any HTTP status and for code never put on the lab (`core/project_turns.py:1361`, `tools/labs.py:2413`).
+- **L8 MINOR.** Run rows on a lab are settled by nobody when the lab expires, is evicted or destroyed (`runs.py:3216`); an evicted job's `collect` is booked as a failed check (task held `failed_check`).
+- **Smaller.** `execute` no-database note says PostgreSQL 18 (template is 19); `execute` description points at `lab` when the tool is hidden; docs say a build turn is 10 min (1800 s in code); a create cancelled between the host answer and `record_create` (a ~2 s `/v1/health`) leaves a host lab with no row.
+
+### §4XL-2 — agent `lab` tool
+- **T1 ✔ MAJOR.** One scalar timeout reaches httpx (`tools/labs.py:433`), so connect waits as long as the call: host powered off ⇒ exec blocks `timeout_s + 30` (150 s default, up to 930 s), create 150 s, before "unreachable".
+- **T2 ✔ MAJOR.** `lab http` shows the LAST 6 KB of the page's first 16 KB (`_cap` keeps the tail, `:448`, used at `:2414`): head, title and top of the body are gone, with a hint about a "log file".
+- **T3 ✔ MAJOR.** Deploy pre-reads the kept app's `subdir` (15 s GET, `:1824-1836`); on no answer it becomes "" and the whole project folder is shipped and reported OK.
+- **T4 MAJOR.** Kept failure replies drop the recovery data: a failed rollback prints only `error` (host sends `data_note`, `pre_restore`, `hint`); a single-member restore that failed after clearing /data does not say "stopped and held"; `lease_error` after switch/rollback has no reader, so "serves now" is reported while the address still points at the old version; restore is OK even when its probe failed; rehearse ignores the live app's own `recreated` probe.
+- **T5 ✔ MAJOR (executed by the reader).** The deploy credential filter is a name list (`:81-102`): `prod.env`, `config/secrets.yml`, `*.p12`, `*.jks`, `serviceAccountKey.json`, `token.json`, `aws/credentials`, `kubeconfig`, `terraform.tfstate`, `deploy_key`, `*.ppk`, `backup.sql`, `wp-config.php` ship (and a static-site serves them); with `dotfiles: true` also `.htpasswd`, `.my.cnf`, `.dockercfg`.
+- **T6 MAJOR.** After a deploy timeout (agent waits ≤ 900 s, host allows 1800 s per step) the model is sent to `lab status`, which shows no deploy time or version, and the late success is never logged to the project.
+- **MINOR.** A repeated `keep` with cron/backup/secrets/data/member answers "already KEPT with this config" (only six fields compared, `:1720`); "names what was left out" fails in four cases (excluded dirs never listed, first 12 only, nothing on a failed build, folder `put` drops `*.key`/`*.pem` unsaid); truncation note names a log file `exec` never writes, `lab logs` loses its headers; a stopped turn never sends `exec/cancel` (command runs to its timeout holding the slot); `evicted` dropped on a failed create; `unknown_lab`/`lab_limit` print every live lab id to autopilot and probes; `timeout_s<=0` = 1 s; non-JSON 200 treated as success; agent refuses subdirs the host accepts (`.output/public`); `KEPT_REFUSAL_MARKS` is a prose match with a hand-copied test string; `_KEPT_LAB_SEEN` stale after a keep update; single-file put 8 MB vs folder 20 MB; no route for an app over 20 MB.
+
+### §4XL-3 — host: disposable core
+- **H1 MAJOR.** A foreground command that outlives a service restart has no deadline, no cancel and no "in use" mark: the timeout lives in the API thread, `/run/ghost-exec/*.pid` is read only by `_exec`/`_kill_group`, reconcile ignores it. Reaper and kept actions then run beside it; a retry runs a second copy. (Docker behaviour from knowledge, not executed.)
+- **MINOR.** Cheap validation after eviction (unbuilt image, `cpus: 64`/`nan`/`-1` accepted, 1,499 ports accepted, malformed `members` fields ⇒ 500); ✔ every service start restarts every forwarder (`ports.py:80-87`), dropping open psql/HTTP connections to every kept app; `publish` drops every return code, so a URL can be reported that was never published and nothing retries; a destroy failing mid-teardown leaves a `ready` row with no containers until a repeat or the TTL.
+- **Leads.** A lab still `creating` at restart stays `unready`; `GET /spec` has no kept-read guard and returns stored `env`; detail GETs `touch` the lab (a refused ownership check still resets its idle clock); `setsid` escapes are reported killed.
+
+### §4XL-4 — host: kept apps
+- **K1 ✔ MAJOR, data.** For a pg member the clear of /data runs while the step is "check postgres is stopped" (`kept.py:2000-2008`), which is in `UNTOUCHED_STEPS` (`:1948`): a timeout or Docker error mid-`rm` is handled as "nothing changed" — marker removed, not held, postgres started (initdb if PG_VERSION is gone), daily backups and rotation continue over the empty database.
+- **K2 ✔ MAJOR.** Backups: uncompressed tar per member, 7 kinds × 7 kept, no free-space check (`_check_disk` has one caller, create), hourly retry that stops the app each time, no route to delete or download one, and "delete with data" leaves backups, archives, built folders and secret rows on the host.
+- **K3 MAJOR.** Restore into a MySQL or Patroni member replaces files under the running server (`_pg_members` matches `ghost-lab/pg:` only) and reports "restored"; `reinit` starts only PostgreSQL.
+- **K4 ✔ MAJOR.** `START_GRACE_S = 30`, 3 fails at 5 s: an app needing more than ~45 s is killed, five times = permanent crashloop (survives reboot); the deploy's 90 s "still starting" and python-pg's `wait_for` 90 s cannot complete; not settable.
+- **K5 ✔ MAJOR.** `rehearse` on the live lab stops the app, force-recreates every member and redeploys from the archive BEFORE making the twin (`kept.py:2170-2198`); a failure there leaves production stopped with nothing to put back. Feature doc and tool reference describe only the twin.
+- **K6 ✔ MAJOR.** The health probe catches `OSError` only (`kept.py:855-879`): a non-HTTP service kept with the default `{"http": "/"}` raises `BadStatusLine` every tick — state "starting" forever, no daily backup; in `app start`/`deploy` it escapes after the start (500, unsaved state, unsupervised process).
+- **MINOR.** `requirements.apt/pip` are installed into the running member before the build ("a failed build changes nothing" is false); restart between swap and save keeps the old `archive_ts`; a restart mid-restore leaves a false or no hold reason, and a plain `app start` then releases a mixed set; `app stop` on kept pg-single leaves PostgreSQL serving; a version can end staged + held (refused by both switch and start); the twin can carry build-baked real secrets; secrets under 6 chars never masked; `app.log`/`watch.log`/`10-postgres.log` unbounded; deleting the last staged version orphans the data volumes; state stays "up" with the container missing; a bad `data_seed` link is found after the swap.
+
+### §4XL-5 — isolation boundary
+- **No path found** by which an ordinary member (no NET_ADMIN/NET_RAW) reaches clearnet, the LAN, the tailnet, the host or another lab at the network layer. ✔ on the host: INPUT drop for the lab pool and `glab-+`, raw PREROUTING drops on the gateway/sidecar bridges, mangle FORWARD `-i glab-+ ! -o glab-+ DROP`, lab network `internal`, code tree root-owned.
+- **B1 MAJOR (medium confidence).** `tailscale serve --https` to a localhost backend adds the visitor's Tailscale login, name and picture headers; socat passes them to model-written lab code that has Tor egress.
+- **B2 MAJOR.** All labs share one hostname and differ by port: browser cookies of kept app A go to preview B, and B is same-site with A.
+- **B3 MAJOR.** No disk bound on a member (no storage option, unbounded volumes, in-layer logs); the disk floor is checked at create only; a filling lab is not stopped or reported.
+- **MINOR.** `ghost-labs-fw` flushes its INPUT chain before refilling (window on every restart; an abort leaves it empty, no `-w`); a recreated Tor gateway is never re-attached to existing labs and a rebuilt tor-gw image never reaches the running one (fails closed); lab-to-lab for a NET_ADMIN member rests on Docker's own chains, unchecked; ✔ no ip6tables rule — lab bridges carry fe80 addresses and sshd listens on `[::]:22` (needs NET_RAW and a userland stack); ✔ port 8700 is bound to the tailnet address with no interface rule (`rp_filter=2`), key-protected, plain HTTP; kept labs restart with Docker if the firewall unit failed at boot; the owner client sends the key with none of the agent's host/proxy/redirect rules; redaction is global across apps (guess oracle, silent alteration of fetched files).
+
+### §4XL-6 — use and use-case holes
+- **U1 ✔ live.** The one kept app is updated by hand: last deploy on the host 11-14, but on 12-04 (req f330a20c) the model `put` five files into `/app`, then copied them into `/data` "for persistence". The host's archive is three weeks behind what serves, so a rehearse, switch, rollback or rebuild would silently put the 11-14 site back (K5 path). The tool's own refusal teaches the `/app/...` path (`tools/labs.py:904`) and never names `deploy`.
+- **U2.** "Keep this lab" outside a project is refused, and a lab made before the conversation became a project stays `conversation:` (not in the briefing, not destroyed with the project, 1-day maximum). pg-single: keep BEFORE loading data, a disposable lab's data is not carried over.
+- **U3.** Live labs and runs appear only in the PROJECT briefing: after a cancelled turn a plain conversation is told nothing and creates another.
+- **U4.** No route for: a nightly job on a kept app (scheduled work is autopilot, refused on kept labs; cron only at first keep); a job over 45 min (`exit=124`, limit not named); a file over 8 MB / folder over 20 MB (refusal suggests nothing); setting a secret's value from chat (operator HTTP route only, undocumented to the model, no CLI command); downloading or deleting a backup; host room and per-lab RAM; why an app crashed (no exit code or log tail); a second port; changing the pg-single password (`postgres / lab` on the tailnet).
+- **Live error tally (owner + probes):** 14 `lab list` refusals for probes, 5 relative-path `put` refusals in one reply (U1), 3 `http` without member, 2 unknown templates (`ubuntu`, `nginx`), 2 unknown members; 5 inventory rows stood "live" for a month until §4WY.
+- **Sound (each reader's list, not repeated in full).** API auth on every route with a constant-time compare; container arguments (no privileged, no socket, no host mounts); Tor gateway rules; create accounting and rollback; tar handling both ways; shell quoting; the key rule on the agent; member/Slack walls; leaf-end destroy with retry; inventory settle rules; held-app release rules; rotation honouring protected backups.
+
+## §4XM — labs fix round after §4XL: seams fixed, second-version route removed (2026-12-11, DEPLOYED agent pid 64728 + labs host)
+
+Operator: "proceed" on the recommendation that closed §4XL (fix what affects the owner today and the promised behaviour; remove the unused kept-app paths rather than repair them).
+
+**Fixed (agent).**
+- **L1.** A task turn's leaf id is new per attempt (`project_turns.task_leaf_id`, `ptask-<task>-a<hex>`); the build key is still the task. A later attempt of the same task may stop what an earlier one started (`runs._leaf_started`).
+- **L2.** The lab wait is wired to task turns: a refused `lab create` with a "not now" code carries `LAB_WAIT_STEER`; an unattended turn that ends with its task open goes back to PENDING with a hold (`_lab_wait`), three waits IN A ROW, then NEEDS_USER. Limit: a build that closes its task FAILED itself stays FAILED.
+- **L4.** `app_down_sweep`: two sweeps without an answer from the labs host → one owner notice; cleared when it answers; the adopt step logs an outage once.
+- **L5.** Project delete: `app` runs are not stopped first, schedules are read before the labs step, kept labs are destroyed last and only when nothing is left running, and the app is re-probed before the schedules step (still there or not checkable → refused).
+- **L6.** `ProjectStore.clear_live(lab_id=)` via `runs._app_gone` when the host says the kept app is gone.
+- **U1.** The relative-path `put` refusal names `lab deploy`.
+- `_service_reply`: `app_exists`, `not_keepable`, `removed` / HTTP 410 are REJECTED.
+
+**Fixed (host).** Eviction never takes an autopilot lab the owner used; autopilot can never destroy a lab the owner made or used (was a 30-minute grace). The kept-app probe treats `HTTPException` and `ValueError` as a failed probe. A failed clear of `/data` in a PostgreSQL restore is "touched" (held) unless it is the "postgres came back" exit.
+
+**Removed.** `rehearse`, `switch`, `rollback` (agent actions and host routes; the host answers 410 `removed`, the agent `LAB ERROR (removed)` before any call), the twin, `recover_moves`, the staged-deploy bookkeeping (`note_change_stage`, `staged_at`), `_lab_from_lab`. One kept lab per app (`app_exists`). A lab with a MySQL or Patroni member cannot be kept (`not_keepable`). `kept.py` 2,886 → 2,487 lines. Health feature `no_switch`.
+
+**Defects found inside this round's own changes (all fixed before deploy).** (1) Delete could remove the project and leave production orphaned when the kept lab had no inventory row and the host was silent (the runs step no longer stopped the app and nothing else counted it). (2) The three waits were lifetime-cumulative, not consecutive. (3) A cancelled attempt left its lab-wait note for the next attempt. (4) The per-attempt leaf id stopped a later attempt from stopping its own earlier job. (5) `clear_live(app=)` never matched: the record's writer does not name the app. (6) Two host refusals pointed at each other ("needs a new keep" / "keep that lab again"). (7) The keep result for a staged answer pointed at a deploy that could never serve.
+
+**Checks.** Full suite once in the merged copy: 44,541 passed, 3 failed (the three known copy artefacts: CLI symlink, launcher ×2). Host unit suite on the host: 592 passed. New: `tests/test_4xl_labs_fixes.py` (39), host `tests/unit/test_4xl_fixes.py` (33). Battery `scripts/mutate_4xl.py`: 46 of 46 killed, no-op survived; one mutant dropped as equivalent. `scripts/mutate_4sx_labs.py` anchors repaired (213 mutants; the battery itself NOT run this round). Host integration tests were edited by reading and NOT run. Live: host health `no_switch`, 410 on the three routes, `webos` up before and after (HTTP 200); the removed actions are not in the tool's enum.
+
+**Not done / open.**
+- No fresh `deploy` of `webos`: with switch/rehearse/rollback gone nothing reinstalls the 11-14 archive. The live files still differ from what a rebuild would install, so the next `lab deploy` of that project replaces the hot-patched files with the project's folder.
+- A deploy and a destroy of the kept lab in ONE request re-create the "Live at" record at request end. A stale record whose app row already ended is never cleared.
+- An unattended project delete cannot remove a disposable lab the owner made or used until its TTL (the owner's own delete can).
+- The settings fixed at the first keep (cron, backup, data, secrets, member, lan) now need destroy without `drop_data` + a new keep; `data: fresh` data does not carry over.
+- Stored rows from an interrupted switch are no longer recovered at start (none exist on the host).
+- From §4XL, untouched: T1–T6, H1, K2, K4, B1–B3, L7, L8, U2–U4 and the minors.
+- 712 mutation anchors across the older `scripts/mutate_*.py` files were already stale before this round (not caused by it).
+
+### §4XM-b — functional run after the deploy (2026-12-11 21:00–21:15)
+
+- **Host integration tests** (`test_kept.py`, `test_lifecycle.py`, on the real service): 25 passed, 3 failed; the 3 were wrong tests (an autopilot create with custom members, refused `owner_only` by design; two of them older than this round). Rewritten to fill the pool with template labs as autopilot; all pass. The service was right each time.
+- **Live 1 (probe turn): create → exec → destroy.** Right at every layer (host journal: create, exec, destroy, all ok). Seen in the log only: the `lab status` the model sent to confirm the lab was gone is booked as a failure, so a turn that did everything right ends as "turn outcome failed".
+- **Live 2 (probe turns): project + kept app, then hard delete.** Kept and served; the delete sent ONE host call (`destroy_kept_data`, no app stop first), lab and volume gone, `webos` untouched. Seen in the log only: (a) the first `lab http` 3 s after `deploy` answered ConnectionRefused — deploy returns ok before the port answers when the app has no health check; the model read the logs and retried; (b) the model sent its own `lab destroy` beside the delete, it was refused, and the turn is booked "refused (lab_not_allowed)" though the delete succeeded; (c) a probe's `lab list` is refused (known).
+- **Live 3 (the real lab tool as an unattended build, real host, pool filled with 3 × 1024 MB):** the 4th create answers `budget_exceeded` → steer appended, note `('lab_capacity', 1024)`, the hold holds while the pool is full and is lifted by the next health read once the labs are destroyed. NOT exercised live: the model's part (stopping and leaving the task open) and the autopilot pick — a probe turn does not take the autopilot path.
+- No traceback in the labs service journal since the restart.
+
+### §4XM-c — second review, host battery, redeploy (2026-12-11 21:20–22:10, DEPLOYED agent pid 79932 + labs host)
+
+Operator: "do both. make sure everything is complete and correct", then "investigate the predating failure as well".
+
+- **Second fresh-reader review (of the fixes made after the first two reviews): 2 MAJOR + 2 MINOR inside them, all fixed.**
+  - The host hint for settings fixed at the first keep named a route the agent's tool does not have (destroy WITHOUT `drop_data`; the tool always drops the data of an app's last kept lab). `REST_NEEDS_REKEEP` now says the route and its cost (final backup, then data and address removed), lists the nine fixed fields, and no longer lists secrets. A host test checks every named field against `update_app`.
+  - A later attempt of a task could restart an earlier attempt's server, and the restarted row got NO leaf tag (nothing ever stopped it). `_restart_leaf` now gives it the restarting attempt's id.
+  - The wait count was cleared on ANY non-wait exit, so wait / deferral could alternate for ever. Cleared only when the turn ran to its own end.
+  - The silent-host log line read the down-notice's flag.
+- **Host battery `scripts/mutate_4sx_labs.py` (214 mutants):** first run 196 of 199 + 12 host-judged skipped. (1) "preemption evicts when infeasible" survived because the round's own rule (owner-used labs are never victims) made that test's autopilot lab non-evictable: test fixed, killed. (2) One anchor broken by the `ValueError` catch: repaired, plus a mutant for the catch. (3) **The survivor that predates the round ("UD3 link bytes re-read unredacted") was an EQUIVALENT mutant** — `tarfile.extractfile` follows a hard link, so its output was redacted either way; it had survived every run. Rewritten to return the link's raw bytes: that real mutant ALSO survived, so nothing pinned "a hard link's copy is redacted". The code was right; `test_a_hard_links_copy_is_redacted_like_the_file_it_names` now pins it and the mutant dies. (4) The 12 host-judged mutants, run on the Pi: 12 killed. Every mutant is now killed; anchors 214 of 214. The full non-shell battery was not run a second time after the last hint-text edit (the affected mutants and all anchors were).
+- **Agent battery `scripts/mutate_4xl.py`:** 58 of 58 (13 mutants added for the second review's findings, including the guard sites and the log line it showed were unpinned).
+- **Final code:** host unit 607 local / 594 on the Pi; localized agent ring 9,648 passed, 3 known copy artefacts; lint gate OK. The full agent suite was run once, BEFORE the second review's fixes (44,541 passed); after them the 197-file ring, not the suite again.
+- **Redeploy:** 64 of 64 agent files identical to the tested copy; host files identical by checksum; `webos` 200 throughout; live probe turn create → exec → destroy clean in the agent log and the host journal, turn outcome ok.
+- **Still open (unchanged):** the three log-only findings of §4XM-b (deploy answers before the port listens; a status check on a destroyed lab books the turn failed; a refused side call books a successful turn refused), the open list of §4XM, and: integration tests other than `test_kept.py` / `test_lifecycle.py` were not run this round.
+
+### §4XM-d — the three log-only findings fixed (2026-12-11 22:15–23:45, DEPLOYED agent pid 20642 + labs host)
+
+The three things §4XM-b had found only in the logs of the live run. Two review rounds by fresh readers; both
+found MAJORs in my first forms, recorded below because the first forms looked finished.
+
+- **A — app refused the first request after a deploy (host).** Reproduced on the host: the app was started a
+  SECOND time ~6.5 s after a successful deploy, `crash_times` empty. Cause: a newly kept app has never been
+  backed up, so the supervisor's first DAILY backup fired at the first tick after the first start, and a backup
+  stops the app for the copy. Fix: `answered_at` is stamped when keep, deploy or `app start` starts the app;
+  no daily backup within `BACKUP_SETTLE_S` (600 s) of it, checked in `tick` and again under the lab lock in
+  `_daily_backup`. `deployed_at` is stamped by `_deploy_into`; `deploy` takes its `pre_deploy` copy when
+  `last_backup_at` OR `deployed_at` is set; a failed copy does not block the deploy of an app that never had one.
+  - Round 1 form keyed on `started_at`: an app restarting more often than every 10 min was never backed up again
+    (reviewer simulated 3 days: 0 backups), and a second deploy inside the window had no restore point.
+  - Round 2 form keyed on deploys only: a service app (pg-single) is started by `keep` and never deployed — same
+    bounce through a second door; plus a backup thread that lost the lock to a deploy ran right after it.
+- **B — `lab status` on a just-destroyed lab booked the turn "failed" (agent).** `_gone_is_the_answer` at the end
+  of `tool_lab`: for status/destroy answered `unknown_lab`, decided from the INVENTORY ROW (closed, not a
+  host_changed close). destroy → OK "nothing to destroy … record closed <time>", names no one; status → OK only
+  when the row was destroyed under the caller's own name. First form parsed the reply's prose (reviewer: design
+  risk, and it said OK for labs that were evicted); rewritten on data.
+- **C — a redundant `lab destroy` beside a project delete booked the turn "refused" (agent).** The ownership wall
+  (`_autopilot_owner_refusal`, 404 branch) lets through a `destroy` — only that action — of another owner's lab
+  whose row is closed and not host_changed. The probe rule ("not made by a probe") still runs first.
+- **Checks.** Agent ring 9,636 pass (the 3 copy artefacts); host unit 616 local / 603 on the Pi; `mutate_4xl.py`
+  72/72, new host mutants 13/13 (`XM-d …`); docs build + link check clean; lint OK.
+- **Live, both logs read.** A: repro on the host after deploy, 22 polls over 25 s all HTTP 200, one process, same
+  `started_at`, journal clean. B: probe turn create/exec/destroy/status/destroy → "turn outcome ok", five lab
+  calls, host shows one create, one exec, one destroy. C: probe turn create project + lab, hard delete, then
+  `lab destroy` → "is GONE — nothing to destroy", "turn outcome ok". No tracebacks, no failed-then-recovered step.
+- **Left open (known, small).** `on_member_start` after a member was down > 24 h can still be followed by a due
+  backup (no caller is waiting on that start). Callers sharing one owner key share the "own destroy" name. The
+  live step line still reads "removed a lab" for a no-op destroy. The final form's last edits (after review 2)
+  were checked by tests and mutants, not by a third reader.
+
+### §4XN — mood / character / tone review, FINDINGS ONLY (2026-12-12; nothing changed)
+
+Scope (R0): mood engine + reaction ledger (selfhood/state.py, mood.py, model.py, agent.py `mood_*` hooks),
+what is heard (tone line, shade, audiences, sentiment/intent, correction path, introspect, health), character
+dials (character.py, days.py, tastes.py). Property: the state moves by itself from internal signals, in both
+directions, is heard, and each audience hears only its own view. Three independent readers (executed against the
+real functions with a temp home, live records copied) + my own count of the live records 11-30..12-11.
+
+Live record (199 owner turns): 156 heard a mood line, 147 pleasant, 9 unpleasant; events 170 up / 12 down;
+`correction` events 0 ever (3 judge calls since 12-04, all "not a correction"); thumbs-down 1 ever; dials
+−1 / +1 / 0 (warmth / humour / directness) unmoved since the start row of 11-11.
+
+MAJOR
+- M1 Stored tool rows carry a `[FAILURE BANNER]` first line; the end-of-turn mood readers do not strip it.
+  `_mood_tool_json` raw_decode fails → a batch with a FAILED task reads 0 done / 0 failed and counts as one
+  failed call (the mid-turn reader sees the raw text: "proud" shade for tasks the mood never books); refusals
+  headed REJECTED / SYSTEM INSTRUCTION / Security Error / … are not excused. Live: 0 "project task failed"
+  causes in 234 turn events since the rule shipped 11-18. (agent.py 14313–14389, 28960–28989)
+- M2 `MOOD_BLIND_REASONS` has 3 codes; `WHO_MAY_ACT_REASONS` has 17. Walls added since (question_not_instruction,
+  keep_after_untrusted, forget_not_confirmed, untrusted_egress, plan_only_wall) count as the agent's own failed
+  calls: two refusals of one wall = (−0.24, +0.16).
+- M3 At warmth −1 (live) the lean ×0.75 puts the return lift (0.15) and a lone thumbs-up (0.1875) under the 0.20
+  bound: 19 of 29 return events since 11-22 left the mood neutral. §4WQ fixed the same arithmetic for the
+  correction only; the negative side is heard alone, the positive side is not.
+- M4 Dials: on resampled real days warmth and directness never move (0 moves in 3,000 simulated days); humour
+  only drifts DOWN (34 of 37 moves; +1 → 0 in every 180-day run, no way back on days under 10 work turns: a
+  perfect day is worth ≤ +1 spread × turns/10, a trouble day reaches the −2.5 clamp; in 1.5 / out 2.0).
+  Directness has no fault input (corrections 0 on all 75 day records).
+- M5 Correction path: alive in code (executed end to end with a fake model client) but its entrance is nearly
+  closed: since 11-30, 3 of 199 owner messages reached the judge; intent "correcting" top score ever 0.8912
+  against a 0.90 floor documented as provisional; a phrase not at the start of the message never qualifies.
+
+MINOR
+- Shade is one global slot: earned in one conversation, heard in the next unrelated one; lost if the request
+  that takes it is cut. Pride is heard mid-request in a turn that ends net-negative (record says proud, journal
+  has no row).
+- A level held by the hysteresis margin carries across a change of sign (thumbs-down changed to up reads
+  content 1; the same thumbs-up fresh reads neutral).
+- Mood + manner together: only the mood's level sentence is given ("speak in that mood"); a strong manner over a
+  faint mood is told "word choice only".
+- Scheduled / job-wake turns hear and can read the owner-private view; their output may be delivered to a
+  channel when NOTIFY_CHANNEL is one.
+- Repro-first hint row makes the relabel compare the owner's message with itself (jaccard 1.00) when the judge
+  gives no ruling.
+- Character replay holds the lock the event loop reads through: 0.8 s at 75 days, 58 s at 600.
+- `talk_readable` is read uncapped: one damaged count stops the daily rule for all dials.
+- Dials all at 0 → the "lately you enjoy" tastes line disappears with the sentence.
+- Records: decay/quiet journal rows carry p/e of another instant; a correction's `dp` is net of the tone share;
+  a missing `mood_tone` cannot tell neutral from a swallowed exception. Docs: one stale rule description.
+- Leads not traced: thumb on a scheduled report moves the mood; one web_search can reach the 3-source research
+  event; a tone-coloured reply extracted into memory.
+
+Found sound: head byte-invariance (tone/shade/dials only in the per-turn state block); member / probe / public
+views and write refusals; ledger arithmetic (twin fuzz 1,900 trials); double reads; holds across DST; state
+file damage (kept as .bad, logged); day records recounted equal to the raw journals on 6 days; replay failure
+midway; helper cost on 60k inputs and full journals.
+
+### §4XN-b — fix round for §4XN (2026-12-12; DEPLOYED, agent pid 8679)
+
+Scope: all §4XN findings. Mood / tone / correction / shade by me, the dial rule by a helper in its own worktree.
+Scratch commits 267b9e8 … (fix/agent `main`, merged `char` cf8a1bf); 30 files copied to the live tree.
+
+**Shipped**
+- A failed `autoadvance` batch is read under the loop's `[FAILURE BANNER]` line (`_mood_row_text`,
+  `_mood_tool_json`): its tasks reach the mood. The EXCUSE is deliberately NOT read under the mark (below).
+- Every who-may-act wall is blind for the mood: `MOOD_BLIND_REASONS` ⊇ `WHO_MAY_ACT_REASONS` (enumerated test).
+- `mood.keep_audible` in `SelfModel._lean`: thumb up/down, correction, return are leaned lighter, never under
+  the first threshold (kept at 0.20 + 0.02 × own/0.30, never over the event's own size). Warmth −1: thumbs-down
+  −0.225, correction −0.218, thumbs-up +0.217, return 0.20. Ledger add / change / withdraw stays exact.
+- `read_off`: a held level is kept only inside the held label's own region.
+- Correction entrance: `correction_phrase_inside` (judge-only; later sentence after . ! ? … + space or a new
+  line; bare "no" only as "No," / "No -"; no "actually"), `intent.says_correcting` also at
+  `CORRECTING_NOMINATE_MIN` 0.50 under another top label, `correction_prior_pair` behind the loop's hint rows,
+  the judge's walk reads the text parts of a picture request.
+- Shade: `_record_aborted_turn` passes `cut_unanswered`; an unanswered cut hands back the shade it took
+  (`ShadeStore.give_back(shade, at=stamp)`), before the who-may-move gate; its own mid-turn pride is not marked
+  heard; pride heard in a turn that ended on trouble gets a journal-only row (`ShadeStore.journal`).
+- Tone line: mood + manner get a level sentence each; limits add "text written for someone else to use".
+- A decay row carries the pair of its own date; a failing tone block logs a WARNING.
+- Dials (helper): RULE_VERSION 5. Humour and warmth read a "standing" against the usual days (same bar both
+  ways, days-with-a-reading windows, `evidence_from` on each move, usual never behind it); replay outside the
+  lock, write order archive → log → state; damaged counts and edge stamps = a day without a reading;
+  `days.fill_said` (tone counts per day, `SAID_COUNT_VERSION` 2, one-time `days.jsonl.before-said2`); tastes
+  line heard with all dials at 0; a move whose log row fails is taken back.
+- **Warmth is HELD** (`character.RULE_HELD = ("warmth",)`, operator's choice 12-12): no automatic move, as
+  under rule 3. Its rule failed review round 2: on the real history (last 14 days at −1.44 of −2.0) 3–5 colder
+  days stepped it to −2 in 22–40 of 40 runs and it stayed in 18–29; a good burst of the same size did nothing;
+  at ±2 ordinary days never bring a dial back (39 of 40, 300 days). Two rounds was the limit. The tests lift
+  the hold (conftest `_dial_rule_hold_lifted`); the hold has its own tests. Lifting it = bump RULE_VERSION.
+
+**Taken back inside the round (do not re-add)**
+- Refusals excused under the banner. Round 1: it excused the agent's own malformed calls. Round 2: a list of
+  own-mistake heads blamed / excused the wrong ones (a guard's REJECTED and a bad argument's REJECTED are one
+  head). `mood_excuses_failure` reads the row as stored, as before; whose trouble = the reason code.
+- "Scheduled turn = public audience" (the notifier decides later whether a report is posted), the quiet row's
+  as-dated pair (the stored pair is rewritten before the row is made), `_ruling_of` relaxation.
+
+**Verification**
+- Mood half: 3 reader rounds (2 + 1). Defects found inside my own fixes: 2 MAJOR in round 1 (shade hand-back
+  keyed on an empty reply text the abort recorder never writes — dead; banner excuse too wide), 1 MAJOR in
+  round 2 (the head list), plus 9 minors, all fixed or taken back. Battery `scripts/mutate_4xn.py` 62/62,
+  controls right.
+- Dials: 2 reader rounds + 1 confirming. Round 1: 2 MAJOR (humour ratchet after a good stretch; windows counted
+  records, a 3-days-a-week owner never moved) + 5 minor, fixed (steady owner 600 runs × 150 days: warmth 594,
+  humour 600 with no move; humour ends lower after a trouble-free stretch 0/0/0 of 40, was 11/17/23).
+  Confirming round: warmth one-way down → held. Battery `scripts/mutate_4xn_char.py` 355/357 + the 2 closed
+  (one test, one dead guard removed); PR26 re-anchored and killed.
+- Ring 4,790; full suite once on the final tree 44,848 with the 3 known scratch-copy failures; docs build +
+  check clean; lint OK. Dry run on a copy of the real records: 32 days filled, dials −1 / +1 / 0, 0 moves,
+  rule 3 → 5, archive written, runs 2 and 3 change nothing.
+- Live: restart gated (foreground 0, no turn), probe turn with `execute` "turn outcome ok", no traceback or
+  warning in the log since the restart. Functional: scenario script over the deployed code 20/20; 8 live
+  probe turns all "ok". Live replay ran in the idle character phase at 11:33: rule 3 → 5, 0 moves, dials
+  −1 / +1 / 0, `character.log.before-rule5.*` and `days.jsonl.before-said2` written, 32 of 75 days filled.
+
+**Open**
+- Warmth's rule (held). A relative rule has no way back from ±2 under ordinary days; that holds for humour too.
+- Directness still never moves on this owner's days (no honest signal found; its windows still count records).
+- Not covered by the shade hand-back: a turn the model server ended; a non-streamed reply complete when its
+  client went away.
+- Minor, left: owner's undo of an automatic step can be followed by a step the other way; a hand-damaged future
+  `evidence_from` freezes a dial; a redo after a failed last replay write miscounts `moves_before`;
+  `days.day_line` raises on junk in arc / shades; marked refusals that ARE the world's "no" (a guard without a
+  who-may-act code) still count as failed calls.

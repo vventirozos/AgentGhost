@@ -389,7 +389,8 @@ async def _probe_app(context, row, origin) -> Tuple[str, str, Dict[str, Any]]:
     srv = found.get("serving")
     staged = found.get("staged") or []
     if srv is None:
-        return "staged", f"no version serves; staged in {', '.join(staged)} — `lab switch`", {"staged": staged}
+        return "staged", (f"no version serves; a second version is left staged in {', '.join(staged)} — it can no longer be "
+                          "switched in: keep and deploy the app again, then `lab destroy` the staged lab"), {"staged": staged}
     a = srv["app"]
     state = _APP_STATE.get(str(a.get("state") or ""), "unknown")
     bits = []
@@ -398,7 +399,8 @@ async def _probe_app(context, row, origin) -> Tuple[str, str, Dict[str, Any]]:
     if a.get("stopped_by_owner") and state == "app_stopped":
         bits.append("stopped by the owner")
     if staged:
-        bits.append(f"next version {', '.join(staged)} staged")
+        bits.append(f"a second version is left staged in {', '.join(staged)} (it can no longer be switched "
+                    "in: `lab destroy` it)")
     # §4UL: a TCP app (a kept database) has a host:port `address` instead of an https url
     detail = {"lab_id": srv.get("lab_id"), "url": a.get("url") or "", "address": a.get("address") or "",
               "port": a.get("port"),
@@ -406,6 +408,18 @@ async def _probe_app(context, row, origin) -> Tuple[str, str, Dict[str, Any]]:
               "last_error": a.get("last_error"), "stopped_by_owner": bool(a.get("stopped_by_owner")),
               "staged": staged}
     return state, "; ".join(bits), detail
+
+
+def _leaf_started(leaf: str, row) -> bool:
+    """True when the build running as ``leaf`` started this run. §4XL L1: a task turn's leaf id is new per ATTEMPT
+    (``ptask-<task>-a<hex>``), so a later attempt of the SAME task is the same build: it may stop the job its
+    earlier attempt left detached (the stable id allowed that; nothing else stops such a job before it expires)."""
+    mine = (_row_leaf(row), _row_started_leaf(row))
+    if leaf in mine:
+        return True
+    base = leaf.rsplit("-a", 1)[0]
+    return leaf.startswith("ptask-") and any(str(x).startswith("ptask-") and str(x).rsplit("-a", 1)[0] == base
+                                             for x in mine if x)
 
 
 async def _app_op(context, reg, row, origin, op: str) -> ToolOutcome:
@@ -418,6 +432,7 @@ async def _app_op(context, reg, row, origin, op: str) -> ToolOutcome:
                     changed=False, code="run_unreachable")
     if state in _ENDED:
         reg.set_state(row["run_id"], state, note)
+        _app_gone(context, row, state)                    # §4XL L6: this path probes without `_probed`
         return _refuse(f"{row['name']!r} is {state} ({note}) — keep a lab again to bring it back",
                        "run_ended" if op == "stop" else "run_not_restartable")
     if state == "staged":
@@ -485,8 +500,25 @@ async def _probed(context, reg, row, origin) -> Tuple[str, str, Dict[str, Any]]:
         reg.set_meta(row["run_id"], listen_pending_since=None)     # §4XD r3 M2b: its port answers now
     if state != "unknown":
         reg.set_state(row["run_id"], state, note)
+        _app_gone(context, row, state)
     _keep_app_address(reg, row, detail)
     return state, note, detail
+
+
+def _app_gone(context, row, state: str) -> None:
+    """§4XL L6: an `app` run the labs host answered "lost" for (no kept lab of that app is left) — the project's
+    "Live at <url>" record goes with it. The one place both probes of an app run pass (`_probed`, the down
+    sweep). Never raises."""
+    try:
+        owner = str(row.get("owner") or "")
+        if state != "lost" or row.get("backend") != "labs_app" or not owner.startswith("project:"):
+            return
+        clear = getattr(getattr(context, "project_store", None), "clear_live", None)
+        if callable(clear) and clear(owner[len("project:"):], lab_id=str(row.get("place") or "")):
+            pretty_log("Runs", f"kept app {row.get('name')} of {owner} is gone from the labs host — its "
+                               "\"Live at\" record was removed", icon=Icons.SANDBOX_BOX)
+    except Exception:  # noqa: BLE001
+        logger.warning("live record not cleared for %s", row.get("run_id"), exc_info=True)
 
 
 def _keep_app_address(reg, row, detail) -> None:
@@ -834,7 +866,7 @@ def _change_wall(row, origin, action) -> Optional[ToolOutcome]:
     if row["lifetime"] == "app" and origin == "autopilot":
         return _refuse(_AUTOPILOT_APP, "run_not_allowed")
     _leaf = str(_leaf_meta().get("leaf") or "")
-    if _leaf and _leaf not in (_row_leaf(row), _row_started_leaf(row)):
+    if _leaf and not _leaf_started(_leaf, row):
         # review: an autopilot build (leaf) stops/restarts only the runs IT started — the owner's servers and jobs,
         # and another build's, are read (`status/logs/collect/url`), never changed
         return _refuse(f"{name!r} was not started by this build — a build reads it, never stops or restarts it",
@@ -1134,7 +1166,7 @@ async def _job_row_op(context, reg, row, origin, action, lines) -> ToolOutcome:
         return _refuse(f"{row['backend_ref']} was started by {row['origin'] or 'the owner'} — a probe changes only "
                        "its own runs", "run_not_allowed")
     _leaf = str(_leaf_meta().get("leaf") or "")
-    if _leaf and _leaf not in (_row_leaf(row), _row_started_leaf(row)):
+    if _leaf and not _leaf_started(_leaf, row):
         return _refuse(f"{row['backend_ref']} was not started by this build — a build reads it, never stops it",
                        "run_not_allowed")
     return await asyncio.shield(_stop(context, reg, row, origin))
@@ -1157,8 +1189,18 @@ def _restart_leaf(row) -> Optional[str]:
     a server a build left, a scheduled turn, another build — takes the run over: no tag, so no leaf's end, no leaf
     sweep and no boot pass stops it (§4UD r2: an owner's restart kept the dead leaf's tag and the sweep stopped
     the server again within five minutes)."""
-    old = _row_leaf(row)
-    return old if old and old == str(_leaf_meta().get("leaf") or "") else None
+    old, cur = _row_leaf(row), str(_leaf_meta().get("leaf") or "")
+    if not (old and cur):
+        return None
+    if old == cur:
+        return old
+    # §4XL L1 (second review): a LATER ATTEMPT of the same task may restart it (`_leaf_started`) — the restarted
+    # run is then THAT attempt's, so its end stops it. (It got no tag: no end, sweep or boot pass ever stopped
+    # the server, and every later attempt was refused on it.)
+    if (old.startswith("ptask-") and cur.startswith("ptask-")
+            and old.rsplit("-a", 1)[0] == cur.rsplit("-a", 1)[0]):
+        return cur
+    return None
 
 
 def _row_started_leaf(row) -> str:
@@ -3324,6 +3366,8 @@ def _app_is_down(state: str, detail: Dict[str, Any]) -> bool:
 
 #: kept labs already looked at by the adopt step (lab_id) — a lab is read once per process
 _ADOPT_SEEN: set = set()
+#: the error kinds the adopt step already logged in this outage (cleared by its next clean pass)
+_ADOPT_QUIET: set = set()
 
 
 def _project_known(context, owner: str) -> Optional[bool]:
@@ -3378,8 +3422,12 @@ async def _adopt_app_rows(context, reg) -> int:
             n += 1
             pretty_log("Runs", f"adopted kept app {a['name']} of {owner} ({lid}) — the keep's answer was lost",
                        icon=Icons.SANDBOX_BOX)
+        _ADOPT_QUIET.clear()
     except Exception as e:  # noqa: BLE001
-        logger.warning("kept-app adopt skipped: %s: %s", type(e).__name__, e)
+        # §4XL L4: once per outage (it was one WARNING per sweep, 288 a day, while the host was off)
+        if type(e).__name__ not in _ADOPT_QUIET:
+            _ADOPT_QUIET.add(type(e).__name__)
+            logger.warning("kept-app adopt skipped: %s: %s (logged once until it works again)", type(e).__name__, e)
     return n
 
 
@@ -3411,16 +3459,32 @@ async def app_down_sweep(context) -> Dict[str, Any]:
         keep.append(r)                      # ours, or cannot tell (no store / store error): probed as before
     rows = keep
     fresh = []
+    unseen: list = []                       # §4XL L4: (row, why) of apps the labs host did not answer for, twice
+    back: list = []                         # … and of apps it answers for again after a told outage
+    first_unseen = False                    # the outage opened in THIS sweep (the log line is written once)
     now = time.time()
     for row in rows:
         state, note, detail = await _probe(context, row, "autopilot")      # reads only
         out["probed"] += 1
-        if state == "unknown":
-            out["unknown"] += 1
-            continue
-        reg.set_state(row["run_id"], state, note)
-        _keep_app_address(reg, row, detail)
         m = RunRegistry.meta_of(row)
+        if state == "unknown":
+            # §4XL L4: the labs host did not answer for this app. The row is not touched (unknown is not down),
+            # but TWO sweeps in a row open an outage the owner is told about once — a host that is off was the
+            # one outage with no notice at all, while every row went on saying "running"
+            out["unknown"] += 1
+            polls = int(m.get("unknown_polls") or 0) + 1
+            reg.set_meta(row["run_id"], unknown_polls=polls, unknown_since=m.get("unknown_since") or now)
+            if polls >= 2 and not m.get("unknown_notified"):
+                unseen.append((row, note))
+                first_unseen = first_unseen or polls == 2
+            continue
+        if m.get("unknown_polls") or m.get("unknown_notified"):
+            if m.get("unknown_notified"):
+                back.append(row["name"])
+            reg.set_meta(row["run_id"], unknown_polls=None, unknown_since=None, unknown_notified=None)
+        reg.set_state(row["run_id"], state, note)
+        _app_gone(context, row, state)
+        _keep_app_address(reg, row, detail)
         if _app_is_down(state, detail):
             polls = int(m.get("down_polls") or 0) + 1
             reg.set_meta(row["run_id"], down_polls=polls, down_since=m.get("down_since") or now)
@@ -3438,17 +3502,32 @@ async def app_down_sweep(context) -> Dict[str, Any]:
             for r, *_ in fresh:
                 reg.set_meta(r["run_id"], down_notified=now)
         pretty_log("Kept App Down", msg[:300], icon=Icons.FAIL, level="WARNING")
+    if unseen:
+        names = ", ".join(f"{r['name']} ({r['owner'].partition(':')[2] or r['owner']})" for r, _ in unseen)
+        # "or answers with an error": the probe is also unknown for an HTTP error (a changed key, a 500)
+        msg = (f"Labs host NOT ANSWERING (or answering with an error) — cannot check kept app(s): {names}. "
+               f"They may be down with it. Reason: {str(unseen[0][1])[:160]}")
+        _told = _notify_owner(context, msg[:500], [r["run_id"] for r, _ in unseen], auto="labs host not answering")
+        if _told:
+            out["notified"] = True
+            for r, _ in unseen:
+                reg.set_meta(r["run_id"], unknown_notified=now)
+        if first_unseen or _told:                         # not once per sweep while the notice cannot be written
+            pretty_log("Labs Host Silent", msg[:300], icon=Icons.FAIL, level="WARNING")
+    if back:
+        pretty_log("Labs Host Back", "the labs host answers again for: " + ", ".join(back[:8]),
+                   icon=Icons.SANDBOX_BOX)
     return out
 
 
-def _notify_owner(context, msg: str, run_ids) -> bool:
+def _notify_owner(context, msg: str, run_ids, auto: str = "kept app down") -> bool:
     try:
         from ..core.autonomous_activity import SEVERITY_NOTIFY, get_activity_log
         from .notify_tool import PHASE as _PHASE, _note_sent, _rate_limited
         log = get_activity_log(context)
         if log is None or _rate_limited():
             return False
-        ok = log.record(_PHASE, msg, severity=SEVERITY_NOTIFY, auto="kept app down", run_ids=list(run_ids))
+        ok = log.record(_PHASE, msg, severity=SEVERITY_NOTIFY, auto=auto, run_ids=list(run_ids))
         if ok:
             _note_sent()
         return bool(ok)
@@ -3743,7 +3822,7 @@ async def _old_job_row_op(context, row, origin, want: str) -> ToolOutcome:
         return _refuse(f"job {row['backend_ref']} was started by {row['origin'] or 'the owner'} — a probe changes "
                        "only its own runs", "run_not_allowed")
     _leaf = str(_leaf_meta().get("leaf") or "")
-    if _leaf and _leaf not in (_row_leaf(row), _row_started_leaf(row)):
+    if _leaf and not _leaf_started(_leaf, row):
         return _refuse(f"job {row['backend_ref']} was not started by this build", "run_not_allowed")
     return _with_hint(await _stop(context, reg, row, origin), hint)
 

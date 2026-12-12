@@ -716,14 +716,22 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/sentiment.py', '_read_key', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('selfhood/days.py', '_write_synced', 'open'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('selfhood/days.py', 'fill_said', '.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('selfhood/mood.py', 'keep_audible', '.replace'):
+        'dataclasses.replace on a mood Event — no path',
     ('selfhood/shade.py', 'ShadeStore._load_locked', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/shade.py', 'ShadeStore._save_locked', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/shade.py', 'ShadeStore.set', '.replace'):
+    ('selfhood/shade.py', 'ShadeStore._log_locked', '.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/shade.py', 'ShadeStore.set', '.write_text'):
+    ('selfhood/shade.py', 'ShadeStore._log_locked', '.write_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('selfhood/state.py', 'SelfStateThread._as_at', '.replace'):
+        'dataclasses.replace on a Mood row — no path',
     ('selfhood/state.py', 'SelfStateThread._append_event_locked', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/state.py', 'SelfStateThread._append_history_locked', '.mkdir'):
@@ -1180,7 +1188,7 @@ SITES = {
         '§4XC E stat: GHOST_HOME narrative store',
     ('selfhood/sentiment.py', '_append_locked', '.stat (stat)'):
         '§4XC E stat: GHOST_HOME sentiment journal',
-    ('selfhood/shade.py', 'ShadeStore.set', '.stat (stat)'):
+    ('selfhood/shade.py', 'ShadeStore._log_locked', '.stat (stat)'):
         '§4XC E stat: GHOST_HOME shades log',
     ('tools/browser_runner.py', '_read_last_url', 'os.path.isfile (stat)'):
         '§4XC E stat: runs INSIDE the sandbox container (the browser runner): its own profile dir in its own view, not a host path',

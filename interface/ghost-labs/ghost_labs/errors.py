@@ -8,6 +8,7 @@ STATUS = {
     "unknown_member": 404, "unknown_backup": 404, "budget_exceeded": 409, "lab_limit": 409,
     "not_ready": 409, "busy": 409, "owner_active": 409, "data_exists": 409, "not_kept": 409,
     "no_rollback": 409, "ports_exhausted": 409, "already_kept": 409, "owner_only": 403,
+    "app_exists": 409, "not_keepable": 409, "removed": 410,
     "not_supported": 501, "internal": 500, "tor_unavailable": 503, "firewall_missing": 503,
     "disk_low": 507, "unknown_job": 404, "build_failed": 422,
 }

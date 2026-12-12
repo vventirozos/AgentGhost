@@ -29,12 +29,12 @@ The agent side needs `GHOST_LABS_HOST=http://<tailnet IP>:8700` and the key from
 `exec_default_timeout_s: 120`, `exec_max_timeout_s: 1800`, `output_cap_bytes: 262144`, `file_max_bytes: 20971520`,
 `address_pool: 10.89.0.0/16`, `gw_subnet: 10.88.0.0/24`, `api_subnet: 10.88.1.0/24`, `disk_floor_mb: 10240`,
 `ttl: {adhoc: {idle_s: 14400, max_s: 86400}, project: {idle_s: 43200, max_s: 259200}, probe: {idle_s: 1800, max_s: 7200}}`,
-`backup_keep: 7`, `crashloop: {max: 5, window_s: 600}`, `health_interval_s: 60`, `owner_grace_s: 1800`, `ts_services: true`.
+`backup_keep: 7`, `crashloop: {max: 5, window_s: 600}`, `health_interval_s: 60`, `owner_grace_s: 1800` (still read, no longer used: §4XL), `ts_services: true`.
 
 ## Security model
 
 - Every API call needs `X-Labs-Key` (constant-time compare). `X-Labs-Origin: owner|autopilot|probe`; missing = autopilot.
-  Autopilot can't touch kept machines (`owner_only`), can't destroy a lab the owner used in the last 30 min
+  Autopilot can't touch kept machines (`owner_only`), can't destroy a lab the owner made or used (at any time; until 12-11 only for 30 min after the last use)
   (`owner_active`), and never pre-empts. An owner create evicts the oldest autopilot disposable labs when the pool is full.
 - Containers: never privileged, no Docker socket, no host bind mounts, only `NET_ADMIN`/`NET_RAW` may be added (NET_RAW
   is DROPPED unless the template lists it; unprivileged ping works through `ping_group_range`), pids 1024,
@@ -88,9 +88,8 @@ curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/keep -d '{"app":{"name":"chess","
 curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/deploy -d '{"archive_b64":"<tgz>","requirements":{"pip":["flask"],"build":"none"},"data_seed":["saves"]}'
 curl "${H[@]}" -X PUT $B/v1/labs/lab_1234abcd/app/config -d '{"cmd":"gunicorn -b 0.0.0.0:8080 app:app","port":8080}'   # cmd|health|port|workdir|build|subdir
 curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/app/restart       # start|stop|restart (start leaves crashloop)
-curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/rehearse
-curl "${H[@]}" -X POST $B/v1/labs/lab_v2/switch -d '{"from_lab":"lab_v1"}'
-curl "${H[@]}" -X POST $B/v1/labs/lab_v2/rollback -d '{"restore_snapshot":false}'
+# rehearse / switch / rollback were removed (§4XL): they answer 410 `removed`. deploy updates the kept lab in place and
+# puts the previous version back if the new one does not come up; keep the same lab again to change its settings
 curl "${H[@]}" $B/v1/labs/lab_1234abcd/backups ; curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/backups
 curl "${H[@]}" -X POST $B/v1/labs/lab_1234abcd/restore -d '{"backup_id":"bk_..."}'
 curl "${H[@]}" -X PUT $B/v1/labs/lab_1234abcd/secrets -d '{"secret_values":{"APP_KEY":"..."}}'
@@ -146,28 +145,40 @@ app{member,port,cmd,health,build,service}` (§4UL: `app` fills what a keep leave
 `AGENT_API_UPSTREAM=http://<tailnet ip>:<port>` enables the sidecar tests (an echo server on another tailnet node).
 Reboot: `make itest-reboot-pre`, reboot, `make itest-reboot-post`.
 
-## Kept versions, switch and recovery
+## Kept apps: one lab per app, deploy and recovery
 
-- One version of an app (by **name**, tailnet-wide) is live = has the shared `/data` volumes mounted. A second `/keep`
-  of the same app is **staged** (needs `data: shared`, the same `app.member`, and a live version that is itself
-  `shared`); an app name used by another project is refused. keep / switch / rollback / delete-with-data of one app
-  name are serialised (one lock per name, then the lab locks).
+- **One kept lab per app** (§4XL, 2026-12-11). The second-version route — a second `/keep` of the same app staged
+  beside the live one, `rehearse` on a twin, `switch`, `rollback` — was removed. `POST .../rehearse|switch|rollback`
+  answer **410 `removed`** with the replacement in `hint`. A `/keep` of an app (same lineage and name) that another
+  lab already keeps is refused before anything changes: **409 `app_exists`**, "`<name>` is already kept as
+  `<lab_id>`" (`kept_lab` in the body). To change the code: `deploy` to the kept lab (in place; the previous version
+  is put back if the new one does not come up). To change cmd, health, port, workdir, build or
+  subdir: `PUT app/config`. The other settings (cron, backup, data, member, lan, wait_for, watch,
+  service, agent_api_url) are set at the first keep: destroy the kept lab and keep a new one. A raw `DELETE` without
+  `drop_data` leaves the shared data (per member name), the secrets and the port, and the next `/keep` of that name
+  starts on them; `data: fresh` data lives in a volume named after the old lab and does not carry over. The agent's
+  `lab destroy` always sends `drop_data` for the last kept lab of an app: final backup, then the data and the address
+  are removed. Secret values change in place (`PUT /v1/labs/{id}/secrets`). An app name used by another project is refused. keep and
+  delete-with-data of one app name are serialised (one lock per name, then the lab lock). `/v1/health` lists the
+  feature `no_switch`.
+- **MySQL and Patroni labs are not keepable**: `/keep` of a lab with a `ghost-lab/mysql:*` or `ghost-lab/patroni:*`
+  member answers **409 `not_keepable`** (`members` names them). A backup is a copy of the member's files and a
+  restore replaces them — safe only for the server this service stops and starts itself (`ghost-lab/pg:*`).
+  Disposable use of `mysql-single` and `patroni-3` is unchanged.
+- Rows from before the removal still load: `switched_from`, `switch_snapshot(s)` and `moving_to` in an app record are
+  ignored, backups of kind `pre_switch` / `pre_rehearse` are listed and can be restored (nothing rotates them), a
+  lab left in state `switching` / `rehearsing` becomes `ready` at the next start, and a version left `staged` can
+  only be destroyed.
 - `workdir` is replaced on every deploy: absolute, not `/`, `/data`, a system tree or an ancestor of `/opt/venv`.
 - `data_seed`: relative, normalised, no path inside another, and **fixed per app**: the first seeding writes the
-  list to `/data/.ghost-seeded`, which is authoritative afterwards; a staged version must declare the same list (or
-  none) and `switch` refuses a different one. A seeded path is moved into `/data` only when absent there (existing
+  list to `/data/.ghost-seeded`, which is authoritative afterwards. A seeded path is moved into `/data` only when absent there (existing
   data is never replaced); a symlink at the path, or a link parent that resolves outside the workdir, is refused
   before anything is created; a path in neither the archive nor `/data` is an error.
-- switch / rollback snapshot **every member** first, then move the data. A failure (raised or a failed probe)
-  reverses automatically; the switch needs the live version's deploy archive so it can. A rollback whose snapshot
-  restore fails undoes that restore first; if even that fails, both versions stay stopped and **held** and the
-  response lists the pre-restore snapshots. Once the data has moved, the switch is recorded before the port/name
-  moves; a failure there is reported as `lease_error` (+ `last_error`) without undoing the switch.
-- If the service dies mid-move, nothing is moved at the next start: both versions get a `last_error` saying so,
-  and `switch` (to the version you want, `from_lab` = the other) works even when no version is live.
-- Restore needs a mounted version, snapshots the restored member first (`pre_restore`) and streams from the file.
+- Restore snapshots the restored member first (`pre_restore`) and streams from the file.
   A failure that did not touch `/data` puts the app back as it was (`touched: false`, `restarted` = whether it runs
-  again). A failure after `/data` was touched leaves the app `stopped` and **held** (no restart, no keeper, no daily
+  again). The clear of `/data` counts as touching it (§4XL K1): a timeout or Docker error in the middle of it is a
+  touched failure (`step: replace /data`); only the clear's own "postgres is running again" exit, which removes
+  nothing, is untouched (`step: check postgres is stopped`). A failure after `/data` was touched leaves the app `stopped` and **held** (no restart, no keeper, no daily
   backup, not even after a reboot) with the step, the backup and the pre-restore snapshots in `last_error`. If the
   member's `/data` was cleared and not refilled, it carries the marker `/data/.ghost-restore-incomplete` (written
   before the clear, kept by it, removed only by a restore that completed): the pg image's `10-postgres.sh` then
@@ -178,9 +189,16 @@ Reboot: `make itest-reboot-pre`, reboot, `make itest-reboot-post`.
   for 7 days (`protected_until`, released by the first daily backup after it). A hold whose restore completed is
   released by a plain `app/start`. Why the app is held is in `hold_reason` (its own field, shown by the view; added to,
   never replaced by a later note).
-- Backups: a failed copy leaves no file; the daily backup is retried after 1 h, not every tick. The final backup
+- Backups: a failed copy leaves no file; the daily backup is retried after 1 h, not every tick, and none is started
+  within 10 minutes of a start a caller was answered about (`BACKUP_SETTLE_S`, counted from `answered_at`, which
+  keep, deploy and `app start` set — never from a supervisor restart; §4XM-d: a new app's first daily backup
+  stopped it seconds after its first deploy). A deploy of an app that was deployed before (`deployed_at`) takes its
+  `pre_deploy` copy even if no daily backup has run yet; if that copy fails for an app that never had a backup, the
+  deploy goes ahead and reports it in `hook_error`. The final backup
   (delete with `drop_data`) covers every member, stops the app (also with a hook) and the lab goes in the same lock.
-  A version with no data mounted (staged / switched out) never removes data volumes.
+  A version with no data mounted (a `staged` row from before §4XL) never removes data volumes.
+- Health probe: an answer that is not HTTP (`BadStatusLine`, `IncompleteRead`, …) is a failed probe with its
+  `error`, like a refused connection (§4XL K6: it used to raise, so the failure was never counted).
 - Supervisor: a member container that stopped marks a running app `stopped` ("the app member's container is not
   running") and starts it when the container runs again; a container restart is not counted as an app crash.
 
@@ -188,12 +206,11 @@ Reboot: `make itest-reboot-pre`, reboot, `make itest-reboot-post`.
 
 - `/screenshot` helper has **no default route** (it reaches lab members only). Pages that load resources from the internet
   render without them. Stricter than §11.19, chosen so the page can't make the helper fetch anything.
-- The rehearsal twin is created in the kept pool (`pool="kept"`, review 11-05): it never counts against, or evicts from,
-  the disposable pool.
+- `Manager.create(pool="kept")` and the `pool` column remain from the removed rehearsal twin; no route uses them.
 - Daily backups run from the app supervisor; the first one happens on the first tick after `/keep`.
 - Export/import (§7, §11.17) is Phase E and not built yet.
-- Daily backups cover the app member only; every member is snapshotted before switch / rehearse / delete-with-data.
-- Data volumes of a retired (switched-out, `fresh`) version are not removed automatically.
+- A backup (daily, manual, pre-deploy, final) copies `/data` of every member; a restore's `pre_restore` snapshot
+  copies the restored member.
 
 ## Review 11-05 (r11) — what changed on the host
 
@@ -202,7 +219,7 @@ Reboot: `make itest-reboot-pre`, reboot, `make itest-reboot-post`.
 - Probe-made kept apps record what they claim (`probe_claims`: app, svc, port); retiring a probe app releases ONLY its
   own claims, never the owner's data volume, port or service name.
 - Members are removed with their anonymous volumes (`remove(v=True)`); `gc` removes recorded ones a failed create left.
-- Keep/switch re-check under the lab lock; one create lock covers the capacity check and the flip; eviction pre-checks
+- Keep re-checks under the lab lock; one create lock covers the capacity check and the flip; eviction pre-checks
   `MemAvailable`; a create holds the lab lock through the build (no destroy mid-build).
 - `jobs/{id}/kill` on a kept lab is owner-only like every kept mutation.
 - Redaction works on bytes (non-UTF-8 files too), runs BEFORE any cut, covers the shlex-quoted form, and applies to the
@@ -343,10 +360,8 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
   large one would have fixed both (extra churn, never a failure).
 - A Tailscale Service name works only after the owner defines it in the admin console (`tcp:443`, tag `tag:labs-app`).
   Until it answers, `app.name_state` is `pending`/`unreachable` with a hint, and the port URL works.
-- `apt`/`pip` deploy requirements install over Tor and can be slow; recreated members (rehearse/switch) reinstall them,
-  so a switch can fail (and reverse) on a Tor hiccup.
-- A crash during a rollback's snapshot restores is reported as an interrupted move; the pre-restore snapshot ids
-  live only in the response; find them with `GET /backups` (kind `pre_restore`).
+- `apt`/`pip` deploy requirements install over Tor and can be slow; a deploy can fail (and put the previous version
+  back) on a Tor hiccup.
 - Mutation battery: `python3 scripts/mutate_4sx_labs.py` (in the agent repo) — copies this tree, runs the unit suite per mutant.
 
 ## Templates, build step, in-place deploy (§4UL, 2026-11-12)
@@ -365,7 +380,7 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
   saved built folder, else its archive built again. Answers `rolled_back`, `failed_probe`, `data_note` (the old code runs on
   `/data` as the failed version left it; `pre_deploy_backup` names the backup from before, when the app had one)
   (+ `rollback_error`, `pip_note`). A live process not answering yet is `still_starting`. `built_not_saved`: the built
-  folder was not saved (over `BUILT_MAX` or a docker error) — a switch/rollback/rehearse of it builds again.
+  folder was not saved (over `BUILT_MAX` or a docker error) — putting that version back after a failed deploy builds it again.
 - `PUT /v1/labs/{id}/app/config` changes cmd/health/port/workdir/build/subdir of a kept app (port moves the keyed lease;
   cmd/health/port/workdir restart it). Kept apps get `PORT` and `DATA_DIR=/data` in their env.
 - Tests: `tests/unit/test_4ul_kept.py`.
@@ -374,7 +389,7 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
 
 - The automatic revert reads `was_up` before the pre-deploy backup (a hook-less backup restarts the app) and puts
   `<workdir>.prev` back (the swap keeps the replaced folder) — no build. Each deploy saves the built folder as
-  `<archive>.built.tar` (≤ `BUILT_MAX`); switch / reverse / rollback / rehearse / the twin unpack it instead of building
+  `<archive>.built.tar` (≤ `BUILT_MAX`); the revert of a failed deploy unpacks it instead of building
   again over Tor. Archives from before this have none and are built again once.
 - Backups copy `/data` of every member; a `ghost-lab/pg:*` member has postgres stopped for its copy (`PG_STOP`/`PG_START`)
   — with a backup hook too (the hook runs first; re-review). A restore of a pg member stops postgres, restores the files,
@@ -384,20 +399,19 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
   member last, and answers `pre_restore_by_member`; a failure holds the app only when `/data` was touched (an earlier
   member done, or past this member's snapshot/postgres stop — `touched` in the error) and records the member, the
   backup and the pre-restore snapshots in `last_error`; an untouched failure leaves the app as it was.
-- Round 4: with ANY pg member in the lab, `restore_cmd` never runs (single, set, undo, rollback; `hook_note`); an
+- Round 4: with ANY pg member in the lab, `restore_cmd` never runs (single, set, undo; `hook_note`); an
   `only_member` snapshot of a non-app member runs no hook; a failing hook never blocks a copy (`hook_error`, the file
   copy is taken); a restore opens its archive before the snapshot and `/data` clear, and the rotation never deletes
   its target/set or the ids in `protected_backups`; `held`/`watch_held` stop the keeper and daily backups until the app is
-  started; a pending unserve is retried alone (after 1, 2, 4, 8, 16, 32 min; gives up after 6 failed retries), never by re-leasing; rollback
-  undo goes db first.
+  started; a pending unserve is retried alone (after 1, 2, 4, 8, 16, 32 min; gives up after 6 failed retries), never by re-leasing.
 - Round 5: a held database is held in the container too (the `/data` marker above; `10-postgres.sh` also refuses
   `initdb` during a restore — `GHOST_PG_RESTORING=1` — so a cluster-less archive fails instead of becoming an empty
   database; the restore installs the current script into the member first — round 6: mandatory and checked). `watch_held` is set with `held`, before
   `/data` is touched. Deploy on a held app installs without starting it (`held` in the answer says how to release);
-  `rehearse` and `switch` refuse a held app (`not_ready`). A failed final backup (delete with `drop_data`) puts
+  A failed final backup (delete with `drop_data`) puts
   postgres, the keeper and the app back, sets `last_error` and the delete answers the failure — nothing is deleted.
   Protected snapshot ids live in `protected_backups` (not parsed from `last_error`); while held, a backup's note is
-  appended to `last_error`. `hook_error` is passed through deploy/switch/restore/delete. A set restore opens and
+  appended to `last_error`. `hook_error` is passed through deploy/restore/delete. A set restore opens and
   validates every member's archive before anything stops. A TCP app whose unserve retries gave up shows no stale
   name; `serve_failed` is not retried (the hint says so: use the port link). The untouched-restore error carries
   `restarted` (what happened), not `was_running`.
@@ -410,8 +424,7 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
   `images/mysql/10-mysql.sh` refuses to start (or initialise) mysqld while the marker exists. An untouched failure
   puts every hold field back (`protected_backups` too). `restore_running` marks a restore under way. A successful
   member restore while another member is still `restore_incomplete` keeps the hold and its reason and does not wait
-  for an app it cannot start. `rollback` of a held version needs `restore_snapshot: true`; `switch` checks the hold
-  again inside its locks; a held app rotates no backups (any kind). Deploy on a held app keeps the build log
+  for an app it cannot start. A held app rotates no backups (any kind). Deploy on a held app keeps the build log
   (`probe.build_log`) and says there is NO automatic revert at the later start (deploy the previous version again).
 - Round 7: a held app takes no pre-deploy copy (`pre_deploy_note`), and a restore retried while held reuses the
   pre-restore copy taken since the hold began (`hold_pre`, protected) instead of copying half-restored data. The clear
@@ -419,7 +432,7 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
   postgres is stopped`, the marker removed). The app is saved as soon as the marker is gone (`restore_incomplete`
   cleared; later errors are `step: finish`). The host's own `10-postgres.sh` must name the marker, else the restore
   fails untouched ("the host has an old 10-postgres.sh — redeploy images/").
-- Known: `mysql`/`patroni` kept members are tarred live (only `ghost-lab/pg:*` is stopped), not crash-consistent.
+- `mysql`/`patroni` members were tarred live (only `ghost-lab/pg:*` is stopped): since §4XL such labs are not keepable.
 - Round 3 also: an HTTP app's publish turns a TCP serve off; HTTP↔TCP unserve is decided from the live version too, a
   failed `unserve_service` keeps the name and is retried by `ensure_leases`; the keeper survives an owner stop and
   comes back on a member restart unless `watch_held` (a failed db restore); the -I note covers -E and keep/update_app.
@@ -433,8 +446,23 @@ contents are redacted as in `GET /files`. `GET /files` of a directory now adds `
 - Template `app` blocks may carry `wait_for` (host:port the app's start waits for, 90 s) and `watch` ([{member, cmd}]
   keepers in other members). python-pg uses both. Sizes: python-pg 256 + 512, pg-single 512, python-app 384 MB.
 - `update_app`: a workdir move is checked (exists / nested) before anything stops; a failed port move puts the old lease
-  back. The rehearsal twin copies member env/ready/ports.
+  back.
 - Deploy: sync, `sudo ghost-labs build-images base`, then `pg`, `static`, `node-app` (built on base; `mysql` too — its own base, round 6's marker check; the entrypoint
   clears `watch.pid`; the `pg` image carries the round-5 marker check — a running kept pg member keeps its old
   script until it is recreated or restored, since a restore installs the current one), `sudo systemctl restart
   ghost-labs`, then the agent. Tests: `tests/unit/test_4ul_review_kept.py`.
+
+## §4XL fix round (2026-12-11) — what changed on the host
+
+- Removed: `rehearse`, `switch`, `rollback` and everything only they used (the twin, the data move between two
+  versions, its reverse, the interrupted-move recovery at start). The three paths answer 410 `removed`; see
+  "Kept apps: one lab per app" above for `app_exists` and `not_keepable`. Sections above that describe earlier review
+  rounds mention these routes as history.
+- **A lab the owner used is the owner's** (L3). `last_owner_use_at` is set by an owner-origin call (create, exec,
+  file calls, a detail GET, …) and never by autopilot or a probe. A lab with it set is never an eviction
+  victim of an owner's create, and an autopilot `DELETE` of it answers 409 `owner_active` for good (it used to be
+  refused only for `owner_grace_s` after the last use). The reaper's idle and maximum lifetimes still end it, the
+  owner can destroy it, and a probe's destroy is as before.
+- Health probe and restore step: see "Kept apps" above (K6, K1).
+- Tests: `tests/unit/test_4xl_fixes.py`; integration `test_kept.py` (410, `app_exists`, `not_keepable`) and
+  `test_lifecycle.py` (owner-used lab) — written by reading, to be run on the labs host.

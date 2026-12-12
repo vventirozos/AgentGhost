@@ -284,9 +284,7 @@ def test_batch_orders_workspace_files_and_lineage_across_labs():
     keep_b = {"action": "keep", "lab_id": "lab_bbbbbbbb"}
     destroy_a = {"action": "destroy", "lab_id": "lab_aaaaaaaa"}
     assert dep("lab", destroy_a, "lab", keep_b)
-    switch_b = {"action": "switch", "lab_id": "lab_bbbbbbbb", "params": '{"from_lab": "lab_aaaaaaaa"}'}
-    exec_a = {"action": "exec", "lab_id": "lab_aaaaaaaa"}
-    assert dep("lab", switch_b, "lab", exec_a) and dep("lab", exec_a, "lab", switch_b)
+    exec_a = {"action": "exec", "lab_id": "lab_aaaaaaaa"}       # (§4XL: the `switch … from_lab` pair went with the action)
     # r12 m2: two destroys run in written order (a shared data volume); unrelated execs still run side by side
     assert dep("lab", destroy_a, "lab", {"action": "destroy", "lab_id": "lab_bbbbbbbb"})
     assert dep("lab", {"action": "backup", "lab_id": "lab_bbbbbbbb"}, "lab", {"action": "restore", "lab_id": "lab_aaaaaaaa"})

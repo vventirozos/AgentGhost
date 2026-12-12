@@ -435,10 +435,26 @@ def _felt(reading, names) -> bool:
     return any(k in names and _prob(v) is not None and v >= M.SENTIMENT_EMOTION_MIN for k, v in emo.items())
 
 
+#: §4XN: the "correcting" score that nominates a message to the correction judge, whatever its top label
+CORRECTING_NOMINATE_MIN = 0.50
+
+
 def says_correcting(reading) -> bool:
-    """Is "correcting" the message's TOP label at its floor (0.90, ``LABEL_MIN``)? It only nominates the message
-    to the existing correction judge (the judge is the second witness); it decides nothing else."""
-    return top(reading)[0] == "correcting"
+    """Does the intent reading NOMINATE the message to the existing correction judge (the judge is the second
+    witness; this decides nothing else)? "correcting" as the top label at its floor (``LABEL_MIN``), or its
+    score at ``CORRECTING_NOMINATE_MIN`` under another top label."""
+    if top(reading)[0] == "correcting":
+        return True
+    # §4XN (the re-fit the floors were waiting for; 265 live readings 11-21..12-11): "correcting" was the top
+    # label 0 times — a correction is nearly always an instruction too ("no, use the other file"), and the
+    # labels are scored independently: its three highest scores (0.89, 0.87, 0.83) all sat under "instruction".
+    # A nomination only buys a judge call, so it does not need to be the top label: any score at or over
+    # ``CORRECTING_NOMINATE_MIN`` nominates (6 of 266 messages, 2.3 %)
+    got = _intent_of(reading)
+    try:
+        return bool(got) and round(float(got.get("correcting") or 0.0), 4) >= CORRECTING_NOMINATE_MIN
+    except (TypeError, ValueError):
+        return False
 
 
 def refusal(reading, lab: str, text: str = "", *, after_trouble: bool = False) -> str:

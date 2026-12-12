@@ -83,7 +83,6 @@ MUT = [
     # --- wiring
     ('W1 files-unordered', AG, '    if act in _LAB_FILE_ACTIONS and pact in _LAB_FILE_ACTIONS:\n        # workspace files', '    if False:\n        # workspace files'),
     ('W2 lineage-unordered', AG, '    if act in _LAB_LINEAGE_ACTIONS and pact in _LAB_LINEAGE_ACTIONS:', '    if False:'),
-    ('W4 from-lab-ignored', AG, '    if (flab and flab == plid) or (pflab and pflab == lid):', '    if False:'),
     ('W5 aliases-unordered', AG, '    if name not in ("manage_services", "jobs"):\n        return name, args',
      '    if True:\n        return name, args'),
     ('W6 unanswered-is-running', AG, '                                       and getattr(_outcome, "reason_code", None) not in _NO_ANSWER_CODES),',

@@ -322,7 +322,8 @@ class SelfModel:
             home = self.root.parent.parent
             if _C.unreadable(home):
                 return ev
-            return _C.lean(ev, _C.lean_dials(home))
+            # §4XN: … lighter, never silent, for the owner's single reactions (``mood.keep_audible``)
+            return M.keep_audible(ev, _C.lean(ev, _C.lean_dials(home)))
         except Exception as e:  # noqa: BLE001
             logger.debug("mood lean skipped: %s: %s", type(e).__name__, e)
             return ev
@@ -376,6 +377,17 @@ class SelfModel:
         if ev is not None:
             from . import shade as _shade
             _name = _shade.for_turn(signals, moved_dp=ev.dp, own_trouble_age_s=own_age)
+            if str(shade_heard or "") == _shade.PROUD and _name != _shade.PROUD and signals.tasks_done > 0:
+                # §4XN: the reply already carried the pride of a task it closed, and the turn then ended on
+                # trouble — the turn record said "proud" and the shade journal had no row. A journal row only
+                # (review: setting it replaced a "chastened" still waiting for the next reply, and left "proud"
+                # on the face after a turn that lowered the mood)
+                try:
+                    if self.enabled:
+                        self.shade.journal(_shade.PROUD, "a project task finished in this turn",
+                                           now=self._now_of(now))
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("mood shade row skipped: %s: %s", type(e).__name__, e)
             self._set_shade(_name, ev.cause, after, now, heard=bool(_name) and _name == str(shade_heard or ""))
             # §4UG (review r1): the agent's own trouble, for relief, is a bad turn that MOVED the mood —
             # one the owner's set mood held is not something to be relieved about later, and a held

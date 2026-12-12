@@ -41,6 +41,14 @@ SIDECAR_PORT = 8000
 RUN = "/run/ghost"
 ARCHIVE_MEMBER_MAX = 200 * 1024 * 1024
 BACKUP_RETRY_S = 3600
+#: §4XM-d: no DAILY backup this soon after a start that a CALLER was answered about (`answered_at`: keep, deploy,
+#: `app start`). A backup stops the app for the copy; a new kept app has never been backed up, so its first daily
+#: one fired at the first tick after its first start — the app the owner had just been told was up refused
+#: connections for a second or two (seen live 12-11: the page check three seconds after `deploy` got
+#: ConnectionRefused). Never keyed on `started_at`: every supervisor restart moves that, and an app restarting more
+#: often than this would never be backed up (review). The restore point the early daily backup used to give a
+#: second deploy is now taken BY that deploy (`deployed_at`, see deploy).
+BACKUP_SETTLE_S = 600
 MEMBER_DOWN = "the app member's container is not running"
 WORKDIR_RE = re.compile(r"^(/[A-Za-z0-9_.-]+)+$")
 # workdir is rm -rf'd and replaced on every deploy: never a system tree, /data, or an ancestor of manager paths
@@ -50,10 +58,10 @@ WORKDIR_DENY_EXACT = ("/opt", "/home", "/root", "/srv", "/mnt", "/media", "/opt/
 
 
 #: §4UL: an app's dependencies live in its own folder (installed by the deploy's build step: .deps, node_modules),
-#: and the app's process sees them first. The folder is NOT on /data: a container recreate (switch, rollback,
-#: rehearse) loses it, so every deploy saves the BUILT folder next to its archive on the host
-#: (<archive>.built.tar) and those paths put it back without building again (no network). Only a version
-#: deployed before that (no saved build) is built again there. `python3 -I` ignores PYTHONPATH, so .deps.
+#: and the app's process sees them first. The folder is NOT on /data, so every deploy saves the BUILT folder next
+#: to its archive on the host (<archive>.built.tar): putting the previous version back after a failed deploy
+#: unpacks it without building again (no network). Only a version deployed before that (no saved build) is built
+#: again there. `python3 -I` ignores PYTHONPATH, so .deps.
 DEPS_PREFIX =('[ -d .deps ] && export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}" PATH="$PWD/.deps/bin:$PATH"; '
                '[ -d node_modules/.bin ] && export PATH="$PWD/node_modules/.bin:$PATH"; ')
 #: the build a deploy runs in the NEW folder when the app names none: Python requirements into .deps, a Node
@@ -105,6 +113,8 @@ HOOK_RESTORE_SKIPPED = ("hook restore skipped: the database was restored from it
                         "hook's dump, which ran live just before it); the hook's dump is in /data if you need it")
 #: the data members whose files are only consistent with the server stopped: a backup or restore stops postgres
 PG_IMAGES = ("ghost-lab/pg:",)
+#: §4XL K3: members of these images are never kept (see Kept._refuse_unkeepable)
+UNKEEPABLE_IMAGES = ("ghost-lab/mysql:", "ghost-lab/patroni:")
 PG_STOP = ('BIN=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1); D="${PGDATA:-/data/pg}"; '
            'if pgrep -x postgres >/dev/null; then '
            'sudo -u postgres "$BIN/pg_ctl" -D "$D" -m fast -w -t 120 stop >/dev/null || exit 1; echo was-running; fi; '
@@ -235,6 +245,10 @@ def _backoff(n: int) -> int:
     return min(300, 5 * (3 ** max(0, n - 1)))
 
 
+#: §4XL review: the two refusals pointed at each other ("needs a new keep" / "keep that lab again"); both now
+#: say the one route there is for the settings fixed at the first keep
+REST_NEEDS_REKEEP = ("the rest (cron, backup, data, member, lan, wait_for, watch, service, agent_api_url) is set when the app is first kept: changing it means destroying this kept lab and keeping a new one. Through the agent's lab tool that destroy takes a final backup and then REMOVES the app's data and its address (only a raw DELETE without drop_data keeps them), so say so to the owner before doing it")
+
 class Kept:
     def __init__(self, mgr):
         self.mgr = mgr
@@ -252,8 +266,8 @@ class Kept:
 
     @contextlib.contextmanager
     def _app_locked(self, name: str, timeout: float = 120.0):
-        """One lock per app NAME (the Tailscale Service name is tailnet-wide): keep, switch, rollback
-        and destroy_with_data of any version hold it, so two versions can't both mount (review r2 #8).
+        """One lock per app NAME (the Tailscale Service name is tailnet-wide): keep and
+        destroy_with_data hold it, so a keep and a delete of one app never interleave (review r2 #8).
         Order: app lock first, then lab locks."""
         with self._app_locks_guard:
             lk = self._app_locks.setdefault(name, threading.Lock())
@@ -381,19 +395,8 @@ class Kept:
                     and loads(l["app_json"]).get("name") == name:
                 raise LabError("bad_request", f"app name {name!r} is used by project {l['lineage']} (Service names are "
                                "tailnet-wide)", field="app.name", hint="pick another app name")
-        other = self._live_holder(lineage, name, lab_id)
-        if other:
-            oapp = loads(self.store.lab(other)["app_json"])
-            if oapp.get("data") != "shared":
-                raise LabError("bad_request", f"the live version in {other} keeps its data in a fresh volume, so a "
-                               "second version could not take it over", field="data", live_lab=other,
-                               hint="destroy or re-keep the live version with data: shared")
-            if data != "shared":
-                raise LabError("bad_request", f"{name} already runs live in {other}; a second version must use "
-                               "data: shared (it is staged, then switched in)", field="data", live_lab=other)
-            if member != oapp.get("member"):
-                raise LabError("bad_request", f"the live version runs in member {oapp.get('member')!r}; a second "
-                               "version must use the same app.member", field="app.member", live_lab=other)
+        self._refuse_unkeepable(lab_id, members)
+        self._refuse_second_version(lab_id, lineage, name)
         from .templates import WAIT_FOR_RE, watch_list
         wait_for = str(a.get("wait_for") or "")
         if wait_for and not WAIT_FOR_RE.match(wait_for):
@@ -416,17 +419,16 @@ class Kept:
                                hint="wait until it is ready, or create a new lab", state=cur["state"])
             if probe_tier:
                 self._guard_probe_namespace(lineage, name, lab_id)
-            if self._live_holder(lineage, name, lab_id) != other:
-                raise LabError("busy", "another version of this app changed state meanwhile", hint="retry")
-            staged = bool(other)
+            # again INSIDE the lab lock: nothing below runs for an app that another lab already keeps
+            self._refuse_second_version(lab_id, lineage, name)
             app = {"name": name, "lineage": lineage, "member": member, "cmd": str(a.get("cmd") or ""), "port": port, "health": health,
                    "build": _build_of(a.get("build")), "service": bool(a.get("service")),
                    "subdir": _subdir_of(a.get("subdir")), "wait_for": wait_for, "watch": watch,
                    "workdir": workdir, "data": data, "secrets": sorted(set(names) | set(values)),
-                   "cron": cron, "backup": backup, "lan": lan, "state": "staged" if staged else "stopped",
-                   "mounted": not staged, "restarts": 0, "fails": 0, "crash_times": [], "last_probe_at": None,
+                   "cron": cron, "backup": backup, "lan": lan, "state": "stopped",
+                   "mounted": True, "restarts": 0, "fails": 0, "crash_times": [], "last_probe_at": None,
                    "last_error": None, "started_at": None, "next_restart_at": None, "data_seed": [],
-                   "lease_key": f"{lineage}/{name}", "switched_from": None, "last_backup_at": 0,
+                   "lease_key": f"{lineage}/{name}", "last_backup_at": 0,
                    "last_backup_attempt_at": 0}
             # the kept-pool check and the flip to kept under ONE create lock (review 11-05 #6: parallel keeps of
             # different labs each passed the check before either counted, and overfilled the pool)
@@ -458,18 +460,43 @@ class Kept:
             if agent_api_url:
                 self._ensure_sidecar(lab_id)
             for m in members:
-                self._recreate(lab_id, m, mount=app["mounted"])
-            self._lease(lab_id, app, move=not staged)
-            if app["mounted"]:
-                self._install_cron(lab_id, app)
-                if app["cmd"] and self._has_code(lab_id, app):
-                    self._start_app(lab_id, app, count=False)
+                self._recreate(lab_id, m, mount=True)
+            self._lease(lab_id, app, move=True)
+            self._install_cron(lab_id, app)
+            if app["cmd"] and self._has_code(lab_id, app):
+                self._start_app(lab_id, app, count=False)
+                app["answered_at"] = time.time()          # §4XM-d: a service app (pg-single) is never deployed
             self._save(lab_id, app)
             note = self._isolated_note(lab_id, app) if app["cmd"] else None
         out = self.mgr.detail(lab_id)
         if note:
             out["note"] = note
         return out
+
+    def _refuse_unkeepable(self, lab_id: str, members: Dict[str, Any]) -> None:
+        """§4XL K3: a lab with a MySQL or Patroni member is never kept. The backup of a member is a file copy and a
+        restore replaces the files — safe only for a server this service stops and starts itself (PostgreSQL in
+        ghost-lab/pg:); for these two it would copy live files and replace them under the running server."""
+        bad = sorted(n for n, m in members.items() if str(m["image"] or "").startswith(UNKEEPABLE_IMAGES))
+        if bad:
+            raise LabError("not_keepable", f"lab {lab_id} cannot be kept: member(s) {', '.join(bad)} run MySQL or "
+                           "Patroni — their backup would be a copy of live files and a restore would replace files "
+                           "under the running server, so these labs are for disposable use only",
+                           hint="use it as a disposable lab; for a kept database use a PostgreSQL lab "
+                                "(templates pg-single, python-pg)", members=bad)
+
+    def _refuse_second_version(self, lab_id: str, lineage: str, name: str) -> None:
+        """§4XL: one kept lab per app. The second-version route (keep staged, rehearse, switch, rollback) is removed,
+        so another kept lab of the same (lineage, app) could never be made live: refused before anything changes.
+        The data, secrets and port a DESTROYED kept lab left behind are no version — a keep over them works as
+        before (it starts on the old data)."""
+        others = self._other_versions(lab_id, lineage, name)
+        if others:
+            raise LabError("app_exists", f"{name} is already kept as {others[0]}",
+                           hint="deploy to that lab to change the code; keep that same lab again (PUT app/config) "
+                                "to change cmd, health, port, workdir, build or subdir; "
+                                f"{REST_NEEDS_REKEEP}",
+                           kept_lab=others[0], field="app.name")
 
     # ------------------------------------------------------------ the probe namespace (review 11-05 CRIT 2)
     def _claim(self, kind: str, key: str, lab_id: str) -> None:
@@ -538,14 +565,6 @@ class Kept:
         except Exception:  # noqa: BLE001
             return False
 
-    def _other_live_version(self, lineage: str, app: str, lab_id: str) -> Optional[str]:
-        for l in self.store.labs():
-            if l["lab_id"] != lab_id and l["lifetime"] == "kept" and l["lineage"] == lineage and l["app_json"]:
-                o = loads(l["app_json"])
-                if o.get("name") == app and o.get("mounted") and o.get("data") == "shared":
-                    return l["lab_id"]
-        return None
-
     def _live_holder(self, lineage: str, app: str, lab_id: str) -> Optional[str]:
         """Another kept lab whose version of (lineage, app) is mounted (live), whatever its data mode."""
         for l in self.store.labs():
@@ -613,7 +632,7 @@ class Kept:
                 hr = self.store.lab(h["lab_id"])
                 if hr and hr["app_json"] and loads(hr["app_json"]).get("mounted"):
                     raise LabError("busy", f"the app's port is held by the live version {h['lab_id']}",
-                                   hint="switch to this version instead", live_lab=h["lab_id"])
+                                   hint="deploy to that lab instead", live_lab=h["lab_id"])
         # the lab's own per-lab lease for this port is replaced by the stable (lineage, app) lease
         for p in self.mgr.ports.leases(lab_id):
             if p["member"] == app["member"] and p["cport"] == app["port"] and not p["lease_key"]:
@@ -871,7 +890,9 @@ class Kept:
                     out["ok"] = True
             else:
                 out["ok"] = out["alive"]
-        except OSError as e:
+        except (OSError, http.client.HTTPException, ValueError) as e:      # ValueError: a path http.client
+            # cannot encode (a non-ASCII health path) — a failed probe, never an exception through the tick
+            # §4XL K6: a service that answers, but not in HTTP (BadStatusLine, IncompleteRead), is a failed probe
             out["error"] = f"{type(e).__name__}: {e}"[:200]
         out["ok"] = bool(out["ok"] and out["alive"])
         if not out["ok"]:
@@ -986,7 +1007,8 @@ class Kept:
                 # round-4 M3: no daily backup of a held app — its rotation would push the good copies out
                 if app.get("mounted") and not app.get("held") and not app.get("watch_held") \
                         and now - float(app.get("last_backup_at") or 0) > 86400 \
-                        and now - float(app.get("last_backup_attempt_at") or 0) > BACKUP_RETRY_S:
+                        and now - float(app.get("last_backup_attempt_at") or 0) > BACKUP_RETRY_S \
+                        and not self._settling(app, now):
                     app["last_backup_attempt_at"] = now
                     # its own thread (review 11-05 #16: a hook may run 1800 s, and run here it stalled crash
                     # detection for every app); it waits for this lock, which the tick releases below
@@ -1022,10 +1044,15 @@ class Kept:
         for t in list(self._backup_threads.values()):
             t.join(timeout)
 
+    @staticmethod
+    def _settling(app: Dict[str, Any], now: float) -> bool:
+        """§4XM-d: inside BACKUP_SETTLE_S of a start a caller was answered about (see BACKUP_SETTLE_S)."""
+        return now - float(app.get("answered_at") or 0) <= BACKUP_SETTLE_S
+
     def _daily_backup(self, lab_id: str) -> None:
         """The daily backup, off the supervisor thread. It holds THIS lab's lock for the whole backup (the hook,
         then the copy): while it runs the supervisor skips this one app (its lock is taken non-blocking) and goes
-        on supervising every other app. The lock is what keeps a deploy/switch/restore of this lab from running
+        on supervising every other app. The lock is what keeps a deploy/restore of this lab from running
         into the middle of the copy."""
         try:
             with self.mgr.locked(lab_id, timeout=600):
@@ -1035,6 +1062,12 @@ class Kept:
                 a = loads(row["app_json"])
                 if a.get("held") or a.get("watch_held"):
                     return                    # round-4 M3: held — checked again under the lock
+                if self._settling(a, time.time()):
+                    # §4XM-d: a deploy that was waiting on this lock ran first — checked again under the lock.
+                    # Not an attempt: the next tick past the settle starts it
+                    a.pop("last_backup_attempt_at", None)
+                    self._save(lab_id, a)
+                    return
                 self._backup_locked(lab_id, "daily")
         except Exception:  # noqa: BLE001
             log.exception("daily backup failed for %s", lab_id)
@@ -1067,11 +1100,6 @@ class Kept:
             return False
 
     def start_all(self, reason: str) -> None:
-        try:
-            for line in self.recover_moves():
-                log.warning(line)
-        except Exception:  # noqa: BLE001
-            log.exception("recover_moves")
         try:
             self.ensure_leases()
         except Exception:  # noqa: BLE001
@@ -1164,14 +1192,15 @@ class Kept:
                 # or 7 days — daily copies of an empty database must not rotate them out
                 app["protected_until"] = time.time() + REINIT_PROTECT_S
             if app.get("state") == "staged":
-                raise LabError("not_ready", "this version is staged (not switched in)", hint="switch to it first",
+                raise LabError("not_ready", "this version is staged (it never served; switching versions was "
+                               "removed)", hint="destroy this lab; deploy to the app's kept lab instead",
                                state="staged")
             if action == "stop":
                 self._stop_proc(lab_id, app)
                 app.update(state="stopped", stopped_by_owner=True)
                 res = {"ok": False}
             else:
-                app.update(crash_times=[], stopped_by_owner=False)
+                app.update(crash_times=[], stopped_by_owner=False, answered_at=time.time())
                 self._start_app(lab_id, app, count=False)
                 res = self.wait_up(lab_id, app, 60)
             self._save(lab_id, app)
@@ -1185,7 +1214,7 @@ class Kept:
         unknown = sorted(set(body) - set(APP_UPDATABLE))
         if unknown:
             raise LabError("bad_request", f"cannot change {', '.join(unknown)} on a kept app",
-                           field="app", hint=f"changeable: {', '.join(APP_UPDATABLE)}; the rest needs a new keep")
+                           field="app", hint=f"changeable: {', '.join(APP_UPDATABLE)}; {REST_NEEDS_REKEEP}")
         name = self._app(lab_id)["name"]
         with self._app_locked(name), self.mgr.locked(lab_id, timeout=60):
             app = self._app(lab_id)
@@ -1336,9 +1365,19 @@ class Kept:
             held = bool(app.get("held") or app.get("restore_incomplete"))
             # round 7: a held app runs nothing, so /data cannot change before the start — no pre-deploy copy (a copy
             # of empty or half-restored data is no restore point)
-            if app.get("mounted") and app.get("last_backup_at") and not held:
-                pb = self._backup_locked(lab_id, "pre_deploy")
-                pre_deploy, hook_error = pb["backup_id"], pb.get("hook_error")
+            # §4XM-d: … or deployed before (`deployed_at`). The app's FIRST deploy finds nothing to copy; every
+            # later one takes its restore point itself — it used to rely on the daily backup having run seconds
+            # after the first start, which no longer happens inside BACKUP_SETTLE_S
+            if app.get("mounted") and (app.get("last_backup_at") or app.get("deployed_at")) and not held:
+                try:
+                    pb = self._backup_locked(lab_id, "pre_deploy")
+                    pre_deploy, hook_error = pb["backup_id"], pb.get("hook_error")
+                except Exception as e:  # noqa: BLE001
+                    if app.get("last_backup_at"):
+                        raise                     # as ever: an app with a good copy is not deployed without one
+                    # never backed up: such a deploy went ahead without a copy before §4XM-d, and still does —
+                    # a deploy may be the fix for whatever keeps the copy from being taken
+                    hook_error = f"no pre-deploy backup could be taken ({_msg(e)[:240]}); deployed without one"
                 app = self._app(lab_id)
             res = self._deploy_into(lab_id, app, data, req, seed, start=not held)
             out: Dict[str, Any] = {"lab_id": lab_id}
@@ -1370,9 +1409,9 @@ class Kept:
             new_ts = self._keep_archive(row["lineage"], app["name"], data, req, app.get("data_seed") or seed,
                                         built_from=(lab_id, app), saved=built_saved)
             if built_saved and not built_saved[0]:
-                # re-review MINOR 3: said, not only logged — a switch/rollback/rehearse of it builds again (network)
+                # re-review MINOR 3: said, not only logged — putting this version back builds it again (network)
                 out["built_not_saved"] = ("the built folder could not be saved (over the size cap or a docker error): "
-                                          "a switch, rollback or rehearse of this version builds it again")
+                                          "putting this version back after a failed deploy builds it again")
             if prev:
                 # §4UL: in place is the default deploy, so a version that does not come up is replaced by the
                 # one that was running (it stays archived for a later look); /data is left as the new version left it.
@@ -1465,8 +1504,8 @@ class Kept:
         """Validate → unpack to <wd>.new and install deps while the running version keeps
         serving → stop → swap → link data → start. A failure before the swap leaves the
         running app untouched (the staging dir is removed). The swap keeps the replaced folder as <wd>.prev
-        (the automatic revert puts it back). ``built``: the version's saved BUILT folder (a recreated container:
-        switch, rollback, rehearse) — unpacked as it is, the build step skipped (§4UL: no rebuild over Tor)."""
+        (the automatic revert puts it back). ``built``: the version's saved BUILT folder (the previous version put
+        back after a failed deploy) — unpacked as it is, the build step skipped (§4UL: no rebuild over Tor)."""
         m = app["member"]
         q = shlex.quote
         c = self.mgr.container(lab_id, m)
@@ -1559,8 +1598,8 @@ class Kept:
         if not start or not app.get("mounted") or app.get("state") == "staged":
             if app.get("state") != "staged":
                 app["state"] = "stopped"
-            return {"ok": None, "note": "staged: installed, not started (switch to start it)"}
-        app.update(crash_times=[], stopped_by_owner=False)
+            return {"ok": None, "note": "installed, not started"}
+        app.update(crash_times=[], stopped_by_owner=False, deployed_at=time.time(), answered_at=time.time())
         self._start_app(lab_id, app, count=False)
         res = self.wait_up(lab_id, app, 90)
         if build_tail:
@@ -1605,7 +1644,7 @@ class Kept:
 
     def _save_built(self, lab_id: str, app: Dict[str, Any], dst: Path) -> bool:
         """The deployed folder AS BUILT (with .deps / node_modules / the build output), saved next to its archive:
-        what switch, rollback and rehearse unpack into a recreated container instead of building again. Best effort:
+        what the revert of a failed deploy unpacks instead of building again. Best effort:
         a folder over BUILT_MAX or a docker error saves nothing (that version is then built again there)."""
         tmp = dst.with_name(dst.name + ".part")
         try:
@@ -1622,7 +1661,7 @@ class Kept:
             return True
         except Exception as e:  # noqa: BLE001
             tmp.unlink(missing_ok=True)
-            log.warning("built folder of %s not saved (%s): it is built again on a switch/rollback/rehearse",
+            log.warning("built folder of %s not saved (%s): it is built again when it is put back",
                         lab_id, _msg(e))
             return False
 
@@ -1896,7 +1935,7 @@ class Kept:
     def _restore_locked(self, lab_id: str, backup_id: str, snapshot: bool = True, start: bool = True,
                         pg_restored: bool = False, protect: Optional[set] = None, fh=None) -> Dict[str, Any]:
         """Put one member's /data back. Round-4 M1: when the lab has ANY postgres member the hook's restore_cmd never
-        runs (single, set, undo, rollback): postgres's stopped file copy is the database backup and the hook only
+        runs (single, set, undo): postgres's stopped file copy is the database backup and the hook only
         leaves a dump file in /data. ``pg_restored`` is kept for the callers. Round-4 M2: the archive is opened
         before the pre-restore snapshot (whose rotation never deletes this target, nor ``protect``) and before /data
         is cleared. Errors carry ``touched`` (whether /data was changed) and ``was_running``."""
@@ -1997,12 +2036,15 @@ class Kept:
             app["restore_incomplete"] = sorted(set(app.get("restore_incomplete") or []) | {m})
             self._save(lab_id, app)
             self._must(lab_id, m, f"touch {RESTORE_MARKER}", "write the restore marker")
-            step = "check postgres is stopped" if pg else "replace /data"
+            # §4XL K1: from here /data may change — a timeout or Docker error in the middle of the clear is a
+            # TOUCHED failure (held, marker kept), never "nothing changed"
+            step = "replace /data"
             clear = f"find /data -mindepth 1 -maxdepth 1 ! -name {Path(RESTORE_MARKER).name} -exec rm -rf {{}} +"
             # round 7: in the same shell as the clear — a postgres that came back meanwhile stops it before a file goes
             r = self._must(lab_id, m, (f"pgrep -x postgres >/dev/null && exit {PG_BACK}; " if pg else "") + clear,
                            "clear /data", 300, allow=(PG_BACK,) if pg else ())
             if pg and r.get("exit_code") == PG_BACK:
+                step = "check postgres is stopped"      # the one exit that says no file went: untouched
                 raise LabError("internal", f"postgres is running again in {m}: nothing in /data was cleared",
                                hint="retry the restore (the keeper or a container restart started it)")
             step = "replace /data"
@@ -2071,7 +2113,7 @@ class Kept:
             app["state"] = "stopped"
         elif not start:
             # the process is stopped: a later backup must not restart it (r3 #5); the hold stays until the
-            # caller starts the app (rollback: the last restore)
+            # caller starts the app (a set restore: the last one)
             app["last_error"] = None
             app["state"] = "stopped"
         else:
@@ -2166,164 +2208,7 @@ class Kept:
             log.exception("manager sqlite backup failed")
             return None
 
-    # ------------------------------------------------------------ rehearse
-    def rehearse(self, lab_id: str) -> Dict[str, Any]:
-        app = self._app(lab_id)
-        row = self.store.lab(lab_id)
-        last = self._archive_for(lab_id)
-        if not last:
-            raise LabError("not_ready", "nothing deployed to this lab yet", hint="deploy first", state=app.get("state"))
-        spec = loads(row["spec_json"], {})
-        with self.mgr.locked(lab_id, timeout=60):
-            app = self._app(lab_id)
-            self._refuse_if_held(lab_id, app, "rehearse")
-            last = self._archive_for(lab_id) or last
-            data, req = last[0], last[1]
-            built = _built_of(last)
-            self.store.update_lab(lab_id, state="rehearsing")
-            try:
-                snap = self._backup_locked(lab_id, "pre_rehearse", all_members=True) if app.get("mounted") else None
-                app = self._app(lab_id)
-                self._stop_proc(lab_id, app)
-                try:
-                    for m in self.store.members(lab_id):
-                        self._recreate(lab_id, m["name"], mount=bool(app.get("mounted")))
-                    self._lease(lab_id, app, move=bool(app.get("mounted")))
-                    main = self._deploy_into(lab_id, app, data, req, [], start=True, built=built)
-                except Exception as e:
-                    app.update(state="stopped" if app.get("mounted") else "staged",
-                               last_error=f"rehearse failed: {_msg(e)}"
-                               + (f" (snapshot {snap['backup_id']})" if snap else ""))
-                    self._save(lab_id, app)
-                    raise
-                self._save(lab_id, app)
-            finally:
-                self.store.update_lab(lab_id, state="ready")
-        twin = self._twin(row, spec, app, data, req, built)
-        return {"lab_id": lab_id, "snapshot": snap, "recreated": main, "twin": twin, "app": self._view(app)}
-
-    def _twin(self, row: Dict[str, Any], spec: Dict[str, Any], app: Dict[str, Any], data: bytes,
-              req: Dict[str, Any], built: Optional[str] = None) -> Dict[str, Any]:
-        # the members as the lab has them — env (python-pg's DATABASE_URL), readiness and ports too (§4UL review:
-        # a twin without env tested an app that could not find its database)
-        body = {"members": [{k: m[k] for k in ("name", "image", "mem_mb", "cpus", "cap_add", "env", "ready", "ports")
-                             if k in m} for m in spec["members"]],
-                "egress": spec["egress"], "readiness": spec["readiness"], "owner": row["owner"],
-                "purpose": f"rehearsal twin of {row['lab_id']}", "label": "twin", "wait": True}
-        twin = self.mgr.create(body, "owner", pool="kept")
-        tid = twin["lab_id"]
-        # the twin never sees the real secrets and runs no cron (it is a throwaway copy)
-        tlin = f"twin-{tid}"
-        try:
-            for n in app.get("secrets") or []:
-                self.store.set_secret(tlin, app["name"], n, base64.b64encode(_secrets.token_bytes(32)).decode())
-            tapp = {**app, "lineage": tlin, "mounted": False, "state": "stopped", "data_seed": [], "cron": [],
-                    "backup": None}
-            self._must(tid, tapp["member"], "mkdir -p /data", "twin /data")
-            res = self._deploy_into(tid, tapp, data, req, [], start=False, built=built)
-            seed_notes = self._twin_seeds(tid, tapp, data, app.get("data_seed") or [])
-            tapp["mounted"] = True
-            tapp["state"] = "stopped"
-            self.store.update_lab(tid, app_json=dumps(tapp))
-            self._start_app(tid, tapp, count=False)
-            res = self.wait_up(tid, tapp, 90)
-            out = {"lab_id": tid, "probe": res, "last_error": tapp.get("last_error")}
-            if seed_notes:
-                out["seed_notes"] = seed_notes
-            return out
-        except LabError as e:
-            return {"lab_id": tid, "probe": {"ok": False}, "error": e.code, "message": e.message}
-        finally:
-            self.store.x("DELETE FROM secrets WHERE lineage=?", (tlin,))
-            self.mgr.destroy(tid, reason="deleted", by="system", origin="owner", _force=True)
-
-    def _twin_seeds(self, tid: str, tapp: Dict[str, Any], data: bytes, seeds: List[str]) -> List[str]:
-        """Re-review MINOR 7: the app's seeded paths, linked into the TWIN's own /data. A saved built folder carries
-        the live app's links (into a /data the twin does not have): each link is dropped, the path is taken from
-        the archive and seeded into the twin's /data. A path the archive does not have (the live app made it in
-        /data) is left out and listed — the twin never sees the real data."""
-        if not seeds:
-            return []
-        q = shlex.quote
-        m = tapp["member"]
-        wd = tapp["workdir"]
-        notes: List[str] = []
-        c = self.mgr.container(tid, m)
-        self.mgr._put_bytes(c, "/tmp/twin-seed.tgz", data, 0o600)
-        self._must(tid, m, "rm -rf /tmp/twin-seed && mkdir -p /tmp/twin-seed && tar -xzf /tmp/twin-seed.tgz "
-                           "--no-same-owner -C /tmp/twin-seed", "unpack the archive for the seeds")
-        for p in check_seeds(seeds):
-            ap, src = q(f"{wd}/{p}"), q(f"/tmp/twin-seed/{p}")
-            r = self._sh(tid, m, f"if [ -L {ap} ]; then rm -f {ap}; fi; "
-                                 f"if [ ! -e {ap} ] && [ -e {src} ] && [ ! -L {src} ]; then "
-                                 f"mkdir -p $(dirname {ap}) && cp -a {src} {ap}; fi; " + seed_link_cmd(wd, p), 120)
-            if r["exit_code"] != 0:
-                notes.append(f"{p}: not seeded in the twin ({(r['stderr'] or r['stdout']).strip()[-160:]})")
-        self._sh(tid, m, "rm -rf /tmp/twin-seed /tmp/twin-seed.tgz", 60)
-        return notes
-
-    # ------------------------------------------------------------ switch / rollback
-    def _refuse_if_held(self, lab_id: str, app: Dict[str, Any], what: str) -> None:
-        """Round-5 M1: a held app (a failed restore) is not recreated or moved — that would start postgres on /data
-        the owner has not checked."""
-        if app.get("held") or app.get("restore_incomplete"):
-            how = ("restore a good backup, or `app start` with reinit: true" if app.get("restore_incomplete")
-                   else "check /data, then `app start` (it releases the hold)")
-            raise LabError("not_ready", f"{lab_id} is held after a failed restore: no {what} until it is released",
-                           hint=how, state="held", hold_reason=app.get("hold_reason"))
-
-    def switch(self, lab_id: str, from_lab: str) -> Dict[str, Any]:
-        if not from_lab or from_lab == lab_id:
-            raise LabError("bad_request", "from_lab must be the live version's lab id", field="from_lab")
-        new, old = self._app(lab_id), self._app(from_lab)
-        self._refuse_if_held(from_lab, old, "switch")
-        self._refuse_if_held(lab_id, new, "switch")
-        rn, ro = self.store.lab(lab_id), self.store.lab(from_lab)
-        if (rn["lineage"], new["name"]) != (ro["lineage"], old["name"]):
-            raise LabError("bad_request", "from_lab runs a different app", field="from_lab")
-        if new.get("data") != "shared":
-            raise LabError("bad_request", "switch needs data: shared on the new version", field="data")
-        if new.get("member") != old.get("member"):
-            raise LabError("bad_request", "the new version must run in the same app.member", field="app.member")
-        if old.get("data") != "shared":
-            raise LabError("bad_request", "the live version uses data: fresh; its data can't move to another version",
-                           field="from_lab")
-        if not old.get("mounted") and self._live_holder(rn["lineage"], new["name"], lab_id):
-            raise LabError("bad_request", "from_lab is not the live version", field="from_lab")
-        if new.get("data_seed") and old.get("data_seed") and sorted(new["data_seed"]) != sorted(old["data_seed"]):
-            raise LabError("bad_request", f"data_seed {new['data_seed']} differs from the live version's "
-                           f"{old['data_seed']}; seeded paths are fixed for an app", field="data_seed")
-        last = self._archive_for(lab_id)
-        if not last:
-            raise LabError("not_ready", "deploy the new version first (it is staged until switch)", state=new.get("state"))
-        if not self._archive_for(from_lab):
-            raise LabError("not_ready", "the live version has no deploy archive, so a failed switch could not be reversed",
-                           hint="deploy the live version once (POST /deploy), then switch")
-        first, second = sorted([lab_id, from_lab])
-        with self._app_locked(new["name"]), self.mgr.locked(first, timeout=60), self.mgr.locked(second, timeout=60):
-            if self._app(lab_id).get("mounted") or (not self._app(from_lab).get("mounted")
-                                                    and self._live_holder(rn["lineage"], new["name"], lab_id)):
-                raise LabError("busy", "the versions changed state meanwhile", hint="read both labs and retry")
-            # round 6: a restore may have failed (and held) while this waited for the locks
-            self._refuse_if_held(from_lab, self._app(from_lab), "switch")
-            self._refuse_if_held(lab_id, self._app(lab_id), "switch")
-            last = self._archive_for(lab_id) or last          # a deploy may have landed while we waited (r3 #11)
-            return self._switch_locked(lab_id, from_lab, last)
-
-    def _move_data(self, to_lab: str, from_lab: str, archive) -> Any:
-        """Unmount every member of from_lab, mount every member of to_lab, deploy `archive`
-        into to_lab's app member and start it. Returns (probe, to_app). Raises on failure.
-        from_lab carries `moving_to` until the move is done: a restart in between is undone by
-        recover_moves() (review r2 #6)."""
-        fr_app = self._app(from_lab)
-        self._stop_proc(from_lab, fr_app)
-        fr_app.update(state="staged", mounted=False, moving_to=to_lab)
-        self._save(from_lab, fr_app)
-        for m in self.store.members(from_lab):
-            self._recreate(from_lab, m["name"], mount=False)     # release the shared volumes
-        res, to_app = self._mount(to_lab, archive, fr_app.get("data_seed") or [])
-        return res, to_app      # from_lab keeps moving_to until the caller has moved the lease (_clear_marks)
-
+    # ------------------------------------------------------------ the port/name lease
     def ensure_leases(self) -> List[str]:
         """The keyed port/name must point at the live (mounted) version. Run at start and every supervisor
         tick: it retries a lease move that failed or was cut by a crash (r5 #3). Cheap: one query when all is well."""
@@ -2418,148 +2303,6 @@ class Kept:
         finally:
             lk.release()
 
-    def _lease_or_note(self, lab_id: str, app: Dict[str, Any], what: str) -> Optional[str]:
-        """Move the port/name to the live version. A failure here (tailscale or systemctl hanging) does not
-        undo a finished switch: it is recorded and the reaper/next deploy retries."""
-        try:
-            self._lease(lab_id, app, move=True)
-            app.pop("lease_pending", None)
-            self._save(lab_id, app)
-            return None
-        except Exception as e:  # noqa: BLE001
-            log.exception("lease move to %s", lab_id)
-            app["lease_pending"] = True          # ensure_leases retries it even when the ports row already moved
-            app["last_error"] = f"{what}, but the port/name did not move: {_msg(e)[:300]}; the supervisor retries it"
-            self._save(lab_id, app)
-            return _msg(e)
-
-    def _clear_marks(self, *labs: str) -> None:
-        for lab in labs:
-            row = self.store.lab(lab)
-            if row and row["app_json"]:
-                a = loads(row["app_json"])
-                if a.pop("moving_to", None) is not None:
-                    self._save(lab, a)
-
-    def _mount(self, to_lab: str, archive, seeds: List[str]) -> Any:
-        to_app = self._app(to_lab)
-        to_app.pop("moving_to", None)
-        to_app.update(mounted=True, state="stopped", data_seed=to_app.get("data_seed") or list(seeds or []))
-        self._save(to_lab, to_app)
-        for m in self.store.members(to_lab):
-            self._recreate(to_lab, m["name"], mount=True)
-        res = self._deploy_into(to_lab, to_app, archive[0], archive[1], [], start=True, built=_built_of(archive))
-        self._save(to_lab, to_app)
-        return res, to_app
-
-    def recover_moves(self) -> List[str]:
-        """At start: report a move the process died in. Nothing is moved automatically — every
-        automatic choice could land on the version that failed (review r4 #2). The owner picks:
-        `switch` brings a version back even when no version is live."""
-        out = []
-        for row in self.store.labs():
-            if row["lifetime"] != "kept" or not row["app_json"]:
-                continue
-            app = loads(row["app_json"])
-            to = app.get("moving_to")
-            if not to:
-                continue
-            lab_id = row["lab_id"]
-            msg = (f"a switch/rollback between {lab_id} and {to} was interrupted by a restart; if no version is "
-                   f"live, POST /v1/labs/<the version to run>/switch with from_lab=<the other one>")
-            for lid in (lab_id, to):
-                r = self.store.lab(lid)
-                if r and r["app_json"]:
-                    a = loads(r["app_json"])
-                    # neither version is trusted with the data: both stopped and unmounted (the volumes stay),
-                    # neither retired, so `switch` can bring either back (r5 #4/#5)
-                    try:
-                        self._stop_proc(lid, a)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    a.pop("moving_to", None)
-                    prev = a.get("last_error") or ""
-                    # a restore cut by the crash: its snapshot id must stay in front of the owner (r6 #2)
-                    keep = f" | before the restart: {prev[:300]}" if "restore" in prev else ""
-                    a.update(mounted=False, state="staged", last_error=msg + keep)
-                    self._save(lid, a)
-                    self.store.update_lab(lid, retire_at=self._live_retire(lid))
-            out.append(msg)
-            self.mgr.actions.write(lab_id, "interrupted_move", self._log_text(msg))
-        return out
-
-    def _reverse(self, live_lab: str, other: str, archive, why: str) -> Dict[str, Any]:
-        """Put live_lab back on the data after a failed switch/rollback (contract v2 §11.8)."""
-        try:
-            if not archive:
-                raise LabError("internal", "the archive to reverse to is gone")
-            res, app = self._move_data(live_lab, other, archive)
-            self._lease(live_lab, app, move=True)
-            self._save(live_lab, app)
-            self._clear_marks(live_lab, other)
-            return res
-        except Exception as e:  # noqa: BLE001
-            # whatever happened, nobody is moving any more: a stale marker would make the next start
-            # "recover" onto the version that failed (r3 #1)
-            self._clear_marks(live_lab, other)
-            log.exception("reverse to %s failed", live_lab)
-            row = self.store.lab(live_lab)
-            if row and row["app_json"]:
-                a = loads(row["app_json"])
-                a["last_error"] = f"{why}; reverse failed: {_msg(e)}"
-                self._save(live_lab, a)
-            self.mgr.actions.write(live_lab, "reverse_failed", self._log_text(_msg(e)))
-            return {"ok": False, "error": _msg(e)}
-
-    def _switch_locked(self, lab_id: str, from_lab: str, last) -> Dict[str, Any]:
-        self.store.update_lab(lab_id, state="switching")
-        try:
-            # no version live (an interrupted move): there is nothing mounted to snapshot (r5 #1)
-            snap = self._backup_locked(from_lab, "pre_switch", all_members=True) \
-                if self._app(from_lab).get("mounted") else {"backup_id": None, "members": []}
-            old_last = self._archive_for(from_lab)
-            err = None
-            try:
-                res, new = self._move_data(lab_id, from_lab, last)
-            except Exception as e:  # noqa: BLE001
-                res, err = {"ok": False, "error": _msg(e)}, _msg(e)
-            if res.get("ok"):
-                # the switch is done: record it (rollback needs it) before anything else can fail (r4 #4)
-                new.pop("moving_to", None)
-                new.update(switched_from=from_lab, switch_snapshot=snap["backup_id"],
-                           switch_snapshots=[x["backup_id"] for x in snap["members"]])
-                self._save(lab_id, new)
-                self.store.update_lab(from_lab, retire_at=time.time() + 86400, state="stopped")
-                self.store.update_lab(lab_id, retire_at=self._live_retire(lab_id))
-                self._clear_marks(from_lab)
-                lease_err = self._lease_or_note(lab_id, new, "switched")
-                out = {"lab_id": lab_id, "switched": True, "from_lab": from_lab, "probe": res,
-                       "snapshot": snap["backup_id"], "app": self._view(new), "rollback_until": time.time() + 86400}
-                if snap.get("hook_error"):
-                    out["hook_error"] = snap["hook_error"]
-                if lease_err:
-                    out["lease_error"] = lease_err
-                return out
-            if snap["backup_id"] is None:
-                # a recovery switch (no version was live): don't pick the other version automatically (r6 #3)
-                n = self._app(lab_id)
-                n["last_error"] = f"recovery switch failed: {res.get('error') or 'probe failed'}; no version is live"
-                self._save(lab_id, n)
-                out = {"lab_id": lab_id, "switched": False, "reversed": False, "probe": res, "snapshot": None,
-                       "hint": "fix and retry the switch, or switch to the other version"}
-                if err:
-                    out["error"] = err
-                return out
-            back = self._reverse(from_lab, lab_id, old_last, f"switch to {lab_id} failed")
-            out = {"lab_id": lab_id, "switched": False, "reversed": bool(back.get("ok")), "probe": res,
-                   "old_probe": back, "snapshot": snap["backup_id"]}
-            if err:
-                out["error"] = err
-            return out
-        finally:
-            self._clear_marks(lab_id, from_lab)
-            self.store.update_lab(lab_id, state="ready")
-
     def _archive_for(self, lab_id: str):
         row = self.store.lab(lab_id)
         app = loads(row["app_json"])
@@ -2573,118 +2316,14 @@ class Kept:
                     loads(r[0]["data_seed_json"], []) or [], (str(bt) if bt.exists() else None)
         return None
 
-    def _snapshot_ids(self, app: Dict[str, Any]) -> List[str]:
-        """The pre-switch snapshot, app member LAST (it is the one the app is started on)."""
-        ids = list(app.get("switch_snapshots") or ([app["switch_snapshot"]] if app.get("switch_snapshot") else []))
-        main = app.get("switch_snapshot")
-        return [i for i in ids if i != main] + ([main] if main in ids else [])
-
-    def rollback(self, lab_id: str, restore_snapshot: bool) -> Dict[str, Any]:
-        new = self._app(lab_id)
-        from_lab = new.get("switched_from")
-        if not from_lab or not self.store.lab(from_lab):
-            raise LabError("no_rollback", "no previous version to roll back to", hint="the rollback window is 24 h")
-        if not new.get("mounted"):
-            raise LabError("no_rollback", "this version is not live", hint="roll back from the live version")
-        if not self._archive_for(from_lab):
-            raise LabError("no_rollback", "the previous version's archive is gone", hint="deploy it again instead")
-        if not restore_snapshot:
-            # round 6: a held version's /data is unchecked — moving it to the old version would start that on it
-            self._refuse_if_held(lab_id, new, "rollback without restore_snapshot: true")
-        snaps = self._snapshot_ids(new) if restore_snapshot else []
-        if restore_snapshot:
-            for sid in snaps or [""]:
-                r = self.store.q("SELECT path FROM backups WHERE backup_id=?", (sid,))
-                if not r or not Path(r[0]["path"]).exists():
-                    raise LabError("unknown_backup", f"the switch snapshot {sid or '(none)'} is gone",
-                                   hint="roll back with restore_snapshot: false")
-        first, second = sorted([lab_id, from_lab])
-        with self._app_locked(new["name"]), self.mgr.locked(first, timeout=60), self.mgr.locked(second, timeout=60):
-            if not self._app(lab_id).get("mounted"):
-                raise LabError("busy", "this version changed state meanwhile", hint="read the lab and retry")
-            if not restore_snapshot:
-                self._refuse_if_held(lab_id, self._app(lab_id), "rollback without restore_snapshot: true")
-            self.store.update_lab(lab_id, state="switching")
-            try:
-                old_last, new_last = self._archive_for(from_lab), self._archive_for(lab_id)
-                err, pres, note = None, [], None
-                try:
-                    res, old = self._move_data(from_lab, lab_id, old_last)
-                    for i, sid in enumerate(snaps):
-                        r = self._restore_locked(from_lab, sid, start=(i == len(snaps) - 1), protect=set(snaps))
-                        pres.append(r["pre_restore"])
-                        res = r["probe"]
-                    old = self._app(from_lab)
-                except Exception as e:  # noqa: BLE001
-                    res, err = {"ok": False, "error": _msg(e)}, _msg(e)
-                    if isinstance(e, LabError) and e.extra.get("pre_restore"):
-                        pres.append(e.extra["pre_restore"])
-                if res.get("ok"):
-                    old.pop("moving_to", None)
-                    self._save(from_lab, old)
-                    new = self._app(lab_id)
-                    new.update(switched_from=None)
-                    self._save(lab_id, new)
-                    self.store.update_lab(from_lab, retire_at=self._live_retire(from_lab), state="ready")
-                    self.store.update_lab(lab_id, retire_at=time.time() + 86400)
-                    self._clear_marks(lab_id)
-                    old = self._app(from_lab)
-                    lease_err = self._lease_or_note(from_lab, old, "rolled back")
-                    out = {"lab_id": from_lab, "rolled_back_from": lab_id, "probe": res, "app": self._view(old)}
-                    if lease_err:
-                        out["lease_error"] = lease_err
-                    return out
-                # put the data back as it was before any snapshot restore, then the new version back on it
-                for pre in [p for p in pres if p]:     # round 4: the restore order — db members first, app last
-                    try:
-                        self._restore_locked(from_lab, pre, snapshot=False, start=False)
-                    except Exception as e:  # noqa: BLE001
-                        note = f"data could not be put back from {pre}: {_msg(e)[:200]}"
-                        break
-                if note:
-                    # /data is wiped or half-restored: starting either version on it could serve (and initialise)
-                    # empty data. Both stay stopped for the owner (r3 #2)
-                    o = self._app(from_lab)
-                    self._stop_proc(from_lab, o)
-                    why = f"rollback failed and {note}; pre-restore snapshots: {', '.join(p for p in pres if p)}"
-                    self._hold(o, why, pres)
-                    o["last_error"] = why + "; held"
-                    self._save(from_lab, o)
-                    return {"lab_id": lab_id, "rolled_back": False, "reversed": False, "probe": res, "error": err,
-                            "data_note": note, "pre_restore": [p for p in pres if p],
-                            "hint": f"restore the pre-restore snapshots into {from_lab} (POST restore), then retry"}
-                if pres:
-                    note = "the snapshot restore was undone (data is as it was before the rollback)"
-                back = self._reverse(lab_id, from_lab, new_last, f"rollback to {from_lab} failed")
-                if note:
-                    a = self._app(lab_id)
-                    a["last_error"] = f"rollback to {from_lab} failed; {note}"
-                    self._save(lab_id, a)
-                out = {"lab_id": lab_id, "rolled_back": False, "reversed": bool(back.get("ok")), "probe": res,
-                       "new_probe": back}
-                if err:
-                    out["error"] = err
-                if note:
-                    out["data_note"] = note
-                return out
-            finally:
-                self._clear_marks(lab_id, from_lab)
-                self.store.update_lab(lab_id, state="ready")
-
     # ------------------------------------------------------------ delete with data
-    def _live_retire(self, lab_id: str):
-        """The retire_at of a version that serves (again): none — except a probe's lab, a test fixture that always
-        retires within 24 h (agent §4SX D3 code r1 #2: a switch made it permanent)."""
-        r = self.store.lab(lab_id)
-        return time.time() + 86400 if r and str(r["origin"] or "") == "probe" else None
-
     def retire_probe_lab(self, lab_id: str) -> Dict[str, Any]:
         """The reaper's end of a probe-made kept lab (agent §4SX D3 code r1 #6): a test fixture — no final backup
         (agent D4 r2 #2: a backup that failed, or a missing container, wedged the reaper every tick). Its own
         (``fresh``) data always goes; with the last version of the app EVERY data volume of the app (by label: any
         member, any version, shared or fresh — agent D4 r3 #5 / r4 #2), the lease, Service and (the last kept lab of
         the lineage) secrets go too. Under the app lock, briefly (r4: a long deploy holding it makes this tick
-        skip, never wait 120 s), and the row is re-read inside it: a switch that made it serve again wins."""
+        skip, never wait 120 s), and the row is re-read inside it: a lab that no longer retires is left."""
         row = self.mgr.get(lab_id)
         app = loads(row["app_json"]) if row["app_json"] else {}
         if not app.get("name"):

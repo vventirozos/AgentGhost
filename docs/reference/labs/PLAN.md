@@ -1,3 +1,5 @@
+> Design record, not a description of the running system: the second-version route for kept apps (rehearse / switch / rollback / twin) was removed on 2026-12-11 (§4XL). What the system does now: docs/features/labs.html.
+
 # §4SX — ghost-labs: disposable lab containers on `disorder` (replaces `postgres_admin`)
 
 Status: **PLANNED 2026-11-03, implementation starts 2026-11-04.** Nothing built yet.

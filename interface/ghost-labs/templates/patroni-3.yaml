@@ -1,5 +1,5 @@
 name: patroni-3
-description: 3-node Patroni cluster (etcd colocated), PostgreSQL 19, no internet
+description: 3-node Patroni cluster (etcd colocated), PostgreSQL 19, no internet. Disposable use only (it cannot be kept)
 egress: none
 members:
   - {name: pg1, image: "ghost-lab/patroni:19", mem_mb: 512, cpus: 1.0, ready: "pg_isready -q"}

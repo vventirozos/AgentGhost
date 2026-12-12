@@ -40,7 +40,8 @@ HOW = (" Speak in that mood: it must be audible in HOW you phrase this reply - w
        "the way a person in that mood would say the same thing. ")
 LIMITS = ("WHAT you say stays exactly as it would be: the same facts, numbers, tool use and every point "
           "the answer needs (a manner trims only padding), no new topics or asides; the mood changes no answer and no refusal. Code, file contents, tool "
-          "arguments and commands carry no tone. Precedence: the owner's rules, then correctness, then the "
+          "arguments and commands carry no tone, nor does text written for someone else to use (a drafted "
+          "message, a translation, requested data). Precedence: the owner's rules, then correctness, then the "
           "manner, then the mood. This applies to every reply, serious ones included.")
 #: §4TX: the owner is pointed at the real cause; anyone else is told it is not about them
 WHY = 'Asked why, call introspect(action="mood") first - never guess a cause.'
@@ -81,8 +82,13 @@ def test_level_one_is_a_tint_and_only_level_three_may_name_the_mood():
 
 def test_the_line_with_a_manner_names_it_between_the_mood_and_the_instruction():
     line = M.tone_line("cheerful", 2, "sarcastic", 3)
+    # §4XN: each has its own level sentence (was the mood's only: a strong manner over a mood was told nothing)
     assert line == ("YOUR MOOD RIGHT NOW: cheerful, 2 of 3. MANNER (set by the owner): sarcastic, 3 of 3."
-                    + HOW + LEVEL[2] + " " + WHY + " " + M.MANNER_WHY_OWNER + " " + LIMITS)  # the level sentence is the MOOD's
+                    + HOW.replace("Speak in that mood: it must", "Speak in that mood and that manner: both must")
+                    + "The mood, at 2 it is clearly noticeable, with a remark or two in character."
+                    + " The manner, at 3 it is strong throughout. " + WHY + " " + M.MANNER_WHY_OWNER + " " + LIMITS)
+    faint = M.tone_line("content", 1, "formal", 3)
+    assert "The mood, at 1 it is a faint tint" in faint and "The manner, at 3 it is strong throughout." in faint
 
 
 @pytest.mark.parametrize("m,level", [
@@ -120,9 +126,11 @@ def test_every_line_is_one_line_with_the_limits_and_no_number_of_the_pair():
                 assert not re.search(r"\d\.\d|\d:\d\d|ago|because|since", line), line
     # §4TX: + the "why" sentence, no tone in code / tool arguments, the precedence (was < 600)
     # §4UB review r1: + the manner's "why" for the owner too (was < 800)
-    assert len(M.tone_line("irritable", 3, "sarcastic", 3)) < 850
+    # §4XN: + the manner's own level sentence and "text written for someone else" in the limits (was < 850)
+    assert len(M.tone_line("irritable", 3, "sarcastic", 3)) < 1010
+    assert len(M.tone_line("irritable", 3)) < 850                      # a mood alone (the usual line)
     # §4UB: a member's line also carries the manner's "why" rule
-    assert len(M.tone_line("irritable", 3, "sarcastic", 3, audience="others")) < 900
+    assert len(M.tone_line("irritable", 3, "sarcastic", 3, audience="others")) < 1060                 # §4XN, as above (was < 900)
 
 
 def test_the_line_depends_on_the_label_the_intensity_and_the_manner_only(tmp_path):

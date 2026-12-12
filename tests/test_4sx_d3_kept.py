@@ -104,7 +104,10 @@ async def test_keep_sends_the_projects_lineage_and_records_one_app_run(ctx, fake
     fake.on("GET", f"/v1/labs/{LAB2}", (200, _det(lab=LAB2, lifetime="disposable")))
     fake.on("POST", f"/v1/labs/{LAB2}/keep", (200, _det(lab=LAB2, app=_app(state="staged", mounted=False))))
     out = await _lab(ctx, action="keep", lab_id=LAB2, params={"app": {"name": "shop", "member": "web", "port": 8080, "cmd": "./run.sh"}})
-    assert "STAGED next version" in str(out) and len(_reg(ctx).rows(OWN, live_only=True)) == 1
+    assert out.status is OutcomeStatus.OK and len(_reg(ctx).rows(OWN, live_only=True)) == 1
+    # §4XL: the keep result of a host that still answers "staged" shows that state and never sends the model to
+    # the removed `lab switch` (fails where the "STAGED next version … `lab switch` it in" sentence comes back)
+    assert "app shop staged" in str(out) and "`lab switch`" not in str(out) and "`lab destroy` this one" in str(out)
 
 
 @pytest.mark.parametrize("params,why", [
@@ -231,32 +234,14 @@ def test_the_tar_never_follows_a_symlinked_root_child(tmp_path):
     assert err == "" and skipped == ["pw"] and "pw" not in _names(base64.b64encode(data))
 
 
-# ------------------------------------------------------------------ switch / rollback / backup / restore / rehearse / app
+# ------------------------------------------------------------------ backup / restore / app
+# (§4XL: `switch`, `rollback` and `rehearse` are gone — their tests went with them; what a caller of one is told
+# is pinned in test_4xl_labs_fixes.py)
 
-async def test_switch(ctx, fake, scope):
+async def test_restore_backup_backups(ctx, fake, scope):
     scope(ctx)
-    out = await _lab(ctx, action="switch", lab_id=LAB2, params={})
-    assert "from_lab" in str(out) and fake.calls == []
-    fake.on("POST", f"/v1/labs/{LAB2}/switch", (200, {"switched": False, "reversed": True, "error": "probe failed"}))
-    out = await _lab(ctx, action="switch", lab_id=LAB2, params={"from_lab": LAB})
-    assert str(out).startswith("LAB ERROR (switch_failed)") and "old version serves again" in str(out)
-    assert [c.json for c in fake.calls if c.path.endswith("/switch")][-1] == {"from_lab": LAB}
-    fake.on("POST", f"/v1/labs/{LAB2}/switch", (200, {"switched": True, "from_lab": LAB, "app": _app(),
-                                                      "probe": {"ok": True}, "rollback_until": 1_900_000_000}))
-    out = await _lab(ctx, action="switch", lab_id=LAB2, params={"from_lab": LAB})
-    assert out.status is OutcomeStatus.OK and "serves now" in str(out) and "lab rollback" in str(out)
-
-
-async def test_rollback_restore_backup_backups(ctx, fake, scope):
-    scope(ctx)
-    fake.on("POST", f"/v1/labs/{LAB2}/rollback", (200, {"lab_id": LAB, "rolled_back_from": LAB2, "app": _app(),
-                                                        "probe": {"ok": True}}))
-    out = await _lab(ctx, action="rollback", lab_id=LAB2, params={"restore_snapshot": "true"})
-    assert f"{LAB} serves again" in str(out)
-    assert [c.json for c in fake.calls if c.path.endswith("/rollback")][-1] == {"restore_snapshot": True}
-    fake.on("POST", f"/v1/labs/{LAB2}/rollback", (200, {"rolled_back": False, "error": "no data"}))
-    assert str(await _lab(ctx, action="rollback", lab_id=LAB2)).startswith("LAB ERROR (rollback_failed)")
-    assert "backup_id" in str(await _lab(ctx, action="restore", lab_id=LAB, params={}))
+    out = await _lab(ctx, action="restore", lab_id=LAB, params={})
+    assert "backup_id" in str(out) and fake.calls == []
     fake.on("POST", f"/v1/labs/{LAB}/restore", (200, {"restored": "b1", "pre_restore": {"backup_id": "b0"},
                                                       "app": _app(), "probe": {"ok": True}}))
     assert "pre-restore backup b0" in str(await _lab(ctx, action="restore", lab_id=LAB, params={"backup_id": "b1"}))
@@ -268,12 +253,8 @@ async def test_rollback_restore_backup_backups(ctx, fake, scope):
     assert "1 backup(s)" in str(out) and out.world_changed is False
 
 
-async def test_rehearse_and_app_ops(ctx, fake, scope):
+async def test_app_ops(ctx, fake, scope):
     scope(ctx)
-    fake.on("POST", f"/v1/labs/{LAB}/rehearse", (200, {"twin": {"probe": {"ok": False, "error": "500"}}, "app": _app()}))
-    assert str(await _lab(ctx, action="rehearse", lab_id=LAB)).startswith("LAB ERROR (rehearsal_failed)")
-    fake.on("POST", f"/v1/labs/{LAB}/rehearse", (200, {"twin": {"probe": {"ok": True}}, "app": _app()}))
-    assert "rehearsal PASSED" in str(await _lab(ctx, action="rehearse", lab_id=LAB))
     assert "op one of" in str(await _lab(ctx, action="app", lab_id=LAB, op="kill"))
     fake.on("POST", f"/v1/labs/{LAB}/app/start", (200, {"app": _app(state="crashloop"), "probe": {"ok": False}}))
     assert str(await _lab(ctx, action="app", lab_id=LAB, op="start")).startswith("LAB ERROR (app_not_up)")
@@ -310,7 +291,7 @@ async def test_an_app_run_is_probed_on_its_serving_lab(ctx, fake, host, state):
     rid = _app_row(ctx)
     _serving(fake, host, staged=True)
     st, note, det = await R._probe(ctx, _reg(ctx).get(rid), "owner")
-    assert st == state and det["lab_id"] == LAB and f"next version {LAB2} staged" in note
+    assert st == state and det["lab_id"] == LAB and f"a second version is left staged in {LAB2}" in note and "`lab switch`" not in note
     assert "lab_0000dd01" not in [c.path.rsplit("/", 1)[-1] for c in fake.calls if c.path != "/v1/labs"]
 
 
@@ -413,10 +394,11 @@ async def test_the_down_notice_needs_two_polls_and_fires_once_per_period(ctx, fa
     assert len(sent) == 2                                                 # a new period
 
 
-async def test_the_down_notice_is_marked_only_when_written_and_ignores_silence_and_owner_stops(ctx, fake, monkeypatch):
+async def test_the_down_notice_is_marked_only_when_written_and_silence_is_not_down_and_owner_stops(ctx, fake,
+                                                                                                  monkeypatch):
     sent = []
     ok = {"v": False}
-    monkeypatch.setattr(R, "_notify_owner", lambda c, msg, ids: sent.append(msg) or ok["v"])
+    monkeypatch.setattr(R, "_notify_owner", lambda c, msg, ids, **kw: sent.append((msg, kw)) or ok["v"])
     rid = _app_row(ctx)
     _serving(fake, "crashloop")
     await R.app_down_sweep(ctx)
@@ -426,9 +408,31 @@ async def test_the_down_notice_is_marked_only_when_written_and_ignores_silence_a
     await R.app_down_sweep(ctx)
     assert len(sent) == 2 and _reg(ctx).meta_of(_reg(ctx).get(rid)).get("down_notified")
     fake.on("GET", "/v1/labs", L.LabsNoAnswer("t"))
-    before = _reg(ctx).get(rid)["meta"]
+    meta = lambda: dict(_reg(ctx).meta_of(_reg(ctx).get(rid)))      # noqa: E731
+    before, state = meta(), _reg(ctx).get(rid)["state"]
     out = await R.app_down_sweep(ctx)
-    assert out["unknown"] == 1 and _reg(ctx).get(rid)["meta"] == before
+    # §4XL L4 (was: "ignores silence" — the row's meta stayed as it was, and a host that was off was never told).
+    # Silence is still NOT down: the state and the open down period are untouched and nothing is sent at the first
+    # silent sweep — it is only counted, under its own keys. Fails where a silent host is booked as a down poll
+    # (a second "Kept app DOWN" for a host that merely did not answer), or where it is not counted at all.
+    after = meta()
+    assert out["unknown"] == 1 and out["notified"] is False and len(sent) == 2
+    assert after.pop("unknown_polls") == 1 and after.pop("unknown_since") > 0 and after == before
+    assert _reg(ctx).get(rid)["state"] == state
+    # the second silent sweep in a row is the ONE notice, of its own kind, marked only because it was written
+    out = await R.app_down_sweep(ctx)
+    assert len(sent) == 3 and sent[2][0].startswith("Labs host NOT ANSWERING") and "shop" in sent[2][0]
+    assert sent[2][1] == {"auto": "labs host not answering"} and out["notified"] is True
+    after = meta()
+    assert after["unknown_polls"] == 2 and after["unknown_notified"] and after["down_notified"] == before["down_notified"]
+    await R.app_down_sweep(ctx)
+    assert len(sent) == 3                                               # told once per outage
+    # the host answers again: the outage is closed, and the down period it interrupted is as it was
+    _serving(fake, "crashloop")
+    await R.app_down_sweep(ctx)
+    after = meta()
+    assert not {k for k in after if k.startswith("unknown_")} and len(sent) == 3
+    assert after["down_notified"] == before["down_notified"] and after["down_since"] == before["down_since"]
     rid2 = _reg(ctx).add(name="b", place=LAB, lifetime="app", command="x", port=1, owner="project:other",
                          origin="owner", backend="labs_app", backend_ref="other/b")
     assert R._app_is_down("app_stopped", {"last_error": "x", "stopped_by_owner": True}) is False
@@ -576,8 +580,13 @@ async def test_long_kept_calls_need_turn_time_and_are_bounded_in_total(ctx, fake
     """r1 #11."""
     scope(ctx)
     monkeypatch.setattr(L, "_time_left_s", lambda: 50.0)
-    out = await _lab(ctx, action="switch", lab_id=LAB2, params={"from_lab": LAB})
-    assert "no_time" in str(out) and fake.calls == []
+    # every kept call that installs, copies or probes for minutes (§4XL: switch / rollback / rehearse are gone;
+    # these four are the whole list in `_kept_action`) — fails where one of them is sent with 50 s left
+    for action, params in (("restore", {"backup_id": "b1"}), ("backup", None), ("deploy", {"folder": "."}),
+                           ("keep", {"app": {"name": "shop", "member": "web", "port": 8080, "cmd": "./run.sh"}})):
+        out = await _lab(ctx, action=action, lab_id=LAB, params=params)
+        assert "LAB ERROR (no_time)" in str(out) and out.reason_code == "lab_no_time", (action, str(out))
+        assert out.world_changed is False and fake.calls == [], action
     monkeypatch.setattr(L, "_time_left_s", lambda: 100.0)
     assert L._long_timeout() == 85.0
     monkeypatch.setattr(L, "_time_left_s", lambda: None)

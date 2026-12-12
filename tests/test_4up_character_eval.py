@@ -273,8 +273,10 @@ def test_a_norm_of_identical_days_has_the_dials_floor_for_a_spread():
     # one answer in six corrected (each number over the counted answers and its OWN kind: the six thumbs do not
     # make a seventh answer for the faults), against a usual of none
     assert C.day_shifts(days)[days[-1]["date"]]["faulted"] == pytest.approx((1 / 6) / fault)
-    assert set(C.SPREAD_FLOOR) == set(C.SERIES) and set(C.SERIES.values()) == set(C.DIALS) and all(
-        (min(v.values()) if isinstance(v, dict) else v) > 0 for v in C.SPREAD_FLOOR.values())
+    # §4XN: a floor for each number read as a distance in spreads — directness's two; warmth and humour read a
+    # standing among their usual days and have none
+    assert set(C.SPREAD_FLOOR) == set(C.SERIES) - set(C.STANDING) == set(C.DIRECT_WAYS)
+    assert set(C.SERIES.values()) == set(C.DIALS) and all(v > 0 for v in C.SPREAD_FLOOR.values())
 
 
 def _after_change(seq, dial_at=1, pre=25):
