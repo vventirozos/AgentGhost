@@ -15,10 +15,11 @@ model's own replies. It is held here as data instead:
 * the SENTENCE is a pure function of the dials (``sentence``) — no model call, the same bytes until a dial
   moves, and it survives a change of model because the model never wrote it;
 * a dial MOVES one step at a time: by the owner's word (``set_dial``), or by the daily rule (``daily``),
-  which reads, over the day records (``days.py``), where the days since the dial last moved stand against the
-  agent's own usual days — warmth from how the owner's messages to it sounded, humour from how its own work
-  went (§4XN: each day is compared with each of its usual days, so a steady owner pulls neither way), directness
-  from how its answers were judged: the share of the day's answers the owner corrected or thumbed down, and the
+  which reads the day records (``days.py``). Humour: where the days since the dial last moved stand against the
+  agent's own usual days, from how its own work went (§4XN: each day is compared with each of its usual days,
+  so a steady owner pulls neither way). Warmth (rule 6): the LEVEL of the owner's messages — the share that
+  sounded warm, pooled over a month — on a scale fixed when it was anchored, so it comes home when the level
+  does. Directness from how its answers were judged: the share of the day's answers the owner corrected or thumbed down, and the
   share thumbed up — two numbers, each against its own usual
   (§4UH, §4UP, §4VU, §4XN; the first rule, which counted the days the owner asked for a manner, is gone). A pin holds a dial; a veto takes the last automatic move back; the owner's RESET
   (``reset``, operator 2026-11-20: "I can reset it if it gets too weird") starts the whole character again;
@@ -28,7 +29,7 @@ model's own replies. It is held here as data instead:
 Nothing here changes what the agent does: the rule under the sentence says so, and the acceptance run
 (``scripts/character_probe.py``) checks tool use against a reply that heard no character.
 
-Storage: ``$GHOST_HOME/system/selfhood/character.json`` (dials, pins) and ``character.log.jsonl``. Reading
+Storage: ``$GHOST_HOME/system/selfhood/character.json`` (dials, pins, warmth's scale) and ``character.log.jsonl``. Reading
 never writes: before the first write the character is ``START``.
 """
 
@@ -204,7 +205,10 @@ SPREAD_FLOOR = {"faulted": 0.1, "approved": 0.2}
 # standing is at most 1, so three days reach √3 = 1.73 at most, four days reach the bar only when every one of
 # them stands above EVERY usual day, and one day among ordinary ones never carries a step — the bar says both.
 # The numbers behind the constants are in the reference (docs/reference/selfhood/selfhood.html#dial-standing).
-#: the dials read this way (directness keeps its two shares and their spreads, §4VU)
+#: the dials whose DAY NUMBER is a standing (``_readings``; directness keeps its two shares and their spreads,
+#: §4VU). The rule moves humour on it. Rule 6: warmth is in ``LEVEL`` and the rule reads its level instead — its
+#: day number (``day_signals``) is still worked out and nothing shipped moves on it; the standing rule reads it
+#: only where ``LEVEL`` is emptied (the tests of the standing rule's arithmetic on a second signal)
 STANDING = ("warmth", "humour")
 #: two days differ CLEARLY only by more than this (both numbers are shares: a tenth of the day's messages or
 #: turns). Without it 1 upbeat message of 8 "beat" 1 of 12 — the length of the day read as its tone
@@ -779,8 +783,8 @@ def _readings(days: List[Dict[str, object]], *, intent: Optional[bool] = None):
 def pull_line(days: List[Dict[str, object]], date: str, *, intent: Optional[bool] = None) -> str:
     """One log line for a closed day, in plain words: how each dial's day score compares with its usual (the
     mean of the days before it, on its own scale) and which way that pulls the dial, e.g.
-    "2026-11-13 vs usual: warmth higher (0.38 vs 0.12), pulls up · humour about usual (0.86 vs 0.88) · directness
-    no signal today" (§4XN: two places — both are shares now, and one place hid a whole message of eight). Directness has two scores (§4VU), e.g. "directness: corrected or thumbed down higher (30% of
+    "2026-11-13 vs usual: warmth: 24% of 380 messages over 30 days sounded warm · humour about usual (0.86 vs
+    0.88) · directness no signal today" (warmth, rule 6: the level the dial is read from, not a pull of the day) (§4XN: two places — both are shares now, and one place hid a whole message of eight). Directness has two scores (§4VU), e.g. "directness: corrected or thumbed down higher (30% of
     answers vs 10%), pulls down; thumbed up about usual (0% of answers vs 0%)" — a score LOWER than usual pulls nothing by itself (it
     only lets a dial that score had moved come back, ``_propose_directness``). A dial moves only when the days
     since its last change sit clearly off their usual together, two of them at least clearly (``propose``) —
@@ -822,6 +826,15 @@ def pull_line(days: List[Dict[str, object]], date: str, *, intent: Optional[bool
                 if w < 1.0:
                     parts[-1] += f" (a thin day: counts {w:.1f})"
                 continue
+            if dial in LEVEL:
+                # rule 6: no day pulls warmth — what is read is the month's level, as it stands on this day
+                ordered = [d for d in _by_date(days) if str(d.get("date")) <= date]
+                pool, reading = warm_pool(ordered), warm_reading(ordered)
+                parts.append(f"{dial}: {reading['share']:.0%} of {reading['msgs']} messages over "
+                             f"{reading['days']} days sounded warm" if reading is not None else
+                             f"{dial}: no reading yet ({pool['days']} days with messages, {pool['msgs']} "
+                             f"messages; needs {WARM_WINDOW_DAYS} and {WARM_MIN_MSGS})")
+                continue
             if dial in got:
                 v, mean, pull = got[dial]
                 if pull:
@@ -839,6 +852,220 @@ def pull_line(days: List[Dict[str, object]], date: str, *, intent: Optional[bool
         return f"{date} vs usual: " + " · ".join(parts)
     except Exception:  # noqa: BLE001
         return ""
+
+
+# ── warmth: a level on a personal scale (rule 6, §4XN, operator 2026-12-12) ──
+#
+# Warmth's standing rule (rules 4 and 5) was a random walk: a step on noisy evidence against a usual that moved
+# with it, every step remembered and nothing pulling back — three to five colder days took it to −2 and it stayed
+# there in 18 to 29 of 40 runs, and from ±2 ordinary days never brought it home. Half its signal was noise too:
+# of the 26 "unhappy" messages in the real records 5 carried an annoyed emotion, 21 a bare negative label.
+#
+# Rule 6 reads a LEVEL: the share of the owner's messages that sounded warm, pooled over a month of days with
+# messages, on a scale fixed once (``centre``: the reading when the scale was anchored, never moved after; ``home``: where
+# the dial stood then, or where the owner has put it since). The dial sits at home while the reading stays near the centre and one or two steps from it while
+# the reading is clearly above or below — and comes back by itself when the reading does. The only memory is the
+# scale. Humour keeps the standing rule; directness its own.
+
+#: the dials that follow a level (``_propose_warmth``) and not their days' standing
+LEVEL = ("warmth",)
+#: the reading pools the last this many days THAT CARRY THE COUNTS (``_warm_day``) …
+WARM_WINDOW_DAYS = 30
+#: … looked for among the last this many day records (an older day is in nobody's reading): thirty weeks, so an
+#: owner who writes one day a week still has thirty days to read. Review round 1 on rule 6: at 90, with a
+#: reading from 14 days on, SILENCE moved the dial — the empty records pushed the oldest counted days out of the
+#: span, the pool shrank to the last burst before the silence, and warmth stepped on a day without a message
+WARM_SPAN = 210
+#: there is a reading only when the window is FULL — all ``WARM_WINDOW_DAYS`` days — and holds this many
+#: messages; without one the dial holds, nothing is anchored and no quiet side is let go. Measured on a steady
+#: owner with a quarter of the messages warm (60 runs of 150 days after the month that centres the scale; runs
+#: with a move): at 100 — 16 at four messages a day, 10 at five, 6 at six, 2 at seven and at eight; at 150 — 10
+#: at five, 6 at six, 2 at seven and eight; at 200 — 2 at seven and at eight; at 250 — none (ten a day and more
+#: never moved at any of them). A share of 120 pooled messages scatters by 4 points, on a centre that did too.
+#: The price: an owner of fewer than about eight messages a day has no reading and warmth does not move.
+WARM_MIN_MSGS = 250
+#: how far above the centre the reading stands for one step warmer than home, and for two
+WARM_UP = (0.10, 0.25)
+#: how far below it for one step drier, and for two (the share cannot fall as far as it can rise)
+WARM_DOWN = (0.10, 0.20)
+#: where the dial is (its offset from home) is only left when the reading is past the edge by this much
+WARM_MARGIN = 0.03
+#: the counts the reading is made of (``said_unhappy`` is still counted in the day record, and not read here:
+#: warmth no longer reads displeasure — the mood and directness do)
+WARM_COUNTS = ("said_version", "said_read", "said_upbeat")
+
+
+def _warm_day(rec) -> Optional[Tuple[int, int]]:
+    """(messages read, of them warm) for a day that carries the counts the level reads — under the CURRENT
+    counting version (``days.SAID_COUNT_VERSION``), each a whole number (``_sound``), something read, and no more
+    warm than read. None for every other day: it is a day without messages for the reading, never a day of no
+    warmth. Pure, never raises."""
+    from . import days as _D
+    if not _sound(rec, WARM_COUNTS) or "said_upbeat" not in rec or not _has_said(rec):
+        return None
+    read, upbeat = _count(rec, "said_read"), _count(rec, "said_upbeat")
+    if _count(rec, "said_version") != _D.SAID_COUNT_VERSION or upbeat > read:
+        return None
+    return read, upbeat
+
+
+def warm_pool(ordered: List[Dict[str, object]]) -> Dict[str, object]:
+    """The last ``WARM_WINDOW_DAYS`` days that carry the counts among the last ``WARM_SPAN`` records of
+    ``ordered`` (date order, one per date), POOLED over messages: {"days", "msgs", "warm", "from", "to"}. Pooled,
+    not a mean of days: a day of two messages weighs two messages. Pure."""
+    got = [(str(d.get("date") or ""), r) for d, r in ((d, _warm_day(d)) for d in ordered[-WARM_SPAN:])
+           if r is not None][-WARM_WINDOW_DAYS:]
+    return {"days": len(got), "msgs": sum(r[0] for _d, r in got), "warm": sum(r[1] for _d, r in got),
+            "from": got[0][0] if got else "", "to": got[-1][0] if got else ""}
+
+
+def warm_reading(ordered: List[Dict[str, object]]) -> Optional[Dict[str, object]]:
+    """The reading the level rule moves on — ``warm_pool`` with its ``share`` (warm / messages, 0 to 1) — or
+    None when the window is not full (fewer than ``WARM_WINDOW_DAYS`` days) or holds fewer than
+    ``WARM_MIN_MSGS`` messages. Pure."""
+    pool = warm_pool(ordered)
+    if pool["days"] < WARM_WINDOW_DAYS or pool["msgs"] < WARM_MIN_MSGS:
+        return None
+    return {**pool, "share": pool["warm"] / pool["msgs"]}
+
+
+def _scale(raw, today: str = "") -> Optional[Dict[str, object]]:
+    """A stored warmth scale as the rule reads it, or None when it is none: not a record, a centre that is not
+    a share from 0 to 1, a home that is not a dial position, no day it was anchored on — or one after ``today``
+    when given (a clock that was wrong). A scale that cannot be read is no scale: the dial holds until the next
+    close anchors a new one where the dial then stands. Never raises."""
+    if not isinstance(raw, dict):
+        return None
+    c, h, at = raw.get("centre"), raw.get("home"), _real_date(raw.get("at"))
+    if isinstance(c, bool) or not isinstance(c, (int, float)) or not 0 <= c <= 1:
+        return None
+    if isinstance(h, bool) or not isinstance(h, int) or not -LIMIT <= h <= LIMIT:
+        return None
+    if not at or (today and at > today):
+        return None
+    return {"centre": float(c), "home": h, "at": at, "from": _real_date(raw.get("from")),
+            "days": _count(raw, "days"), "msgs": _count(raw, "msgs"),
+            # the direction of an automatic move the owner took back and the reading has not yet left behind
+            **({"quiet": raw["quiet"]} if isinstance(raw.get("quiet"), int) and raw["quiet"] in (-1, 1)
+               and not isinstance(raw["quiet"], bool) else {})}
+
+
+def _anchor(reading: Dict[str, object], home: int, day: str) -> Dict[str, object]:
+    """The scale as it is ANCHORED, once (``_close_scale``: the first close with a full month to read): centred
+    on that reading, home where the dial stands. Nothing moves the centre after this. Pure."""
+    return {"centre": round(reading["share"], 4), "home": clamp(home), "at": day, "from": reading["from"],
+            "days": reading["days"], "msgs": reading["msgs"]}
+
+
+def _set_scale(scale: Optional[Dict[str, object]], reading: Optional[Dict[str, object]], home: int,
+               day: str) -> Optional[Dict[str, object]]:
+    """The scale after the OWNER PUT warmth at ``home`` on ``day`` (a setting, a reset): that is home, the centre
+    STAYS — and when the reading of that day lies outside the home band, no move is made toward that side
+    (``quiet``) until the reading is back in it (``_close_scale``): the owner chose the position during that
+    stretch, so the rule does not push the dial off it while the stretch lasts. Centring the scale on the reading of the
+    day (the design until review) made a setting in a cold spell the new normal: the ordinary days after it
+    read warmer than that centre and stepped warmth up past the owner's value (32 of 40 runs). With no scale
+    yet there is none to change: the first full month anchors one where the dial then stands. Pure."""
+    if scale is None:
+        return None
+    out = {**{k: v for k, v in scale.items() if k != "quiet"}, "home": clamp(home), "at": day}
+    # "outside" as the close that lets a quiet go reads it (from one step out, so with the margin on the near
+    # side): a quiet set here is never one the next close would drop on the same reading
+    side = next((q for q in (-1, 1) if reading is not None
+                 and _warm_offset(reading["share"], scale["centre"], q) * q > 0), 0)
+    return {**out, "quiet": side} if side else out
+
+
+def _veto_scale(scale: Optional[Dict[str, object]], old: int, back: int, day: str,
+                reading: Optional[Dict[str, object]]) -> Optional[Dict[str, object]]:
+    """The scale after the OWNER TOOK BACK an automatic move of warmth that had left the dial at ``old`` and it
+    is at ``back`` again.
+    A step AWAY from home taken back: HOME STAYS, and no move that way is made (``quiet``) until the reading
+    has come back to where the dial belongs at home (``_close_scale``), so the same move is not asked for again
+    the next day (review round 1: with home −1 the dial went to 0 and +1, the owner took the last step back,
+    and 0 had become home for good — a veto says no to a step, it does not raise the baseline; the dial walks
+    home by the rule when the reading does).
+    The dial's WAY HOME taken back: the owner wants warmth where it was — that is EXACTLY the owner setting
+    that value (``_set_scale``, with ``reading`` as of the veto): home there, the centre kept, quiet toward the
+    side the reading lies on when it is outside the new home's band. No logic of its own (review round 2: the
+    exception had one, "home and quiet toward the vetoed side", which took the reading to be in the home band
+    — true one step out only. Two steps out, the step +1 → 0 at a reading of 46% taken back made +1 home with
+    the DRIER side quiet, and the next close stepped warmth to +2, where it stayed). Pure."""
+    if scale is None:
+        return None
+    if abs(old - scale["home"]) < abs(back - scale["home"]):             # it was on its way home
+        return _set_scale(scale, reading, back, day)
+    return {**scale, "quiet": 1 if old > back else -1}
+
+
+def _warm_edge(centre: float, above: int) -> float:
+    """The share at the edge between the offsets ``above`` and ``above + 1`` (−2 … 1) on a scale centred here."""
+    return {-2: centre - WARM_DOWN[1], -1: centre - WARM_DOWN[0], 0: centre + WARM_UP[0], 1: centre + WARM_UP[1]}[above]
+
+
+def _warm_offset(share: float, centre: float, offset: int) -> int:
+    """Where the reading puts the dial, in steps from home (−2 … 2), coming from ``offset``: an edge is crossed
+    only when the reading is past it by ``WARM_MARGIN`` (so a reading that sits on an edge does not flip the
+    dial back and forth). An edge within the margin of 0 or 1 needs a share no day can have: it is never
+    crossed away from home, and always crossed on the way back. Pure."""
+    t = max(-LIMIT, min(LIMIT, offset))
+    while t < LIMIT and round(share - _warm_edge(centre, t), 9) >= WARM_MARGIN:
+        t += 1
+    while t > -LIMIT and round(_warm_edge(centre, t - 1) - share, 9) >= WARM_MARGIN:
+        t -= 1
+    return t
+
+
+def _close_scale(ordered: List[Dict[str, object]], state: Dict[str, object], day: str
+                 ) -> Optional[Dict[str, object]]:
+    """The scale a day close works with (the daily rule and the replay both call this before ``propose``): the
+    one there is — its ``quiet`` let go once the reading is back where the dial belongs at home (read as from
+    one step out that way, so with the margin) — or, the first time there is a reading (a full window), one
+    anchored there and then, where the dial stands. None while there is neither.
+    A centre taken from the first fortnight alone would be a fortnight's scatter fixed for good (on the real
+    records 31% against the month's 24%). Nothing anchors it a second time: the owner's settings and resets
+    move home on the scale as it is centred (``_set_scale``). Pure."""
+    scale = _scale(state.get("warm_scale"))
+    reading = warm_reading(ordered)
+    if scale is not None:
+        quiet = scale.get("quiet", 0)
+        if quiet and reading is not None and _warm_offset(reading["share"], scale["centre"], quiet) * quiet <= 0:
+            scale = {k: v for k, v in scale.items() if k != "quiet"}
+        return scale
+    if reading is None:
+        return None
+    return _anchor(reading, clamp((state.get("dials") or {}).get("warmth", 0)), day)
+
+
+def _pos(n: int) -> str:
+    """A dial position in words a sentence can carry: "0", "+1", "-2" (never "+0")."""
+    return f"{n:+d}" if n else "0"
+
+
+def _propose_warmth(ordered: List[Dict[str, object]], state: Dict[str, object]) -> Optional[Dict[str, object]]:
+    """Rule 6: ONE step of warmth toward where the reading puts it on its scale (``_warm_offset`` from home),
+    or None — no scale yet, no reading (the dial holds), or already there. Pure."""
+    scale, reading = _scale(state.get("warm_scale")), warm_reading(ordered)
+    if scale is None or reading is None:
+        return None
+    old = clamp(state["dials"].get("warmth", 0))
+    home, centre, share = scale["home"], scale["centre"], reading["share"]
+    off = _warm_offset(share, centre, old - home)
+    target = clamp(home + off)
+    if target == old or (target - old) * scale.get("quiet", 0) > 0:      # there, or the way the owner said no to
+        return None
+    new = old + (1 if target > old else -1)
+    # (said by where the READING stands, not by where the dial can go: with home at +2 a reading far above the
+    # centre still belongs at +2, and it is not "about where my scale is centred")
+    side = ("about where my scale is centred" if off == 0 else
+            f"clearly {'more' if off > 0 else 'less'} than where my scale is centred")
+    return {"dial": "warmth", "from": old, "to": new,
+            "why": (f"of the {reading['msgs']} messages of my last {reading['days']} days with messages, "
+                    f"{share:.0%} sounded warm — {side} ({centre:.0%}, with warmth at {_pos(home)}), so warmth "
+                    f"belongs at {_pos(target)}{'' if target == home + off else ', the end of the dial'}: "
+                    f"one step {'up' if new > old else 'down'}"),
+            "reading": round(share, 4), "centre": centre, "home": home, "target": target,
+            "days_read": reading["days"], "msgs": reading["msgs"]}
 
 
 KIND_START = "start"
@@ -863,8 +1090,13 @@ KIND_REPLAY = "replay"
 #: had answers, as two shares of them;
 #: 4 = §4XN: warmth and humour read a day's standing among its usual days and step at one bar either way (warmth
 #: from how the messages sounded, humour from the share of clean turns); directness's answers count the messages
-#: whose tone was read.
-RULE_VERSION = 5
+#: whose tone was read;
+#: 5 = §4XN review round 1: the windows count days with a reading, the usual reaches nine weeks back and never
+#: behind the dial's last step;
+#: 6 = §4XN (operator 2026-12-12): warmth follows the LEVEL of the owner's messages on a personal scale
+#: (``_propose_warmth``) and no longer its days' standing or how many messages sounded unhappy; humour and
+#: directness as under 5.
+RULE_VERSION = 6
 
 _LOCK = threading.RLock()
 _MEMO: dict = {}
@@ -919,7 +1151,7 @@ def load(home) -> Dict[str, object]:
     # "rule": the rule version the dials were worked out under (§4VF) — RULE_VERSION with no file yet (nothing
     # to replay), 0 for a file written before the version was stored
     state = {"dials": dict(START), "pins": [], "daily_through": "", "changed": {}, "stored": False,
-             "unreadable": "", "rule": RULE_VERSION}
+             "unreadable": "", "rule": RULE_VERSION, "warm_scale": None}
     root = _root(home)
     if root is None:
         return state
@@ -952,6 +1184,8 @@ def load(home) -> Dict[str, object]:
     if got:
         state["reset_at"] = got
     state["rule"] = _rule_of(raw, absent=0)
+    # rule 6: warmth's scale (``_scale``: one that cannot be read is none)
+    state["warm_scale"] = _scale(raw.get("warm_scale"))
     state["stored"] = True
     return state
 
@@ -1221,6 +1455,8 @@ def _write(home, state: Dict[str, object]) -> None:
         # §4VF: the rule the dials were worked out under (a file read without one stays without one until the
         # replay: the log's own moves say which rule made them)
         **({"rule": _rule_of(state, absent=0)} if _rule_of(state, absent=0) else {}),
+        # rule 6: warmth's scale, written with the dials it belongs to
+        **({"warm_scale": _scale(state.get("warm_scale"))} if _scale(state.get("warm_scale")) else {}),
         "updated": _iso()})
     with _LOCK:
         _MEMO.clear()
@@ -1248,6 +1484,52 @@ def ensure(home, *, now=None) -> Dict[str, object]:
         return state
 
 
+def _days_until(home, day: str = "") -> List[Dict[str, object]]:
+    """The day records up to ``day`` (all of them without one), in date order — [] when they cannot be read
+    (never raises)."""
+    try:
+        from . import days as _D
+        return [d for d in _by_date(_D.load_days(home)) if not day or str(d.get("date")) <= day]
+    except Exception as e:  # noqa: BLE001 — the owner's command never fails on the day records
+        logger.warning("character: the day records could not be read (%s)", type(e).__name__)
+        return []
+
+
+def _sound_scale(state: Dict[str, object], rows: List[dict], days: List[Dict[str, object]],
+                 today: str) -> Optional[Dict[str, object]]:
+    """The warmth scale to work with: the stored one when it can be trusted (``_scale``, not dated after
+    ``today``) — else the one the records and the log give, worked out exactly as the replay works it out
+    (``replay_path``): the centre of the first full window and the home the owner's rows left. Review round 1
+    on rule 6: a damaged, missing or future-dated scale was anchored anew on the CURRENT reading — another
+    centre for good, moves the clean run never made, and a path the replay did not reproduce. The last resort
+    is in ``replay_path`` itself: when the days the centre was read from are no longer in the records, the first
+    full window they still hold. Nothing is worked out while there is no reading (no move is possible then, and
+    the next close with one does it). Never raises."""
+    sound = _scale(state.get("warm_scale"), today)
+    if sound is not None or warm_reading(days) is None:
+        return sound
+    try:
+        end = replay_path(rows, days, _real_date(state.get("daily_through")))[1]
+        return _scale(end.get("warm_scale"), today)
+    except Exception as e:  # noqa: BLE001 — no scale then: the dial holds
+        logger.warning("character: warmth's scale could not be worked out again (%s)", type(e).__name__)
+        return None
+
+
+def _owner_put(home, state: Dict[str, object], now=None) -> None:
+    """Rule 6: the OWNER put warmth where it is (a setting, a reset) — that is home from now on, on the scale
+    as it is centred (``_set_scale``, with the reading as of today)."""
+    day = _mood_day(now)
+    days = _days_until(home, day)
+    state["warm_scale"] = _set_scale(_sound_scale(state, log_rows(home), days, day), warm_reading(days),
+                                     state["dials"]["warmth"], day)
+
+
+#: what ``set_dial`` says when the owner named the value warmth already had and that made it home (a change:
+#: ``command`` answers it with the ✓ and the view)
+HOME_NOW = "that is its home now"
+
+
 def set_dial(home, dial: str, value, *, why: str = "", now=None) -> Tuple[Dict[str, object], str]:
     """The owner's word: put ``dial`` at ``value`` (-2..2). (the state, what happened in words)."""
     d = resolve_dial(dial)
@@ -1259,9 +1541,25 @@ def set_dial(home, dial: str, value, *, why: str = "", now=None) -> Tuple[Dict[s
             return state, UNREADABLE
         old, new = state["dials"][d], clamp(value)
         if new == old:
-            return state, f"{d} is already at {old:+d}"
+            # review round 1 on rule 6: the owner names the value warmth already has, while it is away from
+            # home — that is where the owner wants it: home (it said "already at" and walked back the next day)
+            day = _mood_day(now)
+            scale = _sound_scale(state, log_rows(home), _days_until(home, day), day) if d in LEVEL else None
+            if scale is None or scale["home"] == new:
+                if scale is not None and _scale(state.get("warm_scale"), day) is None:
+                    state["warm_scale"] = scale          # worked out again (seconds on a long history): kept,
+                    _write(home, state)                  # so the next answer does not pay for it again
+                return state, f"{d} is already at {old:+d}"
+            state["changed"][d] = day
+            _owner_put(home, state, now)
+            _write(home, state)
+            _log(home, {"at": _iso(now), "kind": KIND_OWNER, "dial": d, "from": old, "to": new,
+                        "why": str(why or "the owner said so")[:200]})
+            return state, f"{d} is already at {old:+d}; {HOME_NOW} (it was {_pos(scale['home'])})"
         state["dials"][d] = new
         state["changed"][d] = _mood_day(now)
+        if d in LEVEL:
+            _owner_put(home, state, now)
         _write(home, state)
         _log(home, {"at": _iso(now), "kind": KIND_OWNER, "dial": d, "from": old, "to": new,
                     "why": str(why or "the owner said so")[:200]})
@@ -1284,7 +1582,8 @@ def set_pin(home, dial: str, pinned: bool, *, now=None) -> Tuple[Dict[str, objec
         _write(home, state)
         _log(home, {"at": _iso(now), "kind": KIND_PIN if pinned else KIND_UNPIN, "dial": d})
         return state, (f"{d} is pinned at {state['dials'][d]:+d}" if pinned else
-                       f"{d} is free to move again — the count toward its next move starts from today")
+                       f"{d} is free to move again" + ("" if d in LEVEL else
+                                                       " — the count toward its next move starts from today"))
 
 
 def veto(home, *, now=None) -> Tuple[Dict[str, object], str]:
@@ -1335,6 +1634,11 @@ def veto(home, *, now=None) -> Tuple[Dict[str, object], str]:
         old, back = state["dials"][d], clamp(r.get("from"))
         state["dials"][d] = back
         state["changed"][d] = _mood_day(now)
+        if d in LEVEL:                                       # … and the same move is not asked for again tomorrow
+            day = _mood_day(now)
+            upto = _days_until(home, day)
+            state["warm_scale"] = _veto_scale(_sound_scale(state, log_rows(home), upto, day), old, back, day,
+                                              warm_reading(upto))
         _write(home, state)
         _log(home, {"at": _iso(now), "kind": KIND_VETO, "dial": d, "from": old, "to": back,
                     "of": str(r.get("at") or ""), "of_to": r.get("to"),
@@ -1378,6 +1682,7 @@ def reset(home, *, now=None) -> Tuple[Dict[str, object], str]:
         state["changed"] = {d: today for d in DIALS}
         at = _iso(now)
         state["reset_at"] = at                    # the veto's barrier, written with the dials (not only in the log)
+        _owner_put(home, state, now)              # rule 6: the starting warmth is home on its scale
         _write(home, state)                       # the dials first, as every change: a reset is real once this returns
         logged = True
         try:
@@ -1390,7 +1695,8 @@ def reset(home, *, now=None) -> Tuple[Dict[str, object], str]:
         said = RESET_DONE + (": " + ", ".join(spans) if spans else ", its dials already where it began")
         if pins:
             said += f"; {', '.join(pins)} no longer pinned"
-        said += "; the days before today no longer count toward a move"
+        said += ("; for humour and directness the days before today no longer count toward a move (warmth goes "
+                 "on reading its last month of messages, from its starting position)")
         if not logged:
             said += " (the line in its history could not be written, so the story below does not show this reset)"
         return state, said
@@ -1625,9 +1931,11 @@ def propose(days: List[Dict[str, object]], state: Dict[str, object], rows: List[
     """The moves the day records up to ``through`` (inclusive) ask for — pure. For each dial that is not
     pinned, over the last ``EVIDENCE_DAYS`` recorded days that came AFTER the dial's last change:
 
-    * warmth, humour (§4XN): the days' standings among the usual days before them (``_window_standings``)
-      summed and divided by the square root of how many there are; when that reaches ``SHIFT_STEP`` either way —
-      the same bar toward 0 and away from it — the dial moves ONE step, never past ±``LIMIT``;
+    * humour (§4XN): the days' standings among the usual days before them (``_window_standings``) summed and
+      divided by the square root of how many there are; when that reaches ``SHIFT_STEP`` either way — the same
+      bar toward 0 and away from it — the dial moves ONE step, never past ±``LIMIT``;
+    * warmth (rule 6, ``LEVEL``): one step toward where the month's share of warm messages puts it on its scale
+      (``_propose_warmth``; the scale is ``state["warm_scale"]`` — without one there is no move);
     * directness has its own rule on its two numbers (``_propose_directness``, §4VU: it also reads, from the log
       ``rows``, what of the position is the owner's).
 
@@ -1637,12 +1945,11 @@ def propose(days: List[Dict[str, object]], state: Dict[str, object], rows: List[
 
 
 #: §4XN (operator, 2026-12-12): dials the daily rule makes NO move for — the dial stays where it is (the owner's
-#: own set / pin / reset work as ever; the reading is still worked out and shown). Warmth: its standing rule did
-#: not pass its second review — on the real history three to five colder days stepped it to −2 and it mostly
-#: stayed (18–29 of 40 runs), while a good burst of the same size did nothing, and at −2 nothing brings it back
-#: under ordinary days. Held rather than tuned a third time; it behaves as it did under rule 3 (it never moved).
-#: Taking a dial out of here is a rule change: bump ``RULE_VERSION``.
-RULE_HELD = ("warmth",)
+#: own set / pin / reset work as ever). Empty since rule 6: warmth was held here for a day while its standing
+#: rule (which had not passed its second review) was replaced by the level rule above. The switch is kept for
+#: the next rule that needs stopping. Putting a dial in or taking one out is a rule change: bump
+#: ``RULE_VERSION``.
+RULE_HELD = ()
 
 
 def _propose(ordered: List[Dict[str, object]], state: Dict[str, object], rows: List[dict],
@@ -1660,6 +1967,11 @@ def _propose(ordered: List[Dict[str, object]], state: Dict[str, object], rows: L
             continue
         if dial == "directness":
             mv = _propose_directness(ordered, state, rows, pulls, shifts, day_usuals(recent), through)
+            if mv:
+                out.append(mv)
+            continue
+        if dial in LEVEL:
+            mv = _propose_warmth(ordered, state)
             if mv:
                 out.append(mv)
             continue
@@ -1720,6 +2032,10 @@ def daily(home, days: List[Dict[str, object]], *, now=None) -> List[str]:
             if not dates or dates[-1] <= done:
                 return []
             through = dates[-1]
+            # rule 6: warmth's scale — the stored one, or the one the records and the log give when that cannot
+            # be trusted (``_sound_scale``); anchored at this close when a reading exists for the first time
+            state["warm_scale"] = _sound_scale(state, log_rows(home), usable, today)
+            state["warm_scale"] = _close_scale(usable, state, through)
             moves = propose(usable, state, log_rows(home), through)
             was = {mv["dial"]: (mv["from"], state["changed"].get(mv["dial"])) for mv in moves}
             for mv in moves:
@@ -1796,8 +2112,8 @@ def _stamp_of(value) -> str:
     return _iso(t) if t is not None else ""
 
 
-def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str
-                ) -> Tuple[List[dict], Dict[str, object]]:
+def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str,
+                kept: Optional[Dict[str, object]] = None) -> Tuple[List[dict], Dict[str, object]]:
     """The path the CURRENT rule makes — pure. The closes are replayed at the moments they ran: the daily rule runs
     in the same idle phase that writes the day records (``days.close_days`` then ``daily``), so each record's
     ``written_at`` is the moment of a close, and that close read every record written by then, through the newest
@@ -1810,9 +2126,42 @@ def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str
     old path: it stands as the owner putting that dial back where the veto put it (its "from" is where the replayed
     path had it, its link to the old move dropped), and goes when the dial is already there — as does a setting.
     A log with no start row starts at its first row, from ``START``. Closes past ``through`` (the last day the
-    daily rule ran for) are left to it. (the new log rows, {"dials", "pins", "changed"} at the end)."""
+    daily rule ran for) are left to it. (the new log rows, {"dials", "pins", "changed", "warm_scale"} at the end).
+
+    Rule 6 — warmth's scale is worked out again with the path, from the day records and the owner's rows: anchored
+    at the first close with a reading (a full window); each setting of warmth and each reset makes that position
+    home, with the reading the records written by then give (``_set_scale``, as live) — also a setting the
+    replayed path already matches, whose row is kept; a move of it taken back is quiet that way
+    (``_veto_scale``).
+
+    ``kept`` is the scale stored in the character file. A VALID stored scale's centre is the truth (review
+    round 1 on rule 6): when the records no longer give it — the days it was read from are gone (the file is
+    trimmed over the years), or no longer carry the counts they carried — warmth's path cannot be honestly
+    worked out again, and it is LEFT AS LIVED: its rows as they are in the log (the automatic moves too, marked
+    ``kept``), its dial where they leave it, the stored scale untouched; only the other dials are re-based.
+    (Before: the path started from the kept scale without its ``quiet`` and made moves that were never lived,
+    or anchored a new centre on whatever days were left.) With no valid stored scale the records' own answer
+    is all there is: the first full window they still hold (``_sound_scale`` uses exactly this)."""
+    out, end = _replay_walk(rows, days, through, lived=False)
+    sound = _scale(kept)
+    got = end["warm_scale"]
+    if sound is not None and (got is None or (got["centre"], got["from"]) != (sound["centre"], sound["from"])):
+        out, end = _replay_walk(rows, days, through, lived=True)
+        end["warm_scale"] = sound
+    return out, end
+
+
+def _replay_walk(rows: List[dict], days: List[Dict[str, object]], through: str, *,
+                 lived: bool) -> Tuple[List[dict], Dict[str, object]]:
+    """``replay_path``'s walk. ``lived``: warmth is not worked out again — its rows are taken as they are."""
     from . import mood as _M
-    owner = [r for r in rows if isinstance(r, dict) and r.get("kind") in _OWNER_KINDS and _stamp_of(r.get("at"))]
+
+    def stands(r) -> bool:
+        if not isinstance(r, dict) or not _stamp_of(r.get("at")):
+            return False
+        return (r.get("kind") in _OWNER_KINDS
+                or (lived and r.get("kind") == KIND_MOVE and resolve_dial(r.get("dial")) in LEVEL))
+    owner = [r for r in rows if stands(r)]
     starts = [i for i, r in enumerate(owner) if r.get("kind") == KIND_START]
     if starts:
         owner = owner[starts[0]:]
@@ -1820,7 +2169,7 @@ def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str
         first = min((_stamp_of(r.get("at")) for r in rows if isinstance(r, dict) and _stamp_of(r.get("at"))),
                     default="")
         if not first:
-            return [], {"dials": dict(START), "pins": [], "changed": {}}
+            return [], {"dials": dict(START), "pins": [], "changed": {}, "warm_scale": None}
         owner = [{"at": first, "kind": KIND_START, "dials": dict(START),
                   "why": "the starting character (its row was missing from the log)"}] + owner
     begun = _stamp_of(owner[0].get("at"))
@@ -1836,9 +2185,15 @@ def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str
             return ""
     ready = [(a, d) for a, d in ((avail(d), d) for d in ordered) if a]
     closes = sorted({begun} | {t for t, _d in ready if t >= begun})
+    scale = None                                         # (``lived``: stays None, so nothing proposes warmth)
+
+    def reading_at(r: dict) -> Optional[Dict[str, object]]:
+        """The reading the owner's row was written on: over the records written by then."""
+        at = _stamp_of(r.get("at"))
+        return warm_reading([d for a, d in ready if a <= at])
 
     def apply(r: dict) -> None:
-        nonlocal dials, pins, changed
+        nonlocal dials, pins, changed, scale
         kind = r.get("kind")
         day = _row_day(r)
         if kind == KIND_START:
@@ -1847,6 +2202,10 @@ def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str
             dials = {d: clamp(got.get(d, START[d])) for d in DIALS}
             pins = []
             changed = {d: day for d in DIALS} if is_reset_row(r) and day else {}
+            if is_reset_row(r):
+                scale = _set_scale(scale, reading_at(r), dials["warmth"], day)
+            elif not lived:
+                scale = None                             # the character file was gone: its scale with it
             row = dict(r)
             if is_reset_row(r) and isinstance(r.get("from"), dict):
                 row["from"] = was
@@ -1855,12 +2214,38 @@ def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str
         d = resolve_dial(r.get("dial"))
         if not d:
             return
+        if lived and d in LEVEL and kind in (KIND_OWNER, KIND_VETO, KIND_MOVE):
+            to = r.get("to")                             # warmth as lived: the row as it is, the dial where it says
+            if isinstance(to, bool) or not isinstance(to, int):
+                return
+            dials[d] = clamp(to)
+            if kind == KIND_MOVE:
+                at = _stamp_of(r.get("at"))
+                read = _real_date(r.get("through")) or max((str(x.get("date")) for a, x in ready if a <= at),
+                                                           default="")
+                if read:
+                    changed[d] = read
+                out.append({**r, "rule": RULE_VERSION, "kept": _rule_of({"rule": r.get("kept")}, absent=_rule_of(r)),
+                            **({"through": read} if read else {})})
+            else:
+                if day:
+                    changed[d] = day
+                out.append(dict(r))
+            return
         if kind in (KIND_OWNER, KIND_VETO):
             to = r.get("to")
             if isinstance(to, bool) or not isinstance(to, int):
                 return
             to = clamp(to)
             if to == dials[d]:
+                if d in LEVEL and kind == KIND_OWNER:
+                    # … but it is where the owner wants warmth: home — and the owner's row stands (review round
+                    # 1: dropped, a later veto reached behind the owner's own word)
+                    scale = _set_scale(scale, reading_at(r), to, day)
+                    if day:
+                        changed[d] = day
+                    out.append({**{k: v for k, v in r.items() if k not in ("of", "of_to")}, "dial": d, "to": to,
+                                "from": to})
                 return                                   # already there on the replayed path: nothing to set
             row = {k: v for k, v in r.items() if k not in ("of", "of_to")}
             row.update(dial=d, to=to, **{"from": dials[d]})
@@ -1883,6 +2268,9 @@ def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str
             dials[d] = to
             if day:
                 changed[d] = day
+            if d in LEVEL:
+                scale = (_veto_scale(scale, row["from"], to, day, reading_at(r)) if row["kind"] == KIND_VETO
+                         else _set_scale(scale, reading_at(r), to, day))
             out.append(row)
         elif kind == KIND_PIN:
             pins = [x for x in DIALS if x in pins or x == d]
@@ -1904,14 +2292,16 @@ def replay_path(rows: List[dict], days: List[Dict[str, object]], through: str
             continue                                     # no new day: the live rule did nothing here either
         done = str(seen[-1].get("date"))
         # ``seen`` is in date order, one record per date, none after ``done``: what ``propose`` would make of it
-        for mv in _propose(seen, {"dials": dials, "pins": pins, "changed": changed}, out, done):
+        if not lived:
+            scale = _close_scale(seen, {"dials": dials, "warm_scale": scale}, done)
+        for mv in _propose(seen, {"dials": dials, "pins": pins, "changed": changed, "warm_scale": scale}, out, done):
             dials[mv["dial"]] = mv["to"]
             changed[mv["dial"]] = done
             out.append({"at": t, "kind": KIND_MOVE, "rule": RULE_VERSION, "through": done, **mv})
     while i < len(owner):                                # the owner's rows after the last close the rule ran
         apply(owner[i])
         i += 1
-    return out, {"dials": dials, "pins": pins, "changed": changed}
+    return out, {"dials": dials, "pins": pins, "changed": changed, "warm_scale": scale}
 
 
 def _write_rows(path: Path, rows: List[dict]) -> None:
@@ -1953,7 +2343,8 @@ def replay(home, days: List[Dict[str, object]], *, now=None) -> str:
             rows = log_rows(home)
             if not needs_replay(state, rows):
                 return ""
-        new_rows, end = replay_path(rows, days, state["daily_through"])      # no lock held
+        new_rows, end = replay_path(rows, days, state["daily_through"],      # no lock held
+                                    kept=_scale(state.get("warm_scale"), _mood_day(now)))
         with _LOCK:
             if load(home) != state or log_rows(home) != rows:
                 continue                                     # changed while the path was worked out: again
@@ -1977,6 +2368,7 @@ def replay(home, days: List[Dict[str, object]], *, now=None) -> str:
             # … and the character LAST: its rule version is what says the replay is done (``needs_replay``)
             state["dials"] = dict(end["dials"])
             state["changed"] = dict(end["changed"])
+            state["warm_scale"] = end["warm_scale"]
             state["rule"] = RULE_VERSION
             _write(home, state)
             said = why + (": " + ", ".join(spans) if spans else "; the dials stay where they are")
@@ -2004,6 +2396,8 @@ def _change_line(r: dict) -> str:
             span = f"{int(r.get('from')):+d} → {int(r.get('to')):+d}"
         except (TypeError, ValueError, OverflowError):
             span = "?"
+        if kind == KIND_OWNER and r.get("from") == r.get("to") and span != "?":
+            return f"{day}: {d} {int(r.get('to')):+d} made its home by the owner"   # (the value it already had)
         return f"{day}: {d} {span}, {by}" + (f" — {r.get('why')}" if kind == KIND_MOVE and r.get("why") else "")
     if kind in (KIND_PIN, KIND_UNPIN):
         return f"{day}: {d} {'pinned' if kind == KIND_PIN else 'unpinned'} by the owner"
@@ -2038,6 +2432,40 @@ def story(home, *, limit: int = 12) -> str:
     return "\n".join(lines)
 
 
+def warmth_words(state: Dict[str, object], ordered: List[Dict[str, object]]) -> str:
+    """Rule 6, for the OWNER's view only (these numbers go into no line a model reads as its character and to
+    no member): how warmth moves, with the reading as it is now and the scale it is read on."""
+    pool, reading, scale = warm_pool(ordered), warm_reading(ordered), _scale(state.get("warm_scale"))
+    m, (u1, u2), (d1, d2) = WARM_MARGIN, WARM_UP, WARM_DOWN
+    pts = lambda x: f"{x * 100:.0f}"  # noqa: E731
+    said = ("Warmth follows how warm your messages to me sound over my last "
+            f"{WARM_WINDOW_DAYS} days with messages, on a scale of my own. It leaves its home position, one step "
+            f"a day, when the share of warm messages is {pts(u1 + m)} points above the scale's centre or "
+            f"{pts(d1 + m)} below it (a second step at {pts(u2 + m)} above, or {pts(d2 + m)} below), and comes "
+            f"back when the share is within {pts(u1 - m)} points again (within {pts(u2 - m)} above or "
+            f"{pts(d2 - m)} below for the second step).")
+    if reading is not None:
+        said += (f" Now: of the {reading['msgs']} messages of my last {reading['days']} days with messages, "
+                 f"{reading['share']:.0%} sounded warm.")
+    else:
+        said += (f" There is no reading now: it takes {WARM_WINDOW_DAYS} days with messages among my last "
+                 f"{WARM_SPAN} days and {WARM_MIN_MSGS} messages on them, and I have {pool['days']} and "
+                 f"{pool['msgs']} — until then warmth stays where it is.")
+    if scale is not None:
+        said += (f" My scale is centred on {scale['centre']:.0%}, with home at warmth {scale['home']:+d} (set on "
+                 f"{scale['at']}); when you set warmth yourself, that becomes its home. The centre was taken "
+                 "once, from the first thirty days I could read, and does not move.")
+        if scale.get("quiet"):
+            c = scale["centre"]
+            said += (f" For now warmth makes no step {'warmer' if scale['quiet'] > 0 else 'drier'}: you set it, "
+                     "or took back a step it made, while your messages read that way, and it waits until the "
+                     f"share is back between {max(0.0, c - d1 + m):.0%} and {min(1.0, c + u1 - m):.0%}.")
+    else:
+        said += (f" My scale is not set yet: it is centred once, the first time {WARM_WINDOW_DAYS} days with "
+                 "messages can be read, where warmth then stands.")
+    return said
+
+
 def view(home) -> str:
     """The character for the owner: the sentence, the dials, the pins, and how it got here."""
     state = load(home)
@@ -2054,10 +2482,10 @@ def view(home) -> str:
            "Dials (-2 to +2): " + describe(state["dials"]),
            ("Pinned (they do not move by themselves): " + ", ".join(state["pins"])) if state["pins"]
            else "Nothing is pinned.",
-           "Each dial moves by itself, one step at a time, when the days since it last moved (two weeks at most) "
-           "sit clearly away from my own usual, taken together. Warmth from how your messages to me sound and "
-           "humour from how my own work goes: each of those days is compared with each of my usual days "
-           "before them, and the same bar holds for a step up and a step down. Directness from how my "
+           "Each dial moves by itself, one step at a time. Humour moves when the days since it last moved "
+           "(two weeks at most) sit clearly away from my own usual, taken together: it reads how my own work "
+           "goes, each of those days is compared with each of my usual days before them, and the same bar holds "
+           "for a step up and a step down. " + warmth_words(state, _days_until(home)) + " Directness from how my "
            "answers are judged (toward diplomatic when more of a day's answers than usual are corrected or "
            "thumbed down, toward blunt when more are thumbed up; back toward the middle when that kind of "
            "judgment falls off again, or when three weeks pass with no more of it than before the step). A dial "
@@ -2067,8 +2495,7 @@ def view(home) -> str:
            "whole character again from where it began."]
     if RULE_HELD:
         _held = ", ".join(RULE_HELD)
-        out.append(f"For now {_held} does not move by itself (its rule is being reworked): it stays where it "
-                   "is unless you set it.")
+        out.append(f"For now {_held} does not move by itself: it stays where it is unless you set it.")
     try:
         from . import tastes as _tastes
         # review r2 (§4UH): this view is a system reply, and a reply goes back to the model as history —
@@ -2236,4 +2663,6 @@ def command(text: str, home, *, now=None) -> Optional[str]:
     if not -LIMIT <= target <= LIMIT:
         return f"{d} is already at its end ({cur:+d}). Nothing changed."
     _state, said = set_dial(home, d, target, why="the owner's \"character\" command", now=now)
-    return f"✓ {said}\n\n{view(home)}" if "→" in said else f"{said[0].upper()}{said[1:]}. Nothing changed."
+    if "→" in said or HOME_NOW in said:
+        return f"✓ {said}\n\n{view(home)}"
+    return f"{said[0].upper()}{said[1:]}. Nothing changed."

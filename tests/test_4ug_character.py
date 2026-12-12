@@ -108,6 +108,10 @@ def _fresh(monkeypatch):
     # §4XN: … and the one bar of warmth and humour at the same lead, so three stated days still make a step
     monkeypatch.setattr(C, "_window_standings", _stated_standings)
     monkeypatch.setattr(C, "SHIFT_STEP", C.SHIFT_IN)
+    # rule 6 (§4XN): warmth is read as a LEVEL now (tests/test_4xn_character.py). These tests are about the
+    # standing rule and the counting around it, which do not care which dial they move: warmth is read by them
+    # here as humour is in the shipped rule
+    monkeypatch.setattr(C, "LEVEL", ())
     C._MEMO.clear()
     A._SELF_IMAGE_BY_REQ.clear()
     A._MOOD_SHADE_BY_REQ.clear()

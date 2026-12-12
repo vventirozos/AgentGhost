@@ -61910,3 +61910,34 @@ Scratch commits 267b9e8 … (fix/agent `main`, merged `char` cf8a1bf); 30 files 
   `evidence_from` freezes a dial; a redo after a failed last replay write miscounts `moves_before`;
   `days.day_line` raises on junk in arc / shades; marked refusals that ARE the world's "no" (a guard without a
   who-may-act code) still count as failed calls.
+
+
+### §4XN-c — warmth level rule (dial rule 6), hold lifted — DEPLOYED 2026-12-12 (pid 3604)
+
+Operator asked for a rethink of warmth's rule (held since §4XN-b) and chose a PERSONAL scale.
+- **Rule:** warmth reads only the share of the owner's messages that sounded warm (`said_upbeat / said_read`), POOLED
+  over the last 30 days with messages (looked for in the last 210 records; needs the full 30 days and ≥ 250
+  messages). `said_unhappy` no longer feeds warmth. Scale `warm_scale` in `character.json`: `centre` anchored ONCE on
+  the first full reading, never re-centred; `home` = the dial then. Bands: +1 at +0.10, +2 at +0.25, −1 at −0.10,
+  −2 at −0.20, margin 0.03 both sides; one step a day toward `clamp(home + offset)`. No path memory but the scale.
+- **Owner commands:** set / reset move `home` only (centre kept), with `quiet` toward the side the reading lies until
+  it is back in the home band. A veto of a step AWAY keeps home and quiets that side; a veto of the way HOME is
+  exactly a setting of the restored value. Setting the value it already has makes it home.
+- **Robustness:** an invalid / missing / future-dated scale is re-derived from records + log (`_sound_scale`); a replay
+  keeps a valid stored scale and leaves warmth's rows as lived (`kept`) when the anchoring days are gone.
+- `RULE_HELD = ()` (mechanism kept), `RULE_VERSION` 6, humour and directness byte-identical to rule 5.
+- **Do not re-add:** re-centring on a set or a veto (38/40 and 32/40 runs overshot the owner's value); anchoring on 14
+  days (steady owner moved 12/20); a reading on a partial window (moved during silence, stuck at −2); a separate
+  way-home-veto rule (stepped past the owner's value the next day).
+- **Verification:** 3 review rounds (2 reviewers, then 1, then 1): round 1 two MAJOR + minors, round 2 one MAJOR
+  (operator approved one narrow fix), round 3 CONVERGED (one test NIT, fixed and shown to fail on the hand mutant).
+  Battery `scripts/mutate_4xn_char.py`: 471 mutants + 139 of 4VU, every survivor closed, controls right. Ring 4,944
+  passed. Full suite 45,002 tests, 3 failures = the 3 known scratch-copy artefacts; lint gate OK; docs build/check clean.
+  Steady owner 600×150 days: 0 warmth moves. Real records (copy): no move, −1 / +1 / 0, centre 0.2552.
+- **Expected live:** no move at deploy; steps to −2 only at a 30-day share ≈ 12.5 % (now 24 %), up at ≈ 38.5 %. If the
+  coming weeks read like the last 14 days (17 %): 0 / 6 / 10 of 200 runs step to −2 within 14 / 30 / 60 days.
+- **Limits (documented):** owner cannot re-centre; under ~8–9 messages per active day or < 1 active day in 7 → no
+  reading; ~180 silent days → no reading until 30 new days; a damaged day record can shift a reading slightly; a
+  well-formed hand-planted scale is believed; first command after a lost scale costs ~3 s at 530 records; warmth's old
+  standing code is still in `character.py` (reached only with `LEVEL = ()`) — cleanup owed. Directness still never
+  moves on the owner's days.

@@ -154,7 +154,7 @@ def test_the_views_say_humour_listens_to_its_own_work(tmp_path, monkeypatch):
         if intent:
             monkeypatch.setenv("GHOST_INTENT", intent)
         v, b = C.view(tmp_path), LOOP.banner(tmp_path)
-        assert "humour from how my own work goes" in v and "joke with" not in v
+        assert "Humour moves when" in v and "it reads how my own work goes" in v and "joke with" not in v
         assert "toward diplomatic when more of a day's answers than usual are corrected or thumbed down" in v
         assert "toward blunt when more are thumbed up" in v
         assert "how you talk to me, how my own work goes, how my answers are judged" in b and "joke with" not in b
@@ -997,7 +997,7 @@ def _write_character(home, *, rule, dials, rows, through):
 
 def test_a_character_of_rule_two_is_replayed_under_the_current_rule(tmp_path):
     # catches: a rule change that leaves the live path as the old rule made it (the version not bumped)
-    assert C.RULE_VERSION == 5
+    assert C.RULE_VERSION == 6
     start = {"at": "2027-01-01T10:00:00Z", "kind": C.KIND_START, "dials": dict(C.START), "why": "the starting character"}
     old_move = {"at": "2027-01-20T03:00:00Z", "kind": C.KIND_MOVE, "rule": 2, "dial": "humour", "from": 1, "to": 2,
                 "why": "4 days read better than its usual, in how often the owner joked with it",
@@ -1007,14 +1007,14 @@ def test_a_character_of_rule_two_is_replayed_under_the_current_rule(tmp_path):
                             rows=[start, old_move], through=days[-1]["date"])
     assert C.needs_replay(C.load(tmp_path), C.log_rows(tmp_path))
     said = C.replay(tmp_path, days, now=datetime.datetime(2027, 2, 1, 10, tzinfo=UTC))
-    assert said.startswith("the rule that moves the dials changed (now rule 5)")
+    assert said.startswith("the rule that moves the dials changed (now rule 6)")
     state = C.load(tmp_path)
     # 25 ordinary days move nothing under rule 4: the joking move is gone, the dials are the start's
-    assert state["rule"] == 5 and state["dials"] == dict(C.START)
+    assert state["rule"] == 6 and state["dials"] == dict(C.START)
     rows = C.log_rows(tmp_path)
     assert [r["kind"] for r in rows] == [C.KIND_START, C.KIND_REPLAY]
     assert "joked" not in (root / C.LOG_FILENAME).read_text()
-    kept = list(root.glob("character.log.before-rule5.*.jsonl"))
+    kept = list(root.glob("character.log.before-rule6.*.jsonl"))
     assert len(kept) == 1 and "joked" in kept[0].read_text()
     assert not C.needs_replay(C.load(tmp_path), C.log_rows(tmp_path))
 
@@ -1025,7 +1025,7 @@ def test_the_daily_rule_replays_a_rule_two_character_before_it_runs(tmp_path):
     _write_character(tmp_path, rule=2, dials=dict(C.START), rows=[start], through=days[-2]["date"])
     assert C.daily(tmp_path, days, now=datetime.datetime(2027, 1, 11, 10, tzinfo=UTC)) == []
     state = C.load(tmp_path)
-    assert state["rule"] == 5 and state["daily_through"] == days[-1]["date"] and state["dials"] == dict(C.START)
+    assert state["rule"] == 6 and state["daily_through"] == days[-1]["date"] and state["dials"] == dict(C.START)
     assert C.log_rows(tmp_path)[-1]["kind"] == C.KIND_REPLAY
 
 

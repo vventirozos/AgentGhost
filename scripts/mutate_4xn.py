@@ -32,8 +32,8 @@ MUT = [
     ('S14 cut-pride-marked-heard', A, '                            shade_heard=("" if _unanswered else _shade_heard))', '                            shade_heard=_shade_heard)'),
     ('S15 pride-never-heard', A, '                            shade_heard=("" if _unanswered else _shade_heard))', '                            shade_heard="")'),
     ('S16 hand-back-behind-the-gate', A, '            mood_shade_hand_back(self.context, str(req_id or ""), cut=_unanswered)\n            if mood_moves_on_this_request(self.context):', '            if mood_moves_on_this_request(self.context):\n                mood_shade_hand_back(self.context, str(req_id or ""), cut=_unanswered)\n            if mood_moves_on_this_request(self.context):'),
-    ('H0 warmth-not-held', 'src/ghost_agent/selfhood/character.py', 'RULE_HELD = ("warmth",)', 'RULE_HELD = ()'),
-    ('H0b humour-held-too', 'src/ghost_agent/selfhood/character.py', 'RULE_HELD = ("warmth",)', 'RULE_HELD = ("warmth", "humour")'),
+    ('H0 warmth-held-again', 'src/ghost_agent/selfhood/character.py', 'RULE_HELD = ()', 'RULE_HELD = ("warmth",)'),
+    ('H0b humour-held', 'src/ghost_agent/selfhood/character.py', 'RULE_HELD = ()', 'RULE_HELD = ("humour",)'),
     ('H0c hold-not-read', 'src/ghost_agent/selfhood/character.py', '        if dial in state.get("pins", []) or dial in RULE_HELD:', '        if dial in state.get("pins", []):'),
     ('H0d view-silent-on-the-hold', 'src/ghost_agent/selfhood/character.py', '    if RULE_HELD:\n        _held', '    if False:\n        _held'),
     # walls

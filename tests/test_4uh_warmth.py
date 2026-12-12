@@ -358,7 +358,8 @@ def test_the_day_record_line_says_how_the_owner_talked_in_counts():
     assert "your messages" not in D.day_line(_rec())
 
 
-def test_the_pull_line_matches_the_rule_and_says_when_there_is_no_norm():
+def test_the_pull_line_matches_the_rule_and_says_when_there_is_no_norm(monkeypatch):
+    monkeypatch.setattr(C, "LEVEL", ())      # rule 6: the standing rule's line, read on warmth as it was built
     days = _dated([_rec(msgs_rated=6, msgs_warm=1)] * C.STAND_MIN_DAYS + [_rec(msgs_rated=6, msgs_warm=3)])
     line = C.pull_line(days, days[-1]["date"])
     assert line.startswith(days[-1]["date"] + " vs usual: ")
@@ -380,7 +381,8 @@ def test_the_pull_line_matches_the_rule_and_says_when_there_is_no_norm():
     assert "warmth about usual (0.17 vs 0.17)" in usual
 
 
-def test_the_pull_line_never_raises():
+def test_the_pull_line_never_raises(monkeypatch):
+    monkeypatch.setattr(C, "LEVEL", ())      # rule 6: the standing rule's line, read on warmth as it was built
     assert isinstance(C.pull_line(None, "2026-11-13"), str)
     assert isinstance(C.pull_line([{"date": "2026-11-13", "msgs_rated": "x", "praise": object()}], "2026-11-13"), str)
     assert C.pull_line([], "2026-11-13") == "2026-11-13 vs usual: warmth no signal today · humour no signal today · directness no signal today"

@@ -851,12 +851,23 @@ def build_sd_cli_args(prompt: str, width: int, height: int, steps: int,
 
 
 _SUDO_DROP = "sudo -n sh -c"
-_PRE_DROP = "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory"
+# 12-12: NvMap keeps GPU pages freed by the last render in a page pool (up to
+# pool_size = 952 MB on ghost). Nobody owns them, yet they count as used, so
+# sd-cli's UMA check saw ~0.9 GB less. Writing a page count to
+# shrink_page_pools releases that many; pool_size covers the whole pool.
+# Skipped where the driver has no such knob; the exit code stays compact's.
+_NVMAP_PARAMS = "/sys/module/nvmap/parameters"
+_PRE_DROP = (
+    "sync; echo 3 > /proc/sys/vm/drop_caches; "
+    f"[ -w {_NVMAP_PARAMS}/shrink_page_pools ] && "
+    f"cat {_NVMAP_PARAMS}/pool_size > {_NVMAP_PARAMS}/shrink_page_pools; "
+    "echo 1 > /proc/sys/vm/compact_memory"
+)
 
 
 def _drop_caches_now() -> bool:
-    """Empty the page cache and compact before a run. False (logged, not
-    fatal) when passwordless sudo is unavailable."""
+    """Empty the page cache, drain the NvMap page pool and compact before a
+    run. False (logged, not fatal) when passwordless sudo is unavailable."""
     try:
         r = subprocess.run(shlex.split(_SUDO_DROP) + [_PRE_DROP],
                            capture_output=True, timeout=30)

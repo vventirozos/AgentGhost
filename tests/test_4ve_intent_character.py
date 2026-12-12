@@ -79,6 +79,10 @@ def _at(minute):
 def _intent_env(monkeypatch):
     for k in ("GHOST_INTENT", "GHOST_INTENT_CHARACTER"):
         monkeypatch.delenv(k, raising=False)
+    # rule 6 (§4XN): warmth is read as a LEVEL now (tests/test_4xn_character.py). The intent scale of a day's
+    # warmth number and the standing rule on it are tested here as they were built: warmth is read by the
+    # standing rule in this file, as humour is in the shipped rule
+    monkeypatch.setattr(C, "LEVEL", ())
 
 
 def _count(home, *rows):
@@ -848,7 +852,7 @@ def test_the_view_says_what_humour_listens_to(tmp_path, monkeypatch):
         if mode:
             monkeypatch.setenv("GHOST_INTENT", mode)
         v = C.view(tmp_path)
-        assert "humour from how my own work goes" in v and "you joke" not in v and "joking" not in v
+        assert "it reads how my own work goes" in v and "you joke" not in v and "joking" not in v
         assert "toward diplomatic when more of a day's answers than usual are corrected or thumbed down" in v
         assert "toward blunt when more are thumbed up" in v
 

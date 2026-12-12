@@ -62,6 +62,10 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(C, "SHIFT_OUT", C.SHIFT_IN)
     # §4XN: … and the one bar of warmth and humour at the same lead, so three stated days still make a step
     monkeypatch.setattr(C, "_window_standings", _stated_standings)
+    # rule 6 (§4XN): warmth is read as a LEVEL now (tests/test_4xn_character.py). These tests are about the
+    # standing rule and the counting around it, which do not care which dial they move: warmth is read by them
+    # here as humour is in the shipped rule
+    monkeypatch.setattr(C, "LEVEL", ())
     monkeypatch.setattr(C, "SHIFT_STEP", C.SHIFT_IN)
     C._MEMO.clear()
     yield
@@ -106,8 +110,8 @@ def test_a_path_made_by_the_old_rule_is_worked_out_again_under_the_current_one(t
                      through="2026-11-03", changed={"humour": "2026-11-03"})
     assert C.load(home)["rule"] == 0 and C.needs_replay(C.load(home), C.log_rows(home))
     said = C.replay(home, days, now=datetime.datetime(2026, 11, 22, 10, tzinfo=UTC))
-    assert C.RULE_VERSION == 5                                # §4XN: bump this pin with the rule, on purpose
-    assert said.startswith("the rule that moves the dials changed (now rule 5)")
+    assert C.RULE_VERSION == 6                                # §4XN: bump this pin with the rule, on purpose
+    assert said.startswith("the rule that moves the dials changed (now rule 6)")
     assert "1 automatic move of the old rule replaced by 2" in said
     state = C.load(home)
     # the current rule over the same three days: humour back toward 0, directness away from it
@@ -124,7 +128,7 @@ def test_a_path_made_by_the_old_rule_is_worked_out_again_under_the_current_one(t
     assert moves[0]["why"].startswith("3 days read worse than the usual days before them")
     assert moves[1]["why"].startswith("3 days read: more of its answers corrected or thumbed down than its usual")
     assert "OLD RULE WORDS" not in (home / C.SELFHOOD_REL / C.LOG_FILENAME).read_text()
-    kept = list((home / C.SELFHOOD_REL).glob("character.log.before-rule5.*.jsonl"))
+    kept = list((home / C.SELFHOOD_REL).glob("character.log.before-rule6.*.jsonl"))
     assert len(kept) == 1 and "OLD RULE WORDS" in kept[0].read_text()
     # the move is stamped at the close of the day it read, as the daily rule would have written it
     assert C._mood_day(datetime.datetime.fromisoformat(moves[0]["at"].replace("Z", "+00:00"))) == "2026-11-04"
@@ -208,6 +212,10 @@ def test_a_replay_cut_short_is_done_whole_at_the_next_try(tmp_path, monkeypatch)
     monkeypatch.setattr(C, "SHIFT_OUT", C.SHIFT_IN)
     # §4XN: … and the one bar of warmth and humour at the same lead, so three stated days still make a step
     monkeypatch.setattr(C, "_window_standings", _stated_standings)
+    # rule 6 (§4XN): warmth is read as a LEVEL now (tests/test_4xn_character.py). These tests are about the
+    # standing rule and the counting around it, which do not care which dial they move: warmth is read by them
+    # here as humour is in the shipped rule
+    monkeypatch.setattr(C, "LEVEL", ())
     monkeypatch.setattr(C, "SHIFT_STEP", C.SHIFT_IN)
     assert (home / C.SELFHOOD_REL / C.LOG_FILENAME).read_text() == before
     assert C.needs_replay(C.load(home), C.log_rows(home))

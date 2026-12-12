@@ -201,8 +201,10 @@ def banner(home) -> str:
     # §4VU: one sentence whatever the intent switch says — humour reads its own work on every day again
     listens = "how you talk to me, how my own work goes, how my answers are judged"
     head = ("**The strange loop** — my character is a sentence that every reply I write to you hears. What those "
-            f"replies bring back ({listens}) is counted "
-            "each day against my own last three weeks, and when the days add up a dial moves, which changes the "
+            f"replies bring back ({listens}) is read "
+            "each day against my own past (my work and how my answers are judged against my usual days; how you "
+            "talk to me as the share of warm messages over my last month, on a scale of my own), and when it "
+            "adds up a dial moves, which changes the "
             "sentence the next replies hear: self → replies → days → self.")
     if not C.enabled():
         return (head + "\n\nThe character is switched off (GHOST_CHARACTER=0), so no sentence is heard and the "

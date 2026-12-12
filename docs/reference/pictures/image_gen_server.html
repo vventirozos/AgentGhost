@@ -110,6 +110,11 @@
     (<code>sudo -n sh -c 'while kill -0 &lt;pid&gt;; do echo 1 &gt; /proc/sys/vm/drop_caches; sleep 1; done'</code>)
     keeps dropping it every second while sd-cli runs, exiting by itself when the pid is gone. It
     needs passwordless sudo on the node; without it the node logs a warning and runs unprotected.
+    The same pre-run step also empties NvMap's page pool: after a render the driver keeps the freed
+    GPU pages (up to <code>pool_size</code>, 952 MB on ghost) for reuse, owned by no process but
+    counted as used. Writing that page count to
+    <code>/sys/module/nvmap/parameters/shrink_page_pools</code> releases them (writing 1 releases
+    nothing). Hosts without the nvmap driver skip this part.
   </div>
 
   <h2>Editing with a reference image (§4JV)</h2>

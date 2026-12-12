@@ -263,6 +263,31 @@ class TestRunner:
         assert "drop_caches" in side.args[-1]
         assert side.waited is not None      # reaped after the main process
 
+    def test_pre_drop_drains_the_whole_nvmap_pool(self, monkeypatch, tmp_path):
+        """12-12: the pre-run drop writes pool_size into shrink_page_pools
+        (writing 1 released nothing on ghost; the page count drains it), and
+        skips the drain where the knob is missing without failing."""
+        mod = _load_server(monkeypatch)
+        params = tmp_path / "nvmap"
+        params.mkdir()
+        (params / "pool_size").write_text("243836\n")
+        (params / "shrink_page_pools").write_text("0\n")
+        proc = tmp_path / "proc"
+        proc.mkdir()
+        cmd = (mod._PRE_DROP.replace(mod._NVMAP_PARAMS, str(params))
+               .replace("/proc/sys/vm", str(proc)).replace("sync; ", ""))
+        assert subprocess.run(["sh", "-c", cmd]).returncode == 0
+        assert (params / "shrink_page_pools").read_text().strip() == "243836"
+        assert (proc / "drop_caches").read_text().strip() == "3"
+        assert (proc / "compact_memory").read_text().strip() == "1"
+        # No nvmap driver: the drain is skipped, caches still dropped, rc 0.
+        missing = tmp_path / "absent"
+        cmd2 = cmd.replace(str(params), str(missing))
+        (proc / "compact_memory").unlink()
+        assert subprocess.run(["sh", "-c", cmd2]).returncode == 0
+        assert (proc / "compact_memory").read_text().strip() == "1"
+        assert not missing.exists()
+
     def test_nonzero_exit_raises_with_log_tail(self, monkeypatch, fake_popen):
         mod = _load_server(monkeypatch)
         fake_popen.behaviour["sd-cli"] = {"rc": 1, "out": "a\nb\nCUDA error: out of memory\n"}

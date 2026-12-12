@@ -1259,13 +1259,3 @@ def _labs_host_id_memo():
     _L = _sys.modules.get("ghost_agent.tools.labs")
     if _L is not None:
         _L._LAST_HOST_ID.clear()
-
-
-@pytest.fixture(autouse=True)
-def _dial_rule_hold_lifted(monkeypatch):
-    """§4XN (operator 2026-12-12): the shipped rule makes no automatic move for the dials in
-    ``character.RULE_HELD`` (warmth). The rule's own mechanics are tested with the hold lifted — like the
-    character's lean above; the tests of the hold itself put the shipped value back
-    (tests/test_4xn_character.py, which also pins the shipped constant from the source)."""
-    from ghost_agent.selfhood import character as _character
-    monkeypatch.setattr(_character, "RULE_HELD", ())

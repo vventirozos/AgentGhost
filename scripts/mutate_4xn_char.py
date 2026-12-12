@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-r"""§4XN battery — the character's dials under rule 5 (`selfhood/character.py`: `_standing_of`, `_window_standings`,
+r"""§4XN battery — the character's dials under rule 6 (warmth's level on its scale: `_warm_day`, `warm_pool`,
+`warm_reading`, `_scale`, `_anchor`, `_set_scale`, `_veto_scale`, `_sound_scale`, `_warm_offset`, `_close_scale`,
+`_propose_warmth`, the scale in `set_dial` / `veto` / `reset` / `replay_path` and its two walks, the owner's view; humour's standing rule: (`selfhood/character.py`: `_standing_of`, `_window_standings`,
 `_propose`, the tone and work signals in `day_signals`, `_has_said`, `_answers`, `_count`, `daily`'s take-back of
 an unlogged move, `replay` outside the lock, `section_text`; `selfhood/days.py`: `_said_row`, `owner_said`,
 `fill_said` and the two places that call them).
@@ -41,7 +43,7 @@ _JUDGED = '    if not _sound(rec, JUDGED_COUNTS):\n        faulted = approved = 
 _SOUND = '            if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= COUNT_MAX:\n                return False'
 _MOMENT = '    except ValueError:\n        return None\n    return _now(t) if 1971 <= t.year <= 9998 else None' 
 _AVAIL = '        except OverflowError:                     # the last day of the calendar has no end to be read at\n            return ""' 
-_LAST = '            os.replace(tmp, log)\n            # … and the character LAST: its rule version is what says the replay is done (``needs_replay``)\n            state["dials"] = dict(end["dials"])\n            state["changed"] = dict(end["changed"])\n            state["rule"] = RULE_VERSION\n            _write(home, state)\n'
+_LAST = '            os.replace(tmp, log)\n            # … and the character LAST: its rule version is what says the replay is done (``needs_replay``)\n            state["dials"] = dict(end["dials"])\n            state["changed"] = dict(end["changed"])\n            state["warm_scale"] = end["warm_scale"]\n            state["rule"] = RULE_VERSION\n            _write(home, state)\n'
 _ARCH = '            _write_rows(root / f"character.log.before-rule{RULE_VERSION}.{stamp_}.jsonl", rows)\n'
 _DMOMENT = '    except OverflowError:\n        return None\n    return at if at is not None and 1971 <= at.year <= 9998 else None' 
 _DOUBT = '    doubt = doubtful(label, text if isinstance(text, str) else "")\n    if HELD_TASK in (held, doubt):\n        return None\n    if doubt == HELD_SARCASM:\n        held = HELD_SARCASM'
@@ -72,7 +74,7 @@ _RECENT = '    recent = ordered[-(EVIDENCE_DAYS + BASE_DAYS):]'
 _LOST = '            if lost:\n                # §4XN: a move without its row'
 _BACK = '                    state["dials"][dial] = was[dial][0]\n                    if was[dial][1]:\n                        state["changed"][dial] = was[dial][1]\n                    else:\n                        state["changed"].pop(dial, None)'
 _LOSTC = '                    lost.append(mv["dial"])\n                    continue'
-_PATH = '        new_rows, end = replay_path(rows, days, state["daily_through"])      # no lock held'
+_PATH = '        new_rows, end = replay_path(rows, days, state["daily_through"],      # no lock held'
 _CHK = '            if load(home) != state or log_rows(home) != rows:\n                continue                                     # changed while the path was worked out: again'
 _SEC = '    return f"{HEADER}\\n{liked}\\n\\n" if liked else ""'
 _WORDS_ALL = '    if said and names and all(x == SCALE_TONE for x in names):'
@@ -98,6 +100,51 @@ _WANT = '                and not (_is_int(r.get("said_version")) and r.get("said
 _FIRST = '            if day <= first:\n                continue\n            r.update(owner_said(home, day, tz=tz, rows=rows))'
 _FILLCALL = '            fill_said(home, tz=tz, now=now)'
 _BUILD = '    rec.update(owner_said(home, day, tz=tz))            # §4XN: how the messages sounded (what warmth reads)'
+
+_WDAY = '    if not _sound(rec, WARM_COUNTS) or "said_upbeat" not in rec or not _has_said(rec):'
+_WVER = '    if _count(rec, "said_version") != _D.SAID_COUNT_VERSION or upbeat > read:'
+_WGOT = '    got = [(str(d.get("date") or ""), r) for d, r in ((d, _warm_day(d)) for d in ordered[-WARM_SPAN:])\n           if r is not None][-WARM_WINDOW_DAYS:]'
+_WSHARE = '    return {**pool, "share": pool["warm"] / pool["msgs"]}'
+_WMIN = '    if pool["days"] < WARM_WINDOW_DAYS or pool["msgs"] < WARM_MIN_MSGS:'
+_WSC = '    if isinstance(c, bool) or not isinstance(c, (int, float)) or not 0 <= c <= 1:'
+_WSH = '    if isinstance(h, bool) or not isinstance(h, int) or not -LIMIT <= h <= LIMIT:'
+_WSA = '    if not at or (today and at > today):'
+_WSQ = '            **({"quiet": raw["quiet"]} if isinstance(raw.get("quiet"), int) and raw["quiet"] in (-1, 1)\n               and not isinstance(raw["quiet"], bool) else {})}'
+_WANC = '    return {"centre": round(reading["share"], 4), "home": clamp(home), "at": day, "from": reading["from"],'
+_WKEEP = '    out = {**{k: v for k, v in scale.items() if k != "quiet"}, "home": clamp(home), "at": day}\n'
+_WSIDE = '    side = next((q for q in (-1, 1) if reading is not None\n                 and _warm_offset(reading["share"], scale["centre"], q) * q > 0), 0)\n    return {**out, "quiet": side} if side else out\n'
+_WVETO = '    if abs(old - scale["home"]) < abs(back - scale["home"]):             # it was on its way home\n        return _set_scale(scale, reading, back, day)\n    return {**scale, "quiet": 1 if old > back else -1}\n'
+_WLVETO = '            upto = _days_until(home, day)\n            state["warm_scale"] = _veto_scale(_sound_scale(state, log_rows(home), upto, day), old, back, day,\n                                              warm_reading(upto))'
+_WOUP = '    while t < LIMIT and round(share - _warm_edge(centre, t), 9) >= WARM_MARGIN:'
+_WODN = '    while t > -LIMIT and round(_warm_edge(centre, t - 1) - share, 9) >= WARM_MARGIN:'
+_WQUIET = '        if quiet and reading is not None and _warm_offset(reading["share"], scale["centre"], quiet) * quiet <= 0:'
+_WFULL = '    if reading is None:\n        return None\n    return _anchor('
+_WHOME = '    return _anchor(reading, clamp((state.get("dials") or {}).get("warmth", 0)), day)'
+_WSTEP = '    if target == old or (target - old) * scale.get("quiet", 0) > 0:      # there, or the way the owner said no to'
+_WTARGET = '    off = _warm_offset(share, centre, old - home)\n    target = clamp(home + off)\n'
+_WNONE = '    if scale is None or reading is None:\n        return None\n    old = clamp(state["dials"].get("warmth", 0))'
+_WSET = '        state["changed"][d] = _mood_day(now)\n        if d in LEVEL:\n            _owner_put(home, state, now)\n        _write(home, state)\n        _log(home, {"at": _iso(now), "kind": KIND_OWNER,'
+_WNOW = '    day = _mood_day(now)\n    days = _days_until(home, day)\n    state["warm_scale"] = _set_scale(_sound_scale(state, log_rows(home), days, day), warm_reading(days),\n'
+_WKEPT = '    sound = _scale(kept)\n    got = end["warm_scale"]\n    if sound is not None and (got is None or (got["centre"], got["from"]) != (sound["centre"], sound["from"])):\n        out, end = _replay_walk(rows, days, through, lived=True)\n        end["warm_scale"] = sound\n'
+_WYSTART = '            if is_reset_row(r):\n                scale = _set_scale(scale, reading_at(r), dials["warmth"], day)\n            elif not lived:\n                scale = None'
+_WYSET = '            if d in LEVEL:\n                scale = (_veto_scale(scale, row["from"], to, day, reading_at(r)) if row["kind"] == KIND_VETO\n                         else _set_scale(scale, reading_at(r), to, day))'
+_WYSAME = '            if to == dials[d]:\n                if d in LEVEL and kind == KIND_OWNER:\n'
+_WSOUND = '    sound = _scale(state.get("warm_scale"), today)\n    if sound is not None or warm_reading(days) is None:\n        return sound\n    try:\n        end = replay_path(rows, days, _real_date(state.get("daily_through")))[1]\n'
+_WDSOUND = '            state["warm_scale"] = _sound_scale(state, log_rows(home), usable, today)\n'
+_WSAME = '            scale = _sound_scale(state, log_rows(home), _days_until(home, day), day) if d in LEVEL else None\n            if scale is None or scale["home"] == new:\n                if scale is not None and _scale(state.get("warm_scale"), day) is None:\n                    state["warm_scale"] = scale          # worked out again (seconds on a long history): kept,\n                    _write(home, state)                  # so the next answer does not pay for it again\n                return state, f"{d} is already at {old:+d}"\n            state["changed"][d] = day\n            _owner_put(home, state, now)\n            _write(home, state)\n            _log(home, {"at": _iso(now), "kind": KIND_OWNER, "dial": d, "from": old, "to": new,\n'
+_WLIVED = '        if lived and d in LEVEL and kind in (KIND_OWNER, KIND_VETO, KIND_MOVE):\n'
+_WLROW = '                out.append({**r, "rule": RULE_VERSION, "kept": _rule_of({"rule": r.get("kept")}, absent=_rule_of(r)),\n                            **({"through": read} if read else {})})\n'
+_WLCLOSE = '        if not lived:\n            scale = _close_scale(seen, {"dials": dials, "warm_scale": scale}, done)\n'
+_WLSTANDS = '                or (lived and r.get("kind") == KIND_MOVE and resolve_dial(r.get("dial")) in LEVEL))\n'
+_WMATCH = '                    scale = _set_scale(scale, reading_at(r), to, day)\n                    if day:\n                        changed[d] = day\n                    out.append({**{k: v for k, v in r.items() if k not in ("of", "of_to")}, "dial": d, "to": to,\n                                "from": to})\n'
+_WSIDEW = '    side = ("about where my scale is centred" if off == 0 else\n            f"clearly {\'more\' if off > 0 else \'less\'} than where my scale is centred")\n'
+_WEND = "{'' if target == home + off else ', the end of the dial'}"
+_WVIEW = '            f"a day, when the share of warm messages is {pts(u1 + m)} points above the scale\'s centre or "\n            f"{pts(d1 + m)} below it (a second step at {pts(u2 + m)} above, or {pts(d2 + m)} below), and comes "\n            f"back when the share is within {pts(u1 - m)} points again (within {pts(u2 - m)} above or "\n            f"{pts(d2 - m)} below for the second step).")\n'
+_WVQ = '        if scale.get("quiet"):\n            c = scale["centre"]\n            said += (f" For now warmth makes no step {\'warmer\' if scale[\'quiet\'] > 0 else \'drier\'}: you set it, "\n'
+_WVQB = 'f"share is back between {max(0.0, c - d1 + m):.0%} and {min(1.0, c + u1 - m):.0%}.")'
+_WCMD = '    if "→" in said or HOME_NOW in said:\n'
+_WRESETW = '        said += ("; for humour and directness the days before today no longer count toward a move (warmth goes "\n                 "on reading its last month of messages, from its starting position)")\n'
+LP = "src/ghost_agent/selfhood/loop.py"
 
 MUT = [
     ('CONTROL no-op', CH, 'def _standing_of(v: float, w: float, usual: List[Tuple[float, float]]) -> float:', 'def _standing_of(v: float, w: float, usual: List[Tuple[float, float]]) -> float:  # no-op'),
@@ -172,8 +219,8 @@ MUT = [
     ('SM5 9998-is-no-moment', CH, _MOMENT, _MOMENT.replace('t.year <= 9998', 't.year < 9998')),
     ('SM6 the-last-day-of-the-calendar-raises', CH, _AVAIL, _AVAIL.replace('except OverflowError:', 'except ZeroDivisionError:')),
     ('SM7 stamp-without-a-zone-is-no-moment', CH, _MOMENT, _MOMENT.replace('return _now(t) if', 'return t if')),
-    ('RO1 character-written-first', CH, _ARCH, '            state["dials"] = dict(end["dials"])\n            state["changed"] = dict(end["changed"])\n            state["rule"] = RULE_VERSION\n            _write(home, state)\n' + _ARCH),
-    ('RO2 character-written-before-the-rename', CH, _LAST, '            state["dials"] = dict(end["dials"])\n            state["changed"] = dict(end["changed"])\n            state["rule"] = RULE_VERSION\n            _write(home, state)\n            os.replace(tmp, log)\n'),
+    ('RO1 character-written-first', CH, _ARCH, '            state["dials"] = dict(end["dials"])\n            state["changed"] = dict(end["changed"])\n            state["warm_scale"] = end["warm_scale"]\n            state["rule"] = RULE_VERSION\n            _write(home, state)\n' + _ARCH),
+    ('RO2 character-written-before-the-rename', CH, _LAST, '            state["dials"] = dict(end["dials"])\n            state["changed"] = dict(end["changed"])\n            state["warm_scale"] = end["warm_scale"]\n            state["rule"] = RULE_VERSION\n            _write(home, state)\n            os.replace(tmp, log)\n'),
     ('RO3 version-not-written', CH, _LAST, _LAST.replace('            state["rule"] = RULE_VERSION\n', '')),
     ('WN11 five-usual-days-enough', CH, 'STAND_MIN_DAYS = 10', 'STAND_MIN_DAYS = 5'),
     ('WN12 nine-usual-days-enough', CH, _MINE, _MINE.replace('< STAND_MIN_DAYS', '< STAND_MIN_DAYS - 1')),
@@ -264,7 +311,7 @@ MUT = [
     ('LG6 every-move-taken-back', CH, '                for dial in lost:\n                    state["dials"][dial] = was[dial][0]', '                for dial in was:\n                    state["dials"][dial] = was[dial][0]'),
     ('LG7 take-back-not-written', CH, '                        state["changed"].pop(dial, None)\n                _write(home, state)', '                        state["changed"].pop(dial, None)'),
     # ── the replay ──
-    ('RP1 path-worked-out-under-the-lock', CH, _PATH, '        with _LOCK:\n            new_rows, end = replay_path(rows, days, state["daily_through"])'),
+    ('RP1 path-worked-out-under-the-lock', CH, _PATH, '        with _LOCK:\n          new_rows, end = replay_path(rows, days, state["daily_through"],'),
     ('RP2 no-second-look', CH, _CHK, _CHK.replace('if load(home) != state or log_rows(home) != rows:', 'if False:')),
     ('RP3 second-look-at-the-state-only', CH, _CHK, _CHK.replace('load(home) != state or log_rows(home) != rows', 'load(home) != state')),
     ('RP4 second-look-at-the-log-only', CH, _CHK, _CHK.replace('load(home) != state or log_rows(home) != rows', 'log_rows(home) != rows')),
@@ -336,6 +383,275 @@ MUT = [
     ('FL7 fill-never-run', DY, _FILLCALL, '            pass'),
     ('FL8 fill-from-the-day-only', DY, '            r.update(owner_said(home, day, tz=tz, rows=rows))', '            r.update(owner_said(home, day, tz=tz, rows=[]))'),
     ('FL9 no-journal-raises', DY, '        if first is None:\n            return []\n        stamp', '        stamp'),
+    # ══ rule 6: warmth's level ══
+    ('WL1 window-29', CH, 'WARM_WINDOW_DAYS = 30', 'WARM_WINDOW_DAYS = 29'),
+    ('WL2 window-31', CH, 'WARM_WINDOW_DAYS = 30', 'WARM_WINDOW_DAYS = 31'),
+    ('WL3 span-209', CH, 'WARM_SPAN = 210', 'WARM_SPAN = 209'),
+    ('WL4 span-211', CH, 'WARM_SPAN = 210', 'WARM_SPAN = 211'),
+    ('WL7 min-msgs-249', CH, 'WARM_MIN_MSGS = 250', 'WARM_MIN_MSGS = 249'),
+    ('WL8 min-msgs-251', CH, 'WARM_MIN_MSGS = 250', 'WARM_MIN_MSGS = 251'),
+    ('WL9 up-one-at-9', CH, 'WARM_UP = (0.10, 0.25)', 'WARM_UP = (0.09, 0.25)'),
+    ('WL10 up-one-at-11', CH, 'WARM_UP = (0.10, 0.25)', 'WARM_UP = (0.11, 0.25)'),
+    ('WL11 up-two-at-24', CH, 'WARM_UP = (0.10, 0.25)', 'WARM_UP = (0.10, 0.24)'),
+    ('WL12 up-two-at-26', CH, 'WARM_UP = (0.10, 0.25)', 'WARM_UP = (0.10, 0.26)'),
+    ('WL13 down-one-at-9', CH, 'WARM_DOWN = (0.10, 0.20)', 'WARM_DOWN = (0.09, 0.20)'),
+    ('WL14 down-one-at-11', CH, 'WARM_DOWN = (0.10, 0.20)', 'WARM_DOWN = (0.11, 0.20)'),
+    ('WL15 down-two-at-19', CH, 'WARM_DOWN = (0.10, 0.20)', 'WARM_DOWN = (0.10, 0.19)'),
+    ('WL16 down-two-at-21', CH, 'WARM_DOWN = (0.10, 0.20)', 'WARM_DOWN = (0.10, 0.21)'),
+    ('WL17 margin-2', CH, 'WARM_MARGIN = 0.03', 'WARM_MARGIN = 0.02'),
+    ('WL18 margin-4', CH, 'WARM_MARGIN = 0.03', 'WARM_MARGIN = 0.04'),
+    ('WL19 no-margin', CH, 'WARM_MARGIN = 0.03', 'WARM_MARGIN = 0.0'),
+    ('WL20 warmth-by-its-days-standing', CH, 'LEVEL = ("warmth",)', 'LEVEL = ()'),
+    ('WL21 humour-a-level-too', CH, 'LEVEL = ("warmth",)', 'LEVEL = ("warmth", "humour")'),
+    ('WL22 unhappy-read-again', CH, 'WARM_COUNTS = ("said_version", "said_read", "said_upbeat")', 'WARM_COUNTS = ("said_version", "said_read", "said_upbeat", "said_unhappy")'),
+    ('WL23 damaged-warm-count-believed', CH, 'WARM_COUNTS = ("said_version", "said_read", "said_upbeat")', 'WARM_COUNTS = ("said_version", "said_read")'),
+    ('WL24 damaged-read-count-believed', CH, 'WARM_COUNTS = ("said_version", "said_read", "said_upbeat")', 'WARM_COUNTS = ("said_version", "said_upbeat")'),
+    ('WL25 damaged-version-believed', CH, 'WARM_COUNTS = ("said_version", "said_read", "said_upbeat")', 'WARM_COUNTS = ("said_read", "said_upbeat")'),
+    # a day that carries the counts
+    ('WD1 damaged-counts-carried', CH, _WDAY, _WDAY.replace('not _sound(rec, WARM_COUNTS) or ', '')),
+    ('WD2 no-warm-count-is-none-warm', CH, _WDAY, _WDAY.replace('or "said_upbeat" not in rec ', '')),
+    ('WD3 nothing-read-is-a-day', CH, _WDAY, _WDAY.replace(' or not _has_said(rec)', '')),
+    ('WD4 any-version-carried', CH, _WVER, _WVER.replace('_count(rec, "said_version") != _D.SAID_COUNT_VERSION or ', '')),
+    ('WD5 older-versions-carried', CH, _WVER, _WVER.replace('!= _D.SAID_COUNT_VERSION', '> _D.SAID_COUNT_VERSION')),
+    ('WD6 more-warm-than-read-carried', CH, _WVER, _WVER.replace(' or upbeat > read', '')),
+    ('WD7 all-warm-not-carried', CH, _WVER, _WVER.replace('upbeat > read', 'upbeat >= read')),
+    ('WD8 warm-and-read-swapped', CH, '    return read, upbeat\n\n\ndef warm_pool', '    return upbeat, read\n\n\ndef warm_pool'),
+    # the pool and the reading
+    ('WP1 every-record-looked-at', CH, _WGOT, _WGOT.replace('ordered[-WARM_SPAN:]', 'ordered')),
+    ('WP2 every-day-pooled', CH, _WGOT, _WGOT.replace('[-WARM_WINDOW_DAYS:]', '')),
+    ('WP3 first-days-pooled', CH, _WGOT, _WGOT.replace('[-WARM_WINDOW_DAYS:]', '[:WARM_WINDOW_DAYS]')),
+    ('WP4 from-is-the-last-day', CH, '"from": got[0][0] if got else "", "to": got[-1][0] if got else ""}', '"from": got[-1][0] if got else "", "to": got[-1][0] if got else ""}'),
+    ('WP5 to-is-the-first-day', CH, '"from": got[0][0] if got else "", "to": got[-1][0] if got else ""}', '"from": got[0][0] if got else "", "to": got[0][0] if got else ""}'),
+    ('WP6 msgs-are-the-warm-ones', CH, '"msgs": sum(r[0] for _d, r in got), "warm": sum(r[1] for _d, r in got)', '"msgs": sum(r[1] for _d, r in got), "warm": sum(r[1] for _d, r in got)'),
+    ('WP7 a-mean-of-the-days-shares', CH, _WSHARE, '    return {**pool, "share": sum(r[1] / r[0] for r in (_warm_day(d) for d in ordered[-WARM_SPAN:]) if r) / pool["days"]}'),
+    ('WP8 reading-from-days-alone', CH, _WMIN, _WMIN.replace(' or pool["msgs"] < WARM_MIN_MSGS', '')),
+    ('WP9 reading-from-messages-alone', CH, _WMIN, _WMIN.replace('pool["days"] < WARM_WINDOW_DAYS or ', '')),
+    ('WP10 reading-from-29-days', CH, _WMIN, _WMIN.replace('pool["days"] < WARM_WINDOW_DAYS', 'pool["days"] < WARM_WINDOW_DAYS - 1')),
+    ('WP31 reading-from-a-fortnight', CH, _WMIN, _WMIN.replace('pool["days"] < WARM_WINDOW_DAYS', 'pool["days"] < 14')),
+    ('WP11 reading-needs-one-message-more', CH, _WMIN, _WMIN.replace('pool["msgs"] < WARM_MIN_MSGS', 'pool["msgs"] <= WARM_MIN_MSGS')),
+    ('WP12 share-of-the-days', CH, _WSHARE, _WSHARE.replace('pool["warm"] / pool["msgs"]', 'pool["warm"] / pool["days"]')),
+    # the stored scale
+    ('WS1 anything-is-a-scale', CH, '    if not isinstance(raw, dict):\n        return None\n    c, h, at', '    c, h, at'),
+    ('WS2 a-truth-value-is-a-centre', CH, _WSC, _WSC.replace('isinstance(c, bool) or ', '')),
+    ('WS3 a-text-is-a-centre', CH, _WSC, _WSC.replace('not isinstance(c, (int, float)) or ', '')),
+    ('WS4 any-number-is-a-centre', CH, _WSC, _WSC.replace(' or not 0 <= c <= 1', '')),
+    ('WS5 centre-above-one', CH, _WSC, _WSC.replace('not 0 <= c <= 1', 'not 0 <= c')),
+    ('WS6 centre-below-zero', CH, _WSC, _WSC.replace('not 0 <= c <= 1', 'not c <= 1')),
+    ('WS7 centre-one-is-none', CH, _WSC, _WSC.replace('not 0 <= c <= 1', 'not 0 <= c < 1')),
+    ('WS8 centre-zero-is-none', CH, _WSC, _WSC.replace('not 0 <= c <= 1', 'not 0 < c <= 1')),
+    ('WS9 a-truth-value-is-a-home', CH, _WSH, _WSH.replace('isinstance(h, bool) or ', '')),
+    ('WS10 a-fraction-is-a-home', CH, _WSH, _WSH.replace('not isinstance(h, int) or ', '')),
+    ('WS11 any-number-is-a-home', CH, _WSH, _WSH.replace(' or not -LIMIT <= h <= LIMIT', '')),
+    ('WS12 home-at-the-end-is-none', CH, _WSH, _WSH.replace('not -LIMIT <= h <= LIMIT', 'not -LIMIT < h < LIMIT')),
+    ('WS13 a-scale-without-its-day', CH, _WSA, _WSA.replace('not at or ', '')),
+    ('WS14 a-scale-from-the-future', CH, _WSA, _WSA.replace(' or (today and at > today)', '')),
+    ('WS15 a-scale-of-today-is-none', CH, _WSA, _WSA.replace('at > today', 'at >= today')),
+    ('WS16 quiet-never-read', CH, _WSQ, _WSQ.replace('isinstance(raw.get("quiet"), int)', 'False')),
+    ('WS17 quiet-any-number', CH, _WSQ, _WSQ.replace(' and raw["quiet"] in (-1, 1)', '')),
+    ('WS18 quiet-a-truth-value', CH, _WSQ, _WSQ.replace('\n               and not isinstance(raw["quiet"], bool)', '')),
+    ('WS19 quiet-a-fraction', CH, _WSQ, _WSQ.replace('isinstance(raw.get("quiet"), int) and ', '')),
+    ('WS20 from-not-checked', CH, '"at": at, "from": _real_date(raw.get("from")),', '"at": at, "from": raw.get("from"),'),
+    ('WS21 days-not-read', CH, '"days": _count(raw, "days"), "msgs": _count(raw, "msgs"),', '"days": 0, "msgs": _count(raw, "msgs"),'),
+    ('WS22 msgs-not-read', CH, '"days": _count(raw, "days"), "msgs": _count(raw, "msgs"),', '"days": _count(raw, "days"), "msgs": 0,'),
+    # anchoring
+    ('WA1 centre-not-rounded', CH, _WANC, _WANC.replace('round(reading["share"], 4)', 'reading["share"]')),
+    ('WA2 centre-to-two-places', CH, _WANC, _WANC.replace('round(reading["share"], 4)', 'round(reading["share"], 2)')),
+    ('WA3 home-not-clamped', CH, _WANC, _WANC.replace('"home": clamp(home), "at": day, "from"', '"home": home, "at": day, "from"')),
+    ('WA4 anchored-on-its-windows-last-day', CH, _WANC, _WANC.replace('"at": day, "from": reading["from"]', '"at": reading["to"], "from": reading["from"]')),
+    ('WA5 from-is-the-day', CH, _WANC, _WANC.replace('"from": reading["from"]', '"from": day')),
+    ('WA6 a-setting-centres-on-the-reading', CH, _WKEEP, _WKEEP.replace('"at": day}', '"at": day, **({"centre": round(reading["share"], 4)} if reading is not None else {})}')),
+    ('WA7 a-setting-leaves-home', CH, _WKEEP, _WKEEP.replace('"home": clamp(home), "at": day}', '"at": day}')),
+    ('WA8 a-setting-leaves-the-day', CH, _WKEEP, _WKEEP.replace('"home": clamp(home), "at": day}', '"home": clamp(home)}')),
+    ('WA9 quiet-outlives-a-setting', CH, _WKEEP, _WKEEP.replace('{k: v for k, v in scale.items() if k != "quiet"}', 'scale')),
+    ('WA10 a-setting-home-not-clamped', CH, _WKEEP, _WKEEP.replace('"home": clamp(home), "at": day}', '"home": home, "at": day}')),
+    ('WA11 a-setting-with-no-scale-raises', CH, '    if scale is None:\n        return None\n    out = {**{k: v for k, v in scale.items() if k != "quiet"}', '    out = {**{k: v for k, v in (scale or {}).items() if k != "quiet"}'),
+    ('WA12 a-setting-with-no-scale-makes-one', CH, '    if scale is None:\n        return None\n    out = {**{k: v for k, v in scale.items() if k != "quiet"}', '    if scale is None:\n        return _anchor(reading, home, day) if reading is not None else None\n    out = {**{k: v for k, v in scale.items() if k != "quiet"}'),
+    ('WA13 a-setting-never-quiet', CH, _WSIDE, _WSIDE.replace('    return {**out, "quiet": side} if side else out\n', '    return out\n')),
+    ('WA14 a-setting-quiets-the-other-side', CH, _WSIDE, _WSIDE.replace('"quiet": side}', '"quiet": -side}')),
+    ('WA15 outside-read-from-home', CH, _WSIDE, _WSIDE.replace('scale["centre"], q) * q > 0', 'scale["centre"], 0) * q > 0')),
+    ('WA16 only-the-cold-side-quiets', CH, _WSIDE, _WSIDE.replace('for q in (-1, 1)', 'for q in (-1,)')),
+    ('WA17 only-the-warm-side-quiets', CH, _WSIDE, _WSIDE.replace('for q in (-1, 1)', 'for q in (1,)')),
+    ('WA18 a-reading-at-home-quiets', CH, _WSIDE, _WSIDE.replace('q) * q > 0', 'q) * q >= 0')),
+    ('WA19 a-setting-with-no-reading-raises', CH, _WSIDE, _WSIDE.replace('if reading is not None\n                 and _warm_offset', 'if _warm_offset')),
+    # a move taken back
+    ('WV1 quiet-the-other-way', CH, _WVETO, _WVETO.replace('"quiet": 1 if old > back else -1}', '"quiet": -1 if old > back else 1}')),
+    ('WV2 no-quiet', CH, _WVETO, _WVETO.replace('    return {**scale, "quiet": 1 if old > back else -1}\n', '    return dict(scale)\n')),
+    ('WV3 every-veto-makes-home', CH, _WVETO, _WVETO.replace('if abs(old - scale["home"]) < abs(back - scale["home"]):', 'if True:                                                 ')),
+    ('WV3b the-way-home-taken-back-is-not-home', CH, _WVETO, _WVETO.replace('if abs(old - scale["home"]) < abs(back - scale["home"]):', 'if False:                                                ')),
+    ('WV3c home-when-the-step-went-away', CH, _WVETO, _WVETO.replace('abs(old - scale["home"]) < abs(back - scale["home"])', 'abs(old - scale["home"]) > abs(back - scale["home"])')),
+    ('WV3d the-way-home-with-a-rule-of-its-own', CH, _WVETO, _WVETO.replace('return _set_scale(scale, reading, back, day)', 'return {**scale, "home": clamp(back), "at": day, "quiet": 1 if old > back else -1}')),
+    ('WV3e the-way-home-read-with-no-reading', CH, _WVETO, _WVETO.replace('_set_scale(scale, reading, back, day)', '_set_scale(scale, None, back, day)')),
+    ('WV3f the-way-home-makes-the-old-value-home', CH, _WVETO, _WVETO.replace('_set_scale(scale, reading, back, day)', '_set_scale(scale, reading, old, day)')),
+    ('WV4 an-away-veto-is-a-setting-too', CH, _WVETO, _WVETO.replace('    return {**scale, "quiet": 1 if old > back else -1}\n', '    return _set_scale(scale, reading, back, day)\n')),
+    ('WV6 veto-with-no-scale-raises', CH, '    if scale is None:\n        return None\n    if abs(old - scale["home"]) < abs(back - scale["home"]):', '    if abs(old - scale["home"]) < abs(back - scale["home"]):'),
+    ('WV7 live-veto-is-a-setting', CH, _WLVETO, '            _owner_put(home, state, now)'),
+    ('WV8 live-veto-leaves-the-scale', CH, _WLVETO, '            upto = None'),
+    ('WV9 live-veto-way-turned', CH, _WLVETO, _WLVETO.replace('old, back, day,', 'back, old, day,')),
+    ('WV9b live-veto-reads-no-reading', CH, _WLVETO, _WLVETO.replace('warm_reading(upto))', 'None)')),
+    ('WV9c live-veto-reads-every-record', CH, _WLVETO, _WLVETO.replace('upto = _days_until(home, day)', 'upto = _days_until(home)')),
+    ('WV31 live-veto-trusts-the-stored-scale', CH, _WLVETO, _WLVETO.replace('_sound_scale(state, log_rows(home), upto, day)', '_scale(state.get("warm_scale"))')),
+    ('WV10 any-dials-veto-touches-the-scale', CH, '        if d in LEVEL:                                       # … and the same move', '        if True:                                             # … and the same move'),
+    # the edges
+    ('WE1 second-step-down-at-the-first-edge', CH, '{-2: centre - WARM_DOWN[1], -1: centre - WARM_DOWN[0]', '{-2: centre - WARM_DOWN[0], -1: centre - WARM_DOWN[0]'),
+    ('WE2 first-step-down-at-the-second-edge', CH, '{-2: centre - WARM_DOWN[1], -1: centre - WARM_DOWN[0]', '{-2: centre - WARM_DOWN[1], -1: centre - WARM_DOWN[1]'),
+    ('WE3 second-step-up-at-the-first-edge', CH, '0: centre + WARM_UP[0], 1: centre + WARM_UP[1]}', '0: centre + WARM_UP[0], 1: centre + WARM_UP[0]}'),
+    ('WE4 first-step-up-at-the-second-edge', CH, '0: centre + WARM_UP[0], 1: centre + WARM_UP[1]}', '0: centre + WARM_UP[1], 1: centre + WARM_UP[1]}'),
+    ('WE5 up-edges-are-the-down-widths', CH, '0: centre + WARM_UP[0], 1: centre + WARM_UP[1]}', '0: centre + WARM_DOWN[0], 1: centre + WARM_DOWN[1]}'),
+    ('WE6 down-edges-are-the-up-widths', CH, '{-2: centre - WARM_DOWN[1], -1: centre - WARM_DOWN[0]', '{-2: centre - WARM_UP[1], -1: centre - WARM_UP[0]'),
+    ('WO1 up-only-past-the-margin', CH, _WOUP, _WOUP.replace('>= WARM_MARGIN', '> WARM_MARGIN')),
+    ('WO2 down-only-past-the-margin', CH, _WODN, _WODN.replace('>= WARM_MARGIN', '> WARM_MARGIN')),
+    ('WO3 float-noise-up', CH, _WOUP, _WOUP.replace('round(share - _warm_edge(centre, t), 9)', 'share - _warm_edge(centre, t)')),
+    ('WO4 float-noise-down', CH, _WODN, _WODN.replace('round(_warm_edge(centre, t - 1) - share, 9)', '_warm_edge(centre, t - 1) - share')),
+    ('WO5 one-edge-up-at-most', CH, _WOUP, _WOUP.replace('while t < LIMIT and', 'if t < LIMIT and')),
+    ('WO6 one-edge-down-at-most', CH, _WODN, _WODN.replace('while t > -LIMIT and', 'if t > -LIMIT and')),
+    ('WO7 no-margin-up', CH, _WOUP, _WOUP.replace('>= WARM_MARGIN', '>= 0')),
+    ('WO8 no-margin-down', CH, _WODN, _WODN.replace('>= WARM_MARGIN', '>= 0')),
+    ('WO9 offset-not-held-within-the-dial', CH, '    t = max(-LIMIT, min(LIMIT, offset))\n    while t < LIMIT and round(share', '    t = offset\n    while t < LIMIT and round(share'),
+    ('WO10 never-up', CH, _WOUP, _WOUP.replace('while t < LIMIT and', 'while False and')),
+    ('WO11 never-down', CH, _WODN, _WODN.replace('while t > -LIMIT and', 'while False and')),
+    ('WO12 the-edge-below-read-as-the-edge-above', CH, _WODN, _WODN.replace('_warm_edge(centre, t - 1)', '_warm_edge(centre, t)')),
+    # the scale at a close
+    ('WC1 quiet-never-let-go', CH, _WQUIET, _WQUIET.replace('if quiet and reading is not None and', 'if False and reading is not None and')),
+    ('WC2 quiet-let-go-at-once', CH, _WQUIET, _WQUIET.replace(' and _warm_offset(reading["share"], scale["centre"], quiet) * quiet <= 0', '')),
+    ('WC3 quiet-let-go-only-past-home', CH, _WQUIET, _WQUIET.replace('* quiet <= 0', '* quiet < 0')),
+    ('WC4 quiet-read-from-home', CH, _WQUIET, _WQUIET.replace('_warm_offset(reading["share"], scale["centre"], quiet)', '_warm_offset(reading["share"], scale["centre"], 0)')),
+    ('WC5 quiet-let-go-with-no-reading', CH, _WQUIET, _WQUIET.replace('if quiet and reading is not None and _warm_offset(reading["share"], scale["centre"], quiet) * quiet <= 0', 'if quiet and (reading is None or _warm_offset(reading["share"], scale["centre"], quiet) * quiet <= 0)')),
+    ('WC7 anchoring-without-a-reading-raises', CH, _WFULL, '    return _anchor('),
+    ('WC8 first-home-is-the-start', CH, _WHOME, _WHOME.replace('clamp((state.get("dials") or {}).get("warmth", 0))', 'START["warmth"]')),
+    ('WC9 the-scale-follows-the-reading', CH, '            scale = {k: v for k, v in scale.items() if k != "quiet"}\n        return scale\n', '            scale = {k: v for k, v in scale.items() if k != "quiet"}\n        scale = None\n'),
+    # the step
+    ('WM1 the-owners-no-ignored', CH, _WSTEP, _WSTEP.replace(' or (target - old) * scale.get("quiet", 0) > 0', '')),
+    ('WM2 quiet-stops-both-ways', CH, _WSTEP, _WSTEP.replace('(target - old) * scale.get("quiet", 0) > 0', 'scale.get("quiet", 0)')),
+    ('WM3 quiet-stops-the-other-way', CH, _WSTEP, _WSTEP.replace('(target - old) * scale.get("quiet", 0) > 0', '(target - old) * scale.get("quiet", 0) < 0')),
+    ('WM4 all-the-way-at-once', CH, '    new = old + (1 if target > old else -1)\n    # (said by', '    new = target\n    # (said by'),
+    ('WM5 step-the-wrong-way', CH, '    new = old + (1 if target > old else -1)\n    # (said by', '    new = old + (-1 if target > old else 1)\n    # (said by'),
+    ('WM6 target-not-clamped', CH, _WTARGET, _WTARGET.replace('clamp(home + off)', 'home + off')),
+    ('WM7 read-as-from-home', CH, _WTARGET, _WTARGET.replace('_warm_offset(share, centre, old - home)', '_warm_offset(share, centre, 0)')),
+    ('WM8 home-forgotten', CH, _WTARGET, _WTARGET.replace('clamp(home + off)', 'clamp(off)')),
+    ('WM9 moves-without-a-scale', CH, _WNONE, _WNONE.replace('scale is None or ', '')),
+    ('WM10 moves-without-a-reading', CH, _WNONE, _WNONE.replace(' or reading is None', '')),
+    ('WM11 words-say-more-for-less', CH, _WSIDEW, _WSIDEW.replace("'more' if off > 0 else 'less'", "'less' if off > 0 else 'more'")),
+    ('WM12 words-never-say-about-the-centre', CH, _WSIDEW, _WSIDEW.replace('if off == 0 else', 'if False else')),
+    ('WM31 about-the-centre-said-by-where-the-dial-can-go', CH, _WSIDEW, _WSIDEW.replace('if off == 0 else', 'if target == home else')),
+    ('WM32 more-or-less-said-by-where-the-dial-can-go', CH, _WSIDEW, _WSIDEW.replace("'more' if off > 0 else 'less'", "'more' if target > home else 'less'")),
+    ('WM33 the-end-of-the-dial-never-said', CH, _WEND, "{''}"),
+    ('WM34 the-end-of-the-dial-always-said', CH, _WEND, "{', the end of the dial'}"),
+    ('WM35 a-position-called-plus-zero', CH, '    return f"{n:+d}" if n else "0"\n', '    return f"{n:+d}"\n'),
+    ('WM13 words-up-for-down', CH, "one step {'up' if new > old else 'down'}\"),", "one step {'down' if new > old else 'up'}\"),"),
+    ('WM14 row-without-its-reading', CH, '            "reading": round(share, 4), "centre": centre, "home": home, "target": target,', '            "centre": centre, "home": home, "target": target,'),
+    ('WM15 row-without-its-target', CH, '"home": home, "target": target,\n', '"home": home,\n'),
+    ('WM16 warmth-not-proposed', CH, '        if dial in LEVEL:\n            mv = _propose_warmth(ordered, state)\n            if mv:', '        if dial in LEVEL:\n            mv = None\n            if mv:'),
+    # the file
+    ('WF1 scale-not-loaded', CH, '    state["warm_scale"] = _scale(raw.get("warm_scale"))\n', '    state["warm_scale"] = None\n'),
+    ('WF2 scale-loaded-raw', CH, '    state["warm_scale"] = _scale(raw.get("warm_scale"))\n', '    state["warm_scale"] = raw.get("warm_scale")\n'),
+    ('WF3 scale-not-written', CH, '        **({"warm_scale": _scale(state.get("warm_scale"))} if _scale(state.get("warm_scale")) else {}),\n', ''),
+    # the daily rule and the owner's words
+    ('WR1 a-scale-from-the-future-kept', CH, _WDSOUND, _WDSOUND.replace('_sound_scale(state, log_rows(home), usable, today)', '_scale(state.get("warm_scale"))')),
+    ('WR1b a-damaged-scale-is-anchored-anew', CH, _WDSOUND, _WDSOUND.replace('_sound_scale(state, log_rows(home), usable, today)', '_scale(state.get("warm_scale"), today)')),
+    ('WR1c worked-out-with-no-log', CH, _WDSOUND, _WDSOUND.replace('log_rows(home)', '[]')),
+    ('WX1 sound-scale-trusts-the-future', CH, _WSOUND, _WSOUND.replace('_scale(state.get("warm_scale"), today)', '_scale(state.get("warm_scale"))')),
+    ('WX2 never-worked-out-again', CH, _WSOUND, _WSOUND.replace('if sound is not None or warm_reading(days) is None:', 'if True:')),
+    ('WX3 worked-out-through-no-day', CH, _WSOUND, _WSOUND.replace('_real_date(state.get("daily_through"))', '""')),
+    ('WR2 no-scale-made-at-a-close', CH, '            state["warm_scale"] = _close_scale(usable, state, through)\n', ''),
+    ('WR3 scale-anchored-on-the-day-before', CH, '            state["warm_scale"] = _close_scale(usable, state, through)\n', '            state["warm_scale"] = _close_scale(usable[:-1], state, through)\n'),
+    ('WR4 setting-leaves-the-scale', CH, _WSET, _WSET.replace('        if d in LEVEL:\n            _owner_put(home, state, now)\n', '')),
+    ('WR5 any-dials-setting-anchors', CH, _WSET, _WSET.replace('        if d in LEVEL:\n', '        if True:\n')),
+    ('WR6 reset-leaves-the-scale', CH, '        _owner_put(home, state, now)              # rule 6: the starting warmth is home on its scale\n', ''),
+    ('WR7 anchored-on-every-record', CH, _WNOW, _WNOW.replace('days = _days_until(home, day)', 'days = _days_until(home)')),
+    ('WR8 anchored-with-no-reading', CH, _WNOW, _WNOW.replace('warm_reading(days),', 'None,')),
+    ('WR9 a-setting-forgets-the-scale', CH, _WNOW, _WNOW.replace('_set_scale(_sound_scale(state, log_rows(home), days, day), ', '_set_scale(None, ')),
+    ('WR31 a-setting-trusts-the-stored-scale', CH, _WNOW, _WNOW.replace('_sound_scale(state, log_rows(home), days, day)', '_scale(state.get("warm_scale"))')),
+    ('WH1 the-same-value-is-never-home', CH, _WSAME, _WSAME.replace('_sound_scale(state, log_rows(home), _days_until(home, day), day) if d in LEVEL else None', 'None')),
+    ('WH2 any-dials-same-value-is-home', CH, _WSAME, _WSAME.replace(' if d in LEVEL else None', ' if True else None')),
+    ('WH3 the-same-value-at-home-writes-a-row', CH, _WSAME, _WSAME.replace('if scale is None or scale["home"] == new:', 'if scale is None:')),
+    ('WH4 the-same-value-not-dated', CH, _WSAME, _WSAME.replace('            state["changed"][d] = day\n', '')),
+    ('WH5 the-same-value-leaves-the-scale', CH, _WSAME, _WSAME.replace('            _owner_put(home, state, now)\n', '')),
+    ('WH6 the-same-value-not-written', CH, _WSAME, _WSAME.replace('            _owner_put(home, state, now)\n            _write(home, state)\n', '            _owner_put(home, state, now)\n')),
+    ('WH7 the-same-value-trusts-the-stored-scale', CH, _WSAME, _WSAME.replace('_sound_scale(state, log_rows(home), _days_until(home, day), day)', '_scale(state.get("warm_scale"))')),
+    ('WH8 the-same-values-row-says-another-from', CH, _WSAME, _WSAME.replace('"from": old, "to": new,', '"from": scale["home"], "to": new,')),
+    ('WH9 command-says-nothing-changed', CH, _WCMD, '    if "→" in said:\n'),
+    ('WH10 a-scale-worked-out-for-an-answer-is-not-kept', CH, _WSAME, _WSAME.replace('                if scale is not None and _scale(state.get("warm_scale"), day) is None:', '                if False:')),
+    ('WH11 the-answer-rewrites-a-sound-scale-file', CH, _WSAME, _WSAME.replace(' and _scale(state.get("warm_scale"), day) is None:', ':')),
+    ('WH12 the-worked-out-scale-set-but-not-written', CH, _WSAME, _WSAME.replace('                    _write(home, state)                  # so the next answer does not pay for it again\n', '')),
+    ('WW17 the-same-value-row-reads-as-a-move-in-the-story', CH, '        if kind == KIND_OWNER and r.get("from") == r.get("to") and span != "?":', '        if False:'),
+    ('WW19 every-setting-reads-as-home-in-the-story', CH, 'if kind == KIND_OWNER and r.get("from") == r.get("to") and span != "?":', 'if kind == KIND_OWNER and span != "?":'),
+    ('WR10 unreadable-days-stop-a-setting', CH, '    except Exception as e:  # noqa: BLE001 — the owner\'s command never fails on the day records\n        logger.warning("character: the day records could not be read (%s)", type(e).__name__)\n        return []', '    except ZeroDivisionError:\n        return []'),
+    ('WR11 unreadable-days-not-said', CH, '        logger.warning("character: the day records could not be read (%s)", type(e).__name__)\n', ''),
+    ('WR12 days-after-the-day-read', CH, 'if not day or str(d.get("date")) <= day]', 'if True]'),
+    ('WR13 no-day-reads-nothing', CH, 'if not day or str(d.get("date")) <= day]', 'if str(d.get("date")) <= day]'),
+    ('WR14 unpin-words-for-warmth', CH, 'f"{d} is free to move again" + ("" if d in LEVEL else', 'f"{d} is free to move again" + ("" if False else'),
+    ('WR15 unpin-words-for-humour', CH, 'f"{d} is free to move again" + ("" if d in LEVEL else', 'f"{d} is free to move again" + ("" if True else'),
+    # the replay
+    ('WY1 kept-scale-never-used', CH, _WKEPT, _WKEPT.replace('    sound = _scale(kept)\n', '    sound = None\n')),
+    ('WY2 warmth-always-as-lived', CH, _WKEPT, _WKEPT.replace('if sound is not None and (got is None or (got["centre"], got["from"]) != (sound["centre"], sound["from"])):', 'if sound is not None:')),
+    ('WY3 only-the-centre-compared', CH, _WKEPT, _WKEPT.replace('(got["centre"], got["from"]) != (sound["centre"], sound["from"])', 'got["centre"] != sound["centre"]')),
+    ('WY4 only-the-first-day-compared', CH, _WKEPT, _WKEPT.replace('(got["centre"], got["from"]) != (sound["centre"], sound["from"])', 'got["from"] != sound["from"]')),
+    ('WY5 no-scale-from-the-records-raises', CH, _WKEPT, _WKEPT.replace('(got is None or (', '((')),
+    ('WY5b as-lived-with-no-scale', CH, _WKEPT, _WKEPT.replace('        end["warm_scale"] = sound\n', '')),
+    ('WY5c the-kept-scale-on-a-path-worked-out-again', CH, _WKEPT, _WKEPT.replace('        out, end = _replay_walk(rows, days, through, lived=True)\n', '')),
+    ('WY5d a-kept-scale-that-is-none-believed', CH, _WKEPT, _WKEPT.replace('    sound = _scale(kept)\n', '    sound = kept if isinstance(kept, dict) and kept else None\n')),
+    ('WLV1 lived-rows-walked-as-the-owners', CH, _WLIVED, _WLIVED.replace('if lived and d in LEVEL', 'if False and d in LEVEL')),
+    ('WLV2 every-walk-takes-warmth-as-lived', CH, _WLIVED, _WLIVED.replace('if lived and d in LEVEL', 'if d in LEVEL')),
+    ('WLV3 every-dial-as-lived', CH, _WLIVED, _WLIVED.replace('if lived and d in LEVEL', 'if lived')),
+    ('WLV4 kept-move-keeps-its-old-rule', CH, _WLROW, _WLROW.replace('{**r, "rule": RULE_VERSION, "kept": _rule_of({"rule": r.get("kept")}, absent=_rule_of(r)),', '{**r,')),
+    ('WLV5 kept-move-not-marked', CH, _WLROW, _WLROW.replace(' "kept": _rule_of({"rule": r.get("kept")}, absent=_rule_of(r)),', '')),
+    ('WLV5b kept-names-the-rule-that-last-kept-it', CH, _WLROW, _WLROW.replace('_rule_of({"rule": r.get("kept")}, absent=_rule_of(r))', '_rule_of(r)')),
+    ('WLV5c a-junk-kept-read-as-rule-1', CH, _WLROW, _WLROW.replace('_rule_of({"rule": r.get("kept")}, absent=_rule_of(r))', '_rule_of({"rule": r.get("kept", r.get("rule"))})')),
+    ('WLV6 kept-move-without-its-day', CH, _WLROW, _WLROW.replace('\n                            **({"through": read} if read else {})})', '})')),
+    ('WLV7 kept-move-dropped', CH, _WLROW, ''),
+    ('WLV8 as-lived-still-proposes-warmth', CH, _WLCLOSE, _WLCLOSE.replace('        if not lived:\n', '        if True:\n')),
+    ('WLV9 no-scale-made-in-any-walk', CH, _WLCLOSE, _WLCLOSE.replace('        if not lived:\n', '        if False:\n')),
+    ('WLV10 lived-moves-not-read', CH, _WLSTANDS, _WLSTANDS.replace('(lived and r.get("kind") == KIND_MOVE and resolve_dial(r.get("dial")) in LEVEL)', 'False')),
+    ('WY6 reading-over-every-record', CH, '        return warm_reading([d for a, d in ready if a <= at])\n', '        return warm_reading([d for a, d in ready])\n'),
+    ('WY7 reset-leaves-the-scale-in-replay', CH, _WYSTART, _WYSTART.replace('                scale = _set_scale(scale, reading_at(r), dials["warmth"], day)\n', '                pass\n')),
+    ('WY8 a-removed-file-keeps-its-scale', CH, _WYSTART, _WYSTART.replace('            elif not lived:\n                scale = None', '            elif not lived:\n                pass')),
+    ('WX4 worked-out-again-though-sound', CH, _WSOUND, _WSOUND.replace('if sound is not None or warm_reading(days) is None:', 'if warm_reading(days) is None:')),
+    # not here: «old warmth moves read in every walk» (``stands`` without ``lived and``) changes nothing — ``apply`` takes a
+    # move row only in the lived walk
+    ('WY10 replayed-veto-is-a-setting', CH, _WYSET, _WYSET.replace('(_veto_scale(scale, row["from"], to, day, reading_at(r)) if row["kind"] == KIND_VETO\n                         else _set_scale(scale, reading_at(r), to, day))', '_set_scale(scale, reading_at(r), to, day)')),
+    ('WY22 a-matched-setting-is-dropped', CH, _WYSAME, _WYSAME.replace('if d in LEVEL and kind == KIND_OWNER:', 'if False:')),
+    ('WY23 any-dials-matched-setting-moves-home', CH, _WYSAME, _WYSAME.replace('if d in LEVEL and kind == KIND_OWNER:', 'if kind == KIND_OWNER:')),
+    ('WY25 a-matched-veto-makes-home', CH, _WYSAME, _WYSAME.replace('if d in LEVEL and kind == KIND_OWNER:', 'if d in LEVEL:')),
+    ('WY26 a-matched-settings-row-is-dropped', CH, _WMATCH, _WMATCH.replace('                    out.append({**{k: v for k, v in r.items() if k not in ("of", "of_to")}, "dial": d, "to": to,\n                                "from": to})\n', '')),
+    ('WY27 a-matched-setting-not-dated', CH, _WMATCH, _WMATCH.replace('                    if day:\n                        changed[d] = day\n', '')),
+    ('WY28 a-matched-settings-row-keeps-its-old-from', CH, _WMATCH, _WMATCH.replace('"dial": d, "to": to,\n                                "from": to})', '"dial": d, "to": to})')),
+    ('WY24 a-matched-setting-reads-no-reading', CH, _WMATCH, _WMATCH.replace('_set_scale(scale, reading_at(r), to, day)', '_set_scale(scale, None, to, day)')),
+    ('WY11 replayed-setting-is-a-veto', CH, _WYSET, _WYSET.replace('if row["kind"] == KIND_VETO', 'if True')),
+    ('WY12 replayed-veto-way-turned', CH, _WYSET, _WYSET.replace('_veto_scale(scale, row["from"], to, day, reading_at(r))', '_veto_scale(scale, to, row["from"], day, reading_at(r))')),
+    ('WY12b replayed-veto-reads-no-reading', CH, _WYSET, _WYSET.replace('_veto_scale(scale, row["from"], to, day, reading_at(r))', '_veto_scale(scale, row["from"], to, day, None)')),
+    ('WY13 replayed-setting-leaves-the-scale', CH, _WYSET, _WYSET.replace('            if d in LEVEL:\n', '            if False:\n')),
+    ('WY14 any-dials-setting-anchors-in-replay', CH, _WYSET, _WYSET.replace('            if d in LEVEL:\n', '            if True:\n')),
+    ('WY15 no-scale-made-in-replay', CH, '        scale = _close_scale(seen, {"dials": dials, "warm_scale": scale}, done)\n', ''),
+    ('WY16 replay-proposes-without-the-scale', CH, '{"dials": dials, "pins": pins, "changed": changed, "warm_scale": scale}, out, done):', '{"dials": dials, "pins": pins, "changed": changed}, out, done):'),
+    ('WY17 replay-returns-no-scale', CH, '    return out, {"dials": dials, "pins": pins, "changed": changed, "warm_scale": scale}\n', '    return out, {"dials": dials, "pins": pins, "changed": changed, "warm_scale": None}\n'),
+    ('WY18 replay-not-handed-the-kept-scale', CH, '                                    kept=_scale(state.get("warm_scale"), _mood_day(now)))', '                                    kept=None)'),
+    ('WY19 replay-keeps-a-scale-from-the-future', CH, '                                    kept=_scale(state.get("warm_scale"), _mood_day(now)))', '                                    kept=_scale(state.get("warm_scale")))'),
+    ('WY20 replayed-scale-not-written', CH, '            state["warm_scale"] = end["warm_scale"]\n', ''),
+    # the views
+    ('WW1 view-without-the-reading', CH, '    if reading is not None:\n        said += (f" Now: of the', '    if False:\n        said += (f" Now: of the'),
+    ('WW2 view-without-the-centre', CH, '    if scale is not None:\n        said += (f" My scale is centred on', '    if False:\n        said += (f" My scale is centred on'),
+    ('WW3 view-shows-the-pool-as-a-reading', CH, 'pool, reading, scale = warm_pool(ordered), warm_reading(ordered), _scale(state.get("warm_scale"))', 'pool, reading, scale = warm_pool(ordered), dict(warm_pool(ordered), share=0.0), _scale(state.get("warm_scale"))'),
+    ('WW4 view-leaves-at-ten-points', CH, _WVIEW, _WVIEW.replace('{pts(u1 + m)} points above', '{pts(u1)} points above')),
+    ('WW4b view-leaves-down-at-ten', CH, _WVIEW, _WVIEW.replace('{pts(d1 + m)} below it', '{pts(d1)} below it')),
+    ('WW4c view-second-steps-swapped', CH, _WVIEW, _WVIEW.replace('{pts(u2 + m)} above, or {pts(d2 + m)} below)', '{pts(d2 + m)} above, or {pts(u2 + m)} below)')),
+    ('WW4d view-returns-at-ten', CH, _WVIEW, _WVIEW.replace('within {pts(u1 - m)} points', 'within {pts(u1)} points')),
+    ('WW4e view-second-returns-swapped', CH, _WVIEW, _WVIEW.replace('(within {pts(u2 - m)} above or "\n            f"{pts(d2 - m)} below', '(within {pts(d2 - m)} above or "\n            f"{pts(u2 - m)} below')),
+    ('WW10 view-silent-about-the-quiet-side', CH, _WVQ, _WVQ.replace('        if scale.get("quiet"):\n', '        if False:\n')),
+    ('WW11 view-names-the-other-side', CH, _WVQ, _WVQ.replace("'warmer' if scale['quiet'] > 0 else 'drier'", "'drier' if scale['quiet'] > 0 else 'warmer'")),
+    ('WW12 view-band-without-the-margin', CH, _WVQB, _WVQB.replace('c - d1 + m', 'c - d1').replace('c + u1 - m', 'c + u1')),
+    ('WW13 view-band-under-zero', CH, _WVQB, _WVQB.replace('max(0.0, c - d1 + m)', '(c - d1 + m)')),
+    ('WW14 view-band-over-a-hundred', CH, _WVQB, _WVQB.replace('min(1.0, c + u1 - m)', '(c + u1 - m)')),
+    ('WW15 reset-says-the-days-no-longer-count-for-warmth', CH, _WRESETW, '        said += "; the days before today no longer count toward a move"\n'),
+    ('WW16 mirror-says-three-weeks-for-every-signal', LP, 'talk to me as the share of warm messages over my last month, on a scale of my own), and when it "', 'talk to me against the last three weeks), and when it "'),
+    ('WW5 view-without-warmth', CH, 'for a step up and a step down. " + warmth_words(state, _days_until(home)) + " Directness from how my "', 'for a step up and a step down. " + " Directness from how my "'),
+    ('WW6 line-carries-the-numbers', CH, '    text = (f"character: «{s}» ({describe(state[\'dials\'])}; three dials', '    text = (f"character: «{s}» ({describe(state[\'dials\'])}; my scale is centred on {(state.get(\'warm_scale\') or {}).get(\'centre\', 0):.0%}; three dials'),
+    ('WW7 log-line-warmth-by-standing', CH, '            if dial in LEVEL:\n                # rule 6: no day pulls warmth', '            if False:\n                # rule 6: no day pulls warmth'),
+    ('WW8 log-line-reads-later-days', CH, '                ordered = [d for d in _by_date(days) if str(d.get("date")) <= date]\n                pool, reading', '                ordered = _by_date(days)\n                pool, reading'),
+    ('WW9 view-reads-no-days', CH, 'warmth_words(state, _days_until(home))', 'warmth_words(state, [])'),
+    # the hold (operator's switch, kept)
+    ('HD1 warmth-held', CH, 'RULE_HELD = ()', 'RULE_HELD = ("warmth",)'),
+    ('HD2 hold-not-read', CH, '        if dial in state.get("pins", []) or dial in RULE_HELD:', '        if dial in state.get("pins", []):'),
+    ('HD3 view-silent-on-a-hold', CH, '    if RULE_HELD:\n        _held', '    if False:\n        _held'),
 ]
 
 PINS = ["tests/test_4xn_character.py", "tests/test_4vu_dial_signals.py", "tests/test_4ug_character.py",
