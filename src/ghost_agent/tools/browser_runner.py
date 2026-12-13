@@ -526,7 +526,10 @@ def _attach_diagnostics(page):
             l = msg.location or {}
             u = str(l.get("url") or "")
             if u:
-                u = "/".join(u.rstrip("/").split("/")[-2:])
+                # §4XO review 2: a resource that failed to load keeps its WHOLE url — the host tells the page's own
+                # server (a loopback 404 = a missing own file) from a CDN (the network)
+                if "Failed to load resource" not in str(mtext):
+                    u = "/".join(u.rstrip("/").split("/")[-2:])
                 loc = f"{u}:{int(l.get('lineNumber', -1)) + 1}:{int(l.get('columnNumber', -1)) + 1}"
         except Exception:
             loc = ""

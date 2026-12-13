@@ -131,6 +131,99 @@ _KEEP_NEEDS_CMD = (
 _APP_UPDATABLE = ("cmd", "health", "port", "workdir", "build", "subdir")
 
 
+#: §4XO (req e0d3c676): a `static-site` lab's server is the image's nginx — on port 8080, serving /app, where
+#: `deploy` unpacks. A keep that set its own cmd (`python3 -m http.server 8080`, which cannot take nginx's port) and
+#: workdir (/srv/site) shipped the game where nothing serves it; nginx kept answering every probe with the image's
+#: placeholder, so keep, deploy and the model's HEAD check all read OK.
+_STATIC_SITE = {"member": "site", "port": 8080, "workdir": "/app"}
+
+
+def _static_site_override(template, app) -> str:
+    """The refusal for a keep that overrides a static-site lab's own server, else ''."""
+    if str(template or "") != "static-site" or not isinstance(app, dict):
+        return ""
+    own = []
+    if str(app.get("cmd") or "").strip():
+        own.append("cmd")
+    if app.get("workdir") not in (None, "") and os.path.normpath("/" + str(app["workdir"]).strip("/")) != "/app":
+        own.append("workdir")
+    if app.get("port") not in (None, "") and _norm_cfg("port", app["port"]) != _STATIC_SITE["port"]:
+        own.append("port")
+    if app.get("member") not in (None, "") and str(app["member"]) != _STATIC_SITE["member"]:
+        own.append("member")
+    if not own:
+        return ""
+    return (f"a static-site lab serves itself: its nginx already runs on port 8080 and serves /app, where `deploy` "
+            f"unpacks the folder — leave out {', '.join('params.app.' + k for k in own)} and keep it with "
+            f"params.app {{name}} only (the template fills member, port, cmd and health). A server of your own "
+            f"cannot take port 8080, and a workdir other than /app is never served. For a server that needs its "
+            f"own process, create a python-app or node-app lab instead")
+
+
+def _static_site_broken(template, have) -> str:
+    """§4XO: why a KEPT static-site app does not serve its deploys ('' when it does): its workdir is not /app (deploy
+    unpacks there, nginx serves /app), its cmd does not run the image's nginx, or its member is not `site`."""
+    if str(template or "") != "static-site" or not isinstance(have, dict):
+        return ""
+    why = []
+    if os.path.normpath("/" + str(have.get("workdir") or "/app").strip("/")) != "/app":
+        why.append(f"its code goes to {have.get('workdir')}, which nothing serves (nginx serves /app)")
+    if "nginx" not in str(have.get("cmd") or ""):
+        why.append("its cmd is a server of its own, which cannot take nginx's port 8080")
+    if _norm_cfg("port", have.get("port") or 8080) != _STATIC_SITE["port"]:
+        why.append(f"its port is {have.get('port')}, not nginx's 8080")
+    if str(have.get("member") or "site") != "site":
+        why.append(f"its member is {have.get('member')!r}, not site")
+    return "; ".join(why)
+
+
+def _static_site_cmd_only(have) -> bool:
+    """r8 m3: the kept app's workdir and member are right; only its cmd is not the image's nginx."""
+    return (os.path.normpath("/" + str((have or {}).get("workdir") or "/app").strip("/")) == "/app"
+            and str((have or {}).get("member") or "site") == "site")
+
+
+async def _static_site_cmd_fix(context, origin, have) -> Optional[Dict[str, Any]]:
+    """The template's nginx cmd, port and health as a config update; None when the template list did not answer
+    (try again), {} when it has no usable static-site template (cannot be fixed in place)."""
+    try:
+        st, tl = await _call(context, "GET", "/v1/templates", origin=origin, timeout=15)
+    except (LabsNoAnswer, LabsUnreachable):
+        return None                                   # r10: no answer → try again (None); no usable template → {}
+    if st != 200 or not isinstance(tl, dict):
+        return None
+    tpl = next((t.get("app") for t in (tl.get("templates") or []) if isinstance(t, dict)
+                and t.get("name") == "static-site" and isinstance(t.get("app"), dict)), None)
+    if not tpl or "nginx" not in str(tpl.get("cmd") or ""):
+        return {}
+    # r9: the port and a health path nginx answers come back too (nginx on 8000 / a /health it lacks never passes)
+    want = {"cmd": tpl["cmd"], "port": _STATIC_SITE["port"], "health": tpl.get("health") or {"http": "/"}}
+    return {k: v for k, v in want.items() if _norm_cfg(k, v) != _norm_cfg(k, (have or {}).get(k))}
+
+
+def _static_site_replace_text(lab_id, have, why) -> str:
+    name = str((have or {}).get("name") or "the app")
+    return (f"LAB ERROR (serves_other): {lab_id} was kept with a server of its own — {why}. A kept app's workdir "
+            f"cannot be moved onto /app (it always exists in this image), so this lab cannot be repaired in place — "
+            f"replace it: `lab create template=static-site` (a new lab), then `lab destroy lab_id={lab_id}` (this "
+            f"also drops its /data; a static site has none), then `lab keep` the NEW lab with params.app "
+            f"{{\"name\": \"{name}\"}} only, and `lab deploy` the folder to it. Check its URL serves the page "
+            f"you deployed.")
+
+
+def _served_other_page(local_html: bytes, served_head: str) -> bool:
+    """§4XO: True when the page the app serves at / is plainly NOT the index.html just deployed (its first
+    512 non-space characters differ). Unknown → False."""
+    import re as _re
+    def _n(t: str) -> str:
+        return _re.sub(r"\s+", "", t)[:512]               # whitespace between tags is not the page
+    mine = _n(local_html.decode("utf-8", "replace"))
+    got = _n(str(served_head or ""))
+    if not mine or not got:
+        return False
+    return not (got.startswith(mine[:min(len(mine), len(got))]) or mine.startswith(got))
+
+
 def _norm_cfg(k: str, v: Any) -> Any:
     """A kept app's config value as the host stores it (so an unchanged keep is not sent as a change)."""
     if k == "port":
@@ -1312,10 +1405,10 @@ def _project_live_lab(context) -> str:
 def _deploy_param_problems(context, p: Dict[str, Any]) -> List[str]:
     """What is wrong with a deploy's params, one sentence each (req 6043a546)."""
     out = []
-    if not str(p.get("folder") or "").strip():
-        pid = getattr(context, "current_project_id", None)
-        out.append("deploy needs params.folder — the workspace folder holding the app"
-                   + (' (the project\'s own folder is ".")' if isinstance(pid, str) and pid else ""))
+    pid = getattr(context, "current_project_id", None)
+    if not str(p.get("folder") or "").strip() and not (isinstance(pid, str) and pid):
+        # §4XO (step 3): inside a project a deploy without params.folder ships the project's own folder
+        out.append("deploy needs params.folder — the workspace folder holding the app")
     keys = [k for k in _DEPLOY_FILE_LIST_KEYS if k in p]
     if keys:
         out.append(f"params.{keys[0]} is not a deploy option — deploy ships the whole folder, there is no file list "
@@ -1816,9 +1909,32 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                            "create a new lab for another app")
             # §4UL (2c): a keep repeated with a changed run config UPDATES the kept app (and restarts it)
             # (build/subdir: an app kept before §4UL has none stored = the defaults; the rest: only what the host shows)
+            _own = _static_site_override(det.get("template"), app)
+            if _own:
+                return bad(_own)
             change = {k: app[k] for k in _APP_UPDATABLE
                       if k in app and (k in have or k in ("build", "subdir"))
                       and _norm_cfg(k, app[k]) != _norm_cfg(k, have.get(k))}
+            _broken = _static_site_broken(det.get("template"), have)
+            if _broken:
+                # §4XO (lab_d0ff41eb): kept earlier with a server of its own. r8 m3: only the cmd wrong (workdir /app,
+                # member site) → the template's cmd is put back in place; else its workdir cannot be moved onto /app
+                # (the image's /app always exists — the host refuses), so it is replaced (r8 m2: whatever this keep
+                # asked for — any other update leaves it serving the placeholder)
+                _inplace = _static_site_cmd_only(have)
+                _fix = await _static_site_cmd_fix(context, origin, have) if _inplace else {}
+                if _inplace and _fix is None:
+                    # r9 minor: the template list did not answer — not a reason to replace a lab that can be fixed
+                    return ToolOutcome(f"LAB ERROR (no_answer): {lab_id} needs the static-site template's nginx cmd "
+                                       f"back, and the labs host did not list its templates — nothing was changed; "
+                                       f"keep it again shortly with params.app {{name}} only.",
+                                       status=OutcomeStatus.UNRESOLVED, reason_code="lab_no_answer",
+                                       world_changed=False)
+                if not _fix:
+                    return ToolOutcome(_static_site_replace_text(lab_id, have, _broken),
+                                       status=OutcomeStatus.FAILED, reason_code="lab_serves_other",
+                                       world_changed=False)
+                change = {**change, **_fix}
             if not change:
                 return ToolOutcome(f"{lab_id} is already KEPT with this config: {_app_view(have)}{note}. "
                                    "`lab deploy` ships new code.", status=OutcomeStatus.OK, world_changed=False)
@@ -1841,6 +1957,9 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
         if not lab_owner.startswith("project:"):
             return bad(f"{lab_id} belongs to {lab_owner or 'no project'} — a kept machine is a project's: switch to "
                        "the project and create the lab there first")
+        _own = _static_site_override(det.get("template"), app)
+        if _own:
+            return bad(_own)
         tpl_app: Dict[str, Any] = {}
         if not (str(app.get("cmd") or "").strip() and app.get("member") and app.get("port")) and det.get("template"):
             # §4UL: the lab's template may say how its app runs (the host fills what is left out)
@@ -1902,6 +2021,11 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
 
     if action == "deploy":
         folder = str(p.get("folder") or "").strip()
+        _pid_now = getattr(context, "current_project_id", None)
+        if not folder and isinstance(_pid_now, str) and _pid_now:
+            # §4XO (step 3, voxel deploy): "deploy with only the lab_id — the app's folder should be the project by
+            # default" was refused with "the project's own folder is '.'" — a project's deploy ships its own folder
+            folder = "."
         if not folder:
             return bad("; ".join(_deploy_param_problems(context, p)))
         _file_keys = sorted(k for k in _DEPLOY_FILE_LIST_KEYS if k in p)
@@ -1921,6 +2045,8 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             if _st == 200 and isinstance(_det.get("app"), dict):
                 subdir = _det["app"].get("subdir")
         subdir = str(subdir or "").strip().strip("/")
+        if subdir in (".", "./"):
+            subdir = ""                          # §4XO (step 3): "." is the whole folder, not a hidden subfolder
         if subdir and (subdir.startswith(".") or "/." in subdir or "\\" in subdir):
             return bad("subdir must be a folder inside params.folder, like dist")
         root, err = _sandbox_path(context, f"{folder.rstrip('/')}/{subdir}" if subdir else folder)
@@ -1989,6 +2115,33 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                                + tail, status=OutcomeStatus.PARTIAL, reason_code="lab_app_held", world_changed=True)
         _a2 = out.get("app") if isinstance(out.get("app"), dict) else {}
         _staged = _a2.get("state") == "staged" or _a2.get("mounted") is False
+        ok = not isinstance(probe, dict) or probe.get("ok") is not False
+        built = str(probe.get("build_log") or "").strip() if isinstance(probe, dict) else ""
+        if ok and not out.get("still_starting"):
+            # §4XO (req e0d3c676): checked BEFORE the push is noted — a deploy nobody serves is not "live". Only a
+            # static site: it serves its index.html as is (an app may render or build its own page at /)
+            try:
+                _sd, _dd = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
+            except (LabsNoAnswer, LabsUnreachable):
+                _sd, _dd = 0, {}
+            if _sd == 200 and isinstance(_dd, dict) and _dd.get("template") == "static-site":
+                _other = await _deploy_serves_other(context, origin, lab_id, root, _a2)
+                if _other:
+                    _what = (f"{lab_id}: deployed {shipped} ({len(data)} bytes), but the app's / is NOT this "
+                             f"folder's index.html — {_other}")
+                    _br = _static_site_broken("static-site", _dd.get("app"))
+                    _fixable = _br and _static_site_cmd_only(_dd.get("app"))
+                    return ToolOutcome((f"LAB ERROR (serves_other): {_what}. {lab_id}'s kept app does not serve its "
+                                        f"deploys — {_br}. Keep it again with params.app {{\"name\": "
+                                        f"\"{(_dd.get('app') or {}).get('name')}\"}} only: that puts the template's "
+                                        f"own server settings back (its folder is right), then check the URL"
+                                        if _fixable else
+                                        _static_site_replace_text(lab_id, _dd.get("app"), _br)
+                                        + f" (deploy: {_what})" if _br else
+                                        f"LAB ERROR (serves_other): {_what}. The health check passed on that other "
+                                        f"page: read `lab logs lab_id={lab_id}` and `lab status`")
+                                       + tail, status=OutcomeStatus.FAILED, reason_code="lab_serves_other",
+                                       world_changed=True)
         if out.get("still_starting") or not isinstance(probe, dict) or probe.get("ok") is not False:
             # §4UM: the version that serves now is this folder (a legacy STAGED second version never serves:
             # nothing is marked live for it)
@@ -1998,8 +2151,6 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                                f"checking): {_probe_view(probe)}. `lab status lab_id={lab_id}` shows when it is up"
                                + tail, status=OutcomeStatus.PARTIAL, reason_code="lab_app_starting",
                                world_changed=True)
-        ok = not isinstance(probe, dict) or probe.get("ok") is not False
-        built = str(probe.get("build_log") or "").strip() if isinstance(probe, dict) else ""
         return ToolOutcome(("" if ok else "LAB ERROR (app_not_up): ")
                            + f"{lab_id}: deployed {shipped} ({len(data)} bytes) — {_app_view(out.get('app'))}; "
                            f"{_probe_view(probe)}"
@@ -2065,6 +2216,32 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                        + f"{lab_id}: app {op} — {_app_view(out.get('app'))}; {_probe_view(out.get('probe'))}",
                        status=OutcomeStatus.OK if ok else OutcomeStatus.FAILED,
                        reason_code=None if ok else "lab_app_not_up", world_changed=True)
+
+
+async def _deploy_serves_other(context, origin, lab_id, root: Path, app) -> str:
+    """§4XO (req e0d3c676): after a deploy whose probe passed, GET / from the app and compare it with the
+    folder's index.html. A short description of what answers when it is plainly another page; '' when it matches,
+    when there is no index.html, or when the check cannot run (never a refusal on a missing answer)."""
+    try:
+        if not isinstance(app, dict) or not app.get("member") or not app.get("port"):
+            return ""
+        from ..utils.host_paths import read_capped
+        try:                                              # the pinned walk from the sandbox (§4XC): no link followed
+            local = await asyncio.to_thread(read_capped, Path(root) / "index.html", 65536,
+                                            root=Path(context.sandbox_dir).resolve())
+        except (OSError, ValueError):
+            return ""
+        st, body = await _call(context, "POST", f"/v1/labs/{lab_id}/http", origin=origin, timeout=20,
+                               json_body={"member": str(app["member"]), "port": int(app["port"]), "path": "/",
+                                          "method": "GET"})
+        if st != 200 or not isinstance(body, dict) or body.get("status") != 200:
+            return ""
+        head = str(body.get("body_head") or "")
+        if not _served_other_page(local, head):
+            return ""
+        return f"it answers {' '.join(head.split())[:120]!r}"
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 #: §4UM: kept labs seen by `_note_project_push` — {lab_id: (owner, app url, app member, app workdir)}; a kept lab
@@ -2950,6 +3127,11 @@ async def _create(context, origin: str, owner: str, a: Dict[str, Any]) -> str:
         # — ONE look, no polling here.
         return ToolOutcome(text + "\n" + late, status=OutcomeStatus.PARTIAL, reason_code="lab_member_not_ready",
                            world_changed=True)
+    # §4XO (repeat run, req f265e975): after create the model went straight to `deploy` and got LAB ERROR
+    # (not_kept); `keep` already said "Next: `lab deploy`", create said nothing of the order
+    if str(d.get("lifetime") or "") == "disposable":
+        text += ("\nNext, to publish an app: `lab keep` (params.app {name}) makes it permanent, then `lab deploy`; "
+                 "a disposable lab takes no deploy.")
     return ToolOutcome(text, status=OutcomeStatus.OK, world_changed=True)
 
 
@@ -3435,8 +3617,8 @@ LAB_TOOL_DEFINITION = {
             "params mem_mb / ports / cap_add / cpus / egress (a value, or {member: value}), or params.members "
             "[{name, image, mem_mb, ports}] with no template. A PROJECT's lab can be KEPT as production (owner origin "
             "only): `keep` (params.app {name, member, port, cmd, health {http: path|null, tcp}, workdir, build, "
-            "subdir}; templates fill what they know) → `deploy` (params.folder; params.subdir ships e.g. "
-            "dist/ only) → a stable tailnet URL (a TCP app such as pg-single: host:port). The app gets $PORT and "
+            "subdir}; templates fill what they know; static-site: {name} only) → `deploy` (params.folder, default "
+            "the project's; params.subdir ships e.g. dist/) → a stable tailnet URL (TCP apps: host:port). The app gets $PORT and "
             "DATA_DIR=/data: ONLY /data survives a deploy and is backed up (every member's; postgres is stopped for "
             "the copy; a restore puts it back — with postgres a hook's restore_cmd never runs); params.data_seed "
             "moves listed paths there on the first deploy. Deploy ships the folder minus "
@@ -3448,7 +3630,7 @@ LAB_TOOL_DEFINITION = {
             "fields updates it. Also `backup`/`backups`/`restore` "
             "(params.backup_id) and `app` op=start|stop|restart (a failed restore: restore a good backup, or "
             "params.reinit: true = use /data as it is). Update a kept app by `deploy` to its lab (one kept lab "
-            "per app; of the databases only pg-single can be kept)."),
+            "per app; of databases only pg-single)."),
         "parameters": {
             "type": "object",
             "properties": {

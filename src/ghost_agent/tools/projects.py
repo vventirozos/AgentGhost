@@ -1389,6 +1389,17 @@ def _advance_batch_instruction(batch, max_tasks) -> str:
             f"answered (or the fix is in), calling autoadvance again is how to "
             f"continue — it picks up from where this run stopped. {no_reload}"
         )
+    # §4XO (final run, req c02a70d1): an unclosed task's turn fell to the generic "report … then wait" while the owner
+    # had asked for every task — the model's thinking quoted it and overrode it ("but the pending request is 'proceed
+    # with all tasks'"), finished the task and went on. One instruction that says which applies when.
+    if batch.stop_reason == "task_unclosed":
+        return (
+            f"Autonomous batch ran {ran} task(s) ({done} DONE{tail}{gated}). "
+            f"{blurb}{fail_list} If the user asked for the whole project, finish THAT task now: do only what its "
+            f"summary says is left (its own files — read a large one by line range), run its check, close it with "
+            f"task_update, then call autoadvance again for the rest. Otherwise tell the user what is left of it and "
+            f"wait. Never rebuild another task's files in this turn."
+        )
     # §4UI: one instruction per stop — "hard_cap" said "call autoadvance
     # again" AND "STOP"; a failure stop said "retry those" AND "STOP"
     if batch.stop_reason == "hard_cap":
@@ -2002,8 +2013,8 @@ def _owner_root_of_starter(starter: str, launches: dict, depth: int = 0) -> str:
 
 def _job_wake_starter(context) -> str:
     """§4UO: the OWNER request whose background job this turn is the wake of (`main._resume_after_job` runs it
-    as ``job-<8hex>``, the job's own id, or ``sub-job-<8hex>`` when a scheduled task, sub-agent, project task
-    turn or test started it), else "". The starter comes from the HOST's launch record, never from the job's
+    as ``job-<8hex>``, the job's own id, or ``sub-job-<8hex>`` when a scheduled task, sub-agent or test started
+    it — a project task turn's job is never woken since §4XO, `main._started_by_task_turn`), else "". The starter comes from the HOST's launch record, never from the job's
     registry row (a sandbox command can rewrite that), and is resolved to the owner's request it acts for
     (`_owner_root_of_starter`: a wake's own job, an owner-run task turn's job). Never raises."""
     try:
@@ -3046,6 +3057,39 @@ def _reduce_only(context, store, act: str, kwargs: Dict[str, Any]) -> bool:
         return False
     except Exception:  # noqa: BLE001
         return False
+    return False
+
+
+_RULE_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+#: words that carry no rule of their own (a rule's meaning is in its other words)
+_RULE_FILLER = frozenset("a an the and or of on in to is are be it its by for with from at as goes go each other "
+                         "this that".split())
+
+
+def _rule_words(text) -> set:
+    out = set()
+    for w in _RULE_WORD_RE.findall(str(text or "")):
+        w = w.casefold()
+        if w in _RULE_FILLER:
+            continue
+        out.add(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+def _rule_already_kept(clause: str, kept: List[str]) -> bool:
+    """§4XO (both voxel creates): an extracted clause that ONE rule already kept says nothing new —
+    "never floating or overlapping each other" beside the model's "Trees scattered on grass with minimum spacing,
+    never floating or overlapping each other" was a second copy replayed into every task turn.
+    Repeat run (req b8be3b8f): the model REWORDS — "Trees never floating and never overlapping each other." beside the
+    extracted "Trees: never floating or overlapping each other". Compared on meaning words (filler dropped, plural
+    folded): all of them for a clause of at most 3, else at most one in five missing."""
+    words = _rule_words(clause)
+    if not words:
+        return True
+    for k in kept or ():
+        missing = len(words - _rule_words(k))
+        if missing == 0 or (len(words) > 3 and missing * 5 <= len(words)):
+            return True
     return False
 
 
@@ -4919,7 +4963,7 @@ async def tool_manage_projects(
             req_constraints = list(constraints or [])
             for clause in extract_constraints(
                     getattr(context, "last_user_content", "") or ""):
-                if clause.lower() not in {c.lower() for c in req_constraints}:
+                if not _rule_already_kept(clause, req_constraints):
                     req_constraints.append(clause)
             if req_constraints:
                 pretty_log("Constraints",

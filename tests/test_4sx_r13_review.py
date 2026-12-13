@@ -279,7 +279,7 @@ async def test_D_by_id_running_is_unresolved_and_status_names_only_that_job(tmp_
     jid, other = "job-0d0d0d0d", "job-0e0e0e0e"
     c = _run_ctx(tmp_path, pid="aaaaaaaaaaaa")
     hreg = get_job_registry(c)
-    hreg.register(D.SANDBOX_KIND, "sleep 600", sandbox_job_id=jid)
+    hreg.register(D.SANDBOX_KIND, "sleep 600", sandbox_job_id=jid, log=".jobs/job-0d0d0d0d.log")
     hreg.register(D.SANDBOX_KIND, "PROJECT-B-SECRET-BUILD", sandbox_job_id=other)
     sup = _sup_with({jid: {"id": jid, "state": "running"}, other: {"id": other, "state": "running"}})
     monkeypatch.setattr(D, "_sandbox_supervisor", lambda ctx: sup)
@@ -287,6 +287,12 @@ async def test_D_by_id_running_is_unresolved_and_status_names_only_that_job(tmp_
     scope(c)
     out = await R.tool_run(c, action="collect", name=jid)
     assert out.status is OutcomeStatus.UNRESOLVED and out.reason_code == "run_still_running"
+    assert "finish your turn and report" in str(out)                         # an owner turn: the wake reports it
+    c.turn_origin_label = "ptask"                                              # §4XO probe 5E: nothing lands here
+    out = await R.tool_run(c, action="collect", name=jid)
+    assert "PROJECT TASK's turn" in str(out) and "finish your turn" not in str(out)
+    assert "Live output so far: .jobs/job-0d0d0d0d.log" in str(out)          # r12: the task turn needs it most
+    c.turn_origin_label = ""
     st = await R.tool_run(c, action="status", name="job-0f0f0f0f")
     assert "PROJECT-B-SECRET-BUILD" not in str(st) and st.reason_code == "run_unknown"
     st2 = await R.tool_run(c, action="status", name=jid)

@@ -1122,7 +1122,6 @@ async def isolated_replay_context(
                       "_recent_trajectories_for_correction",
                       "_census_ctx",          # §4PL: per-request prompt stash
                       "_po_carries",          # §4PO: per-request carried answers
-                      "_effort_due",          # §4RB: booked xhigh notes
                       "_state_anchors",       # §4RC: anchored state blocks
                       "_prompt_prints"):      # §4VW: the previous call's prompt prints
             try:

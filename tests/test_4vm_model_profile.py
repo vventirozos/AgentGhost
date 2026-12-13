@@ -1873,7 +1873,6 @@ def test_effort_is_off_for_a_model_without_levels(monkeypatch):
     M.set_main(M.GENERIC)
     assert not E.enabled()
     assert E.level_in_render("Reasoning effort is set to low") == "medium"
-    assert E.escalation_note("a step failed") == ""
     M.set_main(OTHER)
     assert E.enabled()
     monkeypatch.setenv("GHOST_REASONING_EFFORT", "0")
@@ -1907,21 +1906,6 @@ def test_the_lookup_asks_with_the_models_word_for_the_level(server):
     s = server(template=lambda kw: f"S <{kw['reasoning_effort']}>" if kw else "S <hi>")
     assert E.fetch_server_default(s.url) == "xhigh"
     assert [b.get("chat_template_kwargs") for _, b in s.bodies] == [{"reasoning_effort": "lo"}, None]
-
-
-def test_a_model_with_no_harder_sentence_books_no_escalation(monkeypatch):
-    from ghost_agent.core.agent import GhostAgent
-    monkeypatch.setenv("GHOST_REASONING_EFFORT", "1")
-    quiet = M.from_dict({"name": "quiet", "effort": {"levels": {"low": "low", "xhigh": "xhigh"}}})
-
-    def booked(profile):
-        M.set_main(profile)
-        ctx = SimpleNamespace()
-        GhostAgent._effort_escalate(SimpleNamespace(context=ctx), "bg-4vm-1", "a step failed")
-        return getattr(ctx, "_effort_due", {})
-    assert booked(M.QWEN38) == {"bg-4vm-1": "a step failed"}
-    assert booked(quiet) == {} and E.escalation_sentence() == ""
-    assert booked(OTHER) == {"bg-4vm-1": "a step failed"} and E.escalation_sentence() == "Think again, slowly."
 
 
 def test_a_thinking_off_call_renders_the_models_unmarked_level(monkeypatch):
@@ -1978,12 +1962,8 @@ def test_the_main_server_under_another_spelling_is_still_main():
     assert c.node_profile({"url": "http://127.0.0.1:8089", "model": "Eva"}) is None
 
 
-def test_the_escalation_note_is_the_models_sentence():
-    assert E.escalation_note("an edit to a.py was refused.") == \
-        "SYSTEM: an edit to a.py was refused. " + M.QWEN38.effort.escalation
+def test_the_xhigh_sentence_is_the_qwen_profiles():
     assert E.XHIGH_SENTENCE.startswith("Reasoning effort is set to xhigh.")
-    M.set_main(OTHER)
-    assert E.escalation_note("x") == "SYSTEM: x. Think again, slowly."
 
 
 def test_the_agents_own_payload_helpers_use_the_switch():

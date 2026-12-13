@@ -35,8 +35,12 @@ _UNSET = object()
 
 
 #: §4NW: keys the runtime writes for itself (project binding sentinels,
-#: per-session counters) — never notes for the model
-_INTERNAL_KEY_RE = re.compile(r"^__\w+__$|^_(?:session|promotion)_\w+$")
+#: per-session counters) — never notes for the model.
+#: §4XO run 7: `_state_of_work:<session>` too — it is shown to ITS session only, through its own section
+#: (`task_state.render_state_of_work`); in the shared SCRAPBOOK a cancelled run's note ("the previous turn of this
+#: conversation … wrote index.html … these files exist now") reached a NEW session after the project was deleted,
+#: and the model hunted the files across the workspace for three turns (then `rm -rf`'d `.services`).
+_INTERNAL_KEY_RE = re.compile(r"^__\w+__$|^_(?:session|promotion)_\w+$|^_state_of_work:")
 
 
 def is_internal_key(key) -> bool:

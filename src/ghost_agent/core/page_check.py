@@ -122,7 +122,44 @@ def loaded_names(page: Path, root: Path, *, depth: int = 4) -> set:
 _CLEAN_LINE = "[PAGE CHECK] ✓ loaded '{pages}' headless: no uncaught JS exception. Ran: {names}."
 _THROW_LINE = ("[PAGE CHECK] ✗ '{pages}' FAILS on load (an uncaught exception, or its own files did not load) — the "
                "page is broken; fix this before anything else. Ran: {names}.")
+#: §4XO (step 2 of the voxel project): an ES-module page no running service covers is loaded from disk, where
+#: a browser refuses module scripts — "the page is broken; fix this before anything else" on every write of every
+#: task, while the project's own http check passed; each task reasoned it away ("pre-existing, not caused by my
+#: change"). Still a ✗ (the claim ledger reads it as the page's failed run — its own http test clears that).
+_FROM_DISK_MARK = "' did not run from disk (file://): it loads ES modules"
+_FROM_DISK_LINE = ("[PAGE CHECK] ✗ '{pages}' did not run from disk (file://): it loads ES modules, which a browser "
+                   "refuses from a file. Its code is UNTESTED by this load — not broken by it: a page meant to be "
+                   "served needs an http load (its own test over its server, or a running `run` service, which "
+                   "this check then uses). Ran: {names}.")
+_ERROR_LINE_RE = re.compile(r"^\s*• \[error\].*$", re.M)
+#: review: file:// wording ONLY — "Failed to load module script" is also an HTTP load's MIME-type failure (a
+#: server answering text/html for a wrong path), which is real breakage
+_DISK_MODULE_RE = re.compile(r"from origin 'null' has been blocked|Cross origin requests are only supported"
+                             r"|at 'file:///")
+#: `_local_load_failures` keeps the first 6 lines: a full block may have cut a missing file
+_BLOCK_LINE_CAP = 6
+
+
+def _only_disk_module_refusal(block) -> bool:
+    """True when a load's failure block is ONLY the browser refusing ES modules from file:// (no exception, no
+    missing file)."""
+    text = str(block or "")
+    if "UNCAUGHT JS EXCEPTIONS" in text:
+        return False
+    errs = _ERROR_LINE_RE.findall(text)
+    return bool(errs) and len(errs) < _BLOCK_LINE_CAP and all(_DISK_MODULE_RE.search(e) for e in errs)
+
+
 _LINE_RE = re.compile(r"^\[PAGE CHECK\] (✓|✗) .*? Ran: ([^\n]*?)\.$", re.M)
+
+
+def log_line(pages, block, n_ran: int) -> tuple:
+    """(text, level) of the agent's "Page Check" log line. §4XO (final run): a from-disk module refusal is no throw —
+    the log said "throws on load" on every write while the model was told "did not run from disk … UNTESTED"."""
+    disk = bool(block) and _only_disk_module_refusal(block)
+    text = (f"'{pages}' did not run from disk (ES modules need a server)" if disk
+            else f"'{pages}' throws on load" if block else f"'{pages}' loaded clean")
+    return text + f" — ran {n_ran} file(s)", ("INFO" if (disk or not block) else "WARNING")
 
 
 def note_for(result, wrote_html: bool, names=(), *, local_fetch: bool = False) -> str:
@@ -141,6 +178,8 @@ def note_for(result, wrote_html: bool, names=(), *, local_fetch: bool = False) -
                 "tool and exercise it over http (browser interact, or its tests) before you say it works, or say it "
                 "is untested.")
     pages, block = result
+    if block and _only_disk_module_refusal(block):
+        return "\n\n" + _FROM_DISK_LINE.format(pages=pages, names=listed) + "\n" + str(block).strip()
     if block:
         return "\n\n" + _THROW_LINE.format(pages=pages, names=listed) + "\n" + str(block).strip()
     return "\n\n" + _CLEAN_LINE.format(pages=pages, names=listed)
@@ -175,6 +214,11 @@ def checks_in(text) -> List[Tuple[bool, set]]:
     """The page checks a write's tool result carries: [(ok, {basename casefold, …}), …]."""
     m = _LINE_RE.search(str(text or ""))        # the FIRST only: what follows a ✗ line is the page's own text
     if not m:
+        return []
+    # §4XO run 1 (task 1, 28aa762f6108): the from-disk refusal is "UNTESTED by this load — not broken by it", yet its
+    # ✗ booked index.html + main.js as a FAILED run; the passing http test never names index.html, so the mark stuck
+    # and fired a repair round after "[scaffold] PASS". No verdict either way.
+    if m.group(0).startswith(_FROM_DISK_LINE.split("{pages}", 1)[0]) and _FROM_DISK_MARK in m.group(0):
         return []
     keys = {n.strip().casefold() for n in m.group(2).split(",") if n.strip() and n.strip() != "-"}
     return [(m.group(1) == "✓", keys)] if keys else []

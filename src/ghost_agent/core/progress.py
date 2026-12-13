@@ -103,15 +103,46 @@ _HEX_ID_RE = re.compile(r"(?<![\w.])(?=[0-9a-f]*[a-f][0-9a-f]*[a-f])(?=[0-9a-f]*
                         r"[0-9a-f]{8,16}(?![\w])")
 
 
+#: §4XO-6: the words that START with a number and are names, not figures: dimensions ("3D"), the standard video
+#: line counts ("1080p", "720i" — not any NNNp: "250p" is pence), ordinals of at most 2 digits ("4th", "21st"), "2FA", sizes and rates of machines ("64GB", "60fps", "3GHz", "16px", "200ms"), ordinals ("4th").
+#: An ALLOW-list (review: a list of amount tails leaked "1200euros", "2500USDT", "100btc", "50bps", "PIN 4821abc").
+_NAME_TAIL_RE = re.compile(
+    r"(?:[1-4]D|(?:240|360|480|576|720|1080|1440|2160|4320)[pi]|\dFA|\d+(?:[KMGT]i?B|[kKMG]?Hz|fps|px|ms)"
+    r"|\d?(?:1st|2nd|3rd|[04-9]th)|1[123]th)(?![A-Za-z0-9])")
+
+
+def _mask_figure(m) -> str:
+    """§4XO-6 (live a942f841: "a browser #D Minecraft clone"): a number of at most 4 plain digits that starts
+    one of the name words above, after no letter, is kept; every other figure is masked ("MP3", "5k", "PIN
+    4821abc" stay masked)."""
+    text = m.string
+    if (re.fullmatch(r"\d{1,4}", m.group(0)) and not (m.start() and text[m.start() - 1].isalnum())
+            and _NAME_TAIL_RE.match(text, m.start())):
+        return m.group(0)
+    return "#"
+
+
+def _mask_part(text: str) -> str:
+    return _FIGURE_RE.sub(_mask_figure, text)
+
+
+#: §4XO (repeat run, req 227a80fe): a PREFIXED id — `lab_942f554c`, `job-19488645`, `bk_bfa4a7a20d` — is an id too;
+#: the `_`/`-` before the hex part kept `_HEX_ID_RE` from matching ("destroyed its lab lab_#f#c")
+#: all digits after the prefix only for the agent's own id kinds (review 2 above: "gr_12345678" is a figure)
+_PREFIXED_ID_RE = re.compile(r"(?<![\w.-])(?:(?:job|req|lab|bk|run|sub|task)[_-][0-9a-f]{6,16}"
+                             r"|[a-z]{2,8}[_-](?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,16})(?![\w])")
+_ANY_ID_RE = re.compile(_PREFIXED_ID_RE.pattern + "|" + _HEX_ID_RE.pattern)
+
+
 def mask_figures(line: str) -> str:
     """The line for the INFO log and the turn record: figures become ``#`` (§4UY S7), ids stay."""
     out, last = [], 0
     text = str(line or "")
-    for m in _HEX_ID_RE.finditer(text):
-        out.append(_FIGURE_RE.sub("#", text[last:m.start()]))
+    for m in _ANY_ID_RE.finditer(text):
+        out.append(_mask_part(text[last:m.start()]))
         out.append(m.group(0))
         last = m.end()
-    out.append(_FIGURE_RE.sub("#", text[last:]))
+    out.append(_mask_part(text[last:]))
     return "".join(out)
 _FIRST_PERSON_RE = re.compile(r"^I(?:\s|['’])")
 _QUOTE_PAIRS = {'"': '"', "“": "”", "'": "'", "‘": "’"}

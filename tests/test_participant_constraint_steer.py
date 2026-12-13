@@ -177,6 +177,17 @@ class TestInTurnSteer:
         joined = "\n".join("\n".join(c) for c in calls[1:])
         assert "SYSTEM ALERT (constraint check)" in joined
         assert "PARTICIPANT-MODE ARCHITECTURE" not in joined
+        assert "this request carries EXPLICIT USER CONSTRAINTS" in joined
+
+    async def test_4xo_a_task_turns_reminder_names_the_projects_rules(self, agent):
+        """§4XO probe 5E: in a task turn the rules came from the creating message, not this turn's prompt."""
+        agent.context.turn_origin_label = "ptask"
+        # §4XO repeat run: a task turn's rules are the project's STORED rules — its own prompt is not mined
+        agent._active_project_constraints = lambda *a, **k: ["don't use numpy"]
+        calls = await self._drive(agent, "write game.py that prints 1, don't use numpy")
+        joined = "\n".join("\n".join(c) for c in calls[1:])
+        assert "this project carries THE OWNER'S RULES" in joined and "for that earlier turn" in joined
+        assert "this request carries EXPLICIT USER CONSTRAINTS" not in joined
 
 
 # --------------------------------------------------------------------------
@@ -361,6 +372,20 @@ class TestProjectConstraintHelpers:
         assert merged == ["no html", "with YOU - Ghost plays"]
         assert "EXPLICIT USER CONSTRAINTS (CURRENT REQUEST)" in block
         assert pending is True
+
+    def test_4xo_a_task_turn_reads_them_as_the_projects_rules_not_this_request(self):
+        """§4XO probe 5E: the creating message's dispatch line sent the task turn into autoadvance."""
+        from ghost_agent.core.agent import GhostAgent
+        fake = self._fake_agent(["Do NOT do the task yourself in this turn"])
+        fake.context.turn_origin_label = "ptask"
+        with patch("ghost_agent.core.agent.pretty_log"):
+            _m, block, _p = GhostAgent._merge_project_constraints(fake, [], "PROJECT TASK")
+        assert "CURRENT REQUEST" not in block and "THE OWNER'S RULES FOR THIS PROJECT" in block
+        assert "for that earlier turn" in block and "Do NOT do the task yourself" in block
+        fake.context.turn_origin_label = "user"
+        with patch("ghost_agent.core.agent.pretty_log"):
+            _m, block, _p = GhostAgent._merge_project_constraints(fake, [], "x")
+        assert "EXPLICIT USER CONSTRAINTS (CURRENT REQUEST)" in block
 
     def test_merge_empty_everything(self):
         from ghost_agent.core.agent import GhostAgent

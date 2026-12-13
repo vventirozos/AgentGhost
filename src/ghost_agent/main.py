@@ -584,11 +584,7 @@ async def _reap_sandbox_jobs(context):
             except Exception:  # noqa: BLE001
                 pass
             for entry in changed:
-                _line = (
-                    f"{entry.get('id')} {entry.get('state')}"
-                    + (f" (exit {entry.get('exit_code')})"
-                       if entry.get("exit_code") is not None else "")
-                    + f" — {str(entry.get('command'))[:70]}")
+                _line = await _landed_job_line(entry, sup)
                 pretty_log(
                     "Sandbox Job",
                     _line + ". Read it with " + _collect_hint(entry, context) + ".",
@@ -798,6 +794,48 @@ def _collect_hint(entry, context=None) -> str:
     return "run(action='collect')"
 
 
+def _task_turn_running(entry) -> bool:
+    """r9: the task turn that started this job is still running (`project_turns.RUNNING_TASK_TURNS`)."""
+    try:
+        from .core.project_turns import RUNNING_TASK_TURNS
+    except Exception:  # noqa: BLE001
+        return False
+    return str((entry or {}).get("started_by") or "") in RUNNING_TASK_TURNS
+
+
+def _started_by_task_turn(entry) -> bool:
+    """A job started by a project task's own turn (``sub-ptask-…`` request id)."""
+    try:
+        from .core.project_turns import TASK_TURN_RID_PREFIX
+    except Exception:  # noqa: BLE001
+        return False
+    return str((entry or {}).get("started_by") or "").startswith(TASK_TURN_RID_PREFIX)
+
+
+async def _landed_job_line(entry, sup) -> str:
+    """The "Sandbox Job" log line of a landed job — its exit read like collect (§4XO)."""
+    code = await _job_exit_reading(entry, sup)
+    return (f"{entry.get('id')} {entry.get('state')}" + (f" (exit {code})" if code is not None else "")
+            + f" — {str(entry.get('command'))[:70]}")
+
+
+async def _job_exit_reading(entry, sup):
+    """§4XO (req 18, 23:41): the exit a landed job's log line shows — the SAME reading as the wake and `run
+    collect` (the stage-status marker, the ERR trap's recorded failures, a `| head` that exited 141). The line said
+    "done (exit 0)" for a job collect reported as exit=1 (4 checks failed). Never raises; the raw code on error."""
+    code = (entry or {}).get("exit_code")
+    if not isinstance(code, int) or sup is None:
+        return code
+    try:
+        from .tools.execute import _normalise_exit, _take_status, status_failures_of_job
+        tail, _, _ = _take_status(await asyncio.to_thread(sup.log_tail, entry.get("id"), 60) or "")
+        _fails = await asyncio.to_thread(status_failures_of_job, entry.get("command"),
+                                         getattr(getattr(sup, "sandbox", None), "host_workspace", None))
+        return _normalise_exit(str(entry.get("command") or ""), code, tail, _fails)
+    except Exception:  # noqa: BLE001
+        return code
+
+
 async def _resume_after_job(context, entry) -> bool:
     """Re-engage the model with a finished job's result.
 
@@ -817,8 +855,9 @@ async def _resume_after_job(context, entry) -> bool:
     try:
         from .tools.tasks import should_defer_scheduled_task
         if should_defer_scheduled_task(getattr(context, "llm_client", None)):
-            # §4UO: said ONCE per job — the sweep retries every minute, and a 40-minute turn printed it 40 times
-            if jid not in _DEFER_LOGGED:
+            # §4UO: said ONCE per job — the sweep retries every minute, and a 40-minute turn printed it 40 times.
+            # §4XO r8: a project task's job waits silently (no wake follows it — its task turn may still collect it)
+            if jid not in _DEFER_LOGGED and not _started_by_task_turn(entry):
                 if len(_DEFER_LOGGED) > 256:      # a job delivered by a read never comes back to discard itself
                     _DEFER_LOGGED.clear()
                 _DEFER_LOGGED.add(jid)
@@ -830,6 +869,33 @@ async def _resume_after_job(context, entry) -> bool:
                     icon=Icons.REQ_WAIT)
             return False
         _DEFER_LOGGED.discard(jid)
+        if _started_by_task_turn(entry) and _task_turn_running(entry):
+            return False                  # r9: its task turn still runs (idle autopilot holds no request) — wait
+        if _started_by_task_turn(entry):
+            # §4XO (job-5072f5bb): a project task's job is the TASK's — its banner tells the task turn to collect it. Woken,
+            # it ran as a context-less turn after the owner's run had finished the task, with the owner's next message
+            # queued behind it. Reaching here — no turn in flight, so its task turn has ended — means the task did NOT
+            # collect it (a collect marks it woken): the owner gets the record the wake cap writes (r7 M3). After the
+            # busy-defer (r8 M1: before it, a job landing mid-turn was booked "not read" while the turn still could).
+            _RESUMED_JOBS.add(jid)
+            pretty_log("Job Resume Skipped",
+                       f"{jid} was started by a project task's turn and not collected by it — no wake turn; recorded for "
+                       f"the owner (read it with {_collect_hint(entry, context)}).", icon=Icons.JOB_PROMOTE)
+            try:
+                from .core.autonomous_activity import record_scheduled_result
+                _sup = getattr(context, "sandbox_manager", None)
+                from .sandbox.jobs import get_job_supervisor
+                _code = await _job_exit_reading(entry, get_job_supervisor(_sup) if _sup is not None else None)
+                record_scheduled_result(
+                    getattr(context, "activity_log", None),
+                    job_id=jid if str(jid).startswith("job-") else f"job-{jid}",
+                    task_name=f"background job {jid} (a project task's)",
+                    content=(f"finished ({entry.get('state')}{f', exit {_code}' if _code is not None else ''}) after "
+                             f"its task's turn ended, not read by the task — ask me to collect it"),
+                    ok=_code in (0, None) and str(entry.get("state") or "") == "done")   # r8 m5: a failed job is not a success
+            except Exception:  # noqa: BLE001
+                logger.debug("task job %s: owner record not written", jid, exc_info=True)   # r9 minor
+            return False
         # a PROBE's job is never woken (§4LZ A-F2): its wake turn ran with
         # owner rights; the result stays readable via jobs(action='collect').
         # r1: checked BEFORE the cap, which wrote an owner-visible record

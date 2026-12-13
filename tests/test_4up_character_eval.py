@@ -444,4 +444,6 @@ def test_the_last_entry_is_shown_dated_and_kept_out_of_the_summary(tmp_path, mon
     assert "reaching for the same tools" not in shown and "running first-person diary" not in shown
     monkeypatch.setenv("GHOST_SELFHOOD_NARRATIVE", "1")
     assert "reaching for the same tools" in I._render_summary(sm)
-    assert sm.narrative.written_on() == datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    # §4XO: the mood day ends at 04:00, so the calendar date is wrong between 00:00 and 04:00 (failed 12-13 00:19 UTC)
+    from ghost_agent.selfhood.mood import mood_day
+    assert sm.narrative.written_on() == mood_day(datetime.datetime.now(datetime.timezone.utc)).isoformat()

@@ -321,3 +321,23 @@ def test_a_repeated_stop_all_does_not_report_dead_rows_as_stopped(tmp_path, monk
     _seed(tmp_path, _rows())
     out = ServiceSupervisor(FakeSandbox(tmp_path, handler())).stop_all(project_id="aaa111")
     assert "Stopped 0 running" in out and "Already dead: aaa111:web" in out
+
+
+def test_4xo_cd_into_a_folder_is_not_the_sandbox_root(tmp_path):
+    """§4XO probe D1: the warning recommends `cd <folder> && …` — that form must not be flagged itself."""
+    sup = ServiceSupervisor(FakeSandbox(tmp_path, handler()))
+    assert "publishes EVERYTHING" not in sup.start("a", "cd probe_hello && python3 -m http.server 8100")
+    assert "publishes EVERYTHING" not in sup.start("b", "cd 'site' && python3 -m http.server 8101")
+    assert "publishes EVERYTHING" in sup.start("c", "cd . && python3 -m http.server 8102")
+    assert "publishes EVERYTHING" in sup.start("d", "cd /workspace && python3 -m http.server 8103")
+
+
+def test_4xo_r11_a_cd_that_resolves_to_the_root_or_above_still_warns(tmp_path):
+    sup = ServiceSupervisor(FakeSandbox(tmp_path, handler()))
+    port = iter(range(8110, 8130))
+    for cmd in ("cd .. && python3 -m http.server {p}", "cd site/.. && python3 -m http.server {p}",
+                "cd $PWD && python3 -m http.server {p}", "cd - && python3 -m http.server {p}",
+                "cd site && cd .. && python3 -m http.server {p}"):
+        p = next(port)
+        assert "publishes EVERYTHING" in sup.start(f"s{p}", cmd.format(p=p)), cmd
+    assert "publishes EVERYTHING" not in sup.start("ok", "cd site/web && python3 -m http.server 8129")

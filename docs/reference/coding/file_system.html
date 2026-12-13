@@ -1265,6 +1265,12 @@ arguments - Unterminated string", so it regenerated the same full-size write. Th
   </ul>
   <p><strong>Still open:</strong> names-only walks (<code>_basename_match</code>, <code>_missing_file_message</code>, the ingest auto-resolve, forget's search) can list HOST file names if a folder is swapped mid-walk; no content is read through them. <code>sandbox/services.py</code>'s <code>.services</code> fixed names have the same last-component-only read as <code>.jobs</code> had. yt-dlp (a host process) writes its download into the sandbox by path.</p>
   <p>Pins: <code>tests/test_4xc_host_paths_race.py</code> (the r1b block), <code>tests/test_4xc_host_paths_enum.py</code> (now scans outline, PDF/audio/YouTube ingest, subject photos, the agent's sandbox functions, and <code>os.walk</code>).</p>
+  <h2 id="4xo-disk">Page check from disk (§4XO, 2026-12-13)</h2>
+  <p>A module page that no running service covers is loaded from <code>file://</code>, where a browser refuses ES
+  modules. When that refusal is the load's only error, the note's headline is "did not run from disk… untested by this
+  load, not broken by it" instead of "FAILS on load… the page is broken". It is still a ✗, so the claim ledger counts
+  it as a failed run until an http run clears it. Any other error keeps the hard headline: a MIME-type failure over
+  http, a missing file, an uncaught exception, or a block cut at 6 lines.</p>
 </main>
 </body>
 </html>

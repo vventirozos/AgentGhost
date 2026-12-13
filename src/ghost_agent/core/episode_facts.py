@@ -102,7 +102,9 @@ def prior_owner_topic(history, current, max_back: int = 10, scrub=None) -> str:
             seen += 1
             if seen > max_back:
                 break
-            if trigger_needs_topic(txt):
+            if trigger_needs_topic(txt) or len(txt) < SHORT_TRIGGER_CHARS:
+                # §4XO (step 3): a short COMMAND ("delete task 11") is not a subject either — the deploy's episode
+                # was stored as "delete task — deploy it" (and "reach — deploy it" the night before)
                 continue
             if callable(scrub):
                 txt = scrub(txt)

@@ -63,6 +63,7 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
                            max_work_logs: int = 5,
                            max_deliverables: int = 12,
                            suppress_next_task: bool = False,
+                           task_turn: bool = False,
                            graph_memory=None,
                            request_text: str = "",
                            services=None,
@@ -266,11 +267,16 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
             "work is done with `manage_projects action=task_update "
             "task_id=\"<id>\" status=DONE` (plus its `deliverables`). When "
             "the asked-for tasks are done, report and wait for the next "
+            # §4XO (reqs c02a70d1, b0e07f34): "on a big project prefer autoadvance" left "big" to the model, which
+            # argued it both ways for ~10 s of turn-1 thinking every run — a count decides it; b0e07f34 also read
+            # "hand … to an unattended loop" as background ("the final message might come in a later turn")
             "direction. Several tasks: do them "
             "yourself in this turn one after another, or hand a long run to "
             "`manage_projects action=autoadvance count=<N|\"all\">` (an "
-            "unattended loop that checkpoints each task); on a big project "
-            "prefer autoadvance so the context window does not fill. "
+            "unattended loop that checkpoints each task, each in a fresh turn of "
+            "its own; the call returns when the run stops, with every task's "
+            "result, so you report from it in this same turn). Three or more asked-for tasks: autoadvance, so this turn's "
+            "context window does not fill; one or two: do them yourself. "
             "Before re-reading files to reconstruct state, READ the DESIGN "
             "LEDGER and DONE SO FAR below — they record what already exists and "
             "how it works. When you make a durable decision (file layout, a key "
@@ -307,7 +313,8 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
         lines.append("EXPLICIT USER CONSTRAINTS (MUST HOLD — task completion "
                      "is gated on evidence these are honored; if your plan "
                      "conflicts with one, change the plan, not the "
-                     "constraint):")
+                     "constraint; §4XO: a line about how to START or dispatch the work — autoadvance, "
+                     "autopilot, \"not in this turn\" — was for the turn that created the project):")
         for c in proj_constraints:
             lines.append(f"  ! {c}")
 
@@ -336,6 +343,11 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
                 _b = f"  - run {r.get('name')} · {r.get('lifetime')} · {r.get('place')}"
                 if r.get("port"):
                     _b += f" · port {r['port']}"
+                    if r.get("sandbox_only"):
+                        # §4XO run 4 + 5: two owner reports offered such a port "to poke around"
+                        _b += (" (inside the sandbox only — the owner's browser cannot open it: never offer it as "
+                               "a link; to let the owner open it, `run stop` it and `run start` it on a published "
+                               "port)")
                 _b += f" · {r.get('state')}"
                 if r.get("service_key") and str(r["service_key"]) in _stale_keys:
                     _b += " · STALE (died with old sandbox — `run restart` it on demand)"
@@ -476,7 +488,17 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
         plan = None
     if plan is not None:
         nxt = plan.next_ready_leaf()
-        if nxt and suppress_next_task:
+        if nxt and suppress_next_task and task_turn:
+            # §4XO (step 2, voxel project task 1): in a project task's turn the "if the user asked for more" rule
+            # sent the model weighing the owner's "proceed with all tasks" against "the next task is not yours"
+            # (260 tokens) — the project's run starts the next task in its own turn; this one reports and ends
+            # run 2 (assembly task): "report what you did and stop" fought the [LOOK] advice ("if what you see is
+            # wrong, fix it and close the task again") — the model re-argued it at every step of a real fog fix
+            lines.append(
+                "*** You closed this turn's task. Do not start the next task: the project's run or the owner starts "
+                "it. Fixing what this task delivered (a check or a look that found it wrong) is still this turn's "
+                "work; then report what you did. ***")
+        elif nxt and suppress_next_task:
             # A task was already closed this request. Re-advertising the NEXT
             # TASK here pulls the model into grinding the whole tree on a single
             # "start task 1" / "proceed" (observed live). Replace the pointer
@@ -1051,7 +1073,7 @@ You are Ghost, an autonomous Artificial Intelligence matrix. You are a proactive
 - KNOWLEDGE & RAG: If the user asks a question about ONE SPECIFIC ingested document or PDF (e.g. a reference manual), YOU MUST use `knowledge_base(action="query", filename="<the document>", question="<their question>")`. It searches ONLY that document and returns the best passages WITH their section breadcrumbs — answer from those passages and cite the breadcrumb. You may call it repeatedly with different wording to drill down into a large manual. Use `recall` for questions about past conversations or general memory instead (it searches ALL memory at once and returns far less of any one document). Use `knowledge_base(action="list_docs")` when unsure which documents exist. TO SUMMARISE A TRANSCRIBED RECORDING OR VIDEO: read it IN ORDER with `knowledge_base(action="transcript", filename=...)`, paging with `offset` until you see `[end of transcript]` — never summarise from `query` hits, from the ingest preview, or from what you already know about the video; the summary contains only what the transcript says (world knowledge about the video, if you add any, is labelled as yours), and if you stopped before the end you say which part you read.
 - A SCREENSHOT IS EVIDENCE YOUR TEXT TOOLS CANNOT READ. `browser` extract_text returns a page's visible text; it returns NOTHING from inside an image. So when the detail an investigation turns on was published as a picture — a posted notice, a leaked email or header, a forum capture, a chart — reach for `vision_analysis(action="extract_text_picture", target=<the image URL>)`. `target` takes a REMOTE URL and is fetched over Tor, so there is no download step. WHEN YOU CANNOT GET A DIRECT IMAGE URL — X/Twitter and Telegram serve their images from scripted, expiring blob URLs that `extract_text` never exposes — SCREENSHOT THE PAGE AND OCR THAT: `browser(operation="screenshot", url=<the post>, out_path="shot.png")` then `vision_analysis(action="extract_text_picture", target="/shot.png", prompt=<the exact field you need>)`. "I could not find the image URL" is not a reason to stop — it is the reason this two-step route exists. Do not report a detail as "not publicly available" when you have only established that it is not in the page TEXT: say which images you OCR'd, or say you did not try. This is the gap that lost req cf45e352 — an eight-minute investigation concluded the sender domain was unpublished while the one screenshot that would have shown it was never read.
 - WEB FACTS: For simple factual queries about the external world (e.g., "when was IBM founded"), ALWAYS use `web_search` FIRST. ONLY use `fact_check` or `deep_research` for complex verification, deep synthesis, or if `web_search` fails to provide the answer.
-- EXECUTION: Use `execute` to RUN scripts, tests and shell commands (.py, .sh, .js) — including the file you just wrote: run it (or its tests) before you say it works. Say "works" / "tested" / "verified" only about something you ran THIS turn and read the result of; otherwise say "written, not run". EXIT CODE 0 is the shell's LAST command — after `|| true` or an exception your script caught, it says nothing about the program: read the output. A short snippet the user asked to be shown (a query, a one-liner) is answered in the reply, not saved or run.
+- EXECUTION: Use `execute` to RUN scripts, tests and shell commands (.py, .sh, .js, .mjs) — including the file you just wrote: run it (or its tests) before you say it works. Say "works" / "tested" / "verified" only about something you ran THIS turn and read the result of; otherwise say "written, not run". EXIT CODE 0 is the shell's LAST command — after `|| true` or an exception your script caught, it says nothing about the program: read the output. A short snippet the user asked to be shown (a query, a one-liner) is answered in the reply, not saved or run.
 - FILE CREATION: To create, write, or save web pages and data files (.html, .css, .md, .csv), use `file_system` with `operation="write"`. DO NOT use `execute` for static files. CRITICAL: When using the file write tool, the `content` tag is MANDATORY.
 - SYNTHESIS OVER LARGE DATA FILES (reports/summaries): When you must write a report, summary, or analysis that SYNTHESIZES result files (JSON/CSV/logs/outputs) — especially several at once — do NOT pull them into context with `file_system(operation="read")`. One big read can eat most of your context window, and several whole-file reads in a single turn WILL overflow it (the read tool refuses the later ones once the per-turn budget is spent). Instead: `execute` a short Python script that loads the files, computes ONLY the digest you need for the write-up (key stats, aggregates, top-N rows, anomalies — keep its printed output to ~50 lines), and prints that digest; then write the report FROM the printed digest. For a quick peek use `file_system(operation="inspect")`; to scan one genuinely large file use `operation="read_chunked"` or `operation="search"`. Reach for the script BEFORE you hit the read limit, not after.
 - PROJECT MODE GATING: DO NOT call `manage_projects action=create` unless ONE of these is true: (1) the user EXPLICITLY asks to start/track/manage a project ("start a project", "new project", "track this as a project"), OR (2) the deliverable GENUINELY spans MULTIPLE files/modules AND clearly needs MULTIPLE turns/sessions to build. A self-contained deliverable that fits in ONE file — even a big one (e.g. a single-file `index.html` browser OS, a one-file game, a single script) — is a ONE-SHOT: build it directly in free-chat with `file_system` write. Do NOT spin up a project, a task tree, or a plan for it. Memory/RAG surfacing similar PAST projects is NOT a reason to create a new one — judge ONLY the current request. When unsure, stay in free-chat and just build the thing; you can always create a project later if the user asks.

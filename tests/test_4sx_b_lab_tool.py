@@ -1226,3 +1226,15 @@ def test_r5_a_lab_drop_note_names_the_file_that_did_land():
     n = _dropped_mutation_note(["lab"], landed=["/workspace/app.py"])
     assert "`/workspace/app.py` DID land" in n and "Only the results shown above happened" in n
     assert "DID land" not in _dropped_mutation_note(["lab"])
+
+
+async def test_4xo_a_created_lab_says_keep_comes_before_deploy(tmp_path, fake, scope, monkeypatch):
+    """§4XO repeat run (req f265e975): straight from create to deploy → LAB ERROR (not_kept)."""
+    c = _ctx(tmp_path)
+    scope(c)
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+    fake.on("POST", "/v1/labs", (201, _detail("ready")))
+    fake.on("GET", "/v1/health", (200, {"host_id": "host-abc"}))
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _detail("ready")))
+    r = await L.tool_lab(c, action="create", template="pg-single")
+    assert r.status is OutcomeStatus.OK and "`lab keep`" in r and "then `lab deploy`" in r

@@ -467,11 +467,17 @@ async def _tool_jobs_impl(action: str = None, job_id=None, context=None,
             extra = ""
             if job.kind == SANDBOX_KIND:
                 log = (job.meta or {}).get("log")
-                extra = (" It is a detached sandbox command — do NOT re-run "
-                         "it; finish your turn and report the result when it "
-                         "lands."
-                         + (f" Live output so far: {log} (file_system "
-                            f"operation='read')." if log else ""))
+                # §4XO probe 5E: no result lands in a project task's turn — "finish your turn and report it when
+                # it lands" there hands the task back unfinished (the stale-wake chain)
+                from .execute import _in_task_turn
+                extra = ((" It is a detached sandbox command — do NOT re-run it. This is a PROJECT TASK's turn: "
+                          "nothing brings its result back into this task — wait (a short `sleep` in execute) and "
+                          "collect it again, and close the task only once you have read it.")
+                         if _in_task_turn(context) else
+                         (" It is a detached sandbox command — do NOT re-run "
+                          "it; finish your turn and report the result when it "
+                          "lands.")) + (f" Live output so far: {log} (file_system "
+                                        f"operation='read')." if log else "")
             return (f"Job {job.id} is still RUNNING ({job.duration_s:.0f}s so "
                     f"far): {job.label[:80]}. Check back later.{extra}")
         if job.status == STATUS_DONE:

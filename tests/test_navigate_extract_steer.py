@@ -152,3 +152,27 @@ async def test_a_page_that_was_extracted_keeps_the_old_ladder():
     assert s[2].force_final_response is True
     assert not any("extract_text" in str(m.get("content")) and "SYSTEM ALERT" in str(m.get("content"))
                    for m in s[2].messages if m.get("role") == "user")
+
+
+@pytest.mark.asyncio
+async def test_4xo_a_whole_preview_load_gets_the_whole_preview_steer():
+    """§4XO battery G6: the second load of a page whose preview was WHOLE is told to use it (not extract_text)."""
+    whole = NAV.replace("LENGTH: 9477 (truncated)", "LENGTH: 361")
+    browser = AsyncMock(return_value=whole)
+    agent = _make_agent(browser)
+    s = await _drive(agent, [[_call("c1", "navigate", URL)], [_call("c2", "navigate", URL)]])
+    steer = [m for m in s[1].messages if m.get("role") == "user" and "held its WHOLE text" in str(m.get("content"))]
+    assert len(steer) == 1, [m.get("content", "")[:80] for m in s[1].messages]
+    assert "Do NOT navigate this URL again" in steer[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_4xo_the_whole_preview_steer_names_the_url_as_written():
+    """§4XO battery G7: the interact URL keeps the page's own case (a lowered path 404s on a case-sensitive server)."""
+    url = "http://localhost:8100/Tests/Check_Terrain.html"
+    whole = NAV.replace(URL, url).replace("LENGTH: 9477 (truncated)", "LENGTH: 361")
+    browser = AsyncMock(return_value=whole)
+    agent = _make_agent(browser)
+    s = await _drive(agent, [[_call("c1", "navigate", url)], [_call("c2", "navigate", url)]])
+    steer = [m for m in s[1].messages if m.get("role") == "user" and "held its WHOLE text" in str(m.get("content"))]
+    assert len(steer) == 1 and f"url={url!r}" in steer[0]["content"]

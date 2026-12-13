@@ -70,7 +70,10 @@
     <li>Every SQLite connection is wrapped in <code>contextlib.closing</code> — <code>with sqlite3.connect(...)</code> alone only scopes the transaction, never closes the handle.</li>
   </ul>
 
-  <h2>API</h2>
+    <h2 id="4xo-state-of-work-hidden">Another conversation's state of work is not in the scrapbook <span class="tag">§4XO run 7 · 2026-12-13</span></h2>
+  <p>A cancelled turn leaves a <code>_state_of_work:&lt;session&gt;</code> note: "The previous turn of this conversation did not finish … it wrote index.html … these files exist now". The note is meant for its own conversation only, which gets it through the STATE OF WORK section. But it is stored in the shared scratchpad, and the SCRAPBOOK block listed it to <em>every</em> session. In live run 7, a new CLI session read run 6's note after that project had been deleted. The model then hunted for the files over three turns, and in the delete turn that ended in <code>rm -rf</code> on the run supervisor's records. The key now counts as internal (<code>is_internal_key</code>), so <code>list_all(hide_internal=True)</code> leaves it out of the scrapbook and the scratchpad tool's list.</p>
+  <p>Review r1 found two more gaps. First, the tool's <code>clear</code> deleted every session's note. Now <code>_scratch_reserved</code> also covers every key <code>is_internal_key</code> hides, so there is one list and the two cannot drift apart. Second, a note older than 6 hours was never shown and so never cleared, while each read renewed its scratchpad TTL. Now <code>recall_state_of_work</code> deletes a note it finds expired.</p>
+<h2>API</h2>
   <div class="scroll"><table>
     <thead><tr><th>Method</th><th>Purpose</th></tr></thead>
     <tbody>

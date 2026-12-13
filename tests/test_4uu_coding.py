@@ -1365,3 +1365,15 @@ async def test_a_repeated_operation_check_runs_again():
         await agent._dispatch_and_process_tool_batch(ts)
         assert not ts.force_final_response
     assert len(ran) == 3
+
+
+def test_4xo_a_throwing_page_gets_no_unrun_scripts_line(tmp_path):
+    """§4XO battery B6 (review 4): when the page threw, the throw is the news — no 'does not cover' line."""
+    (tmp_path / "index.html").write_text("<p>no scripts</p>")
+    (tmp_path / "app.js").write_text("1;")
+    text = "SUCCESS: Wrote 10 chars to 'app.js'. Script-side path (from sandbox cwd): 'app.js'."
+    a, _ = _agent_stub(tmp_path, ("index.html", "UNCAUGHT JS EXCEPTIONS:\nTypeError: x"))
+    assert "does not cover" not in run(a._page_check_after_write(text, 0, [("file_system",)], [text]))
+    a, _ = _agent_stub(tmp_path, ("index.html", ""))
+    note = run(a._page_check_after_write(text, 0, [("file_system",)], [text]))
+    assert "the check above does not cover" in note and "app.js" in note.split("does not cover", 1)[1][:40]

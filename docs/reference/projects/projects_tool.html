@@ -874,8 +874,39 @@
     <li><strong>Batches.</strong> <code>batch_running</code>: another owner batch is building the project. A <code>budget_or_inactive</code> stop names the cap (<a href="project_advancer.html#4xe">project_advancer &sect;4XE</a>).</li>
   </ul>
   <p>Known: a file the conversation changed with a program whose writes are not recorded, outside any promoted server's folder, is not copied. A job still running in the conversation keeps writing to the original. Tests: <code>tests/test_4xe_y2_release_promote.py</code>, <code>tests/test_4xe_y2_autopilot.py</code>.</p>
+  <h2 id="task-turn-rules-4xo">Stored rules in a task turn (§4XO, 2026-12-13)</h2>
+  <p>The owner's constraints are stamped on a project from the message that created it, and every task turn replays
+  them. Live (probe 5E) the creating message said "Do NOT do the task yourself in this turn — run it with
+  autoadvance"; the task turn read that as its own instruction and called <code>autoadvance</code> (47 s of thinking
+  and a strike). In a task turn (<code>turn_origin_label</code> <code>ptask</code>/<code>leaf</code>,
+  <code>agent._is_task_turn</code>) the merged block is headed <code>TASK_TURN_RULES_HEADER</code> and the post-write
+  constraint check says <code>TASK_TURN_RULES_INTRO</code> instead of "this request carries EXPLICIT USER
+  CONSTRAINTS": a line about how to START or dispatch the work was for the turn that created the project. The briefing's
+  EXPLICIT USER CONSTRAINTS section and the verifier's ACTIVE PROJECT CONSTRAINTS note carry the same caveat. Real rules
+  ("don't use numpy") are unchanged.</p>
+  <h2 id="task-turn-close-4xo">After a task turn closes its task (§4XO, 2026-12-13)</h2>
+  <p>A task turn's briefing no longer shows NEXT TASK once the turn has closed its task. It says "report what you did
+  and stop; the project's run or the owner starts the next task". If the turn then tries to change another task, the
+  refusal says that this turn's task is already closed and the turn is over. Before this, every task turn in a live
+  ten-task build debated the pointer. One of them read it as "now this turn's task" and had six closes refused before
+  the loop breaker ended the turn, which was booked failed.</p>
+  <h2 id="look-at-a-drawing-page-4xo">Look at a page that draws (§4XO, 2026-12-13)</h2>
+  <p>A task turn's DONE close can carry a <code>[LOOK]</code> note. It appears when a page or script the turn wrote
+  draws on a canvas or builds what is drawn (a WebGL renderer, <code>getContext('webgl' | 'webgl2' | '2d')</code>, or a mesh built by hand: <code>BufferGeometry</code> / a <code>position</code> attribute — run 2's torn terrain was born in a module that never makes the renderer) and the turn did not
+  run <code>vision_analysis</code> successfully. The note tells the model to serve the page, take a
+  <code>browser</code> screenshot over http, and look at it, and to fix and close again if the picture is wrong. It
+  is advice, not a gate: the close stands either way. The log shows each note as <b>Look Note</b>.
+  The operator chose this form after a live build shipped a voxel game whose every face rendered as torn triangles
+  (4 vertices a face, no index buffer). All eleven of its checks had passed: they read game data, never pixels.</p>
+  <p>§4XO run 4 changed the note's wording twice. It names the exact call, <code>run action=start where=workspace</code>:
+  "a <code>run</code> service" led to a <code>run</code> call with no <code>where</code>, which the tool refuses. It also says
+  what to ask vision: whether anything is drawn <em>wrong</em> (holes where the background shows through a surface, torn or
+  stretched faces), not only whether the canvas is blank. Run 4's terrain look asked "terrain or mostly blank?", and
+  vision said yes while describing "blocks over blue gaps": sky seen through missing faces.</p>
 </main>
 
+
+  <p><strong>Run 2 additions.</strong> (1) The task turn's line after its close used to read "report what you did and stop". The model re-argued that against this note's "fix it and close the task again" at every step of a real fog fix. It now reads "Do not start the next task … Fixing what this task delivered (a check or a look that found it wrong) is still this turn's work". (2) The look itself answers through <code>vision_analysis verify_ui</code>, whose <code>shows_problem</code> now counts a scene drawn wrong (torn or stretched triangles) as a problem. See <a href="../pictures/vision.html">vision</a>.</p>
 <h2 id="4mm">§4MM (2026-10-08): a project is created when the owner wants one</h2>
 <p><code>_create_not_requested</code> gates <code>action=create</code> on <em>interactive</em> turns (the owner's or a probe's); background runs are not gated. Rules, in order:</p>
 <ol>

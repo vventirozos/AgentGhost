@@ -412,6 +412,40 @@ def absence_answered(tools, final_response: str, user_request: str = "") -> bool
         return False
 
 
+#: §4XO run 2: the browser's refusal of a tailnet address (`tools/browser_tailnet.tailnet_refusal`, behind the
+#: browser's "--- BROWSER RESULT --- / STATUS: ERROR" head)
+_UNREACHABLE_RE = re.compile(r"^\s*(?:\[FAILURE BANNER\]\s*)?--- BROWSER RESULT ---\s*STATUS: ERROR\s*"
+                             r"Refused navigation: \S+ is a tailnet address\.")
+_UNREACHABLE_SAID_RE = re.compile(
+    r"(can'?t|cannot|can\s+not|could\s*n[o']?t|unable\s+to)\s+(?:\w+\s+){0,3}(reach|open|load|access|get\s+to)\b|"
+    r"\bunreachable\b|\bnot\s+reachable\b|\bbehind\s+Tor\b", re.I)
+
+
+def unreachable_answered(tools, final_response: str) -> bool:
+    """§4XO run 2 (req 0acfca13): the turn did its work — a call SUCCEEDED — and then ENDED on browser refusals
+    of a tailnet address (the sandbox browser cannot reach a kept app; the refusal names `lab http`), and the
+    reply says the page cannot be reached from here. Like ``absence_answered``: a look that cannot happen,
+    answered, is not a failed turn. Never raises."""
+    try:
+        seen = False
+        for t in reversed(list(tools or [])):
+            c = t.get("content") if isinstance(t, dict) else getattr(t, "result", None)
+            if c is None or is_designed_stop(c) or is_unresolved_tool_result(c):
+                continue
+            name = (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) or ""
+            text = c if isinstance(c, str) else str(c)
+            if name == "browser" and _UNREACHABLE_RE.match(text):
+                seen = True
+                continue
+            if _looks_like_tool_error(text, name) or \
+                    str(getattr(getattr(c, "status", None), "value", "")) in ("failed", "rejected", "partial"):
+                return False
+            return seen and bool(_UNREACHABLE_SAID_RE.search(str(final_response or "")))   # a call succeeded
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def absence_ending(tools) -> bool:
     """12-10 (§4XF functional run): True when the turn ENDED on file reads that found the file absent — after
     its last successful call, every failed call is file_system's "Error: '<name>' does not exist in …". Checking
@@ -986,6 +1020,10 @@ def unacknowledged_total_failure_for_trajectory(traj) -> bool:
 # ---------------------------------------------------------------- main API
 
 
+#: interact steps that only read the page (§4XO probe 89) — every other action, unknown ones included, counts
+_READ_STEPS = frozenset({"extract_text", "wait_for_selector", "screenshot", "evaluate"})
+
+
 def classify_chat_outcome(
     traj: Trajectory,
     *,
@@ -1120,6 +1158,10 @@ def classify_chat_outcome(
             if isinstance(sel, str) and sel:
                 sels.append(sel)
             for step in actions:
+                # §4XO probe 89: a step that READS the element is not "clicking the same thing" — 3 clicks on a
+                # counter + a read of it booked a verified page FAILED; 4 clicks still count (the webOS shape)
+                if str(step.get("action") or "").lower() in _READ_STEPS:
+                    continue
                 if isinstance(step.get("selector"), str) and step.get("selector"):
                     sels.append(step["selector"])
             for sel in sels:

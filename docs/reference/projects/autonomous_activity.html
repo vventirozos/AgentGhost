@@ -615,6 +615,13 @@ message went out at once. In the next turn the model saw the dashboard showed in
   <li>The opening note is handled in reply smoothing. A work note of 1,000–4,000 chars (<code>WORK_NARRATION_MAX</code>) is dropped when a sentence in its first 300 chars starts with a next step ("Let me…", "I'll…", "Now I…"; never "Let me know") and the rest outweighs it (<code>WORK_REST_FACTOR</code> 1.5). <code>WORK_SEGMENT_MAX</code> stays 1,000 for everything else (review r1: a bare 4,000 cap dropped a results table written beside a save).</li>
 </ul>
 <p>Pins: <code>tests/test_4vk_screen_claims_and_job_wake.py</code>.</p>
+<h2 id="4xo-narrative">The workspace narrative is scoped to projects <span class="tag">2026-12-13 &sect;4XO</span></h2>
+<p>The narrative records which projects its events came from, stored beside it in <code>narrative.txt.projects</code>.
+A project's turn shows the narrative only when at least one of those events belongs to that project and none to
+another. Events with no project id are neutral. Live case: a new project's first turn was shown a deleted project's
+check runs and background job ("this seems contradictory"). Known limits: a deleted project's project-less runs still
+show beside a single event of the new project, and the "Recent things that happened" list keeps project-less events
+for 6 hours.</p>
 </main>
 </body>
 </html>

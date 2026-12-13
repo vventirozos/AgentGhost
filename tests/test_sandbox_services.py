@@ -394,6 +394,9 @@ class TestRemoteAccessHint:
         assert ".ts.net" in h                 # the tailnet URL shape
         assert "0.0.0.0" in h                  # the bind requirement
         assert REMOTE_UNSERVE_SCRIPT in h      # teardown pointer
+        # §4XO probe D1: the route the agent takes itself, and the placeholder is not an address
+        assert "template=static-site" in h and "params.app {name} only" in h and "placeholder" in h
+        assert "inside a project" in h and "probes are refused" in h and "index.html" in h
 
     def test_running_report_includes_hint_for_published_port(self, tmp_path):
         sup = ServiceSupervisor(FakeSandbox(tmp_path, happy_handler()))

@@ -583,6 +583,35 @@ PostgreSQL 19.0 …</pre>
     <li><strong>Destroy of a lab that is already destroyed.</strong> <code>lab destroy</code> on a lab whose record is closed (same conditions, whoever closed it) answers <code>&lt;id&gt; is GONE &mdash; nothing to destroy: the labs host has no such lab, and its record here was closed &lt;time&gt;</code>, an OK outcome that names no one. For this one case the ownership wall lets an unattended caller through when the record belongs to another owner: the model often sends a <code>lab destroy</code> beside a project delete that has just removed the lab, and the answer &ldquo;belongs to &hellip;&rdquo; booked that turn as refused. Only read requests go to the host, and nothing is written. Every other action on another owner's lab is refused as before; so is a destroy when the record is still open (leftovers included) or was closed by a host change; and a probe is still refused any lab that no probe made.</li>
     <li><strong>No daily backup in the ten minutes after a start the caller was answered about (host).</strong> A backup stops the app for the copy. A newly kept app had never been backed up, so its first daily backup ran at the first supervisor tick after its first start, and the app that <code>deploy</code> had just reported up refused connections for a second or two. The host now records <code>answered_at</code> when <code>keep</code>, <code>deploy</code> or <code>app start</code> starts the app, and starts no daily backup within <code>BACKUP_SETTLE_S</code> (600 s) of it; the backup thread checks again once it holds the lab's lock. A restart by the supervisor does not move that time, so an app that keeps restarting is still backed up. So that a second deploy inside those ten minutes still has a restore point, <code>deploy</code> takes its <code>pre_deploy</code> copy whenever the app has been deployed before (<code>deployed_at</code>), not only when it has been backed up before. If that copy cannot be taken for an app that has never had a backup, the deploy goes ahead and says so in <code>hook_error</code>; an app that has a good copy is still not deployed without a new one.</li>
   </ul>
+  <h2 id="4xo">A static site serves itself; a deploy checks the page it ships <span class="tag">2026-12-13 &sect;4XO</span></h2>
+  <p>Live (req e0d3c676, "deploy it"): the model kept a <code>static-site</code> lab with its own
+  <code>cmd: python3 -m http.server 8080</code> and <code>workdir: /srv/site</code>. The template's nginx already holds
+  8080 and serves <code>/app</code>; deploy unpacked the game into <code>/srv/site</code>, which nothing serves. nginx went on
+  answering every probe with the image's placeholder (<code>&lt;h1&gt;static site: deploy a folder&lt;/h1&gt;</code>), so the
+  keep, the deploy's health probe and the model's own <code>HEAD /index.html</code> all read OK, and the owner was handed a URL
+  that served the placeholder.</p>
+  <ul>
+    <li><strong>Keep:</strong> <code>_static_site_override</code> refuses a keep on a static-site lab that sets its own
+    <code>cmd</code>, a <code>workdir</code> other than <code>/app</code>, a <code>port</code> other than 8080 or a
+    <code>member</code> other than <code>site</code>, naming the fields: keep it with <code>params.app {name}</code> only.</li>
+    <li><strong>Deploy:</strong> after a deploy whose probe passed, <code>_deploy_serves_other</code> GETs <code>/</code> from
+    the app and compares it with the folder's <code>index.html</code> (first 512 non-space characters). On a static-site lab
+    another page is <code>LAB ERROR (serves_other)</code> (FAILED). No index.html, a non-200 answer or no answer: no verdict.</li>
+    <li><strong>A lab kept that way is replaced, not repaired:</strong> the host refuses moving a kept app's workdir onto
+    <code>/app</code> (it always exists in the image). A keep with <code>params.app {name}</code> on such a lab
+    (<code>_static_site_broken</code>: workdir not <code>/app</code>, a cmd without nginx, or a member other than
+    <code>site</code>) answers FAILED with the steps, whatever that keep asked for (review r8): create a new static-site lab first, then
+    destroy this one (its <code>/data</code> goes too), keep the new one with <code>{name}</code> only, deploy. A lab whose
+    folder and member are right (workdir <code>/app</code>, member <code>site</code>) is repaired in place: the template's
+    nginx cmd, port 8080 and a health path nginx answers are sent as a config update (review r9: a port or health of its own
+    failed every probe after the cmd came back); when the template list does not answer, nothing is sent and the keep says
+    to try again — never a replacement for a lab that can be fixed. A deploy that finds such a lab says to keep it again with
+    <code>{name}</code> only. A sound static site with its own health path is not touched (review r7).</li>
+    <li>The check runs only on a static-site lab (an app may render or build its own page at <code>/</code>), and before
+    the push is noted: a deploy nobody serves is not recorded as live. Limit: the host redacts secrets in the answer, so a
+    page with an inlined key in its first 512 characters reads as another page.</li>
+  </ul>
+
   <h2 id="tests">Tests</h2>
   <p><code>tests/test_4sx_b_lab_tool.py</code> runs every action against a scripted fake at the <code>_call</code> seam. It checks <code>_call</code> itself against an httpx MockTransport (headers, no proxy for a tailnet host, unreachable mapping), plus the registry walls and the wiring.</p>
   <p><code>tests/test_4sx_d3_kept.py</code> covers the kept actions, the tar rules, the refusals, the <code>app</code> runs, the release gate, the down notice, the registry meta migration and the secrets route.</p>

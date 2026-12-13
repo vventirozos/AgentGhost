@@ -541,6 +541,8 @@ async def test_url_of_a_published_workspace_server_gives_the_host_address(tmp_pa
     assert "published to the host at http://127.0.0.1:8100" in str(s)
     u = str(await R.tool_run(c, action="url", name="web"))
     assert "on the host" in u and "not published" not in u
+    # §4XO (req 5849cd38 → e0d3c676): the route the agent can run itself is named, not only a host script
+    assert "template=static-site" in u and "params.app {name} only" in u and "on the owner's word" in u
 
 
 def test_an_ended_row_keeps_its_recorded_end(tmp_path):

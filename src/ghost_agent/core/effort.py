@@ -16,13 +16,10 @@ sentence: the official template writes it at the START of the system message
 (the conversation after it). The head re-warm follows the owner's last level
 (`GhostAgent._warm_up_effort`), so messages at one level reuse the cache.
 
-xhigh after the first failure (operator 2026-10-24: "the default should be
-low or medium with the xhigh switching after a failure"): not a level change
-— the first sign in a request that the work is stuck (`stuck_reason`, or a
-repair re-entry) appends `escalation_note`, the template's own xhigh sentence,
-as one message at the END of the request's history. Nothing before it
-changes, so it costs its own ~50 tokens; the request runs on with it, the next
-request starts at the default without it. A level the owner picked wins.
+The automatic xhigh after the first failure (§4RB, operator 2026-10-24) is
+REMOVED (§4XO, operator 2026-12-12: "remove the automatic escalation to
+x-high, i'm not sure it helps"): a request thinks at the level the owner
+picked, or the server's default, from its first turn to its last.
 
 §4VM: what is Qwen's own — the level sentence, the xhigh sentence, the end of
 the system block, the template variable — lives in the main model's profile
@@ -106,9 +103,8 @@ def apply(payload, level: str, *, think_off_too: bool = False):
     return {**payload, "chat_template_kwargs": kw}
 
 
-#: The 27B template's own xhigh sentence, verbatim (the 35B template has none
-#: and the model reads it as a plain note). The built-in Qwen profile's; the
-#: note a request gets is the MAIN profile's (`escalation_note`).
+#: The 27B template's own xhigh sentence, verbatim — what the template writes
+#: when the owner picks xhigh (the built-in Qwen profile's).
 XHIGH_SENTENCE = _mp.QWEN38.effort.escalation
 
 #: How long a looked-up server default is trusted: a llama restart can
@@ -269,51 +265,6 @@ def server_default(base_url: str) -> str:
     return level
 
 
-#: file_system operations that write code (agent.CODE_WRITE_OPS + the append
-#: aliases the tool normalises; the trigger sees the raw operation name).
-_WRITE_OPS = frozenset({"write", "append", "edit", "replace", "append_file", "write_append"})
-
-
-#: Refusals of an edit that say the model's EDIT was wrong (file_system reason
-#: codes; r2: each checked against a real tool result). Guards and the world do
-#: not count: "already applied, nothing changed" (duplicate_append) is a
-#: success, file_in_progress / unread_rewrite / unread_delete / file_changed_underneath are the
-#: tool's own steps, and a missing argument is a cut or malformed call.
-WRONG_EDIT_CODES = frozenset({
-    "old_string_not_found", "old_string_ambiguous", "identical_edit", "envelope_on_edit",   # edit
-    "search_block_not_found", "no_blocks_matched", "ambiguous_block", "unparsable_blocks",   # replace
-    "syntax_regression_rolled_back", "whole_file_on_edit",
-})
-
-
-def stuck_reason(fname, op, target, *, refused, result_text="", ran_written_failed=False,
-                 reason_code="") -> str:
-    """Why this tool result says the work is stuck ("" = it does not): a
-    failing run of a file this request wrote, a failed syntax check after a
-    write, an edit refused as wrong (`WRONG_EDIT_CODES`), a replace whose
-    blocks partly missed. A tool error alone is not one — timeouts, 404s and
-    empty searches are the world, not the reasoning. Both syntax failures and
-    partly-missed replaces come back PARTIAL (not refused), so they are read
-    from the code."""
-    t = str(target or "") or "the file"
-    code = str(reason_code or "")
-    if fname == "execute" and ran_written_failed:
-        return "a run of a file this request wrote failed"
-    if fname != "file_system":
-        return ""
-    o = str(op or "").lower()
-    if code == "syntax_failed_file_in_parts":          # unfinished by design (§4NU parts)
-        return ""
-    if o in _WRITE_OPS and (code == "written_but_syntax_failed"
-                            or (not refused and "SYNTAX CHECK FAILED" in str(result_text or ""))):
-        return f"the syntax check of {t} failed"
-    if o == "replace" and code == "some_replace_blocks_failed":
-        return f"some blocks of a replace in {t} did not match"
-    if o in ("edit", "replace") and refused and code in WRONG_EDIT_CODES:
-        return f"an edit to {t} was refused"
-    return ""
-
-
 def thinking_off_level() -> Optional[str]:
     """The level a thinking-off call is BOOKED as: the main model's unmarked
     level. For Qwen that is exact (its template writes no sentence then, the
@@ -357,18 +308,3 @@ def forget_server_default() -> None:
         _server_default.update(level="", at=0.0, leads=False, gen=_server_default["gen"] + 1)
 
 
-def escalation_sentence() -> str:
-    """The main model's "think harder" sentence ("" = it has none: nothing is
-    booked or appended after a failure)."""
-    spec = _spec()
-    return spec.escalation if spec is not None else ""
-
-
-def escalation_note(why: str) -> str:
-    """The message appended once per request after its first failure. "SYSTEM:"
-    is a head the turn loop's own rows are known by (agent `_STEER_HEAD_RE`)
-    — never read as the owner speaking."""
-    sentence = escalation_sentence()
-    if not sentence:
-        return ""                               # a model with no words for "think harder"
-    return f"SYSTEM: {str(why or 'a step failed').rstrip('.')}. {sentence}"

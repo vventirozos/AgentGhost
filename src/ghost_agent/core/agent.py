@@ -1787,6 +1787,31 @@ def _browser_loaded_but_never_extracted(tools_run, target: str) -> bool:
     return navigated and not extracted
 
 
+def _last_load_was_whole(tools_run, target: str):
+    """§4XO-7: the url (as written) when the latest navigate of ``target`` returned the page's WHOLE text (its
+    preview was not cut), else "". The
+    steer then says so: "you have read only its first 8 KB" was false for a 713-char self-test page, and the
+    extract it sent the model to re-ran the page and read "PENDING" before its module finished."""
+    tgt = str(target or "").strip().lower()
+    for r in reversed(list(tools_run or [])):
+        if not isinstance(r, dict) or r.get("_synthetic") or str(r.get("name") or "").lower() != "browser":
+            continue
+        args = getattr(r.get("content"), "call_args", None) or {}
+        if str(args.get("url") or "").strip().lower()[:200] != tgt:
+            continue
+        if str(args.get("operation") or "navigate").lower() == "navigate":
+            # the url as the model wrote it (review 3: the breaker's target is lower-cased and cut)
+            return str(args.get("url") or "").strip() if _whole_preview(str(r.get("content") or "")) else ""
+    return ""
+
+
+def _whole_preview(text: str) -> bool:
+    """A navigate result whose capped preview is NOT cut: a ``LENGTH: n`` line without ``(truncated)``
+    followed by the preview block (``browser_support.text_block``)."""
+    m = re.search(r"^LENGTH: \d+( \(truncated\))?\n--- PAGE TEXT \(capped preview\) ---$", text, re.M)
+    return bool(m) and not m.group(1)
+
+
 #: §4UI (2026-11-12): a task close no longer ends the turn, so the "task
 #: closed — I stopped here" wordings (forced-final notes, scrub fallbacks, the
 #: loop reply, the no-answer opener) are OFF: with the latch gone they read a
@@ -6206,8 +6231,26 @@ def _user_attachment_names(messages: list, request_text: str = "") -> List[str]:
     return []
 
 
+def _turn_tool_messages(messages: list, turn_tools: list) -> list:
+    """§4XO run 7: the conversation's user-role messages (the before-image's attachments) plus THIS request's tool
+    calls and results as assistant/tool messages — the after-image may only come from what this turn did."""
+    out = [m for m in (messages or []) if isinstance(m, dict) and m.get("role") == "user"]
+    from .code_claims import _args_of
+    for i, t in enumerate(turn_tools or []):
+        if not isinstance(t, dict) or t.get("_synthetic"):
+            continue
+        tid = f"turn-{i}"
+        out.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": tid, "type": "function",
+             "function": {"name": str(t.get("name") or t.get("tool") or ""), "arguments": _args_of(t)}}]})
+        # the ToolOutcome itself (a str): `_failed_browser_result` reads its status first (review r1)
+        out.append({"role": "tool", "tool_call_id": tid, "content": t.get("content") or ""})
+    return out
+
+
 def _select_visual_evidence(messages: list, last_user_content: str,
-                            sandbox_dir: Any) -> tuple:
+                            sandbox_dir: Any, turn_tools: Optional[list] = None,
+                            since: Optional[float] = None) -> tuple:
     """Pick (before_image, after_image) host paths for visual verification.
 
     * before = an image the user referenced in their request (the symptom
@@ -6226,7 +6269,16 @@ def _select_visual_evidence(messages: list, last_user_content: str,
     Among candidates the NEWEST file on disk wins — this turn's screenshot was
     just written, so it beats any stale image from an earlier turn.
 
+    §4XO run 7: with ``turn_tools`` (this request's own tool records), the AFTER candidates come only from them
+    — a create turn whose only images were names in the PREVIOUS turn's `ls -la` of the workspace was judged
+    against a webOS screenshot ("VISUAL REFUTED: only the webOS desktop") and footered a plan reply. With
+    ``since`` (the request's wall start), an after-image must also have been WRITTEN since then: an `ls` run in
+    this same turn names old files too (review r1). A picture made by an autoadvance or task sub-turn belongs to
+    that request — the owner turn that only reports on it is not visually judged.
+
     Returns ``(before|None, after|None)``."""
+    if turn_tools is not None:
+        messages = _turn_tool_messages(messages, turn_tools)
     before_img = None
     for tok in _extract_image_tokens(last_user_content):
         before_img = _resolve_image_path(tok, sandbox_dir)
@@ -6321,6 +6373,16 @@ def _select_visual_evidence(messages: list, last_user_content: str,
         if r not in candidates:
             candidates.append(r)
 
+    if since is not None:
+        from ..utils.host_paths import stat_agent_path as _sap_new
+        _fresh = []
+        for _c in candidates:
+            try:
+                if _sap_new(_c).st_mtime >= since - 2.0:
+                    _fresh.append(_c)
+            except Exception:  # noqa: BLE001
+                pass
+        candidates = _fresh
     after_img = None
     if candidates:
         try:
@@ -11130,6 +11192,97 @@ _ACTION_PROMISE_RE = re.compile(
 )
 
 
+#: §4XO probe 5E: the owner's rules are stamped on a project from the message that CREATED it, and every task turn
+#: replays them. Read as "this request", a dispatch line ("Do NOT do the task yourself in this turn — run it with
+#: autoadvance") sent the task turn into autoadvance (47 s of thinking, a strike). In a task turn they are named for
+#: what they are.
+TASK_TURN_RULES_INTRO = ("project carries THE OWNER'S RULES, set in the message that created it (a line there about "
+                         "how to START or dispatch the work — autoadvance, autopilot, \"not in this turn\" — was for "
+                         "that earlier turn and is done; this turn does the task)")
+def request_rules(context, text) -> List[str]:
+    """§4XO (repeat run, req d5e1ad51): the rules a request's OWN message states. A project task turn's message is
+    the agent's task prompt, not the owner's words — its "PROJECT TASK — project '…'", "Nobody is present: do not
+    ask questions" and "close it: manage_projects action=task_update …" were listed as 6 of 9 "OWNER'S RULES". A
+    task turn's rules are the project's stored ones (replayed by `_merge_project_constraints`)."""
+    if _is_task_turn(context):
+        return []
+    return extract_constraints(text)
+
+
+TASK_TURN_RULES_HEADER = ("THE OWNER'S RULES FOR THIS PROJECT AND TASK (a line about how to START or dispatch the "
+                          "work — from the message that created the project — was for that earlier turn; this turn "
+                          "does the task)")
+
+
+def _is_task_turn(context) -> bool:
+    return str(getattr(context, "turn_origin_label", "") or "") in ("ptask", "leaf")
+
+
+_PROMOTED_JOB_ID_RE = re.compile(r"background job (job-[0-9a-f]+)")
+
+
+def _open_promoted_jobs(rows) -> list:
+    """The jobs this turn promoted that it has not collected since (r7 m3: a job read back with `run collect` is
+    no longer pending — a promise after it is an ordinary one)."""
+    from ..sandbox.jobs import is_promoted_result
+    open_: list = []
+    for r in (rows or []):
+        if not isinstance(r, dict):
+            continue
+        c = str(r.get("content") or "")
+        if is_promoted_result(c):
+            open_ += [j for j in _PROMOTED_JOB_ID_RE.findall(c)[:1] if j not in open_]
+            continue
+        a = r.get("arguments")                       # the loop's rows carry them on the outcome (`call_args`)
+        if not isinstance(a, dict):
+            a = getattr(r.get("content"), "call_args", None)
+        a = a if isinstance(a, dict) else {}
+        # r8 M2 / r9: only a collect that READ it closes it. "No result yet" (UNRESOLVED) and a refused call leave it
+        # open; an exit the host could not read (`run_exit_unknown`) still showed the output (r10: not `run_unreachable`,
+        # which read nothing). A
+        # read of the job's live log never closes it (it may still be running — the banner invites the peek)
+        st = str(getattr(r.get("content"), "status", "") or "").lower()
+        rc = str(getattr(r.get("content"), "reason_code", "") or "")
+        if st.endswith("rejected") or (st.endswith("unresolved") and rc != "run_exit_unknown"):
+            continue
+        name = r.get("name")
+        act = str(a.get("action") or a.get("operation") or "").strip().lower()
+        got = ""
+        if name == "run" and act == "collect":
+            got = str(a.get("name") or "")
+        elif name == "jobs" and act in ("collect", "result", "get", "fetch"):
+            got = str(a.get("job_id") or a.get("id") or a.get("job") or a.get("name") or "")
+        if got:
+            open_ = [j for j in open_ if j != got]
+    return open_
+
+
+def _promise_alert_text(last_sentence: str, rows, task_turn: bool = False) -> str:
+    """The trailing-promise alert. §4XO (req 18, 23:41): after a command was promoted to a background job the
+    banner said "you will be woken with the result", the model wrote "when the job delivers its result I'll
+    reconcile…", and this alert answered "nothing runs afterwards" — two system notes contradicting each other.
+    With a job of this turn still open the alert says what is true: check it now, act on a finished one, or say it
+    is still running. r7 M2: a project task's turn gets no wake — its variant says so."""
+    head = f"SYSTEM ALERT: Your reply ENDS by promising an action ({str(last_sentence)[:120]!r}). "
+    jobs = _open_promoted_jobs(rows)
+    if jobs:
+        chk = f"run(action='status', name='{jobs[-1]}')"
+        if task_turn:
+            return head + (
+                f"This is a project task's turn: nothing brings the job's result back into it. Check it now with "
+                f"{chk}; once it has finished, collect it and finish the task from its result in this turn. If it "
+                f"will run much longer, rewrite your final sentence to say plainly that the task is NOT finished "
+                f"and the job is still running — do not promise to act on it later.")
+        return head + (
+            f"A background job from this turn may already have finished: check it now with {chk} and, if it has, "
+            f"collect it and act on its result in this turn. If it is still running, rewrite your final sentence "
+            f"to say plainly that it is STILL RUNNING and its result is reported when it lands — do not promise to "
+            f"act on it yourself.")
+    return head + ("The turn ends when you reply — nothing runs afterwards. Either output the tool_call(s) and DO "
+                   "it NOW, or rewrite your final sentence to state plainly that this was NOT done and what "
+                   "remains for the user to ask for.")
+
+
 def _awaits_new_message_confirm(rows) -> bool:
     """True when the request's LATEST tool row is a refusal that tells the
     model to ask the user to confirm in a new message (§4SP, req a62cf750).
@@ -11332,11 +11485,20 @@ def _program_failed_on_its_own(tool_name, exit_code, result_text, is_rejection) 
             and "timed out / killed" not in text)
 
 
+#: §4XO-1: a page that runs ES modules — a `<script type="module">` or an import map (quoted or not)
+_MODULE_PAGE_RE = re.compile(r"<script\b[^>]*\btype\s*=\s*[\"']?(?:module|importmap)\b", re.I)
+
 #: console lines that say one of the page's OWN files never loaded (not a network fetch: those depend on Tor)
 _LOCAL_LOAD_FAIL_RE = re.compile(
     r"^\s*• \[error\] (?:\S+\.(?:m?js|cjs)(?:[?#]\S*?)?(?::\d+)*(?::\d+)? — .*net::ERR_FILE_NOT_FOUND"   # a missing SCRIPT
     r"|.*(?:from origin 'null' has been blocked|Failed to load module script|"
-    r"Cross origin requests are only supported)).*$", re.M)
+    r"Cross origin requests are only supported)).*$"
+    # §4XO review: over http a missing own script is a 404 of the page's own server (a module page now loads
+    # through the running service, where the file:// error above never appears) — another host's 404 is the world
+    # (the runner keeps a failed resource's whole url; a bare host-less path is an older runner's short form)
+    r"|^\s*• \[error\] (?:https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/|(?![\w.-]+:)(?![\w-]+(?:\.[\w-]+)+(?::\d+)?/))"
+    r"\S+?\.(?:m?js|cjs)(?:[?#]\S*?)?(?::\d+)* — Failed to load resource: the server responded with a status of 404\b.*$",
+    re.M)
 
 
 def _local_load_failures(browser_text) -> str:
@@ -11348,7 +11510,11 @@ def _local_load_failures(browser_text) -> str:
     hint = ""
     if any("origin 'null'" in ln or "module script" in ln or "Cross origin" in ln for ln in lines):
         hint = ("\nA page opened from disk (file://) cannot load ES modules (type=\"module\" / import): use classic "
-                "<script src> tags (the web-app template does), or serve the folder and load it over http.")
+                "<script src> tags (the web-app template does), or serve the folder with the `run` tool and load it over http "
+                "(once a running service covers the page, this automatic check loads it over http too).")
+    elif any("status of 404" in ln for ln in lines):
+        hint = ("\nThe page's own server answered 404 for a script it loads: the file is missing or the path in the "
+                "page / import is wrong.")
     return ("LOCAL FILES THAT DID NOT LOAD — the page's code never ran:\n" + "\n".join(lines) + hint)
 
 
@@ -12210,12 +12376,30 @@ def _terminal_failure(execution_failure_count, last_was_failure, tools, final, r
     if not (execution_failure_count and execution_failure_count > 0 and last_was_failure):
         return False
     try:                                   # 12-10: a read that found the file missing, and the reply says so
-        from ..distill.outcome_heuristics import absence_answered
+        from ..distill.outcome_heuristics import absence_answered, unreachable_answered
         if absence_answered(tools, final or "", request or ""):
+            return False
+        if unreachable_answered(tools, final or ""):   # §4XO run 2: a tailnet page the reply says it can't reach
             return False
     except Exception:  # noqa: BLE001
         pass
     return not _turn_refusal(execution_failure_count, last_was_failure, tools, final, request)
+
+
+def _failed_row_terminal(execution_failure_count, last_was_failure, tools, final, request) -> bool:
+    """The streamed Turn Outcome line when the ROW is already FAILED by its untested write / screen check and
+    `_terminal_failure` said no: put back every lift `_terminal_failure` applied — an answered refusal (§4WX r4
+    m1), an answered absence (12-10 r1 M2), an answered unreachable page (§4XO run 2 review) — so the line stays
+    "failed" as it was before those lifts, never "ok". Never raises."""
+    try:
+        if _turn_refusal(execution_failure_count, last_was_failure, tools, final, request):
+            return True
+        if not (execution_failure_count and last_was_failure):
+            return False
+        from ..distill.outcome_heuristics import absence_answered, unreachable_answered
+        return bool(absence_answered(tools, final or "", request or "") or unreachable_answered(tools, final or ""))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _late_verdict_to_work_log(context, traj, reason: str) -> None:
@@ -15287,6 +15471,29 @@ def _probed_pages(paths) -> set:
     if html:
         return html
     return {"index.html" if _page_folder(p) in ("", ".") else _page_folder(p) + "/index.html" for p in paths}
+
+
+def _unrun_scripts_note(written, keys, pages) -> str:
+    """§4XO-2: the line added to a page check whose load ran NONE of the written scripts ("" otherwise: a page,
+    a stylesheet, a mix, or a script the load ran). Live 22:42–22:49: writes of js/terrain.js and js/trees.js
+    loaded index.html, which imported neither, and the model read the result as a check of the new code. The
+    probe itself always runs (review rounds 1–3: a scan deciding to SKIP it missed real loaders every round);
+    the line only reads the probe's own `Ran:` list, and books nothing."""
+    scripts = [str(p) for p in written if str(p).lower().endswith((".js", ".mjs", ".cjs"))]
+    if not scripts or len(scripts) != len(written):
+        return ""
+    # (by basename, as `loaded_names` keys are: a loaded js/util.js hides a new js/new/util.js — a missed line,
+    # never a false one)
+    missed = sorted({Path(f).name for f in scripts if Path(f).name.casefold() not in keys})   # review 4: each one
+    if not missed:
+        return ""
+    it = "them" if len(missed) > 1 else "it"
+    names = ", ".join(f"'{n}'" for n in missed)
+    # review 4: the trace is static (`<script src>` and relative imports, 4 levels) — say what it could not see
+    return (f"\n[PAGE CHECK] note: the check above does not cover {names} — no <script src> or relative import "
+            f"traced from '{pages}' reaches {it} (import maps, scripts added from code, workers and deeper import "
+            f"chains are not traced). If nothing loads {it} yet, run the new code through a page or test that "
+            f"imports {it}, and read the result, before you say it works.")
 
 
 def _page_folder(path) -> str:
@@ -21540,7 +21747,7 @@ class GhostAgent:
         supervisor still serves the page, and the SSRF allowlist the
         browser applies is registry-driven either way."""
         try:
-            from ..sandbox.services import get_service_supervisor
+            from ..sandbox.services import file_server_root, get_service_supervisor
             from ..tools.file_system import _to_container_path
             sup = get_service_supervisor(
                 getattr(self.context, "sandbox_manager", None))
@@ -21554,7 +21761,8 @@ class GhostAgent:
                     port = int(port)
                 except (TypeError, ValueError):
                     continue
-                wdn = wd.rstrip("/")
+                # §4XO probe 89: the folder the server SERVES (`--directory`, `cd X &&`), not only its workdir
+                wdn = file_server_root(e.get("command"), wd).rstrip("/") if wd.strip() else ""
                 if not wdn or not (cpath == wdn
                                    or cpath.startswith(wdn + "/")):
                     continue
@@ -21766,10 +21974,14 @@ class GhostAgent:
             for rel in ([pages] if block else str(pages).split(", ")):
                 host = root / rel
                 keys |= _pc.loaded_names(host, root) if host.is_file() else {Path(rel).name.casefold()}
-            pretty_log("Page Check", (f"'{pages}' throws on load" if block else f"'{pages}' loaded clean")
-                       + f" — ran {len(keys)} file(s)", icon=Icons.VERIFIER_LAB,
-                       level="WARNING" if block else "INFO")
-            return _pc.note_for(res, wrote_html, keys)
+            # §4XO (final run): a from-disk module refusal is no throw — the log said "throws on load" on every
+            # write while the model was told "did not run from disk … UNTESTED, not broken"
+            _line, _lvl = _pc.log_line(pages, block, len(keys))
+            pretty_log("Page Check", _line, icon=Icons.VERIFIER_LAB, level=_lvl)
+            _unrun = "" if block else _unrun_scripts_note(written, keys, pages)   # review 4: a throw is the news
+            if _unrun:
+                pretty_log("Page Check", f"'{pages}' ran none of the written scripts", icon=Icons.VERIFIER_LAB)
+            return _pc.note_for(res, wrote_html, keys) + _unrun
         note = _pc.note_for(res, wrote_html)
         if note:                                  # skipped as fetch-backed: a fetch of its OWN data file fails from disk
             try:
@@ -21870,10 +22082,19 @@ class GhostAgent:
             try:
                 from ..utils.host_paths import read_in_sandbox            # §4XC r1b: pinned, capped
                 _head = read_in_sandbox(sbx, host, 240_000).decode("utf-8", errors="replace")[:60000]
-                if re.search(r"\bfetch\s*\(|XMLHttpRequest|axios[.(]|[\"'`]/api/",
-                             _head):
+                _fetchy = bool(re.search(r"\bfetch\s*\(|XMLHttpRequest|axios[.(]|[\"'`]/api/", _head))
+                # §4XO-1 (live 22:36–22:49, 3D Minecraft project): an ES-module page (`type="module"` /
+                # an importmap) never runs from file:// — a browser refuses module scripts from origin
+                # 'null' — so the file:// load reported "throws on load" after all 17 web writes and edits of 4
+                # tasks while the project's own server (run mc-server :8100) served the folder the whole time.
+                # Served when a running service covers it; with none, the file:// load still runs and its
+                # failure says why (the double-click case is real: such a page is broken from disk).
+                _modular = bool(_MODULE_PAGE_RE.search(_head))
+                if _fetchy or _modular:
                     _surl = await asyncio.to_thread(
                         self._service_url_for_page, host, sbx)
+                    if _surl is None and not _fetchy:
+                        continue                 # a module page no service covers: file:// (it says why it fails)
                     if _surl is None:
                         pretty_log(
                             "Verifier",
@@ -21892,7 +22113,8 @@ class GhostAgent:
                     pretty_log(
                         "Verifier",
                         f"WEB-EXEC probing '{host.name}' via its running "
-                        f"service ({_surl}) — fetch-backed page, file:// "
+                        f"service ({_surl}) — "
+                        + ("fetch-backed" if _fetchy else "ES-module") + " page, file:// "
                         "can't exercise it",
                         icon=Icons.VERIFIER_LAB,
                     )
@@ -22082,7 +22304,8 @@ class GhostAgent:
             return ""
         parts = []
         if cons:
-            parts.append("ACTIVE PROJECT CONSTRAINTS (user-mandated, MUST hold): " + " | ".join(cons))
+            parts.append("ACTIVE PROJECT CONSTRAINTS (user-mandated, MUST hold; a line about how to START or "
+                         "dispatch the work was for the turn that created the project — §4XO): " + " | ".join(cons))
         if title:
             parts.append(f"ACTIVE PROJECT: {title}")
         note = " || ".join(parts)
@@ -22139,7 +22362,8 @@ class GhostAgent:
                 icon=Icons.CONSTRAINT,
             )
         block = render_constraint_block(
-            merged, header="EXPLICIT USER CONSTRAINTS (CURRENT REQUEST)")
+            merged, header=(TASK_TURN_RULES_HEADER if _is_task_turn(self.context)
+                            else "EXPLICIT USER CONSTRAINTS (CURRENT REQUEST)"))
         return merged, block, bool(merged)
 
     def _record_verdict_sidecar(self, trajectory_id: str, verdict: str,
@@ -22706,7 +22930,8 @@ class GhostAgent:
             if not requester_is_member() and (_is_visual_intent(last_user_content) or _gen_imgs):
                 _sbx = self._scoped_sandbox_for(project_id)
                 _before_img, _after_img = _select_visual_evidence(
-                    messages, last_user_content or "", _sbx,
+                    messages, last_user_content or "", _sbx, turn_tools=tools_run_this_turn,
+                    since=self._turn_started_at(),
                 )
                 if _gen_imgs:
                     # the image to judge is the one GENERATED this turn, not the
@@ -25126,11 +25351,16 @@ class GhostAgent:
                 )
             elif getattr(getattr(self.context, "verifier", None),
                          "llm_client", None) is None:
-                # Sim/ablation contexts run without an attached verifier.
+                # Sim/ablation contexts run without an attached verifier — and so does a
+                # project task's turn or a leaf (`coding_loop.build_leaf_context` strips it):
+                # §4XO-5, live 22:41/22:46 the line called owner task turns "an isolated or test run"
+                _lbl = str(getattr(self.context, "turn_origin_label", "") or "")
+                _why = ("a project task's turn — its DONE gate checks the work instead"
+                        if _lbl in ("ptask", "leaf") else "an isolated or test run")
                 pretty_log(
                     "Verifier",
-                    "no verdict — the verifier is not attached to this run (an "
-                    "isolated or test run); skipped by design",
+                    f"no verdict — the verifier is not attached to this run ({_why}); "
+                    "skipped by design",
                     icon=Icons.VERIFIER_LAB,
                 )
             elif not verifier_judge_enabled():
@@ -25686,57 +25916,6 @@ class GhostAgent:
         except Exception as exc:  # noqa: BLE001 — never block a turn on this
             logger.debug("server effort level not looked up: %s", exc)
 
-    def _effort_escalate(self, req_id, why):
-        """§4RB: book the first sign this request is stuck (once per request);
-        `_effort_note_due` appends the xhigh note before the next turn that
-        thinks. Nothing when the switch is off, the owner picked a level for
-        this request (the pick wins), or a probe arm sets the effort itself."""
-        try:
-            if not why or not _effort.enabled() or not _effort.escalation_sentence():
-                return                         # §4VM: a model with no such sentence books nothing
-            from .llm import EFFORT_ARMS
-            from ..utils.logging import prompt_arm, effort_override_context, request_kind
-            rid = str(req_id or "")
-            if not rid or prompt_arm() in EFFORT_ARMS:
-                return
-            kind = request_kind(rid)
-            if (kind == "owner" or (kind == "background" and rid.startswith("sub-"))) \
-                    and _effort.parse_override(effort_override_context.get()):
-                return
-            from . import turn_facts as _tf
-            due = getattr(self.context, "_effort_due", None)
-            if not isinstance(due, dict):
-                due = {}
-                self.context._effort_due = due
-            if rid in due or _tf.facts_for(self.context, rid).get("effort_escalated"):
-                return
-            due[rid] = str(why)
-            while len(due) > 32:                       # a request that ended before its next turn
-                due.pop(next(iter(due)))
-            pretty_log("Reasoning Effort", f"xhigh from the next thinking turn — {why}", icon=Icons.EFFORT_XHIGH)
-        except Exception as exc:  # noqa: BLE001 — never block a turn on this
-            logger.debug("effort escalation skipped: %s", exc)
-
-    def _effort_note_due(self, req_id, thinks=True) -> str:
-        """§4RB: the xhigh note to append now ("" = none): once, on the first
-        turn that thinks after `_effort_escalate` booked this request's first
-        failure (a report / loop-retry turn with thinking off keeps it
-        waiting). Recorded in the trajectory (`effort_escalated`) only when
-        placed."""
-        try:
-            if not thinks or not _effort.enabled():
-                return ""
-            rid = str(req_id or "")
-            due = getattr(self.context, "_effort_due", None)
-            why = due.pop(rid, None) if isinstance(due, dict) else None
-            if not why:
-                return ""
-            from . import turn_facts as _tf
-            _tf.record(self.context, rid, effort_escalated=why)
-            return _effort.escalation_note(why)
-        except Exception:  # noqa: BLE001
-            return ""
-
     def _state_anchor(self, req_id):
         """§4RC: this request's anchored state-block record (a dict
         ``_compose_injection`` fills), or None when GHOST_STATE_ANCHOR is
@@ -25813,20 +25992,6 @@ class GhostAgent:
         except Exception:  # noqa: BLE001 — a diagnostic never breaks a turn
             logger.debug("prompt reuse note skipped", exc_info=True)
             return ""
-
-    def _effort_reset(self, req_id):
-        """§4RB: a reused request id (sched-/job-) starts without an earlier
-        run's escalation."""
-        try:
-            rid = str(req_id or "")
-            due = getattr(self.context, "_effort_due", None)
-            if isinstance(due, dict):
-                due.pop(rid, None)
-            from . import turn_facts as _tf
-            if _tf.facts_for(self.context, rid).get("effort_escalated"):
-                _tf.record(self.context, rid, effort_escalated="")
-        except Exception:  # noqa: BLE001
-            pass
 
     def _take_active_correction(self) -> str:
         """Return the staged correction banner and clear it (one-shot, so it
@@ -28859,8 +29024,9 @@ class GhostAgent:
                         _steer_txt = (
                             "SYSTEM ALERT (constraint check): you "
                             "just wrote an artifact, and this "
-                            "request carries EXPLICIT USER "
-                            "CONSTRAINTS:\n"
+                            + (TASK_TURN_RULES_INTRO if _is_task_turn(self.context)
+                               else "request carries EXPLICIT USER CONSTRAINTS")
+                            + ":\n"
                             + "\n".join(f"- {c}" for c in
                                         _request_constraints)
                             + "\nBefore replying or marking "
@@ -29456,19 +29622,6 @@ class GhostAgent:
                     except Exception:  # noqa: BLE001
                         pass
                     # §4RA end
-                    try:
-                        # §4RB: the first sign the work is stuck → xhigh from the next turn
-                        _ran_failed = (fname == "execute" and _res_is_error and isinstance(_written, dict)
-                                       and bool(set(futility_keys_in_command(a_hash, written_keys=_written.keys()))
-                                                & set(_written.keys())))
-                        _stuck = _effort.stuck_reason(fname, ptool_op, ptarget, refused=_refused,
-                                                      result_text=str(str_res or ""),
-                                                      ran_written_failed=_ran_failed,
-                                                      reason_code=getattr(_outcome, "reason_code", "") or "")
-                        if _stuck:
-                            self._effort_escalate(request_id_context.get(), _stuck)
-                    except Exception:  # noqa: BLE001
-                        pass
 
                     # §4TB (review): `introspect(action="set_mood")` is mutating (it
                     # must not collapse with its twin, and a read after it re-runs)
@@ -29945,13 +30098,23 @@ class GhostAgent:
                                      tools_run_this_turn, _atarget))
                     if _nav_case and _acnt < _hard_n and _asig not in repeated_action_steered:
                         repeated_action_steered.add(_asig)
+                        _whole_nav = _last_load_was_whole(tools_run_this_turn, _atarget)
                         pretty_log(
                             "Loop Breaker",
                             f"No-progress: 'browser' loaded '{_atarget}' {_acnt}x and "
-                            "never extracted it — steering to extract_text (tools kept).",
+                            + ("got its whole text each time — steering to use it or wait in interact (tools kept)."
+                               if _whole_nav else "never extracted it — steering to extract_text (tools kept)."),
                             level="WARNING", icon=Icons.WARN,
                         )
                         messages.append({"role": "user", "content": (
+                            f"SYSTEM ALERT: you have loaded '{_atarget}' {_acnt} times "
+                            "with `browser` navigate and got the SAME page each time, and that preview "
+                            "held its WHOLE text (not cut) — loading it again gives nothing new. Use what "
+                            "it showed. If the page was still working when it was read (a pending / "
+                            "running state), read it after a wait instead: browser(operation='interact', "
+                            f"url={_whole_nav!r}, actions=[{{'action': 'sleep', 'ms': 5000}}, "
+                            "{'action': 'extract_text'}]). Do NOT navigate this URL again."
+                        ) if _whole_nav else (
                             f"SYSTEM ALERT: you have loaded '{_atarget}' {_acnt} times "
                             "with `browser` navigate and got the SAME capped preview — "
                             "re-loading it produces NO new information. You have read "
@@ -33813,16 +33976,9 @@ class GhostAgent:
                         messages.append(msg)
                         messages.append({
                             "role": "user",
-                            "content": (
-                                "SYSTEM ALERT: Your reply ENDS by "
-                                f"promising an action ({_last_sentence[:120]!r}). "
-                                "The turn ends when you reply — nothing "
-                                "runs afterwards. Either output the "
-                                "tool_call(s) and DO it NOW, or rewrite "
-                                "your final sentence to state plainly "
-                                "that this was NOT done and what "
-                                "remains for the user to ask for."
-                            ),
+                            "content": _promise_alert_text(
+                                _last_sentence, tools_run_this_turn,
+                                task_turn=_is_task_turn(self.context)),
                         })
                         return "continue"
 
@@ -34022,8 +34178,6 @@ class GhostAgent:
                         force_final_response = True
                         force_stop = False
                         _repair_reentry_active = True
-                        self._effort_escalate(request_id_context.get(),                      # §4RB
-                                              "the answer is being regenerated after a check")
                         _repair_reentry_tools_at = _real_tool_rows(tools_run_this_turn)
                         _repair_reentry_rows_at = len(tools_run_this_turn or [])
                         final_ai_content = ""
@@ -34407,8 +34561,6 @@ class GhostAgent:
                         repair_round += 1
                         force_final_response = False
                         _repair_reentry_active = True
-                        self._effort_escalate(request_id_context.get(),                      # §4RB
-                                              "a check found a problem in the answer")
                         cross_turn_repeat_hits = 0    # a repair round is a fresh attempt (§4KL)
                         # The repair has its tools back: the breaker's report
                         # shaping (thinking off, a tool call = no answer) must
@@ -34869,7 +35021,6 @@ class GhostAgent:
                     raise TurnCancelled(req_id, _active_turn.reason)
                 char_budget = int(self.context.args.max_context * 3.5)
                 _LENGTH_STOPS.pop(str(req_id or ""), None)   # §4OA: a reused id (sched-/job-) starts fresh
-                self._effort_reset(req_id)                   # §4RB: and without its escalation
                 self._state_anchor_reset(req_id)             # §4RC: and its state block whole
                 await self._effort_default_refresh(req_id)   # §4RC: the server's level, for the record
                 pretty_log("Request Initialized", special_marker="BEGIN",
@@ -35038,7 +35189,7 @@ class GhostAgent:
                 # file write triggers a one-shot constraint-check steer
                 # (`_constraint_steer_pending`). Deterministic (no LLM);
                 # empty for the vast majority of messages.
-                _request_constraints = extract_constraints(last_user_content)
+                _request_constraints = request_rules(self.context, last_user_content)
                 _request_constraint_block = render_constraint_block(
                     _request_constraints,
                     header="EXPLICIT USER CONSTRAINTS (CURRENT REQUEST)",
@@ -36300,6 +36451,7 @@ class GhostAgent:
                             _briefing = build_project_briefing(
                                 _proj_store, _proj_id,
                                 suppress_next_task=_proj_task_closed_this_req,
+                                task_turn=_is_task_turn(self.context),
                                 # Pass the graph so the briefing can surface
                                 # RELATED WORK — other projects sharing tech
                                 # (feature 3B).
@@ -36400,13 +36552,6 @@ class GhostAgent:
                             pretty_log("Queued Message",
                                        f"read at step {turn + 1}: {_q['text'][:80]!r}",
                                        icon=Icons.QUEUED_MSG)
-                    _effort_note = self._effort_note_due(          # §4RB: appended once, never moved
-                        req_id, thinks=not ((is_final_generation and getattr(self.context, "_breaker_forced_final", False))
-                                            or loop_retry_is_no_think(messages, last_user_content)))
-                    if _effort_note:
-                        messages.append({"role": "user", "content": _effort_note})
-                        pretty_log("Reasoning Effort", f"xhigh note placed — turn {turn+1} thinks at xhigh",
-                                   icon=Icons.EFFORT_XHIGH)
                     req_messages = []
                     # §4VO: tool results and the model's own earlier calls — as Qwen-Agent text
                     # (a user message in <tool_response>, a <tool_call> block), or, for a model
@@ -38009,6 +38154,15 @@ class GhostAgent:
             return "only images generated for this channel can be used as references"
         return None
 
+    def _turn_started_at(self) -> Optional[float]:
+        """§4XO run 7 r1: this request's wall start (queued time included), from the turn registry; None when unknown."""
+        try:
+            from .turns import get_turn_registry
+            t = get_turn_registry(self).get(str(request_id_context.get() or ""))
+            return float(t.started_at) if t is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
     async def _visual_check_generated(self, tools_run, messages, last_user_content, claim_src, project_id):
         """(verdict, image_path) of the vision verifier on the turn's LAST
         generated image — the same inputs the visual arm uses."""
@@ -38017,7 +38171,8 @@ class GhostAgent:
         if verifier is None or not gen:
             return None, None
         sbx = self._scoped_sandbox_for(project_id)
-        before, _other = _select_visual_evidence(messages, last_user_content or "", sbx)
+        before, _other = _select_visual_evidence(messages, last_user_content or "", sbx, turn_tools=tools_run,
+                                                 since=self._turn_started_at())
         after = _resolve_image_path(gen[-1], sbx)
         if not after:
             # never another file's pixels under this image's name (review R21):
@@ -39863,13 +40018,9 @@ class GhostAgent:
                     if (_um_failed_stream or _screen_contradicted_stream) and not _s_exec_terminal:
                         # §4WX r4 m1: the row is FAILED by its untested write / screen check; the refusal
                         # lift must not turn this line from "failed" (as before §4WX) into "ok"
-                        _s_exec_terminal = bool(_turn_refusal(execution_failure_count, last_was_failure,
-                                                              list(stream_tools_snapshot or []),
-                                                              _treated_content, last_user_content))
-                        if not _s_exec_terminal and execution_failure_count and last_was_failure:
-                            from ..distill.outcome_heuristics import absence_answered as _s_abs   # r1 M2
-                            _s_exec_terminal = _s_abs(list(stream_tools_snapshot or []),
-                                                      _treated_content or "", last_user_content or "")
+                        _s_exec_terminal = _failed_row_terminal(execution_failure_count, last_was_failure,
+                                                                list(stream_tools_snapshot or []),
+                                                                _treated_content, last_user_content)
                     try:
                         from ..distill.outcome_heuristics import (
                             unacknowledged_total_failure as _s_unacked_fn)
@@ -40678,13 +40829,17 @@ class GhostAgent:
                     _scrub_t = _hidden_scrubber(getattr(self.context, "profile_memory", None))
                 except Exception:  # noqa: BLE001
                     _scrub_t = None
-                _topic = prior_owner_topic(history, user_text, scrub=_scrub_t)
-                if not _topic and isinstance(project_id, str) and project_id.strip():
+                # §4XO (step 3): the active project's title FIRST — a short request in a project is about the
+                # project; the previous owner message ("delete task 11", an hour back) titled the deploy's
+                # episode "delete task — deploy it"
+                if isinstance(project_id, str) and project_id.strip():
                     try:
                         _topic = self._active_project_title(
-                            request_text=str(user_text or ""), project_id=project_id)
+                            request_text=str(user_text or ""), project_id=project_id) or ""
                     except Exception:  # noqa: BLE001
                         _topic = ""
+                if not _topic:
+                    _topic = prior_owner_topic(history, user_text, scrub=_scrub_t)
 
             await asyncio.to_thread(
                 em.record_episode,

@@ -70,6 +70,10 @@ _CAPS_ACRONYMS = {
     "AI", "API", "CLI", "CSS", "CSV", "FEN", "GET", "GPU", "HTML", "HTTP",
     "HTTPS", "IDE", "JS", "JSON", "LLM", "MCP", "OK", "OS", "PDF", "PNG",
     "POST", "RAM", "SQL", "SSH", "TODO", "UI", "URL", "USB", "UX", "XML",
+    # §4XO (Minecraft spec 12-13): tech names read as SHOUTED emphasis stored "FPS/position readout)" and
+    # "JS as ES modules under js/ (e.g" as owner rules
+    "AABB", "CDN", "CI", "CORS", "CPU", "DB", "DOM", "ES", "ESM", "FPS", "GB", "GIF", "HUD", "ID", "JPEG",
+    "JPG", "JSX", "KB", "MB", "NPC", "REST", "RGB", "RGBA", "SDK", "SVG", "TS", "TSX", "VM", "WASD", "YAML",
 }
 _CAPS_TOKEN_RE = re.compile(r"\b[A-Z]{2,}\b")
 
@@ -126,6 +130,31 @@ def _has_caps_emphasis(clause: str) -> bool:
     )
 
 
+#: a list item's marker: "- ", "* ", "• ", "1. ", "2) "
+_BULLET_RE = re.compile(r"[ \t]*(?:[-*•]|\d{1,2}[.)])[ \t]+\S")
+_WRAP_RE = re.compile(r"(?![ \t]*#)[^\n]{39,}[^\n.!?:;\s][ \t]*$")
+
+
+def _is_trigger(text: str) -> bool:
+    return bool(_NEGATION_RE.search(_fold_greek(text)) or _NEVER_EL_RE.search(text)
+                or _PARTICIPANT_RE.search(text) or _has_caps_emphasis(text))
+
+
+def _join_wraps(text: str) -> str:
+    """Join hard-wrapped lines into their sentence (§4XO): a line ≥40 chars that does not end a sentence or heading,
+    followed by a line going on in lower case or "(" that carries no rule word of its own."""
+    lines = text.split("\n")
+    out = [lines[0]] if lines else []
+    for nxt in lines[1:]:
+        prev = out[-1]
+        last = prev.rsplit("\n", 1)[-1]
+        if (_WRAP_RE.match(last) and re.match(r"[ \t]*[a-z(]", nxt) and not _is_trigger(nxt)):
+            out[-1] = prev.rstrip() + " " + nxt.lstrip()
+        else:
+            out.append(nxt)
+    return "\n".join(out)
+
+
 def _clauses(text: str) -> List[str]:
     """Split into sentence- then comma-level clauses.
 
@@ -144,6 +173,16 @@ def _clauses(text: str) -> List[str]:
         return f"\x00{len(spans) - 1}\x00"
 
     masked = re.sub(r"```.*?```|`[^`\n]+`", _hide, text or "", flags=re.S)
+    # §4XO (Minecraft spec 12-13): a hard-wrapped line is ONE sentence — "never floating or\noverlapping each other"
+    # was stored as the rule "never floating or". A break is a wrap when the line before is long, does not end a
+    # sentence or a heading (.!?:;), and the next line goes on in lower case or with "(" — a list item, a heading
+    # and a short line keep their break.
+    # r13: the next line's indent stays out of the match (every line of an indented paragraph joins), a `#` heading
+    # never joins, and trailing blanks after a full stop still end the sentence
+    # r14: a next line that carries its OWN rule word is its own rule (owners write one rule per line) — never joined
+    masked = _join_wraps(masked)
+    # …and an abbreviation's dot is not a sentence end ("(e.g. main.js" was cut to "(e.g")
+    masked = re.sub(r"\b(?i:e\.g|i\.e|vs|approx|cf)\.(?=\s)|\b(?i:etc)\.(?=\s+[a-z(])", _hide, masked)
 
     def _show(t: str) -> str:
         return re.sub(r"\x00(\d+)\x00", lambda m: spans[int(m.group(1))], t)
@@ -152,10 +191,31 @@ def _clauses(text: str) -> List[str]:
     # by whitespace or end), plus \n and ; — a bare `.` inside a token
     # (``sniffer_probe.txt``, ``3.5``, ``/data/input.csv``) used to split a
     # filename across two constraint bullets on the operator's own requests.
-    for sentence in re.split(r"(?:[.!?]+(?=\s|$)|[\n;]+)", masked):
-        for clause in re.split(r",\s+", sentence):
-            clause = _show(clause).strip()
-            if clause:
+    # §4XO (repeat run, req 64c5bfb4): a rule clause in a spec's bullet list lost its subject — "Trees" heading, then
+    # "- Scattered on grass …; never floating or overlapping each other" stored "never floating or overlapping each
+    # other". A clause in lower case from a bullet (or its indented continuation) under a short heading line is
+    # stored as "<heading>: <clause>"; lines outside a bullet list are untouched.
+    heading, in_item = "", False
+    for line in masked.split("\n"):
+        bullet = bool(_BULLET_RE.match(line))
+        cont = in_item and bool(re.match(r"[ \t]+\S", line))
+        if not line.strip():
+            in_item = False
+            continue
+        if not bullet and not cont:
+            in_item = False
+            bare = line.strip()
+            heading = (bare if len(bare) <= 40 and not re.search(r"[.!?;:,]$", bare)
+                       and not _is_trigger(_show(bare)) else "")
+        else:
+            in_item = True
+        for sentence in re.split(r"(?:[.!?]+(?=\s|$)|;+)", line):
+            for clause in re.split(r",\s+", sentence):
+                clause = _show(clause).strip()
+                if not clause:
+                    continue
+                if heading and (bullet or cont) and re.match(r"[a-z(]", clause):
+                    clause = f"{_show(heading)}: {clause}"
                 out.append(clause)
     return out
 
@@ -180,6 +240,33 @@ def _strip_selfplay_wrapper(text: str) -> str:
     return t[j + 2:] if j >= 0 else t
 
 
+def _rule_windows(clause: str) -> List[str]:
+    """The clause, or — over ``_MAX_CLAUSE_CHARS`` — one word-aligned window per rule word in it (§4XO r13/r14: a
+    joined or long clause cut at 160 chars lost its "never", and a window on the FIRST trigger dropped a later one)."""
+    if len(clause) <= _MAX_CLAUSE_CHARS:
+        return [clause]
+    folded = _fold_greek(clause)
+    hits = sorted({m.start() for rx, txt in ((_NEGATION_RE, folded), (_NEVER_EL_RE, clause), (_PARTICIPANT_RE, clause))
+                   for m in rx.finditer(txt) if len(folded) == len(clause) or txt is clause}
+                  | {m.start() for m in _CAPS_TOKEN_RE.finditer(clause) if m.group(0) not in _CAPS_ACRONYMS})
+    out: List[str] = []
+    covered = -1
+    for at in hits or [0]:
+        if at + 30 <= covered:          # its words are inside the last window (a word at its very end is not)
+            continue
+        start = max(0, at - 40)
+        if start:
+            sp = clause.find(" ", start)
+            start = sp + 1 if 0 <= sp < at else start
+        end = min(len(clause), start + _MAX_CLAUSE_CHARS - 2)
+        if end < len(clause):
+            sp = clause.rfind(" ", at + 1, end)
+            end = sp if sp > at else end
+        out.append(("…" if start else "") + clause[start:end].strip() + ("…" if end < len(clause) else ""))
+        covered = end
+    return out
+
+
 def extract_constraints(text: str, max_items: int = 6) -> List[str]:
     """Return the explicit-constraint clauses of a user message.
 
@@ -190,7 +277,8 @@ def extract_constraints(text: str, max_items: int = 6) -> List[str]:
     """
     found: List[str] = []
     seen = set()
-    for clause in _clauses(_strip_selfplay_wrapper(text)):
+    import unicodedata
+    for clause in _clauses(unicodedata.normalize("NFC", _strip_selfplay_wrapper(text or ""))):   # r14: NFD input
         if len(clause) < 8:
             continue
         if _is_furniture(clause):
@@ -202,14 +290,14 @@ def extract_constraints(text: str, max_items: int = 6) -> List[str]:
             or _has_caps_emphasis(clause)
         ):
             continue
-        cleaned = re.sub(r"\s+", " ", clause)[:_MAX_CLAUSE_CHARS]
-        key = cleaned.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        found.append(cleaned)
-        if len(found) >= max_items:
-            break
+        for cleaned in _rule_windows(re.sub(r"\s+", " ", clause)):
+            key = cleaned.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(cleaned)
+            if len(found) >= max_items:
+                return found
     return found
 
 

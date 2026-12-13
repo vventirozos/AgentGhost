@@ -280,9 +280,21 @@ def _exec_written(tool: dict, args: dict) -> list:
     out.extend(p for p in _inplace_written(cmd) if p not in out)
     out.extend(p for p in _inline_written(cmd + "\n" + str(args.get("content") or "")) if p not in out)
     fn = str(args.get("filename") or "")
-    if fn and args.get("content") and _is_code(fn):
+    if fn and args.get("content") and _is_code(fn) and not _EXEC_REFUSED_RE.search(str(tool.get("content") or "")[:400]):
         out.append(fn)
     return out
+
+
+#: §4XO run 2 (task noise.js): execute's refusals BEFORE it writes `filename` — `tests_noise_tmp.mjs` was refused
+#: ("ONLY for running scripts"), never written, and still booked written + FAILED, so a passing `node
+#: tests/test_noise.js` could not clear it and a repair round followed
+#: review: every `tool_execute` return BEFORE its write (`_ws_write`) — a bad extension, a bad path, a syntax error,
+#: a forbidden import, a self-overwrite block, a stateful kernel that could not boot, the write itself failing
+_EXEC_REFUSED_RE = re.compile(
+    r"STDOUT/STDERR:\s*(?:SYSTEM ERROR: (?:The 'execute' tool is ONLY for running scripts|You must provide either a "
+    r"'command' or a 'filename'|FORBIDDEN IMPORT DETECTED)|Syntax Error Detected:|Security Error:"
+    r"|SYSTEM BLOCK: execute\(filename=|Error writing script:|Error: (?:the stateful kernel would run as"
+    r"|Sandbox container is not running|Failed to boot the stateful))")
 
 
 # ── §4UU-3: what counts as RUNNING a file ─────────────────────────────
@@ -399,7 +411,9 @@ def _command_lines(cmd: str) -> list:
 
 
 #: an interpreter's inline-code flag whose quoted body may span lines
-_INLINE_CODE_OPEN_RE = re.compile(r"(?:^|[\s;&|(])(?:python[\d.]*|node|nodejs|ruby|perl|php|deno)\s+(?:-\w+\s+)*-[ce]\s+(['\"])")
+#: §4XO (final run, task 2): long options before the flag too — `node --input-type=module -e "` spans lines
+_INLINE_CODE_OPEN_RE = re.compile(r"(?:^|[\s;&|(])(?:python[\d.]*|node|nodejs|ruby|perl|php|deno)\s+"
+                                  r"(?:-{1,2}[\w-]+(?:=[^\s'\"]+)?\s+)*(?:-[ce]|--eval)\s+(['\"])")
 #: Python / Node writing a file from inline code (`open('app.py', 'w')`, `Path('a.js').write_text`, `fs.writeFileSync`)
 _INLINE_WRITE_RE = re.compile(
     r"""open\(\s*(?:r|f|rb)?['"]([^'"\n]+)['"]\s*,\s*(?:mode\s*=\s*)?['"][wax]\+?b?['"]"""
@@ -820,6 +834,41 @@ def _credit_spawned(cr: dict, name: str, cwd: Optional[str], scripts: dict) -> N
         n = m.group(2) or m.group(3)                     # the interpreter-plus-path alternatives only
         if n and _norm(n, cwd) != k:
             _add_path(cr, n, cwd)
+    # §4XO run 3 (noise task): a Python test that spawns NODE itself (`subprocess.run(["node", …])`) runs the
+    # JS modules it names — it imports one through a temp copy or a generated `-e` worker, so no interpreter +
+    # path pair is ever written down. Only with that node spawn in the same script (r4's tar / deploy lists
+    # spawn nothing), and only for a .js / .mjs / .cjs path written as literal parts (`ROOT / "js" / "noise.js"`)
+    # The same for a script that DRIVES A BROWSER (Playwright, a `.goto(`): run 3's trees task served the project
+    # and ran `page.evaluate("… await import('/js/trees.js') …")` — a server-rooted path, read from the run folder
+    if any(True for _ in _live_matches(_RUNS_JS_RE, text)):          # not in a comment or a string
+        # review: credited as a SUFFIX — the script's root (`ROOT = Path(__file__).parent.parent`, a server's
+        # document root) is not the run folder (`cd tests && python3 check_page.py`); a sandbox-absolute path
+        # resolves as written; comments name nothing; the modules a credited one imports are followed
+        frontier = []
+        for m in _JS_PATH_PARTS_RE.finditer(_py_without_comments(text)):
+            n = "/".join(re.findall(r"""['"]([^'"]+)['"]""", m.group(0)))
+            if not n or _norm(n, cwd) == k:
+                continue
+            if n.startswith(("/workspace/", "/sandbox/")):
+                _add_path(cr, n, cwd)
+                continue
+            sfx = _norm(n.lstrip("/"), "")
+            if sfx and not sfx.startswith(".."):
+                cr["suffix"].add(sfx)
+                frontier.append(sfx)
+        _follow_rel_imports(cr, frontier, scripts)
+
+
+#: a script that runs JS itself: a process call whose argv starts with node (`run(["node", …])`), or a driven
+#: browser (`sync_playwright()` / `async_playwright()`, `page.goto(`)
+#: review: not `node --check` / `--version` / `--help` (nothing runs), not a bundler (`node …/esbuild …`: bundled is
+#: not run); a browser = Playwright / Puppeteer or a `page.goto(` (a bare `.goto(` is any object's method)
+_RUNS_JS_RE = re.compile(
+    r"""\(\s*\[\s*['"]node['"]\s*,(?!\s*['"](?:--check|-c|--version|-v|--help|-h)['"])"""
+    r"""(?!\s*['"][^'"\n]*(?:node_modules/\.bin|esbuild|webpack|rollup|vite|tsc|terser|uglify|babel)[^'"\n]*['"])"""
+    r"""|\b(?:sync|async)_playwright\s*\(|\bpuppeteer\.launch\s*\(|\bpage\.goto\s*\(""")
+#: a JS file path written as one literal or as pathlib parts: "js/noise.js", "js" / "noise.js"
+_JS_PATH_PARTS_RE = re.compile(r"""(?:['"][\w.\-]+['"]\s*/\s*){0,6}['"][\w.\-/]+\.[mc]?js['"]""")
 
 
 def _credit_code_text(cr: dict, code: str, base: Optional[str], pypath=()) -> None:
@@ -884,6 +933,10 @@ _INTERPRETER_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*|node|nodejs|
 #: their options that take a value (`python3 -W ignore app.py`, `node -r dotenv/config app.js`)
 _INTERP_VALUE_OPTS = frozenset({"-W", "-X", "-Q", "-r", "--require", "--import", "--loader", "--experimental-loader",
                                 "--input-type", "--env-file", "--config", "-I", "--inspect-port", "--max-old-space-size"})
+#: node options whose value is a module node RUNS before the script (a loader / preload)
+_NODE_PRELOAD_OPTS = frozenset({"--loader", "--experimental-loader", "--import", "-r", "--require"})
+#: `new URL('./three-stub.mjs', import.meta.url)` — a file a loader resolves to, relative to itself
+_META_URL_RE = re.compile(r"""new\s+URL\(\s*['"]([^'"\s]+)['"]\s*,\s*import\.meta\.url\s*\)""")
 #: options after which no script follows (inline code / a module: read elsewhere)
 _INTERP_NO_SCRIPT = frozenset({"-c", "-e", "-m", "--eval", "-p", "--print", "-"})
 
@@ -949,6 +1002,17 @@ def _segment_credits(words: list, cwd: Optional[str], cr: dict, *, prev: str, lo
     code = _inline_code(words)
     if code is not None:
         _credit_code_text(cr, code, cwd, pypath)
+        # §4XO (final run, task 2): `node --input-type=module -e "import {…} from './js/noise.js'; …"` RUNS
+        # noise.js — the inline code's relative ES imports are credited (`import('./x')` / `require('./x')` already
+        # were, as executed references), and what those modules import in turn
+        if cwd is not None and any(w.rsplit("/", 1)[-1] in _JS_RUNTIMES for w in words[:8]):
+            body = _code_only(code)
+            first = []
+            for rel in _IMPORT_REL_RE.findall(body):
+                if _is_code(rel):
+                    _add_path(cr, rel, cwd)
+                    first.append(_norm(rel, cwd))
+            _follow_rel_imports(cr, first, scripts)
         return
     if prog in ("bash", "sh", "zsh", "dash") and rest[:1] == ["-c"] and len(rest) > 1:
         _merge(cr, _command_credits(rest[1], cwd, scripts, depth + 1)[0])
@@ -961,6 +1025,11 @@ def _segment_credits(words: list, cwd: Optional[str], cr: dict, *, prev: str, lo
     if is_suite_command(seg):
         cr["suite"] = True
         paths = [a for a in rest if not a.startswith("-") and ("/" in a or _is_code(a))]
+        if depth < 3:                  # review (§4XO run 3): a test file the suite runs credits what IT runs too
+            for a in paths:
+                a = a.split("::", 1)[0]                  # `pytest tests/x.py::test_one`
+                if a.endswith(".py"):
+                    _credit_spawned(cr, a, cwd, scripts)
         outside = [_norm(a, cwd or "") for a in paths if cwd is not None]
         outside = [p for p in outside if cwd and not (p == cwd or p.startswith(cwd + "/"))
                    or (not cwd and p.startswith(".."))]
@@ -1028,6 +1097,27 @@ def _segment_credits(words: list, cwd: Optional[str], cr: dict, *, prev: str, lo
             text = next((t for p, t in scripts.items() if p == k or p.endswith("/" + k)), None)
         if text is not None and k != _BUILDS_KEY:
             _merge(cr, _command_credits(text, cwd, {p: t for p, t in scripts.items() if p != k}, depth + 1)[0])
+    if prog in ("node", "nodejs", "deno", "bun"):
+        # §4XO (step 2, voxel task 4): `node --experimental-loader ./tests/three-loader.mjs tests/check.mjs` RUNS
+        # the loader (and what it resolves by `new URL('./stub.mjs', import.meta.url)`) — both stayed "never run"
+        # after the passing run and forced a repair round
+        for j, w in enumerate(rest[:-1]):
+            val = rest[j + 1] if w in _NODE_PRELOAD_OPTS else ""
+            if not val and "=" in w and w.split("=", 1)[0] in _NODE_PRELOAD_OPTS:
+                val = w.split("=", 1)[1]
+            if not val or not _is_code(val):
+                continue
+            _add_path(cr, val, cwd)
+            k = _norm(val, cwd or "")
+            text = scripts.get(k)
+            if isinstance(text, str):
+                base = k.rsplit("/", 1)[0] if "/" in k else ""
+                for rel in _META_URL_RE.findall(_code_only(text)):
+                    if _is_code(rel):
+                        _add_path(cr, rel, base)
+        # the ES modules the script imports (relative), a few levels down — a node test of a module RUNS it
+        if cwd is not None:
+            _follow_rel_imports(cr, [_norm(w, cwd) for w in _script_words(ws) if _is_code(w)], scripts)
     for w in _script_words(ws):
         m = re.fullmatch(r"_SUBST(\d+)_", w)            # `python3 $(find . -name app.py)`: a LISTER's output is
         if m and int(m.group(1)) < len(bodies):          # the script; `$(cat other.py)` is an argument's text
@@ -1246,6 +1336,78 @@ _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
 _SCRIPT_EXTS = (".js", ".mjs", ".cjs")
 #: `<script src="js/app.js">` — the scripts a page LOADS (§4UY C20)
 _SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*?\bsrc\s*=\s*["']([^"'>]+)["']""", re.I)
+#: §4XO-3: an inline `<script type="module">` body, and a RELATIVE static module import in a script / module body
+#: (`import x from './a.js'`, `import './a.js'`, `export … from './a.js'`) at the START OF A LINE (§4XO reviews:
+#: a dynamic `import()` runs only when its code path does — a click handler's import is not run by a load; a
+#: plain string cannot span a line, so `"x; import y from './f.js'"` is text; a second import on a minified line
+#: is missed — a cost, never a false credit). Comments are stripped first (`_code_only`); the type is exactly
+#: `module` ("module-shim" is not run natively); whitespace runs are bounded (no backtracking blow-up).
+_INLINE_MODULE_RE = re.compile(r"""<script\b(?![^>]*\bsrc\s*=)[^>]*\btype\s*=\s*["']?module(?=["'\s>])[^>]*>(.*?)</script>""",
+                               re.I | re.S)
+_JS_RUNTIMES = frozenset({"node", "nodejs", "deno", "bun"})
+
+
+def _follow_rel_imports(cr: dict, frontier: list, scripts: dict) -> None:
+    """Credit the relative ES modules the scripts in ``frontier`` (workspace keys) import, a few levels down —
+    only scripts whose text the ledger holds are read."""
+    import posixpath as _pp
+    seen: set = set()
+    for _depth in range(_IMPORT_DEPTH):
+        nxt = []
+        for k in frontier:
+            if k in seen:
+                continue
+            seen.add(k)
+            text = (scripts or {}).get(k)
+            if not isinstance(text, str):
+                continue
+            kdir = k.rsplit("/", 1)[0] if "/" in k else ""
+            for rel in _IMPORT_REL_RE.findall(_code_only(text)):
+                tgt = _pp.normpath(_pp.join(kdir, rel))
+                if tgt.startswith("..") or not _is_code(tgt):
+                    continue
+                _add_path(cr, tgt, "")
+                nxt.append(tgt)
+        frontier = nxt
+
+
+_IMPORT_REL_RE = re.compile(
+    r"""^[ \t]{0,200}(?:import[ \t]{0,40}(?:[\w$*{},][\w$*{}\s,]{0,2000}?[ \t\n]{0,40}from[ \t]{0,40})?"""
+    r"""|export[ \t]{0,40}[\w$*{}][\w$*{}\s,]{0,2000}?[ \t\n]{0,40}from[ \t]{0,40})"""
+    r"""["'](\.{1,2}/[^"'?#\s]+)""", re.M)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+def _code_only(text: str) -> str:
+    """Script text without its comments, in ONE pass that knows strings (review 4: two regexes ate real imports
+    after a `/*` inside a string or a `//` comment, and kept commented-out ones). Strings and template literals
+    are kept as they are (an import's path is one), a template literal's body is blanked; a comment becomes a
+    space, a line comment keeps its newline."""
+    t, out, i, n = str(text or ""), [], 0, len(str(text or ""))
+    while i < n:
+        c = t[i]
+        if c in "\"'`":
+            j = i + 1
+            while j < n and t[j] != c:
+                if t[j] == "\\":
+                    j += 1
+                elif t[j] == "\n" and c != "`":
+                    break                                  # an unclosed quote ends at the line
+                j += 1
+            # a template literal is never an import's path (a static import takes a plain string): its body is
+            # blanked, so an `import …` written inside one is text (review 2)
+            out.append(t[i:j + 1] if c != "`" else "`" + "\n" * t.count("\n", i, j + 1) + "`")
+            i = j + 1
+        elif t.startswith("//", i):
+            j = t.find("\n", i)
+            i = n if j < 0 else j
+        elif t.startswith("/*", i):
+            j = t.find("*/", i + 2)
+            out.append(" ")
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+_IMPORT_DEPTH = 5
 
 
 def _load_was_clean(tool: dict) -> bool:
@@ -1351,6 +1513,35 @@ def _host_pages(page: str, led: dict, texts: dict, served: bool) -> list:
     return []
 
 
+def _py_without_comments(text: str) -> str:
+    """Python source with its comments and docstrings blanked in place (review r2: a trailing `# page.goto(...)`
+    or a docstring example is no load). Unparsable text: whole-line comments only."""
+    import io
+    import tokenize
+    lines = text.splitlines(keepends=True)
+    try:
+        spans, prev = [], tokenize.NEWLINE
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT or (
+                    tok.type == tokenize.STRING
+                    and prev in (tokenize.INDENT, tokenize.NEWLINE, tokenize.DEDENT, tokenize.NL)):
+                spans.append((tok.start, tok.end))       # a comment, or a bare string statement (a docstring)
+            if tok.type not in (tokenize.NL, tokenize.COMMENT):
+                prev = tok.type
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return re.sub(r"(?m)^\s*#.*$", "", text)
+    for (r1, c1), (r2, c2) in reversed(spans):
+        if r1 == r2:
+            ln = lines[r1 - 1]
+            lines[r1 - 1] = ln[:c1] + " " * (c2 - c1) + ln[c2:]
+        else:
+            lines[r1 - 1] = lines[r1 - 1][:c1] + "\n"
+            for r in range(r1, r2 - 1):
+                lines[r] = "\n"
+            lines[r2 - 1] = " " * c2 + lines[r2 - 1][c2:]
+    return "".join(lines)
+
+
 def _credit_served_scripts(led: dict, texts: dict, urls: list, i: int) -> None:
     """§4UY C20: a page that loaded CLEAN ran the scripts IT loads — the `<script src>` of that page's text as the
     request wrote it, resolved against the page's folder (a served page: by suffix, its root is unknown). A
@@ -1378,19 +1569,46 @@ def _credit_served_scripts(led: dict, texts: dict, urls: list, i: int) -> None:
             pages = _host_pages(page, led, texts, served)
         for pk in pages:
             pdir = pk.rsplit("/", 1)[0] if "/" in pk else ""
-            for src in _SCRIPT_SRC_RE.findall(str(texts.get(pk) or "")):
-                src = src.split("?", 1)[0].split("#", 1)[0]
-                if re.match(r"(?i)^(?:https?:)?//|^data:", src):
-                    continue
-                if src.startswith("/"):
-                    want, exact = _norm(src.lstrip("/"), ""), False
-                else:
-                    want, exact = _norm(posixpath.join(pdir, src), ""), not served
-                for k, rec in led.items():
-                    if rec["write_idx"] > i or not k.endswith(_SCRIPT_EXTS):
+            ptext = _HTML_COMMENT_RE.sub("", str(texts.get(pk) or ""))     # review 5: a commented-out tag is not a load
+            # §4XO-3: the page runs its `<script src>` AND the ES modules its inline `type="module"` scripts
+            # import — and every module a loaded script imports, a few levels down. Live 22:40/22:46: a test
+            # page that imported js/textures.js / js/terrain.js passed, and the claim gate still said "never
+            # run" (it read `<script src>` only) — two forced repair rounds at xhigh.
+            refs = [(src, pdir) for src in _SCRIPT_SRC_RE.findall(ptext)]
+            refs += [(rel, pdir) for body in _INLINE_MODULE_RE.findall(ptext) for rel in _IMPORT_REL_RE.findall(_code_only(body))]
+            seen: set = set()
+            for _depth in range(_IMPORT_DEPTH):
+                nxt: list = []
+                for src, base in refs:
+                    src = src.split("?", 1)[0].split("#", 1)[0]
+                    if re.match(r"(?i)^(?:https?:)?//|^data:", src):
                         continue
-                    if k == want or (not exact and k.endswith("/" + want)):
-                        rec["run_idx"], rec["run_ok"] = i, True
+                    if src.startswith("/"):
+                        want, exact = _norm(src.lstrip("/"), ""), False
+                    else:
+                        want, exact = _norm(posixpath.join(base, src), ""), not served
+                    if (want, exact) in seen:                    # (an import cycle: each module once)
+                        continue
+                    seen.add((want, exact))
+                    for k, rec in led.items():
+                        if rec["write_idx"] > i or not k.endswith(_SCRIPT_EXTS):
+                            continue
+                        if k == want or (not exact and k.endswith("/" + want)):
+                            rec["run_idx"], rec["run_ok"] = i, True
+                    # follow what this script imports: its text as the request wrote it, else as it is on disk
+                    # (`_host_pages` refuses a key that leaves the workspace)
+                    key = next((k for k in texts if isinstance(k, str) and isinstance(texts.get(k), str)
+                                and (k == want or (not exact and k.endswith("/" + want)))), None)
+                    if key is None:
+                        found = _host_pages(want, led, texts, served)
+                        key = found[0] if found else None
+                    if key is None:
+                        continue
+                    sdir = key.rsplit("/", 1)[0] if "/" in key else ""
+                    nxt += [(rel, sdir) for rel in _IMPORT_REL_RE.findall(_code_only(texts.get(key)))]
+                refs = nxt
+                if not refs:
+                    break
 
 
 def _browser_ok(tool: dict) -> Optional[bool]:
@@ -1574,6 +1792,28 @@ _HEREDOC_WRITE_RE = re.compile(
     r"(?P<body>.*?)\n[ \t]*(?:(?P=tag1)|(?P=tag2))[ \t]*(?:\n|$)", re.S)
 
 
+_FULL_READ_HEAD_RE = re.compile(r"--- (.+?) CONTENTS ---\n")
+
+
+def _seed_text_from_read(texts: dict, args: dict, row) -> None:
+    """§4XO (step 2, voxel task 4): a WHOLE-file read gives the text of a script this request did not write, so
+    its later edits keep it current and a run of it reads its page loads — `check_page.py` was read, edited and run
+    (`python3 tests/check_page.py terrain`, exit 0) and terrain.js / main.js stayed booked FAILED by the file://
+    page check. A ranged read (`(lines a-b)` header, start/end args) is a part, not the text."""
+    if str(args.get("operation") or "").lower() != "read":
+        return
+    if any(args.get(k) not in (None, "", 0) for k in ("start_line", "end_line", "offset", "limit")):
+        return
+    content = str(row.get("content") or "")
+    m = _FULL_READ_HEAD_RE.search(content[:600])
+    if not m:
+        return
+    key = _fs_norm(str(args.get("path") or args.get("filename") or ""))
+    if not key or _fs_norm(m.group(1)) != key or key in texts:
+        return
+    texts[key] = content[m.end():]
+
+
 def _apply_edit_text(texts: dict, args: dict) -> None:
     """A file_system edit / append of a page or script whose text is known: keep the text current."""
     op = str(args.get("operation") or "").lower()
@@ -1600,6 +1840,61 @@ def _written_key(command: str, path: str) -> str:
     if cwd is None:
         return _norm(path, "")
     return _norm(path, cwd)
+
+
+#: `page.goto(url, …)` — a navigation to a NAME, not a literal
+_GOTO_VAR_RE = re.compile(r"\.goto\(\s*([A-Za-z_]\w*)\s*[,)]")
+
+
+def _params_pass_through(body: str, name: str) -> bool:
+    """True unless a function takes `name` as a parameter that may hold another value: one with a default
+    (`def f(url="b.html")`), or one a call fills with anything but the same name. Live (run 1, task 1): `url =
+    f"…/index.html"`, then `run(page, url, …)` with `def run(page, url, check_fn, check_name): page.goto(url, …)`
+    — the parameter carries the script's own `url`."""
+    n = re.escape(name)
+    for m in re.finditer(r"\bdef\s+(\w+)\s*\(([^)]*)\)", body):
+        fn, params = m.group(1), [p.strip() for p in m.group(2).split(",")]
+        pos = next((i for i, p in enumerate(params) if re.fullmatch(r"\**" + n + r"(?:\s*:[^=]*)?", p)), None)
+        if pos is None:
+            if any(re.match(n + r"\s*(?::[^=]*)?=", p) for p in params):
+                return False                               # a default: a value no call shows
+            continue
+        calls = [c for c in re.finditer(r"(?<![\w.])" + re.escape(fn) + r"\s*\(([^()]*)\)", body)
+                 if not body[max(0, c.start() - 4):c.start()].endswith("def ")]
+        if not calls:
+            return False
+        for c in calls:
+            args = [a.strip() for a in c.group(1).split(",")]
+            if not (len(args) > pos and args[pos] == name) and f"{name}={name}" not in args:
+                return False
+    return True
+
+
+def _goto_vars(body: str) -> list:
+    """§4XO run 1 (task 1, 28aa762f6108): `url = f"http://127.0.0.1:{port}/index.html"` then `page.goto(url, …)`
+    — the page a script navigates to through a name: each URL literal the script assigns to that name (`NAME =
+    "…"` / `NAME = f"…"`). A name assigned anything else (a call, a join, a parameter) names no page."""
+    out = []
+    for name in set(_GOTO_VAR_RE.findall(body)):
+        n = re.escape(name)
+        vals = re.findall(r"(?m)^\s*" + n + r"\s*=\s*(.+?)\s*$", body)
+        lits = [re.fullmatch(r"f?(['\"])([^'\"\s]+)\1", v) for v in vals]
+        # review: any OTHER binding of the name (augmented, unpacked, a loop / with target, a parameter) gives it
+        # values this reading cannot see — an unknown target
+        rebound = re.search(r"\b" + n + r"\s*(?:[-+*/%|&^@]|//|\*\*|<<|>>)=(?!=)"
+                            r"|(?m:^\s*[(\[]?\s*(?:\w+\s*,\s*)+" + n + r"\b[\w\s,)\]]*=(?!=))"
+                            r"|(?m:^\s*[(\[]?\s*" + n + r"\s*,[\w\s,)\]]*=(?!=))"
+                            r"|\bfor\b[^\n:]*\b" + n + r"\b[^\n:]*\bin\b"
+                            r"|\bas\s+\(?\s*" + n + r"\b"
+                            r"|\blambda\b[^:\n]*\b" + n + r"\b"
+                            r"|\b" + n + r"\s*:=", body)
+        if rebound or not _params_pass_through(body, name):
+            out.append("\x00" + name)
+        elif vals and all(lits):
+            out += [m.group(2) for m in lits]
+        elif vals:
+            out.append("\x00" + name)          # an unknown target: the one-page rule then sees two
+    return out
 
 
 def _credit(led: dict, cr: dict, i: int, ok: Optional[bool]) -> None:
@@ -1644,6 +1939,7 @@ def code_evidence(tools_run: Optional[list]) -> dict:
                     str(t.get("content") or "").lstrip().upper().startswith("SUCCESS"):
                 led.pop(_fs_norm(args.get("path") or ""), None)      # a deleted file is not "never run"
                 continue
+            _seed_text_from_read(texts, args, t)
             written = _fs_written(t)
             for p in written:
                 led[_fs_norm(p)] = _new_rec(p, i, "file_system")
@@ -1695,6 +1991,23 @@ def code_evidence(tools_run: Optional[list]) -> dict:
                     rec["checked"] = True
             # a Playwright script that loads a page (`page.goto("file:///…/index.html")`) loads its scripts too
             gotos = _GOTO_RE.findall(str(args.get("command") or "") + "\n" + str(args.get("content") or ""))
+            # §4XO (step 2, task 1 of the voxel project): `python3 tests/check_page.py skeleton` started its own
+            # server and loaded `page.goto(f"http://127.0.0.1:{port}/index.html")` — the goto is in the SCRIPT the
+            # command ran, not in the command; the passing run left index.html / main.js booked FAILED by the
+            # file:// page check (a module page never runs from disk) and forced a repair round. A script this
+            # request wrote and this command ran loads the pages its text navigates to.
+            # review: only a script the command named (web=True: no directory / build credit — `pytest -q`
+            # collects test_*.py, not this file), and only when its text navigates to ONE page — a checker with
+            # one goto per feature ran one feature, and crediting all of them cleared a broken page it never loaded
+            for _sk, _st in list(texts.items()):
+                if isinstance(_st, str) and not _sk.startswith("\x00") and not _is_web(_sk) \
+                        and _credited(_sk, cr, web=True):
+                    _body = (_code_only(_st) if _sk.endswith((".js", ".mjs", ".cjs", ".ts"))
+                             else _py_without_comments(_st))
+                    # one page with or without its query string is one target
+                    _found = {g.split("?", 1)[0].split("#", 1)[0] for g in _GOTO_RE.findall(_body) + _goto_vars(_body)}
+                    if len(_found) == 1:
+                        gotos += list(_found)
             if gotos and ok:
                 for g in gotos:                                  # the page itself, then the scripts it loads
                     _credit(led, _browser_keys({}, {"url": g}), i, ok)
@@ -1775,7 +2088,9 @@ def _unbacked(tools_run) -> tuple:
     # when the request wrote project files, its never-run scratch files are not what the claim is about. A
     # FAILED scratch script stays (review r1: it is usually the test of the project's code — dropping it
     # turned BROKEN into UNTESTED).
-    if any(not _SCRATCH_PATH_RE.match(str(p)) for p in never + failed):
+    # §4XO (step 2, voxel task 4): ALSO when every project file is backed — `cat > /tmp/dbg.mjs; cp … dbg.mjs; node
+    # dbg.mjs` left only the scratch file "never run" and forced a repair round on a fully tested task
+    if any(not _SCRATCH_PATH_RE.match(str(r["path"])) for r in led.values()):
         never, checked = ([p for p in lst if not _SCRATCH_PATH_RE.match(str(p))] for lst in (never, checked))
     return never, failed, checked
 
@@ -1858,8 +2173,10 @@ def unbacked_claim_directive(reply: str, tools_run: Optional[list]) -> str:
     else:
         what = f"{_names(never)} was written this turn and NEVER RUN"
     return (f"SYSTEM ALERT — your answer says \"{claim}\", but {what}. "
-            f"Actually RUN it now: execute the file or its tests (a web app: its "
-            f"`tests/check_page.py` click check, or browser interact that clicks a control) and read the result. If it fails, FIX it or say so plainly — do not "
+            f"Actually RUN it now: execute the file or its tests (web code: load the page or test page that "
+            f"runs it in the browser — over the project's server if it has one — and, for a page with controls, "
+            f"its `tests/check_page.py` click check or a browser interact that clicks one) and read the result. "
+            f"If it fails, FIX it or say so plainly — do not "
             f"claim it works. THEN give your final answer, naming what you ran.")
 
 
@@ -1876,8 +2193,15 @@ _VISUAL_CLAIM_RE = re.compile(
     r"|\b(?:(?:root\s+cause\s+)?found\s+and\s+fixed|(?:it|this|that)[’']?s\s+(?:now\s+)?fixed|fixed\s+(?:it|the\s+bug|the\s+issue))\b"
     r"|\bno\s+(?:more|longer)\b[^.!?\n]{0,60}", re.I)
 #: a sentence naming what is wrong on screen is a report of it, not a success claim
+#: §4XO run 2 review: verify_ui's `shows_problem` now also counts a scene DRAWN WRONG, so the words that name a
+#: rendering defect excuse a sentence too ("the UI renders, though some triangles look stretched")
 _SCREEN_PROBLEM_RE = re.compile(
-    r"\b(?:still|black|blank|empty|spinner|stuck|frozen|nothing|missing|however|but)\b"
+    r"\b(?:still|black|blank|empty|spinner|stuck|frozen|nothing|missing|however|but|though|torn|tears?|tearing"
+    r"|stretched|garbled|distorted|glitch(?:es|y)?|artifacts?|artefacts?|flicker(?:s|ing)?|mis-?oriented)\b"
+    # §4XO run 4 + review: holes only in an ASSERTING form — "renders with no gaps", "the gaps are closed",
+    # "renders the cave holes correctly" are success sentences, not a named defect
+    r"|\b(?:has|have|with|shows?|are|is|leaves?)\s+(?:some\s+|a\s+few\s+|visible\s+|big\s+|large\s+)?"
+    r"(?:holes?|gaps?)\b|(?<!no\s)(?<!without\s)\bsee-?through\b|\b(?:sky|background|blue)\s+shows?\s+through\b"
     r"|\bexit(?:s|ed)?\s+(?:with\s+)?(?:code\s+)?[1-9]|\bcode\s+[1-9]\b|" + _FAILURE_WORD_RE.pattern,
     re.I)
 _SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)|\n")     # review r2: the dot in `serve.py` ends no sentence
@@ -1909,21 +2233,17 @@ def claims_screen_success(text: str) -> str:
 
 
 def _vision_verdict(text: str) -> Optional[dict]:
-    """The JSON object of a `verify_ui` result, or None (not one, or unparsable)."""
-    import json
+    """The JSON object of a `verify_ui` result, or None (not one, or unparsable) — the ONE reader the tool's own
+    result uses too (`tools.vision.find_verdict`, §4XO run 4 review: two parsers disagreed)."""
     t = str(text or "")
     head = _VISION_HEAD_RE.match(t)
     if not head:
         return None
-    body = t[head.end():]
-    i, j = body.find("{"), body.rfind("}")
-    if i < 0 or j <= i:
-        return None
-    try:
-        v = json.loads(body[i:j + 1])
-    except ValueError:
-        return None
-    return v if isinstance(v, dict) else None
+    from ..tools.vision import find_verdict
+    v = find_verdict(t[head.end():])
+    if v is not None and isinstance(v.get("shows_problem"), str):
+        v = dict(v, shows_problem=v["shows_problem"].strip().lower() == "true")
+    return v
 
 
 def last_screen_problem(tools_run) -> Optional[dict]:

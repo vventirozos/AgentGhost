@@ -529,7 +529,7 @@ bin/unserve-remote.sh 8100    # tear down (or `… all` to reset every mapping)<
     <li><strong><code>stop-all</code> is scoped.</strong> From a project: that project's services. Without one: the project-less ones; every service only with <code>all_projects=true</code>. Project rows are kept, so <code>restart</code> still works (it had erased released apps' rows). The vague aliases <code>cleanup</code> and <code>reap</code> are gone. (A bulk stop was also never a composed-macro step; macros were removed in §4TA.)</li>
     <li><strong>"Did NOT stop" is a declared failure</strong> (<code>service_kill_survived</code>), from <code>stop</code> and <code>stop-all</code>.</li>
     <li><strong>The release rehearsal believes the supervisor:</strong> a restart that declared FAILED fails it, and reachability is checked inside the sandbox (<code>_port_listening</code>) plus the bind address (a loopback-only app in bridge mode fails: the host cannot reach it); the host probe was answered by OrbStack on every published port.</li>
-    <li><strong>Exposure warnings.</strong> In host-network mode <code>http.server</code> gets <code>--bind 127.0.0.1</code>, and any wildcard listener is reported as LAN-reachable. A file server rooted at the sandbox root is reported as publishing everything there, the service registry and its tokens included.</li>
+    <li><strong>Exposure warnings.</strong> In host-network mode <code>http.server</code> gets <code>--bind 127.0.0.1</code>, and any wildcard listener is reported as LAN-reachable. A file server rooted at the sandbox root is reported as publishing everything there, the service registry and its tokens included. §4XO (2026-12-13): a command that starts <code>cd &lt;folder&gt; &amp;&amp;</code> &mdash; the form the warning itself recommends &mdash; is not reported when the folder, resolved against the workdir, lies strictly under <code>/workspace</code>; <code>cd ..</code>, <code>cd site/..</code>, <code>$PWD</code>, <code>-</code>, a second <code>cd</code> and php's own <code>-t</code> root still warn (probe D1: <code>cd probe_hello &amp;&amp; python3 -m http.server</code> drew the warning and the model doubted its own command).</li>
   </ul>
   <p>Pins: <code>tests/test_4lr_services.py</code>.</p>
 
@@ -630,6 +630,22 @@ bin/unserve-remote.sh 8100    # tear down (or `… all` to reset every mapping)<
       </ul></li>
     <li><strong>Round 3.</strong> The <code>-c</code> script is found past wrapper commands (<code>timeout N</code>, <code>setsid</code>, <code>nice -n N</code>, <code>stdbuf -oL</code>, <code>env [VAR=…]</code>, <code>command</code>, <code>exec</code>, <code>nohup</code>); <code>\"8100\"</code> inside a double-quoted script is a port; a here-document body is opaque text (reported if it names the port, never rewritten) &mdash; also for <code>cat&lt;&lt;EOF</code> and <code>&lt;&lt;'EOF'&gt;file</code>, while a shift inside <code>$(( … ))</code> / <code>(( … ))</code> and a <code>&lt;&lt;&lt;</code> here-string are not here-documents; <code>:PORT?query</code> counts like <code>:PORT/path</code>. The stop event of the background loops is re-armed per lifespan. The liveness sweep does not report a launching row dead, and while Tor egress is down it probes nothing and says so once per outage. A kill whose container died under it (exit 137 with the infra marker) is "state unknown &mdash; retry", the row and pidfile kept, never "survived TERM+KILL". <code>status</code>/<code>logs</code> of a dead row do not count as a use, so they never push back its 7-day removal.</li>
   </ul>
+  <h2 id="publish-route-4xo">The publish route in the remote-access hint (§4XO, 2026-12-13)</h2>
+  <p>The start report's remote-access hint and the <code>run url</code> answer for a host-published port now say the
+  host script is the owner's to run (it is not in the sandbox), that <code>&lt;this-host&gt;.&lt;tailnet&gt;</code> is a
+  placeholder and not an address to hand on, and name the route the agent can take itself
+  (<code>services.STATIC_PUBLISH_ROUTE</code>): inside a project, in a turn the owner asked for, a static page goes to
+  <code>lab create template=static-site</code> &rarr; <code>lab keep</code> with <code>params.app {name}</code> only &rarr;
+  <code>lab deploy</code> with the folder holding its <code>index.html</code>. Before, the model handed the owner
+  <code>serve-remote.sh</code> with a placeholder host (req 5849cd38, probe D1) and tried to run the script in the sandbox.</p>
+  <h2 id="served-root-4xo">The folder a file server serves (§4XO, 2026-12-13)</h2>
+  <p><code>services.file_server_root(command, workdir)</code> reads a plain file server's own command segment:
+  <code>--directory X</code>/<code>-d X</code> for <code>python -m http.server</code>, <code>-t X</code> for
+  <code>php -S</code>, after any <code>cd X</code> segments before it; another program's <code>-d</code> in a chained
+  command is not read, and a non-literal folder falls back to the workdir. The end-of-turn web check
+  (<code>agent._service_url_for_page</code>) uses it: live (probe 89) a server started from the workspace with
+  <code>--directory probe_mod</code> was checked at <code>/probe_mod/index.html</code>, which it does not serve, and the
+  verified page read "inconclusive".</p>
 </main>
 </body>
 </html>

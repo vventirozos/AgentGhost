@@ -982,6 +982,10 @@ SITES = {
         "GHOST_HOME/workspace (the agent's workspace-state files, beside memory_dir) — not the sandbox",
     ('workspace/narrative.py', 'WorkspaceNarrative._remember_input_key', '.write_text'):
         "GHOST_HOME/workspace (the agent's workspace-state files, beside memory_dir) — not the sandbox",
+    ('workspace/narrative.py', 'WorkspaceNarrative._remember_scope', '.write_text'):
+        "GHOST_HOME/workspace (the agent's workspace-state files, beside memory_dir) — not the sandbox",
+    ('workspace/narrative.py', 'WorkspaceNarrative.scope', '.read_text'):
+        "GHOST_HOME/workspace (the agent's workspace-state files, beside memory_dir) — not the sandbox",
     ('workspace/narrative.py', 'WorkspaceNarrative.latest', '.read_text'):
         "GHOST_HOME/workspace (the agent's workspace-state files, beside memory_dir) — not the sandbox",
     ('workspace/reactions.py', 'check_changed_python_files', '.read_bytes'):

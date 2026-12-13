@@ -9239,6 +9239,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             return ToolOutcome.rejected(
                 "SYSTEM INSTRUCTION: operation='symbols' needs `name` — the "
                 "symbol you are looking for (a function, class or constant). "
+                "To list the symbols OF A FILE, use operation='outline' with its path; "   # §4XO (req 79)
                 "To search for arbitrary TEXT, use operation='search'.",
                 reason_code="missing_symbol_name")
         _idx = await asyncio.to_thread(build_symbol_index, Path(sandbox_dir), sandbox_dir=sandbox_dir)   # §4XC r1b: pinned walk

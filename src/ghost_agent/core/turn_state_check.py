@@ -672,6 +672,11 @@ def _tool_rows(tools_run: Optional[Iterable[Dict[str, Any]]]) -> List[Dict[str, 
 
 
 _BROWSER_HARD_EMPTY_RE = re.compile(r"^STATUS:\s*ERROR|^HTTP_STATUS:\s*[45]\d\d", re.M)
+#: §4XO run 7: a successful HTTP fetch through `lab http` (`[lab_…/site:8080/] HTTP 200`) — the page answered.
+#: r1: the status is the LAST thing on the first line (a path may hold `]`, or echo "] HTTP 200" before a real 500);
+#: a deploy whose host probe fetched the app (`lab_…: deployed … probe OK`) answered too
+_LAB_HTTP_OK_RE = re.compile(r"^\[lab_[0-9a-f]{8}/[^\n]*\]\s+HTTP\s+[23]\d\d[ \t]*(?:\n|$)")
+_LAB_DEPLOY_PROBE_OK_RE = re.compile(r"^lab_[0-9a-f]{8}: deployed [^\n]*probe OK")
 
 
 def _check_empty_evidence(body: str, rows: List[Dict[str, Any]]) -> Optional[str]:
@@ -736,6 +741,12 @@ def _check_empty_evidence(body: str, rows: List[Dict[str, Any]]) -> Optional[str
     a = _A()
     # a successful command this turn is evidence (search failed → curl → answer)
     for r in rows:
+        # §4XO run 7: so is a page fetched through the lab ("deploy it" → `lab http` 200 was booked "every
+        # retrieval came back empty (browser: status: error)" — the browser had been refused the tailnet URL)
+        if (str(r.get("name") or "").strip().lower() == "lab" and not r.get("_synthetic")
+                and (_LAB_HTTP_OK_RE.match(str(r.get("content") or "").lstrip())
+                     or _LAB_DEPLOY_PROBE_OK_RE.match(str(r.get("content") or "").lstrip()))):
+            return None
         if str(r.get("name") or "").strip().lower() == "execute":
             c = str(r.get("content") or "")
             m = re.search(r"EXIT CODE:\s*(\d+)", c)

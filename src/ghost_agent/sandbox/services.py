@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import shlex
@@ -163,6 +164,45 @@ def is_published_port(port: int, spec: Optional[str] = None,
     return p in set(default_service_ports(spec))
 
 
+#: §4XO (probe D1, req e0d3c676): the route the agent can take ITSELF to keep a page up for other devices — the
+#: start/url answers named only a host script, so the model handed the owner a command with a placeholder host.
+STATIC_PUBLISH_ROUTE = (
+    "Or, when the owner wants it to stay up on other devices, publish it yourself — inside a project, in a turn "
+    "the owner asked for (unattended task turns and probes are refused keep/deploy): a static page (HTML/JS/CSS) "
+    "goes to `lab create template=static-site` → `lab keep` with params.app {name} only → `lab deploy` "
+    "params.folder = the folder holding its index.html (\".\" when that is the project folder) — a tailnet URL; "
+    "a kept lab is production, so only on the owner's word.")
+
+
+def file_server_root(command, workdir: str) -> str:
+    """The folder a plain file server serves (§4XO probe 89): its OWN segment's `--directory X` / `-d X` (python
+    http.server) or `-t X` (php -S), after any `cd X` segments before it, resolved against ``workdir``; ``workdir``
+    when the command runs no plain file server or a folder is not literal. A page URL built from the workdir alone
+    pointed the end-of-turn web check at /probe_mod/index.html on a server rooted at probe_mod. (r12: another
+    program's `-d` in a chained command, and `cd www && … -d dist`, were read wrong.)"""
+    cur = str(workdir or "").rstrip("/") or "/"
+    _lit = r"(['\"]?)([^\s'\";&|]+)\1"
+    for seg in re.split(r"&&|\|\||;|&|\|", str(command or "")):
+        m = re.match(r"\s*cd\s+" + _lit + r"\s*$", seg)
+        if m:
+            if re.search(r"[$`~]|^-", m.group(2)):
+                return str(workdir or "").rstrip("/") or "/"
+            cur = posixpath.normpath(posixpath.join(cur, m.group(2)))
+            continue
+        if re.search(r"\bhttp\.server\b", seg):
+            d = re.search(r"(?:--directory(?:=|\s+)|(?<![\w-])-d\s+)" + _lit, seg)
+        elif re.search(r"\bphp\s+-S\b", seg):
+            d = re.search(r"\s-t\s+" + _lit, seg)
+        else:
+            continue
+        if d is None:
+            return cur
+        if re.search(r"[$`~]", d.group(2)):
+            return str(workdir or "").rstrip("/") or "/"
+        return posixpath.normpath(posixpath.join(cur, d.group(2)))
+    return str(workdir or "").rstrip("/") or "/"
+
+
 def remote_access_hint(port: int) -> str:
     """Operator recipe for reaching a published sandbox service from another
     device on the tailnet (2026-07-12). Assumes the app binds 0.0.0.0 (the
@@ -175,7 +215,9 @@ def remote_access_hint(port: int) -> str:
         f"    {REMOTE_SERVE_SCRIPT} {port}\n"
         f"→ serves https://<this-host>.<tailnet>.ts.net:{port}/ "
         f"(tear down: {REMOTE_UNSERVE_SCRIPT} {port}). The app must bind "
-        f"0.0.0.0 — HOST=0.0.0.0 and PORT={port} are exported for it."
+        f"0.0.0.0 — HOST=0.0.0.0 and PORT={port} are exported for it. "
+        f"The script is the owner's to run (it is not in the sandbox), and <this-host>.<tailnet> is a "
+        f"placeholder, not an address to hand on. " + STATIC_PUBLISH_ROUTE
     )
 
 
@@ -1877,10 +1919,23 @@ class ServiceSupervisor:
             if not wd.startswith("/"):
                 # Relative paths are relative to /workspace by contract.
                 wd = f"{CONTAINER_WORKDIR}/{wd}"
+            # §4XO (probe D1): `cd <folder> && …` — the form this warning itself recommends — is not the root
+            # r11: the target is RESOLVED against the workdir — only a folder strictly under it is exempt (`cd ..`,
+            # `cd site/..`, `$PWD`, `-` and a second `cd` or php's own `-t` root are not)
+            _cd = re.match(r"\s*cd\s+(['\"]?)([^\s'\";&|]+)\1\s*&&", str(command))
+            _cd_sub = False
+            if _cd and not re.search(r"[$`~]|^-", _cd.group(2)):
+                _tgt = posixpath.normpath(posixpath.join(wd, _cd.group(2)))
+                _root = CONTAINER_WORKDIR.rstrip("/")
+                _rest = str(command)[_cd.end():]
+                _cd_sub = (_tgt.startswith(_root + "/")
+                           and not re.search(r"(?:^|[;&|])\s*cd\s", _rest)
+                           and not re.search(r"\bphp\s+-S\b.*\s-t\s", _rest))
             _root_file_server = (
                 wd.rstrip("/") == CONTAINER_WORKDIR.rstrip("/")
                 and re.search(r"\bhttp\.server\b|\bphp\s+-S\b", str(command))
-                and not re.search(r"--directory\b|(?<![\w-])-d\s", str(command)))
+                and not re.search(r"--directory\b|(?<![\w-])-d\s", str(command))
+                and not _cd_sub)
             _, _wd_code = self._exec(f"test -d {shlex.quote(wd)}", timeout=10)
             if _wd_code != 0:
                 _healed = None

@@ -11,11 +11,16 @@ regression tests from real failures: every fix this project has shipped
 started with log archaeology and a hand-reconstructed fixture; a recording
 replaces the reconstruction step with a copy.
 
-**OFF by default, deliberately.** Payloads contain the rendered system
-prompt — memory contents, the user profile — VERBATIM, bypassing the
-corpus redaction contract. Enable for a debugging session, harvest, turn
-it off. This module never redacts (a redacted prompt is not what was
-sent, which defeats replay); retention is the operator's call.
+**Off in code, ON in the live launcher since 2026-12-13** (§4XO, operator:
+decision-point replays are standing infrastructure). Payloads contain the
+rendered system prompt — memory contents, the user profile — VERBATIM,
+bypassing the corpus redaction contract: files are owner-only (0600 in a
+0700 directory), local disk only. This module never redacts (a redacted prompt is not what was
+sent, which defeats replay). Retention: day files older than
+``GHOST_LLM_RECORD_DAYS`` (default 7) are deleted, then the oldest while the
+total exceeds ``GHOST_LLM_RECORD_MAX_MB`` (default 4000) — §4XO, operator
+12-13: recording is now standing infrastructure for decision replays
+(``scripts/decision_replay.py``).
 
 Replay: ``ReplayLLMClient`` serves a recording back in order —
 byte-exact, no model, fully deterministic. Calls are matched by a hash of
@@ -177,6 +182,76 @@ def elide_image_data(payload: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+#: §4XO (operator 12-13): recording is standing infrastructure for decision replays — so it needs retention.
+#: Day files older than this many days are deleted, then the oldest until the total fits the size cap.
+RECORD_DAYS_DEFAULT = 7
+RECORD_MAX_MB_DEFAULT = 4000
+
+
+def _env_num(name: str, default: float) -> float:
+    try:
+        v = float(os.getenv(name, "") or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+#: review r1: the cap is also checked every this many records, not only on a new day
+_PRUNE_EVERY = 500
+
+
+def _owner_only(root: Path, path: Path) -> None:
+    """Review r1: recordings hold memory/profile text verbatim — owner-only, like head saves."""
+    try:
+        os.chmod(root, 0o700)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def prune_recordings(root: Path, keep: Optional[Path] = None, today: Optional[datetime.date] = None) -> List[str]:
+    """Delete recording day files `GHOST_LLM_RECORD_DAYS` (default 7) or more days old — today plus the 6 days
+    before it stay — then the oldest ones
+    while the total exceeds `GHOST_LLM_RECORD_MAX_MB` (default 4000). `keep` (today's file) is never deleted.
+    Runs on the first record of a new day and every 500 records. Returns the names deleted; never raises."""
+    removed: List[str] = []
+    try:
+        days = _env_num("GHOST_LLM_RECORD_DAYS", RECORD_DAYS_DEFAULT)
+        cap = _env_num("GHOST_LLM_RECORD_MAX_MB", RECORD_MAX_MB_DEFAULT) * 1024 * 1024
+        today = today or datetime.datetime.utcnow().date()
+        files = []
+        for f in Path(root).glob("*.jsonl"):
+            try:
+                d = datetime.date.fromisoformat(f.stem)
+            except ValueError:
+                continue                                  # not a day file: never ours to delete
+            files.append((d, f))
+        files.sort()
+        live = []
+        for d, f in files:
+            if keep is not None and f == keep:
+                live.append((d, f))
+            elif (today - d).days >= days:
+                f.unlink(missing_ok=True)
+                removed.append(f.name)
+            else:
+                live.append((d, f))
+        total = sum(f.stat().st_size for _, f in live if f.exists())
+        for d, f in live:
+            if total <= cap:
+                break
+            if keep is not None and f == keep:
+                continue
+            total -= f.stat().st_size
+            f.unlink(missing_ok=True)
+            removed.append(f.name)
+        if removed:
+            logger.info("llm recordings pruned: %s", ", ".join(removed))
+    except Exception as e:  # noqa: BLE001 — retention is best-effort, never breaks a call
+        logger.debug("llm recording prune skipped: %s", e)
+    return removed
+
+
 class LLMRecorder:
     """Append-only JSONL sink. Thread-safe, never raises into a caller —
     a broken recording layer must never break an LLM call.
@@ -192,6 +267,7 @@ class LLMRecorder:
         self.session_id = f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self._lock = threading.Lock()
         self._ordinal = 0
+        self._since_prune = 0
 
     @property
     def root(self) -> Optional[Path]:
@@ -212,11 +288,14 @@ class LLMRecorder:
             with self._lock:
                 self._ordinal += 1
                 ordinal = self._ordinal
-            try:
-                from ..utils.logging import request_id_context
-                req_id = request_id_context.get()
-            except Exception:
-                req_id = ""
+            # review r1: a stream finalised by the GC runs in another task — the caller's captured id wins
+            req_id = str(meta.pop("request_id_hint", "") or "")
+            if not req_id:
+                try:
+                    from ..utils.logging import request_id_context
+                    req_id = request_id_context.get()
+                except Exception:
+                    req_id = ""
             rec = {
                 "ts": datetime.datetime.utcnow().isoformat() + "Z",
                 "session_id": self.session_id,
@@ -261,8 +340,18 @@ class LLMRecorder:
                 pass
             with self._lock:
                 root.mkdir(parents=True, exist_ok=True)
+                _new_day = not path.exists()
                 with open_append(path) as f:
                     f.write(line + "\n")
+                if _new_day:
+                    _owner_only(root, path)
+                self._since_prune += 1
+                _prune_now = _new_day or self._since_prune >= _PRUNE_EVERY
+                if _prune_now:
+                    self._since_prune = 0
+            if _prune_now:
+                # review r1: the size cap is checked within a day too (one long build day can outgrow it)
+                prune_recordings(root, keep=path)
             return True
         except Exception as e:  # noqa: BLE001 — recording is best-effort
             logger.debug("llm recording skipped: %s: %s",

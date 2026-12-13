@@ -23,6 +23,7 @@ source every gate already reads (``task_deliverable.declared_deliverable``);
 """
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 TASK_KINDS = ("build", "write", "research", "model_run", "owner")
@@ -56,6 +57,10 @@ def with_deliverable(description: str, deliverable: Optional[str]) -> str:
     from .task_deliverable import declared_deliverable
     desc = str(description or "").strip()
     rel = str(deliverable or "").strip().strip("`").replace("\\", "/").lstrip("./")
+    # §4XO (repeat run, req 72a11e3a): a plan made BEFORE the project exists guessed its folder — every deliverable
+    # read "projects/voxel-game/js/ui.js" while the project is projects/ef3817998d45/; the DONE gate then looks for
+    # a literal projects/voxel-game/ subfolder. A deliverable is relative to the project's own folder.
+    rel = re.sub(r"^(?:workspace/)?projects/[^/]+/(?=[^/])", "", rel)
     if not rel or declared_deliverable(desc):
         return desc
     return f"{desc} → {rel}"

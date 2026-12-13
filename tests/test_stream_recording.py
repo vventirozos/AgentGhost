@@ -3,8 +3,8 @@
 The main tool loop streams every generation, so the recorder previously
 never saw a tool-bearing call (7 fixtures in 21 h of heavy traffic).
 Contracts: SSE deltas fold tolerantly into the accumulator; one
-OpenAI-shaped record is reassembled on clean completion; empty/error
-streams produce no record; the off path never touches the accumulator.
+OpenAI-shaped record is reassembled on clean completion (§4XO: an aborted
+or empty stream is recorded too, marked meta.ended; an HTTP error is not); the off path never touches the accumulator.
 """
 
 import json

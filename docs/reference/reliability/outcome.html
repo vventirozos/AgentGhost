@@ -299,6 +299,16 @@
   <li><strong>Unchanged:</strong> the refusal still sets <code>last_was_failure</code>, draws a strike and the wall advice (§4UR-w), counts for the same-error rule (a wall retried until that rule fires books FAILED), and counts in the episode store and the work log.</li>
 </ul>
 <p>Tests: <code>tests/test_4wx_answered_refusal.py</code>.</p>
+
+<h2 id="4xo-unreachable">§4XO (2026-12-13) — a page the sandbox cannot reach, answered</h2>
+<p>Run 2's deploy turn did everything asked: lab create, keep, deploy, and <code>lab http</code> answered 200. Its last call was a <code>browser</code> visit to the kept app's tailnet URL. The browser runs behind Tor and refuses tailnet addresses (<code>tools/browser_tailnet.py</code>; the refusal names <code>lab http</code> and <code>lab screenshot</code>). The reply said so, yet the turn was booked FAILED ("structural failure: browser … refused navigation").</p>
+<ul>
+  <li><code>distill.outcome_heuristics.unreachable_answered(tools, reply)</code>: some call succeeded, the turn then ENDED on browser refusals of a tailnet address (nothing else failed after the last success), and the reply says the page cannot be reached. It is the sibling of <code>absence_answered</code> (12-10: a read that found the file missing, and the reply says so).</li>
+  <li>Used in <code>agent._terminal_failure</code>, so the Turn Outcome line and the corpus row agree. The strike and <code>last_was_failure</code> are unchanged.</li>
+  <li>A turn whose only calls were the refusal keeps the old rule, and so does a reply that never says it couldn't reach the page.</li>
+  <li>Over the whole corpus this lifts exactly one FAILED row: that deploy.</li>
+</ul>
+<p>Tests: <code>tests/test_4xo_live_fixes.py::test_4xo_a_deploy_that_ended_on_an_unreachable_page_is_no_failure</code>.</p>
 </main>
 
 <h2 id="4mi">§4MI (2026-10-08) — designed stops</h2>

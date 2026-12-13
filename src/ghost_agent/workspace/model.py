@@ -173,6 +173,7 @@ class WorkspaceModel:
             return ""
         active = active_project_id if active_project_id is not None else self.current_project_id
         narrative_text = self.narrative.latest() if self.narrative else ""
+        narrative_scope = self.narrative.scope() if self.narrative else None
         file_changes: List[dict] = []
         if self.state is not None and self.state.tracked_files():
             try:
@@ -201,6 +202,7 @@ class WorkspaceModel:
             activity=self.activity,
             state=self.state,
             narrative=narrative_text,
+            narrative_scope=narrative_scope,
             file_changes=file_changes,
             file_warnings=file_warnings,
             active_project_id=active or None,

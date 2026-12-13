@@ -1319,6 +1319,31 @@ def head_rewarm_due(llm, settle_s: float) -> bool:
 DEFAULT_UPSTREAM_URL = "http://127.0.0.1:8088"
 
 
+
+def _stream_rec_meta(payload, sent, node) -> Dict[str, Any]:
+    """§4XO: what a decision replay needs beyond the recorded payload — the leg that served it, the main model's
+    profile, and what shaping changed on the way out (effort words, thinking switches), so a replay under a
+    different profile is visible instead of silently re-shaped."""
+    meta: Dict[str, Any] = {"served_by": (str((node or {}).get("name") or "node") if node is not None else "main")}
+    try:
+        from . import model_profile as _mpx
+        prof = _mpx.main()
+        if prof is not None:
+            meta["profile"] = str(getattr(prof, "name", "") or "")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if isinstance(sent, dict) and isinstance(payload, dict):
+            diff = {k: v for k, v in sent.items() if k != "messages" and payload.get(k) != v}
+            gone = [k for k in payload if k != "messages" and k not in sent]
+            if diff:
+                meta["sent_changed"] = diff
+            if gone:
+                meta["sent_dropped"] = gone
+    except Exception:  # noqa: BLE001
+        pass
+    return meta
+
 class LLMClient:
     def __init__(self, upstream_url: str, tor_proxy: Optional[str] = None, worker_nodes: Optional[list] = None, visual_nodes: Optional[list] = None, coding_nodes: Optional[list] = None, image_gen_nodes: Optional[list] = None, critic_nodes: Optional[list] = None, node_api_key: Optional[str] = None):
         self.upstream_url = upstream_url
@@ -4638,7 +4663,7 @@ class LLMClient:
         # Stream-side recording (§4F Phase 2b): checked ONCE per call so the
         # off path costs one import + one getenv. When on, deltas are folded
         # into `_rec_acc` as they pass through and ONE reassembled record is
-        # written on clean completion (never on error/stall paths).
+        # written on clean completion; §4XO: an aborted/stalled stream is recorded too (meta.ended), an HTTP error is not.
         try:
             from .llm_recording import recording_enabled as _rec_enabled
             _rec_on = _rec_enabled()
@@ -4646,6 +4671,8 @@ class LLMClient:
             _rec_on = False
         _rec_acc: Dict[str, Any] = {"content": [], "reasoning": [],
                                     "tool_calls": {}, "finish": None}
+        _rec_meta: Dict[str, Any] = {}
+        _rec_done = _rec_http_error = _rec_clean = False
         # Token accounting is NOT gated on `_rec_on` — recording is an opt-in
         # fixture-mining feature, while usage is needed on every turn. An
         # OpenAI-compatible server only emits the usage block on a stream when
@@ -4732,10 +4759,17 @@ class LLMClient:
                             self._node_slot(node,
                                             wait_timeout=_gate_wait(_untried)))
                     # We use stream() to keep the connection open and read chunks.
+                    _sent_body = (self._for_node(node, payload) if node is not None
+                                  else _mp.shape_main(with_probe_effort(payload)))   # §4QZ: the arm is main only
+                    if _rec_on:
+                        # review r1: per ATTEMPT — a retry's record must not inherit the last attempt's state
+                        _rec_done, _rec_http_error, _rec_clean = False, False, False
+                        _rec_acc = {"content": [], "reasoning": [], "tool_calls": {}, "finish": None}
+                        _rec_meta = _stream_rec_meta(payload, _sent_body, node)
+                        if _usage_req_id:
+                            _rec_meta["request_id_hint"] = _usage_req_id
                     req = client_to_use.build_request(
-                        "POST", "/v1/chat/completions",
-                        json=(self._for_node(node, payload) if node is not None
-                              else _mp.shape_main(with_probe_effort(payload))))   # §4QZ: the arm is main only
+                        "POST", "/v1/chat/completions", json=_sent_body)
                     self._inflight_inc(_base)
                     _stack.callback(self._inflight_dec, _base)
                     _conc_at_send = self._own_inflight(_base)
@@ -4747,6 +4781,7 @@ class LLMClient:
                     try:
                         _sc = getattr(resp, "status_code", None)
                         if isinstance(_sc, int) and _sc >= 400:
+                            _rec_http_error = True    # review r1: nothing generated — not a step to replay
                             # Read the error body NOW (stream still open) so the
                             # HTTPStatusError handler's heuristic has content; httpx
                             # caches it, so the handler's aread() returns it again.
@@ -4891,12 +4926,24 @@ class LLMClient:
                                 else:
                                     yield f"{chunk}\n\n".encode('utf-8')
                         if _rec_on:
+                            _rec_clean = True
                             _rec_resp = self._stream_rec_response(_rec_acc)
                             if _rec_resp is not None:
+                                _rec_done = True
                                 self._maybe_record_call(
                                     payload, _rec_resp,
-                                    kind="chat_completion_stream")
+                                    kind="chat_completion_stream", **_rec_meta)
                     finally:
+                        if _rec_on and not _rec_done and not _rec_http_error:
+                            # §4XO: a stream that did not end cleanly (a loop abort, a cancel, a stall) is often the
+                            # step most worth replaying — and a replay needs only the request. Recorded with what
+                            # arrived and how it ended ("empty" = a clean end with nothing generated); sync and
+                            # never raises. An HTTP error generated nothing and its retry carries the same payload.
+                            _rec_done = True
+                            self._maybe_record_call(
+                                payload, self._stream_rec_response(_rec_acc) or {},
+                                kind="chat_completion_stream", ended=("empty" if _rec_clean else "aborted"),
+                                **_rec_meta)
                         # Before the close: a close that raises must not cost
                         # the count. Sync, and it never raises.
                         if not _usage_seen:

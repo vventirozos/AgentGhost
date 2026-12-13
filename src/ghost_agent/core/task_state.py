@@ -316,6 +316,25 @@ def _check_page_folders(cmd: str, cwd: str = "") -> List[str]:
     return out
 
 
+def _url_names_page(url, page) -> bool:
+    """§4XO review: the load opened THIS page — its URL path is the page's path, or a tail of it (a server rooted
+    in a sub-folder). `_exercised_pages` maps any localhost load to every changed page; a test page's own load
+    is what counts as running it."""
+    from urllib.parse import unquote, urlparse
+    try:
+        path = unquote(urlparse(str(url or "")).path)
+    except ValueError:
+        return False
+    if path.endswith("/"):
+        path += "index.html"                  # review 3: a folder URL serves its index.html
+    p = "/" + str(page or "").lstrip("/")
+    # review 4: a tail shorter than the page's path that is a bare index.html names no folder — the site root is
+    # not tests/index.html (a uniquely named page, /check_terrain.html, may be served from its own folder)
+    tail_ok = path.endswith(p) or (p.endswith(path) and (path == p or path.count("/") >= 2
+                                                          or not path.endswith("/index.html")))
+    return bool(path) and tail_ok          # (either suffix test already means the same file name)
+
+
 def untested_pages(tools_run) -> List[str]:
     """§4OJ: .html pages this request wrote with a script and never EXERCISED
     after their last change — no successful browser click/fill/evaluate on
@@ -345,9 +364,12 @@ def untested_pages(tools_run) -> List[str]:
             head = body.lstrip()[:200]
             ok = "STATUS: OK" in head or "STATUS: PARTIAL" in head
             uses = op == "click" or any(str(x.get("action") or "").lower() in _EXERCISE_ACTIONS for x in acts)
-            if ok and uses:
+            if ok:
                 for p in _exercised_pages(url, changed):
-                    tested[p] = i
+                    # §4XO-4: a TEST page (tests/check_terrain.html) runs its assertions as it loads — loading it
+                    # is the test (live 22:46, its 15/15 navigate was called "load only, not exercised")
+                    if uses or (is_test_path(p) and _url_names_page(url, p)):
+                        tested[p] = i
             continue
         if n in ("execute", "checklist"):
             # §4UU: the web-app template's own click test — `cd app && python3 tests/check_page.py` exit 0,
@@ -585,12 +607,15 @@ def recall_state_of_work(scratchpad, session_id: Any) -> str:
         v = scratchpad.get(_sow_key(sid))
     except Exception:  # noqa: BLE001
         return ""
-    if not isinstance(v, dict):
-        return ""
     try:
-        if time.time() - float(v.get("at") or 0) > STATE_OF_WORK_TTL_S:
-            return ""
+        stale = not isinstance(v, dict) or time.time() - float(v.get("at") or 0) > STATE_OF_WORK_TTL_S
     except (TypeError, ValueError):
+        stale = True
+    if stale:
+        # §4XO run 7 r1: never shown ⇒ never cleared, and each `get` renewed the scratchpad's own TTL — an
+        # expired note lived on (hidden) in one of the slots for as long as the session was used
+        if v is not None:
+            clear_state_of_work(scratchpad, sid)
         return ""
     return str(v.get("text") or "")
 

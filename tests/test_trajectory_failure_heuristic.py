@@ -221,6 +221,17 @@ def test_interact_goto_still_counts_within_call_thrash():
     assert "#start-btn" in v.reason
 
 
+def test_4xo_reading_a_clicked_element_is_not_clicking_it_again():
+    """§4XO probe 89: 3 clicks on a counter + a read of it, in one call, booked a verified page FAILED."""
+    steps = ([{"action": "click", "selector": "#countBtn"}] * 3
+             + [{"action": "extract_text", "selector": "#countBtn"}, {"action": "wait_for_selector", "selector": "#countBtn"}])
+    t = _traj(tool_calls=[ToolCall(name="browser", arguments={"operation": "interact", "actions": steps}, result="ok")])
+    assert classify_chat_outcome(t).promoted is False
+    t = _traj(tool_calls=[ToolCall(name="browser", arguments={"operation": "interact", "actions": steps + [
+        {"action": "click", "selector": "#countBtn"}]}, result="ok")])
+    assert classify_chat_outcome(t).promoted          # the 4th CLICK is still the stuck shape
+
+
 def test_failed_interact_goto_does_not_reset_window():
     """An interact whose result is an error is not progress, goto
     sub-action or not — repeats across such calls still promote."""

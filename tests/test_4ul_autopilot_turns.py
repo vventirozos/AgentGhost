@@ -527,3 +527,25 @@ async def test_the_request_end_flushes_deferred_sweeps(monkeypatch):
     await agent.handle_chat({"messages": [{"role": "user", "content": "hi"}]}, FakeBgTasks(),
                             request_id="req-4ul-sweep")
     assert "req-4ul-sweep" in flushed
+
+
+async def test_4xo_a_running_task_turn_is_listed_while_it_runs(turns_on, monkeypatch, store):
+    """§4XO r9: `RUNNING_TASK_TURNS` holds the turn's request id while it runs and drops it after, even on a crash;
+    an unclosed turn hands back its whole reply (r6: up to UNCLOSED_HANDBACK_CHARS, not 200 or 300)."""
+    pid, tid = _project(store)
+    during = []
+    long_reply = "I found the cause: " + "x " * 400 + "and the job will settle it."
+
+    def script(agent, kw):
+        during.append(set(PT.RUNNING_TASK_TURNS) & {kw["request_id"]})
+        return long_reply
+    _fake_turn(monkeypatch, script, [])
+    res = await _advance(_ctx(store), pid, owner=True)
+    assert during and during[0] and not PT.RUNNING_TASK_TURNS
+    assert "and the job will settle it." in res.summary
+
+    def boom(agent, kw):
+        raise RuntimeError("x")
+    _fake_turn(monkeypatch, boom, [])
+    await _advance(_ctx(store), pid, owner=True)
+    assert not PT.RUNNING_TASK_TURNS

@@ -122,7 +122,7 @@ RUN_REASON_CLASS: Dict[str, str] = {
     "run_bad_request": "refused", "run_name_required": "refused", "run_no_owner": "refused",
     "run_app_via_keep": "refused", "run_app_staged": "refused", "run_alias_refused": "refused",
     "labs_unconfigured": "refused", "run_shell_blocked": "refused", "run_released_blocked": "refused",
-    "run_youtube_blocked": "refused", "run_daemon_blocked": "refused", "run_agent_port": "refused",
+    "run_youtube_blocked": "refused", "run_daemon_blocked": "refused", "run_supervisor_files_blocked": "refused", "run_agent_port": "refused",
     "run_stopped_by_user": "refused", "run_replaced": "refused", "run_name_taken": "refused",
     "run_being_moved": "refused",
     "run_not_restartable": "refused", "run_all_unsupported": "refused",
@@ -1607,6 +1607,10 @@ def _shell_guard_refusal(context, owner: str, command: str) -> Optional[ToolOutc
                                workdir=f"/workspace/projects/{proj}" if proj else "")
     if rb:
         return _out(f"RUN ERROR: {str(rb)}", OutcomeStatus.REJECTED, changed=False, code="run_released_blocked")
+    from .execute import _supervisor_files_block
+    sb = _supervisor_files_block(command, workdir=f"/workspace/projects/{proj}" if proj else "")   # §4XO run 7 r1
+    if sb:
+        return _out(f"RUN ERROR: {sb}", OutcomeStatus.REJECTED, changed=False, code="run_supervisor_files_blocked")
     for blk, code in ((_youtube_download_block, "run_youtube_blocked"), (_daemonized_server_block, "run_daemon_blocked")):
         m = blk(command)
         if m:
@@ -1657,8 +1661,9 @@ async def _start_ws_job(context, reg, owner, origin, name, command) -> ToolOutco
     pretty_log("Run Start", f"{name} job workspace {entry['id']} [{rid}] by {origin} {owner}",
                icon=Icons.JOB_PROMOTE)
     return _out(f"[run {name} started — job in the workspace, {entry['id']}, {rid}]\n"
-                f"Still running: this is not a result. `run collect name={name}` reads it when it ends "
-                f"(killed after {int(entry.get('deadline_at', 0) - entry.get('promoted_at', 0)) // 60} min).",
+                f"Still running: this is not a result. `run collect name={name}` reads it once it has ended — "
+                f"collect does not wait for it (`run status` shows whether it still runs); it is killed after "
+                f"{int(entry.get('deadline_at', 0) - entry.get('promoted_at', 0)) // 60} min.",
                 OutcomeStatus.OK, changed=True)
 
 
@@ -1776,7 +1781,8 @@ async def _start_lab(context, reg, owner, origin, name, command, lab_id, member,
     if lifetime != "server":
         return _out(f"[run {name} started — {lifetime} on {place}{other}, {job_id}, {rid}]\n"
                     f"Still running: this is not a result. Killed after {LAB_JOB_TTL_S // 60} min. `run collect "
-                    f"name={name}` reads it when it ends.", OutcomeStatus.OK, changed=True)
+                    f"name={name}` reads it once it has ended — collect does not wait for it.",
+                    OutcomeStatus.OK, changed=True)
     from .labs import _when
     life = ("It has no time limit of its own: it runs until `run stop name=" + name + "` or until its lab goes"
             + (f" (the lab is removed when unused — now due {_when(det['expires_at'])}; any lab call or `lab extend` "
@@ -2264,7 +2270,8 @@ async def _collect(context, reg, row, origin) -> ToolOutcome:
             return _kept_job_refusal(row)
     if state in ("running", "unknown"):
         return _out(f"[run {row['name']} — {state}{(': ' + note) if note else ''}] no result yet; collect it "
-                    "when it has ended.", OutcomeStatus.UNRESOLVED, changed=False, code="run_still_running")
+                    "when it has ended (collect does not wait — `run status` shows when it has).",
+                    OutcomeStatus.UNRESOLVED, changed=False, code="run_still_running")
     code = detail.get("exit_code")
     cut_note = ""
     if row["backend"] == "jobs":
@@ -2417,11 +2424,12 @@ async def _url(context, row, origin) -> ToolOutcome:
             reach = await asyncio.to_thread(_reach, svc, {"port": row["port"]}) if svc is not None else ""
         if reach == "host":
             # §4XD minor: the address the START gave (published to the host), not "not published"
-            from ..sandbox.services import REMOTE_SERVE_SCRIPT
+            from ..sandbox.services import REMOTE_SERVE_SCRIPT, STATIC_PUBLISH_ROUTE
             return _out(f"{row['name']}: http://127.0.0.1:{row['port']}/ — inside the workspace (the browser tool "
                         f"reaches it) and on the host at the same address (published). From another device on the "
-                        f"tailnet: run `{REMOTE_SERVE_SCRIPT} {row['port']}` ON THE HOST.", OutcomeStatus.OK,
-                        changed=False)
+                        f"tailnet: the owner runs `{REMOTE_SERVE_SCRIPT} {row['port']}` ON THE HOST (not in the "
+                        f"sandbox). " + STATIC_PUBLISH_ROUTE,
+                        OutcomeStatus.OK, changed=False)
         return _out(f"{row['name']}: http://127.0.0.1:{row['port']}/ inside the workspace (the browser tool "
                     "reaches it; it is not published to the host or the tailnet).", OutcomeStatus.OK, changed=False)
     # §4UD F5: a lab port its template publishes HAS a tailnet URL (the lab's own detail lists it) — this said
@@ -3883,12 +3891,32 @@ def project_running_summary(context, project_id: str) -> list:
         # that ANOTHER start holds under its key (another token) — a same-key service started outside `run`, or after
         # the row ended, stays visible under SERVICES. A local registry read, no exec; unread → as before.
         _tokens: Dict[str, str] = {}
+        _svc = None
         try:
             _svc, _ = _supervisors(context)
             if _svc is not None:
                 _tokens = {str(e.get("key")): str(e.get("token") or "") for e in _svc.list_entries()}
         except Exception:  # noqa: BLE001
             _tokens = {}
+
+        _netns: list = []                     # review r1: the network-mode read (a docker reload) once a turn
+
+        def _sandbox_only(r) -> bool:
+            """§4XO run 4 + 5: a workspace server on a port the sandbox does not publish — the owner's browser cannot
+            open it (the `run start` result says so, but the report turn many turns later saw only "port 8600" and
+            offered it "to take for a spin"). The published set is a cached read; the network mode (host mode
+            publishes everything) is read at most ONCE per summary, and only for a port outside that set."""
+            try:
+                if _svc is None or r.get("place") != "workspace" or r.get("lifetime") != "server" or not r.get("port"):
+                    return False
+                from ..sandbox.services import is_published_port
+                if is_published_port(int(r["port"]), published_ports=_svc._published_ports()):
+                    return False
+                if not _netns:
+                    _netns.append(bool(_svc._binds_host_netns()))
+                return not _netns[0]
+            except Exception:  # noqa: BLE001 — unknown, never a false mark
+                return False
 
         def _covers(r) -> str:
             k = str(r["backend_ref"] or "") if r["backend"] == "services" else ""
@@ -3900,7 +3928,7 @@ def project_running_summary(context, project_id: str) -> list:
         for r in sorted(_rows, key=lambda x: float(x.get("started_at") or 0), reverse=True)[:12]:
             out.append({"kind": "run", "name": r["name"], "lifetime": r["lifetime"], "place": r["place"],
                         "state": r["state"], "at": r.get("last_probe_at"), "port": r.get("port"),
-                        "service_key": _covers(r),
+                        "service_key": _covers(r), "sandbox_only": _sandbox_only(r),
                         # §4UD F10: a lab run weeks past its 45 minutes read "running" here until someone ran
                         # `run status` — the record's own limit marks it, with no host call
                         "note": _PAST_LIMIT_NOTE if _past_limit(r, _now) else ""})
@@ -3909,7 +3937,7 @@ def project_running_summary(context, project_id: str) -> list:
         for r in (_recent_ended_servers(reg, owner, _now) if reg is not None else [])[:8]:
             out.append({"kind": "run", "name": r["name"], "lifetime": r["lifetime"], "place": r["place"],
                         "state": f"ENDED {r['state']}", "at": None, "port": r.get("port"),
-                        "service_key": _covers(r),
+                        "service_key": _covers(r), "sandbox_only": _sandbox_only(r),
                         "note": ((r["state_note"] + "; ") if r["state_note"] else "")
                         + f"ended {_when_s(r.get('ended_at'), _now)} — NOT running; "
                         + _restart_hint(context, r, r["name"])})

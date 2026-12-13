@@ -243,3 +243,85 @@ async def test_verify_ui_exposed_in_registry():
     fn = vision_defs[0]["function"]
     assert "verify_ui" in fn["parameters"]["properties"]["action"]["enum"]
     assert "verify_ui" in fn["parameters"]["properties"]["prompt"]["description"]
+
+
+async def test_verify_ui_counts_a_rendering_defect_as_a_problem(tmp_path):
+    """§4XO run 2 (assembly task): the look saw "some triangles appear mis-oriented/stretched (rendering artifacts)"
+    and still answered shows_problem false — "false only when the content asked about is visibly present"."""
+    (tmp_path / "img.png").write_bytes(PNG_BYTES)
+    llm = _llm()
+    await tool_vision_analysis(action="verify_ui", target="img.png", llm_client=llm, sandbox_dir=tmp_path,
+                               prompt="Is a 3D voxel landscape visible?")
+    text = " ".join(llm.chat_completion.await_args[0][0]["messages"][1]["content"][0]["text"].split())
+    assert "ALSO true when what was asked about is there but drawn wrong" in text
+    assert "torn, stretched or missing triangles / faces" in text and "name the defect in `evidence`" in text
+    # run 4: "blocks over blue gaps" (sky through missing top faces) was described and still answered false
+    assert "holes where the sky or background shows THROUGH a surface that should be solid" in text
+    assert "False only when the content asked about is visibly present and drawn cleanly." in text
+
+
+async def test_verify_ui_without_a_verdict_is_no_answer(tmp_path):
+    """§4XO run 4 (trees task): the node answered with its reasoning ("Thinking Process: …", 4,000+ chars) and no
+    JSON verdict; shipped as OK, the model read "cut off midway but confirmed" into it."""
+    (tmp_path / "img.png").write_bytes(PNG_BYTES)
+    musing = ("Thinking Process:\nThe user wants to know whether this shows a tree {maybe}. Looking at (410, 300) "
+              "there is a brown trunk… the terrain looks like a floating island")
+    out = await tool_vision_analysis(action="verify_ui", target="img.png", llm_client=_llm(musing),
+                                     sandbox_dir=tmp_path, prompt="Is there a tree?")
+    assert out.is_failure and out.reason_code == "vision_no_verdict"
+    assert "You have NOT got an answer" in str(out) and "Retry the same call once" in str(out)
+    # a verdict after some prose is still a verdict
+    ok = await tool_vision_analysis(action="verify_ui", target="img.png", sandbox_dir=tmp_path,
+                                    llm_client=_llm("Sure. " + _VERDICT), prompt="Is there a tree?")
+    assert not ok.is_failure and '"answer": "NO"' in str(ok)
+
+
+async def test_verify_ui_that_saw_a_problem_says_data_tests_do_not_clear_it(tmp_path):
+    """§4XO run 4 (player task): vision said "garbled: large flat faces float over an empty blue void"; the model
+    thought "the tests read the actual data, so the code is correct" and closed the task on a broken render."""
+    (tmp_path / "img.png").write_bytes(PNG_BYTES)
+    bad = ('{"answer": "YES", "confidence": 0.8, "evidence": "geometry is garbled: faces float over a blue void", '
+           '"details": "", "shows_problem": true}')
+    out = await tool_vision_analysis(action="verify_ui", target="img.png", llm_client=_llm(bad),
+                                     sandbox_dir=tmp_path, prompt="Is the terrain drawn?")
+    assert not out.is_failure and "this check SAW A PROBLEM" in str(out)
+    assert "Tests that read data or a clean page load do not clear it" in str(out)
+    good = bad.replace('"shows_problem": true', '"shows_problem": false')
+    ok = await tool_vision_analysis(action="verify_ui", target="img.png", llm_client=_llm(good),
+                                    sandbox_dir=tmp_path, prompt="Is the terrain drawn?")
+    assert "SAW A PROBLEM" not in str(ok)
+    # the screen-contradiction reader still parses the verdict under the note
+    from ghost_agent.core.code_claims import last_screen_problem
+    assert last_screen_problem([{"name": "vision_analysis", "content": str(out),
+                                 "args": {"target": "img.png"}}])["evidence"].startswith("geometry is garbled")
+
+
+def test_find_verdict_reads_past_braces_in_prose():
+    """§4XO run 4 review: rfind("}") hid a verdict followed by prose with a brace; a reasoning `{maybe}` before
+    it hid it from code_claims' own parser — one shared reader now."""
+    from ghost_agent.tools.vision import find_verdict, _shows_problem, _has_verdict
+    from ghost_agent.core.code_claims import last_screen_problem
+    v = '{"answer": "NO", "evidence": "holes in the ground", "shows_problem": true}'
+    for text in (v + "\nNote: the set {a,b} is fine.", "Thinking: the scene {maybe}…\n" + v,
+                 '{"answer": "YES", "shows_problem": false}\nWait, corrected:\n' + v):
+        assert _has_verdict(text) and _shows_problem(text), text
+        assert last_screen_problem([{"name": "vision_analysis", "content": "UI VERIFICATION RESULT:\n" + text,
+                                     "args": {"target": "s.png"}}])["evidence"] == "holes in the ground", text
+    assert _shows_problem('{"answer": "NO", "shows_problem": "true"}')
+    assert not _has_verdict("Thinking Process: is there a {tree}? maybe")
+
+
+async def test_verify_ui_reasoning_to_the_cap_is_not_retried(tmp_path):
+    """§4XO run 4 review: no verdict + finish_reason=length → the thinking-cap rule (do NOT retry)."""
+    (tmp_path / "img.png").write_bytes(PNG_BYTES)
+    llm = _llm("Thinking Process: the user wants to know whether the trunk")
+    _orig = llm.chat_completion
+
+    async def capped(*a, **k):
+        r = await _orig(*a, **k)
+        r["choices"][0]["finish_reason"] = "length"
+        return r
+    llm.chat_completion = capped
+    out = await tool_vision_analysis(action="verify_ui", target="img.png", llm_client=llm, sandbox_dir=tmp_path,
+                                     prompt="Is there a tree?")
+    assert out.is_failure and out.reason_code == "vision_thinking_cap" and "Do NOT retry" in str(out)

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Iterable, List, Optional
 
 from .activity import WorkspaceActivity
-from .schema import WorkspaceEvent, derive_event_project_id
+from .schema import _PROJECTS_PATH_RE, WorkspaceEvent, derive_event_project_id
 from .state import WorkspaceStateThread
 
 logger = logging.getLogger("GhostWorkspace")
@@ -160,6 +160,27 @@ class WorkspaceNarrative:
         except Exception:  # noqa: BLE001 — only costs one extra regeneration
             pass
 
+    def _scope_path(self):
+        return self.path.with_name(self.path.name + ".projects")
+
+    def scope(self) -> Optional[List[str]]:
+        """§4XO: the project ids of the events the narrative was written from ("" = no project); None when it was
+        written before this was recorded. A narrative with no project path in its text described a DELETED
+        project's checks and background job to a new project's first turn ("this seems contradictory")."""
+        try:
+            import json as _json
+            got = _json.loads(self._scope_path().read_text(encoding="utf-8"))
+            return [str(x) for x in got] if isinstance(got, list) else None
+        except Exception:  # noqa: BLE001 — unknown scope
+            return None
+
+    def _remember_scope(self, projects: List[str]) -> None:
+        try:
+            import json as _json
+            self._scope_path().write_text(_json.dumps(sorted(set(projects))), encoding="utf-8")
+        except Exception:  # noqa: BLE001 — unknown scope: a project turn drops the narrative
+            pass
+
     def latest(self) -> str:
         if not self.path.exists():
             return ""
@@ -200,6 +221,10 @@ class WorkspaceNarrative:
         )
         if not template:
             return ""
+        # review: the events the text summarises (the template's last 8), not all it was given
+        _scope = [derive_event_project_id(ev) for ev in events[-8:]] + [
+            (m.group(1).lower() if m else "")
+            for m in (_PROJECTS_PATH_RE.search(str(ch.get("path", ""))) for ch in changes)]
 
         # Idempotency guard: the template is a deterministic render of
         # ALL inputs (tracked files, events, changes), so an unchanged
@@ -213,7 +238,8 @@ class WorkspaceNarrative:
             return ""
 
         if self.critique_fn is None:
-            self._persist(template)
+            if self._persist(template):
+                self._remember_scope(_scope)
             self._remember_input_key(input_key)
             return template
 
@@ -244,6 +270,8 @@ class WorkspaceNarrative:
         # (the unchanged-input guard keeps serving the stale file). And only
         # when the MODEL wrote it (§4LI review): the key now survives restarts,
         # so a boot-time timeout froze the raw template until the inputs moved.
-        if self._persist(text) and _llm_wrote:
-            self._remember_input_key(input_key)
+        if self._persist(text):
+            self._remember_scope(_scope)
+            if _llm_wrote:
+                self._remember_input_key(input_key)
         return text

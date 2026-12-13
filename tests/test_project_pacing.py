@@ -314,3 +314,22 @@ def test_incident_wording_is_a_plan_only_example(store):
     b = build_project_briefing(store, pid)
     assert "'add the implementation tasks'" in b
     assert b.index("'add the implementation tasks'") < b.index("'implement…'")
+
+
+@pytest.mark.asyncio
+async def test_4xo_create_keeps_no_extracted_copy_of_a_rule_the_model_passed(context):
+    """§4XO (both voxel creates): the extracted "never floating or overlapping each other" was stored beside the
+    model's whole rule that contains it, and replayed into every task turn. Deliverables guessed under
+    projects/<name>/ are stored relative to the project folder."""
+    store = context.project_store
+    context.last_user_content = ("Create a new project: a voxel game.\nTrees scattered on grass; never floating or "
+                                 "overlapping each other.\nNever ship a minified bundle.")
+    out = json.loads(await tool_manage_projects(
+        context, action="create", title="Voxel", goal="a voxel game",
+        constraints=["Trees scattered on grass with minimum spacing, never floating or overlapping each other"],
+        subtasks=[{"description": "UI", "kind": "build", "deliverable": "projects/voxel-game/js/ui.js"}]))
+    pid = out["created"]
+    rules = (store.get_project(pid).get("metadata") or {}).get("constraints") or []
+    assert not any(r.strip().lower().startswith("never floating") for r in rules), rules
+    assert any("minified" in r for r in rules), rules                     # a new rule is still captured
+    assert store.list_tasks(pid)[0]["description"].endswith("→ js/ui.js")

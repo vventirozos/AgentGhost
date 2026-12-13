@@ -35,7 +35,8 @@ async def test_missing_lab_id_names_the_project_s_live_lab_and_every_deploy_prob
     s = str(out)
     assert out.status is OutcomeStatus.REJECTED and fake.calls == []
     assert f"this project is live on {LAB}" in s
-    assert "deploy needs params.folder" in s and '(the project\'s own folder is ".")' in s
+    # §4XO (step 3): inside a project a missing params.folder is the project's own folder — not a problem
+    assert "deploy needs params.folder" not in s
     assert "params.files is not a deploy option" in s and "whole folder" in s
 
 
@@ -56,10 +57,28 @@ async def test_missing_lab_id_on_other_actions_adds_no_deploy_text(ctx, fake, sc
 
 
 async def test_deploy_without_folder_says_both_problems_at_once(ctx, fake, scope):
+    """Outside a project: no folder to default to — both problems at once."""
     scope(ctx)
+    ctx.current_project_id = None
     s = str(await _lab(ctx, action="deploy", lab_id=LAB, params={"files": ["a.js"]}))
     assert "deploy needs params.folder" in s and "params.files is not a deploy option" in s
     assert fake.calls == []
+
+
+async def test_a_projects_deploy_without_folder_ships_the_project_folder(ctx, fake, scope):
+    """§4XO (step 3, voxel deploy): `deploy` with only lab_id was refused with "the project's own folder is '.'";
+    and `subdir: "."` was refused as a hidden folder — both mean the project's whole folder."""
+    scope(ctx)
+    d = ctx.sandbox_dir / "projects" / PID
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "index.html").write_text("<h1>hi</h1>")
+    fake.on("POST", f"/v1/labs/{LAB}/deploy", (200, {"lab_id": LAB, "app": _app(), "probe": {"ok": True}}))
+    out = await _lab(ctx, action="deploy", lab_id=LAB)
+    assert out.status is OutcomeStatus.OK, str(out)
+    out = await _lab(ctx, action="deploy", lab_id=LAB, params={"folder": f"/workspace/projects/{PID}", "subdir": "."})
+    assert out.status is OutcomeStatus.OK, str(out)
+    bad = await _lab(ctx, action="deploy", lab_id=LAB, params={"folder": ".", "subdir": ".git"})
+    assert "subdir must be a folder inside" in str(bad)
 
 
 async def test_deploy_with_folder_and_a_file_list_ships_the_folder_and_says_so(ctx, fake, scope):
@@ -191,3 +210,204 @@ async def test_the_path_hint_guesses_only_plain_paths_and_drops_the_subdir(ctx, 
     for odd in ("~/x", "../x", "C:\\app\\x", "."):
         s = await put(odd)
         assert "serves from /app on `web`." in s and ", so" not in s, odd
+
+
+# ── §4XO (req e0d3c676): a deploy whose health check passed on a page that is not the one shipped ──────────
+
+def _site(ctx):
+    d = ctx.sandbox_dir / "projects" / PID / "site"
+    d.mkdir(parents=True)
+    (d / "index.html").write_text("<!DOCTYPE html><html><head><title>MC</title></head><body></body></html>")
+    return f"/workspace/projects/{PID}/site"
+
+
+async def test_a_static_site_serving_another_page_fails_the_deploy(ctx, fake, scope):
+    scope(ctx)
+    folder = _site(ctx)
+    fake.on("POST", f"/v1/labs/{LAB}/deploy", (200, {"lab_id": LAB, "app": _app(), "probe": {"ok": True}}))
+    fake.on("POST", f"/v1/labs/{LAB}/http", (200, {"status": 200, "body_head": "<h1>static site: deploy a folder</h1>"}))
+    fake.on("GET", f"/v1/labs/{LAB}", (200, {"lab_id": LAB, "template": "static-site", "app": _app()}))
+    out = await _lab(ctx, action="deploy", lab_id=LAB, params={"folder": folder})
+    assert out.status is OutcomeStatus.FAILED and "LAB ERROR (serves_other)" in str(out), str(out)
+    assert "static site: deploy a folder" in str(out) and "`lab destroy lab_id=" in str(out)
+    assert "params.app {\"name\": \"shop\"} only" in str(out)
+
+
+async def test_another_apps_own_page_is_not_judged(ctx, fake, scope):
+    """r7 m6: an app may render or build its own page at / — only a static site is compared."""
+    scope(ctx)
+    folder = _site(ctx)
+    fake.on("POST", f"/v1/labs/{LAB}/deploy", (200, {"lab_id": LAB, "app": _app(), "probe": {"ok": True}}))
+    fake.on("POST", f"/v1/labs/{LAB}/http", (200, {"status": 200, "body_head": "<div id=root>rendered</div>"}))
+    fake.on("GET", f"/v1/labs/{LAB}", (200, {"lab_id": LAB, "template": "python-app", "app": _app()}))
+    out = await _lab(ctx, action="deploy", lab_id=LAB, params={"folder": folder})
+    assert out.status is OutcomeStatus.OK and "serves_other" not in str(out), str(out)
+    assert not [c for c in fake.calls if c.path.endswith("/http")]
+
+
+async def test_the_page_shipped_is_a_plain_ok(ctx, fake, scope):
+    scope(ctx)
+    folder = _site(ctx)
+    fake.on("POST", f"/v1/labs/{LAB}/deploy", (200, {"lab_id": LAB, "app": _app(), "probe": {"ok": True}}))
+    fake.on("POST", f"/v1/labs/{LAB}/http",
+            (200, {"status": 200, "body_head": "<!DOCTYPE html>\n<html><head><title>MC</title></head>"}))
+    fake.on("GET", f"/v1/labs/{LAB}", (200, {"lab_id": LAB, "template": "static-site", "app": _app()}))
+    out = await _lab(ctx, action="deploy", lab_id=LAB, params={"folder": folder})
+    assert out.status is OutcomeStatus.OK and "serves_other" not in str(out), str(out)
+    assert [c for c in fake.calls if c.path.endswith("/http")]                       # it was compared
+
+
+_TPL_CMD = "trap 'nginx -s quit; exit 0' TERM; pgrep -x nginx >/dev/null || nginx; while sleep 5; do pgrep -x nginx >/dev/null || nginx; done"
+
+
+def _static_det(app):
+    return {"lab_id": LAB, "owner": f"project:{PID}", "template": "static-site", "lifetime": "kept", "app": app,
+            "origin": "owner", "state": "ready"}
+
+
+async def test_a_name_only_keep_of_a_static_site_kept_with_its_own_server_says_replace_it(ctx, fake, scope):
+    """§4XO lab_d0ff41eb: kept with `python3 -m http.server` in /srv/site. The host refuses moving a workdir onto
+    /app (it always exists), so the keep names the replacement — and sends nothing."""
+    scope(ctx)
+    bad = _app(name="minecraft-clone", member="site", cmd="python3 -m http.server 8080 --bind 0.0.0.0",
+               workdir="/srv/site", health={"http": "/index.html"})
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(bad)))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "minecraft-clone"}})
+    s = str(out)
+    assert out.status is OutcomeStatus.FAILED and not [c for c in fake.calls if c.method == "PUT"]
+    assert "goes to /srv/site, which nothing serves" in s and "cannot take nginx's port 8080" in s
+    assert f"`lab destroy lab_id={LAB}`" in s and "params.app {\"name\": \"minecraft-clone\"} only" in s
+
+
+async def test_a_sound_static_site_with_its_own_health_is_not_broken(ctx, fake, scope):
+    """r7 m4: a correctly kept static site with a custom health path is not reset or restarted."""
+    scope(ctx)
+    good = _app(name="mc", member="site", cmd=_TPL_CMD, workdir="/app", health={"http": "/index.html"})
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(good)))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc"}})
+    assert "already KEPT with this config" in str(out)
+
+
+async def test_a_failed_static_deploy_is_not_noted_live(ctx, fake, scope, monkeypatch):
+    """r7 m5: the push is noted only after the served-page check."""
+    scope(ctx)
+    noted = []
+
+    async def note(*a, **k):
+        noted.append(a)
+    monkeypatch.setattr(L, "_note_project_push", note)
+    folder = _site(ctx)
+    fake.on("POST", f"/v1/labs/{LAB}/deploy", (200, {"lab_id": LAB, "app": _app(), "probe": {"ok": True}}))
+    fake.on("POST", f"/v1/labs/{LAB}/http", (200, {"status": 200, "body_head": "<h1>static site: deploy a folder</h1>"}))
+    fake.on("GET", f"/v1/labs/{LAB}", (200, {"lab_id": LAB, "template": "static-site", "app": _app()}))
+    out = await _lab(ctx, action="deploy", lab_id=LAB, params={"folder": folder})
+    assert out.status is OutcomeStatus.FAILED and noted == []
+    fake.on("POST", f"/v1/labs/{LAB}/http", (200, {"status": 200, "body_head": "<!DOCTYPE html><html><head><title>MC"}))
+    out = await _lab(ctx, action="deploy", lab_id=LAB, params={"folder": folder})
+    assert out.status is OutcomeStatus.OK and len(noted) == 1
+
+
+async def test_a_name_only_keep_of_a_sound_static_site_changes_nothing(ctx, fake, scope):
+    scope(ctx)
+    good = _app(name="mc", member="site", cmd=_TPL_CMD, workdir="/app", health={"http": "/"})
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(good)))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc"}})
+    assert "already KEPT with this config" in str(out) and not [c for c in fake.calls if c.method == "PUT"]
+
+
+async def test_a_repeated_keep_with_its_own_server_is_refused(ctx, fake, scope):
+    scope(ctx)
+    good = _app(name="mc", member="site", cmd=_TPL_CMD, workdir="/app", health={"http": "/"})
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(good)))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc", "workdir": "/srv/site"}})
+    assert "a static-site lab serves itself" in str(out) and not [c for c in fake.calls if c.method == "PUT"]
+
+
+async def test_r8_a_static_site_with_only_a_wrong_cmd_is_repaired_in_place(ctx, fake, scope):
+    scope(ctx)
+    bad = _app(name="mc", member="site", cmd="python3 -m http.server 8080", workdir="/app", health={"http": "/"})
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(bad)))
+    fake.on("GET", "/v1/templates", (200, {"templates": [{"name": "static-site", "app": {
+        "member": "site", "port": 8080, "cmd": _TPL_CMD, "health": {"http": "/"}}}]}))
+    fake.on("PUT", f"/v1/labs/{LAB}/app/config", (200, {"app": _app(name="mc"), "probe": {"ok": True},
+                                                       "changed": ["cmd"]}))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc"}})
+    put = [c for c in fake.calls if c.method == "PUT"]
+    assert len(put) == 1 and put[0].json == {"cmd": _TPL_CMD}, str(out)
+
+
+async def test_r8_any_keep_on_a_lab_kept_in_another_folder_says_replace(ctx, fake, scope):
+    scope(ctx)
+    bad = _app(name="mc", member="site", cmd="python3 -m http.server 8080", workdir="/srv/site")
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(bad)))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc", "subdir": "dist"}})
+    s = str(out)
+    assert out.status is OutcomeStatus.FAILED and not [c for c in fake.calls if c.method == "PUT"]
+    assert s.index("`lab create template=static-site`") < s.index(f"`lab destroy lab_id={LAB}`")
+    assert "drops its /data" in s and "the owner's word" not in s
+
+
+async def test_r9_the_in_place_fix_puts_port_and_health_back(ctx, fake, scope):
+    scope(ctx)
+    bad = _app(name="mc", member="site", cmd="python3 -m http.server 8000", workdir="/app", port=8000,
+               health={"http": "/health"})
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(bad)))
+    fake.on("GET", "/v1/templates", (200, {"templates": [{"name": "static-site", "app": {
+        "member": "site", "port": 8080, "cmd": _TPL_CMD, "health": {"http": "/"}}}]}))
+    fake.on("PUT", f"/v1/labs/{LAB}/app/config", (200, {"app": _app(name="mc"), "probe": {"ok": True}}))
+    await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc"}})
+    put = [c for c in fake.calls if c.method == "PUT"]
+    assert put and put[0].json == {"cmd": _TPL_CMD, "port": 8080, "health": {"http": "/"}}
+
+
+async def test_r9_no_template_list_is_try_again_not_replace(ctx, fake, scope):
+    scope(ctx)
+    bad = _app(name="mc", member="site", cmd="python3 -m http.server 8080", workdir="/app")
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(bad)))
+    fake.on("GET", "/v1/templates", L.LabsNoAnswer("timeout"))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc"}})
+    assert out.status is OutcomeStatus.UNRESOLVED and "lab destroy" not in str(out)
+    assert not [c for c in fake.calls if c.method == "PUT"]
+
+
+async def test_r9_a_deploy_on_a_cmd_only_lab_says_keep_again(ctx, fake, scope):
+    scope(ctx)
+    folder = _site(ctx)
+    bad = _app(name="mc", member="site", cmd="python3 -m http.server 8080", workdir="/app")
+    fake.on("POST", f"/v1/labs/{LAB}/deploy", (200, {"lab_id": LAB, "app": _app(member="site"), "probe": {"ok": True}}))
+    fake.on("POST", f"/v1/labs/{LAB}/http", (200, {"status": 200, "body_head": "<h1>static site: deploy a folder</h1>"}))
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(bad)))
+    out = await _lab(ctx, action="deploy", lab_id=LAB, params={"folder": folder})
+    s = str(out)
+    assert out.status is OutcomeStatus.FAILED and "Keep it again with params.app" in s and "lab destroy" not in s
+
+
+async def test_r10_no_usable_template_is_replace_not_try_again(ctx, fake, scope):
+    scope(ctx)
+    bad = _app(name="mc", member="site", cmd="python3 -m http.server 8080", workdir="/app")
+    fake.on("GET", f"/v1/labs/{LAB}", (200, _static_det(bad)))
+    fake.on("GET", "/v1/templates", (200, {"templates": [{"name": "web", "app": {}}]}))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc"}})
+    assert out.status is OutcomeStatus.FAILED and "lab destroy" in str(out)
+    fake.on("GET", "/v1/templates", (500, {"error": "x"}))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "mc"}})
+    assert out.status is OutcomeStatus.UNRESOLVED and "lab destroy" not in str(out)
+
+
+async def test_battery_k1_a_first_keep_with_its_own_server_is_refused(ctx, fake, scope):
+    scope(ctx)
+    det = {"lab_id": LAB, "owner": f"project:{PID}", "template": "static-site", "lifetime": "disposable",
+           "origin": "owner", "state": "ready"}
+    fake.on("GET", f"/v1/labs/{LAB}", (200, det))
+    out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {
+        "name": "mc", "member": "site", "port": 8080, "cmd": "python3 -m http.server 8080", "workdir": "/srv/site"}})
+    assert "a static-site lab serves itself" in str(out)
+    assert not [c for c in fake.calls if c.method in ("POST", "PUT")]
+
+
+def test_battery_k12_k15_broken_reads_only_static_sites_and_the_port():
+    assert L._static_site_broken("python-app", {"workdir": "/srv", "cmd": "python3 app.py"}) == ""
+    assert "its port is 8000" in L._static_site_broken("static-site", {"workdir": "/app", "cmd": _TPL_CMD,
+                                                                       "member": "site", "port": 8000})
+    assert L._static_site_broken("static-site", {"workdir": "/app", "cmd": _TPL_CMD, "member": "site",
+                                                 "port": 8080}) == ""

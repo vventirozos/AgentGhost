@@ -18,6 +18,38 @@ from .file_system import _get_safe_path, _download_redirect_target, _MAX_DOWNLOA
 # verifier's own no-think visual call on the same node answered in 3.4 s.
 # A caption is prose about pixels; it does not need a reasoning prelude
 # either. GHOST_VISUAL_NO_THINK=0 restores thinking for every path.
+def find_verdict(text: str):
+    """§4XO run 4: the LAST JSON object in a verify_ui answer that carries a verdict key ("answer" or
+    "shows_problem"), or None. Each `{` is decoded on its own (raw_decode), so prose before or after it — a
+    `{maybe}` in the reasoning, a `{a,b}` after the verdict — does not hide it. Shared with
+    `core.code_claims._vision_verdict`."""
+    import json as _json
+    t = str(text or "")
+    dec, found, i = _json.JSONDecoder(), None, t.find("{")
+    while i >= 0:
+        try:
+            v, end = dec.raw_decode(t, i)
+        except ValueError:
+            i = t.find("{", i + 1)
+            continue
+        if isinstance(v, dict) and ("answer" in v or "shows_problem" in v):
+            found = v
+        i = t.find("{", max(end, i + 1))
+    return found
+
+
+def _shows_problem(text: str) -> bool:
+    """§4XO run 4: the verify_ui verdict says `shows_problem: true` (or "true")."""
+    v = find_verdict(text)
+    sp = v.get("shows_problem") if v else None
+    return sp is True or (isinstance(sp, str) and sp.strip().lower() == "true")
+
+
+def _has_verdict(text: str) -> bool:
+    """§4XO run 4: does a verify_ui answer carry its JSON verdict?"""
+    return find_verdict(text) is not None
+
+
 _VISION_NO_THINK = os.getenv("GHOST_VISUAL_NO_THINK", "1").strip().lower() not in ("0", "false", "no")
 
 from ..utils.helpers import env_positive
@@ -565,6 +597,10 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 '  "confidence": 0.0-1.0,\n'
                 '  "evidence": "one sentence describing exactly what you see that supports the answer",\n'
                 '  "details": "positions/coordinates/colors/text relevant to the question, if applicable",\n'
+                # §4XO run 2 (assembly task): the look saw "some triangles appear mis-oriented/stretched (rendering
+                # artifacts)" in `details` and still said false ("false only when the content is present") — the
+                # model trusted the verdict and shipped run 1's torn terrain again; run 4: "blocks over blue gaps" (sky
+                # through missing top faces) was described and still false — see-through surfaces are named
                 # §4VK: a verdict the reply can be checked against, whatever way the question was put —
                 # 16faf8b4 replied "the engine UI renders" after this check had seen a solid black window
                 '  "shows_problem": true | false\n'
@@ -573,7 +609,11 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 "unexpected error or crash, a blank / black / empty area where that content should be, a "
                 "loading screen or spinner still showing, or the thing asked about not there at all (no "
                 "window, a different page). An error, empty or loading screen that IS what the question asks "
-                "to see is not a problem. False only when the content asked about is visibly present.\n"
+                "to see is not a problem. It is ALSO true when what was asked about is there but drawn wrong: "
+                "torn, stretched or missing triangles / faces, holes where the sky or background shows THROUGH a "
+                "surface that should be solid (ground, walls), garbled geometry, flicker bands or other "
+                "rendering defects — name the defect in `evidence`. False only when the content asked about is "
+                "visibly present and drawn cleanly.\n"
                 "If the image cannot answer the question (blank frame, loading "
                 "screen, a start MENU instead of the running app), answer "
                 "UNCERTAIN and say why in `evidence` — do NOT guess."
@@ -660,6 +700,29 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
         # re-reads a description of an error as this call failing.
         from .outcome import ToolOutcome
         if action == "verify_ui":
+            if not _has_verdict(analysis) and _hit_token_cap(resp_data):
+                # review: reasoning to the cap reproduces on a retry — the thinking-cap rule, not "retry once"
+                return ToolOutcome.failed(
+                    "Vision API Error: the vision model spent its whole token budget reasoning and returned NO "
+                    "verdict (finish_reason=length). Do NOT retry this call — the same call gives the same result. "
+                    "You have NOT got an answer: say the picture could not be checked.",
+                    world_changed=False, reason_code="vision_thinking_cap")
+            if not _has_verdict(analysis):
+                # §4XO run 4 (trees task): the node answered with 4,000+ chars of its own reasoning ("Thinking
+                # Process: …") and no JSON verdict; shipped as OK, the model read "cut off midway but confirmed"
+                pretty_log("Vision Error", f"verify_ui answered without a verdict for {str(target)[:60]}",
+                           level="WARNING", icon=Icons.WARN)
+                return ToolOutcome.failed(
+                    "Vision API Error: verify_ui got NO verdict — the vision model answered with its reasoning "
+                    "instead of the JSON answer. You have NOT got an answer to the question: do not read one into "
+                    "it. Retry the same call once; if it fails again, say the picture could "
+                    "not be checked.", world_changed=False, reason_code="vision_no_verdict")
+            if _shows_problem(analysis):
+                # §4XO run 4 (player task): vision said "garbled: large flat faces float over an empty blue void";
+                # the model thought "the tests read the actual data, so the code is correct" and closed the task
+                page_note += ("\nNOTE: this check SAW A PROBLEM. Tests that read data or a clean page load do not "
+                              "clear it — they passed on broken renders before. Fix it and look again, or report it "
+                              "as not working.")
             return ToolOutcome.ok("UI VERIFICATION RESULT (judged from pixels only):\n" + analysis + page_note,
                                   world_changed=False)
         # Moment-of-use steer (same pattern as browser's PRE_INTERACTION /

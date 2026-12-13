@@ -4895,7 +4895,10 @@ SCRATCH_BACKGROUND_NS = "bg"
 
 
 def _scratch_reserved(key) -> bool:
-    return str(key or "").startswith(_SCRATCH_RESERVED_PREFIXES)
+    # §4XO run 7 r1: every key the listing hides as internal is the system's too (one list, no drift): a `clear`
+    # wiped every session's `_state_of_work:` note and said "Cleared 3" when `list` showed one
+    from ..memory.scratchpad import is_internal_key
+    return str(key or "").startswith(_SCRATCH_RESERVED_PREFIXES) or is_internal_key(key)
 
 
 #: the label on a scratchpad note written after reading outside content (§4MB)

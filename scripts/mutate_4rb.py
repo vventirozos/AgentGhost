@@ -1,6 +1,9 @@
 """§4RB battery — a reasoning effort the operator picks per request in the web UI (2026-10-24).
 Reuses the §4QA harness.   python3 scripts/mutate_4rb.py [all|check|rerun R1 R2 …]
 """
+import sys as _sys
+if __name__ == "__main__":
+    _sys.exit("RETIRED (§4XO, 2026-12-12): the automatic xhigh escalation this battery mutates was removed.")
 import importlib.util
 import os
 

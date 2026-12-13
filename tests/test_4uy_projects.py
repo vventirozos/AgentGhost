@@ -1516,3 +1516,13 @@ def test_exec_in_inline_content_keeps_its_opened_path(tmp_path):
     assert PT.run_touches_project("execute", {"content": "with open('app.py') as f:\n    exec(f.read())"}, "",
                                   root)
     assert not PT.run_touches_project("execute", {"content": "print(open('app.py').read())"}, "", root)
+
+
+def test_4xo_the_briefing_says_a_dispatch_line_was_for_the_creating_turn(store):
+    """§4XO probe 5E: the briefing listed "Do NOT do the task yourself in this turn" as MUST HOLD in the task turn."""
+    from ghost_agent.core.prompts import build_project_briefing
+    pid = store.create_project("Probe", kind="CODING", goal="g",
+                               metadata={"constraints": ["Do NOT do the task yourself in this turn"]})
+    b = build_project_briefing(store, pid)
+    assert "Do NOT do the task yourself in this turn" in b
+    assert "was for the turn that created the project" in b

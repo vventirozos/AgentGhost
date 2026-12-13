@@ -61941,3 +61941,408 @@ Operator asked for a rethink of warmth's rule (held since §4XN-b) and chose a P
   well-formed hand-planted scale is believed; first command after a lost scale costs ~3 s at 530 records; warmth's old
   standing code is still in `character.py` (reached only with `LEVEL = ()`) — cleanup owed. Directness still never
   moves on the owner's days.
+
+### §4XO — 3D-voxel autoadvance (owner req 18, a942f841 → 180171c5) — fixes, x-high escalation removed — 2026-12-12
+
+Operator: "mark all agent flaws / gaps / bugs" over 22:34–23:49, then "fix all of them, usual protocol", "remove the
+automatic escalation to x-high, i'm not sure it helps", and "fully re-read the agents logs, including its thinking".
+- **F1 module pages over the project's server:** `_execute_web_artifact` probes a `<script type=module>` / importmap
+  page through a running service that covers its folder (`_MODULE_PAGE_RE`, served branch `_fetchy or _modular`);
+  over file:// every module page "threw on load" (origin null) while mc-server ran on :8100 — 5 repair rounds.
+  A loopback 404 of an own .js/.mjs/.cjs is a failed load (`_LOCAL_LOAD_FAIL_RE`; runner keeps the whole URL).
+- **F2 script writes:** the probe always runs; when the page traced from the batch reaches none of the written scripts,
+  ONE advisory line names them (`_unrun_scripts_note`) — no skip, no gate (r3 showed every static trace misses
+  loaders: import maps, scripts added from code, workers).
+- **F3 claim ledger:** `_credit_served_scripts` follows `<script src>`, inline-module imports and relative
+  import/export-from chains (depth 5, line-start, bounded runs) through `_code_only` (strings kept, comments and
+  template bodies blanked) and HTML-comment stripping. Limit: a regex literal holding a lone quote can hide a
+  following block comment.
+- **F4 test pages:** a loaded self-running test page counts as exercised (`task_state._url_names_page`).
+- **F5** verifier skip line names "a project task's turn — its DONE gate checks the work instead" on ptask/leaf.
+- **F6** `progress.mask_figures` keeps names (3D, 1080p, 2FA, 60fps, 16GB, 3rd…) on an allow-list; figures stay masked.
+- **F7** §4GH nav steer: a navigate whose preview held the WHOLE text gets "use what it showed / interact+sleep", not
+  "extract_text". Symbols op without name points to `outline`.
+- **x-high escalation REMOVED** (operator): `_effort_escalate/_effort_note_due/_effort_reset`, `effort.stuck_reason`,
+  `escalation_*`; nothing raises the effort on its own; the profile's `XHIGH_SENTENCE` stays for a chosen X-high.
+- **Log re-read (thinking):** browser description says a `run` server is reachable at localhost:<port> (the model
+  re-asked 6–7× per task) and that a fresh extract_text reloads a self-running page; raw Playwright uses
+  `os.environ.get('TOR_PROXY', 'socks5://127.0.0.1:9050')` (unset outside stateful cells → KeyError, 4 runs); a
+  promoted job in a task turn is told no wake comes back into the task (it ended req 79 mid-debug 14 s before its job
+  finished; the wake was deferred); unclosed-task hand-back 1200 chars (was 200, cut at "— yet"); unbacked-claim repair
+  wording fits module code; execute `filename='-'` + content tip.
+- **By design / not changed:** curl of localhost marked outside content (§4UY r4); Chromium launch-race retries.
+- **Owed to the operator (F3-cache):** a ptask turn re-read 45 s of head after the task-head save — task-head save vs
+  `--ctx-checkpoints`. Feature owed: a module edit re-checks index.html only, not the test pages that import it.
+- **Round 2 (req 18's last segment + the owner's "deploy it", e0d3c676):**
+  - the trailing-promise alert after a promoted job said "nothing runs afterwards" against the banner's "you will be
+    woken" → `_promise_alert_text` (check / collect / say still running);
+  - a task turn's job is never woken (`main._started_by_task_turn`): job-5072f5bb woke at 23:49 after the owner's run
+    had finished its task, as a context-less turn, with the owner's message queued behind it (cancelled by hand);
+  - the landed-job line reads the exit like collect (`_job_exit_reading`; "done (exit 0)" vs collect exit=1);
+  - unclosed hand-back built from the whole reply (`head` itself was cut at 300 — reviewer r6 MAJOR);
+  - execute description: "do not poll … its result is delivered" now excepts a project task's turn (r6 MAJOR);
+  - DEPLOY: the model kept a static-site lab with `python3 -m http.server 8080` in `/srv/site`; nginx (8080, /app)
+    kept serving the image placeholder and every probe passed — the owner got a URL serving
+    "static site: deploy a folder". Keep now refuses own cmd/workdir/port/member on static-site
+    (`_static_site_override`); a name-only keep repairs a lab kept that way (`_static_site_defaults`); deploy GETs / and
+    compares it with the shipped index.html (`_deploy_serves_other`: FAILED on static-site, WARNING elsewhere).
+  - "Why not deployed automatically": nothing deploys on its own by design (a kept lab is production; living projects
+    close only on the owner's word). At "where do I reach this?" the model pointed at 127.0.0.1:8100 and a host script
+    (`serve-remote.sh`) instead of naming the lab deploy it could run itself.
+- **Review rounds (fresh readers who did not write the code):** r1–r5 on F1–F7 (design change r3: the static
+  "no page loads it" trace → an advisory line; r4–r5 tokenizer, HTML comments, bounded import regex). r6 on the log
+  re-read fixes: 2 MAJOR (hand-back clipped at 300 by `head`; execute description promised delivery to task turns).
+  r7: 3 MAJOR (in-place static repair impossible — host refuses moving a workdir onto /app; alert false in task turns;
+  task job stranded) → replace route, task variant, owner record. r8: 2 MAJOR (record booked while the turn could still
+  collect; a "no result yet" collect closed the job). r9: 3 MAJOR (idle autopilot holds no foreground request →
+  `project_turns.RUNNING_TASK_TURNS`; a live-log peek closed the job; deploy advice ignored the in-place fix). r10: no
+  MAJOR (minors fixed: `run_unreachable` read nothing, case-free actions, None vs {} for the template list).
+- **Battery `scripts/mutate_4xo.py`:** 113 mutants on coverage-selected tests in tree copies. Full run: 105 killed,
+  6 survivors, all closed by pins (G7 mixed-case URL through the real steer, M4 landed line moved into
+  `_landed_job_line`, K1/K12/K15 through the lab tool); C10 equivalent (a later write replaces the record), R9 clause
+  removed as redundant. Known-bad control killed; the full-union no-op control timed out (1,751 tests) — the same
+  union ran green as the coverage baseline.
+- **Suite (once):** 45,050 passed, 1 failed — the pin-quality ratchet (12 + 4 new source-text pins); all converted to
+  behavioural pins (driven runner console hook, symbols call, run url answer) or removed with the code they guarded;
+  log-title table regenerated (the battery's no-op control had caught it). Lint gate OK.
+- **Deploy:** pid 44252 (2026-12-13 01:3x). **Live lab:** owner request 3f0dc007 repaired the Minecraft lab through the new
+  path — keep with its own server refused, deploy check caught `/srv/site`, replace route followed (lab_fd505448 kept
+  as minecraft-clone, same URL :20001); curl: index.html, js/main.js, js/terrain.js, css 200.
+- **Functional probes round 1 (D1, AB, 98, 28, 41, probe web):** fixed (a) the start report's remote hint named only the
+  host script → model handed a placeholder address; `STATIC_PUBLISH_ROUTE` shared with `run url`, scoped to project +
+  owner turn, folder = the one holding index.html; (b) `cd <folder> && http.server` was flagged as the sandbox root —
+  now resolved (r11 reviewer: `cd ..`/`$PWD`/second cd/php -t still warn). By design, not changed: a silent command is
+  not promoted at 90 s (no progress); a probe's job is never woken.
+- **Functional probes round 2 (operator asked "have you done functional tests on your changes?" — the honest answer
+  was: lab path, escalation, hint and landed line live; the task-job path and module-page path only unit-tested):**
+  - 8E (project + "run the task"): the outer turn did the work itself — not a task turn. 4F → ptask 5E (autoadvance):
+    the task-turn job path WORKS live (thinking: "this is a project's task turn, so I should collect it myself";
+    collected; no wake). Found: (a) the creating message's dispatch line ("Do NOT do the task yourself in this turn —
+    run it with autoadvance") is stored as a project constraint and replayed as "EXPLICIT USER CONSTRAINTS (CURRENT
+    REQUEST)" → the task turn called autoadvance; now framed as the project's rules, a dispatch line being for the
+    creating turn (header, post-write steer, briefing, verifier note). (b) "reads it when it ends (killed after 45 min)"
+    read as "collect blocks" → "collect does not wait"; (c) the jobs tool told a task turn "finish your turn and report
+    the result when it lands" → task variant.
+  - 89 (ES-module page): page checked live over the model's server and clicked; found (d) the end-of-turn check used
+    /probe_mod/index.html on a `--directory probe_mod` server → `file_server_root`; (e) the turn was booked FAILED by
+    "selector used 4×" over 3 clicks + a read in ONE call → read steps don't count (the webOS 4-click pin kept; a
+    first attempt that counted each selector once per clean call broke that pin and was reverted).
+  - Review r12 (fresh): no MAJOR; fixed briefing/verifier caveat, the live-log pointer lost by `A if c else B + C`,
+    another program's `-d` read as the server root (segment-scoped now). Battery T1–T9.
+- **Rule extractor (Minecraft spec test, 12-13):** the operator's hard-wrapped spec stored 6 half-sentences as owner
+  rules ("never floating or", "JS as ES modules under js/ (e.g", "FPS/position readout)") — replayed MUST HOLD into
+  every task turn and checked at close. `utils/constraints`: hard wraps joined (`_join_wraps`: line ≥40 chars not
+  ending a sentence/heading, next line lower case or "(", and NOT a line with its own rule word — owners write one
+  rule per line), e.g./i.e./vs./cf./approx. (and etc. before lower case) are not sentence ends, tech acronyms (FPS, ES,
+  CDN, WASD, …) are not emphasis, an over-long clause yields one word-aligned window per rule word
+  (`_rule_windows`), NFC first. Reviews r13 (2 MAJOR: 160-char cut lost the "never"; indented lines joined every other
+  line) and r14 (1 MAJOR: one-rule-per-line merged and the window kept only the first) fixed; mutants X1–X9 killed.
+  The spec now yields exactly: "one mesh per chunk … (never one mesh per block)", "never floating or overlapping each
+  other", "Don't get to coding straightaway …" (the last is still a stored rule — see open item). Deployed pid 70805.
+- **Open:** a process line phrased as a negation ("Don't get to coding straightaway …") is stored as a project rule
+  and replayed into every task turn; the task-turn caveat names only autoadvance/autopilot/"not in this turn". Watch
+  the next task run's thinking for it.
+- **Stepwise live test, step 2 findings (12-13, voxel project c4b68c713332) — NOT YET DEPLOYED (step 2 running):**
+  (a) the workspace narrative carried a DELETED project's check runs + job-19488645 into the new project's go-ahead
+  turn ("this seems contradictory") — narrative now records the project ids of the events it summarises
+  (`narrative.txt.projects`); a project turn shows it only with ≥1 event of that project and none of another
+  (known limit: a deleted project's project-less runs beside one event of the new project; the "Recent things"
+  agnostic-events block also still leaks within 6 h). (b) task 1's passing `tests/check_page.py skeleton` did not
+  clear index.html/main.js booked FAILED by the file:// page check → forced repair round: `code_evidence` reads
+  the goto of a script the command ran BY NAME when its text (comments/docstrings blanked) has ONE target (known
+  limit: a single goto in a branch that did not run). (c) the file:// module refusal headline says "did not run
+  from disk … untested, not broken" (file:// wording only, never a cut block). (d) task-turn briefing after a
+  close: "report and stop; the run or the owner starts the next task" (was the owner rule → 260 tokens of
+  doubt). Review r1 3 MAJOR → fixed; r2 minors/nits → fixed or listed as limits. Mutants Y1–Y14 killed.
+  Step 2 result: all 10 tasks DONE (08:19–09:07); task 9 booked "failed": after closing ui the NEXT TASK pointer
+  read as "now this turn's task" → 6 refused closes of 530a2769 → breaker. More fixes: (e) the scope refusal says
+  "this turn's task [id] is already CLOSED — report and stop" when it is; (f) a whole-file read seeds the claim
+  ledger's script text (check_page.py read+edited, never written); (g) `node --experimental-loader/--import/-r X`
+  runs X and its `new URL('./y', import.meta.url)`; a node script runs its relative imports; (h) never-run scratch
+  files are dropped whenever project files were written. Replays: task 1 and task 4 now ([], [], []). Mutants
+  Y15–Y23 killed; related tests 12,111 passed; docs code_claims/file_system/projects_tool/autonomous_activity.
+  Owner reply misstated culling ("removes 56,494 of 1,733,280" — those were KEPT). Deployed after step 2.
+- **Step 3 (deploy, req 64a504f8, 09:38–09:39):** live and clean — lab_942f554c static-site kept as minecraft-3d,
+  :20001 serves every file with the right types; a headless load of the live URL has window.game, no errors, no
+  failed requests (4 swiftshader perf warnings only). The owner's "lots of errors" = 3 refused lab calls, each from
+  the tool's own wording: keep with cmd/port on a static-site (description listed {name, member, port, cmd…});
+  deploy subdir "." refused as hidden; deploy without folder refused although "the project's own folder is '.'".
+  Fixed: description "static-site: {name} only" + "params.folder, default the project's" (length cap 2169 kept);
+  subdir "."/"./" = whole folder; a project's deploy defaults folder to ".". Tests 2610 lab passed, Y24–Y26 killed.
+  Open (not fixed): episode titles "<stale topic> — <request>" ("delete task — deploy it", "reach — deploy it").
+- **Episode titles (12-13):** a short request's episode topic came from the previous owner message even when that
+  was itself a short command an hour back ("delete task 11" → "delete task — deploy it"; "reach — deploy it" the
+  night before). Now: the active project's title FIRST; a prior message under 20 chars is never a topic. The two
+  stored rows (#710, #712) re-topicked in episodic_memory.db (backup in the session scratchpad); the boot
+  reconcile reaps the stale twin and re-ingests. Y27–Y28 killed.
+- **Progress-line ids (12-13, req 227a80fe):** prefixed ids (lab_942f554c, job-…, bk_…) were masked as figures ("lab_#f#c"); now kept (all-digit tails only for the agent's own id prefixes). Deployed pid 72078.
+- **Repeat run, step 1 (req 72a11e3a, project ef3817998d45):** the plan stopped correctly (10 tasks, no publish task;
+  the thinking recalled the deleted task 11). Two defects: (a) every deliverable read "projects/voxel-game/…" — a
+  folder guessed before the project existed; the DONE gate strips only a 12-hex id, so it would look for a literal
+  subfolder → `with_deliverable` strips any `projects/<name>/` prefix (schema hint did not fit the 7000-char
+  definition cap); (b) extracted rule fragments stored beside the model's whole rules ("never floating or
+  overlapping each other") → `_rule_already_kept`: an extracted clause whose every word is in ONE kept rule is not
+  stored. Y29–Y31 killed; 4912 project tests passed.
+- **Repeat run, step 1 again (req 64c5bfb4, project bd7cb72d8b0f):** deliverables now `js/…` (fix holds); the model
+  passed no rules, so the 3 stored were extractor clauses, 2 without a subject ("never floating or overlapping each
+  other"). `_clauses` now prefixes a lower-case clause from a bullet (or its indented continuation) under a short
+  heading line with "<heading>: " — the spec gives "Trees: never floating or overlapping each other", "Blocks: the
+  selected block on the targeted face (never inside the player)". Y32/Y34/Y35 killed, Y33 equivalent (a non-list
+  line always resets the heading); 708 extractor tests passed. Project bd7cb72d8b0f keeps its old rules (created before).
+- **Repeat run, create #3 (req b8be3b8f, project 0e6faf900b24):** headings work, but the model REWORDED the rules
+  ("Trees never floating and never overlapping each other.") so the extracted copies were stored again (5 rules, 2
+  duplicates). `_rule_already_kept` compares meaning words (filler dropped, plural folded): a clause of ≤3 words needs
+  all, a longer one may miss one word in five. No depends_on was passed — harmless (plan order runs them in turn);
+  the reply's "3 and 8 independent" is wrong but inert. Y30/Y31/Y36–Y38 killed.
+- **Repeat run, step 2 (req d5e1ad51, 10:15–11:00):** 9/9 DONE, each on its first close; no unbacked-claim repair
+  rounds, no NEXT-TASK refusals, no loop breaker (all three fixed defects of the first run held). Found: every task turn
+  listed 9 "OWNER'S RULES" — 6 were pieces of the agent's OWN task prompt ("Nobody is present: do not ask questions",
+  "close it: manage_projects …"), extracted at request start → `request_rules(context, text)`: a task turn (ptask/leaf)
+  extracts nothing; its rules are the stored ones. test_participant_constraint_steer pin moved to stored rules.
+  Owner-turn slip (not fixed, model): ran `check_page.py http://localhost:8100` (URL as the suite name → the script
+  fell through to noise only, 4 PASS lines; the thinking called it "odd") and reported "just ran it … all suites
+  pass" — true of task 9's `all` run 2 min earlier, not of this run.
+- **Repeat run, step 3 (req f265e975, deploy, 35 s):** create → deploy (LAB ERROR not_kept, recovered in 3 s) → keep →
+  deploy → http 200. 1 refused call vs 3 in the first run (the folder fix held: deploy took the project folder). The
+  create result now says "Next … `lab keep` … then `lab deploy`" for a disposable lab (keep already said "Next: `lab
+  deploy`"). Live load (headless Chromium, tailnet URL): window.game complete, 68 scene children, trees present, no
+  console errors; every file 200 with its MIME type. 2180 lab tests passed.
+- **Wrong-suite claim (operator asked to fix):** `tools/run_args.py` → an advisory `[RUN NOTE]` on an execute result
+  when `python <script>.py <arg>` gives a script that compares its `sys.argv[1]` with ≥3 plain words an argument that
+  is none of them (nor the argv line's default) — "this run took the script's fallback … run it again with the right
+  name before saying what passed". Fixes it at the moment of confusion (the thinking said "odd") rather than policing
+  reply wording. Review r1 (3 MAJOR false notes): redirections (`2>&1`, `> log`) and variables read as the argument;
+  path/URL scripts with 2 compared literals; fixed (+ exact case unless the script folds, later unfollowable `cd`
+  keeps notes). Reads through `read_in_sandbox`. Y39–Y52 killed except Y46 (equivalent: the pinned read refuses
+  outside paths too). Docs: reference/coding/execute.html#4xo-suite.
+- Deployed pid 5196 (full suite: 1 timing flake test_4sa_head_review_fixes passes alone ×3; log-title table regenerated).
+- **Final run, step 2 (req c02a70d1, 12:05–12:51, project 5300af2210be):** 10/10 DONE; task turns carried exactly 3
+  rules (fix holds); the closing reply ran `check_page.py all` and said so truthfully. Found: (a) task 2 false repair
+  round — `node --input-type=module -e "<multi-line import from './js/noise.js'>"` passed and the ledger said noise.js
+  never ran: `_INLINE_CODE_OPEN_RE` took only short options before `-e` (the multi-line body was split per line), and
+  inline JS relative imports were never credited → long options + `--eval`, `_follow_rel_imports` shared with the
+  script branch (Y53/Y54/Y56 killed; a dynamic-import regex was redundant — removed); (b) the page-check LOG said
+  "throws on load" for a from-disk module refusal (the model's note was right) → logged as "did not run from disk".
+  Not fixed (model slip): task 7 spent 40 turns on its own Python test file (JS `//` comments outside the Python
+  strings); the budget handback to the owner turn finished it correctly.
+- **Final run, thinking audit (operator: always read the thinking for confusing wording):** (c) after task 7's turn
+  ended unclosed, the batch result fell to the generic "Report … then wait for their next direction" + "do NOT read
+  the built files back" while the owner had said "proceed with all tasks"; the thinking quoted it and overrode it
+  (correctly). `_advance_batch_instruction` now has a `task_unclosed` branch: if the user asked for the whole project,
+  finish THAT task (its own files, by line range), close it, call autoadvance again; otherwise report and wait. Y57
+  killed. (d) unexplained: task 6 at turn 8 thought "the user has sent 16 consecutive identical messages … continue
+  the project task" with 1 user message in the record and no compaction; its recalled facts were partly wrong
+  (player.js "edited 5 times" — once). No prompt recording (GHOST_LLM_RECORD off) — cannot attribute; watched in the
+  repeat. Minor, self-resolved: owner turn mixed execute's background-job wording with autoadvance; scaffold task
+  reasoned through the Playwright SOCKS/host-resolver instructions correctly.
+- **Repeat by me (12:56–13:13) — driver lesson + 2 wording fixes.** My first create went to /api/chat with no
+  session_id → no project focus, no rules replayed; cancelled. The operator uses the CLI (`interface/externals/cli/ghost`,
+  /v1/chat/completions, session_id, X-Request-ID, X-Ghost-Client-Timeout inf): every repeat goes through it now.
+  Thinking audit of the CLI build turn (req b0e07f34): (e) "on a big project prefer autoadvance" — "big" undefined,
+  argued both ways in turn 1 (also in c02a70d1); (f) "hand a long run to … an unattended loop" read as background
+  ("the final message might come in a later turn") → it built all 8 tasks itself. core/prompts.py now: "Three or more
+  asked-for tasks: autoadvance …; one or two: do them yourself" and "the call returns when the run stops, with every
+  task's result, so you report from it in this same turn". Pinned; 3536 prompt/pacing tests pass. Build cancelled
+  (operator) after 4 tasks. (g) Open: delete reply added an invented aside about the owner's pet (tone flourish).
+- **Run 1 (CLI, session 3a7b322b, project 28aa762f6108):** delete + create clean (3 headed rules, 9 tasks). Build turn:
+  the new wording decided at once ("3 or more requested tasks → autoadvance"). Tasks 1 and 2 each got a false
+  "UNVERIFIED → auto-repair" after their check_page.py passed: (h) the from-disk page-check note's ✗ booked index.html
+  + main.js FAILED (page_check.checks_in now gives it no verdict: `_FROM_DISK_MARK`); (i) check_page.py loads the page
+  by `url = f"http://127.0.0.1:{port}/index.html"` + `page.goto(url, …)` — the one-page goto rule read literals only
+  (`_goto_vars`: a name whose every assignment is one URL literal; anything else = an unknown target, so the
+  one-page rule sees two). Replays: task 1 ([], []) after its passing run; task 2 ([], []) with the full script text
+  (the trajectory's 4000-char cut hides the url line). Y58/Y59/Y61/Y62 killed; a lone-unknown guard was equivalent
+  (an unknown name resolves to no file) — removed. 1518 claim/page-check tests pass. The model's reaction both
+  times was right ("the alert is probably referring to the file:// page check"; re-ran, reported).
+- **Run 1 result (14:15):** 9/9 DONE, owner turn ran `check_page.py all` itself before "11/11 PASS" (true);
+  deploy create→keep→deploy with no refused call, lab_bc42212b live. False repairs in tasks 1, 2, 3, 6, 8 — all
+  one cause, all replay clean with fix (h)+(i) (task 3/6/8 with the real script text + GHOST_HOME roots).
+  Deployed pid 60187. NEW finding (j): the live page renders torn triangles — terrain.js pushes 4 vertices per face
+  with no index buffer (three.js draws non-indexed triangles), so every quad is broken. All 11 checks passed: they
+  read data (getBlock, mesh counts), never pixels. No turn looked at the picture: task turns carry no verifier, the
+  VISUAL arm needs a visual word in the ask, and nothing tells the model to screenshot a page that draws, though
+  browser screenshot + vision_analysis exist and the live model has an mmproj.
+- **(j) advisory at task close (operator chose it over a gate / build-end look / nothing):** project_turns
+  `look_note` + `with_look`: a task turn's DONE close whose `closed` list names a task, in a turn that wrote a
+  .html/.js drawing on a canvas (`WebGL2?Renderer`, `getContext('webgl'|'webgl2'|'experimental-webgl'|'2d')`) and
+  ran no successful `vision_analysis`, carries a `look` key in its JSON: serve, `browser` screenshot over http,
+  `vision_analysis`, fix + close again if wrong. Advice only; log title "Look Note". Fresh-eye review r1: 2 MAJOR
+  (my first version appended text AFTER the close JSON → `_manage_projects_closed_a_task` json.loads failed, so the
+  step-2 "you closed this turn's task" line never showed; and `res + note` dropped ToolOutcome status) → inside the
+  JSON via `with_text`, after the watch books the close (a cancel drops advice, never the booking), `closed`
+  list not `'"DONE"' in res`; vision errors ("SYSTEM ERROR", "STATUS: BLOCKED", declared failures) are no look;
+  `_goto_vars` rebinding (augmented, tuple targets anchored to statement start — first try matched the goto's own
+  `url, wait_until=` kwargs —, for/with/lambda/walrus) → unknown. Then MY regression: a parameter rule made the
+  live `run(page, url, …)` helper unknown → `_params_pass_through`: a parameter is fine when every call passes the
+  same name; a default or an uncalled helper is unknown. All 9 run-1 tasks replay ([], []). Tests caught a live
+  crash before deploy: `is_failure` is a property (calling it raised on every vision call in a task turn).
+  Y58–Y76 killed (Y60 equivalent, removed).
+- **Full suite** (835 s): 2 failures, both this round's: the pin-quality ratchet (2 source-text pins of mine →
+  behavioural: `page_check.log_line` drives the log wording, the autoadvance wording is read from a real
+  `build_project_briefing`) and the status-reading rule (`_looked_ok` reads `ToolOutcome.coerce(res).status`). Lint
+  OK. Related suites 2263 pass after.
+- **Run 2 (CLI session, project 72e4bfc90702), staged during the build:** (k) noise task: `execute(filename=
+  "tests_noise_tmp.mjs", content=…)` refused "ONLY for running scripts (.py, .sh, .js)" — .mjs is how Node runs an
+  ES-module script → `_SCRIPT_RUNNERS` (py/js/mjs/cjs/sh) for the gate and the runner, refusal text + prompts.py
+  EXECUTION line list .mjs; (l) the refused call was booked by the claim ledger as WRITTEN + FAILED (never written),
+  so the passing `node tests/test_noise.js` could not clear it → repair round: `_EXEC_REFUSED_RE` — execute's
+  pre-write refusals write no `filename`. Replay ([], []). Y77–Y79 killed; 5341 execute/claims tests pass.
+  The [LOOK] advice worked live (textures task): closed, then rendered the tiles enlarged, screenshot,
+  vision_analysis ("seven distinct textures …"), and the reply said it looked.
+- (m) terrain task (19 min): run 1's defect is BACK (4 corners a face, no `setIndex` → torn triangles), and no
+  [LOOK] fired — `terrain.js` builds the mesh but never makes the renderer, and the trigger matched only
+  `WebGLRenderer` / `getContext`. Trigger widened to `\bBufferGeometry\b` / `setAttribute('position'`; note says
+  "draws on a canvas or builds what is drawn". Y80–Y83 killed. The 12-minute loop in that task was the model's own
+  typo (`z < DEPTH` for `z >= DEPTH`) that it kept reading as what it meant; every tool reported truthfully (the
+  edit rejection said "a later line was misremembered") — no agent wording involved.
+- (n) assembly task: the [LOOK] fired, the model screenshotted, and vision said "washed-out white with scattered
+  dark triangles" — it then found a REAL fog bug (THREE.Fog near/far 0.84/0.96 world units, sky.js). But the task
+  turn's briefing line "You closed this turn's task — report what you did and stop" fought the [LOOK] "fix it and
+  close the task again": the thinking re-argued it at every step ("The state says: report what you did and stop …
+  But the LOOK advice instructed to fix it"). Reworded (prompts.py): "Do not start the next task … Fixing what this
+  task delivered (a check or a look that found it wrong) is still this turn's work; then report what you did."
+  Y84 killed.
+- (o) verify_ui said `shows_problem: false` with "some triangles appear mis-oriented/stretched (rendering
+  artifacts)" in its own details — by its definition ("false only when the content asked about is visibly
+  present"); the model trusted the verdict and shipped the torn terrain. vision.py: also true when "drawn wrong:
+  torn, stretched or missing triangles / faces, garbled geometry, flicker bands …"; false only when present AND
+  drawn cleanly. Y85 killed.
+- (p) deploy (req 0acfca13): create → keep → deploy → `lab http` 200, correct reply; a last `browser` at the
+  tailnet URL was refused (the refusal names `lab http` / `lab screenshot`) and the turn was booked FAILED
+  ("structural failure: browser … refused navigation"). `outcome_heuristics.unreachable_answered` — a call
+  succeeded, the turn ENDED on tailnet refusals, the reply says it can't reach — is no terminal failure
+  (`_terminal_failure`, so the line and the corpus row agree). Whole corpus: lifts exactly this 1 row. Y86–Y90.
+- Run 2 live: HTTP 200, no console errors, fog fixed by the assembly task, terrain + leaves TORN (run 1's
+  defect). Not clean → run 3 after the staged fixes deploy.
+- **Run-2 fix round review** (fresh-eye subagent): MAJOR — verify_ui's new "drawn wrong" verdict made the
+  screen-contradiction footer fire on replies that NAME the defect ("renders, though some triangles look
+  stretched") → `_SCREEN_PROBLEM_RE` knows torn/stretched/garbled/artifact/flicker/though…; MINOR — the streamed
+  "keep it failed" block lacked the unreachable lift → `agent._failed_row_terminal` (one helper, behaviour-tested);
+  execute's other pre-write refusals (syntax, path, forbidden import, self-overwrite, kernel boot, write error) now
+  book no write; the self-overwrite guard knows .mjs/.cjs and ESM `import … from` / `import()`;
+  `InstancedBufferGeometry` + .cjs/.ts/.jsx/.tsx draw files. Y77–Y99 all killed. A real tailnet host had slipped
+  into a test (published tree) → fictional host. Full suite: 45119 passed, lint OK.
+- **Run 3** (CLI session, pid 16407, project 8f23cd4799f6 "Voxelia"): delete + create clean (the new session's
+  lab list was 0 — conversation-scoped — and the model widened it itself). Build: scaffold task got the [LOOK]
+  and looked; (q) noise task: repair round — `tests/check_noise.py` built `ROOT / "js" / "noise.js"`, copied it
+  to a temp .mjs and ran `subprocess.run(["node", "--input-type=module", "-e", worker])`, exit 0, yet js/noise.js
+  stayed never-run (r4 "path built by a join is no credit"). Narrow addition to `_credit_spawned`: a script with a
+  LIVE `(["node", …` process call credits the .js/.mjs/.cjs paths it names as literal parts. r4's tar/deploy lists
+  and text checks stay uncredited (pinned). Replay ([], []). Z1–Z5 killed, 1503 code-claims tests pass.
+- (r) trees task: the same shape through a BROWSER — `tests/check_trees.py` served the project and ran
+  `page.evaluate("… await import('/js/trees.js') …")` via Playwright, exit 0, repair round. `_RUNS_JS_RE` = a live
+  `(["node", …` call OR `sync_playwright(` / `async_playwright(` / `.goto(`; server-rooted `/js/x.js` read from the
+  run folder. Both run-3 tasks replay ([], []). Z1–Z7 killed. (Side note, not this round: `distill/redact.py`'s
+  3-4 hyphen phone form eats vision pixel ranges like `x=620-1000` in the STORED corpus copy only.)
+- Run 3 result: build 9/9 DONE; the [LOOK] fired on scaffold, textures, TERRAIN (the widened trigger) and
+  integration, each looked; terrain correctly triangulated ([0,1,2],[0,2,3]); vision's defect check said clean;
+  the owner turn re-ran `check_page.py all` itself (exit 0); its "localhost:8100 from your machine" claim is TRUE
+  (OrbStack forwards it). Deploy: create → keep → deploy → `lab http` 200, outcome ok, no browser detour. Live:
+  HTTP 200, 0 console errors, terrain/trees intact (side faces dark — the game's low ambient light, not a defect).
+  Not clean only for the 3 false repair rounds (q, r) → staged; run 4 after deploy.
+- **Run-3 fix review** (fresh-eye subagent): MAJOR — resolved against the RUN folder (`cd tests && python3
+  check_page.py` credited nothing; `ROOT / …` / server-rooted paths are root-relative) → SUFFIX credit; MAJOR —
+  no pytest run reached `_credit_spawned` (old gap, r4's pairs too) → the suite branch calls it for each `.py`
+  path (`::test` split). MINOR fixed: imports of a credited module followed; `node --check/--version/--help` and
+  bundlers excluded; bare `.goto(` → `page.goto(` / Playwright / Puppeteer; Python comments name nothing; a
+  `/workspace`/`/sandbox` path resolves as written. Accepted (bounded): a Playwright smoke test listing asset
+  paths credits them. Z1–Z18 killed (Z3/Z6/Z7 re-aimed as Z16–Z18). 1505 code-claims tests pass.
+- Full suite after the run-3 review fixes: 45118 passed, 4 failed — all `test_search_engine_race.py`, error
+  `module 'src' has no attribute 'ghost_agent'` (an import-path clash by xdist worker order; untouched code, 7/7
+  pass alone ×3, the previous suite was green). Lint OK. Deployed for run 4.
+- **Run 4** (CLI, pid 52663, project 767386d5a8d2): delete + create clean. Scaffold task: the [LOOK] said "a `run`
+  service" → `run action=start` without `where` (RUN ERROR, self-corrected next call) → note now says
+  "`run action=start where=workspace`" (staged). The turn was booked FAILED because its last call, a browser
+  interact, used an invented action `wait_for_function` (the tool listed the valid ones) — a model slip honestly
+  booked; the screenshot's RENDER_CHECK said UNIFORM (sky only — right for a scaffold) and the model read it so.
+  Noise task: no repair round (the run-3 node-spawn credit live).
+- (s) run 4 terrain task: indexed geometry (setIndex) but HOLES — sky through a checkerboard of missing top faces
+  (my local screenshot). The task looked on its own; it asked vision "terrain or mostly blank?" and vision said
+  YES, describing "blocks over blue gaps", shows_problem false. Two wordings: the [LOOK] note named "a blank
+  canvas" so the model asked about blankness → note now says "ask whether anything is drawn WRONG (holes where the
+  background shows through a surface, torn or stretched faces), not only whether it is blank"; vision's defect
+  list now names "holes where the sky or background shows THROUGH a surface that should be solid"; the
+  screen-contradiction excuse knows holes/gaps/see-through. Z19–Z22 killed (Z22 re-aimed: the first mutation
+  broke syntax). Run 4 not clean → run 5.
+- (t) run 4 trees task: verify_ui came back as 4,000+ chars of the vision model's REASONING ("Thinking Process:
+  …"), no JSON verdict, shipped OK; the model thought "the vision analysis got cut off midway but confirmed …".
+  The reasoning itself said "the terrain looks like a floating island (sky visible below)" — the holes again.
+  vision.py: a verify_ui answer with no JSON object carrying "answer" (`_has_verdict`) → FAILED
+  `vision_no_verdict` ("You have NOT got an answer … Retry the same call once"). Z23–Z24 killed.
+- (u) run 4 build result: all 10 tasks closed; the built game (my local screenshot) shows sky where the ground
+  should be — see-through terrain. The player task's verify_ui DID say shows_problem true ("garbled: large flat
+  faces float over an empty blue void"); the model thought "the tests read the actual data, so the code is
+  correct" and closed; the §4VK footer fired (turn failed) but stayed in the task turn — the owner's report said
+  "all ten tasks are done". Fix: a verify_ui result with shows_problem true ends with "this check SAW A PROBLEM.
+  Tests that read data or a clean page load do not clear it … Fix it and look again, or report it as not
+  working." (moment of use; still advice — vision stays advisory per §4XE / the fuzzy-judge rule). Z25–Z26
+  killed. Also seen, not fixed: the owner reply offered "the dev server … at port 8123 to poke around" though
+  the run result said NOT reachable from the host (sandbox-only port) — the tool said it plainly.
+- **Run 5** (CLI, pid 68439, project fa958f4e9d8e, 9 tasks): delete + create clean; scaffold (run call right
+  first time, RENDER_CHECK uniform read correctly), noise, textures (looked with verify_ui), terrain + trees
+  (pure-data modules, nothing drawn → no look, correct), player, interaction — all ok. Sky task: the look asked
+  "is anything drawn wrong"; vision said shows_problem (no terrain under the sky); the reply explained it (terrain
+  is wired by the integration task — true) but the §4VK footer still fired on "Verified" (the explanation sat in
+  another sentence) → turn failed. ACCEPTED, not changed: text cannot tell "not built yet" from run 4's "probably
+  adjacent chunks", and loosening the footer reopens run 4's miss (fuzzy-judge rule).
+- Run 5 result: integration look asked about holes/tears, vision said clean; my local screenshot and the LIVE
+  screenshot (https tailnet, HTTP 200, 0 console errors) show solid textured terrain, trees, HUD, hotbar. Deploy
+  turn clean (lab create → keep → deploy → http /, outcome ok). One agent defect, seen in run 4 too: the build
+  report offered "the dev server on port 8600 — take it for a spin" (sandbox-only port). (v) The RUNNING line
+  now marks such a port: "(inside the sandbox only — the owner's browser cannot open it: never offer it as a
+  link; to let the owner open it, `run stop` it and `run start` it on a published port)" — `sandbox_only` on
+  live + ended rows (runs.project_running_summary), same rule as the start warning. Review r1: no MAJOR; MINORs
+  fixed (docker network-mode read once a summary, only for an unpublished port; wording no longer forbids
+  telling the owner how to reach it). Z32–Z36 killed. Run 6 confirms.
+- Run 6 (pid 6734): delete + create clean; the build went INLINE in the owner turn (the model chose autoadvance
+  4× in turn 1's reasoning, made only a ledger call, and turn 2 began "Start task 1 now" — the plan lived in
+  dropped reasoning). Path gap: the [LOOK] note only attaches in task turns. Cancelled at 20:52 (5/9 tasks, a
+  long player-physics debug) on the operator's question, to rerun with recording on.
+- (w) §4XO decision replays — operator: "something we should have regardless". Pins/mutants/review measure a
+  wording's presence, never its steering. LLM recording ON in the launcher (unredacted, 0600/0700, 7 days, 4000 MB
+  cap, checked on a new day and every 500 records); scripts/decision_replay.py re-generates one recorded step
+  N× per arm (swaps in messages + tool schemas), shaped as the agent sends (model_profile.shape_main), gated on
+  the owner before every call AND before the slot restore (+ /slots idle), refuses steps another model served or
+  with elided images, cut generations count neither way, leftover replay-*.bin swept. Review r1: 3 MAJORs (shape,
+  ungated restore, other-model steps) + MINORs fixed; known gaps documented (unclean streams, suppressed and
+  bypassing calls, id-less records, non-streamed pre-defuse payloads). Z37–Z52 killed (ymut now copies scripts/;
+  first Z37–Z43 pass "killed" by an import error — the runner now prints BROKEN for that).
+- (x) Recording analysis (196k ctx, agent restarted by the operator with recording on): every cleanly finished
+  main step of an owner turn recorded 1:1 with the log's "llm request — Turn N"; background worker calls under
+  request id SYSTEM; ~80 KB a step; records hold the full system prompt (24.9k chars), 32 tool schemas, tool
+  results, state updates, sampling params, full reasoning + tool calls. CONFIRMED in data: earlier steps'
+  reasoning is never sent back (reasoning_content absent on every prior assistant message) and every step
+  appends a <system_state_update> USER message — the run-6 "autoadvance" plan could not survive to step 2 (open
+  design question; the harness can now measure it). Gaps closed: an aborted stream is now recorded
+  (meta.ended=aborted — the cancelled build left none); stream records carry served_by, profile and what
+  shaping changed; the script refuses a step recorded under another profile and marks aborted steps. Z53–Z57
+  killed. The earlier full suite was voided by an edit during it (stopped; run once at the end).
+  Review r1 of the stream-recording change: no MAJOR; fixed MINORs — per-attempt reset (an HTTP-error attempt
+  was booked "aborted" and a stale flag hid the next node's attempt), an HTTP error is not a step (nothing
+  generated; the retry carries the same payload), a clean empty stream is "empty" not "aborted", the caller's
+  request id wins over a GC-finalising task's (request_id_hint). Z53–Z61 killed. Operator: no full suite during
+  this live test — related tests only (431 + 410 passed).
+
+### §4XO run 7 (12-13, pid 54679, recording on) — delete + create findings
+- Delete: the model `rm -rf`'d `/workspace/.services` records — the deleted project's, another project's mc-server, a
+  conversation's minecraft-test — to "confirm nothing remains". FIX `_supervisor_files_block` (execute + run): a
+  command naming the folder (abs, or relative at the workspace root) with a write token is refused; the refusal says
+  the records are kept by design. r1: cd/xargs/-exec/cp/perl/rmtree routes, run skipped it, comment stripping.
+- Create: the plan reply got "VISUAL REFUTED: only the webOS desktop" — no screenshot this turn; the picker took the
+  newest image named anywhere in the conversation (an earlier `ls -la`). FIX `_select_visual_evidence(turn_tools=,
+  since=)`: after-image only from this request's tool records AND written since the request started (r1: a same-turn
+  `ls` named old files). ToolOutcome kept whole for `_failed_browser_result`.
+- Build: [LOOK] fired on textures + terrain tasks; the model asked about holes/torn faces (run-4 wording works).
+- Z62–Z70 killed; related tests 1655 passed (no full suite, operator).
+- Recordings (operator asked): run 7 complete — every request's main steps to the final reply, 10 task sub-turns
+  (`sub-ptask-<task>-<n>` ids), 7 vision calls, worker side calls; served_by/profile on post-restart rows.
+  Thinking scan → the SCRAPBOOK carried run 6's session's `_state_of_work` ("previous turn of THIS conversation …
+  these files exist now") into run 7's new session: the delete turn hunted the files (→ the `.services` rm), create
+  and build turns reasoned about "files from the previous turn". FIX: `_state_of_work:` keys are internal
+  (hidden from list_all(hide_internal)); own session still gets them via render_state_of_work. Z71 killed.
+  r1 (no MAJOR): tool clear spared via is_internal_key in _scratch_reserved; expired note deleted on read. Z72/Z73 killed.
+- Deploy step (pid 56584): clean — create → keep → stop dev server → keep → deploy → browser (refused, tailnet) →
+  `lab http` 200; live screenshot correct (terrain, trees, sky, HUD, hotbar). No `_state_of_work` in the prompt.
+  The late verifier booked it REFUTED (empty_evidence: "browser: status: error"): `lab http` 2xx wasn't evidence.
+  FIX `_LAB_HTTP_OK_RE` exemption beside execute exit 0 (refusal-only stays refuted — 4fy pin). Z74/Z75 killed.
+  r1 (no MAJOR): status anchored to the first line's end (']' in path, echoed-status spoof), deploy 'probe OK' counts. Z74–Z78 killed.

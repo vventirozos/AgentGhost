@@ -396,8 +396,7 @@ def test_the_state_is_only_built_as_sections():
 def test_the_reset_runs_at_request_start():
     tree = _agent_tree()
     resets = _calls(tree, "_state_anchor_reset")
-    effort = _calls(tree, "_effort_reset")
-    assert len(resets) == 1 and len(effort) == 1 and abs(resets[0].lineno - effort[0].lineno) == 1
+    assert len(resets) == 1          # (§4XO: the effort reset beside it went with the automatic xhigh)
 
 
 def test_sections_join_to_the_old_text_and_scrub_each_part(tmp_path):

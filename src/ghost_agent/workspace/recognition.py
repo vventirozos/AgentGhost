@@ -49,11 +49,31 @@ def _narrative_is_cross_project(narrative: str, active_project_id: str) -> bool:
     return False
 
 
+def _narrative_scope_fits(scope: Optional[List[str]], active_project_id: str) -> bool:
+    """§4XO: on a project's turn the narrative is shown only when at least one event it was written from belongs
+    to that project and none to another (prefix-tolerant ids, as above; a project-less event is agnostic — known
+    limit: a deleted project's project-less runs beside one event of the new project still show). An unknown scope (written before it was recorded) is not shown there —
+    its text alone could not tell a deleted project's checks from this one's (live: a new project's first turn read
+    another project's check runs and background job as its own past)."""
+    if not active_project_id:
+        return True
+    if not scope:
+        return False
+    active = active_project_id.strip().lower()
+    # review: most events carry no project id (a task turn's own commands among them) — "" is agnostic; the
+    # narrative needs one event of THIS project and none of another (a deleted project's project-less run
+    # history alone is still not shown)
+    mine = [p for p in scope if p and (p.startswith(active) or active.startswith(p))]
+    other = [p for p in scope if p and not (p.startswith(active) or active.startswith(p))]
+    return bool(mine) and not other
+
+
 def build_workspace_prefix(
     *,
     activity: Optional[WorkspaceActivity],
     state: Optional[WorkspaceStateThread],
     narrative: Optional[str] = None,
+    narrative_scope: Optional[List[str]] = None,
     recent_events_n: int = 5,
     file_changes: Optional[list] = None,
     file_warnings: Optional[list] = None,
@@ -81,6 +101,7 @@ def build_workspace_prefix(
     if (
         narrative and narrative.strip()
         and not _narrative_is_cross_project(narrative, active_project_id or "")
+        and _narrative_scope_fits(narrative_scope, active_project_id or "")
     ):
         parts.append("My running summary of the workspace:")
         parts.append(narrative.strip())

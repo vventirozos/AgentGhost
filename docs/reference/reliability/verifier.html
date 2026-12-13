@@ -76,7 +76,13 @@
     </tbody>
   </table></div>
 
-  <h2 id="coverage">Coverage: what it is, and what it has to carry (2026-09-04, &sect;4EP)</h2>
+    <h2 id="4xo-lab-fetch-is-evidence">A page fetched through the lab is evidence <span class="tag">§4XO run 7 · 2026-12-13</span></h2>
+  <p>After "deploy it", the agent tried <code>browser navigate</code> on the lab's tailnet URL. The browser's wall refused it. The agent then fetched the page with <code>lab action=http</code> (<code>[lab_…/site:8080/] HTTP 200</code>) and reported that. The late mechanical check <code>_check_empty_evidence</code> booked the turn REFUTED: "every retrieval came back empty (browser: status: error)". It counted the refused browser call and ignored the fetch. Now a successful <code>lab http</code> (2xx/3xx) counts as evidence, like a successful <code>execute</code>. A refused page on its own still counts as unread, because claiming its content is exactly what this check is for.</p>
+  <p>Review r1 tightened the match and widened what counts. The status must be the last thing on the first line: a path may contain <code>]</code>, and a path that echoes "] HTTP 200" must not hide a real 500. A deploy whose host probe fetched the app (<code>lab_…: deployed … probe OK</code>) now counts as evidence too.</p>
+  <h2 id="4xo-visual-this-turn">The visual check judges only this turn's pictures <span class="tag">§4XO run 7 · 2026-12-13</span></h2>
+  <p><code>_select_visual_evidence</code> took image names from every assistant and tool message of the conversation and judged the newest file on disk. A "create a project" turn took no screenshot, but its spec used visual words. The previous turn's <code>ls -la</code> had named some webOS screenshots, so vision judged the plan reply against a desktop image. The result was "VISUAL REFUTED: only the webOS desktop", and a false footer went on the reply. Both callers now pass <code>turn_tools</code> (this request's tool records), and the after-image comes only from them. The before-image still comes from the user's messages.</p>
+  <p>Review r1: an <code>ls</code> run in the same turn names old files too. So the after-image must also have been <em>written</em> since the request started (<code>since</code>, the turn registry's <code>started_at</code>). A picture made by an autoadvance or task sub-turn belongs to that request, so the owner turn that only reports on it is not visually judged.</p>
+<h2 id="coverage">Coverage: what it is, and what it has to carry (2026-09-04, &sect;4EP)</h2>
   <p>63% of the calibration corpus (removed in &sect;4PJ, 2026-10-16) was the unverified-prior placeholder
   (&sect;4EO) because most turns never get a
   verdict. Measured on the live log, of 160 finished <code>origin=user</code> turns

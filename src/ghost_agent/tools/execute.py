@@ -40,6 +40,8 @@ _RELEASED_PROJ_RE = re.compile(r"projects/+(?:\./)*([0-9a-fA-F]{12})(?:/|\b)")
 # command — so short-lived background jobs and foreground servers (which
 # die with the exec timeout anyway) pass untouched. False negatives are
 # acceptable: the supervisor's reconcile/status names surviving orphans.
+#: what `execute(filename=…)` runs, and with what (§4XO run 2: .mjs / .cjs are Node scripts too)
+_SCRIPT_RUNNERS = {"py": "python3 -u", "js": "node", "mjs": "node", "cjs": "node", "sh": "bash"}
 _BG_AMP_RE = re.compile(r"(?<![&>])&(?!\s*[&>])")
 _SERVERISH_RE = re.compile(
     r"\bhttp\.server\b|\bserver\.py\b|\bflask\s+run\b|\buvicorn\b"
@@ -588,6 +590,47 @@ def _keep_versions_before_run(command: str, sandbox_dir, container_workdir: str 
     except Exception as e:  # noqa: BLE001
         logging.getLogger("GhostAgent").debug("keep versions before run: %s", e)
         return 0
+
+
+#: §4XO run 7: a write/remove that reaches the run supervisor's own folder. Asked to remove "the voxel game and
+#: anything of it", the model `rm -rf`'d `.services/*voxel*`, `*mc-*` and another conversation's `minecraft-test`
+#: records — state the `run` tool owns. Review r1: any command that NAMES the folder (or cds into it) and carries a
+#: write token is refused — `cd .services && rm x`, `find … | xargs rm`, `cp /dev/null`, `perl -pi`, python
+#: `rmtree` all wrote by another route. Reads (`ls`, `cat`, `head`, `grep`) pass.
+#: The folder is `/workspace/.services`; a RELATIVE `.services` names it only from the workspace root (inside a
+#: project the working directory is that project's folder, and `projects/p1/.services` is the project's own).
+_SUPERVISOR_ABS_RE = re.compile(r"""/workspace/+\.services(?![\w.-])""")
+_SUPERVISOR_REL_RE = re.compile(r"""(?:^|[\s'"=:;&|(<>`])(?:\./)?\.services(?![\w.-])""")
+_SUPERVISOR_WRITE_TOKEN_RE = re.compile(
+    r"""\b(?:rm|rmdir|mv|cp|ln|dd|install|rsync|truncate|unlink|shred|tee|xargs|rmtree|remove|removedirs|"""
+    r"""unlink_?|write_text|write_bytes)\b|-(?:delete|exec|execdir)\b|\bsed\b[^;&|\n]*\s(?:-[a-zA-Z]*i|--in-place)|"""
+    r"""\bperl\b[^;&|\n]*\s-[a-zA-Z]*i|>|\bopen\([^)]*['"][wa]b?\+?['"]""")
+
+
+_SUPERVISOR_FILES_REFUSAL = ("SYSTEM BLOCK: this command writes or removes files under `/workspace/.services/` — the run "
+    "supervisor's own records (commands, logs, pids, state) — NOT executed. Those records are kept BY "
+    "DESIGN and are not part of any project's files: a project is gone once `manage_projects` deleted it "
+    "and its runs are stopped (`run status all=true` lists runs, `run stop name=<run>` ends one). Leave "
+    "the records alone and do not count them as leftovers. Reading them (ls, cat, grep) is fine.")
+
+
+def _strip_shell_comments(command: str) -> str:
+    return re.sub(r"""(?m)(^|\s)#[^\n'"]*$""", r"\1", str(command or ""))
+
+
+def _supervisor_files_block(command: str, workdir: str = "") -> str:
+    """§4XO run 7: refusal text for a shell command that removes or rewrites the run supervisor's records under
+    `/workspace/.services/`, else "". ``workdir``: the command's working directory (a relative `.services` counts
+    only at the workspace root)."""
+    cmd = _strip_shell_comments(command)
+    if not cmd:
+        return ""
+    wd = str(workdir or "").rstrip("/")
+    at_root = wd in ("", "/workspace", ".")
+    names = bool(_SUPERVISOR_ABS_RE.search(cmd)) or (at_root and bool(_SUPERVISOR_REL_RE.search(cmd)))
+    if not names or not _SUPERVISOR_WRITE_TOKEN_RE.search(cmd):
+        return ""
+    return _SUPERVISOR_FILES_REFUSAL
 
 
 def _released_shell_block(project_store, command: str, workdir: str = ""):
@@ -1426,7 +1469,12 @@ async def _run_in_sandbox(sandbox_manager, cmd_str, *, timeout=_EXEC_TIMEOUT_S,
         identity=identity, **kwargs)
 
 
-def _promotion_banner(job: dict, ran_s: int, run_name: str = "") -> str:
+def _in_task_turn(context) -> bool:
+    """A project task's turn (`core/project_turns`, label ``ptask``; ``leaf`` for a child leaf turn)."""
+    return str(getattr(context, "turn_origin_label", "") or "") in ("ptask", "leaf")
+
+
+def _promotion_banner(job: dict, ran_s: int, run_name: str = "", task_turn: bool = False) -> str:
     """The message that turns a timeout into a promotion.
 
     It has one job beyond informing: FORECLOSING THE RETRY. The retry is what
@@ -1476,6 +1524,19 @@ def _promotion_banner(job: dict, ran_s: int, run_name: str = "") -> str:
         how = (f"▎ Poll it with run(action='status', name='{jid}'); read its full "
                f"result with run(action='collect', name='{jid}') once it "
                f"finishes. Stop it with run(action='stop', name='{jid}').\n")
+    if task_turn:
+        # §4XO (req 79, 23:28): a project task's turn is never woken by a job — its job is skipped by the wake loop
+        # (main._started_by_task_turn). "Finish your turn, you will be woken" ended a UI task mid-debug 14 s before
+        # its job finished. A task turn that ends with the task open goes back to the owner (FAILED unattended).
+        return (
+            f"{head}\n"
+            f"{how}"
+            f"▎ It keeps running in the sandbox (up to {ttl_min} more minutes, "
+            f"then it is reaped); its live output is in '{job.get('log')}' (file_system operation='read').\n"
+            f"▎ This is a PROJECT TASK's turn: no wake-up brings its result back into this task — you read it here. "
+            f"Do other work of the task meanwhile, check it between steps, and finish the task from its result. "
+            f"Ending the turn with the task still open hands it back unfinished (an unattended run marks it FAILED)."
+        )
     return (
         f"{head}\n"
         f"{how}"
@@ -1559,7 +1620,7 @@ def _append_note(res, note: str):
     return _shared(res, note)
 
 
-def _promoted_result(job: dict, ran_s: int, output: str, run_name: str = "") -> "ToolOutcome":
+def _promoted_result(job: dict, ran_s: int, output: str, run_name: str = "", task_turn: bool = False) -> "ToolOutcome":
     """Tool result for a promoted command. EXIT CODE 0 on purpose: the turn
     loop scores a non-zero `execute` exit as a FAILURE and a transient
     strike, and a legitimately-long task is not a failure — miscounting it
@@ -1587,7 +1648,7 @@ def _promoted_result(job: dict, ran_s: int, output: str, run_name: str = "") -> 
         f"--- COMMAND RESULT --- {PROMOTED_RESULT_MARKER}\n"
         f"EXIT CODE: 0 ({_state} "
         f"{job.get('id')}, NOT finished)\n"
-        f"STDOUT/STDERR:\n{_promotion_banner(job, ran_s, run_name)}\n"
+        f"STDOUT/STDERR:\n{_promotion_banner(job, ran_s, run_name, task_turn=task_turn)}\n"
         f"--- output so far ---\n{body or '(nothing printed yet)'}",
         reason_code="promoted_to_background_job",
     )
@@ -1896,7 +1957,7 @@ _PROXYLESS_BROWSER_NOTE = (
     "Tor proxy was available (TOR_PROXY is set in the cell env). A `file://` "
     "or loopback navigation is fine, but any PUBLIC navigation just dialled "
     "cleartext from the real IP — the Tor-only rule. Add "
-    "`proxy={'server': os.environ['TOR_PROXY']}` (+ the "
+    "`proxy={'server': os.environ.get('TOR_PROXY', 'socks5://127.0.0.1:9050')}` (+ the "
     "`--host-resolver-rules` DNS arg) to the launch, or use the native "
     "`browser` tool which enforces it."
 )
@@ -1972,10 +2033,13 @@ def _self_loading_overwrite(filename, content, host_path, sandbox_dir=None) -> s
     _q = r"""['"](?:\./)?(?:[\w./-]*/)?""" + re.escape(base) + r"""['"]"""
     loads = (re.search(r"(?:spec_from_file_location|run_path|SourceFileLoader|exec\s*\(\s*open|load_source)"
                        r"\s*\([^)\n]*" + _q, new) or imports
-             or (base.endswith(".js") and re.search(r"""require\(\s*['"]\./""" + re.escape(stem) + r"""(?:\.js)?['"]""", new)))
+             # §4XO run 2 review: .mjs / .cjs now run, and an ES module loads by `import … from` / `import()`
+             or (re.search(r"\.[mc]?js$", base) and re.search(
+                 r"""(?:require|import)\s*\(\s*['"]\./""" + re.escape(stem) + r"""(?:\.[mc]?js)?['"]"""
+                 r"""|\bfrom\s*['"]\./""" + re.escape(base) + r"""['"]""", new)))
     if not loads:
         return ""
-    if re.fullmatch(r"test_\w+\.py|\w+_test\.py|\w+\.(?:test|spec)\.js", base) and not imports:
+    if re.fullmatch(r"test_\w+\.py|\w+_test\.py|\w+\.(?:test|spec)\.[mc]?js", base) and not imports:
         return ""                 # review r1: a test file naming itself (`pytest.main(['test_app.py'])`) is its own run
     try:
         if not host_path.is_file():
@@ -2425,12 +2489,15 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                     kwargs.get("project_store"), _sent, workdir=str(container_workdir or ""))
                 if _rb:
                     return _format_error(_rb)
-                # Backgrounded-server guard (2026-07-30, §4G): a detached
-                # server must go through manage_services, or it becomes an
-                # invisible port-holder the registry can't see or stop.
+                _sb = _supervisor_files_block(_sent, workdir=str(container_workdir or ""))   # §4XO run 7
+                if _sb:
+                    return ToolOutcome.rejected(_format_error(_sb), reason_code="supervisor_files_blocked")
                 _yb = _youtube_download_block(_sent)          # §4PI (R3-M5)
                 if _yb:
                     return ToolOutcome.rejected(_format_error(_yb), reason_code="youtube_download_blocked")
+                # Backgrounded-server guard (2026-07-30, §4G): a detached
+                # server must go through manage_services, or it becomes an
+                # invisible port-holder the registry can't see or stop.
                 _db = _daemonized_server_block(_sent) or _foreground_server_block(_sent)
                 if _db:
                     # A refusal: the command is not run. Left as a string it
@@ -2640,7 +2707,8 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                                    command)
             from .runs import record_promoted_job
             return _promoted_result(promoted_job, int(_dt), output,
-                                    record_promoted_job(kwargs.get("run_context"), promoted_job))
+                                    record_promoted_job(kwargs.get("run_context"), promoted_job),
+                                    task_turn=_in_task_turn(kwargs.get("run_context")))
 
         # Match-style commands (grep family, pgrep) exit 1 to mean "no
         # matches" — a perfectly successful query with an empty result, not a
@@ -2746,10 +2814,17 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
 
     # 0. VALIDATION: Ensure we are only executing scripts
     ext = str(filename).split('.')[-1].lower()
-    if ext not in ["py", "sh", "js"]:
+    # §4XO run 2 (task noise.js): `test_noise.mjs` — how Node runs an ES-module script (`export` / `import`) — was
+    # refused as "not a script"; the model renamed it .js, which Node then reads as CommonJS
+    if ext not in _SCRIPT_RUNNERS:
         pretty_log("Execution Blocked", f"Invalid extension: .{ext}", level="WARNING", icon=Icons.SHIELD)
         tip = "To save data files or web pages (HTML/CSS/JS), use 'file_system(operation=\"write\", ...)' instead."
-        return _format_error(f"SYSTEM ERROR: The 'execute' tool is ONLY for running scripts (.py, .sh, .js).\nSYSTEM TIP: {tip}")
+        if content:
+            # §4XO (req 79): `filename='-'` meant "run this content" — the save-a-file tip did not fit it
+            tip = (f"To RUN the code in `content`, leave `filename` out (a temporary .py is used) or name it "
+                   f"*.py / *.sh / *.js / *.mjs ('{filename}' is not a script name). " + tip)
+        return _format_error("SYSTEM ERROR: The 'execute' tool is ONLY for running scripts (.py, .sh, .js, .mjs, "
+                             f".cjs).\nSYSTEM TIP: {tip}")
 
     try:
         host_path = _get_safe_path(sandbox_dir, filename)
@@ -3172,8 +3247,7 @@ if has_error:
 
     try:
         ext_runner = rel_path.split('.')[-1].lower()
-        runtime_map = {"py": "python3 -u", "js": "node", "sh": "bash"}
-        runner = runtime_map.get(ext_runner, "")
+        runner = _SCRIPT_RUNNERS.get(ext_runner, "")
         
         if is_jupyter:
             cmd = f"python3 -u .jupyter_runner.py {shlex.quote(exec_rel_path)}"
@@ -3246,7 +3320,8 @@ if has_error:
             from .runs import record_promoted_job
             return _append_note(
                 _promoted_result(promoted_job, int(_dt), output,
-                                 record_promoted_job(kwargs.get("run_context"), promoted_job)), _probe_note)
+                                 record_promoted_job(kwargs.get("run_context"), promoted_job),
+                                 task_turn=_in_task_turn(kwargs.get("run_context"))), _probe_note)
 
         exit_code, output = _adopt_exit(exit_code, output)          # §4PH (R2-3)
         diagnostic_info = ""
@@ -3877,6 +3952,14 @@ async def _tool_execute_noting(*args, **kwargs):
     await _note_network_use(kwargs, _net0, _run)
     await _note_job_log_printed(kwargs, res, _done_before)
     _note = _note_execute_project_writes(kwargs, res)
+    try:                                    # §4XO: a suite name the script does not know (advisory, read-only)
+        from .run_args import unknown_suite_note
+        _arg_note = unknown_suite_note(str(kwargs.get("command") or ""), _run.get("root"), _run.get("ws"))
+    except Exception:  # noqa: BLE001 — a note never breaks a run
+        _arg_note = ""
+    if _arg_note:
+        pretty_log("Run Args", _arg_note[:160], level="INFO", icon=Icons.WARN)
+        _note = (_note + "\n" + _arg_note) if _note else _arg_note
     if _note:
         from .outcome import append_note
         res = append_note(res, "\n" + _note)

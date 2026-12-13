@@ -47,6 +47,9 @@ from ..utils.logging import Icons, pretty_log
 logger = logging.getLogger("GhostAgent")
 
 TASK_TURN_RID_PREFIX = "sub-ptask-"
+#: §4XO r9: request ids of the task turns running now — a job one of them started is its own to collect while it
+#: runs (`main._resume_after_job` waits); an idle-autopilot task turn holds no foreground request to defer on
+RUNNING_TASK_TURNS: set = set()
 
 
 def task_leaf_id(task_id) -> str:
@@ -57,6 +60,8 @@ def task_leaf_id(task_id) -> str:
     return f"ptask-{str(task_id)[:12]}-a{secrets.token_hex(4)}"
 #: §4UY P15: an owner-run task turn ended with its task still open — reopened, and the batch stops on it
 TASK_TURN_UNCLOSED_PREFIX = "task turn ended unclosed"
+#: §4XO: how much of an unclosed task turn's reply the owner's turn is handed back
+UNCLOSED_HANDBACK_CHARS = 1200
 TASK_TURN_LABEL = "ptask"
 #: a task turn's own cap; the unattended step's cap and the owner request's time left bound it further
 TASK_TURN_TIMEOUT_S = env_positive("GHOST_TASK_TURN_TIMEOUT_S", 1800.0)
@@ -1635,7 +1640,8 @@ class _TurnWatch:
         if act in _OWN_TASK_ACTIONS:
             others = [i for i in _task_ids(kwargs) if not self._own(i)]
             if others:
-                return _refusal(f"{act} on task(s) {', '.join(o[:12] for o in others[:3])} (not this turn's)")
+                return _refusal(f"{act} on task(s) {', '.join(o[:12] for o in others[:3])} (not this turn's)",
+                                own_task=str(self.task_id or ""), own_closed=self._own_task_closed())
         if act in _OWN_PARENT_ACTIONS:
             key = _OWN_PARENT_ACTIONS[act]
             parent = _canon(_first_id(kwargs.get(key)))
@@ -1653,6 +1659,14 @@ class _TurnWatch:
                     f"changed.",
                     world_changed=False, reason_code="task_turn_scope")
         return None
+
+    def _own_task_closed(self) -> bool:
+        """This turn's task is closed already (DONE / FAILED / SKIPPED) — False when unknown."""
+        try:
+            row = self.store.get_task(_canon(self.task_id)) or {}
+        except Exception:  # noqa: BLE001
+            return False
+        return str(row.get("status") or "").upper() in ("DONE", "FAILED", "SKIPPED", "CANCELLED")
 
     def close_verdict(self, tid: str):
         """`_unattended_close` (status, note) for an unattended DONE of task ``tid``."""
@@ -1731,12 +1745,98 @@ class _TurnWatch:
         return self.verified
 
 
-def _refusal(action: str):
+def _refusal(action: str, own_task: str = "", own_closed: bool = False):
     from ..tools.outcome import ToolOutcome
+    if own_closed:
+        # §4XO (step 2, voxel task 9): the ui task closed, the briefing's NEXT TASK pointer read as "now this
+        # turn's task" — 6 refused closes of the next task ("now that it's the next task of this turn, the close
+        # should go through") until the breaker; the refusal never said the turn's own task was done
+        return ToolOutcome.rejected(
+            f"Error: `{action}` is not part of this task's turn. This turn's task [{own_task[:12]}] is already "
+            f"CLOSED — this turn is over: the next task is never this turn's (it gets a turn of its own, started "
+            f"by the project's run or the owner). Report what you did and stop. Nothing was changed.",
+            world_changed=False, reason_code="task_turn_scope")
     return ToolOutcome.rejected(
-        f"Error: `{action}` is not part of this task's turn — this turn does ONE task. Do the task and close it "
+        f"Error: `{action}` is not part of this task's turn — this turn does ONE task"
+        + (f" ([{own_task[:12]}])" if own_task else "")
+        + ". Do the task and close it "
         f"with manage_projects action=task_update (DONE with deliverables, or FAILED with the reason). Nothing "
         f"was changed.", world_changed=False, reason_code="task_turn_scope")
+
+
+#: §4XO run 1 (operator 12-13: advisory at task close): a voxel game shipped with every quad drawn as torn triangles
+#: (4 vertices a face, no index buffer) after 11 checks passed — they read data, never pixels, and no turn looked at
+#: the screen. A page that DRAWS: a WebGL renderer, or a canvas context.
+#: run 2 (terrain task): the module that BUILDS the mesh (4 corners a face, no index → torn triangles) never makes
+#: the renderer, so a renderer-only trigger advised nothing where the defect is born
+_DRAWS_RE = re.compile(r"WebGL2?Renderer|getContext\(\s*['\"](?:webgl2?|experimental-webgl|2d)['\"]"
+                       r"|\b(?:Instanced)?BufferGeometry\b|setAttribute\(\s*['\"]position['\"]")
+_DRAW_FILES = (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx")
+_LOOK_MAX = 400_000
+#: run 4 (terrain task): the look asked "is it terrain or mostly blank?" — vision said YES and described "blocks over
+#: blue gaps" (sky through missing top faces) without calling it a problem: the note now says what to ask
+LOOK_NOTE = ("\n\n[LOOK] '{file}' draws on a canvas or builds what is drawn, and nothing in this turn looked at the "
+             "picture: checks that read "
+             "data or a clean load pass on a broken render (torn or missing faces, a blank canvas). Look once before "
+             "your final reply: serve the page (its test's server, or `run action=start name=<n> command=\"<serve "
+             "command>\" where=workspace`), take a `browser` screenshot over http, and run `vision_analysis "
+             "action=verify_ui` on it — ask whether anything is drawn WRONG (holes where the "
+             "background shows through a surface, torn or stretched faces), not only whether it is blank. "
+             "If what you see is wrong, fix it and close the task again; "
+             "if it looks right, say you looked. (Advice, not a gate: the close above stands.)")
+
+
+def _looked_ok(res) -> bool:
+    """A `vision_analysis` call that saw the picture: not a failure, refusal or error text."""
+    from ..tools.outcome import OutcomeStatus, ToolOutcome
+    if ToolOutcome.coerce(res).status is not OutcomeStatus.OK:      # failed, refused, partial, unresolved
+        return False
+    head = str(res or "").lstrip()[:40].lower()
+    return bool(head) and not head.startswith(("error", "system error", "status: blocked", "system block"))
+
+
+def with_look(res, watch: "_TurnWatch"):
+    """The close's result with the [LOOK] advice under a `look` key of its JSON — only when the close's own
+    `closed` list names a task (a re-close or a refused close carries none). The JSON stays one object and a
+    `ToolOutcome` keeps its status."""
+    import json
+    text = str(res or "")
+    if '"closed"' not in text:
+        return res
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return res
+    closed = payload.get("closed") if isinstance(payload, dict) else None
+    if not (isinstance(closed, list) and any(str(c).strip() for c in closed)):
+        return res
+    note = look_note(watch)
+    if not note:
+        return res
+    pretty_log("Look Note", note.strip()[:160], level="INFO", icon=Icons.VERIFIER_LAB)
+    payload["look"] = note.strip()
+    from ..tools.outcome import with_text
+    return with_text(res, json.dumps(payload))
+
+
+def look_note(watch: "_TurnWatch") -> str:
+    """The [LOOK] advice for a DONE close: "" once the turn ran `vision_analysis`, or when nothing it wrote draws."""
+    if getattr(watch, "looked", False):
+        return ""
+    root = watch._root()
+    if root is None:
+        return ""
+    from ..utils.host_paths import read_in_sandbox
+    for rel in list(watch.files):
+        if not str(rel).lower().endswith(_DRAW_FILES):
+            continue
+        try:
+            text = read_in_sandbox(root, Path(root) / rel, _LOOK_MAX).decode("utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        if _DRAWS_RE.search(text):
+            return LOOK_NOTE.format(file=rel)
+    return ""
 
 
 def _wrap_tools(tools: Dict[str, Any], watch: _TurnWatch) -> Dict[str, Any]:
@@ -1757,6 +1857,12 @@ def _wrap_tools(tools: Dict[str, Any], watch: _TurnWatch) -> Dict[str, Any]:
                         return _ref
                 _t_call = time.time()                    # §4XE r2 M2: the call's edits happen from here
                 res = await _fn(**kwargs)
+                if _name == "vision_analysis":
+                    try:
+                        if _looked_ok(res):
+                            watch.looked = True           # §4XO run 1: the turn looked at a picture
+                    except Exception:  # noqa: BLE001 — advice bookkeeping never breaks a call
+                        logger.debug("look bookkeeping skipped", exc_info=True)
                 deferred = _name in ("execute", "browser") or _name in RUN_TOOLS
                 try:                                      # §4XE r2 m6 / r5: registry reads (sqlite) off the loop
                     if _name in RUN_TOOLS:
@@ -1785,6 +1891,13 @@ def _wrap_tools(tools: Dict[str, Any], watch: _TurnWatch) -> Dict[str, Any]:
                             watch.book_checks(pending["events"])
                     except Exception:  # noqa: BLE001
                         logger.debug("task turn touch check skipped", exc_info=True)
+                if _name == "manage_projects" and str(kwargs.get("action") or "").strip().lower() == "task_update":
+                    # §4XO run 1 review: AFTER the turn booked the close (a cancel here drops advice, never the
+                    # booking), and INSIDE the close's JSON — text after it broke the close detection
+                    try:
+                        res = await asyncio.to_thread(with_look, res, watch)
+                    except Exception:  # noqa: BLE001 — advice never breaks a close
+                        logger.debug("look note skipped", exc_info=True)
                 return res
             _wrapped._ghost_task_turn_wrapped = True
             return _wrapped
@@ -2139,7 +2252,8 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         # round 3 G: a turn that closed its task and THEN timed out / crashed / lost the slot is reported by that
         # close, not as "out of time". (The post-turn DONE net is gone, round 5: the turn's own DONE reaches the
         # store only through `done_gate`, which already judged it, so the net could never fire.)
-        head = re.sub(r"\s+", " ", str(reply or "")).strip()[:300]
+        _said_all = re.sub(r"\s+", " ", str(reply or "")).strip()
+        head = _said_all[:300]
         plan = ProjectPlan(store, project_id)
 
         def _event(kind: str, extra=None) -> None:
@@ -2203,8 +2317,11 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             _back = _release(_why[:500]) or "PENDING"
             _work_log_step(store, project_id, nxt, outcome="reopened", note=_why[:300])
             _event("unclosed", {"reopened": _back})
+            # §4XO (req 79): 200 chars cut the task's plan at "…— yet" and the owner's turn had to re-derive what
+            # the task had found and what it was waiting for; the hand-back carries the reply's first 1200
+            _said = _said_all[:UNCLOSED_HANDBACK_CHARS] + ("…" if len(_said_all) > UNCLOSED_HANDBACK_CHARS else "")
             return AdvanceResult(True, tid, "blocked", f"{TASK_TURN_UNCLOSED_PREFIX} on '{tid}' — task back to "
-                                                       f"{_back}: {head[:200] or '(no reply)'}")
+                                                       f"{_back}: {_said or '(no reply)'}")
         if status == "IN_PROGRESS" and unattended and _lab_seen[0]:
             return _lab_wait(plan, head, _event)
         if status == "IN_PROGRESS":
@@ -2247,6 +2364,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
                           source="task", task_id=str(tid))
     except Exception:  # noqa: BLE001
         logger.debug("task turn: change watch skipped", exc_info=True)
+    RUNNING_TASK_TURNS.add(rid)       # §4XO r9: the job wake asks whether the task's turn still runs
     try:
         reply = await run_leaf_turn(
             # review m1: the background lane (yield to every foreground request) only for idle autopilot — a
@@ -2271,6 +2389,8 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         exit_kind, exc = ("deferred" if isinstance(e, BackgroundDeferred) else "crash"), e
         if exit_kind == "crash":
             logger.warning("task turn crashed on %s: %s: %s", tid, type(e).__name__, e)
+    finally:
+        RUNNING_TASK_TURNS.discard(rid)
     if not exit_kind and not outer and is_deferral_reply(reply):
         # round 8: a BackgroundDeferred / LaneDeferred raised in the leaf's model call reaches here as agent.py's
         # catch-all reply — a deferral even with foreground_requests == 0 (an outside call on the main slot, the

@@ -231,6 +231,7 @@ async def test_a_workspace_job_starts_detached_at_once_and_collects_when_done(tm
         r = await R.tool_run(c, action="start", name="hello", command="echo hello-run; sleep 1", where="workspace",
                              lifetime="job")
         assert _ok(r) and time.monotonic() - t0 < 10, str(r)          # design r1 H1: no budget wait
+        assert "collect does not wait" in str(r)                        # §4XO probe 5E: not "blocks up to 45 min"
         from ghost_agent.sandbox.jobs import get_job_supervisor
         (e,) = get_job_supervisor(sb).list_entries()
         assert e["started_via"] == "run" and e["label"] == "hello"
@@ -255,6 +256,8 @@ async def test_a_quiet_job_is_not_killed_and_stop_cancels_it(tmp_path, scope):
         assert _ok(r)
         s = await R.tool_run(c, action="status", name="quiet")
         assert "running" in s
+        col = await R.tool_run(c, action="collect", name="quiet")        # §4XO probe 5E: collect does not wait
+        assert col.reason_code == "run_still_running" and "collect does not wait" in str(col), str(col)
         st = await R.tool_run(c, action="stop", name="quiet")
         assert _ok(st), str(st)
         from ghost_agent.sandbox.jobs import get_job_supervisor

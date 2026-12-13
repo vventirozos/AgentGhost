@@ -598,6 +598,17 @@ Any claim that content renders is UNSUPPORTED by this screenshot…</code></pre>
   <p>Pins: <code>tests/test_4rx_browser_reliability.py</code> (46), <code>tests/test_blocked_pages_are_not_strikes.py</code>,
   <code>tests/test_browser_tor_diagnostics.py</code>.</p>
 
+  <h2 id="4xo">What the description now says: run servers, fresh loads <span class="tag">2026-12-12 &sect;4XO</span></h2>
+  <p>A full re-read of a live project run (thinking included) found the model asking itself 6–7 times per task whether the
+  browser could reach the project's own server on <code>localhost:8100</code> (the <code>execute</code> description says the
+  sandbox has its own loopback and cannot reach the USER's processes). The description now says a server started with the
+  <code>run</code> tool is reachable from this browser at <code>http://localhost:&lt;port&gt;/</code>. It also says a fresh
+  <code>extract_text</code> reloads the page: a self-running test page read "PENDING" after the navigate preview had shown
+  "18/18 PASSED" — such a page is read inside one <code>interact</code> after a <code>sleep</code>, or from the preview
+  already in hand. The raw-Playwright fallback (in <code>execute</code>'s description) now uses
+  <code>os.environ.get('TOR_PROXY', 'socks5://127.0.0.1:9050')</code>: the variable is set only in a stateful cell, and a script
+  that read <code>os.environ['TOR_PROXY']</code> died with a KeyError, then lost DNS to the resolver rule without a proxy.</p>
+
   <h2 id="4sk">Launch race: the runner waits for the previous Chromium; a selector's attribute values <span class="tag">2026-10-31 &sect;4SK</span></h2>
   <p><strong>Launch race.</strong> 34 retries since 10-09, all 34 recovered — the model never saw the error. 27 came within 10 s of the previous launch:
   the shared profile was still held by the Chromium of the call before (the <code>screenshot</code> + <code>interact</code> pair the model issues in one turn hit it
@@ -625,6 +636,13 @@ Any claim that content renders is UNSUPPORTED by this screenshot…</code></pre>
   engine parts are skipped, <code>:not()</code>/text pseudo-classes are skipped with balanced arguments, and every <code>[…]</code> outside quotes is a candidate.
   The round-2/3 regex layers each let a quoted value leak into the structure (<code>[aria-label="Next &gt;&gt;"]</code> was cut at its <code>&gt;&gt;</code>).</p>
   <p>Pins: <code>tests/test_4sk_webos_request_defects.py</code>.</p>
+  <h2 id="read-steps-4xo">Reads are not "clicking the same thing" (§4XO, 2026-12-13)</h2>
+  <p>The outcome heuristic (<code>distill/outcome_heuristics.classify_chat_outcome</code>) books a turn FAILED when one
+  selector is used 4+ times without a page load between (the 2026-04-26 webOS shape). Inside an
+  <code>interact</code>, steps that only read the page — <code>extract_text</code>, <code>wait_for_selector</code>,
+  <code>screenshot</code>, <code>evaluate</code> — no longer count: live (probe 89) three clicks on a counter plus a read
+  of it booked a page the model had verified FAILED. Four clicks still count, unknown actions count, and top-level reads
+  are unchanged.</p>
 </main>
   <h2 id="4pc-review">Fresh-eye review: the browser and the search→page hand-off <span class="tag">2026-10-14 &sect;4PC</span></h2>
   <p>Three independent read-only reviewers (tool, hand-off + loop, runner + sandbox) and a two-week corpus lens. The corpus number that framed the review: of 137 pages that answered 404, <strong>121 (88 %) were addresses the model composed</strong> — a path it assembled on a host it had seen — against 16 it had been given; a composed path on a known host 404s 37 % of the time, a given URL 4 %. After a 404 the same host was re-hit 199 times in the same request. Scope, threat model and the probe-vs-live correction are in the journal.</p>
