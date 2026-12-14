@@ -621,6 +621,9 @@ def build_project_briefing(store, project_id: str, max_events: int = 3,
         for t in shown:
             desc = (t.get("description") or "")[:55]
             res = " ".join((t.get("result_summary") or "").split())
+            _wi = res.find("[⚠ SCREEN CHECK SAW A PROBLEM")   # §4XO run 8 r1 #6: the warning, not cut off at 170
+            if _wi > 0:
+                res = res[_wi:res.find("]", _wi) + 1 or None] + " " + res[:_wi]
             res = f" → {res[:170]}" if res else ""
             lines.append(f"  - [{t.get('id')}] {desc}{res}")
 

@@ -286,6 +286,10 @@ async def test_verify_ui_that_saw_a_problem_says_data_tests_do_not_clear_it(tmp_
                                      sandbox_dir=tmp_path, prompt="Is the terrain drawn?")
     assert not out.is_failure and "this check SAW A PROBLEM" in str(out)
     assert "Tests that read data or a clean page load do not clear it" in str(out)
+    # §4XO run 8 (replayed 3/6 → 6/6 investigate): name the dismissals, ask for a cause and the SAME view
+    assert "Do not explain it away" in str(out) and "lighting, a preview page" in str(out)
+    assert "a look from another viewpoint does not clear it" in str(out)
+    assert "look again from the SAME view" in str(out)
     good = bad.replace('"shows_problem": true', '"shows_problem": false')
     ok = await tool_vision_analysis(action="verify_ui", target="img.png", llm_client=_llm(good),
                                     sandbox_dir=tmp_path, prompt="Is the terrain drawn?")

@@ -62346,3 +62346,34 @@ automatic escalation to x-high, i'm not sure it helps", and "fully re-read the a
   The late verifier booked it REFUTED (empty_evidence: "browser: status: error"): `lab http` 2xx wasn't evidence.
   FIX `_LAB_HTTP_OK_RE` exemption beside execute exit 0 (refusal-only stays refuted — 4fy pin). Z74/Z75 killed.
   r1 (no MAJOR): status anchored to the first line's end (']' in path, echoed-status spoof), deploy 'probe OK' counts. Z74–Z78 killed.
+
+### §4XO run 8 (12-13/14, pid 4687) — a broken render shipped "all green"; screen warnings + replayed wording
+- Delete clean (5 steps), create clean (2 steps), build 10 tasks ("34 checks, all green"), deploy clean (lab_6d730933).
+  **The live game was broken**: mesher.js top-face corners wound with the normal DOWN → top faces culled, bottoms
+  drawn → gray see-through ground. Two looks saw it: trees task "ground gray" → thought "preview lighting, accept
+  it" (the §4VK footer booked the TURN failed, the task stayed DONE); task 9 "holes where sky shows" → "leaf alpha
+  holes", moved the player to open grass, looked again clean, closed. The textures task did it RIGHT (measured tile
+  pixels to refute a vision false positive).
+- Decision replays (scripts/decision_replay.py, live qwen4, 6/arm): verify_ui NOTE last sentence → "Do not explain it
+  away … another viewpoint does not clear it … find the cause … look again from the SAME view": trees step
+  investigate 3/6 → **6/6**; task-9 step 25 0/6 → 0/6 (all browser calls, reasoning shifted to "the ground is
+  opaque"); a no-change note at task-9 step 28 (after the clean look) 0/6 → 0/6 — too late, settled → a LABEL, not a
+  steer. Wording shipped (tools/vision.py).
+- Fixes: task row + advance summary carry `[⚠ SCREEN CHECK SAW A PROBLEM …]` when a DONE turn's reply had the §4VK
+  footer, a drawing defect was "cleared" only by a look with no code write between (`_TurnWatch.note_look`), or a
+  problem was still open at close; DONE SO FAR shows it first; the batch instruction names warned tasks ("NOT all
+  green"). Harness: live profile from the server (`select_live_profile`), `--decide-tool a|b|*`, samples keep args.
+- Review r1 (fresh eye): 4 MAJOR (explain-away reply had no footer → open-at-close label; failed fix between two
+  problem looks hid the clear → mark refreshed; overlay/load cleared by waiting → drawing-defect words only; batch
+  instruction silent) + MINORs (FAILED rows, 170-char cut, lift after a real fix, any write counted as a fix → project
+  code files only). All fixed, pinned; mutants Z79–Z96 killed; 1007 related tests pass.
+- Open: inline-build path has no LOOK note; redact.py phone regex eats pixel ranges; non-streamed record pre-defuse.
+
+### §4XO run 9 (12-14, pid 50452) — CLEAN end to end
+- Delete 47 s (widened the lab list to all owners itself), create 45 s (9 tasks), build 64 min (9/9 DONE, no screen
+  warning), deploy 38 s (lab_38363dd6, app voxelforge; a run-name clash with the sandbox test server → stopped it,
+  retried). Live: green grass tops, dirt sides, trees, sky, HUD — top faces correct (run 8's defect absent).
+- The one look that saw a problem (sky task: "terrain as flat black silhouettes") was handled as intended: searched
+  the material code, measured the lights in the page, edited sky.js, looked again → clean. No label needed.
+- Minor: cleanup recovered 2 source files missing from deliverables lists (safety net worked); my shot_views.py
+  pitch does not drive this build's player (harness, not agent).

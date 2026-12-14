@@ -983,3 +983,159 @@ async def test_a_claimed_owner_hold_goes_back_on_hold_when_the_model_server_fail
 def test_4xe_b_a_run_whose_exit_is_hidden_is_no_check(cmd):
     """§4XE-b (operator 12-10): the round 3 A forms that hide the exit — no printed code to read — are no check."""
     assert not _after_write("execute", {"command": cmd}).verified, cmd
+
+
+async def test_4xo_a_task_closed_over_a_screen_problem_keeps_the_warning_on_its_row(turns_on, monkeypatch, store):
+    """§4XO run 8: the trees task closed DONE "written and verified", its turn's reply was footered "Contradicted by
+    the screen", and the owner's batch summary said "all green" — the warning reaches the row and the result."""
+    pid, tid = _project(store, "Build a → a.py")
+    footer = ("\n\n---\n**⚠ Contradicted by the screen:** this reply says \"the game now renders\", but the last "
+              "screenshot check of `trees_look.png` this turn saw: \"the terrain is dark gray, not green\". "
+              "Treat it as NOT WORKING until a check shows it.")
+
+    async def go(agent, kw):
+        await agent.available_tools["file_system"](operation="write", path="a.py", content="x")
+        await agent.available_tools["execute"](command="python a.py", _res=ToolOutcome("EXIT CODE: 0\nok"))
+        await agent.available_tools["manage_projects"](action="task_update", task_id=tid, status="DONE",
+                                                       result="written and verified", deliverables=["a.py"])
+        return "Task done. The game now renders the trees." + footer
+    _turn(monkeypatch, store, go, [])
+    res = await _advance(_ctx(store), pid, owner=True)
+    row = store.get_task(tid)
+    assert row["status"] == "DONE"
+    assert PT.SCREEN_WARNING_MARK in row["result_summary"] and "dark gray" in row["result_summary"]
+    assert row["result_summary"].startswith("written and verified")
+    assert PT.SCREEN_WARNING_MARK in str(res.detail if hasattr(res, "detail") else res)
+
+
+def _look(problem: bool, evidence: str):
+    import json as _json
+    v = {"answer": "NO" if problem else "YES", "confidence": 0.85, "evidence": evidence, "shows_problem": problem}
+    return ToolOutcome.ok("UI VERIFICATION RESULT (judged from pixels only):\n" + _json.dumps(v), world_changed=False)
+
+
+def _turn_with_vision(monkeypatch, store, script):
+    """`_turn` with a vision_analysis that answers what the script passes (`_res`)."""
+    from ghost_agent.core import coding_loop as cl
+
+    async def fake(context, **kw):
+        calls = []
+        agent = _FakeTools(calls)
+
+        async def mp(**k):
+            st = PT._norm_status(k.get("status"))
+            if k.get("action") == "task_update" and st:
+                for t in PT._task_ids(k):
+                    store.update_task(t, status=st, result_summary=k.get("result") or "")
+            return ToolOutcome.ok("updated")
+
+        async def vis(**k):
+            return k.get("_res")
+        agent.base["manage_projects"] = mp
+        agent.base["vision_analysis"] = vis
+        agent.available_tools = dict(agent.base)
+        kw["prepare_agent"](agent)
+        return await script(agent, kw)
+    monkeypatch.setattr(cl, "run_leaf_turn", fake)
+
+
+@pytest.mark.parametrize("write_between", [False, True])
+async def test_4xo_a_problem_cleared_only_by_another_view_labels_the_task(turns_on, monkeypatch, store,
+                                                                          write_between):
+    """§4XO run 8 task 9: "holes where the sky shows through the ground" → moved the player to open grass, looked
+    again (clean), closed — no code changed in between; the top faces were inside-out. With a write in between the
+    clean look is a re-check after a fix and nothing is added."""
+    pid, tid = _project(store, "Build a → a.py")
+
+    async def go(agent, kw):
+        t = agent.available_tools
+        await t["file_system"](operation="write", path="a.py", content="x")
+        await t["execute"](command="python a.py")
+        await t["vision_analysis"](action="verify_ui", target="look1.png",
+                                   _res=_look(True, "holes where the blue sky shows through the ground"))
+        if write_between:
+            await t["file_system"](operation="write", path="a.py", content="fixed winding")
+            await t["execute"](command="python a.py")
+        await t["vision_analysis"](action="verify_ui", target="look2.png", _res=_look(False, "solid ground"))
+        await t["manage_projects"](action="task_update", task_id=tid, status="DONE", result="written and verified",
+                                   deliverables=["a.py"])
+        return "Task complete."
+    _turn_with_vision(monkeypatch, store, go)
+    await _advance(_ctx(store), pid, owner=True)
+    row = store.get_task(tid)
+    assert row["status"] == "DONE"
+    if write_between:
+        assert PT.SCREEN_WARNING_MARK not in row["result_summary"]
+    else:
+        assert PT.SCREEN_WARNING_MARK in row["result_summary"] and "sky shows through" in row["result_summary"]
+
+
+async def _run_looks(monkeypatch, store, steps, status="DONE"):
+    pid, tid = _project(store, "Build a → a.py")
+
+    async def go(agent, kw):
+        t = agent.available_tools
+        await t["file_system"](operation="write", path="a.py", content="x")
+        await t["execute"](command="python a.py")
+        for st in steps:
+            if st[0] == "look":
+                await t["vision_analysis"](action="verify_ui", target="l.png", _res=_look(st[1], st[2]))
+            elif st[0] == "write":
+                await t["file_system"](operation="write", path=st[1], content="y")
+                await t["execute"](command="python a.py")
+        await t["manage_projects"](action="task_update", task_id=tid, status=status, result="built it",
+                                   deliverables=["a.py"])
+        return "Task closed."
+    _turn_with_vision(monkeypatch, store, go)
+    await _advance(_ctx(store), pid, owner=True)
+    return store.get_task(tid)
+
+
+async def test_4xo_r1_an_overlay_cleared_by_waiting_is_no_drawing_defect(turns_on, monkeypatch, store):
+    row = await _run_looks(monkeypatch, store, [("look", True, "a start overlay covers the scene: click to play"),
+                                                ("look", False, "terrain and sky are drawn")])
+    assert PT.SCREEN_WARNING_MARK not in row["result_summary"]
+
+
+async def test_4xo_r1_a_failed_fix_between_two_problem_looks_still_counts(turns_on, monkeypatch, store):
+    row = await _run_looks(monkeypatch, store, [("look", True, "holes where the sky shows through the ground"),
+                                                ("write", "js/mesher.js"),
+                                                ("look", True, "still holes in the ground"),
+                                                ("look", False, "solid ground from open grass")])
+    assert PT.SCREEN_WARNING_MARK in row["result_summary"]
+
+
+async def test_4xo_r1_a_screenshot_or_note_written_is_no_fix(turns_on, monkeypatch, store):
+    row = await _run_looks(monkeypatch, store, [("look", True, "holes where the sky shows through the ground"),
+                                                ("write", "final_look.png"), ("write", "NOTES.md"),
+                                                ("look", False, "solid ground")])
+    assert PT.SCREEN_WARNING_MARK in row["result_summary"]
+
+
+async def test_4xo_r1_a_real_fix_after_a_view_only_clear_lifts_it(turns_on, monkeypatch, store):
+    row = await _run_looks(monkeypatch, store, [("look", True, "holes where the sky shows through the ground"),
+                                                ("look", False, "solid ground from open grass"),
+                                                ("write", "js/mesher.js"),
+                                                ("look", False, "solid ground from the spawn view")])
+    assert PT.SCREEN_WARNING_MARK not in row["result_summary"]
+
+
+async def test_4xo_r1_a_problem_still_open_at_close_is_labelled(turns_on, monkeypatch, store):
+    row = await _run_looks(monkeypatch, store, [("look", True, "the ground is dark gray, not green")])
+    assert PT.SCREEN_WARNING_MARK in row["result_summary"] and "no later look cleared" in row["result_summary"]
+
+
+async def test_4xo_r1_a_failed_close_is_not_labelled(turns_on, monkeypatch, store):
+    row = await _run_looks(monkeypatch, store, [("look", True, "the ground is dark gray, not green")], status="FAILED")
+    assert PT.SCREEN_WARNING_MARK not in str(row.get("result_summary") or "")
+
+
+def test_4xo_r1_the_batch_instruction_names_the_warned_tasks():
+    from types import SimpleNamespace
+    from ghost_agent.tools.projects import _advance_batch_instruction
+    batch = SimpleNamespace(stop_reason="all_done", detail="", count=2, ran=2, not_run=[], held=[], gated=[],
+                            advanced=[{"task_id": "t1", "status": "DONE", "summary": "ok"},
+                                      {"task_id": "t2", "status": "DONE",
+                                       "summary": f"built [{PT.SCREEN_WARNING_MARK} that no later look cleared: \"gray\"]"}])
+    out = _advance_batch_instruction(batch, 10)
+    assert "1 task(s) closed DONE although a screenshot check saw a problem (t2)" in out and "NOT all green" in out

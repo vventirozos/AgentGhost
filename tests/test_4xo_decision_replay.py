@@ -367,3 +367,39 @@ def test_the_callers_request_id_wins_over_the_finalising_task(tmp_path):
     row = json.loads(next(tmp_path.glob("*.jsonl")).read_text().splitlines()[0])
     assert row["request_id"] == "9a09de42abc" and "request_id_hint" not in row["meta"]
     assert row["meta"]["ended"] == "aborted"
+
+
+def test_decide_tool_takes_alternatives_and_any():
+    resp = {"choices": [{"message": {"content": "", "tool_calls": [
+        {"function": {"name": "execute", "arguments": "{\"command\": \"grep -n corners js/mesher.js\"}"}}]}}]}
+    reply = {"choices": [{"message": {"content": "Task done.", "tool_calls": []}}]}
+    assert DR.make_decider("file_system|execute")(resp) and not DR.make_decider("file_system|browser")(resp)
+    assert DR.make_decider("*")(resp) and not DR.make_decider("*")(reply)
+    assert DR.make_decider("execute:command=grep -n corners js/mesher.js")(resp)
+
+
+def test_the_live_profile_is_chosen_from_the_server_not_left_at_the_default(monkeypatch):
+    """§4XO run 8: the harness never booted, so main() was the DEFAULT — a qwen4 step was refused as "live is
+    qwen38", and shape_main would have shaped replays for the default."""
+    from types import SimpleNamespace
+    from ghost_agent.core import model_profile as mp
+    picked = SimpleNamespace(name="qwen4")
+    monkeypatch.setattr(mp, "probe_server", lambda base, timeout=3.0: {"model_path": "/m/Qwen4-35B-A3B.gguf", "n_ctx": 196608})
+    monkeypatch.setattr(mp, "choose_main", lambda a, path, **k: (picked, f"file {path}", True))
+    seen = {}
+    monkeypatch.setattr(mp, "set_main", lambda p, why="": seen.update(p=p))
+    assert DR.select_live_profile("http://127.0.0.1:1") == "qwen4" and seen["p"] is picked
+    monkeypatch.setattr(mp, "probe_server", lambda base, timeout=3.0: {})
+    assert DR.select_live_profile("http://127.0.0.1:1") == ""
+
+
+def test_samples_keep_the_calls_arguments_for_an_audit():
+    """§4XO run 8: names alone ("browser" ×12) could not tell a moved camera from a measured view."""
+    from types import SimpleNamespace
+    gate = SimpleNamespace(wait=lambda: None, owner_seen=False)
+    resp = {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+        {"function": {"name": "browser", "arguments": "{\"operation\": \"interact\", \"actions\": "
+                                                      "[{\"action\": \"evaluate\", \"script\": \"game.player.spawnAt(40,40)\"}]}"}}]}}]}
+    res = DR.run_arms({"a": {}}, 1, DR.make_decider("*"), gate, lambda p: resp)
+    c = res["a"][0]["calls"][0]
+    assert c["name"] == "browser" and "spawnAt(40,40)" in c["args"]

@@ -1208,10 +1208,46 @@ class _TurnWatch:
     """What the turn did that the advancer reads afterwards — and (§4UL review M2/M4/M7) the turn's scope: its
     project and task, and whether it runs unattended (then a DONE waits for a check run after the last write)."""
 
+    def note_look(self, res) -> None:
+        """§4XO run 8: book a `verify_ui` verdict. Task 9's look saw "holes where the sky shows through the
+        ground"; the turn moved the player to open grass, looked again (clean), and closed — no code changed in
+        between, and the terrain's top faces were inside-out. A problem stays open until a clean look AFTER a
+        project code write; a clean look with none since is remembered (`view_only_clear`) for the task's record —
+        only for a DRAWING defect (r1 #3: a start overlay or a load still running clears by waiting). Every problem
+        look refreshes the mark (r1 #2: problem → a failed fix → problem → camera moved hid it); a later code write
+        and clean look lift an earlier view-only clear (r1 #7)."""
+        from .code_claims import _vision_verdict
+        v = _vision_verdict(res)
+        if not v or not isinstance(v.get("shows_problem"), bool):
+            return
+        if v["shows_problem"]:
+            ev = " ".join(str(v.get("evidence") or v.get("answer") or "a problem").split())[:240]
+            first = self.screen_problem[0] if self.screen_problem is not None else ev
+            self.screen_problem = (first, self.code_write)
+            return
+        if self.screen_problem is None:
+            if self.view_only_clear and self.code_write > self._view_mark:
+                self.view_only_clear = ""
+            return
+        ev, mark = self.screen_problem
+        self.screen_problem = None
+        if self.code_write > mark:
+            self.view_only_clear = ""
+        elif _DRAW_DEFECT_RE.search(ev):
+            self.view_only_clear, self._view_mark = ev, mark
+
     def __init__(self, project_id: str = "", task_id: str = "", *, unattended: bool = False,
                  classification: str = "", description: str = "", store=None, kind: str = "", root=None,
                  context=None):
         self.kept_refused = ""
+        #: §4XO run 8: the open screen problem — (what the check saw, `last_write` when it was seen) — and what a
+        #: later CLEAN look "cleared" with no project write in between (a moved camera, not a fix); see `note_look`
+        self.screen_problem: Optional[tuple] = None
+        self.view_only_clear = ""
+        self._view_mark = -1.0
+        #: r1 #8: the position of the last write of a project CODE file (never a screenshot, a note, a file
+        #: outside the project) — what counts as "something changed" between a problem look and a clean one
+        self.code_write = -1.0
         #: positions in THIS turn (call number + event / 1000): the last write, the last check of any result
         self.last_write = -1.0
         self.last_check = -1.0
@@ -1426,6 +1462,8 @@ class _TurnWatch:
                 rel = _project_rel(p, self.project_id)
                 if rel:
                     self.files[rel] = None
+                    if not is_prose_path(rel) and not str(rel).lower().endswith(_PICTURE_EXTS):
+                        self.code_write = max(self.code_write, self.last_write)   # §4XO run 8 r1 #8
         return {"events": pending, "touch": touch} if pending else []
 
     def _old_server(self, name: str, kwargs: Dict[str, Any]) -> None:
@@ -1861,6 +1899,7 @@ def _wrap_tools(tools: Dict[str, Any], watch: _TurnWatch) -> Dict[str, Any]:
                     try:
                         if _looked_ok(res):
                             watch.looked = True           # §4XO run 1: the turn looked at a picture
+                            watch.note_look(res)          # §4XO run 8
                     except Exception:  # noqa: BLE001 — advice bookkeeping never breaks a call
                         logger.debug("look bookkeeping skipped", exc_info=True)
                 deferred = _name in ("execute", "browser") or _name in RUN_TOOLS
@@ -1918,6 +1957,30 @@ def _prepare(watch: _TurnWatch):
             return agent.available_tools
         agent._rebuild_available_tools = _rebuild
     return _apply
+
+
+#: §4XO run 8: the prefix of the warning a task's stored result carries when its turn's reply was footered
+SCREEN_WARNING_MARK = "⚠ SCREEN CHECK SAW A PROBLEM"
+#: §4XO run 8 r1 #3: what a look saw that is a DRAWING defect (a moved camera hides it) — never "blank", "loading",
+#: "a menu", "not there", which a wait or a click clears with nothing wrong
+_DRAW_DEFECT_RE = re.compile(
+    r"\bholes?\b|\bgaps?\b|see-?through|shows? through|\btorn\b|\btear(?:ing|s)?\b|stretched|inside[- ]out|"
+    r"missing (?:faces?|blocks?|geometry|triangles?)|garbled|z-?fight|flicker|floating|\bgr[ae]y\b|"
+    r"wrong colou?r|not (?:green|textured)|misaligned|upside[- ]down|\bseams?\b|artifacts?", re.I)
+_PICTURE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+_SCREEN_FOOTER_RE = re.compile(r"\*\*⚠ Contradicted by the screen:\*\*\s*(.+)", re.S)
+
+
+def screen_warning_of(reply) -> str:
+    """§4XO run 8: the warning for the task's record when the turn's reply carries the §4VK screen-contradiction
+    footer, else "" — one line, what the screenshot check saw (from the footer), never the turn's own claim."""
+    m = _SCREEN_FOOTER_RE.search(str(reply or ""))
+    if not m:
+        return ""
+    body = re.sub(r"\s+", " ", m.group(1)).strip()
+    seen = re.search(r"screenshot check of (`[^`]*`)[^:]*saw: \"(.*?)\"\.?\s*(?:Treat it|$)", body)
+    said = f"{seen.group(1)} saw \"{seen.group(2)}\"" if seen else body
+    return f"[{SCREEN_WARNING_MARK} that the turn then reported as done: {said[:300]}]"
 
 
 def task_turn_prompt(proj: Dict[str, Any], nxt, classification: str, origin: str) -> str:
@@ -2280,6 +2343,26 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             return AdvanceResult(True, tid, classification, f"task is {status} (set during its turn)")
         if status in _CLOSED:
             summary = str(row.get("result_summary") or row.get("failure_reason") or head)[:400]
+            _screen = screen_warning_of(reply) if status == "DONE" else ""      # r1 #5: DONE only
+            if status == "DONE" and not _screen and watch.view_only_clear:
+                _screen = (f"[{SCREEN_WARNING_MARK} that only a later look with no code change in between cleared: "
+                           f"\"{watch.view_only_clear[:240]}\"]")
+            if status == "DONE" and not _screen and watch.screen_problem is not None:
+                # r1 #1: an explaining-away reply ("the blue patches are leaf transparency") draws no footer
+                _screen = (f"[{SCREEN_WARNING_MARK} that no later look cleared: "
+                           f"\"{watch.screen_problem[0][:240]}\"]")
+            if _screen:
+                # §4XO run 8: the turn's reply carried "⚠ Contradicted by the screen" (its last screenshot check saw a
+                # problem; the reply claimed success) — the task row kept the turn's own "written and verified", and
+                # the owner's batch summary said "all green" over a gray, see-through terrain. The warning rides the
+                # stored result and the batch's line for this task.
+                try:
+                    _rs = str(row.get("result_summary") or "")
+                    if SCREEN_WARNING_MARK not in _rs:
+                        store.update_task(tid, result_summary=f"{_rs} {_screen}".strip())
+                except Exception:  # noqa: BLE001
+                    logger.warning("task turn: screen warning not stored for %s", tid, exc_info=True)
+                summary = f"{summary[:400]} {_screen}"
             _work_log_step(store, project_id, nxt, outcome=status.lower(),
                            note=f"ran as an agent turn ({origin}, {int(elapsed)} s, {watch.n} calls"
                                 + (f", then {exit_kind}" if exit_kind else "") + ")")

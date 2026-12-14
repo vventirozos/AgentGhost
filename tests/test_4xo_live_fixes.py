@@ -1905,3 +1905,25 @@ def test_4xo_a_deploy_checked_through_the_lab_is_not_empty_evidence():
              "content": "lab_0908bfb0: deployed . (302789 bytes) — app voxelcraft up — https://x.example/; probe OK. Left out"}
     assert _check_empty_evidence(body, [refused, probe]) is None
     assert _check_empty_evidence(body, [refused, dict(probe, content="LAB ERROR (app_not_up): probe failed")])
+
+
+def test_4xo_a_task_closed_over_a_screen_problem_carries_the_warning():
+    """§4XO run 8: the trees task's turn was footered "Contradicted by the screen" (vision: gray ground), its row
+    kept "written and verified", and the owner's batch summary said "all green"."""
+    from ghost_agent.core.code_claims import screen_contradiction_note
+    from ghost_agent.core.project_turns import screen_warning_of, SCREEN_WARNING_MARK
+    import json as _json
+    from ghost_agent.tools.outcome import ToolOutcome
+    v = {"answer": "YES", "confidence": 0.85, "shows_problem": True,
+         "evidence": "the terrain itself is a dark gray/stone color rather than the expected green grass"}
+    tools = [{"role": "tool", "name": "vision_analysis",
+              "content": ToolOutcome.ok("UI VERIFICATION RESULT (judged from pixels only):\n" + _json.dumps(v),
+                                        world_changed=False),
+              "call_args": {"action": "verify_ui", "target": "trees_look.png", "prompt": "trees ok?"}}]
+    reply = "Task done and closed. The game now renders the trees on the terrain, visually confirmed."
+    note = screen_contradiction_note(reply, tools)
+    assert note, "fixture must produce the real footer"
+    w = screen_warning_of(reply + note)
+    assert w.startswith("[" + SCREEN_WARNING_MARK) and "trees_look.png" in w and "dark gray" in w
+    assert "game now renders" not in w                          # the warning, never the turn's own claim
+    assert screen_warning_of(reply) == ""

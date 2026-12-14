@@ -114,6 +114,25 @@ def served_by(rec: dict) -> str:
     return str(((rec.get("meta") or {}).get("served_by")) or "")
 
 
+def select_live_profile(llama: str) -> str:
+    """§4XO run 8: choose the main profile from what the live server says it serves — the agent's boot does the same
+    (`model_boot`: probe_server → choose_main → set_main). This process never booted, so `model_profile.main()` was
+    the DEFAULT: the profile check compared against the wrong model (it refused a qwen4 step as "live is qwen38")
+    and `shape_main` would have shaped every replay for that default. "" = the server named no model."""
+    from ghost_agent.core import model_profile as mp
+    try:
+        mp.reload_if_changed()
+    except Exception:  # noqa: BLE001
+        pass
+    seen = mp.probe_server(llama) or {}
+    path = str(seen.get("model_path") or "")
+    if not path:
+        return ""
+    profile, why, _sure = mp.choose_main("", path)
+    mp.set_main(profile, why)
+    return str(getattr(profile, "name", "") or "")
+
+
 def replay_refusal(rec: dict, any_model: bool = False) -> str:
     """Why a recorded step cannot be replayed faithfully on the main model, or "". Review r1 M3: a worker/critic
     step replayed on main measures the wrong model; an elided image replays as a broken data URL."""
@@ -176,15 +195,17 @@ def apply_swaps(payload: dict, swaps: List[Tuple[str, str]]) -> Tuple[dict, Dict
 
 
 def make_decider(tool: str = "", regex: str = "") -> Callable[[Any], bool]:
-    """The decision to count. `tool` = NAME or NAME:key=value (a call with that argument); `regex` = searched in
-    the reply, the reasoning and the tool arguments. Both given → either counts."""
+    """The decision to count. `tool` = NAME or NAME:key=value (a call with that argument); NAME may list
+    alternatives (`file_system|execute`) or be `*` (any tool call at all — "it did not stop to reply"); `regex` =
+    searched in the reply, the reasoning and the tool arguments. Both given → either counts."""
     name, kv = (tool.split(":", 1) + [""])[:2] if tool else ("", "")
     k, v = (kv.split("=", 1) + [""])[:2] if kv else ("", "")
+    names = {n.strip() for n in name.split("|") if n.strip()}
     rx = re.compile(regex, re.I | re.S) if regex else None
 
     def decide(resp: Any) -> bool:
         content, reasoning, calls = response_parts(resp)
-        if name and any(n == name and (not k or str(a.get(k)) == v) for n, a in calls):
+        if names and any(("*" in names or n in names) and (not k or str(a.get(k)) == v) for n, a in calls):
             return True
         if rx is not None:
             blob = "\n".join([content, reasoning] + [json.dumps(a) for _, a in calls])
@@ -289,6 +310,9 @@ def run_arms(arms: Dict[str, dict], n: int, decide, gate: Gate, gen) -> Dict[str
                 err = "cut at max_tokens (finish_reason=length) — not a decision either way"
             out[arm].append({"i": i, "decided": (not err) and decide(resp), "error": err,
                              "secs": round(time.time() - t0, 1), "tools": [n for n, _ in calls],
+                             # §4XO run 8: the calls' arguments too — names alone could not tell "moved the camera
+                             # and looked again" from "measured the same view"
+                             "calls": [{"name": n, "args": json.dumps(a, ensure_ascii=False)[:600]} for n, a in calls],
                              "reply": content[:400], "reasoning": reasoning[:1500]})
             print(f"  {arm} #{i + 1}: {'YES' if out[arm][-1]['decided'] else 'no '}"
                   f"  tools={out[arm][-1]['tools']}{'  ERR ' + err if err else ''}", flush=True)
@@ -332,6 +356,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         return 0
     if not (a.decide_tool or a.decide_re):
         sys.exit("say what decision to count: --decide-tool and/or --decide-re")
+    live = select_live_profile(a.llama)
+    if not live and not a.any_model:
+        sys.exit(f"the server at {a.llama} did not say which model it serves — the replay could not be shaped for "
+                 "it (pass --any-model to override)")
+    print(f"live model profile: {live or '(unknown)'}")
     why = replay_refusal(recs[a.step - 1], a.any_model)
     if why:
         sys.exit(f"step {a.step}: {why}")

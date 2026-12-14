@@ -1321,6 +1321,15 @@ def _advance_batch_instruction(batch, max_tasks) -> str:
     failed_ids = [a.get("task_id") for a in batch.advanced
                   if (a.get("status") or "") == "FAILED" and a.get("task_id")]
     fail_list = (" Failed task ids: " + ", ".join(failed_ids) + ".") if failed_ids else ""
+    # §4XO run 8 r1 #4: tasks closed DONE although a screenshot check saw a problem — the batch summary said
+    # "all green" over a see-through terrain
+    from ..core.project_turns import SCREEN_WARNING_MARK as _SWM
+    warned = [a.get("task_id") for a in batch.advanced
+              if (a.get("status") or "") == "DONE" and _SWM in str(a.get("summary") or "") and a.get("task_id")]
+    if warned:
+        fail_list += (f" {len(warned)} task(s) closed DONE although a screenshot check saw a problem "
+                      f"({', '.join(warned)}): say so in your report, with what the check saw — the build is NOT all "
+                      "green.")
     # Don't pull the built artifacts back into THIS turn to inspect/fix them —
     # on a large build that overflowed the model's context (151K>131K observed
     # live, after the agent read a 110KB file back and fought it for 30 turns).

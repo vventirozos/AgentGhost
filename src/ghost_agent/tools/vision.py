@@ -720,9 +720,14 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
             if _shows_problem(analysis):
                 # §4XO run 4 (player task): vision said "garbled: large flat faces float over an empty blue void";
                 # the model thought "the tests read the actual data, so the code is correct" and closed the task
+                # §4XO run 8: replayed on the live model (trees step, 6 samples per arm): the old last sentence led
+                # to an investigation 3/6 ("preview lighting, accept it" otherwise), this one 6/6
                 page_note += ("\nNOTE: this check SAW A PROBLEM. Tests that read data or a clean page load do not "
-                              "clear it — they passed on broken renders before. Fix it and look again, or report it "
-                              "as not working.")
+                              "clear it — they passed on broken renders before. Do not explain it away: a guessed "
+                              "harmless cause (lighting, a preview page, transparency, the camera angle) is not a "
+                              "check, and a look from another viewpoint does not clear it. Find the cause (read the "
+                              "code that draws it, or measure the pixels), then fix it and look again from the SAME "
+                              "view, or report it as not working.")
             return ToolOutcome.ok("UI VERIFICATION RESULT (judged from pixels only):\n" + analysis + page_note,
                                   world_changed=False)
         # Moment-of-use steer (same pattern as browser's PRE_INTERACTION /

@@ -259,3 +259,16 @@ def test_config_action_is_registered():
     enum = props["action"]["enum"]
     assert "config" in enum
     assert "config_key" in props and "config_value" in props
+
+
+def test_4xo_a_screen_warning_shows_first_in_done_so_far(store):
+    """§4XO run 8 r1 #6: the warning sat at the END of a long summary and the 170-character cut dropped it."""
+    pid = store.create_project("P")
+    plan = ProjectPlan(store, pid)
+    t1 = plan.add_task("terrain mesher")
+    long = "wrote js/mesher.js: one merged mesh per 16x16 chunk, hidden faces culled across chunk borders, " * 3
+    plan.update_status(t1, TaskStatus.DONE,
+                       result=long + '[⚠ SCREEN CHECK SAW A PROBLEM that no later look cleared: "gray ground"]')
+    b = build_project_briefing(store, pid)
+    line = next(l for l in b.splitlines() if t1 in l)
+    assert '→ [⚠ SCREEN CHECK SAW A PROBLEM that no later look cleared: "gray ground"] wrote js/mesher.js' in line
