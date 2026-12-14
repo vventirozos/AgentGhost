@@ -183,8 +183,8 @@ python interface/externals/image_generation/img_gen_server.py
 
   <h2>Test runner</h2>
 <pre><code>python scripts/run_suite.py             # full suite (-n 8) + the lint gate after it
-python scripts/run_suite.py --no-lint   # tests only — ~5.5 min
-pytest -n 8 --dist loadfile              # the same tests without the runner's timing report
+python scripts/run_suite.py --no-lint   # tests only — ~8 min (45,500 tests, 2026-12-14)
+pytest tests/ -n 8 --dist loadfile       # the same tests without the runner's order and timing report
 pytest tests/test_project_plan.py        # single file
 pytest -k "memory and not slack"         # filter
 black src interface tests
@@ -203,6 +203,20 @@ pylint src/ghost_agent
   Tests that look slow in the report (40–85&nbsp;s) were mostly starved, not slow: alone they take
   0.04–5&nbsp;s. On the main Mac llama wires 28&nbsp;GB of 36, so the suite still pushes the machine
   into swap at -n 12, so the runner defaults to <code>-n 8</code> since 2026-10-26 (operator); times above were measured at 12.</p>
+  <p><strong>Speed (2026-12-14).</strong> At 45,500 tests the run had grown to 17.5&nbsp;min; it is
+  now 7.8&nbsp;min (test time summed over workers 4,650&nbsp;s &rarr; 2,965&nbsp;s). What it took:
+  the runner passes <code>tests/</code>, not the 1,400 file names (each name made pytest rebuild the
+  directory node &mdash; 55&nbsp;s per worker before the first test); <code>--no-loadscope-reorder</code>
+  (xdist otherwise re-sorts files by test COUNT and drops the longest-first order, which
+  <code>tests/conftest.py</code> now applies from <code>GHOST_SUITE_ORDER</code>);
+  <code>--dist loadgroup</code> with one group per file, so the few files listed in conftest's
+  <code>_SPLIT_FILES</code> (proven free of shared module state) can be dealt over several workers; the
+  session fixture that clears immutable flags no longer re-walks every earlier run's temp tree (34&nbsp;s
+  per session); and test-side fixes &mdash; tests that used <code>/tmp</code> as the agent's sandbox or
+  memory dir walked ~490k entries per turn (use <code>tests.helpers.scratch_dir()</code>), test HTTP
+  servers now use <code>serve_forever(poll_interval=0.01)</code>, repeated src parses and identical
+  deterministic simulations are cached per process. Peak memory of the 8 workers is ~18&nbsp;GB by the
+  end of a run, so do not raise <code>-n</code> while llama holds its model.</p>
   <p><code>--dist loadfile</code> is not optional. It keeps every test in a file on one worker, so
   module-level state a file sets up in one test and reads in another still works. Plain
   <code>--dist load</code> scatters tests within a file across workers and produces failures that

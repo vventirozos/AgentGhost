@@ -19,9 +19,10 @@ slowest FILE — that list is the one to read. The exception is conftest's
 ``_SPLIT_FILES``: files proven to share no module state, dealt into a few
 groups because alone each would bound the run (2026-12-14).
 
-Files are passed slowest-first, by the per-file times of the last full run
-(``TIMES``, written after every run). xdist hands ``loadfile`` scopes out in
-collection order, which follows the argument order; alphabetical order put
+Files run slowest-first, by the per-file times of the last full run
+(``TIMES``, written after every run): tests/conftest.py sorts the collected
+items by them when ``GHOST_SUITE_ORDER`` names the file (a subset is passed
+in that order instead). xdist hands scopes out in collection order; alphabetical order put
 a 190 s file late in the queue and left one worker running it alone at the
 end. Longest-first keeps the tail near the slowest single file. Files with
 no recorded time go first.
@@ -107,14 +108,19 @@ def main() -> int:
     if a.report_only:
         _report(xml, a.top)
         return 0
-    files = a.files or _longest_first(
-        sorted(str(p.relative_to(ROOT)) for p in (ROOT / "tests").glob("test_*.py")))
+    # The whole suite is collected as `tests/`: naming its ~1,400 files made
+    # pytest rebuild the directory node per name (O(n^2), ~55 s per worker
+    # before the first test, 2026-12-14). Longest-first order is then applied
+    # by tests/conftest.py from GHOST_SUITE_ORDER. A subset keeps file names.
+    files = _longest_first(a.files) if a.files else ["tests/"]
     # a shell may export GHOST_API_KEY blank (seen live): the interface
     # refuses to import with an empty key, so a blank one is replaced
     env = dict(os.environ, HF_HUB_OFFLINE="1",
                GHOST_API_KEY=(os.environ.get("GHOST_API_KEY") or "").strip() or "x",
                PYTHONPATH="src:.")
     env.pop("FORCE_COLOR", None)
+    if TIMES.exists():
+        env["GHOST_SUITE_ORDER"] = str(TIMES)
     # loadgroup + conftest's per-file groups = loadfile, except the few files
     # conftest `_SPLIT_FILES` deals into several groups (see there)
     cmd = [PY, "-m", "pytest", *files, "-n", str(a.n), "--dist", "loadgroup",

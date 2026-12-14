@@ -1109,11 +1109,15 @@ def _ghost_containers(mods):
     cache, notify rate-limit timestamps, the experiment-registry cache, the
     optim loader's epochs/pins)."""
     out = {}
+    # runs twice per test over ~16k globals: the type test first, the name
+    # built only for a container (2.0 → 1.2 ms a call, 2026-12-14)
     for _name, (_mod, ns) in mods.items():
-        _short = _name.split("ghost_agent.", 1)[-1]
+        _short = None
         for attr, v in ns.items():
-            if attr.startswith("__") or not isinstance(v, _CONTAINER_TYPES):
+            if not isinstance(v, _CONTAINER_TYPES) or attr.startswith("__"):
                 continue
+            if _short is None:
+                _short = _name.split("ghost_agent.", 1)[-1]
             if f"{_short}.{attr}" in _LIVE_STATE_CONTAINERS:
                 continue
             try:
@@ -1218,14 +1222,19 @@ class _StateIsolation:
             for k, v in env_before.items():
                 if os.environ.get(k) != v:
                     os.environ[k] = v
+            # identity first: almost every global is unchanged, and the
+            # name test only matters for one that was rebound (~16k globals
+            # per test: 2.2 → 0.5 ms, 2026-12-14)
             for _name, (mod, before) in mods_before.items():
                 ns = vars(mod)
-                _short = _name.split("ghost_agent.", 1)[-1]
+                _get = ns.get
                 for attr, val in before.items():
-                    if attr.startswith("__") or f"{_short}.{attr}" in _LIVE_STATE_GLOBALS:
+                    if _get(attr, _MISSING) is val:
                         continue
-                    if ns.get(attr, _MISSING) is not val:
-                        ns[attr] = val
+                    if attr.startswith("__") or \
+                            f"{_name.split('ghost_agent.', 1)[-1]}.{attr}" in _LIVE_STATE_GLOBALS:
+                        continue
+                    ns[attr] = val
             # contents of module-level containers, restored IN PLACE (other
             # modules hold references to the same object)
             for _key, (v, contents) in conts_before.items():
@@ -1312,6 +1321,20 @@ _SPLIT_FILES = {"test_interface_bargein_page.py": 4, "test_4xn_character.py": 4}
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
+    # Longest file first, when the runner names its per-file times
+    # (GHOST_SUITE_ORDER = .suite_file_times.json). The runner passes `tests/`
+    # rather than the 1,400 file names: each named file made pytest build the
+    # `tests` directory node again, 2M nodes, ~55 s per worker before the
+    # first test (2026-12-14). The sort is stable: a file's own order holds.
+    order = os.environ.get("GHOST_SUITE_ORDER")
+    if order:
+        try:
+            with open(order) as fh:
+                times = json.load(fh)
+        except (OSError, ValueError):
+            times = None
+        if isinstance(times, dict):
+            items.sort(key=lambda it: -times.get(it.nodeid.split("::", 1)[0], float("inf")))
     # on an xdist worker `dist` reads "no"; xdist leaves `loadgroup` set
     if not (getattr(config.option, "loadgroup", False)
             or getattr(config.option, "dist", "no") == "loadgroup"):
