@@ -506,7 +506,10 @@ def test_the_places_that_send_those_sentences_use_the_wording():
     assert sum(w == "SYSTEM_PROMPT" for w in wrapped) == 2
     assert any(w.startswith("_loop_steer") for w in wrapped)
     assert sum("PERFECT IT" in w for w in wrapped) == 2
-    assert any("_FILLER_ALERT_HEAD" in w for w in wrapped) and any("stopped abruptly" in w or "SYSTEM ALERT: You generated" in w for w in wrapped)
+    from ghost_agent.core import final_steers as _FS           # §4XP P4: the filler alert moved there
+    fs_wrapped = [ast.unparse(c.args[0])[:60] for c in ast.walk(ast.parse(inspect.getsource(_FS)))
+                  if isinstance(c, ast.Call) and ast.unparse(c.func) == "A.model_wording" and c.args]
+    assert any("_FILLER_ALERT_HEAD" in w for w in fs_wrapped) and any("stopped abruptly" in w or "SYSTEM ALERT: You generated" in w for w in wrapped)
     errs = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and ast.unparse(c.func) == "native_parse_error"]
     assert [ast.unparse(c) for c in errs] == ["native_parse_error(parse_failure_reason, consecutive_parse_errors)"]
 

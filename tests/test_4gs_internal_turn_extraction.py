@@ -54,12 +54,24 @@ def test_the_method_returns_the_three_way_flow_and_nothing_else():
         visit_Lambda = visit_FunctionDef
 
         def visit_Return(self, n):
+            if isinstance(n.value, ast.Name) and n.value.id == "_phase":
+                returned.add("<phase>")          # §4XP P5: a phase method's own "continue"/"break", passed on
+                return
             assert isinstance(n.value, ast.Constant), ast.dump(n)[:90]
             returned.add(n.value.value)
     r = R()
     for st in fn.body:
         r.visit(st)
-    assert returned == {"continue", "break", "proceed"}, sorted(returned)
+    # §4XP P5: every "continue"/"break" now comes from a phase; the method's own exits are "proceed" and those
+    assert returned <= {"continue", "break", "proceed", "<phase>"} and {"proceed", "<phase>"} <= returned, \
+        sorted(returned)
+    # §4XP P5: the two phases moved out of the method return the loop's flow or None (= fall through), nothing else
+    for name in ("_turn_generate", "_turn_final_reply"):
+        ph = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+        returned = set()
+        for st in ph.body:
+            r.visit(st)
+        assert returned <= {"continue", "break", None} and {"continue", "break"} <= returned, (name, returned)
 
 
 def test_no_turn_loop_control_flow_survived_inside_the_method():

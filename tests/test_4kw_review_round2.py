@@ -120,17 +120,12 @@ def test_the_breaker_uses_the_builder():
 
 # ── (S6/S7) a member is never ordered to use a tool it lacks ─────────────────
 def test_the_member_gates_are_in_place():
-    src = ast.unparse(_TREE)
-    # checklist nudge (learn_skill / update_profile)
-    n = next(n for n in ast.walk(_TREE) if isinstance(n, ast.If) and "has_meta_intent" in ast.unparse(n.test)
-             and "meta_tools_available" in ast.unparse(n.test))
-    assert "not requester_is_member()" in ast.unparse(n.test)
-    # notify guard
-    n = next(n for n in ast.walk(_TREE) if isinstance(n, ast.If) and "notify_steer_fired" in ast.unparse(n.test)
-             and "_user_asked_for_notification" in ast.unparse(n.test))
-    assert "not requester_is_member()" in ast.unparse(n.test)
+    # §4XP P4: the steers moved to core/final_steers.py — checklist and notify are gated off for a member
+    from ghost_agent.core import final_steers as FS
+    assert FS.GATES["meta_task"].not_member and FS.GATES["notify"].not_member
     # filler guard: a member's mentioned tools are filtered to its allowlist
-    assert "tool_names = [t for t in tool_names if t in _MEMBER_ALLOWED_TOOLS]" in src
+    fill = ast.unparse(ast.parse(inspect.getsource(FS._steer_filler)))
+    assert "names = [t for t in names if t in A._MEMBER_ALLOWED_TOOLS]" in fill
 
 
 # ── (S5) the constraint extractor ────────────────────────────────────────────

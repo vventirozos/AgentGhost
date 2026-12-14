@@ -169,9 +169,10 @@ def test_every_loop_call_site_passes_the_request():
     """The three in-loop consumers: the forced-final decision, the zero-tool
     work nudge and the shape refutation — each call carries `request=`
     built from the turn's user text."""
+    from ghost_agent.core import final_steers as _FS        # §4XP P4: the work nudge moved there
     tree = ast.parse(inspect.getsource(ag))
     calls = {}
-    for n in ast.walk(tree):
+    for n in [*ast.walk(tree), *ast.walk(ast.parse(inspect.getsource(_FS._steer_announced_work)))]:
         if isinstance(n, ast.Call):
             name = getattr(n.func, "id", "") or getattr(n.func, "attr", "")
             if name in ("_forced_final_has_no_answer", "_announced_work_without_acting",
@@ -182,7 +183,7 @@ def test_every_loop_call_site_passes_the_request():
     for name, sites in calls.items():
         assert len(sites) == 1, name
         src = ast.unparse(_kw(sites[0], "request"))
-        assert ("last_user_content" in src or "request_text" in src), (name, src)
+        assert ("last_user_content" in src or "request_text" in src or src == "_req_str(f)"), (name, src)
 
 
 # ── executed: the forced final that echoes the request gets its retry ─

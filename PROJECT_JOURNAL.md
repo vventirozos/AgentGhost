@@ -62425,3 +62425,229 @@ automatic escalation to x-high, i'm not sure it helps", and "fully re-read the a
 - No A/B replay: the recordings (12-13 on) hold no main-turn page build; LOOK_NOTE's text was 16/16 in task turns.
 
 - Full suite 12-14: 8 structural failures from this round (tool_turn_ceiling name made agent.py look like a tool module → renamed turn_output_ceiling; AST pins taught to follow the recorder's `_sent_body`; look-steer run-site classified; closure fixed; recording host-state sites listed; log titles regenerated) → rerun 45,198 passed, lint OK.
+
+### §4XP — final-reply steers behind one arbiter; turn loop split — FULL PLAN (operator 12-14: "to completion, our next task")
+**Goal.** Same behaviour, simpler structure: the 7 final-reply steers of `_run_internal_turn` become pure functions
+behind ONE arbiter that owns every shared precondition, latch and priority; the 2,447-line loop is split into phase
+methods. Wording and policy changes are NOT part of it (they come after, replay-tested, each approved).
+
+**Baseline (agent.py, 12-14).** 42,169 lines; `_run_internal_turn` 32,290–34,737; 16 restart points; 74
+`InternalTurnState` fields. Current order = current priority:
+
+SPEC = `docs/reference/reliability/final_steers.html` (the one table of triggers, gates, latches, draft kept or not —
+corrected by the P0 review; this journal does not repeat it). Order = priority: announced_work, notify,
+image_markdown, filler, promise, look, meta_task (`FINAL_STEER_KINDS`).
+
+Out of scope, moved verbatim in P5: reply-language regeneration (shares the verifier's repair_round), recovery (upstream empty 34089, stall after thinking 34104, tools-off retry
+33741, queued message 33704), breakers (33145, 33259, 33314), verifier repair rounds (34270, 34691).
+
+**Phases** — each phase ends with: related tests, mutants killed, a fresh-eye review until no MAJOR, docs +
+`docs_site.py check`, a journal entry, a gated deploy where code changed, memory updated. Full suite at P4 and P7.
+
+P0 — Spec and baseline (no behaviour change)
+- Write the table above as `docs/reference/reliability/final_steers.html` (the spec every later phase is checked
+  against).
+- Add the missing tests: notify guard (fires / once / member / background job), image-markdown latch (scans every
+  message), meta_task drops its draft. Forced/final-generation cases are not driven here: P2's shadow mode
+  compares them in every existing harness test that reaches a forced final.
+- Add one `Final Steer` decision log line at each of the 7 fire points (kind, turn, request kind) → baseline fire
+  rates from live traffic before anything moves. Deploy.
+
+P1 — The module, unwired
+- `core/final_steers.py` (new; lazy import from agent.py): `TurnFacts` (frozen dataclass: reply/clean text,
+  ui_content, tools run, raw tool names, request text, requester role/kind, public reply, task/leaf turn, turn,
+  effective cap, time left, report floor, forced/final/stop flags, available tools, suppress flags, sandbox roots),
+  `Proposal(kind, text, keep_draft=True (False for meta_task), carry=None, needs_turns, needs_time_s)`, `Latch` (per request: which kinds fired, nudge
+  count).
+- Name facts by their real scope: `tools_run_this_turn` / `raw_tools_called` are PER REQUEST (never reset between
+  generations) → `TurnFacts.tool_rows_request`, `called_names_request`; keep real-vs-synthetic counts apart (row 1 vs 4–6).
+- Seven pure steer functions reproducing today's conditions EXACTLY, quirks included (rows 3, 4, 7).
+- `arbitrate(facts, latch) -> Optional[Proposal]`: today's order, today's per-steer gates (a per-steer gate table,
+  not one shared rule yet — sharing is a policy change, P7).
+- Unit tests per steer from a dict of facts; arbiter mutants (each gate, the order, each latch) all killed.
+
+P2 — Shadow mode (the equivalence gate)
+- At the final-reply branch build `TurnFacts`, run `arbitrate` on a COPY of the latch, record the old code's
+  actual decision (which block returned "continue", or none) and compare.
+- Mismatch → `Final Steer MISMATCH` warning with both decisions + facts digest; a conftest hook turns any
+  mismatch into a test failure across the WHOLE suite (every existing harness test of the loop becomes an
+  equivalence test).
+- Offline: `scripts/steer_equivalence.py` replays recorded final steps where facts can be rebuilt from the
+  messages (reply, tool names/args/results, request) — reported, not gating (live flags are not recorded).
+- Deploy; one stepwise live run + 2–3 days of normal traffic. Gate: zero unexplained mismatches.
+
+P3 — Switch, one steer at a time
+- Order: look → checklist → notify → image-markdown → filler → announced-work (has the carry side effect) →
+  trailing promise. For each: the arbiter's proposal drives (append msg UNLESS the proposal says drop-draft (meta_task), steer text, apply carry,
+  return "continue"); the old block is deleted; shadow still compares the remaining old blocks.
+- Each step: its tests + shadow-clean suite; deploy batched (2–3 steers per deploy).
+
+P4 — Latch consolidation
+- Replace `_work_nudge_used`, `notify_steer_fired`, `pending_promise_steer_fired`, `_meta_nudge_fired`,
+  `_look_steered_reqs` and the filler message scan with the one `Latch` on `InternalTurnState` (initialised where
+  the old flags were, line ~35761, carried through `_its` at ~37206/37248). Shadow removed. Full suite. Deploy.
+
+P5 — Split `_run_internal_turn` into phases
+- Mechanical moves into methods: `_gen_phase`, `_parse_phase`, `_final_reply_phase` (facts → arbiter → apply),
+  `_recovery_phase` (group B verbatim), `_breaker_checks` (C verbatim); verifier rounds untouched.
+- Target `_run_internal_turn` < 1,000 lines; update structural pins that follow the loop's shape (4gs closure,
+  4xd run sites, 4vm/4qz sends, 4xc enum) — expected, each change explained.
+- Full suite + lint. Deploy.
+
+P6 — Live verification
+- Stepwise run (delete → create → build → deploy, fresh CLI session; logs + thinking + recordings after each).
+- One CLI probe per steer (announced work, notify, image markdown, filler, promise, look, checklist): each fires
+  once, with the same text as before.
+- Read `Final Steer` fire rates after 1–2 days against the P0 baseline (same per-kind rates within noise).
+
+P7 — Policy review (proposals only; each needs the operator's yes, then its own replay-tested change)
+- Shared gates for all steers (rows 3 and 7 lack final/forced checks, 4 lacks force_stop; 2 and 5 lack turn room;
+  3's message-scan latch reads every message, not only this request's).
+- One nudge per request across ALL steers vs today's per-steer budgets.
+- Steer texts table → `scripts/decision_replay.py` batch mode for model swaps.
+
+**Acceptance (whole project).** Zero unexplained shadow mismatches (suite + live days); fire rates within noise of
+the baseline; every arbiter mutant killed; no MAJOR left in the last review round of each phase; full suite + lint
+green at P4 and P5; `_run_internal_turn` < 1,000 lines; spec page current; live stepwise run clean.
+
+**Non-goals.** New steers; wording changes; recovery/breaker/verifier logic; `_dispatch_and_process_tool_batch`
+(3,743 lines — the next candidate).
+
+**Size.** P0 ½ session · P1 1 · P2 1 + 2–3 days live · P3 1–2 · P4 ½ · P5 1 · P6 ½ · P7 ½ (proposals) —
+about 6–7 working sessions plus the shadow soak.
+
+**Rules that apply throughout.** Never edit src/ while a battery or live test runs; never delete/rename a module
+the running agent loaded (the new module is additive; old blocks are deleted inside agent.py only after deploy
+gates); deploy only at foreground_requests==0 and no running turns; tests by file list, never a bare pytest.
+
+#### §4XP P0 — DONE 12-14 (spec + baseline line + pins)
+- `Final Steer` line (🪧 `Icons.FINAL_STEER`) at the 7 fire points via `_final_steer_note` (never raises);
+  `FINAL_STEER_KINDS` = the order tried. Kind `checklist` renamed `meta_task` (r1: the verifier has its own
+  "Checklist" title). Look latch: set.pop() could evict the request just added → insertion-ordered dict (r1 nit).
+- Spec page `reference/reliability/final_steers.html` = THE table (journal no longer repeats it). Review r1: 2 MAJOR
+  (meta_task DROPS the draft — the other six keep it; its gates misdescribed), r2: 1 MAJOR (`tools_run_this_turn` and
+  `raw_tools_called` are per REQUEST) + 4 wording; r3: no MAJOR, 2 wording; all applied.
+- Historical baseline (durable log, by each steer's own text): to 10-07 3,074 req · 10-07→12-04 979 · 12-04→12-14 257;
+  promise 12/39/7, meta_task 41/3/0, others 0–3 per period, look 1.
+- Tests `test_4xp_final_steers_p0.py` (19) + look assertion; 14 mutants all killed; related 1,196 pass; docs check OK.
+
+#### §4XP P1 — module DONE 12-14 (unwired; no deploy — nothing imports it)
+- `core/final_steers.py`: `TurnFacts` (snapshots on construction; lazy `look_time_left` / `look_roots`), `Latch`,
+  `Proposal`, `GATES` (the spec's gate column as data), 7 steer functions, `async arbitrate(facts, latch, stage)`
+  with two stages (meta_task after the recovery block) and the look steer in a worker thread.
+- Review r1: no decision mismatch given the same facts; 4 MAJOR about RUNNING it — look blocked the event loop
+  (→ async arbiter + to_thread), eager report floor has a side effect (→ lazy `look_time_left`), live lists would let
+  the shadow see the loop's own rows (→ snapshots), look latch key (below); meta intent now read before its gate.
+- Tests `test_4xp_final_steers_p1.py`: the loop itself is the truth for every text, kept draft and log line (drives
+  the P0 cases through the harness); tool-list literals pinned against the loop's source.
+- **P2 builder requirements (from r1):** build facts AFTER the `_ffd_note` adjustment and BEFORE any steer acts;
+  read tools via `getattr(self, "available_tools", {}) or {}`, sandbox via `getattr(self.context, "sandbox_dir",
+  None)` (never raise where the loop did not); `look_time_left` = None when `_glog.request_remaining_s(rid)` is None,
+  else rem − `effective_report_floor(_glog.request_deadline_s(rid), rid)` — and it must NOT catch (an exception
+  skips the look, as the loop); Latch.look_fired = `str(req_id or "") in
+  (getattr(self, "_look_steered_reqs", None) or {})` (created lazily by the loop) — the agent-level dict STAYS through P4 (requests with no id share the key "": a quirk,
+  P7); the shadow's facts are built at the arbiter's entry, never at `_final_steer_note` (flags already set there), and
+  compared in the SAME step (the snapshot is shallow: row dicts are shared). P1 review r2: no MAJOR.
+
+#### §4XP P2 — shadow mode DEPLOYED 12-14 (soak 2–3 days before P3)
+- agent.py: `_final_steer_predict` (facts + latch from the loop's locals, at the first steer of each stage; never
+  raises except CancelledError) → `_xp_pred` / `_xp_pred2`; `_final_steer_note(kind, turn, pred, messages, msg,
+  carry)` compares at each fire point (kind, text = messages[-1], draft = messages[-2] is msg, `_aw_carry`);
+  `_final_steer_check(pred, None)` before the recovery block and before `if ui_content:`. Mismatch → "Steer Shadow"
+  WARNING + `final_steers.SHADOW_MISMATCHES` (cap 200); `GHOST_STEER_SHADOW=0` = off.
+- tests/conftest.py `_final_steer_shadow_must_agree`: EVERY test that drives the loop is an equivalence test.
+  Full suite: 0 mismatches in 45k tests (4 structural failures fixed: web icon map 🪧, Icons refs instead of names,
+  LOOK_TOOLS run-site, source-text pins → AST walks per the R4 ratchet). Related set after review: 8,861 pass.
+- Mutants: wiring 19/19 killed (5 needed new driven scenarios: stage-2 none check, tail carry, non-owner meta text,
+  announced→promise block, ui_content), +2 for review fixes.
+- Review r1: no MAJOR. Fixed: the look's worker-thread hop ran on EVERY plain reply (now only behind its own gate,
+  as the loop); a comparator exception was silent (now recorded). Uncovered by design: the queued-message step and
+  the forced-final retry return before the first prediction.
+- Soak gate: zero "Steer Shadow" lines in the durable log over 2–3 days of normal traffic + one stepwise run.
+
+#### §4XP P3 — the arbiter DECIDES (12-14; soak replaced by evidence, operator: "proceed")
+- Soak replaced (operator did not want to wait): offline replay of every recorded final reply since 12-13 through
+  the arbiter (scratchpad steer_replay.py — 69 replies: 65 none, 3 promise, 1 look, 0 mismatches after two replay
+  bugs of mine were fixed); 9 targeted live probes with the shadow on — fired live: filler, look, image ×2 (owner +
+  member), meta_task (probe request, no rule clause); timeout-look correctly quiet; notify/announced not provoked
+  (the model acted first) but compared as "no steer"; 0 "steer shadow" lines. Probe fact teal-4xp deleted.
+- Code: after `_xp_pred` the loop applies a proposal (once-flag per kind, look set, `_final_steer_apply`, note,
+  continue); old blocks guarded by `_xp_old` / `_xp_old2` and KEPT until P5; arbiter error → the old blocks decide
+  that reply; `GHOST_STEER_ARBITER=0` = rollback (read per reply). All seven switched at once (plan said one at a
+  time — the flag + fallback + 0 mismatches made staging buy nothing).
+- Tests `test_4xp_final_steers_p3.py`: 11 scenarios driven in BOTH modes → identical payloads, reply, steer lines,
+  old log lines. Full suite in arbiter mode: 45,373 pass; 4 structural fixed (clockwork icon map, GHOST_STEER_ARBITER
+  documented, app.js cache 19.39 with matrix_graph, `_final_steer_apply` listed as an appender in the 4vc check).
+- Mutants: switch 17/17 (4 needed "the arbiter declines what the old block would take", per kind, shadow on/off).
+- Review r1: no MAJOR. Fixed: look roots now resolved on the event loop (a concurrent project switch could move them
+  while a thread waited — the §4DG race), time/tool checks before the thread hop, member + deadline scenarios,
+  docs. RULE until P5: the shadow compares the arbiter with itself — any change to the old blocks or the arbiter gets
+  one suite run under GHOST_STEER_ARBITER=0.
+
+#### §4XP P4 — old blocks + shadow DELETED, one latch (12-14; operator: "do P4 and P5 today with the full gate")
+- Rollback = files, not a flag: the P3 tree (agent.py, final_steers.py, conftest.py, the p2 shadow tests) is kept at
+  ~/Data/AI/Data/system/backups/4xp-pre-p4/ (README there: how to re-record the golden file).
+- Oracle before deleting: every P3 scenario (13) driven through the OLD blocks (GHOST_STEER_ARBITER=0), twice,
+  byte-identical → tests/data/4xp_old_blocks_golden.json (messages after each draft, reply, Final Steer kinds, old
+  log lines). Never regenerate it from the new tree.
+- Code: the two steer points are one call each to `_final_reply_steer(self, stage, …)` (facts → arbitrate → mark
+  latch / look set → `_final_steer_apply` → Final Steer line); the four once-flags are one `final_steers.Latch`
+  (`_steer_latch`, created where the flags were reset, carried by rs/_its); shadow, GHOST_STEER_SHADOW/ARBITER,
+  `_xp_*` gone; arbiter error → WARNING "arbiter failed … reply goes on unsteered" (no old blocks to fall back to).
+  agent.py −445 lines; `_run_internal_turn` 2,097 lines.
+- 13 structural pins that read the old loop source retargeted to the module (notify wiring, member gates, filler
+  wording, image guard, checklist text, suppress flag + read-only tools now driven, 4ji request kwarg, 4xd run site
+  removed); pin ratchet baseline lowered (5 fewer text pins).
+- Mutants: 21 + 2 on the new code, all killed (7 needed direct `_final_reply_steer` tests: look eviction at 512,
+  look set across requests, stage mapping, owner/public/time-floor facts — test_4xp_final_steers_p4.py).
+- Review r1: no MAJOR. Minors fixed: spec latch column renamed, imports inside the try, golden docstring,
+  extract_4b.py marked historical.
+- P4 DEPLOYED 12-14 pid 16825 (full suite 45,360 pass + 6 structural fixed: web-client version pins 19.39 ×4, image
+  whitelist → FS.IMAGE_CAPABLE_TOOLS driven, the "Conversational fallback removed" COMMENT pin retired). Live: filler
+  fired through `_final_reply_steer` (req 8c0870a8), plain answer clean, 0 "arbiter failed".
+
+#### §4XP P5 — `_run_internal_turn` split (12-14)
+- 2,097 → 358 lines. Two regions moved VERBATIM (review: byte-identical, 1093 + 689 lines) into
+  `_turn_generate(rs, _ts)` and `_turn_final_reply(rs, _ts)`; generated by a script (scratchpad p5_extract.py) from
+  `scripts/liveness_4b.py --func _run_internal_turn` sets (52 + 47 inputs; 12 + 14 write-back). Hand-over: `_ts`
+  namespace in, the phase's `finally` writes back via `locals()`, the call site copies back in its own `finally`,
+  `if _phase is not None: return _phase`.
+- Found by hand, invisible to bytecode liveness: `locals().get("_tap")` in the final-reply region reads a name the
+  generation creates → handed across conditionally (absent stays absent).
+- Plan said 5 phases (`_gen/_parse/_final_reply/_recovery/_breaker`); two were enough for the <1,000 target and each
+  extra boundary is another hand-over to get wrong — parse/recovery/breakers stay in `_run_internal_turn`.
+- Pins: 16 structural tests followed the moved code (text reads now one `getsource` over the 4 methods; AST pins
+  re-pointed to the phase; 4gs flow test knows `return _phase`). Pin ratchet −26 (13 sites read 2 sources with 1 call
+  now — SAME assertions; recorded as the ratchet demands, it rejects any upward migration).
+- New tests test_4xp_final_steers_p5.py: hand-over symmetric, liveness at the call site re-run, <1,000 lines, `_tap`,
+  no other dynamic name read in a phase (review N3). Mutants 10/10 killed. Review r1: no MAJOR/MINOR.
+- Log records with funcName / frame dumps now show the phase names (review N2).
+
+#### §4XP P6 — closed by replay (12-14, operator: "proceed" — no 2-day wait)
+- Replay of every recorded final reply (12-13 + 12-14, 97) through the LIVE P5 code: 95 agree (83 none, 3 filler,
+  3 promise, 3 look, 2 image, 1 meta_task). 2 look differences are replay artifacts: wave4xp = the deliberate 500 s
+  deadline probe (the replay has no clock); spin4xp = the browser check FAILED before that reply (the replay rebuilds
+  tool rows from text and cannot see the failure) — that reply ran live under the P2 shadow with real rows: 0 mismatch.
+- Day-count fire rates would add little: baseline ~7 steers / 257 requests → 2 days ≈ 0–2 fires. Not fired live
+  since the switch: notify, announced_work (golden + tests cover them). Reminder cancelled.
+
+#### §4XP P7 — policy proposals (NONE applied; each needs the operator's yes, then its own replay-tested change)
+1. Same stop gates for every steer: image_markdown + meta_task fire on final/forced/stopped generations, filler on
+   stopped ones — a steer there buys a generation past the end the loop chose. Proposal: all seven blocked on
+   final/forced/stop.
+2. Turn room for notify + promise (fire up to the cap today) — proposal: turn < cap−1, as announced_work.
+3. Image latch scans the whole conversation: a steer in an EARLIER request silences a real one now. Proposal: this
+   request only (as filler).
+4. One nudge per request across all steers (today each kind has its own once-flag → up to 7 extra generations).
+   Data thin: 2 of 19 logged requests got 2 steers. Proposal: keep per-kind, but cap at 2 steers per request.
+5. Requests with no id share the look key "" (one look ever for all of them). Proposal: key by a per-request token.
+6. Keep as is (no proposal): meta_task turn < 4 absolute; meta_task drops its draft (by design, §4BE).
+7. Tooling: steer texts table → scripts/decision_replay.py batch mode, so a model swap replays every steer's
+   decision point (operator rule "test wordings at the decision point").
+- P7 APPLIED 12-14 (operator: "proceed with your recommendation" = 1, 2, 3, 5; 4 skipped — data thin; 7 later):
+  every steer blocked on final/forced/stop; notify + promise turn < cap−1; image once-check this request only
+  (earlier alerts dropped — they never counted as backing, `_conversation_haystack`); no-id requests keep the look
+  latch to themselves (only directly-driven loops lack an id). Replay of 100 recorded finals: none changes. Golden 13
+  unchanged. Mutants 11/11 (2 equivalent → dead `or` removed). Review: no MAJOR; MINOR noted: a forced final with
+  a made-up image link is no longer steered (the steered generation was tools-off anyway; finalize labels owner
+  download links). Pre-P7 copies: ~/Data/AI/Data/system/backups/4xp-pre-p7/.

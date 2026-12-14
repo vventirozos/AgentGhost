@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.38';
+import * as matrixGraphFace from './matrix_graph.js?v=19.39';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.4';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -306,6 +306,7 @@ const ICON_CLASS = {
     '📋': 'plan',     // BRAIN_PLAN
     '🧩': 'plan',     // BRAIN_CTX
     '🧭': 'plan',     // BRAIN_ROUTE
+    '🪧': 'accent',   // FINAL_STEER (§4XP: a final-reply steer fired)
     '🎯': 'plan',     // BRAIN_AIM
     '🌳': 'plan',     // MCTS_TREE
     '🔮': 'plan',     // FORESIGHT — shadow world model

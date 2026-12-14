@@ -112,11 +112,8 @@ def test_nudge_message_does_not_assert_an_instruction_that_may_not_exist():
     instructions. That is an INFERENCE, and when it was wrong the model
     complied by inventing a lesson. The replacement must hedge and must
     explicitly forbid inventing one."""
-    import inspect
-    from ghost_agent.core.agent import GhostAgent
-    src = inspect.getsource(GhostAgent.handle_chat) + inspect.getsource(GhostAgent._run_internal_turn)
-    i = src.index("Checklist Nudge")
-    block = src[i:i + 1600]
+    from ghost_agent.core import final_steers as _FS      # §4XP P4: the nudge text is built there
+    block = _FS.meta_task_text(_FS.META_RULE_CLAUSE) + _FS.meta_task_text("")
     assert "You have not fulfilled the learning/profile instructions" not in block
     assert "do NOT invent" in block
     assert "If that reading is right" in block or "appears to" in block

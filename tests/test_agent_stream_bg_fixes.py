@@ -22,7 +22,7 @@ from ghost_agent.core.agent import GhostAgent
 
 
 def _handle_chat_src():
-    return inspect.getsource(GhostAgent.handle_chat) + inspect.getsource(GhostAgent._run_internal_turn)
+    return "".join(map(inspect.getsource, (GhostAgent.handle_chat, GhostAgent._run_internal_turn, GhostAgent._turn_generate, GhostAgent._turn_final_reply)))
 
 
 class TestMidStreamFailOpen:

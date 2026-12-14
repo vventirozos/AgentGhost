@@ -133,7 +133,7 @@ class TestTheProductionSiteUsesTheBuilder:
             # `_run_internal_turn`; the pin is that it lives in the TURN
             # LOOP, not in which of the loop's two halves it ended up.
             assert _enclosing_function(site) in (
-                "handle_chat", "_run_internal_turn")
+                "handle_chat", "_run_internal_turn", "_turn_final_reply")   # §4XP P5: the final-reply phase
 
     def test_no_alert_text_is_assembled_outside_the_builder(self):
         """Enumeration: every literal carrying the alert's opening lives in

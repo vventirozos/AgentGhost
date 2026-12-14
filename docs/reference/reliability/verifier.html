@@ -41,6 +41,7 @@
       <a href="failure_dimension.html">Failure dimensions (core.failure_dimension)</a>
       <a href="fallback_chains.html">Fallback chains (tools.fallback_chains)</a>
       <a href="feedback.html">Feedback (thumbs) (core.feedback)</a>
+      <a href="final_steers.html">Final-reply steers</a>
       <a href="logging.html">Logging &amp; Monitoring</a>
       <a href="metacognition.html">Metacognition Uplift</a>
       <a href="objection.html">Objections (core.objection)</a>
@@ -1472,7 +1473,7 @@ PYTHONPATH=src python scripts/verify_bench.py --tier private --two-stage both</p
     above 0.6, or a Greek request below 0.2 &rarr; <code>("English", "Greek")</code> / <code>("Greek", "English")</code>, else None). It is consumed
     three ways: (1) <code>turn_state_check</code> carries it as the <code>reply_language</code> rule &mdash; a delivery-<em>shape</em> complaint in the
     <code>_REFUTE_TASK_ARTIFACT_RE</code> vocabulary, so it reaches both delivery paths, the verdict record and the labels, is never a project task
-    or a retroactive correction, and selects the "re-send the SAME answer in the form asked for, no tools" directive; (2) <code>_run_internal_turn</code>
+    or a retroactive correction, and selects the "re-send the SAME answer in the form asked for, no tools" directive; (2) <code>_run_internal_turn</code>'s final-reply phase <code>_turn_final_reply</code>
     (the non-streaming path, where the draft has not been delivered) checks it <em>before</em> the verifier, LLM-free, under its own gate &mdash; only
     that the one regeneration round is unspent (<code>repair_round</code>, shared with the verifier repair: never two regenerations per request) &mdash;
     discards the draft whole and re-opens the loop for exactly one <em>text-only</em> turn (a forced final: tool calls dropped, so a breaker- or

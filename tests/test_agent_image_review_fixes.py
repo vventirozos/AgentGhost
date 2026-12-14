@@ -203,14 +203,15 @@ def test_the_guard_no_longer_orders_image_generation_or_strikes():
     tree = ast.parse(inspect.getsource(A))
     assert not [n for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
                 and "for `image_generation` NOW" in n.value]
-    for n in ast.walk(tree):
-        if isinstance(n, ast.If) and any(isinstance(c, ast.Name) and c.id == "_img_alert"
-                                         for c in ast.walk(n.test)):
-            assert not any(isinstance(c, ast.AugAssign) and getattr(c.target, "id", "") == "execution_failure_count"
-                           for c in ast.walk(n))
-            break
-    else:
-        pytest.fail("the guard does not read _image_markdown_alert")
+    # §4XP P4: the guard is `final_steers._steer_image_markdown` — it reads `_image_markdown_alert` and can only
+    # propose a steer (no strike: the module has no failure counter to touch)
+    from ghost_agent.core import final_steers as _FS
+    g = ast.parse(inspect.getsource(_FS._steer_image_markdown))
+    assert any(isinstance(n, ast.Attribute) and n.attr == "_image_markdown_alert" for n in ast.walk(g))
+    assert not [n for n in ast.walk(ast.parse(inspect.getsource(_FS)))
+                if getattr(n, "id", getattr(n, "attr", None)) == "execution_failure_count"]
+    assert not [n for n in ast.walk(ast.parse(inspect.getsource(_FS))) if isinstance(n, ast.Constant)
+                and isinstance(n.value, str) and "for `image_generation` NOW" in n.value]
 
 
 # ── 6. the subject spelling ────────────────────────────────────────────────

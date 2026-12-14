@@ -37,6 +37,7 @@ async def test_a_drawing_written_and_never_looked_at_is_steered_once(monkeypatch
     final, model, logged, _, _ = await _run(monkeypatch, tmp_path, [
         _write(), ("say", "Built game.js: a spinning cube."), ("say", "Looked fine, built."), ("say", "x")])
     assert len(_steered(logged)) == 1 and "game.js" in _steered(logged)[0]
+    assert [c.split(" · ")[0] for t, c, _ in logged if t == "Final Steer"] == ["look"]     # §4XP P0
     from tests.test_4kv_slack12_fixes import _user_texts
     _u = _user_texts(model.payloads[2])
     assert any("[LOOK] This turn wrote 'game.js'" in u for u in _u), [x[:120] for x in _u]

@@ -42,10 +42,8 @@ def test_agent_xml_generation():
     assert "<function name=\"{" in combined or "xml_call += f'<parameter name=\"{" in combined, "Agent does not assemble XML cleanly for Qwen 3.5."
     assert ".get(\"name\"" in combined
 
-def test_agent_uncensored_stall_catcher():
-    from ghost_agent.core.agent import GhostAgent
-    agent_src = inspect.getsource(GhostAgent)
-    assert "Conversational fallback removed for smarter models." in agent_src, "Fallback removal comment not found."
+# test_agent_uncensored_stall_catcher retired §4XP P4: it pinned a COMMENT ("Conversational fallback removed for
+# smarter models.") that sat among the old inline steer blocks, deleted with them; there was no code behind it.
 
 def test_agent_temperature_fixed_profiles():
     """Temperature is no longer passed through from args — two fixed

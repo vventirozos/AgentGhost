@@ -1061,6 +1061,7 @@ class Icons:
     BRAIN_PLAN   = "📋"
     BRAIN_CTX    = "🧩"
     BRAIN_ROUTE  = "🧭"   # semantic routing / skill selection
+    FINAL_STEER  = "🪧"   # §4XP: a final-reply steer fired (kind + turn) — the arbiter's baseline line
     BRAIN_AIM    = "🎯"   # self-play frontier targeting
     # §4RB reasoning effort: one icon per level (operator 10-27); `effort_icon()`
     EFFORT_LOW    = "🪫"

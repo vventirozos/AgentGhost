@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Final-reply steers — Ghost Agent</title>
+<link rel="stylesheet" href="../../assets/style.css?v=ab96635d7c">
+</head>
+<body>
+<aside class="sidebar">
+  <a class="brand" href="../../index.html"><span class="mark"></span>Ghost Agent</a>
+  <nav>
+    <a href="../../index.html">What it can do</a>
+    <h3>Start</h3>
+    <a href="../../start/getting-started.html">Getting started</a>
+    <a href="../../start/installation.html">Installation</a>
+    <a href="../../start/configuration.html">Settings that matter</a>
+    <a href="../../start/troubleshooting.html">When something breaks</a>
+    <a href="../../start/glossary.html">Glossary</a>
+    <h3>Features</h3>
+    <a href="../../features/interfaces.html">Interfaces</a>
+    <a href="../../features/voice.html">Voice</a>
+    <a href="../../features/search.html">Search &amp; the web</a>
+    <a href="../../features/darkweb.html">Dark-web search</a>
+    <a href="../../features/pictures.html">Pictures</a>
+    <a href="../../features/memory.html">Memory</a>
+    <a href="../../features/documents.html">Documents (RAG)</a>
+    <a href="../../features/coding.html">Coding &amp; sandbox</a>
+    <a href="../../features/projects.html">Projects &amp; autonomy</a>
+    <a href="../../features/labs.html">Labs</a>
+    <a href="../../features/selfhood.html">Selfhood</a>
+    <a href="../../features/performance.html">Performance</a>
+    <a href="../../features/reliability.html">Reliability</a>
+    <div class="subnav">
+      <a href="audit_2026_05.html">Audit &amp; Hardening (2026-05)</a>
+      <a href="checking_and_learning.html">Checking and learning</a>
+      <a href="circuit_breaker.html">Circuit breaker</a>
+      <a href="claim_binding.html">Claim binding (core.claim_binding)</a>
+      <a href="claude_trainer.html">Claude Trainer</a>
+      <a href="evidence_gate.html">Evidence gate (core.evidence_gate)</a>
+      <a href="failure_dimension.html">Failure dimensions (core.failure_dimension)</a>
+      <a href="fallback_chains.html">Fallback chains (tools.fallback_chains)</a>
+      <a href="feedback.html">Feedback (thumbs) (core.feedback)</a>
+      <a class="current" href="final_steers.html">Final-reply steers</a>
+      <a href="logging.html">Logging &amp; Monitoring</a>
+      <a href="metacognition.html">Metacognition Uplift</a>
+      <a href="objection.html">Objections (core.objection)</a>
+      <a href="outcome.html">Turn outcome (tools.outcome)</a>
+      <a href="strikes.html">Strikes (core.strikes)</a>
+      <a href="system_tool.html">Health, weather and location (system tool) (tools.system)</a>
+      <a href="tool_failure.html">Tool failures (tools.tool_failure)</a>
+      <a href="verifier.html">Verifier (core.verifier)</a>
+    </div>
+    <a href="../../features/personal.html">Personal services</a>
+    <a href="../../features/infrastructure.html">Infrastructure</a>
+    <h3>Reference</h3>
+    <a href="../index.html">All reference pages</a>
+  </nav>
+</aside>
+<main>
+  <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
+
+  <h1>Final-reply steers</h1>
+  <p class="subtitle">What the turn loop does when the model writes what looks like its final answer &mdash; and the spec the §4XP arbiter refactor is checked against.</p>
+
+  <h2 id="what">What a steer is</h2>
+  <p>When a generation ends with text and no tool call, the turn loop (<code>GhostAgent._turn_final_reply</code> in <code>core/agent.py</code>, the final-reply phase of <code>_run_internal_turn</code> since &sect;4XP P5) tries seven checks in a fixed order. The first one that fires adds a user message with its steer text and starts one more generation (<code>return "continue"</code>). Six of them first keep the model's draft as an assistant message; <code>meta_task</code> does <strong>not</strong> &mdash; its draft is dropped. If none fires, the reply goes on to the reply-language check and the verifier.</p>
+  <p>Every steer that fires writes one log line, title <strong>Final Steer</strong> (icon 🪧): <code>&lt;kind&gt; · turn &lt;n&gt; · &lt;owner|member|…&gt; request</code>. The kinds, in the order they are tried, are <code>FINAL_STEER_KINDS</code> in <code>core/agent.py</code>. Each steer also keeps its own older log line. This page is the spec the §4XP refactor is checked against; the journal points here.</p>
+
+  <h2 id="table">The seven steers (spec of 12-14; the module reproduces it)</h2>
+  <p>"Final/forced/stop" = the three flags (in today's loop "final" is set exactly when "forced" is) <code>is_final_generation</code>, <code>force_final_response</code>, <code>force_stop</code>. "Turn" = one generation of the loop; <strong>"this request"</strong> = the whole loop: despite their names, <code>tools_run_this_turn</code> (result rows, synthetic error/refusal rows included) and <code>raw_tools_called</code> (names as the model wrote them, before aliasing; refused calls included, calls skipped by the mid-batch strike cap not) are set once per request and never reset between generations. A gap is marked <em>in italics</em>.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>#</th><th>Kind</th><th>Fires when</th><th>Gates</th><th>Once-latch</th><th>Keeps the draft</th><th>Own log title</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>announced_work</code> §4KW</td><td>the reply announces work it did not do: the whole reply, or (no real &mdash; non-synthetic, <code>_count_real_tools_safe</code> &mdash; tool row this request) an answer that ends announcing more</td><td>non-empty reply; not final/forced/stop; trailing-promise steer not fired; turn &lt; cap&minus;1</td><td><code>Latch.work_nudge_used</code></td><td>yes; in the tail case the answer before the tail is carried into the final text (<code>_po_note_carry</code>) when <code>_answer_without_tail</code> leaves any, else the standalone directive is sent and nothing is carried</td><td>Turn Budget</td></tr>
+      <tr><td>2</td><td><code>notify</code> §4LD</td><td>the user's message asks to be notified and <code>notify_operator</code> was not called this request</td><td>non-empty reply; not final/forced/stop; turn &lt; cap&minus;1 (§4XP P7); not a member; no background job launched this request.</td><td><code>Latch.notify_fired</code></td><td>yes</td><td>Notify Guard</td></tr>
+      <tr><td>3</td><td><code>image_markdown</code> §4QG</td><td>image markdown with a link nothing backs: neither the link as written nor its basename (5+ characters) appears in the conversation, and for an owner an <code>/api/download/</code> link is not a workspace file (members: conversation only); and none of <code>image_generation</code>, <code>execute</code>, <code>file_system</code>, <code>browser</code> was called this request</td><td>not a "valid final" (a code fence, or SUCCESS/DONE/COMPLETE/ERROR). not final/forced/stop (§4XP P7). No turn-room check.</td><td>scan for its alert head in this request's messages (§4XP P7: earlier requests' alerts are dropped first — they silenced real ones); with no request mark nothing is dropped (the whole conversation, as row 4). Alert rows never counted as backing a link, so dropping them changes only this check</td><td>yes</td><td>Agent Parser</td></tr>
+      <tr><td>4</td><td><code>filler</code></td><td>the reply names a tool it did not call (tool names filtered to the member set for a member), under 100 words, no tool row this request (any row, synthetic included)</td><td>non-empty reply; not final/forced/stop (stop added §4XP P7); not a "valid final" (as row 3).</td><td>scan for <code>_FILLER_ALERT_HEAD</code> in this request's messages (all messages when no <code>_request</code> mark is present)</td><td>yes</td><td>Agent Parser</td></tr>
+      <tr><td>5</td><td><code>promise</code> §4PO/§4SP</td><td>any tool row this request (synthetic included) and the last sentence promises an action</td><td>non-empty reply; not final/forced/stop; announced-work steer not used; the latest tool row is not a confirm-in-a-new-message refusal nor a <code>manage_projects</code> plan just shown (<code>{"plan_shown": true</code>) or a refused plan-only autoadvance (<code>_awaits_new_message_confirm</code>). Turn &lt; cap&minus;1 (§4XP P7).</td><td><code>Latch.promise_fired</code></td><td>yes</td><td>Pending-Promise Guard</td></tr>
+      <tr><td>6</td><td><code>look</code> §4XO</td><td>a file that draws was written and nothing looked at the picture since</td><td>non-empty reply, any tool row this request; not final/forced/stop; trailing-promise not fired and no announced-work nudge; turn &lt; cap&minus;5; no deadline, or 600 s beyond the report floor (an error in that check skips the steer); <code>browser</code>, <code>vision_analysis</code>, <code>run</code> available; not a task turn</td><td><code>_look_steered_reqs</code> (insertion-ordered, oldest dropped past 512)</td><td>yes</td><td>Look Steer</td></tr>
+      <tr><td>7</td><td><code>meta_task</code> §4TD</td><td>the request asks to record a fact or preference and none of <code>update_profile</code>, <code>create_skill</code>, <code>manage_skills</code>, <code>recall</code> was called this request</td><td>one of <code>update_profile</code>/<code>create_skill</code>/<code>manage_skills</code> available; turn &lt; 4 (absolute, not tied to the cap); not a member; not suppressed (<code>suppress_meta_task_nudges</code>). Not final/forced/stop (§4XP P7). It is reached after the empty-reply recovery (upstream-empty on any generation; stall retry when not final/forced; final generations with no answer are retried or replaced earlier), so an empty reply reaches it only on a forced non-final generation, or when an earlier round's answer is already carried.</td><td><code>Latch.meta_fired</code></td><td><strong>no</strong> &mdash; only the reminder is added</td><td>Checklist Nudge (not the verifier's "Checklist")</td></tr>
+    </tbody>
+  </table></div>
+  <p>Not steers, and not part of the refactor's arbiter: recovery after a failed generation (upstream empty, a stall after thinking, the tools-off retry, a queued message), the loop breakers, the reply-language regeneration (a final-reply regeneration that shares the verifier's <code>repair_round</code>, so it writes no Final Steer line), and the verifier's repair rounds.</p>
+
+  <h2 id="baseline">Fire-rate baseline</h2>
+  <p>From the durable log, before the <strong>Final Steer</strong> line existed (counted by each steer's own log text; meta_task = "checklist nudge"):</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Period</th><th>Requests</th><th>announced</th><th>notify</th><th>image</th><th>filler</th><th>promise</th><th>look</th><th>meta_task</th></tr></thead>
+    <tbody>
+      <tr><td>to 10-07</td><td>3,074</td><td>0</td><td>0</td><td>2</td><td>2</td><td>12</td><td>&ndash;</td><td>41</td></tr>
+      <tr><td>10-07 &rarr; 12-04</td><td>979</td><td>3</td><td>1</td><td>3</td><td>3</td><td>39</td><td>&ndash;</td><td>3</td></tr>
+      <tr><td>12-04 &rarr; 12-14</td><td>257</td><td>0</td><td>0</td><td>0</td><td>0</td><td>7</td><td>1</td><td>0</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="module">The module (§4XP P1; the only decider since P4)</h2>
+  <p><code>core/final_steers.py</code> holds the seven steers as functions of a <code>TurnFacts</code> snapshot and a <code>Latch</code>, each returning a <code>Proposal</code> (kind, the exact steer text, <code>keep_draft</code>, the carried answer for the announced-work tail, the old log line). <code>GATES</code> lists the shared preconditions of every kind as data &mdash; the table above, column "Gates". <code>await arbitrate(facts, latch, stage)</code> returns the first proposal in order; it never marks the latch.</p>
+  <ul>
+    <li><strong>Two stages.</strong> <code>STAGE_REPLY</code> (kinds 1&ndash;6) runs where the first steer runs today; <code>STAGE_AFTER_RECOVERY</code> (<code>meta_task</code>) runs after the empty-reply recovery, as today &mdash; moving it earlier would let it take an empty reply recovery should handle and skip the upstream-empty counter reset.</li>
+    <li><strong>Snapshots.</strong> <code>TurnFacts</code> copies <code>messages</code>, the tool rows and the tool names on construction: the loop appends its own steer rows as it acts.</li>
+    <li><strong>Lazy facts.</strong> <code>look_time_left</code> and <code>look_roots</code> are callables, called only when the look gate is open: the report floor records itself (<code>note_report_floor</code>) and the scoped sandbox lookup may create folders.</li>
+    <li><strong>Off the event loop.</strong> The look steer reads files, so the arbiter runs it in a worker thread, as the loop's <code>asyncio.to_thread</code>.</li>
+    <li><strong>Same exceptions.</strong> Helpers run in the loop's order, including the ones called before a gate (announced-work's detectors, meta-task's reading of the request).</li>
+  </ul>
+  <p>Tests: <code>tests/test_4xp_final_steers_p1.py</code> &mdash; every kind fires on its case, every gate flag of every kind, latches, order pairs, and the turn loop itself as the truth for each text, kept draft and log line.</p>
+
+  <h2 id="loop">How the turn loop asks (§4XP P4)</h2>
+  <p>The old inline blocks and the shadow are gone. At each of the two points the loop makes one call, <code>_final_reply_steer(self, stage, &hellip;)</code> (<code>"reply"</code> right after the dropped-call note is added to the reply; <code>"after_recovery"</code> after the empty-reply recovery). It builds <code>TurnFacts</code> from the loop's values and asks the arbiter. If a proposal comes back, it:</p>
+  <ul>
+    <li>marks the request's <code>Latch</code> (one object per request, created where the four once-flags used to be and carried turn to turn in the turn state as <code>_steer_latch</code>); a look also goes into the agent's request set <code>_look_steered_reqs</code> (insertion-ordered, the oldest of more than 512 dropped);</li>
+    <li>applies it with <code>_final_steer_apply</code> &mdash; the steer's own log line, the draft kept (all but <code>meta_task</code>), the announced-work tail's answer carried into the final text, the steer message;</li>
+    <li>writes the <strong>Final Steer</strong> line and returns the new final text; the loop continues.</li>
+  </ul>
+  <p>If building the facts or the arbiter raises, a <strong>Final Steer</strong> warning <code>arbiter failed (&hellip;) — reply goes on unsteered</code> is written and the reply goes out as drafted: advice never breaks a reply. There is no rollback switch any more; the pre-P4 files are kept outside the tree.</p>
+  <ul>
+    <li>The look steer's gates, time check, tools check and sandbox roots run on the event loop; only its file reading runs in a worker thread, as the old block did.</li>
+    <li>How it was proved: before the deletion, every scenario was driven through the old blocks (twice, byte-identical) and recorded in <code>tests/data/4xp_old_blocks_golden.json</code> &mdash; the messages after each draft, the reply, the Final Steer kinds, the old log lines. The arbiter reproduces all 13. Before that: the P2 shadow (0 mismatches in the full suite, 69 recorded live replies replayed, 9 live probes) and P3, where the arbiter decided live with the old blocks as the rollback.</li>
+  </ul>
+  <p>Tests: <code>tests/test_4xp_final_steers_p3.py</code> &mdash; the golden record; which scenarios must and must not fire (a member, a short deadline, a plain answer); nothing but the arbiter steers (each kind declined → no steer at all); an arbiter that raises; one latch per request.</p>
+
+  <h2 id="p7">Policy changes (§4XP P7, operator 12-14)</h2>
+  <ul>
+    <li>Every steer is blocked on a final, forced or stopped generation (image, filler and checklist were not: a steer there bought a generation past the end the loop chose).</li>
+    <li>Notify and promise need a turn left (turn &lt; cap&minus;1), as announced work.</li>
+    <li>The image steer's once-check reads this request only.</li>
+    <li>A request with no id keeps its look latch to itself (only the loop driven directly has none — <code>handle_chat</code> always assigns one); only requests with an id go into <code>_look_steered_reqs</code>; before, every id-less request shared the key <code>""</code>, so the first one's look silenced all later ones.</li>
+  </ul>
+  <p>Replayed over every recorded final reply (100): none changes. Kept as is: one steer per kind per request (no cap across kinds); the checklist's absolute turn &lt; 4 and its dropped draft.</p>
+
+  <h2 id="refactor">The refactor (§4XP)</h2>
+  <p>Planned in <code>PROJECT_JOURNAL.md</code> §4XP: the seven checks become pure functions in <code>core/final_steers.py</code> behind one arbiter that owns the gates, the latches and the order; a shadow mode compared the arbiter with the old code on every final reply before the switch (P3), and the old code was deleted in P4. Behaviour is preserved exactly, including the gaps marked <em>in italics</em> and meta_task's dropped draft &mdash; changing those is a separate decision (P7).</p>
+  <p>Tests: <code>tests/test_4xp_final_steers_p0.py</code> (one line per kind, the order, the pins for steers that had none, the draft difference, the image latch over earlier requests).</p>
+</main>
+</body>
+</html>

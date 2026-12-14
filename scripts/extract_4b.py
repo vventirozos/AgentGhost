@@ -2,6 +2,9 @@
 """§4GS — decomposition step 4b: extract handle_chat's internal-consumer
 region into `GhostAgent._run_internal_turn`.
 
+HISTORICAL (ran once, §4GS): its name lists and line numbers describe the tree of that day — e.g. the four
+final-steer flags it names became one `_steer_latch` in §4XP P4. Do not re-run it on today's tree.
+
 The 2026-07-23 attempt stopped because the INPUT/REPACK sets could not be
 computed safely with AST heuristics. They are now computed by
 `scripts/liveness_4b.py` from BYTECODE liveness over the real CFG, so this

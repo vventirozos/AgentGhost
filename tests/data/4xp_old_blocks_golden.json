@@ -1,0 +1,334 @@
+{
+ "announced_then_promise": {
+  "final": "Found the page. I will now summarise it for you.",
+  "kinds": [
+   "announced_work"
+  ],
+  "old_logs": [
+   [
+    "Turn Budget",
+    "the reply ends by announcing work it did not do — one continuation with the do-it-or-answer directive (reply shape, no tool ran)"
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "what are the latest GDP figures?",
+     "role": "user"
+    },
+    {
+     "content": "I'll start by searching the web for the latest figures.",
+     "role": "assistant"
+    }
+   ],
+   [
+    {
+     "content": "I'll start by searching the web for the latest figures.",
+     "role": "assistant"
+    },
+    {
+     "content": "SYSTEM ALERT: your last message ended by ANNOUNCING work ('Let me search…', 'I'll check…', 'Ας κάνω έρευνα…') with NO tool call — the step it announces did not happen, and the user would receive only the announcement. Either make the tool call(s) now, or answer directly from what you already know. Do NOT describe work you have not done.",
+     "role": "user"
+    },
+    {
+     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\ngdp\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "announced_work": {
+  "final": "The latest figures are not available to me.",
+  "kinds": [
+   "announced_work"
+  ],
+  "old_logs": [
+   [
+    "Turn Budget",
+    "the reply ends by announcing work it did not do — one continuation with the do-it-or-answer directive (reply shape, no tool ran)"
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "what are the latest GDP figures?",
+     "role": "user"
+    },
+    {
+     "content": "I'll start by searching the web for the latest figures.",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "deadline_look": {
+  "final": "Built game.js.",
+  "kinds": [],
+  "old_logs": [],
+  "steps": [
+   [
+    {
+     "content": "build me a small 3D scene in game.js",
+     "role": "user"
+    },
+    {
+     "content": "<tool_call>\n<function name=\"file_system\">\n<parameter name=\"operation\">\nwrite\n</parameter>\n<parameter name=\"path\">\ngame.js\n</parameter>\n<parameter name=\"content\">\nx\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "filler": {
+  "final": "I cannot tell.",
+  "kinds": [
+   "filler"
+  ],
+  "old_logs": [
+   [
+    "Agent Parser",
+    "Caught conversational filler without XML (web_search)."
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "what is the weather in Kos?",
+     "role": "user"
+    },
+    {
+     "content": "Let me use `web_search` to look that up for you.",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "image_markdown": {
+  "final": "A cat is a small animal.",
+  "kinds": [
+   "image_markdown"
+  ],
+  "old_logs": [
+   [
+    "Agent Parser",
+    "Caught image markdown without tool call."
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "describe a cat",
+     "role": "user"
+    },
+    {
+     "content": "Here it is: ![cat](cat.png)",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "look": {
+  "final": "ok",
+  "kinds": [
+   "look"
+  ],
+  "old_logs": [
+   [
+    "Look Steer",
+    "'game.js' draws and the turn never looked — asking for one look before the final reply (once)"
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "build me a small 3D scene in game.js",
+     "role": "user"
+    },
+    {
+     "content": "<tool_call>\n<function name=\"file_system\">\n<parameter name=\"operation\">\nwrite\n</parameter>\n<parameter name=\"path\">\ngame.js\n</parameter>\n<parameter name=\"content\">\nx\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    }
+   ],
+   [
+    {
+     "content": "<tool_call>\n<function name=\"file_system\">\n<parameter name=\"operation\">\nwrite\n</parameter>\n<parameter name=\"path\">\ngame.js\n</parameter>\n<parameter name=\"content\">\nx\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    },
+    {
+     "content": "<tool_response name=\"file_system\">\n### 1. Staff profile — professional pages only\n</tool_response>",
+     "role": "user"
+    },
+    {
+     "content": "Built game.js.",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "member_image": {
+  "final": "A cat is a small animal.",
+  "kinds": [
+   "image_markdown"
+  ],
+  "old_logs": [
+   [
+    "Agent Parser",
+    "Caught image markdown without tool call."
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "describe a cat",
+     "role": "user"
+    },
+    {
+     "content": "Here it is: ![cat](cat.png)",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "member_notify": {
+  "final": "The report is built.",
+  "kinds": [],
+  "old_logs": [],
+  "steps": [
+   [
+    {
+     "content": "Build the report and notify me when it is done.",
+     "role": "user"
+    },
+    {
+     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\nx\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "meta_task": {
+  "final": "Noted.",
+  "kinds": [
+   "meta_task"
+  ],
+  "old_logs": [
+   [
+    "Checklist Nudge",
+    "Enforcing meta-task compliance"
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "Remember that my favourite colour is blue.",
+     "role": "user"
+    }
+   ]
+  ]
+ },
+ "notify": {
+  "final": "Built.",
+  "kinds": [
+   "notify"
+  ],
+  "old_logs": [
+   [
+    "Notify Guard",
+    "Turn ending without the notification the user explicitly asked for — steering to notify_operator (once)."
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "Build the report and notify me when it is done.",
+     "role": "user"
+    },
+    {
+     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\nx\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    }
+   ],
+   [
+    {
+     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\nx\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    },
+    {
+     "content": "<tool_response name=\"web_search\">\n### 1. Staff profile — professional pages only\n</tool_response>",
+     "role": "user"
+    },
+    {
+     "content": "The report is built.",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "plain": {
+  "final": "Kos is an island in the Dodecanese.",
+  "kinds": [],
+  "old_logs": [],
+  "steps": []
+ },
+ "promise": {
+  "final": "Kos is an island.",
+  "kinds": [
+   "promise"
+  ],
+  "old_logs": [
+   [
+    "Pending-Promise Guard",
+    "Final reply ends promising an action ('I will now summarise it for you.') — steering to act-or-admit (once)."
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "summarise the page about Kos",
+     "role": "user"
+    },
+    {
+     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\nx\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    }
+   ],
+   [
+    {
+     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\nx\n</parameter>\n</function>\n</tool_call>",
+     "role": "assistant"
+    },
+    {
+     "content": "<tool_response name=\"web_search\">\n### 1. Staff profile — professional pages only\n</tool_response>",
+     "role": "user"
+    },
+    {
+     "content": "I fetched the page. I will now summarise it for you.",
+     "role": "assistant"
+    }
+   ]
+  ]
+ },
+ "tail_carry": {
+  "final": "Kos has about 33,000 people.\n\nThat is the population.",
+  "kinds": [
+   "announced_work"
+  ],
+  "old_logs": [
+   [
+    "Turn Budget",
+    "the reply answers, then ends by announcing work it did not do — one continuation with the do-it-or-answer directive (reply shape, no tool ran)"
+   ]
+  ],
+  "steps": [
+   [
+    {
+     "content": "how many people live on Kos?",
+     "role": "user"
+    },
+    {
+     "content": "Kos has about 33,000 people. Next, I'll look up the weather there.",
+     "role": "assistant"
+    }
+   ]
+  ]
+ }
+}

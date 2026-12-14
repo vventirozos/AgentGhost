@@ -140,7 +140,9 @@ def test_dropped_tool_call_counts_as_no_answer_on_breaker_forced_finals():
     """`_dropped_this_turn = True` is set inside the final-generation drop
     branch, and the NO-ANSWER If reads it together with the breaker flag."""
     sets = [n for n in ast.walk(_TREE) if isinstance(n, ast.Assign)
-            and getattr(n.targets[0], "id", "") == "_dropped_this_turn"]
+            and getattr(n.targets[0], "id", "") == "_dropped_this_turn"
+            # §4XP P5: the final-reply phase unpacks its inputs (`x = _ts.x`) — a hand-over, not a set
+            and not (isinstance(n.value, ast.Attribute) and getattr(n.value.value, "id", "") == "_ts")]
     values = sorted(str(getattr(n.value, "value", None)) for n in sets)
     assert values == ["False", "True"]
     true_set = next(n for n in sets if n.value.value is True)

@@ -70,18 +70,16 @@ def test_incidental_slack_deep_inside_pasted_document_ignored():
 
 
 def test_guard_wiring_in_turn_loop():
-    # Source pin (suite convention for deep turn-loop branches): the guard
-    # must be one-shot, respect force-finalisation, and key on the
-    # notify_operator tool not having run this request.
-    from pathlib import Path
-    src = (Path(__file__).resolve().parents[1] / "src" / "ghost_agent"
-           / "core" / "agent.py").read_text()
-    assert "notify_steer_fired = False" in src
-    assert '"notify_operator" not in raw_tools_called' in src
-    assert "_user_asked_for_notification(last_user_content)" in src
-    guard = src[src.index("Catch a PROMISED NOTIFICATION"):][:2000]   # §4LD added the launched-job clause
-    assert "not force_final_response" in guard
-    assert "not is_final_generation" in guard
-    assert "not force_stop" in guard
-    assert "notify_steer_fired = True" in guard
-    assert "SYSTEM ALERT" in guard
+    # §4XP P4: the guard moved from the turn loop to core/final_steers.py (`_steer_notify`). It must be one-shot
+    # per request, respect force-finalisation, and key on notify_operator not having run this request.
+    import ast
+    import inspect
+    from ghost_agent.core import final_steers as FS
+    g = FS.GATES["notify"]
+    assert g.final and g.forced and g.stop                  # not on a final / forced / stopped generation
+    assert "notify_fired" in g.blocked_by                   # once per request
+    assert FS._LATCH_OF["notify"] == "notify_fired"
+    src = ast.unparse(ast.parse(inspect.getsource(FS._steer_notify)))
+    assert "'notify_operator' in f.called_names_request" in src
+    assert "A._user_asked_for_notification(f.request)" in src
+    assert FS.NOTIFY_STEER_TEXT.startswith("SYSTEM ALERT")

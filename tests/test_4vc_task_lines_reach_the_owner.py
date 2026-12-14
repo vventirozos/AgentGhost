@@ -174,7 +174,10 @@ _OTHER_CALLS = {"_head_insert", "_scrub_member_download_links", "self._member_fi
                 "_fresh_removal_marks", "_qb.mode", "list", "asyncio.to_thread", "_drop_missing_download_links",
                 "self._adaptive_bon_final",              # best-of-N: a new generation, not a filter
                 "self._parse_assistant_tool_calls",      # the turn's text from the raw output — tested below
-                "request_id_context.get", "ui_content.replace", "re.sub", "getattr", "bool", "int", "str", "type"}
+                "request_id_context.get", "ui_content.replace", "re.sub", "getattr", "bool", "int", "str", "type",
+                # §4XP P3: applies a final-reply steer proposal — APPENDS the announced-work tail's carried answer
+                # (the old inline block's `_answer_without_tail` text, unchanged), never filters the reply
+                "_final_steer_apply"}
 _STR_METHODS = {"strip", "rstrip", "lstrip", "join"}
 
 

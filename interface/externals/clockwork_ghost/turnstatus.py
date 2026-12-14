@@ -157,6 +157,7 @@ ICON_CLASS = {
     "📋": "plan",
     "🧩": "plan",
     "🧭": "plan",
+    "🪧": "accent",   # FINAL_STEER (§4XP)
     "🎯": "plan",
     "🌳": "plan",
     "🔮": "plan",

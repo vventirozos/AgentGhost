@@ -131,26 +131,26 @@ class TestSuppressMetaTaskNudges:
         """Verify the agent.py source wires the suppress flag into the
         checklist-nudge conditional (structural test so we don't have to
         run the full handle_chat loop)."""
+        # §4XP P4: driven through the module the loop asks (the flag reaches it as `suppress_meta`)
+        from tests.test_4xp_final_steers_p1 import facts
+        from ghost_agent.core import final_steers as FS
+        kw = dict(clean_ui="Noted.", request="Remember that my favourite colour is blue.",
+                  available_tools=("update_profile",))
+        assert FS._steer_meta_task(facts(**kw), FS.Latch()) is not None
+        assert FS._steer_meta_task(facts(suppress_meta=True, **kw), FS.Latch()) is None
         import inspect
-        from ghost_agent.core.agent import GhostAgent
-        src = inspect.getsource(GhostAgent)
-        assert "suppress_meta_task_nudges" in src
-        # Must be checked before the nudge fires
-        nudge_idx = src.index('"Checklist Nudge"')
-        suppress_idx = src.index("suppress_meta_task_nudges")
-        assert suppress_idx < nudge_idx
+        from ghost_agent.core import agent as A
+        assert 'getattr(agent, "suppress_meta_task_nudges", False)' in inspect.getsource(A._final_reply_steer)
 
     def test_readonly_meta_tools_discharge_nudge(self):
         """`recall` and the like are READ-ONLY surface tools — the nudge
         must treat calling one as meta-task satisfied. Without this exemption the nudge kept firing in
         production and the model eventually wrote a noop deduplicated
         skill to silence it (trace 15:17, request 5C)."""
-        import inspect
-        from ghost_agent.core.agent import GhostAgent
-        src = inspect.getsource(GhostAgent)
-        # And it must be used to set meta_tools_called = True before
-        # the nudge check. We assert the read-only exemption lines
-        # appear textually before the nudge log line.
-        exempt_idx = src.index("read_only_meta_tools_called")
-        nudge_idx = src.index('"Checklist Nudge"')
-        assert exempt_idx < nudge_idx
+        from tests.test_4xp_final_steers_p1 import facts
+        from ghost_agent.core import final_steers as FS
+        kw = dict(clean_ui="Noted.", request="Remember that my favourite colour is blue.",
+                  available_tools=("update_profile", "recall"))
+        assert FS._steer_meta_task(facts(**kw), FS.Latch()) is not None
+        for read_only in ("recall", "manage_skills"):
+            assert FS._steer_meta_task(facts(called_names_request=frozenset({read_only}), **kw), FS.Latch()) is None

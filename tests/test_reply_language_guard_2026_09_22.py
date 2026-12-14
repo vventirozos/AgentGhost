@@ -328,7 +328,7 @@ async def test_the_kill_switch(monkeypatch):
 
 def _internal_turn_tree():
     import textwrap
-    tree = ast.parse(textwrap.dedent(inspect.getsource(GhostAgent._run_internal_turn)))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(GhostAgent._turn_final_reply)))   # §4XP P5: its phase
     for node in ast.walk(tree):
         for child in ast.iter_child_nodes(node):
             child._parent = node  # noqa: SLF001

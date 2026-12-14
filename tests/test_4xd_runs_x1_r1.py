@@ -283,9 +283,9 @@ RUN_SITES = {
     ("core/agent.py", "_starts_new_work"): "args",
     ("core/agent.py", "_open_promoted_jobs"): "args: a `run collect` of a promoted job closes it for the promise alert (§4XO)",
     ("core/agent.py", "_WORK_TOOLS"): "name: new-work refusal on a status question",
+    ("core/final_steers.py", "LOOK_TOOLS"): "name: the §4XP look steer asks whether `run` is AVAILABLE (to serve "
+                                            "the page) — it reads no run result",
     ("core/agent.py", "_SANDBOX_TOOLS"): "name",
-    ("core/agent.py", "GhostAgent._run_internal_turn"): "name: the §4XO look steer asks whether `run` is AVAILABLE "
-                                                       "(to serve the page) — it reads no run result",
     ("core/agent.py", "_batch_call_depends"): "args: batch order",
     ("core/agent.py", "_run_call_depends"): "args: batch order",
     ("core/agent.py", "_batch_as_run"): "args: an alias read as `run` for batch order",

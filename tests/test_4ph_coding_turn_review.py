@@ -264,7 +264,7 @@ def test_both_delivery_paths_pass_the_reply_to_the_note():
 
 
 def test_the_in_loop_repair_consults_the_claim_arm():
-    t = P.tree(A.GhostAgent._run_internal_turn)
+    t = P.tree(A.GhostAgent._turn_final_reply)          # §4XP P5: the in-loop repair lives in the final-reply phase
     assert P.calls(t, "unbacked_claim_directive"), "in-loop repair never asks the claim arm"
     vals = [P.U(a.value) for a in P.assigns(t, "_unverified")]
     # BOTH verdict branches (async and sync) consult the arm…

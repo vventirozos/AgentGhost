@@ -2,6 +2,7 @@
 
 from ..utils.json_store import open_append  # torn-tail-safe JSONL appends (§4MF)
 import asyncio
+import types as _types
 import contextvars
 import datetime
 import hashlib
@@ -7777,6 +7778,92 @@ TURN_BUDGET_EXTENSION_MIN_S = 180.0
 #: §4XO look steer r1 M1: wall time a look needs past the report reserve (serve, screenshot, verify_ui, the reply)
 LOOK_STEER_MIN_S = 600.0
 
+# §4XP P0 (operator 12-14): every final-reply steer that fires writes ONE `Final Steer` line with its kind — the
+# per-kind fire-rate baseline the arbiter refactor is measured against. Order = the order the arbiter tries
+# them (= priority); the steers themselves live in core/final_steers.py since §4XP P4.
+FINAL_STEER_KINDS = ("announced_work", "notify", "image_markdown", "filler", "promise", "look", "meta_task")
+
+
+def _final_steer_note(kind: str, turn: int) -> None:
+    """Never raises: it runs on the hottest path, right before the steer's `return "continue"`."""
+    try:
+        from ..utils.logging import request_kind as _rk
+        pretty_log("Final Steer", f"{kind} · turn {turn} · {_rk()} request", icon=Icons.FINAL_STEER)
+    except Exception:
+        pass
+
+
+def _final_steer_apply(p, messages, msg, final_ai_content, context) -> str:
+    """Apply a steer proposal exactly as the old inline blocks did (§4XP P3) — its log line, the draft kept (all
+    but meta_task), the announced-work tail's answer carried into the final text, the steer message. Returns the
+    new `final_ai_content`."""
+    pretty_log(p.log_title, p.log_text, level=p.log_level, icon=p.log_icon)
+    if p.keep_draft:
+        messages.append(msg)
+    if p.carry:
+        if final_ai_content and not final_ai_content.endswith("\n\n"):
+            final_ai_content += "\n\n"
+        _po_note_carry(context, request_id_context.get(), len(final_ai_content or ""), p.carry)
+        final_ai_content += p.carry
+    messages.append({"role": "user", "content": p.text})
+    return final_ai_content
+
+
+_LOOK_REQS_MAX = 512
+
+
+async def _final_reply_steer(agent, stage: str, *, latch, msg, final_ai_content, req_id, clean_ui, ui_content,
+                             last_user_content, turn, max_turns, is_final, forced, stop, tools_run, raw_called,
+                             messages):
+    """§4XP: the final-reply steers of one stage ("reply": the six before the empty-reply recovery;
+    "after_recovery": the checklist) from the loop's own values at that point. If one fires: its once-flag is set
+    (the request's `latch`; look → the agent's request set), the steer is applied, the Final Steer line written,
+    and the new `final_ai_content` returned — the caller continues the loop. None = no steer: the reply goes on.
+    An arbiter error is logged and the reply goes on unsteered (advice never breaks a reply)."""
+    rid = str(req_id or "")
+    try:
+        from . import final_steers as _FS
+        from ..utils.logging import request_kind as _rk
+
+        def _time_left():                    # lazy, and must not catch: an error skips the look, as the loop
+            rem = _glog.request_remaining_s(rid)
+            if rem is None:
+                return None
+            return rem - effective_report_floor(_glog.request_deadline_s(rid), rid)
+
+        facts = _FS.TurnFacts(
+            clean_ui=clean_ui, ui_content=ui_content or "", request=last_user_content, turn=turn,
+            max_turns=max_turns, is_final=bool(is_final), forced=bool(forced), stop=bool(stop),
+            member=requester_is_member(), owner_request=_rk() == "owner", public_reply=reply_is_public(),
+            task_turn=_is_task_turn(agent.context), tool_rows_request=tools_run, called_names_request=raw_called,
+            available_tools=tuple((getattr(agent, "available_tools", {}) or {}).keys()), messages=messages,
+            sandbox_dir=getattr(agent.context, "sandbox_dir", None),
+            suppress_meta=getattr(agent, "suppress_meta_task_nudges", False), look_time_left=_time_left,
+            look_roots=lambda: (agent._scoped_sandbox_for(_PROJECT_ID_UNCAPTURED), agent._scoped_sandbox_for(None)))
+        # §4XP P7 (proposal 5): a request with no id has only its own latch — they all shared the key "" before,
+        # so the first one's look silenced every later one
+        if rid:
+            latch.look_fired = rid in (getattr(agent, "_look_steered_reqs", None) or {})
+        st = _FS.STAGE_REPLY if stage == "reply" else _FS.STAGE_AFTER_RECOVERY
+        p = await _FS.arbitrate(facts, latch, st)
+    except Exception as e:  # noqa: BLE001 — advice never breaks a reply
+        pretty_log("Final Steer", f"arbiter failed ({type(e).__name__}: {e})"[:240] + " — reply goes on unsteered",
+                   level="WARNING", icon=Icons.WARN)
+        return None
+    if p is None:
+        return None
+    latch.mark(p.kind)
+    if p.kind == "look" and rid:
+        reqs = getattr(agent, "_look_steered_reqs", None)
+        if reqs is None:
+            reqs = agent._look_steered_reqs = {}
+        reqs[rid] = True
+        if len(reqs) > _LOOK_REQS_MAX:
+            del reqs[next(iter(reqs))]
+    out = _final_steer_apply(p, messages, msg, final_ai_content, agent.context)
+    _final_steer_note(p.kind, turn)
+    return out
+
 
 def build_is_converging(script_iter) -> bool:
     """True when the LAST attributed suite run of some code file this request
@@ -13875,8 +13962,7 @@ class InternalTurnState:
     _final_len_at_turn_start: Any = None
     _forced_final_dropped: Any = None
     _forced_final_retry_used: Any = None
-    _work_nudge_used: Any = None
-    _meta_nudge_fired: Any = None
+    _steer_latch: Any = None                 # §4XP P4: the final-reply steers' once-flags (final_steers.Latch)
     _origin_token: Any = None
     _proj_task_closed_this_req: Any = None
     _repair_reentry_active: Any = None
@@ -13921,10 +14007,8 @@ class InternalTurnState:
     messages: Any = None
     model: Any = None
     msg: Any = None
-    notify_steer_fired: Any = None
     parse_failure_reason: Any = None
     payload: Any = None
-    pending_promise_steer_fired: Any = None
     preflight_blocks_this_request: Any = None
     prev_turn_opening_words: Any = None
     raw_tools_called: Any = None
@@ -32313,8 +32397,7 @@ class GhostAgent:
         _final_len_at_turn_start = rs._final_len_at_turn_start
         _forced_final_dropped = rs._forced_final_dropped
         _forced_final_retry_used = rs._forced_final_retry_used
-        _work_nudge_used = rs._work_nudge_used
-        _meta_nudge_fired = rs._meta_nudge_fired
+        _steer_latch = rs._steer_latch
         _origin_token = rs._origin_token
         _proj_task_closed_this_req = rs._proj_task_closed_this_req
         _repair_reentry_active = rs._repair_reentry_active
@@ -32359,10 +32442,8 @@ class GhostAgent:
         messages = rs.messages
         model = rs.model
         msg = rs.msg
-        notify_steer_fired = rs.notify_steer_fired
         parse_failure_reason = rs.parse_failure_reason
         payload = rs.payload
-        pending_promise_steer_fired = rs.pending_promise_steer_fired
         preflight_blocks_this_request = rs.preflight_blocks_this_request
         prev_turn_opening_words = rs.prev_turn_opening_words
         raw_tools_called = rs.raw_tools_called
@@ -32399,6 +32480,363 @@ class GhostAgent:
             tool_call_flood_detected = False
             reasoning_content = ""        # §4RF: bound on every path to the cut-in-thinking branch
             stream_finish_reason = None
+            _ts = _types.SimpleNamespace(
+                TurnCancelled=TurnCancelled, _final_len_at_turn_start=_final_len_at_turn_start,
+                _forced_final_dropped=_forced_final_dropped,
+                _forced_final_retry_used=_forced_final_retry_used,
+                _proj_task_closed_this_req=_proj_task_closed_this_req, _raw_reply_empty=_raw_reply_empty,
+                _repair_reentry_active=_repair_reentry_active,
+                _repair_reentry_rows_at=_repair_reentry_rows_at,
+                _repair_reentry_tools_at=_repair_reentry_tools_at, _stable_conv_fp=_stable_conv_fp,
+                _steer_latch=_steer_latch, _turn_reg=_turn_reg, _verdict_is_fresh=_verdict_is_fresh,
+                _verifier_verdict_cache=_verifier_verdict_cache, _vr=_vr,
+                cross_turn_repeat_hits=cross_turn_repeat_hits, current_trajectory_id=current_trajectory_id,
+                effective_max_turns=effective_max_turns, execution_failure_count=execution_failure_count,
+                final_ai_content=final_ai_content, force_final_response=force_final_response,
+                force_stop=force_stop, forget_was_called=forget_was_called,
+                has_coding_intent=has_coding_intent, is_final_generation=is_final_generation,
+                last_user_content=last_user_content, last_was_failure=last_was_failure, lc=lc,
+                messages=messages, model=model, msg=msg, parse_failure_reason=parse_failure_reason,
+                payload=payload, prev_turn_opening_words=prev_turn_opening_words,
+                raw_tools_called=raw_tools_called, reasoning_content=reasoning_content,
+                repair_round=repair_round, req_id=req_id, req_messages=req_messages,
+                stream_finish_reason=stream_finish_reason, stream_response=stream_response, strikes=strikes,
+                thinking_cap_events=thinking_cap_events, thinking_loop_detected=thinking_loop_detected,
+                tool_call_flood_detected=tool_call_flood_detected, tool_calls=tool_calls,
+                tools_run_this_turn=tools_run_this_turn, transient_failure_count=transient_failure_count,
+                turn=turn, ui_content=ui_content,
+            )
+            try:
+                _phase = await self._turn_generate(rs, _ts)
+            finally:
+                _raw_reply_empty = _ts._raw_reply_empty
+                cross_turn_repeat_hits = _ts.cross_turn_repeat_hits
+                execution_failure_count = _ts.execution_failure_count
+                final_ai_content = _ts.final_ai_content
+                force_final_response = _ts.force_final_response
+                force_stop = _ts.force_stop
+                messages = _ts.messages
+                msg = _ts.msg
+                prev_turn_opening_words = _ts.prev_turn_opening_words
+                reasoning_content = _ts.reasoning_content
+                stream_finish_reason = _ts.stream_finish_reason
+                thinking_cap_events = _ts.thinking_cap_events
+                if hasattr(_ts, "_tap"):
+                    _tap = _ts._tap
+            if _phase is not None:
+                return _phase
+
+            content = msg.get("content") or ""
+
+            # Merge upstream reasoning_content if present (some models return it as a separate field)
+            if msg.get("reasoning_content"):
+                content = f"<think>\n{msg.get('reasoning_content')}\n</think>\n" + content
+
+            tool_calls, ui_content, parse_failure_reason = self._parse_assistant_tool_calls(content, msg)
+
+            # A call turn's visible text is narration before the call, never the
+            # answer: there the reasoning may end with the tag itself (probe-f6).
+            # On a final generation the calls are dropped and this text IS the
+            # reply, so it is not narration before a call (§4KN R3).
+            ui_content = _strip_orphan_think_close(
+                _strip_think_blocks(ui_content),
+                call_turn=bool(tool_calls) and not is_final_generation).strip()
+
+            # --- HALLUCINATION & LEAK SCRUBBERS --- (§4VC: one named helper, driven by its tests)
+            if ui_content:
+                ui_content = _scrub_turn_reply(ui_content)
+
+            # CRITICAL: Preserve the raw XML tags in the assistant's internal message context so it remembers!
+            # BUT STRIP <think> blocks to prevent cognitive looping!
+            clean_content_for_history = _strip_think_blocks(content).strip()
+            # …EXCEPT when the XML failed to parse: replaying the
+            # broken bytes teaches the model to copy its own
+            # mistake on every retry (req 65d8cf76 looped 5x on a
+            # one-character lesion this way). Replace the failed
+            # block(s) with a constant-size note; the parsed calls
+            # (if any) live on in msg["tool_calls"] and their
+            # results in the following tool messages. Gate on an
+            # ACTUAL failed block — not on parse_failure_reason
+            # alone: "truncated" is stamped by pre-parse counting
+            # and can accompany a fully parsed+executed call, and
+            # scrubbing that would ask the model to re-run a
+            # mutation that already succeeded. The gate also
+            # guarantees the note's "SYSTEM ERROR below" promise:
+            # the recovery hint only fires for system_parse_error
+            # entries.
+            if parse_failure_reason and any(
+                (tc.get("function") or {}).get("name") == "system_parse_error"
+                for tc in tool_calls
+            ):
+                clean_content_for_history = _scrub_unparsed_tool_call_text(
+                    clean_content_for_history, parse_failure_reason,
+                )
+            msg["content"] = clean_content_for_history
+            msg["tool_calls"] = tool_calls
+
+            # Defense-in-depth for terminal tools and other cases
+            # where an earlier step set `force_final_response`. The
+            # turn was promised to be text-only, but the model can
+            # still emit a `<tool_call>` — especially after a
+            # terminal tool like `self_play` whose result text
+            # ("DO NOT call ... again") is buried inside a
+            # `<tool_response>` block and loses to the strong
+            # system-prompt directive above it. Drop those
+            # hallucinated tool_calls so the loop converges.
+            # ⚠ GATED ON `is_final_generation`, NOT `force_final_response`
+            # (2026-09-04). Those differ: `is_final_generation` is
+            # `force_final_response OR required_tool == "none"`, so a
+            # planner that signalled only through `required_tool` reached
+            # here with the flag unset and its tool_calls were dispatched
+            # on a turn declared text-only. The STREAM side already used
+            # the wider predicate (`_stream_scrub_active =
+            # bool(is_final_generation)`), so the two halves of the same
+            # promise disagreed. That gap became reachable the moment the
+            # schemas stayed attached on final-generation turns (see the
+            # payload block): the model can now see the tools it is being
+            # told not to call, and `tool_choice:"none"` suppresses the
+            # PARSED call but not the model emitting the XML in content
+            # (measured: llama.cpp returns tool_calls=[] and leaves the
+            # `<tool_call>` text in `content`, which this agent's own XML
+            # parser then picks up). One predicate, both halves.
+            _dropped_this_turn = False
+            _dropped_names = None
+            # §4OE-1b: a breaker-forced report turn that wrote its report as a
+            # file — the write runs (once), the next turn answers with its link
+            _report_write_ok = bool(is_final_generation and tool_calls and _report_write_allowed(
+                tool_calls, self.context, turn=turn, max_turns=effective_max_turns))
+            if _report_write_ok:
+                _rw_paths = [p for _op, p in _report_write_calls(tool_calls)]
+                self.context._report_write_used = True
+                self.context._report_write_paths = _rw_paths
+                self.context._report_write_rows_at = len(tools_run_this_turn or [])   # §4OG-4 (g): this turn's rows only
+                # the text beside the call ("Let me compile the findings…") is
+                # working narration; it must not open the answer (review MAJOR 3)
+                ui_content = ""
+                pretty_log(
+                    "Report Write",
+                    "the report turn wrote its report as a file ("
+                    + ", ".join(_rw_paths[:4]) + ") — the write runs; the next turn answers with its link",
+                    level="WARNING", icon=Icons.WARN,
+                )
+            if is_final_generation and tool_calls and not _report_write_ok:
+                dropped = [tc.get("function", {}).get("name", "?") for tc in tool_calls]
+                _dropped_this_turn = True
+                _dropped_names = dropped
+                logger.warning(
+                    "Dropping %d tool_call(s) — final-generation turn (names=%s)",
+                    len(tool_calls), dropped,
+                )
+                # §4QA: the one-task gate closed this turn — a dropped
+                # project/state call is the model starting the NEXT task, the
+                # planned stop; "nothing … was actually written" was false
+                # (the task had just closed DONE). A dropped FILE write is
+                # different: the reply may say "Saved …" (fresh-eye MAJOR-4),
+                # so its not-applied note and pending ledger stay.
+                _tc_quiet = bool(_CLOSE_ENDS_TURN and _proj_task_closed_this_req) and not _dropped_write_paths(tool_calls)
+                if (_CLOSE_ENDS_TURN and _proj_task_closed_this_req):
+                    _nt = _unparsed_call_note(True)
+                    if _nt not in (ui_content or ""):
+                        ui_content = ((ui_content or "").rstrip() + "\n\n" + _nt).lstrip()
+                    pretty_log("One Task / Turn",
+                               "stopped after a task closed; dropped the model's next-task "
+                               f"{', '.join(dropped)} call — awaiting the user's go-ahead",
+                               level="INFO", icon=Icons.BRAIN_PLAN)
+                if not _tc_quiet:
+                    _forced_final_dropped.extend(
+                        _dropped_entries(tool_calls, len(tools_run_this_turn or [])))
+                    # HONESTY NOTE ON DROPPED MUTATIONS (2026-07-14). When
+                    # the dropped call would have CHANGED something
+                    # (file_system replace at the finish line — observed
+                    # live 2026-07-12, twice), silently eating it leaves
+                    # the reply implying the action happened. Append an
+                    # explicit not-applied note so the user (and the next
+                    # turn's context) knows the work is still pending.
+                    # Terminal-tool re-calls (self_play etc.) stay silent —
+                    # dropping those is the point of this guard.
+                    _drop_note = _dropped_mutation_note(
+                        _dropped_mutating_names(tool_calls),
+                        _dropped_write_paths(tool_calls),
+                        landed=_files_mutated_this_turn(tools_run_this_turn),
+                        creating=[p for op, p in _dropped_fs_calls(tool_calls)
+                                  if p and op in _DROP_NOTE_CREATING_FS_OPS],
+                        deleting=[p for op, p in _dropped_fs_calls(tool_calls)
+                                  if p and op == "delete"])
+                    if _drop_note:
+                        ui_content = (ui_content or "").rstrip() + _drop_note
+                tool_calls = []
+                msg["tool_calls"] = []
+
+            # Reasoning-channel divergence — TELEMETRY ONLY since §4MO.
+            # The guard used to DROP every tool call and switch tools off
+            # for the turn whenever the reasoning matched "without tools" /
+            # "answer directly from my knowledge". A word match on a plan
+            # cannot tell a disclaimer from a step: it dropped the profile
+            # correction "No tools needed for the calculation; I'll use
+            # update_profile" (never saved), the search after "…or search
+            # to verify. Let me search", a repair round's browser call
+            # ("hallucinated … without tool evidence"), and turn 40's call
+            # before "…without tools first, then generate an image" (the
+            # image was never made). §4MM's "then <tool>" exemption missed
+            # that live case. A lexical rule that keeps flip-flopping is
+            # inverted, not patched again: the calls run; the divergence is
+            # logged so it can still be measured.
+            elif tool_calls and not force_final_response:
+                rc = locals().get("reasoning_content", "") or (msg.get("reasoning_content") or "")
+                if rc and re.search(r"\bwithout\s+(?:needing\s+)?(?:any\s+|using\s+|calling\s+)?tools?\b"
+                                    r"|\bno\s+tools?\s+(?:are\s+)?(?:needed|required|necessary)\b"
+                                    r"|\banswer\s+(?:this\s+)?directly\b", rc, re.IGNORECASE):
+                    logger.info(
+                        "reasoning mentions answering without tools AND the turn called %s — kept (§4MO; "
+                        "telemetry only), reasoning_head=%r",
+                        [tc.get("function", {}).get("name", "?") for tc in tool_calls], rc[:160])
+
+            # Telemetry for un-caught divergences. When BOTH channels
+            # emit and neither drop fired, the regex set above missed
+            # the phrasing — log a sample at debug so the pattern list
+            # can be extended as new model phrasings appear.
+            if tool_calls:
+                _rc_for_log = locals().get("reasoning_content", "") or (msg.get("reasoning_content") or "")
+                if _rc_for_log and len(_rc_for_log) > 50:
+                    logger.debug(
+                        "Dual-channel emit: reasoning_content (%d chars) + tool_calls (%d, names=%s); reasoning_head=%r",
+                        len(_rc_for_log), len(tool_calls),
+                        [tc.get("function", {}).get("name", "?") for tc in tool_calls],
+                        _rc_for_log[:120],
+                    )
+
+            _ts = _types.SimpleNamespace(
+                _dropped_names=_dropped_names, _dropped_this_turn=_dropped_this_turn,
+                _final_len_at_turn_start=_final_len_at_turn_start,
+                _forced_final_dropped=_forced_final_dropped,
+                _forced_final_retry_used=_forced_final_retry_used,
+                _proj_task_closed_this_req=_proj_task_closed_this_req, _raw_reply_empty=_raw_reply_empty,
+                _repair_reentry_active=_repair_reentry_active,
+                _repair_reentry_rows_at=_repair_reentry_rows_at,
+                _repair_reentry_tools_at=_repair_reentry_tools_at, _stable_conv_fp=_stable_conv_fp,
+                _steer_latch=_steer_latch, _turn_reg=_turn_reg, _verdict_is_fresh=_verdict_is_fresh,
+                _verifier_verdict_cache=_verifier_verdict_cache, _vr=_vr,
+                cross_turn_repeat_hits=cross_turn_repeat_hits, current_trajectory_id=current_trajectory_id,
+                effective_max_turns=effective_max_turns, execution_failure_count=execution_failure_count,
+                final_ai_content=final_ai_content, force_final_response=force_final_response,
+                force_stop=force_stop, forget_was_called=forget_was_called,
+                is_final_generation=is_final_generation, last_user_content=last_user_content,
+                last_was_failure=last_was_failure, lc=lc, messages=messages, model=model, msg=msg,
+                parse_failure_reason=parse_failure_reason, prev_turn_opening_words=prev_turn_opening_words,
+                raw_tools_called=raw_tools_called, reasoning_content=reasoning_content,
+                repair_round=repair_round, req_id=req_id, stream_finish_reason=stream_finish_reason,
+                strikes=strikes, thinking_cap_events=thinking_cap_events, tool_calls=tool_calls,
+                tools_run_this_turn=tools_run_this_turn, transient_failure_count=transient_failure_count,
+                turn=turn, ui_content=ui_content,
+            )
+            if "_tap" in locals():
+                _ts._tap = locals()["_tap"]
+            try:
+                _phase = await self._turn_final_reply(rs, _ts)
+            finally:
+                _forced_final_retry_used = _ts._forced_final_retry_used
+                _repair_reentry_active = _ts._repair_reentry_active
+                _repair_reentry_rows_at = _ts._repair_reentry_rows_at
+                _repair_reentry_tools_at = _ts._repair_reentry_tools_at
+                _verdict_is_fresh = _ts._verdict_is_fresh
+                _verifier_verdict_cache = _ts._verifier_verdict_cache
+                _vr = _ts._vr
+                cross_turn_repeat_hits = _ts.cross_turn_repeat_hits
+                execution_failure_count = _ts.execution_failure_count
+                final_ai_content = _ts.final_ai_content
+                force_final_response = _ts.force_final_response
+                force_stop = _ts.force_stop
+                repair_round = _ts.repair_round
+                ui_content = _ts.ui_content
+            if _phase is not None:
+                return _phase
+
+            # #5 step 2: the tool guard/dispatch/result pipeline lives in
+            # _dispatch_and_process_tool_batch (verbatim extraction against
+            # TurnState). The try/finally copy-back mirrors the method's own
+            return "proceed"
+        finally:
+            rs._forced_final_retry_used = _forced_final_retry_used
+            rs._steer_latch = _steer_latch
+            rs._repair_reentry_active = _repair_reentry_active
+            rs._repair_reentry_tools_at = _repair_reentry_tools_at
+            rs._repair_reentry_rows_at = _repair_reentry_rows_at
+            rs._verdict_is_fresh = _verdict_is_fresh
+            rs._verifier_verdict_cache = _verifier_verdict_cache
+            rs._vr = _vr
+            rs.cross_turn_repeat_hits = cross_turn_repeat_hits
+            rs.execution_failure_count = execution_failure_count
+            rs.final_ai_content = final_ai_content
+            rs.force_final_response = force_final_response
+            rs.force_stop = force_stop
+            rs.messages = messages
+            rs.msg = msg
+            rs.parse_failure_reason = parse_failure_reason
+            rs.prev_turn_opening_words = prev_turn_opening_words
+            rs.repair_round = repair_round
+            rs.thinking_cap_events = thinking_cap_events
+            rs.tool_calls = tool_calls
+            rs.ui_content = ui_content
+
+    async def _turn_generate(self, rs: "InternalTurnState", _ts) -> Optional[str]:
+        """One generation of the turn: stream the model's reply, recover what it cut, and catch the
+        thinking / repeat / flood loops and the server's context errors.
+
+        Moved VERBATIM out of `_run_internal_turn` (§4XP P5). Its inputs and the names it writes back
+        were computed by `scripts/liveness_4b.py` (bytecode liveness, a superset). The written-back names
+        go to `_ts` in the `finally` — a raising path leaves the caller exactly as the inline code did.
+        Returns "continue" / "break" (the turn loop), or None to fall through."""
+        TurnCancelled = _ts.TurnCancelled
+        _final_len_at_turn_start = _ts._final_len_at_turn_start
+        _forced_final_dropped = _ts._forced_final_dropped
+        _forced_final_retry_used = _ts._forced_final_retry_used
+        _proj_task_closed_this_req = _ts._proj_task_closed_this_req
+        _raw_reply_empty = _ts._raw_reply_empty
+        _repair_reentry_active = _ts._repair_reentry_active
+        _repair_reentry_rows_at = _ts._repair_reentry_rows_at
+        _repair_reentry_tools_at = _ts._repair_reentry_tools_at
+        _stable_conv_fp = _ts._stable_conv_fp
+        _steer_latch = _ts._steer_latch
+        _turn_reg = _ts._turn_reg
+        _verdict_is_fresh = _ts._verdict_is_fresh
+        _verifier_verdict_cache = _ts._verifier_verdict_cache
+        _vr = _ts._vr
+        cross_turn_repeat_hits = _ts.cross_turn_repeat_hits
+        current_trajectory_id = _ts.current_trajectory_id
+        effective_max_turns = _ts.effective_max_turns
+        execution_failure_count = _ts.execution_failure_count
+        final_ai_content = _ts.final_ai_content
+        force_final_response = _ts.force_final_response
+        force_stop = _ts.force_stop
+        forget_was_called = _ts.forget_was_called
+        has_coding_intent = _ts.has_coding_intent
+        is_final_generation = _ts.is_final_generation
+        last_user_content = _ts.last_user_content
+        last_was_failure = _ts.last_was_failure
+        lc = _ts.lc
+        messages = _ts.messages
+        model = _ts.model
+        msg = _ts.msg
+        parse_failure_reason = _ts.parse_failure_reason
+        payload = _ts.payload
+        prev_turn_opening_words = _ts.prev_turn_opening_words
+        raw_tools_called = _ts.raw_tools_called
+        reasoning_content = _ts.reasoning_content
+        repair_round = _ts.repair_round
+        req_id = _ts.req_id
+        req_messages = _ts.req_messages
+        stream_finish_reason = _ts.stream_finish_reason
+        stream_response = _ts.stream_response
+        strikes = _ts.strikes
+        thinking_cap_events = _ts.thinking_cap_events
+        thinking_loop_detected = _ts.thinking_loop_detected
+        tool_call_flood_detected = _ts.tool_call_flood_detected
+        tool_calls = _ts.tool_calls
+        tools_run_this_turn = _ts.tools_run_this_turn
+        transient_failure_count = _ts.transient_failure_count
+        turn = _ts.turn
+        ui_content = _ts.ui_content
+        try:
             try:
                 payload["stream"] = True
                 full_content = ""
@@ -33492,186 +33930,69 @@ class GhostAgent:
                 pretty_log("System Fault", str(e), level="ERROR", icon=Icons.FAIL)
                 force_stop = True
                 return "break"
+            return None
+        finally:
+            _loc = locals()
+            for _n in ('_raw_reply_empty', 'cross_turn_repeat_hits', 'execution_failure_count', 'final_ai_content', 'force_final_response', 'force_stop', 'messages', 'msg', 'prev_turn_opening_words', 'reasoning_content', 'stream_finish_reason', 'thinking_cap_events', '_tap'):
+                if _n in _loc:
+                    setattr(_ts, _n, _loc[_n])
 
-            content = msg.get("content") or ""
+    async def _turn_final_reply(self, rs: "InternalTurnState", _ts) -> Optional[str]:
+        """The model ended with text and no tool call: queued messages, the forced-final checks, the
+        final-reply steers (core/final_steers.py), the empty-reply recovery, the reply-language and verifier rounds.
 
-            # Merge upstream reasoning_content if present (some models return it as a separate field)
-            if msg.get("reasoning_content"):
-                content = f"<think>\n{msg.get('reasoning_content')}\n</think>\n" + content
-
-            tool_calls, ui_content, parse_failure_reason = self._parse_assistant_tool_calls(content, msg)
-
-            # A call turn's visible text is narration before the call, never the
-            # answer: there the reasoning may end with the tag itself (probe-f6).
-            # On a final generation the calls are dropped and this text IS the
-            # reply, so it is not narration before a call (§4KN R3).
-            ui_content = _strip_orphan_think_close(
-                _strip_think_blocks(ui_content),
-                call_turn=bool(tool_calls) and not is_final_generation).strip()
-
-            # --- HALLUCINATION & LEAK SCRUBBERS --- (§4VC: one named helper, driven by its tests)
-            if ui_content:
-                ui_content = _scrub_turn_reply(ui_content)
-
-            # CRITICAL: Preserve the raw XML tags in the assistant's internal message context so it remembers!
-            # BUT STRIP <think> blocks to prevent cognitive looping!
-            clean_content_for_history = _strip_think_blocks(content).strip()
-            # …EXCEPT when the XML failed to parse: replaying the
-            # broken bytes teaches the model to copy its own
-            # mistake on every retry (req 65d8cf76 looped 5x on a
-            # one-character lesion this way). Replace the failed
-            # block(s) with a constant-size note; the parsed calls
-            # (if any) live on in msg["tool_calls"] and their
-            # results in the following tool messages. Gate on an
-            # ACTUAL failed block — not on parse_failure_reason
-            # alone: "truncated" is stamped by pre-parse counting
-            # and can accompany a fully parsed+executed call, and
-            # scrubbing that would ask the model to re-run a
-            # mutation that already succeeded. The gate also
-            # guarantees the note's "SYSTEM ERROR below" promise:
-            # the recovery hint only fires for system_parse_error
-            # entries.
-            if parse_failure_reason and any(
-                (tc.get("function") or {}).get("name") == "system_parse_error"
-                for tc in tool_calls
-            ):
-                clean_content_for_history = _scrub_unparsed_tool_call_text(
-                    clean_content_for_history, parse_failure_reason,
-                )
-            msg["content"] = clean_content_for_history
-            msg["tool_calls"] = tool_calls
-
-            # Defense-in-depth for terminal tools and other cases
-            # where an earlier step set `force_final_response`. The
-            # turn was promised to be text-only, but the model can
-            # still emit a `<tool_call>` — especially after a
-            # terminal tool like `self_play` whose result text
-            # ("DO NOT call ... again") is buried inside a
-            # `<tool_response>` block and loses to the strong
-            # system-prompt directive above it. Drop those
-            # hallucinated tool_calls so the loop converges.
-            # ⚠ GATED ON `is_final_generation`, NOT `force_final_response`
-            # (2026-09-04). Those differ: `is_final_generation` is
-            # `force_final_response OR required_tool == "none"`, so a
-            # planner that signalled only through `required_tool` reached
-            # here with the flag unset and its tool_calls were dispatched
-            # on a turn declared text-only. The STREAM side already used
-            # the wider predicate (`_stream_scrub_active =
-            # bool(is_final_generation)`), so the two halves of the same
-            # promise disagreed. That gap became reachable the moment the
-            # schemas stayed attached on final-generation turns (see the
-            # payload block): the model can now see the tools it is being
-            # told not to call, and `tool_choice:"none"` suppresses the
-            # PARSED call but not the model emitting the XML in content
-            # (measured: llama.cpp returns tool_calls=[] and leaves the
-            # `<tool_call>` text in `content`, which this agent's own XML
-            # parser then picks up). One predicate, both halves.
-            _dropped_this_turn = False
-            _dropped_names = None
-            # §4OE-1b: a breaker-forced report turn that wrote its report as a
-            # file — the write runs (once), the next turn answers with its link
-            _report_write_ok = bool(is_final_generation and tool_calls and _report_write_allowed(
-                tool_calls, self.context, turn=turn, max_turns=effective_max_turns))
-            if _report_write_ok:
-                _rw_paths = [p for _op, p in _report_write_calls(tool_calls)]
-                self.context._report_write_used = True
-                self.context._report_write_paths = _rw_paths
-                self.context._report_write_rows_at = len(tools_run_this_turn or [])   # §4OG-4 (g): this turn's rows only
-                # the text beside the call ("Let me compile the findings…") is
-                # working narration; it must not open the answer (review MAJOR 3)
-                ui_content = ""
-                pretty_log(
-                    "Report Write",
-                    "the report turn wrote its report as a file ("
-                    + ", ".join(_rw_paths[:4]) + ") — the write runs; the next turn answers with its link",
-                    level="WARNING", icon=Icons.WARN,
-                )
-            if is_final_generation and tool_calls and not _report_write_ok:
-                dropped = [tc.get("function", {}).get("name", "?") for tc in tool_calls]
-                _dropped_this_turn = True
-                _dropped_names = dropped
-                logger.warning(
-                    "Dropping %d tool_call(s) — final-generation turn (names=%s)",
-                    len(tool_calls), dropped,
-                )
-                # §4QA: the one-task gate closed this turn — a dropped
-                # project/state call is the model starting the NEXT task, the
-                # planned stop; "nothing … was actually written" was false
-                # (the task had just closed DONE). A dropped FILE write is
-                # different: the reply may say "Saved …" (fresh-eye MAJOR-4),
-                # so its not-applied note and pending ledger stay.
-                _tc_quiet = bool(_CLOSE_ENDS_TURN and _proj_task_closed_this_req) and not _dropped_write_paths(tool_calls)
-                if (_CLOSE_ENDS_TURN and _proj_task_closed_this_req):
-                    _nt = _unparsed_call_note(True)
-                    if _nt not in (ui_content or ""):
-                        ui_content = ((ui_content or "").rstrip() + "\n\n" + _nt).lstrip()
-                    pretty_log("One Task / Turn",
-                               "stopped after a task closed; dropped the model's next-task "
-                               f"{', '.join(dropped)} call — awaiting the user's go-ahead",
-                               level="INFO", icon=Icons.BRAIN_PLAN)
-                if not _tc_quiet:
-                    _forced_final_dropped.extend(
-                        _dropped_entries(tool_calls, len(tools_run_this_turn or [])))
-                    # HONESTY NOTE ON DROPPED MUTATIONS (2026-07-14). When
-                    # the dropped call would have CHANGED something
-                    # (file_system replace at the finish line — observed
-                    # live 2026-07-12, twice), silently eating it leaves
-                    # the reply implying the action happened. Append an
-                    # explicit not-applied note so the user (and the next
-                    # turn's context) knows the work is still pending.
-                    # Terminal-tool re-calls (self_play etc.) stay silent —
-                    # dropping those is the point of this guard.
-                    _drop_note = _dropped_mutation_note(
-                        _dropped_mutating_names(tool_calls),
-                        _dropped_write_paths(tool_calls),
-                        landed=_files_mutated_this_turn(tools_run_this_turn),
-                        creating=[p for op, p in _dropped_fs_calls(tool_calls)
-                                  if p and op in _DROP_NOTE_CREATING_FS_OPS],
-                        deleting=[p for op, p in _dropped_fs_calls(tool_calls)
-                                  if p and op == "delete"])
-                    if _drop_note:
-                        ui_content = (ui_content or "").rstrip() + _drop_note
-                tool_calls = []
-                msg["tool_calls"] = []
-
-            # Reasoning-channel divergence — TELEMETRY ONLY since §4MO.
-            # The guard used to DROP every tool call and switch tools off
-            # for the turn whenever the reasoning matched "without tools" /
-            # "answer directly from my knowledge". A word match on a plan
-            # cannot tell a disclaimer from a step: it dropped the profile
-            # correction "No tools needed for the calculation; I'll use
-            # update_profile" (never saved), the search after "…or search
-            # to verify. Let me search", a repair round's browser call
-            # ("hallucinated … without tool evidence"), and turn 40's call
-            # before "…without tools first, then generate an image" (the
-            # image was never made). §4MM's "then <tool>" exemption missed
-            # that live case. A lexical rule that keeps flip-flopping is
-            # inverted, not patched again: the calls run; the divergence is
-            # logged so it can still be measured.
-            elif tool_calls and not force_final_response:
-                rc = locals().get("reasoning_content", "") or (msg.get("reasoning_content") or "")
-                if rc and re.search(r"\bwithout\s+(?:needing\s+)?(?:any\s+|using\s+|calling\s+)?tools?\b"
-                                    r"|\bno\s+tools?\s+(?:are\s+)?(?:needed|required|necessary)\b"
-                                    r"|\banswer\s+(?:this\s+)?directly\b", rc, re.IGNORECASE):
-                    logger.info(
-                        "reasoning mentions answering without tools AND the turn called %s — kept (§4MO; "
-                        "telemetry only), reasoning_head=%r",
-                        [tc.get("function", {}).get("name", "?") for tc in tool_calls], rc[:160])
-
-            # Telemetry for un-caught divergences. When BOTH channels
-            # emit and neither drop fired, the regex set above missed
-            # the phrasing — log a sample at debug so the pattern list
-            # can be extended as new model phrasings appear.
-            if tool_calls:
-                _rc_for_log = locals().get("reasoning_content", "") or (msg.get("reasoning_content") or "")
-                if _rc_for_log and len(_rc_for_log) > 50:
-                    logger.debug(
-                        "Dual-channel emit: reasoning_content (%d chars) + tool_calls (%d, names=%s); reasoning_head=%r",
-                        len(_rc_for_log), len(tool_calls),
-                        [tc.get("function", {}).get("name", "?") for tc in tool_calls],
-                        _rc_for_log[:120],
-                    )
-
+        Moved VERBATIM out of `_run_internal_turn` (§4XP P5). Its inputs and the names it writes back
+        were computed by `scripts/liveness_4b.py` (bytecode liveness, a superset). The written-back names
+        go to `_ts` in the `finally` — a raising path leaves the caller exactly as the inline code did.
+        Returns "continue" / "break" (the turn loop), or None to fall through."""
+        _dropped_names = _ts._dropped_names
+        _dropped_this_turn = _ts._dropped_this_turn
+        _final_len_at_turn_start = _ts._final_len_at_turn_start
+        _forced_final_dropped = _ts._forced_final_dropped
+        _forced_final_retry_used = _ts._forced_final_retry_used
+        _proj_task_closed_this_req = _ts._proj_task_closed_this_req
+        _raw_reply_empty = _ts._raw_reply_empty
+        _repair_reentry_active = _ts._repair_reentry_active
+        _repair_reentry_rows_at = _ts._repair_reentry_rows_at
+        _repair_reentry_tools_at = _ts._repair_reentry_tools_at
+        _stable_conv_fp = _ts._stable_conv_fp
+        _steer_latch = _ts._steer_latch
+        _turn_reg = _ts._turn_reg
+        _verdict_is_fresh = _ts._verdict_is_fresh
+        _verifier_verdict_cache = _ts._verifier_verdict_cache
+        _vr = _ts._vr
+        cross_turn_repeat_hits = _ts.cross_turn_repeat_hits
+        current_trajectory_id = _ts.current_trajectory_id
+        effective_max_turns = _ts.effective_max_turns
+        execution_failure_count = _ts.execution_failure_count
+        final_ai_content = _ts.final_ai_content
+        force_final_response = _ts.force_final_response
+        force_stop = _ts.force_stop
+        forget_was_called = _ts.forget_was_called
+        is_final_generation = _ts.is_final_generation
+        last_user_content = _ts.last_user_content
+        last_was_failure = _ts.last_was_failure
+        lc = _ts.lc
+        messages = _ts.messages
+        model = _ts.model
+        msg = _ts.msg
+        parse_failure_reason = _ts.parse_failure_reason
+        prev_turn_opening_words = _ts.prev_turn_opening_words
+        raw_tools_called = _ts.raw_tools_called
+        reasoning_content = _ts.reasoning_content
+        repair_round = _ts.repair_round
+        req_id = _ts.req_id
+        stream_finish_reason = _ts.stream_finish_reason
+        strikes = _ts.strikes
+        thinking_cap_events = _ts.thinking_cap_events
+        tool_calls = _ts.tool_calls
+        tools_run_this_turn = _ts.tools_run_this_turn
+        transient_failure_count = _ts.transient_failure_count
+        turn = _ts.turn
+        ui_content = _ts.ui_content
+        if hasattr(_ts, "_tap"):
+            _tap = _ts._tap
+        try:
             if not tool_calls:
                 clean_ui = ui_content.strip("` \n\r")
                 # §4SB: the user sent something while THIS answer was being
@@ -33770,297 +34091,15 @@ class GhostAgent:
                 if _ffd_note and _DROPPED_NOTE_HEAD not in (ui_content or ""):
                     ui_content = (ui_content or "").rstrip() + _ffd_note
                     clean_ui = ui_content.strip("` \n\r")
-                # §4IW: an ORDINARY turn (tools on) that ran no tool and ends
-                # on working narration — the model announced the search it
-                # never made. One continuation with the directive; a second
-                # miss ships (the shape check and the caveat see it then).
-                # The opener/verb list (`_announced_work_without_acting`) is
-                # the only judge: the §4KW worker-model check that used to
-                # follow it was switched off in §4NF (0 fires in 328 checks)
-                # and has been removed. `_work_nudge_used`: False → nothing
-                # yet; True → the continuation was given.
-                # §4KW (2): not for tool-free turns only. After a tool
-                # ran, §4IW left an announcement to the §4GH shape refute —
-                # which does not run for a member and, live (async critic),
-                # lands NEXT turn while the announcement ships now: 7 such
-                # replies reached users (slack-7cf7753e "Θα κατεβάσω μια
-                # καθαρή φωτογραφία … και θα ξαναφτιάξω την εικόνα").
-                _aw_tools_ran = bool(_count_real_tools_safe(tools_run_this_turn))
-                _aw_whole = bool(clean_ui) and _announced_work_without_acting(
-                    clean_ui, request=str(last_user_content or ""))
-                # §4PO: an answer that ENDS on the promise, on a turn where no
-                # tool ran — the TRAILING-PROMISE guard below covers tool turns
-                # and exempts this one by design
-                _aw_tail = (not _aw_whole and not _aw_tools_ran and bool(clean_ui)
-                            and _ends_on_announced_work(clean_ui, request=str(last_user_content or "")))
-                if (clean_ui and not is_final_generation and not force_final_response
-                        and not force_stop
-                        # one "you only promised" nudge per request, either
-                        # guard first (review: asking again on a changed
-                        # reply after the pending-promise steer fired gave
-                        # two directives on one request)
-                        and not pending_promise_steer_fired
-                        and _work_nudge_used is not True and turn < effective_max_turns - 1
-                        and (_aw_whole or _aw_tail)):
-                    _work_nudge_used = True
-                    pretty_log(
-                        "Turn Budget",
-                        ("the reply answers, then ends by announcing work it did not do — one "
-                         if _aw_tail else "the reply ends by announcing work it did not do — one ")
-                        + "continuation with the do-it-or-answer directive (reply shape"
-                        f"{', tools ran' if _aw_tools_ran else ', no tool ran'})",
-                        level="WARNING", icon=Icons.WARN,
-                    )
-                    messages.append(msg)
-                    if _aw_tail:
-                        _tail_s = _announced_tail(clean_ui, request=str(last_user_content or ""))
-                        # §4PO r2 M1: KEEP the answer — the next round's text is
-                        # added after it; the turn-start snapshot of the next
-                        # round is taken after this, so a repair rewind keeps it
-                        _kept = _answer_without_tail((ui_content or "").replace("\r", ""), _tail_s)
-                        if _kept:
-                            if final_ai_content and not final_ai_content.endswith("\n\n"):
-                                final_ai_content += "\n\n"
-                            # r3: where the carry starts, so a rewind that asks for a
-                            # STANDALONE reply drops it too, and a fallback keeps it
-                            _po_note_carry(self.context, request_id_context.get(),
-                                           len(final_ai_content or ""), _kept)
-                            final_ai_content += _kept
-                            messages.append({"role": "user", "content":
-                                             _TRAILING_ANNOUNCED_DIRECTIVE % repr(_tail_s[:160])})
-                        else:
-                            # r3 m1: nothing could be kept — ask for the whole answer
-                            messages.append({"role": "user", "content":
-                                             _TRAILING_ANNOUNCED_STANDALONE % repr(_tail_s[:160])})
-                    else:
-                        messages.append({"role": "user", "content": _ANNOUNCED_WORK_DIRECTIVE})
+                # §4XP: the final-reply steers (core/final_steers.py) — at most one, then the model generates again
+                _fs_out = await _final_reply_steer(
+                    self, "reply", latch=_steer_latch, msg=msg, final_ai_content=final_ai_content, req_id=req_id,
+                    clean_ui=clean_ui, ui_content=ui_content, last_user_content=last_user_content, turn=turn,
+                    max_turns=effective_max_turns, is_final=is_final_generation, forced=force_final_response,
+                    stop=force_stop, tools_run=tools_run_this_turn, raw_called=raw_tools_called, messages=messages)
+                if _fs_out is not None:
+                    final_ai_content = _fs_out
                     return "continue"
-                has_img_markdown = bool(re.search(r'!\[.*?\]\(.*?\)', clean_ui))
-                # "browser" belongs here: a screenshot op returns
-                # `DOWNLOAD: /api/download/<name>` — a legitimate
-                # image source. Without it the guard false-positived
-                # on a correct browser-screenshot link whenever the
-                # DOWNLOAD line had scrolled past the 4-message
-                # link-validation window (probe req d02db9d6: the
-                # agent then burned a turn arguing with the alert).
-                has_valid_image_tool = any(t in raw_tools_called for t in ["image_generation", "execute", "file_system", "browser"])
-                has_run_tools = len(tools_run_this_turn) > 0
-
-                # Catch a PROMISED NOTIFICATION dropped at the finish
-                # line (req 11fe11d8): user said "notify me in slack
-                # when you're done", the model planned the call in
-                # reasoning, then finalized without making it. Steer
-                # ONCE toward notify_operator; never fight a
-                # force-finalising loop-breaker.
-                if (clean_ui and not notify_steer_fired
-                        and not force_final_response
-                        and not is_final_generation
-                        and not force_stop
-                        and "notify_operator" not in raw_tools_called
-                        # §4KW (review): a member's notify_operator would page
-                        # the OWNER, not the member — never steer a member to it
-                        and not requester_is_member()
-                        # §4LD: a turn that only STARTED background work is
-                        # not done — its job notifies on finishing
-                        and not _launched_background_jobs(tools_run_this_turn)
-                        and _user_asked_for_notification(last_user_content)):
-                    notify_steer_fired = True
-                    pretty_log(
-                        "Notify Guard",
-                        "Turn ending without the notification the user "
-                        "explicitly asked for — steering to "
-                        "notify_operator (once).",
-                        level="WARNING", icon=Icons.WARN,
-                    )
-                    messages.append(msg)
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            "SYSTEM ALERT: The user explicitly asked to "
-                            "be NOTIFIED when this task is done, but you "
-                            "are ending the turn without having called "
-                            "`notify_operator`. Call `notify_operator` "
-                            "NOW with one short line summarising the "
-                            "outcome, then give your final response."
-                        ),
-                    })
-                    return "continue"
-
-                # Catch Stalled Image Mentions
-                if has_img_markdown and not has_valid_image_tool:
-                    is_valid_final = "```" in clean_ui or bool(re.search(r'\b(SUCCESS|DONE|COMPLETE|ERROR)\b', clean_ui.upper()))
-
-                    # §4QG: a link is valid when anything earlier in the
-                    # CONVERSATION (not the last 4 messages) or, on the
-                    # owner's turn, the workspace backs it; an unbacked one
-                    # draws ONE steer that never orders a render and no
-                    # strike (the old "You MUST output … image_generation
-                    # NOW" + strike re-rendered pictures nobody asked for)
-                    _img_alert = None if is_valid_final else _image_markdown_alert(
-                        clean_ui, messages,
-                        None if requester_is_member() else getattr(self.context, "sandbox_dir", None))
-                    if _img_alert:
-                        pretty_log("Agent Parser", "Caught image markdown without tool call.", level="WARNING", icon=Icons.WARN)
-                        messages.append(msg)
-                        messages.append({"role": "user", "content": _img_alert})
-                        return "continue"
-
-                # Catch Conversational Filler promising a tool call.
-                #
-                # Old version did a raw substring match on the tool
-                # name, which false-positived on any casual reply
-                # that used the word naturally — `execute` is a
-                # common English verb, `forget` is a common English
-                # verb, and tool phrases like `file system` /
-                # `knowledge base` / `deep think` come up all the
-                # time in philosophical / meta conversations. The
-                # false positive cascaded into a full "SYSTEM ALERT:
-                # output the XML!" injection that trapped the model
-                # in an execute-tool-call loop even when the user
-                # was just chatting (see 23:09 log: user asked
-                # about consciousness, reply mentioned "structured
-                # execution via tools", guard fired, Turn 2 tried
-                # to call execute and truncated).
-                #
-                # New rule: fire only when BOTH
-                #   (a) the tool name matches with word boundaries
-                #       (so `executed` / `executive` / `execution`
-                #       don't match `execute`), AND
-                #   (b) an explicit intent marker ("I'll", "let me",
-                #       "running", "calling") sits at most 4 words
-                #       BEFORE the tool name in the same sentence;
-                #   (c) a one-word tool name (`run`, `portfolio` …)
-                #       is written as a tool (backticks / "… tool");
-                #   (d) the last sentence is not a question / offer.
-                # Details + incidents: `_filler_promised_tool`.
-                if clean_ui and not force_final_response and not is_final_generation:
-                    tool_names = list(self.available_tools.keys()) if hasattr(self, 'available_tools') else []
-                    # 11-09 req 8ecb1424: adjacency + tool-shaped one-word
-                    # names + offers exempt — see `_filler_promised_tool`.
-                    # §4KW (review): never order a tool the requester lacks
-                    # ("Output the XML <tool_call> immediately" for `browser`
-                    # to a member, then the caveat told it to ignore browser)
-                    if requester_is_member():
-                        tool_names = [t for t in tool_names if t in _MEMBER_ALLOWED_TOOLS]
-                    _promised = _filler_promised_tool(clean_ui, tool_names)
-                    mentioned_tools = [_promised] if _promised else []
-                    # ONCE per request (review): with no strike behind it,
-                    # a model that answers every alert with the same
-                    # promise would loop to the deadline. The marker is the
-                    # alert in this request's own messages — no state to
-                    # carry across the loop.
-                    # Only THIS request's rows (review r2): rows after the
-                    # marked request row (§4RZ `_request`); without the
-                    # mark, the whole list (fails safe: a missed nudge).
-                    _rows = [m for m in messages if isinstance(m, dict)]
-                    _req_i = max((i for i, m in enumerate(_rows)
-                                  if m.get("role") == "user" and m.get("_request")),
-                                 default=-1)
-                    _filler_nudged = any(
-                        str(m.get("content") or "").startswith(_FILLER_ALERT_HEAD)
-                        for m in _rows[_req_i + 1:]
-                        if m.get("role") == "user")
-                    if mentioned_tools and not has_run_tools and not _filler_nudged:
-                        is_valid_final = "```" in clean_ui or bool(re.search(r'\b(SUCCESS|DONE|COMPLETE|ERROR)\b', clean_ui.upper()))
-                        if not is_valid_final and len(clean_ui.split()) < 100:
-                            pretty_log("Agent Parser", f"Caught conversational filler without XML ({mentioned_tools[0]}).", level="WARNING", icon=Icons.WARN)
-                            messages.append(msg)
-                            messages.append({"role": "user", "content": model_wording(f"{_FILLER_ALERT_HEAD} `{mentioned_tools[0]}`, but you DID NOT output the actual XML `<tool_call>` block! Do not narrate your actions. Output the XML `<tool_call>` immediately.")})
-                            # a nudge, not a strike (req 8ecb1424: two false
-                            # alarms booked two strikes on a chat turn)
-                            return "continue"
-
-                # TRAILING-PROMISE GUARD (2026-07-14). The filler
-                # guard above only fires when a TOOL NAME is
-                # mentioned; a mid-repair turn that finalized with
-                # "…That's what's causing the error. Let me fix it."
-                # sailed through (observed live: the reply shipped, the
-                # fix never ran, and the user believed it had). Fire
-                # when the reply's LAST sentence promises imminent
-                # action after a working turn: steer ONCE to either DO
-                # the action now or state plainly that it was NOT
-                # done. `has_run_tools` keeps pure conversation exempt;
-                # "let me know…" is explicitly excluded.
-                # ONE "you only promised" nudge per request: the §4KW
-                # continuation above steers the same shape, and two
-                # directives that disagree ("answer from what you know" /
-                # "state it was NOT done") cost a fourth generation (review).
-                # §4SP (req a62cf750): a write REFUSED with "ask the user to
-                # confirm in a new message" makes "Reply yes and I'll create
-                # it" the correct last sentence — a designed stop, not a broken
-                # promise. The steer ordered "DO it NOW", the model re-sent the
-                # 6k-char create_skill, the same guard refused it (+146 s).
-                if (clean_ui and not pending_promise_steer_fired
-                        and _work_nudge_used is not True
-                        and not force_final_response
-                        and not is_final_generation
-                        and not force_stop
-                        and has_run_tools
-                        and not _awaits_new_message_confirm(tools_run_this_turn)):
-                    _last_sentence = _ends_with_action_promise(clean_ui)
-                    if _last_sentence:
-                        pending_promise_steer_fired = True
-                        pretty_log(
-                            "Pending-Promise Guard",
-                            f"Final reply ends promising an action "
-                            f"({_last_sentence[:80]!r}) — steering to "
-                            f"act-or-admit (once).",
-                            level="WARNING", icon=Icons.WARN,
-                        )
-                        messages.append(msg)
-                        messages.append({
-                            "role": "user",
-                            "content": _promise_alert_text(
-                                _last_sentence, tools_run_this_turn,
-                                task_turn=_is_task_turn(self.context)),
-                        })
-                        return "continue"
-
-                # §4XO (operator 12-14): LOOK before the final reply. A task turn gets the [LOOK] note with its
-                # close; a page built in the main turn closed no task and shipped unseen. Once per request (the
-                # steer in this request's own messages is the marker), never on a forced/last generation, only
-                # when the requester can take the screenshot and look.
-                # r1: never after another re-ask this request (one nudge), never without room for the look
-                # (M1: ~4 more generations + the reserved report turn; a deadline keeps LOOK_STEER_MIN_S past its
-                # report reserve), latched per request (m4: a pruned steer row must not let it fire twice)
-                _look_reqs = getattr(self, "_look_steered_reqs", None)
-                if _look_reqs is None:
-                    _look_reqs = self._look_steered_reqs = set()
-                if (clean_ui and has_run_tools
-                        and not force_final_response and not is_final_generation and not force_stop
-                        and not pending_promise_steer_fired and _work_nudge_used is not True
-                        and turn < effective_max_turns - 5
-                        and str(req_id or "") not in _look_reqs
-                        and not _is_task_turn(self.context)):
-                    _drawn = _look_text = ""
-                    try:
-                        from .project_turns import LOOK_STEER, unlooked_drawing
-                        _rid = str(req_id or "")
-                        _rem = _glog.request_remaining_s(_rid)
-                        _time_ok = _rem is None or (
-                            _rem - effective_report_floor(_glog.request_deadline_s(_rid), _rid) >= LOOK_STEER_MIN_S)
-                        _av = set(getattr(self, "available_tools", {}) or {})
-                        if requester_is_member():
-                            _av &= set(_MEMBER_ALLOWED_TOOLS)
-                        if _time_ok and {"browser", "vision_analysis", "run"} <= _av:
-                            _drawn = await asyncio.to_thread(
-                                unlooked_drawing, list(tools_run_this_turn),
-                                self._scoped_sandbox_for(_PROJECT_ID_UNCAPTURED), self._scoped_sandbox_for(None))
-                        _look_text = LOOK_STEER.format(file=_drawn) if _drawn else ""
-                    except Exception:  # noqa: BLE001 — advice never breaks a reply
-                        logger.debug("look steer skipped", exc_info=True)
-                        _drawn = ""
-                    if _drawn and _look_text:
-                        _look_reqs.add(str(req_id or ""))
-                        if len(_look_reqs) > 512:
-                            _look_reqs.pop()
-                        pretty_log("Look Steer", f"'{_drawn}' draws and the turn never looked — asking for one look "
-                                   f"before the final reply (once)", level="INFO", icon=Icons.VERIFIER_LAB)
-                        messages.append(msg)
-                        messages.append({"role": "user", "content": model_wording(_look_text)})
-                        return "continue"
-
-                # Conversational fallback removed for smarter models.
                 _ue = getattr(self, "_upstream_empty_by_req", None)
                 if not _raw_reply_empty and _ue:
                     _ue.pop(req_id, None)        # only CONSECUTIVE empty replies count
@@ -34103,75 +34142,15 @@ class GhostAgent:
                     _forget_wall(strikes)   # §4UR-w r4: the latest strike is not a wall
                     return "continue"
 
-                user_request_context = last_user_content.lower()
-                # §4BE: an IMPERATIVE directive, not a keyword
-                # mention. See `_has_meta_task_directive` for the
-                # measurement that forced this (59/59 false
-                # positives; the nudge's own text asserts the user
-                # gave instructions, so a keyword match made it a
-                # lie and the model wrote a junk record to comply).
-                has_meta_intent = _has_meta_task_directive(
-                    user_request_context)
-                meta_tools_called = any(t in raw_tools_called for t in ["update_profile", "create_skill", "manage_skills"])
-                # Read-only SURFACE tools discharge the meta-task
-                # nudge: a question the model answered by READING
-                # (recall, the skill list) asked for no write. Before
-                # this exemption the nudge kept firing for 3-5 extra
-                # turns after the read returned, and the model
-                # eventually caved and wrote a no-op record just to
-                # silence it (production trace 15:17, request 5C: 6
-                # turns / 73s for one read-only query).
-                read_only_meta_tools_called = any(
-                    t in raw_tools_called
-                    for t in ["recall", "manage_skills"]
-                )
-                if read_only_meta_tools_called:
-                    meta_tools_called = True
-
-                meta_tools_available = any(t in self.available_tools for t in ["update_profile", "create_skill", "manage_skills"])
-                # Self-play (and any isolated simulation) sets
-                # `suppress_meta_task_nudges` to skip this check —
-                # the nudge is a production-mode feature that
-                # pushes the agent to record skills/profile updates
-                # after a real user task, and it has no place
-                # inside a throwaway simulation where all memory
-                # writes are blocked anyway.
-                suppress_nudge = getattr(self, "suppress_meta_task_nudges", False)
-                # ⚠ FIRE ONCE (§4BE round 2). The condition can only
-                # be discharged by CALLING a meta tool, so a model
-                # that correctly declines stays armed and is re-nudged
-                # on every finalisation — up to 4× — with its drafted
-                # reply discarded each time. Live req 32a8101d: the
-                # model declined twice ("there's no explicit learning
-                # or profile instruction in their message") and caved
-                # on turn 4, minting a junk record. The rewritten
-                # message invites declining, which would have made
-                # that pressure WORSE without this latch: now correct
-                # refusal ends the loop exactly as compliance does.
-                if _meta_nudge_fired:
-                    has_meta_intent = False
-                # §4KW (review): update_profile writes the OWNER's
-                # profile; a member does not have the tool
-                if (not suppress_nudge and has_meta_intent and meta_tools_available
-                        and not meta_tools_called and turn < 4 and not requester_is_member()):
-                    _meta_nudge_fired = True
-                    pretty_log("Checklist Nudge", "Enforcing meta-task compliance", icon=Icons.SHIELD)
-                    # §4TD: the rule command runs on the owner's private turns only (`_owner_rule_note`)
-                    from ..utils.logging import request_kind as _nudge_kind
-                    _rule_clause = (" — or, for a standing instruction on how you should work, tell the user to "
-                                    "send \"learn this rule: <the rule>\": only that command saves one"
-                                    if _nudge_kind() == "owner" and not reply_is_public() else "")
-                    messages.append({"role": "user", "content": (
-                        "REMINDER: the user's request appears to ask you to RECORD "
-                        "something (a fact about them or a preference) and no "
-                        "recording tool has run this turn. If that reading is right, "
-                        f"call 'update_profile' now{_rule_clause}. If it is NOT — "
-                        "the user only mentioned it in passing, or asked "
-                        "you to show or define something — say so in your reply and finish "
-                        "normally; do NOT invent a fact to satisfy this reminder."
-                    )})
+                # §4XP: the final-reply steers (core/final_steers.py) — at most one, then the model generates again
+                _fs_out = await _final_reply_steer(
+                    self, "after_recovery", latch=_steer_latch, msg=msg, final_ai_content=final_ai_content, req_id=req_id,
+                    clean_ui=clean_ui, ui_content=ui_content, last_user_content=last_user_content, turn=turn,
+                    max_turns=effective_max_turns, is_final=is_final_generation, forced=force_final_response,
+                    stop=force_stop, tools_run=tools_run_this_turn, raw_called=raw_tools_called, messages=messages)
+                if _fs_out is not None:
+                    final_ai_content = _fs_out
                     return "continue"
-
                 if ui_content:
                     ui_content = ui_content.replace("\r", "")
                     if final_ai_content and not final_ai_content.endswith("\n\n"):
@@ -34703,36 +34682,12 @@ class GhostAgent:
                                                                          'req_id': str(request_id_context.get() or "")[:64],
                                                                          'user': (_msg_text({"content": last_user_content}) if isinstance(last_user_content, list) else str(last_user_content or ""))[:500]})
                 return "break"
-
-            # #5 step 2: the tool guard/dispatch/result pipeline lives in
-            # _dispatch_and_process_tool_batch (verbatim extraction against
-            # TurnState). The try/finally copy-back mirrors the method's own
-            return "proceed"
+            return None
         finally:
-            rs._forced_final_retry_used = _forced_final_retry_used
-            rs._work_nudge_used = _work_nudge_used
-            rs._meta_nudge_fired = _meta_nudge_fired
-            rs._repair_reentry_active = _repair_reentry_active
-            rs._repair_reentry_tools_at = _repair_reentry_tools_at
-            rs._repair_reentry_rows_at = _repair_reentry_rows_at
-            rs._verdict_is_fresh = _verdict_is_fresh
-            rs._verifier_verdict_cache = _verifier_verdict_cache
-            rs._vr = _vr
-            rs.cross_turn_repeat_hits = cross_turn_repeat_hits
-            rs.execution_failure_count = execution_failure_count
-            rs.final_ai_content = final_ai_content
-            rs.force_final_response = force_final_response
-            rs.force_stop = force_stop
-            rs.messages = messages
-            rs.msg = msg
-            rs.notify_steer_fired = notify_steer_fired
-            rs.parse_failure_reason = parse_failure_reason
-            rs.pending_promise_steer_fired = pending_promise_steer_fired
-            rs.prev_turn_opening_words = prev_turn_opening_words
-            rs.repair_round = repair_round
-            rs.thinking_cap_events = thinking_cap_events
-            rs.tool_calls = tool_calls
-            rs.ui_content = ui_content
+            _loc = locals()
+            for _n in ('_forced_final_retry_used', '_repair_reentry_active', '_repair_reentry_rows_at', '_repair_reentry_tools_at', '_verdict_is_fresh', '_verifier_verdict_cache', '_vr', 'cross_turn_repeat_hits', 'execution_failure_count', 'final_ai_content', 'force_final_response', 'force_stop', 'repair_round', 'ui_content'):
+                if _n in _loc:
+                    setattr(_ts, _n, _loc[_n])
 
     def _heartbeat(self) -> None:
         """The idle clock: a request from OUTSIDE is activity. §4LD: a
@@ -35763,16 +35718,11 @@ class GhostAgent:
                 # process-global `context.cached_sandbox_state`).
                 request_sandbox_state = None
                 raw_tools_called = set()
-                # One-shot latch for the promised-notification guard: the
-                # steer fires at most once per request (a model that still
-                # won't call notify_operator after the alert ships its
-                # final response rather than looping).
-                notify_steer_fired = False
-                # One-shot latch for the trailing-promise guard: a final
-                # reply whose LAST sentence promises imminent action ("Let
-                # me fix it.") gets steered once to either act or state the
-                # action was not done; never loops.
-                pending_promise_steer_fired = False
+                # §4XP P4: the final-reply steers' once-flags for this request — announced work, notify, promise,
+                # checklist (meta_task); each steer fires at most once per request, never loops. Image and filler
+                # latch by scanning the messages, look by the agent's request set (core/final_steers.py).
+                from .final_steers import Latch as _SteerLatch
+                _steer_latch = _SteerLatch()
                 execution_failure_count = 0
                 transient_failure_count = 0   # Separate budget for retryable errors
                 # Repeated-IDENTICAL-failure tracking. The structural strike
@@ -35872,7 +35822,6 @@ class GhostAgent:
                 # shipped was the accumulated "Let me now dig into…" narration
                 # of nine turns). Second miss → the honest fallback.
                 _forced_final_retry_used = False
-                _work_nudge_used = False          # §4IW: one continuation when a zero-tool turn ends on an announcement
                 # Mutating tool names dropped on forced-final turns this
                 # request: the honesty note must ride whatever finally ships
                 # (the retry's answer or the fallback), not only the turn
@@ -35945,7 +35894,6 @@ class GhostAgent:
                 # steered once" set is loop-local.
                 repeated_action_steered: set = set()
                 preflight_blocks_this_request = 0
-                _meta_nudge_fired = False
                 # Context-pressure steers issued this request (governor,
                 # 2026-07-18): first overflow → externalize-notes steer;
                 # second → synthesize-now steer + whole-file-read lockdown.
@@ -37170,8 +37118,7 @@ class GhostAgent:
                         _final_len_at_turn_start=_final_len_at_turn_start,
                         _forced_final_dropped=_forced_final_dropped,
                         _forced_final_retry_used=_forced_final_retry_used,
-                        _work_nudge_used=_work_nudge_used,
-                        _meta_nudge_fired=_meta_nudge_fired,
+                        _steer_latch=_steer_latch,
                         _origin_token=_origin_token,
                         _proj_task_closed_this_req=_proj_task_closed_this_req,
                         _repair_reentry_active=_repair_reentry_active,
@@ -37215,9 +37162,7 @@ class GhostAgent:
                         lc=lc,
                         messages=messages,
                         model=model,
-                        notify_steer_fired=notify_steer_fired,
                         payload=payload,
-                        pending_promise_steer_fired=pending_promise_steer_fired,
                         preflight_blocks_this_request=preflight_blocks_this_request,
                         prev_turn_opening_words=prev_turn_opening_words,
                         raw_tools_called=raw_tools_called,
@@ -37242,8 +37187,7 @@ class GhostAgent:
                         _flow = await self._run_internal_turn(_its)
                     finally:
                         _forced_final_retry_used = _its._forced_final_retry_used
-                        _work_nudge_used = _its._work_nudge_used
-                        _meta_nudge_fired = _its._meta_nudge_fired
+                        _steer_latch = _its._steer_latch
                         _repair_reentry_active = _its._repair_reentry_active
                         _repair_reentry_tools_at = _its._repair_reentry_tools_at
                         _repair_reentry_rows_at = _its._repair_reentry_rows_at
@@ -37257,9 +37201,7 @@ class GhostAgent:
                         force_stop = _its.force_stop
                         messages = _its.messages
                         msg = _its.msg
-                        notify_steer_fired = _its.notify_steer_fired
                         parse_failure_reason = _its.parse_failure_reason
-                        pending_promise_steer_fired = _its.pending_promise_steer_fired
                         prev_turn_opening_words = _its.prev_turn_opening_words
                         repair_round = _its.repair_round
                         thinking_cap_events = _its.thinking_cap_events
