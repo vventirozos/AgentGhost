@@ -403,3 +403,13 @@ def test_samples_keep_the_calls_arguments_for_an_audit():
     res = DR.run_arms({"a": {}}, 1, DR.make_decider("*"), gate, lambda p: resp)
     c = res["a"][0]["calls"][0]
     assert c["name"] == "browser" and "spawnAt(40,40)" in c["args"]
+
+
+def test_samples_keep_a_long_reply_whole_enough_to_audit():
+    """§4XO: the batch-report replay — a mention of the screen warning at char ~1500 of a report was cut at 400."""
+    from types import SimpleNamespace
+    gate = SimpleNamespace(wait=lambda: None, owner_seen=False)
+    long = "x" * 1500 + " the trees task's screenshot showed gray ground"
+    resp = {"choices": [{"finish_reason": "stop", "message": {"content": long, "reasoning_content": "r" * 5000 + "END"}}]}
+    s = DR.run_arms({"a": {}}, 1, DR.make_decider(regex="gray"), gate, lambda p: resp)["a"][0]
+    assert "gray ground" in s["reply"] and s["reasoning"].endswith("END")

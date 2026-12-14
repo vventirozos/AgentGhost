@@ -56,7 +56,13 @@ def _post_json_args():
             continue
         recv = ast.unparse(n.func)
         if "self.http_client" in recv or "client_to_use" in recv:
-            out.append((recv, next((ast.unparse(k.value) for k in n.keywords if k.arg == "json"), None)))
+            kw = next((k.value for k in n.keywords if k.arg == "json"), None)
+            if isinstance(kw, ast.Name):
+                # §4XO: the stream recorder keeps the body it sent — follow the ONE assignment to the name
+                vals = [x.value for x in ast.walk(tree) if isinstance(x, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == kw.id for t in x.targets)]
+                kw = vals[0] if len(vals) == 1 else kw
+            out.append((recv, ast.unparse(kw) if kw is not None else None))
     return out
 
 

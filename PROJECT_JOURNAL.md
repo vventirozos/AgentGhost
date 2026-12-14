@@ -62377,3 +62377,51 @@ automatic escalation to x-high, i'm not sure it helps", and "fully re-read the a
   the material code, measured the lights in the page, edited sky.js, looked again → clean. No label needed.
 - Minor: cleanup recovered 2 source files missing from deliverables lists (safety net worked); my shot_views.py
   pitch does not drive this build's player (harness, not agent).
+
+### §4XO one-shot vs agent (12-14) — same spec, same live model (qwen4), same sampling
+- One-shot = the run-9 spec in ONE raw request (no agent/tools/tasks; slot saved+restored, gated on owner traffic).
+  At the agent's 64k cap: thought 60k tokens, cut off after 2 of 11 files (13 min, unusable). At 180k: finished,
+  95k tokens, 18.5 min, 11 files.
+- Same independent checks on both (behave.py + tree rules): terrain, break/place, rest on ground, WASD, fly, time,
+  60 fps, trees 4–6 trunks on ground, none floating/crowded — BOTH pass everything; renders equally good.
+  One-shot's own tests/check_page.py crashed (KeyError) — never run; the agent's ran and passed per task.
+- Agent: 64 min build. The gap the operator saw in demos is not the agent's splitting on this spec; the one-shot
+  needs a ~100k-token answer budget (thinking ~60k), which the agent's 64k cap would not allow in a single turn.
+
+### §4XO tool-turn ceiling scales with the window (12-14, operator)
+- Operator: "increase the per-answer cap to 128k" → "make it so it's always compatible with smaller and larger
+  contexts". `turn_output_ceiling(window)` = max(64k, window/4): ≤256k windows unchanged, 512k → 128k, 1M → 256k;
+  the room rule (window − prompt − 4096, floor 16k) still bounds it. Model-facing text (BIG_FILE_GUIDANCE, the
+  file_system schema) names no fixed ceiling now.
+- Review r1: M1 a leaf / project task turn (own deadline, 1800 s wait_for) would lose a ~30-min 128k answer →
+  keeps 64k (`leaf_deadline_context`); m1 a deadline request with ample time got the window ceiling → 64k; m2 the
+  non-streamed continuation (480 s) capped at 16k. Open (pre-existing, not live): a coding node's cap is sized from
+  the main server's window. So in practice the 128k reaches owner chat turns without a deadline (CLI/web), not
+  project tasks.
+
+### §4XO wording replays round 2 (12-14, operator: "run 1 and 2 now, unattended")
+- (1) Batch-report instruction (shipped untested in run-8 r1): run 8's report step (fd1bc49d…) replayed 8/arm with
+  the two warned summaries + the deployed instruction swapped in. Reports naming the problem: recorded 0/7, swapped
+  **5/5** (all name gray ground AND the sky holes; 3 say "not all green"); the rest took a tool step first (1 vs 3 —
+  a browser look, run status, a test rerun). KEPT. First pass scored 3/8 because samples kept only 400 chars of the
+  reply → harness now keeps 8,000 (reply) / last 4,000 (reasoning), pinned.
+- (2) [LOOK] note: no replay needed — all 16 recorded deliveries (runs 7–9) went on to a vision_analysis look within
+  2–8 calls; 16 real contexts beat 6 resamples of one. Run 8's failure came after the look (explained away) —
+  covered by the verify_ui wording.
+- Samples: $GHOST_HOME/system/decision_replays/report-run8-20261214-070432.json.
+
+### §4XO look steer for main turns (12-14, operator "do 1")
+- A page built in a main turn (no project task) never got the [LOOK] note. New: one steer at the final reply
+  (`project_turns.LOOK_STEER` / `unlooked_drawing`, wired after the trailing-promise guard) when the turn wrote a
+  drawing file (canvas/WebGL; not a test file; the write succeeded) and no successful look ran after it.
+- Review r1: M1 no room to look (turn < cap−5; deadline needs 600 s past the report reserve); M2 a relative path
+  read in the turn's folder only (a stale root file was read); m: failed writes, looks before the write, a second
+  nudge after the promise/§4KW one, a per-request latch, `run` required, wording ("unless the owner asked not to
+  run it", stop the server, "or say it does not work yet"). 14 pins, 15 mutants killed; 5,392 related pass.
+- Live (pid 71246, req 98ba61f0): a canvas cube page → pixel-checksum check only → steer fired → served,
+  screenshot, verify_ui (clean), server stopped, reply "this time I actually looked" (+30 s). The first `run` call
+  copied the steer's text and was refused: `lifetime` is required and neither LOOK_STEER nor LOOK_NOTE named it →
+  both now say `lifetime=server` (pinned).
+- No A/B replay: the recordings (12-13 on) hold no main-turn page build; LOOK_NOTE's text was 16/16 in task turns.
+
+- Full suite 12-14: 8 structural failures from this round (tool_turn_ceiling name made agent.py look like a tool module → renamed turn_output_ceiling; AST pins taught to follow the recorder's `_sent_body`; look-steer run-site classified; closure fixed; recording host-state sites listed; log titles regenerated) → rerun 45,198 passed, lint OK.

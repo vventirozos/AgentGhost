@@ -907,6 +907,26 @@
 
 
   <p><strong>Run 2 additions.</strong> (1) The task turn's line after its close used to read "report what you did and stop". The model re-argued that against this note's "fix it and close the task again" at every step of a real fog fix. It now reads "Do not start the next task … Fixing what this task delivered (a check or a look that found it wrong) is still this turn's work". (2) The look itself answers through <code>vision_analysis verify_ui</code>, whose <code>shows_problem</code> now counts a scene drawn wrong (torn or stretched triangles) as a problem. See <a href="../pictures/vision.html">vision</a>.</p>
+  <h2 id="look-steer-main-turn-4xo">The same advice outside a task: the look steer (§4XO, 2026-12-14)</h2>
+  <p>A page built in an ordinary turn (not a project task) closes no task, so it never got the <code>[LOOK]</code> note above. When such a turn is about to give its final reply, the agent sends the model one steer, <code>LOOK_STEER</code> ("[LOOK] This turn wrote '&lt;file&gt;', which draws …"), and the turn continues. The steer asks for one screenshot and a <code>vision_analysis action=verify_ui</code> look; then the model fixes what it sees or says it looked. It fires once per request, and only when all of these hold:</p>
+  <ul>
+    <li>the turn wrote a file that draws (<code>unlooked_drawing</code>: a <code>.html</code>/<code>.js</code>/… file whose text matches the canvas/WebGL test, read inside the sandbox);</li>
+    <li>no successful <code>vision_analysis</code> ran in the turn;</li>
+    <li>the requester has both <code>browser</code> and <code>vision_analysis</code>;</li>
+    <li>it is not a project task turn, which gets its own note;</li>
+    <li>it is not a forced or last generation, and the turn has room to look: at least 5 turns before the cap, and with a deadline, <code>LOOK_STEER_MIN_S</code> (600&nbsp;s) past the report reserve;</li>
+    <li>no other re-ask (the pending-promise steer or the announced-work continuation) came first in the request, so it is one nudge per request;</li>
+    <li>the requester also has <code>run</code>, since the steer tells it to serve the page.</li>
+  </ul>
+  <p>Review r1 tightened the file check:</p>
+  <ul>
+    <li>A relative path is read only in the turn's folder; a <code>/workspace/…</code> path only at the sandbox root, never one and then the other.</li>
+    <li>A failed or refused write doesn't count.</li>
+    <li>Test files (<code>tests/</code>, <code>*.test.*</code>, <code>*.spec.*</code>) don't count.</li>
+    <li>Only a successful look after the last drawing write clears it.</li>
+    <li>A per-request latch keeps it to once, even if the message is pruned.</li>
+  </ul>
+  <p>The text also respects "unless the owner asked you not to run it", says to stop the server afterwards, and offers "or say it does not work yet".</p>
   <h2 id="screen-warning-on-the-task-4xo">A task closed over a screen problem keeps the warning (§4XO run 8, 2026-12-13)</h2>
   <p>In live run 8 the trees task closed DONE with "written and verified". Its turn's reply got the §4VK footer: "Contradicted by the screen", because the screenshot showed gray ground, not green. But the task row kept only the turn's own words. The owner's batch summary read the row and said "34 checks, all green" over a terrain whose top faces were inside-out. Now, when a task's turn reply carries that footer, <code>project_turns.screen_warning_of</code> adds <code>[⚠ SCREEN CHECK SAW A PROBLEM that the turn then reported as done: `shot.png` saw "…"]</code> to the row's <code>result_summary</code> and to the batch's line for that task. It contains what the check saw, never the turn's own claim. The status stays DONE: the owner decides.</p>
   <p>The same label goes on a task whose screenshot problem was "cleared" only by a later clean look with <strong>no project file written in between</strong> (<code>_TurnWatch.note_look</code>, <code>view_only_clear</code>). Task 9 saw "holes where the sky shows through the ground", moved the player to open grass, looked again and closed. Nothing in the code had changed. A note at that moment was replayed on the live model and changed nothing (0/6 against 0/6): the model had already settled on "leaf transparency". So this is a label for the owner, not a steer. A clean look after a write is a re-check after a fix and adds nothing.</p>

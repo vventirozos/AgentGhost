@@ -313,7 +313,8 @@ def run_arms(arms: Dict[str, dict], n: int, decide, gate: Gate, gen) -> Dict[str
                              # §4XO run 8: the calls' arguments too — names alone could not tell "moved the camera
                              # and looked again" from "measured the same view"
                              "calls": [{"name": n, "args": json.dumps(a, ensure_ascii=False)[:600]} for n, a in calls],
-                             "reply": content[:400], "reasoning": reasoning[:1500]})
+                             # §4XO report replay: a 400-char reply hid a mention later in a long report
+                             "reply": content[:8000], "reasoning": reasoning[-4000:]})
             print(f"  {arm} #{i + 1}: {'YES' if out[arm][-1]['decided'] else 'no '}"
                   f"  tools={out[arm][-1]['tools']}{'  ERR ' + err if err else ''}", flush=True)
     return out

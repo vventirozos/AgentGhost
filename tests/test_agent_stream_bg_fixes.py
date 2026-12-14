@@ -60,3 +60,13 @@ class TestIdleCodeGenParity:
         window = src[idx: idx + 1400]
         assert '"max_tokens": 4096' in window
         assert '"max_tokens": 1024' not in window
+
+
+class TestContinuationCap:
+    def test_4xo_the_continuation_never_takes_the_window_scaled_room(self):
+        """§4XO r1 m2: the continuation is non-streamed under a 480 s timeout — a 128k tool-turn room would outlive it."""
+        src = _handle_chat_src()
+        i = src.index('"stream": False,\n                    }', src.index("cont_payload = {"))
+        window = src[i:i + 400]
+        assert 'if int(cont_payload.get("max_tokens") or 0) > DEFAULT_TOOL_TURN_MAX_TOKENS:' in window
+        assert 'cont_payload["max_tokens"] = DEFAULT_TOOL_TURN_MAX_TOKENS' in window

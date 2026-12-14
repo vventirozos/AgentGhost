@@ -345,12 +345,22 @@ def _sends():
                                            for a in n.args):
             kw = next((k.value for k in n.keywords if k.arg == "json"), None)
             if kw is not None:
-                out.append(kw)
+                out.append(_bound(tree, kw))
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "body_bytes" for t in n.targets):
             dumps = next(c for c in ast.walk(n.value) if isinstance(c, ast.Call)
                          and ast.unparse(c.func) == "json.dumps")
             out.append(dumps.args[0])
     return out
+
+
+def _bound(tree, expr):
+    """§4XO (the stream recorder keeps the body it sent): a `json=<name>` is judged by the ONE assignment to
+    that name in LLMClient — two assignments, or none, leave the bare name (never shaped)."""
+    if not isinstance(expr, ast.Name):
+        return expr
+    vals = [a.value for a in ast.walk(tree) if isinstance(a, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == expr.id for t in a.targets)]
+    return vals[0] if len(vals) == 1 else expr
 
 
 def _shaped(expr) -> bool:
@@ -372,6 +382,13 @@ def test_the_enumeration_sees_an_unshaped_send():
     assert not _shaped(next(k.value for k in bad.keywords if k.arg == "json"))
     half = ast.parse("x = self._for_node(n, p) if n else p").body[0].value
     assert not _shaped(half)
+    # a name is followed to its one assignment — and two assignments are never trusted
+    one = ast.parse("b = _mp.shape_main(p)\nc.post('/v1/chat/completions', json=b)")
+    call = one.body[1].value
+    assert _shaped(_bound(one, next(k.value for k in call.keywords if k.arg == "json")))
+    two = ast.parse("b = _mp.shape_main(p)\nb = p\nc.post('/v1/chat/completions', json=b)")
+    call = two.body[2].value
+    assert not _shaped(_bound(two, next(k.value for k in call.keywords if k.arg == "json")))
 
 
 SRC = Path(inspect.getfile(M)).resolve().parents[1]

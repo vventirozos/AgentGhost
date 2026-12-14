@@ -1816,8 +1816,8 @@ _LOOK_MAX = 400_000
 LOOK_NOTE = ("\n\n[LOOK] '{file}' draws on a canvas or builds what is drawn, and nothing in this turn looked at the "
              "picture: checks that read "
              "data or a clean load pass on a broken render (torn or missing faces, a blank canvas). Look once before "
-             "your final reply: serve the page (its test's server, or `run action=start name=<n> command=\"<serve "
-             "command>\" where=workspace`), take a `browser` screenshot over http, and run `vision_analysis "
+             "your final reply: serve the page (its test's server, or `run action=start name=<n> lifetime=server "
+             "command=\"<serve command>\" where=workspace`), take a `browser` screenshot over http, and run `vision_analysis "
              "action=verify_ui` on it — ask whether anything is drawn WRONG (holes where the "
              "background shows through a surface, torn or stretched faces), not only whether it is blank. "
              "If what you see is wrong, fix it and close the task again; "
@@ -1855,6 +1855,87 @@ def with_look(res, watch: "_TurnWatch"):
     payload["look"] = note.strip()
     from ..tools.outcome import with_text
     return with_text(res, json.dumps(payload))
+
+
+#: §4XO (operator 12-14): the same advice for a turn OUTSIDE a project task — a page built in the main turn closed
+#: no task, so it never got the [LOOK] note; the final reply is the point to give it (`agent`, once per request)
+LOOK_STEER = ("[LOOK] This turn wrote '{file}', which draws on a canvas or builds what is drawn, and nothing in "
+              "this turn looked at the picture since: checks that read data or a clean load pass on a broken render "
+              "(torn or missing faces, a blank canvas). Unless the owner asked you not to run it, look before your "
+              "final reply: serve the page (`run action=start name=<n> lifetime=server command=\"<serve "
+              "command>\" where=workspace`, or its test's server; stop it after), take a `browser` screenshot over http, and run "
+              "`vision_analysis action=verify_ui` on it — ask whether anything is drawn WRONG (holes where the "
+              "background shows through a surface, torn or stretched faces), not only whether it is blank. If what "
+              "you see is wrong, fix it and look again from the same view, or say it does not work yet; if it looks "
+              "right, say you looked. Then give your final reply.")
+
+_WRITE_OPS = ("write", "edit", "append", "replace", "multi_edit", "create")
+#: r1 m5: a test that mocks getContext draws nothing to look at
+_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?/|__tests__/)|[._-](?:test|spec)\.[a-z]+$", re.I)
+
+
+def _ok_row(t: dict) -> bool:
+    from ..tools.outcome import OutcomeStatus, ToolOutcome
+    c = t.get("content")
+    if c is None:
+        return True
+    try:
+        return ToolOutcome.coerce(c).status is OutcomeStatus.OK
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def unlooked_drawing(tools_run, scoped_root, sandbox_root=None) -> str:
+    """§4XO: the path of a file this turn wrote (successfully) that draws (`_DRAWS_RE` in a `_DRAW_FILES` file, not
+    a test), when no successful `vision_analysis` ran AFTER the last such write — else "". A relative path resolves
+    in the turn's folder (`scoped_root`) only; a `/workspace/…` path in the sandbox root — never one then the other
+    (r1 M2: a stale root file was read for a project write)."""
+    from ..utils.host_paths import read_in_sandbox
+    from .code_claims import _args_of, _name
+    rows = [t for t in (tools_run or []) if isinstance(t, dict) and not t.get("_synthetic")]
+    writes, looks = [], []
+    for i, t in enumerate(rows):
+        n, a = _name(t), _args_of(t)
+        if n == "vision_analysis":
+            try:
+                if _looked_ok(t.get("content")):
+                    looks.append(i)
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        raw = None
+        if n == "file_system" and str(a.get("operation") or "").strip().lower() in _WRITE_OPS:
+            raw = a.get("path") or a.get("file_path")
+        elif n == "execute" and a.get("filename") and a.get("content"):
+            raw = a.get("filename")
+        if raw and _ok_row(t):
+            writes.append((i, str(raw).strip()))
+    drawn, last = "", -1
+    cache: Dict[str, bool] = {}
+    for i, raw in writes:
+        absolute = raw.startswith(("/workspace/", "~/"))
+        rel = raw[len("/workspace/"):] if raw.startswith("/workspace/") else raw[2:] if raw.startswith("~/") else raw
+        rel = rel.replace("\\", "/")
+        while rel.startswith("./"):
+            rel = rel[2:]
+        if (not rel or rel.startswith(("/", "~")) or ".." in rel.split("/")
+                or not rel.lower().endswith(_DRAW_FILES) or _TEST_FILE_RE.search(rel)):
+            continue
+        root = sandbox_root if absolute else scoped_root
+        if not root:
+            continue
+        key = f"{root}|{rel}"
+        if key not in cache:
+            try:
+                text = read_in_sandbox(Path(root), Path(root) / rel, _LOOK_MAX).decode("utf-8", errors="replace")
+                cache[key] = bool(_DRAWS_RE.search(text))
+            except (OSError, ValueError):
+                cache[key] = False
+        if cache[key]:
+            drawn, last = rel, i
+    if not drawn or any(j > last for j in looks):
+        return ""
+    return drawn
 
 
 def look_note(watch: "_TurnWatch") -> str:

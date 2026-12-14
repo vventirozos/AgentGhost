@@ -4726,8 +4726,8 @@ def clarify_first_reply(user_text, messages=None) -> str:
 #: §4NU: one wording for every place that tells the model how to write a big
 #: file (cut-off message, XML truncation hint; the schema says the same)
 BIG_FILE_GUIDANCE = (
-    "One reply carries at most ~16k–64k tokens INCLUDING your thinking (fewer the longer the "
-    "conversation; 16k is about 40 KB of code, much less for Greek text). Do not draft a whole "
+    "One reply carries a limited number of tokens INCLUDING your thinking (16k at least, more on a large "
+    "context window, fewer the longer the conversation; 16k is about 40 KB of code, much less for Greek text). Do not draft a whole "
     "file in your thinking — write it. Write a big file in PARTS, each split at a line boundary: the first "
     "with file_system operation='write' and more_parts=true, each next one (~15 KB of "
     "code) with operation='write', append=true and more_parts=true, and the LAST one with "
@@ -7367,7 +7367,12 @@ DEFAULT_TOOL_TURN_MAX_TOKENS = 16384
 #: files"): a tool turn may write up to this much when the server's window has
 #: the room. Every 16k cut in the log (7 of 7,363 turns) was a whole app being
 #: drafted inside the thinking; the median turn thinks 74 tokens.
+#: §4XO (operator 12-14: "always compatible with smaller and larger contexts"): the ceiling scales with the
+#: server's window — a quarter of it (`TOOL_TURN_CEIL_WINDOW_SHARE`), never under this 64k: 32k–256k windows keep
+#: 64k (bounded by the room as before), 512k → 128k, 1M → 256k (`turn_output_ceiling`). The one-shot baseline of the
+#: voxel spec thought ~60k tokens and was cut after 2 of 11 files at 64k; at 180k it finished in 95k.
 TOOL_TURN_MAX_TOKENS_CEIL = 65536
+TOOL_TURN_CEIL_WINDOW_SHARE = 4
 #: tokens left free between the prompt estimate and the window: the chat
 #: template's own tokens and tokenizer drift
 TURN_ROOM_MARGIN_TOKENS = 4096
@@ -7397,7 +7402,9 @@ def turn_room_fits_time(ceiling_s, elapsed_s) -> bool:
 #: time LEFT can hold at the rate the floor rule assumes (64k ≈ 73 min), less
 #: the report's grace — 16k at least, the room at most. A 30-min Slack request
 #: starts at ~22k instead of 16k, and the hard limit still stops a long turn.
-TURN_TOKENS_PER_S = TOOL_TURN_MAX_TOKENS_CEIL / TURN_ROOM_MIN_TIME_LEFT_S
+#: §4XO: the rate stays 64k per 4500 s — fixed, not derived from the ceiling (raising the ceiling to 128k must not
+#: double what a time-limited request, e.g. a 30-min Slack one, may take)
+TURN_TOKENS_PER_S = 65536 / TURN_ROOM_MIN_TIME_LEFT_S
 TURN_TIME_REPORT_SHARE_S = 300.0
 
 
@@ -7406,8 +7413,14 @@ def turn_tokens_for_time(ceiling_s, elapsed_s) -> Optional[int]:
     has left — None when the time sets no limit (no deadline, no ceiling, or
     enough left for a room-sized turn), else between the 16k floor and the
     ceiling."""
+    try:
+        _finite = 0 < float(ceiling_s or 0.0) < math.inf
+    except (TypeError, ValueError):
+        _finite = False
     if turn_room_fits_time(ceiling_s, elapsed_s):
-        return None
+        # §4XO r1 m1: a request WITH a deadline never takes more than the 64k its threshold was sized for — the
+        # window-scaled ceiling (128k on 512k) is for requests without one
+        return TOOL_TURN_MAX_TOKENS_CEIL if _finite else None
     try:
         left = float(ceiling_s) - max(0.0, float(elapsed_s or 0.0)) - TURN_TIME_REPORT_SHARE_S
     except (TypeError, ValueError):
@@ -7552,8 +7565,18 @@ def turn_takes_room(payload, is_final_generation) -> bool:
             and payload.get("max_tokens") == DEFAULT_TOOL_TURN_MAX_TOKENS)
 
 
+def turn_output_ceiling(window_tokens) -> int:
+    """§4XO: the most one tool turn may write on a window of this size — a quarter of it, never under 64k (the
+    room the prompt leaves bounds it further, `output_cap_for_tool_turn`)."""
+    try:
+        win = int(window_tokens or 0)
+    except (TypeError, ValueError):
+        return TOOL_TURN_MAX_TOKENS_CEIL
+    return max(TOOL_TURN_MAX_TOKENS_CEIL, win // TOOL_TURN_CEIL_WINDOW_SHARE)
+
+
 def output_cap_for_tool_turn(prompt_tokens, window_tokens, floor=DEFAULT_TOOL_TURN_MAX_TOKENS,
-                         ceil=TOOL_TURN_MAX_TOKENS_CEIL) -> int:
+                         ceil=None) -> int:
     """§4SD: a tool turn's ``max_tokens`` — what the server's window leaves
     after this turn's prompt (less a margin), never above ``ceil`` and never
     below ``floor``. Below the floor the prompt was already pruned to
@@ -7562,7 +7585,7 @@ def output_cap_for_tool_turn(prompt_tokens, window_tokens, floor=DEFAULT_TOOL_TU
     recover both). An unknown window → ``floor``, the pre-§4SD cap."""
     try:
         win, used = int(window_tokens or 0), max(0, int(prompt_tokens or 0))
-        lo, hi = int(floor), int(ceil)
+        lo, hi = int(floor), int(ceil if ceil is not None else turn_output_ceiling(win))
     except (TypeError, ValueError):
         return DEFAULT_TOOL_TURN_MAX_TOKENS
     if win <= 0:
@@ -7751,6 +7774,8 @@ def main_turn_cap(override, deadline_s, elapsed_s) -> int:
     return sys.maxsize if timed else TURN_CAP_WITHOUT_DEADLINE
 #: …only when this much wall time is left beyond the report reserve
 TURN_BUDGET_EXTENSION_MIN_S = 180.0
+#: §4XO look steer r1 M1: wall time a look needs past the report reserve (serve, screenshot, verify_ui, the reply)
+LOOK_STEER_MIN_S = 600.0
 
 
 def build_is_converging(script_iter) -> bool:
@@ -21035,7 +21060,13 @@ class GhostAgent:
                 if tools:
                     n += estimate_tokens(json.dumps(tools, ensure_ascii=False))
                 return n
-            _cap = output_cap_for_tool_turn(await asyncio.to_thread(_count), win)
+            # §4XO r1 M1: a leaf / project task turn runs under its own deadline (`run_leaf_turn`'s wait_for,
+            # 1800 s for a task) — a 128k answer (~30 min at ~70 tok/s) would be cancelled mid-write and lost;
+            # it keeps the 64k ceiling. Only a turn with no deadline of its own gets the window-scaled one.
+            from .coding_executor import leaf_deadline_context as _ldc
+            _in_leaf = float(_ldc.get() or 0.0) > 0
+            _cap = output_cap_for_tool_turn(await asyncio.to_thread(_count), win,
+                                            ceil=TOOL_TURN_MAX_TOKENS_CEIL if _in_leaf else None)
             return _cap if _tcap is None else max(DEFAULT_TOOL_TURN_MAX_TOKENS, min(_cap, _tcap))
         except Exception:  # noqa: BLE001
             return DEFAULT_TOOL_TURN_MAX_TOKENS
@@ -32913,6 +32944,9 @@ class GhostAgent:
                         "messages": cont_messages,
                         "stream": False,
                     }
+                    # §4XO r1 m2: non-streamed under a 480 s timeout — never the window-scaled tool-turn room
+                    if int(cont_payload.get("max_tokens") or 0) > DEFAULT_TOOL_TURN_MAX_TOKENS:
+                        cont_payload["max_tokens"] = DEFAULT_TOOL_TURN_MAX_TOKENS
                     # Plain-text continuation: never invite a tool call — but
                     # KEEP the tools (§4SC-b). `opens_with_head` hashes the tool
                     # list, so a continuation without them was a non-head call
@@ -33980,6 +34014,50 @@ class GhostAgent:
                                 _last_sentence, tools_run_this_turn,
                                 task_turn=_is_task_turn(self.context)),
                         })
+                        return "continue"
+
+                # §4XO (operator 12-14): LOOK before the final reply. A task turn gets the [LOOK] note with its
+                # close; a page built in the main turn closed no task and shipped unseen. Once per request (the
+                # steer in this request's own messages is the marker), never on a forced/last generation, only
+                # when the requester can take the screenshot and look.
+                # r1: never after another re-ask this request (one nudge), never without room for the look
+                # (M1: ~4 more generations + the reserved report turn; a deadline keeps LOOK_STEER_MIN_S past its
+                # report reserve), latched per request (m4: a pruned steer row must not let it fire twice)
+                _look_reqs = getattr(self, "_look_steered_reqs", None)
+                if _look_reqs is None:
+                    _look_reqs = self._look_steered_reqs = set()
+                if (clean_ui and has_run_tools
+                        and not force_final_response and not is_final_generation and not force_stop
+                        and not pending_promise_steer_fired and _work_nudge_used is not True
+                        and turn < effective_max_turns - 5
+                        and str(req_id or "") not in _look_reqs
+                        and not _is_task_turn(self.context)):
+                    _drawn = _look_text = ""
+                    try:
+                        from .project_turns import LOOK_STEER, unlooked_drawing
+                        _rid = str(req_id or "")
+                        _rem = _glog.request_remaining_s(_rid)
+                        _time_ok = _rem is None or (
+                            _rem - effective_report_floor(_glog.request_deadline_s(_rid), _rid) >= LOOK_STEER_MIN_S)
+                        _av = set(getattr(self, "available_tools", {}) or {})
+                        if requester_is_member():
+                            _av &= set(_MEMBER_ALLOWED_TOOLS)
+                        if _time_ok and {"browser", "vision_analysis", "run"} <= _av:
+                            _drawn = await asyncio.to_thread(
+                                unlooked_drawing, list(tools_run_this_turn),
+                                self._scoped_sandbox_for(_PROJECT_ID_UNCAPTURED), self._scoped_sandbox_for(None))
+                        _look_text = LOOK_STEER.format(file=_drawn) if _drawn else ""
+                    except Exception:  # noqa: BLE001 — advice never breaks a reply
+                        logger.debug("look steer skipped", exc_info=True)
+                        _drawn = ""
+                    if _drawn and _look_text:
+                        _look_reqs.add(str(req_id or ""))
+                        if len(_look_reqs) > 512:
+                            _look_reqs.pop()
+                        pretty_log("Look Steer", f"'{_drawn}' draws and the turn never looked — asking for one look "
+                                   f"before the final reply (once)", level="INFO", icon=Icons.VERIFIER_LAB)
+                        messages.append(msg)
+                        messages.append({"role": "user", "content": model_wording(_look_text)})
                         return "continue"
 
                 # Conversational fallback removed for smarter models.

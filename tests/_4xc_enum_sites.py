@@ -168,6 +168,14 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/llm_recording.py', 'ReplayLLMClient.__init__', '.open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/llm_recording.py', '_owner_only', 'os.chmod (follows links)'):
+        'host state under GHOST_HOME (system/llm_recordings, the agent\'s own day files) — no sandbox path reaches it',
+    ('core/llm_recording.py', 'prune_recordings', '.glob (listing)'):
+        'host state under GHOST_HOME (system/llm_recordings, the agent\'s own day files) — no sandbox path reaches it',
+    ('core/llm_recording.py', 'prune_recordings', '.stat (stat)'):
+        'host state under GHOST_HOME (system/llm_recordings, the agent\'s own day files) — no sandbox path reaches it',
+    ('core/llm_recording.py', 'prune_recordings', '.unlink'):
+        'host state under GHOST_HOME (system/llm_recordings, the agent\'s own day files) — no sandbox path reaches it',
     ('core/model_profile.py', 'load_all', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/owner_rules.py', '_read', '.read_text'):

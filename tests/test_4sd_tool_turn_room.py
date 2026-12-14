@@ -262,7 +262,8 @@ async def test_a_slack_request_gets_what_its_time_can_hold(agent, monkeypatch):
 
 
 @pytest.mark.parametrize("ceiling,elapsed,want", [
-    (0, 0, None), (float("inf"), 9e9, None), (14400, 0, None),
+    (0, 0, None), (float("inf"), 9e9, None),
+    (14400, 0, 65536),                                # §4XO r1 m1: a deadline's ample time = the 64k, not the window's
     (1800, 0, int(1500 * 65536 / 4500)),
     (1800, 1400, DEFAULT_TOOL_TURN_MAX_TOKENS),       # the floor, never below
     (14400, 10000, int(4100 * 65536 / 4500)),
@@ -285,3 +286,54 @@ async def test_a_turn_late_in_a_capped_request_shrinks_to_its_time(agent, monkey
     assert await agent._tool_turn_room(payload) == A.turn_tokens_for_time(14400.0, 10000.0)
     monkeypatch.setattr(L, "request_elapsed_s", lambda rid: 14000.0)
     assert await agent._tool_turn_room(payload) == DEFAULT_TOOL_TURN_MAX_TOKENS
+
+
+@pytest.mark.parametrize("window,prompt,want", [
+    (524288, 40000, 131072),                       # 512k: a quarter of the window
+    (524288, 450000, 524288 - 450000 - TURN_ROOM_MARGIN_TOKENS),   # late: the room left
+    (1048576, 40000, 262144),                      # 1M: a quarter
+    (262144, 40000, 65536),                        # 256k: a quarter is 64k
+    (196608, 30000, 65536),                        # 196k: never under 64k (as before)
+    (32768, 4000, 32768 - 4000 - TURN_ROOM_MARGIN_TOKENS),         # small window: the room
+    (16384, 4000, DEFAULT_TOOL_TURN_MAX_TOKENS),   # tiny: the 16k floor, as before
+])
+def test_4xo_the_ceiling_scales_with_the_window_smaller_and_larger(window, prompt, want):
+    """§4XO (operator 12-14: "always compatible with smaller and larger contexts")."""
+    assert output_cap_for_tool_turn(prompt, window) == want
+
+
+def test_4xo_raising_the_ceiling_does_not_raise_a_time_limited_requests_turns():
+    """The time rule's rate stays 64k per 4500 s: a 30-min request starts at ~22k, as before the 128k ceiling."""
+    from ghost_agent.core.agent import turn_tokens_for_time
+    assert turn_tokens_for_time(1800, 0) == int((1800 - 300) * 65536 / 4500)
+    assert turn_tokens_for_time(0, 0) is None and turn_tokens_for_time(float("inf"), 99) is None
+
+
+def test_4xo_the_model_is_not_told_a_fixed_ceiling():
+    from ghost_agent.core.agent import BIG_FILE_GUIDANCE
+    assert "64k" not in BIG_FILE_GUIDANCE and "128k" not in BIG_FILE_GUIDANCE
+    assert "more on a large context window" in BIG_FILE_GUIDANCE
+
+
+
+async def test_4xo_r1_a_deadline_with_ample_time_gets_64k_not_the_512k_ceiling(agent, monkeypatch):
+    from ghost_agent.utils import logging as L
+    monkeypatch.setattr(A._head_saves, "_http", _props(524288, []))
+    monkeypatch.setattr(A, "_estimate_messages_tokens", lambda msgs: 30000)
+    monkeypatch.setattr(L, "extension_ceiling_s", lambda rid="": 14400.0)
+    monkeypatch.setattr(L, "request_elapsed_s", lambda rid: 0.0)
+    assert await agent._tool_turn_room({"messages": []}) == 65536
+
+
+@pytest.mark.parametrize("in_leaf,want", [(False, 131072), (True, 65536)])
+async def test_4xo_r1_a_task_turn_under_its_own_deadline_keeps_64k(agent, monkeypatch, in_leaf, want):
+    """§4XO r1 M1: a task turn's 1800 s wait_for would cancel a ~30-min 128k answer mid-write."""
+    import time as _t
+    from ghost_agent.core.coding_executor import leaf_deadline_context
+    monkeypatch.setattr(A._head_saves, "_http", _props(524288, []))
+    monkeypatch.setattr(A, "_estimate_messages_tokens", lambda msgs: 30000)
+    tok = leaf_deadline_context.set(_t.monotonic() + 1800 if in_leaf else 0.0)
+    try:
+        assert await agent._tool_turn_room({"messages": []}) == want
+    finally:
+        leaf_deadline_context.reset(tok)
