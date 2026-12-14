@@ -172,6 +172,10 @@ def test_docker_init_tor_proxy_installs_pysocks(tmp_path):
 
         sandbox = DockerSandbox(host_workspace=tmp_path, tor_proxy="socks5://127.0.0.1:9050")
         sandbox._is_container_ready = MagicMock(return_value=True)
+        # the mocked network sidecar never reports its rules loaded, so the
+        # rules wait always ends False; at 0 s it ends False at once instead
+        # of after 15 s of polls (the install commands are what this pins)
+        sandbox._SIDECAR_RULES_WAIT_S = 0.0
         sandbox.ensure_running()
 
         # Verify that containers.run was called

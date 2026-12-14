@@ -5,14 +5,26 @@ import pytest
 
 from tests.test_interface_composer_mobile import _open, browser  # noqa: F401  (harness)
 
+# The bubble's 0.4 s slideIn entrance moves and scales its rects. The tests used to wait a fixed 600 ms;
+# finish() jumps every finite animation to its own end state (the `to` keyframe, fill: forwards) — the
+# state the wait reached — without the wall time.
+_SETTLE = """const _settled = async el => { void getComputedStyle(el).animationName;  // start the entrance animation
+  const anims = el.getAnimations({ subtree: true })
+    .filter(a => a.effect && a.effect.getTiming().iterations !== Infinity);
+  anims.forEach(a => a.finish());
+  await Promise.all(anims.map(a => a.finished));
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); };
+"""
+
 _BUBBLE = """async ([role, html]) => {
+  """ + _SETTLE + """
   const log = document.getElementById('chat-log'); log.innerHTML = '';
   const d = document.createElement('div'); d.className = 'message ' + role; d.innerHTML = html;
   const row = document.createElement('div'); row.className = 'msg-actions';
   const t = document.createElement('span'); t.className = 'msg-time'; t.textContent = '12:59 PM'; row.appendChild(t);
   const m = document.createElement('button'); m.className = 'msg-menu-btn'; m.textContent = '⋯'; row.appendChild(m);
   d.appendChild(row); log.appendChild(d);
-  await new Promise(r => setTimeout(r, 600));
+  await _settled(d);
   const first = d.firstElementChild; const rg = document.createRange(); rg.selectNodeContents(first.firstChild);
   const rects = [...rg.getClientRects()];
   const R = e => e.getBoundingClientRect();
@@ -67,11 +79,12 @@ def test_a_long_first_heading_keeps_its_second_line_whole(browser):  # noqa: F81
     ctx, page = _open(browser, 1280, 800)
     try:
         ends = page.evaluate("""async () => {
+            """ + _SETTLE + """
             const log = document.getElementById('chat-log'); log.innerHTML = '';
             const d = document.createElement('div'); d.className = 'message agent';
             d.innerHTML = '<h1>' + 'word '.repeat(60) + '</h1>';
             const row = document.createElement('div'); row.className = 'msg-actions'; d.appendChild(row);
-            log.appendChild(d); await new Promise(r => setTimeout(r, 600));
+            log.appendChild(d); await _settled(d);
             const rg = document.createRange(); rg.selectNodeContents(d.firstChild.firstChild);
             const rows = {}; for (const r of rg.getClientRects()) {
                 const k = Math.round(r.top); rows[k] = Math.max(rows[k] || 0, r.right); }

@@ -193,7 +193,15 @@ async def _turn_with_an_interrupt(monkeypatch, tmp_path, *, on=True, killer=Fals
         asyncio.get_running_loop().call_later(0.2, lambda: seen.setdefault(
             "interrupted", reg.interrupt_tools(rid)))
         try:
-            await asyncio.sleep(5 if not on else _HANG)
+            if on:
+                await asyncio.sleep(_HANG)
+            else:
+                # off: outlive the interrupt (fired at 0.2 s) by 0.5 s — 5× the
+                # stop grace the off test sets — so a wrongful cancel would
+                # land; was a flat 5 s sleep
+                while "interrupted" not in seen:
+                    await asyncio.sleep(0.02)
+                await asyncio.sleep(0.5)
             return "research finished"
         except asyncio.CancelledError:
             seen["cancelled"] = True

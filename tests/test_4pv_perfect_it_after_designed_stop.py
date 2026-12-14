@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, AsyncMock
 
 from ghost_agent.core.agent import GhostAgent
 from ghost_agent.tools.outcome import DESIGNED_STOP_REASONS, ToolOutcome
+from tests.helpers import scratch_dir
 
 
 def _agent():
@@ -18,7 +19,7 @@ def _agent():
     context.args.temperature = 0.1
     context.args.max_context = 8000
     context.args.perfect_it = True
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.memory_system = MagicMock()
     context.profile_memory = MagicMock()
     context.profile_memory.get_context_string.return_value = ""

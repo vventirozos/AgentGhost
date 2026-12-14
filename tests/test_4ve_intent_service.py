@@ -234,10 +234,15 @@ def reader_for(tmp_path, threads=2, **session_kw):
     extra = session_kw.pop("extra_texts", ())
     pair = session_kw.pop("pair", BERT_PAIR)
     pad = session_kw.pop("pad", None)
+    # the run delay starts AFTER the load: the load's parity check runs every parity sample through the session,
+    # so a 2 s delay made the reader take ~30 s to build before the test's own timed runs began (2026-12-14). No
+    # test here times the load; every delay is about the runs the test then makes.
+    delay = session_kw.pop("delay", 0.0)
     tok, keys = write_model(tmp_path / "intent", labels_cfg, parity, id2label, extra, pair, pad)
     fake = FakeNLI(tok, keys, order=order or id2label, **session_kw)
     seen = []
     reader = S.IntentReader(tmp_path / "intent", threads, lambda path, t: seen.append(t) or fake, override)
+    fake.delay = delay
     fake.factory_threads = seen
     return reader, fake
 
@@ -245,7 +250,7 @@ def reader_for(tmp_path, threads=2, **session_kw):
 def serve(intent=None, budget=S.INTENT_BUDGET_S, emotions=None):
     server = ThreadingHTTPServer(("127.0.0.1", 0), S.make_handler(FakeClassifier(), FakeLangId(), KEY, emotions,
                                                                    intent, budget))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()  # shutdown() waits a poll (0.5 s default)
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
 

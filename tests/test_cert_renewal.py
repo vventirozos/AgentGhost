@@ -314,7 +314,7 @@ class TestRestart:
         web = _FakeWebClient(tmp_path, cert_dir, port, respawn=False)
         try:
             r = _run(e, GHOST_CERT_RESTART="1", GHOST_CERT_PORT=str(port),
-                     GHOST_CERT_RESTART_WAIT="4")
+                     GHOST_CERT_RESTART_WAIT="2")    # one 2 s turn of the wait loop (was two)
             assert r.returncode == 1, r.stdout + r.stderr
             assert "did not come back" in r.stdout
             assert "OK:" not in r.stdout
@@ -349,7 +349,7 @@ class TestRestart:
                              env={"FAKE_IGNORE_TERM": "1"})
         try:
             r = _run(e, GHOST_CERT_RESTART="1", GHOST_CERT_PORT=str(port),
-                     GHOST_CERT_RESTART_WAIT="4")
+                     GHOST_CERT_RESTART_WAIT="2")    # one 2 s turn of the wait loop (was two)
             assert r.returncode == 1, r.stdout + r.stderr
             assert "did not come back" in r.stdout
         finally:

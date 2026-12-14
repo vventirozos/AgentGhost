@@ -132,14 +132,16 @@ class TestTorBootGate:
         which KeepAlive turned into a respawn loop.
         """
         block = _extract_tor_gate()
-        r = _run_gate(block, port=_free_port(), wait_max=6, timeout=45)
+        # 2 s = one turn of the gate's 2 s loop: it reports, sleeps, re-checks
+        # (was 6 s = three turns of the same loop)
+        r = _run_gate(block, port=_free_port(), wait_max=2, timeout=45)
 
         assert r.returncode == 0, r.stderr
         assert "Waiting for Tor" in r.stdout, (
             f"gate did not wait for a DOWN port:\n{r.stdout}\n{r.stderr}"
         )
         # It reports progress against the bound rather than looping silently.
-        assert "/6s" in r.stdout, r.stdout
+        assert "/2s" in r.stdout, r.stdout
 
     def test_wait_is_bounded_and_falls_through_loudly(self):
         """Bounded, so a permanently-dead tor stays VISIBLE as a failure.
@@ -149,7 +151,8 @@ class TestTorBootGate:
         worse than the crash loop it replaced.
         """
         block = _extract_tor_gate()
-        r = _run_gate(block, port=_free_port(), wait_max=4, timeout=45)
+        # one 2 s turn of the loop, then the bound (was 4 s = two turns)
+        r = _run_gate(block, port=_free_port(), wait_max=2, timeout=45)
 
         assert r.returncode == 0, "the gate must fall through, not abort"
         assert "still unreachable" in r.stderr, r.stderr

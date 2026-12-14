@@ -231,7 +231,7 @@ class _Server(socketserver.ThreadingTCPServer):
 @pytest.fixture
 def http_base():
     srv = _Server(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()  # shutdown() waits a poll (0.5 s default)
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}"
     finally:
@@ -482,7 +482,7 @@ class _Paced(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def paced_base():
     srv = _Server(("127.0.0.1", 0), _Paced)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()  # shutdown() waits a poll (0.5 s default)
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}"
     finally:

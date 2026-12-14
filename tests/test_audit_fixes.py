@@ -21,6 +21,7 @@ import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from tests.helpers import scratch_dir
 
 
 # ============================================== #6 tool-name canonicalisation
@@ -220,7 +221,7 @@ async def test_prune_context_preserves_recent_tool_result():
     ctx.memory_system = None
     ctx.profile_memory = MagicMock()
     ctx.scratchpad = MagicMock()
-    ctx.sandbox_dir = "/tmp"
+    ctx.sandbox_dir = scratch_dir()
     agent = GhostAgent(ctx)
 
     # Build a long history where the anchor tool result is in the middle.

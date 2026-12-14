@@ -653,10 +653,10 @@ class MainWindow(QWidget):
         self._sessions_listed = []     # what /sessions last showed, for /open
 
         self.confirmer = commands.Confirmer()
-        self.speech = SpeechChunker()
+        self.speech = SpeechChunker(group=True)
         # The operator's key cut reply text already on the stream. A retract or a new turn ends it.
         self._speech_cut = False
-        self._speech_waiting = []      # reply sentences that arrived during a recording
+        self._speech_waiting = []      # reply chunks that arrived during a recording
         self._voice_fault_shown = False
         self._agent_ok = None          # None until the first poll answers
         self._last_input_at = time.monotonic()
@@ -1746,7 +1746,7 @@ class MainWindow(QWidget):
         
         self.update_chat_signal.emit("start_response", "")
         self.set_face_mood("think")
-        self.speech = SpeechChunker()
+        self.speech = SpeechChunker(group=True)
         self._speech_cut = False
         self._speech_waiting = []
         started = time.monotonic()
@@ -1815,7 +1815,7 @@ class MainWindow(QWidget):
                                     elif self.current_response_text:
                                         self._silence()
                                         self._speech_cut = False
-                                        self.speech = SpeechChunker()
+                                        self.speech = SpeechChunker(group=True)
                                         self.update_chat_signal.emit("retract_response", "")
                                     continue
                                 if (data.get("ghost") or {}).get("reasoning_unparsed") is True and held is None:

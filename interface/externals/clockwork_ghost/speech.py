@@ -13,6 +13,15 @@ the utterances are the same.** Everything below that looks like caution (a
 line starting with a backtick is held until its newline; a sentence is not
 released while a ``[link`` is still open) exists to keep that true.
 
+**Grouping (2026-12-14).** The voice service starts a new melody on every
+request, so one request per sentence sounded flat, with a gap after each.
+``SpeechChunker(group=True)`` (what the client uses) hands out the reply's
+first sentence alone, so audio starts fast, then groups of up to
+:data:`CHUNK_SENTENCES` sentences and about :data:`CHUNK_CHARS` characters,
+never across a blank line or a code block. The web client does the same
+(app.js ``_speechTake``). Grouping depends only on the sentence sequence, so
+the contract above still holds.
+
 **The chime.** A long turn used to end in silence; with the panel asleep the
 operator had no way to know the answer had landed. :func:`chime_wav` builds a
 short two-tone WAV in memory (no asset to deploy, no dependency) that the
@@ -26,6 +35,11 @@ import math
 import re
 import struct
 import wave
+
+CHUNK_SENTENCES = 3
+CHUNK_CHARS = 300
+_PARA = object()           # a paragraph ended: the group so far goes out
+_TERMINAL_RE = re.compile(r"[.?!:;,…][\"'”’)\]]*$")
 
 _SENTENCE_END_RE = re.compile(r"[.?!]+[\"')\]]*\s")
 
@@ -124,15 +138,57 @@ def speakable(text: str) -> str:
     return s if any(ch.isalnum() for ch in s) else ""
 
 
+class SpeechGrouper:
+    """Sentences in, what is sent to the voice out: the first sentence alone,
+    then up to CHUNK_SENTENCES sentences / about CHUNK_CHARS characters per
+    chunk; :data:`_PARA` sends the group so far. One sentence longer than
+    CHUNK_CHARS goes alone. Mirrors app.js ``_speechTake``."""
+
+    def __init__(self):
+        self._group, self._len, self._first_said = [], 0, False
+
+    def add(self, items) -> list:
+        out = []
+        for item in items:
+            if item is _PARA:
+                out.extend(self._emit())
+                continue
+            if self._group and self._len + 1 + len(item) > CHUNK_CHARS:
+                out.extend(self._emit())
+            self._group.append(item)
+            self._len += (1 if self._len else 0) + len(item)
+            if not self._first_said or len(self._group) >= CHUNK_SENTENCES:
+                out.extend(self._emit())
+        return out
+
+    def flush(self) -> list:
+        out = self._emit()
+        self._first_said = False       # the next reply starts fast again
+        return out
+
+    def _emit(self) -> list:
+        if not self._group:
+            return []
+        last = len(self._group) - 1
+        # a line with no full stop (a heading, a list item) gets one before the next sentence
+        text = " ".join(t if i == last or _TERMINAL_RE.search(t) else t + "."
+                        for i, t in enumerate(self._group))
+        self._group, self._len, self._first_said = [], 0, True
+        return [text]
+
+
 class SpeechChunker:
     """Streamed reply text in, utterances out.
 
     ``feed(text)`` returns the utterances that became complete; ``flush()``
     returns whatever is left when the reply ends. Code fences and tables are
-    never spoken.
+    never spoken. ``group=False`` hands out single sentences (the parser's own
+    view, which the tests read); ``group=True`` hands out chunks (see
+    :class:`SpeechGrouper`).
     """
 
-    def __init__(self):
+    def __init__(self, group: bool = False):
+        self._grouper = SpeechGrouper() if group else None
         self._line = ""            # the current, still-incomplete line
         self._line_start = True    # does `_line` begin at a line start?
         self._fence = None         # (char, length) while inside a code fence
@@ -150,7 +206,7 @@ class SpeechChunker:
             out.extend(self._end_line(line))
             self._line_start = True
         out.extend(self._partial())
-        return out
+        return self._out(out)
 
     def flush(self) -> list:
         line, self._line = self._line, ""
@@ -160,7 +216,13 @@ class SpeechChunker:
         self._fence = None
         self._in_table = False
         self._in_sources = False
-        return out
+        out = self._out(out)
+        return out + self._grouper.flush() if self._grouper else out
+
+    def _out(self, items: list) -> list:
+        if self._grouper is None:
+            return [x for x in items if x is not _PARA]
+        return self._grouper.add(items)
 
     # ── internals ────────────────────────────────────────────────────────
     def _release_held(self) -> list:
@@ -188,7 +250,7 @@ class SpeechChunker:
                 out = self._release_held()
                 self._fence = fence
                 self._in_table = False
-                return out
+                return out + [_PARA]
             if _TABLE_RULE_RE.match(line):
                 # The line above was the table's header, not prose.
                 self._held = None
@@ -202,6 +264,8 @@ class SpeechChunker:
                 return out
         out = self._release_held()
         self._in_table = False
+        if start and not line.strip():
+            return out + [_PARA]          # a blank line ends a paragraph
         if start and "|" in line and not self._cut_before(line, line.index("|")):
             # "name | score" — prose, or the header of a table written
             # without outer pipes? The NEXT line says which. (Not held when a

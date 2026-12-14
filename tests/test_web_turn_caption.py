@@ -82,7 +82,8 @@ def test_housekeeping_errors_and_warnings_get_no_caption():
 @node
 def test_every_caption_key_is_a_title_the_agent_prints():
     keys = _node("Object.keys(TURN_CAPTIONS)")
-    missing = sorted(k for k in keys if k not in _titles())
+    titles = _titles()      # once: each call parses all of src/ (~3 s)
+    missing = sorted(k for k in keys if k not in titles)
     assert keys and not missing, missing
 
 

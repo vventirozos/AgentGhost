@@ -55,7 +55,7 @@ class _Handler(BaseHTTPRequestHandler):
 def svc(tmp_path, monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.body, server.seen = _body(), []
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()  # shutdown() waits a poll (0.5 s default)
     key_file = tmp_path / "key"
     key_file.write_text(KEY + "\n")
     monkeypatch.setenv("GHOST_SENTIMENT_URL", f"http://127.0.0.1:{server.server_address[1]}")

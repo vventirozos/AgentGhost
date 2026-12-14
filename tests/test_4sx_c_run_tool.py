@@ -64,6 +64,9 @@ def fake(monkeypatch):
 def _fast(monkeypatch):
     import ghost_agent.sandbox.services as svc
     monkeypatch.setattr(svc.time, "sleep", lambda s: None)
+    # the 1.5 s pause before a lab server's one port check is for a real
+    # server to bind; the fake labs host answers at once (as test_4ud_labs)
+    monkeypatch.setattr(R, "LAB_SERVER_SETTLE_S", 0.0)
 
 
 def _ok(r):

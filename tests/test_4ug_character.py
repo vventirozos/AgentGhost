@@ -17,6 +17,7 @@ from ghost_agent.selfhood import days as D
 from ghost_agent.selfhood import loop as LOOP
 from ghost_agent.selfhood import mood as M
 from ghost_agent.selfhood import shade as S
+from tests.helpers import scratch_dir
 from ghost_agent.utils.logging import (
     prompt_arm_context, reply_surface_context, request_id_context, request_origin_context,
     requester_role_context)
@@ -874,7 +875,7 @@ def _loop_agent(home):
     context.args.max_context = 32000
     context.args.perfect_it = False
     context.args.native_tools = True
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.memory_dir = str(home / "system" / "memory")
     context.memory_system = MagicMock()
     context.profile_memory = MagicMock()

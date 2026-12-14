@@ -227,7 +227,7 @@ def tts_voice_for(text: str) -> str:
 
 
 TTS_RATE = os.environ.get("GHOST_TTS_RATE", "")  # words/min; "" = voice default; `say` only
-# 2026-11-07 (operator chose Phonon's Maeve by ear; Everly since 2026-12-08): English goes to nova's
+# 2026-11-07 (operator chose Phonon's Maeve by ear; Everly since 2026-12-08, Juniper since 2026-12-14 after a Lottie trial): English goes to nova's
 # tts-service when this is set. Greek stays on `say`: Phonon is English only.
 # GHOST_TTS_VOICE is then what speaks when the service fails, so a reply is
 # never silent because nova is down. Empty = `say` for everything.
@@ -242,8 +242,9 @@ TTS_CONNECT_TIMEOUT_S = _env_num("GHOST_TTS_CONNECT_TIMEOUT_S", 2.0)
 # and each would otherwise wait out the failure before falling back.
 TTS_RETRY_S = _env_num("GHOST_TTS_RETRY_S", 30.0)
 _tts_remote_skip_until = 0.0
-# app.js already splits replies into chunks and queues them, so a single
-# request is a sentence or two. The cap stops a pathological chunk from
+# The clients split replies into chunks and queue them (2026-12-14: the first
+# sentence alone, then up to 3 sentences / ~300 characters within a paragraph,
+# so the voice keeps one melody across them). The cap stops a pathological chunk from
 # turning into a multi-minute synthesis job.
 TTS_MAX_CHARS = _env_num("GHOST_TTS_MAX_CHARS", 2000, int)
 TTS_TIMEOUT_S = _env_num("GHOST_TTS_TIMEOUT_S", 60.0)
@@ -523,6 +524,53 @@ async def synthesize(text: str, *, client=None) -> bytes:
         return await _synthesize(text, client=client)
 
 
+# ── Text for Phonon (2026-12-14) ─────────────────────────────────────────
+# Phonon's own normaliser (ptts.normalize) drops an em dash entirely and turns "..." into ".", so an aside
+# or a trailing thought ran straight on or became a full stop; the web client also deleted parentheses.
+# A comma is the pause the model does say, so dashes, ellipses and parentheses become commas here. The web
+# client does the same before it sends (app.js `_speechProse`, kept identical: a test runs both on the same
+# strings), and this pass catches every other client (the handheld). Running it twice changes nothing.
+# Order matters: a link keeps its label before brackets go; parentheses go before the dashes (so a comma they
+# leave is seen by the hyphen rule, and a second pass changes nothing); an ellipsis that ends the text or comes before a
+# capital (not "I") is a full stop, any other a comma; a hyphen is a dash only between spaces and not between digits
+# ("5 - 3" stays arithmetic); en dash between spaces is a dash ("1990–2000" stays a range).
+_SPEECH_SWAPS = (
+    (re.compile("[`\u200b]+"), ""),                              # code ticks; the web client's mid-line mark
+    (re.compile(r"!\[[^\]]*\]\([^)]*\)"), " "),                  # an image says nothing
+    (re.compile(r"\[([^\]]*)\]\([^)\s]*\)"), r"\1"),               # a link says its label
+    (re.compile(r"[\[\]]"), ""),
+    (re.compile(r"\s*[()]\s*"), ", "),
+    (re.compile(r"(?:\.{3,}|…)(?=\s*$)"), "."),
+    (re.compile(r"(?:\.{3,}|…)(?=\s+(?!I\b)[A-Z])"), "."),
+    (re.compile(r"\s*(?:\.{3,}|…)\s*"), ", "),
+    (re.compile(r"\s*[—―]\s*"), ", "),
+    (re.compile(r"\s+–\s+"), ", "),
+    (re.compile(r"(?<![\d\s])\s+-\s+(?![\d\s])"), ", "),
+    (re.compile(r"\s+"), " "),
+    # tidy what the swaps leave
+    (re.compile(r"\s+,"), ","),
+    (re.compile(r",(?:\s*,)+"), ","),
+    (re.compile(r",\s*([.?!;:])"), r"\1"),
+    (re.compile(r"([.?!;:])\s*,"), r"\1 "),
+    (re.compile(r"([?!])\s*\.(?!\.)"), r"\1"),
+    (re.compile(r"^[\s,]+|[\s,]+$"), ""),
+    (re.compile(r"\s+"), " "),
+)
+
+
+def speech_text(text: str) -> str:
+    """``text`` as Phonon should read it: dashes, ellipses and parentheses as commas (see above)."""
+    s = str(text or "")
+    for _ in range(4):               # until nothing changes: a tidy can space out a dash the swaps then see
+        before = s
+        for pattern, repl in _SPEECH_SWAPS:
+            s = pattern.sub(repl, s)
+        if s == before:
+            break
+    s = s.strip()
+    return s if any(ch.isalnum() for ch in s) else ""
+
+
 async def _speak_on_service(text: str, client) -> bytes | None:
     """The WAV from nova's tts-service, or None to fall back to `say`. The log
     names the failure and never the text."""
@@ -557,7 +605,8 @@ async def _synthesize(text: str, *, client=None) -> bytes:
     if len(text) > TTS_MAX_CHARS:
         text = text[:TTS_MAX_CHARS].rsplit(" ", 1)[0] + "…"
     if TTS_URL and client is not None and tts_voice_for(text) == TTS_VOICE:
-        audio = await _speak_on_service(text, client)
+        spoken = speech_text(text)       # `say` reads dashes and brackets well: only Phonon gets the commas
+        audio = await _speak_on_service(spoken, client) if spoken else None
         if audio is not None:
             return audio
     with tempfile.TemporaryDirectory(prefix="ghost-tts-") as td:

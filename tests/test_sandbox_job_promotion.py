@@ -126,6 +126,39 @@ def _fast_rails(monkeypatch):
     yield
 
 
+class _FastTime:
+    """The supervisor's clock, run `k` times faster: `monotonic` advances k
+    seconds per real second and `sleep(s)` takes s/k real seconds; `time()`
+    (registry timestamps) stays real. Installed as `jobs.time`, so the poll
+    loop, the probe cadence, the budget and the progress window all keep
+    their production values and arithmetic — in virtual seconds — while a
+    12 s budget costs 3 s of wall. Real processes keep running in real time,
+    so it is only used where nothing the process does falls between two
+    virtual instants the test depends on."""
+
+    def __init__(self, k):
+        self.k = float(k)
+        self._t0 = time.monotonic()
+
+    def monotonic(self):
+        return self._t0 + (time.monotonic() - self._t0) * self.k
+
+    def sleep(self, s):
+        time.sleep(max(0.0, float(s)) / self.k)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+@pytest.fixture
+def fast_clock(monkeypatch):
+    def _install(k=4.0):
+        ft = _FastTime(k)
+        monkeypatch.setattr(sbx_jobs, "time", ft)
+        return ft
+    return _install
+
+
 def _kwargs(sup):
     return {"workdir": "/workspace", "demux": False}
 
@@ -234,7 +267,7 @@ def test_promoted_job_deadline_is_a_separate_lifetime_cap(sup, monkeypatch):
         _cleanup(sup)
 
 
-def test_promotion_credits_a_silent_job_whose_own_io_moved(sup, monkeypatch):
+def test_promotion_credits_a_silent_job_whose_own_io_moved(sup, monkeypatch, fast_clock):
     """A silent downloader must promote too — that is the entire point of the
     second signal. This command writes a FILE and prints nothing to its log,
     so only the per-process I/O counters can earn it a promotion.
@@ -251,6 +284,7 @@ def test_promotion_credits_a_silent_job_whose_own_io_moved(sup, monkeypatch):
         return True, counter["n"]
 
     monkeypatch.setattr(sup, "_probe", _moving_probe)
+    fast_clock()            # the decision is the probe's (stubbed): 4 s budget in 1 s
     try:
         _out, code, job = sup.run(
             "sh -c 'while :; do echo data >> grow.bin; sleep 0.2; done'",
@@ -261,7 +295,7 @@ def test_promotion_credits_a_silent_job_whose_own_io_moved(sup, monkeypatch):
         _cleanup(sup)
 
 
-def test_another_jobs_writes_do_not_count_as_this_jobs_progress(sup, monkeypatch):
+def test_another_jobs_writes_do_not_count_as_this_jobs_progress(sup, monkeypatch, fast_clock):
     """The defect a LIVE docker run caught, that no unit test had: the first
     implementation asked "did a file under the workdir change recently", so a
     genuinely wedged `sleep 300` was PROMOTED because a DIFFERENT job was
@@ -279,6 +313,7 @@ def test_another_jobs_writes_do_not_count_as_this_jobs_progress(sup, monkeypatch
         assert busy is not None, "the noisy neighbour promotes on log growth"
 
         monkeypatch.setattr(sup, "_probe", lambda pid: (True, 500))  # frozen
+        fast_clock()        # the wedged run's 4 s budget in 1 s (the neighbour keeps writing in real time)
         _out, code, wedged = sup.run("sleep 30", timeout=4,
                                      exec_kwargs=_kwargs(sup))
         assert wedged is None, (
@@ -290,7 +325,7 @@ def test_another_jobs_writes_do_not_count_as_this_jobs_progress(sup, monkeypatch
         _cleanup(sup)
 
 
-def test_io_that_stopped_before_the_window_is_not_progress(sup, monkeypatch):
+def test_io_that_stopped_before_the_window_is_not_progress(sup, monkeypatch, fast_clock):
     """Counters that moved early and then froze describe a job that has since
     wedged. The comparison is against a sample from BEFORE the window."""
     monkeypatch.setenv("GHOST_SANDBOX_JOB_PROGRESS_WINDOW_S", "10")
@@ -305,23 +340,25 @@ def test_io_that_stopped_before_the_window_is_not_progress(sup, monkeypatch):
         return True, frozen["n"]
 
     monkeypatch.setattr(sup, "_probe", _probe)
+    fast_clock()            # budget 13 s and the 10 s window, in virtual seconds (~3 s of wall)
     _out, code, job = sup.run("sleep 60", timeout=13, exec_kwargs=_kwargs(sup))
     assert job is None
     assert code == 124
 
 
-def test_a_working_command_is_promoted_LONG_before_the_budget(sup, monkeypatch):
+def test_a_working_command_is_promoted_LONG_before_the_budget(sup, monkeypatch, fast_clock):
     """The whole point of the 2026-08-12 change: a command that is
     demonstrably working should stop making the turn wait. Blocking for the
     full budget to reach a decision that was obvious at 90 s is pure
     latency — the operator waits, and so does the model."""
     monkeypatch.setenv("GHOST_SANDBOX_JOB_PROMOTE_AFTER_S", "5")
+    clock = fast_clock()    # elapsed is read on the supervisor's (virtual) clock
     try:
-        t0 = time.monotonic()
+        t0 = clock.monotonic()
         _out, code, job = sup.run(
             "sh -c 'while :; do echo tick; sleep 0.2; done'",
             timeout=60, exec_kwargs=_kwargs(sup))
-        elapsed = time.monotonic() - t0
+        elapsed = clock.monotonic() - t0
         assert job is not None and code == 0
         assert elapsed < 20, (
             f"promoted after {elapsed:.0f}s — it must not wait out the "
@@ -332,21 +369,26 @@ def test_a_working_command_is_promoted_LONG_before_the_budget(sup, monkeypatch):
 
 
 def test_a_silent_command_still_gets_the_FULL_budget_before_dying(sup,
-                                                                  monkeypatch):
+                                                                  monkeypatch, fast_clock):
     """The threshold and the budget answer different questions. Lowering the
     KILL time along with the promotion time would make a silent
     pure-computation run die 6.7x sooner — a regression dressed up as a
     speed-up. A quiet command must still get every second of its budget."""
-    monkeypatch.setenv("GHOST_SANDBOX_JOB_PROMOTE_AFTER_S", "2")
+    # "2" was below promote_after_s's 5 s floor, so it fell back to 90 s and
+    # the threshold sat AT the 8 s budget — the two were never apart. 5 s
+    # (the floor) under a 12 s budget keeps them apart; the clock runs 4×.
+    monkeypatch.setenv("GHOST_SANDBOX_JOB_PROMOTE_AFTER_S", "5")
     monkeypatch.setenv("GHOST_SANDBOX_JOB_PROGRESS_WINDOW_S", "10")
-    t0 = time.monotonic()
-    _out, code, job = sup.run("sleep 60", timeout=8, exec_kwargs=_kwargs(sup))
-    elapsed = time.monotonic() - t0
+    assert sbx_jobs.promote_after_s() == 5.0
+    clock = fast_clock()
+    t0 = clock.monotonic()
+    _out, code, job = sup.run("sleep 60", timeout=12, exec_kwargs=_kwargs(sup))
+    elapsed = clock.monotonic() - t0
     assert job is None, "a silent command must not be promoted early"
     assert code == 124
-    assert elapsed >= 7.5, (
+    assert elapsed >= 11.5, (
         f"killed after {elapsed:.1f}s — the silent command was denied its "
-        f"full 8s budget; the promotion threshold must not shorten the kill")
+        f"full 12s budget; the promotion threshold must not shorten the kill")
 
 
 def test_a_command_that_goes_quiet_early_but_works_later_still_promotes(
@@ -354,16 +396,25 @@ def test_a_command_that_goes_quiet_early_but_works_later_still_promotes(
     """Promotion is re-evaluated at every probe past the threshold, not once.
     A command that is slow to start must not be judged on its first
     seconds."""
-    monkeypatch.setenv("GHOST_SANDBOX_JOB_PROMOTE_AFTER_S", "2")
+    # "2" was below promote_after_s's 5 s floor and fell back to 90 s: the
+    # threshold landed ON the 30 s budget, so this promoted at the budget and
+    # never exercised a later probe (31 s of wall). The floor, 5 s, is past
+    # nothing yet: the command is silent until 8 s, then the 1 s probes must
+    # catch it — well before the budget.
+    monkeypatch.setenv("GHOST_SANDBOX_JOB_PROMOTE_AFTER_S", "5")
     monkeypatch.setenv("GHOST_SANDBOX_JOB_PROGRESS_WINDOW_S", "10")
     monkeypatch.setattr(sbx_jobs, "_PROBE_EVERY_S", 1.0)
+    assert sbx_jobs.promote_after_s() == 5.0
     try:
         _out, code, job = sup.run(
-            "sh -c 'sleep 4; while :; do echo late; sleep 0.2; done'",
+            "sh -c 'sleep 8; while :; do echo late; sleep 0.2; done'",
             timeout=30, exec_kwargs=_kwargs(sup))
         assert job is not None, (
             "a command that starts producing later must still be promoted")
         assert code == 0
+        assert 8 <= job["ran_before_promotion_s"] < 20, (
+            "promoted at a probe after the output began — not at the threshold, "
+            f"not at the budget: {job['ran_before_promotion_s']:.1f}s")
     finally:
         _cleanup(sup)
 
@@ -383,11 +434,13 @@ def test_wedged_command_is_killed_at_the_budget(sup):
         or json.loads((sup.host_dir / "registry.json").read_text()) == {}
 
 
-def test_output_older_than_the_window_does_not_count_as_progress(sup, monkeypatch):
+def test_output_older_than_the_window_does_not_count_as_progress(sup, monkeypatch, fast_clock):
     """A command that printed a banner at t=0 and then went quiet is wedged;
     the window is what makes 'has written output' mean 'recently'."""
     monkeypatch.setenv("GHOST_SANDBOX_JOB_PROGRESS_WINDOW_S", "10")
     # Budget 12s > window 10s, so the initial burst falls outside the window.
+    # Virtual seconds: the clock runs 4× (the banner lands at ~0 either way).
+    fast_clock()
     out, code, job = sup.run("sh -c 'echo banner; sleep 60'", timeout=12,
                              exec_kwargs=_kwargs(sup))
     assert job is None
@@ -980,8 +1033,9 @@ def test_reap_leaves_a_row_running_when_the_probe_fails(sup):
         "a docker hiccup must not stop tracking a live process for good")
 
 
-def test_promotion_survives_an_inconclusive_probe_at_the_budget(sup, monkeypatch):
+def test_promotion_survives_an_inconclusive_probe_at_the_budget(sup, monkeypatch, fast_clock):
     monkeypatch.setattr(sup, "_probe", lambda pid: (None, None))
+    fast_clock()            # 4 s budget in 1 s; the command prints every 0.2 s real
     try:
         _out, code, job = sup.run(
             "sh -c 'while :; do echo x; sleep 0.2; done'",
@@ -1187,10 +1241,13 @@ def test_cleanup_paths_never_delete_a_directory(sup):
     assert victim.is_dir()
 
 
-def test_the_re_run_guard_declines_to_match_a_truncated_command(sup):
+def test_the_re_run_guard_declines_to_match_a_truncated_command(sup, monkeypatch):
     """The stored command is capped, so comparing at that length is
     prefix-only: two different long commands sharing a prefix would collide
     and the second would never run while being told it was already running."""
+    # the made-up row's pid 4242 is not running, so the guard's reap waits the
+    # 3 s sentinel grace for an exit file no process will ever write
+    monkeypatch.setattr(sbx_jobs, "_SENTINEL_GRACE_S", 0.0)
     long_cmd = "sh -c 'echo " + ("x" * 2100) + "'"
     assert sup._find_running(long_cmd, "/workspace") is None
     sup.host_dir.mkdir(parents=True, exist_ok=True)

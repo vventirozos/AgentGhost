@@ -2,6 +2,7 @@ import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 from ghost_agent.core.agent import GhostAgent, GhostContext
 from ghost_agent.core.llm import LLMClient
+from tests.helpers import scratch_dir
 
 class MockArgs:
     provider = "mlx"
@@ -18,9 +19,9 @@ def mock_context():
     context.llm_client = AsyncMock(spec=LLMClient)
     context.args = MockArgs()
     context.os_type = "mac"
-    context.current_dir = "/tmp"
-    context.sandbox_dir = "/tmp"
-    context.sandbox_mapped_dir = "/tmp"
+    context.current_dir = scratch_dir()
+    context.sandbox_dir = scratch_dir()
+    context.sandbox_mapped_dir = scratch_dir()
     context.tool_system = MagicMock()
     context.memory_system = MagicMock()
     context.profile_memory = None

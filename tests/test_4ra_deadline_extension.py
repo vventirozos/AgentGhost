@@ -219,9 +219,21 @@ def _hook_tree():
     return fn, hook
 
 
+_HOOK_CODE = {}
+
+
 def _hook_code():
-    _fn, t = _hook_tree()
-    return compile(ast.fix_missing_locations(ast.Module(body=t.body, type_ignores=[])), "<4ra-hook>", "exec")
+    """Compiled once per process while agent.py is unchanged (mtime, size): each
+    call parsed the 2.4 MB module again (~0.45 s, 28 calls). A code object is
+    immutable, so sharing it between tests shares nothing they can change."""
+    st = (ROOT / "src/ghost_agent/core/agent.py").stat()
+    key = (st.st_mtime_ns, st.st_size)
+    if key not in _HOOK_CODE:
+        _fn, t = _hook_tree()
+        _HOOK_CODE.clear()
+        _HOOK_CODE[key] = compile(ast.fix_missing_locations(ast.Module(body=t.body, type_ignores=[])),
+                                  "<4ra-hook>", "exec")
+    return _HOOK_CODE[key]
 
 
 class _Ctx:

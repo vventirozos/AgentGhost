@@ -3,6 +3,26 @@ import pytest
 from pathlib import Path
 
 from ghost_agent.tools.execute import _foreground_server_block
+import time as _time_mod
+
+
+class _NoServiceWaits:
+    """services.py's `time` with its sleeps made instant: the 1.2 s settle after a launch, the 0.1 s pidfile poll,
+    the 1 s port poll and the 0.5 s relaunch pause all wait for a REAL container, and FakeSandbox answers at once,
+    so they were dead time (2026-12-14: ~34 s of this file's ~40 s). Clock reads pass through; the only windows
+    they feed are 120 s and 600 s, which seconds of skipped sleep cannot cross."""
+
+    def __getattr__(self, name):
+        return getattr(_time_mod, name)
+
+    @staticmethod
+    def sleep(_s):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _no_service_waits(monkeypatch):
+    monkeypatch.setattr("ghost_agent.sandbox.services.time", _NoServiceWaits())
 
 
 @pytest.mark.parametrize("cmd", [

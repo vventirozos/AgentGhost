@@ -724,6 +724,11 @@ async def test_create_post_timeout_is_clamped_to_the_turn(tmp_path, fake, scope,
     c = _ctx(tmp_path)
     scope(c)
     monkeypatch.setattr(L, "_time_left_s", lambda: L.TURN_RESERVE_S + 40)
+    # the readiness poll after the POST is not what this pins (its own tests
+    # cover it): with no wait it would sit out the 40 s left of the turn in
+    # 3 s polls of a lab the fake leaves "creating". The POST clamp reads the
+    # turn's time left only, never CREATE_WAIT_MAX_S.
+    monkeypatch.setattr(L, "CREATE_WAIT_MAX_S", 0)
     fake.on("POST", "/v1/labs", (201, _detail("creating")))
     fake.on("GET", "/v1/health", (200, {"host_id": "h"}))
     await L.tool_lab(c, action="create", template="pg-single")

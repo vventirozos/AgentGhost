@@ -5,6 +5,7 @@ import json
 
 from src.ghost_agent.core.prompts import SYSTEM_PROMPT
 from src.ghost_agent.tools.search import tool_deep_research
+from tests.helpers import scratch_dir
 
 @pytest.mark.asyncio
 async def test_deep_research_truncation_warning():
@@ -84,7 +85,7 @@ async def test_agent_rambling_exit_markers():
     mock_context.scratchpad.list_all.return_value = ""
     mock_context.memory_system = None
     mock_context.profile_memory = None
-    mock_context.sandbox_dir = "/tmp"
+    mock_context.sandbox_dir = scratch_dir()
     mock_context.cached_sandbox_state = "Files: None"
     
     agent = GhostAgent(mock_context)

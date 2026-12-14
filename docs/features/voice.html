@@ -75,7 +75,7 @@
     <li><h4>Record</h4><p>The browser records while you hold the mic. Its face “breathes” with your voice.</p></li>
     <li><h4>Transcribe</h4><p>The clip goes through the console server to Whisper large-v3 on the Mac mini. Voice-activity detection cuts the silence before and after you speak, because Whisper tends to invent a phrase on silence.</p></li>
     <li><h4>Answer</h4><p>The text is sent as a normal chat message, so everything Ghost can do in text it can do by voice.</p></li>
-    <li><h4>Speak</h4><p>The reply is split into chunks. Chunks written mostly in Greek letters go to the macOS Greek voice; the rest go to Phonon on the Mac mini. If the Mac mini does not answer, the macOS English voice takes over so the reply is never silent.</p></li>
+    <li><h4>Speak</h4><p>The reply is split into chunks while it streams: the first sentence alone, so the voice starts quickly, then up to three sentences (about 300 characters) at a time, never across a paragraph break. Code blocks, the sources list and markdown marks are not read, and a link is read as its label. Phonon starts a new melody for every chunk it gets, so several sentences in one chunk sound less flat than one sentence at a time. Dashes, "..." and brackets become commas, the pause Phonon does say. Chunks written mostly in Greek letters go to the macOS Greek voice; the rest go to Phonon on the Mac mini. If the Mac mini does not answer, the macOS English voice takes over so the reply is never silent.</p></li>
   </ol>
   <h3 id="talk-over">Talking over a reply</h3>
   <p>After a message you sent from the mic, the microphone keeps listening while the reply is spoken and for three seconds after. The mic button shows a ring while it does. A typed message never opens it. When it hears you, the reply pauses: real words stop it and are sent, noise or an empty transcript lets it continue. With loudspeakers the mic may hear the reply itself; after three false starts it stops listening for that reply and says so. A headset avoids this. Turn the feature off with <em>Toggle voice interrupt</em> in the command palette (⌘K).</p>
@@ -90,7 +90,7 @@
   <ul>
     <li>Measured on read speech, Whisper gets about 1 word in 8 wrong in Greek and 1 in 20 in English, in about 3 seconds per clip. Noisy rooms do worse.</li>
     <li>There is no fallback for speech-to-text: if Whisper is down, voice input fails rather than handing Ghost wrong words.</li>
-    <li>Phonon has no emotion or style control; tone is not carried into the voice.</li>
+    <li>Phonon has no emotion or style control; tone is not carried into the voice. A question mark raises the pitch; an exclamation mark does not. Each request gets a fresh random seed, so the same words do not always get the same melody.</li>
     <li>Talk-over has been tested in the web browser; real rooms and iPhones are less tested.</li>
     <li>Switches: <code>GHOST_STT_URL</code> (Whisper service, set in production; unset, speech goes to the audio model of the worker node instead), <code>GHOST_TTS_URL</code> (Phonon; empty means macOS <code>say</code> for everything), <code>GHOST_TTS_VOICE</code> and <code>GHOST_TTS_VOICE_EL</code> (the English and Greek <code>say</code> voices), <code>GHOST_TTS_RATE</code>.</li>
   </ul>

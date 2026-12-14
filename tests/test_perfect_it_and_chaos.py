@@ -1,6 +1,7 @@
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 from ghost_agent.core.agent import GhostAgent
+from tests.helpers import scratch_dir
 
 @pytest.fixture
 def agent():
@@ -11,7 +12,7 @@ def agent():
     context.args.temperature = 0.1
     context.args.max_context = 8000
     context.args.perfect_it = True
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.memory_system = MagicMock()
     context.profile_memory = MagicMock()
     context.profile_memory.get_context_string.return_value = ""

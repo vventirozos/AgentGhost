@@ -37,6 +37,26 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../s
 from ghost_agent.sandbox import services as S
 from ghost_agent.sandbox.services import ServiceSupervisor
 from tests.test_sandbox_services import FakeSandbox, happy_handler
+import time as _time_mod
+
+
+class _NoServiceWaits:
+    """services.py's `time` with its sleeps made instant: the 1.2 s settle after a launch, the 0.1 s pidfile poll,
+    the 1 s port poll and the 0.5 s relaunch pause all wait for a REAL container, and FakeSandbox answers at once,
+    so they were dead time (2026-12-14: ~34 s of this file's ~40 s). Clock reads pass through; the only windows
+    they feed are 120 s and 600 s, which seconds of skipped sleep cannot cross."""
+
+    def __getattr__(self, name):
+        return getattr(_time_mod, name)
+
+    @staticmethod
+    def sleep(_s):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _no_service_waits(monkeypatch):
+    monkeypatch.setattr("ghost_agent.sandbox.services.time", _NoServiceWaits())
 
 
 # ── 1 services ────────────────────────────────────────────────────────────────

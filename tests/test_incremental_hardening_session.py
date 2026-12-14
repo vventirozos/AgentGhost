@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, AsyncMock
 from ghost_agent.core.agent import GhostAgent, GhostContext
 from ghost_agent.tools.execute import tool_execute
 from pathlib import Path
+from tests.helpers import scratch_dir
 
 @pytest.mark.asyncio
 async def test_execute_ephemeral_script():
@@ -21,9 +22,9 @@ async def test_execute_ephemeral_script():
     
     # Actually, we can just verify the command passed to sandbox_manager
     ans = await tool_execute(
-        sandbox_dir=Path("/tmp"),
+        sandbox_dir=Path(scratch_dir()),
         sandbox_manager=sandbox_manager,
-        memory_dir=Path("/tmp"),
+        memory_dir=Path(scratch_dir()),
         content="print('ephemeral')",
         filename="",
         command=""
@@ -90,7 +91,7 @@ async def test_parallel_strike_amplification_uncoupled():
     the execution_failure_count by only 1, preventing instant loop breakage.
     """
     mock_args = MagicMock(max_context=8000, temperature=0.7, perfect_it=False, smart_memory=0.0)
-    context = GhostContext(args=mock_args, sandbox_dir="/tmp", memory_dir="/tmp", tor_proxy=None)
+    context = GhostContext(args=mock_args, sandbox_dir=scratch_dir(), memory_dir=scratch_dir(), tor_proxy=None)
     context.llm_client = MagicMock()
     
     # First LLM call: returns 5 parallel failed tools
@@ -138,7 +139,7 @@ async def test_local_guard_removed_for_data_files():
     when trying to overwrite a .csv or .json file.
     """
     mock_args = MagicMock(max_context=8000, temperature=0.7, perfect_it=False, smart_memory=0.0)
-    context = GhostContext(args=mock_args, sandbox_dir="/tmp", memory_dir="/tmp", tor_proxy=None)
+    context = GhostContext(args=mock_args, sandbox_dir=scratch_dir(), memory_dir=scratch_dir(), tor_proxy=None)
     context.llm_client = MagicMock()
     
     tool_call = {

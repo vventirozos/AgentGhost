@@ -35,6 +35,7 @@ from ghost_agent.distill.schema import Outcome, Trajectory
 from ghost_agent.selfhood import SelfModel
 from ghost_agent.selfhood import mood as M
 from ghost_agent.tools.outcome import ToolOutcome
+from tests.helpers import scratch_dir
 from ghost_agent.utils.logging import (
     ORIGIN_PROBE, request_id_context, request_origin_context, requester_role_context)
 
@@ -763,7 +764,7 @@ def _chat_agent(tmp_path, monkeypatch, kind="owner"):
     context.args.temperature = 0.1
     context.args.max_context = 8000
     context.args.perfect_it = False
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.memory_dir = str(tmp_path / "memory")
     context.memory_system = MagicMock()
     context.profile_memory = MagicMock()

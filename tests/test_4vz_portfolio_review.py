@@ -522,7 +522,7 @@ def test_a_bad_entry_in_the_state_file_does_not_fail_every_view(adv):
 def http(adv):
     service, *_ = adv
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), svc.make_handler(service, "the-key"))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()  # shutdown() waits a poll (0.5 s default)
     import urllib.request
 
     def ask(query):
@@ -675,7 +675,7 @@ async def _served(monkeypatch, tmp_path, body, status=200):
         def log_message(self, *a):
             pass
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()  # shutdown() waits a poll (0.5 s default)
     key = tmp_path / "key"
     key.write_text("k\n")
     monkeypatch.setenv("GHOST_PORTFOLIO_URL", f"http://127.0.0.1:{httpd.server_address[1]}")

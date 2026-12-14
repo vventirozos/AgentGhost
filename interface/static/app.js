@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.39';
+import * as matrixGraphFace from './matrix_graph.js?v=19.40';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.4';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -18,6 +18,8 @@ let isPlayingTTS = false;
 let audioCtx = null;
 let currentAudioSource = null;
 let ttsBuffer = "";
+// The reply's first chunk has been queued: later ones are grouped (_speechTake). A new reply and a stop reset it.
+let ttsFirstSaid = false;
 // Talking over a reply (bargein.js). _speechCut: the operator interrupted the reply text
 // now on the stream, so the rest of it is not spoken. A retract removes that text, and
 // with it the cut: what follows is new. _voiceSession: the last
@@ -1436,20 +1438,196 @@ function _stripSourcesList(text) {
     return String(text ?? "").replace(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):)[ \t]*\n(?:[ \t]*- [^\n]*(?:\n|$))*/g, "$1");
 }
 
-// §4KP: display text → the sentences speech queues, cleaned like the live
-// voice path (markup, emphasis, brackets and links dropped).
-function _speechSentences(text) {
-    const clean = _stripSourcesList(text).replace(/(<think>[\s\S]*?<\/think>|<tool_call[\s\S]*?(?:<\/tool_call>|$)|<[^>]+>|\*|_|`|#|\[|\]|\(|\)|!\[.*?\]\(.*?\))/gi, "");
-    return clean.split(/(?<=[.?!;])\s+/).map(t => t.trim()).filter(t => /[\p{L}\p{N}]/u.test(t));
+// ── What the voice says (2026-12-14) ──────────────────────────────────────
+// Phonon starts a new melody on every request, so one request per sentence
+// sounded flat and left a gap between sentences. Speech now goes out as: the
+// first sentence alone (audio starts fast), then chunks of up to
+// SPEECH_CHUNK_UNITS sentences and about SPEECH_CHUNK_CHARS characters, never
+// across a paragraph break. A ";" no longer ends a sentence, nor does an
+// ellipsis. The handheld groups the same way (clockwork speech.py).
+const SPEECH_CHUNK_UNITS = 3;
+const SPEECH_CHUNK_CHARS = 300;
+
+// Markup out: reasoning, calls, code blocks, tags, images, emphasis, headings.
+// Only REMOVES text, so stripping stripped text changes nothing. Brackets and
+// parentheses stay until a chunk is spoken (a link split across stream chunks
+// still resolves to its label); newlines stay (a line and a paragraph end are
+// boundaries); inline backticks stay (a fence may still be arriving one tick
+// at a time) and go in _speechProse. `live`: the reply is still streaming, so
+// a sources head and a code block not yet closed are KEPT (_speechLive holds
+// at them); at the end the sources list and an unclosed block are dropped.
+const _SPEECH_FENCE_OPEN = /(^|\n)[ \t]*(?:`{3,}(?=[^`\n]*(?:\n|$))|~{3,})[\s\S]*$/;
+function _speechStrip(text, live = false) {
+    let s = String(text ?? "").replace(/<think>[\s\S]*?<\/think>|<think>[\s\S]*$|<tool_call[\s\S]*?(?:<\/tool_call>|$)/gi, "");
+    if (!live) s = _stripSourcesList(s);
+    // Code is never read aloud. A fence opens a line (``` with no backtick after
+    // it on that line, or ~~~) and the same mark, at least as long, closes it.
+    const close = live ? "(?=\\n)" : "(?=\\n|$)";
+    s = s.replace(new RegExp("(^|\\n)[ \\t]*(`{3,})[^`\\n]*\\n(?:[\\s\\S]*?\\n)?[ \\t]*\\2`*[ \\t]*" + close, "g"), "$1")
+         .replace(new RegExp("(^|\\n)[ \\t]*(~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)?[ \\t]*\\2~*[ \\t]*" + close, "g"), "$1");
+    if (!live) s = s.replace(_SPEECH_FENCE_OPEN, "$1");                   // a block the reply never closed
+    return s.replace(/<[^>]+>|!\[[^\]\n]*\]\([^)\n]*\)|\*|_|#/g, "");
+}
+
+// One chunk as the voice should read it. Phonon's normaliser drops an em dash
+// and turns "..." into "."; parentheses used to be deleted. A comma is the
+// pause it does say. Identical to voice.speech_text (a test runs both on the
+// same strings); the server runs that again, which changes nothing.
+function _speechProse(text) {
+    let s = String(text ?? "");
+    for (let i = 0; i < 4; i++) {       // until nothing changes: a tidy can space out a dash the swaps then see
+        const next = _speechProsePass(s);
+        if (next === s) break;
+        s = next;
+    }
+    s = s.trim();
+    return /[\p{L}\p{N}]/u.test(s) ? s : "";
+}
+
+function _speechProsePass(text) {
+    return text
+        .replace(/[`\u200B]+/g, "")                            // code ticks; _speechLive's mid-line mark
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")                 // an image says nothing
+        .replace(/\[([^\]]*)\]\([^)\s]*\)/g, "$1")             // a link says its label
+        .replace(/[\[\]]/g, "")
+        .replace(/\s*[()]\s*/g, ", ")                          // an aside is set off by commas
+        .replace(/(?:\.{3,}|…)(?=\s*$)/g, ".")                 // an ellipsis that ends the text,
+        .replace(/(?:\.{3,}|…)(?=\s+(?!I\b)[A-Z])/g, ".")      // or comes before a capital, ends a sentence;
+        .replace(/\s*(?:\.{3,}|…)\s*/g, ", ")                  // any other is a pause
+        .replace(/\s*[—―]\s*/g, ", ")                          // em dash
+        .replace(/\s+–\s+/g, ", ")                             // en dash between spaces ("1990–2000" stays)
+        .replace(/(?<![\d\s])\s+-\s+(?![\d\s])/g, ", ")        // a hyphen as a dash ("5 - 3" stays)
+        .replace(/\s+/g, " ")
+        .replace(/\s+,/g, ",")                                 // tidy what the swaps leave
+        .replace(/,(?:\s*,)+/g, ",")
+        .replace(/,\s*([.?!;:])/g, "$1")
+        .replace(/([.?!;:])\s*,/g, "$1 ")
+        .replace(/([?!])\s*\.(?!\.)/g, "$1")
+        .replace(/^[\s,]+|[\s,]+$/g, "")
+        .replace(/\s+/g, " ");
+}
+
+// The sentences and lines of stripped text: [{text, end, para}], `end` = where
+// the next one starts, `para` = a blank line follows. A sentence ends at "?",
+// "!" or a lone "." (not an ellipsis) followed by a space, outside a link that
+// is still open on its line ("[label" or "](target"; a plain parenthesis does
+// not hold, so a stray ":(" cannot keep a paragraph in one piece); a line ends
+// at its newline, and a list
+// marker opening a line ("- ", "2. ") is not said. Only units whose end has
+// arrived are returned, unless `final` (the reply is over).
+function _speechUnits(clean, final) {
+    const units = [];
+    const n = clean.length;
+    let start = 0, depth = 0, target = false;
+    const skipMark = (at) => { const m = clean.slice(at, at + 12).match(/^[ \t]*(?:[-+•]|\d{1,3}[.)])[ \t]+/); return m ? at + m[0].length : at; };
+    start = skipMark(0);
+    const push = (endText, next, para) => {
+        const text = clean.slice(start, endText).trim();
+        if (text) units.push({ text, end: next, para });
+        else if (para && units.length) units[units.length - 1].para = true;
+        start = next;
+    };
+    for (let i = 0; i < n; i++) {
+        const ch = clean[i];
+        if (ch === '\n') {
+            let j = i;
+            while (j < n && /\s/.test(clean[j])) j++;
+            push(i, j, (clean.slice(i, j).match(/\n/g) || []).length >= 2);
+            depth = 0; target = false;
+            start = skipMark(j);
+            i = start - 1;
+            continue;
+        }
+        if (ch === '[') { depth++; continue; }
+        if (ch === ']' && depth > 0) { depth--; continue; }
+        if (ch === '(' && clean[i - 1] === ']') { target = true; continue; }
+        if (ch === ')' && target) { target = false; continue; }
+        const stop = ch === '?' || ch === '!' || (ch === '.' && clean[i - 1] !== '.' && clean[i + 1] !== '.');
+        if (!stop || depth > 0 || target) continue;
+        let k = i + 1;
+        while (k < n && /[?!]/.test(clean[k])) k++;
+        while (k < n && /["'”’)\]]/.test(clean[k])) k++;
+        if (k >= n || (clean[k] !== ' ' && clean[k] !== '\t')) continue;   // not yet, or "3.5", or a newline next
+        let j = k;
+        while (j < n && (clean[j] === ' ' || clean[j] === '\t')) j++;
+        if (j < n && clean[j] === '\n') continue;                           // the line end takes it
+        push(k, j, false);
+        i = j - 1;
+    }
+    if (final && start < n) push(n, n, true);
+    return units;
+}
+
+// Group the units of `clean` into what queueTTS gets. Returns the chunks, how
+// much of `clean` they used, and whether the reply's first chunk is said.
+// A group goes out when it is the reply's first sentence, holds
+// SPEECH_CHUNK_UNITS, meets a paragraph end, or the next sentence would take it
+// past SPEECH_CHUNK_CHARS (one longer sentence goes alone); the rest waits for
+// more text, or for `final`.
+function _speechTake(clean, firstSaid, final) {
+    const chunks = [];
+    let used = 0, group = [], len = 0, groupEnd = 0;
+    const emit = () => {
+        const parts = group.map((t, i) => (i < group.length - 1 && !/[.?!:;,…]["'”’)\]]*$/.test(t)) ? t + "." : t);
+        const said = _speechProse(parts.join(" "));
+        if (said) { chunks.push(said); firstSaid = true; }
+        used = groupEnd;
+        group = []; len = 0;
+    };
+    for (const u of _speechUnits(clean, final)) {
+        if (/[\p{L}\p{N}]/u.test(u.text)) {
+            if (group.length && len + 1 + u.text.length > SPEECH_CHUNK_CHARS) emit();
+            group.push(u.text);
+            len += (len ? 1 : 0) + u.text.length;
+        }
+        groupEnd = u.end;
+        if (!group.length) { used = u.end; continue; }               // nothing to say in it
+        if (!firstSaid || group.length >= SPEECH_CHUNK_UNITS || u.para) emit();
+    }
+    if (final && group.length) emit();
+    return { chunks, used, firstSaid };
+}
+
+// The live voice path: the reply so far (ttsBuffer) → chunks ready now, and
+// the buffer to keep. A sources head ("Sources:") holds everything after it:
+// its list lines arrive later, and the clean end drops the whole list. So does
+// a code block that has not closed yet.
+function _speechLive(buffer, firstSaid) {
+    // Reasoning or a call still open: nothing from its opener on is said yet
+    // (sendMessage does not even call this then; the cut keeps it so anyway).
+    const raw = String(buffer ?? "");
+    const opens = [];
+    const think = raw.lastIndexOf('<think>'), call = raw.lastIndexOf('<tool_call');
+    if (think > raw.lastIndexOf('</think>')) opens.push(think);
+    if (call > raw.lastIndexOf('</tool_call>')) opens.push(call);
+    const cut = opens.length ? Math.min(...opens) : raw.length;
+    const clean = _speechStrip(raw.slice(0, cut), true);
+    const holds = [clean.search(/(^|\n)[ \t]*(?:Sources:|Search results used \(pages not opened\):)[ \t]*(?=\n|$)/),
+                   clean.search(_SPEECH_FENCE_OPEN)].filter(i => i >= 0);  // a code block still open
+    const took = _speechTake(holds.length ? clean.slice(0, Math.min(...holds)) : clean, firstSaid, false);
+    let rest = raw;
+    if (took.used > 0) {
+        // Cut after a sentence, the rest starts mid-line: a zero-width space keeps
+        // its "```", "- " or "Sources:" from reading as the start of a line.
+        const nl = clean.lastIndexOf('\n', took.used - 1);
+        rest = (/\S/.test(clean.slice(nl + 1, took.used)) ? "\u200B" : "") + clean.substring(took.used) + raw.slice(cut);
+    }
+    return { chunks: took.chunks, rest, firstSaid: took.firstSaid };
+}
+
+// §4KP: display text → the chunks speech queues, all of it (the reply is over).
+function _speechChunks(text, firstSaid = false) {
+    return _speechTake(_speechStrip(text), firstSaid, true).chunks;
 }
 
 // §4KP: what a held reply speaks at its clean end — the prefix's unspoken
-// remainder (the live voice path spoke it up to its last full sentence), then
+// remainder (the live voice path spoke it up to its last full chunk), then
 // the generation as the display shows it.
-function _heldSpeech(buffer, text, prefixLen) {
+function _heldSpeech(buffer, text, prefixLen, firstSaid = false) {
     const s = String(text ?? "");
     const n = Math.min(Math.max(0, Number(prefixLen) || 0), s.length);
-    return [..._speechSentences(buffer), ..._speechSentences(_stripInternalTags(s.slice(n)))];
+    const tail = _speechChunks(buffer, firstSaid);
+    return [...tail, ..._speechChunks(_stripInternalTags(s.slice(n)), firstSaid || tail.length > 0)];
 }
 
 // §4KO: the streamed reply as history sent back to the server — a leaked
@@ -4172,6 +4350,7 @@ async function sendMessage(isResume = false, queuedText = null) {
         // A new reply: it may speak, and the microphone gets a fresh start.
         _speechCut = false;
         ttsBuffer = "";
+        ttsFirstSaid = false;
         _bargeFalseStarts = 0;
         _bargeOffThisReply = false;
     }
@@ -4531,22 +4710,11 @@ async function sendMessage(isResume = false, queuedText = null) {
                             let openTool = ttsBuffer.lastIndexOf('<tool_call') > ttsBuffer.lastIndexOf('</tool_call>');
 
                             if (!openThink && !openTool) {
-                                // Strip markdown, XML tags, and reasoning blocks
-                                let cleanBuffer = _stripSourcesList(ttsBuffer).replace(/(<think>[\s\S]*?<\/think>|<tool_call[\s\S]*?(?:<\/tool_call>|$)|<[^>]+>|\*|_|`|#|\[|\]|\(|\)|!\[.*?\]\(.*?\))/gi, "");
-
-                                // Find natural sentence boundaries
-                                let boundaryMatch = cleanBuffer.match(/([.?!;]+[\s]+)/);
-                                if (boundaryMatch) {
-                                    let splitIndex = boundaryMatch.index + boundaryMatch[0].length;
-                                    let sentence = cleanBuffer.substring(0, splitIndex).trim();
-
-                                    // Only queue if it contains actual words or numbers
-                                    if (/[\p{L}\p{N}]/u.test(sentence)) {
-                                        queueTTS(sentence);
-                                    }
-
-                                    ttsBuffer = cleanBuffer.substring(splitIndex); // Keep remainder
-                                }
+                                // The first sentence alone, then chunks of a few (_speechTake)
+                                const said = _speechLive(ttsBuffer, ttsFirstSaid);
+                                for (const chunk of said.chunks) queueTTS(chunk);
+                                ttsBuffer = said.rest;
+                                ttsFirstSaid = said.firstSaid;
                             }
                         }
                         // -----------------------------
@@ -4573,9 +4741,10 @@ async function sendMessage(isResume = false, queuedText = null) {
             // reaches here with the reply complete). The prefix was spoken live
             // up to its last full sentence; speak its remainder, then the
             // generation as the display shows it (leaked reasoning stripped).
-            const _held = _heldSpeech(ttsBuffer, currentAccumulatedContent, currentStreamPrefixLen);
+            const _held = _heldSpeech(ttsBuffer, currentAccumulatedContent, currentStreamPrefixLen, ttsFirstSaid);
             ttsBuffer = "";
-            for (const sentence of _held) queueTTS(sentence);
+            if (_held.length) ttsFirstSaid = true;
+            for (const chunk of _held) queueTTS(chunk);
         }
 
         // Push the final concatenated message to chat history. On the
@@ -4841,8 +5010,7 @@ async function sendMessage(isResume = false, queuedText = null) {
 
         // A resume is coming: it continues this half sentence, so it isn't said in halves.
         if (isTTSActive && ttsBuffer.trim().length > 0 && !_turnStillLive) {
-            let finalClean = _stripSourcesList(ttsBuffer).replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/<think>[\s\S]*$/i, "").replace(/(<think>[\s\S]*?<\/think>|<tool_call[\s\S]*?(?:<\/tool_call>|$)|<[^>]+>|\*|_|`|#|\[|\]|\(|\)|!\[.*?\]\(.*?\))/gi, "").trim();
-            if (/[\p{L}\p{N}]/u.test(finalClean)) queueTTS(finalClean);
+            for (const chunk of _speechChunks(ttsBuffer, ttsFirstSaid)) queueTTS(chunk);
             ttsBuffer = "";
         }
 
@@ -6716,6 +6884,7 @@ function stopTTS() {
     ttsAudioQueue = [];
     // Reasoning may still be open, and a resume needs to know it for what comes next.
     ttsBuffer = _openMarkupTail(ttsBuffer);
+    ttsFirstSaid = false;    // what is said after a stop starts fast again
     if (currentAudioSource) {
         try { currentAudioSource.stop(); } catch(e) {}
         try { currentAudioSource.disconnect(); } catch(e) {}
@@ -7068,6 +7237,7 @@ function _forgetTurnSpeech() {
     _replayHadText = false;
     _speechCut = false;
     ttsBuffer = "";
+    ttsFirstSaid = false;
 }
 
 // The stream is about to replay from the start. Twice for one resume changes nothing.

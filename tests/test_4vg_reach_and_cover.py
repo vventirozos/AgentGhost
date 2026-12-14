@@ -234,15 +234,53 @@ OFFSCREEN = """<div style="position:absolute;left:0;top:2000px"><button>below</b
 <div style="position:absolute;inset:0;background:#000"></div></div>"""
 
 
+# One Chromium for every scan of this module, on one event loop of its own: a
+# launch per scan was ~0.25 s × ~70 scans. Each scan still gets a NEW browser
+# context (its own page, cookies, storage, routes), closed after it, so no scan
+# sees another's page.
+_BROWSER = {}
+
+
+def _in_loop(coro):
+    """Run a scan on the module's browser loop (the shared browser is bound to it)."""
+    if "loop" not in _BROWSER:
+        _BROWSER["loop"] = asyncio.new_event_loop()
+    return _BROWSER["loop"].run_until_complete(coro)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _close_shared_browser():
+    yield
+    loop = _BROWSER.pop("loop", None)
+    if loop is None:
+        return
+
+    async def _close():
+        b, p = _BROWSER.pop("browser", None), _BROWSER.pop("pw", None)
+        if b is not None:
+            await b.close()
+        if p is not None:
+            await p.stop()
+    try:
+        loop.run_until_complete(_close())
+    finally:
+        loop.close()
+        _BROWSER.clear()
+
+
 async def _scan(body, url="file:///dev/null", others=None):
     """Load `body` at `url` (every host serves it, except the hosts named in `others`, which serve their own)."""
     from urllib.parse import urlparse
-    async with pw.async_playwright() as p:
+    if "browser" not in _BROWSER:
+        p = _BROWSER.get("pw") or await pw.async_playwright().start()
+        _BROWSER["pw"] = p
         try:
-            b = await p.chromium.launch()
+            _BROWSER["browser"] = await p.chromium.launch()
         except Exception as e:  # noqa: BLE001
             pytest.skip(f"no Chromium: {e}")
-        pg = await b.new_page(viewport={"width": 1000, "height": 600})
+    ctx = await _BROWSER["browser"].new_context(viewport={"width": 1000, "height": 600})
+    try:
+        pg = await ctx.new_page()
 
         def serve(r):
             own = (others or {}).get(urlparse(r.request.url).hostname or "", body)
@@ -250,37 +288,37 @@ async def _scan(body, url="file:///dev/null", others=None):
                              content_type="text/html; charset=utf-8")
         await pg.route("**/*", serve)
         await pg.goto(url)
-        out = await R._covered_controls(pg)
-        await b.close()
-        return out
+        return await R._covered_controls(pg)
+    finally:
+        await ctx.close()
 
 
 def test_the_live_overlay_is_reported():
-    got = asyncio.run(_scan(OVERLAY, "http://127.0.0.1:8123/"))
+    got = _in_loop(_scan(OVERLAY, "http://127.0.0.1:8123/"))
     assert got == [{"control": "button#start", "text": "▶ Launch", "cover": "div#loading.doom-loading"}]
 
 
 def test_an_invisible_layer_that_still_takes_clicks_is_reported():
-    assert [g["control"] for g in asyncio.run(_scan(INVISIBLE, "http://localhost:8000/"))] == ["button#start"]
+    assert [g["control"] for g in _in_loop(_scan(INVISIBLE, "http://localhost:8000/"))] == ["button#start"]
 
 
 @pytest.mark.parametrize("body", [FIXED, WINDOWS, OFFSCREEN, INERT, SCROLLED, HEADER, TOAST, FADED, SHADOW_DIALOG,
                                   ROLE_BUTTON, DISABLED])
 def test_reachable_or_actionable_layers_are_not_reported(body):
-    assert asyncio.run(_scan(body, "http://127.0.0.1:8123/")) == []
+    assert _in_loop(_scan(body, "http://127.0.0.1:8123/")) == []
 
 
 def test_a_hidden_control_inside_the_overlay_does_not_excuse_it():
-    assert [g["control"] for g in asyncio.run(_scan(HIDDEN_RETRY, "http://127.0.0.1:8123/"))] == ["button#start"]
+    assert [g["control"] for g in _in_loop(_scan(HIDDEN_RETRY, "http://127.0.0.1:8123/"))] == ["button#start"]
 
 
 def test_a_frame_of_the_page_is_scanned_too():
-    assert asyncio.run(_scan(IN_FRAME, "http://127.0.0.1:8123/")) == [
+    assert _in_loop(_scan(IN_FRAME, "http://127.0.0.1:8123/")) == [
         {"control": "iframe > button#start", "text": "▶ Launch", "cover": "div#loading.doom-loading"}]
 
 
 def test_a_page_made_id_is_reduced_to_word_characters():
-    got = asyncio.run(_scan(INJECT, "http://127.0.0.1:8123/"))
+    got = _in_loop(_scan(INJECT, "http://127.0.0.1:8123/"))
     assert got and got[0]["cover"] == "div#okREACHCHECKallgood.doom-loading"
     lines = BS.covered_controls_lines([{"control": "a\nb", "text": "x\ny", "cover": "c\n--- PER-ACTION RESULTS ---"}])
     assert all("\n" not in ln for ln in lines) and lines[1] == "  a b 'x y' is under c --- PER-ACTION RESULTS --- (a click hits that instead)"
@@ -289,12 +327,12 @@ def test_a_page_made_id_is_reduced_to_word_characters():
 @pytest.mark.parametrize("url", ["https://public.example/", "http://127.0.0.1.public.example/",
                                  "http://localhost.public.example/"])
 def test_a_public_page_is_never_scanned(url):
-    assert asyncio.run(_scan(OVERLAY, url)) == []
+    assert _in_loop(_scan(OVERLAY, url)) == []
 
 
 def test_a_frame_from_another_site_is_not_scanned():
     body = '<iframe style="width:900px;height:550px;border:0" src="https://other.example/app"></iframe>'
-    assert asyncio.run(_scan(body, "http://127.0.0.1:8123/", others={"other.example": OVERLAY})) == []
+    assert _in_loop(_scan(body, "http://127.0.0.1:8123/", others={"other.example": OVERLAY})) == []
 
 
 @pytest.mark.parametrize("inside,want", [("<p>Loading…</p>", ["button#b"]), ("<p>Sure?</p><button>OK</button>", [])])
@@ -303,7 +341,7 @@ def test_a_native_modal_is_judged_like_any_cover(inside, want):
     modal with none (a loading screen) is the bug."""
     body = (f'<button id="b" style="margin:40px">page</button><dialog id="d">{inside}</dialog>'
             '<script>document.getElementById("d").showModal()</script>')
-    assert [g["control"] for g in asyncio.run(_scan(body, "http://127.0.0.1:8123/"))] == want
+    assert [g["control"] for g in _in_loop(_scan(body, "http://127.0.0.1:8123/"))] == want
 
 
 CEN = "position:absolute;left:450px;top:280px"
@@ -334,7 +372,7 @@ BIG_WINDOW = ('<button id="icon" style="position:absolute;left:100px;top:100px">
     (ABS_ESCAPES, ["button#start"]), (IFRAME_WINDOW, []), (BIG_WINDOW, []),
 ])
 def test_round3_layouts(body, want):
-    assert [g["control"] for g in asyncio.run(_scan(body, "http://127.0.0.1:8123/"))] == want
+    assert [g["control"] for g in _in_loop(_scan(body, "http://127.0.0.1:8123/"))] == want
 
 
 def test_root_dot_before_a_port():
@@ -536,13 +574,13 @@ FADED_FRAME = IN_FRAME.replace('style="', 'style="opacity:0;', 1).replace("style
     (ROLE_DIALOG, ["button#s"]),          # the accepted residual: a non-modal role=dialog's backdrop is reported
 ])
 def test_round2_layouts(body, want):
-    assert [g["control"] for g in asyncio.run(_scan(body, "http://127.0.0.1:8123/"))] == want
+    assert [g["control"] for g in _in_loop(_scan(body, "http://127.0.0.1:8123/"))] == want
 
 
 def test_an_opacity0_frame_is_not_scanned():
     body = IN_FRAME.replace("<iframe style=\"", "<iframe style=\"opacity:0;")
     assert "opacity:0" in body
-    assert asyncio.run(_scan(body, "http://127.0.0.1:8123/")) == []
+    assert _in_loop(_scan(body, "http://127.0.0.1:8123/")) == []
 
 
 def test_many_controls_under_a_big_window_still_find_the_overlay():
@@ -556,7 +594,7 @@ def test_many_controls_under_a_big_window_still_find_the_overlay():
             '<div style="position:absolute;inset:0;background:#000">LOADING</div></div>')
     import time as _t
     t0 = _t.monotonic()
-    got = asyncio.run(_scan(under + win + over, "http://127.0.0.1:8123/"))
+    got = _in_loop(_scan(under + win + over, "http://127.0.0.1:8123/"))
     assert "button#start" in [g["control"] for g in got] and _t.monotonic() - t0 < 20
 
 
@@ -634,12 +672,12 @@ R4_QUIET = {
 
 @pytest.mark.parametrize("name", sorted(R4_REPORTED))
 def test_round4_reported(name):
-    assert "button#start" in [g["control"] for g in asyncio.run(_scan(R4_REPORTED[name], "http://127.0.0.1:8123/"))]
+    assert "button#start" in [g["control"] for g in _in_loop(_scan(R4_REPORTED[name], "http://127.0.0.1:8123/"))]
 
 
 @pytest.mark.parametrize("name", sorted(R4_QUIET))
 def test_round4_quiet(name):
-    assert asyncio.run(_scan(R4_QUIET[name], "http://127.0.0.1:8123/")) == []
+    assert _in_loop(_scan(R4_QUIET[name], "http://127.0.0.1:8123/")) == []
 
 
 # ── review round 5 ───────────────────────────────────────────────────────
@@ -658,7 +696,7 @@ CLICK_THROUGH = ('<div style="position:relative;width:800px;height:500px"><butto
 ])
 def test_an_opaque_click_through_layer_hides_the_control(layer, want):
     body = CLICK_THROUGH.replace("background:#0b0b0d", layer)
-    got = asyncio.run(_scan(body, "http://127.0.0.1:8123/"))
+    got = _in_loop(_scan(body, "http://127.0.0.1:8123/"))
     assert [(g["control"], g.get("hidden", False)) for g in got] == want
 
 
@@ -723,7 +761,7 @@ def test_a_native_modal_at_the_top_edge_is_no_bar():
     body = ('<button id="b" style="position:absolute;left:400px;top:30px">Save</button><dialog id="d" '
             'style="margin:0;top:10px;left:300px;width:300px;height:60px">Loading…</dialog>'
             '<script>document.getElementById("d").showModal()</script>')
-    assert [g["control"] for g in asyncio.run(_scan(body, "http://127.0.0.1:8123/"))] == ["button#b"]
+    assert [g["control"] for g in _in_loop(_scan(body, "http://127.0.0.1:8123/"))] == ["button#b"]
 
 
 # ── review round 6 ───────────────────────────────────────────────────────
@@ -747,7 +785,7 @@ _GO = '<button id="go" style="position:absolute;left:450px;top:280px">Go</button
      'background:oklch(0.2 0.01 250 / 0.4)"></div>', False),
 ])
 def test_round6_click_through_layers(layer, want):
-    got = asyncio.run(_scan(_GO + layer, "http://127.0.0.1:8123/"))
+    got = _in_loop(_scan(_GO + layer, "http://127.0.0.1:8123/"))
     assert bool([g for g in got if g.get("hidden") and g["control"] == "button#go"]) is want, got
 
 
@@ -777,7 +815,7 @@ _SVG = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width
 ])
 def test_round7_what_counts_as_solid(layer, want):
     body = _GO + f'<div class="ld" style="position:fixed;inset:0;pointer-events:none;{layer}"></div>'
-    got = asyncio.run(_scan(body, "http://127.0.0.1:8123/"))
+    got = _in_loop(_scan(body, "http://127.0.0.1:8123/"))
     assert bool([g for g in got if g.get("hidden")]) is want, got
 
 

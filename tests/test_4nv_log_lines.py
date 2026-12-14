@@ -13,13 +13,29 @@ _STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 _FUNCS = {"pretty_log", "_safe_pretty_log", "_plog"}
 
 
+_PARSED = {}
+
+
+def _log_calls_of(f):
+    """The log calls of one file, parsed once per process while the file is
+    unchanged (path, mtime, size): every test here walked all of src/ again,
+    ~3 s each. Read-only use: callers never mutate the nodes."""
+    st = f.stat()
+    key = (str(f), st.st_mtime_ns, st.st_size)
+    got = _PARSED.get(key)
+    if got is None:
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+        got = [n for n in ast.walk(tree)
+               if isinstance(n, ast.Call) and n.args and
+               (getattr(n.func, "id", None) or getattr(n.func, "attr", None)) in _FUNCS]
+        _PARSED[key] = got
+    return got
+
+
 def _calls():
     for f in sorted(SRC.rglob("*.py")):
-        tree = ast.parse(f.read_text(encoding="utf-8"))
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Call) and n.args and \
-                    (getattr(n.func, "id", None) or getattr(n.func, "attr", None)) in _FUNCS:
-                yield f, n
+        for n in _log_calls_of(f):
+            yield f, n
 
 
 def _titles():

@@ -132,7 +132,7 @@
       <tr><td>Capture</td><td>Browser (PWA)</td><td><code>MediaRecorder</code> → WebM/Opus, or MP4/AAC on Safari. Needs a secure context; the tailscale cert on :8443 provides it.</td></tr>
       <tr><td>Transcode</td><td>Interface host</td><td><code>ffmpeg</code> → 16 kHz mono PCM WAV. Temp <em>files</em>, not pipes: a WAV written to a non-seekable pipe carries a placeholder length some decoders reject.</td></tr>
       <tr><td>Transcribe</td><td>nova (Whisper large-v3 q5_0, <code>:8090</code>)</td><td>whisper.cpp <code>whisper-server</code>, multipart <code>POST /inference</code> (<code>file</code>, <code>language</code>, <code>response_format=json</code>, <code>temperature=0.0</code>), Silero VAD on. With <code>GHOST_STT_URL</code> unset: the Gemma 4 E4B llama-server (<code>:8088</code>) with an OpenAI <code>input_audio</code> content part.</td></tr>
-      <tr><td>Speak (English)</td><td>Nova</td><td><code>tts-service</code>: Phonon, voice Everly → 24 kHz 16-bit WAV. See <a href="#4tk">§4TK</a>.</td></tr>
+      <tr><td>Speak (English)</td><td>Nova</td><td><code>tts-service</code>: Phonon, voice Juniper (since 2026-12-14, after a Lottie trial; Everly before) → 24 kHz 16-bit WAV. See <a href="#4tk">§4TK</a>.</td></tr>
       <tr><td>Speak (Greek, or the service failed)</td><td>Interface host</td><td>macOS <code>say</code> in <code>Melina</code> or <code>Ava (Premium)</code> → 22.05 kHz LEI16 WAV, returned as one buffered body. Text is passed by <em>file</em> (<code>-f</code>), never argv.</td></tr>
     </tbody>
   </table></div>
@@ -185,13 +185,22 @@
   <div class="scroll"><table>
     <thead><tr><th>Text</th><th>Spoken by</th></tr></thead>
     <tbody>
-      <tr><td>English</td><td><code>tts-service</code>: Everly, 24&nbsp;kHz, about 0.03&nbsp;s of work per second of audio on nova's CPU</td></tr>
+      <tr><td>English</td><td><code>tts-service</code>: Juniper, 24&nbsp;kHz, about 0.03&nbsp;s of work per second of audio on nova's CPU</td></tr>
       <tr><td>Greek (the rule in <code>tts_voice_for</code>)</td><td><code>say</code> with <code>GHOST_TTS_VOICE_EL</code>: Phonon is English only</td></tr>
       <tr><td>A sentence the service can't speak (HTTP 400, 413 or 422, such as <code>✅</code> alone)</td><td><code>say</code> with <code>GHOST_TTS_VOICE</code>; the next sentence goes back to the service</td></tr>
       <tr><td>Any other service failure (down, bad key, 5xx, not a WAV)</td><td><code>say</code> with <code>GHOST_TTS_VOICE</code>, and the service is skipped for <code>GHOST_TTS_RETRY_S</code>. The client log says <code>tts-service failed</code> with the reason, never the text.</td></tr>
     </tbody>
   </table></div>
-  <p>Because <code>/api/tts</code> makes this choice, the web client and the handheld behave the same. A reply mixing the two languages changes voice between sentences. Measured with a Gemma job running on nova: Gemma 53.4 to 52.4 tok/s, a sentence 0.26 to 0.31&nbsp;s.</p>
+  <p>Because <code>/api/tts</code> makes this choice, the web client and the handheld behave the same. A reply mixing the two languages changes voice between chunks. Measured with a Gemma job running on nova: Gemma 53.4 to 52.4 tok/s, a sentence 0.26 to 0.31&nbsp;s.</p>
+
+  <h3 id="tts-chunks">Chunks, commas and seeds (2026-12-14)</h3>
+  <p>Everly sounded flat. Measured on nova: pitch varies about 2.6–3.7 semitones (standard deviation) in Everly, 3.6–4.4 in Lottie and 4.0–4.3 in Maeve. Three causes were on our side, not the voice's:</p>
+  <ul>
+    <li><strong>One request per sentence.</strong> Phonon starts a new pitch contour on every request. Three sentences sent as one call measured 3.25 semitones, sent separately 2.92, with 0.64&nbsp;s more silence between them. The clients now send the reply's first sentence alone (audio starts as fast as before), then groups of up to 3 sentences and about 300 characters, never across a blank line or a code block. A sentence longer than that goes alone and whole. A <code>;</code> and an ellipsis no longer end a sentence; a line ending does (a heading or list item gets a full stop before the next sentence). Web: <code>_speechLive</code> / <code>_speechTake</code> in <code>app.js</code>; handheld: <code>SpeechChunker(group=True)</code> in <code>speech.py</code>. In both, the chunks do not depend on how the stream is cut (fuzzed in <code>tests/test_tts_chunking.py</code>).</li>
+    <li><strong>Text Phonon cannot pause on.</strong> Phonon's normaliser drops an em dash entirely and turns "..." into ".", and the web client deleted parentheses. Now dashes (em dash; en dash or hyphen between spaces, but not <code>5 - 3</code> or <code>1990–2000</code>), ellipses and parentheses become commas; an ellipsis that ends the text or comes before a capital (not "I") becomes a full stop; a link is read as its label. <code>app.js</code> <code>_speechProse</code> does it before sending and <code>voice.speech_text</code> does it again for every client before the text goes to Phonon (<code>say</code> still gets the original text). A test runs both on the same strings and checks that a second pass changes nothing.</li>
+    <li><strong>The same melody every time.</strong> <code>tts_service.py</code> passed no seed, so ptts used its fixed default and a sentence always came out the same. Each request now gets a fresh random seed; a caller may send <code>"seed"</code> (0 to 2<sup>63</sup>−1) to get the same take again.</li>
+  </ul>
+  <p>The voice: samples of Everly, Lottie, Maeve, Zoey and Juniper were made for the operator to compare by ear (pitch spread 2.9, 4.3, 4.2, 3.1 and 3.5 semitones on the same text). On 2026-12-14 the operator chose Juniper, tried Lottie on a real request, and kept Juniper. Phonon still has no emotion control.</p>
   <p>Setup and the voice list are in <code>interface/tts-service/README.md</code>.</p>
 
   <h2 id="bargein">Talking over a reply (2026-11-07)</h2>
@@ -225,7 +234,7 @@
       <tr><td><code>GHOST_TTS_KEY_FILE</code></td><td><code>~/Data/AI/.tts_service_key</code></td><td>The key shared with the service.</td></tr>
       <tr><td><code>GHOST_TTS_REMOTE_TIMEOUT_S</code> / <code>GHOST_TTS_CONNECT_TIMEOUT_S</code></td><td><code>15</code> / <code>2</code></td><td>Per-phase limits on the service call. The connect limit is what a powered-off nova costs before <code>say</code> takes over.</td></tr>
       <tr><td><code>GHOST_TTS_RETRY_S</code></td><td><code>30</code></td><td>How long a service failure sends speech straight to <code>say</code>.</td></tr>
-      <tr><td><code>GHOST_TTS_MAX_CHARS</code></td><td><code>2000</code></td><td>Per-request text cap; <code>app.js</code> already chunks replies.</td></tr>
+      <tr><td><code>GHOST_TTS_MAX_CHARS</code></td><td><code>2000</code></td><td>Per-request text cap; the clients already chunk replies (about 300 characters, see <a href="#tts-chunks">chunks</a>).</td></tr>
       <tr><td><code>GHOST_FFMPEG_BIN</code> / <code>GHOST_FFPROBE_BIN</code> / <code>GHOST_SAY_BIN</code></td><td>auto-resolved</td><td>Absolute-path overrides. Normally unnecessary — see the launchd PATH trap below.</td></tr>
     </tbody>
   </table></div>

@@ -387,7 +387,12 @@ def test_the_line_says_code_and_tool_arguments_carry_no_tone_and_names_the_prece
     line = M.tone_line("irritable", 2)
     assert "Code, file contents, tool arguments and commands carry no tone" in line
     assert "Precedence: the owner's rules, then correctness, then the manner, then the mood." in line
-    assert "the mood changes no answer and no refusal" in line and "no new topics or asides" in line
+    assert "the mood changes no answer and no refusal" in line
+    assert "no new topics or asides" in line
+    # the rest of the limits is unchanged
+    assert "the same facts, numbers, tool use and every point the answer needs" in line
+    assert line.endswith("This applies to every reply, serious ones included.")
+    assert "no new topics or asides" in M.tone_line("neutral", 0, "playful", 2)   # a manner alone too
 
 
 # ── H. what is recorded ─────────────────────────────────────────────────────

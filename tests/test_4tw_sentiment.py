@@ -55,7 +55,7 @@ GREEKLISH = {"den douleuei pali, ti ekanes?": ("la", 0.09), "efxaristo poli, tel
 def service():
     clf = FakeClassifier()
     server = ThreadingHTTPServer(("127.0.0.1", 0), S.make_handler(clf, FakeLangId(GREEKLISH), KEY))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}", clf
     server.shutdown()
     server.server_close()
@@ -160,7 +160,7 @@ def test_classify_refuses_a_missing_or_wrong_key(service, key):
 
 def test_an_empty_server_key_refuses_everyone():
     server = ThreadingHTTPServer(("127.0.0.1", 0), S.make_handler(FakeClassifier(), FakeLangId(), ""))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}"
         assert call(url, "/classify", {"text": "great"}, key="")[0] == 401

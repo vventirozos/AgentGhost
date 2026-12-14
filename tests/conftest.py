@@ -375,6 +375,35 @@ def _released_workspaces_stay_removable(tmp_path_factory):
                         os.chflags(p, st.st_flags & ~_imm, follow_symlinks=False)
                 except OSError:
                     pass
+    # A folder whose flags were cleared carries this marker: the teardown
+    # writes it after its own walk, and the start writes it after walking an
+    # earlier run that never reached teardown. Without it every session start
+    # walked EVERY retained run again — ~1M entries, 34 s before the first
+    # test, alone or under xdist (measured 2026-12-14). A SIGKILLed run has no
+    # marker, so it is still walked, once.
+    _mark = ".immutable_flags_cleared"
+
+    def _clear_marked(top):
+        if os.path.exists(os.path.join(top, _mark)):
+            return
+        for e in os.scandir(top):
+            try:
+                st = e.stat(follow_symlinks=False)
+                if _imm and st.st_flags & _imm:
+                    os.chflags(e.path, st.st_flags & ~_imm, follow_symlinks=False)
+            except OSError:
+                pass
+            if e.is_dir(follow_symlinks=False) and not os.path.exists(os.path.join(e.path, _mark)):
+                _clear(e.path)
+        _write_mark(top)
+
+    def _write_mark(top):
+        try:
+            with open(os.path.join(top, _mark), "w"):
+                pass
+        except OSError:
+            pass
+
     base = tmp_path_factory.getbasetemp()
     # the per-user root (`pytest-of-<user>`), above a worker's `popen-gwN`
     _user_root = next((a for a in base.parents if a.name.startswith("pytest-of-")), None)
@@ -382,12 +411,13 @@ def _released_workspaces_stay_removable(tmp_path_factory):
     # the earlier runs' folders are shared by every xdist worker: ONE worker
     # walks them (each walk is ~10 s over ~290k entries — twelve of them at
     # once was a measurable share of the suite's start, 2026-10-10)
-    if os.environ.get("PYTEST_XDIST_WORKER", "gw0") == "gw0":
+    if os.environ.get("PYTEST_XDIST_WORKER", "gw0") == "gw0" and _imm and hasattr(os, "chflags"):
         for sib in (_user_root.iterdir() if _user_root is not None else []):
             if sib != _this_run and sib.name.startswith("pytest-") and not sib.is_symlink() and sib.is_dir():
-                _clear(sib)
+                _clear_marked(str(sib))
     yield
     _clear(base)
+    _write_mark(str(base))
 
 
 @pytest.fixture(scope="session")
@@ -1259,3 +1289,44 @@ def _labs_host_id_memo():
     _L = _sys.modules.get("ghost_agent.tools.labs")
     if _L is not None:
         _L._LAST_HOST_ID.clear()
+
+
+# ── xdist scheduling: one group per file, a few files split ─────────────────
+# `scripts/run_suite.py` runs `--dist loadgroup`. Every test is marked with
+# its FILE as the group, which is exactly `--dist loadfile` (a file's tests on
+# one worker: module fixtures and in-file order assumptions keep working),
+# except for the files below, whose tests are dealt round-robin into N groups
+# so one file stops bounding the wall time. A file belongs here only when its
+# tests share no module state: function-scoped fixtures, no module globals
+# written by one test and read by another, no order dependence.
+#   test_interface_bargein_page.py — ~495 s when green (58 tests at ~8.8 s,
+#   real-time fake-mic audio), alone longer than every other worker's share
+#   (2026-12-14). Each test has its own backend on port 0 and its own
+#   Chromium (the mic WAV is a launch flag); module level holds constants.
+#   test_4xn_character.py — ~260 s alone, CPU in selfhood/character.py (each
+#   simulated close re-reads every day so far). Every test builds its own home
+#   under tmp_path; the autouse `_fresh` clears `character._MEMO`; module-level
+#   names are read-only tables; its patches go through monkeypatch.
+_SPLIT_FILES = {"test_interface_bargein_page.py": 4, "test_4xn_character.py": 4}
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    # on an xdist worker `dist` reads "no"; xdist leaves `loadgroup` set
+    if not (getattr(config.option, "loadgroup", False)
+            or getattr(config.option, "dist", "no") == "loadgroup"):
+        return
+    dealt = {}
+    for item in items:
+        if any(True for _ in item.iter_markers("xdist_group")):
+            continue
+        name = item.path.name
+        rel = item.nodeid.split("::", 1)[0]
+        n = _SPLIT_FILES.get(name)
+        if n:
+            i = dealt.get(name, 0)
+            dealt[name] = i + 1
+            group = f"{rel}#{i % n}"
+        else:
+            group = rel
+        item.add_marker(pytest.mark.xdist_group(group))

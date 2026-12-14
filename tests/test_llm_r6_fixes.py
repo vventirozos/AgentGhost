@@ -355,7 +355,7 @@ def test_image_generation_reuses_one_deadline_across_retries():
 @pytest.mark.parametrize("exc_name", ["ConnectTimeout", "PoolTimeout",
                                       "ConnectError", "ReadError"])
 def test_the_streaming_path_retries_transport_faults_and_closes_the_stream(
-        exc_name):
+        exc_name, monkeypatch):
     """⚠ LIVE, on the path every user turn flows through. The streaming
     retry tuple was the only one of three that omitted the timeout family —
     `_do_chat_completion` retries ConnectTimeout/PoolTimeout with a written
@@ -364,6 +364,19 @@ def test_the_streaming_path_retries_transport_faults_and_closes_the_stream(
     WITHOUT emitting `data: [DONE]`: one attempt instead of two, and a
     truncated SSE stream the client cannot terminate cleanly (R6 lens B)."""
     import httpx as _httpx
+    import ghost_agent.core.llm as _llm
+
+    class _NoBackoff:
+        """llm.py's `asyncio` with the stream retry's fixed 2 s backoff made a bare yield: this test counts
+        the attempts and looks for [DONE], not the pause between them (8 s over the four faults)."""
+
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        @staticmethod
+        async def sleep(delay, result=None):
+            return await asyncio.sleep(0 if delay == 2 else delay, result)
+    monkeypatch.setattr(_llm, "asyncio", _NoBackoff())
 
     c = LLMClient("http://main.invalid:8088")
     c.http_client = MagicMock()

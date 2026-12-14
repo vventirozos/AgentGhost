@@ -10,6 +10,7 @@ import pytest
 from ghost_agent.core import agent as A
 from ghost_agent.core import owner_rules as R
 from ghost_agent.core.agent import GhostAgent, system_command_reply
+from tests.helpers import scratch_dir
 
 
 def _agent(tmp_path, monkeypatch, kind="owner"):
@@ -23,7 +24,7 @@ def _agent(tmp_path, monkeypatch, kind="owner"):
     context.args.temperature = 0.1
     context.args.max_context = 8000
     context.args.perfect_it = False
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.memory_dir = str(tmp_path / "memory")
     context.memory_system = MagicMock()
     context.profile_memory = MagicMock()

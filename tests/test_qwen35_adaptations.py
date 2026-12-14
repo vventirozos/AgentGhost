@@ -14,9 +14,10 @@ def test_prompt_updates():
     assert "<function name=\"function_name\">" in QWEN_TOOL_PROMPT, "QWEN_TOOL_PROMPT missing `<function name=\"function_name\">` xml syntax."
     assert "<parameter name=\"arg1\">" in QWEN_TOOL_PROMPT, "QWEN_TOOL_PROMPT missing `<parameter name=\"arg1\">` xml syntax."
     # The conversational persona was deliberately softened from "blunt /
-    # aggressively efficient" to "neutral, friendly, helpful" — pin the
-    # new wording so it can't silently regress.
-    assert "neutral, friendly, and helpful" in SYSTEM_PROMPT, "SYSTEM_PROMPT missing softened conversational persona."
+    # aggressively efficient" to "neutral, friendly, helpful", and on
+    # 2026-12-14 to an engaged conversation partner — pin the wording so it
+    # can't silently regress.
+    assert "friendly, engaged conversation partner" in SYSTEM_PROMPT, "SYSTEM_PROMPT missing softened conversational persona."
     assert "warm, conversational tone" in SYSTEM_PROMPT, "SYSTEM_PROMPT missing warm-tone instruction."
     assert "blunt, direct, and aggressively" not in SYSTEM_PROMPT, "Old aggressive persona must be removed."
     assert "natively multimodal and can physically see images" in SYSTEM_PROMPT, "SYSTEM_PROMPT missing multimodal vision capability."

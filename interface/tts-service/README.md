@@ -41,4 +41,4 @@ To change the voice, add `--voice <name>` to the start script after caching that
 ## API
 
 - `GET /health` answers `{"ok": true}`, without a key. The model is loaded and has spoken a test word before the port opens.
-- `POST /speak` with header `X-Tts-Service-Key` and body `{"text": "..."}` answers 16-bit mono 24 kHz WAV. Text is limited to 4000 characters.
+- `POST /speak` with header `X-Tts-Service-Key` and body `{"text": "..."}` answers 16-bit mono 24 kHz WAV. Text is limited to 4000 characters. Each request gets a fresh random sampling seed (ptts's fixed default gave every sentence the same melody); send `"seed": <0 to 2**63-1>` to get the same take again.

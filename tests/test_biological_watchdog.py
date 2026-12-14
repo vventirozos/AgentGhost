@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from ghost_agent.core.agent import GhostAgent, GhostContext
+import os
+from tests.helpers import scratch_dir
 
 
 def _make_agent(idle_seconds: int = 0,
@@ -364,7 +366,8 @@ async def test_lifespan_starts_and_cancels_biological_daemon():
 
     mock_context = MagicMock()
     mock_context.tor_proxy = None
-    mock_context.memory_dir = "/tmp/memory"
+    # the lifespan sweeps temp files under the memory dir's PARENT: "/tmp/memory" walked all of /tmp (~10 s)
+    mock_context.memory_dir = os.path.join(scratch_dir("home"), "memory")
     mock_app.state.context = mock_context
 
     fake_agent = MagicMock()

@@ -29,10 +29,11 @@ SAY = b"RIFF-say"
 
 class FakeSpeaker:
     def __init__(self, fail=None):
-        self.said, self.fail = [], fail
+        self.said, self.fail, self.seeds = [], fail, []
 
-    def speak(self, text):
+    def speak(self, text, seed=None):
         self.said.append(text)
+        self.seeds.append(seed)
         if self.fail:
             raise self.fail
         return WAV
@@ -42,7 +43,7 @@ class FakeSpeaker:
 def service():
     speaker = FakeSpeaker()
     server = ThreadingHTTPServer(("127.0.0.1", 0), tts_service.make_handler(speaker, KEY))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}", speaker
     server.shutdown()
     server.server_close()
@@ -73,7 +74,7 @@ def test_no_speech_without_the_key(service, key):
 
 def test_an_empty_configured_key_lets_nobody_in():
     server = ThreadingHTTPServer(("127.0.0.1", 0), tts_service.make_handler(FakeSpeaker(), ""))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         assert call(f"http://127.0.0.1:{server.server_address[1]}", "/speak", {"text": "hi"}, key="")[0] == 401
     finally:
@@ -146,7 +147,7 @@ def test_a_client_that_connects_and_sends_nothing_leaves_no_traceback(capfd, mon
     handler = tts_service.make_handler(FakeSpeaker(), KEY)
     monkeypatch.setattr(handler, "timeout", 0.2)
     server = tts_service.Server(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with socket.create_connection(server.server_address) as s:
             s.settimeout(3)
@@ -174,14 +175,15 @@ class FakePtts(types.ModuleType):
 
     def __init__(self):
         super().__init__("ptts")
-        self.created, self.active, self.overlap, self.spoken = [], 0, False, []
+        self.created, self.active, self.overlap, self.spoken, self.seeds = [], 0, False, [], []
         fake = self
 
         class TTS:
             def __init__(self, model, **kw):
                 fake.created.append((model, kw))
 
-            def save(self, path, text, voice):
+            def save(self, path, text, voice, seed=4242424242424242):
+                fake.seeds.append(seed)
                 if voice != "Lottie":
                     raise LookupError("no voice")
                 fake.active += 1
@@ -370,3 +372,57 @@ def test_the_route_hands_its_client_to_synthesize(monkeypatch):
     resp = asyncio.run(server.tts_proxy(Req()))
     assert resp.body == WAV
     assert seen == {"text": "hello", "client": "the-shared-client"}
+
+
+# ---- 2026-12-14: a fresh sampling seed per request, and text Phonon reads well ---------------------------
+
+
+def test_each_sentence_gets_a_fresh_seed_unless_the_caller_names_one(ptts_fake):
+    """ptts's fixed default seed gave every sentence the same melody."""
+    speaker = tts_service.Speaker("hf://m", "q8", "Lottie")
+    for _ in range(5):
+        speaker.speak("Good morning, Elena.")
+    drawn = ptts_fake.seeds[1:]                       # [0] is the start-up "Ready."
+    assert 4242424242424242 not in ptts_fake.seeds
+    assert len(set(drawn)) >= 4 and all(isinstance(x, int) and 0 <= x < 2 ** 32 for x in drawn)
+    speaker.speak("Again, please.", seed=7)
+    assert ptts_fake.seeds[-1] == 7
+
+
+def test_the_service_passes_no_seed_by_default_and_the_callers_seed_when_given(service):
+    url, speaker = service
+    assert call(url, "/speak", {"text": "Hello, Markos."})[0] == 200
+    assert call(url, "/speak", {"text": "Hello, Markos.", "seed": 12345})[0] == 200
+    assert call(url, "/speak", {"text": "Hello, Markos.", "seed": 2 ** 63 - 1})[0] == 200
+    assert speaker.seeds == [None, 12345, 2 ** 63 - 1]
+
+
+@pytest.mark.parametrize("seed", [-1, 2 ** 63, 1.5, "7", True, [1]])
+def test_a_bad_seed_is_a_bad_request(service, seed):
+    url, speaker = service
+    assert call(url, "/speak", {"text": "Hello.", "seed": seed})[0] == 400
+    assert speaker.said == []
+
+
+def test_the_service_gets_commas_where_the_text_had_dashes_and_brackets_and_say_gets_the_text(wired):
+    client = FakeClient()
+    speak("The bike is ready \u2014 Bruno checked it (twice)... so we go.", client)
+    assert client.calls[0]["json"] == {"text": "The bike is ready, Bruno checked it, twice, so we go."}
+
+
+def test_say_reads_the_original_text_when_the_service_fails(wired, monkeypatch):
+    read = []
+
+    async def fake_say(cmd, *, timeout, stdin=None):
+        read.append(Path(cmd[cmd.index("-f") + 1]).read_text())
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(SAY)
+        return b"", b""
+    monkeypatch.setattr(voice, "_run_binary", fake_say)
+    assert speak("The bike is ready \u2014 Bruno checked it (twice).", FakeClient(response=FakeResponse(500))) == SAY
+    assert read == ["The bike is ready \u2014 Bruno checked it (twice)."]
+
+
+def test_text_with_nothing_left_to_say_skips_the_service(wired):
+    client = FakeClient()
+    assert speak("(\u2026)", client) == SAY
+    assert client.calls == []

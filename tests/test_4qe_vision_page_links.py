@@ -16,6 +16,7 @@ from ghost_agent.tools import vision as vision_mod
 from ghost_agent.tools.outcome import OutcomeStatus
 from ghost_agent.tools.tool_failure import FailureClass, classify_tool_failure, is_blocked_page_result
 from ghost_agent.tools.vision import tool_vision_analysis
+from tests.helpers import scratch_dir
 
 SHARE = "https://www.threads.com/share/BAeTnkKv8F/"
 
@@ -346,7 +347,7 @@ def _chat_agent(tmp_path):
     context.args.temperature = 0.1
     context.args.max_context = 8000
     context.args.perfect_it = False
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.memory_dir = str(tmp_path / "memory")
     context.memory_system = MagicMock()
     context.profile_memory = MagicMock()

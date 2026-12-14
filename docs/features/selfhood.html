@@ -133,6 +133,9 @@
   <h3>The character's resting point</h3>
   <p>The character's dials set where the mood rests when nothing is happening (since 2026-11-12): pleasantness from warmth and humour (their average, never below even), energy following humour and never larger than the pleasantness. The dials are traits, not moods: dryness, seriousness or bluntness never makes the rest gloomy, restless or bored. A warm or playful one rests a little sunny; playful adds a little brisk, serious a little calm; directness sets no rest. This rest is small and only <em>shows</em> in the numbers and in the face's tint. It never <em>tilts</em> which mood is heard or how strong it is. In the other direction, only the day records reach the character: no single reply, mood or manner moves a dial (the daily self-look that once read replies was removed on 2026-11-14).</p>
 
+  <h3 id="conversation">How it talks with you</h3>
+  <p>When you chat rather than ask for something, the agent is told to engage with what you said: react to it, ask a real follow-up question about you or the people and things you mentioned, or give its own opinion. It does not end a chat reply on a service offer or a send-off ("anything else?", "let me know if&hellip;"), and there is no sentence cap on chat, only no padding (since 2026-12-14). A task, even in the middle of a chat, is still done quietly and reported once, and nothing asks for your permission: the only questions on a request are about <em>what</em> you want. Details: <a href="../reference/infrastructure/prompts.html#conversation">rules 1 and 3b</a>.</p>
+
   <h3 id="own-code">Its own code, manual and history</h3>
   <p>Since 2026-12-08 (&sect;4WU) the agent can read what it is made of. Before, nothing it could see described its code or what had changed in it, so a question like "how does your memory work?" was answered from the model's general knowledge. Three <code>introspect</code> actions, for you in a private conversation only:</p>
   <ul>

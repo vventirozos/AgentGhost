@@ -896,6 +896,8 @@ REMARKED_LEVEL_SENTENCE = {
        "remark about it.",
     3: "At 3 it is strong; you already let it show in this conversation, so do not announce it again.",
 }
+#: 12-14: scoping "no new topics or asides" to the mood alone was tried and reverted (operator): chat gained
+#: within noise (rule 1 does that work) while mood asides on factual answers rose ~1-2 → ~5-6 of 12
 _LIMITS = ("WHAT you say stays exactly as it would be: the same facts, numbers, tool use and every point "
            "the answer needs (a manner trims only padding), no new topics or asides; "
            "the mood changes no answer and no refusal. Code, file contents, tool "

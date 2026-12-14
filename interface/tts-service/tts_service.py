@@ -11,6 +11,7 @@ import argparse
 import hmac
 import json
 import logging
+import secrets
 import sys
 import tempfile
 import threading
@@ -24,6 +25,13 @@ MAX_BODY_BYTES = 64 * 1024
 MAX_TEXT_CHARS = 4000
 #: a client that stops sending frees its thread after this long
 SOCKET_TIMEOUT_S = 20
+#: a caller's own seed must fit the runtime's unsigned 64-bit seed; drawn ones stay below 2**32
+SEED_LIMIT = 2 ** 63
+
+
+def fresh_seed() -> int:
+    """A new sampling seed for one request. ptts's fixed default gave every sentence the same pitch contour."""
+    return secrets.randbits(32)
 
 
 class Speaker:
@@ -37,10 +45,11 @@ class Speaker:
         self._lock = threading.Lock()
         self.speak("Ready.")     # a missing voice fails at start, and the first reply doesn't pay for the load
 
-    def speak(self, text: str) -> bytes:
+    def speak(self, text: str, seed: int | None = None) -> bytes:
+        """``seed`` None = a fresh random one, so the same words do not always get the same melody."""
         with self._lock, tempfile.TemporaryDirectory(prefix="tts-service-") as td:
             path = Path(td) / "speech.wav"
-            self._tts.save(str(path), text, voice=self.voice)
+            self._tts.save(str(path), text, voice=self.voice, seed=fresh_seed() if seed is None else seed)
             return path.read_bytes()
 
 
@@ -79,15 +88,21 @@ def make_handler(speaker, key: str):
             if length < 0 or length > MAX_BODY_BYTES:
                 return self._fail(413, "body too large")
             try:
-                text = json.loads(self.rfile.read(length).decode("utf-8")).get("text")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                text = body.get("text")
+                seed = body.get("seed")
             except (ValueError, AttributeError, RecursionError):
                 return self._fail(400, "the body must be a JSON object")
             if not isinstance(text, str) or not text.strip():
                 return self._fail(400, "'text' must be a non-empty string")
             if len(text) > MAX_TEXT_CHARS:
                 return self._fail(413, "text too long")
+            # optional: a caller that wants the same take again sends its seed; absent = a fresh one
+            if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)
+                                     or not 0 <= seed < SEED_LIMIT):
+                return self._fail(400, "'seed' must be an integer from 0 to 2**63 - 1")
             try:
-                audio = speaker.speak(text)
+                audio = speaker.speak(text, seed)
             except ValueError:       # ptts: "nothing to synthesize", as for "✅": this text's problem, not the service's
                 return self._fail(422, "nothing to speak in this text")
             except Exception as exc:  # noqa: BLE001 - the type only: a message could quote the reply

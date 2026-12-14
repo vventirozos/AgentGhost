@@ -100,6 +100,13 @@ def test_curl_cffi_bypasses_socket_guard():
 
 def test_weather_failclosed_under_guard(monkeypatch):
     from ghost_agent.tools import system as sysmod
+    # Under the guard the mode is TOR, so every (fake) failure asks the live
+    # Tor for a new identity and sleeps 5 s before the next try: 6 tries,
+    # 30 s, and NEWNYM sent to the operator's Tor. Each try hands curl_cffi
+    # the same proxies, which is all this pins: no identity call, no wait.
+    monkeypatch.setattr(sysmod, "request_new_tor_identity", lambda *a, **k: None)
+    _real_sleep = asyncio.sleep
+    monkeypatch.setattr(sysmod.asyncio, "sleep", lambda s, *a, **k: _real_sleep(0))
     u = egress_guard.install("socks5://127.0.0.1:9050")
     try:
         proxies = _proxies_from(

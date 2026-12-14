@@ -1,12 +1,13 @@
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 from ghost_agent.core.agent import GhostAgent, GhostContext
+from tests.helpers import scratch_dir
 
 @pytest.fixture
 def mock_context():
     context = MagicMock(spec=GhostContext)
     context.sandbox_manager = AsyncMock()
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.args = MagicMock()
     context.args.perfect_it = False
     context.args.temperature = 0.5

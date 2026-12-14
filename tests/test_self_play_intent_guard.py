@@ -10,6 +10,7 @@ field remains (read widely across agent.py), and these tests pin it.
 """
 
 from types import SimpleNamespace
+from tests.helpers import scratch_dir
 
 
 # ---------------------------------------------------------------------------
@@ -23,7 +24,7 @@ def test_ghost_context_has_last_user_content_field():
     from ghost_agent.core.agent import GhostContext
 
     args = SimpleNamespace(model="m")
-    ctx = GhostContext(args=args, sandbox_dir="/tmp", memory_dir="/tmp", tor_proxy=None)
+    ctx = GhostContext(args=args, sandbox_dir=scratch_dir(), memory_dir=scratch_dir(), tor_proxy=None)
     assert hasattr(ctx, "last_user_content")
     assert ctx.last_user_content == ""
 

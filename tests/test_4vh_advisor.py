@@ -271,7 +271,7 @@ def test_advise_needs_an_amount(adv):
 def test_http_amount_checks(adv, query, ok):
     service, _, _, _ = adv
     server = ThreadingHTTPServer(("127.0.0.1", 0), svc.make_handler(service, "k"))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/v1/advise?{query}", headers={"X-Ibkr-Service-Key": "k"})
         body = json.loads(urllib.request.urlopen(request, timeout=10).read())
@@ -433,7 +433,7 @@ def test_watch_fx_merges_and_keeps_the_fresher_rate(adv):
 def adv_tool(adv, monkeypatch, tmp_path):
     service, *_ = adv
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), svc.make_handler(service, "the-key"))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     key = tmp_path / "key"
     key.write_text("the-key\n")
     monkeypatch.setenv("GHOST_PORTFOLIO_URL", f"http://127.0.0.1:{httpd.server_address[1]}")

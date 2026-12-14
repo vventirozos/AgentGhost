@@ -29,6 +29,7 @@ from ghost_agent.core.agent import GhostAgent
 from ghost_agent.selfhood import SelfModel
 from ghost_agent.selfhood import mood as M
 from ghost_agent.tools import registry as R
+from tests.helpers import scratch_dir
 from ghost_agent.utils.logging import (
     ORIGIN_PROBE, reply_surface_context, request_id_context, request_origin_context, requester_role_context)
 
@@ -39,7 +40,8 @@ ASK = "how old is Bruno?"
 HOW = (" Speak in that mood: it must be audible in HOW you phrase this reply - word choice, rhythm - "
        "the way a person in that mood would say the same thing. ")
 LIMITS = ("WHAT you say stays exactly as it would be: the same facts, numbers, tool use and every point "
-          "the answer needs (a manner trims only padding), no new topics or asides; the mood changes no answer and no refusal. Code, file contents, tool "
+          "the answer needs (a manner trims only padding), no new topics or asides; "
+          "the mood changes no answer and no refusal. Code, file contents, tool "
           "arguments and commands carry no tone, nor does text written for someone else to use (a drafted "
           "message, a translation, requested data). Precedence: the owner's rules, then correctness, then the "
           "manner, then the mood. This applies to every reply, serious ones included.")
@@ -325,7 +327,7 @@ def _loop_agent(tmp_path, *, native=True, self_model=None):
     context.args.max_context = 32000
     context.args.perfect_it = False
     context.args.native_tools = native
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.memory_dir = str(tmp_path / "memory")
     context.memory_system = MagicMock()
     context.profile_memory = MagicMock()

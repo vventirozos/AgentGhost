@@ -25,6 +25,22 @@ ANSWER = "Metric it is from here on. "
 NOTE_HEARS_SPEAKERS = "hearing the speakers"
 
 
+# 2026-12-14: speech goes out in chunks (the first sentence alone, then up to three), so one /api/tts
+# request — one clip — can hold several sentences. The page counts clips, never sentences.
+def _said_all(backend):
+    """Every sentence of the reply has been sent to /api/tts."""
+    said = " ".join(backend.spoken)
+    return all(t.strip() in said for t in SENTENCES)
+
+
+def _made_of_sentences(text):
+    """A spoken chunk holds whole sentences of the reply and nothing else."""
+    rest = text
+    for t in SENTENCES:
+        rest = rest.replace(t.strip(), "")
+    return text.strip() != "" and rest.strip() == ""
+
+
 def _wav(path, parts):
     with wave.open(path if hasattr(path, "write") else str(path), "wb") as w:
         w.setnchannels(1)
@@ -332,7 +348,7 @@ def test_the_reply_that_was_cut_stays_cut_and_the_answer_is_spoken(run):
     _wait(page, lambda: backend.inbox == ["use metric units"], what="the inbox post")
     _wait(page, lambda: ANSWER.strip() in backend.spoken, what="the answer to be spoken")
     cut_at = backend.spoken.index(ANSWER.strip())
-    assert all(s in [t.strip() for t in SENTENCES[:cut_at]] for s in backend.spoken[:cut_at])
+    assert all(_made_of_sentences(s) for s in backend.spoken[:cut_at])
     assert backend.spoken[cut_at:] == [ANSWER.strip()]
 
 
@@ -456,10 +472,12 @@ def test_the_grace_period_is_counted_from_the_last_clip(run):
     backend.speech = short.getvalue()
     page = run(backend, mic=SILENT)
     _hold_mic(page)
-    _wait(page, lambda: len(backend.spoken) == len(SENTENCES), what="all the sentences")
-    # four 1 s clips: all played by about 4.5 s, so the mic is open until about 7.5 s
+    _wait(page, lambda: _said_all(backend), what="all the sentences")
+    clips = len(backend.spoken)
+    assert clips >= 2                    # the first sentence alone, then the rest: there IS a last clip
+    # 1 s clips: all played within a few seconds; the mic stays open 3 s after the LAST one ends
     _wait(page, lambda: page.evaluate(
-        f"() => window.__clips.length === {len(SENTENCES)} && window.__clips[{len(SENTENCES) - 1}].ended"),
+        f"() => window.__clips.length === {clips} && window.__clips[{clips - 1}].ended"),
         what="the last clip to end")
     last_ended = time.monotonic()
     _wait(page, lambda: not page.evaluate(_MIC)["listening"], seconds=8, what="the mic to close")
@@ -666,7 +684,7 @@ def test_the_microphone_closes_after_the_reply_ends(run):
     _hold_mic(page)
     # recorded by the page: with clips this short the mic can open and close between two polls
     _wait(page, lambda: page.evaluate("() => window.__listened") > 0, what="the mic to open")
-    _wait(page, lambda: len(backend.spoken) == len(SENTENCES), what="all the sentences")
+    _wait(page, lambda: _said_all(backend), what="all the sentences")
     _wait(page, lambda: not page.evaluate(_MIC)["listening"], what="the mic to close")
 
 
@@ -906,7 +924,9 @@ def test_a_refused_listening_microphone_says_so_once_and_leaves_the_reply_alone(
     backend.speech = _short_clip()
     page = run(backend, mic=SILENT, script=script)
     _hold_mic(page)
-    _wait(page, lambda: page.evaluate("() => window.__clips.length") >= 3, what="the clips to play")
+    _wait(page, lambda: _said_all(backend), what="all the sentences")
+    _wait(page, lambda: page.evaluate("() => window.__clips.length") == len(backend.spoken) >= 2,
+          what="every clip to play")
     assert page.inner_text("#chat-log").lower().count("no microphone to listen with") == 1
 
 
@@ -1052,7 +1072,7 @@ def test_another_tabs_turn_does_not_inherit_this_pages_counts_or_cut(run, tap_fi
     backend = Backend([""])
     page = run(backend, mic=SILENT, storage=_SPEAKER_ON, script=_ADOPTABLE)
     _ask(page)
-    _wait(page, lambda: len(backend.spoken) >= len(SENTENCES), what="the first turn to be spoken")
+    _wait(page, lambda: _said_all(backend), what="the first turn to be spoken")
     page.wait_for_timeout(500)
     if tap_first:
         _hold_mic(page, 300)
@@ -1095,3 +1115,34 @@ def test_a_retract_during_open_reasoning_lets_the_replacement_speak(run):
     _wait(page, lambda: any("Answer" in text for text in backend.spoken), what="the replacement to be spoken")
     assert not [text for text in backend.spoken if "Never" in text]
 
+
+
+# ── 2026-12-14: what one /api/tts request holds ─────────────────────────
+_FIRST, _REST = SENTENCES[0].strip(), " ".join(t.strip() for t in SENTENCES[1:])
+
+
+def test_each_reply_says_its_first_sentence_alone_then_the_rest_in_one_chunk(run):
+    """The live voice path, end to end: Phonon starts a new melody per request, so the rest of a short
+    reply goes as ONE chunk; and a new reply starts fast again (its first sentence alone)."""
+    backend = Backend([])
+    page = run(backend, mic=SILENT, storage=_SPEAKER_ON)
+    _ask(page)
+    _wait(page, lambda: _said_all(backend), what="the first reply to be spoken")
+    _wait(page, lambda: not page.evaluate("() => document.getElementById('send-btn')?.disabled"), what="the turn to end")
+    page.wait_for_timeout(500)
+    assert backend.spoken == [_FIRST, _REST]
+    backend.spoken.clear()
+    _ask(page)
+    _wait(page, lambda: _said_all(backend), what="the second reply to be spoken")
+    page.wait_for_timeout(500)
+    assert backend.spoken == [_FIRST, _REST]
+
+
+def test_a_held_reply_is_said_in_the_same_chunks_at_its_end(run):
+    backend = Backend([])
+    backend.hold_speech = True
+    page = run(backend, mic=SILENT, storage=_SPEAKER_ON)
+    _ask(page)
+    _wait(page, lambda: _said_all(backend), what="the held reply to be spoken")
+    page.wait_for_timeout(500)
+    assert backend.spoken == [_FIRST, _REST]

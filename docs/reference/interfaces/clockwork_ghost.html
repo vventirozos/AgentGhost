@@ -57,7 +57,7 @@
   <div class="scroll"><table>
     <thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>POST /api/chat</code></td><td>Streaming chat, with a <code>session_id</code> (the conversation is durable on the agent) and an <code>X-Request-ID</code> minted by the client (so the turn can be stopped before its first frame). The stream is read to its end; replies are spoken sentence by sentence through <code>speech.SpeechChunker</code>. See <a href="#4ku">§4KU</a>.</td></tr>
+      <tr><td><code>POST /api/chat</code></td><td>Streaming chat, with a <code>session_id</code> (the conversation is durable on the agent) and an <code>X-Request-ID</code> minted by the client (so the turn can be stopped before its first frame). The stream is read to its end; replies are spoken through <code>speech.SpeechChunker(group=True)</code>: the first sentence alone, then up to 3 sentences (about 300 characters) per request, never across a blank line or a code block (2026-12-14, see the voice loop page). See <a href="#4ku">§4KU</a>.</td></tr>
       <tr><td><code>GET /api/sessions</code> · <code>/api/sessions/{id}</code></td><td>Restore this device's conversation at startup; <code>/sessions</code> and <code>/open N</code>.</td></tr>
       <tr><td><code>POST /api/turn/cancel</code></td><td>Stop — by this turn's own request id, never "whatever is running".</td></tr>
       <tr><td><code>GET /api/turns</code></td><td>Every 15&nbsp;s: is the agent reachable (the status dot), and does a turn that is not ours hold the lock (the face's second breath).</td></tr>
@@ -370,7 +370,7 @@
     the voice change for free — it only ever posts text to <code>/api/tts</code> and plays the WAV
     it gets back, so nothing on the uConsole needed touching.
   </p>
-  <p class="note"><strong>Today:</strong> the interface's endpoints moved on again, and the device still needed no change. Speech-to-text goes to the whisper service on nova (<code>GHOST_STT_URL</code>, §4SL, 2026-10-31); English speech comes from nova's tts-service (Phonon, voice Everly since 2026-12-08, §4TK), with the macOS synthesiser as the fallback and for other languages. See <a href="web_server.html">the web server</a>.</p>
+  <p class="note"><strong>Today:</strong> the interface's endpoints moved on again, and the device still needed no change. Speech-to-text goes to the whisper service on nova (<code>GHOST_STT_URL</code>, §4SL, 2026-10-31); English speech comes from nova's tts-service (Phonon, voice Juniper since 2026-12-14 — Everly from 2026-12-08, §4TK), with the macOS synthesiser as the fallback and for other languages. See <a href="web_server.html">the web server</a>.</p>
   <p>Two differences from the old Pi server, both load-bearing:</p>
   <ul>
     <li>The endpoints live on the <strong>interface</strong> (port 8080, TLS), not the agent

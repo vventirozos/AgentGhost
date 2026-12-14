@@ -2,6 +2,7 @@ import pytest
 import asyncio
 from unittest.mock import AsyncMock, patch, MagicMock
 from ghost_agent.core.agent import GhostAgent, GhostContext
+from tests.helpers import scratch_dir
 
 @pytest.mark.asyncio
 async def test_agent_smart_updates_thread_offload():
@@ -10,8 +11,8 @@ async def test_agent_smart_updates_thread_offload():
     profile_memory.update = MagicMock()
     
     context = GhostContext(
-        sandbox_dir="/tmp",
-        memory_dir="/tmp",
+        sandbox_dir=scratch_dir(),
+        memory_dir=scratch_dir(),
         tor_proxy=None,
         args=MagicMock(model="test")
     )

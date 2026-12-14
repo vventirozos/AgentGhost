@@ -278,7 +278,7 @@ def test_a_failed_search_is_not_remembered(tmp_path):
 def served(tmp_path):
     service, upstream, clock = make(tmp_path)
     server = svc.QuietServer(("127.0.0.1", 0), svc.make_handler(service, SERVICE_KEY))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}", service, upstream
     server.shutdown()
     server.server_close()
@@ -390,7 +390,7 @@ def test_an_empty_service_key_opens_nothing(tmp_path):
     """Fails if a service started with an empty key file accepted a request that sends no key."""
     service, upstream, _ = make(tmp_path)
     server = svc.QuietServer(("127.0.0.1", 0), svc.make_handler(service, ""))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         base = f"http://127.0.0.1:{server.server_address[1]}"
         assert fetch(base + "/v1/search?q=tides")[0] == 401 and fetch(base + "/v1/search?q=tides", "")[0] == 401
@@ -603,7 +603,7 @@ def test_a_country_or_language_in_another_case_is_the_same_search(tmp_path):
 # ---- the real fetch -----------------------------------------------------------------------------------
 def _one_shot_server(handler):
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
 
@@ -849,7 +849,7 @@ def test_a_silent_peer_is_dropped(tmp_path, monkeypatch):
     monkeypatch.setattr(svc, "HANDLER_TIMEOUT", 0.5)
     service, _, _ = make(tmp_path)
     server = svc.QuietServer(("127.0.0.1", 0), svc.make_handler(service, SERVICE_KEY))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with socket.create_connection(server.server_address, timeout=5) as conn:
             conn.settimeout(4)

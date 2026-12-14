@@ -10,11 +10,13 @@ with a DISTINCT sentinel per role and asserts the mapping.
 """
 
 import asyncio
+import os
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ghost_agent.main import lifespan
+from tests.helpers import scratch_dir
 
 
 def _driven_call_kwargs():
@@ -31,7 +33,9 @@ def _driven_call_kwargs():
     args.api_key = "k"
     ctx = MagicMock()
     ctx.tor_proxy = None
-    ctx.memory_dir = "/tmp/memory"
+    # a fresh home, not "/tmp/memory": boot sweeps orphaned temp files under
+    # the memory dir's PARENT, which walked all of the shared /tmp (~9 s)
+    ctx.memory_dir = os.path.join(scratch_dir("home"), "memory")
     app.state.context = ctx
 
     fake_agent = MagicMock()

@@ -15,6 +15,7 @@ import ghost_agent.core.agent as A
 from ghost_agent.core.agent import (DEFAULT_TOOL_TURN_MAX_TOKENS, TOOL_TURN_MAX_TOKENS_CEIL,
                                     TURN_ROOM_MARGIN_TOKENS, GhostAgent, GhostContext,
                                     output_cap_for_tool_turn)
+from tests.helpers import scratch_dir
 
 WIN = 196608
 
@@ -201,7 +202,7 @@ async def test_the_non_streamed_overflow_retry_gets_16k_not_the_room(monkeypatch
     from types import SimpleNamespace
     import httpx
     args = SimpleNamespace(max_context=8000, temperature=0.5, perfect_it=False, smart_memory=0.0)
-    context = GhostContext(args=args, sandbox_dir="/tmp", memory_dir="/tmp", tor_proxy=None)
+    context = GhostContext(args=args, sandbox_dir=scratch_dir(), memory_dir=scratch_dir(), tor_proxy=None)
     sent = []
 
     class _Overflow:

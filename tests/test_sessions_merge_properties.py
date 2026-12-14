@@ -40,8 +40,30 @@ def _m(role, content):
     return {"role": role, "content": content}
 
 
-def _simulate(seed, *, turns=60, abort_p=0.30, cap=None, tabs=1,
-              repeat_p=0.25):
+_SIM_CACHE = {}
+
+
+def _simulate(seed, **kwargs):
+    """`_run_simulation`, run once per (seed, scenario) in this process.
+
+    Six property tests assert DIFFERENT invariants over the SAME 9 scenarios x
+    25-40 seeds; each simulation is deterministic (seeded RNG, fresh store in
+    a temp dir), so the five reruns of an identical run cost ~90 s of the
+    suite and measured nothing new (2026-12-14). Every test still asserts its
+    invariant on every seed. The key carries the code the run drives, so a
+    patched merge/store/cap never reuses a result computed without it."""
+    from ghost_agent.core import sessions as _sess_mod
+    from ghost_agent.core.sessions import SessionStore
+    key = (seed, tuple(sorted(kwargs.items())), merge_history_detail,
+           SessionStore.append_turn, SessionStore.get, getattr(_sess_mod, "_msg_key", None),
+           getattr(_sess_mod, "_clean_messages", None), _sess_mod.MAX_MESSAGES_PER_SESSION)
+    if key not in _SIM_CACHE:
+        _SIM_CACHE[key] = _run_simulation(seed, **kwargs)
+    return dict(_SIM_CACHE[key])
+
+
+def _run_simulation(seed, *, turns=60, abort_p=0.30, cap=None, tabs=1,
+                    repeat_p=0.25):
     """Drive `merge_history_detail` the way `routes.py` does, for `turns`.
 
     Models the three things that actually diverge a client from the store:

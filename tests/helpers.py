@@ -210,3 +210,20 @@ def force_final_generation(monkeypatch):
             continue
         monkeypatch.setattr(_ag, "_latch_forces_final",
                             lambda _closed, repair_reentry_active: not bool(repair_reentry_active))
+
+
+def scratch_dir(name: str = "sandbox") -> str:
+    """A fresh, empty directory for a test's sandbox or memory dir.
+
+    Several tests used ``"/tmp"`` as the agent's sandbox: the agent maps its
+    sandbox tree on every tool turn, and the shared /tmp held ~490k entries,
+    so one ``handle_chat`` spent 8 s walking it per turn (2026-12-14) and the
+    test also wrote into a folder other processes use. The directory is made
+    under the test's isolated GHOST_HOME when conftest has set one, so pytest
+    prunes it with the run; outside a test it falls back to a temp dir."""
+    import os
+    import tempfile
+    home = os.environ.get("GHOST_HOME", "")
+    if "isolated_ghost_homes" in home and os.path.isdir(home):
+        return tempfile.mkdtemp(prefix=f"{name}-", dir=home)
+    return tempfile.mkdtemp(prefix=f"ghost-test-{name}-")

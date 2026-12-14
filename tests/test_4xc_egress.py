@@ -376,7 +376,7 @@ class _Direct(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def local_server():
     srv = socketserver.TCPServer(("127.0.0.1", 0), _Direct)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t.start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
     srv.shutdown()

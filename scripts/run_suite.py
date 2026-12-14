@@ -12,9 +12,12 @@ Usage (from the repo root):
 
 Writes the JUnit XML (per-test durations) to ``$SUITE_OUT`` (default
 ``/tmp/ghost_suite``) and prints the slowest files and tests. ``--dist
-loadfile`` keeps each file on one worker (module fixtures and the order
+loadgroup`` with the per-file groups tests/conftest.py assigns is ``--dist
+loadfile``: each file on one worker (module fixtures and the order
 assumptions some files make), so the wall time is bounded below by the
-slowest FILE — that list is the one to read.
+slowest FILE — that list is the one to read. The exception is conftest's
+``_SPLIT_FILES``: files proven to share no module state, dealt into a few
+groups because alone each would bound the run (2026-12-14).
 
 Files are passed slowest-first, by the per-file times of the last full run
 (``TIMES``, written after every run). xdist hands ``loadfile`` scopes out in
@@ -22,6 +25,12 @@ collection order, which follows the argument order; alphabetical order put
 a 190 s file late in the queue and left one worker running it alone at the
 end. Longest-first keeps the tail near the slowest single file. Files with
 no recorded time go first.
+
+``--no-loadscope-reorder`` is what makes that order hold: xdist >= 3.6
+re-sorts loadfile scopes by their NUMBER OF TESTS by default, which silently
+replaced the longest-first order (2026-12-14: a 9-test 161 s file was queued
+915th, a 23-test 129 s file 473rd; replaying the run's per-file times, the
+count order ends ~80 s after the time order with every file passing).
 """
 from __future__ import annotations
 
@@ -106,7 +115,10 @@ def main() -> int:
                GHOST_API_KEY=(os.environ.get("GHOST_API_KEY") or "").strip() or "x",
                PYTHONPATH="src:.")
     env.pop("FORCE_COLOR", None)
-    cmd = [PY, "-m", "pytest", *files, "-n", str(a.n), "--dist", "loadfile", "-q",
+    # loadgroup + conftest's per-file groups = loadfile, except the few files
+    # conftest `_SPLIT_FILES` deals into several groups (see there)
+    cmd = [PY, "-m", "pytest", *files, "-n", str(a.n), "--dist", "loadgroup",
+           "--no-loadscope-reorder", "-q",
            "-p", "no:cacheprovider", f"--junitxml={xml}", "-o", "junit_family=xunit1"]
     t0 = time.time()
     rc = pytest_rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode

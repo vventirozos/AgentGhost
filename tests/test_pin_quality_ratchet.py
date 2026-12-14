@@ -505,6 +505,23 @@ def measure_suite(tests_dir: Path = TESTS_DIR) -> dict:
     return out
 
 
+_SUITE_MEASURES = {}
+
+
+def _measure_live_suite() -> dict:
+    """`measure_suite()` over the real tests/, once per process while no file
+    changed. The gate and the staleness check each measured it (~19 s each,
+    2026-12-14); the key is every file's (path, mtime, size), so an edit made
+    mid-session is measured again. Returns a copy."""
+    key = tuple((p.as_posix(), st.st_mtime_ns, st.st_size)
+                for p in sorted(TESTS_DIR.rglob("*.py"))
+                if "__pycache__" not in p.parts for st in [p.stat()])
+    if key not in _SUITE_MEASURES:
+        _SUITE_MEASURES.clear()
+        _SUITE_MEASURES[key] = measure_suite()
+    return dict(_SUITE_MEASURES[key])
+
+
 def growth_report(current: dict, per_file: dict) -> list:
     """Files whose textual-pin count EXCEEDS their baseline, as
     `(name, now, was)`. A file absent from the baseline has a baseline of
@@ -693,7 +710,7 @@ def test_source_text_pins_never_grow():
 
     Fails in: any tree where a new (or edited) test asserts on source TEXT."""
     baseline = _load_baseline()
-    current = measure_suite()
+    current = _measure_live_suite()
 
     grew = growth_report(current, baseline["per_file"])
     assert not grew, (
@@ -722,7 +739,7 @@ def test_the_baseline_is_not_stale_upward():
     Fails in: a tree where pins were removed and the baseline kept its old
     (higher) numbers — the slack would silently permit re-adding them."""
     baseline = _load_baseline()
-    current = measure_suite()
+    current = _measure_live_suite()
     # the GATE's rule, not a re-implementation of it (`slack_verdict`)
     verdict = slack_verdict(current, baseline)
     assert not verdict["grants_slack"], (

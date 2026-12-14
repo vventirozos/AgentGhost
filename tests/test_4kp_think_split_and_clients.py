@@ -334,14 +334,23 @@ async def test_a_reasoning_channel_or_thinking_off_sends_no_hint():
     assert _hints(await _stream_frames([{"content": "Answer."}], payload=off)) == []
 
 
-def test_speech_sentences_speak_the_cleaned_text(app_js):
-    fn = extract_js_function(app_js, "_stripSourcesList") + extract_js_function(app_js, "_speechSentences")  # §4UY N7
-    got = eval_js(fn, "_speechSentences(" + json.dumps("**Bold** first. Second, `code`! Third? ...") + ")")
-    assert got == ["Bold first.", "Second, code!", "Third?"]
+def _speech_fns(app_js):
+    """The web client's speech helpers (2026-12-14: chunks, not sentences — tests/test_tts_chunking.py)."""
+    import re
+    consts = "".join(m.group(0) + "\n" for m in re.finditer(
+        r"^const (?:SPEECH_CHUNK_UNITS|SPEECH_CHUNK_CHARS|_SPEECH_FENCE_OPEN) = .*;$", app_js, re.M))
+    return consts + "".join(extract_js_function(app_js, n) for n in (
+        "_stripSourcesList", "_speechStrip", "_speechProse", "_speechProsePass", "_speechUnits", "_speechTake", "_speechChunks"))
+
+
+def test_speech_chunks_speak_the_cleaned_text(app_js):
+    fn = _speech_fns(app_js)  # §4UY N7
+    got = eval_js(fn, "_speechChunks(" + json.dumps("**Bold** first. Second, `code`! Third? ...") + ")")
+    assert got == ["Bold first.", "Second, code! Third?"]          # the first sentence alone, then grouped
     # §4UY N7: the appended source list is never spoken (both heads)
     for head in ("Sources:", "Search results used (pages not opened):"):
         text = "Elena won the award on Friday.\n\n" + head + "\n- https://news.example/a\n- https://b.example/x"
-        got = eval_js(fn, "_speechSentences(" + json.dumps(text) + ")")
+        got = eval_js(fn, "_speechChunks(" + json.dumps(text) + ")")
         assert got == ["Elena won the award on Friday."], got
 
 
@@ -355,7 +364,7 @@ def test_the_ui_holds_speech_on_the_hint_and_speaks_the_display_at_the_end(app_j
     resets = [m.end() for m in re.finditer(r'\n[ \t]+currentStreamPrefixLen = 0;', app_js)]
     assert len(resets) >= 3 and all(re.match(r'\s*currentSpeechHold = false;', app_js[i:]) for i in resets)
     end = app_js.index("if (isTTSActive && currentSpeechHold && streamSawDone && !streamHadError) {")
-    assert "_heldSpeech(ttsBuffer, currentAccumulatedContent, currentStreamPrefixLen)" in app_js[end:end + 700]
+    assert "_heldSpeech(ttsBuffer, currentAccumulatedContent, currentStreamPrefixLen, ttsFirstSaid)" in app_js[end:end + 700]
     # on the clean path only: after the post-loop render, before the catch
     assert app_js.index("_renderStreamingContent();\n\n        if (isTTSActive && currentSpeechHold") < app_js.index("if (e.name === 'AbortError')")
 
@@ -645,8 +654,8 @@ async def test_the_route_stores_an_astral_prefix_in_browser_units():
 
 def test_a_held_reply_speaks_the_prefix_remainder_then_the_generation(app_js):
     fn = (extract_js_function(app_js, "_stripOrphanThinkClose") + extract_js_function(app_js, "_stripInternalTags")
-          + extract_js_function(app_js, "_stripSourcesList")      # §4UY N7: speech drops the sources list
-          + extract_js_function(app_js, "_speechSentences") + extract_js_function(app_js, "_heldSpeech"))
+          + _speech_fns(app_js)                                   # §4UY N7: speech drops the sources list
+          + extract_js_function(app_js, "_heldSpeech"))
     prefix = "Earlier text. And a tail"
     acc = prefix + "Let me look it up.\n</think>\n\nThe answer is four."
     got = eval_js(fn, f"_heldSpeech({json.dumps(' And a tail')}, {json.dumps(acc)}, {len(prefix)})")

@@ -54,7 +54,7 @@ def test_every_timeout_comes_from_the_table():
 
 @pytest.mark.asyncio
 @patch("ddgs.DDGS")
-@patch("src.ghost_agent.tools.search.importlib.util.find_spec")
+@patch("ghost_agent.tools.search.importlib.util.find_spec")
 async def test_web_search_passes_safe_timeout_to_ddgs(mock_find_spec, mock_ddgs):
     mock_find_spec.return_value = True
     inst = MagicMock()
@@ -72,9 +72,9 @@ async def test_web_search_passes_safe_timeout_to_ddgs(mock_find_spec, mock_ddgs)
 
 
 @pytest.mark.asyncio
-@patch("src.ghost_agent.tools.search.helper_fetch_url_content")
+@patch("ghost_agent.tools.search.helper_fetch_url_content")
 @patch("ddgs.DDGS")
-@patch("src.ghost_agent.tools.search.importlib.util.find_spec")
+@patch("ghost_agent.tools.search.importlib.util.find_spec")
 async def test_deep_research_passes_safe_timeout_to_ddgs(
     mock_find_spec, mock_ddgs, mock_fetch
 ):
@@ -98,7 +98,7 @@ async def test_deep_research_passes_safe_timeout_to_ddgs(
 
 @pytest.mark.asyncio
 @patch("ddgs.DDGS")
-@patch("src.ghost_agent.tools.search.importlib.util.find_spec")
+@patch("ghost_agent.tools.search.importlib.util.find_spec")
 async def test_reformulation_also_uses_safe_timeout(mock_find_spec, mock_ddgs):
     mock_find_spec.return_value = True
     inst = MagicMock()

@@ -52,7 +52,7 @@ def _session_sweep_row(pid: int, argv: list) -> None:
         pass
 
 
-def _spawn_recorded(tmp_path, registry, marker, nap="0.2"):
+def _spawn_recorded(tmp_path, registry, marker, nap="0.2", patience=5.0):
     """Spawn a detached loop through the real shim, with the registry env
     var pointed at `registry` — i.e. exactly how the suite spawns jobs.
 
@@ -77,7 +77,7 @@ def _spawn_recorded(tmp_path, registry, marker, nap="0.2"):
     spawned = int((proc.stdout or "").strip() or 0)
     assert spawned, "the wrapper shell did not report a pid"
     _session_sweep_row(spawned, ["sh", "-c", inner])
-    for _ in range(50):                      # the shim writes before exec
+    for _ in range(max(1, int(patience / 0.1))):   # the shim writes before exec
         if registry.exists() and registry.read_text().strip():
             break
         time.sleep(0.1)
@@ -155,7 +155,9 @@ def test_a_spawn_whose_HELPER_fails_is_still_reachable(tmp_path, monkeypatch):
     monkeypatch.setattr(sjp, "_SETSID_SHIM", blind)
     before = JOB_REGISTRY.read_text() if JOB_REGISTRY.exists() else ""
     with pytest.raises(AssertionError, match="recorded nothing"):
-        _spawn_recorded(tmp_path, tmp_path / "jobs.jsonl", "blind-shim-probe")
+        # the blind shim never writes, so the full 5 s wait for a row is dead
+        # time: the outcome is the same after any wait
+        _spawn_recorded(tmp_path, tmp_path / "jobs.jsonl", "blind-shim-probe", patience=0.3)
     rows = [json.loads(l) for l in JOB_REGISTRY.read_text().splitlines()
             if l.strip() and l not in before.splitlines()]
     mine = [r for r in rows if "blind-shim-probe" in " ".join(r.get("argv") or [])]

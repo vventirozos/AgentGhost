@@ -44,6 +44,24 @@ def _open(browser, width, height):
     return ctx, page
 
 
+def _settle(page):
+    """Run every finite CSS transition/animation to its own end state now.
+
+    The tests waited fixed 400–600 ms for transitions (`transition: all 0.4s`
+    on #input-area, the icons' 0.15 s colour); finish() lands on the same end
+    state the wait reached, without the wall time. A style flush first, so a
+    transition the last change triggered exists before it is finished."""
+    page.evaluate("""async () => {
+        void document.body.offsetWidth;
+        for (const e of document.querySelectorAll('*')) void getComputedStyle(e).transitionProperty;
+        const anims = document.getAnimations()
+            .filter(a => a.effect && a.effect.getTiming().iterations !== Infinity);
+        anims.forEach(a => a.finish());
+        await Promise.all(anims.map(a => a.finished));
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }""")
+
+
 def _box(page, el_id):
     return page.evaluate("""(id) => { const r = document.getElementById(id).getBoundingClientRect();
         return {id, left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: r.width, h: r.height}; }""", el_id)
@@ -128,7 +146,7 @@ def test_the_borderless_icons_still_show_recording_and_spoken_replies(browser, w
     try:
         page.evaluate("""document.getElementById('mic-btn').classList.add('recording');
             document.getElementById('tts-toggle-btn').classList.add('active')""")
-        page.wait_for_timeout(400)      # the icons' 0.15s colour transition
+        _settle(page)
         st = page.evaluate("""(() => ({mic: getComputedStyle(document.getElementById('mic-btn')).backgroundColor,
             tts: getComputedStyle(document.getElementById('tts-toggle-btn')).color}))()""")
         assert st["mic"] == "rgb(194, 39, 69)", st
@@ -251,7 +269,7 @@ _WIDEST = "↑~128k ↓12.3k"
 def _show_counter(page, text=_WIDEST):
     page.evaluate("""(t) => { const e = document.getElementById('token-count');
         e.textContent = t; e.classList.remove('hidden'); }""", text)
-    page.wait_for_timeout(600)          # #input-area has `transition: all 0.4s` (anything would animate)
+    _settle(page)
 
 
 @pytest.mark.parametrize("width,height", [(320, 568), (360, 740), (375, 667), (390, 844), (430, 932)])
@@ -369,7 +387,7 @@ def test_the_tool_stop_button_keeps_its_red_hover(browser):
     try:
         page.evaluate("document.getElementById('interrupt-btn').classList.remove('hidden')")
         page.hover("#interrupt-btn")
-        page.wait_for_timeout(400)
+        _settle(page)
         assert page.evaluate("getComputedStyle(document.getElementById('interrupt-btn')).color") == "rgb(194, 39, 69)"
     finally:
         ctx.close()

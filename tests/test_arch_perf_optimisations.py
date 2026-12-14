@@ -87,11 +87,12 @@ def test_strict_greeting_detector_accepts_two_word_continuations():
 
 
 def test_system_prompt_conversational_persona_is_softened():
-    """The CONVERSATIONAL MODE persona must be neutral/friendly/helpful,
+    """The CONVERSATIONAL MODE persona must be friendly and engaged,
     not blunt/aggressive. Regression test for the user complaint about
-    the agent replying in an aggressive persona to greetings."""
+    the agent replying in an aggressive persona to greetings (2026-12-14:
+    "neutral, friendly, and helpful" became an engaged conversation partner)."""
     from ghost_agent.core.prompts import SYSTEM_PROMPT
-    assert "neutral, friendly, and helpful" in SYSTEM_PROMPT
+    assert "friendly, engaged conversation partner" in SYSTEM_PROMPT
     assert "warm, conversational tone" in SYSTEM_PROMPT
     assert "blunt, direct, and aggressively" not in SYSTEM_PROMPT
     assert "aggressively efficient" not in SYSTEM_PROMPT

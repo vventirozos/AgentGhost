@@ -298,10 +298,10 @@ MUT = [
     # §4TX: the level sentence is picked into `level` (the remarked form after the first reply of a mood)
     ("L2 the-level-sentence-is-the-manners", MD, '                + level + " " + why + " " + _LIMITS)', '                + MANNER_LEVEL_SENTENCE[mn] + " " + why + " " + _LIMITS)'),
     ("L3 the-limits-leave-out-completeness-and-refusing", MD,
-     'the same facts, numbers, tool use and completeness, "\n'
-     '           "no new topics or asides; the mood changes no answer and no refusal. Code,',
-     'the same facts, numbers and tool use, "\n'
-     '           "no new topics or asides. Code,'),
+     '"the answer needs (a manner trims only padding), no new topics or asides; "\n'
+     '           "the mood changes no answer and no refusal. Code,',
+     '"the answer needs (a manner trims only padding), no new topics or asides. "\n'
+     '           "Code,'),
     # L4/L5 (repaired): the manner line gained its gloss (`{gloss}`) before §4TX; the behaviour is unchanged
     ("L4 a-manner-alone-gives-no-line", MD, '    if man:\n        return (f"MANNER (set by the owner): {man}, {mn} of 3.{gloss}"', '    if False:\n        return (f"MANNER (set by the owner): {man}, {mn} of 3.{gloss}"'),
     ("L5 the-manner-is-left-out-of-a-mood-line", MD, '                + (f" MANNER (set by the owner): {man}, {mn} of 3.{gloss}" if man else "")', '                + ""'),

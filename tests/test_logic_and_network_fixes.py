@@ -7,12 +7,13 @@ from types import SimpleNamespace
 
 # 1. Test Agent handling 400 Context Overflow
 from ghost_agent.core.agent import GhostAgent, GhostContext
+from tests.helpers import scratch_dir
 
 @pytest.mark.asyncio
 async def test_agent_context_overflow_recovery():
     # Setup
     args = SimpleNamespace(max_context=8000, temperature=0.5, perfect_it=False, smart_memory=0.0)
-    context = GhostContext(args=args, sandbox_dir="/tmp", memory_dir="/tmp", tor_proxy=None)
+    context = GhostContext(args=args, sandbox_dir=scratch_dir(), memory_dir=scratch_dir(), tor_proxy=None)
     
     mock_llm_client = MagicMock()
     # First call raises context overflow, second call succeeds
@@ -61,7 +62,7 @@ async def test_agent_context_overflow_recovery():
 @pytest.mark.asyncio
 async def test_agent_perfect_it_truncation(mock_get_tools):
     args = SimpleNamespace(max_context=8000, temperature=0.5, perfect_it=True, smart_memory=0.0)
-    context = GhostContext(args=args, sandbox_dir="/tmp", memory_dir="/tmp", tor_proxy=None)
+    context = GhostContext(args=args, sandbox_dir=scratch_dir(), memory_dir=scratch_dir(), tor_proxy=None)
     mock_llm_client = MagicMock()
     mock_llm_client.chat_completion = AsyncMock(return_value={"choices": [{"message": {"content": "ok"}}]})
     context.llm_client = mock_llm_client

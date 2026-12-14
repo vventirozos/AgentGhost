@@ -20,6 +20,26 @@ from ghost_agent.memory.attribution import (field_kind, field_subject, latest_ow
 from ghost_agent.memory.journal import MemoryJournal
 
 
+class _NoDrainPacing:
+    """agent.py's `asyncio` with the journal drain's 0.5 s pause between items made a bare yield.
+
+    The pause only spaces requests to the worker in production; no test here is about it, and with dozens of
+    drains per test it was most of this file's time (2026-12-14). `sleep(0)` still yields to the loop, so the
+    order of everything else is unchanged; every other delay passes through as written."""
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    @staticmethod
+    async def sleep(delay, result=None):
+        return await asyncio.sleep(0 if delay == 0.5 else delay, result)
+
+
+@pytest.fixture(autouse=True)
+def _no_drain_pacing(monkeypatch):
+    monkeypatch.setattr("ghost_agent.core.agent.asyncio", _NoDrainPacing())
+
+
 def _vm():
     import tempfile
     from pathlib import Path

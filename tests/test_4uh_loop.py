@@ -25,6 +25,7 @@ from ghost_agent.core.agent import GhostAgent
 from ghost_agent.selfhood import SelfModel
 from ghost_agent.selfhood import character as C
 from ghost_agent.selfhood import loop as L
+from tests.helpers import scratch_dir
 from ghost_agent.utils.logging import (
     ORIGIN_PROBE, reply_surface_context, request_id_context, request_origin_context, requester_role_context)
 
@@ -230,7 +231,7 @@ def _loop_agent(home):
     context.args.max_context = 32000
     context.args.perfect_it = False
     context.args.native_tools = True
-    context.sandbox_dir = "/tmp"
+    context.sandbox_dir = scratch_dir()
     context.memory_dir = str(home / "system" / "memory")
     context.memory_system = MagicMock()
     context.profile_memory = MagicMock()

@@ -656,6 +656,19 @@ class TestThePermitBudgetIsATotalDeadline:
                   if n["client"].post.await_count]
         return dt, served, posts, posted
 
+    def _drive_each(self, *calls):
+        """`_drive` for several independent calls AT ONCE, results in order.
+
+        Each call builds its own client (its own semaphores and caps — the gate
+        keeps no module state) and runs on its own event loop in its own thread,
+        so the calls cannot share a permit. They only wait, so running them side
+        by side costs the longest wait instead of the sum (32 s → 8 s for the
+        four bad values below, 2026-12-14)."""
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(calls)) as ex:
+            futs = [ex.submit(self._drive, **kw) for kw in calls]
+            return [f.result() for f in futs]
+
     # ---- the free node must always be reachable -------------------------
 
     @pytest.mark.parametrize("pool_size", [1, 2, 3, 4])
@@ -819,10 +832,9 @@ class TestThePermitBudgetIsATotalDeadline:
         _MIN_HTTP_FLOOR`, so asking for 6 yields 8. The property has nothing
         to do with the absolute value: adding nodes to a pool must not make
         a caller's stated deadline less true."""
-        one, served1, _, _ = self._drive(
-            pool_size=1, busy=(0,), timeout=180.0, slot_wait=12)
-        three, served3, _, _ = self._drive(
-            pool_size=3, busy=(0, 1, 2), timeout=180.0, slot_wait=12)
+        (one, served1, _, _), (three, served3, _, _) = self._drive_each(
+            dict(pool_size=1, busy=(0,), timeout=180.0, slot_wait=12),
+            dict(pool_size=3, busy=(0, 1, 2), timeout=180.0, slot_wait=12))
         assert served1 == served3 == "MAIN"
         assert three <= one * 1.3, (
             f"1 node queued {one:.2f}s but 3 nodes queued {three:.2f}s "
@@ -841,9 +853,9 @@ class TestThePermitBudgetIsATotalDeadline:
         """Asserted against a LITERAL. Recomputing the bound from the
         constant under test makes it unfalsifiable — setting the constant to
         0.0 then satisfies it while the gate is disabled."""
-        for bad in (0, 0.0, -5, -0.001):
-            dt, served, _, _ = self._drive(
-                pool_size=1, busy=(0,), timeout=12, slot_wait=bad)
+        bads = (0, 0.0, -5, -0.001)
+        runs = self._drive_each(*(dict(pool_size=1, busy=(0,), timeout=12, slot_wait=bad) for bad in bads))
+        for bad, (dt, served, _, _) in zip(bads, runs):
             # ⚠ 7.0, not 4.0. The shipped floor is `_MIN_SLOT_WAIT +
             # _MIN_HTTP_FLOOR` = 8.0, so a 4.0 band still passed when the
             # reserve was dropped from the floor, leaving 5.0s. Third round
