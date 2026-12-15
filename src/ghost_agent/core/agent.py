@@ -5030,7 +5030,7 @@ def screen_contradiction_footer(reply, tools_run) -> str:
 MEASUREMENT_UNBACKED_REASON = "measurement claim not backed: the reply names a pixel / measured check no tool result saw"
 
 
-def claim_notes_footer(reply, tools_run):
+def claim_notes_footer(reply, tools_run, request=""):
     """§4XQ-2/-5: (footer, failed) — the "⚠ Not backed by a measurement" note (failed=True: the reply's proof was
     not there) and the localhost-link note (advice: the outcome stands). Separate from the screen footer (live
     req 12-15 08:06: one shared return made a localhost note book the turn as a screen contradiction). Called on
@@ -5043,7 +5043,7 @@ def claim_notes_footer(reply, tools_run):
         mnote = measurement_contradiction_note(reply, tools_run)
         if mnote and mnote[:40] not in str(reply):
             out, failed = out + mnote, True
-        lnote = local_link_note(reply, tools_run)
+        lnote = local_link_note(reply, tools_run, request)
         if lnote and lnote[:40] not in str(reply):
             out += lnote
     except Exception as _cn_exc:  # noqa: BLE001 — never costs the reply
@@ -31967,7 +31967,8 @@ class GhostAgent:
             verifier_backfill = ("failed", SCREEN_CONTRADICTION_REASON)
             pretty_log("Verifier", "the reply claims success after the last screenshot check saw a problem — "
                        "footer added (outcome=failed)", icon=Icons.WARN, level="WARNING")
-        _cn_note, _cn_failed = claim_notes_footer(final_ai_content, tools_run_this_turn)   # §4XQ-2/-5
+        _cn_note, _cn_failed = claim_notes_footer(final_ai_content, tools_run_this_turn,   # §4XQ-2/-5
+                                                  last_user_content)
         if _cn_note:
             final_ai_content = f"{final_ai_content}{_cn_note}"
             if _cn_failed and not _sc_note and not (isinstance(verifier_backfill, tuple) and len(verifier_backfill) > 1
@@ -39700,7 +39701,8 @@ class GhostAgent:
                 _screen_contradicted_stream = True
                 pretty_log("Verifier", "streamed reply claims success after the last screenshot check saw a "
                            "problem — footer added (outcome=failed)", icon=Icons.WARN, level="WARNING")
-            _cn_note_s, _cn_failed_s = claim_notes_footer(full_content, stream_tools_snapshot)   # §4XQ-2/-5
+            _cn_note_s, _cn_failed_s = claim_notes_footer(full_content, stream_tools_snapshot,   # §4XQ-2/-5
+                                                          last_user_content)
             if _cn_note_s:
                 yield f"data: {json.dumps({'id': f'chatcmpl-{req_id}', 'object': 'chat.completion.chunk', 'created': created_time, 'model': stream_model, 'choices': [{'index': 0, 'delta': {'content': _cn_note_s}, 'finish_reason': None}]})}\n\n".encode('utf-8')
                 full_content = (full_content or "") + _cn_note_s

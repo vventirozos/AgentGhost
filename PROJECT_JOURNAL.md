@@ -62679,3 +62679,4 @@ Not fixed (model behaviour): invented "the lab expired" without checking; leadin
   cannot be kept. Live: deploy to /app 200 first try (game title served); web-template put to /srv/www also served;
   localhost note added, outcome ok; vision verdict line in log. Suite 45,536 pass; the 2 single failures across
   runs (face hypercube wall-clock rate; 4rv conv keep under a 10-min loaded run) pass alone — timing flakes.
+- §4XQ live functional round 12-15 08:26–08:31: put-outside-/app note ✓, checklist stale→exact-run recorded ✓, hidden element + FRESH LOAD ✓, part-one recipe not triggered (model split at a function boundary). Probe leftovers removed.

@@ -2407,7 +2407,15 @@ _ANY_LINK_RE = re.compile(r"https?://[^\s)\]>*`]+", re.I)
 _SERVING_TOOLS = frozenset({"run", "lab", "browser"})
 
 
-def local_link_note(reply: str, tools_run: Optional[list]) -> str:
+#: operator 12-15 ("tune it"): the note is for a link the OWNER is meant to open — their message asks for it, or the
+#: reply sends them to it. A page the agent served for its own test ("xq_probe is running at …") gets none.
+_WANTS_LINK_RE = re.compile(r"\b(?:link|url|address|open|play|see|show|view|look at|try|visit|access|share|phone|"
+                            r"laptop|deploy(?:ed)?|serve it|host it)\b", re.I)
+_SENDS_TO_LINK_RE = re.compile(r"\b(?:press|click|open (?:it|this|that|the)|play (?:it|now)|try it|head (?:to|over)|"
+                               r"go to|visit|point your browser|have a look|take a look|enjoy)\b", re.I)
+
+
+def local_link_note(reply: str, tools_run: Optional[list], request: str = "") -> str:
     """§4XQ-5: the footer for a reply whose ONLY links are localhost ones, in a request that served something
     (a `run`, `lab` or `browser` call) — "" otherwise. A download path (/api/download/…) is not a link here."""
     s = str(reply or "")
@@ -2425,6 +2433,8 @@ def local_link_note(reply: str, tools_run: Optional[list]) -> str:
     if any(not _LOCAL_LINK_RE.match(u) for u in _ANY_LINK_RE.findall(prose)):
         return ""
     if not any(isinstance(t, dict) and _name(t) in _SERVING_TOOLS for t in (tools_run or [])):
+        return ""
+    if not (_WANTS_LINK_RE.search(str(request or "")) or _SENDS_TO_LINK_RE.search(prose)):
         return ""
     return (f"\n\n---\n**Note:** {local[0].rstrip('.,;:')} opens only on the agent's own machine — not from "
             "your phone or laptop. Ask for it on a lab for a link you can open.")
