@@ -246,9 +246,9 @@ def test_2_and_5_ride_their_own_footer_on_both_delivery_paths():
     from ghost_agent.core.agent import claim_notes_footer as F, screen_contradiction_footer as S
     f, failed = F("the flame pixels are measurable", [{"name": "execute", "content": "flame pixels: 0"}])
     assert "Not backed by a measurement" in f and failed is True
-    f, failed = F("Serving at http://localhost:8100/ now.", [{"name": "run", "content": "ok"}])
+    f, failed = F("Open it at http://localhost:8100/ now.", [{"name": "run", "content": "ok"}])
     assert "opens only on the agent's own machine" in f and failed is False
-    assert S("Serving at http://localhost:8100/ now.", [{"name": "run", "content": "ok"}]) == ""
+    assert S("Open it at http://localhost:8100/ now.", [{"name": "run", "content": "ok"}]) == ""
     assert F("x" + f, [{"name": "run", "content": "ok"}]) == ("", False)
     assert F("", []) == ("", False)
     import ast
@@ -385,10 +385,11 @@ def test_8_a_hidden_element_is_not_a_missing_one(err, want):
 # ── 5. localhost ────────────────────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("reply,tools,noted", [
-    ("Serving at **http://localhost:8100/** now.", [{"name": "run"}], True),
-    ("at http://127.0.0.1:8100/index.html", [{"name": "lab"}], True),
-    ("at http://localhost:8100/ and https://box.example.ts.net:20003/", [{"name": "run"}], False),
-    ("at http://localhost:8100/", [{"name": "execute"}], False),            # nothing was served
+    ("Open it at **http://localhost:8100/** now.", [{"name": "run"}], True),
+    ("Serving at http://localhost:8100/ now.", [{"name": "run"}], False),   # operator 12-15: not offered to the owner
+    ("have a look: http://127.0.0.1:8100/index.html", [{"name": "lab"}], True),
+    ("open it at http://localhost:8100/ and https://box.example.ts.net:20003/", [{"name": "run"}], False),
+    ("open it at http://localhost:8100/", [{"name": "execute"}], False),            # nothing was served
     ("see /api/download/game.zip", [{"name": "run"}], False),
     ("no link at all", [{"name": "run"}], False),
 ])

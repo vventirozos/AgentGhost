@@ -110,6 +110,13 @@
   <h2 id="limits">What is still true</h2>
   <p>The language model server's host-side prompt cache was off from §4OH (2026-10-13) to §4QV (2026-10-23): it saved the previous conversation on every switch — 10 to 50 seconds before the first token after a long task — and never once restored one. §4QV found why: the machine had 0.1&nbsp;GB free (Apple's <code>fseventsd</code> held 25&nbsp;GB, and 37 orphaned pylint workers held 20&nbsp;GB of swap), so every save paged. With the memory back the cache is on again (4&nbsp;GiB at §4QV; the live launcher passes <code>--cache-ram 2048</code> today): a vision call, another conversation or idle work no longer costs the owner's next turn a 30&nbsp;s re-read — the state is restored in seconds (journal §4QV).</p>
   <p>A task that needs more than the budget is split by the report: the model is told to say where the work stands, and the next turn resumes from the state of work. Nothing runs unattended for hours by itself; the autopilot steps while you are away are bounded (see <a href="../reliability/checking_and_learning.html">checking and learning</a>). The guards stop loops; they do not plan — the plan is the model's, restated to it by the task state.</p>
+  <h2 id="4xr">What a follow-up question knows (§4XR, 2026-12-15)</h2>
+  <p>A client sends back only the words of a conversation, so a follow-up used to start without knowing which files or commands stood behind the previous answer. Now the last request of a conversation that used tools leaves a short record: what was asked, each call in order, whether it failed, how long its output was and how that output began. The next request sees it under <strong>WORK ALREADY DONE IN THIS CONVERSATION</strong>, with the reminder that anything not shown there has not been seen.</p>
+  <ul>
+    <li><strong>Owner only:</strong> nothing is recorded or shown for members or for replies in public channels.</li>
+    <li><strong>Outside content:</strong> output is quoted only for <code>execute</code> and for file reads, and never when the call or the request read something from outside. After outside content the call's text arguments are left out too.</li>
+    <li><strong>Limits:</strong> at most 24 calls and 8,000 characters, for 64 conversations and 6 hours, in memory only: a restart forgets it.</li>
+  </ul>
 </main>
 </body>
 </html>

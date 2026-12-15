@@ -190,7 +190,7 @@ def _new_user_msgs(seen, token):
     """The user-role messages of the loop's last call that carry THIS test's
     token (the mock context keeps history across tests, so an earlier test's
     identical alert is already in the conversation). A diagnostic is cut at
-    its sandbox listing: its re-anchor tail quotes the conversation."""
+    its sandbox listing or its reminder: its re-anchor tail quotes the conversation."""
     last = max(seen, key=lambda p: len(p.get("messages", [])))   # the loop's last call, not a side call
     out = []
     for m in last.get("messages", []):
@@ -198,7 +198,7 @@ def _new_user_msgs(seen, token):
         if m.get("role") != "user":
             continue
         if c.startswith("AUTO-DIAGNOSTIC"):
-            c = c.split("\n\nCURRENT SANDBOX")[0]
+            c = c.split("\n\nCURRENT SANDBOX")[0].split("\n\nREMINDER — the CURRENT")[0]   # §4XR: no listing without a missing file
             if token in c:
                 out.append(c)
             continue

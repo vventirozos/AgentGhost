@@ -8,6 +8,14 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-15 — Ghost remembers its own reasoning during a request
+
+- While it works on a request, the model now keeps its earlier thinking. Before, the thinking was removed
+  after every step, so it could find a mistake and then repeat it. The thinking still ends with the request.
+- After a failed command it gets the error once, and the list of files only when a file was missing.
+- A follow-up question now knows which commands and files stood behind the previous answer, and is told
+  that anything not shown there has not been looked at. This is for the owner's conversations only. (§4XR)
+
 
 
 ## 2026-12-10 — Project tasks: DONE means the code ran; promotion copies

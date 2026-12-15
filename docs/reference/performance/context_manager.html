@@ -111,6 +111,16 @@
   a bounded LRU cache, short conversations untouched, the L4 prune keeping system + last user +
   last tool truncated at 1,000 chars with its outcome kept). Full account: PROJECT_JOURNAL.md
   §4EC addendum.</p>
+
+  <h2 id="4xr">§4XR (2026-12-15): what the model keeps of its own work</h2>
+  <p>Module: <code>core/step_memory.py</code>.</p>
+  <ul>
+    <li><strong>Within a request</strong> (<code>GHOST_KEEP_THINKING=1</code>): a step that called a tool or wrote text keeps its reasoning on its history row (private key <code>_think</code>), and the row is sent with it as <code>reasoning_content</code>. Until then the reasoning was removed after every step. In one request the model found a bug in its thinking ("using month 1"), did not act on it in that step, and wrote the same bug into four more scripts. A reply cut off inside its thinking keeps nothing here: it gets its draft back through its own message. Control tags inside a thought are made inert.</li>
+    <li><strong>It never leaves the request:</strong> the key is removed from the rows when the request ends, and a client that sends it is ignored. LLM recordings, which hold whole prompts, do contain it.</li>
+    <li><strong>When the context fills:</strong> thinking is counted like any other text. From 60% of the window, all but the newest three thoughts go before any tool output is compressed; if the history is still over budget, the rest go before the summary runs. Dropping thoughts alone does not raise the context-pressure alert.</li>
+    <li><strong>After a failed call:</strong> the note no longer repeats an error that the tool result above it already shows, and lists the workspace files only when the failure says a file is missing.</li>
+    <li><strong>Between requests:</strong> see <a href="../projects/long_tasks.html#4xr">the record of the last request's work</a>.</li>
+  </ul>
 </main>
 </body>
 </html>

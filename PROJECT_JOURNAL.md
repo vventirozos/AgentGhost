@@ -62680,3 +62680,36 @@ Not fixed (model behaviour): invented "the lab expired" without checking; leadin
   localhost note added, outcome ok; vision verdict line in log. Suite 45,536 pass; the 2 single failures across
   runs (face hypercube wall-clock rate; 4rv conv keep under a 10-min loaded run) pass alone — timing flakes.
 - §4XQ live functional round 12-15 08:26–08:31: put-outside-/app note ✓, checklist stale→exact-run recorded ✓, hidden element + FRESH LOAD ✓, part-one recipe not triggered (model split at a function boundary). Probe leftovers removed.
+
+## §4XR — the model keeps its own work (operator 12-15: "context is fine … proceed with both")
+Evidence: requests 2d36d3a5 + a39aae51 (reading database logs), all thinking read. (a) Every step's reasoning was
+stripped from history ("to prevent cognitive looping"): a39aae51 found "using month 1" at 10:53:24, did not act on it
+in that step, wrote the same bug into four more scripts, found it again at 10:55:02. (b) Each failure note repeated
+the error and listed 200 files (~11k chars). (c) The follow-up had no record of the calls behind the first answer,
+which had called two hosts idle from a sample taken 47 minutes before the event.
+1. core/step_memory.py: `_think` on the assistant row → `reasoning_content` (native history only), GHOST_KEEP_THINKING
+   (code default off, launcher 1). Dropped: at request end; all but 3 from 60 % of the window, before tool output is
+   compressed; all before the summariser. Client-sent `_think` ignored.
+2. AUTO-DIAGNOSTIC: error once (`without_repeat`, only when a tool row of the same batch shows it), listing only for
+   a missing file (`needs_listing`).
+3. WORK ALREADY DONE block: last tool-running request per session, in memory (NOT the scratchpad: its 50 slots are the
+   agent's notes), owner only, quotes from an allow-list (execute, file reads), nothing textual after outside content.
+Review r1 (fresh reader): 2 MAJOR, both in 3 (a page's text through call arguments; search / task replies missing from
+the outside mark) + m1–m4, m6 fixed; m5 (one extra prompt re-read when 60 % is crossed) accepted.
+Pins tests/test_4xr_step_memory.py; battery scripts/mutate_4xr.py 47/47 killed, no-op survives.
+Review r2: no MAJOR; r1's own fix booked a successful `grep ERROR` as FAILED (error_line reads words) → `_action_failed`.
+DEPLOYED 12-15 (launcher GHOST_KEEP_THINKING=1). Live before/after: the operator's two questions, 3 runs per version,
+fresh sessions, probe header. First answer right on time AND cause: 2/3 -> 3/3 (one old run blamed an event 35 minutes
+earlier). Follow-up right on the disks: 2/3 -> 2/3. Failed commands 10 -> 5; failure-note text 107k -> 3.5k chars;
+first answer ~6 min both, follow-up 155 -> 118 s on average. n=3: a direction, not a measurement.
+Live defect, ours: the new wrong follow-up re-read the saved output of its own script, which had read wrong columns
+(util 0.0), because the WORK block pointed there. One sentence added (own outputs carry own mistakes; original files +
+column names first): replay of that step, header looked at 0/8 -> 5/8 (script arguments kept to 600 chars, so later
+checks are not counted). Reduced, not closed.
+Final deploy pid 80482 + one more run: first answer right on time and cause (4/4 in all); follow-up opened the header
+and still read every column shifted by one (r/s as rkB/s, queue depth as %util), so follow-ups are 2/4 new vs 2/3 old:
+NOT improved. The same shift was in an old-version run. OPEN: reading fixed-width tables by position is the model's
+weak spot here; nothing in the agent checks it.
+Also: three tests/test_4xq_fixes.py tests were red on the live tree (the "tune it" narrowing of the localhost note came after
+them); updated to the narrowed rule.
+OPEN (older than this change): a file written after outside content carries no outside mark two requests later.

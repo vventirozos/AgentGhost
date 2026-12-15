@@ -117,7 +117,9 @@ async def test_auto_diagnostic_sandbox_state_append(mock_context):
     diag_msgs = [m for m in body["messages"] if m.get("role") == "user" and "AUTO-DIAGNOSTIC" in m.get("content", "")]
     assert len(diag_msgs) > 0
     diag_text = diag_msgs[0]["content"]
-    assert "CURRENT SANDBOX DIRECTORY STRUCTURE" in diag_text or "[Empty]" in diag_text
+    # §4XR: the list of files only when the failure is about a missing file
+    assert "CURRENT SANDBOX DIRECTORY STRUCTURE" not in diag_text
+    assert "Critical meltdown" in diag_text
 
 def test_file_system_safe_path_stripping():
     with tempfile.TemporaryDirectory() as tmpdir:

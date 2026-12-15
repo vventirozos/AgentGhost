@@ -5993,6 +5993,8 @@ def _msg_token_cost(m) -> int:
         # counted. Mirror the translator's own dedup condition.
         if tcs and "<tool_call>" not in (c if isinstance(c, str) else ""):
             total += estimate_tokens(json.dumps(tcs, ensure_ascii=False))
+        if m.get(_step_memory.THINK_ROW_KEY):                     # §4XR: sent back with the row
+            total += estimate_tokens(str(m[_step_memory.THINK_ROW_KEY]))
     except Exception:
         return total
     return total
@@ -9688,6 +9690,7 @@ def _render_assistant_with_tool_calls(content: str, tool_calls: list,
         ast_content += xml_call
     return ast_content.strip()
 from ..utils.token_counter import estimate_tokens
+from . import step_memory as _step_memory
 from ..tools.registry import get_available_tools, TOOL_DEFINITIONS, get_active_tool_definitions  # pylint: disable=unused-import  # §4NM: the planner was its last user here; ~58 tests still patch this module attribute
 from ..tools.outcome import ToolOutcome as _TO
 from ..tools.browser_support import browser_outcome_note as _browser_outcome_note  # §4RX
@@ -16145,6 +16148,13 @@ class GhostAgent:
             current_tokens += _msg_token_cost(m)  # §4N B-MAJOR-1: incl tool_calls
         if current_tokens < max_tokens:
             return messages
+        _lean = _step_memory.drop_thinking(messages)              # §4XR: the thinking goes before any result does
+        if _lean is not messages:
+            pretty_log("Context Optimization", "dropped the earlier steps' thinking to make room", icon=Icons.CUT)
+            messages = _lean
+            current_tokens = sum(_msg_token_cost(m) for m in messages)
+            if current_tokens < max_tokens:
+                return messages
 
         pretty_log("Context Optimization", f"Context hit {current_tokens} tokens (> {max_tokens}). Running summarization pass...", icon=Icons.CUT)
 
@@ -30633,8 +30643,14 @@ class GhostAgent:
                             fallback_hint = f"\n\n{hint}"
 
                     from ..tools.file_system import tool_list_files, project_scoped_sandbox
-                    sandbox_state = ("(not available for this channel)" if requester_is_member()
-                                     else await tool_list_files(project_scoped_sandbox(self.context)[0], self.context.memory_system))
+                    # §4XR: the list only when a file was missing, and the error once (it is in the tool result
+                    # above) — req a39aae51 carried the same traceback twice and 200 file names per failed script
+                    _fail_listing = ""
+                    if _step_memory.needs_listing(failure_text):
+                        _fail_listing = "\n\n" + (
+                            "(not available for this channel)" if requester_is_member()
+                            else await tool_list_files(project_scoped_sandbox(self.context)[0], self.context.memory_system))
+                    diagnostic_msg = _step_memory.without_repeat(diagnostic_msg, failure_text, messages)
                     # Re-anchor on the LIVE request. This diagnostic floods
                     # several KB of user-role text (failure context + full
                     # sandbox listing) into a long turn, and the model has
@@ -30644,7 +30660,7 @@ class GhostAgent:
                     # request's "resume the project" flow before
                     # recovering). Restating the current request pins it.
                     _anchor = _live_request_reminder(last_user_content)
-                    messages.append({"role": "user", "content": f"AUTO-DIAGNOSTIC: {multi_op_summary}{diagnostic_msg}{fallback_hint}\n\n{sandbox_state}{_anchor}"})
+                    messages.append({"role": "user", "content": f"AUTO-DIAGNOSTIC: {multi_op_summary}{diagnostic_msg}{fallback_hint}{_fail_listing}{_anchor}"})
 
                     total_fail = execution_failure_count + transient_failure_count
                     # System 3 Crisis Pivot — fires at structural strike 4
@@ -32611,6 +32627,9 @@ class GhostAgent:
                 )
             msg["content"] = clean_content_for_history
             msg["tool_calls"] = tool_calls
+            # §4XR: the step's reasoning stays on its row for the rest of this request
+            if native_history_on(self.context):            # only where it is sent back (the row builder below)
+                _step_memory.note_step_thinking(msg, reasoning_content or msg.get("reasoning_content"))
 
             # Defense-in-depth for terminal tools and other cases
             # where an earlier step set `force_final_response`. The
@@ -35198,7 +35217,8 @@ class GhostAgent:
                 # marks rows: client-sent keys of this kind are dropped first.
                 for _m in messages:
                     if isinstance(_m, dict):
-                        for _k in ("_queued", "_request", "_rendered", "_summary", "_summary_text", "_foreign"):
+                        for _k in ("_queued", "_request", "_rendered", "_summary", "_summary_text", "_foreign",
+                                   _step_memory.THINK_ROW_KEY):
                             _m.pop(_k, None)
                 _req_row = next((m for m in reversed(messages)
                                  if isinstance(m, dict) and m.get("role") == "user"), None)
@@ -36244,7 +36264,7 @@ class GhostAgent:
                     _history_budget = (
                         max(1000, _ctx_cap - _injection_reserve - self._state_anchor_extra_tokens(req_id))
                         if _ctx_cap else self.context.args.max_context)
-                    _pre_prune_tokens = _estimate_messages_tokens(messages)
+                    _pre_prune_tokens = _estimate_messages_tokens(_step_memory.drop_thinking(messages))   # §4XR: thinking alone is no lost detail
                     messages = await self._prune_context(messages, max_tokens=_history_budget, model=model)
                     # Context-pressure governor (2026-07-18). A prune that
                     # actually fired means detail was just summarized away —
@@ -36486,6 +36506,9 @@ class GhostAgent:
                                 self.context._sow_shown_sid = _sow_sid              # §4OG-4 (g)
                                 pretty_log("State Of Work", f"shown to the model (session {_sow_sid[:24]}, {len(_sow_block)} chars)",
                                            icon=Icons.BRAIN_CTX, durable_only=True)         # §4OG-4 (l)
+                        if _sow_sid and not requester_is_member() and not reply_is_public():   # §4XR
+                            _ds_parts.append(("last_work", _step_memory.render_last_work(
+                                _step_memory.recall_last_work(_sow_sid))))
                     except Exception:  # noqa: BLE001 — a state block never breaks a turn
                         pass
                     # §4MW: an operator probe's candidate rule under test (probes only)
@@ -36623,7 +36646,8 @@ class GhostAgent:
                     _native_history = native_history_on(self.context)
                     for m in messages:
                         if m.get("role") in ("tool", "assistant"):
-                            req_messages.append(history_row_for_model(m, _native_history, _render_native))
+                            _h_row = history_row_for_model(m, _native_history, _render_native)
+                            req_messages.append(_step_memory.with_thinking(_h_row, m))   # §4XR
                         elif m.get("role") == "user":
                             content_val = m.get("content", "")
                             has_vision_node = bool(getattr(self.context.llm_client, 'vision_clients', None))
@@ -37517,6 +37541,7 @@ class GhostAgent:
                 if isinstance(_m, dict):
                     _m.pop("_request", None)
                     _m.pop("_rendered", None)
+                    _m.pop(_step_memory.THINK_ROW_KEY, None)      # §4XR: never outlives its request
             # Identity-checked: only evict OUR entry (req_id may collide with
             # a concurrent turn's client-supplied id — see TurnRegistry).
             # A streamed turn defers this to its stream wrapper's finally so the
@@ -37555,6 +37580,14 @@ class GhostAgent:
                     _sow_clear(getattr(self.context, "scratchpad", None), _sow_sid)   # §4OG-4 (g): shown this request, then gone
                     pretty_log("State Of Work", f"cleared for session {_sow_sid[:24]} (it was shown this request)",
                                icon=Icons.BRAIN_CTX, durable_only=True)
+                if _sow_sid and _sow_runs and not requester_is_member() and not reply_is_public():   # §4XR
+                    from ..utils.provenance import untrusted_seen as _outside_seen
+                    _step_memory.store_last_work(
+                        _sow_sid,
+                        _step_memory.last_work_text(
+                            _sow_runs, ask=str(locals().get("last_user_content") or ""),
+                            outside=bool(_outside_seen(req_id) or _outside_seen(request_id_context.get())),
+                            at=datetime.datetime.now().strftime("%H:%M")))
                 self.context._sow_shown_sid = ""                                   # reader 3 m1: a queued Stop raises before the start block
                 _frs(req_id); _frs(request_id_context.get())            # the registry may uniquify req_id
                 if not _stream_owns_unregister:                           # §4OG-1 (h): receipts are per request —

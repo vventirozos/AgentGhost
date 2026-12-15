@@ -85,6 +85,14 @@ class ContextManager:
         # Determine compression level based on usage ratio
         ratio = usage / self.max_tokens if self.max_tokens > 0 else 0
         prev_level = self._compression_level
+        if ratio >= 0.60:
+            # §4XR: the earlier steps' own thinking goes first — before any tool output is cut
+            from .step_memory import drop_thinking
+            lean = drop_thinking(messages, keep_last=3)
+            if lean is not messages:
+                messages = lean
+                usage = self._estimate_tokens(messages)
+                ratio = usage / self.max_tokens if self.max_tokens > 0 else 0
         if ratio < 0.60:
             self._compression_level = 0
             return messages

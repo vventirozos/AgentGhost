@@ -297,8 +297,10 @@ def test_the_turn_loop_builds_every_assistant_and_tool_row_through_that_one_func
     calls = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and ast.unparse(c.func) == "history_row_for_model"]
     assert [ast.unparse(c) for c in calls] == ["history_row_for_model(m, _native_history, _render_native)"]
     appended = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "req_messages.append"
-                and n.args and n.args[0] is calls[0]]
-    assert len(appended) == 1                                           # its result is what is sent, nothing else
+                and n.args and ast.unparse(n.args[0]) == "_step_memory.with_thinking(_h_row, m)"]
+    assert len(appended) == 1                                           # its result is what is sent, plus the row's thinking (§4XR)
+    held = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "_h_row"]
+    assert len(held) == 1 and held[0].value is calls[0]
     setters = [ast.unparse(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(isinstance(t, ast.Name) and t.id == "_native_history" for t in n.targets)]
     assert setters == ["native_history_on(self.context)"]
