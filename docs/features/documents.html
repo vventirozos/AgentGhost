@@ -70,6 +70,7 @@
       <tr><td>“Summarise this talk: <em>a YouTube link</em>”</td><td>Ghost fetches the captions over Tor (or the audio if there are none), transcribes, and summarises from the full ordered transcript.</td></tr>
       <tr><td>“Keep that transcript.”</td><td>YouTube transcripts are temporary unless you ask to keep them.</td></tr>
       <tr><td>“Research the top 5 home-battery options and give me a PDF report.”</td><td>Ghost researches, then one <code>report_pdf</code> call makes the PDF; the reply has a download card.</td></tr>
+      <tr><td>“Make a PDF of that, with charts.”</td><td>Ghost writes the numbers behind its answer to a data file, draws charts from it, and puts them in the report with numbered captions and the source under each.</td></tr>
       <tr><td>“What documents do you have?” / “forget the router manual”</td><td><code>list_docs</code>; forgetting happens at once &mdash; nothing asks for a yes (§4UK); ask it to list first if you want to see what would go.</td></tr>
     </tbody>
   </table></div>
@@ -80,7 +81,7 @@
     <li><h4>Transcribe</h4><p>Long recordings are cut into overlapping windows and sent to the private speech service on nova. Silence is noted, and any part that failed is reported as a gap rather than hidden.</p></li>
     <li><h4>YouTube over Tor</h4><p>YouTube blocks most Tor traffic. Ghost uses yt-dlp with a locally made proof-of-origin token and tries several fresh Tor circuits. It prefers manual captions, then the original-language automatic ones (never a machine translation), and falls back to the audio. A small canary checks now and then that this still works.</p></li>
     <li><h4>Index and answer</h4><p>Passages are stored with their headings or times, plus an outline and, for recordings, the ordered transcript. Questions use <code>query</code> (passages), <code>outline</code> (structure) or <code>transcript</code> (the whole text, page by page).</p></li>
-    <li><h4>Write a report</h4><p><code>report_pdf</code> takes a title and markdown sections (or existing files the agent wrote) and lays them out with PyMuPDF. No network, no GPU.</p></li>
+    <li><h4>Write a report</h4><p><code>report_pdf</code> takes a title and markdown sections (or existing files the agent wrote) with charts drawn from a data file and pictures from the workspace. The sandbox prints the page; a simpler built-in engine takes over if it cannot. No network, no GPU.</p></li>
   </ol>
 
   <h2 id="where">Where it runs</h2>

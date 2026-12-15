@@ -57,7 +57,8 @@
     <li>The web client and Slack bot already understand the <code>/api/download/&lt;file&gt;</code> markdown convention; PDFs slot into the same auth-fetch + visualizer pipeline as images for free.</li>
   </ul>
 
-  <h3>Engine</h3>
+  <p><strong>Since &sect;4XS the page is normally printed by the sandbox's Chromium, with charts and pictures</strong>: see <a href="#4xs">below</a>.</p>
+  <h3>Basic engine (the fallback)</h3>
   <p>PyMuPDF (<code>fitz</code>) + the pure-Python <code>markdown</code> library:</p>
   <ul>
     <li><code>markdown.markdown(body, extensions=["extra","sane_lists","tables","nl2br"])</code> renders each section body into HTML.</li>
@@ -92,6 +93,44 @@ exact markdown so the file is offered for download:
     market analysis report, and save it as a PDF.</pre>
   <p>The agent gathers research via <code>deep_research</code>, assembles findings in the scratchpad, then makes one <code>report_pdf</code> call with section-shaped <code>{heading, body}</code> entries. The reply ends with the markdown download link, which the <a href="../interfaces/web_server.html">web client</a> auto-promotes into a clickable card with inline PDF preview.</p>
 
+  <h2 id="4xs">Charts, pictures and layout (2026-12-15, &sect;4XS)</h2>
+  <p>Until this change the tool printed text only: a picture became the word <code>[image]</code> and nothing said so. A report now has a title block with the date, an optional <code>summary</code> box, numbered figures, number columns set right, page numbers, PDF bookmarks, and a table of contents when it has 6 or more headed sections and 6,000 or more characters (<code>contents=true/false</code> overrides).</p>
+  <h3>Who does what</h3>
+  <ul>
+    <li><code>tools/report_charts.py</code> (agent side) reads the data file and checks it. Nothing is drawn from numbers typed into the call.</li>
+    <li><code>tools/report_layout.py</code> (agent side) builds one html page with every picture inside it, and finishes the printed PDF (contents page numbers, 200-page cap, title).</li>
+    <li><code>tools/report_html.py</code> (agent side) reads a body's html with a real parser and writes it again from a short list of known tags. Any other tag is printed as the text it is, so text such as <code>&lt;title&gt;</code> neither disappears nor swallows what follows, and no script, style or foreign picture can be put together from pieces.</li>
+    <li><code>tools/report_runner.py</code> runs inside the sandbox: matplotlib draws the charts, Chromium prints the page with scripts off and the network shut. It works in <code>/workspace/.ghost_report_&lt;hex&gt;</code>, removed afterwards.</li>
+    <li>If the sandbox cannot print, the basic engine above prints the same page with its pictures and without its charts. The result then says so, and is <code>PARTIAL</code> when charts were lost.</li>
+  </ul>
+  <h3>A chart</h3>
+  <pre><code>{"type": "line", "data": "disk.csv", "x": "time", "y": ["iops"], "group": "host",
+ "title": "Disk operations", "y_label": "operations / s", "x_range": ["01:25", "01:59"],
+ "marks": [{"x": "01:47", "label": "lag starts"}], "limits": [{"y": 2000, "label": "2,000"}], "source": "iostat logs"}</code></pre>
+  <p>Types: <code>line</code>, <code>area</code>, <code>bar</code>, <code>stacked_bar</code>, <code>scatter</code>, <code>pie</code>. A section lists its <code>charts</code> and <code>images</code>; in a body, or in a compiled <code>source_files</code> document, a <code>```chart</code> block and <code>![caption](path)</code> put them in place. Data files: .csv, .tsv, .json, .jsonl, up to 20 MB and 300,000 rows. Anything else is drawn by a script and passed as a picture.</p>
+  <h3>How a chart reads its file</h3>
+  <ul>
+    <li>Labels are printed as they stand in the file (<code>2022</code>, <code>3.10</code>, <code>none</code>, <code>NA</code>); blank words count as blank only in number and time columns. Rows without an x value or a group are left out and counted in the answer.</li>
+    <li>Labels keep the file's order of rows, also when only one group has them. Whole numbers (years, hours) are sorted. Dates on bars show the year, or the seconds, whenever two bars would otherwise look alike.</li>
+    <li>A bare clock time in <code>marks</code> or <code>x_range</code> takes the day that is shown; if several days fit, the tool asks for the date. AM and PM are read. In a <code>;</code> file the comma is the decimal sign, and the answer says so.</li>
+    <li>Numbers on bars are never rounded so far that two values look the same: 99.99 is not printed as 100.</li>
+  </ul>
+  <h3>Markdown</h3>
+  <p><code>tools/report_markdown.py</code> renders with <code>markdown-it-py</code>, which follows GitHub's rules: a list or a table may come right after a sentence, and nested lists need two spaces. The older <code>markdown</code> library printed those as plain text; it remains the fallback. Footnotes are added by the module. Checked on 1,024 real README and docs files: the same lists, tables, headings and code blocks as GitHub's rules give.</p>
+  <h3>A call typed into the title</h3>
+  <p>The model sometimes writes the whole call into <code>title</code> (<code>T\nsubtitle&gt;…\nsections&gt;\n- heading: …</code>). <code>_split_title</code> takes it apart. The sections are used only when they read cleanly as YAML with no key written twice; otherwise the usual refusal follows.</p>
+  <h3>Repeating a call</h3>
+  <p>The answer names the file and says that a corrected report replaces it under the same title and filename. It also says when a report holds no charts and no pictures.</p>
+  <h3>Markdown inside html</h3>
+  <p>A block opened by <code>&lt;details&gt;</code>, <code>&lt;div&gt;</code>, <code>&lt;section&gt;</code> or <code>&lt;center&gt;</code> follows GitHub's rule: the html ends at a blank line, and what follows is markdown again. A fold is printed open, with its summary in bold.</p>
+  <h3>What it refuses, and why</h3>
+  <ul>
+    <li>A row with another number of cells than the header: the values no longer sit under their names. This is the mistake the model was seen making with <code>iostat</code> logs.</li>
+    <li>Typed-in numbers, a file without a header, two columns with one name, a y column with text in it, mixed time zones, Unix timestamps, more than 8 series (3 for scatter), more than 60 bars, more than 8 marks or limits, a mark outside the chart, clock times that cross midnight without dates, negative values in a stack or a pie.</li>
+    <li>All problems of all charts come back in one answer, and no PDF is made. A missing <em>picture</em> does not stop the report: its place is marked, and the result is <code>PARTIAL</code> and names it.</li>
+  </ul>
+  <p>After printing, the tool tells the model what each figure shows: count, minimum, average, maximum and where. A column that holds one value throughout is flagged as a likely wrong column. <strong>Limit:</strong> a data file whose columns were wrongly extracted but are well-formed passes these checks; only the reported ranges and the source line under the figure can show it.</p>
+  <p>Pictures are turned upright, shrunk to at most 2,200 px and lose their camera data. Web addresses are not fetched. Tests: <code>tests/test_4xs_report_figures.py</code>; mutants: <code>scripts/mutate_4xs.py</code>.</p>
   <h2>Compile from files (<code>source_files</code>)</h2>
   <p>For a detailed report built from files the agent already wrote (per-task <code>.md</code> findings), passing <code>source_files=["a.md", "b.md", …]</code> makes the tool <strong>read each file and split it into sections on its headers</strong> — so the full content flows file → PDF without the model re-transcribing it into the tool-call argument. That re-transcription was the real failure on the meta-cognitive report: a small model squeezing 5 detailed files through its output tokens either stalled (30 s aborts) or collapsed to a thin 1-page summary (<code>sections=1</code>). The tool schema now steers the model toward <code>source_files</code> for "all findings from all tasks" requests, and <code>title</code> is the only hard-required field (provide <code>sections</code> <em>or</em> <code>source_files</code>). Missing files are skipped and reported. Covered by <code>tests/test_report_pdf_source_files.py</code>.</p>
 

@@ -8,6 +8,17 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-15 — PDF reports with charts and pictures
+
+- A PDF report can now hold charts (line, area, bar, stacked bar, scatter, pie) and pictures from the workspace.
+  Before, it held text only, and a picture became the word "[image]".
+- Charts are drawn from a data file, never from numbers typed in by the model, and each shows its source underneath.
+  A file whose rows do not match its header is refused.
+- Reports have a summary box, numbered figures, cleaner tables, page numbers, and a contents list when they are long.
+- Lists and tables written straight after a sentence, and nested lists, now print as lists and tables.
+- A corrected report replaces the first one instead of leaving several files behind.
+- If a picture or chart is missing, Ghost is told and must say so. (§4XS)
+
 ## 2026-12-15 — Ghost remembers its own reasoning during a request
 
 - While it works on a request, the model now keeps its earlier thinking. Before, the thinking was removed

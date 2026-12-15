@@ -780,47 +780,75 @@ TOOL_DEFINITIONS.append({
     "function": {
         "name": "report_pdf",
         "description": (
-            "Generate a styled multi-page PDF report and save it to the sandbox. "
-            "Use this whenever the user asks for a 'report', 'whitepaper', "
-            "'market analysis', 'PDF', or any document deliverable. The PDF is "
-            "rendered locally (no network) and exposed via /api/download/<file>. "
-            "For a DETAILED report compiled from files you already wrote (e.g. "
-            "per-task .md findings), pass source_files=[...]: the tool reads and "
-            "sections each file for you, so the FULL content reaches the PDF. Do "
-            "NOT paste large file contents into 'sections' — that forces you to "
-            "re-transcribe everything and reliably collapses into a thin summary. "
-            "After this tool succeeds, include the returned markdown download "
-            "link verbatim in your reply so the user can open the file."
+            "Make a PDF report: title block, summary box, sections, tables, numbered figures (charts and pictures), page "
+            "numbers. Use it whenever the user asks for a 'report', 'whitepaper', 'PDF' or any document deliverable. "
+            "A report about numbers needs CHARTS: the script that computed them writes a tidy .csv (one header row) into "
+            "the workspace, and 'charts' names that file and its columns — never type the numbers in. "
+            "For a PDF of an earlier answer: carry its findings over in full, go back to the original data for the charts, "
+            "and correct anything that does not hold. "
+            "For a DETAILED report compiled from files you already wrote (per-task .md findings), pass source_files: the "
+            "full content reaches the PDF without you re-typing it. "
+            "Include the returned markdown download link verbatim in your reply."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "title": {
+                "title": {"type": "string", "description": "Report title. REQUIRED."},
+                "subtitle": {"type": "string", "description": "Optional line under the title."},
+                "author": {"type": "string", "description": "Optional byline (e.g. 'Ghost Agent')."},
+                "summary": {
                     "type": "string",
-                    "description": "Report title shown as the H1 on page 1. REQUIRED.",
-                },
-                "subtitle": {
-                    "type": "string",
-                    "description": "Optional subtitle / tagline rendered under the title.",
-                },
-                "author": {
-                    "type": "string",
-                    "description": "Optional author/byline (e.g. 'Ghost Agent').",
+                    "description": "The conclusion in 2-4 sentences, shown in a box on page 1. Markdown.",
                 },
                 "sections": {
                     "type": "array",
                     "description": (
-                        "Ordered list of report sections. Each section is "
-                        "{heading, body} where body is markdown (paragraphs, "
-                        "lists, tables, code, bold/italic). If you only have "
-                        "one section you may pass a single markdown string and "
-                        "the tool will wrap it for you."
+                        "Ordered sections. A single markdown string also works (split on its headers). Figures are numbered "
+                        "in page order, so the text can say 'Figure 1'. In a body, ![caption](path.png) puts a picture there "
+                        "and a ```chart block holding one chart object puts a chart there."
                     ),
                     "items": {
                         "type": "object",
                         "properties": {
-                            "heading": {"type": "string", "description": "Section heading (H2). May be empty for an unheaded prelude."},
-                            "body":    {"type": "string", "description": "Section body, written in markdown."},
+                            "heading": {"type": "string", "description": "Section heading. May be empty."},
+                            "body": {"type": "string", "description": "Markdown: paragraphs, lists, tables, code."},
+                            "charts": {
+                                "type": "array",
+                                "description": "Charts shown after the body, drawn from a file in the workspace.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": {"type": "string",
+                                                 "enum": ["line", "area", "bar", "stacked_bar", "scatter", "pie"]},
+                                        "data": {"type": "string", "description": "The .csv/.tsv/.json/.jsonl file."},
+                                        "x": {"type": "string", "description": "Column for the x axis (or the labels). Times as "
+                                                                               "2026-12-15 01:30:00."},
+                                        "y": {"type": "array", "items": {"type": "string"},
+                                              "description": "Column(s) to draw. One scale: different units need two charts."},
+                                        "group": {"type": "string", "description": "Column that splits one y column into "
+                                                                                   "series (e.g. host)."},
+                                        "title": {"type": "string"},
+                                        "caption": {"type": "string", "description": "What the reader should see in it."},
+                                        "y_label": {"type": "string", "description": "Name and unit of the values."},
+                                        "x_range": {"type": "array", "items": {"type": "string"},
+                                                    "description": "Optional [from, to]."},
+                                        "marks": {"type": "array", "items": {"type": "object"},
+                                                  "description": "Optional moments to mark: {x, label}."},
+                                        "limits": {"type": "array", "items": {"type": "object"},
+                                                   "description": "Optional levels to mark: {y, label}."},
+                                        "source": {"type": "string", "description": "Where the numbers come from (e.g. 'iostat "
+                                                                                    "logs')."},
+                                    },
+                                    "required": ["type", "data", "x", "y"],
+                                },
+                            },
+                            "images": {
+                                "type": "array",
+                                "description": "Pictures from the workspace shown after the body.",
+                                "items": {"type": "object",
+                                          "properties": {"path": {"type": "string"}, "caption": {"type": "string"}},
+                                          "required": ["path"]},
+                            },
                         },
                         "required": ["body"],
                     },
@@ -829,21 +857,14 @@ TOOL_DEFINITIONS.append({
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "OPTIONAL list of sandbox file paths (markdown/text) to compile INTO the report. The tool "
-                        "reads each file and splits it into sections on its headers, so the full detailed content "
-                        "reaches the PDF WITHOUT you re-typing it. You may still pass 'sections' for an intro/summary "
-                        "that leads the compiled file content."
+                        "OPTIONAL markdown/text files in the workspace to compile INTO the report, split into sections on "
+                        "their headers, after any 'sections'."
                     ),
                 },
+                "contents": {"type": "boolean", "description": "Table of contents. By default only in long reports."},
                 "filename": {
                     "type": "string",
-                    "description": (
-                        "OPTIONAL output filename for the PDF, e.g. "
-                        "'q4_report.pdf'. Must start with an alphanumeric "
-                        "and contain only letters, digits, '.', '_' or '-'. "
-                        "No path separators. If omitted, a unique name like "
-                        "'report_<8hex>.pdf' is generated."
-                    ),
+                    "description": "OPTIONAL output name, e.g. 'q4_report.pdf': letters, digits, '.', '_', '-'.",
                 },
             },
             "required": ["title"],
@@ -1527,7 +1548,15 @@ def get_available_tools(context):
             tools[_name] = _egress_scrubbed(_name, tools[_name], context)
 
     from .report_pdf import tool_generate_pdf
-    tools["report_pdf"] = lambda **kwargs: tool_generate_pdf(sandbox_dir=_proj_ws()[0], **kwargs)
+
+    def _report_pdf(**kwargs):
+        host_dir = _proj_ws()[0]                  # at the call, before any await: the project of THIS call
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("sandbox_dir", "sandbox_manager")}
+
+        async def _make():
+            return await tool_generate_pdf(sandbox_dir=host_dir, sandbox_manager=await _live_sandbox_manager(), **kwargs)
+        return _make()
+    tools["report_pdf"] = _report_pdf
 
     # §4UY P8: a tool that writes into the project folder with no hook of its own — the folder is watched (and
     # diffed at the request's end) before it runs; `projects.TOOL_WRITER_MODULES` classifies every writer

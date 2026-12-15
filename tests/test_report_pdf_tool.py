@@ -7,7 +7,7 @@ import pytest
 from ghost_agent.tools.report_pdf import (
     tool_generate_pdf,
     _normalise_sections,
-    _build_html,
+    _md_to_html,
 )
 from ghost_agent.tools.registry import (
     TOOL_DEFINITIONS,
@@ -215,13 +215,17 @@ def test_normalise_sections_empty_returns_empty():
 
 # --- HTML escaping (don't let injected angle brackets break the doc) --------
 
-def test_build_html_escapes_title_and_subtitle():
-    full = _build_html(
+def test_the_page_escapes_title_and_subtitle(tmp_path):
+    from ghost_agent.tools.report_layout import compose
+    full = compose(
         title="<script>alert(1)</script>",
         subtitle="<b>",
         author="</style>",
+        summary="",
         sections=[{"heading": "h", "body": "ok"}],
-    )
+        sandbox_dir=tmp_path,
+        md_to_html=_md_to_html,
+    ).html
     assert "<script>" not in full
     assert "&lt;script&gt;" in full
     assert "&lt;b&gt;" in full

@@ -62713,3 +62713,34 @@ weak spot here; nothing in the agent checks it.
 Also: three tests/test_4xq_fixes.py tests were red on the live tree (the "tune it" narrowing of the localhost note came after
 them); updated to the narrowed rule.
 OPEN (older than this change): a file written after outside content carries no outside mark two requests later.
+
+## §4XS — report_pdf with charts, pictures and a real layout (operator 12-15: "proceed with all four")
+Before: text only; fitz.Story turned a picture into "[image]" without a word. Now `report_charts.py` (agent side: data
+file → checked series), `report_layout.py` (one html page with everything inside it; finish: contents numbers, cap,
+title), `report_runner.py` (in the sandbox: matplotlib SVG + Chromium, scripts off, network shut). Basic fitz engine =
+fallback, pictures yes, charts no → PARTIAL.
+Strict by design, because a chart makes a wrong number convincing (§4XR OPEN item: columns shifted by one): data only
+from a file; a row with another cell count than the header refused; every series' range told back to the model; a flat
+column flagged. NOT covered: a well-formed file whose columns were extracted wrongly.
+`report_html.py` = body html REBUILT by a parser from a list of known tags, never a removing regex: round 1 put `<style>` back
+together from `<sty<meta>le>`, and an unclosed `<title>` swallowed the rest of a report that said SUCCESS.
+Review r1: 20 findings, 14 MAJOR (labels "none"/"NA" dropped, limit line off the chart, 99.99 labelled 100, marks on the
+wrong year's bar, Chromium launch race with no retry), all fixed. r2: 17 closed, 4 MAJOR ADDED BY THE FIXES (line-by-line
+fold removal broke README layouts; a later group's labels went first; one unit for all bars: 320 = "0.000320M"), fixed.
+r3: 3 MAJOR (a comment with a blank line in a fold silenced the rest; html samples in a fold drawn, not shown; 99.99 beside
+95.5 = "100.0"), fixed. The fold code broke in two rounds running, so it got a check that does not depend on a reader's
+examples: 1,023 real README/docs files on this machine against markdown-it (GitHub's rules): no text lost to it.
+Known slow, not ours: tens of thousands of broken tags inside the markdown library (same before §4XS).
+LIVE 12-15 (pid 22794, backup backups/4xs-pre): first iostat run = 6 charts whose data equal the raw logs; "WHAT THE FIGURES
+SHOW" made the model correct its own text (192 → 454 MB/s). "DO NOT CALL AGAIN with the same title" made it rename the
+corrected report "· final" and leave 3 PDFs → the answer now names the file to replace, and says when there are no figures.
+Runs b, c (pid 83212): one PDF each, cause right (VACUUM FREEZE; run a had blamed the matview refresh). Found by looking at the
+pages: "Evidence:\n- a" printed as text → `markdown` replaced by `markdown-it-py` (report_markdown.py): list structure was
+wrong in 150 of 1,024 real files, now equal in all but footnotes. 3 of 3 first calls typed the whole call into `title` →
+`_split_title`, strict YAML, else refused. Review r4: 3 MAJOR in these additions (html inside a comment, YAML cutting at " #",
+picture names with spaces), r5: 2 ("body: ![shot](a.png)" read as a YAML tag and emptied; "chart (1).png"), fixed before
+anything went live. NOT FIXED (model): b and c charted aqu-sz (~60) as "%util" (truth 100) and c argued
+from it: the §4XR column shift; the file is well formed, so nothing in the tool can see it.
+Run d (pid 7819, backup backups/4xs-pre2): cause right, util 100 % right, both garbled first calls read. NOT FIXED (model): its
+script kept the LAST 5-second sample of each minute and called it per-minute (primary 471 MB/s at 01:34, average 332).
+Mutants `scripts/mutate_4xs.py`: all killed. Job folder at the workspace ROOT (`.ghost_report_<hex>`), not the project's, so the project change log never sees it.

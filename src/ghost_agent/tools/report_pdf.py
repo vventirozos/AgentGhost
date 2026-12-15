@@ -5,7 +5,12 @@ inside ``sandbox_dir`` and return a single string telling the LLM the
 exact markdown to emit so the file is offered to the user via the
 existing ``/api/download/<filename>`` route.
 
-Engine: PyMuPDF (``fitz``) + the pure-Python ``markdown`` library.
+§4XS: charts (from a data file), pictures, a summary box and contents. The page is composed by
+``report_layout.py``, the charts are prepared by ``report_charts.py``, and both are printed by the
+sandbox's Chromium (``report_runner.py``). Without a working sandbox the basic engine below prints the
+same page without charts.
+
+Basic engine: PyMuPDF (``fitz``) + the pure-Python ``markdown`` library.
 PyMuPDF is already a hard dependency (it backs ``vision_analysis`` /
 ``read_chunked``), so no new system libraries are required — unlike
 WeasyPrint which would pull in Pango/Cairo. ``markdown`` is a small
@@ -35,6 +40,8 @@ import asyncio
 import html
 import json
 import re
+import textwrap
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -46,6 +53,8 @@ _PAGE_W, _PAGE_H = 595, 842            # A4 portrait, points
 _MARGIN = 50
 _CONTENT_RECT = (_MARGIN, _MARGIN + 30, _PAGE_W - _MARGIN, _PAGE_H - _MARGIN)
 _MAX_BODY_CHARS = 200_000              # ~80 pages — hard cap on a single report
+#: title → when a second try was offered after a sandbox failure (one offer, not a loop)
+_RETRY_OFFERED: dict = {}
 
 _CSS = """
 * { font-family: sans-serif; color: #1a1a1a; }
@@ -81,7 +90,7 @@ def _split_markdown_into_sections(md: str) -> list[dict]:
     split on (< 2 top-level headers), so single-section reports are left
     to the plain single-string fallback."""
     header_re = re.compile(r"^\s{0,3}(#{1,2})\s+(.+?)\s*#*\s*$")
-    fence_re = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+    fence_re = re.compile(r"^\s{0,3}(`{3,}(?!.*`)|~{3,})")       # "```one line```" opens nothing (§4XS r1)
     sections: list[dict] = []
     heading = ""
     body_lines: list[str] = []
@@ -253,11 +262,14 @@ def _sections_from_files(sandbox_dir: Path, files: Any) -> tuple[list[dict], lis
             continue
         _acc_chars += len(text)
         split = _split_markdown_into_sections(text)
-        if split:
-            out.extend(split)
-        else:
+        if not split:
             stem = Path(p).stem.replace("_", " ").replace("-", " ").strip().title()
-            out.append({"heading": stem, "body": text.strip()})
+            split = [{"heading": stem, "body": text.strip()}]
+        base = str(Path(p).parent)
+        if base not in (".", "/", ""):
+            for s in split:
+                s["base"] = base             # §4XS: a picture or data file named beside the document
+        out.extend(split)
     return out, missing
 
 
@@ -301,7 +313,12 @@ def _normalise_sections(sections: Any, body: Any, content: Any) -> list[dict]:
                 bdy = s.get("body") or s.get("content") or s.get("text") or ""
                 if not isinstance(bdy, str):
                     bdy = str(bdy)
-                out.append({"heading": heading, "body": bdy})
+                sec = {"heading": heading, "body": bdy}
+                for key, names in (("charts", ("charts", "chart", "graphs")), ("images", ("images", "image", "pictures", "figures"))):
+                    val = next((s[n] for n in names if s.get(n)), None)
+                    if val:
+                        sec[key] = val
+                out.append(sec)
             elif isinstance(s, str):
                 out.append({"heading": f"Section {i+1}", "body": s})
         if out:
@@ -331,6 +348,14 @@ def _md_to_html(md_text: str) -> str:
     text if the ``markdown`` package isn't importable (so the tool
     still works on a minimal install — output just won't be as pretty)."""
     try:
+        from .report_markdown import to_html
+        return to_html(md_text)
+    except ImportError:
+        pass                                     # the older library is stricter about lists, but better than none
+    except Exception as e:  # noqa: BLE001
+        pretty_log("PDF Report", f"markdown-it failed, using the markdown library: {e}",
+                   level="WARNING", icon=Icons.REPORT_PDF)
+    try:
         import markdown as _md
         return _md.markdown(
             md_text,
@@ -347,28 +372,7 @@ def _md_to_html(md_text: str) -> str:
         return f"<pre>{html.escape(md_text)}</pre>"
 
 
-def _build_html(title: str, subtitle: str, author: str, sections: list[dict]) -> str:
-    """Assemble the full HTML document fed to fitz."""
-    parts = [f"<style>{_CSS}</style>"]
-    safe_title = html.escape(title or "Report")
-    parts.append(f"<h1>{safe_title}</h1>")
-    if subtitle:
-        parts.append(f"<div class='subtitle'>{html.escape(subtitle)}</div>")
-    if author:
-        parts.append(f"<div class='meta'>By {html.escape(author)}</div>")
-    parts.append("<hr/>")
-
-    for sec in sections:
-        heading = sec.get("heading", "").strip()
-        body_md = sec.get("body", "")
-        if heading:
-            parts.append(f"<h2>{html.escape(heading)}</h2>")
-        parts.append(_md_to_html(body_md))
-
-    return "".join(parts)
-
-
-def _render_to_pdf(full_html: str, out_path: Path) -> "tuple[int, bool]":
+def _render_to_pdf(full_html: str, out_path: Path, archive=None) -> "tuple[int, bool]":
     """Render ``full_html`` into a multi-page A4 PDF at ``out_path``.
 
     Uses ``fitz.Story`` + ``fitz.DocumentWriter`` to flow arbitrary
@@ -380,7 +384,7 @@ def _render_to_pdf(full_html: str, out_path: Path) -> "tuple[int, bool]":
 
     mediabox = fitz.Rect(0, 0, _PAGE_W, _PAGE_H)
     where = fitz.Rect(*_CONTENT_RECT)
-    story = fitz.Story(html=full_html)
+    story = fitz.Story(html=full_html, archive=archive)
 
     writer = fitz.DocumentWriter(str(out_path))
     pages = 0
@@ -399,6 +403,14 @@ def _render_to_pdf(full_html: str, out_path: Path) -> "tuple[int, bool]":
     finally:
         writer.close()
     return pages, truncated
+
+
+def _chart_refusal(e: Exception):
+    """No PDF with a wrong or empty chart in it: every problem at once, so one corrected call is enough."""
+    from .outcome import ToolOutcome
+    return ToolOutcome.rejected(
+        f"SYSTEM ERROR: no PDF was made, because of its charts:\n{e}\nFix this and call report_pdf again with the whole "
+        "report.", world_changed=False, reason_code="report_chart_refused")
 
 
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -429,6 +441,93 @@ def _sanitize_filename(raw: Optional[str]) -> Optional[str]:
     return s
 
 
+_IN_TITLE_RE = re.compile(r"\n(subtitle|author|filename|summary|sections|contents|source_files|charts|images)\s*[>:][ \t]*")
+
+
+def _split_title(title: Any) -> "tuple[str, dict]":
+    """A whole call typed into ``title``: "T\\nsubtitle>S\\nauthor>A\\nsections>\\n- heading: …" → ("T", the rest).
+
+    Live 12-15: the model began all three reports this way, and each cost a retry. ``sections`` (YAML) is taken only when
+    nothing in it can be lost or changed by reading it; ``unread`` names what was left out, and the call is refused then.
+    """
+    whole = str(title or "").strip()
+    parts = _IN_TITLE_RE.split(whole)
+    if len(parts) < 3:
+        return whole, {}
+    found: dict = {}
+    for name, value in zip(parts[1::2], parts[2::2]):
+        if name in found:
+            return whole, {"unread": name}
+        found[name] = value.strip("\n")
+    out: dict = {}
+    for name, value in found.items():
+        if name == "sections":
+            out[name] = _yaml_sections(value)
+        elif name in ("subtitle", "author", "filename", "summary"):
+            block = re.match(r"[|>][-+]?[ \t]*\n", value)
+            value = textwrap.dedent(value[block.end():]).strip() if block else value.strip()
+            quoted = re.fullmatch(r"([\"'])([^\"'\\]*)\1", value)
+            out[name] = quoted.group(2) if quoted else value
+        else:
+            out[name] = None
+        if out[name] is None:
+            out["unread"] = name
+    return parts[0].strip(), out
+
+
+_SECTION_KEYS = frozenset(("heading", "title", "name", "body", "content", "text", "charts", "chart", "graphs",
+                           "images", "image", "pictures", "figures"))
+
+
+def _yaml_sections(text: str) -> Any:
+    """The sections in ``text``, every value as it is written (no dates, numbers or booleans), or None when YAML would
+    drop or change something: a comment, a folded text, a key written twice."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+    lines = text.split("\n")
+    inside: set = set()
+
+    def value(node, depth=0):
+        if depth > 12:
+            raise ValueError("too deep")
+        if isinstance(node, yaml.ScalarNode):
+            a, b = node.start_mark, node.end_mark
+            if node.style == ">" or (node.style is None and b.line > a.line and "\n" in text[a.index:b.index].strip()):
+                raise ValueError("folded: its lines would run together")
+            if node.style is None and re.match(r"\s+#", lines[b.line][b.column:] if b.line < len(lines) else ""):
+                raise ValueError("cut at a #")
+            if node.style in ("|", "'", '"'):
+                inside.update(range(a.line + 1, b.line + (b.column > 0)))
+                if node.style != "|" and b.line > a.line:
+                    raise ValueError("folded")
+            return node.value
+        if isinstance(node, yaml.SequenceNode):
+            return [value(n, depth + 1) for n in node.value]
+        out: dict = {}
+        for k, v in node.value:
+            name = value(k, depth + 1)
+            if not isinstance(name, str) or name in out:
+                raise ValueError("a key is written twice")       # YAML keeps the last one and loses the other's text
+            out[name] = value(v, depth + 1)
+        return out
+    try:
+        # "![shot](a.png)" and "&word" are read as a tag and an anchor, and vanish; an anchor used again can stand for gigabytes
+        if any(getattr(e, "anchor", None) or getattr(e, "tag", None)
+               for e in yaml.parse(text, Loader=yaml.SafeLoader)):
+            return None
+        node = yaml.compose(text, Loader=yaml.SafeLoader)
+        got = value(node) if isinstance(node, yaml.SequenceNode) else None
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError):
+        return None
+    if any(ln.lstrip().startswith("#") and i not in inside for i, ln in enumerate(lines)):
+        return None
+    ok = got and all(isinstance(s, dict) and set(s) <= _SECTION_KEYS and isinstance(s.get("body", ""), str)
+                     and (s.get("body") or s.get("heading") or s.get("charts")) for s in got)
+    return got if ok else None
+
+
 async def tool_generate_pdf(
     title: str = "",
     sections: Any = None,
@@ -437,6 +536,9 @@ async def tool_generate_pdf(
     filename: str = "",
     sandbox_dir: Path = None,
     source_files: Any = None,
+    summary: str = "",
+    contents: Any = None,
+    sandbox_manager: Any = None,
     **kwargs,
 ) -> str:
     """Native PDF report tool. See module docstring for input shape.
@@ -446,6 +548,17 @@ async def tool_generate_pdf(
       - ``"SYSTEM ERROR: ..."``  (validation or render failure)
     """
     # --- PARAMETER HALLUCINATION HEALING (mirrors tool_generate_image) ---
+    title, _inside = _split_title(title)
+    if _inside.get("unread"):
+        return ("SYSTEM ERROR: the whole call was typed into 'title', and its "
+                f"'{_inside['unread']}' could not be read without losing something. No PDF was made. Pass every "
+                "parameter on its own: title='…', subtitle='…', summary='…', sections=[{'heading': '…', 'body': '…'}].")
+    if _inside:
+        subtitle = subtitle or _inside.get("subtitle", "")
+        author = author or _inside.get("author", "")
+        filename = filename or _inside.get("filename", "")
+        summary = summary or _inside.get("summary", "")
+        sections = sections or _inside.get("sections")
     title = (title or kwargs.get("name") or kwargs.get("report_title") or "").strip()
     subtitle = (subtitle or kwargs.get("subheading") or "").strip()
     author = (author or kwargs.get("by") or "").strip()
@@ -455,6 +568,13 @@ async def tool_generate_pdf(
         kwargs.get("body"),
         kwargs.get("content") or kwargs.get("markdown") or kwargs.get("text"),
     )
+
+    summary = str(summary or kwargs.get("abstract") or kwargs.get("executive_summary") or "").strip()
+    _extra = {k: v for k, v in (
+        ("charts", kwargs.get("charts") or kwargs.get("chart") or kwargs.get("graphs")),
+        ("images", kwargs.get("images") or kwargs.get("image") or kwargs.get("pictures") or kwargs.get("figures"))) if v}
+    if _extra:                                   # §4XS: given beside the sections instead of inside one
+        secs.append({"heading": "", "body": "", **_extra})
 
     # Build sections directly from sandbox source files when asked. This is
     # the scalable path for a detailed report compiled from many task
@@ -498,7 +618,7 @@ async def tool_generate_pdf(
             "tool will read and section them for you." + _miss + _exist_hint
         )
 
-    total_chars = sum(len(s.get("body", "")) for s in secs)
+    total_chars = len(summary) + sum(len(s.get("body", "")) for s in secs)
     if total_chars > _MAX_BODY_CHARS:
         return (
             f"SYSTEM ERROR: report bodies total {total_chars:,} chars, which "
@@ -546,22 +666,47 @@ async def tool_generate_pdf(
     pretty_log("PDF Report", f"Title: {title[:60]} | sections={len(secs)}", icon=Icons.REPORT_PDF)
 
     try:
-        # Markdown parsing over up to 200k chars — off the event loop, and
-        # inside the try so an unexpected _build_html failure surfaces as a
-        # SYSTEM ERROR string rather than a raw exception.
-        full_html = await asyncio.to_thread(_build_html, title, subtitle, author, secs)
+        # Markdown parsing over up to 200k chars, pictures and data files — off
+        # the event loop, and inside the try so an unexpected failure surfaces
+        # as a SYSTEM ERROR string rather than a raw exception.
+        from . import report_layout as _layout
+        from .report_charts import ChartError
+        _toc = contents if isinstance(contents, bool) else {"true": True, "false": False}.get(str(contents).lower())
+        try:
+            report = await asyncio.to_thread(_layout.compose, title, subtitle, author, summary, secs, sandbox_dir,
+                                             _md_to_html, _toc)
+        except ChartError as e:
+            return _chart_refusal(e)
+        _lost: list[str] = []
+        _why_basic = ""
+        _pdf_bytes, pages, _pdf_truncated = None, 0, False
+        if sandbox_manager is not None:
+            try:
+                _raw, _failed = await asyncio.to_thread(_layout.render_in_sandbox, report, sandbox_manager)
+                _pdf_bytes, pages, _pdf_truncated = await asyncio.to_thread(
+                    _layout.finish_pdf, _raw, report, title, author)
+                _lost = [f"chart {f.get('chart', 0) + 1} could not be drawn ({f.get('why', '')})" for f in _failed]
+            except Exception as e:  # noqa: BLE001 — the basic engine takes over
+                _pdf_bytes = None
+                _why_basic = str(e)[:200]
+                pretty_log("PDF Report", f"sandbox print failed, using the basic layout: {str(e)[:200]}",
+                           level="WARNING", icon=Icons.REPORT_PDF)
+        _basic = _pdf_bytes is None
         # §4XC r2: fitz wrote `out_path` BY PATH inside the sandbox (a planted
         # link at the name or a swapped parent overwrote a host file). Render
         # into a private HOST temp folder, then write the bytes once, atomically,
         # through the pinned walk from the outer root.
-        import tempfile as _tf
-        with _tf.TemporaryDirectory(prefix="ghost_pdf_") as _td:
-            _tmp_out = Path(_td) / final_name
-            pages, _pdf_truncated = await asyncio.to_thread(_render_to_pdf, full_html, _tmp_out)
-            try:
-                _pdf_bytes = _tmp_out.read_bytes()
-            except OSError as e:
-                return f"SYSTEM ERROR: PDF render reported success but the file is missing ({e})."
+        if _basic:
+            import tempfile as _tf
+            full_html, _archive, _no = await asyncio.to_thread(_layout.basic_html, report, _CSS)
+            _lost = [f"{x} (the sandbox could not print this report{': ' + _why_basic if _why_basic else ''})" for x in _no]
+            with _tf.TemporaryDirectory(prefix="ghost_pdf_") as _td:
+                _tmp_out = Path(_td) / final_name
+                pages, _pdf_truncated = await asyncio.to_thread(_render_to_pdf, full_html, _tmp_out, _archive)
+                try:
+                    _pdf_bytes = _tmp_out.read_bytes()
+                except OSError as e:
+                    return f"SYSTEM ERROR: PDF render reported success but the file is missing ({e})."
         await asyncio.to_thread(write_into_sandbox, sandbox_dir, out_path, _pdf_bytes)
     except ImportError as e:
         return (
@@ -587,21 +732,45 @@ async def tool_generate_pdf(
         "content is missing. Split it into multiple reports or shorten the input."
         if _pdf_truncated else ""
     )
+    # live 12-15: "do not call again with the same title" made the model rename a corrected report "… · final" and leave
+    # three PDFs behind
+    _again = ("DO NOT REPEAT THIS CALL. Only if the PDF itself must change (a mistake, something missing), call again with "
+              f"the SAME title and filename=\"{final_name}\": the new one replaces it. ")
+    if not report.figures:
+        _again = "It holds NO charts and NO pictures. " + _again
     _text = (
         f"SUCCESS: PDF report generated ({pages} page(s), {size_kb:.1f} KB). "
-        "DO NOT CALL THIS TOOL AGAIN with the same title. Respond DIRECTLY "
+        f"{_again}Respond DIRECTLY "
         "to the user by including this exact markdown so the file is "
         f"offered for download:\n\n"
         f"[📄 {title} (PDF)](/api/download/{download_rel})"
         f"{_miss_note}{_trunc_note}"
     )
-    if file_missing or _pdf_truncated:
+    if _lost and _basic:
+        if sandbox_manager is not None and time.monotonic() - _RETRY_OFFERED.get(title, -1e9) > 900:
+            _RETRY_OFFERED[title] = time.monotonic()
+            _text = _text.replace(_again,
+                                  "The charts are missing because the sandbox failed, not the report: make the same call ONCE more. ")
+        report.facts = [f for f in report.facts if " chart, " not in f.split("\n")[0]]
+    if report.facts:
+        _text += ("\n\nWHAT THE FIGURES SHOW (read from the files — compare with what you know; if a range is wrong, fix "
+                  "the data file or the text and make the report again):\n" + "\n".join(report.facts))
+    if _basic and sandbox_manager is not None:
+        _text += "\n\n(Printed with the basic layout: the sandbox could not print this one.)"
+    _gone = list(dict.fromkeys(report.missing)) + _lost
+    if _gone:
+        _text += "\n\nNOT IN THE PDF:\n- " + "\n- ".join(_gone[:20])
+    pretty_log("PDF Report", f"{final_name}: {pages} page(s), {report.figures} figure(s)"
+               + (f", {len(_gone)} left out" if _gone else "") + (", basic layout" if _basic else ""),
+               icon=Icons.REPORT_PDF)
+    if file_missing or _pdf_truncated or _gone:
         # an INCOMPLETE report is not a success (§4LZ B4): declared partial,
         # and the head says so — the user must be told what is missing
         from .outcome import ToolOutcome
         return ToolOutcome.partial(
             "PARTIAL: the PDF was generated but is INCOMPLETE — "
             + ("source files were skipped; " if file_missing else "")
+            + (f"{len(_gone)} picture(s) or chart(s) are missing; " if _gone else "")
             + ("the 200-page cap truncated it; " if _pdf_truncated else "")
             + "tell the user exactly what is missing.\n\n" + _text,
             reason_code="report_incomplete")

@@ -16,6 +16,10 @@ pypdf>=3.17.0
 # gracefully (wraps bodies in <pre>) if this is missing, but the output is
 # much nicer with it present, so it's a hard requirement.
 markdown>=3.5
+# Markdown by GitHub's rules (lists and tables right after a sentence); tools/report_markdown.py uses it first.
+markdown-it-py>=3.0
+# A report call the model typed as YAML (tools/report_pdf.py).
+PyYAML>=6.0
 beautifulsoup4>=4.12.0
 duckduckgo-search>=6.0.0
 ddgs>=9.0.0
