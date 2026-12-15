@@ -38,6 +38,39 @@ def find_verdict(text: str):
     return found
 
 
+#: §4XQ-6: from this many problem-seeing looks in one request, the result says to measure instead
+REPEAT_NO_LOOKS = 3
+_PROBLEM_LOOKS: dict = {}
+_PROBLEM_LOOKS_MAX = 256
+
+
+def _count_problem_look() -> int:
+    """How many verify_ui looks of THIS request saw a problem, this one included (0 with no request id)."""
+    try:
+        from ..utils.logging import request_id_context as _ridc
+        rid = str(_ridc.get() or "")
+    except Exception:  # noqa: BLE001
+        rid = ""
+    if not rid or rid == "SYSTEM":                    # the context's default: no request
+        return 0
+    if rid not in _PROBLEM_LOOKS and len(_PROBLEM_LOOKS) >= _PROBLEM_LOOKS_MAX:
+        _PROBLEM_LOOKS.pop(next(iter(_PROBLEM_LOOKS)))
+    _PROBLEM_LOOKS[rid] = _PROBLEM_LOOKS.get(rid, 0) + 1
+    return _PROBLEM_LOOKS[rid]
+
+
+def _log_verdict(target, text: str) -> None:
+    """§4XQ-8 (reviews of 12-15: only the question and a progress line reached the log — a reply quoting vision
+    could not be checked): the verdict's answer, problem flag and evidence, one INFO line."""
+    try:
+        v = find_verdict(text) or {}
+        pretty_log("Vision", f"verify_ui answer — {str(v.get('answer', '?'))[:40]} · problem "
+                             f"{v.get('shows_problem', '?')} · {' '.join(str(v.get('evidence') or '').split())[:240]}"
+                             f" · {str(target)[:60]}", icon=Icons.TOOL_DEEP)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _shows_problem(text: str) -> bool:
     """§4XO run 4: the verify_ui verdict says `shows_problem: true` (or "true")."""
     v = find_verdict(text)
@@ -717,7 +750,9 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                     "instead of the JSON answer. You have NOT got an answer to the question: do not read one into "
                     "it. Retry the same call once; if it fails again, say the picture could "
                     "not be checked.", world_changed=False, reason_code="vision_no_verdict")
+            _log_verdict(target, analysis)                         # §4XQ-8: the answer, in the durable log
             if _shows_problem(analysis):
+                _n_no = _count_problem_look()
                 # §4XO run 4 (player task): vision said "garbled: large flat faces float over an empty blue void";
                 # the model thought "the tests read the actual data, so the code is correct" and closed the task
                 # §4XO run 8: replayed on the live model (trees step, 6 samples per arm): the old last sentence led
@@ -728,6 +763,13 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                               "check, and a look from another viewpoint does not clear it. Find the cause (read the "
                               "code that draws it, or measure the pixels), then fix it and look again from the SAME "
                               "view, or report it as not working.")
+                if _n_no >= REPEAT_NO_LOOKS:
+                    # §4XQ-6 (reqs c43fa313, 07657b05: 6+ looks said "no animals" / "no flame" while a pixel count
+                    # saw 10,917 cow pixels and the cause was a gravity line — 15 minutes of looking again)
+                    page_note += (f"\nNOTE: {_n_no} looks this request saw a problem. Another look will not tell "
+                                  "you why: MEASURE the state instead — log the object's positions or values over a "
+                                  "few frames, read the pixel at its projected point, or draw one big solid test "
+                                  "shape — and read the code behind the assumption you are making.")
             return ToolOutcome.ok("UI VERIFICATION RESULT (judged from pixels only):\n" + analysis + page_note,
                                   world_changed=False)
         # Moment-of-use steer (same pattern as browser's PRE_INTERACTION /

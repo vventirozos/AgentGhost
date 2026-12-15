@@ -131,6 +131,56 @@ _KEEP_NEEDS_CMD = (
 _APP_UPDATABLE = ("cmd", "health", "port", "workdir", "build", "subdir")
 
 
+#: §4XQ-1: the folder a static-site lab's nginx serves (its image's /etc/nginx/conf.d/default.conf `root /app`)
+STATIC_SITE_ROOT = "/app"
+
+
+def _site_member_and_url(det: Dict[str, Any]) -> Tuple[str, str]:
+    """(member name, its first published url) of a lab's detail — ("", "") when it has no member."""
+    for m in (det or {}).get("members") or []:
+        if not isinstance(m, dict) or not m.get("name"):
+            continue
+        url = next((str(p.get("url")) for p in (m.get("ports") or []) if isinstance(p, dict) and p.get("url")), "")
+        return str(m["name"]), url
+    return "", ""
+
+
+def _is_disposable(det: Dict[str, Any]) -> bool:
+    """Only an explicit `disposable` (a detail without the field — an older host, a kept lab's fake — is not)."""
+    return isinstance(det, dict) and str(det.get("lifetime") or "") == "disposable"
+
+
+def _owned_by_project(det: Dict[str, Any]) -> bool:
+    return str((det or {}).get("owner") or "").startswith("project:")
+
+
+def _not_served_note(det: Dict[str, Any], path: str) -> str:
+    """§4XQ-1 (req 14ebc765: a folder put to /workspace/site, then /usr/share/nginx/html — nginx served its
+    placeholder both times): a put into a static-site lab outside the folder it serves is said to be unserved."""
+    if str((det or {}).get("template") or "") != "static-site":
+        return ""
+    pth = "/" + str(path or "").strip("/")
+    if pth == STATIC_SITE_ROOT or pth.startswith(STATIC_SITE_ROOT + "/") or pth.startswith("/etc/"):
+        return ""                         # review r1 n7: a config put (/etc/nginx/…) is meant not to be served
+    return (f"\nNOTE: this static-site lab's nginx serves {STATIC_SITE_ROOT} only — {pth} is not served. Put the "
+            f"folder to path={STATIC_SITE_ROOT}, or `lab deploy` it (params.folder).")
+
+
+async def _with_not_served_note(context, origin: str, lab_id: str, a: Dict[str, Any], out):
+    """§4XQ-1: a successful put, with `_not_served_note` when its path is outside a static-site lab's root."""
+    if getattr(getattr(out, "status", None), "value", None) != "ok":
+        return out
+    try:
+        det = await _lab_detail(context, origin, lab_id)
+    except Exception:  # noqa: BLE001 — the note is advice; the put is done
+        return out
+    note = _not_served_note(det or {}, a.get("path"))
+    if not note:
+        return out
+    from .outcome import with_text as _with_text
+    return _with_text(out, str(out) + note)
+
+
 #: §4XO (req e0d3c676): a `static-site` lab's server is the image's nginx — on port 8080, serving /app, where
 #: `deploy` unpacks. A keep that set its own cmd (`python3 -m http.server 8080`, which cannot take nginx's port) and
 #: workdir (/srv/site) shipped the game where nothing serves it; nginx kept answering every probe with the image's
@@ -1955,8 +2005,13 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
                                reason_code=None if ok else "lab_app_not_up", world_changed=True)
         lab_owner = str(det.get("owner") or "")
         if not lab_owner.startswith("project:"):
-            return bad(f"{lab_id} belongs to {lab_owner or 'no project'} — a kept machine is a project's: switch to "
-                       "the project and create the lab there first")
+            # §4XQ-1 (req 14ebc765: "belongs to conversation:session:…" was read as ANOTHER session's lab and told
+            # the owner so): say what the lab is and what it can do instead
+            _whose = ("this conversation's temporary lab" if lab_owner.startswith("conversation:")
+                      else f"a lab of {lab_owner}" if lab_owner else "a lab of no project")
+            return bad(f"{lab_id} is {_whose} — only a project's lab can be kept (switch to the project and create "
+                       "the lab there). A temporary static-site lab needs no keep: `lab deploy` (params.folder) "
+                       f"copies the folder into the {STATIC_SITE_ROOT} its nginx serves")
         _own = _static_site_override(det.get("template"), app)
         if _own:
             return bad(_own)
@@ -2036,6 +2091,7 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             return bad(f"{shown_path(context, _root0)} is not a folder in the workspace")
         _app_p = p.get("app") if isinstance(p.get("app"), dict) else {}
         subdir = p.get("subdir", _app_p.get("subdir"))
+        _st, _det = 0, None                      # §4XQ-1: None = the lab was not read here
         if subdir is None:
             # §4UL: the subfolder the app was kept with (a site's dist/) — the host keeps it, the agent ships it
             try:
@@ -2056,6 +2112,41 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             return bad(f"{shown_path(context, root)} is not a folder in the workspace"
                        + (" (the app's subdir: build it first, or pass params.subdir \"\" to ship the whole folder)"
                           if subdir else ""))
+        if _det is not None:                     # review r1 m3: the subdir read above answered (any status)
+            _dst, _ddet = _st, _det
+        else:
+            try:                                 # §4XQ-1: a temporary lab has no app to deploy to
+                _dst, _ddet = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin, timeout=15)
+            except (LabsNoAnswer, LabsUnreachable):
+                _dst, _ddet = 0, {}
+        if _dst == 200 and _is_disposable(_ddet):
+            if str(_ddet.get("template") or "") != "static-site":
+                return bad(f"{lab_id} is temporary and not a static site: it takes no deploy"
+                           + (" — `lab keep` (params.app {name, member, port, cmd}) first"
+                              if _owned_by_project(_ddet) else
+                              " and cannot be kept (only a project's lab can) — `lab put` the folder to a member "
+                              "and start it with `lab exec`"))
+            _mem, _url = _site_member_and_url(_ddet)
+            if not _mem:
+                return bad(f"{lab_id} has no member to serve the folder")
+            # review r1 m2: the deploy's own filter (.deployignore, dotfiles) — the put walk alone ignored them
+            _tflt = _DeployFilter(dotfiles=bool(_truthy(p.get("dotfiles"))))
+            out = await _put_tree(context, origin, lab_id, {"member": _mem, "path": STATIC_SITE_ROOT}, root, _tflt)
+            if getattr(getattr(out, "status", None), "value", None) != "ok":
+                return out
+            return ToolOutcome(f"DEPLOYED to temporary lab {lab_id}: {str(out)}\n"
+                               f"Served by nginx from {STATIC_SITE_ROOT}"
+                               + (f" at {_url}" if _url else "")
+                               + (f" until {_when(_ddet['expires_at'])}" if _ddet.get("expires_at") else "")
+                               + (f". Left out: {', '.join(_q(x) for x in _tflt.left_out[:12])}"     # review r2 n6
+                                  + (f" (+{len(_tflt.left_out) - 12} more)" if len(_tflt.left_out) > 12 else "")
+                                  + " (dotfiles, agent files; .deployignore / params.dotfiles change it)"
+                                  if _tflt.left_out else "")
+                               + ". Check it with `lab http` before you say it serves."
+                               # live 12-15: the reply offered to "keep it as a proper app" — not for this lab
+                               + ("" if _owned_by_project(_ddet) else " It stays temporary: only a project's lab "
+                                  "can be kept, so do not offer to keep it."),
+                               status=OutcomeStatus.OK, world_changed=True)
         flt = _DeployFilter(dotfiles=bool(_truthy(p.get("dotfiles"))))
         try:
             data, skipped, err = await asyncio.to_thread(tar_folder, root, Path(context.sandbox_dir).resolve(),
@@ -2532,7 +2623,8 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
             return ToolOutcome(f"LAB ERROR (bad_request): {err}", status=OutcomeStatus.REJECTED,
                                reason_code="lab_bad_request", world_changed=False)
         if src.is_dir():
-            return await _put_tree(context, origin, lab_id, a, src)        # §4UD F-C: a folder
+            out = await _put_tree(context, origin, lab_id, a, src)         # §4UD F-C: a folder
+            return await _with_not_served_note(context, origin, lab_id, a, out)
         try:
             # read through dir fds with O_NOFOLLOW (review 11-05 CRIT: a link swapped in after the path check made
             # `put` send a host file — e.g. the labs key — to a lab, where `lab exec cat` showed it)
@@ -2552,8 +2644,9 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
             return _service_reply(st, body, context, lab_id)
         await _note_project_push(context, origin, lab_id, src, how="put", member=a["member"],
                                  path=a["path"])                              # §4UM: a kept lab = live
-        return ToolOutcome(f"[{lab_id}/{a['member']}] put {shown_path(context, src)} → {a['path']} "
-                           f"({body.get('bytes')} bytes)", status=OutcomeStatus.OK, world_changed=True)
+        return await _with_not_served_note(context, origin, lab_id, a, ToolOutcome(
+            f"[{lab_id}/{a['member']}] put {shown_path(context, src)} → {a['path']} ({body.get('bytes')} bytes)",
+            status=OutcomeStatus.OK, world_changed=True))
 
     if action == "get":
         dst, err = _sandbox_path(context, a["sandbox_path"], write=True)
@@ -3130,8 +3223,19 @@ async def _create(context, origin: str, owner: str, a: Dict[str, Any]) -> str:
     # §4XO (repeat run, req f265e975): after create the model went straight to `deploy` and got LAB ERROR
     # (not_kept); `keep` already said "Next: `lab deploy`", create said nothing of the order
     if str(d.get("lifetime") or "") == "disposable":
-        text += ("\nNext, to publish an app: `lab keep` (params.app {name}) makes it permanent, then `lab deploy`; "
-                 "a disposable lab takes no deploy.")
+        # §4XQ-1 (req 14ebc765): `keep` is refused for a lab no project owns — the old text sent a conversation's
+        # lab down that road every time
+        if str(d.get("template") or "") == "static-site":
+            text += (f"\nNext: `lab deploy` (params.folder) copies a folder into {STATIC_SITE_ROOT}, which this "
+                     "lab's nginx serves at the url above"
+                     + ("; `lab keep` (params.app {name}) first makes it a permanent app of the project."
+                        if _owned_by_project(d) else " — it stays temporary (only a project's lab can be kept)."))
+        elif _owned_by_project(d):
+            text += ("\nNext, to publish an app: `lab keep` (params.app {name}) makes it permanent, then "
+                     "`lab deploy`; a disposable lab takes no deploy.")
+        else:
+            text += ("\nThis temporary lab takes no deploy and cannot be kept (only a project's lab can): "
+                     "`lab put` files to a member and start them with `lab exec`.")
     return ToolOutcome(text, status=OutcomeStatus.OK, world_changed=True)
 
 
@@ -3207,7 +3311,8 @@ _NO_TREE = ("this labs host moves single files only (an older build) — pack th
             "workspace, `lab put` the archive, `lab exec … tar xzf`), or the reverse for a get")
 
 
-async def _put_tree(context, origin: str, lab_id: str, a: Dict[str, Any], src: Path) -> ToolOutcome:
+async def _put_tree(context, origin: str, lab_id: str, a: Dict[str, Any], src: Path,
+                    deploy: Optional["_DeployFilter"] = None) -> ToolOutcome:
     """`lab put` of a workspace FOLDER (§4UD F-C): packed by `tar_folder` — the deploy walk: dir fds, no symlink
     followed, links/devices/fifos skipped and named, `.env*` and DEPLOY_EXCLUDE never sent — and unpacked by the
     host under ``path``, which checks every entry again.
@@ -3224,7 +3329,7 @@ async def _put_tree(context, origin: str, lab_id: str, a: Dict[str, Any], src: P
         an older labs host (no /tree)              | REJECTED: how to do it with one archive file"""
     try:
         data, skipped, err = await asyncio.to_thread(tar_folder, src, Path(context.sandbox_dir).resolve(),
-                                                     TREE_MAX_ENTRIES, True)
+                                                     TREE_MAX_ENTRIES, True, deploy)
     except OSError as e:
         return ToolOutcome(f"LAB ERROR (bad_request): {shown_path(context, src)} could not be read "
                            f"({type(e).__name__}: {e}) — try again", status=OutcomeStatus.REJECTED,

@@ -1242,4 +1242,5 @@ async def test_4xo_a_created_lab_says_keep_comes_before_deploy(tmp_path, fake, s
     fake.on("GET", "/v1/health", (200, {"host_id": "host-abc"}))
     fake.on("GET", f"/v1/labs/{LAB}", (200, _detail("ready")))
     r = await L.tool_lab(c, action="create", template="pg-single")
-    assert r.status is OutcomeStatus.OK and "`lab keep`" in r and "then `lab deploy`" in r
+    # §4XQ-1: a CONVERSATION's lab cannot be kept — the old "keep, then deploy" sent it down a refused road
+    assert r.status is OutcomeStatus.OK and "takes no deploy and cannot be kept" in r and "`lab keep`" not in r

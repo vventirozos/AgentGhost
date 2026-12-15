@@ -5216,7 +5216,16 @@ def _csv_shape_error(path: Path, ext: str, last_rows: Optional[int] = None, *, t
             f"({want}): first at line {first_ln} with {first_n} fields")
 
 
+#: §4XQ-7 (req c43fa313: world.js part 1 written without more_parts got "Fix this BEFORE any other step"; the model
+#: closed the half-file with an edit, then rewrote all 20 KB): a file that ENDS before its code does may be a first
+#: part — say how to add the rest. First in the table: an end-of-input error names no other cause.
+_PART_ONE_RECIPE = ("the file ENDS before its code does. If this was the FIRST PART of a longer file, add the rest "
+                    "now with operation='write', append=true (more_parts=true on every part but the last) — the "
+                    "file is checked again when its last part lands. Otherwise close what is left open.")
 _SYNTAX_FIX_RECIPES = (
+    ("unexpected end of input", _PART_ONE_RECIPE),
+    ("unexpected eof", _PART_ONE_RECIPE),
+    ("was never closed", _PART_ONE_RECIPE),
     ("different number of fields than the header",
      "a comma (or tab) INSIDE a field splits it: put that field in double quotes "
      "(\"a fact, with a comma\") — or drop the comma. Rows with FEWER fields are "

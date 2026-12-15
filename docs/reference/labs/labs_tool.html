@@ -612,6 +612,19 @@ PostgreSQL 19.0 …</pre>
     page with an inlined key in its first 512 characters reads as another page.</li>
   </ul>
 
+  <h2 id="4xq">A temporary static site deploys; a put outside /app is said to be unserved <span class="tag">2026-12-15 &sect;4XQ</span></h2>
+  <p>Review of 12-15 (reqs b5947b53, 14ebc765): a conversation's lab could not be published by any documented road. Create said "<code>lab keep</code> … then <code>lab deploy</code>", <code>keep</code> refuses a lab no project owns, and the host's <code>not_kept</code> hint pointed at <code>keep</code> again. The model fell back on <code>put</code> to <code>/www</code>, then <code>/workspace/site</code> (nginx serves <code>/app</code>: 404 and the placeholder), then copied by hand. The keep refusal's "belongs to conversation:session:…" was read as another session's lab and told to the owner.</p>
+  <div class="scroll"><table>
+    <tr><th>case</th><th>now</th></tr>
+    <tr><td><code>deploy</code> to a <em>disposable</em> static-site lab</td><td>after the folder and size checks: the folder is put (<code>_put_tree</code>, the put walk and its exclusions) into <code>/app</code> of the lab's member; the answer is <code>DEPLOYED to temporary lab …</code> with the member's url and the expiry, and asks for a <code>lab http</code> check. A failed put is the answer.</td></tr>
+    <tr><td><code>deploy</code> to another disposable template</td><td>refused: a project's lab is told to <code>keep</code> first; a conversation's lab is told it cannot be kept and to <code>put</code> + <code>exec</code>.</td></tr>
+    <tr><td>a detail with no <code>lifetime</code>, or <code>kept</code></td><td>unchanged: the host's deploy route.</td></tr>
+    <tr><td><code>put</code> (file or folder) into a static-site lab outside <code>/app</code></td><td>OK result + <code>NOTE: this static-site lab's nginx serves /app only — … is not served</code>. One extra detail read after a successful put; a failed read adds nothing.</td></tr>
+    <tr><td>create of a disposable lab</td><td>static-site: "<code>lab deploy</code> copies a folder into /app" (+ keep first for a project's); other: keep → deploy for a project's lab, "takes no deploy and cannot be kept" for a conversation's.</td></tr>
+    <tr><td>keep refused for a non-project lab</td><td>"<code>lab_x</code> is this conversation's temporary lab — only a project's lab can be kept … a temporary static-site lab needs no keep: <code>lab deploy</code>".</td></tr>
+  </table></div>
+  <p>The disposable deploy goes through <code>_dispatch</code> → <code>_kept_action</code> → <code>_put_tree</code>, behind the same question wall (pinned in <code>test_4uy_projects_p5</code>). Tests: <code>tests/test_4xq_fixes.py</code> (§1).</p>
+
   <h2 id="tests">Tests</h2>
   <p><code>tests/test_4sx_b_lab_tool.py</code> runs every action against a scripted fake at the <code>_call</code> seam. It checks <code>_call</code> itself against an httpx MockTransport (headers, no proxy for a tailnet host, unreachable mapping), plus the registry walls and the wiring.</p>
   <p><code>tests/test_4sx_d3_kept.py</code> covers the kept actions, the tar rules, the refusals, the <code>app</code> runs, the release gate, the down notice, the registry meta migration and the secrets route.</p>

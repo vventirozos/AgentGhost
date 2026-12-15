@@ -251,7 +251,7 @@ def test_a_passed_item_goes_stale_when_code_changes(ctx, tmp_path):
     assert K.status_line(ctx) == ""
     assert K.note_code_changed(ctx, []) == 0
     assert K.note_code_changed(ctx, ["app.py"]) == 1
-    assert "↻" in K.status_line(ctx)
+    assert "passed before a later code change" in K.status_line(ctx)       # §4XQ-3: the stale-only line
     assert "code changed since it passed" in K.checklist_directive("It's done.", [{"name": "checklist"}], ctx)
 
 

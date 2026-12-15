@@ -617,7 +617,9 @@ def test_every_host_write_that_publishes_sits_behind_the_one_gate():
     assert hows and hows <= L.PUBLISH_ACTIONS, hows
     assert entered_from["_dispatch"] == {("tools/labs.py", "tool_lab")}
     assert entered_from["_kept_action"] == {("tools/labs.py", "_dispatch")}
-    assert entered_from["_put_tree"] == {("tools/labs.py", "_dispatch")}
+    # §4XQ-1: a temporary static-site lab's `deploy` puts the folder into /app — `_kept_action` is entered from
+    # `_dispatch` only (above), so it is behind the same wall
+    assert entered_from["_put_tree"] == {("tools/labs.py", "_dispatch"), ("tools/labs.py", "_kept_action")}
     # … and `tool_lab` asks the wall before the table
     src = ast.parse((SRC / "tools" / "labs.py").read_text(encoding="utf-8"))
     tool = next(f for f in _functions(src) if f.name == "tool_lab")

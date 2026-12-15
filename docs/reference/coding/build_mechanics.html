@@ -126,6 +126,13 @@
   </ul>
   <p>Pins: <code>tests/test_4vg_reach_and_cover.py</code> (the covered-controls cases in real Chromium, the note through the dispatch batch). Battery: <code>scripts/mutate_4vg.py</code>. Journal: &sect;4VG.</p>
 
+  <h2 id="4xq">7 &middot; The checklist line, and a file that ends early <span class="tag">2026-12-15 &sect;4XQ</span></h2>
+  <ul>
+    <li><strong>An item's own check, run by hand, is recorded.</strong> An <code>execute</code> whose command equals an item's <code>check</code> (whitespace aside) records it as <code>checklist check</code> would: exit 0 passed, else failed (<code>checklist.note_check_ran</code>, called in the dispatch loop after the stale marking). Another command records nothing.</li>
+    <li><strong>A stale-only line shows once per request.</strong> When every open item only went stale after a code change, the line says so — "<code>n passed before a later code change — `checklist check` records them again</code>" — once per (checklist, request); a failed or unchecked item keeps the line on every batch. Before: <code>[CHECKLIST 0/6 …]</code> under "10/10 passed", 20 times in one evening, and the model learned to skip it.</li>
+    <li><strong>A file that ends before its code does</strong> (<code>Unexpected end of input</code>, <code>unexpected EOF</code>, <code>was never closed</code>) gets a recipe: if it was the first part, add the rest with <code>append=true</code>. Req c43fa313 closed a half-written world.js with an edit and later rewrote 20 KB.</li>
+  </ul>
+
   <h2>Residuals</h2>
   <ul>
     <li>A heredoc body written to a file is read as commands: <code>cat &gt; run.sh &lt;&lt;EOF … python3 app.py … EOF</code> credits <code>app.py</code> (pre-§4UU behaviour; a body-aware version was tried in review and dropped &mdash; it lost real runs such as <code>timeout 30 python3 - &lt;&lt;EOF</code>).</li>

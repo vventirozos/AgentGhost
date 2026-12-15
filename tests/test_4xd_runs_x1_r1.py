@@ -329,6 +329,7 @@ RUN_SITES = {
     ("core/task_state.py", "EVIDENCE_TOOLS"): "guard:evidence_heads",
     ("core/task_state.py", "evidence_heads"): "guard",
     ("distill/outcome_heuristics.py", "_looks_like_tool_error"): "failure heads only",
+    ("core/code_claims.py", "_SERVING_TOOLS"): "name: did the request serve something (§4XQ-5 localhost note)",
     ("distill/outcome_heuristics.py", "RUN_RESULT_TOOLS"): "the guard's own tool names (run_ran_nothing)",
     ("distill/outcome_heuristics.py", "run_ran_nothing"): "the guard itself",
     ("eval/runprogress.py", "render"): "a label default (an eval run), not the tool",

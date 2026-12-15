@@ -503,6 +503,18 @@ def _main_image_line(parsed) -> str:
             f"filename comes from the page, which can then overwrite your own files.")
 
 
+def _fresh_load_line(parsed: dict) -> str:
+    """§4XQ-4 (req c43fa313: a plain `screenshot` after an `interact` that started the game showed the menu): a
+    screenshot loads its page anew. Said for the agent's OWN pages only (an app it is building)."""
+    from .browser_routes import _is_own_host
+    _pu = (parsed.get("url") or parsed.get("final_url") or "") if isinstance(parsed, dict) else ""
+    if not _pu or not _is_own_host(_pu):
+        return ""
+    return ("\nFRESH LOAD: this screenshot loaded the page anew — nothing an earlier call started is on it. To "
+            "capture a state (a started game, an opened menu), take the screenshot inside ONE operation='interact' "
+            "actions list, after the steps that make it.")
+
+
 def _pre_interaction_line(parsed: dict) -> str:
     """Render the PRE_INTERACTION warning for a navigate/screenshot result.
 
@@ -1380,9 +1392,12 @@ async def tool_browser(
     if parsed.get("used_last_url"):
         # §4LN: say which page a url-less call re-opened — it read a page the
         # model did not name, and live it was the wrong one, unflagged.
-        header += (f"\nNOTE: no url was given — this re-opened the last page asked for "
-                   f"(now at {parsed.get('url') or parsed.get('final_url')}). Pass url= to read a "
-                   "different page.")
+        # §4XQ-4 (reqs 07657b05, c43fa313: "re-opened" was read as the SAME page going on — a game started in the
+        # previous call was taken to be running, `App.game null` twice)
+        header += (f"\nNOTE: no url was given — this LOADED AGAIN the last page asked for "
+                   f"(now at {parsed.get('url') or parsed.get('final_url')}): a fresh page, so nothing an earlier "
+                   "call clicked, typed or started is still there — do those steps in this same call. Pass url= to "
+                   "read a different page.")
 
     def _declared(text: str):
         """A blocked fetch is a DECLARED failure: the loop's strike ledger,
@@ -1467,6 +1482,7 @@ async def tool_browser(
             f"{header}\nURL: {parsed.get('url')}\n"
             f"SAVED: {host_rel}\n"
             f"DOWNLOAD: /api/download/{host_rel}{js_diag}{render_line}{dom_line}"
+            f"{_fresh_load_line(parsed)}"
             f"{_pre_interaction_line(parsed)}"
             f"{_UNSEEN_SCREENSHOT_NOTE}"
         )

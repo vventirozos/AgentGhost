@@ -127,7 +127,7 @@ async def test_keep_of_a_conversation_lab_says_make_it_in_a_project(ctx, fake, s
     scope(ctx)
     fake.on("GET", f"/v1/labs/{LAB}", (200, _det(owner="conversation:conv1", lifetime="disposable")))
     out = await _lab(ctx, action="keep", lab_id=LAB, params={"app": {"name": "a", "member": "web", "port": 80, "cmd": "./run.sh"}})
-    assert "create the lab there first" in str(out)
+    assert "this conversation's temporary lab" in str(out) and "create the lab there" in str(out)   # §4XQ-1
 
 
 async def test_keep_refuses_a_name_a_non_app_run_holds(ctx, fake, scope):

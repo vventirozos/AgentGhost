@@ -5026,6 +5026,31 @@ def screen_contradiction_footer(reply, tools_run) -> str:
         return ""
 
 
+#: §4XQ-2: the outcome reason of a reply whose pixel / measured proof no measurement backs
+MEASUREMENT_UNBACKED_REASON = "measurement claim not backed: the reply names a pixel / measured check no tool result saw"
+
+
+def claim_notes_footer(reply, tools_run):
+    """§4XQ-2/-5: (footer, failed) — the "⚠ Not backed by a measurement" note (failed=True: the reply's proof was
+    not there) and the localhost-link note (advice: the outcome stands). Separate from the screen footer (live
+    req 12-15 08:06: one shared return made a localhost note book the turn as a screen contradiction). Called on
+    BOTH delivery paths. Never raises."""
+    if not reply:
+        return "", False
+    out, failed = "", False
+    try:
+        from .code_claims import measurement_contradiction_note, local_link_note
+        mnote = measurement_contradiction_note(reply, tools_run)
+        if mnote and mnote[:40] not in str(reply):
+            out, failed = out + mnote, True
+        lnote = local_link_note(reply, tools_run)
+        if lnote and lnote[:40] not in str(reply):
+            out += lnote
+    except Exception as _cn_exc:  # noqa: BLE001 — never costs the reply
+        logger.debug("claim notes skipped: %s", _cn_exc)
+    return out, failed
+
+
 def _unverified_mutation_note(last_tool, request, tools_run, reply=""):
     """(note, failed) for a turn whose final substantive action was a file
     write never run or rendered — ("", False) otherwise. ONE wording for
@@ -28859,6 +28884,10 @@ class GhostAgent:
                             _cl_exempt = _cl_exempt_after(fname, i, tool_call_metadata, results)
                             if _cl_written:
                                 _cl_changed(self.context, _cl_written, exempt_ids=_cl_exempt)
+                            if fname == "execute":                    # §4XQ-3: an item's own check, run by hand
+                                from ..tools.checklist import note_check_ran as _cl_ran
+                                _cl_ran(self.context, (_recorded_args or {}).get("command"), str(str_res),
+                                        str(getattr(getattr(_outcome, "status", None), "value", "") or ""))
                         except Exception as _cl_exc:  # noqa: BLE001
                             logger.debug("checklist stale mark skipped: %s", _cl_exc)
                     if (fname == "file_system" and not _res_is_error and not _res_unresolved
@@ -31938,6 +31967,14 @@ class GhostAgent:
             verifier_backfill = ("failed", SCREEN_CONTRADICTION_REASON)
             pretty_log("Verifier", "the reply claims success after the last screenshot check saw a problem — "
                        "footer added (outcome=failed)", icon=Icons.WARN, level="WARNING")
+        _cn_note, _cn_failed = claim_notes_footer(final_ai_content, tools_run_this_turn)   # §4XQ-2/-5
+        if _cn_note:
+            final_ai_content = f"{final_ai_content}{_cn_note}"
+            if _cn_failed and not _sc_note and not (isinstance(verifier_backfill, tuple) and len(verifier_backfill) > 1
+                                                    and verifier_backfill[1] == UNVERIFIED_MUTATION_REASON):
+                verifier_backfill = ("failed", MEASUREMENT_UNBACKED_REASON)   # review: the stream keeps §4LK first too
+            pretty_log("Verifier", "claim note added — " + ("a measurement claim no tool result backs (outcome=failed)"
+                       if _cn_failed else "a link only this machine opens"), icon=Icons.WARN, level="WARNING")
         try:                                       # §4UY N7: the sources, by the code — AFTER the verifier
             from .link_grounding import sources_for_reply as _sources_for_reply
             _src_note = _sources_for_reply(final_ai_content, tools_run_this_turn, last_user_content, self.context)
@@ -39663,6 +39700,19 @@ class GhostAgent:
                 _screen_contradicted_stream = True
                 pretty_log("Verifier", "streamed reply claims success after the last screenshot check saw a "
                            "problem — footer added (outcome=failed)", icon=Icons.WARN, level="WARNING")
+            _cn_note_s, _cn_failed_s = claim_notes_footer(full_content, stream_tools_snapshot)   # §4XQ-2/-5
+            if _cn_note_s:
+                yield f"data: {json.dumps({'id': f'chatcmpl-{req_id}', 'object': 'chat.completion.chunk', 'created': created_time, 'model': stream_model, 'choices': [{'index': 0, 'delta': {'content': _cn_note_s}, 'finish_reason': None}]})}\n\n".encode('utf-8')
+                full_content = (full_content or "") + _cn_note_s
+                if locals().get("_stream_effective_content"):
+                    _stream_effective_content = _stream_effective_content + _cn_note_s
+                if _cn_failed_s and not _screen_contradicted_stream:
+                    # the outcome is booked through the screen flag's readers, with this note's own reason
+                    _screen_contradicted_stream = True
+                    _screen_reason_s = MEASUREMENT_UNBACKED_REASON
+                pretty_log("Verifier", "streamed claim note added — " + (
+                    "a measurement claim no tool result backs (outcome=failed)" if _cn_failed_s
+                    else "a link only this machine opens"), icon=Icons.WARN, level="WARNING")
 
             # ⚠ THE [DONE] SENTINEL IS NOW RELEASED AT THE VERY END OF THIS
             # GENERATOR (see the release site at the bottom of stream_wrapper).

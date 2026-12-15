@@ -62651,3 +62651,31 @@ gates); deploy only at foreground_requests==0 and no running turns; tests by fil
   unchanged. Mutants 11/11 (2 equivalent → dead `or` removed). Review: no MAJOR; MINOR noted: a forced final with
   a made-up image link is no longer steered (the steered generation was tools-off anyway; finalize labels owner
   download links). Pre-P7 copies: ~/Data/AI/Data/system/backups/4xp-pre-p7/.
+
+## §4XQ — fixes from the 12-15 review of the Minecraft requests (operator: "fix all of them", 12-15)
+Review of 25 requests (12-14 18:26 → 12-15 07:10, all thinking read): deploy errors + unverified claims.
+1. labs: `deploy` to a DISPOSABLE static-site lab = folder put (deploy filter) into /app (the route the model was
+   improvising); other disposable templates refused with the right road; put outside /app (not /etc) → "not served"
+   NOTE; create/keep texts say what a conversation's lab can do ("belongs to conversation:…" was told to the owner
+   as "another session's").
+2. code_claims.measurement_contradiction_note: "pixels are measurable" / "pixel-level check" vs the last
+   execute/browser/lab pixel result (zero on the claim's own line, failed, or none) → ⚠ footer.
+3. checklist: an execute of an item's exact check records it (`_run_one`'s rule); stale-only line once per request.
+4. browser: url-less note says FRESH page; own-host screenshot says FRESH LOAD.
+5. code_claims.local_link_note: only-localhost offered link (not code/listens) in a run/lab/browser request → note.
+6. vision: 3rd problem look in a request → "MEASURE the state instead"; verify_ui verdict logged INFO.
+7. file_system: end-of-input syntax error → append/more_parts recipe.
+8. browser_support: "locator resolved to hidden" ≠ "no such element"; narrator sees 120/240 arg chars and is told
+   to describe the step, not the request.
+Pins tests/test_4xq_fixes.py; mutants 52/52 killed (copied tree); review r1 MAJOR (zero regex ran past a real
+count) + 5 minors fixed; r2 no MAJOR, minors fixed. Backups ~/Data/AI/Data/system/backups/4xq-pre/ (code_claims.py
+not backed up: additions are appended after "# ── §4XQ-2").
+Not fixed (model behaviour): invented "the lab expired" without checking; leading vision prompts already guarded.
+- §4XQ DEPLOYED 12-15 pid 24196 (first deploy pid 28442 had a live-found bug: the claim notes rode
+  `screen_contradiction_footer`, whose callers book ANY text as a screen contradiction → a localhost note booked a
+  clean turn failed). Now `claim_notes_footer` → (text, failed): unbacked measurement = failed
+  (MEASUREMENT_UNBACKED_REASON; unverified-write and screen reasons keep priority), localhost note = advice only and
+  skipped when the reply already speaks of phone/laptop/tailnet. Temporary deploy result says a conversation's lab
+  cannot be kept. Live: deploy to /app 200 first try (game title served); web-template put to /srv/www also served;
+  localhost note added, outcome ok; vision verdict line in log. Suite 45,536 pass; the 2 single failures across
+  runs (face hypercube wall-clock rate; 4rv conv keep under a 10-min loaded run) pass alone — timing flakes.

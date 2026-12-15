@@ -113,7 +113,8 @@ async def test_a_urlless_read_names_the_page_it_reopened(tmp_path):
     res = await _run(tmp_path, {"status": 200, "url": "https://www.postgresql.org/docs/", "title": "PG",
                                 "text": "release notes " * 10, "length": 140, "used_last_url": True},
                      operation="extract_text")
-    assert "re-opened the last page asked for (now at https://www.postgresql.org/docs/)" in res
+    assert "LOADED AGAIN the last page asked for (now at https://www.postgresql.org/docs/)" in res   # §4XQ-4
+    assert "a fresh page, so nothing an earlier call clicked, typed or started is still there" in res
 
 
 async def test_a_failed_navigate_leaves_the_page_it_was_asked_for(tmp_path, monkeypatch):

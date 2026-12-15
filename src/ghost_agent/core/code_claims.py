@@ -2280,3 +2280,151 @@ def screen_contradiction_note(reply: str, tools_run: Optional[list]) -> str:
     return (f"\n\n---\n**⚠ Contradicted by the screen:** this reply says \"{claim}\", but the last "
             f"screenshot check of `{os.path.basename(prob['target'])}` this turn saw: "
             f"\"{prob['evidence'] or 'a problem'}\". Treat it as NOT WORKING until a check shows it.")
+
+
+# ── §4XQ-2: a measurement claim needs a measurement that saw it ─────────────────────────────────────────────
+#: reqs 07657b05 ("the flame pixels are measurable in the screenshot" after a scan printed "orange flame pixels
+#: above hotbar: 0") and a7d401b9 ("confirmed on a pixel-level check" after the only pixel probe failed): the
+#: reply names a pixel / measured check as its proof
+_MEASURE_CLAIM_RE = re.compile(
+    r"\bpixel[- ]level\s+(?:check|test|scan|read(?:-?back)?|probe)"
+    r"|\bpixels?\s+(?:are|were|is|was)\s+(?:measurable|measured|counted|confirmed|detected)"
+    r"|\bpixel\s+(?:check|scan|count|probe|read-?back)s?\s+(?:confirm|show|prove|found)"
+    r"|\b(?:measured|counted)\s+(?:on|in)\s+(?:the\s+)?(?:screenshot|screen|frame|canvas)", re.I)
+_PIXEL_WORD_RE = re.compile(r"\bpixels?\b|readPixels", re.I)
+#: a count of zero in a measurement line: "flame pixels above hotbar: 0", "0 orange pixels"
+#: review r1 MAJOR: the zero must be the count the pixel word labels — no `:`/`=`/`,`/`;` between them ("red
+#: pixels: 1234, errors: 0" is not a zero count) — and a zero DIFFERENCE is a pass ("changed pixels vs baseline: 0")
+_ZERO_COUNT_RE = re.compile(r"(?<!changed )(?<!differing )(?<!mismatched )(?<!diff )\bpixels?\b"
+                            r"(?![^\n:=,;]{0,60}?\b(?:diff|differ|vs|baseline|mismatch))[^\n:=,;]{0,60}[:=][ \t]*0(?![\d.,])"
+                            r"|(?<![\d.,:])(?<!: )0[ \t]+(?:[A-Za-z-]+[ \t]+){0,3}pixels?\b"
+                            r"(?![^\n]{0,60}?\b(?:diff|differ|changed|vs|baseline|mismatch))", re.I)
+#: review r2: a non-zero count of pixels in the same result ("warm-lit pixels near pillar: 776")
+_NONZERO_COUNT_RE = re.compile(r"\bpixels?\b[^\n:=,;]{0,60}[:=][ \t]*[1-9]|(?<![\d.,])[1-9][\d,]*[ \t]+"
+                               r"(?:[A-Za-z-]+[ \t]+){0,3}pixels?\b", re.I)
+#: review r2: a line of code printed by a run (`grep`, `cat`) is source, not a count
+_FIRST_LINE_RE = re.compile(r"[^\n]*\S[^\n]*")
+
+
+def _exit_code(text: str):
+    """The run's own exit code — through the ONE anchored reader (§r41: no unanchored `EXIT CODE` search)."""
+    from ..tools.tool_failure import exec_exit_code
+    return exec_exit_code(text)
+
+
+_CODE_LINE_RE = re.compile(r"\b(?:const|let|var|int|float)\s+\w+\s*=|;\s*$|^\s*\d+[:-]\s")
+_CLAIM_STOP = frozenset({"pixel", "pixels", "the", "a", "an", "are", "is", "was", "were", "on", "in", "of", "and",
+                         "measurable", "measured", "counted", "confirmed", "check", "level", "screenshot", "screen"})
+#: review r1 m6: only a tool that RAN something measures (a file read of `const pixels = 0;` is source, not a count)
+_MEASURING_TOOLS = frozenset({"execute", "browser", "lab"})
+_MEASURE_FAIL_RE = re.compile(r"\b(?:TypeError|ReferenceError|SyntaxError)\b|\bis null\b"
+                              r"|\bis not defined\b|Cannot read propert", re.I)
+
+
+def claims_measurement(text: str) -> str:
+    """The first measurement claim in `text` ("confirmed on a pixel-level check", "pixels are measurable"), not
+    negated in its clause, or ""."""
+    s = str(text or "")
+    for m in _MEASURE_CLAIM_RE.finditer(s):
+        before = s[max(0, m.start() - 45):m.start()]
+        if _NEGATION_RE.search(_CLAUSE_END_RE.split(before)[-1] + " " + m.group(0)):
+            continue
+        return " ".join(m.group(0).split())[:80]
+    return ""
+
+
+def _zero_line(c: str, about: str):
+    """The match of a zero count in `c` that stands: not on a line of code, and — when the result also holds a
+    non-zero pixel count — on a line that shares a word with `about` (the claim's sentence: "flame")."""
+    words = {w for w in re.findall(r"[a-z]{3,}", str(about or "").lower()) if w not in _CLAIM_STOP}
+    lines = [ln for ln in c.splitlines() if not _CODE_LINE_RE.search(ln)]
+    nonzero = any(_NONZERO_COUNT_RE.search(ln) for ln in lines)
+    for ln in lines:
+        z = _ZERO_COUNT_RE.search(ln)
+        if not z:
+            continue
+        if not nonzero or words & set(re.findall(r"[a-z]{3,}", ln.lower())):
+            return ln
+    return None
+
+
+def last_pixel_measurement(tools_run, about: str = "") -> Optional[dict]:
+    """The request's LAST tool result that measured pixels (names pixels; not a vision look — those are the
+    screen check's), as {"tool", "bad", "line"}: bad is "zero" (a count of 0), "failed" (an error or a non-zero
+    exit) or "" (a measurement that found something). None when no tool measured pixels."""
+    last = None
+    for t in (tools_run or []):
+        if not isinstance(t, dict) or t.get("_synthetic") or _name(t) not in _MEASURING_TOOLS:
+            continue
+        c = str(t.get("content") or "")
+        if not _PIXEL_WORD_RE.search(c):
+            continue
+        z = _zero_line(c, about)
+        # review r1 m6: an error counts only on a line that names pixels, or as the run's own non-zero exit
+        f = None if z else next((m for ln in c.splitlines() if _PIXEL_WORD_RE.search(ln)
+                                 for m in [_MEASURE_FAIL_RE.search(ln)] if m), None) \
+            or (None if z or _exit_code(c) in (None, 0) else _FIRST_LINE_RE.search(c))
+        hit = z or f
+        line = ""
+        if z:
+            line = " ".join(z.split())[:200]
+        elif hit:
+            st = c.rfind("\n", 0, hit.start()) + 1
+            en = c.find("\n", hit.end())
+            line = " ".join(c[st:en if en != -1 else len(c)].split())[:200]
+        last = {"tool": _name(t), "bad": "zero" if z else "failed" if f else "", "line": line}
+    return last
+
+
+def measurement_contradiction_note(reply: str, tools_run: Optional[list]) -> str:
+    """§4XQ-2: the footer for a reply that names a pixel / measured check as proof when the request's last pixel
+    measurement counted zero or failed — or when no tool measured pixels at all; "" otherwise."""
+    claim = claims_measurement(reply)
+    if not claim:
+        return ""
+    s = str(reply or "")
+    at = s.find(claim)
+    st = max((x.end() for x in _SENTENCE_END_RE.finditer(s, 0, max(at, 0))), default=0)
+    en = _SENTENCE_END_RE.search(s, max(at, 0) + len(claim))
+    m = last_pixel_measurement(tools_run, s[st:en.start() if en else len(s)])
+    if m and not m["bad"]:
+        return ""
+    if m is None:
+        seen = "no tool measured pixels this turn"
+    elif m["bad"] == "zero":
+        seen = f"the last pixel measurement counted zero: \"{m['line']}\""
+    else:
+        seen = f"the last pixel measurement failed: \"{m['line']}\""
+    return (f"\n\n---\n**⚠ Not backed by a measurement:** this reply says \"{claim}\", but {seen}. "
+            "Treat that check as NOT DONE.")
+
+
+# ── §4XQ-5: a link only the agent's own machine can open ───────────────────────────────────────────────────
+#: req c43fa313: the only link was http://localhost:8100/ ("press Play and walk") — the owner, on another device,
+#: asked "have you deployed it?"
+_LOCAL_LINK_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?![\w.-])(?::\d+)?[^\s)\]>*`]*", re.I)
+_ANY_LINK_RE = re.compile(r"https?://[^\s)\]>*`]+", re.I)
+_SERVING_TOOLS = frozenset({"run", "lab", "browser"})
+
+
+def local_link_note(reply: str, tools_run: Optional[list]) -> str:
+    """§4XQ-5: the footer for a reply whose ONLY links are localhost ones, in a request that served something
+    (a `run`, `lab` or `browser` call) — "" otherwise. A download path (/api/download/…) is not a link here."""
+    s = str(reply or "")
+    # review r1 m5: a link in a code span, or one the sentence says something listens / binds on, is not offered
+    prose = re.sub(r"```.*?```|`[^`\n]*`", " ", s, flags=re.S)
+    local = [m.group(0) for m in _LOCAL_LINK_RE.finditer(prose)
+             if not re.search(r"\b(?:listens?|listening|binds?|bound|inside|internal(?:ly)?|from within)\b[^.\n]{0,30}$",
+                              prose[max(0, m.start() - 60):m.start()], re.I)]
+    if not local:
+        return ""
+    # live 12-15: "but for your phone you'll need to publish it" — the reply already says it
+    if re.search(r"\b(?:phone|tailnet|another device|other devices?|laptop|not reachable|only (?:on|from) "
+                 r"(?:this|the agent's|my) (?:machine|host|box))\b", prose, re.I):
+        return ""
+    if any(not _LOCAL_LINK_RE.match(u) for u in _ANY_LINK_RE.findall(prose)):
+        return ""
+    if not any(isinstance(t, dict) and _name(t) in _SERVING_TOOLS for t in (tools_run or [])):
+        return ""
+    return (f"\n\n---\n**Note:** {local[0].rstrip('.,;:')} opens only on the agent's own machine — not from "
+            "your phone or laptop. Ask for it on a lab for a link you can open.")

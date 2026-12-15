@@ -208,6 +208,10 @@ _PAGE_OUTCOMES = (
     (r"ERR_SOCKS_CONNECTION_FAILED", "Tor could not reach the host"),
     (r"exceeded its \d+ ms budget|ran out of its \d+ ms total budget", "the page kept the browser past its budget"),
     (r"Page\.goto: Timeout|ERR_TIMED_OUT|navigation timeout", "the page did not load in time"),
+    # §4XQ-8 (req c43fa313: `#overlay.hidden` was on the page, hidden — "no such element" sent the model hunting)
+    (r"locator resolved to hidden", "the element is on the page but hidden — the wait for it to show timed out"),
+    (r"locator resolved to", "the element is on the page but never reached the state waited for "
+                             "(visible, enabled, stable)"),
     (r"did not match any element|not found within|never became clickable|waiting for locator",
      "the page has no such element"),
     (r"ERR_NAME_NOT_RESOLVED", "the host name does not resolve"),

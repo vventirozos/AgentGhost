@@ -321,8 +321,25 @@ def render(data: Dict[str, Any], *, with_output: bool = False, ran_ids=None) -> 
     return "\n".join(lines)
 
 
+#: §4XQ-3: (scope, request id) pairs that were already shown a STALE-ONLY line — once per request is enough
+_STALE_SHOWN: Dict[Tuple[str, str], bool] = {}
+_STALE_SHOWN_MAX = 256
+
+
+def _request_id() -> str:
+    try:
+        from ..utils.logging import request_id_context as _ridc
+        rid = str(_ridc.get() or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    return "" if rid == "SYSTEM" else rid          # the context's default: no request
+
+
 def status_line(context) -> str:
-    """One line for the end of a tool batch while items are not all passed — "" otherwise."""
+    """One line for the end of a tool batch while items are not all passed — "" otherwise.
+    §4XQ-3 (req c43fa313: `[CHECKLIST 0/6 …]` under "10/10 passed", 20 times in one evening): when every open item
+    is only STALE (passed before a code change; none failed or unchecked) the line is shown once per request, and
+    says what it means; a failed or unchecked item keeps the line on every batch."""
     try:
         data = load(context)
     except Exception:  # noqa: BLE001
@@ -333,6 +350,17 @@ def status_line(context) -> str:
     passed, total = counts(data)
     if passed == total:
         return ""
+    if all(i.get("status") in ("passed", "stale") for i in items):
+        rid = _request_id()
+        key = (scope_key(context) or "", rid)
+        if rid and key in _STALE_SHOWN:
+            return ""
+        if rid:
+            if len(_STALE_SHOWN) >= _STALE_SHOWN_MAX:
+                _STALE_SHOWN.pop(next(iter(_STALE_SHOWN)))
+            _STALE_SHOWN[key] = True
+        return (f"\n\n[CHECKLIST {passed}/{total} passed · {total - passed} passed before a later code change — "
+                "`checklist check` records them again; running an item's exact check command does too]")
     nxt = [i for i in items if i.get("status") != "passed"][:2]
     shown = "; ".join(f"#{i['id']} {i['title'][:40]}" + {"failed": " ✗", "stale": " ↻"}.get(i.get("status"), "")
                       for i in nxt)
@@ -522,6 +550,38 @@ def exempt_ids_after(writer: str, i: int, metas, results) -> set:
         if str(a.get("action") or a.get("operation") or "").strip().lower() == "check":
             out |= ran_ids_in(str(results[j] or ""))
     return out
+
+
+def _norm_cmd(cmd: str) -> str:
+    return " ".join(str(cmd or "").split())
+
+
+def note_check_ran(context, command, result_text, status: str = "") -> List[int]:
+    """§4XQ-3: an `execute` that ran an item's check command EXACTLY (whitespace aside) records that item as the
+    `checklist check` would (`_run_one`'s rule: `exec_exit_code` 0 and a status not failed / rejected /
+    unresolved = passed, else failed). Another command records nothing (a whole test script run with no argument
+    is not known to cover an item). Returns the ids recorded."""
+    cmd = _norm_cmd(command)
+    from .tool_failure import exec_exit_code
+    code = exec_exit_code(str(result_text or ""))
+    if not cmd or code is None:
+        return []
+    scope = scope_key(context)
+    p = _path_for(context, scope)
+    if p is None or not p.is_file():
+        return []
+    data = load(context, scope)
+    ok = code == 0 and str(status or "") not in ("failed", "rejected", "unresolved")
+    hit = []
+    for it in data.get("items") or []:
+        if _norm_cmd(it.get("check")) != cmd:
+            continue
+        it["status"] = "passed" if ok else "failed"
+        it["last"] = {"at": time.time(), "out": str(result_text)[-1500:]}
+        hit.append(int(it.get("id") or 0))
+    if hit:
+        _save(context, scope, data)
+    return hit
 
 
 def note_code_changed(context, written, exempt_ids=()) -> int:

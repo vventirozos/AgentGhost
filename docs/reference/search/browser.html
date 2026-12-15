@@ -644,6 +644,13 @@ Any claim that content renders is UNSUPPORTED by this screenshot…</code></pre>
   of it booked a page the model had verified FAILED. Four clicks still count, unknown actions count, and top-level reads
   are unchanged.</p>
 </main>
+  <h2 id="4xq">A fresh page is said to be one; a hidden element is not a missing one <span class="tag">2026-12-15 &sect;4XQ</span></h2>
+  <ul>
+    <li>The url-less note now reads "this LOADED AGAIN the last page … a fresh page, so nothing an earlier call clicked, typed or started is still there — do those steps in this same call" (twice in 12-15 a game started in one call was expected in the next: <code>App.game null</code>).</li>
+    <li>A screenshot of an own-host page (loopback, LAN, .local) adds <code>FRESH LOAD</code>: take it inside one <code>interact</code> list to capture a state.</li>
+    <li>"locator resolved to hidden" → "the element is on the page but hidden"; another "locator resolved to" → "never reached the state waited for". Only a locator that matched nothing is "no such element".</li>
+  </ul>
+
   <h2 id="4pc-review">Fresh-eye review: the browser and the search→page hand-off <span class="tag">2026-10-14 &sect;4PC</span></h2>
   <p>Three independent read-only reviewers (tool, hand-off + loop, runner + sandbox) and a two-week corpus lens. The corpus number that framed the review: of 137 pages that answered 404, <strong>121 (88 %) were addresses the model composed</strong> — a path it assembled on a host it had seen — against 16 it had been given; a composed path on a known host 404s 37 % of the time, a given URL 4 %. After a 404 the same host was re-hit 199 times in the same request. Scope, threat model and the probe-vs-live correction are in the journal.</p>
   <ul>
