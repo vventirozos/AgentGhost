@@ -3,7 +3,6 @@
   "entries": {
     "no-member|src/ghost_agent/distill/schema.py|Class 'ToolCall' has no '__dataclass_fields__' member": 1,
     "no-member|src/ghost_agent/distill/schema.py|Class 'Trajectory' has no '__dataclass_fields__' member": 1,
-    "no-member|src/ghost_agent/utils/sanitizer.py|Class 'msg' has no 'lower' member": 1,
     "no-self-argument|src/ghost_agent/memory/frontier.py|Method '__enter__' should have \"self\" as first argument": 1,
     "no-self-argument|src/ghost_agent/memory/frontier.py|Method '__exit__' should have \"self\" as first argument": 1,
     "not-callable|src/ghost_agent/memory/projects.py|cb is not callable": 1,
@@ -77,7 +76,6 @@
   },
   "notes": {
     "no-member|__dataclass_fields__": "INFERENCE LIMIT. pylint does not synthesise the dataclass-generated attribute. Not a defect.",
-    "no-member|utils/sanitizer.py": "INFERENCE LIMIT. `e.msg` on a SyntaxError is a str; pylint mis-infers it as the stdlib `msg` module. Not a defect.",
     "no-self-argument": "DELIBERATE. Nested context-manager classes name the receiver `self_inner` so it cannot shadow the enclosing `self`. Not a defect.",
     "not-callable": "INFERENCE LIMIT. Optional callables bound via `a or b` and guarded by an `is None` early return; pylint cannot narrow across statements. Not a defect.",
     "unsubscriptable-object": "INFERENCE LIMIT. Optional values guarded by `x is None or ...` short-circuits. Not a defect."

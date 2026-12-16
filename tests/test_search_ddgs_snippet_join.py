@@ -42,10 +42,10 @@ def fresh_state(monkeypatch):
     return original
 
 
-def test_library_defect_is_real_and_the_patch_fixes_it(fresh_state):
+def test_installed_library_is_a_known_shape_and_the_patch_reads_whole(fresh_state):
+    """Pre-9.16 ddgs stripped text() nodes ("Saturnorbitsthe Sun…"); 9.16 keeps them whole but
+    still glues titles. Either way the installed library must be recognised (no warning at boot)."""
     from ddgs.engines.yandex import Yandex
-    before = Yandex().extract_results(DOC)[0]
-    assert before.body.startswith("Saturnorbitsthe Sun at9.59 AU")     # the idiom this pin guards against
     assert S._patch_ddgs_snippet_join() is True
     after = Yandex().extract_results(DOC)[0]
     assert after.body == "Saturn orbits the Sun at 9.59 AU, with an orbital period of 29.45 years."
@@ -92,3 +92,49 @@ def test_fixed_join_collapses_runs_and_keeps_node_boundaries():
 
     out = S._fixed_extract_results(_Engine(), "<html/>")
     assert [r.body for r in out] == ["Saturn orbits the Sun", "nospace"]   # the page's whitespace, no more, no less
+
+
+
+def test_new_upstream_join_without_strip_is_still_patched(fresh_state, monkeypatch):
+    """ddgs 9.16 dropped `.strip()` but still glues every heading into the title: the
+    replacement (first_heading_parts) must still go in."""
+    from ddgs.base import BaseSearchEngine
+
+    def extract_results(self, html_text):                               # the 9.16 shape, verbatim join
+        for item in []:
+            data = " ".join("".join(item.xpath(value)).split())        # noqa: F821
+            result.__setattr__(key, data)                               # noqa: F821
+            results.append(result)                                      # noqa: F821
+    monkeypatch.setattr(BaseSearchEngine, "extract_results", extract_results)
+    assert S._patch_ddgs_snippet_join() is True
+    assert BaseSearchEngine.extract_results is S._fixed_extract_results
+
+
+def test_join_line_alone_is_not_enough_to_patch(fresh_state, monkeypatch):
+    """A release keeping the join line but changing the rest is unknown: left alone."""
+    from ddgs.base import BaseSearchEngine
+
+    def extract_results(self, html_text):
+        for item in []:
+            data = " ".join("".join(item.xpath(value)).split())        # noqa: F821
+            yield data
+    monkeypatch.setattr(BaseSearchEngine, "extract_results", extract_results)
+    assert S._patch_ddgs_snippet_join() is False
+    assert BaseSearchEngine.extract_results is extract_results
+
+
+YAHOO_TWO_HEADINGS = (
+    '<div class="relsrch"><div class="compTitle"><h3><a href="http://w">What is the Boiling Point of '
+    'Water? - WorldAtlas</a></h3><h3><a href="http://w2">Boiling Point by Altitude</a></h3>'
+    '<a href="http://w">l</a></div><div class="compText"><p>Water boils at 100 °C.</p></div></div>')
+
+
+def test_installed_engine_title_keeps_only_the_first_heading(fresh_state):
+    """The reason the patch stays after ddgs 9.16: the real engine still glues every heading."""
+    from ddgs.engines.yahoo import Yahoo
+    before = Yahoo().extract_results(YAHOO_TWO_HEADINGS)[0]
+    assert "WorldAtlasBoiling" in before.title.replace(" ", "")       # the unpatched glue
+    assert S._patch_ddgs_snippet_join() is True
+    after = Yahoo().extract_results(YAHOO_TWO_HEADINGS)[0]
+    assert after.title == "What is the Boiling Point of Water? - WorldAtlas"
+    assert after.body == "Water boils at 100 °C."

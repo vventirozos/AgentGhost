@@ -5,6 +5,10 @@ by the operator's choice. This tool only reads the service's text, and every fig
 It has no way to place an order, because the service has no such route.
 """
 from __future__ import annotations
+try:
+    _ExcGroup = BaseExceptionGroup  # builtin on 3.11+
+except NameError:  # 3.10: the backport is anyio's own dependency
+    from exceptiongroup import BaseExceptionGroup as _ExcGroup
 
 import math
 import os
@@ -228,8 +232,16 @@ async def tool_portfolio(action: str = "summary", symbol: str = "", amount=None,
         async with async_client(proxy=proxy, timeout=20.0, follow_redirects=False, trust_env=False) as client:
             response = await client.get(target, params=params or None,
                                         headers={"X-Ibkr-Service-Key": key})
-    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, OverflowError) as exc:  # a malformed URL setting too
-        return f"Error: the portfolio service didn't answer ({type(exc).__name__}). No figures are available right now."
+    except Exception as exc:  # noqa: BLE001 — narrowed below; anything else re-raises
+        # anyio ≥4.16 wraps a connect failure (a port of 99999 → OverflowError) in an ExceptionGroup
+        # from its connect TaskGroup: unwrap it, and answer only when every leaf is one we expect.
+        _expected = (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, OverflowError)
+        leaves = [exc]
+        while any(isinstance(x, _ExcGroup) for x in leaves):
+            leaves = [y for x in leaves for y in (getattr(x, "exceptions") if isinstance(x, _ExcGroup) else [x])]
+        if not all(isinstance(x, _expected) for x in leaves):
+            raise
+        return f"Error: the portfolio service didn't answer ({type(leaves[0]).__name__}). No figures are available right now."
     if response.status_code == 401:
         return "Error: the portfolio service refused this agent's key."
     try:

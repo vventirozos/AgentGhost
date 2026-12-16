@@ -1449,6 +1449,11 @@ _RAW_FALLBACK_CHARS = 10_000
 # release that fixes or restructures it leaves this patch inert (logged).
 _DDGS_DEFECT_IDIOM = ('parts = (x.strip() for x in item.xpath(value))',
                       'data = " ".join("".join(parts).split())')
+# ddgs ≥9.16 dropped the strip (whitespace now whole) but still joins every heading's text into the
+# title: the replacement is still needed for first_heading_parts (§4UY N16), so this shape is known too.
+_DDGS_KNOWN_JOINS = (_DDGS_DEFECT_IDIOM,
+                     ('data = " ".join("".join(item.xpath(value)).split())',
+                      'result.__setattr__(key, data)', 'results.append(result)'))
 _ddgs_patch_state: Dict[str, Any] = {"applied": None}
 
 
@@ -1510,7 +1515,7 @@ def _patch_ddgs_snippet_join() -> bool:
         import inspect as _inspect
         from ddgs.base import BaseSearchEngine
         src = _inspect.getsource(BaseSearchEngine.extract_results)
-        if all(idiom in src for idiom in _DDGS_DEFECT_IDIOM):
+        if any(all(idiom in src for idiom in shape) for shape in _DDGS_KNOWN_JOINS):
             BaseSearchEngine.extract_results = _fixed_extract_results
             _ddgs_patch_state["applied"] = True
         else:
@@ -1521,15 +1526,15 @@ def _patch_ddgs_snippet_join() -> bool:
         logger.debug("ddgs snippet join patch skipped: %s", exc)
     try:
         if _ddgs_patch_state["applied"]:
-            pretty_log("Search Engine", "snippet whitespace join patched (ddgs strips text() nodes)",
+            pretty_log("Search Engine", "result text join patched (whole text() nodes, first-heading title)",
                        icon=Icons.TOOL_SEARCH)
         elif _ddgs_patch_state.get("error"):
             pretty_log("Search Engine", "snippet join patch NOT applied: could not inspect the installed ddgs "
                        f"({_ddgs_patch_state['error']}) — verify snippets read whole", icon=Icons.TOOL_SEARCH,
                        level="WARNING")
         else:
-            pretty_log("Search Engine", "snippet join patch NOT applied: installed ddgs no longer carries "
-                       "the stripped-join idiom — verify snippets read whole", icon=Icons.TOOL_SEARCH,
+            pretty_log("Search Engine", "snippet join patch NOT applied: installed ddgs has an unknown "
+                       "extract_results — verify snippets read whole and titles are not glued", icon=Icons.TOOL_SEARCH,
                        level="WARNING")
     except Exception:  # noqa: BLE001
         pass

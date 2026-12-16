@@ -1257,3 +1257,27 @@ def test_the_most_unusual_fall_comes_first_whatever_the_watchlist_order():
 def test_a_grouped_number_does_not_start_with_zero(text):
     from ghost_agent.tools.portfolio import _number
     assert _number(text, 0.0) is None
+
+
+async def test_a_wrapped_unexpected_error_still_raises(monkeypatch, tmp_path):
+    """anyio ≥4.16 wraps connect errors in an ExceptionGroup: unwrapped only when every leaf is expected."""
+    import contextlib
+    from exceptiongroup import ExceptionGroup
+    from ghost_agent.tools import portfolio as P
+    from ghost_agent.utils import egress_guard
+    key = tmp_path / "key"
+    key.write_text("k\n")
+    monkeypatch.setenv("GHOST_PORTFOLIO_KEY_FILE", str(key))
+    monkeypatch.setenv("GHOST_PORTFOLIO_URL", "http://127.0.0.1:1")
+    for leaves, raises in (([OSError("refused")], False), ([OSError("x"), RuntimeError("bug")], True)):
+        @contextlib.asynccontextmanager
+        async def boom(*a, _l=leaves, **k):
+            raise ExceptionGroup("connect", [ExceptionGroup("inner", _l)])
+            yield
+        monkeypatch.setattr(egress_guard, "async_client", boom)
+        if raises:
+            with pytest.raises(ExceptionGroup):
+                await P.tool_portfolio(action="status")
+        else:
+            assert (await P.tool_portfolio(action="status")).startswith(
+                "Error: the portfolio service didn't answer (OSError)")
