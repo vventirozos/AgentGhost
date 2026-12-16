@@ -2309,8 +2309,20 @@ class DockerSandbox:
                     raise
         try:
             if sc is not None and mode == f"container:{sc.id}":
-                pretty_log("Sandbox Egress", "the network sidecar restarted — restarting the sandbox into "
-                           "its new network namespace (running services stop)", level="WARNING", icon=Icons.WARN)
+                # A STOPPED sandbox loses nothing here: the routine case is every start after a
+                # clean shutdown (close() stops the sandbox AND the sidecar, so the sidecar comes
+                # back in a new namespace). Running, paused or unknown keeps the WARNING. Re-read
+                # first: `_ensure_sidecar` above can wait ~15 s for the sidecar's rules.
+                try:
+                    c.reload()
+                except Exception:  # noqa: BLE001 — the status stays as last read; restart decides below
+                    pass
+                if str(getattr(c, "status", "") or "") in ("exited", "created"):
+                    pretty_log("Sandbox Egress", "network sidecar is in a new namespace — moving the stopped "
+                               "sandbox into it", icon=Icons.TOOL_DOWN)
+                else:
+                    pretty_log("Sandbox Egress", "the network sidecar restarted — restarting the sandbox into "
+                               "its new network namespace (running services stop)", level="WARNING", icon=Icons.WARN)
                 c.restart(timeout=5)
                 c.reload()
             else:

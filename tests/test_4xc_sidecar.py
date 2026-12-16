@@ -691,6 +691,25 @@ def test_a_rejoin_restarts_the_sandbox_only_after_the_sidecars_rules_are_confirm
     assert ev2 == ["ensure", "restart"]
 
 
+@pytest.mark.parametrize("status, level", [("exited", "INFO"), ("created", "INFO"), ("running", "WARNING"),
+                                           ("paused", "WARNING"), ("", "WARNING")])
+def test_a_rejoin_warns_only_when_running_services_stop(tmp_path, monkeypatch, status, level):
+    """Operator 12-16: every start after a clean shutdown printed the WARNING — close() stops
+    the sandbox and the sidecar, so the sidecar always comes back in a new namespace. A stopped
+    sandbox loses nothing: one quiet INFO line. A running one still warns (its services stop)."""
+    sb = _stub(tmp_path)
+    sb._ensure_sidecar = MagicMock(return_value=sb.sidecar)
+    sb.container.status = status
+    log = MagicMock()
+    monkeypatch.setattr(docker_mod, "pretty_log", log)
+    sb._rejoin_sidecar()
+    assert sb.container.restart.called and not sb.container.remove.called
+    lines = [c for c in log.call_args_list if c.args and c.args[0] == "Sandbox Egress"]
+    assert len(lines) == 1
+    assert lines[0].kwargs.get("level", "INFO") == level
+    assert ("running services stop" in lines[0].args[1]) == (level == "WARNING")
+
+
 def test_a_started_sidecar_is_given_time_to_load_its_rules(tmp_path, monkeypatch):
     """The entrypoint loads the rules a moment after the start: the first check
     after `start()` sees none. Waiting keeps it; checking once would replace a

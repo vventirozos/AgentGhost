@@ -326,7 +326,10 @@
   the sidecar (an orphan = its sandbox is gone) — <code>close()</code> also when the sandbox container itself was never
   made — and removing a sidecar for good removes its Tor volume (<code>&lt;name&gt;-tor</code>; a cut-off recreate keeps
   it so the new Tor bootstraps fast). A <em>paused</em> sandbox whose sidecar restarted is restarted into the current
-  namespace on resume, not cut off. The health check reads the sidecar first (not running = a problem; the sandbox
+  namespace on resume, not cut off. Every start after a clean shutdown takes that path, because <code>close()</code>
+  stops the sandbox and the sidecar: a <em>stopped</em> sandbox moved into the new namespace logs one INFO line
+  ("network sidecar is in a new namespace — moving the stopped sandbox into it"); a <em>running</em> or <em>paused</em> one, whose
+  services stop, logs the WARNING. The health check reads the sidecar first (not running = a problem; the sandbox
   outside its current namespace = "rejoined at the next command"), then its Tor: down is a problem, "starting" while
   it bootstraps.</p>
   <p><strong>Measured end to end</strong> with the real <code>DockerSandbox</code> on a throwaway workspace: fresh

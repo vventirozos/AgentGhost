@@ -1,4 +1,4 @@
-fastapi>=0.135.0
+fastapi>=0.135.0,<0.137  # 0.137+ keeps included routers nested: app.routes stops listing /api/* (test_create_app_smoke)
 uvicorn>=0.40.0
 python-multipart>=0.0.6
 httpx[socks]>=0.26.0

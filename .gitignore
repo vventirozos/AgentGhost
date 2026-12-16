@@ -19,3 +19,27 @@ tmp/
 activity_digest.json
 projects_digest.json
 .claude/
+
+# 12-16: the repo is committed and pushed from here on — keep it clean (journal §2.00).
+# Run output and scratch never belong in the tree; put them in a session scratchpad.
+junit.xml
+*.log
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+.DS_Store
+.venv/
+venv/
+node_modules/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/

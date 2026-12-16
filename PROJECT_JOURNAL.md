@@ -56,6 +56,27 @@ wired). Repo is versioned on another server (local git intentionally absent).
 
 ## 2. Operational reference (live agent)
 
+### 2.00 ⚠ ALWAYS keep the repository clean (operator, 2026-12-16)
+
+This directory is committed and pushed to the PUBLIC GitHub repo from now on. Nothing that is not
+source, tests, docs or scripts may be left in it:
+
+- **Scratch and run output go OUTSIDE the tree** — a session scratchpad or `/tmp`, never `tmp/`,
+  `scratchpad/`, a junit file, a log, a mutation copy or a review probe inside the repo. A test or
+  battery that needs a work dir makes it outside the repo and removes it.
+- **Before every commit:** `git status --short` shows only the files the change meant to touch, and
+  `git ls-files -ci --exclude-standard` prints NOTHING (a tracked file the ignore rules cover was
+  committed before its rule existed — untrack it with `git rm --cached`).
+- **Never commit** secrets, keys, certs, `.env`, live data (`$GHOST_HOME`), real tailnet or LAN
+  addresses, or the owner's real details (the agent tree carries fictional owner data only).
+  `tests/test_4sl_whisper_stt.py::test_no_real_tailnet_address_in_the_published_tree` guards the
+  addresses; run it before a push.
+- **2026-12-16 cleanup:** 77 tracked strays removed — `tmp/` (a §4RX mutation run whose junit.xml held
+  real tailnet IPs, public since 81bd1aea), `scratchpad/` (bench rows, review notes, source copies),
+  two digest watermarks from a test run with `GHOST_HOME` at the repo root, and `.suite_file_times.json`
+  (kept locally, untracked). `.gitignore` extended (logs, databases, editor/OS droppings, venvs,
+  caches, coverage). They stay in git HISTORY; rewriting history is a separate decision.
+
 ### 2.0 Boot / service topology (2026-08-21)
 
 After the 2026-08-21 reboot the agent stayed down ~20 min in a launchd respawn loop. Root cause
