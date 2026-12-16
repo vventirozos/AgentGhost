@@ -73,6 +73,7 @@ from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
 from ..utils.helpers import env_positive, semantic_split_text
+from .readonly import ingest_batch  # (ok, msg) even from a read-only store
 
 logger = logging.getLogger("GhostAgent")   # §4NV: __name__ reached neither the stream nor the durable log
 
@@ -780,7 +781,7 @@ def ingest_audio_streaming(
         nonlocal batch, flushed
         if not batch:
             return
-        ok, msg = memory_system.ingest_document(filename, batch, _batch=True)
+        ok, msg = ingest_batch(memory_system, filename, batch)
         if not ok:
             raise RuntimeError(f"embedding failed at chunk {flushed}: {msg}")
         flushed += len(batch)

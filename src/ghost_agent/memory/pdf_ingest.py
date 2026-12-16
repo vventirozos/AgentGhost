@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
 from ..utils.helpers import semantic_split_text
+from .readonly import ingest_batch  # (ok, msg) even from a read-only store
 
 logger = logging.getLogger("GhostAgent")
 
@@ -414,7 +415,7 @@ def _ingest_pdf_batches(file_path, filename, memory_system, *, progress=None, **
     for chunk in iter_pdf_chunks(file_path, filename, stats=stats, **kwargs):
         batch.append(chunk)
         if len(batch) >= BATCH_CHUNKS:
-            ok, msg = memory_system.ingest_document(filename, batch, _batch=True)
+            ok, msg = ingest_batch(memory_system, filename, batch)
             if not ok:
                 raise RuntimeError(f"embedding failed at chunk {flushed}: {msg}")
             flushed += len(batch)
@@ -426,7 +427,7 @@ def _ingest_pdf_batches(file_path, filename, memory_system, *, progress=None, **
                     pass
 
     if batch:
-        ok, msg = memory_system.ingest_document(filename, batch, _batch=True)
+        ok, msg = ingest_batch(memory_system, filename, batch)
         if not ok:
             raise RuntimeError(f"embedding failed at chunk {flushed}: {msg}")
         flushed += len(batch)

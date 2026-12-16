@@ -34,6 +34,24 @@ import re
 logger = logging.getLogger("GhostAgent")
 
 
+#: what a read-only store's no-op `ingest_document` means to the reader of an ingest failure
+READ_ONLY_INGEST = "the knowledge base is read-only in this run, so nothing was stored"
+
+
+def ingest_batch(memory_system, filename: str, chunks) -> tuple:
+    """`memory_system.ingest_document(filename, chunks, _batch=True)` as an ``(ok, msg)`` pair, always.
+
+    A read-only proxy (a project task's) turns every writer into a no-op that
+    returns None, and the streaming ingesters unpacked it: live 2026-12-16 a project task's PDF
+    ingest died as "cannot unpack non-iterable NoneType object", and the model blamed the PDF."""
+    res = memory_system.ingest_document(filename, chunks, _batch=True)
+    if isinstance(res, tuple) and len(res) == 2:
+        return res
+    if res is None and isinstance(memory_system, _ReadOnlyProxy):
+        return False, READ_ONLY_INGEST
+    return False, f"the store returned {type(res).__name__} instead of a result"
+
+
 #: §4LH final review: the named lists are a deny-list, and every writer added
 #: after them leaked through (four lesson-store writers, since removed with
 #: that store). A method named for a mutation —

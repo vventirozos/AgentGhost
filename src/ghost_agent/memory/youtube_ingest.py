@@ -68,6 +68,7 @@ from ..utils.helpers import env_positive, socks_url_with_identity
 from .audio_ingest import (
     MAX_AUDIO_SECONDS, format_timestamp, ingest_audio_streaming, resolve_binary,
 )
+from .readonly import ingest_batch  # (ok, msg) even from a read-only store
 
 logger = logging.getLogger("GhostAgent")   # §4NV: __name__ reached neither the stream nor the durable log
 
@@ -798,7 +799,7 @@ def _store_passages(memory_system, filename: str,
     chunks = [passage_chunk(filename, s, e, t) for s, e, t in passages]
     try:
         for i in range(0, len(chunks), BATCH_CHUNKS):
-            ok, msg = memory_system.ingest_document(filename, chunks[i:i + BATCH_CHUNKS], _batch=True)
+            ok, msg = ingest_batch(memory_system, filename, chunks[i:i + BATCH_CHUNKS])
             if not ok:
                 raise RuntimeError(f"embedding failed at chunk {i}: {msg}")
         _done = getattr(memory_system, "clear_ingest_marker", None)

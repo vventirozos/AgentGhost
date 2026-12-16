@@ -949,6 +949,30 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
     if not filename:
         return "SYSTEM ERROR: The 'filename' parameter is MANDATORY. You must specify it."
     filename = _norm_doc_name(filename)
+    from ..memory.readonly import ReadOnlyVectorMemory
+    if isinstance(memory_system, ReadOnlyVectorMemory):
+        # A project task reads the knowledge base through `memory.readonly`'s proxy, whose writers are
+        # no-ops: an ingest here stored nothing and, on the PDF route, crashed as "cannot unpack non-iterable
+        # NoneType object" (live 2026-12-16: the model blamed the PDF and dropped the paper). Isolated
+        # replays use `core.isolation`'s own mock store instead (its ingest reports a mock success by design).
+        _name = str(filename).lower().split("?")[0]
+        try:
+            from ..memory.youtube_ingest import youtube_video_id as _yvid
+            _is_video_link = bool(_yvid(str(filename)))
+        except Exception:  # noqa: BLE001
+            _is_video_link = False
+        if _is_video_link or _name.endswith(_AUDIO_INGEST_EXTS):
+            _how = ("Transcription isn't available inside a project task: leave a note in the task's result that "
+                    "this recording needs transcribing, and the owner can run it from their own conversation.")
+        else:
+            _how = ("Read it from the workspace instead: for a PDF, extract its text with execute — "
+                    "`pdftotext -layout <file>.pdf <file>.txt` (poppler is installed) — then read the .txt with "
+                    "file_system (line ranges, or operation='search' for a long file); for a web page, use "
+                    "deep_research with urls=[...].")
+        return ToolOutcome.rejected(
+            f"Error: the knowledge base is read-only in this run (a project task can query it but not add "
+            f"documents), so '{filename}' was not ingested. {_how}",
+            world_changed=False, reason_code="kb_read_only")
     import time
     import fitz  # PyMuPDF
     import re
