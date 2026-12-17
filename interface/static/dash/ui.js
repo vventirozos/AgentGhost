@@ -1,8 +1,8 @@
 // The dashboard's chat, tool tiles and voice. stage.js owns the 3D scene; live.js talks to the agent.
-import { api, call, cubesOf, mergeStep, readStream, stepLine } from './live.js?v=7';
+import { api, call, cubesOf, mergeStep, readStream, stepLine, taskTitle } from './live.js?v=8';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=3';
 import { $, h, icon, I, store } from './dom.js?v=1';
-import { initExtras } from './extras.js?v=4';
+import { initExtras } from './extras.js?v=5';
 const clamp=x=>Math.max(0,Math.min(1,x)), nap=ms=>new Promise(r=>setTimeout(r,ms));
 // each browser tab keeps its own conversation; a new tab starts from the one used last
 const perTab={ get:k=>{ try{ return sessionStorage.getItem(k)??localStorage.getItem(k); }catch{ return null; } }, set:(k,v)=>{ try{ if(v==null){ if(localStorage.getItem(k)===sessionStorage.getItem(k)) localStorage.removeItem(k); sessionStorage.setItem(k,''); } else{ sessionStorage.setItem(k,v); localStorage.setItem(k,v); } }catch{} } };
@@ -53,7 +53,7 @@ export function initUI(stage){
   log.addEventListener('click',async e=>{ const a=e.target.closest('a[href]'), u=a&&_ownApiUrl(a.getAttribute('href'),'/api/download/'); if(!u) return; e.preventDefault(); try{ const d=h('a'); d.href=await file(u.pathname+u.search); d.download=decodeURIComponent(u.pathname.split('/').pop()); d.click(); }catch(x){ sysMsg('The file could not be downloaded: '+x.message); } });
   function foldLine(T){ const n=T.steps.length; T.fold.hidden=!n; if(!n) return; const seen=[]; for(const s of T.steps) for(const c of cubesOf(s.tools)) if(!seen.includes(c)) seen.push(c);
     T.fold.replaceChildren(...seen.map(c=>{ const d=h('i','dot'); d.style.setProperty('--c',stage.color(c)); d.title=c; return d; }),h('span','',`${n} ${n===1?'step':'steps'} · ${ago((T.ended||Date.now())-T.began)}`));
-    T.stepsEl.replaceChildren(...T.steps.map(s=>{ const r=h('div','step'), c=cubesOf(s.tools), d=h('i','dot'+(s.done?s.failed||s.cut?' bad':' ok':'')); d.style.setProperty('--c',stage.color(c[0]||'System')); const p=h('div'); p.append(h('b','',c.join(', ')+'  '),h('span','',stepLine(s)),...resultsOf(s)); r.append(d,p); return r; })); }
+    let under=''; T.stepsEl.replaceChildren(...T.steps.flatMap(s=>{ const r=h('div','step'+(s.task?' sub':'')), name=s.task!==under&&s.task?h('div','undertask',taskTitle(T.steps,s)||'Project task'):null; under=s.task; const c=cubesOf(s.tools), d=h('i','dot'+(s.done?s.failed||s.cut?' bad':' ok':'')); d.style.setProperty('--c',stage.color(c[0]||'System')); const p=h('div'); p.append(h('b','',c.join(', ')+'  '),h('span','',stepLine(s)),...(s.tasks?[taskList(s.tasks,s.done)]:[]),...resultsOf(s)); r.append(d,p); return name?[name,r]:[r]; })); }
 
   // ----- tiles: one per cube in use, left and right of the ring on its cube's side -----
   function place(c){ const b=stage.cube(c.i), W=stage.W(), H=stage.H(), w=c.el.offsetWidth, ht=c.el.offsetHeight, B=stage.core(), mid=B.x+B.w/2, left=b.x+b.w/2<mid, x=stage.reading()?(left?b.x+b.w+12:b.x-w-12):left?Math.max(16,mid-B.w*1.83-w-20):Math.min(W-w-16,mid+B.w*1.83+20); let best=null;
@@ -67,6 +67,8 @@ export function initUI(stage){
     const rows=Array.isArray(r.rows)?r.rows.filter(Array.isArray):[]; if(!rows.length) return null;
     if(r.kind==='code'){ const e=h('div','k-code'); e.append(...rows.map(([k,t])=>h('div',k==='cmd'||k==='add'||k==='del'||k==='err'?k:'',(k==='add'?'+ ':k==='del'?'− ':'')+t))); return e; }
     if(r.kind==='list'){ const e=h('div','k-hits'); e.append(...rows.map(([a,b])=>{ const d=h('div'); d.append(h('b','',a)); if(b) d.append(h('span','',b)); return d; })); return e; } return null; }
+  const MARK={done:'✓',now:'▸',failed:'✕',you:'?',paused:'‖'}, STATE={done:'done',now:'in progress',failed:'failed',you:'needs you',paused:'paused',open:'not finished',next:'not started'};
+  function taskList(t,over){ const e=h('div','k-tasks'); e.append(h('em','',`${t.done} of ${t.of} tasks done`),...t.items.map(x=>{ const st=over&&x.state==='now'?'open':x.state, r=h('div',st), m=h('i','',MARK[st]||'·'); m.title=STATE[st]||''; r.append(m,h('span','',x.title)); return r; })); return e; }
   const resultsOf=(s,tool)=>s.results.filter(r=>!tool||cubesOf({[r.tool]:1}).includes(tool)).map(result).filter(Boolean);
   function openTile(tool){ const i=stage.id(tool), el=h('section','tile'), head=h('header'), sub=h('span'), pc=h('em'), list=h('div','k-list'), out=h('div','out'), bar=h('div','bar'); bar.append(h('i')); head.append(h('b','',tool),pc); el.append(head,sub,list,out,bar); el.style.setProperty('--c',stage.color(tool)); tiles.append(el);
     const ln=document.createElementNS('http://www.w3.org/2000/svg','path'); lines.append(ln); const c={i,tool,el,sub,pc,list,out,ln,rows:[],t:0,left:0,live:false,hover:false}; el.onpointerenter=()=>c.hover=true; el.onpointerleave=()=>c.hover=false; cards.push(c); place(c);
@@ -75,21 +77,21 @@ export function initUI(stage){
     const a=c.el.animate([{opacity:1,transform:'none'},{opacity:0,transform:to}],{duration:stage.calm?1:still||c.peek?140:480,easing:'cubic-bezier(.5,0,.8,.4)'}); a.onfinish=a.oncancel=()=>c.el.remove(); }
   // beside a finished reply: what one tool did for it, while the pointer rests on its cube; a click keeps it open
   const usedBy=tool=>(all[all.length-1]?.steps||[]).filter(s=>s.done&&cubesOf(s.tools).includes(tool));
-  let over=-1, rest=0;
+  const PEEK=12; let over=-1, rest=0;
   function peek(i){ const tool=stage.name(i), done=usedBy(tool); if(!done.length||cards.some(c=>c.i===i)) return; for(const c of [...cards]) if(c.peek) close(c,true);
     const c=openTile(tool), n=done.length; c.peek=true; c.left=.4; c.el.classList.add('peek'); c.sub.textContent=n===1?'Used once for this reply':`Used in ${n} steps of this reply`;
-    c.list.replaceChildren(...done.map(s=>{ const r=h('div',(s.failed||s.cut)&&cubesOf(s.tools).length===1?'bad':''); r.append(h('b','',stepLine(s)),...resultsOf(s,tool)); return r; })); place(c); }
+    const steps=all[all.length-1].steps; let under=''; c.list.replaceChildren(...done.slice(-PEEK).flatMap(s=>{ const r=h('div',(s.failed||s.cut)&&cubesOf(s.tools).length===1?'bad':''), name=s.task&&s.task!==under?h('div','undertask',taskTitle(steps,s)||'Project task'):null; under=s.task; r.append(h('b','',stepLine(s)),...(s.tasks&&tool==='Projects'?[taskList(s.tasks,true)]:[]),...resultsOf(s,tool)); return name?[name,r]:[r]; })); if(n>PEEK) c.list.prepend(h('div','earlier',`${n-PEEK} earlier steps are in the list above the answer`)); place(c); }
   const clearTiles=()=>{ for(const c of [...cards]) close(c); };
-  function paintTile(c){ const last=c.rows[c.rows.length-1], bad=!!last&&last.done&&(last.failed>0||last.cut), past=c.rows.filter(s=>s.done).slice(-3), ht=c.el.offsetHeight, newest=past[past.length-1];
+  function paintTile(c){ const last=(c.live&&c.rows.findLast(s=>!s.done))||c.rows.findLast(s=>s.tasks)||c.rows[c.rows.length-1], plan=c.live&&c.tool==='Projects'?c.rows.findLast(s=>s.tasks&&!s.done)?.tasks:null, bad=!!last&&last.done&&(last.failed>0||last.cut), past=c.rows.filter(s=>s.done&&!s.gone).slice(-3), ht=c.el.offsetHeight, newest=past[past.length-1];
     c.el.classList.toggle('ok',!c.live&&!bad); c.el.classList.toggle('bad',!c.live&&bad); c.sub.textContent=c.info||(c.live?last.detail||last.label||'Working':bad?last.cut?'Stopped':`${last.failed} failed`:'Done');
-    if(!c.live) c.pc.replaceChildren(...(c.info?[]:[icon(bad?I.bad:I.ok,15)])); c.list.replaceChildren(...past.map(s=>{ const r=h('div',s.failed||s.cut?'bad':''); r.append(h('b','',stepLine(s))); return r; })); if(c.shown!==newest?.results){ c.shown=newest?.results; c.out.replaceChildren(...(newest?resultsOf(newest,c.tool).slice(0,2):[])); } if(c.el.offsetHeight!==ht) place(c); }
+    if(!c.live) c.pc.replaceChildren(...(c.info?[]:[icon(bad?I.bad:I.ok,15)])); c.list.replaceChildren(...plan?[taskList(plan)]:past.map(s=>{ const r=h('div',s.failed||s.cut?'bad':''); r.append(h('b','',stepLine(s))); return r; })); if(plan){ c.shown=null; c.out.replaceChildren(); } else if(c.shown!==newest?.results){ c.shown=newest?.results; c.out.replaceChildren(...(newest?resultsOf(newest,c.tool).slice(0,2):[])); } if(c.el.offsetHeight!==ht) place(c); }
   function onStep(T,f){ const s=mergeStep(T.steps,f); if(!s) return; foldLine(T); bottom(); if(T.answering||document.hidden) return;
     for(const tool of cubesOf(s.tools)){ let c=cards.find(k=>k.tool===tool); if(c?.peek||c?.kept){ close(c); c=null; }
-      if(s.gone){ if(c){ c.rows=c.rows.filter(x=>x!==s); if(!c.rows.length) close(c); else{ if(c.live) stage.stop(c.i,false); c.live=false; c.left=1; paintTile(c); } } continue; }
+      if(s.gone){ if(c){ c.rows=c.rows.filter(x=>x!==s); if(!c.rows.length) close(c); else{ if(c.live&&c.rows.every(x=>x.done)){ stage.stop(c.i,false); c.live=false; c.left=1; } paintTile(c); } } continue; }
       if(!c){ if(s.done&&f.text) continue; c=openTile(tool); }            // a late sentence does not bring a closed tile back
       if(c.info){ c.info=''; c.rows=[]; } if(!c.rows.includes(s)) c.rows.push(s);
       if(!s.done&&!c.live){ c.live=true; c.t=0; stage.start(c.i); }
-      else if(s.done&&c.rows[c.rows.length-1]===s&&!f.text&&!(f.none&&!f.summary)){ if(!c.live) stage.start(c.i); c.live=false; stage.stop(c.i,s.failed>0); c.left=s.settled?5:9; }
+      else if(s.done&&c.rows.every(x=>x.done)&&!f.text&&!(f.none&&!f.summary)){ if(!c.live) stage.start(c.i); c.live=false; stage.stop(c.i,s.failed>0); c.left=s.settled?5:9; }
       if(s.settled&&!c.live) c.left=Math.max(Math.min(c.left,6),s.results.length?6:3.5); paintTile(c); } }
 
   // ----- a turn -----

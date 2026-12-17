@@ -549,3 +549,37 @@ async def test_4xo_a_running_task_turn_is_listed_while_it_runs(turns_on, monkeyp
     _fake_turn(monkeypatch, boom, [])
     await _advance(_ctx(store), pid, owner=True)
     assert not PT.RUNNING_TASK_TURNS
+
+
+# ── §4XU-f: the owner's dashboard sees the task list and the task's own steps ──
+
+async def test_the_runner_shows_the_list_at_the_start_and_the_end_of_a_task(turns_on, store, monkeypatch):
+    from ghost_agent.core import progress as P
+    from tests.test_4ut_progress import _ctx as _pctx, _wanted_tap
+    from tests.test_4mp_reply_tap import _frames, _parse
+    from ghost_agent.core.reply_tap import reply_tap_context
+    pid, tid = _project(store)
+    store.add_task(pid, "Write the tests → test_parser.py")
+
+    async def script(agent, kw):
+        child = P.ProgressNarrator.for_request(_pctx(), "task", "inner")
+        child.before_batch([{"function": {"name": "file_system", "arguments": '{"operation": "write"}'}}])
+        child.close()
+        return await _close(store, tid, "FAILED")(agent, kw)
+    _fake_turn(monkeypatch, script, [])
+    tap = _wanted_tap()
+    tap.progress_results = True
+    tok = reply_tap_context.set(tap)
+    try:
+        parent = P.ProgressNarrator.for_request(_pctx(), "do the tasks", "abc")
+        parent.llm = None
+        parent.before_batch([{"function": {"name": "manage_projects", "arguments": '{"action": "autoadvance"}'}}])
+        reply_tap_context.set(None)
+        await _advance(_ctx(store), pid)
+        parent.close()
+    finally:
+        reply_tap_context.reset(tok)
+    got = [o["ghost"]["progress"] for o in _parse(_frames(tap)) if "progress" in (o.get("ghost") or {})]
+    states = [[t["state"] for t in g["tasks"]["items"]] for g in got if "tasks" in g]
+    assert states == [["now", "next"], ["failed", "next"]]
+    assert {g["task"] for g in got if "in" in g} == {tid}

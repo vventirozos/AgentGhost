@@ -62824,6 +62824,11 @@ Two independent reviews: 7 MAJOR + 6 MINOR, then 2 MAJOR + 5 MINOR in the fixes,
 Known: the session store never deletes, so a replaced answer comes back on reload, as on the classic page. Checked with the fake agent only: upload, download, workspace, thumbs, memory changes. Browser alerts untested.
 The public demo (outside the repo) is now this page with an agent made up inside the visitor's browser; it cannot reach the real one.
 
+### §4XU-f — a project's tasks on the dashboard (operator 12-17, req 3d28af29: "it doesn't visualize at all subtasks")
+
+`autoadvance` runs every task as a turn inside ONE call, so the page saw one Projects step with a changing line. Now, for a client that shows results (`X-Ghost-Results: 1`, the dashboard only), each batch of a task turn is a step of its own (`in` = the running step, `task` = its id, no sentence), and the running step carries the task list at a task's start and end (`progress.show_tasks`, called by `project_turns`). Same feed and same counter as the normal steps; other clients, the turn record and the log are as before.
+Review: 6 MINOR, all fixed. Next: the CLI may ask for the same frames. Background tasks have no request to show in: still a separate feed.
+
 ## §4XV — a database lab says how to log in (operator 12-17: req 6d582401, "fix it")
 
 `lab create pg-single`, then `psql -U postgres -h localhost` → "no password supplied": the socket is trust, TCP asks for a

@@ -1100,3 +1100,112 @@ def test_a_resumed_stream_replays_without_a_duplicate_list(web):
     pg.wait_for_timeout(300)
     L = _lists(pg)
     assert len(L) == 1 and L[0]["head"].startswith("▸2 steps")
+
+
+# ── §4XU-f: a task turn's batches as steps of their own ────────────────────
+class _Store:
+    def __init__(self, *rows):
+        self.rows = [dict(zip(("id", "parent_id", "status", "description"), r)) for r in rows]
+
+    def list_tasks(self, project_id):
+        assert project_id == "p1"
+        return self.rows
+
+
+def _advance(tap, inside):
+    tok = reply_tap_context.set(tap)
+    try:
+        parent = P.ProgressNarrator.for_request(_ctx(), "advance it", "abc")
+        parent.llm = None
+        parent.before_batch([{"function": {"name": "manage_projects", "arguments": '{"action": "autoadvance"}'}}])
+        t2 = reply_tap_context.set(None)
+        try:
+            inside(parent)
+        finally:
+            reply_tap_context.reset(t2)
+        parent.after_batch([_row("manage_projects", {"action": "autoadvance"})])
+        parent.before_batch([{"function": {"name": "execute", "arguments": "{}"}}])
+        parent.after_batch([_row("execute", {"command": "ls"})])
+        parent.close()
+        return parent, _progress(_frames(tap))
+    finally:
+        reply_tap_context.reset(tok)
+
+
+def _child():
+    n = P.ProgressNarrator.for_request(_ctx(), "task", "inner")
+    assert isinstance(n, P._TaskTurnNarrator)
+    return n
+
+
+def test_a_task_turns_batches_are_steps_for_a_client_that_shows_results():
+    tap = _wanted_tap()
+    tap.progress_results = True
+    store = _Store(("a", None, "DONE", "Make the data"), ("b", None, "PENDING", "Train"), ("b1", "b", "IN_PROGRESS", "Write train.py"),
+                   ("b2", "b", "FAILED", "Run it"))
+
+    def inside(parent):
+        P.show_tasks(store, "p1", "b1")
+        c = _child()
+        c.before_batch([{"function": {"name": "execute", "arguments": "{}"}}])
+        c.after_batch([_row("execute", {"command": "pytest"})])
+        c.before_batch([{"function": {"name": "web_search", "arguments": "{}"}}])      # stopped in the middle
+        c.close()
+        _child().before_batch([{"function": {"name": "browser", "arguments": "{}"}}])  # never closed: ends with the step
+    parent, got = _advance(tap, inside)
+    listing = [g["tasks"] for g in got if "tasks" in g]
+    assert listing == [{"done": 1, "of": 3, "items": [{"id": "a", "title": "Make the data", "state": "done"},
+                                                       {"id": "b1", "title": "Write train.py", "state": "now"},
+                                                       {"id": "b2", "title": "Run it", "state": "failed"}]}]
+    subs = [g for g in got if "in" in g]
+    assert [(g["seq"], bool(g.get("running")), bool(g.get("cut"))) for g in subs] == [
+        (2, True, False), (2, False, False), (3, True, False), (3, False, True), (4, True, False), (4, False, True)]
+    assert all(g["in"] == 1 and g["task"] == "b1" for g in subs)
+    assert [g.get("none") for g in subs if not g.get("running")] == ["task", "cut", "cut"]      # no sentence is coming
+    assert [g["seq"] for g in got if g.get("summary")] == [2, 3, 4, 1, 5]     # its own numbers, never one twice
+    assert [s["seq"] for s in parent.steps] == [1, 5]                         # the turn record is as before
+
+
+def test_other_clients_get_no_task_steps():
+    class Never:
+        def list_tasks(self, project_id):
+            raise AssertionError("the store is read only for a client that shows it")
+
+    def inside(parent):
+        P.show_tasks(Never(), "p1", "a")
+        c = _child()
+        c.before_batch([{"function": {"name": "execute", "arguments": "{}"}}])
+        c.after_batch([_row("execute", {"command": "pytest"})])
+        c.close()
+    _parent, got = _advance(_wanted_tap(), inside)
+    assert not [g for g in got if "in" in g or "tasks" in g] and {g["seq"] for g in got} == {1, 2}
+
+
+def test_a_long_task_list_is_cut_around_the_current_one():
+    rows = _Store(*[(f"t{i}", None, "DONE" if i < 15 else "PENDING", f"Task {i} password=hunter2secret " + "x" * 200) for i in range(30)]).rows
+    got = P.task_list(rows, "t15")
+    assert got["of"] == 30 and got["done"] == 15 and len(got["items"]) == P.TASKS_SHOWN
+    assert "t15" in [t["id"] for t in got["items"]]
+    assert all(len(t["title"]) <= P.TASK_TITLE_CHARS and "hunter2" not in t["title"] for t in got["items"])
+    assert [t["id"] for t in P.task_list(rows, "t29")["items"]][-1] == "t29" and P.task_list([], "x") == {}
+
+
+def test_a_split_task_keeps_the_list_at_its_subtasks_and_a_paused_one_says_so():
+    rows = _Store(*[(f"t{i}", None, "DONE" if 0 < i < 20 else "PENDING", f"Task {i}") for i in range(30)],
+                  ("s1", "t20", "PAUSED", "Half"), ("s2", "t20", "PENDING", "Other half")).rows
+    items = P.task_list(rows, "t20")["items"]
+    assert {"s1": "paused", "s2": "next"}.items() <= {t["id"]: t["state"] for t in items}.items()
+    assert "t0" in [t["id"] for t in P.task_list(rows[:30], "deleted")["items"]]      # not there any more: the first open one
+
+
+def test_a_task_step_that_cannot_be_shown_never_breaks_the_turn(monkeypatch):
+    def inside(parent):
+        c = _child()
+        monkeypatch.setattr(P, "tool_key", lambda *a: 1 / 0)
+        monkeypatch.setattr(P, "_ran", lambda *a: 1 / 0)
+        c.before_batch([{"function": {"name": "execute", "arguments": "{}"}}])
+        c.after_batch([_row("execute", {"command": "ls"})])
+        monkeypatch.undo()
+    tap = _wanted_tap()
+    _parent, got = _advance(tap, inside)
+    assert got[-1]["seq"] == 2

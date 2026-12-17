@@ -9,8 +9,8 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 
 STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 STAGE = """
-import { initUI } from './ui.js?v=9';
-const TOOLS = ['Files', 'Web Search', 'Code Sandbox', 'System'];
+import { initUI } from './ui.js?v=10';
+const TOOLS = ['Files', 'Web Search', 'Code Sandbox', 'System', 'Projects'];
 const box = {x: 700, y: 300, w: 40, h: 40}, el = document.createElement('div'); let reading = false;
 const ui = initUI({calm: true, id: t => TOOLS.indexOf(t), name: i => TOOLS[i], color: () => '#fff', ink: () => '#fff', W: () => innerWidth, H: () => innerHeight,
   lit: () => false, cube: () => box, label: () => el, reading: () => reading, read: v => { reading = v; document.body.classList.toggle('reading', v); },
@@ -275,7 +275,7 @@ def test_a_click_keeps_the_card_and_another_conversation_clears_it(page):
 def _live_stream(page):
     """The reply's headers arrive at once and its body stays open, as with the real server."""
     page.evaluate("""() => { const real = window.fetch; window.fetch = (u, o) => String(u) !== '/api/chat' ? real(u, o)
-        : Promise.resolve(new Response(new ReadableStream({start(c) { window.__push = t => { try { c.enqueue(new TextEncoder().encode(t)); } catch {} }; }}), {headers: {'X-Task-ID': 't1'}})); }""")
+        : Promise.resolve(new Response(new ReadableStream({start(c) { window.__push = t => { try { c.enqueue(new TextEncoder().encode(t)); } catch {} }; window.__end = () => c.close(); }}), {headers: {'X-Task-ID': 't1'}})); }""")
 
 
 # ---------- a request and the conversation it belongs to ----------
@@ -1013,7 +1013,8 @@ def test_notifications_are_counted_read_and_never_shown_twice(page):
     page.agent.notices = {"enabled": True, "records": [rec], "watermark": 9}
     page.reload()
     page.wait_for_selector("#bell b")
-    assert page.inner_text("#bell b") == "1" and "backup finished" in page.inner_text("#note")
+    assert page.inner_text("#bell b") == "1"
+    page.wait_for_function("document.querySelector('#note').textContent.includes('backup finished')")
     page.click("#bell")
     assert "The backup finished <img" in page.inner_text("#notices") and page.evaluate("window.PWN") is None
     assert page.locator("#bell b").count() == 0
@@ -1274,3 +1275,81 @@ def test_the_conversation_cannot_be_left_during_an_upload(page):
     assert page.evaluate("sessionStorage.ghost_dash_session") == sid and page.is_disabled("#new")
     page.agent.slow[0].fulfill(body=json.dumps({"filename": "plan.txt"}), content_type="application/json")
     assert _chats(page, 1)[-1]["content"].startswith("read this")
+
+
+# ---------- a project's tasks ----------
+def _tiles(page):
+    return page.evaluate("Object.fromEntries([...document.querySelectorAll('.tile')].map(e => [e.querySelector('header b').textContent, e.innerText]))")
+
+
+def test_a_tasks_steps_light_their_own_cubes_under_their_task(page):
+    _live_stream(page)
+    page.fill("#ask", "Do all the tasks")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.__push && document.querySelector('#go').title === 'Stop'")
+    push = lambda **f: page.evaluate("t => window.__push(t)", _frame(**f))
+    tasks = lambda a, b, n: {"done": n, "of": 2, "items": [{"id": "a", "title": "Write the <b>data</b>", "state": a}, {"id": "b", "title": "Train it", "state": b}]}
+    push(seq=1, tools={"manage_projects.autoadvance": 1}, label="Advancing the project", running=True)
+    push(seq=1, tasks=tasks("now", "next", 0))
+    push(**{"seq": 2, "in": 1, "task": "a", "tools": {"file_system.write": 1}, "label": "Writing a file", "running": True})
+    page.wait_for_function("document.querySelectorAll('.tile').length === 2")
+    t = _tiles(page)
+    assert "Writing a file" in t["Files"] and "0 of 2 tasks done" in t["Projects"] and "Write the <b>data</b>" in t["Projects"]
+    push(**{"seq": 2, "in": 1, "task": "a", "tools": {"file_system.write": 1}, "summary": "Wrote a file", "none": "task"})
+    push(**{"seq": 3, "in": 1, "task": "a", "tools": {"manage_projects.task_update": 1}, "label": "Updating a task", "running": True})
+    push(**{"seq": 3, "in": 1, "task": "a", "tools": {"manage_projects.task_update": 1}, "summary": "Updated a task", "none": "task"})
+    page.wait_for_function("document.querySelector('.tile.ok header b')?.textContent === 'Files'")
+    assert page.locator(".tile.ok").count() == 1                         # Projects still works, whatever its own steps did
+    push(seq=1, tasks=tasks("done", "now", 1))
+    push(**{"seq": 4, "in": 1, "task": "b", "tools": {"execute": 1}, "label": "Running a command", "running": True})
+    push(**{"seq": 4, "in": 1, "task": "b", "tools": {"execute": 1}, "summary": "Ran a command (failed)", "failed": 1, "none": "task",
+            "results": [{"tool": "execute", "kind": "code", "rows": [["cmd", "$ python train.py"]]}]})
+    page.wait_for_function("document.querySelector('.tile.bad header b')?.textContent === 'Code Sandbox'")
+    assert "1 of 2 tasks done" in _tiles(page)["Projects"]
+    push(seq=1, tasks={"done": 2, "of": 2, "items": [{"id": "b", "title": "Train it", "state": "done"}]})
+    push(seq=1, tools={"manage_projects.autoadvance": 1}, summary="Advanced the project's tasks", none="off")
+    page.wait_for_function("[...document.querySelectorAll('.tile')].find(e => e.textContent.includes('Projects'))?.classList.contains('ok') ?? true")
+    page.evaluate("t => window.__push(t)", "data: " + json.dumps({"choices": [{"delta": {"content": "All done."}}]}) + "\n\ndata: [DONE]\n\n")
+    page.evaluate("window.__end()")
+    _idle(page)
+    page.wait_for_function("!document.querySelector('.tile')")
+    _hover(page, "Code Sandbox")
+    page.wait_for_selector(".tile.peek")
+    assert "Train it" in page.inner_text(".tile.peek") and "python train.py" in page.inner_text(".tile.peek")
+    lines = page.evaluate("[...document.querySelectorAll('.steps > *')].map(e => [e.className, e.textContent])")
+    assert [c for c, _ in lines] == ["step", "undertask", "step sub", "step sub", "undertask", "step sub"]
+    assert lines[1][1] == "Write the <b>data</b>" and lines[4][1] == "Train it"      # a name stays when the list moved on
+
+
+def _run_steps(page):
+    _live_stream(page)
+    page.fill("#ask", "Go")
+    page.keyboard.press("Enter")
+    page.wait_for_function("!!window.__push && document.querySelector('#go').title === 'Stop'")
+    return lambda **f: page.evaluate("t => window.__push(t)", _frame(**f))
+
+
+def test_a_step_that_goes_while_the_tab_is_hidden_does_not_keep_the_tile_running(page):
+    push = _run_steps(page)
+    push(seq=1, tools={"execute": 1}, label="One", running=True)
+    push(seq=2, tools={"execute": 1}, label="Two", running=True)
+    page.wait_for_selector(".tile")
+    page.evaluate("Object.defineProperty(document, 'hidden', {value: true, configurable: true})")
+    push(seq=1, gone=True)
+    page.wait_for_timeout(200)
+    page.evaluate("delete document.hidden")
+    push(seq=2, tools={"execute": 1}, summary="Ran a command", none="off")
+    page.wait_for_selector(".tile.ok")
+
+
+@pytest.mark.parametrize("outer, inner, end", [(1, 0, "bad"), (0, 1, "ok")])
+def test_the_projects_tile_ends_as_the_whole_call_did(page, outer, inner, end):
+    push = _run_steps(page)
+    tool = {"manage_projects.autoadvance": 1}
+    push(seq=1, tools=tool, label="Advancing", running=True)
+    push(seq=1, tasks={"done": 0, "of": 1, "items": [{"id": "a", "title": "Only task", "state": "now"}]})
+    page.wait_for_selector(".tile .k-tasks .now")
+    push(**{"seq": 2, "in": 1, "task": "a", "tools": tool, "summary": "Updated a task", "failed": inner, "none": "task"})
+    push(seq=1, tools=tool, summary="Advanced the tasks", failed=outer, none="off")
+    page.wait_for_selector(".tile." + end)
+    assert page.locator(".steps .k-tasks .now").count() == 0 and page.locator(".steps .k-tasks .open").count() == 1    # over: nothing runs

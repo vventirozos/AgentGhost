@@ -10,6 +10,10 @@ reply text. One step (``seq``) goes through these frames:
    model call: "Running execute ×2…" (§4UY S3: a long call showed nothing until it ended);
 2. **detail** ``{seq, detail}`` — while it runs, what a task turn it started is doing (an ``autoadvance``
    runs whole task turns inside one call; they have no tap of their own — §4UY S3);
+   For a client that shows results (``X-Ghost-Results: 1``, the dashboard; §4XU-f) each batch of that task turn
+   is ALSO a step of its own: the frames of 1 and 3 with ``in`` = the running step's seq and ``task`` = the
+   task's id, and no sentence (``none: "task"``). The running step itself gets ``tasks``: ``{items: [{id, title,
+   state}], done, of}`` when a task starts and when it ends;
 3. **done** ``{seq, tools, summary, failed?, cut?}`` — the batch finished: a fixed summary from the tool
    table below ("Ran 2 commands (1 failed) and read a file"); ``gone: true`` instead when nothing in it ran
    (every call refused before it started);
@@ -717,6 +721,81 @@ _PARENT: "contextvars.ContextVar[Optional[ProgressNarrator]]" = contextvars.Cont
     "ghost_progress_parent", default=None)
 
 
+def _ran(rows: Any) -> Tuple[List[Dict[str, Any]], Dict[str, int], Dict[str, int]]:
+    """A batch's tool rows → (its calls, count per tool key, failures per tool key)."""
+    calls: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {}
+    failed: Dict[str, int] = {}
+    for r in rows or []:
+        if not isinstance(r, dict) or not str(r.get("name") or "").strip():
+            continue                        # a tool result row carries its tool's name
+        if r.get("_synthetic"):             # r1: refused/blocked before it ran — not work done
+            continue
+        res = r.get("content")
+        args = getattr(res, "call_args", None)
+        key = result_key(r.get("name"), res)
+        counts[key] = counts.get(key, 0) + 1
+        if getattr(res, "is_failure", False) is True:
+            failed[key] = failed.get(key, 0) + 1
+        calls.append({"tool": key, "args": args if isinstance(args, dict) else "",
+                      "result": str(res or ""), "how": _how(res, r.get("name"))})
+    return calls, counts, failed
+
+
+TASKS_SHOWN = 8
+TASK_TITLE_CHARS = 90
+_TASK_STATES = {"DONE": "done", "IN_PROGRESS": "now", "FAILED": "failed", "NEEDS_USER": "you", "BLOCKED": "you", "PAUSED": "paused"}
+
+
+def task_list(rows: Any, current: str) -> Dict[str, Any]:
+    """§4XU-f: a project's tasks for the client: the ones that are work (a task split into subtasks is its
+    subtasks), in the project's order, at most ``TASKS_SHOWN`` around ``current``; ``done`` and ``of`` count all."""
+    rows = [r for r in rows or [] if isinstance(r, dict) and r.get("id")]
+    ids, under = {r["id"] for r in rows}, {}
+    above = {r["id"]: r.get("parent_id") for r in rows}
+    for r in rows:
+        p = r.get("parent_id")
+        under.setdefault(p if p in ids else None, []).append(r)
+    out: List[Dict[str, Any]] = []
+    stack = list(reversed(under.get(None, [])))
+    while stack and len(out) < 1000:
+        r = stack.pop()
+        below = under.pop(r["id"], None)
+        if below:
+            stack.extend(reversed(below))
+            continue
+        out.append(r)
+    if not out:
+        return {}
+
+    def within(tid: Any) -> bool:               # the current task, or a subtask it was split into
+        for _ in range(32):
+            if tid == current:
+                return True
+            tid = above.get(tid)
+            if tid is None:
+                break
+        return False
+    open_ = next((i for i, r in enumerate(out) if str(r.get("status") or "").upper() != "DONE"), 0)
+    at = next((i for i, r in enumerate(out) if within(r["id"])), open_)
+    first = max(0, min(at - TASKS_SHOWN // 2, len(out) - TASKS_SHOWN))
+    state = lambda r: _TASK_STATES.get(str(r.get("status") or "").upper(), "next")  # noqa: E731
+    return {"items": [{"id": str(r["id"]), "title": _clip(_redact(str(r.get("description") or "")[:600]), TASK_TITLE_CHARS),
+                       "state": state(r)} for r in out[first:first + TASKS_SHOWN]],
+            "done": sum(state(r) == "done" for r in out), "of": len(out)}
+
+
+def show_tasks(store: Any, project_id: Any, current: Any) -> None:
+    """A task turn of the running step starts or has ended (``project_turns``): show the project's tasks to a
+    client that asked. Reads the store only then. Never raises."""
+    try:
+        parent = _PARENT.get()
+        if parent is not None and parent.shows_tasks:
+            parent.tasks(str(current or ""), task_list(store.list_tasks(project_id), str(current or "")))
+    except Exception as e:  # noqa: BLE001 — progress never breaks a turn
+        logger.debug("task list not shown: %s: %s", type(e).__name__, e)
+
+
 class ProgressNarrator:
     """One per streamed owner request (``for_request``). The turn loop calls ``before_batch`` when it
     dispatches a tool batch and ``after_batch`` when the batch is done; ``close`` when the answer starts.
@@ -735,6 +814,8 @@ class ProgressNarrator:
         self._live: Optional[Dict[str, Any]] = None   # the step started and not done
         self._why_quiet = why_quiet or ("off" if llm_client is None else "")
         self._token = None
+        self.task = ""                             # §4XU-f: the project task whose turn runs inside the live step
+        self._inner: List["_TaskTurnNarrator"] = []   # those turns: their running steps end with this one
         self.known: frozenset = frozenset()          # the registered tool names (``for_request`` reads them)
 
     @classmethod
@@ -801,28 +882,33 @@ class ProgressNarrator:
         except Exception:  # noqa: BLE001
             pass
 
+    @property
+    def shows_tasks(self) -> bool:
+        return not self.closed and self._live is not None and getattr(self.tap, "progress_results", False) is True
+
+    def tasks(self, current: str, listing: Dict[str, Any]) -> None:
+        """§4XU-f: the project's tasks, when one of them starts or ends inside the running step."""
+        self.task = str(current or "")
+        if self.shows_tasks and listing:
+            try:
+                self.tap.progress({"seq": self._live["seq"], "tasks": listing})
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _end_inner(self) -> None:
+        inner, self._inner, self.task = self._inner, [], ""
+        for n in inner:
+            n.close()
+
     def after_batch(self, rows: List[Dict[str, Any]], reasoning: str = "", content: str = "") -> None:
         """The batch's tool rows (what it appended to ``tools_run_this_turn``): its step is done; ask Nova
         for its sentence in the background."""
         if self.closed:
             return
         try:
+            self._end_inner()
             live, self._live = self._live, None
-            calls, counts, failed = [], {}, {}
-            for r in rows or []:
-                if not isinstance(r, dict) or not str(r.get("name") or "").strip():
-                    continue                        # a tool result row carries its tool's name
-                if r.get("_synthetic"):             # r1: refused/blocked before it ran — not work done
-                    continue
-                res = r.get("content")
-                args = getattr(res, "call_args", None)
-                key = result_key(r.get("name"), res)
-                counts[key] = counts.get(key, 0) + 1
-                if getattr(res, "is_failure", False) is True:
-                    failed[key] = failed.get(key, 0) + 1
-                calls.append({"tool": key, "args": args if isinstance(args, dict) else "",
-                              "result": str(res or ""),
-                              "how": _how(res, r.get("name"))})
+            calls, counts, failed = _ran(rows)
             if not calls:
                 if live is not None:                # it started, nothing in it ran
                     self.tap.progress({"seq": live["seq"], "gone": True})
@@ -861,6 +947,7 @@ class ProgressNarrator:
             logger.debug("progress step skipped: %s: %s", type(e).__name__, e)
 
     def _finish_live(self) -> None:
+        self._end_inner()
         live, self._live = self._live, None
         if live is None:
             return
@@ -956,40 +1043,87 @@ class ProgressNarrator:
 
 class _TaskTurnNarrator:
     """A turn run inside a running step of the request (a project task turn of ``autoadvance``): no tap of
-    its own, no sentences — its batches become the parent's running step's detail."""
+    its own, no sentences — its batches become the parent's running step's detail and, for a client that shows
+    results, steps of their own inside it (§4XU-f)."""
 
     def __init__(self, parent: ProgressNarrator):
         self.parent = parent
         self.steps: List[Dict[str, Any]] = []      # nothing is kept for the inner turn's record
         self.closed = False
+        self._inside = (parent._live or {}).get("seq")
+        self._task = parent.task
+        self._live: Optional[Dict[str, Any]] = None
+        parent._inner.append(self)
 
     def before_batch(self, tool_calls: Any) -> None:
+        try:
+            self._before(tool_calls)
+        except Exception as e:  # noqa: BLE001 — progress never breaks a turn
+            logger.debug("task step start skipped: %s: %s", type(e).__name__, e)
+
+    def after_batch(self, rows: List[Dict[str, Any]], reasoning: str = "", content: str = "") -> None:
+        try:
+            self._after(rows)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("task step skipped: %s: %s", type(e).__name__, e)
+
+    def _before(self, tool_calls: Any) -> None:
         if self.closed:
             return
         counts: Dict[str, int] = {}
         for name, args in _calls_of_tool_calls(tool_calls):
             k = tool_key(name, args)
             counts[k] = counts.get(k, 0) + 1
-        self.parent.detail(running_label(counts, self.parent.known))
+        label = running_label(counts, self.parent.known)
+        self.parent.detail(label)
+        self._end_step()
+        if counts and self.parent.shows_tasks:
+            self.parent.seq += 1
+            self._live = {"seq": self.parent.seq, "tools": counts}
+            self._send({"label": label, "running": True})
 
-    def after_batch(self, rows: List[Dict[str, Any]], reasoning: str = "", content: str = "") -> None:
+    def _send(self, frame: Dict[str, Any]) -> None:
+        live = self._live
+        if live is None:
+            return
+        try:
+            self.parent.tap.progress({"seq": live["seq"], "in": self._inside, "task": self._task,
+                                      "tools": live["tools"], "at": round(time.time(), 1), **frame})
+        except Exception as e:  # noqa: BLE001 — progress never breaks a turn
+            logger.debug("task step skipped: %s: %s", type(e).__name__, e)
+
+    def _end_step(self) -> None:
+        """A batch that started and never finished (it raised, or the turn was stopped) ends cut."""
+        if self._live is not None:
+            self._send({"summary": summary(self._live["tools"], known=self.parent.known), "cut": True, "none": "cut"})
+            self._live = None
+
+    def _after(self, rows: List[Dict[str, Any]]) -> None:
         if self.closed:
             return
-        counts: Dict[str, int] = {}
-        failed: Dict[str, int] = {}
-        for r in rows or []:
-            if not isinstance(r, dict) or not str(r.get("name") or "").strip() or r.get("_synthetic"):
-                continue
-            res = r.get("content")
-            k = result_key(r.get("name"), res)
-            counts[k] = counts.get(k, 0) + 1
-            if getattr(res, "is_failure", False) is True:
-                failed[k] = failed.get(k, 0) + 1
+        calls, counts, failed = _ran(rows)
         text = summary(counts, failed, self.parent.known | {k.split(".")[0] for k in counts})
         if text:
             self.parent.detail("Task turn: " + text[0].lower() + text[1:])
+        if self._live is None:
+            return
+        if not calls:                               # it started, nothing in it ran
+            self._send({"gone": True})
+        else:
+            self._live["tools"] = counts
+            frame: Dict[str, Any] = {"summary": text, "none": "task"}
+            if failed:
+                frame["failed"] = sum(failed.values())
+            from .step_preview import previews
+            shown = previews(calls)
+            if shown:
+                frame["results"] = shown
+            self._send(frame)
+        self._live = None
 
     def close(self) -> None:
+        if not self.closed:
+            self._end_step()
         self.closed = True
 
 

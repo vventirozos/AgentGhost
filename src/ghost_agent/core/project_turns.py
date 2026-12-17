@@ -2199,6 +2199,9 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         return None
     pretty_log("Task Turn", f"{origin} · {str(tid)[:8]} · {classification} · "
                f"{str(nxt.description or '')[:70]}", icon=Icons.BRAIN_PLAN)
+    from .progress import show_tasks
+    show_tasks(store, project_id, tid)          # §4XU-f: the owner's dashboard shows the task list and this task's steps
+
     def _held_files(hid: str, h: Dict[str, Any], description: str) -> list:
         """Round 4 m8: what a hold keeps for the owner's re-check — the task's OWN DONE deliverables, and files the
         turn wrote under the path the task declared; never every file the turn touched."""
@@ -2605,6 +2608,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         watch.keep_task_edits()                 # §4XE: the task's edit times for its next turn
         _release_subtasks()
         _flush_idle()
+        show_tasks(store, project_id, tid)
     # round 5 M3: the advancer books the daily allowance from this, once — any call ran = the turn worked
     res.worked = bool(watch.n > 0 or exit_kind in ("", "timeout"))
     return res

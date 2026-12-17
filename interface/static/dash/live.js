@@ -32,14 +32,17 @@ export function cubesOf(tools) {
 export function mergeStep(steps, f) {
   if (!f || typeof f !== 'object' || !Number.isFinite(Number(f.seq))) return null;
   const seq = Number(f.seq), at = steps.findIndex((s) => s.seq === seq);
-  if (f.gone === true) { if (at >= 0) { steps[at].gone = true; return steps.splice(at, 1)[0]; } return null; }
+  if (f.gone === true) { if (at >= 0) { steps[at].gone = steps[at].done = true; return steps.splice(at, 1)[0]; } return null; }
   let s = steps[at];
   if (!s) {
     if (!f.tools && !f.summary && !f.label) return null;
-    s = { seq, tools: {}, label: '', detail: '', summary: '', text: '', failed: 0, cut: false, done: false, settled: false, results: [] };
+    s = { seq, tools: {}, label: '', detail: '', summary: '', text: '', failed: 0, cut: false, done: false, settled: false, results: [], task: '', inside: 0, tasks: null, names: {} };
     steps.push(s); steps.sort((a, b) => a.seq - b.seq);
   }
   if (f.tools && typeof f.tools === 'object') s.tools = { ...f.tools };
+  if (f.in) { s.inside = Number(f.in) || 0; s.task = String(f.task || ''); }      // a project task's step, inside step `in`
+  if (f.tasks && Array.isArray(f.tasks.items)) s.tasks = { done: Number(f.tasks.done) || 0, of: Number(f.tasks.of) || 0, items: f.tasks.items.filter((t) => t && t.id).map((t) => ({ id: String(t.id), title: String(t.title || ''), state: String(t.state || '') })) };
+  if (f.tasks && s.tasks) for (const t of s.tasks.items) s.names[t.id] = t.title;      // the list moves along; an earlier task keeps its name
   if (f.label) s.label = String(f.label);
   if (f.detail && !s.done) s.detail = String(f.detail);
   if (f.summary) { s.summary = String(f.summary); s.done = true; s.detail = ''; s.failed = Number(f.failed) || 0; s.cut = f.cut === true; }
@@ -48,6 +51,8 @@ export function mergeStep(steps, f) {
   if (f.none) s.settled = true;          // no sentence will come
   return s;
 }
+/** The task a step worked on, as its project's latest list names it: its title, or ''. */
+export const taskTitle = (steps, s) => (s.task && steps.find((x) => x.seq === s.inside)?.names[s.task]) || '';
 export const stepLine = (s) => s.text || s.summary || s.detail || s.label || 'Working';
 
 /** Reads one SSE body. `on` = {progress, retract, unparsed, text(chunk, isPrefix), error}. Resolves true when the
