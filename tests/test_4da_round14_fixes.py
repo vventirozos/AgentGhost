@@ -101,37 +101,6 @@ class TestAnAllTreatmentTurnDoesNotEscapeThePrune:
             "_worst_inflation > _TOOL_DESC_AGGREGATE_SLACK", prune
 
 
-class TestTheLivenessProbesSeeEveryLoadLine:
-    def test_all_three_load_shapes_match(self):
-        """⚠ Round 13 added a THIRD load line ("was promoted UNGATED")
-        and neither probe matched it — so the instrument whose job is to
-        catch a silently-inoperative subsystem went blind precisely for
-        the artifacts adopted with NO A/B."""
-        import re
-        from ghost_agent.core import liveness as LV
-        pat = re.compile(LV._GEPA_LOAD_PATTERN)
-        for line in (
-                "GEPA: loaded tuned instruction for x (10 chars, sha "
-                "abc12345, gate g)",
-                "GEPA: artifact 'x' (sha abc12345) predates the gate "
-                "schema — no gate identity",
-                "GEPA: artifact 'x' (sha abc12345) was promoted UNGATED "
-                "(--no-ab-gate): no A/B measured it"):
-            assert pat.search(line), line
-
-    def test_the_applies_probe_uses_the_SAME_pattern(self):
-        """A second, narrower copy is how the two views came to disagree
-        in the first place."""
-        import ast
-        from pathlib import Path
-        src = Path("src/ghost_agent/core/liveness.py").read_text()
-        fn = next(n for n in ast.walk(ast.parse(src))
-                  if isinstance(n, ast.FunctionDef)
-                  and n.name == "_gepa_applies_probe")
-        body = ast.unparse(fn)
-        assert "_GEPA_LOAD_PATTERN" in body, body[:400]
-        assert "'GEPA: loaded tuned instruction'" not in body
-
 
 class TestTheSetLevelCaveatReachesTheReader:
 

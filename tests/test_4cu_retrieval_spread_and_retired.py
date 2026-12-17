@@ -275,15 +275,6 @@ class TestSpreadMatchesItsOwnRow:
         assert row["spread"]["total"] == 13
 
 
-class TestSpreadIsAbsentWhereThereIsNoPerItemChannel:
-    def test_gepa_carries_no_spread(self, home):
-        # (the evolve.candidates probe left with ghost_agent/evolve)
-        rows = yield_all(home)["rows"]
-        assert _row(rows, "prompts.gepa")["spread"] is None, (
-            "prompts.gepa has no per-item counter — a spread here would be "
-            "fabricated")
-
-
 class TestRetiredSortsWithTheSettledStates:
     def test_status_is_a_known_state(self):
         assert _yield_status(YieldResult(minted=1, invoked=0,
@@ -391,14 +382,19 @@ class TestRender:
         assert "CONSUMED BUT COLLAPSED" not in out
         assert UNDERPOWERED in out
 
-    def test_the_retired_mark_is_eight_chars_like_every_other(self, home):
-        """A short mark shifts the whole row's columns left."""
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "planning.decompose.json.retired-4cw").write_text("{}")
+    def test_the_retired_mark_is_eight_chars_like_every_other(
+            self, monkeypatch, home):
+        """A short mark shifts the whole row's columns left. (A stand-in
+        RETIRED row: the real one, `prompts.gepa`, went 2026-12-17.)"""
+        probe = L.YieldProbe(
+            "demo.retired", "nowhere",
+            lambda h: L.YieldResult(minted=0, activated=0, invoked=0,
+                                    status=RETIRED, note="withdrawn"),
+            activated_means="x", invoked_means="y")
+        monkeypatch.setattr(L, "YIELD_PROBES", list(L.YIELD_PROBES) + [probe])
         line = next(ln for ln in render_yield(home).splitlines()
-                    if "prompts.gepa" in ln and RETIRED in ln)
-        assert line.index("prompts.gepa") == 8
+                    if "demo.retired" in ln and RETIRED in ln)
+        assert line.index("demo.retired") == 8
 
     def test_render_never_raises_on_a_bare_home(self, tmp_path):
         assert "LOOP YIELD" in render_yield(tmp_path)
@@ -536,131 +532,6 @@ class TestTheFloorNeverPrintsAVacuousZero:
                     assert "below 0%" not in sp.why, (n, total, sp.why)
 
 
-class TestARetiredArtifactIsNotAnEmptyLoop:
-    """⚠ Retiring `planning.decompose` (2026-08-24, measured worse than
-    its own seed) left zero live `.json` files, and the row rendered
-    `empty · minted 0 · invoked 135` — "this loop has minted NOTHING
-    yet" printed beside 135 recorded loads of the thing it minted.
-
-    The suffix filter is right: a retired artifact must not count as
-    live output. The STATE was wrong. EMPTY's own contract is "produced
-    nothing", and "the gate withdrew everything it produced" is the
-    opposite finding with the opposite remedy."""
-
-    def _row(self, home):
-        return _row(yield_all(home)["rows"], "prompts.gepa")
-
-    def _log(self, home, n):
-        import time
-        lg = home / "system" / "ghost-agent.log"
-        lg.parent.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        lg.write_text("\n".join(
-            f"{stamp} - GhostAgent - INFO - GEPA: loaded tuned instruction x"
-            for _ in range(n)) + "\n")
-
-    def test_only_withdrawn_artifacts_reads_RETIRED_not_EMPTY(self, home):
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "planning.decompose.json.retired-4cw").write_text("{}")
-        (d / "verifier.enumerate.json.noop.retired").write_text("{}")
-        self._log(home, 3)
-        r = self._row(home)
-        assert r["status"] == RETIRED, r["status"]
-        assert "GATE WORKING" in r["note"]
-        assert "minted nothing" in r["note"]
-
-    def test_a_GENUINELY_empty_optim_dir_still_reads_EMPTY(self, home):
-        """Negative control: a fresh box has produced nothing, and that
-        must not be dressed up as a working gate."""
-        (home / "system" / "optim").mkdir(parents=True, exist_ok=True)
-        assert self._row(home)["status"] == "empty"
-
-    def test_a_LIVE_artifact_outranks_the_withdrawn_ones(self, home):
-        import json as _j
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "planning.decompose.json.retired-4cw").write_text("{}")
-        (d / "planning.decompose.json").write_text(
-            _j.dumps({"optimized_instruction": "do the thing"}))
-        r = self._row(home)
-        assert r["status"] != RETIRED
-        assert r["minted"] == 1 and r["activated"] == 1
-
-    def test_the_note_names_the_withdrawn_files(self, home):
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "planning.decompose.json.retired-4cw").write_text("{}")
-        self._log(home, 2)
-        assert "planning.decompose.json.retired-4cw" in self._row(home)["note"]
-
-
-class TestTwoViewsMustNotContradictEachOther:
-    """⚠ After the 2026-08-24 retirement, ONE SCREEN said both things
-    about ONE loop: SUBSYSTEM LIVENESS printed
-    `gepa.applies fired n=28 last 12.3h ago` fifty lines above LOOP
-    YIELD's `† END prompts.gepa retired`. Both were literally true — the
-    window is 168h and the loads are real history — and the older probe
-    would keep reading FIRED for another seven days about a loop that is
-    settled dead. Neither view knew about the other.
-
-    A count inside a window is not wrong. A count presented without the
-    fact that its subject has been WITHDRAWN is."""
-
-    def _probe(self, home):
-        from ghost_agent.core.liveness import probe_all
-        return next(r for r in probe_all(home)["rows"]
-                    if r["name"] == "gepa.applies")
-
-    def _log(self, home, n):
-        p = home / "system" / "ghost-agent.log"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        # Lines carry a leading 'YYYY-MM-DD HH:MM:SS' stamp — `_log_probe`
-        # parses it to apply the window, so a bare HH:MM:SS fixture is
-        # silently outside every window and counts zero.
-        import time
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        p.write_text("\n".join(
-            f"{stamp} - GhostAgent - INFO - GEPA: loaded tuned instruction "
-            f"for 'x' (10 chars, sha deadbeef)" for _ in range(n)) + "\n")
-
-    def test_loads_of_a_WITHDRAWN_artifact_are_annotated(self, home):
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "planning.decompose.json.retired-4cw").write_text("{}")
-        self._log(home, 3)
-        note = self._probe(home)["note"] or ""
-        assert "HISTORICAL" in note
-        assert "no longer served" in note
-        assert "RETIRED" in note
-
-    def test_loads_of_a_LIVE_artifact_are_NOT_annotated(self, home):
-        """Negative control — the annotation must not fire while an
-        artifact is actually being served."""
-        import json as _j
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "planning.decompose.json.retired-4cw").write_text("{}")
-        (d / "planning.decompose.json").write_text(
-            _j.dumps({"optimized_instruction": "live"}))
-        self._log(home, 3)
-        assert "HISTORICAL" not in (self._probe(home)["note"] or "")
-
-    def test_no_annotation_when_there_are_no_loads(self, home):
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "x.json.retired-4cw").write_text("{}")
-        self._log(home, 0)
-        assert "HISTORICAL" not in (self._probe(home)["note"] or "")
-
-    def test_the_probe_still_counts_correctly(self, home):
-        """The annotation must not disturb the number it annotates."""
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "x.json.retired-4cw").write_text("{}")
-        self._log(home, 7)
-        assert self._probe(home)["count"] == 7
-
 
 class TestTheDerivedZeroReachesTheOperator:
     """⚠ `derived_zero` reached the row MARK and the `blocked` summary and
@@ -692,32 +563,3 @@ class TestTheDerivedZeroReachesTheOperator:
                if "skills.acquired" in l or "why the zero" in l]
         assert not any("why the zero" in l for l in out)
 
-    def test_a_retired_loop_with_an_UNREADABLE_log_claims_no_count(self, home):
-        """⚠ The RETIRED branch returned BEFORE the NO_SOURCE check, so an
-        unreadable log became `invoked 0` with the note "the 0 loads are
-        historical" — a FABRICATED zero. That is the missing-vs-empty
-        conflation this module's own docstring calls "the finding", and a
-        live artifact with no log already handles it correctly."""
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "planning.decompose.json.retired-4cw").write_text("{}")
-        # no ghost-agent.log at all
-        r = _row(yield_all(home)["rows"], "prompts.gepa")
-        assert r["status"] == RETIRED
-        assert r["invoked"] is None, (
-            "an unreadable log was reported as a measured zero")
-        assert "no load count is claimed" in r["note"]
-
-    def test_but_a_READABLE_log_still_gives_the_count(self, home):
-        d = home / "system" / "optim"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "planning.decompose.json.retired-4cw").write_text("{}")
-        import time
-        lg = home / "system" / "ghost-agent.log"
-        lg.parent.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        lg.write_text("\n".join(
-            f"{stamp} - GhostAgent - INFO - GEPA: loaded tuned instruction x"
-            for _ in range(4)) + "\n")
-        r = _row(yield_all(home)["rows"], "prompts.gepa")
-        assert r["status"] == RETIRED and r["invoked"] == 4

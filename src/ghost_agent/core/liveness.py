@@ -376,44 +376,6 @@ def _count_user_turns(home: Path, window_h: float) -> tuple:
 # Everything here is DELIBERATELY outside autonomous_activity.jsonl. The phases
 # inside it stay with `learning_health.activity_liveness`; duplicating them
 # would create the two-implementations drift this repo keeps being bitten by.
-def _gepa_applies_probe(home: Path) -> ProbeResult:
-    """Loader loads over 7 days — ANNOTATED when the loop is retired.
-
-    ⚠ Two views on ONE screen said opposite things about the same loop.
-    After the 2026-08-24 retirement, SUBSYSTEM LIVENESS printed
-    `gepa.applies fired n=28 last 12.3h ago` fifty lines above LOOP
-    YIELD's `† END prompts.gepa retired`. Both were literally true — the
-    window is 168h and the loads are real history — and the older probe
-    would keep reading FIRED for another seven days about a loop that is
-    settled dead. Neither view knew about the other.
-
-    A count inside a window is not wrong; a count presented without the
-    fact that its subject has been withdrawn is. So this probe asks the
-    yield side and says so.
-    """
-    # ⚠ THE SAME THREE LINES. A narrow pattern here read ZERO for a
-    # fully-applied artifact whose load line happened to be the WARNING
-    # form — and after round 13 there are two warning forms.
-    res = _log_probe(_GEPA_LOAD_PATTERN, window_h=168.0)(home)
-    try:
-        d = home / "system" / "optim"
-        live = [f for f in d.glob("*.json")] if d.is_dir() else []
-        withdrawn = ([f for f in d.iterdir()
-                      if f.is_file() and ".json." in f.name
-                      and any(k in f.name
-                              for k in ("retired", "rejected", "noop"))]
-                     if d.is_dir() else [])
-    except Exception:                                       # noqa: BLE001
-        return res
-    if withdrawn and not live and (res.count or 0):
-        res.note = ((res.note + ". ") if res.note else "") + (
-            f"⚠ these are HISTORICAL: every artifact has since been "
-            f"withdrawn ({len(withdrawn)} on disk, 0 live), so the loads "
-            f"in this 168h window are of prompts no longer served. See "
-            f"LOOP YIELD `prompts.gepa`, which reads RETIRED")
-    return res
-
-
 PROBES: List[Probe] = [
     # ⚠ REVIEW ROUND 1: the pattern was `\bverify\b`, which does NOT match
     # "verifier" (verif-Y vs verifi-ER). The real mirror line reads
@@ -442,9 +404,6 @@ PROBES: List[Probe] = [
                      # prose under its own title ("drafting —").
                      exclude=r"(?:thinking|drafting) —"),
           denominator=DEN_REQUESTS),
-    Probe("gepa.applies", EXPECT_ON_DEMAND,
-          "system/ghost-agent.log — loader INFO on artifact load",
-          _gepa_applies_probe),
 ]
 
 
@@ -966,126 +925,11 @@ def _yield_acquired_skills(home: Path) -> YieldResult:
 # §4TD 2026-11-06. An old `skills_playbook.json` is no longer read by anything.)
 
 
-#: ⚠ REVIEW ROUND 2 rewrote this signal three times over.
-#:
-#:  * The pattern matched ONE of the loader's two "I served this artifact"
-#:    lines. `optim/loader.py` logs "loaded tuned instruction" only when
-#:    the artifact carries a `gate_arm`, and logs a WARNING — "predates the
-#:    gate schema" — for one that does not, THEN serves it anyway. Twenty
-#:    such lines are on the live log. A fully-applied artifact read BARREN.
-#:  * `_log_probe` counts inside a window but takes `last_ts` over ALL
-#:    matches, so an artifact last served 300h ago rendered
-#:    "invoked 0 | last 300.0h ago" — self-contradictory, in the loudest
-#:    state on the view. Counting all-time makes the two agree.
-#:  * The line fires on a CACHE MISS, so it counts artifact LOADS (roughly,
-#:    process boots per signature), not applications. Saying "applies"
-#:    would be the same category error as round 1's `invoked = packets`.
-#:    The column says LOADS, and the note says what that means.
-_GEPA_LOAD_WINDOW_H = 24.0 * 365 * 20          # effectively all-time
-# ⚠ EVERY LOAD LINE, AND THERE ARE NOW THREE. §4DA round 13 added a
-# third — an artifact promoted with `--no-ab-gate` warns "was promoted
-# UNGATED" instead of "predates the gate schema" — and neither probe
-# matched it, so the `silent-inoperative-subsystems` instrument went
-# blind precisely for the artifacts adopted with NO A/B, the ones it most
-# needs to watch. The comment below records the same defect one shape
-# earlier ("a fully-applied artifact read BARREN"); the pattern is
-# anchored on the shared prefix now so a fourth phrasing cannot repeat
-# it.
-_GEPA_LOAD_PATTERN = (r"GEPA: (loaded tuned instruction|artifact '[^']+' "
-                      r"\(sha [0-9a-f]+\) (?:predates the gate schema"
-                      r"|was promoted UNGATED))")
-
-
-def _yield_gepa(home: Path) -> YieldResult:
-    """Tuned prompt artifacts, and how often one was actually loaded.
-
-    ⚠ REVIEW ROUND 1. This reported UNMEASURED, on the reasoning that
-    apply counters are per-process and reset at boot. That is true of the
-    IN-PROCESS counter and false of the system: the loader logs a line on
-    every artifact load, `_log_probe` reads it, and THIS FILE already has
-    a `gepa.applies` probe doing exactly that — which printed a live count
-    in the same report, 390 lines above, while this row said "never".
-    Claiming UNMEASURED prescribes "wire a counter"; the counter existed.
-
-    The log line fires on a cache MISS, so the count is a lower bound —
-    durable, timestamped, and strictly better than an unknown.
-    """
-    d = home / "system" / "optim"
-    if not d.is_dir():
-        return YieldResult(note="system/optim absent")
-    valid = 0
-    names = []
-    for f in sorted(d.glob("*.json")):
-        names.append(f.name)
-        data = _read_json(home, str(f.relative_to(home)))
-        opt = (data or {}).get("optimized_instruction")
-        if isinstance(opt, str) and opt.strip():
-            valid += 1
-    # ⚠ A RETIRED ARTIFACT IS NOT "MINTED NOTHING". Retiring
-    # `planning.decompose` (2026-08-24, measured worse than its own seed)
-    # left zero live `.json` files, and the row rendered
-    # `empty · minted 0 · invoked 135` — "this loop has minted NOTHING
-    # yet" printed beside 135 recorded loads of the thing it minted. The
-    # suffix filter is right (a retired artifact must not count as live
-    # output); the STATE was wrong, because EMPTY's contract is "produced
-    # nothing" and this loop produced something that was then withdrawn.
-    #
-    # Retired/rejected files are counted separately and reported, so the
-    # row can say "the gate worked" rather than "nothing happened" —
-    # opposite findings with opposite remedies.
-    withdrawn = sorted(
-        f.name for f in d.iterdir()
-        if f.is_file() and ".json." in f.name
-        and any(k in f.name for k in ("retired", "rejected", "noop")))
-    loads = _log_probe(_GEPA_LOAD_PATTERN,
-                       window_h=_GEPA_LOAD_WINDOW_H)(home)
-    if not names and withdrawn:
-        # ⚠ RETURNED BEFORE THE NO_SOURCE CHECK BELOW, so an unreadable
-        # log became `invoked 0` with the note "the 0 loads are
-        # historical" — a FABRICATED zero, which is the missing-vs-empty
-        # conflation this module's own docstring calls "the finding".
-        # A live artifact with no log correctly claims no count; a
-        # retired one must do the same.
-        if loads.status == NO_SOURCE:
-            return YieldResult(
-                minted=0, activated=0, invoked=None, status=RETIRED,
-                note=(f"no LIVE artifact, {len(withdrawn)} withdrawn one(s) "
-                      f"on disk — the loop produced artifacts and every one "
-                      f"has been retired or rejected. "
-                      f"{loads.note or 'the agent log is unreadable'}, so no "
-                      f"load count is claimed"))
-        return YieldResult(
-            minted=0, activated=0, invoked=loads.count or 0,
-            last_invoked=loads.last_ts, status=RETIRED,
-            note=(f"no LIVE artifact, but {len(withdrawn)} withdrawn one(s) "
-                  f"on disk ({', '.join(withdrawn[:3])}"
-                  f"{'…' if len(withdrawn) > 3 else ''}) — this loop has "
-                  f"produced artifacts and every one has since been retired "
-                  f"or rejected. That is the GATE WORKING, not a loop that "
-                  f"minted nothing; the read sites fall back to the "
-                  f"hand-written instruction. The {loads.count or 0} loads "
-                  f"are historical, of artifacts no longer served"))
-    if loads.status == NO_SOURCE:
-        return YieldResult(
-            minted=len(names), activated=valid, invoked=None,
-            note=f"{loads.note or 'the agent log is unreadable'} — the load "
-                 f"signal lives in it, so no count is claimed")
-    return YieldResult(
-        minted=len(names),
-        activated=valid,
-        invoked=loads.count or 0,
-        last_invoked=loads.last_ts,
-        note="counts artifact LOADS from the loader's own log lines (both "
-             "the gated and the predates-the-gate-schema shape — the "
-             "loader serves both). ⚠ NOT applies: the line fires on a "
-             "CACHE MISS, so this is roughly loads-per-process and a LOWER "
-             "BOUND on how often the artifact was used; a long-running "
-             "daemon can serve it thousands of times and log once. All-time "
-             "so the count and the age agree. Retired/rejected/candidate "
-             "files are excluded by the .json suffix filter",
-        derived_zero=("the agent log has been rotated or truncated"
-                      if valid and not (loads.count or 0) else ""),
-    )
+# (The `prompts.gepa` row and the `gepa.applies` liveness probe went 2026-12-17:
+# the tuned-prompt loop was retired with the learning system (§4SZ) and its
+# store `system/optim` is gone, so the row read as a missing-source warning
+# the agent repeated to the owner. The loader still serves any artifact a
+# future `system/optim` holds; nothing reports on it.)
 
 
 def _yield_rubric_shadow(home: Path) -> YieldResult:
@@ -1227,12 +1071,6 @@ YIELD_PROBES: List[YieldProbe] = [
                _yield_acquired_skills,
                activated_means="status == active (a degradation flag — see note)",
                invoked_means="usage_count summed (excludes 'infra' results)"),
-    YieldProbe("prompts.gepa",
-               "system/optim/*.json",
-               _yield_gepa,
-               activated_means="artifact carries a usable instruction",
-               invoked_means=("artifact LOADS from the loader's own log, "
-                              "ALL-TIME — a lower bound; see the note")),
     YieldProbe("verifier.rubric_shadow",
                "system/verifier/rubric_shadow.jsonl",
                _yield_rubric_shadow,

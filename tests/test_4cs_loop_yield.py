@@ -87,19 +87,6 @@ class TestStateDerivation:
             YieldResult(minted=1, invoked=0, status=GATED)) == GATED
 
 
-# ── the loops whose zero would be a LIE ──────────────────────────────────
-class TestUnmeasuredLoops:
-    def test_gepa_applies_are_per_process_so_not_claimed(self, home):
-        (home / "system" / "optim").mkdir(parents=True)
-        _w(home, "system/optim/planning.decompose.json",
-           {"optimized_instruction": "do the thing"})
-        _w(home, "system/optim/broken.json", {"optimized_instruction": "  "})
-        res = L._yield_gepa(home)
-        assert res.minted == 2 and res.activated == 1
-        assert res.invoked is None
-        assert _yield_status(res) == UNMEASURED
-
-
 # ── the view itself ──────────────────────────────────────────────────────
 class TestYieldView:
     def test_a_raising_probe_is_NO_SOURCE_and_never_crashes(self, monkeypatch, home):
@@ -193,7 +180,7 @@ class TestYieldView:
         feature could be deleted with the suite green. It now asserts the
         registry is populated and that every declared probe appears.
         """
-        assert len(YIELD_PROBES) >= 3, "the probe registry was emptied"   # §4NM: mining.failure_envs left; §4TA: macros; §4TD: lessons
+        assert len(YIELD_PROBES) >= 2, "the probe registry was emptied"   # §4NM: mining.failure_envs left; §4TA: macros; §4TD: lessons; 12-17: prompts.gepa
         rows = yield_all(home)["rows"]
         assert len(rows) == len(YIELD_PROBES), "rows were dropped or capped"
         assert {r["name"] for r in rows} == {p.name for p in YIELD_PROBES}
@@ -208,10 +195,11 @@ class TestYieldView:
         names = {p.name for p in YIELD_PROBES}
         # ("evolve.candidates" went with ghost_agent/evolve, §4NM;
         #  "macros.auto_mined" with the macro engine, §4TA)
-        for required in ("skills.acquired",
-                         "prompts.gepa"):
+        # ("prompts.gepa" went 2026-12-17: retired loop, store gone)
+        for required in ("skills.acquired",):
             assert required in names, f"{required} is not probed"
         assert "macros.auto_mined" not in names
+        assert "prompts.gepa" not in names
 
     def test_no_row_is_silently_dropped_or_capped(self, monkeypatch, home):
         """The sibling section carried a top-N cut that structurally
@@ -309,36 +297,6 @@ class TestAcquiredSkillsYield:
 # was removed in §4NM.)
 
 
-class TestGepaYield:
-    def test_the_DURABLE_apply_signal_is_used(self, home):
-        """REVIEW ROUND 1: this reported UNMEASURED — "apply counters are
-        per-process" — while the loader's own log line sat on disk and a
-        sibling probe in the SAME file already counted it, printing a live
-        figure 390 lines above this row's "never"."""
-        (home / "system" / "optim").mkdir(parents=True)
-        _w(home, "system/optim/planning.decompose.json",
-           {"optimized_instruction": "do the thing"})
-        log = home / "system" / "ghost-agent.log"
-        import datetime
-        now = datetime.datetime.now()
-        log.write_text("\n".join(
-            f"{(now - datetime.timedelta(hours=h)).strftime('%Y-%m-%d %H:%M:%S')}"
-            f" - GhostStream - INFO - GEPA: loaded tuned instruction"
-            for h in (1, 5, 20)))
-        res = L._yield_gepa(home)
-        assert res.minted == 1 and res.activated == 1
-        assert res.invoked == 3, res
-        assert res.last_invoked is not None
-        assert _yield_status(res) == YIELDING
-        assert "LOWER BOUND" in res.note
-
-    def test_an_UNREADABLE_log_claims_no_count(self, home):
-        (home / "system" / "optim").mkdir(parents=True)
-        _w(home, "system/optim/x.json", {"optimized_instruction": "y"})
-        res = L._yield_gepa(home)
-        assert res.invoked is None
-        assert _yield_status(res) == UNMEASURED
-
 
 class TestAgeUnits:
     def test_age_is_reported_in_HOURS(self, monkeypatch, home):
@@ -420,57 +378,6 @@ class TestMarksAreUniform:
             "every row's columns must line up; a short mark shifts them: "
             + repr([(c, ln[:14]) for c, ln in zip(cols, lines)]))
 
-
-class TestGepaCountsLoadsNotApplies:
-    def _log(self, home, lines):
-        import datetime
-        now = datetime.datetime.now()
-        (home / "system").mkdir(parents=True, exist_ok=True)
-        (home / "system" / "ghost-agent.log").write_text("\n".join(
-            f"{(now - datetime.timedelta(hours=h)).strftime('%Y-%m-%d %H:%M:%S')}"
-            f" - GhostStream - INFO - {t}" for h, t in lines))
-
-    def test_the_PREDATES_THE_GATE_SCHEMA_line_counts_too(self, home):
-        """⚠ ROUND 2: `optim/loader.py` logs "loaded tuned instruction" only
-        when the artifact carries a `gate_arm`, and logs a WARNING —
-        "predates the gate schema" — for one that does not, THEN SERVES IT
-        ANYWAY. Twenty such lines are on the live log. A fully-applied
-        artifact read BARREN."""
-        (home / "system" / "optim").mkdir(parents=True)
-        _w(home, "system/optim/verifier.enumerate.json",
-           {"optimized_instruction": "x"})
-        self._log(home, [
-            (1, "GEPA: artifact 'verifier.enumerate' (sha abc12345) predates "
-                "the gate schema — no gate identity/scores recorded"),
-            (3, "GEPA: artifact 'verifier.enumerate' (sha abc12345) predates "
-                "the gate schema — no gate identity/scores recorded"),
-        ])
-        res = L._yield_gepa(home)
-        assert res.invoked == 2, res
-        assert _yield_status(res) == YIELDING
-
-    def test_the_count_and_the_age_come_from_the_SAME_window(self, home):
-        """⚠ ROUND 2: `count` was windowed at 168h while `_log_probe` takes
-        `last_ts` over EVERY match, so an artifact last served 300h ago
-        rendered "invoked 0 | last 300.0h ago" — self-contradictory, in the
-        loudest state on the view."""
-        (home / "system" / "optim").mkdir(parents=True)
-        _w(home, "system/optim/a.json", {"optimized_instruction": "x"})
-        self._log(home, [(300, "GEPA: loaded tuned instruction for 'a'")])
-        res = L._yield_gepa(home)
-        assert res.invoked == 1, "an old load is still a load"
-        assert res.last_invoked is not None
-        assert _yield_status(res) == YIELDING
-
-    def test_the_column_says_LOADS_and_the_note_says_what_that_means(self, home):
-        (home / "system" / "optim").mkdir(parents=True)
-        _w(home, "system/optim/a.json", {"optimized_instruction": "x"})
-        self._log(home, [(1, "GEPA: loaded tuned instruction for 'a'")])
-        note = L._yield_gepa(home).note
-        assert "LOADS" in note and "NOT applies" in note
-        assert "CACHE MISS" in note and "LOWER BOUND" in note
-        means = {p.name: p.invoked_means for p in YIELD_PROBES}["prompts.gepa"]
-        assert "load" in means.lower() and "appl" not in means.lower()
 
 
 # (TestGatedIsDecidedByTheLatestRun — the evolve ledger's GATED reading —

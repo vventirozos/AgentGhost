@@ -62765,3 +62765,16 @@ from it: the §4XR column shift; the file is well formed, so nothing in the tool
 Run d (pid 7819, backup backups/4xs-pre2): cause right, util 100 % right, both garbled first calls read. NOT FIXED (model): its
 script kept the LAST 5-second sample of each minute and called it per-minute (primary 471 MB/s at 01:34, average 332).
 Mutants `scripts/mutate_4xs.py`: all killed. Job folder at the workspace ROOT (`.ghost_report_<hex>`), not the project's, so the project change log never sees it.
+
+## §4XT — `prompts.gepa` / `gepa.applies` probes removed (operator 12-17: "go with a")
+
+Req 5f1d435e ("good morning ghost, how's things today?"): introspect overview passed the loop-health
+warning on to the owner as "a prompt store is absent or unreadable — but it's a warning, not a wound".
+Cause: the `prompts.gepa` LOOP YIELD row read `system/optim absent` (the 12-16 `~/Data/AI` loss took
+the folder), and a missing store renders as a NO_SOURCE warning. The loop itself was retired with the
+learning system (§4SZ), so the row was a warning about a dead loop. Removed `_yield_gepa`,
+`_gepa_applies_probe`, `_GEPA_LOAD_*` and both registry entries from `core/liveness.py`; the
+loader (`optim/loader.py`) is unchanged and still serves any artifact a future `system/optim` holds.
+Live report after the change: no loop warnings. Tests: gepa-only tests deleted, registry pins updated,
+the RETIRED column-width test moved to a stand-in probe; 6817 passed over every test touching
+liveness/introspect/learning_health. Docs: reference/selfhood/introspect.html current rows. NOT deployed.

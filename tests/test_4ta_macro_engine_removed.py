@@ -510,8 +510,7 @@ def _home(tmp_path) -> Path:
 def test_the_yield_report_has_no_macro_row(tmp_path):
     from ghost_agent.core.liveness import YIELD_PROBES, render_yield, yield_all
     home = _home(tmp_path)
-    assert [p.name for p in YIELD_PROBES] == ["skills.acquired", "prompts.gepa",
-                                              "verifier.rubric_shadow"]
+    assert [p.name for p in YIELD_PROBES] == ["skills.acquired", "verifier.rubric_shadow"]
     out = yield_all(home)
     assert not [r["name"] for r in out["rows"] if "macro" in r["name"]]
     assert not [r for r in out["rows"] if "composed_skills" in r["source"]]

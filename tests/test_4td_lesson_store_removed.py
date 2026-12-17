@@ -644,7 +644,7 @@ async def test_the_learning_report_and_the_overview_render_without_a_lesson_row(
     assert "LEARNING HEALTH" in report
     for gone in ("LESSONS:", "lessons.playbook", "playbook", LESSON_CANARY):
         assert gone not in report, gone
-    assert [p.name for p in YIELD_PROBES] == ["skills.acquired", "prompts.gepa", "verifier.rubric_shadow"]
+    assert [p.name for p in YIELD_PROBES] == ["skills.acquired", "verifier.rubric_shadow"]
     assert not [r for r in yield_all(tmp_path)["rows"] if "lesson" in r["name"]]
     ctx = SimpleNamespace(memory_dir=str(md), args=None, activity_log=None)
     full = await tool_introspect(action="learning", context=ctx)

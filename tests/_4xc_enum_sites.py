@@ -1040,15 +1040,7 @@ SITES = {
         '§4XC r2 D listing: system temp fork workspaces (copies of the agent repo the agent made) — not the sandbox',
     ('core/learning_health.py', '_optim_activation', '.glob (listing)'):
         '§4XC r2 D listing: GHOST_HOME optimiser outputs — agent data, not the sandbox',
-    ('core/liveness.py', '_gepa_applies_probe', '.glob (listing)'):
-        '§4XC r2 D listing: GHOST_HOME logs/optimiser folders — agent data, not the sandbox',
-    ('core/liveness.py', '_gepa_applies_probe', '.iterdir (listing)'):
-        '§4XC r2 D listing: GHOST_HOME logs/optimiser folders — agent data, not the sandbox',
     ('core/liveness.py', '_stream_count', '.glob (listing)'):
-        '§4XC r2 D listing: GHOST_HOME logs/optimiser folders — agent data, not the sandbox',
-    ('core/liveness.py', '_yield_gepa', '.glob (listing)'):
-        '§4XC r2 D listing: GHOST_HOME logs/optimiser folders — agent data, not the sandbox',
-    ('core/liveness.py', '_yield_gepa', '.iterdir (listing)'):
         '§4XC r2 D listing: GHOST_HOME logs/optimiser folders — agent data, not the sandbox',
     ('core/model_profile.py', '_profile_files', '.iterdir (listing)'):
         "§4XC r2 D listing: the agent's model-profile folder (repo/GHOST_HOME) — not the sandbox",
