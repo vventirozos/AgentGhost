@@ -62777,4 +62777,4 @@ learning system (§4SZ), so the row was a warning about a dead loop. Removed `_y
 loader (`optim/loader.py`) is unchanged and still serves any artifact a future `system/optim` holds.
 Live report after the change: no loop warnings. Tests: gepa-only tests deleted, registry pins updated,
 the RETIRED column-width test moved to a stand-in probe; 6817 passed over every test touching
-liveness/introspect/learning_health. Docs: reference/selfhood/introspect.html current rows. NOT deployed.
+liveness/introspect/learning_health. Docs: reference/selfhood/introspect.html current rows. DEPLOYED 12-17 pid 58476.
