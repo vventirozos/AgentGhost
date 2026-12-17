@@ -785,6 +785,17 @@ def tcp_example(address) -> str:
             f"`PGPASSWORD=lab psql -h {host} -p {port} -U postgres`, the password as created")
 
 
+def _port_shown(d: Dict[str, Any], m: Dict[str, Any], p: Dict[str, Any]) -> Any:
+    """Where a member's published port is reached. The labs host gives every port an https url; a kept TCP app's own
+    port is raw TCP, and its `address` (host:port, sent instead of a url) says so."""
+    a = d.get("app") if isinstance(d.get("app"), dict) else {}
+    if (a.get("address") and not a.get("url") and a.get("member") == m.get("name")
+            and str(a.get("port")) == str(p.get("container"))
+            and str(a["address"]).rpartition(":")[2] == str(p.get("host"))):
+        return f"TCP {a['address']}"
+    return p.get("url") or p.get("host")
+
+
 def _connect_line(d: Dict[str, Any]) -> str:
     """The database login of a shipped template ("" for any other lab, members the owner composed included)."""
     how = LAB_CONNECT.get(str(d.get("template") or ""))
@@ -801,7 +812,7 @@ def _render_lab(d: Dict[str, Any]) -> str:
     if d.get("owner"):
         lines.append(f"  owner: {d['owner']}  origin: {d.get('origin') or ''}")
     for m in d.get("members") or []:
-        ports = ", ".join(f"{p.get('container')}→{p.get('url') or p.get('host')}" for p in (m.get("ports") or []))
+        ports = ", ".join(f"{p.get('container')}→{_port_shown(d, m, p)}" for p in (m.get("ports") or []))
         lines.append(f"  member {m.get('name')}: {m.get('status')} ip {m.get('ip')} image {m.get('image')}"
                      + (" ISOLATED" if m.get("isolated") else "") + (f"  ports: {ports}" if ports else ""))
     if isinstance(d.get("app"), dict):
@@ -1914,6 +1925,54 @@ async def _record_app_run(context, origin: str, det: Dict[str, Any]) -> str:
             else " (the run registry could not record it — `run` will not know this app)")
 
 
+#: how long `keep` waits for what it started (live 12-17: the socket was there after 1.7 s; the host itself looks
+#: at a starting app every 5 s)
+KEEP_WAIT_MAX_S = 30.0
+
+
+async def _wait_kept(context, origin: str, lab_id: str, det: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str], bool]:
+    """`keep` recreates every member and answers at once: a `psql` sent then found no socket. Waits for an app that is
+    `starting`, and for the readiness command of each member that has one — the app's own member only while the app is
+    `up` (an app with no code yet, or one that crashed, is shown as it is); any other member's always (python-pg's db).
+    Bounded in total, each call included. Returns (the newest detail, what is still coming up, True = the lab is gone)."""
+    from ..utils.aio import wait_for
+    left = _time_left_s()
+    t_end = time.monotonic() + (KEEP_WAIT_MAX_S if left is None else min(KEEP_WAIT_MAX_S, left - TURN_RESERVE_S))
+
+    async def ask(method: str, path: str, cap: float, body=None) -> Tuple[int, Any]:
+        t = min(cap, t_end - time.monotonic())
+        if t <= 0:
+            return 0, {}
+        try:
+            return await wait_for(_call(context, method, path, origin=origin, json_body=body, timeout=t), t)
+        except (LabsUnreachable, LabsNoAnswer, asyncio.TimeoutError):
+            return 0, {}
+
+    passed: set = set()
+    while True:
+        app = det.get("app") if isinstance(det.get("app"), dict) else {}
+        state, waiting = str(app.get("state") or ""), []
+        if state == "starting":
+            waiting.append(f"app {app.get('name')}")
+        for m in det.get("members") or []:
+            name, cmd = (str(m.get("name") or ""), str(m.get("ready_cmd") or "").strip()) if isinstance(m, dict) else ("", "")
+            if not name or not cmd or name in passed or (name == str(app.get("member") or "") and state != "up"):
+                continue
+            st, r = await ask("POST", f"/v1/labs/{lab_id}/exec", 15.0, {"member": name, "cmd": cmd, "timeout_s": 10})
+            if st == 200 and isinstance(r, dict) and r.get("exit_code") == 0:
+                passed.add(name)
+            else:
+                waiting.append(f"member {name} (ready when `{cmd}` exits 0 there)")
+        if not waiting or time.monotonic() + 1 >= t_end:
+            return det, waiting, False
+        await asyncio.sleep(1)
+        st, d = await ask("GET", f"/v1/labs/{lab_id}", 10.0)
+        if st == 404 and isinstance(d, dict) and d.get("error") == "unknown_lab":
+            return det, waiting, True
+        if st == 200 and isinstance(d, dict) and isinstance(d.get("app"), dict):
+            det = d
+
+
 async def _kept_action(context, action: str, origin: str, owner: str, a) -> ToolOutcome:
     why = _kept_refusal(origin, context)
     if why:
@@ -2074,6 +2133,7 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
         for k in ("data", "secrets", "cron", "backup"):
             if k in p:
                 body[k] = p[k]
+        _lost = False
         try:
             st, det2 = await _long_call(context, "POST", f"/v1/labs/{lab_id}/keep", origin, body)
         except LabsNoAnswer as e:
@@ -2083,23 +2143,35 @@ async def _kept_action(context, action: str, origin: str, owner: str, a) -> Tool
             except (LabsNoAnswer, LabsUnreachable):
                 st3, det3 = 0, {}
             if st3 == 200 and str(det3.get("lifetime") or "") == "kept" and isinstance(det3.get("app"), dict):
-                st, det2 = 200, det3
+                st, det2, _lost = 200, det3, True
             else:
                 return no_answer("keep", e)
         if st != 200:
             return _service_reply(st, det2, context, lab_id)
         note = await _record_app_run(context, origin, det2)
         _no_expiry(context, lab_id)                # §4UD F10: a kept machine has none
+        _kept_note = det2.get("note")              # the keep's own answer (the wait's reads replace `det2`)
+        _app0 = det2.get("app") if isinstance(det2.get("app"), dict) else {}
+        pretty_log("Lab Kept", f"{lab_id} app {_app0.get('name')} ({_app0.get('state')}) by {origin}",
+                   icon=Icons.LAB_CREATE)         # before the wait: a turn cancelled in it has kept the lab all the same
+        det2, _waiting, _gone = await _wait_kept(context, origin, lab_id, det2)
+        if _gone:
+            return ToolOutcome(f"LAB ERROR (unknown_lab): {lab_id} was kept, and disappeared from the labs host while "
+                               "its app was coming up — it was destroyed. `lab list` shows what is there.",
+                               status=OutcomeStatus.FAILED, reason_code="lab_unknown_lab", world_changed=True)
         a2 = det2.get("app") if isinstance(det2.get("app"), dict) else {}
         sec = list(a2.get("secrets") or [])
-        pretty_log("Lab Kept", f"{lab_id} app {a2.get('name')} ({a2.get('state')}) by {origin}", icon=Icons.LAB_CREATE)
         return ToolOutcome(f"{lab_id} is now KEPT (production, no expiry): {_app_view(a2)}{note}."
+                           + (f" Still coming up: {', '.join(_waiting)} — a command sent there now may fail to connect."
+                              if _waiting else "")
+                           + (" The labs host did not answer the keep itself, which may still be at work: look with "
+                              "`lab status` before using it." if _lost and a2.get("state") != "up" else "")
                            + (" This is a second, STAGED version: it can no longer be switched in — `lab deploy` "
                               "to the lab that serves, and `lab destroy` this one."
                               if a2.get("state") == "staged" else " Next: `lab deploy` the app's folder.")
                            + (f" Secrets {', '.join(sec)} hold generated values; the operator sets real ones."
                               if sec else "")
-                           + (f" Note: {str(det2['note'])[:300]}" if det2.get("note") else ""),
+                           + (f" Note: {str(_kept_note)[:300]}" if _kept_note else ""),
                            status=OutcomeStatus.OK, world_changed=True)
 
     if action == "deploy":

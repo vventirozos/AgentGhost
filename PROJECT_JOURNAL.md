@@ -62849,3 +62849,18 @@ r2 (same reader): no MAJOR; 2 minor fixed — the TCP example was not a whole co
 DEPLOYED 12-17 pid 21242; full suite 45,752 passed, lint OK. The original request replayed 3× live as a probe: plain `psql -tAc`,
 exit 0 on the first exec each time, no password error. Same root, seen before the deploy: req 72e12129 nested `su - postgres`
 (copied from the workaround) and failed on a password after its INSERT had gone through.
+
+## §4XW — `lab keep` waits for the app; a kept database's port is not an https link (operator 12-17: "fix the keep timing and the https:// link next")
+
+Both found while running the §4XV logins on real labs (all four database templates right; every lab destroyed). `keep` recreates every
+member and returns at once: `psql` = no socket, 1.7 s later fine. `_wait_kept`: the app out of `starting`, then the `ready_cmd` of each
+member that has one (the app's own only when `up`); at most 30 s with every call included, never into the turn's reserve; else the
+answer names what is still coming up. `_port_shown`: the kept TCP app's own port shows its `address`. Agent only; the host's
+detail still carries an https url for that port.
+Review r1 (a reader who did not write it): no MAJOR; 5 minor fixed — python-pg's `db` was not waited for (its app is `stopped` until a
+deploy), a slow call ran into the reserve, a lab destroyed in the wait read as kept, a lost keep answer gave no warning, docs said `list`.
+r2 (same reader): clean (nits only); its gap, a host that never answers, is now a test. 18 of 18 mutants killed.
+DEPLOYED 12-17 pid 93954; suite 45,800 passed, lint OK (the never-answers test was added after it and run with the lab tests). Live through
+the agent (probe project): keep → `psql` at once, exit 0; status shows `5432→TCP host:20000`; lab and project deleted.
+Left: a lab destroyed from outside during the wait keeps its run row `running` until the next status check.
+Tests: `tests/test_4xw_keep_ready.py`.
