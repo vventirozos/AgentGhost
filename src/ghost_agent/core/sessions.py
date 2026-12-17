@@ -568,14 +568,15 @@ class SessionStore:
             return False
 
     def delete(self, session_id: str) -> bool:
+        """False: there was none. A file that is there and cannot be removed RAISES (§4XX: it was answered like "there
+        was none", and a client said "cleared" over a conversation the next message got back)."""
         path = self._path(session_id)
         if path is None or not path.exists():
             return False
         try:
             path.unlink()
             return True
-        except OSError as e:
-            logger.debug("session delete failed: %s", e)
+        except FileNotFoundError:
             return False
 
     def list(self, limit: int = 50) -> List[dict]:

@@ -199,6 +199,11 @@ def recall_last_work(session_id: Any) -> str:
     return text
 
 
+def forget_last_work(session_id: Any) -> None:
+    """The conversation was deleted or cleared: the same id may start again, and knows nothing of this."""
+    _LAST_WORK.pop(str(session_id or "").strip(), None)
+
+
 def render_last_work(text: str) -> str:
     if not str(text or "").strip():
         return ""

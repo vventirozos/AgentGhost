@@ -1303,8 +1303,8 @@ class _BusySpinner:
 
 
 HELP = """[bold]conversation[/]
-  [you]/clear[/]                 fresh context + clear screen (old session stays resumable)
-  [you]/new[/] \\[title]           start a new, optionally titled, session
+  [you]/clear[/]                 empty this session + clear screen (what was said is deleted)
+  [you]/new[/] \\[title]           start a new, optionally titled, session (this one is kept)
   [you]/sessions[/]              list server-side sessions   [dim]· /sessions rm <id> deletes[/]
   [you]/resume[/] <id>           continue a session (id prefix is enough)
   [you]/save[/] \\[file.zip]       snapshot workspace (chat + sandbox) to a zip
@@ -2612,7 +2612,7 @@ class GhostCLI:
         fresh, held = list(self._fresh), list(self._held)
         if unreachable:
             # Leftovers are kept per conversation: honest about where they
-            # can come back (review r3: /new, /clear, /resume leave them).
+            # can come back (review r3: /new and /resume leave them; §4XX: /clear drops them).
             self.notice("couldn't fetch messages sent during the turn (agent "
                         "unreachable) — the agent keeps them for 30 min, and "
                         "they come back only after a later reply in THIS "
@@ -3085,22 +3085,24 @@ class GhostCLI:
         self.notice(f"new session · {self.session_id[:8]}", "mute")
 
     def cmd_clear(self) -> None:
-        # With durable sessions, clearing ONLY the local view would be a lie:
-        # the server merges the stored history back into the next turn. A
-        # real context clear needs a fresh session id — the old conversation
-        # stays on the server, one /resume away.
-        old = self.session_id[:8]
+        # §4XX: this conversation starts over under its OWN id, as on the dashboard (/new is the one that starts
+        # another and keeps this). The agent's copy goes first — it would merge the stored history back into the
+        # next turn — and if that fails nothing changes here.
+        try:
+            status, data = self.api.session_delete(self.session_id)
+        except requests.RequestException as e:
+            return self.notice(f"✖ not cleared — the agent did not answer ({type(e).__name__})", "err")
+        if status not in (200, 404):                # 404: nothing was stored yet
+            return self.notice(f"✖ not cleared — {self.api.error_of(data)}", "err")
         self.history.clear()
         self._reset_turn_refs()
-        self.session_id = uuid.uuid4().hex
         # A cleared context gets a cleared screen too — the old transcript
         # left on screen read as if it were still the conversation. Only
         # on a terminal: piped output has no screen to wipe.
         if console.is_terminal:
             console.clear()
             self.banner()
-        self.notice(f"context cleared — new session {self.session_id[:8]} "
-                    f"(/resume {old} brings the old one back)", "mute")
+        self.notice(f"context cleared — same session {self.session_id[:8]}", "mute")
 
     # -- ops ------------------------------------------------------------------
     def cmd_health(self) -> None:
@@ -3439,7 +3441,8 @@ class GhostCLI:
         lowered = line.lower()
         if lowered in ("/exit", "/quit", "/bye", "exit", "quit"):
             return False
-        if not line.startswith("/"):
+        # "/clear the table in my lab" is a message: /clear deletes, so only the word alone does it (§4XX)
+        if not line.startswith("/") or (lowered.split()[0] == "/clear" and lowered.strip() != "/clear"):
             self.chat_turn(line)
             return True
 

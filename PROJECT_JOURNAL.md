@@ -62864,3 +62864,25 @@ DEPLOYED 12-17 pid 93954; suite 45,800 passed, lint OK (the never-answers test w
 the agent (probe project): keep → `psql` at once, exit 0; status shows `5432→TCP host:20000`; lab and project deleted.
 Left: a lab destroyed from outside during the wait keeps its run row `running` until the next status check.
 Tests: `tests/test_4xw_keep_ready.py`.
+
+## §4XX — `/clear` empties the current session, on the dashboard and in the CLI (operator 12-17)
+
+"clears the session (doesn't create a new one, clears the current one)", "make sure /clear works the same way in cli". Both: the word alone
+(`/clear the table…` is a message), `DELETE /api/sessions/{id}` first, then the client's own copy, same id; a failed delete changes nothing.
+The CLI's used to start a new id and keep the old session (`/new` still does) and ignored what followed the word.
+The agent keeps notes under a session id beside its messages: `WORK ALREADY DONE IN THIS CONVERSATION` (§4XR), the state of a stopped
+request, the project focus. Deleting a session left them, which nobody saw while every clear moved to a new id; the delete route now
+forgets them (`_forget_conversation`; since r1 also the checklist and unread queued messages), also when nothing was stored. Long-term memories, files and projects are untouched.
+Review r1 (fresh reader), all fixed: the conversation's checklist survived (it is a file per conversation key); in the CLI `/clear⏎more
+text`, pasted, deleted the session and dropped the text; a request running elsewhere stored the conversation again at its end (now 409,
+nothing deleted); a file that could not be removed was answered 404 = "cleared" (`SessionStore.delete` now raises); unread queued messages
+survived; notes were forgotten after the messages, so an error there said "not cleared" over a cleared chat (now first); the CLI could not
+clear against an agent without a session store (now 404).
+r2 (same reader): all closed, no MAJOR. 16 of 17 mutants killed; the survivor has a second guard behind it.
+DEPLOYED 12-17 pid 8951; suite clean, lint OK. Live: CLI in a terminal and the real dashboard, same id, record gone, "nothing earlier".
+Left: the browser tool's last-page note of the conversation stays (a browser call that names no page can reopen it); a delete in the moment
+between a request's end and its store passes the 409 check and that exchange comes back (not seen in 38 tries at normal disk speed); piped
+input is one message to the model, so `echo /clear | ghost` clears nothing.
+Not changed: the classic page and the handheld client (their `/clear` starts a new conversation). A second tab showing the same
+conversation still holds its copy and sends it back with its next message.
+Tests: `tests/test_4xx_session_forget.py`, `test_interface_dash_sessions.py`, `test_ghost_cli.py`.

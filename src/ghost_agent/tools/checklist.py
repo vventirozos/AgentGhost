@@ -143,6 +143,13 @@ def _save(context, scope: str, data: Dict[str, Any]) -> bool:
     return True
 
 
+def forget_conversation(context, conversation_key: str) -> None:
+    """The conversation was deleted: its own list goes (a project's list belongs to the project and stays)."""
+    p = _path_for(context, "conv-" + hashlib.sha256(conversation_key.encode("utf-8")).hexdigest()[:20])
+    if conversation_key and p is not None:
+        p.unlink(missing_ok=True)
+
+
 # ── items ─────────────────────────────────────────────────────────────
 
 def _item_problem(title: str, check: str) -> str:

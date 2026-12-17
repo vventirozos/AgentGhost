@@ -124,7 +124,7 @@
       <tr><td><code>GET /api/sessions</code></td><td>summaries (id / title / timestamps / message_count), newest first — no bodies, so the list stays cheap</td></tr>
       <tr><td><code>POST /api/sessions</code></td><td>create (optional <code>title</code>); a client may equally just POST <code>/api/chat</code> with a fresh <code>session_id</code></td></tr>
       <tr><td><code>GET /api/sessions/{id}</code></td><td>full conversation — this is how a session is RESUMED on a different client than the one that started it</td></tr>
-      <tr><td><code>DELETE /api/sessions/{id}</code></td><td>delete</td></tr>
+      <tr><td><code>DELETE /api/sessions/{id}</code></td><td>delete the conversation and what the agent keeps beside it under the same id: the work of its last request, the state of a stopped one, its checklist, unread queued messages, and the project it was in (&sect;4XX). 404: nothing was stored (those notes are gone all the same). 409: a request of this session is still running or waiting, nothing was deleted. Any other error: the conversation is still there (after a 504 the delete may still finish on its own). <code>/clear</code> on the dashboard and in the CLI is this call, going on under the same id</td></tr>
     </tbody>
   </table></div>
 

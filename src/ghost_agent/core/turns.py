@@ -344,6 +344,17 @@ class TurnRegistry:
                 self._leftovers[str(session_id)] = rest
             return [dict(m) for m in mine]
 
+    def forget_session(self, session_id: str) -> None:
+        """The conversation was deleted: its unread messages go with it, whoever sent them."""
+        with self._lock:
+            self._leftovers.pop(str(session_id or ""), None)
+
+    def in_session(self, session_id: str) -> bool:
+        """A request of this conversation is running or waiting its turn, whoever sent it."""
+        sid = str(session_id or "")
+        with self._lock:
+            return bool(sid) and any(t.session_id == sid for t in self._turns.values())
+
     def find_running(self, session_id: str, kind: str) -> Optional[ActiveTurn]:
         """The running turn of this conversation for this kind of sender — by
         session, never by `current()`. It may no longer accept messages (its

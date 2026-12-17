@@ -594,9 +594,10 @@ class TestRating:
         assert len(sent) == 1
 
     def test_clear_drops_the_turn_refs(self, monkeypatch):
-        """/clear starts a new session — a /good after it would label a
+        """/clear empties the session — a /good after it would label a
         turn from the conversation the operator just left."""
         g, api, sent, out = self._make(monkeypatch)
+        monkeypatch.setattr(api, "session_delete", lambda sid: (200, {}))
         self._turn(monkeypatch, g, api)
         g.dispatch("/clear")
         assert g.turns == []
@@ -609,6 +610,7 @@ class TestRating:
         transcript left on screen read as the live conversation. Piped
         output has no screen — nothing is wiped there."""
         g, api, sent, out = self._make(monkeypatch)
+        monkeypatch.setattr(api, "session_delete", lambda sid: (200, {}))
         cleared = []
         monkeypatch.setattr(cli.console, "clear", lambda *a, **k: cleared.append(1))
         monkeypatch.setattr(type(cli.console), "is_terminal",
@@ -620,6 +622,49 @@ class TestRating:
                             property(lambda self: False))
         g.dispatch("/clear")
         assert cleared == [1]
+
+    @pytest.mark.parametrize("status", [200, 404])
+    def test_clear_empties_this_session_and_keeps_its_id(self, monkeypatch, status):
+        """§4XX: the agent's copy is deleted, the id stays (404: nothing was stored yet)."""
+        g, api, _, out = self._make(monkeypatch)
+        self._turn(monkeypatch, g, api)
+        was, gone = g.session_id, []
+        monkeypatch.setattr(api, "session_delete", lambda sid: (gone.append(sid), (status, {}))[1])
+        assert g.history and g.dispatch("/clear") is True
+        assert gone == [was] and g.session_id == was and g.history == [] and g.turns == []
+        assert "same session" in out.getvalue()
+
+    @pytest.mark.parametrize("how", ["504", "down"])
+    def test_a_clear_that_fails_changes_nothing(self, monkeypatch, how):
+        g, api, _, out = self._make(monkeypatch)
+        self._turn(monkeypatch, g, api)
+        was, history, turns = g.session_id, list(g.history), list(g.turns)
+
+        def _delete(sid):
+            if how == "down":
+                raise cli.requests.ConnectionError("refused")
+            return 504, {"error": {"message": "store is busy"}}
+        monkeypatch.setattr(api, "session_delete", _delete)
+        g.dispatch("/clear")
+        assert (g.session_id, g.history, g.turns) == (was, history, turns)
+        assert "not cleared" in out.getvalue() and "context cleared" not in out.getvalue()
+
+    @pytest.mark.parametrize("gap", [" ", "\n", "\t"])
+    def test_only_the_word_alone_clears(self, monkeypatch, gap):
+        """/clear deletes now: "/clear the table in my lab" is a message, as on the dashboard."""
+        g, api, _, _ = self._make(monkeypatch)
+        said = []
+        monkeypatch.setattr(g, "chat_turn", said.append)
+        monkeypatch.setattr(api, "session_delete", lambda sid: pytest.fail("deleted"))
+        g.dispatch(f"/Clear{gap}the table in my lab")
+        assert said == [f"/Clear{gap}the table in my lab"]
+
+    def test_new_keeps_the_old_session(self, monkeypatch):
+        g, api, _, _ = self._make(monkeypatch)
+        was = g.session_id
+        monkeypatch.setattr(api, "session_delete", lambda sid: pytest.fail("deleted"))
+        g.dispatch("/new")
+        assert g.session_id != was
 
     def test_resume_drops_the_turn_refs(self, monkeypatch):
         """A stored history carries no request ids at all."""
@@ -1839,6 +1884,7 @@ class TestTokenCounter:
     def test_a_new_conversation_resets_the_counter(self, monkeypatch, cmd):
         g, api = self._g(monkeypatch)
         self._turn(monkeypatch, g, api)
+        monkeypatch.setattr(api, "session_delete", lambda sid: (200, {}))
         g.dispatch(cmd)
         assert g.turn_usage is None
 

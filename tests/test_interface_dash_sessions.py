@@ -9,7 +9,7 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 
 STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 STAGE = """
-import { initUI } from './ui.js?v=10';
+import { initUI } from './ui.js?v=11';
 const TOOLS = ['Files', 'Web Search', 'Code Sandbox', 'System', 'Projects'];
 const box = {x: 700, y: 300, w: 40, h: 40}, el = document.createElement('div'); let reading = false;
 const ui = initUI({calm: true, id: t => TOOLS.indexOf(t), name: i => TOOLS[i], color: () => '#fff', ink: () => '#fff', W: () => innerWidth, H: () => innerHeight,
@@ -334,6 +334,129 @@ def test_a_new_chat_starts_empty(page):
     page.wait_for_function("document.querySelector('#go').title === 'Stop'")
     sent = page.agent.chats[-1]
     assert [m["content"] for m in sent["messages"]] == ["Hello"] and sent["session_id"] not in page.agent.sessions
+
+
+def _sid(page):
+    return page.evaluate("sessionStorage.ghost_dash_session")
+
+
+def test_clear_empties_this_conversation_and_keeps_it(page):
+    _open(page)
+    page.click("#slist li:nth-child(1) button")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
+    page.fill("#ask", " /Clear ")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('is cleared')")
+    assert page.agent.deleted == ["new"] and _sid(page) == "new" and "old" in page.agent.sessions
+    assert page.text_content("#log") == "" and page.input_value("#ask") == "" and not page.agent.chats
+    page.fill("#ask", "Hello")
+    page.keyboard.press("Enter")
+    _chats(page, 1)
+    sent = page.agent.chats[-1]
+    assert sent["session_id"] == "new" and [m["content"] for m in sent["messages"]] == ["Hello"] and not page.errors
+
+
+def test_clear_works_before_anything_was_said(page):
+    was = _sid(page)
+    page.fill("#ask", "/clear")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('is cleared')")      # the agent's 404 is no failure
+    assert _sid(page) == was and page.agent.deleted == [was]
+
+
+def test_a_clear_that_fails_changes_nothing(page):
+    _open(page)
+    page.click("#slist li:nth-child(1) button")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
+    page.agent.stuck = {"new"}
+    page.fill("#ask", "/clear")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('could not be cleared')")
+    assert "Snow" in page.text_content("#log") and page.input_value("#ask") == "/clear"
+    page.fill("#ask", "Another one")
+    page.keyboard.press("Enter")
+    _chats(page, 1)
+    assert len(page.agent.chats[-1]["messages"]) == 3
+
+
+def test_clear_waits_for_a_running_request_and_is_never_a_message(page):
+    _ask(page)
+    page.fill("#ask", "/clear")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('then clear')")
+    assert not page.agent.deleted and not page.agent.inbox and len(page.agent.chats) == 1
+    assert page.input_value("#ask") == "/clear"
+
+
+def test_only_the_word_alone_clears(page):
+    page.fill("#ask", "/clear the table in my lab")
+    page.keyboard.press("Enter")
+    _chats(page, 1)
+    assert not page.agent.deleted and page.agent.chats[-1]["messages"][-1]["content"] == "/clear the table in my lab"
+
+
+def test_clear_takes_the_unsent_messages_and_a_started_edit_with_it(page):
+    _reply(page)
+    page.evaluate("""() => { const id = sessionStorage.ghost_dash_session;
+      localStorage.setItem('ghost_dash_queue', JSON.stringify({[id]: {gone: [{text: 'Left here', state: 'back', note: ''}]}, other: {gone: [{text: 'Theirs', state: 'back', note: ''}]}})); }""")
+    page.reload()
+    page.wait_for_function("document.querySelector('#queue').textContent.includes('Left here')")
+    page.fill("#ask", "/clear")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('is cleared')")
+    page.wait_for_timeout(300)
+    assert page.is_hidden("#queue")
+    left = page.evaluate("localStorage.ghost_dash_queue")
+    assert "Left here" not in left and "Theirs" in left
+
+
+def test_clear_typed_into_an_edit_is_not_kept_as_its_text(page):
+    _open(page)
+    page.click("#slist li:nth-child(1) button")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
+    page.hover(".msg.user")
+    page.click(".msg.user .acts button:last-child")
+    page.wait_for_selector("#edit:not([hidden])")
+    page.fill("#ask", "/clear")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('is cleared')")
+    assert page.is_hidden("#edit") and page.is_hidden("#queue") and page.input_value("#ask") == ""
+
+
+def test_a_failed_clear_typed_into_an_edit_never_becomes_a_message(page):
+    _open(page)
+    page.click("#slist li:nth-child(1) button")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
+    page.agent.stuck = {"new"}
+    page.hover(".msg.user")
+    page.click(".msg.user .acts button:last-child")
+    page.wait_for_selector("#edit:not([hidden])")
+    page.fill("#ask", "/clear")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('could not be cleared')")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    assert page.is_hidden("#queue") and "Snow" in page.text_content("#log")
+
+
+def test_what_is_typed_while_it_clears_is_kept_and_not_sent(page):
+    _open(page)
+    page.click("#slist li:nth-child(1) button")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
+    _open(page)                                  # choosing a session closed the list
+    slow = []
+    page.route("**/api/sessions/new", lambda r: slow.append(r) if r.request.method == "DELETE" else r.fallback())
+    page.fill("#ask", "/clear")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#ask').value === ''")
+    page.fill("#ask", "Next thing")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('Still clearing')")
+    assert not page.agent.chats and len(slow) == 1
+    slow[0].fallback()
+    page.wait_for_function("document.querySelector('#note').textContent.includes('is cleared')")
+    assert page.input_value("#ask") == "Next thing" and not page.agent.chats
+    page.wait_for_function("document.querySelectorAll('#slist li').length === 1")       # the open list is read again
 
 
 def test_clear_all_needs_a_second_click_and_empties_the_page(page):

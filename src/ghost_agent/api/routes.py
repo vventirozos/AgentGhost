@@ -3185,17 +3185,46 @@ async def sessions_get(request: Request, session_id: str):
     return JSONResponse(sess.to_dict())
 
 
+def _forget_conversation(context, session_id: str) -> None:
+    """What the agent keeps beside a session's messages, under the same id: the work of its last request, the state of
+    a stopped one, its checklist, and the project it was in. §4XX: /clear empties a conversation and goes on under the
+    SAME id, and the next message was told of the work before it. Blocking: run in a worker thread."""
+    from ..core.request_scope import conversation_key_for_session
+    from ..core.step_memory import forget_last_work
+    from ..core.task_state import clear_state_of_work
+    from ..tools.checklist import forget_conversation as forget_checklist
+    key = conversation_key_for_session(session_id)
+    projects = getattr(context, "project_store", None)
+    if projects is not None:
+        projects.clear_focus(key)
+    forget_checklist(context, key)
+    clear_state_of_work(getattr(context, "scratchpad", None), session_id)
+    forget_last_work(session_id)
+
+
 @router.delete("/api/sessions/{session_id}", dependencies=[Security(verify_api_key)])
 async def sessions_delete(request: Request, session_id: str):
+    """404: nothing was stored (also on an agent without a session store); the notes under the id are gone all the
+    same. Any other error: the conversation is still there (a 504's delete may still finish on its own)."""
     agent = get_agent(request)
-    from ..core.sessions import get_session_store
+    from ..core.sessions import _ID_RE, get_session_store
+    from ..core.turns import get_turn_registry
+    if not _ID_RE.match(session_id):             # a Slack conversation key, or no session id at all
+        raise HTTPException(status_code=404, detail="session not found")
+    turns = get_turn_registry(agent)
+    if turns.in_session(session_id):             # its end would store the request and its notes again
+        raise HTTPException(status_code=409, detail="a request is still running in this session; stop it first")
     store = get_session_store(agent.context)
-    if store is None:
-        raise HTTPException(status_code=503, detail="sessions are not enabled")
     try:
-        _deleted = await _store_call(store.delete, session_id)
+        # the notes first: if this fails the messages are untouched, and a second try does both
+        await _store_call(_forget_conversation, agent.context, session_id)
+        _deleted = await _store_call(store.delete, session_id) if store is not None else False
     except StoreCallTimeout as e:
         return _store_timeout_response(e)
+    except Exception as e:  # noqa: BLE001
+        _log_internal_error("session delete")
+        raise HTTPException(status_code=500, detail="the agent could not delete the session") from e
+    turns.forget_session(session_id)
     if not _deleted:
         raise HTTPException(status_code=404, detail="session not found")
     return JSONResponse({"deleted": True, "id": session_id})
