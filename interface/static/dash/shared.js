@@ -278,4 +278,25 @@ async function _httpError(response, prefix) {
     return err;
 }
 
-export { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _httpError };
+const _CANCEL_NOTE_RE = /_\(Turn cancelled: [^\n]*\.\)_(?: No output was produced before the cancellation\.)?\s*$/;
+function _isCleanReply(text) {
+    return typeof text === 'string' && !!text.trim() && !_CANCEL_NOTE_RE.test(text);
+}
+
+const _STOP_WORD_RE = /^(?:stop|cancel|abort|σταματα|σταματησε|ακυρο|ακυρωσε)[\s.!]*$/u;
+const _HOLD_WORD_RE = /(?<![\p{L}\p{N}_])(?:no|nope|cancel|stop|wait|hold\s+on|abort|οχι|μην|μη|ακυρο|ακυρωσε|σταματα|περιμενε)(?![\p{L}\p{N}_])/u;
+function _foldText(text) {
+    return String(text || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/ς/g, 'σ');
+}
+
+function _holdWordIn(text) {
+    const f = _foldText(text).trim();
+    const stop = f.match(_STOP_WORD_RE);
+    if (stop) return f.replace(/[\s.!]+$/, '');
+    const words = f.match(new RegExp(_HOLD_WORD_RE.source, 'gu')) || [];
+    if (!words.length) return null;
+    const rest = f.replace(new RegExp(_HOLD_WORD_RE.source, 'gu'), '').replace(/[^\p{L}\p{N}]+/gu, '');
+    return rest ? null : words[0].replace(/\s+/g, ' ');
+}
+
+export { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _httpError, _isCleanReply, _holdWordIn };

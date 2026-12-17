@@ -1,6 +1,6 @@
 // The dashboard's line to the agent: which cube a tool belongs to, the steps of a turn, and the reply stream.
 // No page code here; tests/test_interface_dash.py runs this file under node.
-import { _httpError } from './shared.js?v=1';
+import { _httpError } from './shared.js?v=2';
 
 /** Every registered tool -> its cube (a test walks the agent's tool list). */
 export const CUBE = {
@@ -92,7 +92,11 @@ export const api = {
   state: async (task) => (await ok(await call(`/api/chat/task/${encodeURIComponent(task)}/state`))).json(),
   stop: async (task) => (await ok(await post(`/api/chat/cancel/${encodeURIComponent(task)}`))).json(),
   ack: (task) => post(`/api/chat/ack/${encodeURIComponent(task)}`).catch(() => {}),
-  session: async (id) => { const r = await call(`/api/sessions/${encodeURIComponent(id)}`); return r.status === 404 ? null : (await ok(r)).json(); },
+  session: async (id, ms) => { const r = await call(`/api/sessions/${encodeURIComponent(id)}`, ms ? { signal: AbortSignal.timeout(ms) } : {}); return r.status === 404 ? null : (await ok(r)).json(); },
+  // a message for the request that is running; the agent answers what it did with it ({path: inject|status|cancel|queue})
+  inbox: async (session_id, text) => (await ok(await call('/api/turn/inbox', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id, text }), signal: AbortSignal.timeout(35000) }))).json(),
+  // what a finished request accepted and never read; the agent hands it out once
+  leftovers: async (session_id) => { const d = await (await ok(await call('/api/turn/inbox/leftovers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id }), signal: AbortSignal.timeout(8000) }))).json(); if (!Array.isArray(d.messages)) throw new Error('no list'); return d.messages.filter((t) => typeof t === 'string' && t.trim()); },
   sessions: async () => (await ok(await call('/api/sessions'))).json(),
   forget: async (id) => { const r = await call(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }); if (r.status !== 404) await ok(r); },
   say: async (text) => (await ok(await post('/api/tts', { text }))).arrayBuffer(),

@@ -98,7 +98,7 @@ def test_every_script_the_page_loads_is_served():
 
 def _js(body):
     src = (DASH / "live.js").read_text().replace(
-        "import { _httpError } from './shared.js?v=1';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
+        "import { _httpError } from './shared.js?v=2';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
     assert "import {" not in src
     r = subprocess.run([_node, "--input-type=module", "-e", src + "\n" + body], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr[:2000]
