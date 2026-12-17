@@ -569,7 +569,17 @@ class _StepPrinter:
     — so the sentence prints above its summary. Steps print in order: a later step does not push an earlier
     one out before its sentence (§4UY S11), and a sentence for a later step means none comes for the earlier
     ones (the agent narrates in order). ``stop`` prints what is held (the answer starts, an error or a Ctrl-C
-    follows — §4UY S12: the last step is not lost under the error line), then nothing more. Thread-safe."""
+    follows — §4UY S12: the last step is not lost under the error line), then nothing more. Thread-safe.
+
+    §4XU-g: when a step runs a project's tasks, each task prints as it starts, its own steps under it with the
+    command they ran, then how it ended:
+
+        ▸ Write the model and the training script  (1 of 4 tasks done)
+            ⎿  Ran a command · $ python3 train.py
+            ✓ Task done"""
+
+    ENDS = {"done": ("✓ Task done", "ok"), "failed": ("✕ Task failed", "err"), "you": ("? Task needs you", "notice"),
+            "paused": ("‖ Task paused", "mute"), "next": ("· Task not finished", "mute")}
 
     WAIT_S = 5.0
 
@@ -580,6 +590,7 @@ class _StepPrinter:
         self._timer: threading.Timer | None = None
         self._lock = threading.Lock()
         self._stopped = False
+        self._task: tuple | None = None        # the project task at work: (id, title)
         self.printed = 0
 
     def on(self, progress: dict) -> None:
@@ -593,8 +604,14 @@ class _StepPrinter:
                 self._held = [h for h in self._held if h.get("seq") != seq]
                 self._running_locked("")
                 return
+            if isinstance(progress.get("tasks"), dict):
+                self._tasks_locked(progress["tasks"])
+                self._release_locked()
+                return
             if progress.get("summary"):
-                self._running_locked("")
+                self._running_locked(self._task[1] if progress.get("in") and self._task else "")
+                if not progress.get("in"):
+                    self._task = None           # the call that ran the tasks is over
                 step = dict(progress)
                 step["_due"] = time.monotonic() + self.WAIT_S
                 step["_final"] = bool(progress.get("none"))
@@ -619,6 +636,49 @@ class _StepPrinter:
             else:
                 return
             self._release_locked()
+
+    def _tasks_locked(self, tasks: dict) -> None:
+        """The task list, sent when a task starts and when it ends: what changed, as lines in their order."""
+        items = [t for t in tasks.get("items") or [] if isinstance(t, dict) and t.get("id")]
+        if self._task is not None:
+            mine = next((t for t in items if t["id"] == self._task[0]), None)
+            if mine is not None and mine.get("state") == "now":
+                return                          # the same one, still at work
+            self._held.append({"_final": True, "_due": 0.0, "_end": str((mine or {}).get("state") or "next")})
+            self._task = None
+            self._running_locked("")
+        now = next((t for t in items if t.get("state") == "now"), None)
+        if now is not None:
+            self._task = (now["id"], str(now.get("title") or "Project task"))
+            self._held.append({"_final": True, "_due": 0.0, "_title": self._task[1],
+                               "_count": f"{tasks.get('done', 0)} of {tasks.get('of', 0)} tasks done"})
+            self._running_locked(self._task[1])
+
+    @staticmethod
+    def _command_of(step: dict) -> str:
+        """The first command or file of a task's step, from the agent's preview of its results."""
+        for r in step.get("results") if isinstance(step.get("results"), list) else []:
+            for row in r.get("rows") or [] if isinstance(r, dict) and r.get("kind") == "code" else []:
+                if isinstance(row, (list, tuple)) and len(row) == 2 and row[0] == "cmd":
+                    return " ".join(str(row[1]).split())
+        return ""
+
+    def _task_line(self, step: dict) -> tuple | None:
+        """(indent, mark, text) of a line about a project task; None for a step of the request itself."""
+        if "_title" in step:
+            text = Text(_safe(step["_title"]))
+            text.append(f"  ({step['_count']})", style=PALETTE["mute"])
+            return 0, Text("▸ ", style=PALETTE["ghost"]), text
+        if "_end" in step:
+            said, style = self.ENDS.get(step["_end"], self.ENDS["next"])
+            return 4, Text(said[:2], style=PALETTE[style]), Text(said[2:], style=PALETTE["mute"])
+        if not step.get("in"):
+            return None
+        said, cmd = str(step.get("summary") or ""), self._command_of(step)
+        if step.get("cut") is True:
+            said += " — stopped before it finished"
+        return 4, Text("⎿ ", style=PALETTE["mute"]), Text(
+            _safe(said + (f" · {cmd}" if cmd else "")), style=PALETTE["err" if step.get("failed") else "mute"])
 
     def _running_locked(self, label: str) -> None:
         if self._on_running is not None:
@@ -646,6 +706,20 @@ class _StepPrinter:
             self._timer.start()
 
     def _print_locked(self, step: dict) -> None:
+        task = self._task_line(step)
+        if task is not None:
+            from rich.table import Table
+            indent, mark, text = task
+            row = Table.grid(padding=0)
+            row.add_column(width=GUTTER + indent + 2 + (1 if step.get("in") else 0), no_wrap=True)
+            row.add_column(ratio=1)
+            row.add_row(Text(" " * (GUTTER + indent)) + mark, text)
+            self.printed += 1
+            try:
+                self._emit(row)
+            except Exception:      # noqa: BLE001 — a step line is optional
+                pass
+            return
         summary = _safe(str(step.get("summary") or ""))
         if step.get("cut") is True and summary:
             summary += " — stopped before it finished"
@@ -1349,6 +1423,7 @@ class GhostAPI:
             headers["X-Ghost-Effort"] = effort
         if progress:                                # §4UT: the agent's steps, as frames
             headers["X-Ghost-Progress"] = "1"
+            headers["X-Ghost-Results"] = "1"        # §4XU-g: and a project task's own steps
         return self.http.post(
             self._url("/v1/chat/completions"),
             json={"messages": messages, "stream": True,

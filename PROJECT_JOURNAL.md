@@ -62827,7 +62827,11 @@ The public demo (outside the repo) is now this page with an agent made up inside
 ### §4XU-f — a project's tasks on the dashboard (operator 12-17, req 3d28af29: "it doesn't visualize at all subtasks")
 
 `autoadvance` runs every task as a turn inside ONE call, so the page saw one Projects step with a changing line. Now, for a client that shows results (`X-Ghost-Results: 1`, the dashboard only), each batch of a task turn is a step of its own (`in` = the running step, `task` = its id, no sentence), and the running step carries the task list at a task's start and end (`progress.show_tasks`, called by `project_turns`). Same feed and same counter as the normal steps; other clients, the turn record and the log are as before.
-Review: 6 MINOR, all fixed. Next: the CLI may ask for the same frames. Background tasks have no request to show in: still a separate feed.
+Review: 6 MINOR, all fixed. Background tasks have no request to show in: still a separate feed.
+
+### §4XU-g — the same task steps in the CLI (operator 12-17)
+
+The CLI sends `X-Ghost-Results: 1` with its progress header and `_StepPrinter` prints each task as it starts, its steps under it (with the first command, from the result preview) and how it ended. No agent change. `/progress off` turns it off with the rest.
 
 ## §4XV — a database lab says how to log in (operator 12-17: req 6d582401, "fix it")
 

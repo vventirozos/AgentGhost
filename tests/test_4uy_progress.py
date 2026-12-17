@@ -1209,3 +1209,55 @@ def test_a_task_step_that_cannot_be_shown_never_breaks_the_turn(monkeypatch):
     tap = _wanted_tap()
     _parent, got = _advance(tap, inside)
     assert got[-1]["seq"] == 2
+
+
+# ── §4XU-g: a project task's steps in the CLI ──────────────────────────────
+def _tasks(done, **states):
+    return {"seq": 2, "tasks": {"done": done, "of": 3, "items": [{"id": k, "title": f"Task {k}", "state": v} for k, v in states.items()]}}
+
+
+def test_the_cli_prints_a_tasks_steps_under_it(monkeypatch):
+    def sub(seq, task, summary, cmd="", **kw):
+        rows = [{"tool": "execute", "kind": "code", "rows": [["cmd", cmd], ["", "output line"]]}] if cmd else []
+        return {"seq": seq, "in": 2, "task": task, "summary": summary, "none": "task", "results": rows, **kw}
+    frames = [{"seq": 1, "summary": "Created a project"}, {"seq": 2, "label": "Advancing", "running": True},
+              _tasks(0, a="now", b="next"), sub(3, "a", "Ran a command", "$ python3 a.py\x1b[31m"),
+              {"seq": 1, "text": "I created the project."},             # late: still printed first
+              _tasks(1, a="done", b="next"), _tasks(1, a="done", b="now"), sub(4, "b", "Ran a command (1 failed)", failed=1),
+              _tasks(1, a="done", b="failed"), {"seq": 2, "summary": "Advanced the project's tasks", "none": "off"}]
+    reply, out, _ = _cli_run(monkeypatch, [_pf(f) for f in frames] + [b'data: {"choices":[{"delta":{"content":"Answer."}}]}', b"data: [DONE]"])
+    assert reply == "Answer." and "\x1b" not in out and "output line" not in out
+    want = ["I created the project.", "▸ Task a  (0 of 3 tasks done)", "⎿  Ran a command · $ python3 a.py", "✓ Task done",
+            "▸ Task b  (1 of 3 tasks done)", "⎿  Ran a command (1 failed)", "✕ Task failed", "● Advanced the project's tasks", "Answer."]
+    at = [out.index(w) for w in want]
+    assert at == sorted(at)
+
+
+def test_the_cli_spinner_names_the_task_between_its_steps():
+    from tests.test_4kp_think_split_and_clients import _cli
+    labels = []
+    sp = _cli()._StepPrinter(lambda line: None, labels.append)
+    sp.on(_tasks(0, a="now"))
+    sp.on({"seq": 3, "in": 2, "task": "a", "label": "Running a command", "running": True})
+    sp.on({"seq": 3, "in": 2, "task": "a", "summary": "Ran a command", "none": "task"})
+    sp.on(_tasks(0, a="now"))                                           # the same task: not announced twice
+    sp.on({"seq": 2, "summary": "Advanced the project's tasks", "none": "off"})
+    assert labels == ["Task a", "Running a command", "Task a", ""] and sp.printed == 3
+
+
+@pytest.mark.parametrize("tasks", [{}, {"items": None}, {"items": ["x", {"title": "no id"}]}])
+def test_a_strange_task_list_prints_nothing_in_the_cli(tasks):
+    from tests.test_4kp_think_split_and_clients import _cli
+    sp = _cli()._StepPrinter(lambda line: None)
+    sp.on({"seq": 1, "tasks": tasks})
+    sp.stop()
+    assert sp.printed == 0
+
+
+@pytest.mark.parametrize("progress", [True, False])
+def test_the_cli_asks_for_task_steps_only_with_progress_on(monkeypatch, progress):
+    from tests.test_4kp_think_split_and_clients import _cli
+    api, seen = _cli().GhostAPI("http://localhost:9", "k"), {}
+    monkeypatch.setattr(api.http, "post", lambda url, **kw: seen.update(kw.get("headers") or {}) or MagicMock(status_code=200))
+    api.chat_stream([], "m", "s", "r1", progress=progress)
+    assert (seen.get("X-Ghost-Results") == "1") is progress
