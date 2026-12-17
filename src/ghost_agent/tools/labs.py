@@ -303,6 +303,20 @@ READ_ACTIONS = frozenset({"templates", "list", "status", "logs", "http", "spec",
 #: An enum in the tool schema: the model guessed `ubuntu` / `nginx` from the prose list.
 LAB_TEMPLATES = ("python-app", "node-app", "static-site", "pg-single", "python-pg", "web", "blank-dev",
                  "mysql-single", "patroni-3")
+#: §4XV (req 6d582401): how a client logs in, per database template — shown by `create` and `status`. No
+#: answer said it (`lab templates` gives the login, not the socket), and `psql -h localhost` (a password over TCP) failed
+#: where a bare `psql` (the socket, trust) works. tests/test_4xv_lab_connect.py checks it against the shipped files.
+LAB_CONNECT = {
+    "pg-single": "`lab exec` member pg1, plain `psql` (no -h: the local socket, superuser postgres, no password); "
+                 "over TCP (-h, localhost too): user postgres, password lab (as created)",
+    "python-pg": "`lab exec` member db, plain `psql` (no -h: the local socket, superuser postgres, no password); "
+                 "the app member has DATABASE_URL set; over TCP (-h, localhost too): user postgres, password lab "
+                 "(as created)",
+    "patroni-3": "`lab exec` member pg1, pg2 or pg3, plain `psql` (no -h: the local socket, superuser postgres, no "
+                 "password); over TCP: user postgres, password lab (as created); only the leader takes writes "
+                 "(`patronictl -c /etc/patroni.yml list`)",
+    "mysql-single": "`lab exec` member db1, `mysql -h127.0.0.1 -uroot -plab`",
+}
 _MEMBER_ACTIONS = frozenset({"exec", "put", "get", "member", "logs", "http", "screenshot"})
 #: §4UD F9 — the ONE source of the batch-order classes (core/agent.py `_batch_call_depends` imports these; it had
 #: two hand lists, and `app` was in neither, `backup` in one):
@@ -760,6 +774,21 @@ def _when(ts, now: Optional[float] = None) -> str:
     today = time.localtime(time.time() if now is None else float(now))
     same_day = (t.tm_year, t.tm_yday) == (today.tm_year, today.tm_yday)
     return time.strftime("%H:%M" if same_day else "%Y-%m-%d %H:%M", t)
+
+
+def tcp_example(address) -> str:
+    """How to reach a kept TCP app's `host:port` (`_app_view` here, `_app_url` in tools/runs.py). Any app with no
+    HTTP health is one, so the login is said of a pg-single only: the one shipped template whose published port is
+    postgres. Run with no terminal, psql cannot ask for the password."""
+    host, _, port = str(address).rpartition(":")
+    return (f"e.g. psql -h {host} -p {port}; for a kept pg-single: "
+            f"`PGPASSWORD=lab psql -h {host} -p {port} -U postgres`, the password as created")
+
+
+def _connect_line(d: Dict[str, Any]) -> str:
+    """The database login of a shipped template ("" for any other lab, members the owner composed included)."""
+    how = LAB_CONNECT.get(str(d.get("template") or ""))
+    return f"\n  connect: {how}" if how else ""
 
 
 def _render_lab(d: Dict[str, Any]) -> str:
@@ -1777,8 +1806,7 @@ def _app_view(a: Dict[str, Any]) -> str:
         bits.append(str(a["url"]))
     elif a.get("address"):
         # §4UL: a database (TCP health) is published as raw TCP — a host:port for psql & co, not a web URL
-        bits.append(f"TCP {a['address']} (not a web URL: e.g. psql -h {str(a['address']).rsplit(':', 1)[0]} "
-                    f"-p {str(a['address']).rsplit(':', 1)[-1]})")
+        bits.append(f"TCP {a['address']} (not a web URL: {tcp_example(a['address'])})")
     if a.get("last_error") and a.get("state") != "up":
         bits.append(f"last error: {str(a['last_error'])[:200]}")
     if a.get("held"):
@@ -2606,7 +2634,7 @@ async def _dispatch(context, action: str, origin: str, owner: str, **a) -> str:
     if action == "status":
         st, body = await _call(context, "GET", f"/v1/labs/{lab_id}", origin=origin)
         return _service_reply(st, body, context, lab_id) if st != 200 else ToolOutcome(
-            _render_lab(body), status=OutcomeStatus.OK, world_changed=False)
+            _render_lab(body) + _connect_line(body), status=OutcomeStatus.OK, world_changed=False)
 
     if action == "exec":
         return await _exec(context, origin, owner, a)
@@ -3206,7 +3234,7 @@ async def _create(context, origin: str, owner: str, a: Dict[str, Any]) -> str:
                                   f" The labs host did not say what is left of it — `lab destroy {lab_id}` asks again."),
                                status=OutcomeStatus.FAILED, reason_code="lab_create_failed", world_changed=True)
     state = str(d.get("state"))
-    text = _render_lab(d) + (("\n " + _clamp_note(_first).strip()) if _clamp_note(_first) else "")
+    text = _render_lab(d) + _connect_line(d) + (("\n " + _clamp_note(_first).strip()) if _clamp_note(_first) else "")
     if state == "creating":
         text += "\nStill starting — check with `lab status` before using it (the turn's time is limited)."
         return ToolOutcome(text, status=OutcomeStatus.PARTIAL, world_changed=True)

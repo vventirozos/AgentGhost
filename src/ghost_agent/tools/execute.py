@@ -1781,8 +1781,8 @@ def _no_db_server_note(output, context=None) -> str:
     """The note for a client that found no database server in the sandbox ("" when the output shows none)."""
     if not _NO_DB_SERVER_RE.search(str(output or "")):
         return ""
-    _lab_route = ("create a disposable machine with the `lab` tool — `lab create` template pg-single (PostgreSQL 18, "
-                  "member pg1, `psql -U postgres`) or mysql-single (member db1, `mysql -h127.0.0.1 -uroot -plab`) — and "
+    _lab_route = ("create a disposable machine with the `lab` tool — `lab create` template pg-single (PostgreSQL, "
+                  "member pg1, plain `psql` with no -h) or mysql-single (member db1, `mysql -h127.0.0.1 -uroot -plab`) — and "
                   "run the SQL there with `lab exec`")
     if context is None:
         # review r19: a caller with no context cannot tell — never state "not configured" as a fact

@@ -2322,8 +2322,9 @@ async def _app_url(context, reg, row, origin) -> ToolOutcome:
         return _out(f"RUN ERROR: could not read {row['name']!r}'s address — {note}.", OutcomeStatus.UNRESOLVED,
                     changed=False, code="run_unreachable")
     if not detail.get("url") and detail.get("address"):
-        return _out(f"{row['name']}: TCP {detail['address']} (stable tailnet host:port, not a web URL — e.g. psql -h "
-                    f"{str(detail['address']).rsplit(':', 1)[0]} -p {str(detail['address']).rsplit(':', 1)[-1]}; "
+        from .labs import tcp_example
+        return _out(f"{row['name']}: TCP {detail['address']} (stable tailnet host:port, not a web URL — "
+                    f"{tcp_example(detail['address'])}; "
                     f"{state}" + (f", {note}" if note else "") + ")", OutcomeStatus.OK, changed=False)
     if not detail.get("url"):
         return _out(f"{row['name']}: {state}" + (f" ({note})" if note else "") + " — no published address.",

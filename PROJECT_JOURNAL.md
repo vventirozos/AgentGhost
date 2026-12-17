@@ -62816,3 +62816,20 @@ Same day: "Classic view" link removed (operator; the classic page stays at `/`),
 `dash/ui.js` (`enqueue`, `settle`, `orphans`, `sendQ`, `pump`) over the existing `/api/turn/inbox` + `/leftovers`; agent and web server unchanged. Rules as §4RZ: shown twice is fine, lost is not; nothing goes out by itself after a stop, a failure, a cut reply or a bare hold word. "Read" is claimed only when the stored session has the text beside the request; an empty leftovers list proves nothing. Queue per browser tab (Web Lock names the open ones), a closed or departed tab's messages go to the next opener as "back".
 Two independent reviews: 8 MAJOR, then 1 MAJOR in the rework (the proxy answers 200 before it has the agent, so a waiting message is let go only at the first progress/text frame). A long message pushed Send/Remove out of view: found by screenshot, not by a test. Enter in an empty box no longer stops a request.
 A first mutant run said 16/16 on a suite that failed by itself: the runner now asserts a green baseline. Of 25, 4 survive: the stop race, boot order, queue merge and `send` while settling have a second guard; the taken-tab-name branch was run by a reviewer, not pinned. stage/ui/live `?v=5`, shared `?v=2`.
+
+## §4XV — a database lab says how to log in (operator 12-17: req 6d582401, "fix it")
+
+`lab create pg-single`, then `psql -U postgres -h localhost` → "no password supplied": the socket is trust, TCP asks for a
+password (localhost too), and no answer said so (`lab templates` gives the login, not the socket). `tools/labs.py` `LAB_CONNECT` → a `connect:` line in the answers of
+`create` and `status` (pg-single, python-pg, patroni-3, mysql-single; not in `list`, not for composed labs). The tool
+schema is unchanged, so the prompt head is too. `execute.py` "no database server here" note: plain `psql`, no version (it said 18,
+the image is 19). Tests: `tests/test_4xv_lab_connect.py` (text checked against the shipped templates and scripts).
+Labs host unchanged.
+Review r1 (a reader who did not write it): no MAJOR; 4 minor fixed — 7 of 10 mutants survived (tests now read the whole advice),
+`execute.html` quoted the old note, a kept database's TCP example (`labs.py` `_app_view`, `runs.py` `_app_url`) had no user or
+password, "password lab" is now "as created".
+r2 (same reader): no MAJOR; 2 minor fixed — the TCP example was not a whole command and gave a postgres login to any TCP app
+(now `tcp_example`, for a kept pg-single); the advice is pinned word for word.
+DEPLOYED 12-17 pid 21242; full suite 45,752 passed, lint OK. The original request replayed 3× live as a probe: plain `psql -tAc`,
+exit 0 on the first exec each time, no password error. Same root, seen before the deploy: req 72e12129 nested `su - postgres`
+(copied from the workaround) and failed on a password after its INSERT had gone through.
