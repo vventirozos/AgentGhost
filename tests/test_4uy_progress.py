@@ -401,6 +401,19 @@ async def test_the_route_reads_steps_only_from_the_header():
     assert seen == [(True, False), (True, True)]
 
 
+async def test_step_results_only_for_the_header():
+    """§4XU-b: `X-Ghost-Results: 1` (the dashboard) asks for previews; no other client gets them."""
+    from tests.test_4mp_reply_tap import ANSWER, _drive
+    seen = []
+
+    async def fake_handle_chat(body, bg, request_id=None):
+        seen.append(reply_tap_context.get().progress_results)
+        return ANSWER, 1, request_id
+    await _drive(fake_handle_chat, headers={"X-Ghost-Progress": "1"})
+    await _drive(fake_handle_chat, headers={"X-Ghost-Progress": "1", "X-Ghost-Results": "1"})
+    assert seen == [False, True]
+
+
 async def test_steps_only_makes_no_nova_call():
     """Fails in the old world: "off" in the browser still cost a Nova call per step."""
     tap = _wanted_tap()

@@ -111,6 +111,7 @@ class ReplyTap:
         self._trims: List[str] = []   # §4TE: the reply through finalize's reported trims
         self.progress_wanted = False  # §4UT: the client shows steps (`X-Ghost-Progress: 1` or `steps`)
         self.progress_sentences = True  # §4UY S10: and their Nova sentences (`1`; `steps` = no Nova call)
+        self.progress_results = False   # §4XU-b: the client shows what the calls returned (`X-Ghost-Results: 1`)
         self._look_rows: List[Any] = []  # §4UY image-1: the owned look lines of this request's pictures
         self._looks = None               # the generation's LookPlacer
 

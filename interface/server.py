@@ -1018,6 +1018,17 @@ async def ui_prefs_set(request: Request):
 
 @app.get("/")
 async def get(request: Request, key: str | None = None):
+    return _keyed_page(request, key, "index.html")
+
+
+@app.get("/dash")
+async def get_dash(request: Request, key: str | None = None):
+    """The dashboard (§4XU): the second web client, same key, same API, beside the classic page."""
+    return _keyed_page(request, key, "dash/index.html")
+
+
+def _keyed_page(request: Request, key: str | None, page: str):
+    """A page that holds the API key. ``page`` is one of OUR file names, never request input."""
     # The page itself must be gated, otherwise we'd be handing out the
     # injected API key to anyone who can reach the server. `?key=...` is how
     # the key ARRIVES (a browser cannot set a header on a top-level
@@ -1031,7 +1042,7 @@ async def get(request: Request, key: str | None = None):
             content="<h1>401 Unauthorized</h1><p>Append <code>?key=YOUR_KEY</code> to the URL.</p>",
             status_code=401,
         )
-    html = (static_dir / "index.html").read_text()
+    html = (static_dir / page).read_text()
     # Inject the key as a global the JS reads to attach X-Ghost-Key on every API call.
     # The manifest link is injected too (not static markup): its URL must
     # carry the key — iOS installs the PWA from the manifest's start_url,
@@ -1628,6 +1639,9 @@ async def chat_proxy(request: Request):
         # §4UY S10: the page's step mode rides the body too — "off" asks for the steps without their
         # sentences (no Nova call per step); the agent's chat schema has no such field
         _progress = _progress_header(body.pop("progress", None))
+        # §4XU-b: the dashboard's tiles also show what the tools returned
+        if body.pop("step_results", None) is True:
+            _progress["X-Ghost-Results"] = "1"
         _probe = _probe_headers(request.headers)
 
         if is_streaming:

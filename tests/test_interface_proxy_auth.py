@@ -241,3 +241,29 @@ async def test_download_proxy_forwards_the_session():
             pass
     sent = [c.kwargs["headers"].get("X-Ghost-Session") for c in mock_client.build_request.call_args_list]
     assert sent == ["w-1", "w-2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asked,sent", [(True, "1"), (None, None), ("1", None)])
+async def test_step_results_are_asked_for_upstream_only_by_the_dashboard(asked, sent, monkeypatch):
+    """§4XU-b: `step_results: true` in the page's body becomes `X-Ghost-Results`; it never reaches the agent's body."""
+    body = {"stream": True, "messages": []}
+    if asked is not None:
+        body["step_results"] = asked
+    request = MagicMock(spec=Request)
+    request.json = AsyncMock(return_value=body)
+    response = MagicMock()
+
+    async def chunks(*a, **k):
+        yield b"x"
+    response.aiter_bytes = MagicMock(side_effect=chunks)
+    context = AsyncMock()
+    context.__aenter__.return_value = response
+    context.__aexit__.return_value = None
+    client = MagicMock()
+    client.stream.return_value = context
+    monkeypatch.setattr(server, "_get_http_client", lambda: client)
+    async for _ in (await chat_proxy(request)).body_iterator:
+        pass
+    kw = client.stream.call_args.kwargs
+    assert kw["headers"].get("X-Ghost-Results") == sent and "step_results" not in kw["json"]

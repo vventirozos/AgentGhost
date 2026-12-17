@@ -840,6 +840,13 @@ class ProgressNarrator:
                 step["none"] = kept["why"] = self._why_quiet or "off"
             self.steps.append(kept)
             del self.steps[:-KEPT_STEPS]
+            # §4XU-b: what the calls returned, for a client that asked — on its stream only: `kept` (the turn
+            # record) was copied above and nothing of it is logged
+            if getattr(self.tap, "progress_results", False) is True:
+                from .step_preview import previews
+                shown = previews(calls)
+                if shown:
+                    step["results"] = shown
             self.tap.progress(step)
             if self.llm is None:
                 return

@@ -62778,3 +62778,37 @@ loader (`optim/loader.py`) is unchanged and still serves any artifact a future `
 Live report after the change: no loop warnings. Tests: gepa-only tests deleted, registry pins updated,
 the RETIRED column-width test moved to a stand-in probe; 6817 passed over every test touching
 liveness/introspect/learning_health. Docs: reference/selfhood/introspect.html current rows. DEPLOYED 12-17 pid 58476.
+
+## §4XU — dashboard page `/dash` (operator 12-17: "wire it up and let's see how it works")
+
+Second web client beside the classic page, which is unchanged: `interface/static/dash/` — `stage.js` + `glsl.js` (3D scene), `ui.js`
+(chat, tiles, voice), `live.js` (tool → cube map, step merge, SSE reader, API calls), `shared.js` (sanitizer, reasoning
+strip, speech split: COPIED word for word from `app.js`; a test fails when they differ). `server.py`: `get` → `_keyed_page`,
+route `/dash`. Only the interface changed, not the agent.
+Own session id (`ghost_dash_session` in localStorage), so two pages never graft one conversation onto the other.
+A new tool needs a cube in `live.js` CUBE (test walks `progress._VERBS`); unknown/custom tools light Code Sandbox.
+Edit any dash file → bump its `?v=` (assets are cached as immutable).
+OPEN: background work lights nothing (needs a
+tool-event feed); a message typed while a turn runs is refused, not queued; upload, session list, effort, thumbs missing.
+Checked against a fake agent through the real proxy: retract, hidden reasoning, failed and `gone` steps, error frame, stop, reload
+mid-turn, connection lost mid-answer, speech in and out. Tests: `tests/test_interface_dash.py`.
+DEPLOYED 12-17 (web client restarted; agent not).
+
+### §4XU-b — tool results in the tiles (operator 12-17: "proceed")
+
+`core/step_preview.py` reads a finished call's result into at most 3 previews of at most 5–7 short rows (list / code / picture) and
+`ProgressNarrator.after_batch` adds them to the step's frame as `results`, only when the client sent `X-Ghost-Results: 1` (the
+dashboard's `step_results: true`; the CLI and the classic page do not). Not in the turn record, not logged.
+The readers PARSE text written for the model: `test_the_tools_still_write_what_the_readers_read` pins the producers' formats.
+A tool without a reader keeps its sentence. Checked on 80 stored real calls of 12-16/17: every call with a reader gave a preview.
+Review r1 (a reader who did not write it): 3 MAJOR — an edited private key shown (the shared BEGIN/END lines were removed before the
+check), a page's text posing as the browser's picture, a quadratic pattern (2.2 s) — and 8 minor, all fixed, each with a test.
+r2 (same reader): no MAJOR; 7 minor fixed (secret-name list hid `tokenizer.py`, redaction of rows never shown, one-line output lost).
+Left: a search snippet that plants a full extra hit (heading and source line) still shows as a row. 25 of 25 mutants killed.
+DEPLOYED 12-17 agent pid 43629 + web client. Full suite 45,657 passed; 2 convention failures fixed after it and re-run alone. Live tiles with results NOT seen yet: probe turns get no step frames.
+
+### §4XU-c — cloud, Sessions tab, cards on the cubes (operator 12-17)
+The blob is replaced by `dash/cloud.js` (1,500 nodes on springs, signals, one shape per tool; black with crimson outline, operator's choice; no hollow nodes, operator: "seem like bubbles"). Colour picker removed. Sessions tab, always closed on load. Resting on a cube beside an answer shows that tool's steps and previews of the latest answer (page memory only).
+Independent review: 2 MAJOR, both older than this change and reachable through it: a request whose Stop failed kept writing into the next conversation (handlers now end with the turn); switching while boot was asking for the running request lost it (`pickUp` runs on every open, switching waits for boot). 7 minor, all fixed (per-tab conversation in sessionStorage, prefixLen, stale rows, click that closes the list also hit the stage).
+`tests/test_interface_dash_sessions.py`: the real page in Chromium with a stub scene; 15 of 15 hand mutants killed. The 3D scene itself is checked by eye only. Static files only: no restart.
+Same day: "Classic view" link removed (operator; the classic page stays at `/`), New chat moved beside Sessions, "Clear all sessions" inside the list (two clicks, per-id DELETE as on the classic page, blocked while a request runs). stage/ui/live `?v=4`.

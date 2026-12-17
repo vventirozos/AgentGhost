@@ -1643,6 +1643,8 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             _prog = (request.headers.get("X-Ghost-Progress") or "").strip().lower()
             _tap.progress_wanted = _prog in ("1", "steps")
             _tap.progress_sentences = _prog == "1"
+            # §4XU-b: and a short preview of what the calls returned (the dashboard only; never a member: above)
+            _tap.progress_results = (request.headers.get("X-Ghost-Results") or "").strip() == "1"
 
         async def stream_generator():
             # Track whether any real content chunk has shipped to the
