@@ -4,7 +4,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { createCloud } from './cloud.js?v=1';
-import { initUI } from './ui.js?v=5';
+import { initUI } from './ui.js?v=9';
 
 const FAMILY = { web:'#48b4ff', code:'#2fe0cb', work:'#ffae57', memory:'#a566ff', media:'#86e07a' };
 const FAIL = new THREE.Color('#ff4150');
@@ -160,9 +160,9 @@ function stop(i,text,bad){ const c=cubes[i]; if(text) c.s.textContent=text; if(!
 const id=n=>TOOLS.findIndex(t=>t[0]===n);
 const ptr=new THREE.Vector2(0,0), ptrE=new THREE.Vector2(0,0), ray=new THREE.Raycaster(); let over=-1;
 const pick=()=>{ ray.setFromCamera(ptr,camera); const h=ray.intersectObjects(cubes.map(c=>c.g.userData.hit),false)[0]; return h?h.object.userData.i:-1; };
-addEventListener('pointermove',e=>{ ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); over=e.target.closest?.('#sessions,#chat,.tile')?-1:pick(); document.body.style.cursor=over>=0||(!e.target.closest?.('#sessions,#chat,.tile')&&Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit)?'pointer':''; ui?.hover(over); });
+addEventListener('pointermove',e=>{ ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); document.body.style.cursor=over>=0||(!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit)?'pointer':''; ui?.hover(over); });
 document.addEventListener('pointerleave',()=>{ over=-1; ui?.hover(-1); });
-addEventListener('click',e=>{ if(e.target.closest?.('#sessions,#chat,.tile')) return; ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); const i=pick(); if(i<0){ if(Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit) ui.toggle(); return; } ui.clickCube(i); });
+addEventListener('click',e=>{ if(e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')) return; ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); const i=pick(); if(i<0){ if(Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit) ui.toggle(); return; } ui.clickCube(i); });
 
 const ease=(a,b,rate,dt)=>a+(b-a)*(1-Math.exp(-rate*dt)), tmp=new THREE.Vector3(), q=new THREE.Quaternion(), eu=new THREE.Euler(), look=new THREE.Vector3(), FWD=new THREE.Vector3(0,0,1);
 function step(dt){ clock+=dt; 

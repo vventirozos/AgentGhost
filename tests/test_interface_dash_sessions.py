@@ -9,7 +9,7 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 
 STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 STAGE = """
-import { initUI } from './ui.js?v=5';
+import { initUI } from './ui.js?v=9';
 const TOOLS = ['Files', 'Web Search', 'Code Sandbox', 'System'];
 const box = {x: 700, y: 300, w: 40, h: 40}, el = document.createElement('div'); let reading = false;
 const ui = initUI({calm: true, id: t => TOOLS.indexOf(t), name: i => TOOLS[i], color: () => '#fff', ink: () => '#fff', W: () => innerWidth, H: () => innerHeight,
@@ -31,6 +31,9 @@ class Agent:
         self.deleted, self.stuck = [], set()
         self.inbox, self.says, self.unread, self.undelivered = [], {"path": "inject"}, [], []
         self.taken, self.slow_stop = [], []
+        self.health, self.uploads, self.upload_status, self.labels, self.label_status = {}, [], 200, [], []
+        self.memory, self.notices, self.acks, self.loaded = [], None, [], None
+        self.slow = None
 
     def route(self, route):
         path = route.request.url.split("://", 1)[1].split("/", 1)[1].split("?")[0]
@@ -53,6 +56,38 @@ class Agent:
                 return route.fulfill(status=200 if self.sessions.pop(sid, None) else 404, body="{}", content_type="application/json")
             found = self.sessions.get(sid)
             return route.fulfill(status=200 if found else 404, body=json.dumps({"messages": found}), content_type="application/json")
+        def js(body, status=200, **kw):
+            return route.fulfill(status=status, body=json.dumps(body), content_type="application/json", **kw)
+        if path == "api/health":
+            return js(self.health)
+        if path == "api/upload" and self.slow is not None:
+            self.slow.append(route)
+            return None
+        if path == "api/workspace/load" and self.slow is not None:
+            self.slow.append(route)
+            return None
+        if path == "api/upload":
+            raw = route.request.post_data_buffer
+            self.uploads.append((raw.split(b'filename="')[1].split(b'"')[0].decode(), route.request.url.split("session_id=")[1]))
+            return js({"filename": self.uploads[-1][0]} if self.upload_status == 200 else {"detail": "File type not allowed"}, self.upload_status)
+        if path.startswith("api/download/"):
+            return route.fulfill(body="the file", content_type="text/plain") if path.endswith("notes.txt") else js({"detail": "File not found"}, 404)
+        if path == "api/workspace/save":
+            return route.fulfill(body="zip", headers={"content-disposition": 'attachment; filename="ws.zip"', "X-Ghost-Archive-Omitted": "2"})
+        if path == "api/workspace/load":
+            return js(self.loaded or {"error": "not a zip"})
+        if path == "api/feedback":
+            self.labels.append(json.loads(route.request.post_data))
+            return js({"hint": "Say the rule."}, self.label_status.pop(0) if self.label_status else 200)
+        if path.startswith("api/memory/"):
+            self.memory.append((path[11:], json.loads(route.request.post_data)))
+            return js({"ok": True}) if "coast" in route.request.post_data else js({"ok": False, "error": "no memory matches"}, 409)
+        if path == "api/notifications/pending":
+            assert "consumer=web-dash-" in route.request.url
+            return js(self.notices) if self.notices else route.fulfill(status=502, body="{}")
+        if path == "api/notifications/ack":
+            self.acks.append(json.loads(route.request.post_data))
+            return js({"ok": True})
         if path == "api/turn/inbox":
             self.inbox.append(json.loads(route.request.post_data))
             if self.says and self.says["path"] == "inject":
@@ -77,13 +112,13 @@ class Agent:
             return None
         return route.fulfill(status=404, body="{}", content_type="application/json")
 
-    def answer(self, text):
+    def answer(self, text, **extra):
         """As the real one: the conversation is stored with the messages it read on the way."""
         if self.inbox:
             user = [{"role": "user", "content": t} for t in self.taken if t not in (self.unread or [])]
             self.sessions[self.chats[-1]["session_id"]] = self.chats[-1]["messages"] + user + [{"role": "assistant", "content": text}]
             self.taken = []
-        self.held.fulfill(body="data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\ndata: [DONE]\n\n",
+        self.held.fulfill(body="data: " + json.dumps({"id": "chatcmpl-r" + str(len(self.chats)), "choices": [{"delta": {"content": text}}], **extra}) + "\n\ndata: [DONE]\n\n",
                           content_type="text/event-stream", headers={"X-Task-ID": "t1"})
 
 
@@ -642,6 +677,7 @@ def test_removing_by_keyboard_stays_in_the_list_and_never_stops_the_request(page
     _ask(page)
     page.wait_for_function("!!window.__push")
     _later(page, "one", "two")
+    page.wait_for_function("document.querySelectorAll('#queue button').length === 2")
     page.focus("#queue .q:nth-child(1) button")
     page.keyboard.press("Enter")
     assert page.evaluate("document.activeElement.textContent") == "Remove"
@@ -716,3 +752,525 @@ def test_a_long_message_leaves_its_buttons_in_view(page):
     _later(page, "a hotel near the harbour with parking " * 8 + "end")
     row, button = (page.locator(q).bounding_box() for q in ("#composer", "#queue button"))
     assert button["x"] + button["width"] <= row["x"] + row["width"]
+
+
+# ---------- files ----------
+PNG = b"\x89PNG\r\n\x1a\n"
+
+
+def _file(name="plan.txt", mime="text/plain", data=b"x" * 2000):
+    return {"name": name, "mimeType": mime, "buffer": data}
+
+
+def _texts(page):
+    return [e.strip() for e in page.locator(".msg").all_text_contents()]
+
+
+def test_a_file_goes_up_with_the_question_about_it(page):
+    page.set_input_files("#pick", [_file(), _file("image.png", "image/png", PNG)])
+    assert "plan.txt" in page.inner_text("#chips") and "2 KB" in page.inner_text("#chips") and not page.agent.uploads
+    page.fill("#ask", "What is this?")
+    page.keyboard.press("Enter")
+    sent = _chats(page, 1)[-1]["content"]
+    names = [n for n, _ in page.agent.uploads]
+    assert names[0] == "plan.txt" and names[1].startswith("photo-2")     # a camera or clipboard name is never reused
+    assert sent == f"What is this?\n\n(File just uploaded to the sandbox: {', '.join(names)})"
+    assert {s for _, s in page.agent.uploads} == {page.agent.chats[0]["session_id"]}
+    assert page.is_hidden("#chips") and page.input_value("#ask") == ""
+
+
+def test_a_file_without_a_question_is_only_uploaded(page):
+    page.set_input_files("#pick", [_file()])
+    assert page.get_attribute("#go", "title") == "Upload"
+    page.click("#go")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('plan.txt is in the sandbox')")
+    assert not page.agent.chats and page.is_hidden("#chips")
+
+
+def test_a_failed_upload_sends_nothing_and_keeps_the_text_and_the_file(page):
+    page.agent.upload_status = 400
+    page.set_input_files("#pick", [_file()])
+    page.fill("#ask", "What is this?")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#chips').textContent.includes('File type not allowed')")
+    assert not page.agent.chats and page.input_value("#ask") == "What is this?"
+    page.click("#chips button")
+    assert page.is_hidden("#chips")
+
+
+def test_a_file_sent_while_ghost_works_joins_the_waiting_messages(page):
+    _ask(page)
+    page.set_input_files("#pick", [_file()])
+    _add(page, "and this", "next step")
+    assert page.agent.inbox[0]["text"] == "and this\n\n(File just uploaded to the sandbox: plan.txt)"
+
+
+def test_a_dropped_file_is_attached_and_the_page_stays(page):
+    page.evaluate("""() => { const d = new DataTransfer(); d.items.add(new File(['x'], 'dropped.txt', {type: 'text/plain'}));
+        for (const t of ['dragover', 'drop']) document.body.dispatchEvent(new DragEvent(t, {dataTransfer: d, bubbles: true, cancelable: true})); }""")
+    assert "dropped.txt" in page.inner_text("#chips")
+
+
+def test_a_file_is_downloaded_by_name_and_a_wrong_name_says_why(page):
+    page.click("#plus")
+    page.click("text=Download a file")
+    page.fill("#get input", "nothing.txt")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#get').textContent.includes('File not found')")
+    page.fill("#get input", "/out/notes.txt")
+    with page.expect_request("**/api/download/**") as r, page.expect_download() as d:
+        page.click("#get .main")
+    assert r.value.url.endswith("/api/download/out%2Fnotes.txt")         # names are relative to the sandbox
+    assert d.value.suggested_filename == "notes.txt"
+    page.wait_for_function("!document.querySelector('#get').open")
+
+
+def test_a_workspace_is_saved_and_says_what_is_missing(page):
+    page.click("#plus")
+    assert page.is_disabled("#files [data-do=save]")                     # nothing to save yet
+    page.keyboard.press("Escape")
+    _ask(page)
+    page.agent.answer("ok")
+    _idle(page)
+    page.click("#plus")
+    with page.expect_download() as d:
+        page.click("#files [data-do=save]")
+    assert d.value.suggested_filename == "ws.zip"
+    page.wait_for_function("document.querySelector('#log').textContent.includes('2 files could not be read')")
+
+
+def test_a_loaded_workspace_is_a_conversation_of_its_own(page):
+    _ask(page)
+    page.agent.answer("ok")
+    _idle(page)
+    page.set_input_files("#zip", [_file("ws.zip", "application/zip")])
+    page.wait_for_function("document.querySelector('#log').textContent.includes('not a zip')")
+    assert "Plan a trip" in _texts(page)
+    page.agent.loaded = {"chat_history": [{"role": "user", "content": "Old question"}, {"role": "assistant", "content": "Old answer"}], "unrestored": [{"path": "a.txt", "reason": "x"}]}
+    page.set_input_files("#zip", [_file("ws.zip", "application/zip")])
+    page.wait_for_function("document.querySelector('#log').textContent.includes('a.txt')")
+    assert _texts(page)[:2] == ["Old question", "Old answer"]
+    _ask(page, "Next")
+    assert page.agent.chats[1]["session_id"] != page.agent.chats[0]["session_id"]
+    assert [m["content"] for m in page.agent.chats[1]["messages"]] == ["Old question", "Old answer", "Next"]
+
+
+# ---------- the buttons of a message ----------
+def _talk(page, *pairs):
+    for n, (q, a) in enumerate(pairs, 1):
+        _ask(page, q)
+        _chats(page, n)
+        page.agent.answer(a)
+        _idle(page)
+
+
+def test_copy_gives_the_text_as_it_was_written(page):
+    page.evaluate("() => { navigator.clipboard.writeText = async t => { window.COPIED = t; }; }")
+    _talk(page, ("Plan a trip", "**Day one:** the port."))
+    page.click(".msg.bot [title=Copy]")
+    assert page.evaluate("COPIED") == "**Day one:** the port."
+    page.hover(".msg.user")
+    page.click(".msg.user [title=Copy]")
+    assert page.evaluate("COPIED") == "Plan a trip"
+
+
+def test_answer_again_sends_the_same_question_in_place_of_the_old_answer(page):
+    _talk(page, ("One", "a1"), ("Two", "a2"))
+    page.click(".msg.bot:last-of-type [title='Answer again']")
+    assert [m["content"] for m in _chats(page, 3)] == ["One", "a1", "Two"]
+    page.agent.answer("a3")
+    _idle(page)
+    assert _texts(page) == ["One", "a1", "Two", "a3"]
+
+
+def test_an_earlier_message_is_edited_and_nothing_is_lost_before_it_is_sent(page):
+    _talk(page, ("One", "a1"), ("Two", "a2"))
+    page.fill("#ask", "my draft")
+    page.hover(".msg.user >> nth=0")
+    page.click(".msg.user >> nth=0 >> [title='Edit and send again']")
+    assert page.input_value("#ask") == "One" and len(_texts(page)) == 4
+    page.keyboard.press("Escape")
+    assert page.input_value("#ask") == "my draft" and page.is_hidden("#edit")
+    page.hover(".msg.user >> nth=0")
+    page.click(".msg.user >> nth=0 >> [title='Edit and send again']")
+    page.fill("#ask", "One, better\nwith two lines")
+    page.keyboard.press("Enter")
+    assert [m["content"] for m in _chats(page, 3)] == ["One, better\nwith two lines"]
+    assert page.input_value("#ask") == "my draft" and page.is_hidden("#edit")
+
+
+def test_try_again_after_a_failure(page):
+    _ask(page)
+    page.agent.held.fulfill(status=502, body="{}")
+    page.click(".again button")
+    assert [m["content"] for m in _chats(page, 2)] == ["Plan a trip"]
+    assert page.locator(".again").count() == 0
+    page.agent.answer("ok")
+    _idle(page)
+    assert _texts(page) == ["Plan a trip", "ok"] and page.locator(".again").count() == 0
+
+
+def test_nothing_is_done_again_while_ghost_works(page):
+    _talk(page, ("One", "a1"))
+    _ask(page, "Two")
+    page.evaluate("document.querySelector(\"[title='Answer again']\").click()")
+    page.evaluate("document.querySelector(\"[title='Edit and send again']\").click()")
+    assert len(page.agent.chats) == 2 and page.is_hidden("#edit") and page.input_value("#ask") == ""
+
+
+def test_enter_sends_and_shift_enter_is_a_new_line(page):
+    page.click("#ask")
+    page.keyboard.type("a")
+    page.keyboard.press("Shift+Enter")
+    page.keyboard.type("b")
+    tall = page.locator("#ask").bounding_box()["height"]
+    page.keyboard.press("Enter")
+    assert _chats(page, 1)[-1]["content"] == "a\nb"
+    assert page.locator("#ask").bounding_box()["height"] < tall
+
+
+# ---------- thumbs, memory, effort ----------
+def test_a_thumb_names_the_turn_is_taken_back_by_a_second_press_and_survives_a_reload(page):
+    _talk(page, ("One", "a1"))
+    up = ".msg.bot [title='Good answer']"
+    page.click(up)
+    page.wait_for_selector(up + "[aria-pressed=true]")
+    assert page.agent.labels == [{"request_id": "r1", "signal": "positive", "source": "web"}]
+    sid = page.agent.chats[0]["session_id"]
+    page.agent.sessions[sid] = [{"role": "user", "content": "One"}, {"role": "assistant", "content": "a1"}]
+    page.reload()
+    page.wait_for_selector(up + "[aria-pressed=true]", state="attached")
+    if page.evaluate("!document.body.classList.contains('reading')"):
+        page.click("#more")
+    page.click(up)
+    page.wait_for_selector(up + "[aria-pressed=false]")
+    assert page.agent.labels[-1]["signal"] == "retract:positive" and page.agent.labels[-1]["request_id"] == "r1"
+
+
+def test_a_thumb_too_early_is_tried_once_more_and_a_lost_one_says_so(page):
+    page.agent.label_status = [404, 200, 503, 503]
+    _talk(page, ("One", "a1"))
+    page.click(".msg.bot [title='Good answer']")
+    page.wait_for_selector("[title='Good answer'][aria-pressed=true]")
+    page.click(".msg.bot [title='Bad answer']")
+    page.wait_for_function("document.querySelector('#note').textContent.includes('was not saved')")
+    assert page.get_attribute("[title='Good answer']", "aria-pressed") == "true" and len(page.agent.labels) == 4
+
+
+def test_a_system_answer_has_no_thumbs(page):
+    _ask(page)
+    page.agent.answer("Done.", ghost={"labelable": False})
+    _idle(page)
+    assert page.locator("[title='Good answer']").count() == 0 and page.locator(".msg.bot [title=Copy]").count() == 1
+
+
+def test_a_memory_is_corrected_or_forgotten(page):
+    _talk(page, ("Where is the house?", "It is by the coast."))
+    page.evaluate("() => { const n = document.querySelector('.say p').firstChild, r = document.createRange(); r.setStart(n, 9); r.setEnd(n, 18); getSelection().removeAllRanges(); getSelection().addRange(r); }")
+    page.click("[title='Correct a memory']")
+    assert page.input_value("#memory [name=match]") == "the coast"       # what was selected in the reply
+    page.click("#memory .main")
+    assert "Type the correct text" in page.inner_text("#memory") and not page.agent.memory
+    page.fill("#memory [name=to]", "the hills")
+    page.click("#memory .main")
+    page.wait_for_function("!document.querySelector('#memory').open")
+    assert page.agent.memory == [("correct", {"match": "the coast", "replacement": "the hills"})]
+    page.click("[title='Correct a memory']")
+    page.fill("#memory [name=match]", "unknown")
+    page.click("#memory [data-forget]")
+    page.wait_for_function("document.querySelector('#memory').textContent.includes('no memory matches')")
+    assert page.agent.memory[-1] == ("delete", {"match": "unknown"})
+    page.keyboard.press("Escape")
+    assert page.evaluate("!document.querySelector('#memory').open && document.body.classList.contains('reading')")
+
+
+def test_effort_is_offered_by_the_agent_and_sent_only_when_picked(page):
+    assert page.is_hidden("#effort")
+    page.agent.health = {"reasoning_effort": True, "reasoning_effort_default": "medium", "reasoning_effort_names": {"low": "low", "medium": "high", "xhigh": "xhigh"}}
+    page.reload()
+    page.wait_for_selector("#effort")
+    assert page.locator("#effort option").all_inner_texts() == ["Low", "High", "X-high"]
+    _talk(page, ("One", "a1"))
+    lit = lambda: page.evaluate("[...document.querySelectorAll('#signal i')].filter(b => getComputedStyle(b).backgroundColor === 'rgb(219, 229, 241)').length")
+    assert lit() == 2 and page.get_attribute("#effort", "title") == "Reasoning effort: High"
+    page.select_option("#effort", "low")
+    assert lit() == 1
+    page.select_option("#effort", "xhigh")
+    assert lit() == 3 and page.get_attribute("#effort", "title") == "Reasoning effort: X-high"
+    _ask(page, "Two")
+    assert "reasoning_effort" not in page.agent.chats[0] and page.agent.chats[1]["reasoning_effort"] == "xhigh"
+
+
+# ---------- notifications ----------
+def test_notifications_are_counted_read_and_never_shown_twice(page):
+    page.agent.notices = {"enabled": True, "baseline": True, "records": [{"ts": 1.0, "phase": "task", "summary": "Long ago"}], "watermark": 5}
+    page.reload()
+    page.wait_for_function("window.__ready")
+    page.wait_for_timeout(300)
+    assert page.locator("#bell b").count() == 0                          # a new reader does not get the old ones
+    assert [a["watermark"] for a in page.agent.acks] == [5] and page.agent.acks[0]["consumer"].startswith("web-dash-")
+    rec = {"ts": 1765000000.0, "phase": "task", "summary": "The backup finished <img src=x onerror=window.PWN=1>"}
+    page.agent.notices = {"enabled": True, "records": [rec], "watermark": 9}
+    page.reload()
+    page.wait_for_selector("#bell b")
+    assert page.inner_text("#bell b") == "1" and "backup finished" in page.inner_text("#note")
+    page.click("#bell")
+    assert "The backup finished <img" in page.inner_text("#notices") and page.evaluate("window.PWN") is None
+    assert page.locator("#bell b").count() == 0
+    page.reload()                                                        # served again: the list already has it
+    page.wait_for_function("window.__ready")
+    page.wait_for_timeout(400)
+    assert page.locator("#bell b").count() == 0
+    page.click("#bell")
+    assert page.locator("#notices .n").count() == 1
+    page.click("#notices .clear")
+    assert page.locator("#notices .n").count() == 0 and page.is_visible("#notices")
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#notices")
+    page.reload()
+    page.wait_for_function("window.__ready")
+    page.wait_for_timeout(400)
+    page.click("#bell")
+    assert page.locator("#notices .n").count() == 0                      # cleared stays cleared
+
+
+def test_a_picture_is_pasted_anywhere_but_copied_text_stays_text(page):
+    paste = """t => { const d = new DataTransfer(); d.items.add(new File(['x'], 'image.png', {type: 'image/png'})); if (t) d.setData('text/plain', t);
+        document.body.dispatchEvent(new ClipboardEvent('paste', {clipboardData: d, bubbles: true, cancelable: true})); }"""
+    page.evaluate(paste, "a table cell")
+    assert page.is_hidden("#chips")
+    page.evaluate(paste, "")
+    assert "photo-" in page.inner_text("#chips")
+
+
+# ---------- what a review found: things that happen at the same time ----------
+def test_nothing_is_sent_while_a_workspace_loads(page):
+    page.agent.slow = []
+    page.set_input_files("#zip", [_file("ws.zip", "application/zip")])
+    page.wait_for_function("document.querySelector('#note').textContent.includes('Loading')")
+    page.fill("#ask", "too early")
+    page.keyboard.press("Enter")
+    assert page.is_disabled("#mic")
+    page.agent.slow[0].fulfill(body=json.dumps({"chat_history": []}), content_type="application/json")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('is loaded')")
+    assert not page.agent.chats and page.input_value("#ask") == "too early"
+
+
+@pytest.mark.parametrize("how", ["fails", "wait", "clean"])
+def test_a_file_that_is_up_after_the_request_ended(page, how):
+    """It follows a clean reply by itself; after a failure or a "wait" it waits for a click."""
+    _ask(page)
+    if how == "wait":
+        _add(page, "wait", "next step")
+    page.agent.slow = []
+    page.set_input_files("#pick", [_file()])
+    page.fill("#ask", "read this")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#chips button').disabled")
+    if how == "fails":
+        page.agent.held.fulfill(status=502, body="{}")
+    else:
+        page.agent.answer("ok")
+    page.wait_for_timeout(700)
+    page.agent.slow[0].fulfill(body=json.dumps({"filename": "plan.txt"}), content_type="application/json")
+    if how == "clean":
+        assert _chats(page, 2)[-1]["content"].startswith("read this")
+    else:
+        page.wait_for_function("document.querySelector('#queue').textContent.includes('read this')")
+        page.wait_for_timeout(300)
+        assert len(page.agent.chats) == 1
+
+
+def test_an_upload_can_be_stopped_and_keeps_everything(page):
+    page.agent.slow = []
+    page.set_input_files("#pick", [_file()])
+    page.fill("#ask", "read this")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#go').title === 'Stop'")
+    page.click("#go")
+    page.wait_for_function("document.querySelector('#chips').textContent.includes('Stopped')")
+    assert page.input_value("#ask") == "read this" and not page.agent.chats and page.is_enabled("#new")
+
+
+def test_an_edit_with_a_file_is_not_undone_by_escape(page):
+    _talk(page, ("One", "a1"))
+    page.fill("#ask", "draft")
+    page.hover(".msg.user")
+    page.click("[title='Edit and send again']")
+    page.fill("#ask", "One, better")
+    page.agent.slow = []
+    page.set_input_files("#pick", [_file()])
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#go').title === 'Stop'")
+    page.keyboard.press("Escape")
+    page.agent.slow[0].fulfill(body=json.dumps({"filename": "plan.txt"}), content_type="application/json")
+    sent = _chats(page, 2)
+    assert len(sent) == 1 and sent[0]["content"].startswith("One, better") and page.input_value("#ask") == "draft"
+
+
+def test_a_changed_edit_is_kept_when_it_is_left(page):
+    _talk(page, ("One", "a1"))
+    page.hover(".msg.user")
+    page.click("[title='Edit and send again']")
+    assert page.is_disabled("#mic")
+    page.fill("#ask", "One, much longer")
+    _open(page)
+    page.keyboard.press("Escape")                                        # the list first, then the edit
+    assert page.is_hidden("#drawer") and page.is_visible("#edit")
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#edit") and "One, much longer" in page.inner_text("#queue") and "not sent" in page.inner_text("#queue")
+    page.wait_for_timeout(300)
+    assert len(page.agent.chats) == 1
+
+
+def test_equal_replies_get_no_thumbs_after_a_reload(page):
+    _talk(page, ("One", "Done."), ("Two", "Done."), ("Three", "Other."))
+    sid = page.agent.chats[0]["session_id"]
+    page.agent.sessions[sid] = page.agent.chats[2]["messages"] + [{"role": "assistant", "content": "Other."}]
+    page.reload()
+    page.wait_for_function("document.querySelectorAll('.msg.bot').length === 3")
+    assert [e.locator("[title='Good answer']").count() for e in page.locator(".msg.bot").all()] == [0, 0, 1]
+
+
+def test_an_attached_file_stays_with_its_conversation(page):
+    _talk(page, ("One", "a1"))
+    page.agent.sessions[page.agent.chats[0]["session_id"]] = [{"role": "user", "content": "One"}, {"role": "assistant", "content": "a1"}]
+    page.set_input_files("#pick", [_file()])
+    page.click("#new")
+    assert page.is_hidden("#chips")
+    _ask(page, "Other")
+    assert not page.agent.uploads and _chats(page, 2)[-1]["content"] == "Other"
+    page.agent.answer("ok")
+    _idle(page)
+    _open(page)
+    page.click("#slist button >> nth=0")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('a1')")
+    assert "plan.txt" in page.inner_text("#chips")
+
+
+def test_a_started_correction_is_still_there_when_the_dialog_opens_again(page):
+    _talk(page, ("One", "a1"))
+    page.click("[title='Correct a memory']")
+    page.fill("#memory [name=to]", "a long correction")
+    page.keyboard.press("Escape")
+    page.evaluate("() => { const r = document.createRange(); r.selectNodeContents(document.querySelector('.say p')); getSelection().removeAllRanges(); getSelection().addRange(r); }")
+    page.click("[title='Correct a memory']")
+    assert page.input_value("#memory [name=to]") == "a long correction"
+    assert page.input_value("#memory [name=match]") == ""                # a new selection does not mix into it
+
+
+def test_two_files_with_one_name_are_both_sent(page):
+    page.set_input_files("#pick", [_file()])
+    page.set_input_files("#pick", [_file()])
+    page.fill("#ask", "compare")
+    page.keyboard.press("Enter")
+    _chats(page, 1)
+    assert [n for n, _ in page.agent.uploads] == ["plan.txt", "plan-2.txt"]
+
+
+def test_a_file_message_waits_its_turn_behind_the_older_ones(page):
+    _ask(page)
+    _later(page, "older")
+    page.agent.slow = []
+    page.set_input_files("#pick", [_file()])
+    page.fill("#ask", "read this")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#chips button').disabled")
+    page.agent.answer("ok")
+    page.wait_for_timeout(600)
+    page.agent.slow[0].fulfill(body=json.dumps({"filename": "plan.txt"}), content_type="application/json")
+    assert _chats(page, 2)[-1]["content"] == "older"
+    page.agent.answer("ok")
+    assert _chats(page, 3)[-1]["content"].startswith("read this")
+
+
+def test_a_file_message_beside_a_request_picked_up_after_a_reload(page):
+    """The page opens, the user sends a file, and only then the old request comes back and fails."""
+    sid = page.evaluate("sessionStorage.ghost_dash_session")
+    page.evaluate("f => { for (const s of [localStorage, sessionStorage]) s.setItem('ghost_dash_inflight', f); }", json.dumps({"task": "t9", "sid": sid, "text": "old one", "at": 1}))
+    state, stream = [], []
+    page.route("**/api/chat/task/t9/state", lambda r: state.append(r))
+    page.route("**/api/chat/resume/t9**", lambda r: stream.append(r))
+    page.reload()
+    page.wait_for_function("window.__ready")
+    page.agent.slow = []
+    page.set_input_files("#pick", [_file()])
+    page.fill("#ask", "read this")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#chips button').disabled")
+    page.wait_for_timeout(300)
+    state[0].fulfill(body=json.dumps({"exists": True, "done": False}), content_type="application/json")
+    page.wait_for_timeout(300)
+    stream[0].fulfill(body='data: {"error": "broken"}\n\ndata: [DONE]\n\n', content_type="text/event-stream")
+    page.wait_for_timeout(500)
+    page.agent.slow[0].fulfill(body=json.dumps({"filename": "plan.txt"}), content_type="application/json")
+    page.wait_for_function("document.querySelector('#queue').textContent.includes('read this')")
+    page.wait_for_timeout(300)
+    assert not page.agent.chats
+
+
+def test_a_double_click_on_send_does_not_stop_the_upload(page):
+    page.agent.slow = []
+    page.set_input_files("#pick", [_file()])
+    page.fill("#ask", "read this")
+    page.dblclick("#go")
+    page.agent.slow[0].fulfill(body=json.dumps({"filename": "plan.txt"}), content_type="application/json")
+    assert _chats(page, 1)[-1]["content"].startswith("read this")
+
+
+def test_clearing_all_sessions_keeps_the_open_edit(page):
+    _talk(page, ("One", "a1"))
+    sid = page.agent.chats[0]["session_id"]
+    page.agent.sessions[sid] = [{"role": "user", "content": "One"}, {"role": "assistant", "content": "a1"}]
+    page.hover(".msg.user")
+    page.click("[title='Edit and send again']")
+    page.fill("#ask", "One, longer")
+    _open(page)
+    page.click("#wipe")
+    page.click("#wipe")
+    page.wait_for_function("document.querySelector('#queue').textContent.includes('One, longer')")
+    page.wait_for_function("t => !localStorage.ghost_dash_queue.includes(t)", arg=sid)
+
+
+def test_a_file_in_a_new_chat_can_be_found_again(page):
+    page.set_input_files("#pick", [_file()])
+    _open(page)
+    page.click("#slist button:has-text('Haiku')")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
+    assert page.is_hidden("#chips")
+    _open(page)
+    page.click("#slist button:has-text('plan.txt')")
+    page.wait_for_selector("#chips li")
+
+
+def test_forgetting_nothing_is_refused(page):
+    _talk(page, ("One", "a1"))
+    page.click("[title='Correct a memory']")
+    page.fill("#memory [name=match]", " ")
+    page.click("#memory [data-forget]")
+    page.wait_for_function("document.querySelector('#memory').textContent.includes('Type the text that is wrong')")
+    assert not page.agent.memory
+
+
+def test_try_again_goes_away_when_something_else_is_asked(page):
+    _ask(page)
+    _chats(page, 1)
+    page.agent.held.fulfill(status=500, body="{}", content_type="application/json")
+    page.wait_for_selector(".again button", state="attached")
+    _idle(page)
+    _ask(page, "Another thing")
+    assert page.locator(".again").count() == 0
+
+
+def test_the_conversation_cannot_be_left_during_an_upload(page):
+    page.agent.slow = []
+    page.set_input_files("#pick", [_file()])
+    page.fill("#ask", "read this")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#chips button').disabled")
+    page.wait_for_timeout(200)
+    sid = page.evaluate("sessionStorage.ghost_dash_session")
+    page.evaluate("document.querySelector('#new').click()")
+    assert page.evaluate("sessionStorage.ghost_dash_session") == sid and page.is_disabled("#new")
+    page.agent.slow[0].fulfill(body=json.dumps({"filename": "plan.txt"}), content_type="application/json")
+    assert _chats(page, 1)[-1]["content"].startswith("read this")

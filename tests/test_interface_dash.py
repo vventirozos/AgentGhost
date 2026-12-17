@@ -92,13 +92,13 @@ def test_every_script_the_page_loads_is_served():
         assert r.status_code == 200 and (versioned or "/vendor/" in url), url
         if "/vendor/" not in url:
             todo += [("/static/dash/", x) for x in _references(r.text)]
-    assert {"/static/dash/" + n for n in ("stage.js", "ui.js", "live.js", "shared.js", "cloud.js")} <= set(seen)
+    assert {"/static/dash/" + n for n in ("stage.js", "ui.js", "live.js", "shared.js", "cloud.js", "dom.js", "extras.js")} <= set(seen)
     assert len(seen) >= 12
 
 
 def _js(body):
     src = (DASH / "live.js").read_text().replace(
-        "import { _httpError } from './shared.js?v=2';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
+        "import { _httpError } from './shared.js?v=3';", "const _httpError = async (r) => new Error('HTTP ' + r.status);")
     assert "import {" not in src
     r = subprocess.run([_node, "--input-type=module", "-e", src + "\n" + body], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr[:2000]

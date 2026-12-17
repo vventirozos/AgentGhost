@@ -1,6 +1,6 @@
 // The dashboard's line to the agent: which cube a tool belongs to, the steps of a turn, and the reply stream.
 // No page code here; tests/test_interface_dash.py runs this file under node.
-import { _httpError } from './shared.js?v=2';
+import { _httpError } from './shared.js?v=3';
 
 /** Every registered tool -> its cube (a test walks the agent's tool list). */
 export const CUBE = {
@@ -60,6 +60,8 @@ export async function readStream(response, on) {
     const d = l.slice(6).trim(); if (d === '[DONE]') { done = true; return; }
     let j; try { j = JSON.parse(d); } catch { return; }
     const g = j.ghost || {};
+    if (typeof j.id === 'string' && j.id) on.id?.(j.id.replace(/^chatcmpl-/, ''));
+    if (g.labelable === false) on.unlabelable?.();      // a system answer: no turn behind it to label
     if (g.reasoning_unparsed === true) on.unparsed();
     if (g.retract === true) return on.retract();
     if (g.usage) return;
@@ -87,7 +89,7 @@ export const call = (url, init = {}) => fetch(url, { ...init, headers: { ...init
 const post = (url, body) => call(url, body === undefined ? { method: 'POST' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const ok = async (r) => { if (!r.ok) throw await _httpError(r); return r; };
 export const api = {
-  chat: async (messages, session_id) => ok(await post('/api/chat', { messages, session_id, stream: true, step_results: true })),
+  chat: async (messages, session_id, effort) => ok(await post('/api/chat', { messages, session_id, stream: true, step_results: true, ...(effort ? { reasoning_effort: effort } : {}) })),
   resume: async (task) => ok(await call(`/api/chat/resume/${encodeURIComponent(task)}?offset=0`)),
   state: async (task) => (await ok(await call(`/api/chat/task/${encodeURIComponent(task)}/state`))).json(),
   stop: async (task) => (await ok(await post(`/api/chat/cancel/${encodeURIComponent(task)}`))).json(),
@@ -101,4 +103,17 @@ export const api = {
   forget: async (id) => { const r = await call(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }); if (r.status !== 404) await ok(r); },
   say: async (text) => (await ok(await post('/api/tts', { text }))).arrayBuffer(),
   hear: async (blob, name) => { const f = new FormData(); f.append('file', blob, name); return (await ok(await call('/api/stt', { method: 'POST', body: f }))).json(); },
+  health: async () => (await ok(await call('/api/health', { signal: AbortSignal.timeout(10000) }))).json(),
+  upload: async (file, name, session_id, signal) => { const f = new FormData(); f.append('file', file, name); const d = await (await ok(await call('/api/upload?session_id=' + encodeURIComponent(session_id), { method: 'POST', body: f, signal }))).json(); if (d.error) throw new Error(String(d.error)); return typeof d.filename === 'string' && d.filename ? d.filename : name; },
+  download: async (name, session_id) => (await ok(await call('/api/download/' + encodeURIComponent(name), { headers: { 'X-Ghost-Session': session_id } }))).blob(),
+  // the whole sandbox and this conversation as a zip; `missing` = files the agent could not read
+  save: async (chat_history) => { const r = await ok(await post('/api/workspace/save', { chat_history })); return { blob: await r.blob(), name: /filename="?([^";]+)/.exec(r.headers.get('content-disposition') || '')?.[1] || `workspace_${new Date().toISOString().replace(/[:.]/g, '-')}.zip`, missing: Number(r.headers.get('X-Ghost-Archive-Omitted')) || 0 }; },
+  load: async (file) => { const f = new FormData(); f.append('file', file); const d = await (await ok(await call('/api/workspace/load', { method: 'POST', body: f }))).json(); if (d.error) throw new Error(String(d.error)); return d; },
+  label: async (request_id, signal) => (await ok(await post('/api/feedback', { request_id, signal, source: 'web' }))).json().catch(() => ({})),
+  memory: async (match, replacement) => { const d = await (await ok(await post(replacement ? '/api/memory/correct' : '/api/memory/delete', replacement ? { match, replacement } : { match }))).json(); if (d.ok === false) throw new Error(String(d.error || 'It was not changed.')); },
+  // each reader has its own place in the agent's notices: this one takes none from the classic page or Slack
+  notices: async (who) => (await ok(await call(`/api/notifications/pending?consumer=${encodeURIComponent(who)}&limit=50`))).json(),
+  noticed: async (who, watermark) => ok(await post('/api/notifications/ack', { consumer: who, watermark })),
+  pushKey: async () => (await ok(await call('/api/push/vapid'))).json(),
+  subscribe: async (subscription) => ok(await post('/api/push/subscribe', { subscription })),
 };

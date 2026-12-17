@@ -62817,6 +62817,13 @@ Same day: "Classic view" link removed (operator; the classic page stays at `/`),
 Two independent reviews: 8 MAJOR, then 1 MAJOR in the rework (the proxy answers 200 before it has the agent, so a waiting message is let go only at the first progress/text frame). A long message pushed Send/Remove out of view: found by screenshot, not by a test. Enter in an empty box no longer stops a request.
 A first mutant run said 16/16 on a suite that failed by itself: the runner now asserts a green baseline. Of 25, 4 survive: the stop race, boot order, queue merge and `send` while settling have a second guard; the taken-tab-name branch was run by a reviewer, not pinned. stage/ui/live `?v=5`, shared `?v=2`.
 
+### §4XU-e — files, fixing a reply, the bell, thumbs and effort on the dashboard (operator 12-17: "do 1, 2, 3 and 4", "don't change the agent if possible")
+
+Page only, no agent or server change. New `dash/dom.js` and `dash/extras.js`; `ui.js` got edit, answer again and Try again. Chat column 720 px → 58% of the window, at most 1160. Effort is drawn as three signal bars over the native select (operator: "like cell signal").
+Two independent reviews: 7 MAJOR + 6 MINOR, then 2 MAJOR + 5 MINOR in the fixes, all fixed with tests except one: `server.py`'s service-worker build stamp leaves out the dash files, so every edit must bump `?v=`. The fixes of the second round had mutants, not a third reader.
+Known: the session store never deletes, so a replaced answer comes back on reload, as on the classic page. Checked with the fake agent only: upload, download, workspace, thumbs, memory changes. Browser alerts untested.
+The public demo (outside the repo) is now this page with an agent made up inside the visitor's browser; it cannot reach the real one.
+
 ## §4XV — a database lab says how to log in (operator 12-17: req 6d582401, "fix it")
 
 `lab create pg-single`, then `psql -U postgres -h localhost` → "no password supplied": the socket is trust, TCP asks for a

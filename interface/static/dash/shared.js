@@ -299,4 +299,28 @@ function _holdWordIn(text) {
     return rest ? null : words[0].replace(/\s+/g, ' ');
 }
 
-export { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _httpError, _isCleanReply, _holdWordIn };
+const _GENERIC_CAPTURE_NAMES = /^(image|photo|capture)\d*\.(jpe?g|png|heic|heif|webp)$/i;
+function uploadNameFor(file, now) {
+    const name = String((file && file.name) || 'upload');
+    if (!_GENERIC_CAPTURE_NAMES.test(name)) return name;
+    const d = now instanceof Date ? now : new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-`
+        + `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    return `photo-${stamp}.${name.split('.').pop().toLowerCase()}`;
+}
+
+function composeUploadRequest(question, storedName) {
+    const q = String(question || '').trim();
+    if (!q) return '';
+    return `${q}\n\n(File just uploaded to the sandbox: ${storedName})`;
+}
+
+function _b64urlToUint8(base64url) {
+    const pad = '='.repeat((4 - (base64url.length % 4)) % 4);
+    const b64 = (base64url + pad).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(b64);
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+export { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _httpError, _isCleanReply, _holdWordIn, uploadNameFor, composeUploadRequest, _b64urlToUint8 };
