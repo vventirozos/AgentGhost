@@ -265,10 +265,14 @@
     <code>127.0.0.1:&lt;port&gt;</code>.</li>
     <li><strong>Put it on the tailnet (operator, one command).</strong>
     Published ports bind host loopback only — deliberately, since the agent's
-    own API runs on this host. Expose one to your tailnet with the operator's helper scripts (outside this repository; the agent finds them through <code>GHOST_REMOTE_SERVE_SCRIPT</code> / <code>GHOST_REMOTE_UNSERVE_SCRIPT</code>):
-    <pre><code>bin/serve-remote.sh 8100
+    own API runs on this host. Expose one to your tailnet with the operator's helper script (<code>bin/remote.sh</code> in this repository, linked from the ops folder on <code>PATH</code>; the agent prints the path in <code>GHOST_REMOTE_SCRIPT</code>). Since 2026-12-18 it is one script, <code>remote.sh</code>, in place of <code>serve-remote.sh</code> / <code>unserve-remote.sh</code> (and the public pair <code>funnel-remote.sh</code> / <code>unfunnel-remote.sh</code>):
+    <pre><code>bin/remote.sh serve 8100     # tailnet only
 # → https://&lt;this-host&gt;.&lt;tailnet&gt;.ts.net:8100/  →  127.0.0.1:8100
-bin/unserve-remote.sh 8100    # tear down (or `… all` to reset every mapping)</code></pre>
+bin/remote.sh off 8100       # remove it (`off` alone, or `off all`: every mapping)
+bin/remote.sh status         # what is mapped now
+bin/remote.sh funnel 8100    # PUBLIC internet, on 443 (or 8443, 10000); `off --public` removes only public ones
+bin/remote.sh --help</code></pre>
+    It refuses to replace a different mapping on the same port without <code>--force</code>, <code>-n</code> shows what would happen and changes nothing, and it needs <code>jq</code>.
     The helper self-discovers the <code>tailscale</code> CLI (including the
     macOS GUI app bundle, where it is <em>not</em> on <code>PATH</code>), maps
     the tailnet HTTPS port 1:1 onto the local port, and prints the URL.

@@ -62886,3 +62886,20 @@ input is one message to the model, so `echo /clear | ghost` clears nothing.
 Not changed: the classic page and the handheld client (their `/clear` starts a new conversation). A second tab showing the same
 conversation still holds its copy and sends it back with its next message.
 Tests: `tests/test_4xx_session_forget.py`, `test_interface_dash_sessions.py`, `test_ghost_cli.py`.
+
+## §4XY — one host script for remote access: `remote.sh` (operator 12-18)
+
+"merge them … under one single script that does everything", "no need for links". `bin/remote.sh serve|funnel|off|status` replaces
+serve-remote.sh, unserve-remote.sh, funnel-remote.sh and unfunnel-remote.sh (removed). The script is IN the repository now
+(`bin/remote.sh`, operator: "one commit with the script included"; the 12-16 deletion had lost the old ones), and the ops folder holds a
+link to it, as for `ghost` and `lab`.
+`--help`, `-n` dry run, one or two lines of output (tailscale's own text only when it fails or waits for an answer), wrong usage is exit 2
+before tailscale is called. It reads the config first (needs `jq`): the same mapping again is "nothing to do", a different mapping on the
+port is refused without `--force`, so a tailnet-only mapping no longer turns public by a funnel call on its port; `off --public` leaves
+tailnet-only mappings; `off` removes port by port instead of `serve reset`.
+Agent: `GHOST_REMOTE_SCRIPT` (default `…/bin/remote.sh`); `REMOTE_SERVE_SCRIPT` / `REMOTE_UNSERVE_SCRIPT` are now the command prefixes
+`<script> serve` / `<script> off`, so every hint reads `remote.sh serve <port>`. `manage_services`' port text says `remote.sh`.
+Tests: `tests/test_remote_serve_scripts.py` runs the repository's script against a fake tailscale on every host (it used to read the
+source for strings, and skipped where the ops folder was absent). Run for
+real on the host with an empty local port: serve, funnel on 8443, replace, off; the config ended as it began.
+DEPLOYED 12-18; full suite clean, lint OK; live: a started service prints `…/bin/remote.sh serve 8100` and `… off 8100`.

@@ -1,75 +1,220 @@
-"""Shape/regression guard for the tailscale-serve host helpers
-(serve-remote.sh / unserve-remote.sh, 2026-07-12).
+"""The host helper that puts a local port on the tailnet or the public internet (`remote.sh`, 2026-12-18; it
+replaced serve-remote.sh / unserve-remote.sh / funnel-remote.sh / unfunnel-remote.sh).
 
-These scripts put a PUBLISHED sandbox service on the operator's tailnet — the
-host half of "the agent hosts something and I reach it remotely". They live at
-the ops-script location (``/Users/vasilis/Data/AI/bin/`` by default, outside
-this repo), so the test SKIPS when they're absent (a fresh checkout / CI) and
-validates the invariants on the host where they're deployed.
+The script is `bin/remote.sh` in this repository; the ops folder on PATH (`GHOST_REMOTE_SCRIPT`, the path the agent
+prints) holds a link to it. These tests RUN the repository's copy against a fake `tailscale` (GHOST_TAILSCALE_BIN)
+that keeps a config file and logs each call: nothing here touches the real tailnet.
 
-Invariants that matter (each maps to a bug we'd regress):
-  * background serve with a 1:1 HTTPS<->local port map (`--bg --https=<p> <p>`),
-  * robust tailscale CLI discovery incl. the macOS GUI app bundle (the CLI is
-    NOT on PATH there — the whole feature silently no-ops without this),
-  * targeted teardown (`--https=<p> off`) plus a full `reset` for `all`,
-  * strict-mode bash + a usage guard so a bare call can't serve a wrong port.
+What matters (each was a bug, or would be one):
+  * serve is 1:1 by default and tailnet-only; funnel is public and only on 443 / 8443 / 10000;
+  * nothing replaces a different mapping without --force, and a dry run changes nothing;
+  * `off --public` never removes a tailnet-only mapping; `off` on an unmapped port is quiet and exit 0;
+  * a bare call, a bad port or an unknown option exits 2 BEFORE tailscale is called;
+  * the CLI is found in the macOS app bundle (it is not on PATH there);
+  * the agent's own hint is a command this script accepts.
 """
-
+import json
 import os
+import shutil
 import stat
+import subprocess
+from pathlib import Path
 
 import pytest
 
-from ghost_agent.sandbox.services import (
-    REMOTE_SERVE_SCRIPT, REMOTE_UNSERVE_SCRIPT,
-)
+from ghost_agent.sandbox.services import REMOTE_SCRIPT, REMOTE_SERVE_SCRIPT, REMOTE_UNSERVE_SCRIPT
+
+SCRIPT = str(Path(__file__).resolve().parents[1] / "bin" / "remote.sh")
+
+FAKE = r"""#!/bin/bash
+# a tailscale that only keeps a serve config: $FAKE_STATE (json), calls logged to $FAKE_LOG
+echo "$*" >> "$FAKE_LOG"
+[ -s "$FAKE_STATE" ] || echo '{}' > "$FAKE_STATE"
+cmd="$1"; shift
+if [ "${1:-}" = status ]; then cat "$FAKE_STATE"; exit 0; fi
+port=""; tcp=""; local_port=""; off=0
+for a in "$@"; do
+  case "$a" in
+    --https=*) port="${a#--https=}" ;;
+    --tcp=*) tcp="${a#--tcp=}" ;;
+    off) off=1 ;;
+    --*) ;;
+    *) local_port="$a" ;;
+  esac
+done
+[ -z "${FAKE_FAIL:-}" ] || { echo "fake tailscale: refused" >&2; exit 1; }
+key="box.example.ts.net:$port"
+new="$(mktemp)"
+if [ "$off" = 1 ]; then
+  p="${port:-$tcp}"
+  jq --arg k "box.example.ts.net:$p" --arg p "$p" 'del(.Web[$k]) | del(.TCP[$p]) | del(.AllowFunnel[$k])' "$FAKE_STATE" > "$new"
+else
+  echo "Available within your tailnet: noise the script must not print"
+  jq --arg k "$key" --arg p "$port" --arg t "http://127.0.0.1:$local_port" --argjson pub "$([ "$cmd" = funnel ] && echo true || echo false)" \
+     '.TCP[$p] = {HTTPS: true} | .Web[$k] = {Handlers: {"/": {Proxy: $t}}} | if $pub then .AllowFunnel[$k] = true else del(.AllowFunnel[$k]) end' "$FAKE_STATE" > "$new"
+fi
+mv "$new" "$FAKE_STATE"
+"""
 
 
-def _read_or_skip(path):
-    if not os.path.exists(path):
-        pytest.skip(f"host helper not deployed at {path} (ops-script location)")
-    with open(path, "r") as f:
-        return f.read()
+@pytest.fixture
+def run(tmp_path):
+    if not shutil.which("jq"):
+        pytest.skip("jq is not installed")
+    fake = tmp_path / "tailscale"
+    fake.write_text(FAKE)
+    fake.chmod(0o755)
+    state, log = tmp_path / "state.json", tmp_path / "calls.log"
+    log.write_text("")
+    env = {"PATH": os.environ["PATH"], "GHOST_TAILSCALE_BIN": str(fake), "FAKE_STATE": str(state), "FAKE_LOG": str(log)}
+
+    def _run(*args, script=SCRIPT, **more):
+        r = subprocess.run([script, *args], capture_output=True, text=True, env={**env, **more}, timeout=60)
+        return r.returncode, r.stdout, r.stderr
+
+    _run.state = lambda: json.loads(state.read_text() or "{}") if state.exists() else {}
+    _run.calls = lambda: [c for c in log.read_text().splitlines() if "status" not in c]
+    return _run
 
 
-class TestServeRemoteScript:
-    def test_exists_and_executable(self):
-        if not os.path.exists(REMOTE_SERVE_SCRIPT):
-            pytest.skip("serve-remote.sh not deployed on this host")
-        mode = os.stat(REMOTE_SERVE_SCRIPT).st_mode
-        assert mode & stat.S_IXUSR, "serve-remote.sh must be executable"
-
-    def test_backgrounds_with_1to1_https_map(self):
-        src = _read_or_skip(REMOTE_SERVE_SCRIPT)
-        # `tailscale serve --bg --https=<tailnet_port> <local_port>`
-        assert "serve --bg --https=" in src
-        # Default tailnet port == local port (1:1) when arg 2 is omitted.
-        assert 'TAILNET_PORT="${2:-${LOCAL_PORT}}"' in src
-
-    def test_discovers_cli_including_mac_app_bundle(self):
-        src = _read_or_skip(REMOTE_SERVE_SCRIPT)
-        assert "command -v tailscale" in src
-        assert "/Applications/Tailscale.app/Contents/MacOS/Tailscale" in src
-
-    def test_strict_mode_and_usage_guard(self):
-        src = _read_or_skip(REMOTE_SERVE_SCRIPT)
-        assert "set -euo pipefail" in src
-        # A bare invocation must refuse (exit non-zero) rather than serve.
-        assert "exit 2" in src
-
-    def test_points_at_teardown(self):
-        src = _read_or_skip(REMOTE_SERVE_SCRIPT)
-        assert "unserve-remote.sh" in src
+def _targets(run):
+    s = run.state()
+    return {k.split(":")[1]: (h["Handlers"]["/"]["Proxy"], bool(s.get("AllowFunnel", {}).get(k)))
+            for k, h in s.get("Web", {}).items()}
 
 
-class TestUnserveRemoteScript:
-    def test_targeted_off_and_full_reset(self):
-        src = _read_or_skip(REMOTE_UNSERVE_SCRIPT)
-        # Targeted removal of one mapping ...
-        assert 'serve --https="${ARG}" off' in src
-        # ... and `all`/no-arg clears everything.
-        assert "serve reset" in src
+def test_is_one_executable_strict_script():
+    assert os.stat(SCRIPT).st_mode & stat.S_IXUSR
+    src = open(SCRIPT).read()
+    assert "set -euo pipefail" in src
+    assert "/Applications/Tailscale.app/Contents/MacOS/Tailscale" in src and "command -v tailscale" in src
 
-    def test_discovers_cli_including_mac_app_bundle(self):
-        src = _read_or_skip(REMOTE_UNSERVE_SCRIPT)
-        assert "/Applications/Tailscale.app/Contents/MacOS/Tailscale" in src
+
+def test_the_path_the_agent_prints_is_the_repository_copy():
+    """Where the ops folder is deployed, its remote.sh is a link to this file (as `ghost` and `lab` are)."""
+    if not os.path.lexists(REMOTE_SCRIPT):
+        pytest.skip(f"no ops folder on this host ({REMOTE_SCRIPT})")
+    assert os.path.realpath(REMOTE_SCRIPT) == os.path.realpath(SCRIPT)
+
+
+def test_the_agents_hint_is_a_command_the_script_accepts(run):
+    """`{REMOTE_SERVE_SCRIPT} <port>` and `{REMOTE_UNSERVE_SCRIPT} <port>` are printed to the owner as they stand."""
+    serve, off = REMOTE_SERVE_SCRIPT.split(), REMOTE_UNSERVE_SCRIPT.split()
+    assert serve[0] == off[0] == REMOTE_SCRIPT
+    assert run(*serve[1:], "8100")[0] == 0 and _targets(run) == {"8100": ("http://127.0.0.1:8100", False)}
+    assert run(*off[1:], "8100")[0] == 0 and _targets(run) == {}
+
+
+def test_serve_is_one_to_one_tailnet_only_and_quiet(run):
+    rc, out, err = run("serve", "8100")
+    assert rc == 0 and _targets(run) == {"8100": ("http://127.0.0.1:8100", False)}
+    assert run.calls() == ["serve --bg --yes --https=8100 8100"]
+    assert "https://box.example.ts.net:8100/" in out and "remote.sh off 8100" in out
+    assert "noise" not in out + err and len(out.splitlines()) == 2
+    run("serve", "8101", "9000")
+    assert _targets(run)["9000"] == ("http://127.0.0.1:8101", False)
+
+
+def test_funnel_is_public_on_443_and_only_on_funnel_ports(run):
+    rc, out, _ = run("funnel", "8100")
+    assert rc == 0 and _targets(run) == {"443": ("http://127.0.0.1:8100", True)}
+    assert "PUBLIC: https://box.example.ts.net/ " in out
+    n = len(run.calls())
+    rc, _, err = run("funnel", "8100", "8080")
+    assert rc == 2 and "443, 8443 or 10000" in err and len(run.calls()) == n
+
+
+def test_the_same_mapping_again_is_nothing_to_do(run):
+    run("serve", "8100")
+    rc, out, _ = run("serve", "8100")
+    assert rc == 0 and "Nothing to do" in out and len(run.calls()) == 1
+
+
+def test_a_different_mapping_is_not_replaced_without_force(run):
+    run("serve", "8100")
+    rc, _, err = run("serve", "8101", "8100")
+    assert rc == 1 and "--force" in err and _targets(run)["8100"][0].endswith(":8100")
+    rc, _, err = run("serve", "-f", "8101", "8100")
+    assert rc == 0 and _targets(run)["8100"] == ("http://127.0.0.1:8101", False)
+
+
+def test_a_tailnet_mapping_never_turns_public_by_itself(run):
+    run("serve", "8100", "443")
+    rc, _, err = run("funnel", "8100")
+    assert rc == 1 and "already mapped (tailnet" in err and _targets(run)["443"][1] is False
+
+
+def test_serve_over_a_public_mapping_takes_it_off_the_internet_first(run):
+    run("funnel", "8100", "8443")
+    assert run("serve", "--force", "8100", "8443")[0] == 0
+    assert _targets(run)["8443"] == ("http://127.0.0.1:8100", False)
+    assert run.calls()[1:] == ["funnel --https=8443 off", "serve --bg --yes --https=8443 8100"]
+
+
+def test_a_dry_run_changes_nothing(run):
+    run("serve", "8100")
+    before, n = run.state(), len(run.calls())
+    for args in (("serve", "-n", "8101"), ("funnel", "--dry-run", "8100"), ("off", "-n"), ("off", "-n", "8100"),
+                 ("serve", "-n", "-f", "8101", "8100")):
+        rc, out, _ = run(*args)
+        assert rc == 0 and "Nothing changed" in out, args
+    assert run.state() == before and len(run.calls()) == n
+
+
+def test_off_removes_one_port_or_everything(run):
+    run("serve", "8100"); run("serve", "8101"); run("funnel", "8102")
+    rc, out, _ = run("off", "8100")
+    assert rc == 0 and "Removed" in out and set(_targets(run)) == {"8101", "443"}
+    rc, out, _ = run("off")
+    assert rc == 0 and _targets(run) == {} and len(out.splitlines()) == 2
+
+
+def test_off_public_leaves_tailnet_mappings(run):
+    run("serve", "8100"); run("serve", "8101", "8443"); run("funnel", "8102")
+    rc, out, _ = run("off", "--public", "8443")
+    assert rc == 0 and "tailnet-only" in out and "8443" in _targets(run)
+    assert run("off", "--public")[0] == 0 and set(_targets(run)) == {"8100", "8443"}
+    rc, out, _ = run("off", "--public")
+    assert rc == 0 and "Nothing is public" in out
+
+
+def test_off_with_nothing_there_is_quiet_and_no_error(run):
+    for args, said in ((("off",), "Nothing is mapped"), (("off", "8100"), "not mapped")):
+        rc, out, err = run(*args)
+        assert rc == 0 and said in out and err == ""
+    assert run.calls() == []
+
+
+def test_status_lists_what_is_mapped(run):
+    assert "Nothing is mapped" in run("status")[1]
+    run("serve", "8100"); run("funnel", "8101")
+    lines = run("status")[1].splitlines()
+    assert len(lines) == 2 and lines[0].startswith("public") and "https://box.example.ts.net/" in lines[0]
+    assert lines[1].startswith("tailnet") and "http://127.0.0.1:8100" in lines[1]
+
+
+@pytest.mark.parametrize("args", [(), ("serve",), ("serve", "abc"), ("serve", "0"), ("serve", "70000"), ("serve", "1", "2", "3"),
+                                  ("bogus",), ("off", "x"), ("off", "1", "2"), ("off", "--force"), ("serve", "--public", "1"),
+                                  ("status", "1"), ("serve", "--wat", "1")])
+def test_wrong_usage_is_refused_before_tailscale_is_called(run, args):
+    rc, out, err = run(*args)
+    assert rc == 2 and out == "" and "--help" in err and len(err.splitlines()) == 2
+    assert run.state() == {} and run.calls() == []
+
+
+@pytest.mark.parametrize("args", [("--help",), ("-h",), ("serve", "--help"), ("off", "-h")])
+def test_help_goes_to_stdout(run, args):
+    rc, out, err = run(*args)
+    assert rc == 0 and err == "" and "Usage:" in out and "funnel" in out and "--dry-run" in out
+
+
+def test_a_failing_tailscale_is_shown_and_is_an_error(run):
+    rc, out, err = run("serve", "8100", FAKE_FAIL="1")
+    assert rc == 1 and "fake tailscale: refused" in err and "could not make the mapping" in err and out == ""
+
+
+def test_a_missing_tailscale_is_said(run, tmp_path):
+    rc, _, err = run("status", GHOST_TAILSCALE_BIN=str(tmp_path / "absent"), PATH="/usr/bin:/bin")
+    if rc == 0:
+        pytest.skip("a tailscale is installed at one of the fixed paths")
+    assert rc == 1 and "tailscale CLI not found" in err

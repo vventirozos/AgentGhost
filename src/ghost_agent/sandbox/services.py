@@ -68,14 +68,15 @@ SUGGESTED_PORTS = "8100-8104"
 # Operator helpers that put a published sandbox port on the tailnet
 # (2026-07-12). Exposing a service to the network is a HOST action, run by
 # the operator — the agent lives in the sandbox and cannot (and should not)
-# flip `tailscale serve` itself. The service report points here; the scripts
-# self-discover the tailscale CLI + tailnet name. Overridable for a host
+# flip `tailscale serve` itself. The service report points here; the script
+# self-discovers the tailscale CLI + tailnet name. Overridable for a host
 # whose ops scripts live elsewhere.
-REMOTE_SERVE_SCRIPT = os.environ.get(
-    "GHOST_REMOTE_SERVE_SCRIPT", "/Users/vasilis/Data/AI/bin/serve-remote.sh")
-REMOTE_UNSERVE_SCRIPT = os.environ.get(
-    "GHOST_REMOTE_UNSERVE_SCRIPT",
-    "/Users/vasilis/Data/AI/bin/unserve-remote.sh")
+# 2026-12-18: ONE script, `remote.sh serve|funnel|off|status` (it replaced
+# serve-remote.sh / unserve-remote.sh). The two names below are COMMAND
+# PREFIXES, written before a port: `<prefix> 8100`.
+REMOTE_SCRIPT = os.environ.get("GHOST_REMOTE_SCRIPT", "/Users/vasilis/Data/AI/bin/remote.sh")
+REMOTE_SERVE_SCRIPT = os.environ.get("GHOST_REMOTE_SERVE_SCRIPT", f"{REMOTE_SCRIPT} serve")
+REMOTE_UNSERVE_SCRIPT = os.environ.get("GHOST_REMOTE_UNSERVE_SCRIPT", f"{REMOTE_SCRIPT} off")
 
 MAX_SERVICES = 5
 #: §4UY C13: at the cap, on the OWNER's own turn, a conversation's (project-less) server IDLE this long (no start,
@@ -232,7 +233,7 @@ def unpublished_port_warning(port: int, published_ports: Optional[set] = None,
     """The other half of ``remote_access_hint`` (2026-09-03). A service on a
     port docker did NOT publish is reachable ONLY inside the sandbox: the
     in-sandbox browser and execute see it, the operator's browser does not,
-    and ``serve-remote.sh <port>`` maps the tailnet onto an empty host port.
+    and ``remote.sh serve <port>`` maps the tailnet onto an empty host port.
     Live: the model started ``python3 -m http.server 8899`` (a port it chose
     itself), the report said only "listening ✓", and the operator spent the
     afternoon wondering why the serve script gave nothing. Says so, and steers
@@ -4221,7 +4222,7 @@ __all__ = [
     "get_service_supervisor", "active_service_ports",
     "is_published_port", "remote_access_hint",
     "loopback_only", "loopback_bind_warning",
-    "REMOTE_SERVE_SCRIPT", "REMOTE_UNSERVE_SCRIPT",
+    "REMOTE_SCRIPT", "REMOTE_SERVE_SCRIPT", "REMOTE_UNSERVE_SCRIPT",
     "entry_key", "split_key", "extract_command_port",
     "substitute_command_port", "rewrite_command_port", "valid_service_token",
     "DEAD_ROW_MAX_AGE_S", "DEAD_TOKEN_GRACE_S", "age_dead_services", "sandbox_has_live_work",

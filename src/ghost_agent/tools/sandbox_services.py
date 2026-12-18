@@ -208,7 +208,7 @@ MANAGE_SERVICES_TOOL_DEFINITION = {
                         "the preferred port is taken the service starts on "
                         "the next free one and the report says so. Ports "
                         "OUTSIDE that range are reachable only inside the "
-                        "sandbox (the user's browser and serve-remote cannot "
+                        "sandbox (the user's browser and remote.sh cannot "
                         "reach them) — never name one for something the user "
                         "must open. Bind $PORT. Pass 0 ONLY for a service that "
                         "listens on no port at all. restart: omit — it "
