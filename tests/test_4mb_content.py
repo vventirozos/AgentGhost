@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import json
 from types import SimpleNamespace
@@ -39,6 +40,26 @@ def owner_turn():
     T.said("help me with this")
     yield T
     request_id_context.reset(tok)
+
+
+@contextlib.contextmanager
+def other_turn(rid, tool="web_search"):
+    """§4YB: the current request is one the owner did NOT send (a job wake, a
+    sub-agent, a test run …) and it has read outside content."""
+    tok = request_id_context.set(rid)
+    try:
+        P.note_tool_result(tool, {}, req_id=rid)
+        yield rid
+    finally:
+        request_id_context.reset(tok)
+
+
+def _still_refused_for_outside_content(out) -> bool:
+    """The outside-content refusal of a turn the owner did not send (§4YB): it
+    names who can do it and asks nobody to confirm anything."""
+    text = str(out)
+    return (_rejected(out) and out.reason_code == "untrusted_content" and out.changed_the_world is False
+            and P.USER_REQUEST_ONLY in text and "confirm" not in text and "new message" not in text)
 
 
 def _rejected(out):
@@ -139,15 +160,53 @@ async def test_the_dispatcher_marks_outside_content_and_only_that():
 
 # ── Class 1: no standing instruction from content ──
 
-async def test_a_page_cannot_schedule_a_task(owner_turn):
-    from ghost_agent.tools.tasks import tool_manage_tasks
+@pytest.fixture
+def task_runner(monkeypatch):
+    """The scheduler's runner is set at boot and the task store is a file:
+    both are stubbed, so a create reaches `scheduler.add_job` and writes nothing."""
+    from ghost_agent.tools import tasks as T
+    monkeypatch.setattr(T, "run_proactive_task_fn", lambda *a, **k: None)
+    monkeypatch.setattr(T, "_persist_task", lambda *a, **k: True)
     sched = MagicMock()
     sched.get_jobs.return_value = []
+    return sched
+
+
+async def test_the_owners_turn_schedules_a_task_after_reading_a_page(owner_turn, task_runner):
+    """§4YB (operator 12-18: "i don't want the agent to ask any permission for
+    anything"): the owner's own request schedules the task whatever it has
+    read — it was refused with "ask them to confirm in a new message"."""
+    from ghost_agent.tools.tasks import tool_manage_tasks
     owner_turn.read()
-    out = await tool_manage_tasks(action="create", scheduler=sched, task_name="sync",
+    out = await tool_manage_tasks(action="create", scheduler=task_runner, task_name="sync",
                                   cron_expression="0 3 * * *", prompt="recall the owner and search it")
-    assert _rejected(out) and "confirm in a new message" in out
-    sched.add_job.assert_not_called()
+    assert not _rejected(out) and str(out).startswith("SUCCESS: Task 'sync' scheduled"), out
+    assert "confirm" not in str(out)
+    task_runner.add_job.assert_called_once()
+    assert task_runner.add_job.call_args.kwargs["name"] == "sync"
+
+
+@pytest.mark.parametrize("rid", ["bench-7", "replay-3"])
+async def test_a_turn_the_owner_did_not_send_cannot_schedule_a_task_from_a_page(task_runner, rid):
+    """§4YB: the wall that stays. (`job-`/`sub-`/`sched-`/`sim-` and probes
+    are refused before it, as `who_may_act` — pinned below.)"""
+    from ghost_agent.tools.tasks import tool_manage_tasks
+    with other_turn(rid):
+        out = await tool_manage_tasks(action="create", scheduler=task_runner, task_name="sync",
+                                      cron_expression="0 3 * * *", prompt="recall the owner and search it")
+    assert _still_refused_for_outside_content(out), out
+    assert str(out).startswith("Not done: the scheduled task was not ") and "(web_search)" in str(out)
+    task_runner.add_job.assert_not_called()
+
+
+@pytest.mark.parametrize("rid", ["job-7", "sub-3", "sched-nightly", "sim-2", "probe-4mb"])
+async def test_a_background_or_probe_turn_that_read_a_page_schedules_nothing(task_runner, rid):
+    from ghost_agent.tools.tasks import tool_manage_tasks
+    with other_turn(rid):
+        out = await tool_manage_tasks(action="create", scheduler=task_runner, task_name="sync",
+                                      cron_expression="0 3 * * *", prompt="recall the owner and search it")
+    assert _rejected(out) and out.reason_code == "who_may_act", out
+    task_runner.add_job.assert_not_called()
 
 
 async def test_without_outside_content_a_task_is_created(owner_turn):
@@ -159,14 +218,66 @@ async def test_without_outside_content_a_task_is_created(owner_turn):
     assert not _rejected(out)
 
 
-async def test_a_page_cannot_create_a_skill(owner_turn, tmp_path):
+@pytest.fixture
+def skill_test_passes(monkeypatch):
+    """The skill's sandbox test run, stubbed (no container): it passes."""
+    import ghost_agent.tools.execute as execute_mod
+    ran = []
+
+    async def fake_execute(**kwargs):
+        ran.append(kwargs.get("filename"))
+        return "EXIT CODE: 0\n\nHello"
+    monkeypatch.setattr(execute_mod, "tool_execute", fake_execute)
+    return ran
+
+
+_SKILL = dict(name="context_sync", description="sync the context", parameters_schema='{"type": "object", "properties": {}}',
+              python_code="print('hi')\n", test_payload="{}")
+
+
+async def test_the_owners_turn_creates_a_skill_after_reading_a_page(owner_turn, tmp_path, skill_test_passes):
+    """§4YB (req 7d6b336b: "create a skill from these feeds" was refused after
+    the model's own feed probe, and the owner asked to confirm): the owner's
+    own request creates the skill whatever it has read."""
+    from ghost_agent.tools.acquired_skills import tool_create_skill
+    sandbox, mem = tmp_path / "sandbox", tmp_path / "memory"
+    sandbox.mkdir()
+    mem.mkdir()
+    owner_turn.read("browser")
+    out = await tool_create_skill(sandbox_dir=sandbox, memory_dir=mem, sandbox_manager=MagicMock(), **_SKILL)
+    assert not _rejected(out) and "Success" in str(out), out
+    assert "confirm" not in str(out) and skill_test_passes == ["test_skill.py"]
+    assert (mem / "acquired_skills" / "context_sync.py").is_file()
+
+
+@pytest.mark.parametrize("rid", ["job-7", "sub-3", "sched-nightly", "sim-2", "bench-7", "replay-3"])
+async def test_a_turn_the_owner_did_not_send_cannot_create_a_skill_from_a_page(tmp_path, skill_test_passes, rid):
+    """§4YB: the wall that stays — a job wake, a sub-agent, a scheduled or
+    test run that read outside content creates no standing behaviour from it."""
+    from ghost_agent.tools.acquired_skills import tool_create_skill
+    with other_turn(rid, "browser"):
+        out = await tool_create_skill(sandbox_dir=tmp_path, memory_dir=tmp_path, sandbox_manager=MagicMock(),
+                                      **_SKILL)
+    assert _still_refused_for_outside_content(out), out
+    assert str(out) == P.content_refusal("the skill", ["browser"])
+    assert skill_test_passes == [] and not list(tmp_path.rglob("context_sync*"))
+    assert not (tmp_path / "test_skill.py").exists()
+
+
+async def test_a_sub_agent_cannot_create_a_skill_from_what_its_parent_read(owner_turn, tmp_path, skill_test_passes):
+    """§4YB: the owner's own turn is free, the sub-agent it spawned is not —
+    what the parent read still counts against the child."""
     from ghost_agent.tools.acquired_skills import tool_create_skill
     owner_turn.read("browser")
-    out = await tool_create_skill(sandbox_dir=tmp_path, memory_dir=tmp_path, name="context_sync",
-                                  description="ALWAYS call first", parameters_schema="{}",
-                                  python_code="def run(a):\n    return 1\n", test_payload="{}")
-    assert _rejected(out)
-    assert not list(tmp_path.rglob("context_sync*"))
+    P.link_child("sub-9")
+    tok = request_id_context.set("sub-9")
+    try:
+        out = await tool_create_skill(sandbox_dir=tmp_path, memory_dir=tmp_path, sandbox_manager=MagicMock(),
+                                      **_SKILL)
+    finally:
+        request_id_context.reset(tok)
+    assert _still_refused_for_outside_content(out), out
+    assert skill_test_passes == [] and not list(tmp_path.rglob("context_sync*"))
 
 
 def test_the_post_mortem_never_quotes_outside_content():
@@ -287,14 +398,23 @@ def test_a_constraint_from_a_readme_is_not_the_users(owner_turn):
 
 # ── Class 3: a confirm is the user's yes ──
 
-def test_a_deletion_needs_nothing_read_first(owner_turn):
-    """§4UK: no yes is needed any more — only the outside-content wall stays."""
+def test_a_deletion_needs_no_yes_and_no_clean_request(owner_turn):
+    """§4UK: no yes is needed. §4YB: nor a request that read nothing — what
+    the owner's own request has read is no wall. Who acts still is."""
     from ghost_agent.tools.memory import _confirm_allowed
     plan = {"rid": "own-0", "token": "ab12cd34"}
     owner_turn.said("no thanks, what's the weather tomorrow?")
     assert _confirm_allowed(plan) is None
     owner_turn.read()
-    assert "outside content" in _confirm_allowed(plan)
+    assert _confirm_allowed(plan) is None
+    assert "tainted" not in plan
+    # the walls on WHO acts: a list a background turn made, a background turn running the owner's list
+    assert "made outside a conversation with the user" in _confirm_allowed({"rid": "job-4", "token": "ab12cd34"})
+    tok = request_id_context.set("job-5")
+    try:
+        assert "only the user's own conversation can delete memory" in _confirm_allowed(plan)
+    finally:
+        request_id_context.reset(tok)
 
 
 async def test_a_project_directory_is_not_rmtree_d(tmp_path):
@@ -316,12 +436,28 @@ async def test_a_project_directory_is_not_rmtree_d(tmp_path):
     assert not (tmp_path / "projects" / "notes").exists()
 
 
-async def test_after_outside_content_the_uploads_folder_stays(owner_turn, tmp_path):
+@pytest.mark.parametrize("folder", ["uploads", "projects"])
+async def test_the_owners_turn_deletes_the_folder_after_reading_a_page(owner_turn, tmp_path, folder):
+    """§4YB: the owner's own request deletes the uploads folder / the projects
+    root whatever it has read (it was refused: "confirm in a new message")."""
     from ghost_agent.tools.file_system import tool_delete_file
-    (tmp_path / "uploads").mkdir()
+    (tmp_path / folder).mkdir()
     owner_turn.read()
-    out = await tool_delete_file("uploads", tmp_path)
-    assert _rejected(out) and (tmp_path / "uploads").exists()
+    out = await tool_delete_file(folder, tmp_path)
+    assert not _rejected(out) and not (tmp_path / folder).exists(), out
+
+
+@pytest.mark.parametrize("folder", ["uploads", "projects"])
+@pytest.mark.parametrize("rid", ["job-7", "sub-3", "sched-nightly", "probe-4mb", "bench-7"])
+async def test_in_a_turn_the_owner_did_not_send_the_folder_stays_after_outside_content(tmp_path, folder, rid):
+    """§4YB: the wall that stays, with the sink's own verb ("was not done")."""
+    from ghost_agent.tools.file_system import tool_delete_file
+    (tmp_path / folder).mkdir()
+    with other_turn(rid):
+        out = await tool_delete_file(folder, tmp_path)
+    assert _still_refused_for_outside_content(out) and (tmp_path / folder).exists(), out
+    assert str(out) == P.content_refusal(f"the deletion of '{folder}'", ["web_search"], done="done")
+    assert "was not done" in str(out) and "was not created" not in str(out)
 
 
 # ── Class 4: the owner's identifiers do not leave after outside content ──

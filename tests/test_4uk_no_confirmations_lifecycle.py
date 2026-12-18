@@ -84,17 +84,39 @@ async def test_a_probe_may_delete_its_own_project(context, store):
     assert not store.get_project(pid)
 
 
-async def test_a_request_that_read_outside_content_cannot_delete(context, store):
+async def test_the_owners_request_that_read_outside_content_deletes_at_once(context, store):
+    """§4YB (operator 12-18: "i don't want the agent to ask any permission for anything"): the owner's own request
+    deletes whatever it has read — it was refused ("NOT done … their next message can do it")."""
     from ghost_agent.utils.logging import request_id_context
-    from ghost_agent.utils.provenance import note_untrusted_content
+    from ghost_agent.utils.provenance import note_untrusted_content, untrusted_seen
     pid = store.create_project("Owner app 2")
     tok = _as("req-uj-owner-3")
     try:
         note_untrusted_content("web_fetch", req_id="req-uj-owner-3")
-        res = str(await tool_manage_projects_for_model(context, action="delete", project_id=pid))
+        assert untrusted_seen() == ["web_fetch"]
+        out = await tool_manage_projects_for_model(context, action="delete", project_id=pid)
     finally:
         request_id_context.reset(tok)
-    assert "NOT done" in res and "outside content" in res and store.get_project(pid)
+    res = str(out)
+    assert "NOT done" not in res and "outside content" not in res and "next message" not in res
+    assert json.loads(res)["deleted"] is True and getattr(out, "reason_code", None) is None
+    assert not store.get_project(pid)
+
+
+@pytest.mark.parametrize("rid", ["job-uj-4", "sched-uj-4", "sub-uj-4", "probe-uj-4"])
+async def test_a_turn_the_owner_did_not_send_that_read_outside_content_cannot_delete(context, store, rid):
+    """§4YB: the wall on WHO acts stays, and it is that wall which answers."""
+    from ghost_agent.utils.logging import request_id_context
+    from ghost_agent.utils.provenance import note_untrusted_content
+    pid = store.create_project("Owner app 3")
+    tok = _as(rid)
+    try:
+        note_untrusted_content("web_fetch", req_id=rid)
+        out = await tool_manage_projects_for_model(context, action="delete", project_id=pid)
+    finally:
+        request_id_context.reset(tok)
+    assert getattr(out, "reason_code", None) == "who_may_act" and "NOT done" in str(out)
+    assert store.get_project(pid)
 
 
 def test_the_prompt_says_no_confirmations_but_keeps_clarifying_questions():

@@ -1,6 +1,9 @@
 """§4UK (operator 2026-11-12: "i want all confirmations, everywhere to be removed. i don't wanna be asked for
 anything. that's why everything is sandboxed"): knowledge_base forget and reset_all run in the call that asks.
-Only the walls on WHO may act stay. Each test names the world it fails in."""
+Only the walls on WHO may act stay. Each test names the world it fails in.
+
+§4YB (operator 2026-12-18: "i don't want the agent to ask any permission for anything"): what the user's own
+request has READ is no wall any more — it sent him back to ask a second time."""
 import asyncio
 from unittest.mock import MagicMock
 
@@ -71,17 +74,48 @@ def test_a_turn_that_is_not_the_user_deletes_nothing(tmp_path, as_rid, monkeypat
     assert str(out).startswith("NOT executed") and not vec.collection.delete.called and not gm2.wipe_all.called
 
 
-def test_a_request_that_read_outside_content_deletes_nothing(tmp_path, as_rid, monkeypatch):
-    """Fails in the world where a page the agent read could order a forget or a wipe."""
+@pytest.fixture
+def page_read(monkeypatch):
+    """`page_read(rid, …)`: those requests have read a web page (the real table, cleared afterwards)."""
     import ghost_agent.utils.provenance as PV
-    monkeypatch.setattr(PV, "untrusted_seen", lambda rid=None: ["web page"])
+    PV._reset_for_tests()
+
+    def _read(*rids):
+        for rid in rids:
+            PV.note_untrusted_content("web page", req_id=rid)
+            assert PV.untrusted_seen(rid) == ["web page"]
+    yield _read
+    PV._reset_for_tests()
+
+
+def test_the_users_request_that_read_outside_content_still_deletes(tmp_path, as_rid, page_read):
+    """§4YB. Fails in the world where the user's own forget or wipe is refused because his request read a page
+    first ("a deletion runs only in a request that did not") and he has to ask again."""
+    page_read("req-the-user")
     as_rid("req-the-user")
     pm, gm = _family(tmp_path)
     out = _kb(pm, gm, action="forget", target="ektoras")
-    assert "outside content" in str(out) and ("ektoras", "WORKS_AT", "acme") in _edges(gm)
+    assert "outside content" not in str(out) and "PREVIEW" not in str(out) and "done" in str(out)
+    e = _edges(gm)
+    assert ("ektoras", "WORKS_AT", "acme") not in e and ("user", "WORKS_AT", "orbitdata") in e
     vec, gm2 = _wipe_store(), MagicMock()
     out = _kb(None, gm2, vec=vec, action="reset_all")
-    assert "outside content" in str(out) and not vec.collection.delete.called
+    assert "outside content" not in str(out) and "Wiped" in str(out)
+    assert vec.collection.delete.called and gm2.wipe_all.called
+
+
+@pytest.mark.parametrize("rid", ["job-1", "sched-2", "probe-3", "bench-4"])
+def test_a_turn_that_is_not_the_user_and_read_outside_content_deletes_nothing(tmp_path, as_rid, page_read, rid):
+    """§4YB. Fails in the world where lifting the outside-content wall let a background, scheduled or test turn
+    that read a page forget or wipe the owner's memory."""
+    page_read(rid)
+    as_rid(rid)
+    pm, gm = _family(tmp_path)
+    out = _kb(pm, gm, action="forget", target="ektoras")
+    assert ("ektoras", "WORKS_AT", "acme") in _edges(gm), out
+    vec, gm2 = _wipe_store(), MagicMock()
+    out = _kb(None, gm2, vec=vec, action="reset_all")
+    assert str(out).startswith("NOT executed") and not vec.collection.delete.called and not gm2.wipe_all.called
 
 
 def test_the_kept_token_after_a_deletion_removes_only_its_own_list(tmp_path, as_rid):
@@ -120,17 +154,20 @@ def test_items_list_only_lists_and_its_token_deletes_the_pick(tmp_path, as_rid):
     assert "✅" in done and ("ektoras", "WORKS_AT", "acme") not in _edges(gm)
 
 
-def test_a_refused_forget_cannot_run_later_with_a_placeholder_token(tmp_path, as_rid, monkeypatch):
-    """Review r2 MAJOR: a forget refused because its request read a page stayed planned, and a later clean
-    turn's confirm='yes' ran it. Fails in that world."""
-    import ghost_agent.utils.provenance as PV
+def test_a_refused_forget_cannot_run_later_with_a_placeholder_token(tmp_path, as_rid, page_read):
+    """Review r2 MAJOR: a refused forget stayed planned, and a later clean turn's confirm='yes' ran it. Fails in
+    that world. (§4YB: the refusal then was "its request read a page"; that one is gone, so the refused forget
+    here is a job wake's — which also read a page.)"""
     from ghost_agent.utils.logging import conversation_key_context
     ct = conversation_key_context.set("conv-B")
     try:
         pm, gm = _family(tmp_path)
-        monkeypatch.setattr(PV, "untrusted_seen", lambda rid=None: ["web page"] if rid == "req-page" else [])
-        as_rid("req-page")
-        assert "outside content" in str(_kb(pm, gm, action="forget", target="ektoras"))
+        page_read("job-page")
+        as_rid("job-page")
+        refused = _kb(pm, gm, action="forget", target="ektoras")
+        assert getattr(refused, "reason_code", None) == "forget_not_confirmed", refused
+        assert "made outside a conversation with the user" in str(refused) and "withdrawn" in str(refused)
+        assert ("ektoras", "WORKS_AT", "acme") in _edges(gm)
         as_rid("req-clean")
         for tok in ("yes", "all", "", "deadbeef"):
             out = str(_kb(pm, gm, action="forget", confirm=tok or None, target=None if tok else "x-none"))
@@ -140,18 +177,34 @@ def test_a_refused_forget_cannot_run_later_with_a_placeholder_token(tmp_path, as
         conversation_key_context.reset(ct)
 
 
-def test_a_list_made_after_reading_a_page_never_runs_even_from_a_clean_request(tmp_path, as_rid, monkeypatch):
-    """Review r3 MAJOR: items='list' in a request that read a page stored a live token, and a clean later
-    request ran it. Fails in that world."""
-    import ghost_agent.utils.provenance as PV
-    monkeypatch.setattr(PV, "untrusted_seen", lambda rid=None: ["web page"] if rid == "req-page" else [])
+@pytest.mark.parametrize("runner", ["req-page", "req-clean"])
+def test_a_list_the_user_made_after_reading_a_page_runs_from_its_token(tmp_path, as_rid, page_read, runner):
+    """§4YB. Fails in the world where a list made in the user's own request is "tainted" by the page that request
+    read, and its token is refused — in that request, or in his next one — until he runs the forget again."""
+    page_read("req-page")
     pm, gm = _family(tmp_path)
     as_rid("req-page")
     listed = str(_kb(pm, gm, action="forget", target="ektoras", items="list"))
+    assert listed.startswith("LIST") and ("ektoras", "WORKS_AT", "acme") in _edges(gm)
+    as_rid(runner)
+    out = str(_kb(pm, gm, action="forget", confirm=_token(listed), items="all"))
+    assert "outside content" not in out and "✅" in out and ("ektoras", "WORKS_AT", "acme") not in _edges(gm)
+
+
+def test_a_list_a_background_turn_made_after_reading_a_page_never_runs_even_from_the_users_request(
+        tmp_path, as_rid, page_read):
+    """Review r3 MAJOR, as it stands after §4YB: a list is still bound to WHO made it. items='list' in a job wake
+    that read a page stores no token the user's later request can run. Fails in the world where it does."""
+    page_read("job-page")
+    pm, gm = _family(tmp_path)
+    as_rid("job-page")
+    listed = str(_kb(pm, gm, action="forget", target="ektoras", items="list"))
     assert listed.startswith("LIST")
     as_rid("req-clean")
-    out = str(_kb(pm, gm, action="forget", confirm=_token(listed), items="all"))
-    assert "outside content" in out and ("ektoras", "WORKS_AT", "acme") in _edges(gm)
+    out = _kb(pm, gm, action="forget", confirm=_token(listed), items="all")
+    assert getattr(out, "reason_code", None) == "forget_not_confirmed"
+    assert "made outside a conversation with the user" in str(out) and "outside content" not in str(out)
+    assert "✅" not in str(out) and ("ektoras", "WORKS_AT", "acme") in _edges(gm)
 
 
 def test_a_wrong_number_keeps_the_list_and_shows_its_token(tmp_path, as_rid):
@@ -165,17 +218,30 @@ def test_a_wrong_number_keeps_the_list_and_shows_its_token(tmp_path, as_rid):
     assert "✅" in done
 
 
-def test_a_token_refused_by_a_wall_is_withdrawn(tmp_path, as_rid, monkeypatch):
-    """Review r4: a confirm refused because the request read a page left the list live, and a clean later
-    request ran it. Fails in that world."""
-    import ghost_agent.utils.provenance as PV
-    seen = {"req-one": []}
-    monkeypatch.setattr(PV, "untrusted_seen", lambda rid=None: seen.get(rid, []))
+def test_a_token_refused_by_a_wall_is_withdrawn(tmp_path, as_rid, page_read):
+    """Review r4: a confirm refused by a wall left the list live, and a clean later request ran it. Fails in that
+    world. (§4YB: the wall then was "the request read a page"; the one left is who acts — a job wake that read a
+    page presents the user's token.)"""
     pm, gm = _family(tmp_path)
     as_rid("req-one")
     listed = str(_kb(pm, gm, action="forget", target="ektoras", items="list"))
-    seen["req-one"] = ["browser"]                                    # the page is read after the list
-    assert "outside content" in str(_kb(pm, gm, action="forget", confirm=_token(listed), items="all"))
+    page_read("job-wake")
+    as_rid("job-wake")
+    refused = _kb(pm, gm, action="forget", confirm=_token(listed), items="all")
+    assert getattr(refused, "reason_code", None) == "forget_not_confirmed" and "withdrawn" in str(refused)
+    assert "only the user's own conversation can delete memory" in str(refused)
     as_rid("req-two")
     out = str(_kb(pm, gm, action="forget", confirm=_token(listed), items="all"))
     assert "✅" not in out and ("ektoras", "WORKS_AT", "acme") in _edges(gm)
+
+
+def test_a_page_read_after_the_list_does_not_withdraw_the_users_token(tmp_path, as_rid, page_read):
+    """§4YB. Fails in the world where a page read between the list and its token ("the page is read after the
+    list") refuses the user's own confirm and withdraws the list."""
+    pm, gm = _family(tmp_path)
+    as_rid("req-one")
+    listed = str(_kb(pm, gm, action="forget", target="ektoras", items="list"))
+    page_read("req-one")
+    out = str(_kb(pm, gm, action="forget", confirm=_token(listed), items="all"))
+    assert "outside content" not in out and "withdrawn" not in out
+    assert "✅" in out and ("ektoras", "WORKS_AT", "acme") not in _edges(gm)

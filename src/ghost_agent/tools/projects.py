@@ -2970,7 +2970,7 @@ async def _host_project_labs(context, project_id: str) -> Optional[list]:
 #:   owner — the owner's decisions about the project as a whole: its record (status, title, goal, kind, notes),
 #:           closing / archiving / deleting / resuming / releasing it, removing a task, retiring a constraint, a
 #:           new plan, clean-up, cross-project links, its budget and autopilot. Only the owner's own conversation
-#:           runs these (a probe on a project it created, too), and never in a request that read outside content.
+#:           runs these (a probe on a project it created, too). §4YB: what that conversation has read is no wall.
 _READ_ACTIONS = frozenset({"list", "get", "status", "changes", "task_list", "task_next", "artifact_list",
                            "event_log", "file_history", "search", "research_list", "verify_release"})
 _WORK_ACTIONS = frozenset({"create", "switch", "exit", "task_add", "task_update", "task_decompose",
@@ -3029,50 +3029,6 @@ def _gate_target(context, store, act: str, kwargs: Dict[str, Any]) -> Optional[D
         return None
 
 
-_OFF_WORDS = ("0", "false", "no", "off", "disable", "disabled")
-
-
-def _reduce_only(context, store, act: str, kwargs: Dict[str, Any]) -> bool:
-    """§4UY P9 (review): an owner action that only REDUCES what the agent does on its own — autopilot off, a pause
-    (update with status=PAUSED and nothing else), a lower budget — a page cannot turn into harm, so it runs after a
-    web read too. Archive / delete / resume / a raise stay behind the outside-content wall."""
-    try:
-        if act == "autopilot":
-            return str(kwargs.get("enabled")).strip().lower() in _OFF_WORDS
-        if act == "update":
-            fields = {k for k, v in kwargs.items() if v not in (None, "", [], {}) and k not in ("action", "project_id")}
-            return fields == {"status"} and str(kwargs.get("status") or "").strip().upper() == "PAUSED"
-        if act == "budget":
-            md = kwargs.get("metadata")
-            if isinstance(md, str):
-                md = json.loads(md.strip() or "null")
-            if not isinstance(md, dict) or not md:
-                return False
-            from ..core.project_advancer import (DEFAULT_CHECKPOINT_EVERY, DEFAULT_UNATTENDED_RUNTIME_CAP_S,
-                                                 daily_cap)
-            meta = ((_gate_target(context, store, act, kwargs) or {}).get("metadata") or {})
-            cur_cap = meta.get("unattended_runtime_cap_seconds")
-            cur = {"unattended_per_day": float(daily_cap(meta)),
-                   "steps_cap": float(daily_cap(meta)),
-                   "runtime_cap_hours": float(cur_cap if cur_cap is not None
-                                              else DEFAULT_UNATTENDED_RUNTIME_CAP_S) / 3600.0,
-                   "checkpoint_every": float(meta.get("checkpoint_every") if meta.get("checkpoint_every") is not None
-                                             else DEFAULT_CHECKPOINT_EVERY)}
-            for k, v in md.items():
-                if k not in cur:
-                    return False
-                v = float(v)
-                if k == "checkpoint_every":         # more check-ins is less on its own; 0 = none is a raise
-                    if v <= 0 or (cur[k] > 0 and v > cur[k]):
-                        return False
-                elif v > cur[k]:
-                    return False
-            return True
-    except (TypeError, ValueError):
-        return False
-    except Exception:  # noqa: BLE001
-        return False
-    return False
 
 
 _RULE_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
@@ -3112,8 +3068,9 @@ def _who_may_act(context, store, act: str, kwargs: Dict[str, Any]):
     """§4UY P1/P9: THE who-may-act wall of manage_projects — None when the call may run, else the refusal (a
     `WHO_MAY_ACT_REASONS` code). §4UK: no confirmation, ever — only who acts:
       * an owner action runs only in the owner's own conversation (not a background, scheduled, sub-agent, task
-        or test turn, not a channel member) — a probe may act on a project it created itself;
-      * and never in a request that read outside content (a page could say "close project X")."""
+        or test turn, not a channel member) — a probe may act on a project it created itself.
+    §4YB (operator 12-18): the second wall — "never in a request that read outside content" — is gone: it sent the
+    owner back to ask again in a new message."""
     if action_class(act, kwargs) != "owner":
         return None
     if _probe_turn_now():
@@ -3131,16 +3088,9 @@ def _who_may_act(context, store, act: str, kwargs: Dict[str, Any]):
         return _err(f"NOT done: `{act}` is the user's decision — only the user's own conversation runs it; a "
                     f"background, scheduled, task or test turn cannot — nothing was changed. Say what you would "
                     f"change and leave it to the user (their next message can do it).", _WALL)
-    try:
-        from ..utils.provenance import untrusted_seen
-        from ..utils.logging import request_id_context
-        _src = untrusted_seen(str(request_id_context.get() or ""))
-    except Exception:  # noqa: BLE001
-        _src = []
-    if _src and not _reduce_only(context, store, act, kwargs):
-        return _err(f"NOT done: this request read outside content ({', '.join(_src[:3])}) — `{act}` runs only "
-                    f"in a request that did not, so a page cannot order it — nothing was changed. Tell the user; "
-                    f"their next message (with no web read before it) can do it.", "untrusted_content")
+    # §4YB (operator 12-18: "i don't want the agent to ask any permission for anything"): no outside-content wall
+    # here any more — past the line above this IS the owner's own turn, and its refusal ("their next message can do
+    # it") was a confirmation by another name
     return None
 
 

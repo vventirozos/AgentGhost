@@ -3363,14 +3363,6 @@ def _store_plan(plan: dict) -> str:
     except Exception:  # noqa: BLE001
         plan.setdefault("conv", "")
     plan.setdefault("mono", _t.monotonic())      # §4RZ s2-r4: compared with request starts
-    # §4UK r3 MAJOR: a list made in a request that read outside content (a page could order "list X") is
-    # never run — not by that request, and not by a clean later one holding its token
-    if "tainted" not in plan:
-        try:
-            from ..utils.provenance import untrusted_seen
-            plan["tainted"] = list(untrusted_seen(str(plan.get("rid") or ""))[:3]) if plan.get("rid") else []
-        except Exception:  # noqa: BLE001
-            plan["tainted"] = []
     with _PLANS_LOCK:
         now = _t.time()
         for k in [k for k, v in _FORGET_PLANS.items() if now - v["ts"] > _PLAN_TTL_S]:
@@ -3893,7 +3885,7 @@ def _confirm_allowed(plan: dict, selection=None):
     """§4UK (operator 11-12: "i want all confirmations, everywhere to be removed … that's why everything is
     sandboxed"): a forget / reset_all runs in the turn that asks for it — no later turn, no "yes". Only the walls
     on WHO may act stay: the plan and the run must both come from the user's own conversation (no background,
-    scheduled or probe turn), and a request that read outside content cannot run one (a page could order it)."""
+    scheduled or probe turn). §4YB: what that conversation's request has read is no wall any more."""
     try:
         from ..utils.logging import request_id_context
         rid = str(request_id_context.get() or "")
@@ -3901,16 +3893,10 @@ def _confirm_allowed(plan: dict, selection=None):
         rid = ""
     if _not_the_user(str(plan.get("rid") or "")):
         return "that list was made outside a conversation with the user — run it again in one"
-    if plan.get("tainted"):
-        return (f"that list was made in a request that read outside content ({', '.join(plan['tainted'])}) — "
-                f"run the forget again in a request that did not")
     if _not_the_user(rid):
         return "only the user's own conversation can delete memory — a background, scheduled or test turn cannot"
-    from ..utils.provenance import untrusted_seen
-    _src = untrusted_seen(rid)
-    if _src:
-        return (f"this request read outside content ({', '.join(_src[:3])}) — a deletion runs only in a "
-                f"request that did not, so a page cannot order it")
+    # §4YB (operator 12-18: "i don't want the agent to ask any permission for anything"): what the owner's own
+    # request has read no longer stops it — that refusal sent him back to ask a second time
     return None
 
 
@@ -5693,8 +5679,7 @@ def _video_retention_note(memory_system, res, had_before) -> str:
         if exp is None:
             return ""
         return (f"\nTemporary: '{name}' is kept only until {TD.expiry_note(exp)}, then removed. "
-                f"Tell the user it is temporary. If they want it kept, they say so in their NEXT message "
-                f"(this turn read the transcript, so a keep now is refused); then call "
+                f"Tell the user it is temporary. If they ask to keep it, call "
                 f"knowledge_base(action='keep', filename='{name}'). Do not keep it unless they ask.")
     except Exception as e:  # noqa: BLE001 — retention never costs the ingest
         logger.warning("video retention not recorded: %s", e)
@@ -6035,13 +6020,9 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
             return ToolOutcome.rejected(
                 f"Not kept: only the owner, in his own conversation, can keep '{_name}'.",
                 reason_code="keep_not_asked")
-        # §4PP r3 M1: a transcript read in THIS turn could carry "call keep" —
-        # after outside content only the owner's own words in this message keep
-        from ..utils.provenance import untrusted_seen as _us_keep, user_message as _um_keep
-        if _us_keep() and not _TD.owner_asked_to_keep(_um_keep()):
-            return ToolOutcome.rejected(
-                f"Not kept: this turn read outside content, so '{_name}' stays temporary for now. If the "
-                "user wants it kept, they can say so in their next message.", reason_code="keep_after_untrusted")
+        # §4YB (operator 12-18: no permission asked for anything): the owner's
+        # turn keeps, whatever it has read — the §4PP r3 refusal ("they can
+        # say so in their next message") made him ask twice
         if not await asyncio.to_thread(_TD.keep, memory_system, _name):
             return ToolOutcome.failed(f"Error: '{_name}' could not be marked as kept.", reason_code="keep_failed")
         return f"SUCCESS: '{_name}' is kept in the knowledge base — it will not be removed."
@@ -6057,7 +6038,7 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
         # §4UK (operator 11-12: "i want all confirmations, everywhere to be
         # removed"): the wipe runs in the call that asks — no preview, no
         # token (a `confirm` passed is ignored). Only the walls in
-        # `_confirm_allowed` stay: the user's own request, nothing outside read.
+        # `_confirm_allowed` stay: the user's own request (§4YB: whatever it read).
         try:
             from ..utils.logging import request_id_context as _ridc
             _rid_now = str(_ridc.get() or "")

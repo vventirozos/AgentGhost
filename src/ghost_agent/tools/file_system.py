@@ -8078,7 +8078,8 @@ def _protected_dir_refusal(sandbox_dir: Path, path: Path, filename: str):
     """A whole PROJECT directory is deleted through manage_projects (its
     teardown and its who-may-act walls; no preview since §4UK) —
     `file_system delete projects/<id>` was a one-call rmtree around them (§4MB). After outside content entered
-    the request, the uploads folder and the projects root are refused too."""
+    a request that is not the owner's own turn, the uploads folder and the projects root are refused too (§4YB:
+    the owner's own turn is not)."""
     if not path.is_dir():
         return None
     # §4PE (F1, CRIT): judged against the OUTER root — from an active project
@@ -8101,11 +8102,12 @@ def _protected_dir_refusal(sandbox_dir: Path, path: Path, filename: str):
             f"scheduled or test turn cannot delete a project). Nothing was deleted.",
             world_changed=False, reason_code="protected_dir")
     if rel in (("projects",), ("uploads",)):
-        from ..utils.provenance import untrusted_seen, content_refusal
+        # §4YB: the shared wall — refused only in a turn the owner did not send
+        from ..utils.provenance import untrusted_seen, content_refusal, owner_acts
         _src = untrusted_seen()
-        if _src:
+        if _src and not owner_acts():
             return ToolOutcome.rejected(
-                content_refusal(f"the deletion of '{filename}'", _src).replace("was not created", "was not done"),
+                content_refusal(f"the deletion of '{filename}'", _src, done="done"),
                 world_changed=False, reason_code="untrusted_content")
     return None
 

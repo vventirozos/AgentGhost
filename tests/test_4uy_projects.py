@@ -98,27 +98,80 @@ def _owner_kwargs(act, pid, tid):
 
 @pytest.mark.parametrize("act", sorted(P._OWNER_ACTIONS))
 @pytest.mark.parametrize("who", ["sched-autopilot-7", "probe-3f34a566", "sub-ptask-1a2b3c4d", "SYSTEM",
-                                 "member", "untrusted"])
-async def test_no_owner_action_runs_outside_the_owners_clean_turn(store, act, who):
+                                 "member", "job-wake-read", "sched-watch-read"])
+async def test_no_owner_action_runs_outside_the_owners_turn(store, act, who):
+    """§4YB: the one wall left is WHO acts. The two `-read` arms are turns the owner did not send that read outside
+    content: refused as before, by the same wall (the `untrusted` arm — the owner's own turn after a web read —
+    moved to `test_every_owner_action_runs_in_the_owners_turn_after_a_web_read`: it RUNS now)."""
     pid = store.create_project("Elena's shop", kind="CODING", goal="g")
     tid = store.add_task(pid, "Build it → a.py")
     before = (store.get_project(pid), store.list_tasks(pid))
     ctx = _ctx(store, pid)
-    rid = {"member": "req-markos-1", "untrusted": "req-elena-web"}.get(who, who)
+    rid = {"member": "req-markos-1"}.get(who, who)
     tok = RS.install(RS.RequestScope(conversation_key="conv", project_id=pid,
                                      origin="member" if who == "member" else "owner", context=ctx))
     try:
-        if who == "untrusted":
+        if who.endswith("-read"):
             from ghost_agent.utils.provenance import note_untrusted_content
             note_untrusted_content("web_search", req_id=rid)
         with _rid(rid):
             out = await P.tool_manage_projects_for_model(ctx, **_owner_kwargs(act, pid, tid))
     finally:
         RS.reset(tok)
-    assert _code(out) == ("untrusted_content" if who == "untrusted" else "who_may_act"), (act, who, str(out))
+    assert _code(out) == "who_may_act", (act, who, str(out))
+    assert "outside content" not in str(out) and "web read" not in str(out)
     after = (store.get_project(pid), store.list_tasks(pid))
     assert after[0]["status"] == before[0]["status"] and after[0]["title"] == before[0]["title"]
     assert len(after[1]) == len(before[1]) and after[0].get("metadata") == before[0].get("metadata")
+
+
+async def _owner_call(store, act, rid, read):
+    """One owner action on a fresh project in the owner's own turn `rid` (after a web read, or not): what it
+    answered and what the project looks like afterwards."""
+    from ghost_agent.utils.provenance import note_untrusted_content, untrusted_seen
+    pid = store.create_project("Elena's shop", kind="CODING", goal="g")
+    tid = store.add_task(pid, "Build it → a.py")
+    ctx = _ctx(store, pid)
+    tok = RS.install(RS.RequestScope(conversation_key="conv", project_id=pid, origin="owner", context=ctx))
+    try:
+        if read:
+            note_untrusted_content("web_search", req_id=rid)
+        with _rid(rid):
+            assert untrusted_seen() == (["web_search"] if read else [])
+            out = await P.tool_manage_projects_for_model(ctx, **_owner_kwargs(act, pid, tid))
+    finally:
+        RS.reset(tok)
+    proj = store.get_project(pid)
+    state = (proj["status"], proj["title"], len(store.list_tasks(pid)),
+             (proj.get("metadata") or {}).get("unattended_per_day"),
+             bool((proj.get("metadata") or {}).get("autopilot"))) if proj else None
+    return (_code(out), getattr(out, "status", None)), state
+
+
+#: what each owner action of `_owner_kwargs` leaves behind when it RAN (status, title, tasks) — None: the project
+#: is gone; absent: the action answers on its own terms for this ACTIVE, unfinished project (compared below)
+_OWNER_EFFECT = {"archive": ("ARCHIVED", "Elena's shop", 1), "update": ("PAUSED", "Hijacked", 1),
+                 "task_delete": ("ACTIVE", "Elena's shop", 0), "replan": ("ACTIVE", "Elena's shop", 2),
+                 "delete": None}
+
+
+@pytest.mark.parametrize("act", sorted(P._OWNER_ACTIONS))
+async def test_every_owner_action_runs_in_the_owners_turn_after_a_web_read(store, act):
+    """§4YB (operator 12-18: "i don't want the agent to ask any permission for anything"): the owner's own turn
+    runs every owner action whatever it has read — each was refused `untrusted_content` ("their next message (with
+    no web read before it) can do it"). After the read it answers, and leaves, exactly what a turn that read
+    nothing does."""
+    clean = await _owner_call(store, act, "req-elena-clean", read=False)
+    read = await _owner_call(store, act, "req-elena-web", read=True)
+    assert read[0][0] not in ("untrusted_content", "who_may_act"), (act, read)
+    assert read == clean, (act, read, clean)
+    if act in _OWNER_EFFECT:
+        assert read[0] == (None, OutcomeStatus.OK), (act, read)
+        assert (read[1] and read[1][:3]) == _OWNER_EFFECT[act], (act, read)
+    elif act == "budget":
+        assert read[0] == (None, OutcomeStatus.OK) and read[1][3] == 999, read
+    elif act == "autopilot":
+        assert read[0] == (None, OutcomeStatus.OK) and read[1][4] is True, read
 
 
 @pytest.mark.parametrize("act", sorted(P._READ_ACTIONS | P._WORK_ACTIONS))
@@ -858,29 +911,40 @@ async def test_a_task_turn_runs_under_its_outer_request_and_an_unclosed_one_stop
 
 # ── review round: P9 reduce-only, P4 split / later go_ahead, P6 real runs ──
 
-@pytest.mark.parametrize("kw,walled", [
-    ({"action": "autopilot", "enabled": False}, False),
-    ({"action": "budget", "metadata": {"unattended_per_day": 1}}, False),
-    ({"action": "update", "status": "PAUSED"}, False),
-    ({"action": "archive"}, True),                               # reversible, but not reduce-only: stays walled
-    ({"action": "autopilot", "enabled": True}, True),
-    ({"action": "budget", "metadata": {"unattended_per_day": 900}}, True),
-    ({"action": "budget", "metadata": {"checkpoint_every": 0}}, True),
-    ({"action": "update", "status": "PAUSED", "title": "Renamed"}, True),
-    ({"action": "update", "status": "ACTIVE"}, True),
+@pytest.mark.parametrize("kw,status,title,meta", [
+    ({"action": "autopilot", "enabled": False}, "ACTIVE", "Kosmas site", {"autopilot": False}),
+    ({"action": "budget", "metadata": {"unattended_per_day": 1}}, "ACTIVE", "Kosmas site", {"unattended_per_day": 1}),
+    ({"action": "update", "status": "PAUSED"}, "PAUSED", "Kosmas site", {}),
+    # the six below were walled until §4YB (not "reduce-only")
+    ({"action": "archive"}, "ARCHIVED", "Kosmas site", {"archived_from": "ACTIVE"}),
+    ({"action": "autopilot", "enabled": True}, "ACTIVE", "Kosmas site", {"autopilot": True}),
+    ({"action": "budget", "metadata": {"unattended_per_day": 900}}, "ACTIVE", "Kosmas site",
+     {"unattended_per_day": 900}),
+    ({"action": "budget", "metadata": {"checkpoint_every": 0}}, "ACTIVE", "Kosmas site", {"checkpoint_every": 0}),
+    ({"action": "update", "status": "PAUSED", "title": "Renamed"}, "PAUSED", "Renamed", {}),
+    ({"action": "update", "status": "ACTIVE"}, "ACTIVE", "Kosmas site", {}),
 ])
-async def test_reduce_only_owner_actions_run_after_a_web_read(store, kw, walled):
+async def test_every_owner_action_runs_after_a_web_read_in_the_owners_turn(store, kw, status, title, meta):
+    """§4YB: there is no "reduce-only" class any more (`_reduce_only` is gone) — after a web read the owner's own
+    turn runs the action that raises a budget, turns autopilot on, renames or archives just as it runs the one
+    that only reduces. Each is seen in the store, not only in the answer."""
+    assert not hasattr(P, "_reduce_only")
     pid = store.create_project("Kosmas site", kind="CODING", goal="g")
     ctx = _ctx(store, pid)
     tok = RS.install(RS.RequestScope(conversation_key="conv", project_id=pid, origin="owner", context=ctx))
     try:
-        from ghost_agent.utils.provenance import note_untrusted_content
+        from ghost_agent.utils.provenance import note_untrusted_content, untrusted_seen
         note_untrusted_content("web_search", req_id="req-elena-web2")
         with _rid("req-elena-web2"):
+            assert untrusted_seen() == ["web_search"]
             out = await P.tool_manage_projects_for_model(ctx, project_id=pid, **kw)
     finally:
         RS.reset(tok)
-    assert (_code(out) == "untrusted_content") is walled, (kw, str(out)[:300])
+    assert _code(out) is None and out.status is OutcomeStatus.OK, (kw, str(out)[:300])
+    assert "outside content" not in str(out) and "next message" not in str(out)
+    proj = store.get_project(pid)
+    assert (proj["status"], proj["title"]) == (status, title), (kw, proj)
+    assert {k: (proj.get("metadata") or {}).get(k) for k in meta} == meta, (kw, proj.get("metadata"))
 
 
 async def test_proceed_request_that_decomposes_a_task_first(store, monkeypatch):

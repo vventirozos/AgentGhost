@@ -226,11 +226,22 @@ async def test_a_manner_word_is_no_mood_and_a_mood_word_is_no_manner(tmp_path):
 
 
 async def test_the_manner_goes_through_the_same_guards(tmp_path):
+    """§4YB: like the mood, the manner is SET in the owner's own request
+    whatever it has read (it was refused, `untrusted_content`), and like the
+    mood it stays closed to a turn the owner did not send."""
     sm = SelfModel(root=tmp_path)
     P.note_tool_result("browser", {"url": "https://example.org/manners"}, req_id=RID)
     out = await _set(sm, manner="sarcastic")
-    assert out.status is OutcomeStatus.REJECTED and out.reason_code == "untrusted_content"
-    assert _now(sm) == ("neutral", 0, "", 0)
+    assert out == "Manner set to 'sarcastic', 2 of 3." and out.status is OutcomeStatus.OK
+    assert _now(sm) == ("neutral", 0, "sarcastic", 2)
+    tok = request_id_context.set("job-4yb-manner")
+    try:
+        P.note_tool_result("browser", {"url": "https://example.org/manners"}, req_id="job-4yb-manner")
+        out = await _set(sm, manner="dramatic")
+    finally:
+        request_id_context.reset(tok)
+    assert out.status is OutcomeStatus.REJECTED and out.reason_code == "owner_only" and str(out) == I.MOOD_OWNER_ONLY
+    assert _now(sm) == ("neutral", 0, "sarcastic", 2)
 
 
 # ── the read action: the mood's story ───────────────────────────────────────
@@ -426,9 +437,10 @@ async def test_a_successful_set_mood_is_a_declared_ok(tmp_path):
     assert str(await _set(sm, mood="calm")) == "Mood set to 'calm', 2 of 3."
 
 
-async def test_a_probe_that_read_outside_content_is_refused_like_the_owner_not_dry_run(tmp_path):
-    """(A mutant the review found alive.) The order holds for a probe too:
-    outside content comes before the dry run."""
+async def test_a_probe_that_read_outside_content_gets_the_dry_run_of_what_the_owner_gets(tmp_path):
+    """§4YB: the owner's own turn is not refused for what it read, so a probe
+    of the same ask is told what WOULD have been set — not a refusal the
+    owner would never see — and sets nothing."""
     sm, raw, _rows_ = _seeded(tmp_path)
     tok = request_id_context.set("probe-4tc-page")
     try:
@@ -436,11 +448,13 @@ async def test_a_probe_that_read_outside_content_is_refused_like_the_owner_not_d
         out = await _set(sm, mood="irritable", manner="sarcastic")
     finally:
         request_id_context.reset(tok)
+    assert out.startswith("PROBE — not set.") and out.status is OutcomeStatus.OK
+    assert "irritable" in out and "sarcastic" in out and "outside content" not in out
+    assert sm.state.path.read_bytes() == raw
     P.note_tool_result("browser", {"url": "https://example.org/mood"}, req_id=RID)
     owner = await _set(sm, mood="irritable", manner="sarcastic")
-    assert out.status is OutcomeStatus.REJECTED and out.reason_code == "untrusted_content"
-    assert str(out) == str(owner) and "would have been" not in out and "PROBE" not in out
-    assert sm.state.path.read_bytes() == raw
+    assert owner.status is OutcomeStatus.OK and "Mood set to 'irritable'" in owner and "PROBE" not in owner
+    assert sm.state.path.read_bytes() != raw
 
 
 async def test_a_long_day_shows_its_newest_steps_and_counts_the_rest(tmp_path):
@@ -629,8 +643,10 @@ async def test_the_owners_own_request_still_sets_it(tmp_path):
         reply_surface_context.reset(tok)
 
 
-async def test_a_scheduled_turn_that_read_a_page_is_told_owner_only_not_to_ask_for_a_confirmation(tmp_path):
-    """The order: whose request it is comes before what it has read."""
+async def test_a_scheduled_turn_that_read_a_page_is_told_owner_only_not_the_outside_content_refusal(tmp_path):
+    """The order: whose request it is comes before what it has read. (§4YB:
+    the outside-content refusal asks for no confirmation any more; it says
+    "only a request the user sends can do this" — not what this turn is told.)"""
     sm, raw, _rows_ = _seeded(tmp_path)
     tok = request_id_context.set("sched-morning-news")
     try:
@@ -638,7 +654,8 @@ async def test_a_scheduled_turn_that_read_a_page_is_told_owner_only_not_to_ask_f
         out = await _set(sm, mood="irritable")
     finally:
         request_id_context.reset(tok)
-    assert _is_owner_only(out) and P.NEW_MESSAGE_CONFIRM not in out
+    assert _is_owner_only(out) and out.reason_code != "untrusted_content"
+    assert P.USER_REQUEST_ONLY not in out and "outside content" not in out and "confirm" not in out
     assert sm.state.path.read_bytes() == raw
 
 

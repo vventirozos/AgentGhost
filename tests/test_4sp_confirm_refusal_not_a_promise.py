@@ -9,7 +9,12 @@ early refusal silenced the guard for the rest of it, and the usual owner-fact
 refusal (remember/update_profile, same code: "they will say so") asks for no
 new message. Now: the LATEST row only, carrying one of the refusal's own
 new-message instructions. r2: the mid-turn owner-fact refusal ("send it again
-as a new message") counts; the file deletion refusal keeps its instruction."""
+as a new message") counts; the file deletion refusal keeps its instruction.
+
+§4YB (operator 12-18: no permission asked for anything): the outside-content
+refusal is only reached in a turn the owner did NOT send, and it asks for no
+confirmation — it says "only a request the user sends can do this"
+(``provenance.USER_REQUEST_ONLY``). It is still a designed stop to the guard."""
 from ghost_agent.core.agent import _awaits_new_message_confirm, _ends_with_action_promise
 from ghost_agent.tools.outcome import ToolOutcome
 from ghost_agent.utils.provenance import content_refusal, owner_fact_refusal
@@ -51,20 +56,38 @@ def test_a_mid_turn_owner_fact_refusal_asks_for_a_new_message_and_exempts():
     assert _awaits_new_message_confirm([_row(out, "update_profile")]) is True
 
 
-def test_the_file_deletion_refusal_keeps_its_new_message_instruction(tmp_path):
-    """r2: the deletion sink rewrites content_refusal's text — through the real sink."""
+def test_the_file_deletion_refusal_keeps_its_designed_stop_instruction(tmp_path):
+    """r2: the deletion sink has its own verb in content_refusal's text — through the real sink. §4YB: reached
+    only in a turn the owner did not send (a job wake here); the owner's own turn gets no refusal at all."""
     from ghost_agent.tools import file_system as FS
     from ghost_agent.utils import provenance as PV
     from ghost_agent.utils.logging import request_id_context
     (tmp_path / "uploads").mkdir()
-    tok = request_id_context.set("req-4sp-del")
-    try:
-        PV.note_untrusted_content("browser", req_id="req-4sp-del")
-        out = FS._protected_dir_refusal(tmp_path, tmp_path / "uploads", "uploads")
-    finally:
-        request_id_context.reset(tok)
+    seen = {}
+    for rid in ("job-4sp-del", "req-4sp-del"):
+        tok = request_id_context.set(rid)
+        try:
+            PV.note_untrusted_content("browser", req_id=rid)
+            seen[rid] = FS._protected_dir_refusal(tmp_path, tmp_path / "uploads", "uploads")
+        finally:
+            request_id_context.reset(tok)
+            PV._reset_for_tests()
+    out = seen["job-4sp-del"]
     assert getattr(out, "reason_code", None) == "untrusted_content" and "was not done" in str(out)
+    assert PV.USER_REQUEST_ONLY in str(out) and "confirm" not in str(out) and "new message" not in str(out)
     assert _awaits_new_message_confirm([_row(out, "file_system")]) is True
+    assert seen["req-4sp-del"] is None
+
+
+def test_the_shared_refusal_asks_for_no_confirmation_and_is_still_a_designed_stop():
+    """§4YB: one home for each literal the guard reads — and none of them asks the user to confirm."""
+    from ghost_agent.utils import provenance as PV
+    assert PV.DESIGNED_STOP_ASKS == (PV.USER_REQUEST_ONLY, PV.NEW_MESSAGE_RESEND)
+    assert not hasattr(PV, "NEW_MESSAGE_CONFIRM") and not hasattr(PV, "NEW_MESSAGE_ASKS")
+    text = content_refusal("the skill", SRC)
+    assert PV.USER_REQUEST_ONLY in text and "confirm" not in text and "new message" not in text
+    assert "this turn is not the user's own request" in text and "darkweb_search, execute" in text
+    assert "was not created" in text and "was not done" in content_refusal("the deletion", SRC, done="done")
 
 
 def test_the_instruction_alone_without_the_code_does_not_exempt():

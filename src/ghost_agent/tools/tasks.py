@@ -641,10 +641,11 @@ def _schedule_refusal(action, scheduler, task_name, cron_expression, interval_se
                                     world_changed=False, reason_code="who_may_act")
     # a task is a STANDING instruction replayed as the owner's own message
     # (and a watch runs its command with no model at all): never from a
-    # request whose content came from outside (§4MB)
+    # turn the owner did not send whose content came from outside (§4MB;
+    # §4YB: the owner's own turn is not refused for what it read)
     from ..utils.provenance import refuse_if_untrusted
     _ref = refuse_if_untrusted("the scheduled task" if action in ("create", "watch")
-                               else "the change to scheduled tasks")
+                               else "the change to scheduled tasks", done="made")
     if _ref is not None:
         return _ref
     if action in ("stop_all", "stop"):

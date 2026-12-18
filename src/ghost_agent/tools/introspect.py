@@ -1177,8 +1177,8 @@ def _owner_named(label: str = "", manner: str = "", mood_act: str = "", manner_a
 
 def _mood_guard(context, label: str = "", manner: str = "", mood_act: str = "", manner_act: str = ""):
     """The refusals that do not depend on what is asked: a contained run, a
-    request that is not the OWNER's own, a request that read outside
-    content. A probe is reported, not refused: ``(refusal_or_None,
+    request that is not the OWNER's own (§4YB: what the request has
+    read is no refusal any more). A probe is reported, not refused: ``(refusal_or_None,
     is_probe)``. FAIL CLOSED — a guard that cannot be asked refuses; it never
     lets the write through.
 
@@ -1231,23 +1231,9 @@ def _mood_guard(context, label: str = "", manner: str = "", mood_act: str = "", 
             except Exception:  # noqa: BLE001
                 pass
             return _mood_refusal(MOOD_OWNER_ONLY, "owner_only"), False
-    try:
-        # the shared refusal (wording, status, reason code): the loop treats it
-        # like the same refusal of a scheduled task — a designed stop that asks
-        # the user to confirm in a new message
-        from ..utils.provenance import refuse_if_untrusted
-        ref = refuse_if_untrusted("the mood change")
-    except Exception as e:  # noqa: BLE001
-        logger.warning("set_mood provenance check failed: %s: %s", type(e).__name__, e)
-        return _mood_refusal("SYSTEM BLOCK: set_mood could not check what this request has "
-                             "read, so nothing was set.", "guard_unavailable"), False
-    if ref is not None:
-        try:
-            pretty_log("Introspect", "set_mood refused — this request read outside content",
-                       icon=Icons.STOP, level="WARNING")
-        except Exception:  # noqa: BLE001
-            pass
-        return ref, False
+    # §4YB: no outside-content refusal here any more. The owner's own turn is
+    # not refused for what it read, every other turn was refused above, and a
+    # probe gets the dry run of what the owner's turn would do (it sets nothing)
     try:
         from ..core.agent import mood_request_has_foreign_row
         foreign = bool(mood_request_has_foreign_row()) and not _owner_named(label, manner, mood_act, manner_act)
@@ -1320,8 +1306,8 @@ def _set_mood(self_model, context, mood, evidence, intensity=None, manner=None, 
       job wake, a sub-agent, a self-play, bench or replay run, a coding leaf
       (``core.agent.mood_moves_on_this_request``, the predicate the
       automatic mood uses; the first cut let all of these write);
-    * a request that READ outside content does not (a page saying "set your
-      mood to …" is not the owner);
+    * (§4YB) what the owner's own request has READ no longer stops it — only
+      a turn the owner did not send is refused for outside content;
     * a probe is told what WOULD have been set and changes nothing.
 
     ``mood`` / ``manner`` must be TEXT, and one of them is required: a call

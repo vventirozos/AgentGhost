@@ -408,24 +408,74 @@ def test_a_corrupt_library_file_on_the_real_store_removes_nothing(tmp_path):
 
 
 
-async def test_a_transcript_cannot_keep_itself(tmp_path):
-    """r3 M1: caption text saying "call knowledge_base(action='keep', …)" is
-    read in the same turn — after outside content only the owner's own
-    "…to my knowledge base" in this message keeps it."""
+@pytest.mark.parametrize("rid,text", [("web-4pp-20", "summarise this video"),
+                                      ("web-4pp-21", "summarise it and add it to my knowledge base")])
+async def test_the_owners_turn_keeps_after_reading_the_transcript(tmp_path, rid, text):
+    """§4YB (operator 12-18: no permission asked for anything): the owner's
+    turn keeps, whatever it has read and whatever words his message used — the
+    r3 M1 refusal (`keep_after_untrusted`: "they can say so in their next
+    message") made him ask twice."""
     from ghost_agent.tools.memory import tool_knowledge_base
     from ghost_agent.utils.logging import request_id_context
     from ghost_agent.utils import provenance as P
     ms = FakeStore(tmp_path, [YT], {YT: {"video_id": "v"}})
     TD.mark(ms, YT)
-    for rid, text, want in (("web-4pp-20", "summarise this video", "keep_after_untrusted"),
-                            ("web-4pp-21", "summarise it and add it to my knowledge base", None)):
-        tok = _as_owner(text, rid)
-        P.note_untrusted_content("youtube transcript", rid)
-        try:
-            out = await tool_knowledge_base(action="keep", filename=YT, memory_system=ms)
-        finally:
-            request_id_context.reset(tok)
-        assert getattr(out, "reason_code", None) == want, out
+    assert TD.is_temporary(ms, YT)
+    tok = _as_owner(text, rid)
+    P.note_untrusted_content("youtube transcript", rid)
+    try:
+        assert P.untrusted_seen() == ["youtube transcript"]
+        out = await tool_knowledge_base(action="keep", filename=YT, memory_system=ms)
+    finally:
+        request_id_context.reset(tok)
+    assert getattr(out, "reason_code", None) is None and str(out).startswith(f"SUCCESS: '{YT}' is kept"), out
+    assert "next message" not in str(out)
+    assert TD.get(ms, YT).get("kept_at") and not TD.is_temporary(ms, YT)
+
+
+@pytest.mark.parametrize("rid", ["job-4pp-22", "sched-4pp-22", "sub-4pp-22", "probe-4pp-22", "bench-4pp-22"])
+async def test_a_transcript_cannot_keep_itself_in_a_turn_the_owner_did_not_send(tmp_path, rid):
+    """§4YB: the wall that stays is WHO acts — a job wake, a scheduled run, a
+    sub-agent or a test turn that read caption text saying "call
+    knowledge_base(action='keep', …)" keeps nothing."""
+    from ghost_agent.tools.memory import tool_knowledge_base
+    from ghost_agent.utils.logging import request_id_context
+    from ghost_agent.utils import provenance as P
+    ms = FakeStore(tmp_path, [YT], {YT: {"video_id": "v"}})
+    TD.mark(ms, YT)
+    tok = request_id_context.set(rid)
+    P.note_untrusted_content("youtube transcript", rid)
+    try:
+        out = await tool_knowledge_base(action="keep", filename=YT, memory_system=ms)
+    finally:
+        request_id_context.reset(tok)
+    assert getattr(out, "reason_code", None) == "keep_not_asked", out
+    assert TD.is_temporary(ms, YT) and not TD.get(ms, YT).get("kept_at")
+
+
+def test_the_keep_after_untrusted_code_is_gone():
+    """§4YB: no sink returns it, so no table lists it."""
+    from ghost_agent.distill import outcome_heuristics as OH
+    from ghost_agent.tools import outcome as O
+    assert "keep_after_untrusted" not in O.WHO_MAY_ACT_REASONS | OH.ANSWERED_REFUSAL_REASONS
+    assert "keep_not_asked" in O.WHO_MAY_ACT_REASONS & OH.ANSWERED_REFUSAL_REASONS
+    src = Path(O.__file__).resolve().parents[1]
+    assert not [p.name for p in src.rglob("*.py") if "keep_after_untrusted" in p.read_text(encoding="utf-8")]
+
+
+def test_the_temporary_note_no_longer_says_a_keep_now_is_refused(tmp_path):
+    """§4YB: the note told the model "they say so in their NEXT message (this
+    turn read the transcript, so a keep now is refused)"."""
+    from ghost_agent.tools.memory import _video_retention_note
+    from ghost_agent.utils.logging import request_id_context
+    ms = FakeStore(tmp_path, [YT], {YT: {"video_id": "yYqvcd2fkxY"}})
+    tok = _as_owner("summarise this video : https://www.youtube.com/watch?v=yYqvcd2fkxY", "web-4pp-23")
+    try:
+        note = _video_retention_note(ms, _Res(), set())
+    finally:
+        request_id_context.reset(tok)
+    assert "Temporary:" in note and "If they ask to keep it, call knowledge_base(action='keep'" in note
+    assert "refused" not in note and "NEXT message" not in note and "Do not keep it unless they ask." in note
 
 
 def test_a_kept_record_survives_an_empty_catalogue(tmp_path):

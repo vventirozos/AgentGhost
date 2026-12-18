@@ -11424,19 +11424,21 @@ def _promise_alert_text(last_sentence: str, rows, task_turn: bool = False) -> st
 
 
 def _awaits_new_message_confirm(rows) -> bool:
-    """True when the request's LATEST tool row is a refusal that tells the
-    model to ask the user to confirm in a new message (§4SP, req a62cf750).
-    The trailing-promise guard then lets a "reply yes and I'll do it" ending
-    stand: its "DO it NOW" only re-sent the refused call.
+    """True when the request's LATEST tool row is a refusal that leaves the
+    act to a message the user sends (§4SP, req a62cf750). The
+    trailing-promise guard then lets the ending stand: its "DO it NOW" only
+    re-sent the refused call.
 
     Review r1 MAJOR: matching ANY row of the request silenced the guard for
     the rest of it after one early refusal, and `untrusted_content` also
     covers the usual owner-fact refusal (remember/update_profile: "they will
     say so"), which asks for no new message. So: the latest row only, and
-    one of the refusal's own instructions (``provenance.NEW_MESSAGE_ASKS`` —
-    the system's text, not the model's; r2: the mid-turn owner-fact refusal
-    asks for a resend in a new message and counts)."""
-    from ..utils.provenance import NEW_MESSAGE_ASKS
+    one of the refusal's own instructions (``provenance.DESIGNED_STOP_ASKS``
+    — the system's text, not the model's; r2: the mid-turn owner-fact refusal
+    asks for a resend in a new message and counts). §4YB: the outside-content
+    refusal is only reached in a turn the owner did not send and asks for no
+    confirmation; its "only a request the user sends" line counts the same."""
+    from ..utils.provenance import DESIGNED_STOP_ASKS
     try:
         last = (rows or [])[-1]
         content = last.get("content")
@@ -11444,7 +11446,7 @@ def _awaits_new_message_confirm(rows) -> bool:
         return False
     text = str(content)
     if (getattr(content, "reason_code", None) == "untrusted_content"
-            and any(ask in text for ask in NEW_MESSAGE_ASKS)):
+            and any(ask in text for ask in DESIGNED_STOP_ASKS)):
         return True
     return _awaits_owner_go_ahead(last)
 
@@ -11508,7 +11510,7 @@ _WALL_WHAT_TO_DO = (
     "If the refusal itself names a different, narrower call this turn MAY make (its own lab, without "
     "all_owners / all=true), that is a new call — make it once; otherwise stop trying and tell the "
     "user in one line what the refusal says has to come from them (ask it in their own conversation, "
-    "or confirm it in a new message of their own, as the refusal says) — that reply is the right end "
+    "or in a new message of their own, as the refusal says) — that reply is the right end "
     "of this part of the work.")
 
 
@@ -14604,7 +14606,7 @@ def mood_is_heard_on_this_request(context) -> bool:
 #: §4TC (review): refusals that are the system working as designed — a tool
 #: row carrying one of these reason codes is not "trouble" for the mood
 #: §4XN (review 12-12): EVERY who-may-act wall (`tools.outcome.WHO_MAY_ACT_REASONS`), not the three codes that
-#: existed on 11-06 — the walls added since (a deploy the owner only asked about, keep after outside content, an
+#: existed on 11-06 — the walls added since (a deploy the owner only asked about, an
 #: unconfirmed forget, outside-content egress, plan-only) were booked as the agent's own failed calls: one wall
 #: tried twice read "2 tool calls failed" (−0.24) and took the clean turn's reward. One set, so a new wall code
 #: is blind the day it is added
@@ -30533,10 +30535,20 @@ class GhostAgent:
                             pretty_log("Transient Fail", f"temporary failure {transient_failure_count} ({failure_match}) -> {last_error_preview[:100]}", icon=Icons.WARN, level="WARNING")
                         diagnostic_msg = format_failure_context(failure_text, failure_class)
                     else:
+                        # §4YC (req 7d6b336b): a who-may-act wall is the system working, not something that
+                        # broke — it was logged "❌ execution fail … (unknown)" like a crashed tool. It has its
+                        # own line now. It still COUNTS: the count is the only brake on a model that keeps
+                        # walking into the wall (§4UR-w: the cap, the ×2 steer and the pivot are tuned on it).
                         execution_failure_count += 1
                         _page_note = (_browser_outcome_note(failure_text)
                                       if _fail_fname == "browser" else "")
-                        if _page_note:                                    # §4RX review: same count, quieter line
+                        if failure_was_wall:
+                            # (🔒, not 🛑: the Slack status line reads 🛑 as "Stopping…")
+                            pretty_log("Wall", f"{_fail_fname} — refused by a wall on who may act or what was "
+                                       f"asked; nothing broke. Counted as {execution_failure_count} (the turn "
+                                       f"stops at 6, or 8 counting temporary ones), so a repeat cannot loop -> "
+                                       f"{last_error_preview[:150]}", icon=Icons.SHIELD, level="WARNING")
+                        elif _page_note:                                  # §4RX review: same count, quieter line
                             pretty_log("Tool Note", f"failure {execution_failure_count} — browser: {_page_note} "
                                        f"-> {last_error_preview[:100]}", icon=Icons.TOOL_BROWSER, level="INFO")
                         else:
@@ -35047,7 +35059,19 @@ class GhostAgent:
         # register() may uniquify the key on a client-req-id collision — adopt
         # the effective id so mark_running / is_cancelled / unregister all
         # address THIS turn's entry, not the colliding one.
+        _started_as = req_id
         req_id = _active_turn.req_id
+        if req_id != _started_as:
+            # §4YC: the outside-content marks the launcher put on the id it started this turn with (a job
+            # wake's output, a watch's check output) follow the rename — else the turn reads as clean
+            try:
+                from ..utils.provenance import carry_marks as _carry_marks
+                _n_marks = _carry_marks(_started_as, req_id)
+                if _n_marks:
+                    pretty_log("Request Id", f"{_started_as} is in use — this turn runs as {req_id} and keeps its "
+                               f"{_n_marks} outside-content mark(s)", icon=Icons.SHIELD, level="WARNING")
+            except Exception as _e_marks:  # noqa: BLE001
+                logger.warning("outside-content marks not carried to %s: %s", req_id, _e_marks)
         if req_id != request_id_context.get():
             request_id_context.set(req_id)          # §4OG-4 (g): every contextvar reader sees the uniquified id (reader C M2)
         # §4VE (review r1): a register entry an earlier request of this id left (one that ended without its

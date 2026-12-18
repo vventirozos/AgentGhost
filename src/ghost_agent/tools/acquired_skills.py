@@ -845,7 +845,9 @@ async def tool_create_skill(sandbox_dir: Path = None, memory_dir: Path = None, m
         from .outcome import ToolOutcome as _TO
         return _TO.rejected("Error: a probe request does not create skills — nothing changed. STOP: do not retry this in this turn.", world_changed=False, reason_code="not_owner_write")
     # a skill is code + a description rendered into EVERY later turn's tool
-    # list: never from a request whose content came from outside (§4MB)
+    # list: never from a turn the owner did not send (a job wake) whose
+    # content came from outside (§4MB; §4YB: the owner's own turn is not
+    # refused for what it read)
     from ..utils.provenance import refuse_if_untrusted
     _ref = refuse_if_untrusted("the skill")
     if _ref is not None:

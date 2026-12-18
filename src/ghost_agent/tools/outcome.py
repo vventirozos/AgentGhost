@@ -120,7 +120,7 @@ WHO_MAY_ACT_REASONS = frozenset({
     "who_may_act",                                   # manage_projects walls (tools/projects.py)
     "lab_not_allowed", "run_not_allowed",            # labs / runs: unattended, probe, kept, another owner
     "untrusted_content", "untrusted_egress",         # the request read outside content
-    "keep_not_asked", "keep_after_untrusted",        # knowledge_base keep
+    "keep_not_asked",                                # knowledge_base keep
     "forget_not_confirmed", "reset_not_confirmed",   # memory forget / reset_all walls
     "owner_only",                                    # introspect set_mood / manner
     "owner_write_not_owner_turn",                    # owner facts from a probe / background turn

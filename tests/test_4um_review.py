@@ -103,18 +103,46 @@ async def test_a_background_turn_cannot_release_or_delete_a_ready_project(ctx, s
     assert "only the user" in str(out) and store.get_project(pid)["status"] == "ACTIVE"
 
 
-async def test_a_request_that_read_outside_content_cannot_release_a_ready_project(ctx, store, monkeypatch):
+async def test_the_owners_request_that_read_outside_content_releases_a_ready_project(ctx, store):
+    """§4YB (operator 12-18: no permission asked for anything): the owner's own request releases whatever it has
+    read — it was refused ("their next message (with no web read before it) can do it"). It answers, and leaves,
+    what a request that read nothing does."""
+    import ghost_agent.utils.provenance as PV
+    seen = {}
+    for rid, read in (("req-owner-clean", False), ("req-owner-web", True)):
+        pid, _ = _built(store, title=f"Site {rid}")
+        ctx.current_project_id = pid
+        tok = request_id_context.set(rid)
+        try:
+            if read:
+                PV.note_untrusted_content("web page", req_id=rid)
+            assert PV.untrusted_seen() == (["web page"] if read else [])
+            out = await TP.tool_manage_projects_for_model(
+                ctx, action="release", project_id=pid, directions="Open index.html in a browser. It shows the page.")
+        finally:
+            request_id_context.reset(tok)
+        assert "outside content" not in str(out) and "only the user" not in str(out), (rid, out)
+        seen[read] = (getattr(out, "reason_code", None), getattr(out, "status", None),
+                      store.get_project(pid)["status"])
+    assert seen[True] == seen[False], seen
+    assert seen[True][0] is None and seen[True][2] == "RELEASED", seen
+
+
+@pytest.mark.parametrize("act", ["release", "delete"])
+async def test_a_background_turn_that_read_outside_content_cannot_release_or_delete_a_ready_project(ctx, store, act):
+    """§4YB: the wall on WHO acts is untouched — a job wake that read a page changes nothing."""
     import ghost_agent.utils.provenance as PV
     pid, _ = _built(store)
     ctx.current_project_id = pid
-    monkeypatch.setattr(PV, "untrusted_seen", lambda rid: ["web page"])
-    tok = request_id_context.set("req-owner-web")
+    tok = request_id_context.set("job-4yb-wake")
     try:
-        out = await TP.tool_manage_projects_for_model(ctx, action="release", project_id=pid,
+        PV.note_untrusted_content("job output", req_id="job-4yb-wake")
+        out = await TP.tool_manage_projects_for_model(ctx, action=act, project_id=pid,
                                                       directions="Open index.html in a browser. It shows the page.")
     finally:
         request_id_context.reset(tok)
-    assert "outside content" in str(out) and store.get_project(pid)["status"] == "ACTIVE"
+    assert getattr(out, "reason_code", None) == "who_may_act" and "only the user" in str(out)
+    assert store.get_project(pid)["status"] == "ACTIVE"
 
 
 # ───────────────────────────── M2: the agent's own file ─────────────────────────────
