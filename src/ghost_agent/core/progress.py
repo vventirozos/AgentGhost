@@ -16,7 +16,8 @@ reply text. One step (``seq``) goes through these frames:
    state}], done, of}`` when a task starts and when it ends;
 3. **done** ``{seq, tools, summary, failed?, cut?}`` — the batch finished: a fixed summary from the tool
    table below ("Ran 2 commands (1 failed) and read a file"); ``gone: true`` instead when nothing in it ran
-   (every call refused before it started);
+   (every call refused before it started). A client that shows results also gets ``results`` (§4XU-b) and
+   ``thinking``: the end of what the model thought before the calls (``thinking_shown``, §4YD);
 4. **sentence** ``{seq, text}`` — about a second later, one first-person English line the worker node
    (Nova, the small side model) writes from the request, the step's intent (the end of its thinking), the
    calls and the start of their (fenced) results; or **no sentence** ``{seq, none: <reason>}`` — the step
@@ -69,6 +70,13 @@ ARG_CHARS = 240                 # §4XQ-8: 120 showed only an interact's `goto` 
 RESULT_CHARS = 200
 #: kept in the turn record (``extra.progress``) so the lines can be judged later
 KEPT_STEPS = 60
+#: §4YD: the most of a step's thinking a results client is sent, and the most of it the redactor reads
+THINKING_CHARS = 1500
+THINKING_READ_CHARS = 6000
+#: the redactor is slow on some degenerate text (about a second on 6,000 characters of "a-a-a-"), and the event
+#: loop runs it: after one reading that took longer than this, the request's later steps send no thinking
+THINKING_SLOW_S = 0.25
+THINKING_HIDDEN = "[a line hidden: it looks like settings or credentials]"
 
 #: why a step has no sentence (the ``none`` frame and the kept step's ``why``)
 NO_SENTENCE = {
@@ -511,6 +519,66 @@ def _redact(text: str) -> str:
         return ""
 
 
+def _hide_sensitive(text: str, reads) -> str:
+    """``text`` with what reads as settings or credentials replaced by ``THINKING_HIDDEN``, the smallest part
+    that is enough: single lines; else the paragraph (a name on one line and its value on the next, three
+    environment lines: review 3 — asked line by line those rules never met); else all of it.
+
+    Review 2: the redactor masked the first word of ``password = "correct horse battery staple"`` and showed
+    the rest."""
+    if not reads(text):
+        return text
+    paragraphs = []
+    for par in text.split("\n\n"):
+        if par.strip() and reads(par):
+            hit = [bool(ln.strip()) and reads(ln) for ln in par.split("\n")]
+            lines = "\n".join(THINKING_HIDDEN if h else ln for h, ln in zip(hit, par.split("\n")))
+            # a name that ends its line has its value on the lines below it: they go with it
+            below = any(h and ln.rstrip().endswith((":", "=")) for h, ln in zip(hit, par.split("\n")))
+            par = THINKING_HIDDEN if below or reads(lines) else lines
+        paragraphs.append(par)
+    out = "\n\n".join(paragraphs)
+    return THINKING_HIDDEN if reads(out) else out
+
+
+def thinking_shown(reasoning: Any) -> str:
+    """§4YD (operator 12-18: the dashboard shows "details about the model thinking", on its Mind): what the
+    model thought before a step, as a results client is shown it — the END of it (the part nearest the calls):
+    ``THINKING_CHARS`` of it at most, after "… " when the start was left out. It passes the redactor and the
+    command rules of a shown result (``step_preview._EXTRA``: a password on a command line), and the part of it
+    that reads as settings or credentials is replaced by ``THINKING_HIDDEN`` (``_hide_sensitive``). "" when there was none or the redactor could not read
+    it. For the client's stream only: never logged, never in the turn record.
+
+    Review: the redactor reads the last ``THINKING_READ_CHARS`` only (its cost is on the event loop), so that
+    window starts at a line, or else at a word: a window cut inside ``password=…`` or a key left a half no
+    rule matches, and when the redactor shortened the rest that half was shown. Not closed: a window with no
+    line break in it that starts at a space inside a secret of several words."""
+    if not isinstance(reasoning, str):
+        return ""
+    text = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+", " ", reasoning)).strip()
+    if not text:
+        return ""
+    cut = len(text) > THINKING_READ_CHARS
+    if cut:
+        text = text[-THINKING_READ_CHARS:]
+        room = text[:THINKING_READ_CHARS - THINKING_CHARS]
+        at = room.find("\n") if "\n" in room else room.find(" ")
+        text = text[at + 1:] if at >= 0 else text
+    text = _redact(text)                                        # the redactor first: a clip must not halve a secret
+    if text:
+        from .step_preview import _EXTRA, reads_sensitive
+        for pat, to in _EXTRA:
+            text = pat.sub(to, text)
+        text = _hide_sensitive(text, reads_sensitive)
+    text = text.strip()
+    if len(text) > THINKING_CHARS:
+        cut = True
+        tail = text[-THINKING_CHARS:]
+        gap = re.search(r"\s", tail)                           # start at a word, when one starts soon
+        text = tail[gap.end():].strip() if gap and gap.start() < 40 and tail[gap.end():].strip() else tail.strip()
+    return ("… " + text) if cut and text else text
+
+
 def _unfence(text: str) -> str:
     """A result cannot close its own fence."""
     return str(text or "").replace(_FENCE_OPEN, "‹‹‹").replace(_FENCE_CLOSE, "›››")
@@ -814,6 +882,7 @@ class ProgressNarrator:
         self._task = None
         self._live: Optional[Dict[str, Any]] = None   # the step started and not done
         self._why_quiet = why_quiet or ("off" if llm_client is None else "")
+        self._thinking_slow = False                # §4YD: one reading of the thinking was slow: no more this request
         self._token = None
         self.task = ""                             # §4XU-f: the project task whose turn runs inside the live step
         self._inner: List["_TaskTurnNarrator"] = []   # those turns: their running steps end with this one
@@ -934,6 +1003,15 @@ class ProgressNarrator:
                 shown = previews(calls)
                 if shown:
                     step["results"] = shown
+                if not getattr(self, "_thinking_slow", False):  # §4YD: what the model thought before the step
+                    began = time.perf_counter()
+                    try:
+                        thought = thinking_shown(reasoning)
+                    except Exception:  # noqa: BLE001 — the step is shown without it
+                        thought = ""
+                    self._thinking_slow = time.perf_counter() - began > THINKING_SLOW_S
+                    if thought:
+                        step["thinking"] = thought
             self.tap.progress(step)
             if self.llm is None:
                 return

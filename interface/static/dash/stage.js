@@ -3,8 +3,9 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { createCloud } from './cloud.js?v=1';
-import { initUI } from './ui.js?v=16';
+import { createCloud } from './cloud.js?v=2';
+import { initUI } from './ui.js?v=23';
+import { plainClick } from './live.js?v=17';
 
 const FAMILY = { web:'#48b4ff', code:'#2fe0cb', work:'#ffae57', memory:'#a566ff', media:'#86e07a' };
 const FAIL = new THREE.Color('#ff4150');
@@ -157,12 +158,26 @@ addEventListener('resize',()=>{ resize(); ui?.relayout(); }); let ui=null; resiz
 let thinking=0, clock=0, voice=0;
 function start(i,text){ const c=cubes[i]; cloud.form(FORM[c.name],()=>!!c.target); if(!c.target){ if(c.link<.15) c.b.uGrow.value=0; cloud.attach(c); c.landed=false; } c.b.uBack.value=-1; c.target=1; c.fail=0; c.dir=1; c.s.textContent=text; c.el.classList.add('on'); c.el.style.setProperty('--c','#'+c.color.getHexString()); }
 function stop(i,text,bad){ const c=cubes[i]; if(text) c.s.textContent=text; if(!bad){ c.b.uBack.value=0; c.home_=false; } if(bad){ cloud.touch(U.uAnchor.value[i],1.); c.fail=1; c.shake=1; c.el.style.setProperty('--c','#ff4150'); } c.until=clock+(bad?1.7:.9); }
-const id=n=>TOOLS.findIndex(t=>t[0]===n);
+// the agent's own thinking and its account of the work have no shape of their own: they are the cloud's. The pointer resting on the
+// cloud, in the stage view, is reported as this number, one past the last cube (operator 12-19: "remove the ball altogether, hovering
+// over the network shows thinking / progress").
+const MIND=TOOLS.length, onCloud=(x,y)=>!reading&&Math.hypot(x-W/2,y-CY)<1.7*unit;
+const id=n=>n==='Mind'?MIND:TOOLS.findIndex(t=>t[0]===n);
 const ptr=new THREE.Vector2(0,0), ptrE=new THREE.Vector2(0,0), ray=new THREE.Raycaster(); let over=-1;
 const pick=()=>{ ray.setFromCamera(ptr,camera); const h=ray.intersectObjects(cubes.map(c=>c.g.userData.hit),false)[0]; return h?h.object.userData.i:-1; };
-addEventListener('pointermove',e=>{ ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); document.body.style.cursor=over>=0||(!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit)?'pointer':''; ui?.hover(over); });
+addEventListener('pointermove',e=>{ ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); if(over<0&&!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY)) over=MIND; document.body.style.cursor=over>=0||(!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit)?'pointer':''; ui?.hover(over); });
 document.addEventListener('pointerleave',()=>{ over=-1; ui?.hover(-1); });
-addEventListener('click',e=>{ if(e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')) return; ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); const i=pick(); if(i<0){ if(Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit) ui.toggle(); return; } ui.clickCube(i); });
+// A click on the cloud shows the conversation. The way back is the same gesture where the cloud now lies under the text (operator 12-19:
+// "clicking on the cloud is going to the reply but the opposite doesn't happen"): beside a reply, a plain click on EMPTY space, the gaps of
+// the conversation and the page around it, shows the stage again. Text, links, buttons, charts and code keep their clicks, and a click that
+// ends or drops a text selection is not one.
+let down=null; const picked=()=>String(getSelection?.()||'')!=='';
+addEventListener('pointerdown',e=>{ down={x:e.clientX,y:e.clientY,sel:picked()}; },true);
+const emptyOfLog=t=>t.id==='log'||!!t.classList?.contains('msg');      // the conversation's own gaps: its scroller and a message's row, never what is written in it
+addEventListener('click',e=>{ const t=e.target, plain=plainClick(down,e.clientX,e.clientY,picked());
+  if(reading&&plain&&emptyOfLog(t)){ ui.toggle(); return; }
+  if(t.closest?.('#sessions,#alerts,#chat,.tile,dialog,.l,button,a,input,textarea,select,summary,[role=button]')) return; ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); const i=pick();
+  if(i<0){ if(reading?plain:Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit) ui.toggle(); return; } ui.clickCube(i); });
 
 const ease=(a,b,rate,dt)=>a+(b-a)*(1-Math.exp(-rate*dt)), tmp=new THREE.Vector3(), q=new THREE.Quaternion(), eu=new THREE.Euler(), look=new THREE.Vector3(), FWD=new THREE.Vector3(0,0,1);
 function step(dt){ clock+=dt; 
@@ -190,8 +205,10 @@ function step(dt){ clock+=dt;
 }
 // ---------- chat, tiles and voice ----------
 let voiceWho=null, voiceLevel=0, histT=0;
-ui=initUI({ calm:calm<1, id, name:i=>TOOLS[i][0], color:n=>FAMILY[TOOLS[id(n)][1]], ink:()=>INK, W:()=>W, H:()=>H, cube:i=>cubes[i].box, label:i=>cubes[i].el,
-  reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); }, core:()=>{ const r=2.0*U.uPx.value/renderer.getPixelRatio(); return {x:W/2-r,y:CY-r,w:r*2,h:r*2}; }, start:i=>{ cubes[i].until=0; start(i,''); }, stop:(i,bad)=>stop(i,'',bad), think:v=>thinking=v, voice:(w,l)=>{ voiceWho=w; voiceLevel=l; } });
+const noLabel=document.createElement('div');      // the Mind has no name on the stage: what a card does to its cube's label lands here
+const coreBox=()=>{ const r=2.0*U.uPx.value/renderer.getPixelRatio(); return {x:W/2-r,y:CY-r,w:r*2,h:r*2}; };
+ui=initUI({ calm:calm<1, id, name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:FAMILY[TOOLS[id(n)][1]], ink:()=>INK, W:()=>W, H:()=>H, cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el,
+  reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); }, core:coreBox, said:()=>cloud.speak(calm), start:i=>{ cubes[i].until=0; start(i,''); }, stop:(i,bad)=>stop(i,'',bad), think:v=>thinking=v, voice:(w,l)=>{ voiceWho=w; voiceLevel=l; } });
 step(1/60); ui.boot();
 let last=0, slow=0, moved=performance.now(); window.__fps=0;
 for(const t of ['pointermove','pointerdown','keydown','wheel']) addEventListener(t,()=>{ moved=performance.now(); },{passive:true,capture:true});

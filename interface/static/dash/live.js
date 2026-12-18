@@ -47,13 +47,55 @@ export function mergeStep(steps, f) {
   if (f.detail && !s.done) s.detail = String(f.detail);
   if (f.summary) { s.summary = String(f.summary); s.done = true; s.detail = ''; s.failed = Number(f.failed) || 0; s.cut = f.cut === true; }
   if (Array.isArray(f.results)) s.results = f.results.filter((r) => r && typeof r === 'object');
-  if (f.text) { s.text = String(f.text); s.settled = true; }
+  if (f.text) { if (s.text !== String(f.text)) s.saidAt = steps.reduce((m, x) => Math.max(m, x.saidAt || 0), 0) + 1; s.text = String(f.text); s.settled = true; }
+  if (typeof f.thinking === 'string' && f.thinking) s.thinking = f.thinking;      // what the model thought before the step (results clients only)
   if (f.none) s.settled = true;          // no sentence will come
   return s;
 }
 /** The task a step worked on, as its project's latest list names it: its title, or ''. */
 export const taskTitle = (steps, s) => (s.task && steps.find((x) => x.seq === s.inside)?.names[s.task]) || '';
 export const stepLine = (s) => s.text || s.summary || s.detail || s.label || 'Working';
+/** What a step did, without its sentence: the fixed summary, or while it runs its detail or label. */
+export const stepHead = (s) => s.summary || s.detail || s.label || 'Working';
+/** `saidStep`: the step whose sentence arrived last, or null. `lastSaid`: that sentence that arrived last (a late one for an earlier step counts as the newest), or ''.
+ *  A step that ran nothing (`gone`) is no longer in the list. */
+export const saidStep = (steps) => steps.filter((s) => s.text).sort((a, b) => (a.saidAt || 0) - (b.saidAt || 0)).pop() || null;
+export const lastSaid = (steps) => saidStep(steps)?.text || '';
+
+/** The agent's own shape, the Mind, for a turn `T` ({steps, answering, ended}) or none. `thinking`: the model is thinking
+ *  between steps (the turn works and no step runs). `said`: the newest sentence while the turn works. `steps`: the
+ *  turn's steps so far, as the list above the answer counts them. */
+export function mindOf(T) {
+  const works = !!T && !T.answering && !T.ended, steps = works ? T.steps : [];
+  return { thinking: works && !steps.some((s) => !s.done), said: works ? lastSaid(steps) : '', steps: steps.length };
+}
+/** Has a sentence arrived since this was last asked of the turn, and is the turn at work? An arrival is counted once
+ *  (`T.flashed`), also when it came while the answer was being written: taking the answer back shows nothing new. */
+export function newlySaid(T) {
+  const at = T ? saidStep(T.steps)?.saidAt || 0 : 0;
+  if (!T || at <= (T.flashed || 0)) return false;
+  T.flashed = at;
+  return !T.answering && !T.ended;
+}
+/** Keeps the thinking clock of a turn as a frame `f` lands on step `s`: a step seen for the first time was thought
+ *  about since `T.idle`; the end of a step (once per step: `T.clocked` has the ended ones) starts the next wait, and
+ *  a step that ran nothing gives the wait back as it was. A stream read again from its start after a lost connection
+ *  changes nothing for the steps seen before; one first seen after it (`T.gap`) has no time: its start was missed. */
+export function clockStep(T, s, f, isNew, now) {
+  const done = T.clocked ||= [];
+  if (isNew && !s.inside) { s.from = T.idle; s.thought = T.gap ? 0 : Math.max(0, now - T.idle); }
+  if (done.includes(s.seq) || !(f.summary || f.gone === true)) return;
+  done.push(s.seq);
+  T.idle = f.gone === true ? s.from ?? T.idle : now;
+}
+/** One progress frame onto a turn: the step it is about (null when there is none), its clock kept. */
+export function landStep(T, f, now) {
+  const known = T.steps.some((x) => x.seq === Number(f?.seq)), s = mergeStep(T.steps, f);
+  if (s) clockStep(T, s, f, !known, now);
+  return s;
+}
+/** Milliseconds a turn has spent thinking: before each step, before the answer, and (with `now`) the wait under way. */
+export const thoughtMs = (T, now = 0) => T.steps.reduce((n, s) => n + (s.thought || 0), 0) + (T.lastThought || 0) + (now ? Math.max(0, now - T.idle) : 0);
 
 /** Reads one SSE body. `on` = {progress, retract, unparsed, text(chunk, isPrefix), error}. Resolves true when the
  *  stream said [DONE]; false when it just ended (a Stop, or a connection that was lost). */
@@ -69,7 +111,7 @@ export async function readStream(response, on) {
     if (g.labelable === false) on.unlabelable?.();      // a system answer: no turn behind it to label
     if (g.reasoning_unparsed === true) on.unparsed();
     if (g.retract === true) return on.retract();
-    if (g.usage) return;
+    if (g.usage) { on.usage?.(g.usage); return; }
     if (g.progress) return on.progress(g.progress);
     const t = j.choices?.[0]?.delta?.content || j.message?.content;
     if (!t && j.error) {
@@ -122,3 +164,8 @@ export const api = {
   pushKey: async () => (await ok(await call('/api/push/vapid'))).json(),
   subscribe: async (subscription) => ok(await post('/api/push/subscribe', { subscription, page: 'dash' })),
 };
+
+/** Is this click a plain click, not the end of a text selection? `down`: where the button went down and whether text
+ *  was selected then ({x, y, sel}); `selected`: is text selected now. A drag selects; a click that only drops a
+ *  selection is the reader putting it away, not a wish to change the view. */
+export const plainClick = (down, x, y, selected) => !selected && (!down || (!down.sel && Math.hypot(x - down.x, y - down.y) < 6));

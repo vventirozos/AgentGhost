@@ -135,6 +135,8 @@ export function createCloud(world, U, cubes, calm){
   function attach(c){ c.b.uNode.value=toward(c.anchor,LINKS); }
   function touch(d,k){ for(let i=0;i<N;i++){ const a=i*3,f=Math.max(0,pos[a]*d.x+pos[a+1]*d.y)*.9+.1; vel[a]-=d.x*k*f*1.6; vel[a+1]-=d.y*k*f*1.6; } }
   function arrive(c,k){ for(const i of c.b.uNode.value) fire(i,k,12,2); }
+  // a sentence was written about a step: signals start all over the cloud at once
+  function speak(k=1){ for(let n=0;n<26;n++) fire(Math.floor(rnd()*N),k,10,2); }
   // nodes fly to the nearest free place: columns left to right, then bottom to top inside each
   // the newest tool gets its turn: a shape on screen is cut short for it, and one just seen is not repeated
   function form(name,running){ const k=SHAPES.indexOf(name); if(k<0) return; if(shape===k&&hold>0){ hold=Math.max(hold,1.2); return; } if(now-shown[k]<9) return; if(morph>.28){ next=[name,running,now]; hold=Math.min(hold,Math.max(.1,1.9-(now-shown[shape]))); return; }
@@ -178,5 +180,5 @@ export function createCloud(world, U, cubes, calm){
       pulses[q++]=p; }
     pulses.length=q; pulses.forEach((p,i)=>{ const e=p.e; pA[i*4]=EA[e];pA[i*4+1]=EB[e];pA[i*4+2]=ES[e];pA[i*4+3]=EK[e]; pB[i*3]=p.t; pB[i*3+1]=p.rev?-p.k:p.k; pB[i*3+2]=.16+.14*K; });
     pg.instanceCount=q; atA.needsUpdate=true; atB.needsUpdate=true; }
-  return { step, touch, attach, arrive, form, stats:()=>({threads:EA.length,signals:pulses.length,shape:SHAPES[shape]||'',morph}) };
+  return { step, touch, attach, arrive, speak, form, stats:()=>({threads:EA.length,signals:pulses.length,shape:SHAPES[shape]||'',morph}) };
 }

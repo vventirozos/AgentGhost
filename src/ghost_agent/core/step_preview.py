@@ -97,8 +97,12 @@ _SIGNED_URL = re.compile(r"(?i)[?&](?:x-amz-signature|sig|signature|token|key|ac
 def _sensitive(text: str, prose: bool = False) -> bool:
     """Does this read as settings or credentials? Asked of every text before a row of it is shown. ``prose`` (a
     title, a memory: one line of words) skips the name-and-value rules, which a sentence with a colon would meet."""
-    if _late():
-        return True
+    return _late() or reads_sensitive(text, prose)
+
+
+def reads_sensitive(text: str, prose: bool = False) -> bool:
+    """``_sensitive`` without the step's time budget: the rules alone (§4YD: a line of the model's thinking is
+    asked outside ``previews``, where the budget of the last step's previews is long spent)."""
     if any(k in text for k in _SECRET_TEXT) or _HEADER.search(text) or _HASHED.search(text) or _BEARER.search(text) \
             or _SIGNED_URL.search(text) or _KEY_DATA.search(text):
         return True

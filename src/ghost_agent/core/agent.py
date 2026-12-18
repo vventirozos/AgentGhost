@@ -32650,6 +32650,9 @@ class GhostAgent:
                 )
             msg["content"] = clean_content_for_history
             msg["tool_calls"] = tool_calls
+            # §4YD: and goes to the step narrator. A plain attribute, not a field: the fields are the region's
+            # live-in/repack set (pinned), and in the `finally` repack it would be unbound on a raise
+            rs.step_reasoning = reasoning_content if isinstance(reasoning_content, str) else ""
             # §4XR: the step's reasoning stays on its row for the rest of this request
             if native_history_on(self.context):            # only where it is sent back (the row builder below)
                 _step_memory.note_step_thinking(msg, reasoning_content or msg.get("reasoning_content"))
@@ -37358,7 +37361,10 @@ class GhostAgent:
                         _dispatch_should_break = await self._dispatch_and_process_tool_batch(_ts)
                         if _progress is not None:                    # §4UT: the batch as a step
                             _progress.after_batch(list(_ts.tools_run_this_turn or [])[_progress_rows:],
-                                                  (msg.get("reasoning_content") if isinstance(msg, dict) else "") or "",
+                                                  # §4YD: a streamed step's message has no such field (the
+                                                  # thinking was never handed back: the Thinking card was empty)
+                                                  (msg.get("reasoning_content") if isinstance(msg, dict) else "")
+                                                  or getattr(_its, "step_reasoning", "") or "",
                                                   ui_content if isinstance(ui_content, str) else "")
                     finally:
                         _constraint_steer_pending = _ts._constraint_steer_pending
