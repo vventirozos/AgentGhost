@@ -70,14 +70,16 @@ HIDDEN = "Hidden: it looks like settings or credentials"
 #: names whose value is a secret whatever it looks like …
 #: (the short ones only as a word of their own: `bypass`, `author`; the long ones inside a name too: `PGPASSWORD`)
 _LOOSE_KEY = (r"(?:(?<![A-Za-z])(?:pass(?:code|wd)?|pw|pwd|psk|auth(?:n|z|orization|entication)?|bearer)|passw(?:or)?d|"
-              r"passphrase|secrets?|tokens?|api[-_ ]?keys?|access[-_ ]?keys?|private[-_ ]?keys?|credentials?)")
+              r"passphrase|secret[-_ ]?keys?|secrets?|tokens?|api[-_ ]?keys?|access[-_ ]?keys?|private[-_ ]?keys?|credentials?)")
 #: … and names that are everyday words too: only a value shaped like a key counts (`key: 9f8a7b6c5d4e3f2a`, not `key: theme`)
 _STRICT_KEY = r"(?:key|sid|session(?:[-_ ]?id)?|cookies?|salt|signature|pin|csrf)"
 _KEYLIKE = re.compile(r"(?=\S*\d)[A-Za-z0-9+/=_.:%-]{8,}[\"',;]?$|\d{4,8}[\"',;]?$")
 #: a value that is code, not a literal: a call, a dotted name, a variable, a flag word, a placeholder
 _CODE_VALUE = re.compile(r"(?i)(?:[A-Za-z_][\w.]*\(|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\s*[,;)]?$|\$\{?\w+\}?[\"']?$|"
                          r"(?:true|false|none|null|yes|no|on|off|enabled|disabled|required|optional)\b[\"',;]?$|<[\w -]+>$)")
-_NUMBER = re.compile(r"\d[\d,._]*[\"',;]?$")
+_NUMBER = re.compile(r"\d[\d,._]*[\"',;)\]}]*$")
+#: an address is not a key (`Session: https://…` in a commit trailer); a link that carries one meets `_SIGNED_URL`
+_ADDRESS = re.compile(r"(?i)(?:https?|wss?|ftp|file|ssh|git)://")
 #: `name = value`, `name: value`, `"name": value`, `<name>value`: the name's LAST word is the key (`token_type` is not one)
 _ASSIGNED = re.compile(r"(?i)(?:(?P<loose>" + _LOOSE_KEY + r")|(?<![A-Za-z])(?P<strict>" + _STRICT_KEY + r"))\d{0,3}[\"']?\s*(?:[=:](?![=:/])|>)[ \t]*(?P<v>[^\n]*)")
 _HEADER = re.compile(r"(?im)^[<>*\s]{0,4}(?:set-cookie|cookie|(?:proxy-)?authorization|x-[\w-]{0,30}(?:key|token|auth|session|csrf|secret)[\w-]{0,20})\s*[:=]\s*(?!\d+\s*$)\S")
@@ -104,13 +106,14 @@ def _sensitive(text: str, prose: bool = False) -> bool:
     for m in _ASSIGNED.finditer(text):
         value = m.group("v").strip().lstrip("\"'")
         if m.group("strict"):
-            if _KEYLIKE.match(value):
+            if _KEYLIKE.match(value) and not _ADDRESS.match(value):
                 return True
             continue
         word = m.group("loose").lower()
-        if text.startswith("PASS:", m.start("loose")):        # a test runner's line
+        at = m.start("loose")
+        if text.startswith("PASS:", at) and (at == 0 or text[at - 1].isspace()):     # a test runner's line; not `DB_PASS:`
             continue
-        if not value or value[0] in "|>&[{":                 # nothing after it: the value is on the next lines
+        if not value:                                        # nothing after it: the value is on the next lines
             return True
         if _CODE_VALUE.match(value) or value.lower().rstrip("\"',;") == word:     # `token = token`
             continue
@@ -183,13 +186,18 @@ def _site(url: str) -> str:
     return host[:60]
 
 
-def _lines(text: str, mark: str, n: int, *, last: bool = False) -> List[List[str]]:
-    """``n`` non-empty lines of ``text`` (its first, or its last), indentation kept."""
+def _asked(text: str) -> bool:
+    """`_sensitive` of a whole text, not of the rows shown: a value can stand on the line after its name."""
+    return _sensitive(text if len(text) <= 2 * READ_CHARS else text[:READ_CHARS] + "\n" + text[-READ_CHARS:])
+
+
+def _lines(text: str, mark: str, n: int, *, last: bool = False, own: str = "") -> List[List[str]]:
+    """``n`` non-empty lines of ``text`` (its first, or its last), indentation kept. ``own`` is a tool's own
+    wording that would read as a credential (`OWN_LOGIN`): it is not what the question is asked of."""
     text = str(text or "")
     if any(s in text for s in _SECRET_TEXT):
         return []
-    # the WHOLE text is asked, not the rows shown: a value can stand on the line after its name
-    if _sensitive(text if len(text) <= 2 * READ_CHARS else text[:READ_CHARS] + "\n" + text[-READ_CHARS:]):
+    if _asked(text.replace(own, "") if own else text):
         return [[mark, HIDDEN]]
     if len(text) > CHUNK_CHARS:                    # whole lines only: half a token would pass the patterns
         if last:
@@ -304,8 +312,12 @@ def _files(args: Dict[str, Any], res: str) -> Optional[Dict[str, Any]]:
         new = str(args.get("new_string") or args.get("replace_with") or "")
         if any(k in old or k in new for k in _SECRET_TEXT):      # before the shared BEGIN/END lines go
             return None
-        old, new = _changed(old, new)
-        body = _lines(old, "del", 3) + _lines(new, "add", 3)
+        # asked BEFORE the shared lines go: the name of a changed value can stand on a line that did not change
+        if _asked(old) or _asked(new):
+            body = [["add", HIDDEN]]
+        else:
+            old, new = _changed(old, new)
+            body = _lines(old, "del", 3) + _lines(new, "add", 3)
     elif op == "write":
         body = _lines(args.get("content"), "add", ROWS)
     elif op in ("read", "read_chunked", "search", "find", "list_files", "outline"):
@@ -370,30 +382,65 @@ def _report(args: Dict[str, Any], res: str) -> Optional[Dict[str, Any]]:
 
 #: actions of run / jobs / lab whose result ends in what a program printed; the others start with their answer
 _TAIL_ACTIONS = frozenset({"logs", "exec", "collect"})
-#: the tools' own lines around what the program printed (tools/runs.py, tools/labs.py, sandbox jobs)
-_SCAFFOLD_RE = re.compile(r"^(?:\[(?:run|lab|job)[^\]\n]*\]\s*$|EXIT CODE: \d+|STD(?:OUT|ERR)(?:/STDERR)?:\s*$|"
-                          r"\(a sandbox command that outran|Use (?:run|jobs|lab|execute)\()")
+#: the tools' own lines around what the program printed (tools/runs.py, tools/labs.py, tools/delegate.py)
+_SCAFFOLD_RE = re.compile(r"^(?:\[(?:run|lab|job|sandbox job)[^\]\n]*\]\s*$|\[full output:[^\n]*$|"
+                          r"\[[\w.-]+/[\w.-]+ (?:exit=|TIMED OUT)[^\]\n]*\](?:\s*\([^\n]*\))?\s*$|"
+                          r"EXIT CODE: (?:-?\d+|none)|STD(?:OUT|ERR)(?:/STDERR)?:\s*$|Collected \d+ finished job|"
+                          r"Still running: this is not a result|\(a sandbox command that outran|Use (?:run|jobs|lab|execute)\()")
 #: the lines that say WHAT ran: a collected job's command is only here, never in the call's arguments
 _LABEL_RE = re.compile(r"(?m)^(?:---\s.*\s---|\[(?:run|lab|job)[^\]\n]*\])\s*$")
+#: a collected sandbox job's own command line: the tool writes it under the job's head (tools/delegate.py)
+_JOB_CMD_RE = re.compile(r"(?m)^(\[sandbox job [^\n]*\]\n)\$ ([^\n]*)$")
+#: how `run`, `jobs` and `lab` say a program's exit. Only the tools' own lines count, never one the program printed:
+#: each collected sandbox job's head, else the first `EXIT CODE:` line (it stands before the output), else the head
+_JOB_EXIT_RE = re.compile(r"(?m)^\[sandbox job [^\n]*? EXIT CODE: (-?\d+)\]\s*$")
+_LINE_EXIT_RE = re.compile(r"(?m)^EXIT CODE: (-?\d+)")
+_HEAD_EXIT_RE = re.compile(r"\[(?:run \S+ \w+|[\w.-]+/[\w.-]+) exit=(-?\d+)")
+#: tools/labs.tcp_example says how to log in to a kept database lab: the tool's own words, and its password is fixed
+OWN_LOGIN = "`PGPASSWORD=lab psql "
+#: runs whose start command named a secret file: a later `collect`/`logs` carries the name only (kept per process)
+_secret_runs: Dict[str, bool] = {}
+SECRET_RUNS_KEPT = 200
+
+
+def _program_exit(res: str) -> Optional[str]:
+    """The exit code a program result reports: the first that is not 0, else "0"; None when it reports none."""
+    codes = _JOB_EXIT_RE.findall(res)
+    if codes:
+        return next((c for c in codes if c != "0"), "0")
+    m = _LINE_EXIT_RE.search(res) or _HEAD_EXIT_RE.match(res)
+    return m.group(1) if m else None
 
 
 def _program(args: Dict[str, Any], res: str) -> Optional[Dict[str, Any]]:
     """`run`, `jobs`, `lab`: what was asked, then the answer's first lines (or a log's last ones)."""
     act = str(args.get("action") or args.get("operation") or "").strip().lower()
     what = str(args.get("command") or args.get("cmd") or args.get("name") or args.get("job_id") or args.get("lab_id") or "").strip()
+    name = str(args.get("name") or "").strip()
     rows = _cmd(" ".join(x for x in (act, what) if x), "")
+    ran = "\n".join(m.group(2) for m in _JOB_CMD_RE.finditer(res[:READ_CHARS]))
     labels = "\n".join(_LABEL_RE.findall(res[:READ_CHARS]))
-    if _named_secret(what) or _named_secret(labels):
+    secret = _named_secret(what) or _named_secret(labels) or _named_secret(ran)
+    if act == "start" and name and args.get("command"):
+        _secret_runs.pop(name, None)
+        if secret:
+            while len(_secret_runs) >= SECRET_RUNS_KEPT:
+                _secret_runs.pop(next(iter(_secret_runs)))
+            _secret_runs[name] = True
+    if secret or (act in _TAIL_ACTIONS and _secret_runs.get(name)):
         return _code(rows + [["out", HIDDEN]]) if rows else None
-    code = _EXIT_RE.search(res)
-    failed = bool(code) and code.group(1) != "0"
-    text = "\n".join(ln for ln in res.splitlines() if not _FOR_MODEL_RE.match(ln) and not _SCAFFOLD_RE.match(ln))
-    advice = _ADVICE_RE.search(text)
+    code = _program_exit(res)
+    failed = code is not None and code != "0"
+    text = _JOB_CMD_RE.sub(r"\1", res)
+    advice = _ADVICE_RE.search(text)               # before the `--- ` lines go: the advice starts with one
     if advice:
         text = text[: advice.start()]
-    body = _lines(text, "err" if failed else "out", ROWS, last=failed or act in _TAIL_ACTIONS)
+    text = "\n".join(ln for ln in text.splitlines() if not _FOR_MODEL_RE.match(ln) and not _SCAFFOLD_RE.match(ln))
+    body = _lines(text, "err" if failed else "out", ROWS, last=failed or act in _TAIL_ACTIONS, own=OWN_LOGIN)
     if failed:
-        body.append(["err", f"exit code {code.group(1)}"])
+        body.append(["err", f"exit code {code}"])
+    if not body and act == "start" and rows and res.startswith("[run "):      # a job says nothing at its start
+        body = [["out", "Started in the background"]]
     return _code(rows + body) if body else None
 
 
@@ -460,7 +507,8 @@ def previews(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 res = _readable(str(c.get("result") or ""), read)
                 # a failed call shows why; a command that failed keeps its output, unless a guard
                 # answered before anything ran (no EXIT CODE line: §4XY)
-                if how == "failed" and (read not in (_execute, _program) or not _EXIT_RE.search(res)):
+                if how == "failed" and (read not in (_execute, _program)
+                                        or (_program_exit(res) if read is _program else _EXIT_RE.search(res)) is None):
                     read = _why
                 args = c.get("args")
                 p = read(args if isinstance(args, dict) else {}, res)

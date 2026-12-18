@@ -63085,3 +63085,43 @@ DEPLOYED 12-18 13:58: web client pid 93983, agent pid 94222 (both gated on no re
 files: 651 passed. Live: the page starts in headless Chromium with no errors, `ui.js?v=13` carries no leaving code, `/static/DASH/`
 revalidates. NOT exercised live: a real turn's tiles under the hide rule, upload rename, the load refusal. A third fresh reader
 follows the deploy.
+
+### §4XY r4 — third fresh-reader round, and the fix round the operator chose ("proceed": fix the definite bugs, stop chasing shapes) (12-18)
+The third reader measured the hide rule on the deployed code: 76 of 228 secret shapes still shown in output rows, 35 of 86
+commands with the secret left in the command row, 50 of 277 ordinary blocks hidden. Decision: pattern rules do not converge here
+(each round closes the listed shapes and the next reader finds as many); the definite bugs are fixed, the shapes are not chased,
+and the docs now say the rule hides common shapes only.
+- `_files` edit: `_asked(old) or _asked(new)` BEFORE `_changed` strips the shared lines (MAJOR: a secret whose name stood on an
+  unchanged line was shown as del/add rows). `_asked` = `_sensitive` of the whole text (head + tail when long).
+- `_sensitive`: the `PASS:` exemption only at the start of a line (`DB_PASS: x` was exempt); `secret_key` is a loose key
+  (`SECRET_KEY = (` was read as the strict `key`); a strict key whose value is an address is not one (`Claude-Session: https://…`
+  hid every `git log` of this repository; a link with a key still meets `_SIGNED_URL`); `max_tokens=4096)` is a number. The `value[0] in "|>&[{"` clause was equivalent and is gone.
+- `_program`: `_SCAFFOLD_RE` rewritten against the real heads (`[sandbox job … EXIT CODE: n]`, `[lab/member exit=n …] (timeout
+  cut …)`, ids that do not start with `lab`, `[full output: …`, `Collected n finished job`, `Still running: this is not a
+  result`, `EXIT CODE: none|-9`); a head that carries its answer after `]` stays. `_program_exit` reads the exit from the head
+  too (first non-zero), and `previews` uses it to keep a failed program's output. A collected sandbox job's `$ command` line
+  (`_JOB_CMD_RE`, only under its head) is searched for a secret name and not shown as output. `_secret_runs`: a `run start`
+  whose command names a secret file marks the name (200 kept, per process), so its `collect`/`logs` are hidden — the result
+  of those carries no command. Advice is cut BEFORE the `--- ` lines are filtered (it never matched in `_program`). A job that
+  prints nothing at its start says "Started in the background". `OWN_LOGIN` (`PGPASSWORD=lab `, labs.tcp_example) is not asked:
+  `run address` of a kept database is no longer hidden (§4XV; the row is cut before the login itself).
+- Page (`ui.js?v=14`, `boot.js?v=3`): `trimmed` (the questions this page cut from its copy: Answer again, an edit) replaces
+  `T.redo` — for one of THOSE questions the stored reply is not read until the conversation is loaded again (MAJOR ×2: an edit sent unchanged, and a
+  question repeated after an Answer again, got the earlier answer). `flight.drop(same)` clears this tab's pointer only when it
+  names the same request (a failed send forgot a request the page had given up on). `tileFor`: a step that began while the tab
+  was hidden gets its tile when the tab is back. `T.sid` removed (leftover of the leaving feature).
+NOT fixed, known: prose such as "the password is X"; secrets piped into a command, other tools' short flags, positional
+arguments; short env output without key words; `run collect` of a run started in an earlier process; a replay cut cleanly short
+is booked as the whole reply (older than §4XY); `working(id)` knows one request per browser; one `_redact` call of the shared
+redactor took 62–69 ms on crafted text (over the 40 ms budget, under the 200 ms stop).
+Rates after this round (the reader's own scripts): output leaks 53 of 178 on the first list (unchanged: those are the shapes not
+chased); ordinary blocks hidden 44 of 273 (was 50 of 277).
+A fresh reader on this round's diff found 3 MAJOR in it, fixed before the suite: "null," as a code value let a later name on the
+same line through (reverted); the exit code was read from any bracketed line a program printed (now only the tools' own: each
+sandbox-job head, else the first `EXIT CODE:` line, else the head); `PASS:` at line start only hid `# PASS:  5` (now: after
+whitespace or at the start). Also: `trimmed` was one flag for the whole stay (now per question), `_secret_runs` applied to any
+tool's `name` (now collect/logs/exec only), `_ADDRESS` took any scheme, `OWN_LOGIN` was a loose substring.
+Hand mutants on this round: tile code 33 of 33 applied killed; page 15 of 18, the 3 left are timing-only (hidden-tab flush by timer
+vs on return, and the answering guard on return). Full suite (worktree): 46,089 passed, 3 failed — 2 path tests (pass in the real
+tree) and `test_resting_on_a_cube…` once under load (passes alone, 3 of 3). DEPLOYED 12-18: agent pid 22671, web client pid 22364,
+gated on no request and no turn; `ui.js?v=14` served. NOT exercised live: a real turn's tiles.

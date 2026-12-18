@@ -11,13 +11,13 @@ const SID='ghost_dash_session', FLIGHT='ghost_dash_inflight', SOUND='ghost_dash_
 const SEND_LAST=400;
 // the request this tab follows; `drop` also takes another tab's leftover of the same request or conversation out of the shared copy
 const flight={ get:()=>{ try{ return JSON.parse(perTab.get(FLIGHT)); }catch{ return null; } }, set:f=>perTab.set(FLIGHT,JSON.stringify(f)),
-  drop(same){ perTab.set(FLIGHT,null); try{ const l=JSON.parse(localStorage.getItem(FLIGHT)); if(l&&same(l)) localStorage.removeItem(FLIGHT); }catch{} } };
+  drop(same){ const f=flight.get(); if(f&&same(f)) perTab.set(FLIGHT,null); try{ const l=JSON.parse(localStorage.getItem(FLIGHT)); if(l&&same(l)) localStorage.removeItem(FLIGHT); }catch{} } };
 const plain=c=>typeof c==='string'?c:Array.isArray(c)?c.map(p=>p?.type==='text'?p.text:'').filter(Boolean).join('\n')||'(a picture)':'';
 const ago=ms=>{ const s=Math.round(ms/1000); return s<90?`${s} s`:`${Math.round(s/60)} min`; };
 
 export function initUI(stage){
   const log=$('#log'), more=$('#more'), form=$('#composer'), input=$('#ask'), mic=$('#mic'), go=$('#go'), snd=$('#snd'), bars=$('#bars'), caption=$('#caption'), note=$('#note'), tiles=$('#tiles'), lines=$('#lines'), fresh=$('#new'), tab=$('#tab'), drawer=$('#drawer'), slist=$('#slist'), snote=$('#snote'), wipe=$('#wipe'), tray=$('#queue');
-  let X={attached:()=>false,busy:()=>false,moved(){}}, sending=false, editing=null; mic.append(icon(I.mic)); let sid=perTab.get(SID), history=[], cards=[], turn=null, sound=store.get(SOUND)==='1', rec=null, asking=false, hold='', holdT=0;
+  let X={attached:()=>false,busy:()=>false,moved(){}}, sending=false, editing=null; mic.append(icon(I.mic)); let sid=perTab.get(SID), history=[], trimmed=new Set(), cards=[], turn=null, sound=store.get(SOUND)==='1', rec=null, asking=false, hold='', holdT=0;
   if(!sid){ sid=uuid(); perTab.set(SID,sid); }
   let all=[], pinned=true; log.addEventListener('scroll',()=>{ pinned=log.scrollHeight-log.scrollTop-log.clientHeight<60; }); const bottom=f=>{ if(f) pinned=true; if(pinned) log.scrollTop=log.scrollHeight; };
   const say=(t,secs=6)=>{ hold=t; holdT=secs; };                       // a line under the stage, for a few seconds
@@ -90,7 +90,8 @@ export function initUI(stage){
   function paintTile(c){ const last=(c.live&&c.rows.findLast(s=>!s.done))||c.rows.findLast(s=>s.tasks)||c.rows[c.rows.length-1], plan=c.live&&c.tool==='Projects'?c.rows.findLast(s=>s.tasks&&!s.done)?.tasks:null, bad=!!last&&last.done&&(last.failed>0||last.cut), past=c.rows.filter(s=>s.done&&!s.gone).slice(-3), ht=c.el.offsetHeight, newest=past[past.length-1];
     c.el.classList.toggle('ok',!c.live&&!bad); c.el.classList.toggle('bad',!c.live&&bad); c.sub.textContent=c.info||(c.live?last.detail||last.label||'Working':bad?last.cut?'Stopped':`${last.failed} failed`:'Done');
     if(!c.live) c.pc.replaceChildren(...(c.info?[]:[icon(bad?I.bad:I.ok,15)])); c.list.replaceChildren(...plan?[taskList(plan)]:past.map(s=>{ const r=h('div',s.failed||s.cut?'bad':''); r.append(h('b','',stepLine(s))); return r; })); if(plan){ c.shown=null; c.out.replaceChildren(); } else if(c.shown!==newest?.results){ c.shown=newest?.results; c.out.replaceChildren(...(newest?resultsOf(newest,c.tool).slice(0,2):[])); } if(c.el.offsetHeight!==ht) place(c); }
-  function onStep(T,f){ const s=mergeStep(T.steps,f); if(!s) return; foldLine(T); bottom(); if(T.answering||document.hidden) return;
+  function onStep(T,f){ const s=mergeStep(T.steps,f); if(!s) return; foldLine(T); bottom(); if(T.answering||document.hidden) return; tileFor(s,f); }
+  function tileFor(s,f){
     for(const tool of cubesOf(s.tools)){ let c=cards.find(k=>k.tool===tool); if(c?.peek||c?.kept){ close(c); c=null; }
       if(s.gone){ if(c){ c.rows=c.rows.filter(x=>x!==s); if(!c.rows.length) close(c); else{ if(c.live&&c.rows.every(x=>x.done)){ stage.stop(c.i,false); c.live=false; c.left=1; } paintTile(c); } } continue; }
       if(!c){ if(s.done&&f.text) continue; c=openTile(tool); }            // a late sentence does not bring a closed tile back
@@ -101,7 +102,7 @@ export function initUI(stage){
 
   // the page draws no tiles while it is hidden: a step that ended meanwhile must not leave its tile running
   document.addEventListener('visibilitychange',()=>{ if(document.hidden) return; for(const c of [...cards]){ if(!c.live) continue; c.rows=c.rows.filter(s=>!s.gone); if(!c.rows.length){ close(c); continue; }
-    if(c.rows.every(s=>s.done)){ const last=c.rows[c.rows.length-1]; c.live=false; stage.stop(c.i,last.failed>0); c.left=last.settled?5:9; } paintTile(c); } if(turn?.dirty) flush(turn); });
+    if(c.rows.every(s=>s.done)){ const last=c.rows[c.rows.length-1]; c.live=false; stage.stop(c.i,last.failed>0); c.left=last.settled?5:9; } paintTile(c); } if(turn&&!turn.answering) for(const s of turn.steps) if(!s.done&&!s.gone) tileFor(s,{}); if(turn?.dirty) flush(turn); });
   // ----- a turn -----
   const visible=T=>_stripInternalTags(T.acc,T.prefix), pace=T=>Math.min(400,60+T.acc.length/60);
   function answer(T){ if(T.answering) return; T.answering=true; T.wait.hidden=true; stage.think(0); clearTiles(); show(true); }
@@ -110,7 +111,7 @@ export function initUI(stage){
     retract(){ if(!T.acc) return; T.acc=''; T.prefix=0; T.held=false; T.speech=''; T.first=false; T.dirty=false; T.body.replaceChildren(); if(V) hush(); if(T.answering){ T.answering=false; T.wait.hidden=false; stage.think(1); show(false); } },
     text(t,isPrefix){ T.took?.(); T.acc+=t; if(isPrefix) T.prefix=T.acc.length; T.dirty=true; if(document.hidden&&performance.now()-T.drawn>pace(T)) flush(T); if(T.voiced&&!T.held){ const s=_speechLive(T.speech+=t,T.first); T.speech=s.rest; T.first=s.firstSaid; speak(s.chunks); } },
     error(m){ T.failed=true; sysMsg(m); }, id:v=>{ T.req??=v; }, unlabelable:()=>{ T.nolabel=true; } });
-  function begin(text,spoken,again){ audioReady(spoken); for(const e of log.querySelectorAll('.again')) e.remove(); caption.textContent=text; show(false); turn={...botMsg(),text,steps:[],acc:'',prefix:0,speech:'',first:false,held:false,voiced:!again&&(sound||spoken),answering:false,dirty:false,drawn:0,failed:false,stopped:false,task:null,typed:[],posts:[],unread:[],stopping:null,reply:null,took:null,undo:null,ask:null,req:null,nolabel:false,sure:false,good:false,resumed:!!again,began:Date.now(),ended:0,sid,kept:false}; all=[...all.slice(-20),turn]; stage.think(1); buttons(); return turn; }
+  function begin(text,spoken,again){ audioReady(spoken); for(const e of log.querySelectorAll('.again')) e.remove(); caption.textContent=text; show(false); turn={...botMsg(),text,steps:[],acc:'',prefix:0,speech:'',first:false,held:false,voiced:!again&&(sound||spoken),answering:false,dirty:false,drawn:0,failed:false,stopped:false,task:null,typed:[],posts:[],unread:[],stopping:null,reply:null,took:null,undo:null,ask:null,req:null,nolabel:false,sure:false,good:false,resumed:!!again,began:Date.now(),ended:0,kept:false}; all=[...all.slice(-20),turn]; stage.think(1); buttons(); return turn; }
   const audioReady=spoken=>{ if(sound||spoken) audio(); };
   // leaving the page aborts its requests; a page on its way out must not write that down as the end of the request
   let leaving=false; addEventListener('pagehide',()=>{ leaving=true; }); addEventListener('pageshow',e=>{ if(e.persisted) location.reload(); });
@@ -128,7 +129,7 @@ export function initUI(stage){
     finish(T,clean,error); }
   const RETRY_MS=10*60*1000;
   function lastOnes(l){ let a=Math.max(0,l.length-SEND_LAST); while(a<l.length-1&&l[a].role!=='user') a++; return l.slice(a); }
-  async function storedReply(T){ if(T.redo) return null; try{ const m=(await api.session(sid,8000))?.messages||[]; let j=m.length-1; if(j<1||m[j].role!=='assistant') return null; let k=j-1; while(k>=0&&m[k].role==='user'&&plain(m[k].content).trim()!==T.text.trim()) k--; if(k<0||m[k].role!=='user') return null;
+  async function storedReply(T){ if(trimmed.has(T.text.trim())) return null; try{ const m=(await api.session(sid,8000))?.messages||[]; let j=m.length-1; if(j<1||m[j].role!=='assistant') return null; let k=j-1; while(k>=0&&m[k].role==='user'&&plain(m[k].content).trim()!==T.text.trim()) k--; if(k<0||m[k].role!=='user') return null;
       const count=l=>l.filter(x=>x.role==='user'&&plain(x.content).trim()===T.text.trim()).length; if(count(m)<count(history)) return null;   /* the same question asked before: that reply is the earlier one's */ const text=plain(m[j].content); return text?{text,prefix:Number(m[j].prefixLen)||0}:null; }catch{ return null; } }
   function finish(T,clean,error){ T.ended=Date.now(); T.good=T.sure&&!T.failed&&!T.stopped&&_isCleanReply(T.acc); if(clean&&!T.failed) T.took?.(); T.undo?.(); if(T.dirty||T.acc) flush(T); const text=visible(T);
     if(T.voiced&&clean&&!T.failed) speak(T.held?_heldSpeech(T.speech,T.acc,T.prefix,T.first):_speechChunks(T.speech,T.first));
@@ -142,7 +143,7 @@ export function initUI(stage){
   function send(text,byVoice=false,q=null){ if(turn||settling){ say('Still working on the last request. Stop it first, or wait.'); return false; } if(clearing){ say('Still clearing. Wait a moment.'); return false; } hush(); const ask={role:'user',content:text}; userMsg(text,ask); const bubble=log.lastElementChild; history.push(ask); const T=begin(text,byVoice,false); T.ask=ask;
     // the web server takes a request before the agent has it: a waiting message is let go only at the agent's first sign of work
     if(q){ T.took=()=>{ T.took=T.undo=null; dropQ(q); }; T.undo=()=>{ T.took=T.undo=null; if(T.stopped){ setQ(q,'back','You stopped this one'); return; } history=history.filter(m=>m!==ask); bubble.remove(); setQ(q,'back','The request failed before Ghost started on it'); }; }
-    run(T,async()=>{ const r=await api.chat(lastOnes(history),sid,X.effort()); T.task=r.headers.get('X-Task-ID'); if(T.task&&!T.stopped&&!T.ended) flight.set({task:T.task,sid:T.sid,text,at:T.began}); if(T.stopped&&T.task) T.stopping=cancel(T); return r; }); return true; }
+    run(T,async()=>{ const r=await api.chat(lastOnes(history),sid,X.effort()); T.task=r.headers.get('X-Task-ID'); if(T.task&&!T.stopped&&!T.ended) flight.set({task:T.task,sid,text,at:T.began}); if(T.stopped&&T.task) T.stopping=cancel(T); return r; }); return true; }
   async function cancel(T){ try{ const r=await api.stop(T.task); if(Array.isArray(r.agent?.undelivered)) T.unread.push(...r.agent.undelivered); if(r.agent&&r.agent.cancelled===false&&!T.ended&&T.m.isConnected) sysMsg('The agent did not confirm the stop. It may still be working.'); }catch(e){ if(T.m.isConnected) sysMsg('Stop did not reach the agent: '+e.message); } }
   async function halt(){ const T=turn; hush(); if(!T||T.stopped) return; T.stopped=true; say('Stopping',4); if(!T.task) return; T.stopping=cancel(T); await T.stopping; await nap(1500); if(!T.ended) finish(T,false,''); }
   // ----- messages typed while a request runs. Each one is in the list over the composer until the agent's own answer says
@@ -200,8 +201,8 @@ export function initUI(stage){
   const asked_=entry=>{ for(let i=history.indexOf(entry);i>=0;i--) if(history[i].role==='user') return history[i]; return null; };
   const ready=()=>{ if(busy()) say('Wait until the current request is finished, or stop it.'); return !busy(); };
   function again(entry){ const u=asked_(entry), c=u?.content; if(!u||!ready()) return null; if(typeof c!=='string'&&!(Array.isArray(c)&&c.every(p=>p?.type==='text'))){ say('That message holds a picture, so it cannot be sent again from here.'); return null; } return u; }
-  function cut(u){ let e=els.get(u); while(e){ const n=e.nextElementSibling; e.remove(); e=n; } history=history.slice(0,history.indexOf(u)); all=all.filter(T=>T.m.isConnected); }
-  function redo(entry){ const u=again(entry); if(!u) return false; endEdit(); cut(u); if(send(plain(u.content))&&turn) turn.redo=true; return true; }
+  function cut(u){ let e=els.get(u); while(e){ const n=e.nextElementSibling; e.remove(); e=n; } for(const m of history.slice(history.indexOf(u))) if(m.role==='user') trimmed.add(plain(m.content).trim()); history=history.slice(0,history.indexOf(u)); all=all.filter(T=>T.m.isConnected); }
+  function redo(entry){ const u=again(entry); if(!u) return false; endEdit(); cut(u); send(plain(u.content)); return true; }
   const banner=$('#edit');
   function edit(entry){ const u=again(entry); if(!u) return; endEdit(); editing={entry:u,draft:input.value}; banner.hidden=false; els.get(u)?.classList.add('editing'); input.value=plain(u.content); buttons(); input.focus(); input.setSelectionRange(input.value.length,input.value.length); }
   const putBack=(text,note)=>{ Q.push({id:++qid,text,state:'back',note,turn:null}); saveQ(); drawQ(); };
@@ -227,9 +228,9 @@ export function initUI(stage){
   // nothing of the last conversation stays; pictures too, two conversations can hold one name for different files
   // what stays unsent in a conversation this tab leaves belongs to whichever tab opens it next
   const dropOff=()=>{ if(!Q.length||loaded!==sid) return; saveQ(); const m=queues(), own=m[sid]; if(!own?.[tab_]) return; own.left=[...(own.left||[]),...own[tab_]]; delete own[tab_]; store.set(QUEUE,JSON.stringify(m)); };
-  function leave(id){ endEdit(); dropOff(); hush(); clearTiles(); sid=id; perTab.set(SID,id); history=[]; all=[]; spoken=null; for(const p of pics.values()) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); caption.textContent=''; Q=[]; loaded=null; drawQ(); loadQ(); X.moved(); }
+  function leave(id){ endEdit(); dropOff(); hush(); clearTiles(); sid=id; perTab.set(SID,id); history=[]; trimmed.clear(); all=[]; spoken=null; for(const p of pics.values()) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); caption.textContent=''; Q=[]; loaded=null; drawQ(); loadQ(); X.moved(); }
   fresh.onclick=()=>{ if(busy()) return; leave(uuid()); drawerTo(false); show(false); input.focus(); };
-  function fill(messages){ const old=(messages||[]).filter(m=>m&&(m.role==='user'||m.role==='assistant')&&plain(m.content)); history=old.map(m=>({role:m.role,content:m.content})); const same=t=>old.filter(m=>m.role==='assistant'&&plain(m.content)===t).length;      // two equal replies: the page cannot tell whose thumb is whose
+  function fill(messages){ const old=(messages||[]).filter(m=>m&&(m.role==='user'||m.role==='assistant')&&plain(m.content)); history=old.map(m=>({role:m.role,content:m.content})); trimmed.clear(); const same=t=>old.filter(m=>m.role==='assistant'&&plain(m.content)===t).length;      // two equal replies: the page cannot tell whose thumb is whose
     old.forEach((m,i)=>{ if(m.role==='user') userMsg(plain(m.content),history[i]); else{ const b=botMsg(), t=_stripInternalTags(plain(m.content),Number(m.prefixLen)||0); b.wait.remove(); draw(b.body,t); replyBar(b.m,history[i],t,null,same(plain(m.content))===1); } }); bottom(true); }
 
   // ----- sessions: closed whenever the page opens; the list is read each time it is opened -----

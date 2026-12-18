@@ -9,7 +9,7 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 
 STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 STAGE = """
-import { initUI } from './ui.js?v=13';
+import { initUI } from './ui.js?v=14';
 const TOOLS = ['Files', 'Web Search', 'Code Sandbox', 'System', 'Projects'];
 const box = {x: 700, y: 300, w: 40, h: 40}, el = document.createElement('div'); let reading = false;
 const ui = initUI({calm: true, id: t => TOOLS.indexOf(t), name: i => TOOLS[i], color: () => '#fff', ink: () => '#fff', W: () => innerWidth, H: () => innerHeight,

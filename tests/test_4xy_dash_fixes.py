@@ -34,14 +34,14 @@ STATIC = _ROOT / "interface" / "static"
 def test_a_dashboard_file_is_never_cached_as_immutable():
     """One forgotten `?v=` bump pinned old code for a year; the classic page's files keep their rule."""
     c = D._client()
-    for name in ("ui.js?v=13", "stage.js?v=1", "boot.js?v=2", "live.js"):
+    for name in ("ui.js?v=14", "stage.js?v=1", "boot.js?v=3", "live.js"):
         r = c.get("/static/dash/" + name)
         assert r.status_code == 200 and "immutable" not in r.headers["cache-control"], name
         assert "must-revalidate" in r.headers["cache-control"] and r.headers.get("etag"), name
     assert "immutable" in c.get("/static/app.js?v=1").headers["cache-control"]
-    assert "immutable" not in c.get("/static/DASH/ui.js?v=13").headers.get("cache-control", "")     # macOS serves this spelling too
-    etag = c.get("/static/dash/ui.js?v=13").headers.get("etag")
-    again = c.get("/static/dash/ui.js?v=13", headers={"If-None-Match": etag})
+    assert "immutable" not in c.get("/static/DASH/ui.js?v=14").headers.get("cache-control", "")     # macOS serves this spelling too
+    etag = c.get("/static/dash/ui.js?v=14").headers.get("etag")
+    again = c.get("/static/dash/ui.js?v=14", headers={"If-None-Match": etag})
     assert again.status_code == 304 and "must-revalidate" in again.headers["cache-control"]
     assert "immutable" not in c.get("/static/app.js").headers["cache-control"]
 
@@ -596,7 +596,7 @@ def test_a_running_request_holds_the_page_in_its_conversation(page):
     page.keyboard.press("Enter")
     page.wait_for_function("window.__push && document.querySelector('#go').title === 'Stop'")
     page.wait_for_function("!!sessionStorage.getItem('ghost_dash_inflight')")   # it has its id, and still holds
-    assert page.is_disabled("#new") and page.evaluate("localStorage.getItem('ghost_dash_away')") is None
+    assert page.is_disabled("#new")
     _open(page)
     assert page.locator("#slist .open:disabled").count() == 2
     assert "when the current request is finished" in page.text_content("#snote")
