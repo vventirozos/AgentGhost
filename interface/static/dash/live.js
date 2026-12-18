@@ -10,7 +10,7 @@ export const CUBE = {
   knowledge_base: 'Knowledge Base',
   recall: 'Memory', update_profile: 'Memory', scratchpad: 'Memory',
   vision_analysis: 'Vision', image_generation: 'Image Generation',
-  file_system: 'Files', report_pdf: 'Files',
+  file_system: 'Files', report_pdf: 'Files', chart: 'Files',
   manage_projects: 'Projects', checklist: 'Projects', workspace: 'Projects', workspace_track: 'Projects', lab: 'Projects',
   manage_tasks: 'Tasks', notify_operator: 'Tasks',
   system_utility: 'System', introspect: 'System', manage_skills: 'System', portfolio: 'System', abort_attempt: 'System',

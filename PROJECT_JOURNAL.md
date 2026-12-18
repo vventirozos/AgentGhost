@@ -63125,3 +63125,33 @@ Hand mutants on this round: tile code 33 of 33 applied killed; page 15 of 18, th
 vs on return, and the answering guard on return). Full suite (worktree): 46,089 passed, 3 failed — 2 path tests (pass in the real
 tree) and `test_resting_on_a_cube…` once under load (passes alone, 3 of 3). DEPLOYED 12-18: agent pid 22671, web client pid 22364,
 gated on no request and no turn; `ui.js?v=14` served. NOT exercised live: a real turn's tiles.
+
+## §4XZ — charts inside a dashboard reply (operator 12-18: "can we add inline graphs, charts, pies, all kinds of graphs? (just like the demo)")
+
+Operator's choice of where the numbers come from: BOTH — the page charts a reply's own tables, and Ghost can place a chart
+from a data file.
+- Page (`interface/static/dash/chart.js`, new; `ui.js?v=15`): one SVG drawing for six types (line, area, bar, stacked_bar,
+  scatter, pie), no library. `plan(chart)` gives shapes and hover stops with no page code (run under node by the tests);
+  `chartEl` / `tableChartEl` put them on the page with DOM calls only (names and labels are text, never markup).
+  A table or a `csv` block of a finished reply: first column = names, the numeric columns of ONE unit = series, type switch,
+  legend hides a series, a `Total` last row is left out; a table that is not all numbers in one unit starts behind
+  "Show as chart". Tables are charted only when the reply has ended (a table still being written would be redrawn at every
+  word); a chart element is kept across redraws of its reply (hover, chosen type and loaded file survive).
+  Colours: the validated eight-colour dark order, checked against the chart surface `#0d1622` (all checks pass).
+- Agent (`tools/chart.py`, new tool `chart`): `report_charts.build_chart` on a workspace file (same description, checks and
+  facts as a report's charts) → `NAME.chart.json` (what the dashboard draws) + `NAME.chart.png` (drawn by `report_runner.py`
+  in its new picture mode, for every other client). The reply line names the PNG; the dashboard asks for the json beside it.
+  So there is NO per-client instruction and no client detection in the agent (the plan told to the operator was "a short
+  instruction sent only for dashboard requests"; this replaced it: no place exists to say something to the model for one
+  client only without a second cached head, and other clients would have had raw chart blocks). Cost: one more tool
+  definition in the head (about 1.9 KB), once.
+  Registered in: registry (definition + callable), `projects.TOOL_WRITER_MODULES` (watched folder), `progress` verb,
+  `step_preview` (the tile shows the picture), `live.js` CUBE (Files), `Icons.CHART`, the classic page's icon table
+  (`app.js?v=19.41`).
+- Not done: a tile that draws the chart live (it shows the PNG); a table view for a file's chart (its data file is in the
+  sandbox); charts in the classic page (it shows the picture).
+
+
+**§4XZ review round (two readers who did not write it), fixed before deploy.** Page: the axis tick loop never ended for values a float step apart (tab froze at every load of that conversation) → range widened, loop bounded; `$1.2M` was read as 1.2 → a cell with a currency sign AND a suffix is no number, nor is `007` or `12 Dec`; a pie is offered only for parts of a whole (percentages must add to 100); a last row that is the sum of the others is left out; columns named Version/Year/ID are not series; a csv block without a header is not charted; a stack with a negative value is drawn side by side; grouped bars stay in their band; tables with merged cells are not charted; two identical tables get a chart each; a failed chart load is asked for again; a late answer never lands in another conversation; tooltip placed by its measured size inside the reply. Agent: file names always start `chart_` (a `gen_…` name got the "no image was generated" note); every string from the data file, the call or the sandbox reaches the model as one plain line (a cell could pose as `SYSTEM ERROR:` or as the markdown line to copy); no picture = declared PARTIAL (`chart_no_picture`), failed save = FAILED with `world_changed`; `chart={…}` merges with the parameters beside it; the tile reads only the tool's own line; the picture carries caption and source and its title sits above the legend; `*.chart.png` is exempt from the project media tidy; `chart` invalidates the cached workspace listing; the DISPLAYING IMAGES prompt line names the tool. Left as is: thousands-dot numbers ("1.234" reads as 1.234), no table view for a file chart.
+
+**§4XZ second review round (operator asked whether the fixes had been read: they had not).** Two more fresh readers on the fixed code; both found regressions INSIDE the first round's fixes. Page: the "last row adds up → drop it" rule dropped real rows ("Others 50%", any doubling series) and the wide total pattern dropped "Total War" → a last row is left out only when it is CALLED a total/average AND is the sum, mean or median; `forget` on a failed chart file meant one request per redraw while a reply streamed → the failed slot is kept, asked for once more when the reply has ended; axis labels repeated on different gridlines and tooltips rounded the value → tick decimals from the ticks themselves, `fmt` keeps the cell's decimals, bars carry the full number under 100,000; the names-not-numbers header list dropped "No", "Day", "Month" → only id/version/phone/zip, a Year column only when its values are years; month suffix exact ("8 octets" is a number), "05" is a number, "5-" is not; header-less csv refused when any header cell after the first is a number; numbers ≥1e15 not drawn; marks outside the x range left out; limit label on lying bars; focus restore by row and position. Agent: the DONE sweep still deleted `*.chart.png` (the exemption sat on the candidate list, not on the delete pass) → both chart files kept in the delete pass; refusals now one plain line too; facts cut with a mark at 900; `<tag` neutralised; `charts=[one]`/bad JSON say what is wrong; the prompt's CSV VISUALIZATION line replaced. Colours (operator): reply boxes and charts are very dark red (#230c0f family), the input box and the rest stay blue; chart palette re-validated on the new surface. Lesson again: a fix round needs its own fresh reader before "done".

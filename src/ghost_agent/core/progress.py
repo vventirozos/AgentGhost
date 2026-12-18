@@ -200,6 +200,7 @@ _VERBS: Dict[str, Tuple[str, str]] = {
     "abort_attempt": _v("stopped the attempt"),
     "create_skill": _v("created a skill", "created {n} skills"),
     "report_pdf": _v("made a PDF report", "made {n} PDF reports"),
+    "chart": _v("drew a chart", "drew {n} charts"),
     "youtube_transcribe": _v("transcribed a YouTube video", "transcribed {n} YouTube videos"),
     "image_generation": _v("made an image", "made {n} images"),
     "jobs": _v("worked with the background jobs"),          # an alias of `run` (§4SX D5)

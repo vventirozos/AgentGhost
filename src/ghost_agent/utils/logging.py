@@ -1093,6 +1093,7 @@ class Icons:
     TOOL_DARKWEB = "🧅"   # dark-web (.onion) search over Tor (onion = 🧅, distinct from clearnet 🌐)
     IMAGE_GEN    = "🎨"
     REPORT_PDF   = "📄"
+    CHART        = "📉"   # §4XZ: one chart from a data file, shown in the reply
     NODE_WORKER  = "🔧"   # background / edge worker-node compute (wide-base; was ⚙️)
 
     # --- Memory & Identity ---

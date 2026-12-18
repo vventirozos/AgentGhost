@@ -2149,7 +2149,8 @@ def prepare_project_write(context, path=None, project_id: str = "", evidence: bo
 #: the request's folder diff logs what it wrote; or ("elsewhere", why) — it never writes a project's own files.
 TOOL_WRITER_MODULES: Dict[str, tuple] = {
     "report_pdf": ("watched", ("report_pdf",)),
-    "report_layout": ("elsewhere", "the print job's own folder at the workspace root, removed after it (§4XS)"),
+    "chart": ("watched", ("chart",)),                      # §4XZ: NAME.chart.json + NAME.chart.png
+    "report_layout": ("elsewhere", "the print or chart job's own folder at the workspace root, removed after it (§4XS)"),
     "report_runner": ("elsewhere", "runs in the sandbox, writes into that print job's folder"),
     "report_markdown": ("elsewhere", "writes nothing: text to text"),
     "report_html": ("elsewhere", "writes nothing: text to text"),

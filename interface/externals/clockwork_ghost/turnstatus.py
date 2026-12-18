@@ -187,6 +187,7 @@ ICON_CLASS = {
     "🌱": "plan",     # METACOG_BOOT
     "📊": "plan",     # METACOG_SUMMARY
     "📈": "plan",     # METACOG_CONF
+    "📉": "tool",     # CHART
     "📐": "plan",     # METACOG_CALIB
     "🥇": "plan",     # METACOG_ARBITER
     "🚧": "plan",     # METACOG_VALID

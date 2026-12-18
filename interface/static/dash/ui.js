@@ -1,8 +1,9 @@
 // The dashboard's chat, tool tiles and voice. stage.js owns the 3D scene; live.js talks to the agent.
-import { api, call, cubesOf, mergeStep, readStream, stepLine, taskTitle } from './live.js?v=9';
+import { api, call, cubesOf, mergeStep, readStream, stepLine, taskTitle } from './live.js?v=10';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
-import { initExtras } from './extras.js?v=7';
+import { initExtras } from './extras.js?v=8';
+import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from './chart.js?v=2';
 const clamp=x=>Math.max(0,Math.min(1,x)), nap=ms=>new Promise(r=>setTimeout(r,ms));
 // each browser tab keeps its own conversation; a new tab starts from the one used last
 const perTab={ get:k=>{ try{ return sessionStorage.getItem(k)??localStorage.getItem(k); }catch{ return null; } }, set:(k,v)=>{ try{ if(v==null){ if(localStorage.getItem(k)===sessionStorage.getItem(k)) localStorage.removeItem(k); sessionStorage.setItem(k,''); } else{ sessionStorage.setItem(k,v); localStorage.setItem(k,v); } }catch{} } };
@@ -51,7 +52,23 @@ export function initUI(stage){
   function botMsg(){ const m=h('div','msg bot'), fold=h('button','fold'), steps=h('div','steps'), cv=h('canvas','talk'), body=h('div','say'), wait=h('div','wait','Thinking'); fold.type='button'; fold.hidden=steps.hidden=cv.hidden=true; fold.setAttribute('aria-expanded','false'); fold.onclick=()=>{ steps.hidden=!steps.hidden; fold.setAttribute('aria-expanded',!steps.hidden); }; m.append(fold,steps,cv,body,wait); log.append(m); bottom(true); return {m,fold,stepsEl:steps,cv,body,wait}; }
   const pics=new Map();                                              // our files need the key: fetched here, shown from memory
   function file(path){ let p=pics.get(path); if(!p){ p=call(path,{headers:{'X-Ghost-Session':sid}}).then(r=>{ if(!r.ok) throw new Error(`HTTP ${r.status}`); return r.blob(); }).then(b=>URL.createObjectURL(b)); p.catch(()=>pics.delete(path)); pics.set(path,p); } return p; }
-  function draw(body,text){ const t=document.createElement('template'); t.innerHTML=renderMarkdown(text);
+  // charts (chart.js). A chart stays the same element while its reply is drawn again and again, so a hover, a chosen type and a loaded file survive.
+  const CHART_FILE_MAX=5e6, figs=new WeakMap(), kept=(body,key,make)=>{ let m=figs.get(body); if(!m) figs.set(body,m=new Map()); if(!m.has(key)) m.set(key,make()); return m.get(key); };
+  // the agent's `chart` tool wrote NAME.chart.json beside the picture it tells the reply to show: the page draws from the numbers, and shows the picture only when it cannot
+  // A chart that did not load keeps its picture; it is asked for ONCE more, when the reply has ended (`charts`). A conversation the page has left gets nothing from a late answer.
+  function fileChart(node,u){ const json=u.pathname.replace(/\.png$/i,'.json')+u.search, slot=h('div','cslot'), id=sid; slot.append(h('p','wait','Drawing the chart'));
+    call(json,{headers:{'X-Ghost-Session':id}}).then(r=>{ if(!r.ok||+r.headers.get('content-length')>CHART_FILE_MAX) throw new Error(`HTTP ${r.status}`); return r.text(); }).then(d=>{ const c=d.length<=CHART_FILE_MAX?normalise(JSON.parse(d)):null; if(!c) throw new Error('not a chart'); if(sid===id) slot.replaceChildren(chartEl(c)); })
+      .catch(()=>{ slot.dataset.failed='1'; if(sid!==id) return; if(node.tagName!=='IMG'){ slot.replaceChildren(node); return; } const img=h('img'); img.alt=node.alt; slot.replaceChildren(img); file(u.pathname+u.search).then(b=>{ img.src=b; img.onload=()=>bottom(); },()=>slot.replaceChildren(h('span','','The chart could not be loaded.'))); }).finally(()=>{ if(sid===id) bottom(); });
+    return slot; }
+  function charts(body,root,done){ const seen=new Map(), nth=k=>{ const n=seen.get(k)||0; seen.set(k,n+1); return `${k}#${n}`; };      // the same table or file twice in one reply: one chart each
+    for(const n of root.querySelectorAll('img,a[href]')){ const pic=n.tagName==='IMG', u=_ownApiUrl(n.getAttribute(pic?'src':'href'),'/api/download/'); if(!u||!(pic?/\.chart\.png$/i:/\.chart\.json$/i).test(u.pathname)) continue;
+      if(!pic&&n.parentNode.childNodes.length!==1) continue;             // a link inside a sentence stays a link
+      const key=nth('f'+u.pathname+u.search), was=figs.get(body)?.get(key), again=done&&was?.dataset.failed&&!was.dataset.again; if(again) figs.get(body).delete(key);
+      n.replaceWith(kept(body,key,()=>{ const s=fileChart(n.cloneNode(true),u); if(again) s.dataset.again='1'; return s; })); }
+    if(!done) return;                                                   // a table still being written would be drawn anew at every word
+    for(const tb of root.querySelectorAll('table')){ const base=fromTableEl(tb), f=base&&kept(body,nth('t'+hash(tableKey(tb))),()=>tableChartEl(base,()=>bottom())); if(f) tb.after(f); }
+    for(const code of root.querySelectorAll('pre>code.language-csv')){ const base=fromCsv(code.textContent), f=base&&kept(body,nth('c'+hash(code.textContent)),()=>tableChartEl(base,()=>bottom())); if(f) code.parentNode.after(f); } }
+  function draw(body,text,done=true){ const t=document.createElement('template'); t.innerHTML=renderMarkdown(text); charts(body,t.content,done);
     for(const img of t.content.querySelectorAll('img')){ const u=_ownApiUrl(img.getAttribute('src'),'/api/download/'); if(!u) continue; img.removeAttribute('src'); file(u.pathname+u.search).then(b=>{ img.src=b; img.onload=()=>bottom(); },()=>img.replaceWith(h('span','','The picture could not be loaded.'))); }
     for(const a of t.content.querySelectorAll('a[href]')) if(!_ownApiUrl(a.getAttribute('href'),'/api/download/')){ a.target='_blank'; a.rel='noopener noreferrer'; }
     body.replaceChildren(t.content); }
@@ -106,7 +123,7 @@ export function initUI(stage){
   // ----- a turn -----
   const visible=T=>_stripInternalTags(T.acc,T.prefix), pace=T=>Math.min(400,60+T.acc.length/60);
   function answer(T){ if(T.answering) return; T.answering=true; T.wait.hidden=true; stage.think(0); clearTiles(); show(true); }
-  function flush(T){ T.dirty=false; T.drawn=performance.now(); const t=visible(T); if(!t) return; answer(T); draw(T.body,t); bottom(); }
+  function flush(T){ T.dirty=false; T.drawn=performance.now(); const t=visible(T); if(!t) return; answer(T); draw(T.body,t,!!T.ended); bottom(); }
   const handlers=T=>({ over:()=>T.ended>0, progress:f=>{ T.took?.(); onStep(T,f); }, unparsed:()=>{ T.held=true; },
     retract(){ if(!T.acc) return; T.acc=''; T.prefix=0; T.held=false; T.speech=''; T.first=false; T.dirty=false; T.body.replaceChildren(); if(V) hush(); if(T.answering){ T.answering=false; T.wait.hidden=false; stage.think(1); show(false); } },
     text(t,isPrefix){ T.took?.(); T.acc+=t; if(isPrefix) T.prefix=T.acc.length; T.dirty=true; if(document.hidden&&performance.now()-T.drawn>pace(T)) flush(T); if(T.voiced&&!T.held){ const s=_speechLive(T.speech+=t,T.first); T.speech=s.rest; T.first=s.firstSaid; speak(s.chunks); } },

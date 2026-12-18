@@ -22,6 +22,9 @@ LIMIT = "#b3261e"
 #: matplotlib hides a legend name that starts with "_": a zero-width space in front keeps it
 SHOWN = chr(0x200B)
 NOTE_BOX = {"facecolor": SURFACE, "edgecolor": "none", "pad": 0.6, "alpha": 0.8}
+#: §4XZ: the `chart` tool's job — one chart as a PNG picture with its title inside (a report's own figures are SVG and
+#: take their title from the page)
+PICTURE = {"on": False, "title": "", "under": ""}
 
 
 # ------------------------------------------------------------------ text
@@ -110,6 +113,20 @@ def _style():
 def _uri(fig, tight=True):
     import matplotlib.pyplot as plt
     buf = io.BytesIO()
+    if PICTURE["on"]:
+        # the title above and the caption under EVERYTHING drawn so far (a legend may stand above the plot, long row
+        # names to its left), at the drawing's own left edge
+        fig.canvas.draw()
+        box, (w, h) = fig.get_tightbbox(fig.canvas.get_renderer()), fig.get_size_inches()
+        if PICTURE["title"]:
+            fig.text(box.x0 / w, box.y1 / h + 0.03, _clean(PICTURE["title"], 90), ha="left", va="bottom", fontsize=10,
+                     color=INK, fontweight="bold")
+        if PICTURE["under"]:
+            fig.text(box.x0 / w, box.y0 / h - 0.03, _clean(PICTURE["under"], 130), ha="left", va="top", fontsize=8,
+                     color=INK2)
+        fig.savefig(buf, format="png", dpi=200, bbox_inches="tight", pad_inches=0.12)
+        plt.close(fig)
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
     fig.savefig(buf, format="svg", dpi=200, metadata={"Date": None},
                 **({"bbox_inches": "tight", "pad_inches": 0.04} if tight else {}))
     plt.close(fig)
@@ -328,6 +345,15 @@ def main():
     job_dir = sys.argv[1]
     with open(os.path.join(job_dir, "job.json"), encoding="utf-8") as fh:
         job = json.load(fh)
+    if job.get("picture"):
+        _style()
+        one = job["charts"][0]
+        PICTURE.update(on=True, title=str(one.get("title") or ""), under=" · ".join(
+            t for t in (str(one.get("caption") or ""), f"Source: {one['source']}" if one.get("source") else "") if t))
+        with open(os.path.join(job_dir, "out.png"), "wb") as fh:
+            fh.write(base64.b64decode(draw(job["charts"][0]).split(",", 1)[1]))
+        print("[REPORT_OK] " + json.dumps({"failed": []}))
+        return
     html, failed = job["html"], []
     if job["charts"]:
         _style()

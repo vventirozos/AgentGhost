@@ -872,6 +872,27 @@ TOOL_DEFINITIONS.append({
     },
 })
 
+# §4XZ: one chart in the reply, from a data file. The chart's description is the report's own (one schema, one
+# builder: tools/report_charts.py), so what the model learned for one holds for the other.
+import copy as _copy  # noqa: E402
+_CHART_ITEM = _copy.deepcopy(
+    TOOL_DEFINITIONS[-1]["function"]["parameters"]["properties"]["sections"]["items"]["properties"]["charts"]["items"])
+TOOL_DEFINITIONS.append({
+    "type": "function",
+    "function": {
+        "name": "chart",
+        "description": (
+            "Draw ONE chart and show it inside your reply: line, area, bar, stacked_bar, scatter or pie. Use it when the "
+            "user asks for a chart, graph or plot of numbers, instead of drawing one with a script. The script that "
+            "computed the numbers writes a tidy .csv (one header row) into the workspace; this call names that file and "
+            "its columns — never type the numbers in. Include the returned markdown line verbatim in your reply. "
+            "Any other kind of figure (histogram, heatmap, a custom drawing): draw it with a script and show the PNG. "
+            "Several charts in one document: report_pdf."
+        ),
+        "parameters": {"type": "object", "properties": _CHART_ITEM["properties"], "required": _CHART_ITEM["required"]},
+    },
+})
+
 # §4SX Phase B: disposable machines on the labs host. Advertised only when
 # the agent is configured for one (`--labs-host` + a readable key file —
 # `labs.labs_configured`); a host that is down keeps it listed (UNIFIED §11).
@@ -1557,6 +1578,17 @@ def get_available_tools(context):
             return await tool_generate_pdf(sandbox_dir=host_dir, sandbox_manager=await _live_sandbox_manager(), **kwargs)
         return _make()
     tools["report_pdf"] = _report_pdf
+
+    from .chart import tool_chart
+
+    def _chart(**kwargs):
+        host_dir = _proj_ws()[0]                  # at the call, before any await: the project of THIS call
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("sandbox_dir", "sandbox_manager")}
+
+        async def _make():
+            return await tool_chart(sandbox_dir=host_dir, sandbox_manager=await _live_sandbox_manager(), **kwargs)
+        return _make()
+    tools["chart"] = _chart
 
     # §4UY P8: a tool that writes into the project folder with no hook of its own — the folder is watched (and
     # diffed at the request's end) before it runs; `projects.TOOL_WRITER_MODULES` classifies every writer

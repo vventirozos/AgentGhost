@@ -41,6 +41,9 @@ _FOR_MODEL_RE = re.compile(r"^\s*(?:\[(?:NOTE|SYSTEM|Note|HINT|⚠)|⚠|SYSTEM\b
 #: the TOOL's own line for its picture, never a link found in a page's text
 # §4XY: a name may hold spaces and brackets; the line is the tool's own, so it is read to its end
 _DRAWN_RE = re.compile(r"(?mi)^!\[generated image\]\((/api/download/[^\n]+?\.(?:png|jpe?g|webp|gif))\)[ \t]*$")
+#: tools/chart.py: the tool's OWN line (the one right under its instruction), never a line that file text could pose as
+_CHART_RE = re.compile(r"where the chart belongs:\n\n!\[[^\]\n]*\]\((/api/download/(?:projects/[^/\n]+/)?"
+                       r"chart_[a-z0-9_]+\.chart\.png)\)[ \t]*\n")
 _SHOT_RE = re.compile(r"(?mi)^DOWNLOAD: (/api/download/[^\n]+?\.(?:png|jpe?g|webp|gif))[ \t]*$")
 _PDF_RE = re.compile(r"(?m)^\[📄 (.+) \(PDF\)\]\(/api/download/[^\n]+\)")
 _PDF_SIZE_RE = re.compile(r"PDF report generated \((\d+) page\(s\)")
@@ -355,6 +358,10 @@ def _drawn(args: Dict[str, Any], res: str) -> Optional[Dict[str, Any]]:
     return _picture(_DRAWN_RE.search(res))
 
 
+def _chart(args: Dict[str, Any], res: str) -> Optional[Dict[str, Any]]:
+    return _picture(_CHART_RE.search(res))
+
+
 def _documents(args: Dict[str, Any], res: str) -> Optional[Dict[str, Any]]:
     parts = re.split(r"(?m)^--- \[\d+\] \([^\n]*\) ---\n", res)[1: ROWS + 1]
     return _list([[_line(p), _line(args.get("filename"), 50)] for p in parts])
@@ -455,7 +462,7 @@ _READERS: Dict[str, Callable[[Dict[str, Any], str], Optional[Dict[str, Any]]]] =
     "execute": _execute, "file_system": _files, "browser": _browser,
     "image_generation": _drawn, "vision_analysis": _words,
     "knowledge_base": _documents, "recall": _recall,
-    "report_pdf": _report, "run": _program, "jobs": _program, "lab": _program,
+    "report_pdf": _report, "chart": _chart, "run": _program, "jobs": _program, "lab": _program,
 }
 
 

@@ -27803,7 +27803,7 @@ class GhostAgent:
                     # later turn in the request lists a workspace without
                     # the new file. Keep the two op lists identical; the
                     # test asserts it.
-                    is_sandbox_mutation = _cname in ["execute", "image_generation"] or \
+                    is_sandbox_mutation = _cname in ["execute", "image_generation", "chart"] or \
                                           (_cname == "lab" and str(t_args.get("action") or "").strip().lower() in _LAB_WS_WRITERS) or \
                                           (_cname == "file_system" and str(t_args.get("operation") or "").strip().lower() in _FS_MUTATING_OPS)   # §4UY r2 m1: the one list
 

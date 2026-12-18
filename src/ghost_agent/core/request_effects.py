@@ -69,7 +69,7 @@ def call_may_change_workspace(fname: str, args) -> bool:
         # `operation` only — the key the tool reads (review r4 m1: a stray
         # `action: "read"` beside `operation: "write"` read as a read)
         return str(a.get("operation") or "").strip().lower() not in _FS_READS
-    if name in ("execute", "image_generation"):
+    if name in ("execute", "image_generation", "chart"):
         return True
     if name in ("run", "lab", "manage_services"):
         return _act(a) not in _SERVICE_READS

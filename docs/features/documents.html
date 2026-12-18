@@ -82,6 +82,7 @@
     <li><h4>YouTube over Tor</h4><p>YouTube blocks most Tor traffic. Ghost uses yt-dlp with a locally made proof-of-origin token and tries several fresh Tor circuits. It prefers manual captions, then the original-language automatic ones (never a machine translation), and falls back to the audio. A small canary checks now and then that this still works.</p></li>
     <li><h4>Index and answer</h4><p>Passages are stored with their headings or times, plus an outline and, for recordings, the ordered transcript. Questions use <code>query</code> (passages), <code>outline</code> (structure) or <code>transcript</code> (the whole text, page by page).</p></li>
     <li><h4>Write a report</h4><p><code>report_pdf</code> takes a title and markdown sections (or existing files the agent wrote) with charts drawn from a data file and pictures from the workspace. The sandbox prints the page; a simpler built-in engine takes over if it cannot. No network, no GPU.</p></li>
+    <li><h4>Or just one chart</h4><p><code>chart</code> draws a single chart from a data file and puts it in the reply itself: live in the dashboard, as a picture in the other clients (<a href="../reference/documents/report_pdf.html#4xz">reference</a>).</p></li>
   </ol>
 
   <h2 id="where">Where it runs</h2>

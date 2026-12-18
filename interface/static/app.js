@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.40';
+import * as matrixGraphFace from './matrix_graph.js?v=19.41';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.4';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -258,6 +258,7 @@ const ICON_CLASS = {
     '📨': 'accent',   // QUEUED_MSG — a message the user sent while the turn runs (§4RZ)
     '🎨': 'tool',     // IMAGE_GEN
     '📄': 'tool',     // REPORT_PDF
+    '📉': 'tool',     // CHART (§4XZ)
     '🎮': 'tool',     // GAME_MOVE
     '🧱': 'tool',     // OUTSIDE_LOOK (§4RQ Eva's World look)
     '📞': 'tool',     // OUTSIDE_CALL (§4RQ: an outside client's call on the main slot)

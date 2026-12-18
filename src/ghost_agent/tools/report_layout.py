@@ -31,6 +31,7 @@ MAX_PDF_BYTES = 120 * 1024 * 1024
 MAX_PAGES = 200
 _PICTURE_SIDE = 2200
 _RENDER_TIMEOUT_S = 180
+_CHART_TIMEOUT_S = 60
 #: a report this long gets a table of contents unless the caller says otherwise
 _TOC_HEADINGS, _TOC_CHARS = 6, 6000
 
@@ -470,6 +471,42 @@ def _filled(r: Report) -> str:
 
 def runner_source() -> str:
     return (Path(__file__).resolve().parent / "report_runner.py").read_text(encoding="utf-8")
+
+
+MAX_CHART_PNG_BYTES = 8 * 1024 * 1024
+
+
+def draw_png_in_sandbox(chart: dict, manager: Any) -> bytes:
+    """§4XZ: one `build_chart` chart as a PNG picture, drawn by the same runner. Blocking. Raises SandboxRenderError."""
+    from ..utils.host_paths import makedirs_in_sandbox, read_in_sandbox, rmtree_under, write_into_sandbox
+    root = getattr(manager, "host_workspace", None)
+    if not isinstance(root, (str, Path)) or not callable(getattr(manager, "execute", None)):
+        raise SandboxRenderError("no sandbox")
+    root = Path(root)
+    name = f".ghost_chart_{secrets.token_hex(6)}"
+    job = root / name
+    try:
+        makedirs_in_sandbox(root, job)
+        write_into_sandbox(root, job / "draw.py", runner_source().encode())
+        write_into_sandbox(root, job / "job.json", json.dumps({"picture": True, "charts": [chart]}).encode())
+        out, code = manager.execute(f"python3 -I -u /workspace/{name}/draw.py /workspace/{name}",
+                                    timeout=_CHART_TIMEOUT_S, quiet=True)
+        if not re.search(r"^\[REPORT_OK\] ", str(out or ""), re.M):
+            why = re.search(r"^\[REPORT_ERR\] (.*)$", str(out or ""), re.M)
+            raise SandboxRenderError(why.group(1)[:300] if why else f"exit {code}: {str(out or '').strip()[-300:]}")
+        png = read_in_sandbox(root, job / "out.png", MAX_CHART_PNG_BYTES + 1)
+        if len(png) > MAX_CHART_PNG_BYTES or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise SandboxRenderError("the drawn file is not a usable picture")
+        return png
+    except SandboxRenderError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise SandboxRenderError(f"{type(e).__name__}: {e}"[:300]) from e
+    finally:
+        try:
+            rmtree_under(root, job)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def render_in_sandbox(r: Report, manager: Any) -> Tuple[bytes, List[dict]]:

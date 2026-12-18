@@ -798,7 +798,7 @@ def sweep_project_workspace(store, project_id: str, *,
                 continue
             name = rel.split("/")[-1].lower()
             dot = name.rfind(".")
-            if dot > 0 and name[dot:] in _MEDIA_SUFFIXES:
+            if dot > 0 and name[dot:] in _MEDIA_SUFFIXES and not name.endswith(_CHART_PICTURE):
                 media_candidates.append(rel)
     referenced = _referenced_media(root, media_candidates)
 
@@ -822,6 +822,9 @@ def sweep_project_workspace(store, project_id: str, *,
                 continue  # version-control state survives even the DONE sweep
             if rel.lower() in _keep_low or rel.lower() in _ref_low:
                 kept.append(rel)
+                continue
+            if rel.lower().endswith(_CHART_FILES) and not fpath.is_symlink():
+                kept.append(rel)          # §4XZ: a saved reply still shows this chart after the project closes
                 continue
             try:
                 # A symlink is scratch too: remove the link, never its target,
@@ -1072,6 +1075,11 @@ def purge_project_trash(store, now: Optional[float] = None) -> int:
 # touched at all (`_in_git_tree`).
 
 #: media suffixes the tidy treats as screenshot-shaped scratch candidates.
+#: §4XZ: a chart the `chart` tool drew for a reply (tools/chart.py). A saved conversation shows it for as long as the
+#: conversation exists, so it is never a stray screenshot.
+_CHART_PICTURE = ".chart.png"
+_CHART_FILES = (_CHART_PICTURE, ".chart.json")
+
 _MEDIA_SUFFIXES = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff",
 }
@@ -1322,7 +1330,7 @@ def tidy_project_workspace(store, project_id: str, *,
                 continue  # never the tidy's business
             name = rel.split("/")[-1].lower()
             dot = name.rfind(".")
-            if dot > 0 and name[dot:] in _MEDIA_SUFFIXES:
+            if dot > 0 and name[dot:] in _MEDIA_SUFFIXES and not name.endswith(_CHART_PICTURE):
                 try:
                     from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
                     if fpath.is_symlink() or _sap(fpath).st_mtime <= age_cutoff:

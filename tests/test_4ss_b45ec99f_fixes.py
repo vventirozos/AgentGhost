@@ -694,3 +694,28 @@ def test_a_deep_media_deliverable_named_by_its_path_survives(store):
     ProjectPlan(store, pid).add_task(f"Render → {rel}")
     _w(ws, rel, "img")
     assert _named_by_project(store, pid, ws) == {rel}
+
+
+def test_the_tidy_keeps_a_chart_picture_of_a_reply(store):
+    """§4XZ: `NAME.chart.png` (tools/chart.py) is shown by a saved conversation for as long as it exists."""
+    pid = store.create_project("Energy", kind="CODING", goal="Read the meter")
+    ws = _ws(store, pid)
+    old = time.time() - 48 * 3600
+    for rel in ("chart_energy_3fa9c1.chart.png", "chart_energy_3fa9c1.chart.json", "screenshot.png"):
+        os.utime(_w(ws, rel, "x"), (old, old))
+    tidy_project_workspace(store, pid)
+    assert (ws / "chart_energy_3fa9c1.chart.png").exists() and (ws / "chart_energy_3fa9c1.chart.json").exists()
+    assert not (ws / "screenshot.png").exists()
+
+
+def test_the_done_sweep_keeps_the_chart_of_a_reply(store):
+    """§4XZ review 2: leaving it out of the media candidates did not keep it — the delete pass took it."""
+    pid = store.create_project("Energy", kind="CODING", goal="Read the meter")
+    ws = _ws(store, pid)
+    tid = ProjectPlan(store, pid).add_task("Wrote app.py")
+    for rel in ("app.py", "chart_energy_3fa9c1.chart.png", "chart_energy_3fa9c1.chart.json", "shot.png"):
+        _w(ws, rel, "x")
+    store.register_file_artifact(tid, "app.py")
+    sweep_project_workspace(store, pid)
+    assert (ws / "chart_energy_3fa9c1.chart.png").exists() and (ws / "chart_energy_3fa9c1.chart.json").exists()
+    assert not (ws / "shot.png").exists()

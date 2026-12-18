@@ -1,5 +1,5 @@
 // The dashboard beside the conversation: files, the buttons of a message, notifications, reasoning effort.
-import { api } from './live.js?v=9';
+import { api } from './live.js?v=10';
 import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
 import { applyEffortSelector, effortForPayload, pickEffort, EFFORT_LEVELS } from '../effort.js?v=1.4';
