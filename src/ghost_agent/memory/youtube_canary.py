@@ -100,6 +100,10 @@ class CanaryRun:
     reason: str = ""
     duration_s: float = 0.0
     title: str = ""
+    #: §4XZ: audio tracks the resolved session listed; 0 = captions only (the
+    #: route is `ok` for a captioned video and cannot transcribe one without);
+    #: -1 = not measured (a failed run, or a record from before this field)
+    audio_formats: int = -1
 
 
 @dataclass
@@ -194,7 +198,8 @@ def probe(tor_proxy: Optional[str], *, attempts: int = CANARY_ATTEMPTS,
     info, reason, _proxy = resolve(CANARY_URL, CANARY_VIDEO_ID, tor_proxy, stats, attempts)
     if info:
         return CanaryRun(ts=t0, state=STATE_OK, attempts=stats.attempts, bot_walls=stats.bot_walls,
-                         title=str(info.get("title") or ""), duration_s=now() - t0)
+                         title=str(info.get("title") or ""), duration_s=now() - t0,
+                         audio_formats=count_audio_formats(info))
     exhausted = stats.attempts >= attempts
     if exhausted and stats.bot_walls == stats.attempts:
         return CanaryRun(ts=t0, state=STATE_WALLED, attempts=stats.attempts, bot_walls=stats.bot_walls,
@@ -207,6 +212,15 @@ def probe(tor_proxy: Optional[str], *, attempts: int = CANARY_ATTEMPTS,
                          reason=str(reason)[:200], duration_s=now() - t0)
     return CanaryRun(ts=t0, state=STATE_ERROR, attempts=stats.attempts, bot_walls=stats.bot_walls,
                      reason=str(reason)[:200], duration_s=now() - t0)
+
+
+def count_audio_formats(info: dict) -> int:
+    """Formats of a resolved video that carry audio and a URL to fetch it."""
+    n = 0
+    for f in (info.get("formats") or []) if isinstance(info, dict) else []:
+        if isinstance(f, dict) and f.get("url") and str(f.get("acodec") or "none") != "none":
+            n += 1
+    return n
 
 
 # ── the ledger: transitions, announced once ────────────────────────────────
@@ -410,6 +424,7 @@ def health_view(context) -> Dict[str, object]:
         "last_run": st.last_run, "last_run_iso": _iso(st.last_run),
         "last_state": last.get("state"), "last_attempts": last.get("attempts"),
         "last_reason": (last.get("reason") or "")[:160],
+        "last_audio_formats": last.get("audio_formats", -1),      # §4XZ: 0 = captions only
         "pending": pending,
         "recheck_in_s": (max(0.0, round(st.last_run + min(INTERVAL_S, RECHECK_S) - time.time(), 1)) if pending else None),   # §4PI (R3-m5)
         "remedy": REMEDY if (st.state in FAILURE_STATES or pending) else "",

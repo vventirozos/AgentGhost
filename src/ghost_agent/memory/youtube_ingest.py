@@ -46,6 +46,11 @@ Overrides (env):
   GHOST_YT_AUDIO_TIMEOUT_S per-attempt budget for the audio download (900)
   GHOST_YT_PASSAGE_S       caption passage length in seconds (90)
   GHOST_YT_POT_LOG         log file for the on-demand helper spawn
+  GHOST_YT_PYTHON          the interpreter yt-dlp runs under (default: the
+                           yt-dlp venv when installed, else the agent's own)
+  GHOST_YT_VENV            that venv (default ~/Data/AI/.ytdlp.venv)
+  GHOST_YT_PLAYER_CLIENTS  yt-dlp player clients (default default,web_embedded;
+                           empty = yt-dlp's own choice)
 """
 
 from __future__ import annotations
@@ -75,6 +80,19 @@ logger = logging.getLogger("GhostAgent")   # §4NV: __name__ reached neither the
 POT_URL = os.environ.get("GHOST_YT_POT_URL", "http://127.0.0.1:4416").rstrip("/")
 POT_DIR = Path(os.environ.get("GHOST_YT_POT_DIR",
                               str(Path.home() / "Data" / "AI" / "PotProvider")))
+#: §4XZ (2026-12-18): yt-dlp has its OWN venv. yt-dlp releases after
+#: 2026.10.21 need Python 3.11+, the agent's venv is 3.10, and `pip -U` there
+#: stopped at the October release without a word — so the day YouTube changed
+#: its player the update script "upgraded" to the version already installed.
+#: bin/update-youtube-stack.sh builds and upgrades this venv; the agent's own
+#: packages never move with it.
+YT_VENV = Path(os.environ.get("GHOST_YT_VENV", str(Path.home() / "Data" / "AI" / ".ytdlp.venv")))
+#: §4XZ: measured 2026-12-18 over Tor — every default client answered
+#: LOGIN_REQUIRED on every circuit (50+), the embedded player answered on
+#: 6 of 6. `default` stays first: a circuit the default clients pass lists
+#: the audio-only tracks; the embedded player's session lists captions and
+#: combined streams only (see AUDIO_FORMAT).
+PLAYER_CLIENTS = os.environ.get("GHOST_YT_PLAYER_CLIENTS", "default,web_embedded").strip()
 ATTEMPTS = int(env_positive("GHOST_YT_ATTEMPTS", 8))
 #: §4PI (R1-M1): the chosen caption track is tried on the circuit that resolved
 #: the video, then on fresh circuits — it used to be ONE try, and any 429 on
@@ -98,7 +116,22 @@ PASSAGE_MAX_CHARS = 1200          # matches audio_ingest.CHUNK_SIZE
 PREVIEW_CHARS = 3000              # transcript preview returned to the model
 SUMMARY_PREVIEW_CHARS = 600       # first words carried by the summary row
 BATCH_CHUNKS = 256
-#: What yt-dlp's ``ba[ext=m4a]/ba`` can leave in the sandbox.
+#: §4XZ: the audio tier's format choice. An audio-only track when the session
+#: lists one; else the SMALLEST stream that carries audio (``wa*`` — on
+#: 2026-12-18 the sessions Tor exits got listed none of the first and a 144p
+#: HLS stream with AAC, which the native downloader fetched 3 of 3). The
+#: transcriber reads the first audio stream and drops the picture.
+#: "Smallest" must not mean "the dub": yt-dlp's worst-first order also takes
+#: the LOWEST language preference, so a bare ``wa*`` chose a dubbed or
+#: audio-description stream over the original (review, yt-dlp's own selector
+#: on synthetic sessions). Hence, in order: the smallest combined stream in
+#: the original language (preference 10), then in the default or an unmarked
+#: language, then any with known audio, and only then anything at all.
+AUDIO_FORMAT = ("ba[ext=m4a]/ba"
+                "/w[acodec!=none][language_preference>=10]"
+                "/w[acodec!=none][language_preference>?0]"
+                "/w[acodec!=none]/wa*")
+#: What that choice can leave in the sandbox.
 _AUDIO_EXTS = ("m4a", "webm", "opus", "mp3", "ogg", "aac", "mp4")
 
 _YT_HOSTS = {
@@ -127,6 +160,14 @@ _TERMINAL_RE = re.compile(
     r"|this live event|account associated with this video has been terminated",
     re.I,
 )
+#: §4XZ: the session listed no format to download (SABR-only)
+_NO_FORMAT_RE = re.compile(r"requested format is not available|no video formats found", re.I)
+#: §4XZ (review): yt-dlp ends with the SAME "format is not available" when the
+#: local stack is at fault — the solver scripts missing or too old, no JS
+#: runtime, the helper unreachable. Those attempts are not "YouTube's side".
+_STACK_FAULT_RE = re.compile(
+    r"n challenge solving failed|signature solving failed|no supported javascript runtime"
+    r"|bgutil|pot server|pot provider|error fetching po token", re.I)
 #: The dead giveaway that the PO-token helper was not consulted.
 _BOT_WALL_RE = re.compile(r"sign in to confirm|not a bot", re.I)
 
@@ -350,20 +391,60 @@ def _run_and_wait(proc, timeout: float) -> Tuple[int, str, str]:
     return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
+def ytdlp_python() -> str:
+    """The interpreter yt-dlp runs under (§4XZ). ``GHOST_YT_PYTHON`` when set;
+    else the yt-dlp venv once the update script has INSTALLED yt-dlp in it
+    (``bin/yt-dlp`` is written by that install — an empty or half-built venv
+    is never picked); else the agent's own interpreter, as before. Read per
+    call: the venv appearing or being rolled back needs no agent restart."""
+    explicit = os.environ.get("GHOST_YT_PYTHON", "").strip()
+    if explicit:
+        return explicit
+    py = YT_VENV / "bin" / "python"
+    try:
+        if os.access(py, os.X_OK) and (YT_VENV / "bin" / "yt-dlp").is_file():
+            _FALLBACK_SAID.discard(str(YT_VENV))
+            return str(py)
+        present = YT_VENV.is_dir()
+    except OSError:
+        present = True
+    if present and str(YT_VENV) not in _FALLBACK_SAID:
+        # a venv that is THERE and unusable (its base Python was removed, or an
+        # install stopped half-way) must not degrade to the agent's old yt-dlp
+        # without a line in the log — said once, again after it recovers
+        _FALLBACK_SAID.add(str(YT_VENV))
+        logger.warning("yt-dlp venv %s is not usable (no runnable bin/python, or yt-dlp is not installed in it) — "
+                       "yt-dlp runs from the agent's own interpreter until bin/update-youtube-stack.sh repairs it",
+                       YT_VENV)
+    return sys.executable
+
+
+_FALLBACK_SAID: set = set()
+
+
 def ytdlp_base_command(proxy: str) -> List[str]:
-    """yt-dlp as a module of THIS interpreter (the venv carries yt-dlp and
-    the PO-token plugin), Tor proxy, PO-token helper, deno for the JS
-    challenge. ``--no-playlist``: a watch URL inside a playlist is one video.
+    """yt-dlp as a module of :func:`ytdlp_python` (that venv carries yt-dlp,
+    its solver scripts and the PO-token plugin), Tor proxy, PO-token helper,
+    the player clients, deno for the JS challenge. ``--no-playlist``: a watch URL inside a playlist is one video.
     ``--downloader native`` (§4XC B-MINOR-5): yt-dlp hands HLS/DASH and some
     other protocols to ffmpeg, and passes the SOCKS proxy to it only as
     ``HTTP_PROXY`` — which ffmpeg ignores for SOCKS, so it would connect
     DIRECTLY. The native downloader keeps every byte on ``--proxy``; a
     protocol it cannot handle fails instead of leaking."""
     cmd = [
-        sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-progress",
+        # §4XZ (review): `-I` and `--ignore-config`. The audio stage runs with
+        # the SANDBOX as its working directory, `python -m` puts that directory
+        # first on the import path, and yt-dlp reads `yt-dlp.conf` from it:
+        # a model-written `optparse.py` ran on the host in place of the
+        # standard library, and a sandbox `yt-dlp.conf` was loaded with its
+        # `--exec` (both reproduced). Isolated mode drops the directory from
+        # the path; no configuration file is read at all.
+        ytdlp_python(), "-I", "-m", "yt_dlp", "--ignore-config", "--no-playlist", "--no-progress",
         "--socket-timeout", "30", "--proxy", proxy, "--downloader", "native",
         "--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_URL}",
     ]
+    if PLAYER_CLIENTS:
+        cmd += ["--extractor-args", f"youtube:player_client={PLAYER_CLIENTS}"]
     deno = resolve_binary("deno")
     if deno:
         cmd += ["--js-runtimes", f"deno:{deno}"]
@@ -413,6 +494,7 @@ class FetchStats:
     stage_attempts: int = 0      # …and its own counts, so a clean resolve
     stage_walls: int = 0         # cannot hide an all-walled download
     remaining_s: float = 0.0     # §4PI: seconds left of the fetch budget (0 = unbounded)
+    stage_no_format: int = 0     # §4XZ: attempts of this stage whose session listed no usable format
 
 
 def _attempt_tag(video_id: str, stage: str, i: int) -> str:
@@ -430,6 +512,7 @@ def _rotate(video_id: str, stage: str, tor_proxy: str, attempts: int,
     ``stats.remaining_s`` to shorten its own timeout."""
     last = ""
     stats.stage, stats.stage_attempts, stats.stage_walls = stage, 0, 0
+    stats.stage_no_format = 0
     for i in range(1, attempts + 1):
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -448,6 +531,8 @@ def _rotate(video_id: str, stage: str, tor_proxy: str, attempts: int,
         if _BOT_WALL_RE.search(payload or ""):
             stats.bot_walls += 1
             stats.stage_walls += 1
+        if _NO_FORMAT_RE.search(reason) and not _STACK_FAULT_RE.search(payload or ""):
+            stats.stage_no_format += 1
         stats.errors.append(f"{stage} attempt {i}: {reason}")
         last = reason
         if progress:
@@ -657,6 +742,13 @@ def _pot_hint(stats: FetchStats, pot_up: bool) -> str:
     if stats.stage_walls and stats.stage_walls == stats.stage_attempts:
         return (f" Every circuit of the {stats.stage} stage hit the bot wall even with a PO "
                 f"token; YouTube may have rotated its challenge — update yt-dlp and the helper.")
+    if stats.stage == "audio" and stats.stage_attempts and stats.stage_no_format == stats.stage_attempts:
+        # §4XZ: every session listed nothing that carries audio (AUDIO_FORMAT
+        # already accepts a combined stream), and none of those attempts showed
+        # a fault of the local stack — see _STACK_FAULT_RE
+        return (" YouTube gave every circuit a session without a downloadable audio track "
+                "(captions only), so a video without captions cannot be transcribed over Tor "
+                "right now; this is YouTube's side, not a fault of the link.")
     return ""
 
 
@@ -777,7 +869,7 @@ def download_audio(url: str, video_id: str, tor_proxy: str, dest_dir: Path, *, r
 
     def do(proxy: str):
         rc, out, err = run(ytdlp_base_command(proxy) + [
-            "-f", "ba[ext=m4a]/ba", "--force-overwrites", "-o", tpl,
+            "-f", AUDIO_FORMAT, "--force-overwrites", "-o", tpl,
             "--print", "after_move:filepath", url,
         ], _bounded(timeout, stats), str(dest_dir))
         path = out.strip().splitlines()[-1].strip() if out.strip() else ""

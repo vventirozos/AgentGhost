@@ -137,7 +137,7 @@ def captions_ok(text=JSON3, ext="json3"):
 
 
 def audio_ok(cmd, timeout, cwd):
-    assert "ba[ext=m4a]/ba" in cmd
+    assert cmd[cmd.index("-f") + 1] == yi.AUDIO_FORMAT and yi.AUDIO_FORMAT.startswith("ba[ext=m4a]/ba/")
     tpl = cmd[cmd.index("-o") + 1]
     path = tpl.replace("%(ext)s", "m4a")
     Path(path).write_bytes(b"\x00" * 2048)
@@ -189,9 +189,12 @@ def test_the_circuit_proxy_keeps_dns_inside_tor_and_differs_per_attempt():
     assert "ytresolveabc1:" in a and "@127.0.0.1:9050" in a
 
 
-def test_ytdlp_runs_from_this_interpreter_with_proxy_and_pot_helper():
+def test_ytdlp_runs_from_this_interpreter_with_proxy_and_pot_helper(monkeypatch, tmp_path):
+    # §4XZ: with no yt-dlp venv installed (and no override) it is this interpreter, as before
+    monkeypatch.delenv("GHOST_YT_PYTHON", raising=False)
+    monkeypatch.setattr(yi, "YT_VENV", tmp_path / "no-such-venv")
     cmd = yi.ytdlp_base_command("socks5h://t:isolate@127.0.0.1:9050")
-    assert cmd[:3] == [sys.executable, "-m", "yt_dlp"]
+    assert cmd[:4] == [sys.executable, "-I", "-m", "yt_dlp"]
     assert cmd[cmd.index("--proxy") + 1] == "socks5h://t:isolate@127.0.0.1:9050"
     assert any(a.startswith("youtubepot-bgutilhttp:base_url=") for a in cmd)
     assert "--no-playlist" in cmd
