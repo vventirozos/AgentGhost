@@ -239,7 +239,8 @@
     workers and APNs web push both require trusted HTTPS, so the phone must use this URL.
     Disable with <code>tailscale serve --https=8443 off</code>.</li>
     <li><strong>PWA install.</strong> <code>GET /manifest.webmanifest</code> (key-gated
-    like <code>/</code>; the link is INJECTED by server.py so its URL — and the
+    like <code>/</code>; <code>?page=dash</code>, which the dashboard's link carries, makes
+    <code>start_url</code> <code>/dash</code>, §4XY; the link is INJECTED by server.py so its URL — and the
     manifest's <code>start_url</code> — carry the access key without ever placing it in
     the unauthenticated <code>/static</code> mount). <code>apple-touch-icon</code> +
     icons under <code>static/icons/</code>. iOS delivers web push ONLY to
@@ -276,7 +277,9 @@
     stays in the bell). <code>sw.js</code> shows a notification per push (iOS revokes
     subscriptions on silent pushes) and opens the KEYED url on click.
     Endpoints: <code>GET /api/push/vapid</code>, <code>POST /api/push/subscribe</code>
-    (upsert by endpoint), <code>POST /api/push/unsubscribe</code>; dead subscriptions
+    (upsert by endpoint; §4XY: the row keeps the page that posted last, from <code>page</code> in the
+    body or else the request's <code>Referer</code>, and a push whose url is the default <code>/</code>
+    carries that page; a post that names none keeps what is stored), <code>POST /api/push/unsubscribe</code>; dead subscriptions
     (404/410) are pruned on send. Hardening from the same-day review: pywebpush gets a
     <code>py_vapid.Vapid</code> INSTANCE built from the PEM (passing PEM text dies inside
     <code>Vapid.from_string</code> — push was silently dead until the real-crypto test
@@ -1164,7 +1167,9 @@
     <code>GZipMiddleware(minimum_size=1024)</code> — Starlette excludes <code>text/event-stream</code>, and
     the chat stream is pinned un-gzipped — and <code>VersionedStaticFiles</code> sets
     <code>Cache-Control: public, max-age=31536000, immutable</code> on <code>?v=</code> assets and
-    <code>public, max-age=0, must-revalidate</code> otherwise (ETag 304s still work).</li>
+    <code>public, max-age=0, must-revalidate</code> otherwise (ETag 304s still work). §4XY: files under
+    <code>/static/dash/</code> (any spelling of the folder) are never immutable, with or without
+    <code>?v=</code> (<code>_is_dash_asset</code>): one missed version bump pinned old dashboard code for a year.</li>
   </ol>
 
   <h2>2026-09-11 (later still) — batch 3: service worker, face pause, TLS watch</h2>
@@ -1178,16 +1183,21 @@
     <code>_sw_build_stamp()</code> hashes that list plus each file's size+mtime, so an edit that forgot
     its bump still retires the old cache (<code>ghost-shell-&lt;stamp&gt;</code>) on activate. Fetch:
     "/" is network-first (a 200 is cached under the bare path; on failure the cached copy, then a small
-    offline page); <code>/static/*</code> is cache-first, filled on miss; nothing else is intercepted.
+    offline page); <code>/static/*</code> is cache-first, filled on miss, except <code>/static/dash/</code>,
+    which the worker leaves to the server (§4XY); nothing else is intercepted.
     The cached document carries the injected key, which the page cookie and the installed app's
     start_url already persist on the device — no new audience. <em>Install no longer calls
     skipWaiting()</em>: app.js watches <code>updatefound</code>, offers "A new version of the console is
     ready — Reload" as a system bubble, posts <code>SKIP_WAITING</code> on click and reloads on
-    <code>controllerchange</code> (after the running turn, if any). <code>pushsubscriptionchange</code>
+    <code>controllerchange</code> (after the running turn, if any). The dashboard has no such line: at its
+    start it posts <code>DASH_START</code> to a waiting worker, which takes over only when every open
+    window is the dashboard (<code>onlyDash</code>), so a classic page is never reloaded under a running
+    request (§4XY). <code>pushsubscriptionchange</code>
     re-subscribes with the old key (or fetches <code>/api/push/vapid</code> with the page cookie) and
     posts <code>push-resubscribed</code> to open pages, which run <code>ensurePushSubscription()</code>
     — registering the new endpoint needs the API key only the page holds.
-    <code>notificationclick</code> picks the focused, then a visible, window (<code>pickClient</code>),
+    <code>notificationclick</code> picks the focused, then a visible, window, first among those showing
+    the alert's page (<code>pickClient(clients, url)</code>, §4XY),
     focuses it and posts <code>push-click</code>; app.js runs the resume/reconcile chain and sessions.js
     realigns + refreshes the rail (focus alone fires no visibilitychange). Offline/online events paint
     the chip OFFLINE / RECONNECTING.</li>

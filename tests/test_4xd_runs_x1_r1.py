@@ -299,6 +299,8 @@ RUN_SITES = {
     ("core/agent.py", "GhostAgent._dispatch_and_process_tool_batch"): "guard",
     ("core/agent.py", "GhostAgent.handle_chat"): "words: action verbs in the owner's ask",
     ("core/claim_binding.py", "SOURCE_EXCLUDED_TOOLS"): "name: excluded as a source",
+    ("core/step_preview.py", "_READERS"): "content: §4XY the dashboard tile shows the answer's own first/last lines "
+                                          "(a run that ran nothing shows its note); nothing is decided from it",
     ("core/code_claims.py", "segment_kind"): "shell words",
     ("core/code_claims.py", "_DIR_RUNNERS"): "shell words",
     ("core/code_claims.py", "_script_words"): "shell words",

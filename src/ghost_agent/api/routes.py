@@ -2861,262 +2861,296 @@ def _serialised_load(fn):
     return wrapper
 
 
+def _turns_in_flight(agent) -> int:
+    """How many requests run or wait for their turn. An unreadable registry counts as none: the
+    load is the operator's own action and must not be blocked by a broken counter."""
+    try:
+        from ..core.turns import get_turn_registry
+        return len(get_turn_registry(agent).list())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 @router.post("/api/workspace/load", dependencies=[Security(verify_api_key)])
 @_serialised_load
 async def load_workspace(request: Request, file: UploadFile = File(...)):
     """Restores a workspace by cleaning the sandbox and unpacking the provided zip."""
     agent = get_agent(request)
     sandbox_dir = agent.context.sandbox_dir.resolve()
+    # §4XY: a load wipes the sandbox, and it used to do so under a request that was working in it
+    # (another tab, Slack, a scheduled task). Refused while anything runs or waits; nothing is touched.
+    if _turns_in_flight(agent):
+        return _load_refused(agent)
     zip_bytes = await _read_capped(file)
-    # Uncompressed-output ceiling — the 100 MB _read_capped bound is on the
-    # COMPRESSED input; without this a ~100 MB zip-of-zeroes inflates to tens
-    # of GB and OOMs the process / fills the disk (decompression bomb).
-    _MAX_UNCOMPRESSED = 500 * 1024 * 1024
-
+    # the read took time, so it is asked again; then the turn lock is held until the files are back: a request
+    # that arrives during the load waits for its end instead of starting in a half-emptied sandbox (§4XY r2)
+    sem = getattr(agent, "agent_semaphore", None)
+    sem = sem if isinstance(sem, asyncio.Semaphore) else None
+    if _turns_in_flight(agent) or (sem is not None and sem.locked()):
+        return _load_refused(agent)
+    if sem is not None:
+        await sem.acquire()                # free, and nothing was awaited since that was asked: it does not wait
     try:
-        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zip_ref:
-            # VALIDATE FIRST, wipe second. Previously the sandbox was cleared
-            # before session.json was parsed, so a malformed session.json (or
-            # any mid-extraction error) destroyed the workspace with no
-            # rollback. Do all fallible parsing/size-checking up front.
-            total_uncompressed = sum(max(0, zi.file_size) for zi in zip_ref.infolist())
-            if total_uncompressed > _MAX_UNCOMPRESSED:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"Archive inflates to {total_uncompressed // (1024*1024)} MB; "
-                           f"cap is {_MAX_UNCOMPRESSED // (1024*1024)} MB.",
-                )
-            session_data = None
-            for zip_info in zip_ref.infolist():
-                if zip_info.filename == "session.json":
-                    try:
-                        session_data = json.loads(zip_ref.read(zip_info.filename).decode("utf-8"))
-                    except (ValueError, UnicodeDecodeError):
-                        raise HTTPException(status_code=400, detail="session.json is not valid JSON")
-                    break
+        # Uncompressed-output ceiling — the 100 MB _read_capped bound is on the
+        # COMPRESSED input; without this a ~100 MB zip-of-zeroes inflates to tens
+        # of GB and OOMs the process / fills the disk (decompression bomb).
+        _MAX_UNCOMPRESSED = 500 * 1024 * 1024
 
-            # 1. Clear sandbox safely (Preserve permanent skills) — only AFTER
-            # the archive validated above.
-            #: What the wipe could not remove. `ignore_errors=True` hid this:
-            #: a directory the restore itself froze at 0o555 (see
-            #: `_unfreeze_tree`) survived the wipe with its old contents and
-            #: was then presented as the restored workspace (§4GK round 6).
-            not_cleared = []
-            from ..utils.host_paths import listdir_in_sandbox   # §4XC r2 D: the root listed through an fd
-            for item in (sandbox_dir / n for n in sorted(listdir_in_sandbox(sandbox_dir))):
-                if item.name == "acquired_skills":
-                    continue
-                # ⚠ UNFREEZING IS NOT UNCONDITIONAL (§4GK round 7). Round 6
-                # chmods a frozen tree writable so the wipe can clear a
-                # directory the ARCHIVE froze — and `projects/` is frozen for
-                # a different reason entirely: `set_workspace_readonly` makes a
-                # RELEASED project 0o555/0o444, and the OS half of that
-                # immutability was the last thing standing between a restore
-                # and the human-attested deliverables inside it. Round 5's
-                # `rmtree(ignore_errors=True)` could not delete through it;
-                # round 6 could, silently, reporting `not_cleared: []` and
-                # `{"status": "success"}` while the project rows pointed at a
-                # deleted directory. A restore replaces the WORKSPACE, and a
-                # released project is not part of what the archive owns.
-                if item.name == "projects":
-                    not_cleared.append(
-                        f"{item.name} (released projects are never wiped by a "
-                        f"restore)")
-                    continue
-                try:
-                    # §4XC r2: unfrozen, removed and unlinked through the pinned
-                    # walk from the sandbox root — `shutil.rmtree`/`unlink` by
-                    # path followed a parent swapped for a link mid-wipe
-                    # §4XC r2 D: OFF the event loop — a walk of a model-owned tree
-                    # must never be able to hold the whole API
-                    await asyncio.to_thread(_wipe_item, sandbox_dir, item)
-                except (OSError, ValueError) as _exc:
-                    # ⚠ AND THE UNLINK BRANCH HAD NO HANDLER (§4GK round 7).
-                    # One `chmod 555 /workspace` from inside the container made
-                    # a PermissionError abort the whole loop, so nothing was
-                    # extracted and the client got an opaque 500 — the outcome
-                    # the "report, never raise" rule at the restore below
-                    # exists to eliminate, left open on its own wipe.
-                    not_cleared.append(f"{item.name} ({type(_exc).__name__})")
-                    continue
-                if item.exists() or item.is_symlink():
-                    not_cleared.append(item.name)
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zip_ref:
+                # VALIDATE FIRST, wipe second. Previously the sandbox was cleared
+                # before session.json was parsed, so a malformed session.json (or
+                # any mid-extraction error) destroyed the workspace with no
+                # rollback. Do all fallible parsing/size-checking up front.
+                total_uncompressed = sum(max(0, zi.file_size) for zi in zip_ref.infolist())
+                if total_uncompressed > _MAX_UNCOMPRESSED:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Archive inflates to {total_uncompressed // (1024*1024)} MB; "
+                               f"cap is {_MAX_UNCOMPRESSED // (1024*1024)} MB.",
+                    )
+                session_data = None
+                for zip_info in zip_ref.infolist():
+                    if zip_info.filename == "session.json":
+                        try:
+                            session_data = json.loads(zip_ref.read(zip_info.filename).decode("utf-8"))
+                        except (ValueError, UnicodeDecodeError):
+                            raise HTTPException(status_code=400, detail="session.json is not valid JSON")
+                        break
 
-            # 2. Restore session state.
-            chat_history = []
-            if session_data is not None:
-                chat_history = session_data.get("chat_history", [])
-                scratchpad_data = session_data.get("scratchpad", {})
-                if getattr(agent.context, 'scratchpad', None):
-                    agent.context.scratchpad.clear()
-                    if isinstance(scratchpad_data, dict):
-                        # Namespace-preserving restore (handles the legacy
-                        # flat shape too — those land in the GLOBAL scope,
-                        # not whatever namespace is currently active).
-                        agent.context.scratchpad.restore_state(scratchpad_data)
-
-            # 3. Extract files — WITH the modes and mtimes the archive
-            # carries (§4GK round 5). `write_bytes` + `mkdir` applied
-            # neither, so round 4's user-visible defect was only half
-            # fixed: through the agent, `run.sh` still came back 0o644 and
-            # every mtime was still the moment of the restore.
-            _dir_members = []
-            #: Members this restore could not write, as {path, reason}. A
-            #: PermissionError used to escape to the route's generic handler
-            #: — an opaque 500 handed to the operator AFTER the sandbox had
-            #: been wiped, with no way to tell which member failed (§4GK
-            #: round 6). The wipe and `_unfreeze_chain` between them make a
-            #: frozen directory recoverable; anything still unwritable after
-            #: that is reported by name instead of destroying the response.
-            unrestored = []
-            for zip_info in zip_ref.infolist():
-                if not zip_info.filename.startswith("sandbox/"):
-                    continue
-                rel_path = zip_info.filename[len("sandbox/"):]
-                if not rel_path:
-                    continue
-                # ⚠ AND THE MEMBER LOOP ITSELF COULD RAISE (§4GK round 7).
-                # Not only the two calls that had handlers: `.resolve()` and
-                # `.is_symlink()` are `os.lstat` underneath, and `lstat` on a
-                # 300-byte component answers ENAMETOOLONG — which `pathlib`
-                # re-raises rather than treating it as "not a link". Measured
-                # against the real route: `OSError [Errno 63] File name too
-                # long` out of the symlink CHECK, into the generic handler —
-                # a 500 with the sandbox already wiped. Everything a single
-                # member can do to this loop is THAT MEMBER's failure, and by
-                # here the old workspace is gone, so the whole per-member body
-                # reports and only the loop carries on.
-                try:
-                    extracted_path = (sandbox_dir / rel_path).resolve()
-                    # Prevent zip-slip traversal (relative_to-based; rejects
-                    # sibling-dir prefix escapes).
-                    #
-                    # ⚠ AND A REFUSED MEMBER IS STILL A MISSING MEMBER (§4GK
-                    # round 7). Four `continue`s in this loop dropped a member
-                    # without recording it, so the route answered
-                    # `{"status": "success", "unrestored": []}` over an archive
-                    # whose files are NOT on disk — and every client believes
-                    # that shape: app.js prints "Workspace loaded successfully",
-                    # the handheld printed "workspace restored." A refusal is a
-                    # decision the operator has to be able to see, especially
-                    # this one: a zip-slip member is the loudest thing an
-                    # archive can contain and it was the quietest thing in the
-                    # response.
-                    if not _is_within(sandbox_dir, extracted_path):
-                        unrestored.append({
-                            "path": rel_path,
-                            "reason": "REFUSED: escapes the sandbox (zip slip)"})
+                # 1. Clear sandbox safely (Preserve permanent skills) — only AFTER
+                # the archive validated above.
+                #: What the wipe could not remove. `ignore_errors=True` hid this:
+                #: a directory the restore itself froze at 0o555 (see
+                #: `_unfreeze_tree`) survived the wipe with its old contents and
+                #: was then presented as the restored workspace (§4GK round 6).
+                not_cleared = []
+                from ..utils.host_paths import listdir_in_sandbox   # §4XC r2 D: the root listed through an fd
+                for item in (sandbox_dir / n for n in sorted(listdir_in_sandbox(sandbox_dir))):
+                    if item.name == "acquired_skills":
                         continue
-                    if zip_info.is_dir():
-                        _why = _mkdir_unfreezing(extracted_path, sandbox_dir)
-                        if _why:
-                            unrestored.append({"path": rel_path, "reason": _why})
-                            continue
-                        # mode/mtime after the whole archive lands — see
-                        # `_restore_dir_metadata`.
-                        _dir_members.append((extracted_path, zip_info))
-                    else:
-                        _why = _mkdir_unfreezing(extracted_path.parent, sandbox_dir)
-                        if _why:
-                            unrestored.append({"path": rel_path, "reason": _why})
-                            continue
-                        # A member whose target (or whose parent) is a symlink
-                        # would write THROUGH it, outside the mount — the
-                        # `_is_within` check above resolves the path but a link
-                        # planted between that check and this write, or a link
-                        # already at the destination, still redirects the bytes.
-                        # Refuse both rather than follow (§4GJ R3) — and SAY so:
-                        # the bytes are not on disk, whatever the reason.
-                        if extracted_path.is_symlink() or extracted_path.parent.is_symlink():
+                    # ⚠ UNFREEZING IS NOT UNCONDITIONAL (§4GK round 7). Round 6
+                    # chmods a frozen tree writable so the wipe can clear a
+                    # directory the ARCHIVE froze — and `projects/` is frozen for
+                    # a different reason entirely: `set_workspace_readonly` makes a
+                    # RELEASED project 0o555/0o444, and the OS half of that
+                    # immutability was the last thing standing between a restore
+                    # and the human-attested deliverables inside it. Round 5's
+                    # `rmtree(ignore_errors=True)` could not delete through it;
+                    # round 6 could, silently, reporting `not_cleared: []` and
+                    # `{"status": "success"}` while the project rows pointed at a
+                    # deleted directory. A restore replaces the WORKSPACE, and a
+                    # released project is not part of what the archive owns.
+                    if item.name == "projects":
+                        not_cleared.append(
+                            f"{item.name} (released projects are never wiped by a "
+                            f"restore)")
+                        continue
+                    try:
+                        # §4XC r2: unfrozen, removed and unlinked through the pinned
+                        # walk from the sandbox root — `shutil.rmtree`/`unlink` by
+                        # path followed a parent swapped for a link mid-wipe
+                        # §4XC r2 D: OFF the event loop — a walk of a model-owned tree
+                        # must never be able to hold the whole API
+                        await asyncio.to_thread(_wipe_item, sandbox_dir, item)
+                    except (OSError, ValueError) as _exc:
+                        # ⚠ AND THE UNLINK BRANCH HAD NO HANDLER (§4GK round 7).
+                        # One `chmod 555 /workspace` from inside the container made
+                        # a PermissionError abort the whole loop, so nothing was
+                        # extracted and the client got an opaque 500 — the outcome
+                        # the "report, never raise" rule at the restore below
+                        # exists to eliminate, left open on its own wipe.
+                        not_cleared.append(f"{item.name} ({type(_exc).__name__})")
+                        continue
+                    if item.exists() or item.is_symlink():
+                        not_cleared.append(item.name)
+
+                # 2. Restore session state.
+                chat_history = []
+                if session_data is not None:
+                    chat_history = session_data.get("chat_history", [])
+                    scratchpad_data = session_data.get("scratchpad", {})
+                    if getattr(agent.context, 'scratchpad', None):
+                        agent.context.scratchpad.clear()
+                        if isinstance(scratchpad_data, dict):
+                            # Namespace-preserving restore (handles the legacy
+                            # flat shape too — those land in the GLOBAL scope,
+                            # not whatever namespace is currently active).
+                            agent.context.scratchpad.restore_state(scratchpad_data)
+
+                # 3. Extract files — WITH the modes and mtimes the archive
+                # carries (§4GK round 5). `write_bytes` + `mkdir` applied
+                # neither, so round 4's user-visible defect was only half
+                # fixed: through the agent, `run.sh` still came back 0o644 and
+                # every mtime was still the moment of the restore.
+                _dir_members = []
+                #: Members this restore could not write, as {path, reason}. A
+                #: PermissionError used to escape to the route's generic handler
+                #: — an opaque 500 handed to the operator AFTER the sandbox had
+                #: been wiped, with no way to tell which member failed (§4GK
+                #: round 6). The wipe and `_unfreeze_chain` between them make a
+                #: frozen directory recoverable; anything still unwritable after
+                #: that is reported by name instead of destroying the response.
+                unrestored = []
+                for zip_info in zip_ref.infolist():
+                    if not zip_info.filename.startswith("sandbox/"):
+                        continue
+                    rel_path = zip_info.filename[len("sandbox/"):]
+                    if not rel_path:
+                        continue
+                    # ⚠ AND THE MEMBER LOOP ITSELF COULD RAISE (§4GK round 7).
+                    # Not only the two calls that had handlers: `.resolve()` and
+                    # `.is_symlink()` are `os.lstat` underneath, and `lstat` on a
+                    # 300-byte component answers ENAMETOOLONG — which `pathlib`
+                    # re-raises rather than treating it as "not a link". Measured
+                    # against the real route: `OSError [Errno 63] File name too
+                    # long` out of the symlink CHECK, into the generic handler —
+                    # a 500 with the sandbox already wiped. Everything a single
+                    # member can do to this loop is THAT MEMBER's failure, and by
+                    # here the old workspace is gone, so the whole per-member body
+                    # reports and only the loop carries on.
+                    try:
+                        extracted_path = (sandbox_dir / rel_path).resolve()
+                        # Prevent zip-slip traversal (relative_to-based; rejects
+                        # sibling-dir prefix escapes).
+                        #
+                        # ⚠ AND A REFUSED MEMBER IS STILL A MISSING MEMBER (§4GK
+                        # round 7). Four `continue`s in this loop dropped a member
+                        # without recording it, so the route answered
+                        # `{"status": "success", "unrestored": []}` over an archive
+                        # whose files are NOT on disk — and every client believes
+                        # that shape: app.js prints "Workspace loaded successfully",
+                        # the handheld printed "workspace restored." A refusal is a
+                        # decision the operator has to be able to see, especially
+                        # this one: a zip-slip member is the loudest thing an
+                        # archive can contain and it was the quietest thing in the
+                        # response.
+                        if not _is_within(sandbox_dir, extracted_path):
                             unrestored.append({
                                 "path": rel_path,
-                                "reason": "REFUSED: destination (or its parent) is "
-                                          "a symlink"})
+                                "reason": "REFUSED: escapes the sandbox (zip slip)"})
                             continue
-                        _payload = zip_ref.read(zip_info.filename)
-                        try:
-                            _restore_file_member(extracted_path, _payload, zip_info, sandbox_dir)
-                        except OSError as exc:
-                            if exc.errno == errno.ELOOP:
-                                # a link planted between the check above and the
-                                # open: the same refusal, one race window later
+                        if zip_info.is_dir():
+                            _why = _mkdir_unfreezing(extracted_path, sandbox_dir)
+                            if _why:
+                                unrestored.append({"path": rel_path, "reason": _why})
+                                continue
+                            # mode/mtime after the whole archive lands — see
+                            # `_restore_dir_metadata`.
+                            _dir_members.append((extracted_path, zip_info))
+                        else:
+                            _why = _mkdir_unfreezing(extracted_path.parent, sandbox_dir)
+                            if _why:
+                                unrestored.append({"path": rel_path, "reason": _why})
+                                continue
+                            # A member whose target (or whose parent) is a symlink
+                            # would write THROUGH it, outside the mount — the
+                            # `_is_within` check above resolves the path but a link
+                            # planted between that check and this write, or a link
+                            # already at the destination, still redirects the bytes.
+                            # Refuse both rather than follow (§4GJ R3) — and SAY so:
+                            # the bytes are not on disk, whatever the reason.
+                            if extracted_path.is_symlink() or extracted_path.parent.is_symlink():
                                 unrestored.append({
                                     "path": rel_path,
-                                    "reason": "REFUSED: a symlink appeared at the "
-                                              "destination during the restore"})
+                                    "reason": "REFUSED: destination (or its parent) is "
+                                              "a symlink"})
                                 continue
-                            if exc.errno not in (errno.EACCES, errno.EPERM):
-                                # ⚠ AND THE OTHER ERRNOS STILL RAISED (§4GK round
-                                # 7). Confirmed against the real route: EISDIR (a
-                                # member whose name is an existing directory),
-                                # ENAMETOOLONG (a >255-byte component, which a zip
-                                # can carry and this filesystem cannot) and ENOSPC
-                                # (end to end, on a full disk) each reached the
-                                # generic handler — a 500 with an error id, AFTER
-                                # the wipe, for a fault that concerns ONE member.
-                                # By this line the old workspace is already gone,
-                                # so there is no failure mode left that is better
-                                # than reporting the member by name.
+                            _payload = zip_ref.read(zip_info.filename)
+                            try:
+                                _restore_file_member(extracted_path, _payload, zip_info, sandbox_dir)
+                            except OSError as exc:
+                                if exc.errno == errno.ELOOP:
+                                    # a link planted between the check above and the
+                                    # open: the same refusal, one race window later
+                                    unrestored.append({
+                                        "path": rel_path,
+                                        "reason": "REFUSED: a symlink appeared at the "
+                                                  "destination during the restore"})
+                                    continue
+                                if exc.errno not in (errno.EACCES, errno.EPERM):
+                                    # ⚠ AND THE OTHER ERRNOS STILL RAISED (§4GK round
+                                    # 7). Confirmed against the real route: EISDIR (a
+                                    # member whose name is an existing directory),
+                                    # ENAMETOOLONG (a >255-byte component, which a zip
+                                    # can carry and this filesystem cannot) and ENOSPC
+                                    # (end to end, on a full disk) each reached the
+                                    # generic handler — a 500 with an error id, AFTER
+                                    # the wipe, for a fault that concerns ONE member.
+                                    # By this line the old workspace is already gone,
+                                    # so there is no failure mode left that is better
+                                    # than reporting the member by name.
+                                    unrestored.append({"path": rel_path,
+                                                       "reason": _member_reason(exc)})
+                                    continue
+                                # ⚠ A FROZEN ANCESTOR IS NOT A BROKEN ARCHIVE (§4GK
+                                # round 6). This used to `raise` — into the route's
+                                # generic handler, i.e. an opaque 500 AFTER the
+                                # sandbox had been wiped, which is how one 0o555
+                                # directory made every later restore fail for ever.
+                                # Repair the chain and retry ONCE; a second failure
+                                # is REPORTED, never raised, because by here the old
+                                # workspace is already gone.
+                                if _unfreeze_chain(extracted_path.parent, sandbox_dir):
+                                    try:
+                                        _restore_file_member(extracted_path, _payload,
+                                                             zip_info, sandbox_dir)
+                                        continue
+                                    except OSError as retry_exc:
+                                        if retry_exc.errno == errno.ELOOP:
+                                            # the same refusal as above, one retry
+                                            # later — and equally worth saying
+                                            unrestored.append({
+                                                "path": rel_path,
+                                                "reason": "REFUSED: a symlink appeared "
+                                                          "at the destination during "
+                                                          "the restore"})
+                                            continue
+                                        exc = retry_exc
                                 unrestored.append({"path": rel_path,
                                                    "reason": _member_reason(exc)})
-                                continue
-                            # ⚠ A FROZEN ANCESTOR IS NOT A BROKEN ARCHIVE (§4GK
-                            # round 6). This used to `raise` — into the route's
-                            # generic handler, i.e. an opaque 500 AFTER the
-                            # sandbox had been wiped, which is how one 0o555
-                            # directory made every later restore fail for ever.
-                            # Repair the chain and retry ONCE; a second failure
-                            # is REPORTED, never raised, because by here the old
-                            # workspace is already gone.
-                            if _unfreeze_chain(extracted_path.parent, sandbox_dir):
-                                try:
-                                    _restore_file_member(extracted_path, _payload,
-                                                         zip_info, sandbox_dir)
-                                    continue
-                                except OSError as retry_exc:
-                                    if retry_exc.errno == errno.ELOOP:
-                                        # the same refusal as above, one retry
-                                        # later — and equally worth saying
-                                        unrestored.append({
-                                            "path": rel_path,
-                                            "reason": "REFUSED: a symlink appeared "
-                                                      "at the destination during "
-                                                      "the restore"})
-                                        continue
-                                    exc = retry_exc
-                            unrestored.append({"path": rel_path,
-                                               "reason": _member_reason(exc)})
-                except OSError as _member_exc:
-                    unrestored.append({"path": rel_path,
-                                       "reason": _member_reason(_member_exc)})
-            # Deepest first: nothing here needs its parent writable, and a
-            # directory's mtime is only final once everything inside it is.
-            for _dir_path, _dir_info in sorted(
-                    _dir_members, key=lambda pair: len(pair[0].parts), reverse=True):
-                _restore_dir_metadata(_dir_path, _dir_info, sandbox_dir)
+                    except OSError as _member_exc:
+                        unrestored.append({"path": rel_path,
+                                           "reason": _member_reason(_member_exc)})
+                # Deepest first: nothing here needs its parent writable, and a
+                # directory's mtime is only final once everything inside it is.
+                for _dir_path, _dir_info in sorted(
+                        _dir_members, key=lambda pair: len(pair[0].parts), reverse=True):
+                    _restore_dir_metadata(_dir_path, _dir_info, sandbox_dir)
 
-        if not_cleared or unrestored:
-            # Said out loud, on the wire, for the same reason the save side
-            # reports `omitted`: a restore that silently dropped members is
-            # how a permissions glitch turns into data loss the operator
-            # only discovers from the missing file (§4GJ round 4, §4GK
-            # round 6).
-            pretty_log("workspace/load",
-                       f"incomplete restore: {len(not_cleared)} entr(ies) "
-                       f"survived the wipe {not_cleared[:5]}, "
-                       f"{len(unrestored)} member(s) unwritable "
-                       f"{[u['path'] for u in unrestored[:5]]}",
-                       icon=Icons.WARN, level="WARNING")
-        return {"status": "success", "chat_history": chat_history,
-                "not_cleared": not_cleared, "unrestored": unrestored}
-    except HTTPException:
-        raise
-    except zipfile.BadZipFile:
-        raise HTTPException(status_code=400, detail="Invalid zip file format")
-    except Exception:
-        # Don't leak internal exception text to the client.
-        _eid = _log_internal_error("workspace/load")
-        raise HTTPException(status_code=500, detail=f"Workspace load failed (error id {_eid}).")
+            if not_cleared or unrestored:
+                # Said out loud, on the wire, for the same reason the save side
+                # reports `omitted`: a restore that silently dropped members is
+                # how a permissions glitch turns into data loss the operator
+                # only discovers from the missing file (§4GJ round 4, §4GK
+                # round 6).
+                pretty_log("workspace/load",
+                           f"incomplete restore: {len(not_cleared)} entr(ies) "
+                           f"survived the wipe {not_cleared[:5]}, "
+                           f"{len(unrestored)} member(s) unwritable "
+                           f"{[u['path'] for u in unrestored[:5]]}",
+                           icon=Icons.WARN, level="WARNING")
+            return {"status": "success", "chat_history": chat_history,
+                    "not_cleared": not_cleared, "unrestored": unrestored}
+        except HTTPException:
+            raise
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="Invalid zip file format")
+        except Exception:
+            # Don't leak internal exception text to the client.
+            _eid = _log_internal_error("workspace/load")
+            raise HTTPException(status_code=500, detail=f"Workspace load failed (error id {_eid}).")
+    finally:
+        if sem is not None:
+            sem.release()
+
+
+def _load_refused(agent) -> JSONResponse:
+    n = _turns_in_flight(agent)
+    what = f"{n} request{' is' if n == 1 else 's are'} running or waiting" if n else "The agent is working in the background"
+    return JSONResponse(status_code=409, content={
+        "error": f"{what}. A workspace load replaces the files in use: stop the work or wait, then load again."})
+
 
 @router.get("/api/sessions", dependencies=[Security(verify_api_key)])
 async def sessions_list(request: Request, limit: int = 50):
@@ -3760,6 +3794,29 @@ def _session_focus_pid(agent, request) -> "str | None":
     return pid if isinstance(pid, str) and pid else None
 
 
+def _free_upload_name(folder: Path, name: str) -> str:
+    """`name`, or `stem-2.ext`, `stem-3.ext`… for the first one nothing holds (a dangling link holds its name too;
+    `a.tar.gz` → `a-2.tar.gz`). With no free name, or a folder that cannot be asked, the upload is REFUSED: giving
+    the name back replaced the file this exists to keep."""
+    p = Path(name)
+    stem, ext = p.stem, p.suffix
+    if stem.lower().endswith(".tar") and len(stem) > 4:
+        stem, ext = stem[:-4], stem[-4:] + ext
+    for n in range(1, 1000):
+        cand = name if n == 1 else str(p.with_name(f"{stem}-{n}{ext}"))
+        try:
+            target = folder / cand
+            if not (target.exists() or target.is_symlink()):
+                return cand
+        except OSError:
+            break
+    raise HTTPException(status_code=409, detail="A file with that name is there and no free name was found. Rename the file and upload it again.")
+
+
+#: a name is chosen and written under this: two uploads of one name each got `name-2` and one was lost
+_UPLOAD_NAME_LOCK = asyncio.Lock()
+
+
 @router.post("/api/upload", dependencies=[Security(verify_api_key)])
 async def upload_file(request: Request, file: UploadFile = File(...)):
     agent = get_agent(request)
@@ -3787,6 +3844,9 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         stored_name = f"mu_{_uuid.uuid4().hex[:8]}_{_safe}"
     else:
         stored_name = file.filename
+        # §4XY: `?on_conflict=rename` (the dashboard) keeps a file that is already there and
+        # stores this one beside it as `name-2.ext`; without it an upload replaces, as before
+    _rename = str((_qp.get("on_conflict") if _qp else None) or "").strip().lower() == "rename" and not _member_upload
     file_path = (sandbox_dir / stored_name).resolve()
     # ⚠ Containment is checked against the TRUE sandbox root, not against
     # `sandbox_dir`. `sandbox_dir` is DERIVED from the client-supplied
@@ -3805,15 +3865,23 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
     # Read with size cap before writing — same DoS guard as workspace/load.
     body = await _read_capped(file)
 
-    # §4XC r2: never `open(file_path, "wb")` by path — a link planted at the
-    # name (or a parent swapped for one after the check above) sent the bytes
-    # onto the host. The write is atomic and walked from the OUTER root with
-    # O_NOFOLLOW at every folder; a link at the name is replaced, never followed.
-    from ..utils.host_paths import write_into_sandbox
-    try:
-        await asyncio.to_thread(write_into_sandbox, sandbox_dir, file_path, body)
-    except (OSError, ValueError):
-        raise HTTPException(status_code=400, detail="Invalid filename")
+    # §4XY r2: a renamed upload is named AFTER the read (the long step) and written under the same lock: two
+    # uploads of one name each got `name-2` and one was lost. The name is one nothing holds, so it is no link.
+    async with _UPLOAD_NAME_LOCK:
+        if _rename:
+            stored_name = _free_upload_name(sandbox_dir, stored_name)
+            file_path = (sandbox_dir / stored_name).resolve()
+            if not _is_within(sandbox_dir, file_path):
+                raise HTTPException(status_code=400, detail="Invalid filename")
+        # §4XC r2: never `open(file_path, "wb")` by path — a link planted at the
+        # name (or a parent swapped for one after the check above) sent the bytes
+        # onto the host. The write is atomic and walked from the OUTER root with
+        # O_NOFOLLOW at every folder; a link at the name is replaced, never followed.
+        from ..utils.host_paths import write_into_sandbox
+        try:
+            await asyncio.to_thread(write_into_sandbox, sandbox_dir, file_path, body)
+        except (OSError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid filename")
     if _member_upload:
         try:
             agent._note_member_files({stored_name}, member=_member_id_of(request))   # §4QG: the uploader's own

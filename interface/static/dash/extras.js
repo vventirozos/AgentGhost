@@ -1,7 +1,7 @@
 // The dashboard beside the conversation: files, the buttons of a message, notifications, reasoning effort.
-import { api } from './live.js?v=8';
+import { api } from './live.js?v=9';
 import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=3';
-import { $, h, icon, I, store } from './dom.js?v=1';
+import { $, h, icon, I, store, uuid } from './dom.js?v=2';
 import { applyEffortSelector, effortForPayload, pickEffort, EFFORT_LEVELS } from '../effort.js?v=1.4';
 
 const size = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
@@ -114,7 +114,7 @@ export function initExtras(c) {
   // ----- notifications: what Ghost reports by itself. The list is shared by the tabs of this browser -----
   const NOTES = 'ghost_dash_notices', bell = $('#bell'), panel = $('#notices'); let mem = { list: [], known: [] }, off = false, acked = null, polling = false;
   // each browser reads for itself: two computers with one name would take each other's
-  let who = store.get('ghost_dash_reader'); if (!who) { store.set('ghost_dash_reader', 'web-dash-' + crypto.randomUUID().slice(0, 8)); who = store.get('ghost_dash_reader') || 'web-dash'; }
+  let who = store.get('ghost_dash_reader'); if (!who) { store.set('ghost_dash_reader', 'web-dash-' + uuid().slice(0, 8)); who = store.get('ghost_dash_reader') || 'web-dash'; }
   const notes = () => { const n = json(NOTES); return n && Array.isArray(n.list) && Array.isArray(n.known) ? n : mem; };
   const write = (n) => { mem = n; store.set(NOTES, JSON.stringify(n)); drawBell(); };
   const when = (t) => { const s = Date.now() / 1000 - t; return !(s >= 0) ? '' : s < 60 ? 'just now' : s < 3600 ? `${Math.floor(s / 60)} min ago` : new Date(t * 1000).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); };
@@ -151,6 +151,8 @@ export function initExtras(c) {
   }
   const granted = () => typeof Notification !== 'undefined' && Notification.permission === 'granted' && 'serviceWorker' in navigator && 'PushManager' in window;
   if (granted()) push().catch(() => {});
+  /* a new service worker waits until every page of the old one is closed, and this page has no "new version" line: it says it started, and the worker takes over when no other page is open */
+  navigator.serviceWorker?.getRegistration().then((r) => { const tell = (w) => w?.postMessage({ type: 'DASH_START' }); tell(r?.waiting); r?.addEventListener('updatefound', () => { const w = r.installing; w?.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) tell(w); }); }); }).catch(() => {});
   navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'push-resubscribed') push().catch(() => {}); else if (e.data?.type === 'push-click' && e.data.tag === 'ghost-notify') poll().then(() => list(true)); });
   /** A reply arrived: this page took it, so the server sends no push. With the page out of sight, say so here. */
   async function replied() { if (!document.hidden || !granted()) return; try { (await navigator.serviceWorker.ready).showNotification('Ghost', { body: 'The reply is ready.', tag: 'ghost-reply', icon: '/static/icons/icon-192.png?v=2', data: { url: location.pathname + location.search } }); } catch { /* no alert */ } }
@@ -158,10 +160,23 @@ export function initExtras(c) {
   // ----- reasoning effort: shown when the agent offers it, as signal bars; the list behind them has the model's own words -----
   const effort = $('#effort'), bars = () => { $('#signal').dataset.level = EFFORT_LEVELS.indexOf(effort.value) + 1; effort.title = 'Reasoning effort: ' + (effort.selectedOptions[0]?.textContent || ''); };
   effort.onchange = () => { pickEffort(effort); bars(); };
-  const health = async () => { try { applyEffortSelector(effort, await api.health()); bars(); } catch { /* it stays as it is */ } };
+  // ----- the agent itself: which model answers, and whether it answers at all -----
+  const state = $('#state'); let misses = 0, told = false;
+  const paint = (cls, text, title) => { state.className = cls; state.replaceChildren(h('i'), h('span', '', text)); state.title = title; state.hidden = false; };
+  const health = async () => {
+    let d; try { d = await api.health(); } catch (e) {
+      // one missed answer is a busy moment; two in a row is an agent that is away
+      if (++misses >= 2) { paint('off', 'Agent offline', 'The agent does not answer: ' + e.message); if (!told) { told = true; say('The agent does not answer. Messages cannot be sent until it is back.', 10); } }
+      return;
+    }
+    if (told) say('The agent is back.', 6); misses = 0; told = false;
+    const m = d.model_profile || {}, name = String(m.server_model || m.name || '').replace(/\.gguf$/i, ''), work = Number(d.foreground_requests) > 0, up = Number(d.uptime_s);
+    paint(work ? 'work' : 'ok', name ? (name.length > 34 ? name.slice(0, 33) + '…' : name) : 'Agent online', [name && 'Model: ' + name, work ? 'Working on a request' : 'Idle', up > 0 && 'Up ' + (up < 5400 ? Math.round(up / 60) + ' min' : up < 172800 ? Math.round(up / 3600) + ' h' : Math.round(up / 86400) + ' days')].filter(Boolean).join(' · '));
+    try { applyEffortSelector(effort, d); bars(); } catch { /* it stays as it is */ }
+  };
 
   const all = () => { poll(); health(); }; all(); drawBell();
-  setInterval(() => { poll(); if (!document.hidden) health(); }, 30000); document.addEventListener('visibilitychange', () => { if (!document.hidden) all(); });
+  setInterval(() => { poll(); if (!document.hidden) health(); }, 30000); setInterval(() => { if (misses && !document.hidden) health(); }, 5000); /* an agent that is away is asked more often */ document.addEventListener('visibilitychange', () => { if (!document.hidden) all(); });
   addEventListener('pointerdown', (e) => { if (!panel.hidden && !e.target.closest?.('#alerts')) list(false); if (!menu.hidden && !e.target.closest?.('#files,#plus')) open(false); }, true);
   return { attached: () => files().length > 0, moved: drawChips, waiting: () => held.map((f) => [f.sid, f.name]), stopUpload: () => rising?.abort(), busy: () => !!working, upload, actions, replied, effort: () => effortForPayload(effort),
     escape() { if (!menu.hidden) { open(false); plus.focus(); return true; } if (!panel.hidden) { list(false); bell.focus(); return true; } return false; } };

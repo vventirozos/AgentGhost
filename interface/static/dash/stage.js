@@ -4,7 +4,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { createCloud } from './cloud.js?v=1';
-import { initUI } from './ui.js?v=11';
+import { initUI } from './ui.js?v=13';
 
 const FAMILY = { web:'#48b4ff', code:'#2fe0cb', work:'#ffae57', memory:'#a566ff', media:'#86e07a' };
 const FAIL = new THREE.Color('#ff4150');
@@ -122,7 +122,7 @@ TOOLS.forEach(([name,fam,icon,pat],i)=>{ const ang=(75-30*i)*Math.PI/180, pos=ne
   halo.scale.setScalar(3.6); halo.position.copy(pos).setZ(-.6); halo.renderOrder=1; world.add(halo);
   const anchor=new THREE.Vector3(pos.x/RX*.80,pos.y/RY*.80,.66).normalize(); U.uAnchor.value[i].copy(anchor);
   const b={...U,uFrom:{value:new THREE.Vector3()},uDir:{value:anchor},uC:u.uC,uPow:{value:0},uGrow:{value:0},uRun:{value:rnd()*9}};
-  const el=document.createElement('div'); el.className='l'; const t=document.createElement('b'); t.textContent=name; const s=document.createElement('span'); el.append(t,s); labels.append(el); const cx=Math.cos(ang); el.style.textAlign=Math.abs(cx)<.4?'center':cx<0?'right':'left';
+  const el=document.createElement('div'); el.className='l'; const t=document.createElement('b'); t.textContent=name; const s=document.createElement('span'); el.append(t,s); labels.append(el); el.tabIndex=0; el.setAttribute('role','button'); el.setAttribute('aria-label',`${name}: what it did`); el.addEventListener('keydown',e=>{ if(e.key!=='Enter'&&e.key!==' ') return; e.preventDefault(); ui?.clickCube(i); }); const cx=Math.cos(ang); el.style.textAlign=Math.abs(cx)<.4?'center':cx<0?'right':'left';
   cubes.push({name,i,ang,pos,home:pos.clone(),anchor,g,u,b,link:0,el,s,halo,color:new THREE.Color(FAMILY[fam]),on:0,target:0,fail:0,dir:1,flow:1,until:0,shake:0,hover:0});
 });
 
@@ -193,6 +193,11 @@ let voiceWho=null, voiceLevel=0, histT=0;
 ui=initUI({ calm:calm<1, id, name:i=>TOOLS[i][0], color:n=>FAMILY[TOOLS[id(n)][1]], ink:()=>INK, W:()=>W, H:()=>H, cube:i=>cubes[i].box, label:i=>cubes[i].el,
   reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); }, core:()=>{ const r=2.0*U.uPx.value/renderer.getPixelRatio(); return {x:W/2-r,y:CY-r,w:r*2,h:r*2}; }, start:i=>{ cubes[i].until=0; start(i,''); }, stop:(i,bad)=>stop(i,'',bad), think:v=>thinking=v, voice:(w,l)=>{ voiceWho=w; voiceLevel=l; } });
 step(1/60); ui.boot();
-let last=0, slow=0; window.__fps=0;
+let last=0, slow=0, moved=performance.now(); window.__fps=0;
+for(const t of ['pointermove','pointerdown','keydown','wheel']) addEventListener(t,()=>{ moved=performance.now(); },{passive:true,capture:true});
+// Nothing happening: the scene is drawn 30 times a second, and 10 when the window is not the one in use. It shares
+// the graphics card with whatever else runs on this computer (on the agent's own host, the model). `?fps=full` turns this off.
+const moving=()=>thinking>0||!!voiceWho||U.uVol.value>.01||(read>0&&read<1)||performance.now()-moved<3000||cubes.some(c=>c.target||c.on>.03||c.until)||ui.lively();
+const FULL=Q.get('fps')==='full';
 if(Q.has('at')){ const T=+Q.get('at'); for(let t=0;t<T;t+=1/60) step(1/60); composer.render(); window.__ready=true; }
-else requestAnimationFrame(function loop(n){ const dt=Math.min(.05,(n-last)/1000||.016); window.__fps+=(1000/Math.max(1,n-last)-window.__fps)*.05; if(document.hidden||n-last>400) slow=0; else slow=Math.max(0,slow+(n-last>24?1:-1)); if(slow>90&&cap>.8){ slow=0; cap=Math.min(cap,devicePixelRatio)*.75; resize(); } last=n; step(dt); composer.render(); window.__ready=true; requestAnimationFrame(loop); });
+else requestAnimationFrame(function loop(n){ const idle=!FULL&&!moving(), gap=idle?(document.hasFocus()?1000/30:1000/10):0; if(n-last<gap-2){ requestAnimationFrame(loop); return; } const dt=Math.min(idle?.1:.05,(n-last)/1000||.016); window.__fps+=(1000/Math.max(1,n-last)-window.__fps)*.05; if(document.hidden||idle||n-last>400) slow=0; else slow=Math.max(0,slow+(n-last>24?1:-1)); if(slow>90&&cap>.8){ slow=0; cap=Math.min(cap,devicePixelRatio)*.75; resize(); } last=n; step(dt); composer.render(); window.__ready=true; requestAnimationFrame(loop); });

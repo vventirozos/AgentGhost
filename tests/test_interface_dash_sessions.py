@@ -9,7 +9,7 @@ playwright_api = pytest.importorskip("playwright.sync_api")
 
 STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 STAGE = """
-import { initUI } from './ui.js?v=11';
+import { initUI } from './ui.js?v=13';
 const TOOLS = ['Files', 'Web Search', 'Code Sandbox', 'System', 'Projects'];
 const box = {x: 700, y: 300, w: 40, h: 40}, el = document.createElement('div'); let reading = false;
 const ui = initUI({calm: true, id: t => TOOLS.indexOf(t), name: i => TOOLS[i], color: () => '#fff', ink: () => '#fff', W: () => innerWidth, H: () => innerHeight,
@@ -148,7 +148,7 @@ def page(browser):
 
 def _open(page):
     page.click("#tab")
-    page.wait_for_selector("#slist button")
+    page.wait_for_selector("#slist .open")
 
 
 def test_closed_on_every_load_and_newest_first(page):
@@ -177,14 +177,14 @@ def test_opening_one_replaces_the_conversation_and_the_next_message_goes_there(p
     sent = page.agent.chats[0]
     assert sent["session_id"] == "old"
     assert [m["content"] for m in sent["messages"]] == ["Plan a weekend in Kos", "**Saturday:** the old town.", "And Sunday?"]
-    # no switching while a request runs: the reply would land in the wrong conversation
+    # no switching before the request has its id (the made-up agent holds the headers back): nothing could pick it up again
     _open(page)
-    assert page.locator("#slist button:disabled").count() == 2
+    assert page.locator("#slist .open:disabled").count() == 2
     page.agent.sessions["old"] = sent["messages"] + [{"role": "assistant", "content": "The beach."}]
     page.agent.answer("The beach.")
     page.wait_for_function("document.querySelector('#slist').textContent.includes('4 messages')")
-    assert page.locator("#slist button:disabled").count() == 0
-    assert page.get_attribute("#slist button:has-text('Kos')", "aria-current") == "true"
+    assert page.locator("#slist .open:disabled").count() == 0
+    assert page.get_attribute("#slist .open:has-text('Kos')", "aria-current") == "true"
 
 
 def test_escape_and_a_click_outside_close_only_the_list(page):
@@ -206,7 +206,7 @@ def test_what_can_go_wrong_is_said_in_the_list(page):
     page.agent.sessions.pop("new")
     page.click("#slist li:nth-child(1) button")
     page.wait_for_function("document.querySelector('#snote').textContent.includes('no longer exists')")
-    assert page.locator("#slist button").count() == 1 and page.text_content("#log") == ""
+    assert page.locator("#slist .open").count() == 1 and page.text_content("#log") == ""
     page.keyboard.press("Escape")
     page.agent.status = 503
     page.click("#tab")
@@ -287,7 +287,7 @@ def test_late_output_of_a_stopped_request_does_not_reach_the_next_conversation(p
     page.click("#go")                                                    # the stop call fails here, the stream stays open
     page.wait_for_function("document.querySelector('#go').title === 'Send'")
     _open(page)
-    page.click("#slist button:has-text('Haiku')")
+    page.click("#slist .open:has-text('Haiku')")
     page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
     before = page.text_content("#log")
     for frame in (_frame(seq=1, tools={"execute": 1}, label="Running execute…", running=True),
@@ -476,7 +476,7 @@ def test_clear_all_needs_a_second_click_and_empties_the_page(page):
     page.agent.stuck = {"old"}
     page.click("#wipe")
     page.wait_for_function("document.querySelector('#snote').textContent.includes('1 of 2 could not')")
-    assert sorted(page.agent.deleted) == ["new", "old"] and page.locator("#slist button").count() == 1
+    assert sorted(page.agent.deleted) == ["new", "old"] and page.locator("#slist .open").count() == 1
     assert page.text_content("#log") == "" and page.evaluate("sessionStorage.ghost_dash_session") != "new"
     page.agent.stuck = set()
     page.click("#wipe")
@@ -617,7 +617,7 @@ def test_waiting_messages_survive_a_reload_and_belong_to_their_conversation(page
     _idle(page)
     assert len(page.agent.chats) == 1
     _open(page)
-    page.click("#slist button:has-text('Haiku')")
+    page.click("#slist .open:has-text('Haiku')")
     page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
     assert page.is_hidden("#queue")
 
@@ -681,7 +681,7 @@ def test_messages_left_in_a_conversation_open_in_another_tab(page):
     b.goto("http://localhost/dash")
     b.wait_for_function("window.__ready")
     _open(b)
-    b.click("#slist button:has-text('Not sent yet')")
+    b.click("#slist .open:has-text('Not sent yet')")
     b.wait_for_function("document.querySelector('#queue').textContent.includes('held')")
     b.close()
 
@@ -791,7 +791,7 @@ def test_a_new_chat_leaves_a_way_back_to_unsent_messages(page):
     page.wait_for_function("document.querySelector('#queue').hidden")
     if page.is_hidden("#drawer"):
         _open(page)
-    page.click("#slist button:has-text('Not sent yet')")
+    page.click("#slist .open:has-text('Not sent yet')")
     page.wait_for_function("document.querySelector('#queue').textContent.includes('held')")
 
 
@@ -1267,7 +1267,7 @@ def test_an_attached_file_stays_with_its_conversation(page):
     page.agent.answer("ok")
     _idle(page)
     _open(page)
-    page.click("#slist button >> nth=0")
+    page.click("#slist .open >> nth=0")
     page.wait_for_function("document.querySelector('#log').textContent.includes('a1')")
     assert "plan.txt" in page.inner_text("#chips")
 
@@ -1359,11 +1359,11 @@ def test_clearing_all_sessions_keeps_the_open_edit(page):
 def test_a_file_in_a_new_chat_can_be_found_again(page):
     page.set_input_files("#pick", [_file()])
     _open(page)
-    page.click("#slist button:has-text('Haiku')")
+    page.click("#slist .open:has-text('Haiku')")
     page.wait_for_function("document.querySelector('#log').textContent.includes('Snow')")
     assert page.is_hidden("#chips")
     _open(page)
-    page.click("#slist button:has-text('plan.txt')")
+    page.click("#slist .open:has-text('plan.txt')")
     page.wait_for_selector("#chips li")
 
 

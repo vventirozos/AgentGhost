@@ -109,7 +109,7 @@ export const api = {
   say: async (text) => (await ok(await post('/api/tts', { text }))).arrayBuffer(),
   hear: async (blob, name) => { const f = new FormData(); f.append('file', blob, name); return (await ok(await call('/api/stt', { method: 'POST', body: f }))).json(); },
   health: async () => (await ok(await call('/api/health', { signal: AbortSignal.timeout(10000) }))).json(),
-  upload: async (file, name, session_id, signal) => { const f = new FormData(); f.append('file', file, name); const d = await (await ok(await call('/api/upload?session_id=' + encodeURIComponent(session_id), { method: 'POST', body: f, signal }))).json(); if (d.error) throw new Error(String(d.error)); return typeof d.filename === 'string' && d.filename ? d.filename : name; },
+  upload: async (file, name, session_id, signal) => { const f = new FormData(); f.append('file', file, name); const d = await (await ok(await call('/api/upload?on_conflict=rename&session_id=' + encodeURIComponent(session_id), { method: 'POST', body: f, signal }))).json(); if (d.error) throw new Error(String(d.error)); return typeof d.filename === 'string' && d.filename ? d.filename : name; },
   download: async (name, session_id) => (await ok(await call('/api/download/' + encodeURIComponent(name), { headers: { 'X-Ghost-Session': session_id } }))).blob(),
   // the whole sandbox and this conversation as a zip; `missing` = files the agent could not read
   save: async (chat_history) => { const r = await ok(await post('/api/workspace/save', { chat_history })); return { blob: await r.blob(), name: /filename="?([^";]+)/.exec(r.headers.get('content-disposition') || '')?.[1] || `workspace_${new Date().toISOString().replace(/[:.]/g, '-')}.zip`, missing: Number(r.headers.get('X-Ghost-Archive-Omitted')) || 0 }; },
@@ -120,5 +120,5 @@ export const api = {
   notices: async (who) => (await ok(await call(`/api/notifications/pending?consumer=${encodeURIComponent(who)}&limit=50`))).json(),
   noticed: async (who, watermark) => ok(await post('/api/notifications/ack', { consumer: who, watermark })),
   pushKey: async () => (await ok(await call('/api/push/vapid'))).json(),
-  subscribe: async (subscription) => ok(await post('/api/push/subscribe', { subscription })),
+  subscribe: async (subscription) => ok(await post('/api/push/subscribe', { subscription, page: 'dash' })),
 };

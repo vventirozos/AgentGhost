@@ -287,7 +287,16 @@ def _push_endpoint_allowed(endpoint: str) -> bool:
                for sfx in _PUSH_HOST_SUFFIXES)
 
 
-def add_subscription(subscription: Dict[str, Any]) -> bool:
+#: the pages a notification may open (§4XY): a device opens the one it subscribed from
+_CLICK_PAGES = {"dash": "/dash", "/dash": "/dash", "classic": "/", "/": "/"}
+
+
+def click_page(page: Any) -> str:
+    """Our own page for a client-supplied name; anything unknown is the classic page."""
+    return _CLICK_PAGES.get(page, "/") if isinstance(page, str) else "/"
+
+
+def add_subscription(subscription: Dict[str, Any], page: Any = None) -> bool:
     """Store (upsert by endpoint). Returns False on a malformed payload."""
     if not isinstance(subscription, dict):
         return False
@@ -308,6 +317,14 @@ def add_subscription(subscription: Dict[str, Any]) -> bool:
             subs = _load_subs()
         except SubscriptionsUnreadable:
             return False      # refuse: writing here destroys every device
+        # one browser has ONE endpoint for both pages, and each page posts it again at every start: the page is the
+        # one that posted last and named itself. A post that names none (or a name we do not know) keeps what is there.
+        old = subs.get(endpoint)
+        target = _CLICK_PAGES.get(page) if isinstance(page, str) else None
+        if target is None:
+            target = click_page(old.get("page")) if isinstance(old, dict) else "/"
+        if target != "/":
+            subscription["page"] = target
         subs[endpoint] = subscription
         _save_subs(subs)
     return True
@@ -363,8 +380,10 @@ def broadcast(title: str, body: str, *, url: str = "/", tag: str = "") -> int:
         logger.warning("webpush: %d subscription(s) but the VAPID key is "
                        "unusable — push is off", len(subs))
         return 0
-    payload = json.dumps({
-        "title": title[:120], "body": body[:400], "url": url, "tag": tag})
+    def _payload(sub: Dict[str, Any]) -> str:
+        # §4XY: the default click target is the page this device subscribed from
+        own = click_page(sub.get("page")) if url == "/" else url
+        return json.dumps({"title": title[:120], "body": body[:400], "url": own, "tag": tag})
     sent = 0
     dead: List[str] = []
     auth_dead: List[str] = []
@@ -380,8 +399,8 @@ def broadcast(title: str, body: str, *, url: str = "/", tag: str = "") -> int:
             continue
         try:
             webpush(
-                subscription_info=sub,
-                data=payload,
+                subscription_info={"endpoint": endpoint, "keys": sub.get("keys")},   # the address that was CHECKED
+                data=_payload(sub),
                 vapid_private_key=signer,
                 vapid_claims={"sub": cfg.get("sub", "mailto:ghost@localhost")},
                 ttl=3600,

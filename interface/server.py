@@ -9,6 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
+from urllib.parse import urlsplit as _urlsplit
 import uuid
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.requests import ClientDisconnect as _ClientDisconnect
@@ -393,7 +394,7 @@ def _upstream_failure(label: str, exc: Exception) -> JSONResponse:
         status = resp.status_code
         body = ""
         try:
-            body = (resp.text or "")[:400]
+            body = (resp.text or "")[:_UPSTREAM_BODY_READ]
         except Exception:  # noqa: BLE001 — an UNREAD streamed body
             # `raise_for_status()` on a `stream=True` response leaves the body
             # unread, and `.text` then raises ResponseNotRead — so the two
@@ -408,9 +409,45 @@ def _upstream_failure(label: str, exc: Exception) -> JSONResponse:
             # half is `_buffer_error_body` in the streamed proxies, so by the
             # time we get here the body is buffered or genuinely gone.
             body = ""
-        detail = body or f"upstream returned HTTP {status}"
+        detail = _upstream_sentence(body)[:400] or f"upstream returned HTTP {status}"
     logger.error("%s: %s", label, detail)
     return _err_json(status, f"{label}: {detail}")
+
+
+def _upstream_sentence(body: str) -> str:
+    """The agent's error as a sentence: `{"detail": "File not found"}` reached the page as
+    `Download proxy error: {"detail":"File not found"}` (§4XY). Anything else stays as it is."""
+    try:
+        d = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        return body
+    said = _said(d) if isinstance(d, dict) else ""
+    return said[:400] if said else body
+
+
+#: the whole error is read before it is cut: a body cut at 400 characters no longer parsed, and went out as JSON
+_UPSTREAM_BODY_READ = 65536
+
+
+def _said(v, depth: int = 0) -> str:
+    """The sentence inside an error value: a string; a dict's detail/error/message/msg; a validation list's entries
+    (`field: message`, the first three)."""
+    if isinstance(v, str):
+        return v.strip()
+    if depth > 3:
+        return ""
+    if isinstance(v, dict):
+        for k in ("detail", "error", "message", "msg"):
+            if k in v:
+                s = _said(v[k], depth + 1)
+                if s:
+                    loc = v.get("loc") if k == "msg" else None
+                    where = ".".join(str(x) for x in loc if x not in ("body", "query")) if isinstance(loc, list) else ""
+                    return f"{where}: {s}" if where else s
+        return ""
+    if isinstance(v, list):
+        return "; ".join(s for s in (_said(x, depth + 1) for x in v[:3]) if s)
+    return ""
 
 
 def _err_json(status: int, msg: str) -> JSONResponse:
@@ -573,6 +610,10 @@ STATIC_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 STATIC_REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate"
 
 
+def _is_dash_asset(path: str) -> bool:
+    return "/dash/" in str(path or "").replace("\\", "/").lower()      # macOS serves /static/DASH/ too
+
+
 class VersionedStaticFiles(StaticFiles):
     """StaticFiles that states a Cache-Control policy keyed on `?v=`."""
 
@@ -583,6 +624,11 @@ class VersionedStaticFiles(StaticFiles):
             qs = qs.decode("latin-1", errors="replace")
         versioned = any(part.startswith("v=") and len(part) > 2
                         for part in qs.split("&"))
+        # §4XY: the dashboard's files are never "immutable". Its modules import each other by
+        # `?v=`, so one forgotten bump (or a bump in the wrong file) pinned old code for a year;
+        # an ETag round trip per file costs nothing on this network.
+        if _is_dash_asset(scope.get("path", "")):
+            versioned = False
         response.headers["Cache-Control"] = (
             STATIC_IMMUTABLE_CACHE_CONTROL if versioned else STATIC_REVALIDATE_CACHE_CONTROL)
         return response
@@ -1055,7 +1101,8 @@ def _keyed_page(request: Request, key: str | None, page: str):
         # FIRST, then the URL is scrubbed. Scrubbing before the capture
         # would leave the page unauthenticated.
         + URL_KEY_SCRUB_SCRIPT
-        + f'<link rel="manifest" href="/manifest.webmanifest?key={quote(GHOST_API_KEY)}">\n'
+        + f'<link rel="manifest" href="/manifest.webmanifest?key={quote(GHOST_API_KEY)}'
+          f'{"&page=dash" if page.startswith("dash/") else ""}">\n'
     )
     # The last face picked (any browser, any device) rides in as a <meta>
     # so matrix_graph.js boots straight into it. Only when a pick has ever
@@ -1111,7 +1158,7 @@ def _keyed_page(request: Request, key: str | None, page: str):
     return response
 
 @app.get("/manifest.webmanifest")
-async def get_manifest(key: str | None = None):
+async def get_manifest(key: str | None = None, page: str | None = None):
     """PWA manifest (key-gated like `/`). iOS requires a manifest for
     Add-to-Home-Screen installation, which in turn is the ONLY context
     Safari delivers web push to. start_url embeds the key so the
@@ -1124,7 +1171,8 @@ async def get_manifest(key: str | None = None):
         "name": "Ghost",
         "short_name": "Ghost",
         "description": "Ghost agent console",
-        "start_url": f"/?key={quote(GHOST_API_KEY)}",
+        # §4XY: installed from the dashboard, the app opens the dashboard
+        "start_url": f"{webpush_notify.click_page(page)}?key={quote(GHOST_API_KEY)}",
         "scope": "/",
         "display": "standalone",
         "background_color": "#05060a",
@@ -1915,7 +1963,15 @@ async def push_subscribe(request: Request):
     sub = body.get("subscription")
     if not isinstance(sub, dict):
         return _err_json(400, "Malformed push subscription.")
-    if not webpush_notify.add_subscription(sub):
+    page = body.get("page")
+    if not isinstance(page, str):
+        # the classic page names none: the page that sent this is in its Referer. Without one, what is stored stays
+        try:
+            path = _urlsplit(request.headers.get("referer") or "").path
+        except ValueError:
+            path = ""
+        page = {"/": "classic", "/dash": "dash"}.get(path)
+    if not webpush_notify.add_subscription(sub, page=page):
         # `add_subscription` returns False for BOTH a malformed payload and
         # a subscriptions file this process refuses to overwrite. Telling a
         # perfectly good device that its payload is bad sends the operator
@@ -2181,7 +2237,7 @@ async def workspace_load_proxy(file: UploadFile = File(...)):
         return _upstream_failure("Workspace load proxy error", e)
 
 @app.post("/api/upload", dependencies=[Depends(verify_interface_key)])
-async def upload_proxy(file: UploadFile = File(...), session_id: str = ""):
+async def upload_proxy(file: UploadFile = File(...), session_id: str = "", on_conflict: str = ""):
     """Proxies file upload to the Ghost Agent. §4SX B0: the session id is
     forwarded so the upload lands in THAT conversation's focused project."""
     try:
@@ -2189,7 +2245,8 @@ async def upload_proxy(file: UploadFile = File(...), session_id: str = ""):
         client = _get_http_client()
         response = await client.post(
             "http://localhost:8000/api/upload",
-            params={"session_id": session_id[:200]} if session_id else None,
+            params={**({"session_id": session_id[:200]} if session_id else {}),
+                    **({"on_conflict": "rename"} if on_conflict.strip().lower() == "rename" else {})} or None,
             files={"file": (file.filename, body, file.content_type)},
             headers={"X-Ghost-Key": GHOST_API_KEY},
             timeout=_proxy_timeout(120.0),

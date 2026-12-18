@@ -62903,3 +62903,185 @@ Tests: `tests/test_remote_serve_scripts.py` runs the repository's script against
 source for strings, and skipped where the ops folder was absent). Run for
 real on the host with an empty local port: serve, funnel on 8443, replace, off; the config ended as it began.
 DEPLOYED 12-18; full suite clean, lint OK; live: a started service prints `…/bin/remote.sh serve 8100` and `… off 8100`.
+
+## §4XZ — yt-dlp in its own venv; the embedded player; audio from a combined stream (operator 12-18: "go ahead with the separate venv")
+
+The canary went `walled` 12-18 10:50 (ok 12-17 10:49 on the same stack). The operator ran `update-youtube-stack.sh`: "upgraded", 0 of 6.
+Measured over Tor that morning (50+ circuits): every default client `LOGIN_REQUIRED` at the player request (before a token is used), on
+the installed 2026.10.21 AND on 2026.12.12; `web`, `web_safari`, `mweb`, `tv`, `tv_simply`, `android_vr`, `ios` 0 of 3 each;
+`web_embedded` 3 of 3 on 2026.12.12 and 0 of 4 on 2026.10.21 (ejs 0.8.0 cannot solve the current player). The helper was never at fault
+(it mints tokens; plugin 2.0.2 is upstream's newest; `PotProvider.prev` was the same commit, so a rollback restored an identical stack).
+Root of the no-op: the agent venv is Python 3.10 and yt-dlp after 2026.10.21 needs 3.11+, so `pip -U` there stops at October and says
+nothing.
+- `memory/youtube_ingest.py`: `ytdlp_python()` — `GHOST_YT_PYTHON`, else `~/Data/AI/.ytdlp.venv` (`GHOST_YT_VENV`) when `bin/python`
+  runs and `bin/yt-dlp` exists, else `sys.executable`; read per call (install and rollback need no restart). `PLAYER_CLIENTS`
+  (`GHOST_YT_PLAYER_CLIENTS`, default `default,web_embedded`) on every stage. `AUDIO_FORMAT = ba[ext=m4a]/ba/wa*`: the sessions listed
+  no audio-only track (`download_audio` 0 of 6), a 144p HLS stream with AAC downloaded 3 of 3 and the transcriber's ffmpeg step reads
+  it. `_pot_hint` names a stage where every circuit listed nothing with audio as YouTube's captions-only sessions.
+- `memory/youtube_canary.py`: `audio_formats` on an ok run, `last_audio_formats` in `/api/health` (ok stays ok at 0).
+- `bin/update-youtube-stack.sh`: upgrades ONLY the yt-dlp venv (made when absent from the first Python 3.11+, `YT_PYTHON_BIN`; rebuilt
+  when its Python no longer runs); WARNING when pip's newest is behind PyPI's; verify runs under the interpreter and clients the agent
+  uses and names them; `--rollback` of the creating run moves the venv aside, of a later run reinstalls the pins there;
+  `--which-python`. macOS bash 3.2: no apostrophe inside a `${var:-…}` default.
+- Tests: `tests/test_4xz_ytdlp_venv.py` (rollback and which-python run for real against stub sudo/curl/python);
+  `test_4ke` updated (interpreter with no venv, the format choice).
+- Live, on eve: the script built the venv (Python 3.14, yt-dlp 2026.12.12, ejs 0.9.0), verified on circuit 1; through the agent's own
+  functions: resolve 2 of 2 videos, captions 2 of 2, audio 1 of 1 (319 KB mp4, 19.1 s, decoded).
+- Left as is: the agent venv keeps yt-dlp 2026.10.21 as the fallback; embedding-disabled and age-restricted videos stay refused.
+
+**Reader's round on the cut (a fresh reader, before deploy) — all fixed and pinned:**
+- `wa*` is worst-first on every key, LANGUAGE PREFERENCE included: the dub (-1) beat the original (10), the audio description (-10)
+  beat the default track. `AUDIO_FORMAT` now: `ba[ext=m4a]/ba`, then `w[acodec!=none]` with `language_preference>=10`, `>?0`, any,
+  then `wa*`. Pinned against yt-dlp's own selector (formats sorted with its `FormatSorter` first — unsorted lists pass by accident).
+- PRE-EXISTING, HIGH: the audio stage runs yt-dlp with cwd = the SANDBOX. `python -m` puts cwd first on sys.path (a sandbox
+  `optparse.py` ran on the host) and yt-dlp loads `yt-dlp.conf` from cwd (its `--exec` was read). Both reproduced. Now
+  `python -I -m yt_dlp --ignore-config` in the agent and in the script's verify; both pinned by running the real interpreter.
+- `_pot_hint` said "YouTube's side" for a missing solver / unreachable helper (same final ERROR). `FetchStats.stage_no_format` is
+  counted in `_rotate` only when the attempt's stderr shows no stack fault (`_STACK_FAULT_RE`).
+- Script: the agent switches to the venv when pip writes `bin/yt-dlp`, BEFORE the helper swap. One pip transaction
+  (`yt-dlp[default]` + plugin); an EXIT trap says what is live when a run stops in between and moves a FIRST install to
+  `.ytdlp.venv.failed` (the re-run used to take the half-install for "the previous version" and erase the first-install mark).
+  `--rollback`: exit 1 + "NOT restored" when pip fails or the venv is absent (was "helper up", exit 0); survives a missing `POT_DIR`;
+  pins file written all-or-nothing. Preflight refuses `GHOST_YT_VENV` = the agent venv, finds a Python before moving a dead venv.
+  `run_python` honours `GHOST_YT_PYTHON`. A present-but-unusable venv logs one WARNING in the agent.
+- 12 mutants of the new code: 10 caught at first, 2 survived (the `>=10` term, the `w[acodec!=none]` term) → two selector cases added,
+  12 of 12. Second real run of the script (upgrade path): verified circuit 1; canary probe ok, audio_formats 4; captions 286 lines;
+  audio 319 KB through `download_audio` with the new choice.
+- Not done: the canary's audio count is shown, never announced (ok at 0 pages nobody).
+
+## §4XY — dashboard review and fix round (operator 12-18: "full review the new dashboard", then "fix all of them")
+
+Review of `/dash` as shipped 12-17 (§4XU–§4XX): the page read by one reader, the agent-side feed and the web server by two others.
+2 MAJOR, 10 bugs, 4 weaknesses, 8 gaps. Fixed in an isolated worktree (the live server serves dash files as they change; the live agent
+imports from the tree), applied to the tree in one step.
+
+Web server (`interface/server.py`, `webpush_notify.py`, `sw.js`):
+- Dash files are never `immutable` (`_is_dash_asset`): one forgotten or misplaced `?v=` bump pinned old code for a year, and the
+  service worker's cache-first copy came back after a hard reload. The worker now leaves `/static/dash/` alone. `?v=` on dash imports
+  is no longer what makes a change arrive.
+- A device opens the page it subscribed from (`page` on the subscription, `click_page` map, per-device click url when the caller gave
+  the default `/`); `pickClient(clients, url)` prefers a window on that page; `manifest.webmanifest?page=dash` → `start_url /dash`.
+- `_upstream_sentence`: the agent's `{"detail": …}` reaches the page as a sentence, not as JSON inside a sentence.
+Agent:
+- `/api/workspace/load` answers 409 and touches nothing while any turn is registered (`_turns_in_flight`): a load from one tab wiped
+  the sandbox under another tab's, Slack's or a scheduled request, and said success.
+- `/api/upload?on_conflict=rename` (the dashboard only) stores `name-2.ext` beside a file that is there; other clients replace as before.
+- `core/step_preview.py`: own patterns after the shared redactor (`_EXTRA`: assignments with spaces, `name: value`, quoted short keys,
+  login headers, crypt/apr1 hashes, `*-data:` key material, passwords on a command line for mysql/sshpass/docker/redis-cli/htpasswd/
+  `echo … | sudo -S`/`-u user:pw`/url, long encoded runs); arguments bounded before the name pattern (`NAME_CHARS`, 5 MB took 0.5 s);
+  the budget is also checked inside a call (`HARD_STOP` × budget); readers for `run`/`jobs`/`lab` (`_program`) and `report_pdf`
+  (`_report`); the older `content`/`replace_with` replace; picture names with spaces; a command refused before it ran shows why.
+  NOT masked: a bare 40-hex token (it is a commit id as often). The SHARED redactor's own over-masking (`PWD=/path`,
+  `token = get_token(user)`, `auth: enabled`) is older and untouched.
+Page (`dash/ui.js`, `extras.js`, `live.js`, `dom.js`, `stage.js`, new `boot.js`):
+- A tile whose step ended while the tab was hidden is settled on return; a hidden tab draws a reply at the visible pace (3,000 chunks
+  were 2,999 full renders, 21.7 s).
+- Flights: `flight` (this tab's request, with the shared copy dropped by task or conversation) and `away` (requests of conversations
+  the tab left). A closed tab's leftover no longer replays a finished request into a cleared conversation; a request that FAILED is
+  still shown again (its `error` in the task state tells the two apart).
+- NEW BEHAVIOUR: a running request does not hold the page in its conversation (`canLeave`/`stuck`/`detach`). New chat and switching
+  leave the stream; the list says "Ghost is working here" / "Reply ready" / "The request failed", a 15 s check says so on the page,
+  coming back reads the request again from its first step. What waits beside the left request stays this tab's, exactly as over a
+  reload. Requests still run one at a time on the agent.
+- Reconnect: ten minutes (again after every connection that held 30 s), then the flight is kept for a reload. A request the web
+  server forgot is read from the stored conversation, only when that holds the question as often as the page does (the same question
+  asked twice showed the EARLIER reply).
+- At most the last 400 messages go out (the server refuses 501; every send failed until a reload).
+- Sessions: find by title (more than six), delete one (two clicks; never one that is working, "Clear all" skips those too).
+- `/` typed names `/clear`; Esc discards a recording; an error seen on screen is acked (no "Failed" alert 12 s later).
+- Starts on plain http (`uuid()`); `boot.js` runs the chat with a stand-in scene when `stage.js` cannot start, and says why.
+- Status beside the bell: the serving model, idle/working, "Agent offline" after two unanswered checks (then asked every 5 s).
+- Scene: 30 frames a second when nothing moves, 10 when the window is not in use (`?fps=full` off); labels reachable by Tab, Enter
+  opens the card. The idle rate changes how the cloud looks at rest: the operator has not seen it yet.
+NOT changed, by decision: the agent cancels a turn whose client connection goes away, so a web-server restart mid-turn still stops the
+turn (the page now shows what was stored instead of "no longer has this request"). Not done: renaming a session (no agent route),
+notifications that lead to their conversation (records carry no conversation), a background-work feed, a CSP, key-gating `/static/dash`.
+Review r1 of the fixes (a reader who did not write them): 3 MAJOR (the earlier reply shown for a repeated question; a conversation
+left on its first message had no row to come back by; a failed left request announced as "ready" and acked), 6 MINOR (a failed first
+request dropped as "cleared"; the ten minutes never started again; "Clear all" deleted a working conversation; a read message came
+back as unsent after leaving; a cubic header pattern, 190 ms; over- and under-masking), all fixed; its eight scenarios are
+`tests/test_4xy_dash_review.py`. No second reader after those fixes: mutants only.
+Tests: `tests/test_4xy_dash_fixes.py`, `tests/test_4xy_dash_review.py`; the three session-row tests now select `.open`.
+Hand mutants over the fixes: 31 of 33 killed; the 2 left are equivalent (the `uuid()` fallback is also reached through its `catch`; the
+header pattern is fast through its lookbehind alone). Full suite in the worktree: 45,938 passed, 6 failed: 4 only because the worktree
+is not the repository path (bin symlink, launcher, remote script), 2 mine (a new reader of `run` results not in `RUN_SITES`; 4
+source-text pins), fixed and run again with the 4 in the tree: green there. Lint OK.
+DEPLOYED 12-18: web client pid 57458, agent pid 61056 (both gated on no running request; the agent restart also loaded the §4XZ
+YouTube changes that were in the tree, on the operator's word). Live: dash files `must-revalidate`, classic `immutable`, manifest
+`page=dash` → `/dash`, the real page in headless Chromium against the live services: no errors, model named beside the bell, rows with
+delete. NOT exercised live: upload rename and the load refusal (both write to the owner's sandbox), a real turn's tiles.
+
+## §4YA — a fence mark in the reasoning deleted the answer (operator 12-18: req ba57cacd, "what went wrong?", "proceed")
+
+"do it as an inline chart": call 1 answered completely in 9 s (302 chars, a ```csv block); booked "Model stalled after thinking",
+answer replaced by an empty message + SYSTEM ALERT; call 2 wrote `graph_inline.csv` (nobody asked); call 3 answered again, "stalled"
+again; call 4 (no reasoning that time) was accepted at 31 s. Two retracted replies on the owner's screen (inferred from the log).
+Cause, reproduced offline on the recorded outputs (`llm_recordings/2026-12-18.jsonl`, ordinals 19–23): the reasoning said "inside a
+```csv block" — ONE fence mark. `_strip_think_blocks` shields ``` … ``` spans first (§4IY); the mark paired with the answer's opening
+mark, the span held `</think>`, no closed block matched, `_THINK_UNCLOSED_RE` deleted to the end. The system prompt's own wording
+("inside a ```csv markdown block") invites that sentence in the reasoning.
+- FIRST CUT, WITHDRAWN before deploy: a cleverer `_strip_think_blocks` (leading block first, skip a stray fence mark). Its reader
+  showed through the real parser that a `<tool_call>` QUOTED in the reasoning (fenced example, or JSON-style) was then parsed — it
+  would have run — plus a lost real call after an unclosed think, and a documentation fence stripped. Lesson again: the function has
+  10 call sites and years of incident rules; a pattern cannot find a boundary the caller already knows.
+- THE FIX, at the join (`core/agent.py`): the reasoning FIELD is never joined to text that gets stripped. Streamed turn: the history
+  copy, the repetition guard's kept text and `repeated_turn_is_an_answer` take `full_content`, not `merged_content`. Turn loop: no
+  `<think>…</think>` + content before the parser; `_parse_assistant_tool_calls` reads `msg["reasoning_content"]` for the monologue log
+  line only. `_strip_think_blocks` is untouched. Side effect, wanted: an XML call quoted bare in the reasoning used to run from the
+  joined text; nothing in the field is parsed now.
+- Tests: `tests/test_4ya_think_strip_fence.py` drives the real streamed and non-streamed turns with nine reasoning shapes (recorded,
+  2 and 3 marks, tag mention, example block, three quoted calls, unclosed tag): one model call, answer whole, never retracted, no
+  quoted call executed; 12 of 21 fail on the code before. Recorded outputs replayed: 302 and 376 chars kept (were 0).
+- Not changed: the stall note's wording, "recovered 1 strike" for two retries, the per-chunk content token count, the cancelled
+  predecessor 80ddadd4 left in history as an unanswered message.
+- Second reader (on the fix as shipped): no behavioural defect; three of five edits unpinned and the "non-streamed" tests were one
+  stream delta (the suite's adapter). Added: the truly non-streamed call (the retry after a context overflow) keeps the recorded
+  answer in 2 calls; the dangerous shape there (a call quoted before a `<think>` mention — it RAN on the old code) runs nothing; a
+  reasoning-only reply is still a stall on both paths; inline think stripped as before. 25 tests; 2 fail with the join put back.
+  Unpinned still: the two cross-turn-guard edits (need two repeated-opening turns).
+- DEPLOYED 12-18 12:51, agent pid 32763 (gated on no request, no turn), §4XZ + §4YA together. Full suite: 46,222 tests, 1 failure =
+  `test_interface_dash::…key_is_not_in_the_static_file` under the runner's substitute key "x" (passes with the real key); lint OK.
+  Live: canary run → `ok`, 1 circuit, `last_audio_formats` 4 (was `walled` since 11:05); probe "show these numbers as an inline
+  chart" → one call, 5.2 s, the ```csv block, no stall line.
+
+### §4XY r2 — second fresh-reader round on the deployed fixes, and the third fix round (12-18)
+
+Three readers (page, agent side, web server) on the DEPLOYED §4XY: 6 MAJOR, 21 MINOR. Operator's two decisions: REMOVE leaving a
+running conversation (9 of the page's 10 findings sat in it), and FLIP tile redaction to hiding.
+- **Leaving removed.** `away`, `canLeave`/`stuck`/`detach`, the 15 s poll, the list's "Reply ready"/"The request failed" are gone;
+  the page holds its conversation while a request runs, as before §4XY. Kept from that work: `flight` with the shared copy dropped
+  by task, the failed-request replay, `storedReply`.
+- **Tiles hide instead of mask** (`core/step_preview._sensitive`, `HIDDEN`): text that reads as settings or credentials gives one
+  row, "Hidden: it looks like settings or credentials". Name-and-value where the name's LAST word is a secret word (`_LOOSE_KEY`,
+  any literal value; `_STRICT_KEY` such as `key`/`session`/`pin`, only a key-shaped value), a value on the next line, login headers,
+  hashes, bearer/JWT, signed URLs, ≥3 env lines, key-material lines, kubeconfig `*-data`. Code values (`get_token(user)`,
+  `settings.SECRET`, `$VAR`, flags, numbers) do not count. Asked of the WHOLE output, not the rows shown. Titles and memories
+  (`_line`) skip the name-and-value rules. `_EXTRA` now only masks passwords on a command line; `_cmd` shows one line, and only the
+  first word when the arguments read as a credential. Three rounds of value masking had missed in both directions (56 of the
+  reader's 176 shapes leaked; a dozen ordinary lines were masked).
+- `_program` (run/jobs/lab): a collected job's command is only in the result's label line → `_LABEL_RE` is asked too (MAJOR:
+  `jobs collect` of `cat ~/.pgpass` showed the file); scaffolding lines dropped (`_SCAFFOLD_RE`); `collect` shows the end; a
+  failed one keeps its output and its exit code; `cmd` / `job_id` read. `_why` keeps a command that holds a URL. A picture path
+  with `](`, `\`, `?` or `#` gives none.
+- `/api/workspace/load`: asked again after the archive is read, then `agent_semaphore` is HELD until the files are back (a request
+  arriving mid-load waits); 409 too when background work holds the lock. Not covered: promoted jobs and `run` servers are not turns.
+- `/api/upload?on_conflict=rename`: the name is chosen after the read and written under `_UPLOAD_NAME_LOCK`; no free name → 409
+  (it returned the original name and the upload replaced it); `a.tar.gz` → `a-2.tar.gz`. The link check stays BEFORE the read.
+- Push: one browser has one endpoint for both pages. The row keeps the page that posted last (`page` in the body, else the
+  request's `Referer`); a post naming none keeps what is stored. A click still goes to an open window (the docs said otherwise).
+  `broadcast` sends to the endpoint that was checked, not the row's own field.
+- `_upstream_sentence`/`_said`: the body is parsed before it is cut (64 KiB read); validation lists, nested and `message` shapes.
+- `_is_dash_asset` lower-cases the path. `sw.js` `DASH_START`/`onlyDash`: the dashboard asks a waiting worker to take over, which
+  it does only when no classic page is open.
+- Page: the ten minutes start again after any connection that held 30 s (it was only after a clean close); a page that gave up
+  offers no "Try again"; "Answer again" never reads the stored reply; a failed request is not taken for an earlier answered one;
+  what is sent starts at a user message; another tab cannot delete a working conversation (`working(id)` asks the web server).
+NOT fixed: a request the page gave up on is forgotten once another request is sent from that tab.
+Mutants this round: 38 of 40 killed, 2 equivalent. Full suite (worktree): 45,947 passed, 6 failed: the 4 path tests, and 2 REAL
+regressions of this round — moving the upload's read before its link check refused a link planted during the read (§4XC r2 M5), and
+moving the load's body out of the route emptied the route-call enumeration (§4GI). Both fixed; the 59 files touching the changed
+modules run again: 8,850 passed. The whole suite was not run a third time.
+DEPLOYED 12-18 13:58: web client pid 93983, agent pid 94222 (both gated on no request and no turn). In the real tree the 14 affected
+files: 651 passed. Live: the page starts in headless Chromium with no errors, `ui.js?v=13` carries no leaving code, `/static/DASH/`
+revalidates. NOT exercised live: a real turn's tiles under the hide rule, upload rename, the load refusal. A third fresh reader
+follows the deploy.
