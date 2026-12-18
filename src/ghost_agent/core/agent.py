@@ -26276,6 +26276,10 @@ class GhostAgent:
 
         # --- EXTRACT & LOG INTERNAL THINKING ---
         think_matches = re.findall(r'<think>(.*?)(?:</think>|$)', content, flags=re.DOTALL | re.IGNORECASE)
+        # §4YA: the upstream reasoning FIELD is logged from the field, never joined to the text
+        _field_reasoning = msg.get("reasoning_content") if isinstance(msg, dict) else None
+        if isinstance(_field_reasoning, str) and _field_reasoning.strip():
+            think_matches = [_field_reasoning] + think_matches
         for think_text in think_matches:
             clean_think = think_text.strip()
             if clean_think:
@@ -32582,10 +32586,17 @@ class GhostAgent:
 
             content = msg.get("content") or ""
 
-            # Merge upstream reasoning_content if present (some models return it as a separate field)
-            if msg.get("reasoning_content"):
-                content = f"<think>\n{msg.get('reasoning_content')}\n</think>\n" + content
-
+            # §4YA (req ba57cacd): the upstream reasoning field is NOT glued in front of
+            # the content here any more. It used to be (`<think>…</think>` + content), only
+            # for `_strip_think_blocks` to find and remove it again — and a pattern cannot
+            # find that boundary reliably: the reasoning said "inside a ```csv block", that
+            # one fence mark paired with the opening mark of the real answer, the shielded
+            # span held the `</think>`, and the unclosed-block rule deleted the complete
+            # answer (booked "Model stalled after thinking", twice in one request). The
+            # field is separate; it stays separate: nothing in it is ever parsed as a call
+            # or shown. (Where `msg` still carries the field — the non-streamed retry after
+            # a context overflow — the parser logs it as the monologue line, as the join
+            # did; a streamed turn's `msg` never carried it here, before or now.)
             tool_calls, ui_content, parse_failure_reason = self._parse_assistant_tool_calls(content, msg)
 
             # A call turn's visible text is narration before the call, never the
@@ -33581,7 +33592,7 @@ class GhostAgent:
                         _waved = _waved if isinstance(_waved, int) else 0
                         if (cross_turn_repeat_hits >= 2 and _waved < CROSS_TURN_ANSWERS_WAVED_MAX
                                 and repeated_turn_is_an_answer(
-                                    merged_content, msg.get("tool_calls"), request=last_user_content)):
+                                    full_content, msg.get("tool_calls"), request=last_user_content)):   # §4YA: not the joined text
                             self.context._cross_turn_answers_waved = _waved + 1
                             # The check runs before the turn is parsed; a
                             # repeated OPENING that ends in a plain answer ends
@@ -33617,7 +33628,7 @@ class GhostAgent:
                                 # misjudged answer reaches the report turn. A call turn
                                 # is dropped unrun. Either way the two repeated turns
                                 # before this one were the loop: stamp it (§4KM R4).
-                                _ct_visible = _strip_think_blocks(str(merged_content or "")).strip()
+                                _ct_visible = _strip_think_blocks(str(full_content or "")).strip()   # §4YA: never the joined text
                                 _ct_text_only = (not msg.get("tool_calls") and _ct_visible
                                                  and not _ct_visible.startswith("{")
                                                  and not _TOOL_MARKUP_RE.search(_ct_visible))
@@ -33671,7 +33682,11 @@ class GhostAgent:
                 _q_t = _turn_reg.get(req_id) if _turn_reg is not None else None   # §4SB: this reply read every
                 if _q_t is not None and (_strip_think_blocks(str(full_content or "")).strip() or msg.get("tool_calls")):   # drained message
                     _q_mark_read(_q_t)       # (r2/r3/r4: an empty 200 or a thinking-only reply — split or inline — answered nothing)
-                clean_msg_content = _strip_think_blocks(merged_content).strip()
+                # §4YA: `full_content`, not `merged_content` — the reasoning field joined in
+                # front is the thing to drop, so the text without it is strip's exact input;
+                # stripping the JOINED text let a fence mark in the reasoning pair with the
+                # answer's and delete the answer (req ba57cacd)
+                clean_msg_content = _strip_think_blocks(full_content).strip()
                 msg["content"] = clean_msg_content
 
                 if thinking_loop_detected and force_final_response:

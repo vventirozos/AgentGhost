@@ -144,6 +144,24 @@
   </ul>
   <p>Covered by <code>tests/test_streaming_dequadratic.py</code>; the unchanged detector functions and cap-escalation behavior stay green under <code>tests/test_thinking_loop_guards.py</code> and <code>tests/test_thinking_cap_escalation.py</code>.</p>
 
+  <h2 id="4ya">A fence mark in the reasoning deleted the answer <span class="tag">2026-12-18 &sect;4YA</span></h2>
+  <p>Request <code>ba57cacd</code>, "do it as an inline chart". The model answered completely on its first call (302 characters, a <code>```csv</code> block) in 9 seconds. The log line after it read <em>"Model stalled after thinking. Forcing retry."</em>: the answer was replaced in history by an empty message and a "you stopped abruptly" note, the model wrote a file nobody asked for, answered again, was "stalled" again, and the third answer stayed. 31 seconds, two retracted replies on the owner's screen.</p>
+  <ol class="flow">
+    <li><strong>The join.</strong> The turn loop puts the model server's reasoning field in front of the content as <code>&lt;think&gt;…&lt;/think&gt;</code> and strips it again with <code>_strip_think_blocks</code>.</li>
+    <li><strong>The shield.</strong> Before stripping, that function replaces every <code>``` … ```</code> span with a placeholder, so a think block written inside a fence (an example in the answer) is kept (&sect;4IY).</li>
+    <li><strong>The stray mark.</strong> The reasoning said <em>"inside a ```csv block"</em>: one fence mark. It paired with the opening mark of the real answer, and the shielded span held the <code>&lt;/think&gt;</code>.</li>
+    <li><strong>The deletion.</strong> No closed block was found, so the unclosed-block rule removed everything from <code>&lt;think&gt;</code> to the end of the text. Empty visible text on a call that is not the last one is the stall branch.</li>
+  </ol>
+  <p>The fix is at the join, not in the pattern. The reasoning arrives as its own field, so the text that is stripped never holds it:</p>
+  <ul>
+    <li><strong>The streamed turn</strong> strips <code>full_content</code> (the content alone) for the history copy, for the cross-turn repetition guard's kept text and for its "is this an answer" check. It used to strip the joined text in all three.</li>
+    <li><strong>The turn loop</strong> no longer joins the field in front of the content before parsing. <code>_parse_assistant_tool_calls</code> reads the field from the message for the monologue log line only; nothing in the field is parsed as a call or shown.</li>
+    <li><code>_strip_think_blocks</code> itself is unchanged, with its rules for blocks the model writes inside the content.</li>
+  </ul>
+  <p>A first cut changed the pattern instead (remove a leading block first, skip a stray fence mark). Its reviewer showed, through the real parser, that a tool call <em>quoted</em> inside the reasoning was then parsed and would have run; it was withdrawn before any deploy. With the field kept apart that cannot happen, and one older case improves: an XML call quoted in the reasoning with no fence used to be executed from the joined text.</p>
+  <p>Replayed on the recorded model outputs of the request, calls 1 and 3 keep their 302 and 376 characters. Pins: <code>tests/test_4ya_think_strip_fence.py</code> drives the real streamed turn and the real non-streamed turn with nine reasoning shapes (the recorded one, several fence marks, a mention of the tag, a complete example block, three quoted calls, an unclosed tag): one model call, the answer whole, nothing retracted, no quoted call executed. 12 of its 21 tests fail on the code before the fix.</p>
+  <p>Not changed: the wording of the stall note, the "recovered 1 strike" count for two retries, and the per-chunk content token count in the <code>thought</code> log line.</p>
+
   <h2 id="4vc">A task list the owner asked for reaches the owner <span class="tag">2026-11-20 &sect;4VC</span></h2>
   <p>Two places clean the text a turn shows: <code>_scrub_turn_reply</code> (each generation, in
   <code>_run_internal_turn</code>; extracted for &sect;4VC so tests drive it) and <code>_finalize_and_return</code>. Both
