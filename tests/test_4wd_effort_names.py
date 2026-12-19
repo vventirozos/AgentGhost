@@ -177,7 +177,7 @@ def test_cli_pick_survives_the_servers_level_moving(monkeypatch):
     g.api.health = lambda timeout=(2, 5): (200, {**_Q4_HEALTH, "uptime_s": 5, "reasoning_effort_default": "xhigh"})
     g._probe()
     g._effort_switch = True
-    assert "effort 🔋 high" in g._banner_line(120, probe_text=cli.Text("online")).plain
+    assert "effort ▂▄▆█ high" in g._banner_line(120, probe_text=cli.Text("online")).plain
     g.chat_turn("q")
     assert sent[-1]["X-Ghost-Effort"] == "medium"
     g.api.health = lambda timeout=(2, 5): (200, {**_Q4_HEALTH, "uptime_s": 5, "reasoning_effort_default": ""})
@@ -258,7 +258,7 @@ def test_cli_banner_names_the_level(monkeypatch):
     g, _, _ = _cli(monkeypatch, _Q4_HEALTH)
     g._effort_switch, g._effort_default, g._effort_names = True, "medium", dict(QWEN4)
     g.session_id = "a1b2c3d4e5f6"
-    for effort, want in (("", "🔋 high"), ("medium", "🔋 high"), ("xhigh", "🔥 x-high"), ("low", "🪫 low")):
+    for effort, want in (("", "▂▄▆█ high"), ("medium", "▂▄▆█ high"), ("xhigh", "▂▄▆█ x-high"), ("low", "▂▄▆█ low")):
         g.effort = effort
         line = g._banner_line(120, probe_text=cli.Text("online")).plain
         assert f"effort {want}" in line and "default" not in line, line

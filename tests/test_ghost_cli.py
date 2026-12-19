@@ -1693,31 +1693,38 @@ class TestEffortBanner:
         plain = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
         return [l for l in plain.split("\n") if l.strip()]
 
-    @pytest.mark.parametrize("effort,label", [("", "🔋 med"), ("low", "🪫 low"),
-                                              ("medium", "🔋 med"), ("xhigh", "🔥 x-high")])
+    @pytest.mark.parametrize("effort,label", [("", "▂▄▆█ med"), ("low", "▂▄▆█ low"),
+                                              ("medium", "▂▄▆█ med"), ("xhigh", "▂▄▆█ x-high")])
     def test_the_level_is_shown(self, monkeypatch, effort, label):
         head = self._line(monkeypatch, 100, effort=effort)[0]
         assert f"effort {label}" in head and "eva:8000" in head and "online" in head
 
-    @pytest.mark.parametrize("default,label", [("xhigh", "🔥 x-high"), ("low", "🪫 low"),
-                                               ("", "🔋 med")])
+    @pytest.mark.parametrize("default,label", [("xhigh", "▂▄▆█ x-high"), ("low", "▂▄▆█ low"),
+                                               ("", "▂▄▆█ med")])
     def test_default_shows_the_servers_own_level(self, monkeypatch, default, label):
         # §4RW (operator): the active icon also represents the default. §4WD (operator):
         # no word "default" — the server's own level is named; unknown = the middle one
         head = self._line(monkeypatch, 100, default=default)[0]
         assert f"effort {label}" in head and "default" not in head
 
-    def test_the_icons_are_the_agents(self):
-        from ghost_agent.utils.logging import Icons
-        assert cli.EFFORT_ICONS == {"low": Icons.EFFORT_LOW, "medium": Icons.EFFORT_MEDIUM,
-                                    "high": Icons.EFFORT_HIGH, "xhigh": Icons.EFFORT_XHIGH}
+    @pytest.mark.parametrize("level,names,lit", [
+        ("low", {}, 1), ("medium", {}, 2), ("high", {}, 3), ("xhigh", {}, 4),
+        ("medium", {"low": "low", "medium": "high", "xhigh": "xhigh"}, 3),     # Qwen4's High
+        ("medium", {"low": "0.2", "medium": "0.7"}, 2)])
+    def test_the_lit_bars_follow_the_level(self, level, names, lit):
+        g = cli.GhostCLI(cli.GhostAPI("http://eva:8000", "k"))
+        g._effort_switch, g._effort_names, g._effort_default = True, names, level    # readable with nothing picked too
+        line = g._banner_line(200)
+        at = line.plain.index(cli.EFFORT_BARS)
+        style = {i: str(s.style) for s in line.spans for i in range(s.start, s.end)}
+        assert [style[at + i] for i in range(4)] == ["you"] * lit + ["faint"] * (4 - lit)
 
     def test_switch_off_shows_no_level(self, monkeypatch):
         assert "effort" not in self._line(monkeypatch, 100, switch=False, effort="xhigh")[0]
 
     def test_effort_outlives_host_and_session_and_never_wraps(self, monkeypatch):
         mid = self._line(monkeypatch, 52, effort="xhigh")[0]
-        assert "effort 🔥 x-high" in mid and "a1b2c3d4" not in mid
+        assert "effort ▂▄▆█ x-high" in mid and "a1b2c3d4" not in mid
         for width in (16, 24, 34, 44, 52, 64, 80, 120):
             assert len(self._line(monkeypatch, width, effort="xhigh")) == 3, width
 
@@ -1755,10 +1762,10 @@ class TestStatusToolbar:
         while g._probe_cache is None and time.time() < deadline:
             time.sleep(0.01)
         line = self._plain(g.status_toolbar())
-        assert "online" in line and "effort 🔋 med" in line, line    # §4WD: the server's own level, by name
+        assert "online" in line and "effort ▂▄▆█ med" in line, line    # §4WD: the server's own level, by name
         assert len(calls) == 1
         g.dispatch("/effort xhigh")                # shows at once, no redraw probe
-        assert "effort 🔥 x-high" in self._plain(g.status_toolbar())
+        assert "effort ▂▄▆█ x-high" in self._plain(g.status_toolbar())
 
     def test_the_probe_thread_has_its_own_session(self, monkeypatch):
         g, _ = self._g(monkeypatch)

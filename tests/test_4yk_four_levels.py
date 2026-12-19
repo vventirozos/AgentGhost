@@ -43,7 +43,7 @@ def test_the_probe_arm_and_the_icon_know_the_level():
     from ghost_agent.utils import logging as L
     assert set(EFFORT_ARMS.values()) == set(E.LEVELS) and set(EFFORT_ARMS) <= L.PROMPT_ARMS
     assert len({L.effort_icon(x) for x in E.LEVELS}) == 4
-    assert {x: L.effort_icon(x) for x in E.LEVELS} == cli.EFFORT_ICONS
+    assert cli.EFFORT_SCALE == E.LEVELS
 
 
 def test_the_page_server_forwards_it():

@@ -269,7 +269,7 @@ def effort_names(data) -> dict:
     if not isinstance(names, dict):
         return {}
     return {k: v.strip().lower() for k, v in names.items()
-            if k in EFFORT_ICONS and isinstance(v, str) and v.strip()}
+            if k in EFFORT_SCALE and isinstance(v, str) and v.strip()}
 
 
 def effort_shown(level: str, names=None, default: str = "") -> str:
@@ -279,7 +279,7 @@ def effort_shown(level: str, names=None, default: str = "") -> str:
     if level:
         # §4YK: a level picked on one model, shown on another: the level this model calls by that word
         return level if not names or level in names else (effort_level(level, names) or level)
-    have = names or EFFORT_ICONS
+    have = names or EFFORT_SCALE
     return default if default in have else ("medium" if "medium" in have else list(have)[-1])
 
 
@@ -322,10 +322,24 @@ def effort_choices(names=None) -> str:
     """The words /effort takes, for its usage line."""
     if not names:
         return "low|med|high|xhigh"
-    return "|".join(names[k] for k in EFFORT_ICONS if k in names)
-#: The agent's effort icons (utils/logging.py Icons.EFFORT_*): the bar shows
-#: the level's icon; on Default, the icon of the server's own level.
-EFFORT_ICONS = {"low": "🪫", "medium": "🔋", "high": "🔌", "xhigh": "🔥"}
+    return "|".join(names[k] for k in EFFORT_SCALE if k in names)
+#: The agent's levels, lowest first.
+EFFORT_SCALE = ("low", "medium", "high", "xhigh")
+#: The status line draws the level as the web page does (operator 12-19): four
+#: bars, the first ones lit, the others faint.
+EFFORT_BARS = "▂▄▆█"
+
+
+def effort_bars(level: str, names=None) -> int:
+    """How many bars are lit: by the model's own word, so Qwen4's "high" (the
+    agent's medium) lights three like every other High; else the level's place."""
+    word = str((names or {}).get(level, level)).lower()
+    for w in (word, level):
+        if w in EFFORT_SCALE:
+            return EFFORT_SCALE.index(w) + 1
+    return 0
+
+
 #: Feedback is a tiny POST. It needs its OWN timeout because the retry
 #: multiplies it: with _json's default (10, 60) the four attempts could
 #: freeze the prompt for 4x70s + 6.5s ≈ 287s against a hung agent.
@@ -1712,9 +1726,9 @@ class GhostCLI:
         if tokens:
             optional.insert(0, [sep] + tokens)
         if self._effort_switch:
-            icon = EFFORT_ICONS.get(effort_shown(self.effort, self._effort_names, self._effort_default), "")
+            lit = effort_bars(effort_shown(self.effort, self._effort_names, self._effort_default), self._effort_names)
             optional.insert(0, [sep, ("effort ", "faint")]
-                            + ([(icon + " ", "")] if icon else [])
+                            + [(EFFORT_BARS[:lit], "you"), (EFFORT_BARS[lit:] + " ", "faint")]
                             + [(effort_label(self.effort, self._effort_names, self._effort_default).lower(),
                                 "you" if self.effort else "mute")])
         return _fit_line(
@@ -1756,7 +1770,7 @@ class GhostCLI:
             self._effort_switch = (isinstance(data, dict)
                                    and data.get("reasoning_effort") is True)
             _d = str((data or {}).get("reasoning_effort_default") or "") if isinstance(data, dict) else ""
-            self._effort_known = _d if _d in EFFORT_ICONS else ""
+            self._effort_known = _d if _d in EFFORT_SCALE else ""
             if _d or not self._effort_default:
                 self._effort_default = _d      # §4WD: unknown ("" after a restart) keeps the last known on show
             self._effort_names = effort_names(data)
@@ -3165,7 +3179,7 @@ class GhostCLI:
         if status == 200 and isinstance(data, dict):
             self._effort_names = effort_names(data)
             own = str(data.get("reasoning_effort_default") or "")
-            own = own if own in EFFORT_ICONS else ""
+            own = own if own in EFFORT_SCALE else ""
             self._effort_known = own
             if own:
                 self._effort_default = own
@@ -3793,7 +3807,7 @@ def main() -> int:
             if _st == 200 and isinstance(_data, dict):
                 names = effort_names(_data)
                 _d = str(_data.get("reasoning_effort_default") or "")
-                own = _d if _d in EFFORT_ICONS else ""
+                own = _d if _d in EFFORT_SCALE else ""
         except requests.RequestException:
             pass
         level = effort_level(args.effort, names)
