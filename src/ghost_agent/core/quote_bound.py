@@ -74,12 +74,15 @@ RULE = (
     "### ANSWER FORMAT\n"
     "In your final answer, after every specific fact you took from a TOOL RESULT in this conversation "
     "(a number, price, date, version, name, product model, statistic, or a claim about what a source "
-    "says), add its source as [src: \"words copied exactly from that tool result\"] — 3 to 15 "
-    "consecutive words on one line, copied verbatim, never paraphrased, and containing the figure you "
-    "state. A specific you would present as found in a source but cannot quote from a tool result: "
+    "says), add its source as [src: \"words copied exactly from that tool result\"] — one short phrase "
+    "on one line (three words or more; no need to count them), copied verbatim, never paraphrased, and "
+    "containing the figure you state. One marker per sentence is enough unless its figures come from "
+    "different places. Write each sentence so that it is complete, full stop included, without its marker. "
+    "A specific you would present as found in a source but cannot quote from a tool result: "
     "leave it out, or say plainly that you could not verify it. Facts the user told you, facts from your "
-    "earlier replies or your memory notes, general knowledge and your own reasoning or arithmetic need "
-    "NO marker. Never put a marker inside code or a command. The system removes every [src: …] marker "
+    "earlier replies or your memory notes, general knowledge, your own reasoning or arithmetic, and what "
+    "your own commands printed or you saw in an image need NO marker; neither does a reply whose exact "
+    "form the user fixed (only a number, only JSON). Never put a marker inside code or a command. The system removes every [src: …] marker "
     "before the user sees the answer, and checks every quote against the "
     "tool results.\n\n"
 )
@@ -548,6 +551,28 @@ _LEAD_IN_RE = re.compile(r"(?:[:\u2014\u2013]|\s-|\b(?:said|says|reads|read|retu
 _CONTENT_END_RE = re.compile(r"^[ \t]*(?:$|\n|[.,;!?)]|\s[\u2014\u2013-]\s)")
 
 
+#: §4YI: a word that cannot end a clause — the marker after it IS the missing words ("The treaty I did find is the
+#: [src: …] — so …" was delivered as "find is the — so"). Three determiners and nothing else: a copula, "called", "of",
+#: "a" can each end a complete sentence ("An ambulance was called.", "Yes, we are.", "option a").
+_HOLE_RE = re.compile(
+    r"\b(?:the|its|their)[ \t]*$", re.I)
+#: …and only where the clause ends right there: anything else after the marker may be the thing itself ("is [src: …] $59")
+_HOLE_END_RE = re.compile(r"[ \t]*(?:$|\n|[.,;:!?)]|[\u2014\u2013-][ \t]|(?:which|that|who|but|so)\b)")
+#: what stands in such a place when no quote there was found: the gap is said, never left
+HOLE_UNVERIFIED = " (a detail I could not verify)"
+
+
+def _leaves_hole(before: str, after: str = "") -> bool:
+    """Do the words before a marker need it to stand for something (the clause ends at the marker)?"""
+    tail = (before or "")[-60:]
+    if not _HOLE_RE.search(tail):
+        return False
+    after = (after or "")[:2000]
+    while (m := _PH_RE.match(after.lstrip(" \t"))):              # a run of markers is one place
+        after = after.lstrip(" \t")[m.end():]
+    return bool(_HOLE_END_RE.match(after))
+
+
 def _shown_quote(q: str) -> str:
     """The quote as reply text: plain in quotes, or a code span when markdown in it would start emphasis or code."""
     if not re.search(r"[*_`]", q):
@@ -592,15 +617,23 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
                 continue
             buf: List[str] = []
             pos = 0
+            hole = False                       # §4YI: this run of markers stands where words are missing
             for ph in _PH_RE.finditer(part):
-                buf.append(part[pos:ph.start()])
+                between = part[pos:ph.start()]
+                if between.strip(" \t") or not pos:              # a new run
+                    if hole and not marks_shown():
+                        buf.append(HOLE_UNVERIFIED)
+                    hole = _leaves_hole(between, part[ph.end():])
+                buf.append(between)
                 stats["quotes"] += 1
                 q = marks[int(ph.group(1))].group(1)
                 found, figs_ok = marker_ok(q, claim_of.get(int(ph.group(1)), ""), sources)
-                inline = found and _quote_is_the_content(part[pos:ph.start()], part[ph.end():])
+                inline = found and (hole or _quote_is_the_content(between, part[ph.end():]))
                 ok = found and (figs_ok or inline)     # the quote IS the claim: no clause figures to carry
                 if found and not figs_ok:                 # review: still booked when shown (the reader sees both)
                     stats["figure_mismatch"] += 1
+                if found and len(stats.setdefault("found_quotes", [])) < QUOTES_KEPT:
+                    stats["found_quotes"].append(q)          # §4YI: which pages the answer rests on
                 if ok:
                     stats["found"] += 1
                     if inline:
@@ -608,6 +641,7 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
                         # removed, the reply read "it refused —." (only a FOUND quote is shown: it is tool output)
                         stats["inlined"] = stats.get("inlined", 0) + 1
                         buf.append(_shown_quote(q))
+                        hole = False
                         pos = ph.end()
                         continue
                     buf.append(_OK)
@@ -615,6 +649,8 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
                     stats["missing"].append(q[:120])
                     buf.append(_BAD)
                 pos = ph.end()
+            if hole and not marks_shown():
+                buf.append(HOLE_UNVERIFIED)
             buf.append(part[pos:])
             done = "".join(buf)
             n_unclosed = len(_UNCLOSED_RE.findall(done))
@@ -716,7 +752,8 @@ _VIEW_GONE_RE = re.compile(r"\]\([^)\n]*\)|<[^>\n]{1,60}>|[\[\]*_`]")
 def _view_lead_in(before: str) -> bool:
     before = before[-400:]
     bare = _VIEW_GONE_RE.sub("", before)
-    return bool(_LEAD_IN_RE.search(before) or _VIEW_LEAD_IN_RE.search(before)
+    return bool(_leaves_hole(before) or _leaves_hole(bare)
+                or _LEAD_IN_RE.search(before) or _VIEW_LEAD_IN_RE.search(before)
                 or _LEAD_IN_RE.search(bare) or _VIEW_LEAD_IN_RE.search(bare)
                 or re.search(r"</[^>\n]{1,60}>\s*$", before))
 
@@ -758,6 +795,21 @@ def format_view(text):
         return out if re.search(r"\w", str(out)) else text
     except Exception:  # noqa: BLE001 — a checker's view must never break a turn
         return text
+
+
+#: §4YI: at most this many quotes are kept for the sources line
+QUOTES_KEPT = 30
+
+
+def marker_quotes(text: str) -> List[str]:
+    """The quotes of the markers ``text`` still carries (a streamed final's raw text), in order."""
+    if not isinstance(text, str) or "src:" not in text.lower() or len(text) > 200_000:
+        return []
+    try:
+        _m, marks = _mask_markers(_normalise_shapes(text))
+        return [m.group(1) for m in marks][:QUOTES_KEPT]
+    except Exception:  # noqa: BLE001 — a reply treatment must never break a turn
+        return []
 
 
 def check_reply(reply: str, tools_run, messages) -> Tuple[str, dict]:
@@ -845,7 +897,8 @@ class MarkerFilter:
         return q
 
     def _drop(self, body: str, abandoned: bool) -> None:
-        self.markers.append((self._quote_of(body), self.n_out, abandoned))
+        quote = self._quote_of(body)
+        self.markers.append((quote, self.n_out, abandoned))
         had_paren = "(" in self.pending
         self.paren_lead = self.pending.split("(")[0] if had_paren else ""   # spaces before a kept "("
         self.pending, self.buf, self.state = "", "", "text"

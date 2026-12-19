@@ -34,7 +34,10 @@ def test_pin_names_project_workspace_when_bound():
 
 def test_pin_free_chat_variant_unchanged():
     pin = _render_cwd_pin(None)
-    assert "SHELL CWD IS /workspace —" in pin
+    assert "SHELL CWD IS /workspace " in pin
+    # §4YI: it said "DO NOT USE `cd` ANYWHERE" and "/tmp does not exist" beside an execute description that says
+    # `cd <folder> && python -m pytest` and "/tmp exists"
+    assert "DO NOT USE `cd`" not in pin and "/tmp" not in pin and "cd <folder> &&" in pin
     assert "projects/" not in pin
 
 

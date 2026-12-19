@@ -390,6 +390,11 @@ _SEG_PREFIX = frozenset({"time", "nohup", "exec", "command", "env", "nice", "std
 _SUBST_RE = re.compile(r"\$\(((?:[^()]|\([^()]*\))*)\)|[<>]\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`")
 
 
+def _closes_quote(text: str, q: str) -> bool:
+    """Does shell text after an opening quote ``q`` hold the closing one? A backslash escapes it inside "…" only."""
+    return q in (re.sub(r"\\.", "", text, flags=re.S) if q == '"' else text)
+
+
 def _command_lines(cmd: str) -> list:
     """The command's lines (backslash continuations joined). Heredoc bodies stay: a body fed to an interpreter
     is the program (`timeout 30 python3 - <<EOF`); a body written to a file is read as commands too — the
@@ -403,9 +408,14 @@ def _command_lines(cmd: str) -> list:
         if m:
             q = m.group(1)
             # a `python3 -c "` / `node -e '` body that spans lines: join it until its closing quote
-            while line[m.end():].count(q) % 2 == 0 and i < len(lines) and q not in line[m.end():]:
-                line += "\n" + lines[i]
+            # (§4YI: `\"` inside a "…" body is not its end — the run of `… print(f'{\\"PASS\\" …` read as no run)
+            parts = [line]
+            closed = _closes_quote(line[m.end():], q)
+            while i < len(lines) and not closed:                  # each line once: a long body is not read again
+                parts.append(lines[i])
+                closed = _closes_quote(lines[i], q)
                 i += 1
+            line = "\n".join(parts)
         out.append(line)
     return out
 
@@ -705,11 +715,13 @@ def _fs_norm(path) -> str:
 
 
 def _new_credits() -> dict:
-    return {"exact": set(), "suffix": set(), "dirs": set(), "suite": False, "built": {}}
+    # "maybe" (§4YI): files this command most likely loaded, by a reading too loose to call a run — it silences the
+    # alert "NO RUN of x" and nothing else: the DONE gate and the census never see it
+    return {"exact": set(), "suffix": set(), "dirs": set(), "suite": False, "built": {}, "maybe": set()}
 
 
 def _merge(into: dict, other: dict) -> None:
-    for k in ("exact", "suffix", "dirs"):
+    for k in ("exact", "suffix", "dirs", "maybe"):
         into[k] |= other[k]
     for d, ix in other["built"].items():
         into["built"][d] = max(into["built"].get(d, -1), ix)
@@ -871,9 +883,110 @@ _RUNS_JS_RE = re.compile(
 _JS_PATH_PARTS_RE = re.compile(r"""(?:['"][\w.\-]+['"]\s*/\s*){0,6}['"][\w.\-/]+\.[mc]?js['"]""")
 
 
+#: §4YI: `sys.path.insert(0, X)` / `.append(X)` / `.extend([X])` — X up to the call's end on its line
+_SYS_PATH_RE = re.compile(r"\bsys\.path\.(?:insert\(\s*-?\d+\s*,|append\(|extend\(\s*\[)\s*(?P<x>[^\n;]{1,300})")
+_LITERAL_RE = re.compile(r"""(?<![\w])[rR]?(['"])([^'"\n]*)\1""")
+
+
+def _literal_path(expr: str, here: Optional[str], cwd: Optional[str]) -> Optional[str]:
+    """The folder / file a path expression names, as a ledger key — a lone string literal, or literals joined to
+    `__file__`'s folder (`os.path.join(os.path.dirname(__file__), "..")`, `Path(__file__).parent.parent / "src"`).
+    None when it holds anything else (a variable, an f-string, a call): unknown, so no credit."""
+    expr = str(expr or "").strip()
+    lits = [m.group(2) for m in _LITERAL_RE.finditer(expr)]
+    bare = re.sub(r"\s+", "", _LITERAL_RE.sub("", expr))
+    if "__file__" not in bare:
+        if len(lits) != 1 or not re.fullmatch(r"(?:(?:str|Path|pathlib\.Path|os\.path\.abspath)\()*[\])]*,?[\])]*", bare):
+            return None
+        return _norm(lits[0], cwd) if cwd is not None or lits[0].startswith("/") else None
+    if here is None or re.sub(r"(?:os\.path\.(?:join|dirname|abspath|realpath)|pathlib|Path|str|__file__|\.parents?"
+                              r"|\.resolve\(\)|\[\d\]|[\s().,/\]])", "", bare):
+        return None
+    ups = bare.count("dirname(") + len(re.findall(r"\.parent(?!s)", bare))
+    ups += sum(int(x) + 1 for x in re.findall(r"\.parents\[(\d)\]", bare))
+    if not ups:
+        return None                                      # the file itself
+    return _norm("/".join([".."] * (ups - 1) + [p.strip("/") for p in lits]) or ".", here)
+
+
+def _sys_path_entries(code: str, here: Optional[str], cwd: Optional[str]) -> list:
+    """§4YI: the folders this code puts on `sys.path` itself — 4 recorded runs (both models) tested a module in a
+    hyphenated folder this way and were told it was "NEVER RUN"."""
+    out = []
+    for m in _live_matches(_SYS_PATH_RE, code)[:50]:
+        x = _call_arg(m.group("x"))
+        p = _literal_path(x, here, cwd)
+        if p is not None:
+            out.append("/workspace/" + p if not p.startswith("/") else p)
+    return out
+
+
+_IMPORT_STMT_RE = re.compile(r"(?m)^[ \t]*(?:from\s+(?P<f>\.?[\w.]+)\s+import\s+\(?(?P<n>[\w, \t]*)|import\s+(?P<i>[\w.]+"
+                             r"(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*))|\bimport_module\(\s*['\"](?P<m>[\w.]+)")
+_SPEC_FILE_RE = re.compile(r"\b(?:spec_from_file_location|SourceFileLoader)\(\s*[^,()\n]+,\s*(?P<x>[^\n]{1,300})")
+
+
+def _call_arg(x: str) -> str:
+    """``x`` up to the bracket that closes the call it stands in."""
+    depth = 0
+    for i, ch in enumerate(x):
+        depth += ch in "([" and 1 or (ch in ")]" and -1 or 0)
+        if depth < 0:
+            return x[:i]
+    return x
+
+
+def _loaded_files(code: str, first: Optional[str], paths: list, here: Optional[str], cwd: Optional[str]) -> list:
+    """§4YI: the files Python code loads, as far as its text says: imports (``first`` folder, then the folders it puts
+    on `sys.path`), and a file loaded by path when the module is executed. A standard-library name is the library's."""
+    import sys as _sys
+    if cwd is None:
+        return []
+    out = []
+    bases = [b for b in [first] + [_norm(p, "") for p in paths[:20]] if b is not None]
+    for m in _live_matches(_IMPORT_STMT_RE, code)[:200]:
+        if m.group("i"):
+            mods = [p.split()[0] for p in m.group("i").split(",") if p.split()]
+        else:
+            mods = [m.group("f") or m.group("m")]
+            mods += [f"{mods[0]}.{n.split()[0]}" for n in (m.group("n") or "").split(",") if n.split()]
+        for mod in mods:
+            top = mod.lstrip(".").split(".")[0]
+            if not mod.startswith(".") and top in getattr(_sys, "stdlib_module_names", ()):
+                continue
+            for base in bases:
+                out += [_norm(p, base) for p in _module_paths(mod) + _module_paths(top)]
+    if re.search(r"\b(?:exec_module|load_module)\(", code):
+        for m in _live_matches(_SPEC_FILE_RE, code)[:50]:
+            out.append(_literal_path(_call_arg(m.group("x")).rstrip(", "), here, cwd))
+    return [k for k in dict.fromkeys(out) if k]
+
+
+def _credit_py_loads(cr: dict, name: str, cwd: Optional[str], scripts: dict, pypath=(), _seen: Optional[set] = None) -> None:
+    """§4YI: the request's files a Python file it wrote loads, a few levels down — "maybe" credits: the text says what
+    is imported, not whether the line was reached."""
+    if cwd is None:
+        return
+    seen = _seen if _seen is not None else set()
+    k = _norm(name, cwd)
+    text = scripts.get(k)
+    if k in seen or len(seen) > 40 or not isinstance(text, str) or not k.endswith(".py") or len(text) > 200_000:
+        return
+    seen.add(k)
+    here = k.rsplit("/", 1)[0] if "/" in k else ""
+    body = _py_without_comments(text)
+    extra = _sys_path_entries(body, here, cwd) + [x for pp in pypath for x in str(pp or "").split(":") if x and "$" not in x]
+    for f in _loaded_files(body, here, extra, here, cwd):
+        if isinstance(scripts.get(f), str) and f != k:
+            cr["maybe"].add(f)
+            _credit_py_loads(cr, f, "", scripts, (), seen)
+
+
 def _credit_code_text(cr: dict, code: str, base: Optional[str], pypath=()) -> None:
     """Inline code (a `-c` body, a Python heredoc, an `execute(content=…)` script): what it IMPORTS or EXECUTES,
     resolved against `base` — a file it only names or opens is data."""
+    for k in _loaded_files(code, base, _sys_path_entries(code, None, base), None, base):
+        cr["maybe"].add(k)
     for m in _live_matches(_IMPORT_ANY_RE, code):
         mod = m.group(1) or m.group(2)
         if mod and not mod.startswith("."):
@@ -1049,6 +1162,7 @@ def _segment_credits(words: list, cwd: Optional[str], cr: dict, *, prev: str, lo
         _add_path(cr, w, cwd)
         if depth < 3:
             _credit_spawned(cr, w, cwd, scripts)
+            _credit_py_loads(cr, w, cwd, scripts)
     for a, b in _MODULE_RUN_RE.findall(seg):
         mod = a or b
         if mod and mod.lower() not in _NOT_A_MODULE:
@@ -1181,9 +1295,49 @@ def _cd_target(words: list, cwd: Optional[str]) -> Optional[str]:
     return _norm(tgt, cwd or "")
 
 
+#: §4YI: `execute`'s note under a list whose LAST command succeeded — it names the one program that failed
+_LIST_FAILURE_RE = re.compile(r"\[NOTE: the shell's own status was 0 \(the LAST command of the list succeeded\), "
+                              r"but `(.+?)` earlier in it exited \d+ \u2014", re.S)
+
+
+def _fingerprint(text: str) -> str:
+    return re.sub(r"\W+", "", str(text or ""))
+
+
+def _named_failure(note_text: str) -> str:
+    """The fingerprint of the one program of a list that failed, or "" (none named, or others failed too)."""
+    m = _LIST_FAILURE_RE.search(str(note_text or "")[-1500:])
+    return _fingerprint(m.group(1)) if m else ""
+
+
+def _names_an_error(tool: dict) -> bool:
+    from .strikes import error_line
+    return bool(error_line(tool.get("content") or "", tool="execute"))
+
+
+def _is_plain_list(command: str) -> bool:
+    """One program after another, each on its own: no `&&`, no shell block, no status read, no `timeout`."""
+    words = [w for seg in _shell_segments(command) for w in seg[:1]]
+    return not (_masks_or_joins(command) or any(w in ("if", "for", "while", "until", "case", "{", "(", "timeout", "!", "exit", "return", "exec", "true", "false") for w in words))
+
+
+def _masks_or_joins(command: str) -> bool:
+    if re.search(r"\$\?|\$\{\?\}|\bset \+?e\b", command):
+        return True
+    bare = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "", command)
+    return bool(re.search(r"&&|\|\||(?m:^\s*(?:function\s+)?[\w-]+\s*\(\s*\)\s*\{)", bare))
+
+
+def _is_failed_member(text: str, failed: str) -> bool:
+    fp = _fingerprint(text)
+    return bool(failed and fp) and (failed.startswith(fp[:100]) or fp.startswith(failed) or fp[:60] in failed)
+
+
 def _command_credits(command: str, cwd: Optional[str] = "", scripts: Optional[dict] = None,
-                     depth: int = 0) -> tuple:
-    """(credits, checked keys) for a shell command run from `cwd`. A masked run (`… || true`) credits nothing."""
+                     depth: int = 0, *, member: str = "", only: bool = False) -> tuple:
+    """(credits, checked keys) for a shell command run from `cwd`. A masked run (`… || true`) credits nothing.
+    ``member``: the fingerprint of the one program of the list that failed (§4YI) — left out, or with ``only``
+    the one program read."""
     scripts = scripts or {}
     cmd, fed = _split_heredocs(_SHELL_WRITE_RE.sub(" ", str(command or "")))
     cr, checked = _new_credits(), set()
@@ -1205,7 +1359,9 @@ def _command_credits(command: str, cwd: Optional[str] = "", scripts: Optional[di
             pypath += [w.split("=", 1)[1] for w in lead[1:] if w.startswith("PYTHONPATH=")]
         kind = segment_kind(words)
         if kind == "run":
-            if not (idx < len(seps) and _masked(seps, idx)):
+            if member and _is_failed_member(" ".join(words), member) is not only:
+                pass
+            elif not (idx < len(seps) and _masked(seps, idx)):
                 _segment_credits(words, cwd, cr, prev=prev, loop_lists=loop_lists, bodies=bodies, scripts=scripts,
                                  depth=depth, pypath=pypath)
         elif kind == "check":
@@ -1215,6 +1371,11 @@ def _command_credits(command: str, cwd: Optional[str] = "", scripts: Optional[di
                     checked.add(_norm(w, cwd or ""))
         prev = " ".join(words)
     for interp, body in fed:                              # `python3 - <<EOF` runs the body
+        if member and (_fingerprint(body)[:60] or "\x00") in member:
+            if not only:
+                continue
+        elif only:
+            continue
         if re.match(r"(?:ba|z|da)?sh$", interp):
             sub, sub_checked = _command_credits(body, cwd, scripts, depth + 1)
             _merge(cr, sub)
@@ -1715,7 +1876,7 @@ def _row_command(name: str, args: dict) -> tuple:
 # ── the ledger ───────────────────────────────────────────────────────
 
 def _new_rec(path, i, via) -> dict:
-    return {"path": path, "write_idx": i, "run_idx": None, "run_ok": None, "via": via, "checked": False}
+    return {"path": path, "write_idx": i, "run_idx": None, "run_ok": None, "via": via, "checked": False, "job": "", "maybe_idx": None}
 
 
 def _apply_page_checks(led: dict, row, i: int) -> None:
@@ -1980,13 +2141,46 @@ def code_evidence(tools_run: Optional[list]) -> dict:
             if ok is not None:
                 texts.update(_texts_written(n, args, t))
             if ok is None:
+                if jid:
+                    # §4YI: what the job is running right now — neither run (no result) nor "never run". Read on a copy:
+                    # what it builds or writes does not exist yet for any later command
+                    seen = {k: dict(v) if isinstance(v, dict) else v for k, v in texts.items()}
+                    job_cr = _exec_credits(t, args, {**seen, **_texts_written(n, args, t)})[0]
+                    for k, rec in led.items():
+                        if _credited(k, job_cr, web=_is_web(rec["path"]), write_idx=rec["write_idx"]):
+                            rec["job"] = jid
                 continue
             cr, checked = _exec_credits(t, args, texts)
+            likely = set(cr["maybe"])
+            if likely:                                   # two folders hold the name: which one was loaded is not known
+                base = [k.rsplit("/", 1)[-1] for k in led]
+                likely = {k for k in likely if base.count(k.rsplit("/", 1)[-1]) < 2}
+            # …and a program that caught an error and went on may have caught the import's
+            calm = bool(likely) and ok and not _names_an_error(t)
+            # §4YI: "A; B" where only A failed and the result names A: what B alone ran most likely passed ("maybe" —
+            # a program whose failure the shell never reported is not named either). Only a plain list of commands
+            passed, failing = None, None
+            _cmd = str(args.get("command") or "")
+            bad = "" if ok or len(_cmd) > 20_000 or not _is_plain_list(_cmd) else \
+                _named_failure(str(t.get("content") or ""))
+            if bad:
+                failing = _command_credits(str(args.get("command") or ""), "", dict(texts), member=bad, only=True)[0]
+                if failing["exact"] or failing["suffix"] or failing["dirs"]:    # else: not told apart
+                    passed = _command_credits(str(args.get("command") or ""), "", dict(texts), member=bad)[0]
             # every record here was written at an index <= i (a later write
             # REPLACES the record, which is how order is kept)
             for k, rec in led.items():
                 if _credited(k, cr, web=_is_web(rec["path"]), write_idx=rec["write_idx"]):
                     rec["run_idx"], rec["run_ok"] = i, ok
+                    if passed and all(_credited(k, c, web=_is_web(rec["path"]), write_idx=rec["write_idx"]) is want
+                                      for c, want in ((passed, True), (failing, False))):
+                        rec["maybe_idx"] = i
+                elif calm and k in likely:
+                    rec["maybe_idx"] = i
+                elif passed and k in passed["maybe"] and k not in failing["maybe"]:
+                    rec["maybe_idx"] = i
+                elif k in cr["maybe"] and not ok:
+                    rec["maybe_idx"] = None                  # a later run of it failed
                 elif k in checked and rec["run_idx"] is None:
                     rec["checked"] = True
             # a Playwright script that loads a page (`page.goto("file:///…/index.html")`) loads its scripts too
@@ -2042,8 +2236,11 @@ def code_evidence(tools_run: Optional[list]) -> dict:
                 ok = _run_tool_ok(t)
                 if ok is not None:
                     # §4XE M6: a collect backs only the writes BEFORE its job started (the job ran them)
-                    _credit({k: r for k, r in led.items() if r["write_idx"] < since},
-                            _command_credits(cmd, "", texts)[0], i, ok)
+                    job_cr = _command_credits(cmd, "", texts)[0]
+                    _credit({k: r for k, r in led.items() if r["write_idx"] < since}, job_cr, i, ok)
+                    for k in job_cr["maybe"] if not ok else ():
+                        if k in led:
+                            led[k]["maybe_idx"] = None        # §4YI: the run that most likely loaded it failed
             continue
         if n == "checklist":
             for ok, cr in _checklist_runs(t, args, texts):
@@ -2118,14 +2315,48 @@ def unbacked_claim(reply: str, tools_run: Optional[list]) -> tuple:
     return claim, never, failed
 
 
+def job_ended(tools_run, job: str) -> bool:
+    """§4YI: did a `run` call of this request report ``job`` as over (an exit nobody recorded included)?"""
+    said = re.compile(re.escape(job) + r"['\"`]?(?:(?!running)[^\n]){0,80}?\b(?:exited|ended|finished|stopped|killed|failed|gone)\b")
+    return any(isinstance(t, dict) and _name(t) == "run" and not str(t.get("content") or "").lstrip().startswith("RUN ERROR")
+               and said.search(str(t.get("content") or "")[:20_000]) for t in (tools_run or []))
+
+
+def jobs_running(tools_run) -> dict:
+    """§4YI: {path: job id} of the code files whose only run since their last write is a background job that has
+    not reported — the third state beside "never run" and "last run failed"."""
+    return {r["path"]: r["job"] for r in code_evidence(tools_run).values() if r.get("job") and r["run_idx"] is None
+            and not job_ended(tools_run, r["job"])}
+
+
+#: the reply itself says the run is not over — nothing to correct (qwen's finished answer said "its 300-trial run is
+#: still going in the background as job `job-…`" and was thrown away for "`crosscheck.py` was NEVER RUN")
+_JOB_DISCLOSED_RE = re.compile(
+    r"\b(?:run|runs|test|tests|trial|trials|check|checks|job|benchmark|simulation|suite)\b[^.!?\n]{0,60}"
+    r"\b(?:is|are|['’]s)\s+still\s+(?:running|going|executing|in\s+progress)\b", re.I)
+
+
 def _unbacked_claim(reply, tools_run) -> tuple:
     claim = claims_code_works(reply)
     if not claim:
         return "", [], [], []
     never, failed, checked = _unbacked(tools_run)
+    if never or failed:
+        likely = {r["path"] for r in code_evidence(tools_run).values()
+                  if r["maybe_idx"] is not None and r["maybe_idx"] >= (r["run_idx"] if r["run_idx"] is not None else -1)}
+        never, failed, checked = ([p for p in lst if p not in likely] for lst in (never, failed, checked))
+    if never and _JOB_DISCLOSED_RE.search(str(reply or "")):
+        running = jobs_running(tools_run)
+        never, checked = ([p for p in lst if p not in running] for lst in (never, checked))
     if not never and not failed:
         return "", [], [], []
     return claim, never, failed, checked
+
+
+def _only_running(never: list, failed: list, tools_run) -> dict:
+    """{path: job id} when every file the claim lacks a run for is being run by a background job."""
+    running = jobs_running(tools_run) if never and not failed else {}
+    return {p: running[p] for p in never} if running and all(p in running for p in never) else {}
 
 
 def _never_run_phrase(never: list, checked: list) -> str:
@@ -2150,6 +2381,11 @@ def unbacked_claim_note(reply: str, tools_run: Optional[list],
         what = (f"the last run of {_names(failed)} after it was written FAILED"
                 + (f", and {_names(never)} was never run" if never else ""))
         verdict = "Treat it as BROKEN until a run passes."
+    elif _only_running(never, failed, tools_run):
+        jobs = _only_running(never, failed, tools_run)
+        what = (f"the run of {_names(never)} is still going in the background "
+                f"({', '.join(dict.fromkeys(jobs.values()))}) and has reported nothing yet")
+        verdict = "Treat it as UNTESTED until that job reports."
     else:
         what = _never_run_phrase(never, checked)
         verdict = "Treat it as UNTESTED — run it before relying on it."
@@ -2165,13 +2401,22 @@ def unbacked_claim_directive(reply: str, tools_run: Optional[list]) -> str:
     claim, never, failed, checked = _unbacked_claim(reply, tools_run)
     if not claim:
         return ""
+    jobs = _only_running(never, failed, tools_run)
+    if jobs:
+        ids = list(dict.fromkeys(jobs.values()))
+        return (f"SYSTEM ALERT — your answer says \"{claim}\", but the run of {_names(never)} is STILL RUNNING as "
+                f"background job {', '.join(ids)}: it has no result yet. Do NOT start it again. Either read its "
+                f"result now if it has ended (run action='collect' name='{ids[0]}'), or give your final answer "
+                f"with what you did verify, and say plainly that this run is still going.")
     if failed:
         what = f"the last run of {_names(failed)} after you wrote it FAILED"
     elif checked and set(checked) == set(never):
         what = (f"{_names(never)} was written this turn and only SYNTAX/LINT-CHECKED — NEVER RUN "
                 f"(a syntax check, grep, cat or curl is not a run)")
     else:
-        what = f"{_names(never)} was written this turn and NEVER RUN"
+        # §4YI: the records are read from the commands, and a command can load a file in a way they do not see
+        what = (f"the system's records show NO RUN of {_names(never)} since it was last written (if a command of "
+                f"yours did run it, name that command and its result in the answer instead of running it again)")
     return (f"SYSTEM ALERT — your answer says \"{claim}\", but {what}. "
             f"Actually RUN it now: execute the file or its tests (web code: load the page or test page that "
             f"runs it in the browser — over the project's server if it has one — and, for a page with controls, "

@@ -417,14 +417,44 @@ def untested_pages(tools_run) -> List[str]:
     return [p for p, i in changed.items() if p in scripted and tested.get(p, -1) < i]
 
 
+_JOB_PROMOTED_RE = re.compile(r"promoted to background job (job-[0-9a-f]{6,16})")
+
+
+def running_jobs(tools_run) -> List[dict]:
+    """§4YI: the background jobs this request's commands became and has not read or stopped — oldest first. The
+    turn loop's own reading (`_open_promoted_jobs`), with the command each one runs."""
+    from .agent import _open_promoted_jobs
+    from .code_claims import job_ended
+    runs = _runs(tools_run)
+    cmds = {}
+    for t in runs:
+        m = _JOB_PROMOTED_RE.search(str(t.get("content") or "")[:2000])
+        if m:
+            cmds[m.group(1)] = " ".join(_target_of(t).split())[:80]
+    return [{"id": j, "command": cmds.get(j, "")} for j in _open_promoted_jobs(runs) if not job_ended(runs, j)]
+
+
+def _same_call(failed: dict, t: dict) -> bool:
+    """Did call `t` do what `failed` failed to do — the same call again, or for a file edit the same file changed after
+    all? Anything looser dropped a failure that was still true (`gen.py && git push`, then `gen.py` alone)."""
+    if str(failed.get("name") or "") != str(t.get("name") or ""):
+        return False
+    a, b = _args_of(failed), _args_of(t)
+    if a and a == b:
+        return True
+    ops = {str(x.get("operation") or "").lower() for x in (a, b)}
+    return ops <= {"edit", "replace", "write"} and bool(_target_of(failed)) and _target_of(failed) == _target_of(t)
+
+
 def task_state_facts(tools_run, *, ask: str = "") -> dict:
     """The facts a long task needs restated: files touched, the last failure,
     what ran. Pure data; `render_task_state` makes the prose."""
     from .agent import _fs_path_ledger
     from .strikes import error_line
+    from ..sandbox.jobs import is_promoted_result
     runs = _runs(tools_run)
     facts: dict = {"ask": " ".join(str(ask or "").split())[:300], "calls": len(runs),
-                   "files": [], "retired": [], "last_failure": None, "counts": {}, "failures": 0,
+                   "files": [], "retired": [], "last_failure": None, "counts": {}, "failures": 0, "jobs": [],
                    "sides": {"tests": 0, "source": 0}}
     if not runs:
         return facts
@@ -438,14 +468,26 @@ def task_state_facts(tools_run, *, ask: str = "") -> dict:
         left, retired = [], []
     facts["files"] = list(left)[:TASK_STATE_MAX_FILES]
     facts["retired"] = list(retired)[:6]
+    try:
+        facts["jobs"] = running_jobs(runs)
+    except Exception:  # noqa: BLE001
+        pass
+    open_failures: List[tuple] = []
     for t in runs:
         n = str(t.get("name") or "?")
         facts["counts"][n] = facts["counts"].get(n, 0) + 1
+        if n == "execute" and is_promoted_result(str(t.get("content") or "")):
+            continue                                                  # §4YI: still running — no failure yet
         line = error_line(t.get("content") or "", tool=n or None)     # the OBJECT: a declared status counts (§4KT)
         if line:
             facts["failures"] += 1
-            facts["last_failure"] = {"tool": n, "target": _target_of(t)[:160],
-                                     "error": " ".join(str(line).split())[:240]}
+            open_failures.append((t, {"tool": n, "target": _target_of(t)[:160],
+                                      "error": " ".join(str(line).split())[:240]}))
+        else:
+            # §4YI: a failure the same target has since got past is over — it stayed "Last failure" to the end
+            open_failures = [f for f in open_failures if not _same_call(f[0], t)]
+    if open_failures:
+        facts["last_failure"] = open_failures[-1][1]
     return facts
 
 
@@ -508,6 +550,11 @@ def render_task_state(tools_run, *, ask: str = "", turn: int = 0, note: str = ""
     if lf:
         where = f"`{lf['tool']}`" + (f" ({lf['target']})" if lf["target"] else "")
         lines.append(f"Last failure ({facts['failures']} so far): {where}: {lf['error']}")
+    if facts["jobs"]:
+        _j = facts["jobs"][-3:]
+        lines.append("Still running in the background (no result yet — do not start it again): "
+                     + "; ".join(j["id"] + (f" (`{j['command']}`)" if j["command"] else "") for j in _j)
+                     + f". Read a finished one with run(action='collect', name='{_j[-1]['id']}').")
     if facts["counts"]:
         lines.append("Ran: " + ", ".join(f"{n} ×{c}" for n, c in
                                         sorted(facts["counts"].items(), key=lambda kv: -kv[1])))
@@ -534,11 +581,13 @@ def render_task_state(tools_run, *, ask: str = "", turn: int = 0, note: str = ""
         _ut = untested_pages(tools_run)
     except Exception:  # noqa: BLE001 — a state block never raises
         _ut = []
+    _ut_path = (_ut[0] if _ut[0].startswith(link_prefix or "\0") else (link_prefix or "") + _ut[0]) if _ut else ""
     _ut_line = ("Pages with scripts NOT exercised since their last change (loaded at most — no click or "
                 "interact): " + ", ".join(f"`{p}`" for p in _ut[:3]) + ". Loading a page does not test it: "
-                "before calling it working, run its click check (a web-app template's `python3 <folder>/tests/check_page.py`) "
-                "or use browser interact to click a control and check what changes, or say plainly in the reply that "
-                "it is untested.") if _ut else ""
+                "before calling it working, use browser interact (url "
+                f"`file:///workspace/{_ut_path}`) to click a control and check what changes — or run "
+                "its `tests/check_page.py` if its folder has one — or say plainly in the reply that "
+                "it is untested. (A script of your own that clicked it is not seen here: if one did, name it.)") if _ut else ""
     if note:
         lines.append(note)
     if facts["files"]:

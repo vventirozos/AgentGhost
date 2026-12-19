@@ -306,6 +306,8 @@ RUN_SITES = {
     ("core/code_claims.py", "_script_words"): "shell words",
     ("core/code_claims.py", "_segment_credits"): "shell words",
     ("core/code_claims.py", "_command_credits"): "shell words",
+    ("core/code_claims.py", "job_ended"): "words: §4YI a `run` call's own line says this job is over; a RUN ERROR is not read, "
+                                          "and it only ends the \"still running\" wording, no verdict",
     ("core/code_claims.py", "_RUN_TOOLS"): "guard:_run_tool_ok",     # §4XE: run + its old names, read in code_evidence
     ("core/coding_loop.py", "LEAF_ALLOWED_TOOLS"): "name: the tools a build may call",
     ("core/evidence_gate.py", "EVIDENCE_TOOLS"): "guard:_empty_reason",

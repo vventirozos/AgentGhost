@@ -1,4 +1,5 @@
 from ..core.model_profile import no_think_kwargs as _no_think_kwargs   # §4VM
+import re
 import asyncio
 import base64
 import mimetypes
@@ -685,6 +686,10 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
         # value (some OpenAI-compatible servers do that) → the concat below
         # would TypeError and a SUCCESS gets reported as an error. Coerce.
         analysis = (resp_data["choices"][0]["message"].get("content") or "")
+        # §4YI: the node's reasoning ran into its answer — the answer is what follows the tag (not one quoted from the
+        # picture: "`if '</think>' in s:`")
+        analysis = re.split(r"(?<![`'\"\w])</think>(?![`'\"])", analysis)[-1].lstrip() if (
+            "</think>" in analysis and "<think>" not in analysis) else analysis
         # An empty answer must not ship under a success banner: live req
         # 2c5ec4b5 got "" back from a contended node and the agent had to
         # NOTICE the emptiness itself before retrying (57s lost). Name the

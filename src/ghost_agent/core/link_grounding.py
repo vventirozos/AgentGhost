@@ -310,7 +310,72 @@ def reply_takes_sources(reply: str, request: str = "") -> bool:
     return not OUTPUT_FORM_RE.search(str(request or ""))
 
 
-def sources_note(reply: str, tools_run, request: str = "") -> str:
+def irrelevant_urls(tools_run) -> List[str]:
+    """§4YI: the pages a research tool loaded and reported as holding nothing relevant. READ, so a reply may cite
+    one (`fetched_urls` keeps them) — never a source the answer was built from."""
+    out: List[str] = []
+    for t in tools_run or []:
+        if isinstance(t, dict) and t.get("name") in ("deep_research", "darkweb_research"):
+            try:
+                from ..tools.search import nothing_relevant_urls
+                out.extend(nothing_relevant_urls(str(t.get("content") or "")))
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
+def _page_texts(tools_run) -> tuple:
+    """``([(url, text) of pages read], [(url, text) of results only listed])`` of this request's research."""
+    read, listed = [], []
+    for t in tools_run or []:
+        if not isinstance(t, dict):
+            continue
+        name, text = t.get("name"), str(t.get("content") or "")
+        if name in ("deep_research", "darkweb_research"):
+            for block in re.split(r"(?m)^(?=###\s*SOURCE:)", text):
+                m = re.match(r"###\s*SOURCE:\s*(https?://\S+)", block)
+                if m:
+                    read.append((trim_result_url(m.group(1)), block))
+        elif name == "browser":
+            m = re.search(r"(?m)^(?:FINAL_)?URL:\s*(https?://\S+)", text)
+            if m:
+                read.append((trim_result_url(m.group(1)), text))
+        elif name == "web_search":
+            try:
+                from ..tools.search import without_read_section
+                listing = without_read_section(text)
+            except Exception:  # noqa: BLE001
+                listing = text
+            for page in re.split(r"(?m)^(?=\[PAGE\])", text[len(listing):]):
+                m = re.match(r"\[PAGE\][^\n]*\nURL: (https?://\S+)", page)
+                if m:
+                    read.append((trim_result_url(m.group(1)), page))
+            for item in re.split(r"(?m)^(?=###\s*\d+\.)", listing):
+                m = re.search(r"\[Source: (https?://[^\]\s]+)\]", item)
+                if m:
+                    listed.append((trim_result_url(m.group(1)), item))
+    return read, listed
+
+
+def quoted_source_urls(quotes, tools_run) -> tuple:
+    """§4YI: ``(pages read, results only listed)`` whose text holds one of ``quotes`` — the passages the model
+    copied to back its claims name the pages the answer rests on. Each list in fetch order."""
+    quotes = [str(q) for q in (quotes or []) if str(q or "").strip()]
+    if not quotes:
+        return [], []
+    from .quote_bound import _locate, evidence_text
+    out = []
+    for pages in _page_texts(tools_run):
+        urls: List[str] = []
+        for url, text in pages:
+            src = evidence_text([text])
+            if url not in urls and src and any(_locate(q, src) is not None for q in quotes):
+                urls.append(url)
+        out.append(urls)
+    return out[0], out[1]
+
+
+def sources_note(reply: str, tools_run, request: str = "", quotes=()) -> str:
     """§4UY N7: the sources a research answer was built from, appended by the code — of 95 live replies
     built on the internet tools 0 carried a URL and 61 named no source at all; asking in the tool
     descriptions ("cite the SOURCE URL for each claim") did not do it.
@@ -321,18 +386,38 @@ def sources_note(reply: str, tools_run, request: str = "") -> str:
     sources, downloads) — or, when it read none, the results its searches LISTED (`search_result_urls`,
     said to be snippets); never a loopback/private/tailnet address (`is_public_source_url`). "" when the
     reply already links one of them (the model cited on purpose), or when nothing is left. One line per
-    link, at most ``SOURCES_MAX``."""
+    link, at most ``SOURCES_MAX``.
+
+    §4YI: the list names what the answer RESTS on. ``quotes`` (the passages the reply's markers copied) that
+    stand in a page pick that page, and only those are listed; with no quote to go by, every page read except
+    the ones the research tool itself reported as holding nothing relevant (3 of 3 replies about a treaty that
+    does not exist listed five pages on other treaties as their sources)."""
     text = str(reply or "")
     if not reply_takes_sources(text, request):
         return ""
     if not any(isinstance(t, dict) and t.get("name") in RESEARCH_TOOLS for t in (tools_run or [])):
         return ""
-    head, urls = SOURCES_HEAD, [u for u in fetched_urls(tools_run) if is_public_source_url(u)]
-    if not urls:
+    read = [u for u in fetched_urls(tools_run) if is_public_source_url(u)]
+    cited = {_cite_norm(m.group(0)) for m in _URL_RE.finditer(text)}
+    if cited & {_cite_norm(u) for u in read}:
+        return ""
+    off = {_cite_norm(u) for u in irrelevant_urls(tools_run)}
+    head, urls = SOURCES_HEAD, [u for u in read if _cite_norm(u) not in off]
+    q_read, q_listed = ([u for u in part if is_public_source_url(u)]
+                        for part in quoted_source_urls(quotes, tools_run))
+    if q_read:
+        urls = q_read
+    elif q_listed and (not urls or any(_cite_norm(u) in {_cite_norm(x) for x in read} for u in q_listed)):
+        # a listed page that was also opened is a page read, whatever text its copy of the quote stood in; pages that
+        # were read are never replaced by one that was only listed
+        opened = [u for u in q_listed if _cite_norm(u) in {_cite_norm(x) for x in read}]
+        head, urls = (SOURCES_HEAD, opened) if opened else (SOURCES_SNIPPET_HEAD, q_listed)
+    elif not urls and read:
+        return ""                                   # it read pages and none held anything relevant
+    elif not urls:
         head, urls = SOURCES_SNIPPET_HEAD, [u for u in search_result_urls(tools_run) if is_public_source_url(u)]
     if not urls:
         return ""
-    cited = {_cite_norm(m.group(0)) for m in _URL_RE.finditer(text)}
     if cited & {_cite_norm(u) for u in urls}:
         return ""
     seen: List[str] = []
@@ -357,12 +442,15 @@ def reply_is_contained(context) -> bool:
     return isinstance(static, dict) and bool(static.get("leaf_id"))
 
 
-def sources_for_reply(reply: str, tools_run, request: str = "", context=None) -> str:
+def sources_for_reply(reply: str, tools_run, request: str = "", context=None, quotes=None) -> str:
     """§4UY N7 r2: THE call both final-reply sinks make (finalize, the streamed final) — `sources_note`
     unless switched off (``GHOST_REPLY_SOURCES=0``) or the turn is contained (`reply_is_contained`)."""
     if os.environ.get("GHOST_REPLY_SOURCES", "1") == "0" or reply_is_contained(context):
         return ""
-    return sources_note(reply, tools_run, request)
+    if quotes is None:                              # a streamed final still carries its markers
+        from .quote_bound import marker_quotes
+        quotes = marker_quotes(str(reply or ""))
+    return sources_note(reply, tools_run, request, quotes)
 
 
 def _cite_norm(url: str) -> str:

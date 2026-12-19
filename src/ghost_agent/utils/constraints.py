@@ -75,6 +75,26 @@ _CAPS_ACRONYMS = {
     "AABB", "CDN", "CI", "CORS", "CPU", "DB", "DOM", "ES", "ESM", "FPS", "GB", "GIF", "HUD", "ID", "JPEG",
     "JPG", "JSX", "KB", "MB", "NPC", "REST", "RGB", "RGBA", "SDK", "SVG", "TS", "TSX", "VM", "WASD", "YAML",
 }
+_CAPS_ACRONYMS |= set("WAL DDL DML BI ETL CTE MVCC TTL LRU ZFS RAID NAS VMS TCP UDP DNS SSL LAN WAN CEO CTO".split())   # §4YI
+#: a line of pasted program text, told by its whole shape: a server-log line with its time AND level, a plan node or
+#: condition, a traceback frame. One such line alone may be the user's own ("2026-12-20 09:00 WARNING: do not call
+#: before 10"), so only two or more in a row are a paste
+_PASTED_LINE_RE = re.compile(
+    r"^\s*(?:\[?\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?[^\sA-Za-z]{0,8}\s*(?:[A-Z]{3,4}\s+)?(?:\[[^\]\n]{1,40}\]\s*)?"
+    r"(?:LOG|HINT|DETAIL|STATEMENT|CONTEXT|FATAL|PANIC|ERROR|WARNING|NOTICE|INFO|DEBUG):?\s"
+    r"|(?:->\s+)?[A-Z][^\n(]{2,160}\((?:cost=\d+\.\d+\.\.|actual (?:time|rows)=\d)"
+    r"|(?:Filter|Index Cond|Recheck Cond|Hash Cond|Join Filter): \(.*\)\s*$"
+    r"|File \"[^\"\n]+\", line \d+, in |Traceback \(most recent call last\):\s*$)")
+
+
+def _without_pasted_lines(text: str) -> str:
+    """The message without the log, query-plan and traceback lines pasted into it."""
+    lines = text.split("\n")
+    hit = [bool(_PASTED_LINE_RE.match(ln[:400])) for ln in lines]
+    return "\n".join(ln for i, ln in enumerate(lines)
+                     if not (hit[i] and (hit[i - 1:i] == [True] or hit[i + 1:i + 2] == [True])))
+
+
 _CAPS_TOKEN_RE = re.compile(r"\b[A-Z]{2,}\b")
 
 _MAX_CLAUSE_CHARS = 160
@@ -125,9 +145,7 @@ def _is_furniture(clause: str) -> bool:
 
 
 def _has_caps_emphasis(clause: str) -> bool:
-    return any(
-        tok not in _CAPS_ACRONYMS for tok in _CAPS_TOKEN_RE.findall(clause)
-    )
+    return any(tok not in _CAPS_ACRONYMS for tok in _CAPS_TOKEN_RE.findall(clause))
 
 
 #: a list item's marker: "- ", "* ", "• ", "1. ", "2) "
@@ -153,6 +171,20 @@ def _join_wraps(text: str) -> str:
         else:
             out.append(nxt)
     return "\n".join(out)
+
+
+def _only_with_its_list(parts: List[str]) -> List[str]:
+    """§4YI: "Return ONLY a JSON object with keys a, b and c" is one rule — cut at the comma it named one key. A part
+    that names ONLY / EXACTLY takes the parts after it back, up to the next one with a rule word of its own."""
+    out: List[str] = []
+    open_ = False
+    for part in parts:
+        if open_ and not _is_trigger(part):
+            out[-1] += ", " + part
+            continue
+        out.append(part)
+        open_ = bool(re.search(r"\b(?:ONLY|EXACTLY)\b", part))
+    return out
 
 
 def _clauses(text: str) -> List[str]:
@@ -210,7 +242,7 @@ def _clauses(text: str) -> List[str]:
         else:
             in_item = True
         for sentence in re.split(r"(?:[.!?]+(?=\s|$)|;+)", line):
-            for clause in re.split(r",\s+", sentence):
+            for clause in _only_with_its_list(re.split(r",\s+", sentence)):
                 clause = _show(clause).strip()
                 if not clause:
                     continue
@@ -278,7 +310,8 @@ def extract_constraints(text: str, max_items: int = 6) -> List[str]:
     found: List[str] = []
     seen = set()
     import unicodedata
-    for clause in _clauses(unicodedata.normalize("NFC", _strip_selfplay_wrapper(text or ""))):   # r14: NFD input
+    for clause in _clauses(unicodedata.normalize("NFC", _without_pasted_lines(
+            _strip_selfplay_wrapper(text or "")))):   # r14: NFD input
         if len(clause) < 8:
             continue
         if _is_furniture(clause):

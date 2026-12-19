@@ -191,13 +191,31 @@ def _first_failure_word_line(lines: list) -> str:
     return ""
 
 
+#: §4YI: under EXIT CODE 0 these whole lines are a test's own good news, not an error it caught. Two shapes and no
+#: more — every wider reading hid a real error from a reviewer ("OK -> server died with ConnectionError"):
+#: the tested QUOTED literal and the exception it should raise, marked OK; and a tally whose failures are all zero
+_EXIT_ZERO_RE = re.compile(r"^EXIT CODE:\s*0\b")
+_LITERAL = r"(?:'[^'\n]{0,80}'|\"[^\"\n]{0,80}\")"
+_GOOD_LINE_RE = re.compile(
+    r"^\W{0,4}(?:ok|pass|passed)\W{1,3}" + _LITERAL + r"\s*(?:->|=>|raised|raises)\s*(?-i:[A-Z]\w*(?:Error|Exception))\W*$"
+    r"|^\W{0,4}" + _LITERAL + r"\s*(?:->|=>|raised|raises)\s*(?-i:[A-Z]\w*(?:Error|Exception))\W{0,3}(?:ok|pass|passed)\W*$"
+    r"|^\W{0,4}ok\W{1,3}(?:-?\d+(?:\.\d+)?|None)\s+raised\s+(?:Value|Type)Error\W*$"      # "OK 42 raised ValueError"
+    r"|^\W*(?:(?:[1-9]\d*|0)\s+(?:passed|ok|tests?|checks?|run|skipped|total)\W+|0\s+(?:failed|failures?|errors?)\W*)+$", re.IGNORECASE)
+
+
+def _is_good_news(line: str) -> bool:
+    """A line of a run that EXITED 0 whose failure word reports no failure (§4YI)."""
+    return len(line) <= 400 and bool(_GOOD_LINE_RE.match(line))
+
+
 def _last_failure_word_line(lines: list) -> str:
     """The LAST line naming a failure (a traceback opens with its header and
     ends with the exception that matters; a probe script prints its verdict
     after its attempts); "" when none does."""
     found = ""
+    exited_0 = any(_EXIT_ZERO_RE.match(s) for s in lines[:4])
     for s in lines:
-        if _ERROR_LINE_RE.search(s):
+        if _ERROR_LINE_RE.search(s) and not (exited_0 and _is_good_news(s)):
             found = s[:240]
     return found
 #: The target suffix the dispatch pipeline keys the execute same-error

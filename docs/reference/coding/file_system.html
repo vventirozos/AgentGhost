@@ -1271,6 +1271,8 @@ arguments - Unterminated string", so it regenerated the same full-size write. Th
   load, not broken by it" instead of "FAILS on load… the page is broken". It is still a ✗, so the claim ledger counts
   it as a failed run until an http run clears it. Any other error keeps the hard headline: a MIME-type failure over
   http, a missing file, an uncaught exception, or a block cut at 6 lines.</p>
+  <h2 id="4yi">A call without its operation <span class="tag">2026-12-19 &sect;4YI</span></h2>
+  <p>Muse left out <code>operation</code> in 8 of its calls, each a plain <code>{path, content}</code> or <code>{path}</code>. The turn loop (<code>agent.normalize_fs_append_alias</code> → <code>file_system.infer_fs_operation</code>) fills it in only when the arguments settle it: one path argument, and besides it nothing, or the content of a write. A call the output limit cut off is refused, never completed. Any argument it does not know &mdash; <code>action</code>, <code>mode</code>, <code>overwrite=false</code>, a pattern, a second path &mdash; leaves the call as it is. The tool itself never guesses: by then unknown arguments have been dropped. Its refusal says that nothing was done and names the likely operation.</p>
 </main>
 </body>
 </html>

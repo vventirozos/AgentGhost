@@ -3613,8 +3613,8 @@ async def _tool_search_ddgs(query: str, tor_proxy: str):
         "query" + (" or its reworded form" if _reworded else "") + ". DO NOT "
         "retry the same search. Instead: (a) drop to 2-4 PLAIN keywords (no "
         "quotes/operators/years), or (b) if you already have enough context, "
-        "proceed with your own knowledge and state that web search was "
-        "unavailable, rather than looping on more searches.", "search_zero_results")
+        "answer from what you know, labelled as your own knowledge, and say "
+        "that the search found nothing for it, rather than looping on more searches.", "search_zero_results")
 
 
 def _search_failed(text: str, reason_code: str):

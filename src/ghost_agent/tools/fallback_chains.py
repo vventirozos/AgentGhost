@@ -11,6 +11,7 @@ automatically (which could cause unintended side effects).
 """
 
 import logging
+import re
 from typing import Optional
 
 logger = logging.getLogger("GhostAgent")
@@ -47,6 +48,10 @@ def get_fallback_chain_hint(failed_tool: str, error_text: str = "") -> Optional[
     for fallback_tool, hint in chain:
         # Skip if the error suggests the fallback would also fail
         if fallback_tool == "execute" and "docker" in error_lower:
+            continue
+        # §4YI: "check for syntax errors" is advice for a syntax error — it followed every failed run
+        if failed_tool == "execute" and not re.search(r"syntax\s*error|indentationerror|taberror|unexpected eof",
+                                                      error_lower):
             continue
         return f"FALLBACK SUGGESTION: {hint}"
 

@@ -231,9 +231,11 @@ class TestFallbackChains:
 
     def test_get_fallback_for_execute(self):
         from ghost_agent.tools.fallback_chains import get_fallback_chain_hint as get_fallback_hint
-        hint = get_fallback_hint("execute")
+        hint = get_fallback_hint("execute", "SyntaxError: invalid syntax")
         assert hint is not None
         assert "file_system" in hint.lower()
+        # §4YI: "check for syntax errors" is no advice for a run that failed some other way
+        assert get_fallback_hint("execute", "AssertionError: 4 != 3") is None
 
     def test_no_fallback_for_unknown_tool(self):
         from ghost_agent.tools.fallback_chains import get_fallback_chain_hint as get_fallback_hint

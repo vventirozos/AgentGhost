@@ -1005,6 +1005,45 @@ def _failure_parts(item):
     return int(item[0]), [], str(item[1] or "")
 
 
+def _several_inline_programs(command: str) -> bool:
+    """§4YI: does bash read `python3 -c "A" || python3 -c "B"` as two or more `-c` programs, each whole? The greedy
+    body of the auto-convert spans from the first quote to the last, and `A" 2>&1 || python3 -c "B` can parse as ONE
+    Python text (two recorded runs): B was swallowed and its result never came."""
+    if len(command) > 100_000:
+        return False
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        toks = list(lex)
+    except ValueError:
+        return False
+    bodies = []
+    for i, tok in enumerate(toks):
+        interp = tok.rsplit("/", 1)[-1]
+        if not re.fullmatch(r"python[\d.]*|bash", interp):
+            continue
+        j = i + 1
+        while j < len(toks) and re.fullmatch(r"-[A-Zabd-z]+", toks[j]):      # `python3 -u -c "…"`
+            j += 1
+        if j + 1 < len(toks) and toks[j] == "-c":
+            bodies.append((interp, toks[j + 1]))
+    if len(bodies) < 2:
+        return False
+    for interp, body in bodies:
+        if interp == "bash":
+            continue
+        try:
+            ast.parse(body)
+        except (SyntaxError, ValueError):
+            return False
+    return True
+
+
+class _FailedText(str):
+    """The failing program's text; ``others`` — how many more programs of the list failed (§4YI)."""
+    others = 0
+
+
 def _list_failure(command: str, failures, output: str = ""):
     """(code, program) of the failure that is the run's status when the shell said 0 (see the rule above), or
     (0, "")."""
@@ -1051,14 +1090,18 @@ def _list_failure(command: str, failures, output: str = ""):
         stage, scode = cands[-1]
         if _TIMEOUT_LED_RE.match(stage) and scode in (124, 137, 143):
             continue                                 # a bounded run its own `timeout` ended
-        found = (scode, " ".join(re.sub(r"^\s*(?:(?:do|then|else|elif|if|while|until|\{|\(|!)\s+)+", "", stage).split()))
+        others = found[1].others + 1 if isinstance(found[1], _FailedText) else 0
+        found = (scode, _FailedText(
+            " ".join(re.sub(r"^\s*(?:(?:do|then|else|elif|if|while|until|\{|\(|!)\s+)+", "", stage).split())))
+        found[1].others = others
     return found
 
 
 def _list_failure_note(code: int, text: str) -> str:
     return (f"\n[NOTE: the shell's own status was 0 (the LAST command of the list succeeded), but `{text[:120]}` "
-            f"earlier in it exited {code} — reported as EXIT CODE {code}: fix that program, do not re-run the "
-            f"same list.]")
+            f"earlier in it exited {code}"
+            + (f" (and {text.others} other program(s) of the list failed too)" if getattr(text, "others", 0) else "")
+            + f" — reported as EXIT CODE {code}: fix that program, do not re-run the same list.]")
 
 
 def _normalise_exit(command: str, exit_code, output: str = "", failures=None) -> int:
@@ -2189,11 +2232,14 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
             _t_hint = (
                 f"Exit {exit_code} means the process was KILLED — most "
                 f"likely it exceeded the {_EXEC_TIMEOUT_S}s execution "
-                f"budget (137 can also be the kernel OOM killer). This is "
-                f"NOT a bug in the code, and re-running the identical "
-                f"command will die the same way. Shrink the workload "
-                f"(fewer iterations / a data subset), checkpoint "
-                f"intermediate results, or split the run into stages.")
+                f"budget (137 can also be the kernel OOM killer). Re-running "
+                f"the identical command will die the same way. It printed "
+                f"nothing while it ran (a command that prints progress is "
+                f"moved to the background instead of being killed), so "
+                f"first check for a loop that never ends; if the work is "
+                f"really that long, shrink it (fewer iterations / a data "
+                f"subset), checkpoint intermediate results, or split it "
+                f"into stages, and print progress with flush=True.")
             hint = f"{_t_hint}\n\n{hint}" if hint else _t_hint
         out = (f"--- EXECUTION RESULT ---\nEXIT CODE: {exit_code}{_code_note}"
                f"\nSTDOUT/STDERR:\n{msg}")
@@ -2273,6 +2319,8 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
             r'(?P<post>\s*(?:\|.*)?)$',
             command, re.DOTALL,
         )
+        if _inline_py_match and _several_inline_programs(command):
+            _inline_py_match = None          # §4YI: bash reads each body as it stands — run the list as sent
         if _inline_py_match:
             _body = _inline_py_match.group("body")
             _body_compact = _body.strip()

@@ -76,6 +76,22 @@ _TEMPORAL_LEAD_RE = re.compile(
     r"^(?:now[, ]|next[, ]|first[, ]|then[, ])",
     re.IGNORECASE,
 )
+#: §4YI: "good / okay / great / perfect …" is decoration, like a temporal lead — what follows it
+#: decides. "Good news first: this was not the network — both standbys kept receiving …" opened a
+#: delivered answer and the whole paragraph was dropped for its first word.
+_INTERJECTION_RE = re.compile(
+    r"^(?:(?:good|okay|ok|alright|great|perfect)\b[\s,.!:;\u2014\u2013-]*)+", re.IGNORECASE)
+#: §4YI: an agent-voice opener that speaks to the reader — a refusal, a correction, an offer, a
+#: request — is an answer, not a beat, wherever it stands ("I will not delete the database.",
+#: "Let me be clear: …", "I'll need the password …")
+_VOICE_ANSWER_RE = re.compile(
+    r"^(?:(?:now|next|first|then)[, ]+)?(?:let me (?:know|be)\b|let(?:'|\u2019)s say\b|i will (?:not|never|need)\b"
+    r"|i'll (?:not|never|need)\b|i need to (?:correct|tell|warn|let|ask|apologi[sz]e|flag)\b)", re.IGNORECASE)
+#: after an interjection, these say nothing ("Good, that worked.") — a closed list: "Okay: use Redis." is an answer
+_EMPTY_AFTER_RE = re.compile(
+    r"^(?:(?:that|this|it|all|everything|they|the [\w./-]+(?: [\w./-]+)?)\s+)?(?:now\s+)?(?:(?:is|are|was|were)\s+)?(?:all\s+)?"
+    r"(?:work(?:s|ed)|pass(?:es|ed)?|parse[sd]|ran|looks? (?:good|fine|right)|done|good|fine|ready|in place|there|clear)"
+    r"(?: (?:now|fine|cleanly|again))?\W*$", re.IGNORECASE)
 # A narration paragraph is a beat, not content — long paragraphs opening
 # with "Now …" are treated as content and kept.
 _MAX_NARRATION_CHARS = 300
@@ -218,6 +234,28 @@ def _strip_trailing_beat_sentences(block: str) -> str:
     return out if out else block
 
 
+def _interjection_is_beat(text: str, later_prose: List[str]) -> bool:
+    """§4YI: ``text`` opens like a beat (`_BEAT_RE`). An agent-voice opener is one. An interjection
+    ("Good", "Okay,", "Great!") is one when nothing stands behind it, when the agent voice does, or
+    when the reply states the same again — otherwise the paragraph is content."""
+    m = _INTERJECTION_RE.match(text)
+    if not m:
+        return True
+    core = text[m.end():].lstrip()
+    if not re.search(r"\w", core):
+        return True
+    if _VOICE_ANSWER_RE.match(core):
+        return False
+    lead = _TEMPORAL_LEAD_RE.match(core)
+    if _BEAT_RE.match(core[lead.end():].lstrip() if lead else core):
+        return True
+    if _EMPTY_AFTER_RE.match(core):
+        return True
+    # ONE later paragraph must say it again, figures included: over a long reply the words of any
+    # sentence turn up somewhere (the pg-lag opener scored 0.5 against the union and was lost again)
+    return any(_restated_later(core, [p]) and _facts(core) <= _facts(p) for p in later_prose)
+
+
 def _is_narration(block: str, later_blocks: List[str] = ()) -> bool:
     """Is this paragraph a working-narration beat?
 
@@ -234,9 +272,11 @@ def _is_narration(block: str, later_blocks: List[str] = ()) -> bool:
         return False
     if _LIST_START_RE.match(stripped):
         return False
-    if _BEAT_RE.match(stripped):
-        return True
+    if _VOICE_ANSWER_RE.match(stripped):
+        return False
     later_prose = [b for b in later_blocks if not _has_fence(b)]
+    if _BEAT_RE.match(stripped):
+        return _interjection_is_beat(stripped, later_prose)
     m = _TEMPORAL_LEAD_RE.match(stripped)
     if m:
         # "Now let me …" / "Then I'll …": the lead is decoration on a beat.
@@ -388,6 +428,15 @@ def _is_stale_announcement(block: str, later_blocks: List[str]) -> bool:
     if not any(_completed_later(v, later) for v in verbs):
         return False
     return _restated_later(stripped, later_prose)
+
+
+#: §4YI: a paragraph that is ONLY a heading: "## Costs", or one bold line ("**For replacing coal with nuclear**" — or a
+#: finding, "**The March backup is corrupt.**": a bold line is therefore never deleted, with its section or without)
+_HEADING_ONLY_RE = re.compile(r"^\s*(?:#{1,6}\s+[^\n]+|\*\*[^*\n]+\*\*:?|__[^_\n]+__:?)\s*$")
+
+
+def _is_heading_only(block: str) -> bool:
+    return bool(_HEADING_ONLY_RE.match(block or ""))
 
 
 def _group_blocks(blocks: List[str]) -> List[List[int]]:
@@ -1140,6 +1189,8 @@ def smooth_reply(text: str) -> str:
     for a in range(len(groups)):
         if any(_has_fence(blocks[k]) for k in groups[a]):
             continue
+        if len(groups[a]) == 1 and _is_heading_only(blocks[groups[a][0]]):
+            continue                                  # §4YI: a heading is no superseded summary
         wa = group_words[a]
         if not wa:
             continue

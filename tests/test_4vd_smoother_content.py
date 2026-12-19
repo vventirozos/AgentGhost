@@ -65,9 +65,8 @@ def test_facts_keep_case():
     assert "`Run.py`" in out and "`run.py`" in out
 
 
-def test_the_known_opener_loss_is_still_open():
-    """NOT a wish — the recorded state. The opener rule still deletes a status line that opens like a
-    beat; when the operator decides the opener question, this pin flips with it."""
+def test_the_opener_loss_is_closed():
+    """§4YI (operator 12-19): an interjection is decoration — what follows it decides."""
     text = ("I checked the configuration and the credentials.\n\nGreat, your flight is confirmed for 09:40."
             "\n\nEverything else is in order: 3 services restarted and the queue is empty.")
-    assert "09:40" not in smooth_reply(text)
+    assert "Great, your flight is confirmed for 09:40." in smooth_reply(text)

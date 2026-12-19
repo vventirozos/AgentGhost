@@ -329,6 +329,16 @@
   </ul>
   <p id="conversation-replay"><strong>Measured before the change</strong> (decision-point replay on the live model, the recorded contexts with the old and the new wording): four turns where the owner shared something (his day, family, a hobby), 3 samples per wording: old wording 11 of 12 replies ended on an offer or send-off and 0 of 12 asked a real question; new wording 0 of 12 and 10 of 12. Two plain-thanks turns: an offer in 6 of 6 with both the old and the first new wording, 1 of 8 (one more borderline) with the final &ldquo;ends there&rdquo; sentence. Task turns (a one-line factual question, the first and the last step of a small build, the final answer of a web-research request): the same tool calls in every sample, no question and no offer added in either arm. Replay = <code>scripts/decision_replay.py</code>&rsquo;s gate, slot save and restore; samples are kept outside the tree.</p>
   <p>Pins: <code>tests/test_conversation_engagement_prompt.py</code> (both rules' wording, the removed cap and blanket "ask ONLY", rule 2 unchanged, the model rewordings leave both rules intact); <code>tests/test_4uk_no_confirmations_lifecycle.py</code> still pins "a clarifying question, never a request for approval".</p>
+  <h2 id="4yi">One rule where two disagreed <span class="tag">2026-12-19 &sect;4YI</span></h2>
+  <p>The reasoning of 198 benchmark runs was read for places where the model argued with the prompt. Each was settled, and the new wording replayed against the old on the recorded requests, on both models (6 samples per case):</p>
+  <ul>
+    <li><strong>Search.</strong> Rule 3 and WEB FACTS now say the same thing: outside facts, and what a product or a piece of software does, supports or is limited to, are always searched first, even when the model thinks it knows. A milder version ("only what can change or what you are not sure of") was tried and dropped: Qwen4 then answered 5 of 6 questions with a false premise without searching.</li>
+    <li><strong>The <code>[src: "&hellip;"]</code> rule</strong> no longer asks for a word count, wants every sentence complete without its marker, and asks for none on the model's own command output, on pictures, or when the request fixes the form. Muse had counted words in 6 of 6 replies, now in 0 of 6; markers on real web facts stay as many (13 and 13; Qwen4 13 → 18).</li>
+    <li><strong>Arithmetic.</strong> A sum of a step or two may be done without <code>execute</code>; the thinking rule and the tool description agree.</li>
+    <li><strong>The working folder.</strong> The pin says where commands start and that <code>cd &lt;folder&gt; &amp;&amp; &hellip;</code> is fine.</li>
+    <li><strong>Order.</strong> The constraint alert and the edit-churn note now come after the tool result they speak about.</li>
+  </ul>
+  <p><code>utils.constraints</code> no longer takes pasted program output (two or more log lines, plan nodes or traceback lines in a row), or database and network acronyms, for the user's rules. <code>classify_thinking_budget</code> matches its short words whole ("tune" in "fortune"). A message that asks for words is not answered with the "brief" register.</p>
 </main>
 </body>
 </html>

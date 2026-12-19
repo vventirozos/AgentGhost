@@ -549,6 +549,17 @@ def mood_event(reading, text: str = "", *, after_trouble: bool = False) -> Tuple
         return None, WHY_NO_READING
 
 
+#: §4YI: a message that asks a question anywhere, asks for an explanation, or sets a length — "keep the prose brief"
+#: contradicted each of them ("explain why … in 300 words", "Which replica lagged? Use the logs below.")
+_WORDS_WANTED = re.compile(
+    r"\?(?=[\s\"'”’)\]]|$)|\b(?:explain|describe|compare|elaborate|walk me through|in (?:detail|depth))\b"
+    r"|\b\d+(?:\s*[-–]\s*\d+)?[\s-](?:words?|sentences?|paragraphs?|lines?|pages?)\b", re.I)
+
+
+def _asks_for_words(text: str) -> bool:
+    return bool(M._is_question(text) or _WORDS_WANTED.search(text or ""))
+
+
 def _past_doubt(key: str, reading, lab: str, text: str, after_trouble: bool) -> bool:
     """THE RULE for every clause, the urgent one included: a clause listed in ``DOUBT_FREE_CLAUSES`` (it cannot
     offend when wrong) skips ``refusal``; any other is offered only when ``refusal`` finds nothing (``lab`` is
@@ -573,7 +584,7 @@ def _clause(lab: str, reading, text: str, after_trouble: bool, audience: str, hu
     if key == REG_BRIEF:
         # the classifier plus the FORM only (not a question), and no distress behind it — the weakest clause:
         # never said beside another one (``register``)
-        return key if text and not M._is_question(text) and not _felt(reading, M.SENTIMENT_UNHAPPY) else ""
+        return key if text and not _asks_for_words(text) and not _felt(reading, M.SENTIMENT_UNHAPPY) else ""
     if key == REG_ACKNOWLEDGE:
         return key if _unhappy(reading) else ""
     if key == REG_JOKE:

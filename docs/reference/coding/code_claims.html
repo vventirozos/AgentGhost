@@ -184,6 +184,17 @@
     <li>Both come from <code>agent.claim_notes_footer</code> → (text, failed), called on both delivery paths right after the screen footer, once each. An unbacked measurement books the turn <em>failed</em> (<code>MEASUREMENT_UNBACKED_REASON</code>; an unverified write's reason and a screen contradiction keep theirs); the localhost note is advice and changes no outcome. Live 12-15 08:06: riding the screen footer, a localhost note booked a clean turn as a screen contradiction. The note is skipped when the reply already speaks of a phone, laptop, tailnet or another device.</li>
   </ul>
 
+  <h2 id="4yi">What the ledger can only guess <span class="tag">2026-12-19 &sect;4YI</span></h2>
+  <p>A review of 198 benchmark runs (Muse Glimmer and Qwen4) found the alert "NO RUN of x" raised on files that had run. Each of those readings is now made, in two strengths:</p>
+  <ul>
+    <li><strong>Maybe credits.</strong> <code>cr["maybe"]</code> → <code>rec["maybe_idx"]</code>: a file this command <em>most likely</em> loaded &mdash; an import found in a script the request wrote (its own folder, the folders it puts on <code>sys.path</code>, a few levels down), a file loaded by path when the module is executed, a program of a plain command list whose failure names another program. It silences the note and the repair directive and nothing else. <code>unbacked_code_writes</code> (the DONE gate, the census) never reads it. A name of the standard library is the library's; a failed run gives no maybe credit and withdraws an earlier one, a run whose output names an error gives none, and neither does a name two written folders share.</li>
+    <li><strong>Plain lists only.</strong> <code>A; B</code> where the shell note names A's failure clears B in the note. Not with <code>&amp;&amp;</code>, <code>$?</code>, <code>set -e</code>, a shell block or <code>timeout</code>, and not for a file both programs ran. <code>execute</code> now says "(and N other program(s) of the list failed too)" when more than one failed, and then nothing is told apart.</li>
+    <li><strong>A run still going.</strong> A file whose run was promoted to a background job is neither run nor "never run": note and directive say STILL RUNNING, name the job, and say not to start it again. A reply that says so itself ("the trial is still running") gets no alert; naming the job is not enough. A job a <code>run</code> call reported as ended is not running.</li>
+    <li><strong>Escaped quotes.</strong> <code>\"</code> inside a <code>python3 -c "&hellip;"</code> body no longer ends the body.</li>
+    <li>The directive admits what the ledger cannot see ("if one of your commands did run it, say which").</li>
+  </ul>
+  <p>Pins: <code>tests/test_4yi_log_review_fixes.py</code>.</p>
+
   <h2>Residuals</h2>
   <ul>
     <li><strong>Conservative credit leaves real runs "never run"</strong> (accepted, live replay): <code>make &amp;&amp; ./greet</code> (make names no source — its echoed <code>cc … greet.c</code> line is not read); <code>cargo build &amp;&amp; ./target/debug/app</code> (use <code>cargo run</code>); a module a run script imports; apps a page loads through a manifest / dynamic import; a script a harness runs by a path built at run time. Run or load them by name to back a claim.</li>

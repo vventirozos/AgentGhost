@@ -710,6 +710,9 @@ _EXTENDED_THINK_KEYWORDS = {
 }
 
 
+_WHOLE_THINK_WORDS = frozenset({"cte", "tune", "tuning", "why", "prove", "proof"})
+
+
 # Tools whose output is state-change confirmation (not evidence of work
 # the verifier can assess). When one of these is the last tool this
 # turn, the verifier's "is the claim supported by evidence" question
@@ -1328,6 +1331,16 @@ def _q_note_overflow(turn, rows, sent_rows) -> None:
         turn._q_read = read if unidentified else len(items)
     except Exception:  # noqa: BLE001
         pass
+
+
+def draft_with_note(draft) -> str:
+    """§4YI: an untested draft kept for the case that its repair round never answers. An error exit runs no finalize
+    check, so the note travels in the text — and says only what stays true whatever the repair round ran meanwhile."""
+    draft = str(draft or "").strip()
+    if draft.count("```") % 2:
+        draft += "\n```"
+    return draft + ("\n\n---\n*This answer was written before its check was finished. "
+                                       "What it says about testing is not confirmed.*")
 
 
 def _po_note_carry(context, req_id, start: int, kept: str) -> None:
@@ -6063,15 +6076,14 @@ def _render_cwd_pin(project_id: Optional[str]) -> str:
             f"  ✗  /workspace/some-dir/file.md   (outside the project)\n\n"
         )
     return (
-        "⚠️  SHELL CWD IS /workspace — DO NOT USE `cd` ANYWHERE  ⚠️\n"
-        "The shell session ALREADY starts in /workspace. "
-        "Paths like /sandbox, /home/user, /root, /app, /tmp "
-        "do NOT exist in this container and `cd` to any of "
-        "them will fail with 'No such file or directory' "
-        "and BURN A STRIKE. Run commands directly with "
-        "relative paths:\n"
+        "⚠️  SHELL CWD IS /workspace  ⚠️\n"
+        "Every command ALREADY starts in /workspace: use relative paths, and "
+        "`cd <folder> && …` only into a folder below it (to run a program from "
+        "its own folder). Paths like /sandbox, /home/user, /root, /app do NOT "
+        "exist in this container and `cd` to any of them will fail with 'No "
+        "such file or directory' and BURN A STRIKE:\n"
         "  ✓  python3 test_foo.py\n"
-        "  ✓  python -m unittest tests.test_parser\n"
+        "  ✓  cd my-tool && python3 -m pytest -q\n"
         "  ✓  ls subdir/ ; cat a/b.py\n"
         "  ✗  cd /home/user && python3 …   (FAILS)\n"
         "  ✗  cd /sandbox && …              (FAILS)\n\n"
@@ -7215,7 +7227,12 @@ def classify_thinking_budget(query: str,
     if not query:
         return "tight"
     lowered = query.lower()
-    hits = sum(1 for kw in _EXTENDED_THINK_KEYWORDS if kw in lowered)
+    # §4YI: inside a word only where the word is about the same thing ("PostgreSQL", "ValueError", "subquery") — not
+    # "cte" in "character", "tune" in "fortune", "error" in "terror", "why" in "whyte"
+    plain = re.sub(r"\bterror\w*", "", lowered)
+    hits = sum(1 for kw in _EXTENDED_THINK_KEYWORDS
+               if (re.search(r"(?<![^\W_])" + re.escape(kw) + r"(?:s|d|r)?(?![^\W_])", lowered)
+                   if kw in _WHOLE_THINK_WORDS else kw in plain))
     if in_active_project:
         # Much higher bar inside a project: only escalate when the
         # user's current turn is unambiguously a new complex ask.
@@ -9021,6 +9038,8 @@ def _cut_call_must_not_run(tc) -> bool:
     except Exception:  # noqa: BLE001
         return True
     if name == "file_system":
+        if not str(args.get("operation") or "").strip() and len(args) > 1:
+            return True                  # §4YI: the cut may have taken the operation; it would be read as a write
         return str(args.get("operation") or "").strip().lower() in (
             ("write", "edit", "replace") + FS_APPEND_ALIASES)       # §4NZ review: the alias writes too
     return name in ("execute",)
@@ -9033,8 +9052,17 @@ FS_APPEND_ALIASES = ("append", "append_file", "write_append")
 
 
 def normalize_fs_append_alias(args):
-    """In place: operation in FS_APPEND_ALIASES → write + append=true.
-    Returns True when it changed something."""
+    """In place: operation in FS_APPEND_ALIASES → write + append=true; §4YI: a missing operation the other
+    arguments settle is filled in (before the guards, the ledger and the log read the call). Returns True when it
+    changed something."""
+    if isinstance(args, dict) and not str(args.get("operation") or "").strip():
+        from ..tools.file_system import infer_fs_operation
+        op = infer_fs_operation(args)
+        if op:
+            args["operation"] = op
+            pretty_log("Agent Parser", f"file_system came without an operation — its arguments are a {op}",
+                       icon=Icons.TOOL_CODE)
+            return True
     if isinstance(args, dict) and str(args.get("operation") or "").strip().lower() in FS_APPEND_ALIASES:
         args["operation"] = "write"
         args["append"] = True
@@ -29163,6 +29191,7 @@ class GhostAgent:
                         _proj_task_closed_this_req = True
                         logger.info("project task closed DONE this request — the briefing now advises")
 
+                    _alerts_after_result = []
                     # One-shot constraint check after the FIRST
                     # successful artifact write of a constrained
                     # request. The chess incident showed the
@@ -29187,6 +29216,7 @@ class GhostAgent:
                             PARTICIPANT_STEER,
                             has_participant_constraint,
                         )
+                        _participant = has_participant_constraint(_request_constraints)
                         _steer_txt = (
                             "SYSTEM ALERT (constraint check): you "
                             "just wrote an artifact, and this "
@@ -29198,22 +29228,18 @@ class GhostAgent:
                             + "\nBefore replying or marking "
                             "anything done: re-read what you "
                             "wrote and verify NONE of these are "
-                            "violated. A coded stand-in for a "
-                            "role the user assigned to YOU "
-                            "(e.g. an embedded AI opponent when "
-                            "the user said YOU will play) is a "
-                            "violation — fix the artifact NOW "
-                            "if so, then continue."
+                            "violated"
+                            # §4YI: the opponent sentence stood under a cache class too
+                            + (". A coded stand-in for a role the user assigned to YOU (e.g. an embedded AI "
+                               "opponent when the user said YOU will play) is a violation" if _participant else "")
+                            + " — fix the artifact NOW if one is, then continue."
                         )
-                        if has_participant_constraint(
-                                _request_constraints):
+                        if _participant:
                             _steer_txt += "\n\n" + PARTICIPANT_STEER
                         if _queued_constraints_note():          # §4RZ s2-r7
                             _steer_txt += "\n" + _queued_constraints_note()
-                        messages.append({
-                            "role": "user",
-                            "content": _steer_txt,
-                        })
+                        # §4YI: after the result of the write it is about (it stood between the call and its result)
+                        _alerts_after_result.append({"role": "user", "content": _steer_txt})
                         pretty_log(
                             "Constraint Check",
                             f"reminded the model of {len(_request_constraints)} rule(s) the user "
@@ -29244,7 +29270,7 @@ class GhostAgent:
                         _churn_t = str(ptarget or "?")
                         _churn_verdict = edit_churn_decision(_churn, _churn_t)
                         if _churn_verdict == "steer":
-                            messages.append({
+                            _alerts_after_result.append({
                                 "role": "user",
                                 "content": (
                                     "SYSTEM NOTE (edit-churn check): "
@@ -29506,6 +29532,7 @@ class GhostAgent:
                                     dict(tool_msg, content=_s5_with_text(
                                         tool_msg["content"],
                                         str(tool_msg["content"]) + _uncut_note(fname))))
+                    messages.extend(_alerts_after_result)
                     if i in _uncut_hits:   # an internal key, like `_synthetic`: the overflow recovery re-adds it
                         tool_msg["_stop_note"] = _uncut_note(fname)
                     tools_run_this_turn.append(tool_msg)
@@ -31427,7 +31454,7 @@ class GhostAgent:
                            + ", ".join(_dl_missing[:3]), level="WARNING", icon=Icons.WARN)
         _faud.note("smoothing_links_files", final_ai_content)       # steps that log their own removals too
         from . import quote_bound as _qb
-        _fc_quote_stats = None
+        _fc_quote_stats, _src_quotes = None, None
         if _qb.active():                                                    # §4OJ-b: non-streamed replies
             try:
                 final_ai_content, _qb_stats = await asyncio.to_thread(       # r3 M7: never on the event loop
@@ -31445,6 +31472,7 @@ class GhostAgent:
                                                           + ("" if _qb.marks_shown() or not _qb_stats.get("failed")
                                                              else " · marks hidden")),
                            icon=Icons.BRAIN_CTX, durable_only=True)
+                _src_quotes = _qb_stats.pop("found_quotes", None)        # §4YI: for the sources line
                 _fc_quote_stats = _qb_stats
             except Exception as _qb_exc:  # noqa: BLE001
                 logger.warning("quote-bound check skipped: %s", _qb_exc)
@@ -32016,7 +32044,8 @@ class GhostAgent:
                        if _cn_failed else "a link only this machine opens"), icon=Icons.WARN, level="WARNING")
         try:                                       # §4UY N7: the sources, by the code — AFTER the verifier
             from .link_grounding import sources_for_reply as _sources_for_reply
-            _src_note = _sources_for_reply(final_ai_content, tools_run_this_turn, last_user_content, self.context)
+            _src_note = _sources_for_reply(final_ai_content, tools_run_this_turn, last_user_content, self.context,
+                                           quotes=_src_quotes)
             if _src_note:
                 final_ai_content = (final_ai_content or "").rstrip() + _src_note
                 pretty_log("Source Check", f"appended {_src_note.count(chr(10) + '- ')} source link(s) the reply "
@@ -34751,6 +34780,12 @@ class GhostAgent:
                             _pc = _po_carry(self.context, request_id_context.get())
                             if _pc and 0 <= int(_pc[0]) <= len(final_ai_content or ""):
                                 final_ai_content = (final_ai_content or "")[:int(_pc[0])].rstrip()
+                            # §4YI: the rejected draft is the answer if the repair round never writes one (an
+                            # error exit, a forced final that says nothing) — the finalize checks then add their
+                            # own note about what it claims. Only here: a REFUTED draft is wrong, not untested
+                            if str(_judge_text or "").strip():
+                                _po_note_carry(self.context, request_id_context.get(), len(final_ai_content or ""),
+                                               draft_with_note(_judge_text))
                         _verdict_is_fresh = False
                         _verifier_verdict_cache = None
                         pretty_log(
@@ -36737,9 +36772,9 @@ class GhostAgent:
                                                         if requester_is_member():
                                                             # the member's own pasted image is a member file (R10)
                                                             self._note_member_files({filename})
-                                                        text_parts.append(f"[Image attached. SAVED LOCALLY to '{filename}'. You MUST use the `vision_analysis` tool with target='{filename}' to see it!]")
+                                                        text_parts.append(f"[Image attached. SAVED LOCALLY to '{filename}'. The picture itself is not shown to you here: you MUST use the `vision_analysis` tool with target='{filename}' to see it!]")
                                                     else:
-                                                        text_parts.append(f"[Image attached at URL: {img_url}. You MUST use the `vision_analysis` tool with target='{img_url}' to see it!]")
+                                                        text_parts.append(f"[Image attached at URL: {img_url}. The picture itself is not shown to you here: you MUST use the `vision_analysis` tool with target='{img_url}' to see it!]")
                                                 except Exception as e:
                                                     text_parts.append(f"[Image attached but failed to parse: {e}]")
                                     content_val = "\n".join(text_parts)

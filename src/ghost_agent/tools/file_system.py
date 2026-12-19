@@ -8732,6 +8732,39 @@ def _template_written_paths(message: str) -> list:
     return out
 
 
+#: §4YI: the arguments that only ever belong to one operation — {path, content} is a whole-file write (14 recorded
+#: calls, all meant so), {path, old_string, new_string} an edit (which refuses unless the text is there)
+_PATH_ARGS = frozenset({"path", "filename", "file"})
+
+
+def infer_fs_operation(args) -> str:
+    """The operation a file_system call without one can only mean, or "" — never a guess: any argument outside the
+    two shapes (a destination, a pattern, a url) leaves it unnamed."""
+    if not isinstance(args, dict) or str(args.get("operation") or "").strip():
+        return ""
+    given = {k for k, v in args.items() if v is not None and k != "operation"}
+    if len(given & _PATH_ARGS) != 1:
+        return ""
+    rest = given - _PATH_ARGS
+    if "content" in rest and isinstance(args.get("content"), str) and rest <= {"content", "append", "more_parts"}:
+        return "write"
+    if {"old_string", "new_string"} <= rest <= {"old_string", "new_string", "replace_all"}:
+        return "edit"
+    return ""
+
+
+def _missing_operation(args: dict):
+    given = {k for k, v in args.items() if v is not None}
+    likely = ("read" if given & _PATH_ARGS and not given - _PATH_ARGS - {"start_line", "end_line", "page"}
+              else "search" if given & {"pattern", "query"} else "download" if "url" in given
+              else "rename' or 'copy" if given & {"destination", "dest"} else "")
+    return ToolOutcome.rejected(
+        "SYSTEM INSTRUCTION: The 'operation' parameter is MANDATORY — nothing was done. Send the same call again "
+        + (f"with operation='{likely}' if that is what you meant." if likely
+           else "with the operation you mean (read, write, edit, search, list_files, …)."),
+        reason_code="missing_operation")
+
+
 async def tool_file_system(operation: str = None, sandbox_dir: Path = None, path: str = None, content: str = None, replace_with: str = None, destination: str = None, pattern: str = None, max_context: int = 8192, read_budget: "ReadBudget | None" = None, **kwargs):
     # §4XC C1: a project folder the container swapped for a link is refused
     # for EVERY operation, before any of them looks at the tree (listing and
@@ -8830,7 +8863,8 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
         operation = "write"
         kwargs["append"] = True
     if not operation:
-        return ToolOutcome.rejected("SYSTEM INSTRUCTION: The 'operation' parameter is MANDATORY. You must specify it (e.g., operation='read').", reason_code="missing_operation")
+        return _missing_operation({**kwargs, "path": path, "destination": destination, "pattern": pattern,
+                                   "content": content})
     if operation in QUARANTINE_OPS:
         # §4NL: the quarantine lives OUTSIDE the sandbox; no path, no workspace guard applies
         from . import quarantine as _q

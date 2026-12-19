@@ -692,8 +692,8 @@ def summarize_multi_op_outcomes(op_outcomes) -> str:
 # specific — broad hints for everything are noise.
 _FALLBACK_HINTS = {
     "execute": [
-        ("ModuleNotFoundError", "Install the missing Python module via execute(command='pip install <pkg>') first, or write the script in a way that doesn't depend on it."),
-        ("ImportError", "Check the module name spelling. If it's a third-party package, install it via execute(command='pip install <pkg>')."),
+        ("ModuleNotFoundError", "If the missing module is a file of yours, do not install anything: run from its folder (`cd <folder> && python3 …`) or add that folder to sys.path — a folder whose name has a hyphen cannot be imported as a package. If it is a third-party package, install it with execute(command='pip install <pkg>')."),
+        ("ImportError", "Check the spelling of the module and of the name imported from it. If it's a third-party package, install it via execute(command='pip install <pkg>')."),
         ("FORBIDDEN IMPORT", "You tried to import a Native JSON Tool as a Python module. Stop writing Python and call the JSON tool directly."),
         ("PermissionError", "The sandbox blocked this operation. Use file_system instead of raw OS calls, and avoid touching paths outside /workspace."),
         ("Syntax Error", "Re-read the script you submitted; the parser rejected it. Most common cause is unbalanced quotes/brackets or a stray markdown fence."),
