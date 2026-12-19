@@ -323,9 +323,9 @@ def _logged(monkeypatch):
 
 
 def test_each_level_has_its_own_icon():
-    icons = [L.effort_icon(x) for x in ("low", "medium", "xhigh")]
-    assert icons == [L.Icons.EFFORT_LOW, L.Icons.EFFORT_MEDIUM, L.Icons.EFFORT_XHIGH]
-    assert len(set(icons)) == 3
+    icons = [L.effort_icon(x) for x in ("low", "medium", "high", "xhigh")]
+    assert icons == [L.Icons.EFFORT_LOW, L.Icons.EFFORT_MEDIUM, L.Icons.EFFORT_HIGH, L.Icons.EFFORT_XHIGH]
+    assert len(set(icons)) == 4
 
 
 @pytest.mark.parametrize("level", ["low", "medium", "xhigh"])

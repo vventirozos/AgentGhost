@@ -1023,10 +1023,20 @@ def result_coverage(result: Dict, tokens: List[str]) -> float:
 
 def _carries_subject(result: Dict, tokens: List[str]) -> bool:
     """The leading content word AND one more: a long query's real page names
-    its subject and one detail ("Revolut … breach") at 2 of 8 words."""
+    its subject and one detail ("Revolut … breach") at 2 of 8 words.
+    §4YJ: a setting's name is one token of the query, but the page about it is
+    titled in words: "PostgreSQL: … Hot Standby" for `hot_standby_feedback` was
+    hidden as off-topic (12-19). A whole word of it (5+ letters) is a detail."""
     if len(tokens) < 2 or result_coverage(result, tokens[:1]) < 1.0:
         return False
-    return result_coverage(result, tokens[1:]) * (len(tokens) - 1) >= 1
+    if result_coverage(result, tokens[1:]) * (len(tokens) - 1) >= 1:
+        return True
+    parts = {p for t in tokens[1:] if "_" in t for p in t.split("_") if len(p) >= 5}
+    parts = {p for p in parts if not (p.startswith(tokens[0]) or tokens[0].startswith(p))}      # `postgres_fdw` after "postgresql"
+    if not parts:
+        return False
+    words = set(re.findall(r"[^\W_]+", _rel_fold(f"{result.get('title') or ''} {result.get('body') or ''}"), re.UNICODE))
+    return not parts.isdisjoint(words)
 
 
 def _score_rows(query: str, rows: List[Dict]) -> Optional[List[Tuple[int, Dict, bool, float]]]:

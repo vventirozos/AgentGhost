@@ -1,5 +1,5 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.41';
-import { initEffortSelector, effortForPayload } from './effort.js?v=1.4';   // §4RB
+import * as matrixGraphFace from './matrix_graph.js?v=19.42';
+import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
 import { StepList, progressMode } from './progress.js?v=1.3';   // §4UT: the agent's steps   // what the status line under the reply shows
@@ -324,6 +324,7 @@ const ICON_CLASS = {
     '🧠': 'think',    // BRAIN_SUM — the one that was drowning everything
     '🪫': 'think',    // EFFORT_LOW (§4RB)
     '🔋': 'think',    // EFFORT_MEDIUM
+    '🔌': 'think',    // EFFORT_HIGH (§4YK)
     '🔥': 'think',    // EFFORT_XHIGH
     '💭': 'think',    // BRAIN_THINK
     '💬': 'think',    // LLM_ASK

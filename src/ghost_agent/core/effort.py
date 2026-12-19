@@ -37,7 +37,7 @@ from typing import Optional
 
 from . import model_profile as _mp
 
-#: The agent's effort scale (the web UI's three levels).
+#: The agent's effort scale (§4YK: four levels; a model without one leaves it out of its profile).
 LEVELS = _mp.EFFORT_LEVELS
 
 
@@ -70,9 +70,14 @@ def shown(level) -> str:
 
 
 def parse_override(value) -> str:
-    """A level as the web UI sends it, or "" (auto: send nothing)."""
+    """A level as the web UI sends it, or "" (auto: send nothing). §4YK: a level
+    the main model does not have is read as the model's word ("high" on Qwen4 is
+    the agent's medium: one level, one name, so no head is re-read for it), else ""."""
     v = str(value or "").strip().lower().replace("-", "")
-    return v if v in LEVELS else ""
+    if v not in LEVELS:
+        return ""
+    spec = _spec()
+    return v if spec is None or v in spec.levels else spec.agent_level(v)
 
 
 def thinking_off(payload) -> bool:

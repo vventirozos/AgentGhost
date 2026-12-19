@@ -4,7 +4,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { createCloud } from './cloud.js?v=2';
-import { initUI } from './ui.js?v=24';
+import { initUI } from './ui.js?v=25';
 import { plainClick } from './live.js?v=17';
 
 const FAMILY = { web:'#48b4ff', code:'#2fe0cb', work:'#ffae57', memory:'#a566ff', media:'#86e07a' };

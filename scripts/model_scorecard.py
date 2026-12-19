@@ -55,6 +55,14 @@ LEAKS = re.compile(r"</?think>|</?tool_call>|<\|[a-z_0-9]+\|>|/no_think|<functio
 TEXT_CALL_LOG = "Extracting XML tool call"
 
 
+def docker_bin() -> str:
+    """The docker command. A run started over ssh or by launchd has a bare PATH without it: 12-19 that failed every
+    sandbox check of one model while the other's ran."""
+    return shutil.which("docker") or next(
+        (p for p in ("/usr/local/bin/docker", "/opt/homebrew/bin/docker", os.path.expanduser("~/.orbstack/bin/docker"))
+         if os.access(p, os.X_OK)), "docker")
+
+
 class Env:
     """Where the agent, its sandbox and its log are."""
 
@@ -102,10 +110,11 @@ class Env:
     def container(self) -> str:
         if not self._container:
             try:
-                out = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=30).stdout
+                out = subprocess.run([docker_bin(), "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=30).stdout
             except (OSError, subprocess.SubprocessError):
                 out = ""
-            self._container = next((n for n in sorted(out.split()) if n.startswith("ghost-agent-sandbox")), "")
+            self._container = next((n for n in sorted(out.split()) if n.startswith("ghost-agent-sandbox")
+                                    and not n.endswith("-net")), "")          # `-net` is the Tor sidecar: nothing runs there
         return self._container
 
     # --- the agent -------------------------------------------------------------------
@@ -163,7 +172,7 @@ class Env:
     def box(self, cmd: str, timeout=180) -> Tuple[int, str]:
         if not self.container():
             raise RuntimeError("no sandbox container to check the result in (GHOST_SANDBOX_CONTAINER)")
-        r = subprocess.run(["docker", "exec", "-w", "/workspace", self.container(), "sh", "-c", cmd],
+        r = subprocess.run([docker_bin(), "exec", "-w", "/workspace", self.container(), "sh", "-c", cmd],
                            capture_output=True, text=True, timeout=timeout)
         return r.returncode, (r.stdout + r.stderr).strip()
 

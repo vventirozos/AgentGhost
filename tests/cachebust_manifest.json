@@ -1,19 +1,19 @@
 {
   "app.js": {
-    "sha": "e883807f63ec70d0",
-    "version": "19.41"
+    "sha": "de0a39580a40675b",
+    "version": "19.42"
   },
   "bargein.js": {
     "sha": "07e236cbbe833426",
     "version": "1.5"
   },
   "effort.js": {
-    "sha": "129e47d50be403b5",
-    "version": "1.4"
+    "sha": "8292fab9b95d3830",
+    "version": "1.5"
   },
   "matrix_graph.js": {
     "sha": "aea8ab7652c792ac",
-    "version": "19.41"
+    "version": "19.42"
   },
   "notifications.js": {
     "sha": "487030a97676874f",
@@ -36,8 +36,8 @@
     "version": "8.4"
   },
   "style.css": {
-    "sha": "8bc9524e99a1ea68",
-    "version": "9.4"
+    "sha": "838a00c5e8cbfeb5",
+    "version": "9.5"
   },
   "temperament.js": {
     "sha": "132b80099b19b9c0",

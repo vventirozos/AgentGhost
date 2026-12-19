@@ -283,8 +283,16 @@ def _owner_context_hidden(context=None) -> bool:
     loaded" while all of it was), or an owner-memory-isolated delegate
     (§4LB r2)."""
     return (requester_is_member() or reply_is_public()
+            or _glog.plain_arm()                              # §4YH: the model benchmark's machine-neutral prompt
             or getattr(context, "owner_memory_isolated", False) is True)
 
+
+#: §4YH: the `plain` probe arm (the model benchmark) — the profile an empty installation has …
+PLAIN_PROFILE = "## Root:\n- name: User\n"
+#: … no listing of the files this owner happens to have (the tools still see them) …
+PLAIN_SANDBOX = "(not listed on this request: file_system lists a folder)"
+#: … and the tools that exist only where a service is configured
+PLAIN_ARM_DROPS = frozenset({"image_generation", "lab", "portfolio"})
 
 _MEMBER_PROFILE_PLACEHOLDER = (
     "(not available: this request comes from a channel MEMBER, not the owner. You do not "
@@ -14627,7 +14635,7 @@ def mood_is_heard_on_this_request(context) -> bool:
     copy, or code running outside any request."""
     try:
         from ..utils.logging import request_kind as _rk
-        if _mood_run_is_contained(context):
+        if _mood_run_is_contained(context) or _glog.plain_arm():   # §4YH
             return False
         kind = _rk()
         if kind in ("owner", "member", "probe", "job"):
@@ -15011,7 +15019,7 @@ def self_image_is_heard_on_this_request(context) -> bool:
             return False
         if requester_is_member() or reply_is_public():
             return False
-        if _arm() == SELF_IMAGE_OFF_ARM:
+        if _arm() in (SELF_IMAGE_OFF_ARM, _glog.PLAIN_ARM):
             return False
         return not _mood_run_is_contained(context)
     except Exception:  # noqa: BLE001
@@ -15256,7 +15264,7 @@ def register_is_heard_on_this_request(context) -> bool:
     switch on (``intent.acts("register")``), for the audience `_register_audience_ok` lets in. Fails closed."""
     try:
         it = _intent_mod()
-        if it is None or _intent_mode() != "1" or it.acts("register") is not True:
+        if it is None or _intent_mode() != "1" or it.acts("register") is not True or _glog.plain_arm():
             return False
         return _register_audience_ok(context, it)
     except Exception:  # noqa: BLE001
@@ -19068,6 +19076,9 @@ class GhostAgent:
                 # acquired-skill names and descriptions are owner data (R6).
                 defs = [d for d in defs
                         if ((d or {}).get("function") or {}).get("name") in _MEMBER_ALLOWED_TOOLS]
+            if _glog.plain_arm():                             # §4YH: the same tools on every host
+                defs = [d for d in defs
+                        if ((d or {}).get("function") or {}).get("name") not in PLAIN_ARM_DROPS]
             self._active_tool_defs_resolved = defs
             return defs
 
@@ -26045,7 +26056,9 @@ class GhostAgent:
             kind = request_kind(rid_s or None)
             owner = kind == "owner"
             inherited = kind == "background" and rid_s.startswith("sub-")
-            level = _effort.parse_override(effort_override_context.get()) if (owner or inherited) else ""
+            # §4YH: a benchmark probe may name a level too (to compare levels); it never moves the warm-up
+            picks = owner or inherited or _glog.plain_arm()
+            level = _effort.parse_override(effort_override_context.get()) if picks else ""
             if owner and not _effort.thinking_off(payload):
                 # r3 M: the head re-warm warms THIS level — warming the default under a
                 # Low/Med pick re-processed the whole prompt on every message
@@ -30698,6 +30711,7 @@ class GhostAgent:
                     if _step_memory.needs_listing(failure_text):
                         _fail_listing = "\n\n" + (
                             "(not available for this channel)" if requester_is_member()
+                            else PLAIN_SANDBOX if _glog.plain_arm()                  # §4YH
                             else await tool_list_files(project_scoped_sandbox(self.context)[0], self.context.memory_system))
                     diagnostic_msg = _step_memory.without_repeat(diagnostic_msg, failure_text, messages)
                     # Re-anchor on the LIVE request. This diagnostic floods
@@ -35619,6 +35633,8 @@ class GhostAgent:
                     profile_context = _MEMBER_PROFILE_PLACEHOLDER
                 elif reply_is_public():
                     profile_context = _public_profile(profile_context)
+                elif _glog.plain_arm():                       # §4YH: the benchmark reads nobody's profile
+                    profile_context = PLAIN_PROFILE
 
                 working_memory_context = ""
 
@@ -35754,7 +35770,7 @@ class GhostAgent:
                     search_query = last_user_content
 
                     bus = self._get_memory_bus()
-                    if bus is not None and requester_is_member():
+                    if bus is not None and (requester_is_member() or _glog.plain_arm()):   # §4YH
                         bus = None                       # the memory bus is the OWNER's recall
                     if bus is not None:
                         try:
@@ -35792,7 +35808,7 @@ class GhostAgent:
 
                 # §4VS-5: the owner's own age against the stored birth date — said in the turn
                 # (owner only, never in a public reply)
-                if last_user_content and should_fetch_memory and not requester_is_member():
+                if last_user_content and should_fetch_memory and not requester_is_member() and not _glog.plain_arm():
                     try:
                         _pm_age = getattr(self.context, "profile_memory", None)
                         _age_note = (await asyncio.to_thread(_pm_age.own_age_conflict_note, last_user_content)
@@ -36306,6 +36322,7 @@ class GhostAgent:
                                 "memory_system": self.context.memory_system
                             }
                             request_sandbox_state = ("(not available for this channel)" if _sb_hidden
+                                                     else PLAIN_SANDBOX if _glog.plain_arm()   # §4YH
                                                      else await tool_list_files(**params))
                         sandbox_state = request_sandbox_state
                     else:
@@ -36649,7 +36666,7 @@ class GhostAgent:
                     try:
                         # §4SX B0 (B2): a message that names ANOTHER project gets one
                         # line; nothing is activated by wording
-                        if not requester_is_member() and not reply_is_public():
+                        if not requester_is_member() and not reply_is_public() and not _glog.plain_arm():
                             from ..tools.projects import project_name_hint
                             _pnh = project_name_hint(self.context, str(last_user_content or ""))
                             if _pnh:
@@ -36884,7 +36901,8 @@ class GhostAgent:
                                 # slack-90/82 raised false MISS warnings and
                                 # used up the one-shot check before any
                                 # owner request reached it
-                                or requester_is_member() or reply_is_public())
+                                or requester_is_member() or reply_is_public()
+                                or _glog.plain_arm())                        # §4YH: differs by design too
                         _warmed = getattr(self.context, "_warmed_sys_hash", None)
                         if _warmed is not None and not _iso:
                             self.context._warmed_sys_hash = None

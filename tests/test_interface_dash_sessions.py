@@ -1112,14 +1112,14 @@ def test_effort_is_offered_by_the_agent_and_sent_only_when_picked(page):
     page.agent.health = {"reasoning_effort": True, "reasoning_effort_default": "medium", "reasoning_effort_names": {"low": "low", "medium": "high", "xhigh": "xhigh"}}
     page.reload()
     page.wait_for_selector("#effort")
-    assert page.locator("#effort option").all_inner_texts() == ["Low", "High", "X-high"]
+    assert page.locator("#effort option:not([hidden])").all_inner_texts() == ["Low", "High", "X-high"]
     _talk(page, ("One", "a1"))
     lit = lambda: page.evaluate("[...document.querySelectorAll('#signal i')].filter(b => getComputedStyle(b).backgroundColor === 'rgb(219, 229, 241)').length")
-    assert lit() == 2 and page.get_attribute("#effort", "title") == "Reasoning effort: High"
+    assert lit() == 3 and page.get_attribute("#effort", "title") == "Reasoning effort: High"
     page.select_option("#effort", "low")
     assert lit() == 1
     page.select_option("#effort", "xhigh")
-    assert lit() == 3 and page.get_attribute("#effort", "title") == "Reasoning effort: X-high"
+    assert lit() == 4 and page.get_attribute("#effort", "title") == "Reasoning effort: X-high"
     _ask(page, "Two")
     assert "reasoning_effort" not in page.agent.chats[0] and page.agent.chats[1]["reasoning_effort"] == "xhigh"
 

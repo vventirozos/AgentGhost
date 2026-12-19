@@ -1106,7 +1106,9 @@ def get_active_tool_definitions(context, query: str = None, *,
             }
         })
         
-    if context and getattr(context, 'sandbox_dir', None) and getattr(context, 'memory_system', None):
+    from ..utils.logging import plain_arm as _plain_arm         # §4YH: the benchmark sees no installation's own skills
+    if (context and getattr(context, 'sandbox_dir', None) and getattr(context, 'memory_system', None)
+            and not _plain_arm()):
         try:
             import json
             # Canonical storage lives under memory_dir so skills

@@ -45,7 +45,7 @@ client_deadline_context = contextvars.ContextVar("client_deadline_s", default=0.
 #: with `X-Ghost-Origin: probe`). Production requests always read "".
 prompt_arm_context = contextvars.ContextVar("prompt_arm", default="")
 #: §4RB: the operator's reasoning-effort override for this request (web UI,
-#: `X-Ghost-Effort`: low / medium / xhigh; "" = auto). Read only while
+#: `X-Ghost-Effort`: low / medium / high / xhigh; "" = auto). Read only while
 #: GHOST_REASONING_EFFORT=1.
 effort_override_context = contextvars.ContextVar("effort_override", default="")
 #: §4NG: the request's server-side session id ("" when none) — `recall` keeps
@@ -70,15 +70,19 @@ slot_session_context = contextvars.ContextVar("slot_session", default="")
 #: §4QT: `look_critic` — the render look asked of the critic pool (nova) instead of the
 #: main server's vision pool; implies the look.
 #: §4QX: `look_owned` — the system shows the look line; the model writes only what is missing.
-#: §4QZ: `effort_low` / `effort_medium` / `effort_xhigh` — the main server's chat-template
+#: §4QZ: `effort_low` / `effort_medium` / `effort_high` / `effort_xhigh` — the main server's chat-template
 #: `reasoning_effort` for this request (core/llm.py `with_probe_effort`).
 #: §4UE: `no_self_image` — the character's self-image section is left out of this probe's state block
 #: (core/agent.py `self_image_is_heard_on_this_request`), so paired probes can measure whether the
 #: section is audible in a reply. The prompt, the tools and the mood line are what an owner's probe
 #: gets; like every arm, its name is in the turn record (`extra.prompt_arm`) and the prefill log line.
+#: §4YH: `plain` — the model benchmark's arm: what belongs to this machine's owner or wiring stays out of the
+#: prompt (profile, owner rules, mood, pitch, self-image, the tools in `PLAIN_ARM_DROPS`, acquired skills), so
+#: two hosts give two models the same words.
+PLAIN_ARM = "plain"
 PROMPT_ARMS: frozenset = frozenset({"no_lessons", "quote_bound", "experience", "fact_history", "render_look",
                                     "look_critic", "check_critic", "look_owned",
-                                    "effort_low", "effort_medium", "effort_xhigh", "no_self_image"})
+                                    "effort_low", "effort_medium", "effort_high", "effort_xhigh", "no_self_image", PLAIN_ARM})
 
 
 #: §4MW: a candidate RULE under test, sent by an operator probe
@@ -167,6 +171,11 @@ def prompt_arm() -> str:
     except Exception:  # noqa: BLE001
         return ""
     return arm
+
+
+def plain_arm() -> bool:
+    """§4YH: is this request a benchmark probe that asked for the machine-neutral prompt? Never an owner's."""
+    return prompt_arm() == PLAIN_ARM
 
 # §4FB (2026-09-06): a DIAGNOSTIC request — an operator/Claude probe sent
 # through the live user path to exercise it. It must run exactly like a user
@@ -1066,6 +1075,7 @@ class Icons:
     # §4RB reasoning effort: one icon per level (operator 10-27); `effort_icon()`
     EFFORT_LOW    = "🪫"
     EFFORT_MEDIUM = "🔋"
+    EFFORT_HIGH   = "🔌"
     EFFORT_XHIGH  = "🔥"
     LLM_ASK      = "💬"   # LLM request (wide-base; was 🗣️, a narrow-base+VS16 glyph)
     LLM_REPLY    = "🤖"
@@ -1194,9 +1204,9 @@ class Icons:
 
 
 def effort_icon(level: str) -> str:
-    """§4RB: the icon of a reasoning-effort level (low / medium / xhigh)."""
+    """§4RB: the icon of a reasoning-effort level (low / medium / high / xhigh)."""
     return {"low": Icons.EFFORT_LOW, "medium": Icons.EFFORT_MEDIUM,
-            "xhigh": Icons.EFFORT_XHIGH}.get(str(level or "").lower(), Icons.EFFORT_MEDIUM)
+            "high": Icons.EFFORT_HIGH, "xhigh": Icons.EFFORT_XHIGH}.get(str(level or "").lower(), Icons.EFFORT_MEDIUM)
 
 
 logger = logging.getLogger("GhostAgent")

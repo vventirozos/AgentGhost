@@ -240,7 +240,7 @@ def test_thinking_off_removes_the_level_whatever_the_variables_are_called():
         assert out["chat_template_kwargs"] == {"thinking": "off"}, level
 
 
-@pytest.mark.parametrize("value", ["high", None, 3, ["low"], {"a": 1}])
+@pytest.mark.parametrize("value", ["turbo", None, 3, ["low"], {"a": 1}])
 def test_qwen_is_sent_an_effort_value_the_agent_does_not_know_as_written(value):
     payload = {"chat_template_kwargs": {"reasoning_effort": value, "enable_thinking": False}}
     assert M.shape(payload, M.QWEN38) is payload

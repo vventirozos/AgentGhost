@@ -48,7 +48,7 @@ THINK_KEY = "enable_thinking"
 #: chat-template kwarg a caller writes to ask for an effort level.
 EFFORT_KEY = "reasoning_effort"
 #: The agent's effort scale, lowest first. A profile maps each to its own word.
-EFFORT_LEVELS = ("low", "medium", "xhigh")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
 
 
 def no_think_kwargs() -> Dict[str, Any]:

@@ -2,7 +2,7 @@
 import { api } from './live.js?v=17';
 import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
-import { applyEffortSelector, effortForPayload, pickEffort, EFFORT_LEVELS } from '../effort.js?v=1.4';
+import { applyEffortSelector, effortForPayload, pickEffort, effortBars } from '../effort.js?v=1.5';
 
 const size = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 const json = (k) => { try { return JSON.parse(store.get(k)); } catch { return null; } };
@@ -158,7 +158,7 @@ export function initExtras(c) {
   async function replied() { if (!document.hidden || !granted()) return; try { (await navigator.serviceWorker.ready).showNotification('Ghost', { body: 'The reply is ready.', tag: 'ghost-reply', icon: '/static/icons/icon-192.png?v=2', data: { url: location.pathname + location.search } }); } catch { /* no alert */ } }
 
   // ----- reasoning effort: shown when the agent offers it, as signal bars; the list behind them has the model's own words -----
-  const effort = $('#effort'), bars = () => { $('#signal').dataset.level = EFFORT_LEVELS.indexOf(effort.value) + 1; effort.title = 'Reasoning effort: ' + (effort.selectedOptions[0]?.textContent || ''); };
+  const effort = $('#effort'), bars = () => { $('#signal').dataset.level = effortBars(effort); effort.title = 'Reasoning effort: ' + (effort.selectedOptions[0]?.textContent || ''); };
   effort.onchange = () => { pickEffort(effort); bars(); };
   // ----- the agent itself: which model answers, and whether it answers at all -----
   const state = $('#state'); let misses = 0, told = false;

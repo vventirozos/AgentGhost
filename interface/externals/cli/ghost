@@ -253,9 +253,10 @@ EFFORT_ALIASES = {
     "default": "", "auto": "", "off": "",
     "low": "low",
     "med": "medium", "medium": "medium",
-    "xhigh": "xhigh", "x-high": "xhigh", "high": "xhigh",
+    "high": "high",
+    "xhigh": "xhigh", "x-high": "xhigh",
 }
-EFFORT_LABELS = {"": "Default", "low": "Low", "medium": "Med", "xhigh": "X-high"}
+EFFORT_LABELS = {"": "Default", "low": "Low", "medium": "Med", "high": "High", "xhigh": "X-high"}
 #: §4WD: the levels are named as the live model names them — health's
 #: `reasoning_effort_names` maps each wire level to the model's own word
 #: (Qwen4 has no "medium": its middle level is "high"). Word → label.
@@ -276,14 +277,16 @@ def effort_shown(level: str, names=None, default: str = "") -> str:
     level as last known (before any is known: the middle one, or on a model
     without it a level it has)."""
     if level:
-        return level
+        # §4YK: a level picked on one model, shown on another: the level this model calls by that word
+        return level if not names or level in names else (effort_level(level, names) or level)
     have = names or EFFORT_ICONS
     return default if default in have else ("medium" if "medium" in have else list(have)[-1])
 
 
-def effort_to_send(level: str, known: str = "") -> str:
+def effort_to_send(level: str, known: str = "", names=None) -> str:
     """The X-Ghost-Effort value for a pick: nothing while health KNOWS the
     server already runs that level (no re-read), else the pick itself."""
+    level = effort_shown(level, names) if level else ""
     return "" if (level and level == known) else level
 
 
@@ -308,6 +311,8 @@ def effort_level(typed: str, names=None):
         if t in (word, word.replace("-", "")) or t.replace("-", "") == word:
             return level
     level = EFFORT_ALIASES.get(t)
+    if level == "high" and names and "high" not in names:
+        level = "xhigh"              # a model with no "high" of its own: the next level up, as before §4YK
     if level and names and level not in names:
         return None
     return level
@@ -316,11 +321,11 @@ def effort_level(typed: str, names=None):
 def effort_choices(names=None) -> str:
     """The words /effort takes, for its usage line."""
     if not names:
-        return "low|med|xhigh"
-    return "|".join(names[k] for k in ("low", "medium", "xhigh") if k in names)
+        return "low|med|high|xhigh"
+    return "|".join(names[k] for k in EFFORT_ICONS if k in names)
 #: The agent's effort icons (utils/logging.py Icons.EFFORT_*): the bar shows
 #: the level's icon; on Default, the icon of the server's own level.
-EFFORT_ICONS = {"low": "🪫", "medium": "🔋", "xhigh": "🔥"}
+EFFORT_ICONS = {"low": "🪫", "medium": "🔋", "high": "🔌", "xhigh": "🔥"}
 #: Feedback is a tiny POST. It needs its OWN timeout because the retry
 #: multiplies it: with _json's default (10, 60) the four attempts could
 #: freeze the prompt for 4x70s + 6.5s ≈ 287s against a hung agent.
@@ -1870,7 +1875,7 @@ class GhostCLI:
 
         try:
             with self.api.chat_stream(self.history, self.session_id,
-                                      request_id, effort_to_send(self.effort, self._effort_known),
+                                      request_id, effort_to_send(self.effort, self._effort_known, self._effort_names),
                                       progress=self.show_progress) as resp:
                 if busy is not None:
                     busy.resp = resp
@@ -3172,7 +3177,7 @@ class GhostCLI:
         if args:
             # the pick is kept as picked (it survives the server's level moving); what is
             # SENT leaves it out while health knows the server already runs it
-            runs = lambda lv: (lv or own) if own else lv            # noqa: E731
+            runs = lambda lv: (effort_shown(lv, names) if lv else own)            # noqa: E731
             changed = runs(new) != runs(self.effort)
             self.effort = new
             self.notice(f"✓ effort: {effort_label(new, names, default)}"

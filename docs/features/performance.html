@@ -66,7 +66,7 @@
     <li><strong>A conversation keeps its slot.</strong> A long owner conversation stays in the slot until some other call really needs it. It is saved to disk first, and only then given up. A follow-up gets it back.</li>
     <li><strong>Cache protection.</strong> Small side calls (judging, summarising, labelling) go to the helper machine, so they do not push the conversation out.</li>
     <li><strong>MTP speculative decoding.</strong> The main model guesses several tokens ahead with its built-in draft head and checks them in one step: about 70 tokens per second of writing, with about two in three guesses accepted (measured 2026-12-08).</li>
-    <li><strong>Reasoning effort.</strong> In the web console (and the CLI's <code>/effort</code>) you can pick how hard the model thinks. The levels are named as the model names them: with today's model, Low, High or X-high.</li>
+    <li><strong>Reasoning effort.</strong> In the web console (and the CLI's <code>/effort</code>) you can pick how hard the model thinks. The levels are named as the model names them: Low, Med, High or X-high on Muse Glimmer 1.5; Low, High or X-high on Qwen4.</li>
     <li><strong>Deadline extension.</strong> A request has a 60-minute budget. Coding work that keeps making real progress earns 15-minute extensions; production sets no upper limit, so only a stall or your cancel ends it.</li>
   </ul>
   <p>Correctness never depends on any of this. The model server compares the exact tokens of each new prompt with what the slot holds and reuses only the part that matches. A stale or wrong save file costs time, never a wrong answer.</p>
@@ -77,7 +77,7 @@
     <tbody>
       <tr><td>Ask Elena's trip question, wait, then ask a follow-up in the same chat</td><td>The conversation is still in the slot (or is restored from disk). Only your new message is read.</td></tr>
       <tr><td>Markos writes in a shared Slack channel while your long chat is open</td><td>Your conversation is saved to disk before his message takes the slot. Your next message restores it.</td></tr>
-      <tr><td>Pick “Low” in the web console's effort menu</td><td>Shorter thinking, faster replies. There is no “Default” entry: the menu starts on the server's own level (High with today's model) and sends nothing while it stays there.</td></tr>
+      <tr><td>Pick “Low” in the web console's effort menu</td><td>Shorter thinking, faster replies. There is no “Default” entry: the menu starts on the server's own level (Med on Muse Glimmer 1.5, High on Qwen4) and sends nothing while it stays there.</td></tr>
       <tr><td>Ask for a long coding job</td><td>It runs on a 60-minute budget; if the code keeps moving forward it gets more time, 15 minutes at a time, for as long as it keeps moving.</td></tr>
       <tr><td>Clear the chat</td><td>A new conversation starts from the saved head, not from zero.</td></tr>
     </tbody>

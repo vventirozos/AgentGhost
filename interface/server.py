@@ -1620,7 +1620,7 @@ async def _relay_task_stream(task, offset: int = 0):
 
 
 #: §4RB: the levels the page may choose (the agent validates again)
-_EFFORT_LEVELS = ("low", "medium", "xhigh")
+_EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
 
 
 def _effort_header(value) -> dict:
@@ -1680,7 +1680,7 @@ async def chat_proxy(request: Request):
         if isinstance(msgs, list) and len(msgs) > MAX_CHAT_MESSAGES:
             return _err_json(413, f"Too many messages ({len(msgs)} > {MAX_CHAT_MESSAGES} cap)")
         is_streaming = body.get("stream", False)
-        # §4RB: the reasoning-effort selector (low / medium / xhigh; absent =
+        # §4RB: the reasoning-effort selector (low / medium / high / xhigh; absent =
         # auto) rides the body from the page and goes upstream as a header —
         # the agent's chat schema has no such field
         _effort = _effort_header(body.pop("reasoning_effort", None))

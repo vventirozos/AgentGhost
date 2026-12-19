@@ -470,7 +470,7 @@ def rules_withheld() -> bool:
     with `X-Ghost-Arm: no_lessons` is shown no rule."""
     try:
         from ..utils.logging import prompt_arm
-        return prompt_arm() == "no_lessons"
+        return prompt_arm() in ("no_lessons", "plain")   # §4YH: the benchmark's machine-neutral prompt
     except Exception:  # noqa: BLE001
         return False
 

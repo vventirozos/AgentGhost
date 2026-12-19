@@ -1618,7 +1618,7 @@ class TestEffort:
 
     @pytest.mark.parametrize("typed,wire", [
         ("low", "low"), ("med", "medium"), ("medium", "medium"),
-        ("xhigh", "xhigh"), ("X-High", "xhigh"), ("high", "xhigh")])
+        ("xhigh", "xhigh"), ("X-High", "xhigh"), ("high", "high")])
     def test_a_picked_level_rides_the_chat_request(self, monkeypatch, typed, wire):
         g, _, sent, _ = self._cli(monkeypatch)
         assert g.dispatch(f"/effort {typed}") is True
@@ -1710,7 +1710,7 @@ class TestEffortBanner:
     def test_the_icons_are_the_agents(self):
         from ghost_agent.utils.logging import Icons
         assert cli.EFFORT_ICONS == {"low": Icons.EFFORT_LOW, "medium": Icons.EFFORT_MEDIUM,
-                                    "xhigh": Icons.EFFORT_XHIGH}
+                                    "high": Icons.EFFORT_HIGH, "xhigh": Icons.EFFORT_XHIGH}
 
     def test_switch_off_shows_no_level(self, monkeypatch):
         assert "effort" not in self._line(monkeypatch, 100, switch=False, effort="xhigh")[0]

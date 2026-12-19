@@ -172,6 +172,7 @@ ICON_CLASS = {
     "🧠": "think",
     "🪫": "think",    # EFFORT_LOW (§4RB)
     "🔋": "think",    # EFFORT_MEDIUM
+    "🔌": "think",    # EFFORT_HIGH (§4YK)
     "🔥": "think",    # EFFORT_XHIGH
     "💭": "think",
     "💬": "think",

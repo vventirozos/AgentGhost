@@ -63280,3 +63280,28 @@ Tests: `tests/test_4yg_fresh_screenshot_name.py` (11), two in `tests/test_interf
 **Known and left.** An import under `if False:` or in an uncalled function gives a "maybe". A different later edit of a file clears its failed edit. A failed list's other members are told apart only in a plain list. A reply with a work note above a one-word answer is still refuted and re-asked once.
 
 **Suite** (once, two halves): 46,647 passed, 3 failed. Two were mine and only in tests (a source-text pin, a missing row in the `run` register): fixed, those three files rerun green, the suite not run again. The third, `test_4yd_dash_mind.py::test_the_module_versions_agree`, compares the dashboard with HEAD and fails after any dashboard commit; not from this change. **Not deployed, not committed** when written.
+
+
+## §4YH — a benchmark to choose between models, quants and variants (operator 12-19: "we need a very good way to evaluate new models", "stop the benchmark and do all three")
+
+**What it is.** `scripts/model_bench.py` + `scripts/bench_cases/core.json` (33 tasks): run an arm through the live agent, pool the replies blind, two graders per batch, score with a paired test. Docs: `reference/performance/model_profile.html#bench`. Probe arm `X-Ghost-Arm: plain` (`utils/logging.plain_arm`): nothing of the owner or of the machine's wiring in the prompt, so two hosts give two models the same words; it may also name a thinking level. Both exist for a labelled probe only.
+
+**Thinking level of Muse Glimmer 1.5, 14 tasks x 2, one blind pool with Qwen4 heretic-v3** (pool `levels2`, graders agree on 107 of 112). Mean grade 0–2: low 1.52, medium 1.79, high 1.84, Qwen4 1.27. Medium − high −0.05 (95% −0.20 to 0.07, p 0.75) at 28% less time (1,190 s against 1,653 s for the set, same machine) and 59% less thinking; low − high −0.32 (p 0.016). Major mistakes per answer 0.64 / 0.23 / 0.11 / 0.79. All four arms pass all 16 mechanical checks. 14 tasks chosen for knowledge and code: no claim about long conversations or tool-heavy projects.
+
+**Wordings.** Two rewrites of the search-first and source-marker rules, replayed on both models: no better on Muse (9–10% rule talk stays), worse on Qwen4 (markers 6/6 → 3/6 and 5/6). Dropped; the prompt is unchanged and shared by all models.
+
+**Switching.** `bin/switch-model` (outside the repo) wraps `scripts/use_model.py switch`. Real round trip on eve: 2 min 14 s to Qwen4, 3 min back; profile, tokenizer and window follow without an agent restart.
+
+**What went wrong, so it is not repeated.** (1) The Studio run was started over ssh, whose PATH has no docker: 11 of Qwen4's sandbox checks "failed" and were graded. Now: `docker_bin`, no start without a container, a check that could not run makes the row an error (run again, never graded). Rerun: 14 of 14. (2) `score` charged an arm the time and tokens of runs outside the pool. (3) `--force` left old verdicts beside new replies. (4) A resumed arm could mix models or levels. (5) Arms shared a sandbox path, so the browser showed one model the previous one's saved page data. (6) A level missing from `effort.levels` but named in `effort.rendered` makes the agent refuse the whole profile and run as `generic`: load a hand-edited profile with `model_profile.from_dict` first.
+
+**Review** (one reader who did not write it): 4 MAJOR, all in the script, fixed; plain arm clean for owner, member and job turns; three leaks by wording closed (project name hint, age note, the one-shot warm-up check). Left: `recall`, `knowledge_base`, `introspect` stay offered to a plain probe; `calc-bill` accepts "115, not 120"; host-tuned tool descriptions. **Mutation:** 60 of 60 killed on the version before the last three small script changes (level as sent, folder per arm), which have their own tests.
+
+## §4YJ — the official page hidden as off-topic (operator 12-19: "look into it afterwards")
+
+`postgresql hot_standby_feedback off vacuum conflict recovery`: the filter read the setting's name as one word, so "PostgreSQL: Documentation: 19: 26.4. Hot Standby" carried 1 of 6 words and was dropped, in four searches that day. `_carries_subject`: with the leading word present, a whole word of 5+ letters out of a `snake_case` name is the second detail. Live, 12 queries over Tor, 110 rows: 23 dropped before, 22 after; the one brought back was on topic, the 22 are download and tutorial pages. Not touched: single-word losses such as "History of Python" for a long query. Tests: `tests/test_4yj_setting_names.py`.
+
+## §4YK — four thinking levels, medium by default (operator 12-19: "make medium the default add the extra level to all uis")
+
+The agent's scale is low / medium / high / xhigh (`model_profile.EFFORT_LEVELS`): web page, dashboard, terminal, interface server, log icon (🔌 high), probe arm `effort_high`, `model_bench --effort`. Muse Glimmer 1.5's profile names all four and its launcher starts the server on `medium` (the result in §4YH). The handheld and Slack have no level picker.
+
+**Qwen4 is sent what it was sent.** Its profile keeps three levels (the agent's medium = its "high"), the pages hide the fourth, and a pick of "high" is read as the agent's medium (`effort.parse_override`), so one level never goes by two names and no head is re-read for it. The icon has four bars and fills them by the model's own word, so "High" looks the same on both models. Tests: `tests/test_4yk_four_levels.py`. Also fixed: `test_the_module_versions_agree` failed after every commit; it now asks for a new number only when the file differs from the last commit.

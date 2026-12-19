@@ -329,7 +329,7 @@ footer#input-area-wrapper {
 #turn-status.hidden { display: none; }
 
 /* §4RB: reasoning-effort selector beside the mic/send buttons. A grey bars
-   icon (operator 10-24): hollow bars = Default, 1/2/3 filled = Low/Med/X-high.
+   icon (operator 10-24): 1/2/3/4 filled = Low/Med/High/X-high (§4YK).
    The native select sits invisibly over the icon (a tap opens the system
    picker); the icon reads its value with :has(option:checked), and the wrap
    hides whenever effort.js hides the select. */
@@ -354,9 +354,10 @@ footer#input-area-wrapper {
 #effort-wrap:has(#effort-select:focus-visible) { color: rgba(255, 255, 255, 0.72); background-color: rgba(255, 255, 255, 0.05); }
 #effort-wrap:has(#effort-select:focus-visible) { outline: 1px solid var(--accent-color); outline-offset: 1px; }
 #effort-icon rect { fill: currentColor; fill-opacity: 0; stroke: currentColor; stroke-width: 1; }
-#effort-wrap:has(option[value="low"]:checked) .b1,
-#effort-wrap:has(option[value="medium"]:checked) :is(.b1, .b2),
-#effort-wrap:has(option[value="xhigh"]:checked) rect { fill-opacity: 1; }
+#effort-wrap:has(option[data-bars="1"]:checked) .b1,
+#effort-wrap:has(option[data-bars="2"]:checked) :is(.b1, .b2),
+#effort-wrap:has(option[data-bars="3"]:checked) :is(.b1, .b2, .b3),
+#effort-wrap:has(option[data-bars="4"]:checked) rect { fill-opacity: 1; }
 #effort-select {
     position: absolute;
     inset: 0;

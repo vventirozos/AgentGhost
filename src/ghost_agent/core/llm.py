@@ -175,7 +175,7 @@ def _disable_thinking(node_payload: Dict[str, Any]) -> None:
 #: §4QZ: probe arm → the chat template's `reasoning_effort` (Qwen3.8-27B:
 #: xhigh / medium / low; a template without the variable ignores it, so the
 #: 35B is unaffected). Probes only: production keeps the server's default.
-EFFORT_ARMS = {"effort_low": "low", "effort_medium": "medium", "effort_xhigh": "xhigh"}
+EFFORT_ARMS = {"effort_low": "low", "effort_medium": "medium", "effort_high": "high", "effort_xhigh": "xhigh"}
 
 
 def with_probe_effort(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -185,7 +185,8 @@ def with_probe_effort(payload: Dict[str, Any]) -> Dict[str, Any]:
     caller's own kwargs win, and a thinking-off turn stays thinking-off."""
     try:
         from ..utils.logging import prompt_arm
-        level = EFFORT_ARMS.get(prompt_arm())
+        from .effort import parse_override
+        level = parse_override(EFFORT_ARMS.get(prompt_arm()))      # §4YK: one name per level of the main model
     except Exception:  # noqa: BLE001
         level = None
     if not level or not isinstance(payload, dict):

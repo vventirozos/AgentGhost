@@ -11,12 +11,12 @@
 //
 // §4WD (operator: "remove default, default is high"): there is no "Default"
 // entry. The selector starts on the model server's own level (health's
-// `reasoning_effort_default`; the middle level until it is known) and follows
+// `reasoning_effort_default`; medium until it is known) and follows
 // it until the user picks a level. Unpicked, nothing is sent, as "Default"
 // did; a pick equal to the server's KNOWN level sends nothing either, so the
 // prompt the server already holds is not re-read.
 
-export const EFFORT_LEVELS = ['low', 'medium', 'xhigh'];
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'];
 
 // §4WD: the levels are named as the live model names them. The agent's
 // health carries `reasoning_effort_names` (agent level → the model's word:
@@ -30,10 +30,22 @@ export function effortLabel(word) {
     return EFFORT_WORDS[w] || (w ? w[0].toUpperCase() + w.slice(1) : '');
 }
 
-// The levels the live model has (all three until health names them).
+// The levels the live model has (all of them until health names them).
 function effortLevels(sel) {
     const l = sel && sel.ghostLevels;
     return Array.isArray(l) && l.length ? l : EFFORT_LEVELS;
+}
+
+// §4YK: how many of the icon's four bars a level fills — by the model's own word, so Qwen4's
+// "High" (the agent's medium) fills three like every other "High"; a word of its own: the level's place.
+function barsFor(level, word) {
+    const at = EFFORT_LEVELS.indexOf(String(word).trim().toLowerCase());
+    return String((at < 0 ? EFFORT_LEVELS.indexOf(level) : at) + 1);
+}
+
+export function effortBars(sel) {
+    const opt = Array.from((sel && sel.options) || []).find(o => o.value === sel.value);
+    return Number(opt && opt.dataset && opt.dataset.bars) || EFFORT_LEVELS.indexOf(sel && sel.value) + 1;
 }
 
 export function applyEffortNames(sel, names) {
@@ -46,7 +58,8 @@ export function applyEffortNames(sel, names) {
         if (!EFFORT_LEVELS.includes(opt.value)) continue;
         const w = word(opt.value);
         opt.hidden = opt.disabled = !w;
-        if (w) opt.textContent = effortLabel(w);
+        opt.textContent = w ? effortLabel(w) : '';          // (a browser that shows hidden options: no second "High")
+        if (w && opt.dataset) opt.dataset.bars = barsFor(opt.value, w);
     }
     // a selection on a level the model does not have → the server's own level, not picked
     if (!have.includes(String(sel.value || ''))) { sel.ghostPicked = false; sel.value = effortDefault(sel); }

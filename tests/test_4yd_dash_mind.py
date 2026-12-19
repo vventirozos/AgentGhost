@@ -495,7 +495,9 @@ def test_the_module_versions_agree():
     for name, text in (("ui", boot + stage), ("stage", boot), ("boot", page), ("live", (DASH / "ui.js").read_text())):
         new = int(re.search(name + r"\.js\?v=(\d+)", text).group(1))
         old = re.search(name + r"\.js\?v=(\d+)", _head("boot.js") + _head("stage.js") + _head("index.html") + _head("ui.js"))
-        assert old and new > int(old.group(1)), f"{name}.js changed: a browser must not keep the old copy"
+        assert old and new >= int(old.group(1)), name
+        if (DASH / f"{name}.js").read_text() != _head(f"{name}.js"):          # right after a commit nothing has changed
+            assert new > int(old.group(1)), f"{name}.js changed: a browser must not keep the old copy"
 
 
 def test_no_line_is_written_over_the_cloud():

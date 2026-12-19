@@ -82,7 +82,7 @@ def test_cli_names_from_health():
     ("xhigh", QWEN4, "xhigh"), ("x-high", QWEN4, "xhigh"),
     ("low", QWEN4, "low"),
     ("med", QWEN4, "medium"),             # the old word still reaches the same level
-    ("high", {}, "xhigh"),                # no names (older agent): the built-in alias
+    ("high", {}, "high"),                 # no names yet: the level of that name (§4YK)
     ("high", {"low": "low", "medium": "medium", "xhigh": "xhigh"}, "xhigh"),
     ("med", {"low": "0.2", "xhigh": "0.99"}, None),       # a level the model does not have
     ("0.99", {"low": "0.2", "xhigh": "0.99"}, "xhigh"),
@@ -107,7 +107,7 @@ def test_cli_label(level, names, default, want):
 
 def test_cli_choices_have_no_default():
     assert cli.effort_choices(QWEN4) == "low|high|xhigh"
-    assert cli.effort_choices({}) == "low|med|xhigh"
+    assert cli.effort_choices({}) == "low|med|high|xhigh"
     offered = _completion_words()
     assert "high" in offered and "low" in offered and "xhigh" in offered
     assert "default" not in offered                                 # the completion offers the levels only

@@ -241,7 +241,7 @@ def test_the_selectors_options():
     assert p.sel is not None and "hidden" in p.sel.get("class", "").split()
     # r4 M1: every level is reachable. §4WD (operator): no "Default" entry — the selector
     # starts on the server's own level and sends nothing on it (test_4wd_effort_names.py)
-    assert p.opts == [["xhigh", "X-high"], ["medium", "Med"], ["low", "Low"]]
+    assert p.opts == [["xhigh", "X-high"], ["high", "High"], ["medium", "Med"], ["low", "Low"]]
 
 
 @pytest.mark.parametrize("rid", [L.PROBE_REQUEST_PREFIX + "fr-1", "sched-1", "job-1", "sub-1", "replay-1"])
@@ -440,8 +440,8 @@ def test_nothing_escalates_the_effort_on_its_own():
 
 
 def test_the_selector_is_a_bars_icon_that_follows_the_select():
-    """2026-10-24 (operator): grey bars icon, hollow = Default, 1/2/3 filled =
-    Low/Med/X-high; the select sits invisibly on top and the icon reads it in CSS."""
+    """2026-10-24 (operator): grey bars icon, hollow = Default, 1/2/3/4 filled =
+    Low/Med/High/X-high; the select sits invisibly on top and the icon reads it in CSS."""
     import asyncio
     pw = pytest.importorskip("playwright.async_api")
 
@@ -468,13 +468,13 @@ def test_the_selector_is_a_bars_icon_that_follows_the_select():
                 return await page.evaluate("""() => {
                   const sel = document.getElementById('effort-select');
                   const wrap = document.getElementById('effort-wrap');
-                  const bars = () => ['b1', 'b2', 'b3'].map(c =>
+                  const bars = () => ['b1', 'b2', 'b3', 'b4'].map(c =>
                     getComputedStyle(wrap.querySelector('rect.' + c)).fillOpacity);
                   const out = {hidden_wrap: getComputedStyle(wrap).display};
                   sel.classList.remove('hidden');
                   out.shown_wrap = getComputedStyle(wrap).display;
                   out.initial = sel.value;
-                  for (const v of ['low', 'medium', 'xhigh']) { sel.value = v; out[v] = bars(); }
+                  for (const v of ['low', 'medium', 'high', 'xhigh']) { sel.value = v; out[v] = bars(); }
                   out.select_opacity = getComputedStyle(sel).opacity;
                   const a = sel.getBoundingClientRect(), i = document.getElementById('effort-icon').getBoundingClientRect();
                   out.select_covers_icon = a.left <= i.left && a.right >= i.right && a.top <= i.top && a.bottom >= i.bottom;
@@ -486,7 +486,8 @@ def test_the_selector_is_a_bars_icon_that_follows_the_select():
     got = asyncio.run(render())
     assert got["hidden_wrap"] == "none" and got["shown_wrap"] != "none"
     assert got["initial"] == "medium"                        # §4WD: no Default entry; starts on the middle level
-    assert got["low"] == ["1", "0", "0"]
-    assert got["medium"] == ["1", "1", "0"]
-    assert got["xhigh"] == ["1", "1", "1"]
+    assert got["low"] == ["1", "0", "0", "0"]
+    assert got["medium"] == ["1", "1", "0", "0"]
+    assert got["high"] == ["1", "1", "1", "0"]
+    assert got["xhigh"] == ["1", "1", "1", "1"]
     assert got["select_opacity"] == "0" and got["select_covers_icon"]
