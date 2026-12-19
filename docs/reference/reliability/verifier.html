@@ -1120,6 +1120,18 @@ PYTHONPATH=src python scripts/verify_bench.py --tier private --two-stage both</p
     <li><em>Mechanical constraints of the current request</em>: strict / only / plain-text JSON, "reply with
     exactly: &hellip;" (a SET of allowed phrases &mdash; "yes or no" is two &mdash; read without its trailing
     instruction, "PONG. Nothing else." is <code>PONG</code>), "just the number", word / line / sentence caps.
+    <strong>The checks read the reply as it will be delivered (&sect;4YE, 2026-12-19)</strong>: a non-streamed
+    quote-bound reply still carries its <code>[src: "&hellip;"]</code> markers when it is judged, and finalize
+    removes them afterwards &mdash; counted, <code>Canberra [src: "The capital of Australia is Canberra,
+    &hellip;"]</code> was 12 words against "one word" and cost a repair round for text nobody sees.
+    <code>quote_bound.format_view</code> removes, for the checks only, the markers delivery is <em>certain</em>
+    to remove. The markers count as before when the reply is streamed or not quote-bound, when
+    <code>GHOST_QUOTE_MARKS=1</code> (a failed quote leaves "(unverified)"), when any marker stands after a
+    lead-in (a colon, a dash, a list bullet, "said", "returned": delivery writes a found quote <em>into</em> the
+    reply there), and past 50 markers or 20,000 characters. <code>GHOST_FORMAT_BOUND=0</code> restores the old
+    reading. Not done, on purpose: dropping a sentence written beside a tool call so that the rest meets the
+    format &mdash; no text rule tells such a note from an answer written there (two review rounds), so that
+    reply is still refuted and re-asked once.
     <strong>A constraint is an unconditional imperative about the reply</strong>: the parser works clause by
     clause, and a clause yields nothing when it carries a condition or alternative ("if green reply GREEN,
     otherwise paste the failure"), a per-item scope or a "then &hellip;" continuation, a deliverable or API

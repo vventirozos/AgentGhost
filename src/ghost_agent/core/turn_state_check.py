@@ -73,6 +73,7 @@ linear in the input (the first version had three quadratic ones).
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -391,8 +392,27 @@ def _unbannered(reply: str) -> str:
     return text
 
 
+def format_bound_enabled() -> bool:
+    """§4YE: the format checks read a quote-bound reply without the `[src: …]`
+    markers delivery removes. ``GHOST_FORMAT_BOUND=0`` restores the old reading."""
+    return os.environ.get("GHOST_FORMAT_BOUND", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
 def _reply_body(reply: str) -> str:
     from .reply_smoothing import strip_system_notes
+    # §4YE: a non-streamed quote-bound reply is told to write `[src: "…"]` after a
+    # fact from a tool result and that the system removes it; finalize does, AFTER
+    # this check. Judged with the markers in, "Canberra [src: "…ten words…"]" broke
+    # a one-word cap (12 words) — a repair round for text the user never sees.
+    # `quote_bound.format_view` strips only what delivery is certain to remove, and
+    # reads the reply BEFORE banners and system notes go: delivery's quote check
+    # sees them too (review r3: a note line ending in ":" right above a marker).
+    if isinstance(reply, str) and "src:" in reply.lower() and format_bound_enabled():
+        try:
+            from . import quote_bound as _qb
+            reply = _qb.format_view(reply)
+        except Exception:  # noqa: BLE001 — a checker must never break a turn
+            pass
     return strip_system_notes(_unbannered(reply)).strip()
 
 

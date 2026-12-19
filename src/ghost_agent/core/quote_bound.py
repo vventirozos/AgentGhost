@@ -699,6 +699,67 @@ def strip_leftover_markers(text):
     return "".join(parts)
 
 
+#: §4YE: more markers than this and the format checks read the reply as written (the overlap test is quadratic)
+FORMAT_VIEW_MAX_MARKERS = 50
+#: …and a reply longer than this (the view runs on the event loop; review r2: 200 KB of "[" cost 1.1 s)
+FORMAT_VIEW_MAX_CHARS = 20000
+#: wider than `_LEAD_IN_RE` on purpose: the checks see the reply stripped of banners and edge
+#: whitespace, delivery may not (review r2: "\n- [src: …]" was a lead-in there, not here)
+_VIEW_LEAD_IN_RE = re.compile(r"(?:^|\s)[-\u2013\u2014:*\u2022]\s*$")
+
+
+#: what finalize may still remove between the check and delivery (a link's address, a scrubbed
+#: tag span, emphasis): "[Wikipedia says](https://…) [src: …]" is "Wikipedia says [src: …]" by then (review r3)
+_VIEW_GONE_RE = re.compile(r"\]\([^)\n]*\)|<[^>\n]{1,60}>|[\[\]*_`]")
+
+
+def _view_lead_in(before: str) -> bool:
+    before = before[-400:]
+    bare = _VIEW_GONE_RE.sub("", before)
+    return bool(_LEAD_IN_RE.search(before) or _VIEW_LEAD_IN_RE.search(before)
+                or _LEAD_IN_RE.search(bare) or _VIEW_LEAD_IN_RE.search(bare)
+                or re.search(r"</[^>\n]{1,60}>\s*$", before))
+
+
+def format_view(text):
+    """§4YE: ``text`` as the format checks (word cap, strict JSON, exact phrase…)
+    should read it: without the markers `check_reply` is CERTAIN to remove.
+    Returns ``text`` unchanged — the checks then count the markers, as before —
+    whenever delivery may leave something where a marker stood:
+
+    * not a non-streamed quote-bound reply (``mode() != "inline"``): nothing
+      strips, or the text is already on screen;
+    * the marks are shown (``GHOST_QUOTE_MARKS=1``): a failed quote leaves
+      " (unverified)";
+    * any marker stands after a lead-in ("Answer:", "it refused —", "it said"):
+      `apply_quotes` writes a found quote INTO the reply there (review r1: judged
+      'Answer:', delivered 'Answer: "ten words…"');
+    * nothing but markers (the reply keeps its verdict);
+    * too many markers, or too long a reply, to read cheaply. Never raises."""
+    try:
+        if not isinstance(text, str) or "src:" not in text.lower() or len(text) > FORMAT_VIEW_MAX_CHARS:
+            return text
+        if mode() != "inline" or marks_shown():
+            return text
+        norm = _normalise_shapes(text)
+        if norm.lower().count("[src:") > FORMAT_VIEW_MAX_MARKERS or any(c in norm for c in "\x00\x01\x02\x03"):
+            return text
+        masked, _marks = _mask_markers(norm)
+        parts = _FENCE_RE.split(masked)
+        for i in range(0, len(parts), 2):                     # prose parts; code keeps its markers
+            for ph in _PH_RE.finditer(parts[i]):
+                if _view_lead_in(parts[i][:ph.start()]):
+                    return text
+            for un in _UNCLOSED_RE.finditer(parts[i]):
+                if _view_lead_in(parts[i][:un.start()]):
+                    return text
+        out = strip_leftover_markers(text)
+        # review r3: a reply that is ONLY markers must keep its verdict (an empty body has none)
+        return out if re.search(r"\w", str(out)) else text
+    except Exception:  # noqa: BLE001 — a checker's view must never break a turn
+        return text
+
+
 def check_reply(reply: str, tools_run, messages) -> Tuple[str, dict]:
     """The whole check, for `asyncio.to_thread` (r4: normalising the sources
     ran on the event loop)."""
