@@ -408,6 +408,12 @@ def tool_key(name: str, args: Any) -> str:
     """``tool.action`` for a call with an action argument, the tool's name otherwise."""
     name = str(name or "").strip()[:64] or "tool"
     act = action_of(args)[:64]
+    if not act and name == "checklist":                  # §4YF: items with no action are a `set`
+        try:
+            from ..tools.checklist import call_action
+            act = "set" if call_action(args) == "set" else ""
+        except Exception:  # noqa: BLE001
+            act = ""
     return f"{name}.{act}" if act else name
 
 

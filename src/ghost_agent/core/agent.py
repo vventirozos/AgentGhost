@@ -3340,6 +3340,12 @@ def _live_request_reminder(request) -> str:
 _VISUAL_SYMPTOM_CHARS = 1000
 
 
+def _checklist_call_writes(args) -> bool:
+    """§4YF: a `checklist` call that is not a view — read by the tool's own reader (items with no action write)."""
+    from ..tools.checklist import call_action
+    return call_action(args) != "view"
+
+
 def _queued_delivered_any() -> bool:
     from .queued_messages import delivered as _d
     return bool(_d())
@@ -27886,7 +27892,7 @@ class GhostAgent:
                               (_cname == "introspect" and _introspect_is_write_call(t_args)) or \
                               (_cname == "file_system" and str(t_args.get("operation") or "").strip().lower() in _FS_MUTATING_OPS) or \
                               (_cname == "knowledge_base" and str(t_args.get("action") or "").strip().lower() in ["ingest_document", "forget", "reset_all", "insert_fact", "transcribe", "transcribe_document", "transcription", "ingest", "ingest_file", "update_profile"]) or \
-                              (_cname == "checklist" and str(t_args.get("action") or t_args.get("operation") or "view").strip().lower() != "view")
+                              (_cname == "checklist" and _checklist_call_writes(t_args))    # §4YF: items with no action write
 
                 # --- IDEMPOTENCY GUARD (production loop fix) ---
                 # Pure setters with no value in repetition. Re-issuing

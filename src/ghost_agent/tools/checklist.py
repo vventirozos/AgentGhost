@@ -432,6 +432,26 @@ async def _run_one(check: str, *, run_execute, page_probe, sandbox_dir) -> Tuple
 
 # ── the tool ──────────────────────────────────────────────────────────
 
+def has_items(items) -> bool:
+    """Does a call carry items at all? An empty list, "", "[]", "null" and non-containers do not."""
+    if isinstance(items, str):
+        return items.strip().lower() not in ("", "[]", "{}", "null", "none")
+    if isinstance(items, (list, tuple, dict)):
+        return len(items) > 0
+    return False
+
+
+def call_action(args) -> str:
+    """The action a `checklist` call will take, read from its arguments alone — ONE reader for the
+    loop's read/write split and the step narration: the explicit action, else `set` when items came
+    with none (§4YF; the tool itself decides set vs add from the stored list), else `view`."""
+    a = args if isinstance(args, dict) else {}
+    raw = a.get("action") or a.get("operation")
+    if raw:
+        return str(raw).strip().lower()
+    return "set" if has_items(a.get("items")) else "view"
+
+
 async def tool_checklist(context=None, action: str = "", items=None, ids=None, run_execute=None, page_probe=None,
                          sandbox_dir=None, **kwargs):
     loop = asyncio.get_running_loop()
@@ -446,7 +466,17 @@ async def tool_checklist(context=None, action: str = "", items=None, ids=None, r
 
 async def _tool_checklist(context, action, items, ids, run_execute, page_probe, sandbox_dir, **kwargs):
     from .outcome import ToolOutcome
-    action = str(action or kwargs.get("operation") or "view").strip().lower()
+    # §4YF (req a3b20091): items with no action became `view` — "Checklist: empty.", the four items
+    # gone unsaid, and the closing `check` failed the turn. Items with no action are the list to keep:
+    # `set` on an empty list, `add` to one that exists (a list is never replaced by a guess).
+    raw = action or kwargs.get("operation")
+    inferred = ""
+    if raw:
+        action = str(raw).strip().lower()                # a blank one is refused below, as before
+    else:
+        action = "view"
+        if has_items(items):
+            inferred = "__pending__"
     scope = scope_key(context)
     if not scope or _path_for(context, scope) is None:
         return ToolOutcome.rejected("CHECKLIST ERROR: no place to keep a checklist in this context.",
@@ -457,6 +487,8 @@ async def _tool_checklist(context, action, items, ids, run_execute, page_probe, 
     def _next_id() -> int:
         return max([int(i.get("id") or 0) for i in lst] + [0]) + 1
 
+    if inferred:
+        action = inferred = "add" if lst else "set"
     if action in ("set", "add"):
         new, why = _coerce_items(items)
         if why:
@@ -469,7 +501,11 @@ async def _tool_checklist(context, action, items, ids, run_execute, page_probe, 
                 lst.append({"id": len(lst) + 1, "title": n["title"], "check": n["check"],
                             "status": (kept or {}).get("status", "open"), "last": (kept or {}).get("last")})
         else:
+            # an inferred add never doubles the list: the same items sent again (review: 0/2 → 0/4 → 0/6)
+            have = {(i.get("title"), i.get("check")) for i in lst} if inferred else set()
             for n in new:
+                if (n["title"], n["check"]) in have:
+                    continue
                 lst.append({"id": _next_id(), "title": n["title"], "check": n["check"], "status": "open",
                             "last": None})
         if len(lst) > MAX_ITEMS:
@@ -477,7 +513,8 @@ async def _tool_checklist(context, action, items, ids, run_execute, page_probe, 
                                         reason_code="checklist_too_long")
         data["items"] = lst
         _save(context, scope, data)
-        return ("Checklist saved. Build ONE item at a time, then `checklist check` — only a passing check "
+        note = (f"(No action was given: the items were taken as `{inferred}`.) " if inferred else "")
+        return (note + "Checklist saved. Build ONE item at a time, then `checklist check` — only a passing check "
                 "ticks an item.\n" + render(data))
     if action == "check":
         if not lst:
