@@ -478,6 +478,67 @@ def no_effect_line(r) -> str:
     return f"\n      NOTE: {r['hint']}" if r.get("hint") else ""
 
 
+#: §4YG: which request wrote each screenshot path (bounded) — a later request must not write over it
+_SHOT_OWNER: dict = {}
+_SHOT_OWNER_MAX = 2048
+
+
+#: (request, name asked for) → the name it was given instead, so a retake lands on the same file
+_SHOT_ALIAS: dict = {}
+
+
+def fresh_shot_path(host_path, sandbox_dir=None, taken=None):
+    """§4YG (req 685d10e1): ``(path to write, note)``. A screenshot file that an
+    EARLIER request left in the sandbox is one an earlier reply shows — the turn
+    end keeps a screenshot only when the reply or the user named it. Writing the
+    new picture over it changed what that reply shows. So a request that did not
+    write the file itself gets the next free name beside it (`shot.png` →
+    `shot-2.png`) and a note saying so; re-taking a picture within one request
+    still overwrites (the same name asked again gets the same file).
+
+    A free name is one that does not exist AND that no request has claimed (two
+    requests at once; review). ``taken``: the paths already given out in THIS
+    tool call — an explicit `shot-2.png` step after a `shot.png` step that was
+    renamed to it gets the next name, not the same file. No request id (a
+    direct call, "SYSTEM") → unchanged. Never raises."""
+    try:
+        p = Path(host_path)
+        taken = taken if taken is not None else set()
+        from ..utils.logging import request_id_context
+        req = str(request_id_context.get() or "")
+        if not req or req == "SYSTEM":
+            return p, ""
+        alias = _SHOT_ALIAS.get((req, str(p)))
+        if alias is not None:                                   # asked for again in this request: the same file
+            taken.add(str(alias))
+            return alias, _renamed_note(p, alias)
+        mine = _SHOT_OWNER.get(str(p)) == req
+        clash = str(p) in taken and str(p) in {str(v) for (r, _k), v in _SHOT_ALIAS.items() if r == req}
+        if (not p.exists() and not clash and (mine or str(p) not in _SHOT_OWNER)) or (p.exists() and mine and not clash):
+            taken.add(str(p))
+            return p, ""
+        for n in range(2, 1000):
+            cand = p.with_name(f"{p.stem}-{n}{p.suffix}")
+            if cand.exists() or cand.is_symlink() or str(cand) in _SHOT_OWNER or str(cand) in taken:
+                continue
+            if clash:                                           # a second step of one call: no lasting alias
+                taken.add(str(cand))
+                return cand, ""
+            _SHOT_ALIAS[(req, str(p))] = cand
+            while len(_SHOT_ALIAS) > _SHOT_OWNER_MAX:
+                _SHOT_ALIAS.pop(next(iter(_SHOT_ALIAS)))
+            taken.add(str(cand))
+            return cand, _renamed_note(p, cand)
+        return p, ""
+    except Exception:  # noqa: BLE001 — naming never breaks a screenshot
+        return host_path, ""
+
+
+def _renamed_note(asked, given) -> str:
+    return (f"\nNOTE: '{asked.name}' is a picture from an earlier request (an earlier reply shows it), so this "
+            f"one is '{given.name}' — link and name '{given.name}', not '{asked.name}'.")
+
+
 def _note_shot(host_path) -> None:
     """A screenshot this call writes: overwritable by later screenshots, and
     — when it is NEW — noted so the end of the turn moves it to the host trash
@@ -485,6 +546,14 @@ def _note_shot(host_path) -> None:
     from .turn_scratch import note_created
     note_created(host_path, "screenshot")
     _BROWSER_WRITTEN.add(str(host_path))
+    try:                                                    # §4YG
+        from ..utils.logging import request_id_context
+        _SHOT_OWNER.pop(str(host_path), None)               # re-noted = newest (eviction is oldest first)
+        _SHOT_OWNER[str(host_path)] = str(request_id_context.get() or "")
+        while len(_SHOT_OWNER) > _SHOT_OWNER_MAX:
+            _SHOT_OWNER.pop(next(iter(_SHOT_OWNER)))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def covered_controls_lines(covered) -> list:

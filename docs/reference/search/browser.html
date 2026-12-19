@@ -427,6 +427,7 @@ Any claim that content renders is UNSUPPORTED by this screenshot…</code></pre>
         <li>The blocked check uses the page's DOM text size; an unknown size never makes a title alone a challenge. Before, two screenshots of cloudflare.com banned the host for 6&nbsp;h.</li>
         <li>The result says the image has not been seen.</li>
         <li>A screenshot never overwrites a file that is not an earlier screenshot (a user's photo, a generated image).</li>
+        <li><strong>Nor an earlier request's screenshot (&sect;4YG, 2026-12-19).</strong> A screenshot file left by an earlier request is one an earlier reply shows. A request that did not write the file gets the next free name beside it (<code>shot.png</code> &rarr; <code>shot-2.png</code>; a name another running request has claimed is not free) and a NOTE with the name to link; asking for the same name again in that request gives the same file, so a fix-and-reshoot still overwrites. Two steps of one <code>interact</code> never share a file. Limits: the reply must link the name it was given (linking the old name shows the old picture); refreshing a picture a README names needs the new file moved over it; after a restart every existing screenshot counts as earlier.</li>
         <li>A failed screenshot's path is never the verifier's "after" image.</li>
       </ul>
     </li>

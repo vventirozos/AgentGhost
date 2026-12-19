@@ -88,7 +88,7 @@ from .browser_support import (_note_sandbox_down, _sandbox_down_recently, _sandb
 _BROWSER_PROFILE_LOCK = asyncio.Lock()
 _MAX_INTERACT_ACTIONS = 60
 from .browser_support import (  # noqa: E402 — §4LN helpers, re-exported
-    _exec_holding_lock, _overwrite_refusal, log_launch_race, log_profile_settle,
+    _exec_holding_lock, _overwrite_refusal, fresh_shot_path as _fresh_shot_path, log_launch_race, log_profile_settle,
     _UNSEEN_SCREENSHOT_NOTE, _runner_failure_hint, budget_used_up_line, _log_runner_failure, runner_cmd, _last_url_filename, _runner_first_url, interact_notes, no_effect_line, _note_shot)
 _STEP_WAIT_KEYS = ("ms", "timeout_ms", "wait_for_hidden_ms", "settle_ms", "post_click_ms")
 
@@ -884,6 +884,7 @@ async def tool_browser(
     # Rewrite out_path for screenshot: must be inside /workspace and
     # reachable via the same relative path inside the container.
     container_out_path = None
+    _fresh_shot_note = ""
     if operation == "screenshot":
         target = out_path or "screenshot.png"
         try:
@@ -894,6 +895,7 @@ async def tool_browser(
         _ow = _overwrite_refusal(host_out, sandbox_dir)
         if _ow:
             return _reject(_ow)
+        host_out, _fresh_shot_note = _fresh_shot_path(host_out, sandbox_dir)    # §4YG: never over an earlier reply's picture
         from ..utils.host_paths import makedirs_in_sandbox   # §4XC r1b: never created through a link
         try:
             await asyncio.to_thread(makedirs_in_sandbox, sandbox_dir, host_out.parent)
@@ -917,6 +919,8 @@ async def tool_browser(
     # screenshot op was checked — routing a capture through interact silently
     # bypassed the whole anti-"it renders" apparatus).
     _interact_shot_hosts: dict = {}
+    _interact_shot_notes: list = []
+    _interact_shot_taken: set = set()
     if operation == "interact":
         if not isinstance(actions, list) or not actions:
             return _reject(
@@ -957,6 +961,9 @@ async def tool_browser(
                 _ow = _overwrite_refusal(host_sub, sandbox_dir)
                 if _ow:
                     return _reject(f"actions[{idx}]: {_ow}")
+                host_sub, _sub_note = _fresh_shot_path(host_sub, sandbox_dir, _interact_shot_taken)    # §4YG
+                if _sub_note and (_sub_note, host_sub) not in _interact_shot_notes:
+                    _interact_shot_notes.append((_sub_note, host_sub))
                 from ..utils.host_paths import makedirs_in_sandbox   # §4XC r1b
                 try:
                     await asyncio.to_thread(makedirs_in_sandbox, sandbox_dir, host_sub.parent)
@@ -1481,7 +1488,7 @@ async def tool_browser(
         return _declared(
             f"{header}\nURL: {parsed.get('url')}\n"
             f"SAVED: {host_rel}\n"
-            f"DOWNLOAD: /api/download/{host_rel}{js_diag}{render_line}{dom_line}"
+            f"DOWNLOAD: /api/download/{host_rel}{_fresh_shot_note}{js_diag}{render_line}{dom_line}"
             f"{_fresh_load_line(parsed)}"
             f"{_pre_interaction_line(parsed)}"
             f"{_UNSEEN_SCREENSHOT_NOTE}"
@@ -1556,6 +1563,7 @@ async def tool_browser(
             # the whole interact sequence — strip the leading newline the
             # helper adds (we're already line-buffered here).
             lines.append(js_diag.lstrip("\n"))
+        lines += [n.strip() for n, _hp in _interact_shot_notes if _hp.exists()]   # §4YG: only a picture that was written
         lines += interact_notes(action_results, parsed.get("covered_controls")) + ["--- PER-ACTION RESULTS ---"]  # §4NW/§4NY/§4VG
         for r in action_results:
             status = "OK" if r.get("ok") else "ERR"

@@ -1476,3 +1476,47 @@ def test_the_projects_tile_ends_as_the_whole_call_did(page, outer, inner, end):
     push(seq=1, tools=tool, summary="Advanced the tasks", failed=outer, none="off")
     page.wait_for_selector(".tile." + end)
     assert page.locator(".steps .k-tasks .now").count() == 0 and page.locator(".steps .k-tasks .open").count() == 1    # over: nothing runs
+
+
+def test_a_new_reply_gets_its_own_copy_of_a_picture_with_the_same_name(page):
+    """§4YG, req 685d10e1: two requests each saved `webos_shot.png`; the page had the first one's bytes in memory
+    under that path and showed them for the second reply. Every turn fetches its pictures anew, uncached;
+    the first reply keeps the picture it was shown with."""
+    served = []
+    def shot(route):
+        served.append(route.request)
+        route.fulfill(body=b"\x89PNG" + b"x" * len(served), content_type="image/png")
+    page.route("**/api/download/webos_shot.png", shot)
+    sizes = """async () => { const out = []; for (const i of document.querySelectorAll('#log img')) out.push((await (await fetch(i.src)).blob()).size); return out; }"""
+    for n in (1, 2):
+        page.fill("#ask", f"build number {n}")
+        page.keyboard.press("Enter")
+        page.wait_for_function("document.querySelector('#go').title === 'Stop'")
+        page.agent.answer("Done.\n\n![shot](/api/download/webos_shot.png)")
+        page.wait_for_function("n => [...document.querySelectorAll('#log img')].filter(i => i.src.startsWith('blob:')).length === n", arg=n)
+    assert len(served) == 2                                              # not one fetch shown twice
+    assert page.evaluate(sizes) == [5, 6]                                # each reply: the bytes of its own turn
+    assert page.evaluate("fetch('/api/download/webos_shot.png').then(()=>0)") == 0
+
+
+def test_a_retake_within_one_turn_is_fetched_again(page):
+    """§4YG review: fix-and-reshoot writes the same name twice in ONE turn; the second step and the reply showed the first take."""
+    served = []
+    def shot(route):
+        served.append(1)
+        route.fulfill(body=b"\x89PNG" + b"x" * len(served), content_type="image/png")
+    page.route("**/api/download/shot.png", shot)
+    pic = {"tool": "browser", "kind": "picture", "path": "/api/download/shot.png"}
+    page.fill("#ask", "fix it and show me")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#go').title === 'Stop'")
+    page.agent.held.fulfill(content_type="text/event-stream", headers={"X-Task-ID": "t1"}, body=(
+        _frame(seq=1, tools={"browser": 1}, summary="Took a screenshot", results=[pic])
+        + _frame(seq=2, tools={"browser": 1, "execute": 1}, summary="Ran a command", results=[{"tool": "execute", "kind": "code", "rows": [["cmd", "$ fix"]]}])
+        + _frame(seq=3, tools={"browser": 2, "execute": 1}, summary="Took a screenshot", results=[dict(pic)])
+        + "data: " + json.dumps({"choices": [{"delta": {"content": "Fixed.\n\n![shot](/api/download/shot.png)"}}]}) + "\n\ndata: [DONE]\n\n"))
+    page.wait_for_function("[...document.querySelectorAll('#log img')].some(i => i.src.startsWith('blob:'))")
+    page.wait_for_function("document.querySelector('#go').title !== 'Stop'")
+    assert len(served) == 2                                              # the retake was fetched; the reply reuses it
+    size = page.evaluate("async () => (await (await fetch([...document.querySelectorAll('#log img')].pop().src)).blob()).size")
+    assert size == 6                                                     # the reply shows the SECOND take
