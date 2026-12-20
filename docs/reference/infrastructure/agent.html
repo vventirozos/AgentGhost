@@ -1944,6 +1944,23 @@
   site: onion search results are full of clones, and a page whose content does not match the organisation is not it. (Live
   probe D2: a page titled "Hello! Looking for the Hidden Wiki?" found through onion search was reported as DuckDuckGo's
   official onion.)</p>
+  <h2 id="4yo">Messages the owner will send <span class="tag">2026-12-21 &sect;4YO</span></h2>
+  <p>System-prompt rule 4d, for an email, reply, post or letter the owner asked for: write it (the rule shapes what goes
+  in, it never replaces the message). Details from the profile or memory (company, address, phone, family, other people)
+  go in only when the owner asked for them or the message needs them (a signature, the experience in a cover letter); to
+  someone who wrote out of the blue, only the details the owner asked to include. To such a stranger who wants money, access or a meeting, the reply commits
+  only to what the owner asked for: no payment terms, promised work or invitation to keep talking. When the stranger asks
+  for money and shows several marks of a scam (unsolicited, a fixed price, wire, instant transfer, crypto or gift card,
+  urgency, a claim without proof), the reply is still written, and one line outside it says so and that not replying is
+  the safer choice. Req 20c37c30: a reply to an unsolicited $2,000 "audit" offered payment terms, asked for more contact
+  and named the owner's company.</p>
+  <p>The same request's download of the agent's own public <code>memory/projects.py</code> with <code>curl</code> was
+  refused as "would send the user's files": <code>memory/</code> inside a web address counts as the private store. That
+  stays: an exemption for plain addresses was built and dropped after review found code that turns an address back into
+  a path. The browser reads such a page, and <code>introspect</code> reads the agent's own code. Only a tightening
+  shipped: <code>memory/</code> or <code>uploads/</code> after <code>&lt;</code>, <code>{</code>, <code>,</code>,
+  <code>;</code>, <code>:</code>, <code>|</code>, <code>&amp;</code>, <code>&gt;</code> now counts
+  (<code>$(&lt;memory/x)</code>, <code>{memory/a,b}</code> were missed).</p>
   <p id="4lg-fresh-chat">A deferred correction ("&#9888;&#65039; Correction to my previous answer") surfaces only in a thread that already
   contains an assistant answer. A new chat whose first message repeats an earlier chat's first message has the same
   conversation fingerprint, and before this the old correction opened the new reply and contradicted it. (Live probe D1:
@@ -2892,6 +2909,11 @@ edit, a cancel and a crash mid-request, a caller inside its own <code>except</co
       <li>A marker is abandoned at a newline, at 450 characters, or when a new <code>[src:</code> starts. The text after its last closing quote is given back.</li>
       <li>Only <code>```</code> fences opened at the start of a line protect code. A lone backtick (Don`t) never shows a raw marker.</li>
       <li>Every marker is recorded with its quote, its position and whether it was abandoned. The closing line checks exactly what was hidden.</li>
+      <li id="4yo-markers"><strong>§4YO (2026-12-21).</strong> Two shapes reached the user. <code>[ src: "&hellip;" ]</code>, with up to two
+        spaces or tabs inside the bracket, is now a marker on both paths (the non-streamed one rewrites it to <code>[src:</code> outside
+        code). A quote of code whose inner quotes the model escaped (<code>[src: "\"tasks\": [(\"a\", \"'[]'\")" ]</code>) ended at
+        its first <code>]</code> and left <code>'\")" ]</code> on screen: once a quote holds <code>\"</code>, brackets inside it no longer
+        nest and the first unescaped quote mark followed by <code>]</code> ends it; the quote is checked unescaped.</li>
     </ul>
   </li>
   <li><strong>Final text.</strong> <code>strip_view(text, final=True)</code> is the same machine run to the end, so the streamed text and the final text are identical by construction.</li>

@@ -652,7 +652,12 @@ _NET_CLIENT = re.compile(r"\b(?:curl|wget|nc|ncat|netcat|socat|scp|rsync|ftp|req
                          r"socket|http\.client|smtplib|torsocks|fetch)\b")
 #: … and the owner's own files: a PATH into uploads/ or the memory store
 #: ("print('memory', psutil…)" is not one)
-_PRIVATE_PATH = re.compile(r"(?:^|[\s'\"@=(/])(?:uploads|memory)/|\.ghost\b|user_profile\.json")
+#: (also after `<`, `{`, `,`, `;`, `|`, `&`, `>` — not `:`, a remote `host:memory/` is someone else's: `$(<memory/x)`, `{memory/a,b}` and `x=1,memory/a` read it too)
+#: §4YO: a `memory/` folder inside a public web address still counts (req 20c37c30 fetched its own repo's
+#: memory/projects.py): exempting plain addresses was tried and dropped after review found code that turns an
+#: address back into a path. The browser reads such a page; `introspect` reads the agent's own code.
+_PRIVATE_PATH = re.compile(r"(?:^|[\s'\"@=(/<{,;|&>])(?:uploads|memory)/|\.ghost\b|user_profile\.json")
+
 #: the user's own message names their files ("compare with my uploaded CSV")
 _USER_NAMES_FILES = re.compile(r"upload|\bfiles?\b|\bcsv\b|\bpdf\b|document|αρχει", re.IGNORECASE)
 

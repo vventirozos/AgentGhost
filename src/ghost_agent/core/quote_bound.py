@@ -17,6 +17,7 @@ finished reply).
 """
 from __future__ import annotations
 
+import bisect
 import contextvars
 import functools
 import html
@@ -487,6 +488,19 @@ class _Span:
 
 
 _SRC_OPEN_RE = re.compile(r"\[src:[ \t]*", re.IGNORECASE)
+#: §4YO: a quote of code whose inner quotes the model escaped — `[src: "\"tasks\": [(\"a\", \"'[]'\")" ]` — ended at
+#: the first `]` (brackets unbalanced) and left `'\")" ]` in the reply. Backslash-escapes read as one quote.
+_ESCAPED_RE = re.compile(r'\[src:[ \t]*"((?:\\.|[^"\\\n]){1,400})"[ \t]*\]', re.IGNORECASE)
+
+
+def _escaped_markers(text: str) -> list:
+    """Markers whose quote holds a backslash-escaped quote, their quote unescaped (what the tool result says)."""
+    out = []
+    for m in _ESCAPED_RE.finditer(text):
+        inner = m.group(1)
+        if '\\"' in inner:
+            out.append(_Span(text, m.start(), m.end(), re.sub(r'\\(["\\])', r"\1", inner)))
+    return out
 
 
 def _balanced_markers(text: str) -> list:
@@ -523,16 +537,25 @@ def _mask_markers(text: str):
     """(masked text, markers): every closed marker is replaced by a
     placeholder BEFORE code spans are found (r3 M5: a backtick inside a quote —
     `run \\`make install\\` and` — split the marker and leaked its tail)."""
-    found = list(_balanced_markers(text))
-    taken = [(m.start(), m.end()) for m in found]
+    found, starts, ends = [], [], []          # §4YO r1: the spans taken, sorted (an `any` over all was quadratic)
+
+    def take(m) -> None:
+        a, b = m.start(), m.end()
+        i = bisect.bisect_left(starts, b)
+        if i and ends[i - 1] > a:             # r4 M2: no overlap at all (disjoint spans: the one before is enough)
+            return
+        found.append(m)
+        starts.insert(i, a)
+        ends.insert(i, b)
+
+    for m in _escaped_markers(text):
+        take(m)
+    for m in _balanced_markers(text):
+        take(m)
     for m in _QUOTED_RE.finditer(text):
-        if not any(m.start() < b and a < m.end() for a, b in taken):
-            found.append(m)
-            taken.append((m.start(), m.end()))
+        take(m)
     for m in _BARE_RE.finditer(text):
-        if not any(m.start() < b and a < m.end() for a, b in taken):     # r4 M2: no overlap at all
-            found.append(m)
-            taken.append((m.start(), m.end()))
+        take(m)
     found.sort(key=lambda m: m.start())
     out, pos, marks = [], 0, []
     for m in found:
@@ -704,13 +727,18 @@ _LINK_SRC_RE = re.compile(r"\[([^\]\n]{1,400})\]\(src:[ \t]*([\"“][^\n]{1,400}
 _PAREN_SRC_RE = re.compile(r"\(src:[ \t]*([\"“][^\n]{1,400}?[\"”])[ \t]*\)", re.IGNORECASE)
 
 
+#: §4YO: `[ src: "…" ]` — a space inside the bracket hid the marker from every pattern (req 20c37c30's probe rerun)
+_SPACED_HEAD_RE = re.compile(r"\[[ \t]{1,2}(?=src:[ \t]*[\"“”])", re.IGNORECASE)   # r1: `[ src: missing ]` is prose
+
+
 def _normalise_shapes(text: str) -> str:
-    """`[label](src: "q")` → `label [src: "q"]`; `(src: "q")` → `[src: "q"]` — outside code spans."""
+    """`[label](src: "q")` → `label [src: "q"]`; `(src: "q")` → `[src: "q"]`; `[ src:` → `[src:` — outside code spans."""
     if "src:" not in text.lower():
         return text
     parts = _FENCE_RE.split(text)
     for i in range(0, len(parts), 2):
-        p = _LINK_SRC_RE.sub(lambda m: f"{m.group(1).strip()} [src: {m.group(2)}]", parts[i])
+        p = _SPACED_HEAD_RE.sub("[", parts[i])
+        p = _LINK_SRC_RE.sub(lambda m: f"{m.group(1).strip()} [src: {m.group(2)}]", p)
         parts[i] = _PAREN_SRC_RE.sub(lambda m: f"[src: {m.group(1)}]", p)
     return "".join(parts)
 
@@ -858,6 +886,9 @@ class MarkerFilter:
         self.markers: List[Tuple[str, int, bool]] = []
         self.depth = 0                 # 12-10: `[` opened inside a quoted marker (a JSON quote `["036a"]`)
         self.cand = -1                 # 12-10: index in buf just after a `"]` that closed an inner `[`
+        self.esc = False               # §4YO: the quote holds a backslash-escaped quote mark (a quote of code)
+        self.esc_end = self.esc_close = -1   # r1: after `\"` + `]`: where it ends if the line does first
+        self.head_raw = _SRC_HEAD      # r1: the head as written (`[ src:`): given back when no quote mark follows
 
     # ── output ─────────────────────────────────────────────────────────
     def _emit(self, t: str) -> None:
@@ -886,7 +917,8 @@ class MarkerFilter:
         if self.quoted and self.last_close >= 0:               # between the opener and the last quote mark
             head = body[len(_SRC_HEAD):]
             start = len(_SRC_HEAD) + (len(head) - len(head.lstrip(" \t"))) + 1
-            return body[start:self.last_close]
+            q = body[start:self.last_close]
+            return re.sub(r'\\(["\\])', r"\1", q) if self.esc else q
         q = body[len(_SRC_HEAD):].strip(" \t")
         if q.endswith("]"):
             q = q[:-1].rstrip(" \t")
@@ -903,13 +935,27 @@ class MarkerFilter:
         self.paren_lead = self.pending.split("(")[0] if had_paren else ""   # spaces before a kept "("
         self.pending, self.buf, self.state = "", "", "text"
         self.quoted, self.last_close = None, -1
-        self.depth, self.cand = 0, -1
+        self.depth, self.cand, self.esc = 0, -1, False
+        self.esc_end = self.esc_close = -1
         self.after_paren = "" if had_paren else None
 
     def _abandon(self, then: str = "") -> None:
         """End an unfinished marker; replay what follows its closed quote."""
         buf = self.buf
-        if self.quoted and self.cand >= 0:
+        if self.quoted is None and self.head_raw != _SRC_HEAD:     # r2: `[ src:` and the line ended — prose
+            held = self.head_raw + buf[len(_SRC_HEAD):]
+            self.buf, self.state, self.head_raw = "", "text", _SRC_HEAD
+            self._flush_pending()
+            self._emit("[")
+            for ch in held[1:] + then:
+                self._feed_char(ch)
+            return
+        if self.quoted and self.esc and self.esc_end >= 0:
+            self.last_close = self.esc_close                   # r1: the quote ended in a backslash
+            body, rest = buf[:self.esc_end], buf[self.esc_end:]
+            self.esc = False                                   # its quote is kept as written
+            self._drop(body, abandoned=False)
+        elif self.quoted and self.cand >= 0:
             body, rest = buf[:self.cand], buf[self.cand:]              # review: the inner `"]` ended it
             self._drop(body, abandoned=False)
         elif self.quoted and self.last_close >= 0:
@@ -971,8 +1017,13 @@ class MarkerFilter:
         if self.state == "maybe":
             self.buf += c
             low = self.buf.lower()
+            rest = low[1:].lstrip(" \t")
+            if len(low) - 1 - len(rest) <= 2:                 # §4YO: `[ src:` — the spaces are dropped with the head
+                low = "[" + rest
             if low == _SRC_HEAD:
                 self.state, self.quoted, self.last_close = "marker", None, -1
+                self.head_raw = self.buf if self.buf[1] in " \t" else _SRC_HEAD   # r3: `[SRC:` is not spaced
+                self.buf = _SRC_HEAD
             elif not _SRC_HEAD.startswith(low):
                 held, self.buf, self.state = self.buf, "", "text"
                 self._flush_pending()
@@ -994,6 +1045,7 @@ class MarkerFilter:
             self._abandon()
             self.pending = pend if not self.pending else self.pending
             self.state, self.buf, self.quoted, self.last_close = "marker", _SRC_HEAD, None, -1
+            self.head_raw = _SRC_HEAD
             return
         if self.quoted is None:
             body = self.buf[len(_SRC_HEAD):].lstrip(" \t")
@@ -1001,10 +1053,45 @@ class MarkerFilter:
                 return
             self.quoted = body[0] in _QUOTE_OPEN
             self.closers = ("'",) if body[0] == "'" else ('"', "”", "“")
+            if self.head_raw != _SRC_HEAD and body[0] not in '"“”':
+                held = self.head_raw + self.buf[len(_SRC_HEAD):]   # r1: a spaced head needs a quote mark
+                self.buf, self.state, self.quoted, self.head_raw = "", "text", None, _SRC_HEAD
+                self._flush_pending()
+                self._emit("[")
+                for ch in held[1:]:
+                    self._feed_char(ch)
             return
         if not self.quoted:
             if c == "]":
                 self._drop(self.buf, abandoned=False)
+            return
+        if c in self.closers and _escaped_at(self.buf, len(self.buf) - 1):
+            if not self.esc:
+                self.depth = 0                                 # r4: brackets before it were the plain path's
+            self.esc = True                                    # §4YO: `\"` is part of the quote
+            return
+        if self.esc:                                           # brackets inside it are code, not nesting —
+            # r2: an unescaped mark then `]` ends it (a page note between, `"a \\"b\\"" p. 3]`, as on the plain
+            # path). When text follows that mark and a `]` was already seen, the marker ends at that first `]`
+            # and the rest is text (`"C:\\out\\"] — see "Notes" [1]` kept its sentence).
+            after_close = self.last_close >= 0 and not self.buf[self.last_close + 1:-1].strip(" \t")
+            if self.last_close >= 0 and c == "]":
+                self._drop(self.buf, abandoned=False)
+                return
+            if after_close and c not in " \t":
+                if self.esc_end >= 0:
+                    self._abandon()                            # cuts at esc_end and replays the rest, c included
+                    return
+            if c in self.closers:
+                self.last_close = len(self.buf) - 1
+            elif c == "[":
+                self.depth += 1                                # r3: `\"[]\"` in the quote is not its end
+            elif c == "]" and self.depth > 0:
+                self.depth -= 1
+            elif c == "]" and self.esc_end < 0:                # r1/r2: the first `]` is the fallback end — a quote
+                k = len(self.buf[:-1].rstrip(" \t")) - 1      # that ENDS in a backslash (`"C:\\dir\\"]`) or a
+                self.esc_end = len(self.buf)                   # bare one (`"\"k\": 1] then …`)
+                self.esc_close = k if k >= 0 and self.buf[k] in self.closers else k + 1
             return
         if self.cand >= 0 and c not in " \t":
             # 12-10 (review r1 of the non-streamed fix): an inner `"]` followed by prose ended the REAL marker
@@ -1099,6 +1186,14 @@ def _plain_clause(seg: str) -> str:
     clause = re.sub(r"^\[[ xX]\]\s*", "", clause)
     clause = clause.replace("`", "").replace("_", " ").strip()
     return clause if len(clause) <= 90 else "…" + clause[-88:].lstrip()
+
+
+def _escaped_at(buf: str, i: int) -> bool:
+    """`buf[i]` follows an odd run of backslashes."""
+    n = 0
+    while i - 1 - n >= 0 and buf[i - 1 - n] == "\\":
+        n += 1
+    return n % 2 == 1
 
 
 def run_filter(text: str) -> "MarkerFilter":
