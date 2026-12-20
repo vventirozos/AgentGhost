@@ -33,6 +33,20 @@ OVERVIEW_HEALTH_LINE = (
     "Health: NOT checked by this overview — nothing below is a system health "
     "check. Only system_utility(action='check_health') reports the live checks; "
     "without it, do not call the system healthy, green or fine.")
+#: introspect: how the overview is to be used (§4YL) — a rule for the main model, last in the result
+OVERVIEW_USE_HEAD = "How to use this overview: "
+OVERVIEW_USE_LINE = OVERVIEW_USE_HEAD + (
+    "if the user only asked how you are or how things are, answer the way you talk — a line or two on how you "
+    "feel and, if something is listed above, on what the two of you have been doing, then on with the "
+    "conversation; no scores, counts, sizes, times or housekeeping. If a failure above still stands or needs "
+    "the user, say so in plain words even in a short answer; with none, say nothing about how the systems run. If they asked for a "
+    "briefing, a status report or what ran, give them the figures; for any other question use the lines that "
+    "answer it.")
+#: … where other people read the reply: the same without what the owner and the agent did
+OVERVIEW_USE_LINE_PUBLIC = OVERVIEW_USE_HEAD + (
+    "other people read this reply. Say in a line or two, the way you talk, how you are, then on with the "
+    "conversation; no scores. Say nothing about what you and the owner did; asked for a report, say that it is "
+    "for a private conversation.")
 #: system_utility(check_health): the first line of a live health check
 HEALTH_CHECK_HEAD = "--- SYSTEM HEALTH DIAGNOSTICS ---"
 #: file_system write/append of a document: cited links this request never read

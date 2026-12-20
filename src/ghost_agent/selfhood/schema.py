@@ -57,6 +57,9 @@ class Experience:
     # of the birth date. Empty on rows written before the field existed
     # (`from_dict` fills the default) and on turns with no reply text.
     answer_gist: str = ""
+    # §4YL: the owner only asked how I am (every tool call was an `introspect` view of myself).
+    # None on rows written before the field existed.
+    about_me: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

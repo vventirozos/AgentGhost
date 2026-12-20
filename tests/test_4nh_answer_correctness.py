@@ -78,7 +78,7 @@ def test_the_overview_keeps_its_last_sections_when_long(monkeypatch):
     monkeypatch.setattr(I, "_overview_learning", _long)
     monkeypatch.setattr(I, "_overview_workspace", lambda ctx: "Workspace: 2 projects")
     out = asyncio.run(I._render_overview(None, SimpleNamespace()))
-    assert len(out) <= I._OVERVIEW_MAX_CHARS
+    assert len(out) <= I._OVERVIEW_MAX_CHARS + len(I._overview_use()) + 2
     assert "Workspace: 2 projects" in out
     assert "action='learning' for the rest" in out   # §4NN: the longest surface left gives way first
 

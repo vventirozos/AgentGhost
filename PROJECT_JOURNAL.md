@@ -63305,3 +63305,26 @@ Tests: `tests/test_4yg_fresh_screenshot_name.py` (11), two in `tests/test_interf
 The agent's scale is low / medium / high / xhigh (`model_profile.EFFORT_LEVELS`): web page, dashboard, terminal, interface server, log icon (🔌 high), probe arm `effort_high`, `model_bench --effort`. Muse Glimmer 1.5's profile names all four and its launcher starts the server on `medium` (the result in §4YH). The handheld and Slack have no level picker. The terminal's status line draws the web page's four bars (`▂▄▆█`, the first ones lit) instead of an emoji; the log keeps its icons.
 
 **Qwen4 is sent what it was sent.** Its profile keeps three levels (the agent's medium = its "high"), the pages hide the fourth, and a pick of "high" is read as the agent's medium (`effort.parse_override`), so one level never goes by two names and no head is re-read for it. The icon has four bars and fills them by the model's own word, so "High" looks the same on both models. Tests: `tests/test_4yk_four_levels.py`. Also fixed: `test_the_module_versions_agree` failed after every commit; it now asks for a new number only when the file differs from the last commit.
+
+## §4YL — "how are you today?" answered "a quiet day" after hours of talk (operator 12-20: req 017626e6, "which is not true because as you saw, i had requests happening earlier", "do all three, keep qwen4 compatible")
+
+**Cause.** The overview counted only the background ledger (one workspace tidy), listed earlier "how are you" turns as "lately", each with its own earlier "it was quiet" answer, and gave the mood's cause no date, so "the owner came back after 11 hours" was news two hours later. The quote rule then had the model cite its own mood line and the size of a deleted file.
+
+**What shipped**, all in the tool's result; the system prompt and the quote rule are unchanged, so no other request is sent anything new.
+1. A line above "How I am": private requests of the last 24 hours, the age of the last, and in words "a busy day together, not a quiet one" from 10 requests on (self-questions not counted, the last at most 12 hours old).
+2. The ledger's heading is "Jobs I ran in the background (…; my conversations with the owner are not counted here)". "By myself", the first wording, was false for scheduled tasks.
+3. A closing rule: short and without figures for "how are you", figures for a report, a standing failure always said, no `[src: …]` marker for this result. A shorter one where others read.
+4. "Lately" leaves out turns that only looked at the agent itself (`Experience.about_me`, written by the recorder), and the mood line says "at this level since …".
+
+**The count alone did not work.** With "55 requests" at the top Muse still called the day quiet in 10 of 10 replies: the old answers under "lately" and the near-empty job list weighed more. Points 1 (in words) and 4 did it.
+
+**Replay** (recorded requests, "how are you" / "how are things"): Muse Glimmer 1.5 quiet day 10 of 10 → 0 of 10, `[src]` markers in 7 of 10 → 0; Qwen4 10 of 10 → 4 of 12, and those four also mention the talk. A planted failed backup was told in 3 of 3 (Muse) and 8 of 8 (Qwen4). A day with two requests is not called busy; a report keeps its figures. Left: Qwen4 likes to add "everything is running smoothly", with the old text too; one attempt at wording did not change it.
+
+**Review** (readers who did not write it). Code: the owner's public-channel turns are not in the diary, so "no request on record" was false after a day in Slack (the line now says private); the filter ran after a fetch of six rows, so six "how are you" emptied "lately"; stopped turns were "answered"; the age dated the mood, not the cause; questions about the agent's code counted as small talk. Wording: the rule allowed leaving a problem out, and asked for "what the two of you did" on an empty day and in public. Second round, on the fixes: one "how are you" revived a busy stretch of 23 hours ago; an unreadable diary still read as zero (`recent` answers [] for it); "at least" was lost when a row was filtered; "(×N)" grew with the larger fetch; the narrator would have cut any text starting "How to use this overview". All fixed, each with a test.
+
+**Known and left.** "How are you, and write me a haiku", answered without another tool, is marked as a look at myself: missing from "lately", still counted and in the work log. Rows from before today are judged by their tool names.
+
+**Mutation:** 53 of 53 killed (before the last one-line guard, which has its own test), no-op control alive, known-bad control killed (`tests/test_4yl_how_are_you.py`).
+
+**Suite:** (once) 46,805 passed, 4 failed. One was mine (the register of direct file reads lacked the diary check; added, file rerun green). Two compare paths with the live tree and fail only in a worktree. `test_matrix_graph_feeds_and_reads_the_temperament` missed a timed threshold by 0.006 under the full load and passes alone.
+

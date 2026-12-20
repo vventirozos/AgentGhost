@@ -197,6 +197,7 @@ class SelfModel:
         failure_reason: str = "",
         user_handle: str = "",
         cluster: Optional[str] = None,
+        about_me: Optional[bool] = None,
     ) -> Optional[Experience]:
         """Write a first-person experience record for the turn that
         just finished. Never raises — selfhood capture is secondary."""
@@ -238,6 +239,7 @@ class SelfModel:
                 # The reply itself, clipped and redacted — recall's
                 # answer-side vocabulary (schema.Experience.answer_gist).
                 answer_gist=answer_gist(final_response),
+                about_me=about_me,
             )
             self.autobio.append(exp)
             if self.state is not None:

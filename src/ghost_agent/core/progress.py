@@ -591,12 +591,12 @@ def _unfence(text: str) -> str:
 
 
 def _model_notices() -> Tuple[str, ...]:
-    """Lines a tool puts at the START of its result for the main model — a rule about how to use the result,
+    """Lines a tool puts in its result for the main model — a rule about how to use the result,
     not something the step found. The narrator sees only the first ``RESULT_CHARS`` of a result, so such a
     line was all it saw (§4VR, request 3e209206: every ``introspect`` overview was narrated as "no system
     health checks were present in the data" — the overview's "this is not a health check" line, restated)."""
-    from .receipt_marks import OVERVIEW_HEALTH_LINE
-    return (OVERVIEW_HEALTH_LINE,)
+    from .receipt_marks import OVERVIEW_HEALTH_LINE, OVERVIEW_USE_LINE, OVERVIEW_USE_LINE_PUBLIC
+    return (OVERVIEW_HEALTH_LINE, OVERVIEW_USE_LINE, OVERVIEW_USE_LINE_PUBLIC)
 
 
 def _without_model_notices(result: str) -> str:

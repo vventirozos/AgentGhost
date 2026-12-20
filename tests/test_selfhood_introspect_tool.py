@@ -360,14 +360,14 @@ async def test_activity_never_raises_even_when_render_blows_up(tmp_path: Path,
 async def test_activity_read_failure_is_not_reported_as_quiet(tmp_path: Path,
                                                               monkeypatch):
     """A dead ledger read must render as a read error — NOT as the calm
-    'No background activity recorded' a genuinely quiet window produces."""
+    'none recorded' a genuinely quiet window produces."""
     ctx, log = _ctx_with_ledger(tmp_path)
     log.record("dream", "REM cycle ran")
     monkeypatch.setattr(log, "read_since",
                         MagicMock(side_effect=OSError("disk gone")))
     out = await tool_introspect(action="activity", context=ctx)
     assert "read error" in out
-    assert "No background activity" not in out
+    assert "none recorded" not in out
 
 
 async def test_activity_notes_a_window_the_tail_scan_cannot_cover(

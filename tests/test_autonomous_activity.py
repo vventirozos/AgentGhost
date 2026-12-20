@@ -275,7 +275,7 @@ class TestRenderActivityReport:
         from ghost_agent.core.autonomous_activity import (
             render_activity_report,
         )
-        assert "No background activity" in render_activity_report([])
+        assert "none recorded" in render_activity_report([])
 
     def test_all_severities_newest_first_with_ages(self):
         from ghost_agent.core.autonomous_activity import (
@@ -306,7 +306,7 @@ class TestRenderActivityReport:
                                summary="ancient cycle")]
         out = render_activity_report(recs, hours=24, now=now)
         assert "ancient cycle" not in out
-        assert "No background activity" in out
+        assert "none recorded" in out
 
     def test_collapse_and_limit_tail(self):
         from ghost_agent.core.autonomous_activity import (

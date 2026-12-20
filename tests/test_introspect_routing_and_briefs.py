@@ -369,12 +369,12 @@ def test_activity_brief_leads_with_notify_then_groups_by_kind():
                                summary="too old"))
     out = render_activity_brief(recs, hours=24, now=now)
     lines = out.split("\n")
-    assert lines[0].startswith("Background activity (last 24h): 6 record(s) across 2 kind(s)")
+    assert lines[0].startswith("Jobs I ran in the background (last 24h; my conversations with the owner are not counted here): 6 record(s) across 2 kind(s)")
     assert "What changed" in lines[1]
     assert "! [" in lines[2] and "netmon" in lines[2]
     assert any("[calibration] ×5, newest just now — refit 0" in l for l in lines)
     assert "too old" not in out
-    assert render_activity_brief([], hours=24, now=now).startswith("No background activity")
+    assert render_activity_brief([], hours=24, now=now).endswith("not counted here): none recorded.")
 
 
 async def test_tool_activity_default_digest_and_verbose_ledger(tmp_path):
@@ -416,7 +416,7 @@ async def test_overview_composes_every_surface_and_stays_bounded(tmp_path, monke
     assert "What changed" in out and "netmon" in out
     assert "LESSONS: 3 total" not in out and "⚠ a warning worth keeping" in out
     assert "Experiments:" not in out          # §4NN: the experiments surface is gone
-    assert len(out) <= I._OVERVIEW_MAX_CHARS
+    assert len(out) <= I._OVERVIEW_MAX_CHARS + len(I._overview_use()) + 2
 
 
 class _WsActivity:
@@ -468,7 +468,7 @@ async def test_overview_truncates_at_the_cap_and_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr(lh, "render_learning_health", lambda md, a=None: huge)
     monkeypatch.setattr(I, "_OVERVIEW_LEARNING_MAX_LINES", 40)
     out = await tool_introspect(action="overview", context=_ctx(tmp_path))
-    assert len(out) <= I._OVERVIEW_MAX_CHARS + 120
+    assert len(out) <= I._OVERVIEW_MAX_CHARS + 120 + len(I._overview_use()) + 2
     # §4NH: the long sections give up their room first, each pointing at its
     # own view; the tail cut is the last resort
     assert "overview truncated" in out or "for the rest)" in out

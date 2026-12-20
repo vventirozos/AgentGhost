@@ -1790,7 +1790,8 @@ async def test_a_view_action_shows_no_private_part_where_other_people_read(tmp_p
         # in private the overview carries the background work, the loops' warning and the workspace
         for secret in ("Kosmas-ledger", "Bruno-vet", "file_write", "Bruno"):
             assert secret in private, secret
-        assert public.endswith(I.OVERVIEW_PRIVATE_NOTE) and public.startswith(I.OVERVIEW_HEALTH_LINE)
+        assert public.endswith(I.OVERVIEW_PRIVATE_NOTE + "\n\n" + I.OVERVIEW_USE_LINE_PUBLIC)      # §4YL: the closing rule
+        assert public.startswith(I.OVERVIEW_HEALTH_LINE) and "With the owner" not in public
     if action == "summary":
         assert "Bruno" in private
 

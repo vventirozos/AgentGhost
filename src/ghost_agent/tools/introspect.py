@@ -126,7 +126,11 @@ _LEARNING_CACHE_TTL_S = 600.0
 _LEARNING_CACHE: Dict[str, Tuple[float, str]] = {}
 
 # action='overview' — the one-call "how are you" briefing.
-_OVERVIEW_MAX_CHARS = 3720     # §4SV-b: 3200 + the longest self-image line, so no other section pays for it
+_OVERVIEW_MAX_CHARS = 3900     # §4SV-b: 3200 + the longest self-image line, so no other section pays for it;
+#                                §4YL: + the owner's line and the longer jobs heading. The closing rule comes on top
+_OVERVIEW_BUSY_N = 10          # §4YL: from this many requests on, the overview says in words that it was a busy day
+_OVERVIEW_BUSY_RECENT_H = 12.0 #                 … when the last of them is not older than this
+_OVERVIEW_OWNER_SCAN = 250     # §4YL: the owner's requests counted at most ("at least N" beyond it)
 _OVERVIEW_ACTIVITY_HOURS = 24.0
 _OVERVIEW_RECENT_N = 3
 # (§4PJ removed the COMPETENCE/CALIBRATION headlines, §4TD the LESSONS one:
@@ -213,13 +217,39 @@ def _collapse_repeats(items, *, keep_newest: bool):
     return list(reversed(out)) if keep_newest else out
 
 
-def _recent_collapsed(self_model, limit: int, *, hours=None):
+def only_self_views(tool_calls) -> bool:
+    """§4YL: the turn's only tool calls were a look at how I am. A question about the work log, the background
+    jobs or my code is one like any other. (What the same message asked for WITHOUT a tool is not seen here:
+    "how are you, and write me a haiku" counts as a look; the row itself is kept either way.)"""
+    calls = list(tool_calls or [])
+    work = SELF_KNOWLEDGE_ACTIONS | {"recall", "recent", "activity"}
+    return bool(calls) and all(
+        c.name == "introspect"
+        and str((c.arguments if isinstance(c.arguments, dict) else {}).get("action") or "").strip().lower() not in work
+        for c in calls)
+
+
+def _only_about_me(exp) -> bool:
+    """A "how are you" turn: its row says nothing about what we did (its answer line is my own earlier
+    self-report). A row from before the mark existed is read from its tool names."""
+    mark = getattr(exp, "about_me", None)
+    if mark is not None:
+        return bool(mark)
+    tools = getattr(exp, "tools_used", None)
+    return isinstance(tools, (list, tuple)) and bool(tools) and all(t == "introspect" for t in tools)
+
+
+def _recent_collapsed(self_model, limit: int, *, hours=None, skip=None):
     """The newest ``limit`` real experiences — boots excluded, repeats
-    collapsed — as ``(experience, count)`` pairs, oldest first."""
+    collapsed — as ``(experience, count)`` pairs, oldest first. ``skip``
+    leaves out the rows it is true for."""
     if self_model.autobio is None:
         return []
-    pool = self_model.autobio.recent(limit=limit * _COLLAPSE_OVERSCAN,
+    # the rows ``skip`` drops must not use up the fetch: six "how are you" in a row left no work to list
+    pool = self_model.autobio.recent(limit=limit * _COLLAPSE_OVERSCAN if skip is None else _OVERVIEW_OWNER_SCAN,
                                      include_boots=False, hours=hours)
+    if skip is not None:
+        pool = [e for e in pool if not skip(e)][-limit * _COLLAPSE_OVERSCAN:]      # "(×N)" counts as before
     return _collapse_repeats(pool, keep_newest=True)[-limit:]
 
 
@@ -348,6 +378,12 @@ def mood_view_lines(view, *, head: str, manner_head: str, indent: str = "", publ
                    + (f" — since {since}" if since else "") + f" ({who}).")
     else:
         cause = MOOD_REASONS_PRIVATE if public else str(view.cause or "").strip()
+        # §4YL: since when — "the owner came back after 11 hours", undated, was told to the owner as news
+        # ("glad you're back, what did you do while away?") two hours and several requests later. ``set_at``
+        # dates the label and level, not the cause; a mood the owner set has its hold instead
+        age = "" if public or not cause or view.source == _M.SOURCE_OWNER else _exp_age(view.set_at)
+        if age and age != "just now":
+            cause += f" (at this level since {age})"
         out.append(f"{indent}{head}: {view.label}, {view.intensity} of 3" + (f" — {cause}" if cause else "")
                    + (f" ({held})" if held else ""))
     if view.manner:
@@ -774,7 +810,8 @@ def _overview_selfhood(self_model, context=None, public: Optional[bool] = None) 
         if problem and not public:
             lines.append(f"  (my stored mood could not be read at start — {problem}; it started from neutral)")
         # §4UD (F2): the work log quotes the owner's requests — not where other people read
-        recent = [] if public else _recent_collapsed(self_model, _OVERVIEW_RECENT_N)
+        # §4YL: not the earlier "how are you" turns — their answer line fed my last "it was quiet" back to me
+        recent = [] if public else _recent_collapsed(self_model, _OVERVIEW_RECENT_N, skip=_only_about_me)
         image = _self_image(context, indent="  ")
         if image:
             lines.append(image)
@@ -788,17 +825,52 @@ def _overview_selfhood(self_model, context=None, public: Optional[bool] = None) 
         return f"How I am: unavailable ({type(e).__name__}: {e})"
 
 
+def _overview_owner(self_model) -> str:
+    """§4YL (req 017626e6): how much the owner and I talked in the window, from the diary (one row per private
+    owner request, a stopped one too; the one being answered now is not in it yet, and a public channel's are
+    never written: the line says "in private"). Without this line the overview counted only
+    background jobs, and "how are you" was answered "the last 24 hours were pretty quiet" to an owner who had
+    been talking for two hours. "" when there is no diary to count from — never a zero it cannot know."""
+    autobio = getattr(self_model, "autobio", None)          # None with selfhood off
+    if autobio is None:
+        return ""
+    from ..selfhood.autobiographical import _template_marker_for
+    from ..selfhood.mood import parse_iso_utc
+    try:
+        if autobio.path.exists():
+            with autobio.path.open("rb"):                # ``recent`` answers [] for a file it cannot read
+                pass
+        found = autobio.recent(limit=_OVERVIEW_OWNER_SCAN, include_boots=False, hours=_OVERVIEW_ACTIVITY_HOURS)
+        rows = [e for e in found
+                # an undated row may be of any age; a compaction note or a system-written prompt is no request
+                if parse_iso_utc(e.timestamp) is not None and not str(e.summary).startswith("[Consolidated]")
+                and not _template_marker_for(e.user_first_words)]
+    except Exception as e:  # noqa: BLE001 — a line of the overview never breaks it
+        return f"With the owner in private (last {_OVERVIEW_ACTIVITY_HOURS:g}h): could not be read ({type(e).__name__})."
+    head = f"With the owner in private (last {_OVERVIEW_ACTIVITY_HOURS:g}h): "
+    if not rows:
+        return head + "no request before this one (what was asked in a public channel is not counted)."
+    # said in words, from the number: with the count alone the model still called 55 requests "a quiet day"
+    work = [e for e in rows if not _only_about_me(e)]
+    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=_OVERVIEW_BUSY_RECENT_H)
+    busy = (" — a busy day together, not a quiet one"
+            if len(work) >= _OVERVIEW_BUSY_N and parse_iso_utc(work[-1].timestamp) >= since else "")
+    n = f"{'at least ' if len(found) >= _OVERVIEW_OWNER_SCAN else ''}{len(rows)}"
+    return (head + f"{n} request{'' if n == '1' else 's'} from the owner before this one, the last "
+            f"{_exp_age(rows[-1].timestamp)}{busy}.")
+
+
 def _overview_activity(context) -> str:
     from ..core.autonomous_activity import (
         get_activity_log, render_activity_brief,
     )
     log = get_activity_log(context)
     if log is None:
-        return ("Background work (24h): the activity ledger is not "
+        return ("Jobs I ran in the background (24h): the activity ledger is not "
                 "attached in this session.")
     records, _truncated, failed = _read_activity_tail(log)
     if failed and not records:
-        return ("Background work (24h): the ledger read FAILED — a read "
+        return ("Jobs I ran in the background (24h): the ledger read FAILED — a read "
                 "error, not a quiet day.")
     text = render_activity_brief(records, hours=_OVERVIEW_ACTIVITY_HOURS,
                                  max_notify=5, max_phases=6)
@@ -890,6 +962,7 @@ def _overview_workspace(context) -> str:
 #: smooth" under it) — the overview now carries what the agent already KNOWS
 #: (`_overview_health`), and this line covers what it does not.
 from ..core.receipt_marks import OVERVIEW_HEALTH_LINE  # §4QO: one home — the turn record reads this literal  # noqa: E402
+from ..core.receipt_marks import OVERVIEW_USE_LINE, OVERVIEW_USE_LINE_PUBLIC  # noqa: E402
 
 #: §4QJ: the off-main pools the breaker tracks, in the order they are named
 _HEALTH_POOLS = (("vision", "vision"), ("image_gen", "image node"),
@@ -1021,6 +1094,14 @@ def _overview_health(context) -> str:
         return f"Last known state of my parts: unavailable ({type(e).__name__})"
 
 
+def _overview_use(public: bool = False) -> str:
+    """§4YL: the overview's closing rule (where others read: without what the two of us did). With the quote rule on (``quote_bound``), it also lifts the marker for
+    this result: "a number … a name …" needing a source each had the model quote its own mood line and the
+    workspace tidy back to the owner."""
+    from ..core import quote_bound
+    return (OVERVIEW_USE_LINE_PUBLIC if public else OVERVIEW_USE_LINE) + (" Nothing taken from this overview needs a [src: …] marker." if quote_bound.active() else "")
+
+
 #: what the public overview says in place of its private sections
 OVERVIEW_PRIVATE_NOTE = "(Background work, the loops' report and the workspace are " + PRIVATE_ONLY + ".)"
 
@@ -1033,8 +1114,10 @@ async def _render_overview(self_model, context, public: Optional[bool] = None) -
         # name), the loops' report and the workspace counts are about the owner's work too — a public
         # overview is the health line and how the agent is, nothing else
         return "\n\n".join([OVERVIEW_HEALTH_LINE + ("\n" + _known if _known else ""),
-                            _overview_selfhood(self_model, context, public=True), OVERVIEW_PRIVATE_NOTE])
+                            _overview_selfhood(self_model, context, public=True), OVERVIEW_PRIVATE_NOTE,
+                            _overview_use(public=True)])
     parts = [OVERVIEW_HEALTH_LINE + ("\n" + _known if _known else ""),
+             _overview_owner(self_model),
              _overview_selfhood(self_model, context),
              _overview_activity(context),
              await _overview_learning(context),
@@ -1043,7 +1126,7 @@ async def _render_overview(self_model, context, public: Optional[bool] = None) -
     # the workspace — were the ones lost (a97ca03e said "all green" over 8
     # pending items it never saw). The long surfaces
     # give up their room first, each pointing at its own full view.
-    _shrink = ((3, "learning"), (2, "activity"), (1, "summary"))
+    _shrink = ((4, "learning"), (3, "activity"), (2, "summary"))
     parts = [p or "" for p in parts]
     over = len("\n\n".join(p for p in parts if p)) - _OVERVIEW_MAX_CHARS
     for idx, view in _shrink:
@@ -1059,7 +1142,7 @@ async def _render_overview(self_model, context, public: Optional[bool] = None) -
         text = (text[:_OVERVIEW_MAX_CHARS - 1].rstrip()
                 + "…\n(overview truncated — ask for one surface: "
                 "summary / activity / learning)")
-    return text
+    return text + "\n\n" + _overview_use()          # §4YL: after the cut, so it is never what the cut takes
 
 
 def _truthy(value) -> bool:

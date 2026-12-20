@@ -646,6 +646,8 @@ SITES = {
         '/proc/sys/kernel/random/boot_id',
     ('sandbox/registry_guard.py', 'registry_load_failed', 'os.replace'):
         'renames the registry entry itself (a link is renamed, never its target)',
+    ('tools/introspect.py', '_overview_owner', '.open'):
+        'host state under GHOST_HOME (the diary, opened only to see that it can be read) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory._bump_template_rollup', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory._bump_template_rollup', '.read_text'):

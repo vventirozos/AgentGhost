@@ -744,6 +744,12 @@ def _age_str(ts: float, now: Optional[float] = None) -> str:
     return f"{delta / 86400:.1f}d ago"
 
 
+#: §4YL (req 017626e6): "Background activity (last 24h): 1 record(s)" was told to the owner as "the last 24 hours
+#: were pretty quiet", after two hours of talking with them. The ledger holds only background work: it says so
+OWN_JOBS_HEAD = "Jobs I ran in the background"
+OWN_JOBS_NOT_CHATS = "; my conversations with the owner are not counted here"
+
+
 def render_activity_report(records: List[ActivityRecord], *,
                            hours: float = 24.0,
                            limit: int = 30,
@@ -756,8 +762,7 @@ def render_activity_report(records: List[ActivityRecord], *,
     cutoff = now_ts - float(hours) * 3600.0
     items = [r for r in (records or []) if r.summary and r.ts >= cutoff]
     if not items:
-        return (f"No background activity recorded in the last "
-                f"{hours:g} hours.")
+        return f"{OWN_JOBS_HEAD} (last {hours:g}h{OWN_JOBS_NOT_CHATS}): none recorded."
     items.sort(key=lambda r: r.ts, reverse=True)
     # Collapse exact repeats, keeping the NEWEST timestamp for the line.
     counts: Dict[Tuple[str, str], int] = {}
@@ -770,7 +775,7 @@ def render_activity_report(records: List[ActivityRecord], *,
             counts[key] = 1
             ordered.append(r)
     shown = ordered[:max(1, int(limit))]
-    lines = [f"Background activity (last {hours:g}h, newest first):"]
+    lines = [f"{OWN_JOBS_HEAD} (last {hours:g}h, newest first{OWN_JOBS_NOT_CHATS}):"]
     for r in shown:
         label = _record_label(r)
         mark = "❗" if r.severity == SEVERITY_NOTIFY else "·"
@@ -966,11 +971,10 @@ def render_activity_brief(records: List[ActivityRecord], *,
     cutoff = now_ts - float(hours) * 3600.0
     items = [r for r in (records or []) if r.summary and r.ts >= cutoff]
     if not items:
-        return (f"No background activity recorded in the last "
-                f"{hours:g}h.")
+        return f"{OWN_JOBS_HEAD} (last {hours:g}h{OWN_JOBS_NOT_CHATS}): none recorded."
     items.sort(key=lambda r: r.ts, reverse=True)
     kinds = {r.phase for r in items}
-    lines = [f"Background activity (last {hours:g}h): {len(items)} "
+    lines = [f"{OWN_JOBS_HEAD} (last {hours:g}h{OWN_JOBS_NOT_CHATS}): {len(items)} "
              f"record(s) across {len(kinds)} kind(s)"]
     notify = [r for r in items if r.severity == SEVERITY_NOTIFY]
     if notify:

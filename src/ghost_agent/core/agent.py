@@ -42198,6 +42198,11 @@ class GhostAgent:
                 # profile-memory leave it blank; the autobio writer
                 # treats empty as "unknown user" and just omits it
                 # from the rendered summary.
+                try:                                        # §4YL: the mark never costs the row
+                    from ..tools.introspect import only_self_views as _only_self_views
+                    _about_me = _only_self_views(traj.tool_calls)
+                except Exception:  # noqa: BLE001
+                    _about_me = None
                 user_handle = ""
                 try:
                     pm = getattr(self.context, "profile_memory", None)
@@ -42217,6 +42222,7 @@ class GhostAgent:
                     failure_reason=traj.failure_reason,
                     cluster=traj.cluster,
                     user_handle=user_handle,
+                    about_me=_about_me,
                 )
         except Exception as e:
             logger.debug(
