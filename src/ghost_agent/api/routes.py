@@ -1478,6 +1478,11 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     # §4KY: is the reply posted where other people read it?
     from ..utils.logging import parse_reply_surface, reply_surface_context
     reply_surface_context.set(parse_reply_surface(request.headers.get("X-Ghost-Surface")))
+    # §4YN: pictures of the owner's screen: shown to the model, kept nowhere
+    from ..utils.logging import screen_turn_context
+    _screen = ((request.headers.get("X-Ghost-Screen") or "").strip() == "1"
+               and parse_requester_role(request.headers.get("X-Ghost-Requester")) != "member")
+    screen_turn_context.set(_screen)
 
     # §4JP: the client's own timeout, when it says so (the web interface
     # sends GHOST_CHAT_TIMEOUT). The turn loop reserves the last minutes of
@@ -1505,6 +1510,8 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     _session_id = body.get("session_id")
     if parse_requester_role(request.headers.get("X-Ghost-Requester")) == "member":
         _session_id = None     # a stored session is the owner's history (§4KJ R9)
+    if _screen:
+        _session_id = None     # §4YN: the app holds the conversation; `body["session_id"]` stays its key
     if is_conversation_key_only(_session_id):
         # §4PP: the Slack bot's `slack:<thread|dm>:<user>` keys the STATE OF
         # WORK only (§4OE-1); the bot sends the thread's history itself. Fed

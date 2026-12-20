@@ -251,7 +251,7 @@ def test_no_new_raw_reader_slips_into_the_drain():
         # the monologue's <think> source (see the pin above)
         "think_matches = re.findall(r'<think>(.*?)(?:</think>|$)', full_content, flags=re.DOTALL | re.IGNORECASE)",
         # the promise headline's fallback
-        '_treated_content or full_content,',
+        '_screen_turn.words(_treated_content or full_content),',
         # the verifier claim: what the user saw, unsmoothed (pin above)
         # §4QA r11: the claim's base, closed at a one-task cut, then scrubbed
         "_sv_full = _qa_closed_at_cut(full_content, _qa_cut_prefix)",

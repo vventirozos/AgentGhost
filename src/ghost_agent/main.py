@@ -726,7 +726,7 @@ async def _handle_chat_foreground(context, body, request_id: str, project_id=Non
     from .api.routes import _mark_foreground
     from .utils.logging import (requester_role_context, reply_surface_context, client_deadline_context,
                                 verify_purpose_context, requester_member_context,
-                                effort_override_context)
+                                effort_override_context, screen_turn_context)
     # §4LD: an autonomous turn is the OWNER's, on no surface, with no client
     # deadline — never the context of whichever turn last added a scheduler
     # job (APScheduler's wake-up copies the caller's contextvars into every
@@ -750,6 +750,7 @@ async def _handle_chat_foreground(context, body, request_id: str, project_id=Non
                                          (verify_purpose_context, ""),
                                          (_EVENT_PROJECT_OVERRIDE, None),
                                          (reply_tap_context, None),
+                                         (screen_turn_context, False),               # §4YN
                                          (effort_override_context, ""))]                # §4RB: no web override
     # r13 m3: the store read (and its retries' sleeps) off the event loop
     _scope, _why = await asyncio.to_thread(_project_turn_scope, context, project_id)
@@ -2601,7 +2602,7 @@ async def lifespan(app):
                     reason="process shutdown",
                     messages=[],
                     user_request=str(getattr(_t, "preview", "") or ""),
-                    model="", partial="")
+                    model="", partial="", screen=getattr(_t, "screen", False) is True)
         except Exception as _abx:  # noqa: BLE001 — shutdown must proceed
             logger.debug("shutdown abort-stamp skipped: %s", _abx)
         # §4VA: the search-engine bench's last queued write reaches the disk before the process goes

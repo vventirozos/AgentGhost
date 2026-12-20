@@ -476,7 +476,7 @@ class ExperienceMemory:
                     continue
                 seen.add(tid)
                 ex = t.get("extra") or {}
-                if str(ex.get("surface") or "") == "public":
+                if str(ex.get("surface") or "") in ("public", "screen"):
                     continue          # a public-channel reply is not the owner's private record (§4LA)
                 rid = str(ex.get("req_id") or "")
                 lab = best_label(labels.get(tid), labels.get("req:" + rid) if rid else None)

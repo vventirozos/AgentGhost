@@ -2050,7 +2050,8 @@ def _change_ask(context, store=None, pid: str = "") -> str:
     is the system's job-finished prompt) what it is: an unattended follow-up of the owner's ask."""
     starter = _job_wake_starter(context)
     if not starter:
-        return " ".join(str(getattr(context, "last_user_content", "") or "").split())[:300]
+        from ..core.screen_turn import words
+        return " ".join(words(getattr(context, "last_user_content", "")).split())[:300]      # §4YN
     from ..utils.logging import request_id_context
     orig = ""
     try:
@@ -2102,6 +2103,8 @@ def begin_request_watch(context, request_id: str, user_text: str) -> None:
             user_text = _change_ask(context, store, pid or "")     # §4UO: not the job-finished prompt
             # §4UY P8: the job wrote after its starter flushed — diff from the folder as the starter left it
             seed_from_starter(_starter, request_id)
+        from ..core.screen_turn import words
+        user_text = words(user_text)                        # §4YN
         note_request_ask(request_id, user_text)
         proj = store.get_project(pid) if pid else None
         if proj and str(proj.get("status") or "").upper() != "RELEASED":
@@ -2134,10 +2137,11 @@ def prepare_project_write(context, path=None, project_id: str = "", evidence: bo
         if not proj or str(proj.get("status") or "").upper() == "RELEASED":
             return
         from ..memory.projects import watch_project
+        from ..utils.logging import is_screen_turn
         # §4UM round 2: a writing tool is about to run here — only such a request's folder is diffed at its end
         # round 4: ``evidence`` only from a command that names write targets — a pinned `pytest` diffs, but alone
         # never makes an entry that lists no file
-        watch_project(store, pid, ask=" ".join(str(getattr(context, "last_user_content", "") or "").split())[:300],
+        watch_project(store, pid, ask=_change_ask(context) if is_screen_turn() else " ".join(str(getattr(context, "last_user_content", "") or "").split())[:300],
                       write=True, evidence=evidence)
     except Exception:  # noqa: BLE001
         logger.debug("project write not prepared for %s", path or project_id, exc_info=True)

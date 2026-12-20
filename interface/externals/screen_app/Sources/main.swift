@@ -1,0 +1,211 @@
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+
+/// Takes the keyboard without bringing the app to the front: the window being asked about stays in front.
+final class AskPanel: NSPanel {
+    var onClose: () -> Void = {}
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { close() }
+    override func close() { super.close(); onClose() }
+    /// Esc closes wherever the cursor is (a text field would keep it), unless it ends a half-typed character.
+    override func sendEvent(_ e: NSEvent) {
+        if e.type == .keyDown, e.keyCode == UInt16(kVK_Escape), (firstResponder as? NSTextInputClient)?.hasMarkedText() != true { closeOnce(e); return }
+        super.sendEvent(e)
+    }
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        // `characters`: with Command held a Greek or Cyrillic layout gives the Latin letter there
+        if e.modifierFlags.intersection([.command, .shift, .option, .control]) == .command, e.characters?.lowercased() == "w" { closeOnce(e); return true }
+        return super.performKeyEquivalent(with: e)
+    }
+    /// A key held down closes one window, not the one behind it as well.
+    private func closeOnce(_ e: NSEvent) { if !e.isARepeat { close() } }
+
+    private var fitting = false
+    /// The view in the panel, new or made anew, with the top edge where it was and the whole box on the screen.
+    func show(_ view: PanelView) {
+        let top = NSPoint(x: frame.minX, y: frame.maxY), had = contentViewController != nil
+        let host = NSHostingController(rootView: view)
+        host.sizingOptions = .preferredContentSize
+        contentViewController = host
+        layoutIfNeeded()
+        if had { setFrameTopLeftPoint(top) }
+    }
+    override func setFrame(_ r: NSRect, display: Bool) {
+        super.setFrame(r, display: display)
+        if r.size != .zero { keepOnScreen() }
+    }
+    func keepOnScreen() {
+        guard !fitting, !styleMask.contains(.titled), let v = screen?.visibleFrame, frame.minY < v.minY, frame.height <= v.height else { return }
+        fitting = true; setFrameOrigin(NSPoint(x: frame.minX, y: v.minY)); fitting = false
+    }
+}
+
+@MainActor
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let watcher = Watcher()
+    lazy var chat = Chat(watcher: watcher)
+    private var item: NSStatusItem!
+    private var panel: AskPanel!
+    private var enlarged: AskPanel?
+    private var settings: NSWindow?
+    private var hotkey: EventHotKeyRef?
+    private var hotkeyWorks = false
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        Importer.run()
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu(); menu.delegate = self; item.menu = menu
+        icon()
+        panel = AskPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.show(PanelView(chat: chat))
+        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
+        panel.level = .floating; panel.isMovableByWindowBackground = true; panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.sharingType = .none                        // a wish only: our own pictures leave this app out by filter
+        panel.isReleasedWhenClosed = false
+        panel.onClose = { [weak self] in self?.chat.closed() }
+        chat.close = { [weak self] in self?.panel.close() }
+        chat.enlarge = { [weak self] s, c in self?.enlarge(s, c) }
+        // on the next turn: New and the toggles forget from inside the view that is replaced
+        chat.forgotten = { [weak self] in DispatchQueue.main.async { self.map { $0.panel.show(PanelView(chat: $0.chat)); $0.chat.focusTick += 1 } } }
+        chat.closeEnlarged = { [weak self] in self?.enlarged?.close() }
+        NSApp.mainMenu = editMenu()
+        registerHotkey()
+        watcher.start()
+        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+        if Settings.address.isEmpty || Settings.key.isEmpty { openSettings() }
+    }
+
+    /// Never shown (the app has no menu of its own), but ⌘V, ⌘C and ⌘A reach a text field only through one.
+    private func editMenu() -> NSMenu {
+        let edit = NSMenu(title: "Edit")
+        for (t, a, k) in [("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+            edit.addItem(withTitle: t, action: Selector((a)), keyEquivalent: k)
+        }
+        let bar = NSMenu(), i = NSMenuItem()
+        i.submenu = edit; bar.addItem(i)
+        return bar
+    }
+
+    private func icon() {
+        item.button?.image = Look.menuBar(paused: Settings.paused)
+    }
+
+    func menuNeedsUpdate(_ m: NSMenu) {
+        m.removeAllItems()
+        func add(_ t: String, _ a: Selector, _ k: String = "", _ mods: NSEvent.ModifierFlags = [.command]) {
+            let i = m.addItem(withTitle: t, action: a, keyEquivalent: k); i.target = self; i.keyEquivalentModifierMask = mods
+        }
+        add(hotkeyWorks ? "Ask About the Screen" : "Ask About the Screen (⌃⌥S is taken)", #selector(toggle), hotkeyWorks ? "s" : "", [.control, .option])
+        add(Settings.paused ? "Resume Remembering" : "Pause Remembering", #selector(pause))
+        if let f = Watcher.front(), !f.bundle.isEmpty, !Settings.builtInHidden.contains(f.bundle) {
+            m.addItem(.separator())
+            add(Settings.userHidden.contains(f.bundle) ? "Capture \(f.app) Again" : "Never Capture \(f.app)", #selector(hideApp))
+        }
+        m.addItem(.separator())
+        if !CGPreflightScreenCaptureAccess() { add("Allow Screen Recording…", #selector(permission)) }
+        add("Settings…", #selector(openSettings), ",")
+        add("Quit Ghost Screen", #selector(quit), "q")
+    }
+
+    @objc func toggle() {
+        if panel.isVisible { panel.close(); return }
+        chat.refreshTarget()
+        if let s = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            let f = s.visibleFrame
+            chat.tallest = min(620, f.height - 20)
+            panel.show(PanelView(chat: chat))
+            panel.setFrameTopLeftPoint(NSPoint(x: f.midX - panel.frame.width / 2, y: f.maxY - f.height * 0.16))
+        }
+        panel.makeKeyAndOrderFront(nil)
+        chat.focusTick += 1
+        chat.opened()
+    }
+
+    private func enlarge(_ s: Shot, _ caption: String) {
+        guard let img = s.image, let r = img.representations.first, let screen = panel.screen ?? NSScreen.main else { return }
+        enlarged?.close()
+        let v = screen.visibleFrame, k = screen.backingScaleFactor
+        let size = CGSize(width: CGFloat(r.pixelsWide) / k, height: CGFloat(r.pixelsHigh) / k)
+        let fit = min(1, v.width * 0.9 / size.width, v.height * 0.85 / size.height)
+        let w = AskPanel(contentRect: NSRect(x: 0, y: 0, width: max(320, size.width * fit), height: max(200, size.height * fit)),
+                         styleMask: [.nonactivatingPanel, .titled, .closable, .resizable], backing: .buffered, defer: false)
+        w.title = caption; w.isReleasedWhenClosed = false; w.isRestorable = false; w.sharingType = .none
+        w.level = .floating; w.hidesOnDeactivate = false; w.collectionBehavior = panel.collectionBehavior
+        w.contentView = NSHostingView(rootView: Enlarged(image: img))
+        w.onClose = { [weak self, weak w] in
+            w?.contentView = nil                         // the picture goes with the window
+            if self?.enlarged === w { self?.enlarged = nil }
+            if self?.panel.isVisible == true { self?.panel.makeKey() }
+        }
+        enlarged = w
+        w.setFrameOrigin(NSPoint(x: v.midX - w.frame.width / 2, y: v.midY - w.frame.height / 2))
+        w.makeKeyAndOrderFront(nil)
+    }
+    @objc func pause() { Settings.paused.toggle(); if Settings.paused { watcher.forget() }; icon() }
+    @objc func hideApp() {
+        guard let b = Watcher.front()?.bundle, !b.isEmpty else { return }
+        if let i = Settings.userHidden.firstIndex(of: b) { Settings.userHidden.remove(at: i) } else { Settings.userHidden.append(b) }
+        watcher.forget()                                  // pictures that may already show it
+    }
+    @objc func permission() {
+        CGRequestScreenCaptureAccess()
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
+    @objc func openSettings() {
+        settings?.close()
+        let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(f: SettingsForm(), saved: { [weak self] in self?.watcher.forget() }) { [weak self] in self?.settings?.close() }))
+        w.title = "Ghost Screen Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false; w.isRestorable = false; w.sharingType = .none
+        settings = w
+        NSApp.activate(ignoringOtherApps: true); w.center(); w.makeKeyAndOrderFront(nil)
+    }
+    @objc func quit() { NSApp.terminate(nil) }
+
+    /// ⌃⌥S, through the hot-key service: it needs no permission to watch the keyboard.
+    private func registerHotkey() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
+            let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
+            MainActor.assumeIsolated { app.toggle() }
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
+        hotkeyWorks = RegisterEventHotKey(UInt32(kVK_ANSI_S), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x47485343, id: 1),
+                            GetApplicationEventTarget(), 0, &hotkey) == noErr
+    }
+}
+
+/// `install.sh` leaves the address and key in a file only the user can read; they move to the settings and the
+/// Keychain at the next start, and the file is deleted.
+enum Importer {
+    static func run() {
+        let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Ghost Screen/setup.json")
+        guard let d = try? Data(contentsOf: f), let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] else { return }
+        if let a = o["address"] { Settings.address = a }
+        if o["key"] == nil || Settings.setKey(o["key"]!) { try? FileManager.default.removeItem(at: f) }
+    }
+}
+
+if CommandLine.arguments.contains("--self-test") {
+    Task { @MainActor in exit(await SelfTest.run()) }
+    RunLoop.main.run()
+}
+if let i = CommandLine.arguments.firstIndex(of: "--icons"), CommandLine.arguments.count > i + 1 {
+    exit(MainActor.assumeIsolated { Look.writeIcons(CommandLine.arguments[i + 1]) } ? 0 : 1)
+}
+if let i = CommandLine.arguments.firstIndex(of: "--marker"), CommandLine.arguments.count > i + 5 {
+    let a = Array(CommandLine.arguments[(i + 1)...])
+    MainActor.assumeIsolated { CaptureCheck.marker(a[0], NSRect(x: Double(a[1])!, y: Double(a[2])!, width: Double(a[3])!, height: Double(a[4])!)) }
+    NSApplication.shared.run()
+}
+if let i = CommandLine.arguments.firstIndex(of: "--check-capture"), CommandLine.arguments.count > i + 1 {
+    let path = CommandLine.arguments[i + 1]
+    Task { @MainActor in NSApplication.shared.setActivationPolicy(.accessory); await CaptureCheck.run(path); exit(0) }
+    NSApplication.shared.run()
+}
+MainActor.assumeIsolated {
+    let delegate = App()
+    NSApplication.shared.delegate = delegate
+    NSApplication.shared.setActivationPolicy(.accessory)
+    withExtendedLifetime(delegate) { NSApplication.shared.run() }
+}

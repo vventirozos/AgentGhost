@@ -145,6 +145,8 @@ def test_shutdown_stamps_every_running_turn():
     assert len(recs) == 1
     kw = {k.arg: k.value for k in recs[0].keywords}
     assert isinstance(kw["reason"], ast.Constant) and kw["reason"].value == "process shutdown"
+    # §4YN: outside the turn's context, so the turn itself says whether it was about the owner's screen
+    assert "screen" in {c.value for c in ast.walk(kw["screen"]) if isinstance(c, ast.Constant)}
     # inside the shutdown `finally`, iterating the registry
     finals = [t.finalbody for t in ast.walk(fn) if isinstance(t, ast.Try) and t.finalbody]
     assert any(any(c is recs[0] for c in ast.walk(ast.Module(body=fb, type_ignores=[])))

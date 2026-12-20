@@ -228,6 +228,14 @@ def parse_requester_role(raw) -> str:
 # pull the owner's private profile and memory into the prompt (review: "what
 # should I cook tonight?" in a channel could weave in family and health).
 reply_surface_context = contextvars.ContextVar("reply_surface", default="")
+#: §4YN: the request carries pictures of the owner's screen (`X-Ghost-Screen: 1`, never a member's)
+screen_turn_context = contextvars.ContextVar("screen_turn", default=False)
+
+
+def is_screen_turn() -> bool:
+    return screen_turn_context.get() is True
+
+
 SURFACE_PUBLIC = "public"
 
 #: The labels the Slack bot puts on OTHER people's thread messages. A line

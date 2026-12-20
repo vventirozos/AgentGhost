@@ -1,0 +1,91 @@
+import AppKit
+import Security
+
+/// What the user chose. The agent's key lives in the Keychain, everything else in the app's defaults.
+enum Settings {
+    /// (the self-test has its own: it must never touch what the user chose)
+    static let testing = CommandLine.arguments.contains("--self-test")
+    static let defaults = testing ? UserDefaults(suiteName: "local.ghost.screen.self-test")! : UserDefaults.standard
+
+    static var address: String {
+        get { defaults.string(forKey: "address") ?? "" }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "address") }
+    }
+    static var sendRecent: Bool {
+        get { defaults.object(forKey: "sendRecent") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "sendRecent") }
+    }
+    static var wholeScreen: Bool {
+        get { defaults.bool(forKey: "wholeScreen") }
+        set { defaults.set(newValue, forKey: "wholeScreen") }
+    }
+    static var paused: Bool {
+        get { defaults.bool(forKey: "paused") }
+        set { defaults.set(newValue, forKey: "paused") }
+    }
+
+    /// Never captured, whatever is asked. The user adds to it from the menu.
+    static let builtInHidden: Set<String> = [
+        "com.apple.keychainaccess", "com.apple.Passwords", "com.1password.1password", "com.agilebits.onepassword7",
+        "com.bitwarden.desktop", "com.lastpass.LastPass", "com.dashlane.dashlanephonefinal", "org.keepassxc.keepassxc",
+        "com.apple.SecurityAgent", "com.apple.Passwords.MenuBarExtra", "com.apple.LocalAuthentication.UIAgent",
+    ]
+    static var userHidden: [String] {
+        get { defaults.stringArray(forKey: "hiddenApps") ?? [] }
+        set { defaults.set(newValue, forKey: "hiddenApps") }
+    }
+    /// Only what was asked for: an app hidden from the menu while the settings were open stays hidden.
+    static func show(_ again: Set<String>) { userHidden = userHidden.filter { !again.contains($0) } }
+    /// A window whose title holds one of these is never captured (banking in a browser, private windows).
+    static var hiddenWords: [String] {
+        get { defaults.stringArray(forKey: "hiddenWords") ?? ["bank", "incognito", "private browsing", "password", "1password", "bitwarden"] }
+        set { defaults.set(newValue.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }, forKey: "hiddenWords") }
+    }
+    /// What was typed in the settings: one word per line or with commas, the field takes both.
+    static func words(_ typed: String) -> [String] { typed.components(separatedBy: CharacterSet(charactersIn: ",;").union(.newlines)) }
+
+    static func isHidden(bundle: String?, title: String?) -> Bool {
+        if let b = bundle, builtInHidden.contains(b) || userHidden.contains(b) { return true }
+        let t = (title ?? "").lowercased()
+        return hiddenWords.contains { !$0.isEmpty && t.contains($0.lowercased()) }
+    }
+
+    // MARK: key
+
+    private static let item: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "Ghost Screen", kSecAttrAccount as String: "agent key",
+    ]
+    static var key: String {
+        get {
+            var q = item
+            q[kSecReturnData as String] = true
+            var out: AnyObject?
+            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return "" }
+            return String(data: d, encoding: .utf8) ?? ""
+        }
+    }
+
+    /// Replaces the key; the old one stays when the Keychain refuses.
+    static func setKey(_ new: String) -> Bool {
+        let v = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty else { return false }
+        if v == key { return true }
+        let data = [kSecValueData as String: Data(v.utf8)]
+        let s = SecItemUpdate(item as CFDictionary, data as CFDictionary)
+        return s == errSecSuccess || (s == errSecItemNotFound
+            && SecItemAdd(item.merging(data) { $1 } as CFDictionary, nil) == errSecSuccess)
+    }
+
+    /// `http://host:8000` from whatever was typed, or nil.
+    static func endpoint(_ text: String) -> URL? {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if !s.contains("://") { s = "http://" + s }
+        guard var c = URLComponents(string: s), let h = c.host, !h.isEmpty, ["http", "https"].contains(c.scheme ?? "") else { return nil }
+        if c.port == nil && c.scheme == "http" { c.port = 8000 }
+        c.path = "/api/chat"
+        c.query = nil
+        return c.url
+    }
+}

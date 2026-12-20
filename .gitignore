@@ -43,3 +43,4 @@ node_modules/
 .coverage.*
 htmlcov/
 *.egg-info/
+interface/externals/screen_app/build/

@@ -47,7 +47,7 @@ from ..tools.memory import note_request_start as _note_request_start, note_reque
 from .queued_messages import (added_line as _queued_added_line, current_ask as _queued_current_ask,
                               constraints_note as _queued_constraints_note,  # §4RZ step 2
                               begin_request as _queued_begin_request, end_request as _queued_end_request)
-from ..utils.logging import (Icons, ORIGIN_PROBE, pretty_log, request_id_context, request_origin_context, atomic_print, verify_purpose, reply_is_public,
+from ..utils.logging import (Icons, ORIGIN_PROBE, pretty_log, request_id_context, request_origin_context, atomic_print, verify_purpose, reply_is_public, is_screen_turn, screen_turn_context,
                              requester_role_context, requester_is_member, parse_requester_role,
                              requester_member_context, requester_member_id, parse_requester_member)
 from ..utils import logging as _glog
@@ -2636,6 +2636,9 @@ def turn_may_teach(context) -> bool:
     must not become the owner's). No client name appears here: the role
     header is the only multi-user signal. (§4TD: its first consumer, the
     lesson playbook, is removed.)"""
+    # §4YN: nor a question about the owner's screen: what a window shows is not something they said
+    if is_screen_turn():
+        return False
     try:
         # (§4LA) sim and bench too — they were kept out only because isolation
         # nulled the store handle
@@ -6007,6 +6010,8 @@ def _msg_token_cost(m) -> int:
             for part in c:
                 if isinstance(part, dict) and part.get("type") == "text":
                     total += estimate_tokens(str(part.get("text", "")))
+                elif isinstance(part, dict) and part.get("type") == "image_url" and is_screen_turn():
+                    total += _screen_turn.PICTURE_TOKENS          # §4YN: in the prompt itself on such a turn
         tcs = m.get("tool_calls")
         # §4N R2 MAJOR-1: count tool_calls args ONLY when they are NOT
         # already inline in content. On the live XML dialect the agent
@@ -9733,6 +9738,7 @@ def _render_assistant_with_tool_calls(content: str, tool_calls: list,
     return ast_content.strip()
 from ..utils.token_counter import estimate_tokens
 from . import step_memory as _step_memory
+from . import screen_turn as _screen_turn
 from ..tools.registry import get_available_tools, TOOL_DEFINITIONS, get_active_tool_definitions  # pylint: disable=unused-import  # §4NM: the planner was its last user here; ~58 tests still patch this module attribute
 from ..tools.outcome import ToolOutcome as _TO
 from ..tools.browser_support import browser_outcome_note as _browser_outcome_note  # §4RX
@@ -11337,7 +11343,7 @@ def _notify_promise_backstop(context, *, last_user_content, tools_run,
         # registry — armed nothing and the promised notice was lost)
         if _launched and not had_failures and _notify_when_jobs_finish(context, _launched, req_id) > 0:
             return False
-        head = summarize_turn_content(final_content, limit=260)
+        head = _screen_turn.STAND_IN if is_screen_turn() else summarize_turn_content(final_content, limit=260)
         msg = (("Task stopped early after repeated failures — "
                 if had_failures else "Done — ")
                + (head or "(no summary produced)"))[:500]
@@ -12596,12 +12602,13 @@ def _late_verdict_to_work_log(context, traj, reason: str) -> None:
         store = getattr(context, "project_store", None)
         if not _pid or store is None or not hasattr(store, "add_work_log"):
             return
+        _scr = (getattr(traj, "extra", None) or {}).get("surface") == "screen"     # §4YN
         store.add_work_log(
             _pid,
-            request=str(getattr(traj, "user_request", "") or "")[:200],
+            request=_screen_turn.STAND_IN if _scr else str(getattr(traj, "user_request", "") or "")[:200],
             outcome="verifier:failed (late)",
-            note=("the verifier refuted this reply after it was sent: "
-                  + str(reason or "")[:300]),
+            note=("the verifier refuted this reply after it was sent"
+                  + ("" if _scr else ": " + str(reason or "")[:300])),
         )
         logger.info("late verdict → work_log of project %s", _pid[:12])
     except Exception as e:  # noqa: BLE001
@@ -14392,6 +14399,8 @@ def _set_slot_session(body) -> None:
             from ..tools.projects import conversation_fingerprint
             fp = conversation_fingerprint(body.get("messages") if isinstance(body, dict) else None)
             sid = f"fp:{fp}" if fp else ""
+        if sid and is_screen_turn() and not _screen_turn.is_screen_session(sid):
+            sid = _screen_turn.SESSION_PREFIX + sid          # §4YN: known by its key when the slot is saved
         slot_session_context.set(sid)
     except Exception:  # noqa: BLE001
         slot_session_context.set("")
@@ -14475,6 +14484,8 @@ def _turn_surface_extra() -> dict:
     """The trajectory's surface stamp: {"surface": "public"} on a
     public-channel turn, else {} (§4MZ — the experience store leaves such a turn out)."""
     try:
+        if is_screen_turn():
+            return {"surface": "screen"}         # §4YN
         return {"surface": "public"} if reply_is_public() else {}
     except Exception:  # noqa: BLE001
         return {}
@@ -16192,6 +16203,11 @@ class GhostAgent:
             current_tokens += _msg_token_cost(m)  # §4N B-MAJOR-1: incl tool_calls
         if current_tokens < max_tokens:
             return messages
+        if is_screen_turn():                                     # §4YN: 3,000 tokens each, and seen already
+            messages = _screen_turn.without_earlier_pictures(messages)
+            current_tokens = sum(_msg_token_cost(m) for m in messages)
+            if current_tokens < max_tokens:
+                return messages
         _lean = _step_memory.drop_thinking(messages)              # §4XR: the thinking goes before any result does
         if _lean is not messages:
             pretty_log("Context Optimization", "dropped the earlier steps' thinking to make room", icon=Icons.CUT)
@@ -16247,7 +16263,9 @@ class GhostAgent:
                 if isinstance(msg.get("content"), list):
                     new_content = []
                     for block in msg["content"]:
-                        if isinstance(block, dict) and block.get("type") == "image_url":
+                        if isinstance(block, dict) and block.get("type") == "image_url" and is_screen_turn():
+                            new_content.append(block)            # §4YN: the pending question's (older ones went above)
+                        elif isinstance(block, dict) and block.get("type") == "image_url":
                             new_content.append({"type": "text", "text": "[Image attached and passed to vision node]"})
                         else:
                             new_content.append(block)
@@ -20200,6 +20218,9 @@ class GhostAgent:
             if llm is None or not conv_keep_enabled() or not _head_saves.enabled():
                 return False
             owner = getattr(llm, "_slot_session", None)
+            if _screen_turn.is_screen_session(owner):
+                _conv_save_skip("screen pictures")           # §4YN: never on disk; its next question re-reads it
+                return False
             # §4RW-e (review): a plan that failed (a /props timeout in a tick)
             # left None for up to a re-warm period, and a displacement then
             # dropped the conversation unsaved. The save needs only the dir,
@@ -24342,7 +24363,8 @@ class GhostAgent:
                 "model": model,
                 # the loop's own keys (`_request`, `_rendered`, `_queued`) stay home
                 "messages": [{k: v for k, v in m.items() if not str(k).startswith("_")}
-                             for m in messages if isinstance(m, dict)] + [{
+                             for m in _screen_turn.rows_for_model(messages, self.context.llm_client)
+                             if isinstance(m, dict)] + [{
                     "role": "user",
                     "content": (
                         "Produce your single best FINAL reply to the "
@@ -25112,6 +25134,8 @@ class GhostAgent:
         ``GHOST_REFUTE_FOLLOWUP_TASKS=0`` kills the feature."""
         if requester_is_member():
             return              # a member's refute never files tasks on the owner's projects (R6)
+        if is_screen_turn():
+            return              # §4YN: an issue quotes what was on the screen
         if os.getenv("GHOST_REFUTE_FOLLOWUP_TASKS", "1").strip().lower() in (
                 "0", "false", "no"):
             return
@@ -31143,17 +31167,17 @@ class GhostAgent:
                         _wl_dim = ""
                 await asyncio.to_thread(
                     _wl_store.add_work_log, _wl_pid,
-                    request=last_user_content or "",
+                    request=_screen_turn.words(last_user_content),       # §4YN
                     files=list(_wl_files),
                     tools=dict(_wl_tools),
-                    commands=list(_wl_cmds),
+                    commands=[] if is_screen_turn() else list(_wl_cmds),
                     outcome=_wl_outcome,
                     # §4NH: when tools failed the note is the reply's CLAIM,
                     # not a record of what happened — said so for the briefing
                     note=((f"[unverified; {sum(_wl_failed.values())} failed] "
                            if _wl_failed and not (verifier_backfill is not None
                                                   and str(verifier_backfill[0]) in ("passed", "confirmed"))
-                           else "") + (final_ai_content or "")),
+                           else "") + _screen_turn.words(final_ai_content)),
                     failure_dimension=_wl_dim,
                 )
                 # Consumed — a queued follow-up in the same process must
@@ -31672,14 +31696,14 @@ class GhostAgent:
             # Snapshot — deliberately NOT messages.append(): the
             # synthetic directive must not leak into the trajectory
             # record or any later consumer of `messages`.
-            for m in messages + [{"role": "user", "content": perfect_it_prompt}]:
+            for m in _screen_turn.rows_for_model(messages, self.context.llm_client) + [{"role": "user", "content": perfect_it_prompt}]:
                 if m.get("role") == "tool":
                     p_req_messages.append({"role": "user", "content": _tool_row_as_user_text(m)})
                 elif m.get("role") == "assistant":
                     p_req_messages.append({"role": "assistant", "content": m.get("content", "")})
                 else:
                     content_val = m.get("content", "")
-                    if isinstance(content_val, list):
+                    if isinstance(content_val, list) and not is_screen_turn():       # (rendered above)
                         text_parts = []
                         for item in content_val:
                             if isinstance(item, dict):
@@ -32137,7 +32161,7 @@ class GhostAgent:
             # review m2: the ~280-char turn-budget banner would fill the 300-char summary — one short mark
             _cl_reply = re.sub(r"^\s*\[TURN BUDGET (?:REACHED|EXHAUSTED)\][^\n]*\n+",
                                "Not finished (turn budget reached). ", _cl_reply, count=1)
-            _CHANGE_LOG_REPLIES[str(req_id)] = _cl_reply
+            _CHANGE_LOG_REPLIES[str(req_id)] = _screen_turn.words(_cl_reply)      # §4YN
 
         # Autonomous-progress digest — closes the user-facing half of
         # phase 2.95. If projects were advanced in the background (by
@@ -32256,7 +32280,7 @@ class GhostAgent:
                     _np_store, _np_get_alog(self.context), _np_pid,
                     model_notified=_model_notified,
                     req_id=str(req_id or ""),
-                    headline=_np_head(final_ai_content, limit=220),
+                    headline=_np_head(_screen_turn.words(final_ai_content), limit=220),
                 )
         except Exception:
             logger.debug("notify backstop wiring skipped", exc_info=True)
@@ -34815,7 +34839,7 @@ class GhostAgent:
                 # rationale as the streaming-path gate above).
                 from .autonomous_activity import (
                     is_internal_request as _is_int_req_m2)
-                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not _is_int_req_m2(req_id) and not requester_is_member():
+                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not _is_int_req_m2(req_id) and not requester_is_member() and not is_screen_turn():
                     recent_arc = _build_memory_arc(
                         messages, final_ai_content,
                         tools_run=tools_run_this_turn, user_text=last_user_content)
@@ -34906,6 +34930,8 @@ class GhostAgent:
         Review r1: a queued message the turn never got to answer (a cancel,
         an upstream error) is handed back and re-sent (§4SB) — the request
         that re-sends it does not read it a second time (`_mood_queued_read`)."""
+        if is_screen_turn():                 # §4YN: the reading keeps the words on disk
+            return
         try:
             if not queued:
                 # §4UW (review r1): a request id a client sends again starts with no reading of its own
@@ -35014,7 +35040,7 @@ class GhostAgent:
         if requester_is_member():
             return RequestScope(origin=ORIGIN_MEMBER, context=self.context)
         key = conversation_key_for_session(sid)
-        persist = bool(key)
+        persist = bool(key) and not is_screen_turn()          # §4YN: no row on disk for it
         if not key:
             # no session id: request-only; the first-message hash (as before)
             # still keys this conversation's previews and late corrections
@@ -35109,11 +35135,12 @@ class GhostAgent:
         _turn_kind = "member" if requester_is_member() else _rk(req_id)
         _active_turn = _turn_reg.register(
             req_id,
-            preview=str((body.get("messages") or [{}])[-1].get("content") or "")
+            preview=_message_text((body.get("messages") or [{}])[-1].get("content"))
             if isinstance(body.get("messages"), list) else "",
             session_id=str(body.get("session_id") or ""),
             kind=_turn_kind,                      # who an inbox post must be (queued messages)
         )
+        _active_turn.screen = is_screen_turn()      # §4YN: read at shutdown, outside this request's context
         # register() may uniquify the key on a client-req-id collision — adopt
         # the effective id so mark_running / is_cancelled / unregister all
         # address THIS turn's entry, not the colliding one.
@@ -35531,7 +35558,7 @@ class GhostAgent:
                             if capture_promise(
                                     getattr(self.context, "project_store",
                                             None),
-                                    _np_pid, last_user_content,
+                                    _np_pid, _screen_turn.words(last_user_content),
                                     req_id=request_id_context.get()):
                                 pretty_log(
                                     "Notify Guard",
@@ -36364,6 +36391,8 @@ class GhostAgent:
                     _history_budget = (
                         max(1000, _ctx_cap - _injection_reserve - self._state_anchor_extra_tokens(req_id))
                         if _ctx_cap else self.context.args.max_context)
+                    if is_screen_turn() and sum(_msg_token_cost(m) for m in messages) >= _history_budget:
+                        messages = _screen_turn.without_earlier_pictures(messages)      # §4YN: no detail is lost by that
                     _pre_prune_tokens = _estimate_messages_tokens(_step_memory.drop_thinking(messages))   # §4XR: thinking alone is no lost detail
                     messages = await self._prune_context(messages, max_tokens=_history_budget, model=model)
                     # Context-pressure governor (2026-07-18). A prune that
@@ -36751,7 +36780,10 @@ class GhostAgent:
                         elif m.get("role") == "user":
                             content_val = m.get("content", "")
                             has_vision_node = bool(getattr(self.context.llm_client, 'vision_clients', None))
-                            if isinstance(content_val, list):
+                            if isinstance(content_val, list) and is_screen_turn():
+                                req_messages.append({"role": "user", "content": _screen_turn.rendered(
+                                    content_val, sees=_screen_turn.main_model_sees(self.context.llm_client))})
+                            elif isinstance(content_val, list):
                                 if has_vision_node:
                                     text_parts = []
                                     for item in content_val:
@@ -37675,7 +37707,7 @@ class GhostAgent:
                             else (str(getattr(self.context, "_breaker_reason", "") or "") or "it ran out of its budget")
                             if getattr(self.context, "_breaker_forced_final", False)
                             else "")
-                if _sow_sid and _sow_why and _sow_runs and not requester_is_member():   # members: never persisted
+                if _sow_sid and _sow_why and _sow_runs and not requester_is_member() and not is_screen_turn():   # neither is ever persisted
                     if _sow_put(getattr(self.context, "scratchpad", None), _sow_sid,
                                 _sow_text(_sow_runs, ask=str(locals().get("last_user_content") or ""), why=_sow_why)):
                         pretty_log("State Of Work", f"persisted for session {_sow_sid[:24]} ({len(_sow_runs)} tool rows; {_sow_why[:60]})",
@@ -39977,7 +40009,7 @@ class GhostAgent:
                 # request's routing calls (2026-07-12).
                 from .autonomous_activity import (
                     is_internal_request as _is_int_req_m1)
-                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not _is_int_req_m1(req_id) and not requester_is_member():
+                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not _is_int_req_m1(req_id) and not requester_is_member() and not is_screen_turn():
                     recent_arc = _build_memory_arc(
                         stream_messages_snapshot, _treated_content,
                         tools_run=stream_tools_snapshot, user_text=last_user_content)
@@ -40148,7 +40180,7 @@ class GhostAgent:
                 # the request's change-log entries, with no summary
                 try:
                     from ..memory.projects import set_change_summary as _set_cs
-                    _set_cs(str(req_id or ""), _treated_content)          # what the owner was shown
+                    _set_cs(str(req_id or ""), _screen_turn.words(_treated_content))          # what the owner was shown
                 except Exception:  # noqa: BLE001
                     logger.debug("streamed change summary skipped", exc_info=True)
 
@@ -40206,7 +40238,7 @@ class GhostAgent:
                                 # — the raw opener is the stale beat §4FR
                                 # removes. §4FV: one view, no `locals()`
                                 # lookup that silently falls back to raw.
-                                _treated_content or full_content,
+                                _screen_turn.words(_treated_content or full_content),
                                 limit=220),
                         )
                 except Exception:
@@ -41396,8 +41428,9 @@ class GhostAgent:
                              partial: str = "", marker: str = "[ATTEMPT_ABORTED_TURN]",
                              project_id: Optional[str] = None, pressure_lockdown: Optional[bool] = None,
                              elapsed_s: Optional[float] = None, trajectory_id: str = "",
-                             temperature: Optional[float] = None) -> None:
+                             temperature: Optional[float] = None, screen: Optional[bool] = None) -> None:
         """§4IB — write the trajectory of a turn that did not finish.
+        ``screen``: for a caller outside the turn's own context (the shutdown) — whether it was a screen turn.
 
         A Stop-button cancel, a client disconnect, a proxy timeout or a
         process shutdown all used to leave NOTHING behind — the turn ran
@@ -41408,6 +41441,7 @@ class GhostAgent:
         stays an abort) and the cause in the note; and it logs one line
         the operator can see. Never raises: the caller is unwinding.
         """
+        _scr_tok = screen_turn_context.set(screen) if screen is not None else None      # §4YN
         try:
             pretty_log("Turn Aborted",
                        f"{req_id}: {reason} — recording the partial turn",
@@ -41435,6 +41469,9 @@ class GhostAgent:
         except Exception as _exc:  # noqa: BLE001 — recording must never break the unwind
             logger.warning("aborted-turn record skipped for %s: %s: %s",
                            req_id, type(_exc).__name__, _exc)
+        finally:
+            if _scr_tok is not None:
+                screen_turn_context.reset(_scr_tok)
 
     def _turn_scratch_system_dir(self):
         """The HOST data dir (`system/`) that holds the scratch trash and the
@@ -42192,7 +42229,8 @@ class GhostAgent:
                     and getattr(self_model, 'enabled', False)
                     and turn_origin(self.context) == "user"
                     and not requester_is_member()       # a member's turn is not the owner's autobiography (R6)
-                    and not reply_is_public()):         # §4MJ: nor is a public-channel turn (episodes refuse it too, §4LA)
+                    and not reply_is_public()           # §4MJ: nor is a public-channel turn (episodes refuse it too, §4LA)
+                    and not is_screen_turn()):          # §4YN: nor what was on the screen
                 # Best-effort user handle: pull "root.name" from the
                 # profile memory. Anonymous installations or missing
                 # profile-memory leave it blank; the autobio writer

@@ -289,6 +289,9 @@ class WorkspaceModel:
             return None
         if not (url or "").strip():
             return None
+        from ..utils.logging import is_screen_turn
+        if is_screen_turn():
+            note = ""                   # §4YN: the search words
         try:
             # Dedup gate first, but only COMMIT the URL to the seen-set
             # after the activity append succeeds. Marking seen before the
@@ -482,6 +485,9 @@ class WorkspaceModel:
         mutating). Caller decides what's significant — we just write."""
         if _probe_turn():
             return None
+        from ..utils.logging import is_screen_turn
+        if is_screen_turn():            # §4YN: the arguments may quote what was on the screen; which program ran stays
+            command, note = (str(command or "").split() or [""])[0][:40], ""
         return self._record_command_outcome_unguarded(command=command, exit_code=exit_code,
                                                       duration_seconds=duration_seconds, note=note, job_id=job_id)
 

@@ -81,6 +81,7 @@ class ActiveTurn:
     tools_done: int = 0
     # §4RZ step 5: the running batch's ToolStop (utils/tool_stop.py), or None
     tool_stop: Optional[object] = None
+    screen: bool = False          # §4YN: a question about the owner's screen
 
     @property
     def age_s(self) -> float:

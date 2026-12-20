@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ghost Screen — Ghost Agent</title>
+<link rel="stylesheet" href="../../assets/style.css?v=ab96635d7c">
+</head>
+<body>
+<aside class="sidebar">
+  <a class="brand" href="../../index.html"><span class="mark"></span>Ghost Agent</a>
+  <nav>
+    <a href="../../index.html">What it can do</a>
+    <h3>Start</h3>
+    <a href="../../start/getting-started.html">Getting started</a>
+    <a href="../../start/installation.html">Installation</a>
+    <a href="../../start/configuration.html">Settings that matter</a>
+    <a href="../../start/troubleshooting.html">When something breaks</a>
+    <a href="../../start/glossary.html">Glossary</a>
+    <h3>Features</h3>
+    <a href="../../features/interfaces.html">Interfaces</a>
+    <div class="subnav">
+      <a href="api_routes.html">HTTP API routes (api.routes)</a>
+      <a href="cli.html">Ghost CLI</a>
+      <a href="cli_reference.html">CLI Reference</a>
+      <a href="clockwork_ghost.html">Clockwork Ghost</a>
+      <a class="current" href="screen_app.html">Ghost Screen</a>
+      <a href="sessions.html">Sessions &amp; turn cancellation</a>
+      <a href="slack_bot.html">Slack bot</a>
+      <a href="web_server.html">Web server</a>
+    </div>
+    <a href="../../features/voice.html">Voice</a>
+    <a href="../../features/search.html">Search &amp; the web</a>
+    <a href="../../features/darkweb.html">Dark-web search</a>
+    <a href="../../features/pictures.html">Pictures</a>
+    <a href="../../features/memory.html">Memory</a>
+    <a href="../../features/documents.html">Documents (RAG)</a>
+    <a href="../../features/coding.html">Coding &amp; sandbox</a>
+    <a href="../../features/projects.html">Projects &amp; autonomy</a>
+    <a href="../../features/labs.html">Labs</a>
+    <a href="../../features/selfhood.html">Selfhood</a>
+    <a href="../../features/performance.html">Performance</a>
+    <a href="../../features/reliability.html">Reliability</a>
+    <a href="../../features/personal.html">Personal services</a>
+    <a href="../../features/infrastructure.html">Infrastructure</a>
+    <h3>Reference</h3>
+    <a href="../index.html">All reference pages</a>
+  </nav>
+</aside>
+<main>
+  <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
+
+  <h1>interface / externals / screen_app</h1>
+  <p class="subtitle">"Ghost Screen": a macOS menu-bar app to ask the agent about what is on the screen (§4YN, 2026-12-20). It only looks: it cannot click or type.</p>
+
+  <h2>What it does</h2>
+  <ul>
+    <li><strong>Control-Option-S</strong>, or the ghost in the menu bar (crossed out while remembering is paused), opens a question box. The window that was in front stays in front and is the one asked about.</li>
+    <li>While the box is open it shows the pictures a question would send now, taken again every 3 seconds. A click on any picture, there or in the conversation, shows it at the size it is sent. The question itself takes a new picture when it is asked.</li>
+    <li>Esc, Command-W or the &times; closes the box, and the preview with it; the conversation stays until New. With a picture enlarged, the first Esc closes that one.</li>
+    <li>With a question go the front window (or the whole screen) at up to 1920 pixels and up to three earlier pictures, at up to 1280, of the last five minutes. The box shows exactly which pictures were sent. An identical picture is not sent twice.</li>
+    <li>Every 3 seconds it compares a tiny picture of the screen with the last one, and keeps a real one only when something changed. No new picture is taken while nobody has used the Mac for a minute.</li>
+  </ul>
+
+  <h2>What is never sent or kept</h2>
+  <ul>
+    <li>Pictures live in the app's memory: at most 5 minutes and 60 pictures. Nothing is written to disk. Pausing, locking the Mac, hiding an app, saving the settings and New forget them, the ones already in the conversation included.</li>
+    <li>Password managers are never captured; "Never Capture …" in the menu adds the app in front. An app with a window whose title holds a listed word ("bank", "incognito", …) is left out of every picture as a whole. Safari's private windows do not say so in their title: hide Safari, or pause.</li>
+    <li>The windows are listed again after each picture. If one that must be hidden appeared or changed its title meanwhile, the picture is thrown away.</li>
+  </ul>
+
+  <h2 id="agent">The agent's side: <code>X-Ghost-Screen: 1</code></h2>
+  <p><code>core/screen_turn.py</code>. On such a request (never a member's):</p>
+  <ul>
+    <li>the main model sees the pictures itself (a picture attached in a chat is written into the sandbox and looked at with <code>vision_analysis</code>). Each one's <code>caption</code> is shown beside it and is not part of the owner's words: a window title is whatever a page wrote. A main model that takes no pictures says so;</li>
+    <li>nothing keeps them: no file, no stored session (<code>session_id</code> is <code>screen:…</code>, a key only: the app sends the whole conversation each time), and the conversation's model state is never saved to disk. <code>turn_may_teach</code> is False, so the exchange feeds neither the memory, the episodes nor the compaction archive. It does not enter the agent's diary, its mood is not read, and no state of work or project focus is stored for it. A project in use keeps which files changed and which tools ran, with a line in place of the question, the answer and the commands. On the Mac, <code>open -n "Ghost Screen.app" --args --check-capture report.txt</code> checks with real captures, in numbers only, that hidden windows are in no picture. Its record says <code>surface: screen</code> and the experience store skips it. The text of the question and the answer is in the logs and records like any other request's.</li>
+  </ul>
+
+  <h2>Build and install</h2>
+  <pre><code>cd interface/externals/screen_app
+./build.sh                                             # Apple's Command Line Tools are enough
+./install.sh mylaptop http://my-agent.example:8000 ~/Data/AI/.ghost_api_key</code></pre>
+<p>Give the key with every update too. macOS lets only the build that saved a Keychain entry read it without asking for the login password, so the installer removes the old entry and the new build saves its own.</p>
+  <p>macOS asks for the Screen Recording permission once. It is tied to the certificate <code>build.sh</code> makes in <code>~/.ghost-screen-signing</code>: keep that folder, or the permission has to be given again after an update. The agent speaks plain HTTP: reach it over a VPN.</p>
+  <p><code>"Ghost Screen" --self-test</code> checks everything that needs no screen; <code>--ask picture.jpg "question" …</code> sends a picture file through the same code (<code>GHOST_SCREEN_URL</code>, <code>GHOST_SCREEN_KEY</code>, <code>GHOST_SCREEN_ORIGIN=probe</code>).</p>
+</body>
+</html>
