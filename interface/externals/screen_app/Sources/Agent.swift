@@ -18,14 +18,17 @@ enum StreamEvent: Equatable {
 enum Wire {
     /// Past this many pictures the oldest questions are sent without theirs.
     static let maxPictures = 12
+    /// And past this many bytes of them: the agent takes at most 10 MB of JSON, and base64 adds a third.
+    static let maxPictureBytes = 6_500_000
 
     /// The questions whose pictures are sent.
     static func withPictures(_ chat: [Exchange]) -> Set<UUID> {
-        var room = maxPictures
+        var room = maxPictures, bytes = maxPictureBytes
         var withPictures = Set<UUID>()
         for e in chat.reversed() where !e.shots.isEmpty && !(e.done && e.answer.isEmpty) {
-            if e.shots.count > room { break }
-            room -= e.shots.count
+            let b = e.shots.reduce(0) { $0 + $1.shot.jpeg.count }
+            if !withPictures.isEmpty && (e.shots.count > room || b > bytes) { break }     // the newest always go
+            room -= e.shots.count; bytes -= b
             withPictures.insert(e.id)
         }
         return withPictures
@@ -49,7 +52,7 @@ enum Wire {
     }
 
     static func request(url: URL, key: String, session: String, chat: [Exchange]) throws -> URLRequest {
-        var r = URLRequest(url: url, timeoutInterval: 900)
+        var r = URLRequest(url: url, timeoutInterval: 120)    // silence; the agent sends a keep-alive every 30 s
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.setValue(key, forHTTPHeaderField: "X-Ghost-Key")
@@ -97,8 +100,10 @@ enum Wire {
                 var body = ""
                 for try await l in bytes.lines { body += l; if body.count > 4000 { break } }
                 let o = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
-                let m = (o?["error"] as? [String: Any])?["message"] as? String
-                await event(.failed(code == 401 || code == 403 ? "The agent refused the key. Check it in Settings." : m ?? "The agent answered with error \(code)."))
+                let m = (o?["error"] as? [String: Any])?["message"] as? String ?? o?["error"] as? String ?? o?["detail"] as? String
+                await event(.failed(code == 401 || code == 403 ? "The agent refused the key. Check it in Settings."
+                    : code == 413 ? "The pictures of this conversation are more than the agent takes. Start a new one (⌘N)."
+                    : m ?? "The agent answered with error \(code)."))
                 return
             }
             var buf: [UInt8] = []                                // (`bytes.lines` also splits at U+2028, inside a reply)

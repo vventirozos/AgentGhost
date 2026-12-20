@@ -1,4 +1,6 @@
 import AppKit
+import Carbon.HIToolbox
+import ServiceManagement
 import Security
 
 /// What the user chose. The agent's key lives in the Keychain, everything else in the app's defaults.
@@ -18,6 +20,15 @@ enum Settings {
     static var wholeScreen: Bool {
         get { defaults.bool(forKey: "wholeScreen") }
         set { defaults.set(newValue, forKey: "wholeScreen") }
+    }
+    /// The keys that open the box: a few that few apps use, for when one of them takes the first.
+    static let hotKeys: [(name: String, code: Int, mods: Int)] = [
+        ("⌃⌥S", kVK_ANSI_S, controlKey | optionKey), ("⌃⌥Space", kVK_Space, controlKey | optionKey),
+        ("⌃⌥G", kVK_ANSI_G, controlKey | optionKey), ("⌃⇧Space", kVK_Space, controlKey | shiftKey),
+    ]
+    static var hotKey: Int {
+        get { min(max(defaults.integer(forKey: "hotKey"), 0), hotKeys.count - 1) }
+        set { defaults.set(newValue, forKey: "hotKey") }
     }
     static var paused: Bool {
         get { defaults.bool(forKey: "paused") }
@@ -44,10 +55,22 @@ enum Settings {
     /// What was typed in the settings: one word per line or with commas, the field takes both.
     static func words(_ typed: String) -> [String] { typed.components(separatedBy: CharacterSet(charactersIn: ",;").union(.newlines)) }
 
+    static func hiddenWord(_ title: String?) -> String? {
+        let t = (title ?? "").lowercased()
+        return hiddenWords.first { !$0.isEmpty && t.contains($0.lowercased()) }
+    }
     static func isHidden(bundle: String?, title: String?) -> Bool {
         if let b = bundle, builtInHidden.contains(b) || userHidden.contains(b) { return true }
         let t = (title ?? "").lowercased()
         return hiddenWords.contains { !$0.isEmpty && t.contains($0.lowercased()) }
+    }
+
+    /// Opening at login: macOS keeps it, and may want it allowed in System Settings → General → Login Items.
+    static var atLogin: Bool { SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval }
+    static func setAtLogin(_ on: Bool) -> String? {
+        do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+        catch { return error.localizedDescription }
+        return SMAppService.mainApp.status == .requiresApproval ? "Allow it in System Settings → General → Login Items." : nil
     }
 
     // MARK: key

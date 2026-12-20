@@ -16,8 +16,9 @@ from urllib.parse import urlparse
 from ..utils.logging import is_screen_turn
 
 SESSION_PREFIX = "screen:"
-#: what one picture costs the window: the app sends at most 1920 px (measured 2,870 tokens); counted a little high
-PICTURE_TOKENS = 3000
+#: what one picture costs the window: the app sends the main picture at up to 3.1 million pixels, what the model
+#: reads at most (`--image-max-tokens 4096`, 28 × 28 pixels a token); counted a little high
+PICTURE_TOKENS = 4100
 CAPTION_CHARS = 160
 
 NOTE = ("[Pictures of the owner's own screen, taken by their Screen app for this question. You see them directly: no "

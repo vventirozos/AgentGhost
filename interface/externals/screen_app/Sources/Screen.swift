@@ -9,18 +9,22 @@ struct Shot: Identifiable {
     let title: String
     let jpeg: Data
     let small: [UInt8]          // 160×90 grey, to tell whether anything changed
+    var whole = false           // the whole display, with that window in front
+    var area = false            // a part of the screen the owner marked
 
     let image: NSImage?        // decoded once, for the thumbnails
 
-    init(at: Date, app: String, title: String, jpeg: Data, small: [UInt8]) {
-        (self.at, self.app, self.title, self.jpeg, self.small) = (at, app, title, jpeg, small)
+    init(at: Date, app: String, title: String, jpeg: Data, small: [UInt8], whole: Bool = false, area: Bool = false) {
+        (self.at, self.app, self.title, self.jpeg, self.small, self.whole, self.area) = (at, app, title, jpeg, small, whole, area)
         image = NSImage(data: jpeg)
     }
     var dataURL: String { "data:image/jpeg;base64," + jpeg.base64EncodedString() }
     func caption(now: Date) -> String {
         let s = Int(now.timeIntervalSince(at))
         let when = s < 4 ? "now" : s < 90 ? "\(s) s ago" : "\(s / 60) min ago"
-        return [when, title.isEmpty ? app : "\(app) — \(title)"].joined(separator: " · ")
+        let what = title.isEmpty ? app : "\(app) — \(title)"
+        let screen = title.isEmpty ? "whole screen" : "whole screen (\(title))"
+        return [when, area ? "an area of the screen" : !whole ? what : app == "Screen" ? screen : "whole screen, \(what) in front"].joined(separator: " · ")
     }
 }
 
@@ -52,6 +56,12 @@ enum Pixels {
     }
 
     /// Never larger than `limit` on its long side, never enlarged.
+    /// The picture a question is about: as many pixels as the model reads (4,096 tokens of 28 × 28), never enlarged.
+    static let budget: CGFloat = 3_100_000
+    static func fit(_ size: CGSize, pixels: CGFloat = budget) -> CGSize {
+        let k = min(1, (pixels / max(size.width * size.height, 1)).squareRoot())
+        return CGSize(width: max(2, (size.width * k).rounded(.down)), height: max(2, (size.height * k).rounded(.down)))
+    }
     static func fit(_ size: CGSize, limit: CGFloat) -> CGSize {
         let k = min(1, limit / max(size.width, size.height, 1))
         return CGSize(width: max(2, (size.width * k).rounded()), height: max(2, (size.height * k).rounded()))
@@ -85,17 +95,27 @@ struct Recent {
 }
 
 enum ScreenError: LocalizedError {
-    case noPermission, hidden(String), nothing, unsettled, slow
+    case noPermission, hidden(String, String), nothing, unsettled, slow, gone
+    /// Why the window is left out, in words the owner can act on.
+    static func hiding(_ w: Win) -> ScreenError {
+        if Settings.isHidden(bundle: w.bundle, title: nil) { return .hidden(w.app, "it is on your never-capture list") }
+        if let word = Settings.hiddenWord(w.title) { return .hidden(w.app, "its window title contains “\(word)” (Settings → Never capture windows titled)") }
+        return .hidden(w.app, "another of its windows must not be captured")
+    }
     var errorDescription: String? {
         switch self {
         case .noPermission: return "Ghost Screen may not see the screen yet. Allow it in System Settings → Privacy & Security → Screen & System Audio Recording, then open the app again."
-        case .hidden(let a): return "\(a) is on your never-capture list, so no picture of it was taken."
+        case .hidden(let a, let why): return "No picture of \(a) was taken: \(why)."
         case .unsettled: return "The windows kept changing while the picture was taken. Ask again."
         case .slow: return "macOS did not deliver a picture of the screen. Ask again."
         case .nothing: return "There is no window to look at."
+        case .gone: return "The window you chose is closed or hidden now. It is back to the window in front."
         }
     }
 }
+
+/// What a question is about.
+enum Target: Equatable { case front, window(CGWindowID), display(CGDirectDisplayID) }
 
 /// One window on the screen, as the window server lists it.
 struct Win: Equatable {
@@ -167,14 +187,15 @@ final class Watcher {
             guard epoch == begun else { return }
             lastSmall = small
             let hidden = full.without.contains(front.pid) || Hidden.window(front, among: Watcher.windows())
-            recent.add(Shot(at: Date(), app: hidden ? "Screen" : front.app, title: hidden ? "" : front.title, jpeg: j, small: small))
+            recent.add(Shot(at: Date(), app: hidden ? "Screen" : front.app, title: hidden ? "" : front.title, jpeg: j, small: small, whole: true))
         }
     }
 
     // MARK: what is on the screen
 
-    nonisolated static func windows() -> [Win] {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    /// `everywhere`: other Spaces and minimised windows too, for a window chosen from the menu.
+    nonisolated static func windows(everywhere: Bool = false) -> [Win] {
+        let list = CGWindowListCopyWindowInfo(everywhere ? [.optionAll, .excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         return list.compactMap { w in
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, let id = w[kCGWindowNumber as String] as? CGWindowID,
                   (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.05,
@@ -191,26 +212,49 @@ final class Watcher {
         all.first { $0.layer == 0 && $0.pid != mine && $0.frame.width > 120 && $0.frame.height > 80 }
     }
 
-    /// The display the window is on, without the hidden apps and ourselves. The windows are listed again after the
-    /// picture: one that opened or changed its title meanwhile and was not left out spoils it.
+    /// The display the window is on, without the hidden apps and ourselves.
     /// `without` are the apps left out: a caption must not name one of them.
     static func display(holding f: Win, limit: CGFloat) async throws -> (image: CGImage, without: Set<pid_t>) {
+        let p = try await picture(of: { c in
+            func shared(_ d: SCDisplay) -> CGFloat { let r = d.frame.intersection(f.frame); return r.isNull ? 0 : r.width * r.height }
+            return c.displays.max(by: { shared($0) < shared($1) })
+        }, fit: { Pixels.fit($0, limit: limit) })
+        return (p.image, p.without)
+    }
+
+    /// A display, or an area of one (in its own points, from the top left), without the hidden apps and ourselves.
+    /// The windows are listed again after the picture: one that opened or changed its title meanwhile and was not left
+    /// out spoils it.
+    static func picture(of pick: (SCShareableContent) -> SCDisplay?, area: CGRect? = nil,
+                        fit: (CGSize) -> CGSize) async throws -> (image: CGImage, without: Set<pid_t>) {
         for _ in 0..<3 {
             // every window of every Space: an app that is slid into view during the picture is left out too
             let c = try await content(onScreen: false)
-            func shared(_ d: SCDisplay) -> CGFloat { let r = d.frame.intersection(f.frame); return r.isNull ? 0 : r.width * r.height }
-            guard let d = c.displays.max(by: { shared($0) < shared($1) }) else { throw ScreenError.nothing }
+            guard let d = pick(c) else { throw ScreenError.nothing }
             var out = Hidden.pids(windows()).union([mine])
             for w in c.windows { if let a = w.owningApplication, Settings.isHidden(bundle: a.bundleIdentifier, title: w.title) { out.insert(a.processID) } }
             let filter = SCContentFilter(display: d, excludingApplications: c.applications.filter { out.contains($0.processID) }, exceptingWindows: [])
             let left = Set(c.applications.map(\.processID)).intersection(out)
             let k = CGFloat(filter.pointPixelScale)
-            let image = try await capture(filter, Pixels.fit(CGSize(width: d.frame.width * k, height: d.frame.height * k), limit: limit))
+            let part = area.map { $0.intersection(CGRect(x: 0, y: 0, width: d.frame.width, height: d.frame.height)) }
+            if let part, part.isNull || part.width < 4 || part.height < 4 { throw ScreenError.nothing }
+            let pts = part?.size ?? CGSize(width: d.frame.width, height: d.frame.height)
+            let image = try await capture(filter, fit(CGSize(width: pts.width * k, height: pts.height * k)), source: part)
             try await Task.sleep(for: .milliseconds(120))        // a title follows its page a moment later
             // (our own windows are not asked for here: they are left out by the filter and marked not to be shared)
             if Hidden.pids(windows()).subtracting([mine]).isSubset(of: left) { return (image, out) }
         }
         throw ScreenError.unsettled
+    }
+
+    /// The displays by name, for choosing one.
+    static func displays() -> [(id: CGDirectDisplayID, name: String)] {
+        NSScreen.screens.compactMap { s in (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map { (CGDirectDisplayID($0.uint32Value), s.localizedName) } }
+    }
+    /// Windows that may be asked about, for choosing one: never the hidden ones, nor their titles.
+    static func choices(_ all: [Win] = windows()) -> [Win] {
+        var seen = Set<CGWindowID>()
+        return all.filter { $0.layer == 0 && $0.pid != mine && $0.frame.width > 120 && $0.frame.height > 80 && !Hidden.window($0, among: all) && seen.insert($0.id).inserted }
     }
 
     private final class Once { var open = true; var stop: (() -> Void)? }
@@ -237,9 +281,10 @@ final class Watcher {
         try await within(10) { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreen) }
     }
 
-    static func capture(_ filter: SCContentFilter, _ size: CGSize, children: Bool = true) async throws -> CGImage {
+    static func capture(_ filter: SCContentFilter, _ size: CGSize, children: Bool = true, source: CGRect? = nil) async throws -> CGImage {
         let c = SCStreamConfiguration()
         c.width = Int(size.width); c.height = Int(size.height)
+        if let source { c.sourceRect = source }
         c.showsCursor = false
         c.ignoreShadowsSingleWindow = true
         c.includeChildWindows = children
@@ -247,35 +292,65 @@ final class Watcher {
     }
 
     /// The picture for a question: the front window in full detail, or the whole screen.
-    func now(wholeScreen: Bool = Settings.wholeScreen) async throws -> Shot {
+    func now(wholeScreen: Bool = Settings.wholeScreen, target: Target = .front) async throws -> Shot {
         guard CGPreflightScreenCaptureAccess() else { throw ScreenError.noPermission }
         let begun = epoch
-        for _ in 0..<3 {
-            let before = Watcher.windows()
-            guard let f = Watcher.front(before) else { throw ScreenError.nothing }
-            if Hidden.window(f, among: before) { throw ScreenError.hidden(f.app) }
+        if case .display(let id) = target {
+            let p = try await Watcher.picture(of: { $0.displays.first { $0.displayID == id } }, fit: { Pixels.fit($0) })
+            guard epoch == begun else { throw ScreenError.unsettled }
+            guard let j = Pixels.jpeg(p.image, quality: 0.8) else { throw ScreenError.nothing }
+            let name = Watcher.displays().count > 1 ? Watcher.displays().first { $0.id == id }?.name ?? "" : ""
+            return Shot(at: Date(), app: "Screen", title: name, jpeg: j, small: Pixels.grey(p.image), whole: true)
+        }
+        let whole = wholeScreen && target == .front, chosenOne = target != .front
+        for attempt in 0..<3 {
+            let before = Watcher.windows(everywhere: chosenOne)
+            let chosen: Win?
+            if case .window(let id) = target { chosen = before.first { $0.id == id }; if chosen == nil { throw ScreenError.gone } }
+            else { chosen = Watcher.front(before) }
+            guard let f = chosen else { throw ScreenError.nothing }
+            if Hidden.window(f, among: before) { throw target == .front ? ScreenError.hiding(f) : ScreenError.gone }
             let image: CGImage, kids = !Hidden.pids(before).contains(f.pid)
-            if wholeScreen {
-                let d = try await Watcher.display(holding: f, limit: 1920)
-                if d.without.contains(f.pid) { throw ScreenError.hidden(f.app) }      // it would be a picture without it
+            if whole {
+                let d = try await Watcher.picture(of: { c in
+                    func shared(_ d: SCDisplay) -> CGFloat { let r = d.frame.intersection(f.frame); return r.isNull ? 0 : r.width * r.height }
+                    return c.displays.max(by: { shared($0) < shared($1) })
+                }, fit: { Pixels.fit($0) })
+                if d.without.contains(f.pid) { throw ScreenError.hidden(f.app, "another of its windows must not be captured") }      // it would be a picture without it
                 image = d.image
             } else {
-                let c = try await Watcher.content(onScreen: true)
-                guard let w = c.windows.first(where: { $0.windowID == f.id }) else { continue }     // it just closed
+                // every Space: a window chosen from the list may be behind others, on another display or another Space
+                let c = try await Watcher.content(onScreen: !chosenOne)
+                guard let w = c.windows.first(where: { $0.windowID == f.id }) else { if target == .front { continue }; throw ScreenError.gone }
                 let filter = SCContentFilter(desktopIndependentWindow: w)
                 let k = CGFloat(filter.pointPixelScale)
-                image = try await Watcher.capture(filter, Pixels.fit(CGSize(width: w.frame.width * k, height: w.frame.height * k), limit: 1920),
+                image = try await Watcher.capture(filter, Pixels.fit(CGSize(width: w.frame.width * k, height: w.frame.height * k)),
                                                   children: kids)     // a pop-up of its hidden window
                 try await Task.sleep(for: .milliseconds(120))
             }
-            let after = Watcher.windows()
+            let after = Watcher.windows(everywhere: chosenOne)
             guard epoch == begun else { throw ScreenError.unsettled }
-            guard let g = after.first(where: { $0.id == f.id }), g.title == f.title else { continue }  // another page by now
-            if !wholeScreen, kids, Hidden.pids(after).contains(f.pid) { continue }      // one opened while we looked
-            if Hidden.window(g, among: after) { throw ScreenError.hidden(g.app) }
+            guard let g = after.first(where: { $0.id == f.id }) else { if target == .front { continue }; throw ScreenError.gone }
+            // another page by now; a title that never stands still (a spinner in a terminal) is taken on the last try
+            let settled = g.title == f.title
+            if !settled && attempt < 2 { continue }
+            if !whole, kids, Hidden.pids(after).contains(f.pid) { continue }      // one opened while we looked
+            if Hidden.window(g, among: after) { throw target == .front ? ScreenError.hiding(g) : ScreenError.gone }
             guard let j = Pixels.jpeg(image, quality: 0.8) else { throw ScreenError.nothing }
-            return Shot(at: Date(), app: f.app, title: f.title, jpeg: j, small: Pixels.grey(image))
+            return Shot(at: Date(), app: f.app, title: settled ? f.title : "", jpeg: j, small: Pixels.grey(image), whole: whole)
         }
         throw ScreenError.unsettled
+    }
+
+    /// An area the owner marked, in global points from the top left of the main display.
+    func area(_ r: CGRect, on id: CGDirectDisplayID) async throws -> Shot {
+        guard CGPreflightScreenCaptureAccess() else { throw ScreenError.noPermission }
+        let begun = epoch
+        let o = CGDisplayBounds(id).origin                  // the same coordinates as the window list's
+        let part = r.offsetBy(dx: -o.x, dy: -o.y)
+        let q = try await Watcher.picture(of: { $0.displays.first { $0.displayID == id } }, area: part, fit: { Pixels.fit($0) })
+        guard epoch == begun else { throw ScreenError.unsettled }
+        guard let j = Pixels.jpeg(q.image, quality: 0.85) else { throw ScreenError.nothing }
+        return Shot(at: Date(), app: "Screen", title: "", jpeg: j, small: Pixels.grey(q.image), area: true)
     }
 }

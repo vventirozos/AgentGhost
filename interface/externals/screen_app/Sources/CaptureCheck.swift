@@ -61,6 +61,14 @@ enum CaptureCheck {
             let before = Watcher.windows().contains { $0.pid == p.processIdentifier }
             await visible(what)
             await look(what + (seen ? " shows" : " is not in a filtered picture"), seen: seen)
+            if program == other, let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map({ CGDirectDisplayID($0.uint32Value) }) {
+                // an area marked over it, as the owner would: the window fills it, or it is left out
+                let g = AreaPicker.topLeft(spot.insetBy(dx: 60, dy: 60), mainHeight: NSScreen.screens.first?.frame.height ?? 0)
+                do {
+                    let s = try await Watcher().area(g, on: id), m = NSImage(data: s.jpeg)?.cgImage(forProposedRect: nil, context: nil, hints: nil).map(magenta) ?? -1
+                    note(what + (seen ? " fills an area marked over it" : " is not in an area marked over it"), seen ? m > 0.9 : m == 0, String(format: "%.4f", m))
+                } catch { note("an area", false, error.localizedDescription) }
+            }
             note("it was there all along", before && p.isRunning && Watcher.windows().contains { $0.pid == p.processIdentifier })
             p.terminate(); p.waitUntilExit()
         }

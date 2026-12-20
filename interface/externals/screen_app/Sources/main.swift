@@ -5,6 +5,9 @@ import SwiftUI
 /// Takes the keyboard without bringing the app to the front: the window being asked about stays in front.
 final class AskPanel: NSPanel {
     var onClose: () -> Void = {}
+    /// Off: macOS leaves the window out of screenshots, recordings and calls. Our own pictures never hold it either way
+    /// (the capture filter leaves this app out).
+    var inScreenshots = false { didSet { sharingType = inScreenshots ? .readOnly : .none } }
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) { close() }
     override func close() { super.close(); onClose() }
@@ -51,6 +54,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settings: NSWindow?
     private var hotkey: EventHotKeyRef?
     private var hotkeyWorks = false
+    private let picker = AreaPicker()
+    private var unread = false                      // an answer came while the box was closed
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Importer.run()
@@ -62,10 +67,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
         panel.level = .floating; panel.isMovableByWindowBackground = true; panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.sharingType = .none                        // a wish only: our own pictures leave this app out by filter
+        panel.inScreenshots = false
         panel.isReleasedWhenClosed = false
         panel.onClose = { [weak self] in self?.chat.closed() }
         chat.close = { [weak self] in self?.panel.close() }
+        chat.settings = { [weak self] in self?.openSettings() }
+        chat.permission = { [weak self] in self?.permission() }
+        chat.selectArea = { [weak self] in self?.selectArea() }
+        chat.answered = { [weak self] in guard let self, !self.panel.isVisible else { return }; self.unread = true; self.icon() }
+        panel.title = "Ghost Screen"
         chat.enlarge = { [weak self] s, c in self?.enlarge(s, c) }
         // on the next turn: New and the toggles forget from inside the view that is replaced
         chat.forgotten = { [weak self] in DispatchQueue.main.async { self.map { $0.panel.show(PanelView(chat: $0.chat)); $0.chat.focusTick += 1 } } }
@@ -85,11 +95,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let bar = NSMenu(), i = NSMenuItem()
         i.submenu = edit; bar.addItem(i)
+        let file = NSMenu(title: "File"), j = NSMenuItem()          // ⌘W for the settings window
+        file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        j.submenu = file; bar.addItem(j)
         return bar
     }
 
     private func icon() {
-        item.button?.image = Look.menuBar(paused: Settings.paused)
+        item.button?.image = Look.menuBar(paused: Settings.paused, dot: unread)
     }
 
     func menuNeedsUpdate(_ m: NSMenu) {
@@ -97,28 +110,61 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         func add(_ t: String, _ a: Selector, _ k: String = "", _ mods: NSEvent.ModifierFlags = [.command]) {
             let i = m.addItem(withTitle: t, action: a, keyEquivalent: k); i.target = self; i.keyEquivalentModifierMask = mods
         }
-        add(hotkeyWorks ? "Ask About the Screen" : "Ask About the Screen (⌃⌥S is taken)", #selector(toggle), hotkeyWorks ? "s" : "", [.control, .option])
+        let key = Settings.hotKeys[Settings.hotKey].name
+        add(hotkeyWorks ? "Ask About the Screen   \(key)" : "Ask About the Screen (\(key) is taken: choose another in Settings)", #selector(toggle))
+        add("Ask About an Area…", #selector(selectArea))
         add(Settings.paused ? "Resume Remembering" : "Pause Remembering", #selector(pause))
-        if let f = Watcher.front(), !f.bundle.isEmpty, !Settings.builtInHidden.contains(f.bundle) {
+        if let f = Watcher.front(), !Settings.builtInHidden.contains(f.bundle) {
             m.addItem(.separator())
-            add(Settings.userHidden.contains(f.bundle) ? "Capture \(f.app) Again" : "Never Capture \(f.app)", #selector(hideApp))
+            if f.bundle.isEmpty {                       // nothing to remember it by: a title word still hides it
+                m.addItem(withTitle: "\(f.app) can't be hidden by name: use a title word in Settings", action: nil, keyEquivalent: "").isEnabled = false
+            } else {
+                let again = Settings.userHidden.contains(f.bundle)
+                add(again ? "Capture \(f.app) Again" : "Never Capture \(f.app)", again ? #selector(showApp(_:)) : #selector(hideApp(_:)))
+                m.items.last?.representedObject = f.bundle      // the app named, even if another comes to the front meanwhile
+            }
         }
         m.addItem(.separator())
+        add("Show in Screenshots", #selector(screenshots)); m.items.last?.state = panel.inScreenshots ? .on : .off
+        m.items.last?.toolTip = "Also in recordings and shared screens. Off again when the app restarts."
         if !CGPreflightScreenCaptureAccess() { add("Allow Screen Recording…", #selector(permission)) }
         add("Settings…", #selector(openSettings), ",")
         add("Quit Ghost Screen", #selector(quit), "q")
     }
 
+    /// The box steps aside while an area is marked, and comes back with it.
+    @objc func selectArea() {
+        let was = panel.isVisible
+        panel.orderOut(nil); enlarged?.close()
+        picker.start { [weak self] r in
+            guard let self else { return }
+            guard let (rect, id) = r else { if was { self.reopen() }; return }
+            Task { @MainActor in
+                var problem = ""
+                do { self.chat.pin(try await self.watcher.area(rect, on: id)) } catch { problem = "No picture of the area: " + error.localizedDescription }
+                self.reopen(); self.chat.choiceChanged(); self.chat.notice = problem
+                if let s = self.chat.pinned { self.chat.show(s) }
+            }
+        }
+    }
+    private func reopen() { if panel.isVisible { panel.makeKey() } else { toggle() } }
+
     @objc func toggle() {
-        if panel.isVisible { panel.close(); return }
+        if picker.active { picker.finish(nil); return }          // the key during marking cancels it
+        if panel.isVisible {                            // back to it after clicking elsewhere; closed only from itself
+            if panel.isKeyWindow { panel.close() } else { panel.makeKey(); chat.focusTick += 1 }
+            return
+        }
         chat.refreshTarget()
         if let s = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             let f = s.visibleFrame
-            chat.tallest = min(620, f.height - 20)
+            chat.tallest = min(760, (f.height * 0.8).rounded())
             panel.show(PanelView(chat: chat))
-            panel.setFrameTopLeftPoint(NSPoint(x: f.midX - panel.frame.width / 2, y: f.maxY - f.height * 0.16))
+            panel.setFrameTopLeftPoint(NSPoint(x: f.midX - panel.frame.width / 2, y: f.maxY - f.height * 0.1))
+            panel.keepOnScreen()
         }
         panel.makeKeyAndOrderFront(nil)
+        unread = false; icon()
         chat.focusTick += 1
         chat.opened()
     }
@@ -131,7 +177,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let fit = min(1, v.width * 0.9 / size.width, v.height * 0.85 / size.height)
         let w = AskPanel(contentRect: NSRect(x: 0, y: 0, width: max(320, size.width * fit), height: max(200, size.height * fit)),
                          styleMask: [.nonactivatingPanel, .titled, .closable, .resizable], backing: .buffered, defer: false)
-        w.title = caption; w.isReleasedWhenClosed = false; w.isRestorable = false; w.sharingType = .none
+        w.title = caption; w.isReleasedWhenClosed = false; w.isRestorable = false; w.inScreenshots = panel.inScreenshots
         w.level = .floating; w.hidesOnDeactivate = false; w.collectionBehavior = panel.collectionBehavior
         w.contentView = NSHostingView(rootView: Enlarged(image: img))
         w.onClose = { [weak self, weak w] in
@@ -144,18 +190,27 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         w.makeKeyAndOrderFront(nil)
     }
     @objc func pause() { Settings.paused.toggle(); if Settings.paused { watcher.forget() }; icon() }
-    @objc func hideApp() {
-        guard let b = Watcher.front()?.bundle, !b.isEmpty else { return }
-        if let i = Settings.userHidden.firstIndex(of: b) { Settings.userHidden.remove(at: i) } else { Settings.userHidden.append(b) }
+    @objc func hideApp(_ i: NSMenuItem) {
+        guard let b = i.representedObject as? String, !Settings.userHidden.contains(b) else { return }
+        Settings.userHidden.append(b)
         watcher.forget()                                  // pictures that may already show it
     }
+    @objc func showApp(_ i: NSMenuItem) {
+        guard let b = i.representedObject as? String else { return }
+        Settings.userHidden.removeAll { $0 == b }
+    }
+    @objc func screenshots() { panel.inScreenshots.toggle(); enlarged?.inScreenshots = panel.inScreenshots }
     @objc func permission() {
         CGRequestScreenCaptureAccess()
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
     }
     @objc func openSettings() {
         settings?.close()
-        let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(f: SettingsForm(), saved: { [weak self] in self?.watcher.forget() }) { [weak self] in self?.settings?.close() }))
+        let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(f: SettingsForm(), saved: { [weak self] in
+            guard let self else { return nil }
+            self.watcher.forget()
+            return self.registerHotkey() ? nil : "That key is taken by another app. The box still opens with \(Settings.hotKeys[Settings.hotKey].name)."
+        }) { [weak self] in self?.settings?.close() }))
         w.title = "Ghost Screen Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false; w.isRestorable = false; w.sharingType = .none
         settings = w
         NSApp.activate(ignoringOtherApps: true); w.center(); w.makeKeyAndOrderFront(nil)
@@ -163,15 +218,31 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func quit() { NSApp.terminate(nil) }
 
     /// ⌃⌥S, through the hot-key service: it needs no permission to watch the keyboard.
-    private func registerHotkey() {
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
-            let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
-            MainActor.assumeIsolated { app.toggle() }
-            return noErr
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
-        hotkeyWorks = RegisterEventHotKey(UInt32(kVK_ANSI_S), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x47485343, id: 1),
-                            GetApplicationEventTarget(), 0, &hotkey) == noErr
+    private var handler = false
+    private var lastKey = Settings.hotKey
+    /// The key chosen in the settings; one taken by another app gives way to the one before it.
+    @discardableResult func registerHotkey() -> Bool {
+        if !handler {
+            handler = true
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
+                let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
+                MainActor.assumeIsolated { app.toggle() }
+                return noErr
+            }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
+        }
+        if let h = hotkey { UnregisterEventHotKey(h); hotkey = nil }
+        let k = Settings.hotKeys[Settings.hotKey]
+        // exclusive: an app that asks for it later gets an error. One that holds it without asking for that cannot
+        // be seen from here (measured: both get it, and both react).
+        func take(_ k: (name: String, code: Int, mods: Int)) -> Bool {
+            RegisterEventHotKey(UInt32(k.code), UInt32(k.mods), EventHotKeyID(signature: 0x47485343, id: 1),
+                                GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &hotkey) == noErr
+        }
+        if take(k) { hotkeyWorks = true; lastKey = Settings.hotKey; return true }
+        if lastKey != Settings.hotKey { Settings.hotKey = lastKey; hotkeyWorks = take(Settings.hotKeys[lastKey]); return false }
+        hotkeyWorks = false
+        return false
     }
 }
 
