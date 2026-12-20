@@ -223,6 +223,8 @@ def prune_recordings(root: Path, keep: Optional[Path] = None, today: Optional[da
         for f in Path(root).glob("*.jsonl"):
             try:
                 d = datetime.date.fromisoformat(f.stem)
+                if d.isoformat() != f.stem:               # 3.11+ also reads 20261220
+                    continue
             except ValueError:
                 continue                                  # not a day file: never ours to delete
             files.append((d, f))

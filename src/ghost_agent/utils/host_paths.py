@@ -66,12 +66,30 @@ def sandbox_boundary(sandbox_dir) -> Path:
     return outer_root(sandbox_dir).resolve()
 
 
+def resolve_path(path) -> Path:
+    """``Path.resolve()`` that raises RuntimeError on a symlink loop on every Python. Since 3.13 the stdlib call
+    returns the looped path instead, so a check that read the error as "cannot tell, refuse" passed it."""
+    p = Path(path)
+    try:
+        return p.resolve(strict=True)
+    except OSError as e:                     # (3.10-3.12 raise the RuntimeError themselves)
+        if e.errno == _errno.ELOOP:
+            raise RuntimeError(f"Symlink loop from {str(p)!r}") from e
+    real = p.resolve()
+    try:
+        os.stat(real)                        # `missing/../loop`: the strict call stopped at the missing part
+    except OSError as e:
+        if e.errno == _errno.ELOOP:
+            raise RuntimeError(f"Symlink loop from {str(p)!r}") from e
+    return real
+
+
 def within_sandbox(path, sandbox_dir) -> bool:
     """True when ``path`` resolves inside the outer sandbox root (or is it).
     Never raises; an unresolvable path is outside."""
     try:
         root = sandbox_boundary(sandbox_dir)
-        real = Path(str(path)).resolve()
+        real = resolve_path(str(path))
     except (OSError, ValueError, RuntimeError):
         return False
     return real == root or root in real.parents

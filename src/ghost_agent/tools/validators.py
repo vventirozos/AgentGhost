@@ -58,7 +58,7 @@ _ANSI_C_ESC = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b
 def _ansi_c_unquote(s: str) -> str:
     """`s` with bash's ANSI-C `$'…'` quoting decoded into a plain single-quoted word and a locale `$"…"` read as
     `"…"` (§4UY r1: `bash -c $'rm -rf /etc'` and `rm -rf $'/'` read as the words `$rm` / `$/` and passed). Only
-    outside quotes, an escaped `\$'` stays as written."""
+    outside quotes, an escaped `\\$'` stays as written."""
     out, i, q = [], 0, None
     while i < len(s):
         c = s[i]

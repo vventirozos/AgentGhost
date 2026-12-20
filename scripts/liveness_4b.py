@@ -27,6 +27,7 @@ subset is the silent bug.
 from __future__ import annotations
 
 import argparse
+import ast
 import dis
 import sys
 from collections import defaultdict
@@ -38,7 +39,14 @@ def _instructions(code):
     return list(dis.get_instructions(code))
 
 
-def _build_cfg(instrs):
+def _line(i):
+    """The line an instruction starts, or None (3.13: `starts_line` is a bool, the number is `line_number`)."""
+    if isinstance(i.starts_line, bool):
+        return i.line_number if i.starts_line else None
+    return i.starts_line
+
+
+def _build_cfg(instrs, code=None):
     """{offset: [successor offsets]} — conservative, plus handler edges."""
     by_off = {i.offset: i for i in instrs}
     order = [i.offset for i in instrs]
@@ -54,13 +62,17 @@ def _build_cfg(instrs):
             handler_stack.append(i.argval)
         elif i.opname == "POP_BLOCK" and handler_stack:
             handler_stack.pop()
+    for e in getattr(dis.Bytecode(code), "exception_entries", ()) if code is not None else ():   # 3.11+: a table
+        for o in order:
+            if e.start <= o < e.end:
+                active[o].append(e.target)
     for i in instrs:
         o = i.offset
-        if i.opname in ("RETURN_VALUE", "RERAISE", "RAISE_VARARGS"):
+        if i.opname in ("RETURN_VALUE", "RETURN_CONST", "RERAISE", "RAISE_VARARGS"):
             pass                                   # no fall-through
         elif i.opcode in dis.hasjabs or i.opcode in dis.hasjrel:
             succ[o].append(i.argval)
-            if i.opname not in ("JUMP_ABSOLUTE", "JUMP_FORWARD"):
+            if i.opname not in ("JUMP_ABSOLUTE", "JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"):
                 if nxt[o] is not None:
                     succ[o].append(nxt[o])         # conditional: fall-through
         elif nxt[o] is not None:
@@ -70,10 +82,55 @@ def _build_cfg(instrs):
     return by_off, order, succ
 
 
-def _uses_defs(instr):
-    """(used, defined) local names for one instruction."""
-    if instr.opname == "LOAD_FAST":
+def _comprehension_names(code):
+    """instr -> names that belong to a comprehension there. 3.12+ runs comprehensions inline, so their loop
+    variables became locals of the function (saved and restored around it); they are not the function's own.
+    The first iterable is evaluated outside, so a name read there still counts."""
+    if sys.version_info < (3, 12):
+        return lambda i: ()
+    with open(code.co_filename, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    spans = []
+    last = max((ln for _, _, ln in code.co_lines() if ln), default=0)
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp)) and code.co_firstlineno <= n.lineno <= last:
+            it = n.generators[0].iter
+            names = {x.id for g in n.generators for x in ast.walk(g.target) if isinstance(x, ast.Name)}
+            spans.append(((n.lineno, n.col_offset), (n.end_lineno, n.end_col_offset),
+                          (it.lineno, it.col_offset), (it.end_lineno, it.end_col_offset), names))
+
+    def names_at(i):
+        p = i.positions
+        if p is None or p.lineno is None or p.col_offset is None:
+            return ()
+        a, b = (p.lineno, p.col_offset), (p.end_lineno, p.end_col_offset)
+        out = set()
+        for s, e, is_, ie, names in spans:
+            if s <= a and b <= e and not (is_ <= a and b <= ie):
+                out |= names
+        return out
+    return names_at
+
+
+def _uses_defs(instr, own=()):
+    """(used, defined) local names for one instruction, without the names in ``own``."""
+    u, d = _raw_uses_defs(instr)
+    return (u - set(own), d - set(own)) if own else (u, d)
+
+
+def _raw_uses_defs(instr):
+    if instr.opname in ("LOAD_FAST", "LOAD_FAST_CHECK"):
         return {instr.argval}, set()
+    if instr.opname == "LOAD_FAST_AND_CLEAR":            # an inlined comprehension saves the outer name
+        return {instr.argval}, {instr.argval}
+    # 3.13 pairs; argval is (first, second)
+    if instr.opname == "LOAD_FAST_LOAD_FAST":
+        return set(instr.argval), set()
+    if instr.opname == "STORE_FAST_STORE_FAST":
+        return set(), set(instr.argval)
+    if instr.opname == "STORE_FAST_LOAD_FAST":           # stores the first, then loads the second
+        a, b = instr.argval
+        return ({b} - {a}), {a}
     if instr.opname == "STORE_FAST":
         return set(), {instr.argval}
     if instr.opname == "DELETE_FAST":
@@ -83,19 +140,20 @@ def _uses_defs(instr):
 
 def liveness(code):
     instrs = _instructions(code)
-    by_off, order, succ = _build_cfg(instrs)
+    by_off, order, succ = _build_cfg(instrs, code)
+    comp = _comprehension_names(code)
+    use_def = {o: _uses_defs(by_off[o], comp(by_off[o])) for o in order}
     live_in = {o: set() for o in order}
     live_out = {o: set() for o in order}
     changed = True
     while changed:
         changed = False
         for o in reversed(order):
-            i = by_off[o]
             out = set()
             for s in succ[o]:
                 if s in live_in:
                     out |= live_in[s]
-            use, dfn = _uses_defs(i)
+            use, dfn = use_def[o]
             new_in = use | (out - dfn)
             if new_in != live_in[o] or out != live_out[o]:
                 live_in[o], live_out[o] = new_in, out
@@ -115,12 +173,14 @@ def definitely_bound(code, target_offset):
     mode (1) of the 2026-07-23 attempt, and it is what this computes.
     """
     instrs = _instructions(code)
-    by_off, order, succ = _build_cfg(instrs)
+    by_off, order, succ = _build_cfg(instrs, code)
     preds = defaultdict(list)
     for o in order:
         for s_ in succ[o]:
             preds[s_].append(o)
     ALL = set(code.co_varnames) | set(getattr(code, "co_cellvars", ()))
+    comp = _comprehension_names(code)
+    own = {o: comp(by_off[o]) for o in order}
     entry = order[0]
     # params are bound on entry
     nargs = code.co_argcount + code.co_kwonlyargcount
@@ -141,8 +201,10 @@ def definitely_bound(code, target_offset):
                     in_ &= out[p_]
             i = by_off[o]
             new_out = set(in_)
-            if i.opname in ("STORE_FAST", "STORE_DEREF"):
+            if i.opname == "STORE_DEREF":
                 new_out.add(i.argval)
+            elif i.opname.startswith("STORE_FAST"):
+                new_out |= _uses_defs(i, own[o])[1]
             elif i.opname in ("DELETE_FAST", "DELETE_DEREF"):
                 new_out.discard(i.argval)
             if o == target_offset:
@@ -164,8 +226,8 @@ def region_offsets(instrs, start_line, end_line):
     cur = None
     inside = []
     for i in instrs:
-        if i.starts_line is not None:
-            cur = i.starts_line
+        if _line(i) is not None:
+            cur = _line(i)
         if cur is not None and start_line <= cur <= end_line:
             inside.append(i.offset)
     return inside
@@ -186,6 +248,7 @@ def main():
     instrs = _instructions(code)
     by_off, order, succ, live_in, live_out = liveness(code)
 
+    comp = _comprehension_names(code)
     inside = set(region_offsets(instrs, args.start, args.end))
     if not inside:
         print("NO INSTRUCTIONS in that line range")
@@ -195,7 +258,7 @@ def main():
 
     writes, reads = set(), set()
     for o in inside:
-        u, d = _uses_defs(by_off[o])
+        u, d = _uses_defs(by_off[o], comp(by_off[o]))
         reads |= u
         writes |= d
 

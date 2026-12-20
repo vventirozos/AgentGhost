@@ -8,7 +8,6 @@ import logging
 import uuid
 import base64
 import datetime
-import ast
 import contextvars
 import hashlib
 import json
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import List, Optional
 from ..sandbox.jobs import PROMOTED_RESULT_MARKER
 from ..utils.logging import Icons, pretty_log
+from ..utils.pysyntax import parse_python
 from ..utils.sanitizer import sanitize_code
 from .file_system import _get_safe_path
 
@@ -1033,7 +1033,7 @@ def _several_inline_programs(command: str) -> bool:
         if interp == "bash":
             continue
         try:
-            ast.parse(body)
+            parse_python(body)
         except (SyntaxError, ValueError):
             return False
     return True
@@ -2413,7 +2413,7 @@ async def tool_execute(filename: str = None, content: str = None, sandbox_dir: P
                         and _inline_py_match.group("interp") != "bash"
                         and not (_inline_py_match.group("post") or "").strip()):
                     try:
-                        ast.parse(_body)
+                        parse_python(_body)
                     except (SyntaxError, ValueError):
                         pass
                     else:

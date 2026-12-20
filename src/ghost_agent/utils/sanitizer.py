@@ -1,8 +1,9 @@
 import re
 import tokenize
 import io
-import ast
 from typing import Optional, Tuple, List
+
+from .pysyntax import parse_python
 
 # Upper bound on input size for the *looser* fence scans. The strict
 # primary pattern is newline-anchored and safe at any size; the tolerant
@@ -107,9 +108,8 @@ def extract_code_from_markdown(text: str, filename: str = "") -> str:
         # do we extract.
         ext = str(filename).split('.')[-1].lower() if filename else ""
         if ext == "py":
-            import ast
             try:
-                ast.parse(text)
+                parse_python(text)
                 # The whole input is valid Python → keep it whole.
                 # The trailing `.strip()` here matches the old return
                 # shape (downstream expects stripped content).
@@ -204,7 +204,7 @@ def fix_python_syntax(code: str) -> str:
     # mangled result still parses, downstream verification cannot catch
     # it: the corruption is committed to disk and executed silently.
     try:
-        ast.parse(code)
+        parse_python(code)
         return code
     except SyntaxError:
         pass
@@ -218,7 +218,7 @@ def fix_python_syntax(code: str) -> str:
     if "\\n" in code and code.count('\n') == 0:
         speculative_code = code.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\'", "'")
         try:
-            ast.parse(speculative_code)
+            parse_python(speculative_code)
             code = speculative_code
         except SyntaxError:
             pass
@@ -230,7 +230,7 @@ def fix_python_syntax(code: str) -> str:
     max_retries = 20
     for _ in range(max_retries):
         try:
-            ast.parse("\n".join(lines))
+            parse_python("\n".join(lines))
             return "\n".join(lines)
         except SyntaxError as e:
             msg = e.msg.lower() if e.msg else ""
@@ -277,7 +277,7 @@ def fix_python_syntax(code: str) -> str:
                     break
                     
             # --- HEAL: UNTERMINATED STRINGS ---
-            elif "unterminated string literal" in msg or "eol while scanning string literal" in msg:
+            elif "unterminated string literal" in msg or "unterminated f-string literal" in msg or "eol while scanning string literal" in msg:
                 dq_count = line.count('"') - line.count('\\"')
                 sq_count = line.count("'") - line.count("\\'")
                 if dq_count % 2 != 0:
@@ -340,7 +340,7 @@ def fix_python_syntax(code: str) -> str:
     fixed_lines = [_repair_line(line) for line in lines]
     code = "\n".join(fixed_lines)
     try:
-        ast.parse(code)
+        parse_python(code)
         return code
     except SyntaxError:
         pass
@@ -393,7 +393,7 @@ def _strip_cdata_envelope(content: str) -> str:
     if stripped.startswith("<![CDATA["):
         candidate = stripped[len("<![CDATA["):]
         try:
-            ast.parse(candidate)
+            parse_python(candidate)
             return candidate
         except SyntaxError:
             pass
@@ -404,7 +404,7 @@ def _strip_cdata_envelope(content: str) -> str:
         idx = right_stripped.rfind("]]>")
         candidate = right_stripped[:idx]
         try:
-            ast.parse(candidate)
+            parse_python(candidate)
             return candidate
         except SyntaxError:
             pass
@@ -431,7 +431,7 @@ def _try_html_unescape_rescue(content: str, ext: str) -> str:
         return content  # quick reject: no HTML entities possible
     # Cheap parse-check first: if we ALREADY parse, don't touch.
     try:
-        ast.parse(content)
+        parse_python(content)
         return content
     except SyntaxError:
         pass
@@ -440,7 +440,7 @@ def _try_html_unescape_rescue(content: str, ext: str) -> str:
     if decoded == content:
         return content
     try:
-        ast.parse(decoded)
+        parse_python(decoded)
         return decoded
     except SyntaxError:
         return content  # decode didn't help — leave original
@@ -485,13 +485,13 @@ def sanitize_code(content: str, filename: str) -> Tuple[str, Optional[str]]:
         content = fix_python_syntax(content)
         # Final Verification
         try:
-            ast.parse(content)
+            parse_python(content)
         except SyntaxError as e:
             # Compare: did the heal pass make it WORSE? If the pre-heal
             # version parses but the post-heal version doesn't, the
             # healer corrupted something — return the pre-heal version.
             try:
-                ast.parse(pre_heal_snapshot)
+                parse_python(pre_heal_snapshot)
                 return pre_heal_snapshot, f"SyntaxError after healing ({e}); reverted to pre-heal version"
             except SyntaxError:
                 # Pre-heal was ALSO broken. Return the post-heal version

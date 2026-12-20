@@ -33,6 +33,9 @@ class Outcome(str, enum.Enum):
     FAILED = "failed"
     UNKNOWN = "unknown"
 
+    def __format__(self, spec):  # the value, on every Python (3.12+ printed "Outcome.X" in an f-string)
+        return str.__format__(self.value, spec)
+
 
 @dataclass
 class ToolCall:

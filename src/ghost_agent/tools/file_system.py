@@ -215,7 +215,8 @@ def _looks_like_complete_python_module(text: str) -> bool:
         return False
     try:
         import ast
-        tree = ast.parse(text)
+        from ..utils.pysyntax import parse_python
+        tree = parse_python(text)
     except Exception:
         return False
     has_import = False
@@ -1110,8 +1111,9 @@ def _parent_swapped(sandbox_dir, path: Path):
     if the directory has since become a link that leaves the sandbox, the
     temp file would land outside. Re-resolve the parent NOW and refuse when
     it no longer lies under a sandbox root. None when it is fine."""
+    from ..utils.host_paths import resolve_path
     try:
-        real = Path(path).parent.resolve()
+        real = resolve_path(Path(path).parent)
         roots = _edit_roots(Path(str(sandbox_dir)))
         if any(real == r or r in real.parents for r in roots):
             return None
@@ -1369,7 +1371,8 @@ def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool =
             pass
 
     # 2. Resolve to absolute path inside the anchor root
-    target_path = (anchor / clean_name).resolve()
+    from ..utils.host_paths import resolve_path
+    target_path = resolve_path(anchor / clean_name)
 
     # 2b. §4XC C1: the scope's own folders must be real directories, and the
     # target must lie inside the RESOLVED OUTER root. Step 3 alone contained
@@ -5035,10 +5038,10 @@ async def _syntax_feedback(path: Path, filename: str, *, in_progress: bool = Fal
         # blanket except below, silently SKIPPING the whole syntax check.
         # Mirrors the same fix already applied to tool_write_file's write.
         if ext == "py":
-            import ast
+            from ..utils.pysyntax import parse_python
             _pytext = _text
             try:
-                ast.parse(_pytext)
+                parse_python(_pytext)
             except SyntaxError as se:
                 err = f"{se.msg} (line {se.lineno}, col {se.offset})"
                 # Whole-file DOUBLE-ESCAPE shape (2026-08-01, req 50855398):
@@ -5236,6 +5239,9 @@ _SYNTAX_FIX_RECIPES = (
      "is written '\\\\' (two backslashes) in source, or use chr(92). Do NOT "
      "re-emit the same line unchanged — rewrite exactly that comparison. If "
      "there is no backslash, an earlier quote on the line is unclosed."),
+    ("unterminated f-string literal",            # 3.12+ names the f-string
+     "a quote of this f-string is unclosed, or a backslash swallows the closing one. Do NOT re-emit the same line "
+     "unchanged: close the string, or put the value in a plain variable first."),
     ("eol while scanning string literal",
      "same trap as 'unterminated string literal': a trailing backslash or an "
      "unclosed quote on that line. A single literal backslash is '\\\\' "
@@ -5325,13 +5331,13 @@ def _syntax_regression(prev_content: str, new_content: str, filename: str) -> st
     """
     ext = str(filename).split(".")[-1].lower()
     if ext == "py":
-        import ast
+        from ..utils.pysyntax import parse_python
         try:
-            ast.parse(new_content)
+            parse_python(new_content)
             return ""
         except SyntaxError as se:
             try:
-                ast.parse(prev_content)
+                parse_python(prev_content)
             except SyntaxError:
                 return ""  # already broken — not a regression
             return f"{se.msg} (line {se.lineno}, col {se.offset})"
@@ -6817,7 +6823,8 @@ async def tool_list_files(sandbox_dir: Path, memory_system=None, path: str = Non
                             and st.st_size < 100000:
                         try:
                             code = read_text_nofollow(f, dir_fd=dfd, errors='ignore', max_bytes=100000)
-                            parsed = ast.parse(code)
+                            from ..utils.pysyntax import parse_python
+                            parsed = parse_python(code)
                             sigs = []
                             for node in parsed.body:
                                 if isinstance(node, ast.FunctionDef):

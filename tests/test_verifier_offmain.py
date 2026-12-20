@@ -200,6 +200,8 @@ def test_bare_magicmock_client_gets_no_kwargs_at_all():
     from unittest.mock import AsyncMock, MagicMock
     client = MagicMock()
     client.chat_completion = AsyncMock()
+    # what `inspect` makes of a mock differs by Python (3.13 reads *args, **kwargs): pin the unreadable case itself
+    client.chat_completion.__signature__ = "not a signature"
     assert _bounded_fallback_kwargs(client) == {}
 
 

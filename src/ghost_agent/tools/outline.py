@@ -35,6 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from ..utils.pysyntax import parse_python
+
 #: Files larger than this are outlined by the heuristic reader even when they
 #: are Python: `ast.parse` on a multi-megabyte generated file is seconds of
 #: CPU for a map nobody reads.
@@ -79,7 +81,7 @@ def outline_python(source: str) -> Optional[List[Symbol]]:
     empty. The caller falls back to the heuristic reader and SAYS so.
     """
     try:
-        tree = ast.parse(source)
+        tree = parse_python(source, too_deep_is_fine=False)
     except (SyntaxError, ValueError, RecursionError):
         return None
 

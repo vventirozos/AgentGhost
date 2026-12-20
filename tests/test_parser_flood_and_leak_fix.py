@@ -106,7 +106,7 @@ class TestUIScrubWidenedRegex:
         one never got it, so the same reply lost its example on one path and
         kept it on the other — a drift two source greps for the pattern's
         TEXT could not see (§4GT). World where it fails: either site without
-        the `(?<!\`)` guard."""
+        the `(?<!\\`)` guard."""
         s = "Use `<tool_call>{\"name\": \"x\"}</tool_call>` to call a tool."
         assert _scrub(s) == s.strip()
 

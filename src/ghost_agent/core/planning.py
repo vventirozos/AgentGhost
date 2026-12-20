@@ -21,12 +21,18 @@ class TaskStatus(str, Enum):
     PAUSED = "PAUSED"
     NEEDS_USER = "NEEDS_USER"
 
+    def __format__(self, spec):  # the value, on every Python (3.12+ printed "TaskStatus.X" in an f-string)
+        return str.__format__(self.value, spec)
+
 
 class DependencyType(str, Enum):
     """How child task results combine to satisfy the parent."""
     ALL = "ALL"    # All children must succeed (default — strict dependency)
     ANY = "ANY"    # First successful child satisfies the parent (OR-branch)
     BEST = "BEST"  # All children run; parent picks the best result
+
+    def __format__(self, spec):  # the value, on every Python (3.12+ printed "DependencyType.X" in an f-string)
+        return str.__format__(self.value, spec)
 
 
 def _coerce_str_list(val: Any) -> List[str]:

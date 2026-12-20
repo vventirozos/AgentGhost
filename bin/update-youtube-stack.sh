@@ -11,7 +11,7 @@
 #
 # §4XZ (2026-12-18): yt-dlp, its solver scripts and the plugin live in THEIR
 # OWN venv (YT_VENV, Python 3.11+), not the agent's. yt-dlp releases after
-# 2026.10.21 need 3.11+, the agent's venv is 3.10, and `pip -U` there stopped
+# 2026.10.21 need 3.11+, the agent's venv was 3.10 then (3.13 since §4YM), and `pip -U` there stopped
 # at the October release without saying so: on the day YouTube changed its
 # player this script "upgraded" to what was already installed. The agent
 # (memory/youtube_ingest.py: ytdlp_python) runs yt-dlp from YT_VENV as soon as

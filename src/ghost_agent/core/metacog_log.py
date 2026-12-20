@@ -15,7 +15,7 @@ Why this shape:
   * Space-separated ``key=value`` pairs play nicely with awk, jq-style
     log shippers, and the human eye.
   * Strings with spaces are auto-quoted; ints and floats are formatted
-    with a fixed precision so a regex on ``C=0.\d{2}`` actually works.
+    with a fixed precision so a regex on ``C=0.\\d{2}`` actually works.
 
 Severity rule (so monitoring dashboards bucket cleanly):
   * INFO    — state transitions (boot, the shutdown summary).

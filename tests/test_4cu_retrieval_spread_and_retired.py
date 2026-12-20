@@ -92,7 +92,10 @@ class TestSpreadArithmetic:
         import math
         for n in (5, 12, 13, 18, 24, 26):
             p = 1.0 / n
-            raw = -sum(p * math.log(p) for _ in range(n)) / math.log(n)
+            raw = 0.0
+            for _ in range(n):               # plain addition: 3.12's sum() compensates the error away
+                raw -= p * math.log(p)
+            raw /= math.log(n)
             assert raw > 1.0, f"n={n} no longer overflows; pick another"
             assert 0.0 <= _spread([7] * n).entropy_ratio <= 1.0
 

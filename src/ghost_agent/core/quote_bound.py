@@ -522,7 +522,7 @@ def _balanced_markers(text: str) -> list:
 def _mask_markers(text: str):
     """(masked text, markers): every closed marker is replaced by a
     placeholder BEFORE code spans are found (r3 M5: a backtick inside a quote —
-    `run \`make install\` and` — split the marker and leaked its tail)."""
+    `run \\`make install\\` and` — split the marker and leaked its tail)."""
     found = list(_balanced_markers(text))
     taken = [(m.start(), m.end()) for m in found]
     for m in _QUOTED_RE.finditer(text):

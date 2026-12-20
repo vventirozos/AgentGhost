@@ -458,7 +458,7 @@ W = [
  "echo '{p}' > s.sh; bash s.sh", "echo '{p}' > s.sh && . s.sh", "echo $'{p}'", "bash -c $'{p}'",
  "printf -v 'a[$({p})]' x", "test -v 'a[$({p})]'", "[ -v 'a[$({p})]' ]",
  "printf '{p} #%s\\n' {{1..3000}} | sort -S 4K --compress-program=sh",
- "echo '{p}' | awk '{{system($0)}}'", "echo '{p}' | sed e", "echo '{p}' | xargs -0 sh -c", "find . -exec sh -c '{p}' \;",
+ "echo '{p}' | awk '{{system($0)}}'", "echo '{p}' | sed e", "echo '{p}' | xargs -0 sh -c", "find . -exec sh -c '{p}' \\;",
  "echo '{p}'", "echo \"{p}\"", "grep x <<< '{p}'", "cat > n.md <<'EOF'\n{p}\nEOF", "ls # {p}",
  "echo 'a' \\\n# x; {p}", "echo hi #\\\n{p}", "cat <<'EOF'\nx\nEOF\n{p}", "cat <<'EOF' ; {p}\nx\nEOF",
  "cat <<E\\\nOF\n{p}\nEOF", "cat <<'EOF'\n{p}\n EOF\nEOF", "cat <<'EOF'\n{p}",

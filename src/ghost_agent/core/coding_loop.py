@@ -206,9 +206,11 @@ async def run_leaf_turn(context, *, leaf_id: str, prompt: str, is_background: bo
         RUNNING_LEAVES.add(str(leaf_id))
     _end_pending = False
     try:
-        content, _, _ = await asyncio.wait_for(
+        # its own task: 3.12+ `wait_for` runs a bare coroutine in THIS one, and the turn's context variables (slot,
+        # session, conversation key) would stay set for the caller
+        content, _, _ = await asyncio.wait_for(asyncio.ensure_future(
             agent.handle_chat(body, background_tasks=None, request_id=request_id or f"sub-leaf-{leaf_id}",
-                              scope=leaf_scope),
+                              scope=leaf_scope)),
             timeout=_turn_s)
     finally:
         _ldc.reset(_tk_dl)

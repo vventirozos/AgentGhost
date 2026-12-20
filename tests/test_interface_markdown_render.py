@@ -76,7 +76,7 @@ def _styled_message_descendants(css: str) -> set:
     helper did not do that. A rule preceded by a block comment has no
     `}` between the comment and its selector, so the capture ran from
     the previous rule's brace through the whole comment and the selector
-    never matched `^\.message\s+<el>`. Result: `.message table` and
+    never matched `^\\.message\\s+<el>`. Result: `.message table` and
     `.message hr` — both introduced WITH explanatory comments — were
     reported as unstyled while shipping correctly, i.e. the instrument
     accused the fix it was written to verify. Multi-selector lists hid
@@ -239,7 +239,7 @@ function mkEl(tag) {
   // code until the instrument is happy.
   Object.defineProperty(el, 'className', {
     get() { return [...el.classList._s].join(' '); },
-    set(v) { el.classList._s = new Set(String(v).split(/\s+/).filter(Boolean)); },
+    set(v) { el.classList._s = new Set(String(v).split(/\\s+/).filter(Boolean)); },
   });
   made.push(el);
   return el;

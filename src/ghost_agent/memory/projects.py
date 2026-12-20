@@ -38,6 +38,9 @@ class ProjectKind(str, Enum):
     CODING = "CODING"
     GENERAL = "GENERAL"
 
+    def __format__(self, spec):  # the value, on every Python (3.12+ printed "ProjectKind.X" in an f-string)
+        return str.__format__(self.value, spec)
+
 
 class ProjectStatus(str, Enum):
     ACTIVE = "ACTIVE"
@@ -59,6 +62,9 @@ class ProjectStatus(str, Enum):
     FAILED = "FAILED"
     BLOCKED = "BLOCKED"
     NEEDS_USER = "NEEDS_USER"
+
+    def __format__(self, spec):  # the value, on every Python (3.12+ printed "ProjectStatus.X" in an f-string)
+        return str.__format__(self.value, spec)
 
 
 _SCHEMA = """

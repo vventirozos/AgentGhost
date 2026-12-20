@@ -1664,6 +1664,9 @@ class VerifyVerdict(str, Enum):
     REFUTED = "REFUTED"
     UNCERTAIN = "UNCERTAIN"
 
+    def __format__(self, spec):  # the value, on every Python (3.12+ printed "VerifyVerdict.X" in an f-string)
+        return str.__format__(self.value, spec)
+
 
 @dataclass
 class VerifyResult:

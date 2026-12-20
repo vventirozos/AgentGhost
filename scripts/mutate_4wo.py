@@ -39,8 +39,8 @@ MUT = [
     ("A10 city-is-a-suburb", RR, '''                if len([x for x in _parts[k + 1:] if x.strip()]) < 2:''', '''                if False:'''),
     ("A6 one-pass", RR, '''            for _ in range(3):                           # "Kalopetres [home address], Kalopetres" folds twice''',
      "            for _ in range(1):"),
-    ("A7 city-as-suburb", RR, '''                if rest and len(rest) >= 4 and not re.search(r"\d", rest):''',
-     '''                if rest and not re.search(r"\d", rest):'''),
+    ("A7 city-as-suburb", RR, '''                if rest and len(rest) >= 4 and not re.search(r"\\d", rest):''',
+     '''                if rest and not re.search(r"\\d", rest):'''),
     ("A8 every-part", RR, '''                if got is None:
                     continue''', '''                if got is None:
                     got = part'''),

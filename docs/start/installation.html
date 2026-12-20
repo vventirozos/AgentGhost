@@ -45,7 +45,7 @@
 
   <h2>Hard prerequisites</h2>
   <ul>
-    <li>Python 3.10+ (tokenizer + dataclasses + <code>asyncio.to_thread</code>).</li>
+    <li>Python 3.10+, 3.13 recommended: it is what the live agent runs on, and 3.10 gets no more security fixes (tokenizer + dataclasses + <code>asyncio.to_thread</code>).</li>
     <li>A running Docker daemon. The sandbox uses the Docker SDK; on macOS it auto-detects OrbStack / Docker Desktop sockets (<code>DockerSandbox</code> in <code>sandbox/docker.py</code>).</li>
     <li>An OpenAI-compatible LLM endpoint reachable from the agent (llama.cpp, vLLM, Ollama). Default expectation: <code>http://127.0.0.1:8088</code>.</li>
     <li><strong>Required</strong>: a Tor SOCKS proxy for outbound traffic (<code>TOR_PROXY</code>, default <code>socks5://127.0.0.1:9050</code>). Ghost Agent fails closed if it is unreachable — see <a href="../reference/infrastructure/safety.html">Safety and privacy</a>.</li>

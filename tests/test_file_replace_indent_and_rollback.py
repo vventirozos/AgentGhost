@@ -3,7 +3,7 @@ postmortem (session D4), where a single 1-line fix turned into a ~10-turn
 replace→syntax-error→rewrite spiral that lost code.
 
 Bug #1 — flexible-match indentation corruption. The whitespace-flexible
-matcher (`r'\s+'.join(words)`) matches starting at the first token, so the
+matcher (`r'\\s+'.join(words)`) matches starting at the first token, so the
 matched span excludes the leading indent of its first line. A raw
 `str.replace(match, new_text)` then lands continuation lines at whatever
 column the model happened to type, producing "unexpected indent" /

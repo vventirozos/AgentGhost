@@ -91,6 +91,9 @@ class OutcomeStatus(str, Enum):
     PARTIAL = "partial"
     UNRESOLVED = "unresolved"
 
+    def __format__(self, spec):  # the value, on every Python (3.12+ printed "OutcomeStatus.X" in an f-string)
+        return str.__format__(self.value, spec)
+
 
 #: §4MI: REJECTED outcomes that are a DESIGNED stop — the agent is told to
 #: ask the user and reply now. Not a failure of the call (see

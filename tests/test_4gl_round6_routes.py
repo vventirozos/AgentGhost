@@ -402,8 +402,11 @@ def test_the_shutdown_hook_is_registered_where_it_runs_first():
     # lose the race is the `_python_exit` of the module that DEFINES our
     # executor's class (after a reload there can be more than one in the
     # list, and only that one owns our threads).
-    registered = [getattr(c, "func", c)
-                  for c in getattr(threading, "_threading_atexits", [])]
+    # (3.13: a lambda around the hook, not a partial)
+    def _hook(c):
+        cells = dict(zip(getattr(getattr(c, "__code__", None), "co_freevars", ()), getattr(c, "__closure__", None) or ()))
+        return cells["func"].cell_contents if "func" in cells else getattr(c, "func", c)
+    registered = [_hook(c) for c in getattr(threading, "_threading_atexits", [])]
     assert R._shutdown_store_executor in registered, registered
     owner = type(R._STORE_EXECUTOR).__init__.__globals__["_python_exit"]
     assert registered.index(owner) < registered.index(R._shutdown_store_executor), (

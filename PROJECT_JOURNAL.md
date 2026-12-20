@@ -63328,3 +63328,22 @@ The agent's scale is low / medium / high / xhigh (`model_profile.EFFORT_LEVELS`)
 
 **Suite:** (once) 46,805 passed, 4 failed. One was mine (the register of direct file reads lacked the diary check; added, file rerun green). Two compare paths with the live tree and fail only in a worktree. `test_matrix_graph_feeds_and_reads_the_temperament` missed a timed threshold by 0.006 under the full load and passes alone.
 
+## §4YM — the agent on Python 3.13 (operator 12-20: "Upgrade the agent's Python")
+
+3.10 stopped getting security fixes in October. The environment is `~/Data/AI/.agent.venv-3.13`; `.agent.venv` is a link to it and the old one is kept as `.agent.venv-3.10`, so no launcher changed and going back is one link and a restart. Every package kept its version except scipy (1.15.3 → 1.18.1, which no longer needs the hand patch for macOS 27); the 3.10 backports are gone. The code still runs on 3.10 (the other install does).
+
+**What changed without an error message, and the fix.**
+1. The sandbox runs Python 3.11, and the checks of code the model writes used the agent's own parser: 3.13 accepts `f"{d["a"]}"`, a backslash inside the braces and `type X = int`, so a file that cannot start passed the write check, and an edit that breaks a working file was not refused. `utils/pysyntax.parse_python` reads by 3.11's rules (compared with the real 3.11 of the sandbox on 10,026 generated and hand-written snippets: 0 differences; plain 3.13 differed on 5,457). A test ties its version to the image.
+2. `(str, Enum)` classes print `OutcomeStatus.OK` in an f-string from 3.12 on; eight classes got a `__format__` that prints the value.
+3. `Path.resolve()` no longer raises on a link loop, which some checks read as "cannot tell, refuse": `host_paths.resolve_path`.
+4. `asyncio.wait_for` runs a bare coroutine in the caller's task, so a project task's turn left its session and conversation key set for the caller: `run_leaf_turn` gives it its own task.
+5. "unterminated f-string literal" is a new message: the repair and the hint know it. `date.fromisoformat` reads `20261220`: only `YYYY-MM-DD` files are pruned. Thirteen files had `"\d"` in a plain string (a warning now, an error later).
+6. `scripts/liveness_4b.py` reads 3.13 bytecode (pairs, the exception table, inline comprehensions).
+
+Checked and equal: the address guards (`ipaddress`), URL splitting, `locals()` uses, shutdown, `except OSError` around timeouts (a timeout is an OSError since 3.11; no such handler wraps one).
+
+**Review** (two readers who did not write it). r1 found points 1, 4, 5 and the bytecode leak; no test had failed for 1. r2 found a MAJOR in the new parser: it split lines with `str.splitlines`, the tokenizer counts only real line ends, so after a form feed or U+2028 good code was refused and the healer then changed it (now `StringIO.readlines`). Also: an expression of 10,000 terms raises RecursionError on 3.13 (no verdict, so it passes; an outline still says it cannot read it). Left: `loop/..` is refused where 3.10's `resolve()` gave the parent.
+
+**Suite** on 3.13: run 1 (no fixes) 9 failed, run 2 1 failed (the bytecode script), run 3 46,848 passed, 1 failed (two new tests read source text; now parsed). After r2 only the files around the changed code were rerun, on both Pythons. Lint OK.
+
+**Live** 12-20 12:55 (agent, web client, Slack bot): code in the sandbox, web search, browser, health and the portfolio service answer. New in the error log: one "Exception ignored … I/O operation on closed file" from urllib3 when a finished Docker stream is collected; 3.10 did the same silently.

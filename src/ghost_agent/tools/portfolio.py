@@ -8,7 +8,7 @@ from __future__ import annotations
 try:
     _ExcGroup = BaseExceptionGroup  # builtin on 3.11+
 except NameError:  # 3.10: the backport is anyio's own dependency
-    from exceptiongroup import BaseExceptionGroup as _ExcGroup
+    from exceptiongroup import BaseExceptionGroup as _ExcGroup  # pylint: disable=import-error
 
 import math
 import os

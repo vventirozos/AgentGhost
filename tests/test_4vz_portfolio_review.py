@@ -1262,7 +1262,10 @@ def test_a_grouped_number_does_not_start_with_zero(text):
 async def test_a_wrapped_unexpected_error_still_raises(monkeypatch, tmp_path):
     """anyio ≥4.16 wraps connect errors in an ExceptionGroup: unwrapped only when every leaf is expected."""
     import contextlib
-    from exceptiongroup import ExceptionGroup
+    try:
+        from builtins import ExceptionGroup          # 3.11+
+    except ImportError:
+        from exceptiongroup import ExceptionGroup
     from ghost_agent.tools import portfolio as P
     from ghost_agent.utils import egress_guard
     key = tmp_path / "key"

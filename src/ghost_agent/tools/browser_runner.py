@@ -740,7 +740,7 @@ async def _probe_main_image(page):
       let best = null;
       for (const img of document.querySelectorAll('img')) {
         const src = img.currentSrc || img.src || '';
-        if (!src || src.startsWith('data:') || /\.svg(\?|$)/i.test(src)) continue;
+        if (!src || src.startsWith('data:') || /\\.svg(\\?|$)/i.test(src)) continue;
         let r; try { r = img.getBoundingClientRect(); } catch(e) { continue; }
         if (r.width < 128 || r.height < 128) continue;          // icons, spacers, tracking pixels
         const area = r.width * r.height;
@@ -1393,11 +1393,11 @@ _COVERED_CONTROLS_JS = """() => {
   // answering), and report those an opaque layer is drawn over. The sheet goes in and out inside this one
   // synchronous call: no frame is painted with it, and an adopted sheet is invisible to MutationObservers.
   // the alpha of every colour in a computed value (rgb()/rgba() legacy commas, any modern `/ a` form: oklch, lab…)
-  const alphas = (v) => Array.from(String(v || '').matchAll(/(?:rgba?|hsla?|oklch|oklab|lab|lch|color)\(([^()]*)\)/g),
+  const alphas = (v) => Array.from(String(v || '').matchAll(/(?:rgba?|hsla?|oklch|oklab|lab|lch|color)\\(([^()]*)\\)/g),
     (m) => {
       const args = m[1], slash = args.split('/');
       const raw = slash.length > 1 ? slash[1] : (args.split(',').length > 3 ? args.split(',')[3] : '1');
-      if (/^\s*none\s*$/.test(raw)) return 0;              // a missing alpha is 0 (review r7 n7)
+      if (/^\\s*none\\s*$/.test(raw)) return 0;              // a missing alpha is 0 (review r7 n7)
       const n = parseFloat(raw);
       return isNaN(n) ? 1 : (/%/.test(raw) ? n / 100 : n);
     });
@@ -1421,7 +1421,7 @@ _COVERED_CONTROLS_JS = """() => {
     if (bg.length && bg[0] >= 0.9) return true;
     const sizes = layers(cs.backgroundSize);
     return layers(cs.backgroundImage).some((im, i) => {
-      if (!/gradient\(/.test(im) || /url\(/.test(im)) return false;
+      if (!/gradient\\(/.test(im) || /url\\(/.test(im)) return false;
       const size = (sizes[i % Math.max(1, sizes.length)] || 'auto').trim();
       if (!/^(auto|auto auto|cover|100% 100%|100%)$/.test(size)) return false;
       const st = alphas(im);
@@ -1461,7 +1461,7 @@ _COVERED_CONTROLS_JS = """() => {
       const cs = getComputedStyle(el);
       if (cs.pointerEvents === 'none' || el.disabled || !shown(el) || clipped(el, cx, cy)) continue;
       const text = String(el.innerText || el.value || el.getAttribute('aria-label') || el.title || '')
-        .replace(/\s+/g, ' ').trim().slice(0, 40);
+        .replace(/\\s+/g, ' ').trim().slice(0, 40);
       out.push({control: d(el), text, cover: d(wall) + (cover !== wall ? ' inside ' + d(cover) : ''), hidden: true});
     }
   }

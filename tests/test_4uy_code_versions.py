@@ -268,7 +268,7 @@ PID = "abcdef123456"
     # ownership / permission tests do not narrow; a folder-removing find is not narrowed by age
     (f"find /workspace/projects/{PID} -perm -u+r -delete", "/workspace", True),
     ("find /workspace/projects -maxdepth 1 -mtime +1 -exec rm -rf {} +", "/workspace", True),
-    ("find . -mtime +7 -exec rm -rf {} \;", f"/workspace/projects/{PID}", True),
+    ("find . -mtime +7 -exec rm -rf {} \\;", f"/workspace/projects/{PID}", True),
     ("find . -maxdepth 1 -mtime +7 -delete", f"/workspace/projects/{PID}", True),
     ("find . -type d -newer x -delete", f"/workspace/projects/{PID}", True),
     # ordinary cleanup still runs

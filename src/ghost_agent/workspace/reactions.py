@@ -16,10 +16,11 @@ the optional nearest-test re-run would cover).
 
 from __future__ import annotations
 
-import ast
 import logging
 from pathlib import Path
 from typing import Any, Dict, List
+
+from ..utils.pysyntax import parse_python
 
 logger = logging.getLogger("GhostWorkspace")
 
@@ -60,7 +61,7 @@ def check_changed_python_files(file_changes: List[Dict[str, Any]]) -> List[Dict[
         except Exception:
             continue
         try:
-            ast.parse(src, filename=path)
+            parse_python(src)
         except SyntaxError as e:
             warnings.append({
                 "path": path,

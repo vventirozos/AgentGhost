@@ -90,7 +90,7 @@ def test_a_huge_quoted_argument_is_parsed_fast():
     ("find . -name '*.py' -exec grep -n TODO {} +", RW), ("tar -czf /tmp/backup.tgz .", RW),
     ("python3 - <<'EOF'\nprint(df[df.price > 100])\nEOF", RW), ("echo $((3>2))", RW),
     ("rm -f /tmp/scratch.txt", RW), ("mv /tmp/a /tmp/b", RW),
-    (f"find projects/{REL} -type f -exec cat {{}} \;", "/workspace"),
+    (f"find projects/{REL} -type f -exec cat {{}} \\;", "/workspace"),
 ])
 def test_read_only_work_in_a_released_workspace_passes(cmd, wd):
     """Fails in the world where any find -exec, tar, a `>` in a heredoc or an

@@ -382,8 +382,8 @@ def _scrub_stored(text: str, patterns, replacement: str):
     masked on its own, only that token replaced (an encoded copy beside a
     plain one is masked too); last, an address split ACROSS tokens
     ("Kaledonias%20 83") is matched on the decoded whole, which is then kept
-    DECODED, never re-encoded. r1: tokens are matched as ``\S+`` and filtered
-    in the callback (``[^\s]*[%+][^\s]*`` rescanned a long token from every
+    DECODED, never re-encoded. r1: tokens are matched as ``\\S+`` and filtered
+    in the callback (``[^\\s]*[%+][^\\s]*`` rescanned a long token from every
     start — 29 s on 60k characters). None when nothing matched."""
     from urllib.parse import unquote_plus
     out = _scrub_plain(text, patterns, replacement)

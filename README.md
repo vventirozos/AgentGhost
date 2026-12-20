@@ -34,7 +34,7 @@ Ghost runs a local model (Qwen4-35B-A3B today), so answers are less capable than
 | **An LLM server** | Anything speaking the OpenAI chat API. Runs on **Qwen4-35B-A3B** today (earlier on Qwen 3.8 27B and Qwen 3.6 35B-A3); the prompts assume roughly that capability. What Ghost needs to know about a model (sampling, thinking switch, effort levels, tokenizer) comes from a *model profile* picked from the server's model file. A second, small model on another machine (Gemma 4 E4B) takes background work: summaries, research extraction, the one-line live steps. |
 | **Docker** | Daemon running. Every piece of executed code goes into a container. |
 | **Tor** | A local daemon on `9050`. Ghost refuses to start without it. |
-| **Python 3.10+** | Plus `requirements.txt` (ChromaDB, PyTorch and sentence-transformers make the first install large). |
+| **Python 3.10+** | 3.13 recommended (what Ghost runs on; 3.10 gets no more security fixes). Plus `requirements.txt` (ChromaDB, PyTorch and sentence-transformers make the first install large). |
 
 ## Install and run
 

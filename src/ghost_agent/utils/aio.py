@@ -1,5 +1,5 @@
 # src/ghost_agent/utils/aio.py
-"""Cancellation-safe ``wait_for`` for the Python < 3.12 runtime (§4JS).
+"""Cancellation-safe ``wait_for``, needed on Python < 3.12 (§4JS).
 
 WHY. The 2026-09-22 deploy: ``kill -TERM`` sat 15 minutes in the lifespan
 shutdown's ``await bio``. The biological watchdog had been cancelled while
@@ -19,7 +19,7 @@ outer task is cancelled in the same loop iteration the inner future
 completes, ``wait_for`` returns the result and the task carries on as if
 never cancelled. A per-chunk inner future completes every few milliseconds,
 so a cancel landing mid-stream is *likely* to be lost, not merely possible.
-(The runtime is 3.10.21; a stdlib fix is two major versions away.)
+(The live runtime is 3.13 since §4YM; 3.10 is still supported, so this stays.)
 
 WHAT. ``wait_for(aw, timeout)`` with ``asyncio.wait_for``'s contract —
 the awaitable's result, ``asyncio.TimeoutError`` on the deadline with the

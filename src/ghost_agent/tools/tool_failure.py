@@ -30,6 +30,9 @@ class FailureClass(str, Enum):
     DIAGNOSTIC = "diagnostic"
     UNKNOWN = "unknown"
 
+    def __format__(self, spec):  # the value, on every Python (3.12+ printed "FailureClass.X" in an f-string)
+        return str.__format__(self.value, spec)
+
 
 # Pattern → classification mapping. Order matters: first match wins.
 _RETRYABLE_PATTERNS = [

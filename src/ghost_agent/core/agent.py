@@ -9324,7 +9324,7 @@ def _scrub_tail_is_open(buf: str) -> bool:
     via the pattern's named `eof` group (arm identity), never inferred from a
     text suffix. The R4 suffix check ("group(0) ends with its own close
     tag") was a property proxy: a malformed opener with no '>' swallowed its
-    own close tag into `[^>]*>`, the match really ended via \Z (eating), and
+    own close tag into `[^>]*>`, the match really ended via \\Z (eating), and
     the proxy read "closed" — unfreezing the view and leaking eaten
     internals."""
     last = None
@@ -12440,7 +12440,7 @@ def _drop_missing_download_links(text, sandbox_root, swept=None) -> tuple:
 
     def _readings(rel: str) -> List[str]:
         """Every name the link could mean: as written, URL-decoded, and with
-        prose punctuation the regex swallowed (`plot.png.`, `x.png|`, `a.png\``)."""
+        prose punctuation the regex swallowed (`plot.png.`, `x.png|`, `a.png\\``)."""
         rel = rel.split("?", 1)[0].split("#", 1)[0]
         out = []
         for r in (rel, rel.split("|", 1)[0].rstrip(".,;:!?`*'\"")):
