@@ -306,22 +306,92 @@ def test_a_failure_says_why_never_none():
         assert line and want in line[0] and "None" not in line[0], (want, line)
 
 
-def test_a_three_part_place_is_asked_again_as_place_and_country():
+def _row(name, lat, lon, admin1):
+    return {"latitude": lat, "longitude": lon, "name": name, "admin1": admin1, "country": "Greece"}
+
+
+def _three_part(location, short_rows, town_rows=GEO["results"]):
+    """The geocoder: nothing for the whole name, ``town_rows`` for "town, country",
+    ``short_rows`` for "place, country"."""
+    seen, logs = [], []
+    first = location.split(",")[0].strip()
+
+    def geo(url):
+        if "name=Athens%2C%20Greece&" in url:
+            return _Resp(200, {"results": town_rows})
+        if f"name={first}%2C%20Greece&" in url:
+            return _Resp(200, {"results": short_rows})
+        return _Resp(200, {"results": []})
+    with patch.object(SYS, "curl_requests", SimpleNamespace(AsyncSession=_session(
+            {"geocoding-api": geo, "api.open-meteo.com": _Resp(200, _forecast(hourly=False)),
+             "wttr.in": _Resp(404, {})}, seen))), \
+         patch.object(SYS, "request_new_tor_identity", lambda: None), \
+         patch.object(SYS.asyncio, "sleep", AsyncMock()), \
+         patch.object(SYS, "pretty_log", lambda *a, **k: logs.append(" ".join(map(str, a)))):
+        out = asyncio.run(SYS.tool_get_weather("socks5://127.0.0.1:9050", None, location))
+    return out, seen, logs
+
+
+def test_a_three_part_place_is_asked_again_as_place_and_country_near_its_town():
     """12-21: the profile town "Thrakomakedones, Athens, Greece" found nothing (Open-Meteo
     takes "place, country"), so every owner weather call fell back to wttr.in's "Athens"."""
+    out, seen, logs = _three_part("Thrakomakedones, Athens, Greece",
+                                  [_row("Thrakomakedones", 38.13, 23.76, "Attica")])
+    geos = [u for u in seen if "geocoding-api" in u]
+    assert len(geos) == 3 and "Athens%2C%20Greece" in geos[1] and "Thrakomakedones%2C%20Greece" in geos[2]
+    assert "latitude=38.13" in next(u for u in seen if u.startswith("https://api.open-meteo.com"))
+    assert out.startswith("REPORT") and not any("wttr.in" in u for u in seen)
+    assert not any("Open-Meteo failed" in l for l in logs)
+
+
+def test_the_short_name_takes_the_match_near_the_town_not_the_best_known_one():
+    """Review of 7965d3ce: "Kalamaki, Athens, Greece" asked as "Kalamaki, Greece" took the
+    top row, Kalamaki on Crete (300+ km). The row near Athens is the one meant."""
+    _, seen, _ = _three_part("Kalamaki, Athens, Greece",
+                             [_row("Kalamaki", 35.03, 24.76, "Crete"), _row("Alimos", 37.91, 23.72, "Attica")])
+    assert "latitude=37.91" in next(u for u in seen if u.startswith("https://api.open-meteo.com"))
+
+
+def test_a_row_filed_under_the_middle_part_wins_over_distance():
+    """Re-review: "Florida, United States" geocodes to Florida, NY — a row filed under
+    admin1 "Florida" (the state) is the one meant, however far from that anchor."""
+    _, seen, _ = _three_part("Kalamaki, Athens, Greece",
+                             [_row("Kalamaki", 37.91, 23.72, "Attica"), _row("Kalamaki", 35.03, 24.76, "Athens")])
+    assert "latitude=35.03" in next(u for u in seen if u.startswith("https://api.open-meteo.com"))
+
+
+def test_a_short_name_found_only_far_from_the_town_is_no_such_place():
+    out, seen, logs = _three_part("Kalamaki, Athens, Greece", [_row("Kalamaki", 35.03, 24.76, "Crete")])
+    assert not any(u.startswith("https://api.open-meteo.com") for u in seen)
+    assert any("no such place" in l for l in logs)
+
+
+def test_an_unknown_town_ends_the_retry_without_asking_the_short_name():
+    _, seen, logs = _three_part("Kalamaki, Athens, Greece", [_row("Kalamaki", 35.03, 24.76, "Crete")],
+                                town_rows=[])
+    geos = [u for u in seen if "geocoding-api" in u]
+    assert len(geos) == 2 and not any("Kalamaki%2C%20Greece" in u for u in geos)
+    assert any("no such place" in l for l in logs)
+
+
+def test_a_refused_town_lookup_is_retried_on_a_new_exit():
+    calls = {"n": 0}
+
     def geo(url):
-        return _Resp(200, GEO if "Thrakomakedones%2C%20Greece" in url else {"results": []})
-    seen, logs = [], []
+        if "name=Athens%2C%20Greece&" in url:
+            calls["n"] += 1
+            return _Resp(429, {}) if calls["n"] == 1 else _Resp(200, GEO)
+        if "name=Thrakomakedones%2C%20Greece&" in url:
+            return _Resp(200, {"results": [_row("Thrakomakedones", 38.13, 23.76, "Attica")]})
+        return _Resp(200, {"results": []})
+    seen = []
     with patch.object(SYS, "curl_requests", SimpleNamespace(AsyncSession=_session(
             {"geocoding-api": geo, "api.open-meteo.com": _Resp(200, _forecast(hourly=False))}, seen))), \
          patch.object(SYS, "request_new_tor_identity", lambda: None), \
          patch.object(SYS.asyncio, "sleep", AsyncMock()), \
-         patch.object(SYS, "pretty_log", lambda *a, **k: logs.append(" ".join(map(str, a)))):
+         patch.object(SYS, "pretty_log", lambda *a, **k: None):
         out = asyncio.run(SYS.tool_get_weather("socks5://127.0.0.1:9050", None, "Thrakomakedones, Athens, Greece"))
-    geos = [u for u in seen if "geocoding-api" in u]
-    assert len(geos) == 2 and "Thrakomakedones%2C%20Greece" in geos[1]
-    assert out.startswith("REPORT") and not any("wttr.in" in u for u in seen)
-    assert not any("Open-Meteo failed" in l for l in logs)
+    assert calls["n"] == 2 and out.startswith("REPORT")
 
 
 def test_a_two_part_place_with_no_match_is_not_asked_twice():

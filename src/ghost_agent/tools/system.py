@@ -336,10 +336,7 @@ async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: s
                             # 12-21: Open-Meteo reads "place, country" but finds nothing for
                             # "place, town, country" (a profile town "Thrakomakedones, Athens,
                             # Greece" fell back to wttr.in's "Athens" every time)
-                            _short = f"{_parts[0]}, {_parts[-1]}"
-                            geo_resp = await client.get(
-                                f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(_short)}"
-                                f"&count=1&language=en&format=json")
+                            geo_resp = await _place_near_its_town(client, _parts)
                         if geo_resp.status_code in [401, 403, 429, 503] and mode == "TOR":
                             last_error = f"HTTP {geo_resp.status_code} from {_server_name(geo_resp)}"  # §4FS: record the refusal
                             await asyncio.to_thread(request_new_tor_identity)
@@ -708,6 +705,51 @@ def _km(lat1, lon1, lat2, lon2) -> float:
     a = (math.sin((p2 - p1) / 2) ** 2
          + math.cos(p1) * math.cos(p2) * math.sin(math.radians(float(lon2) - float(lon1)) / 2) ** 2)
     return 2 * 6371.0 * math.asin(min(1.0, math.sqrt(a)))
+
+
+class _GeoAnswer:
+    """A geocoder 200 whose ``results`` were chosen here (the row checked
+    against the town, or none): read by the code below like the real one."""
+    status_code = 200
+
+    def __init__(self, resp, rows):
+        self.headers, self._rows = getattr(resp, "headers", {}), rows
+
+    def json(self):
+        return {"results": self._rows}
+
+
+async def _place_near_its_town(client, parts):
+    """12-21: "place, town, country" finds nothing at Open-Meteo, which reads
+    "place, country" — but that alone takes the best-known place of the name
+    anywhere in the country (review: "Kalamaki, Athens, Greece" → Kalamaki on
+    Crete). So the town ("town, country") is looked up too, and only a match
+    within SUBURB_MAX_KM of it counts; none = no such place. A non-200 is
+    returned as it came (a refusal is retried, anything else logged)."""
+    def url(name, n):
+        return (f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(name)}"
+                f"&count={n}&language=en&format=json")
+    town_resp = await client.get(url(f"{parts[-2]}, {parts[-1]}", 1))
+    if town_resp.status_code != 200:
+        return town_resp
+    rows = (town_resp.json() or {}).get("results")
+    town = _nearest_match(rows[:1] if isinstance(rows, list) else None, None)
+    if town is None:
+        return _GeoAnswer(town_resp, [])
+    resp = await client.get(url(f"{parts[0]}, {parts[-1]}", 10))
+    if resp.status_code != 200:
+        return resp
+    found = (resp.json() or {}).get("results")
+    found = found if isinstance(found, list) else []
+    # a row filed under the middle part by name (a state, a county) is the one meant,
+    # wherever "town, country" alone landed ("Florida, United States" is Florida, NY).
+    # Known limit: with NO such row, a place near that same-named town still wins
+    # ("Goshen, Florida, United States" → Goshen, NY: the geocoder has no Florida Goshen)
+    region = " ".join(parts[-2].casefold().split())
+    named = [r for r in found if isinstance(r, dict) and any(
+        " ".join(str(r.get(k) or "").casefold().split()) == region for k in ("admin1", "admin2", "admin3"))]
+    hit = _nearest_match(named, None) or _nearest_match(found, (town["latitude"], town["longitude"]))
+    return _GeoAnswer(resp, [hit] if hit else [])
 
 
 def _nearest_match(results, anchor):
