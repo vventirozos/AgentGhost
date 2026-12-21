@@ -63423,7 +63423,7 @@ Splash (an Apple-silicon server) runs Muse Glimmer 1.5 with the AtomicChat LoRA 
 
 ## §4YR — Qwen4 on Splash: trial, then live on the second machine (operator 12-21)
 
-The Qwen4 35B-A3B GGUF that ran on llama.cpp (heretic v3, GSQ-RCO IQ3_S, two parts) loads on Splash 1.9.1 as it is, with the family's draft (`incoai/Qwen4-35B-A3B-DFlash2`, 0.8 GB). Launcher `heretic-splash`: 384k window, `--persistent-cache`, `--idle-release off`, `--strict-thinking auto`, `--cache-history-spacing 4K`, int8 KV. Splash runs only the families it names (Qwen3.5/3.6/3.8, Qwen4, Flint, Inkling 2 Mini, Muse Glimmer 1.5).
+The Qwen4 35B-A3B GGUF that ran on llama.cpp (heretic v3, GSQ-RCO IQ3_S, two parts) loads on Splash 1.9.1 as it is, with the family's draft (`incoai/Qwen4-35B-A3B-DFlash2`, 0.8 GB). Launcher `heretic-splash`: 1M window (1,048,576; the speeds below were measured at 384k, raised the same evening — about 835k tokens of KV fit in memory on the second machine, Splash keeps the rest on the SSD; no prompt near 1M tried), `--persistent-cache`, `--idle-release off`, `--strict-thinking auto`, `--cache-history-spacing 4K`, int8 KV. Splash runs only the families it names (Qwen3.5/3.6/3.8, Qwen4, Flint, Inkling 2 Mini, Muse Glimmer 1.5).
 
 Tokens per second, one round of Qwen4 per machine:
 
