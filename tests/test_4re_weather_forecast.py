@@ -304,3 +304,32 @@ def test_a_failure_says_why_never_none():
         _, _, logs = _run_logged(routes)
         line = [l for l in logs if "Open-Meteo failed" in l]
         assert line and want in line[0] and "None" not in line[0], (want, line)
+
+
+def test_a_three_part_place_is_asked_again_as_place_and_country():
+    """12-21: the profile town "Thrakomakedones, Athens, Greece" found nothing (Open-Meteo
+    takes "place, country"), so every owner weather call fell back to wttr.in's "Athens"."""
+    def geo(url):
+        return _Resp(200, GEO if "Thrakomakedones%2C%20Greece" in url else {"results": []})
+    seen, logs = [], []
+    with patch.object(SYS, "curl_requests", SimpleNamespace(AsyncSession=_session(
+            {"geocoding-api": geo, "api.open-meteo.com": _Resp(200, _forecast(hourly=False))}, seen))), \
+         patch.object(SYS, "request_new_tor_identity", lambda: None), \
+         patch.object(SYS.asyncio, "sleep", AsyncMock()), \
+         patch.object(SYS, "pretty_log", lambda *a, **k: logs.append(" ".join(map(str, a)))):
+        out = asyncio.run(SYS.tool_get_weather("socks5://127.0.0.1:9050", None, "Thrakomakedones, Athens, Greece"))
+    geos = [u for u in seen if "geocoding-api" in u]
+    assert len(geos) == 2 and "Thrakomakedones%2C%20Greece" in geos[1]
+    assert out.startswith("REPORT") and not any("wttr.in" in u for u in seen)
+    assert not any("Open-Meteo failed" in l for l in logs)
+
+
+def test_a_two_part_place_with_no_match_is_not_asked_twice():
+    seen = []
+    with patch.object(SYS, "curl_requests", SimpleNamespace(AsyncSession=_session(
+            {"geocoding-api": _Resp(200, {"results": []}), "wttr.in": _Resp(404, {})}, seen))), \
+         patch.object(SYS, "request_new_tor_identity", lambda: None), \
+         patch.object(SYS.asyncio, "sleep", AsyncMock()), \
+         patch.object(SYS, "pretty_log", lambda *a, **k: None):
+        asyncio.run(SYS.tool_get_weather("socks5://127.0.0.1:9050", None, "Nowhere, Greece"))
+    assert len([u for u in seen if "geocoding-api" in u]) == 1

@@ -330,6 +330,16 @@ async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: s
                     if location and anchor is None:
                         geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(location)}&count=1&language=en&format=json"
                         geo_resp = await client.get(geo_url)
+                        _parts = [x.strip() for x in location.split(",") if x.strip()]
+                        if (len(_parts) >= 3 and geo_resp.status_code == 200
+                                and not (geo_resp.json() or {}).get("results")):
+                            # 12-21: Open-Meteo reads "place, country" but finds nothing for
+                            # "place, town, country" (a profile town "Thrakomakedones, Athens,
+                            # Greece" fell back to wttr.in's "Athens" every time)
+                            _short = f"{_parts[0]}, {_parts[-1]}"
+                            geo_resp = await client.get(
+                                f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(_short)}"
+                                f"&count=1&language=en&format=json")
                         if geo_resp.status_code in [401, 403, 429, 503] and mode == "TOR":
                             last_error = f"HTTP {geo_resp.status_code} from {_server_name(geo_resp)}"  # §4FS: record the refusal
                             await asyncio.to_thread(request_new_tor_identity)
