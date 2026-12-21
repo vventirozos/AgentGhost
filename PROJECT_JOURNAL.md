@@ -63420,3 +63420,22 @@ Splash (an Apple-silicon server) runs Muse Glimmer 1.5 with the AtomicChat LoRA 
 **Text beside a tool call (d03000cb).** Muse opened replies with "just checking in on myself first…": it writes text beside 44–48% of its tool calls (Qwen4: 4%), and the streamed path removes only strict "Let me…" beats (§4OH 3b: four wider rules lost real answers; not reopened). Fixed in the wording: `THINK_TAG_REWORDINGS` replaces rule 4 for models without think tags; Qwen's text is byte-identical. Replays of 7 recorded requests: 35/46 → 4/46 with text, the tool called 45/46 both ways. "A message that calls a tool holds the call and nothing else" also stopped the text but skipped the call in 4 of 10. `decision_replay.py --decide-preamble` counts it. On Splash the script needs `--any-model --no-slot-save`: it picks the profile without the engine, and there is no slot save.
 
 **Dashboard key test.** It failed in every full run and passed alone: another file sets `GHOST_API_KEY` to "x" before the server module loads, and "x" is in every page. The test now sets its own key. Not a leak.
+
+## §4YR — Qwen4 on Splash: trial, then live on the second machine (operator 12-21)
+
+The Qwen4 35B-A3B GGUF that ran on llama.cpp (heretic v3, GSQ-RCO IQ3_S, two parts) loads on Splash 1.9.1 as it is, with the family's draft (`incoai/Qwen4-35B-A3B-DFlash2`, 0.8 GB). Launcher `heretic-splash`: 384k window, `--persistent-cache`, `--idle-release off`, `--strict-thinking auto`, `--cache-history-spacing 4K`, int8 KV. Splash runs only the families it names (Qwen3.5/3.6/3.8, Qwen4, Flint, Inkling 2 Mini, Muse Glimmer 1.5).
+
+Tokens per second, one round of Qwen4 per machine:
+
+| | M5 Max Qwen4 | M5 Max Muse (3 rounds) | M4 Max Qwen4 | M4 Max Muse (Meta's file + LoRA, 1 round) |
+|---|---|---|---|---|
+| prefill, 31–32k cold | 5,150 | 1,093 | 1,584 | 216 |
+| thinking | 344 | 104 | 219 | 73 |
+| prose | 180 | 87 | 118 | 74 |
+| code | 202 | 76 | 155 | 60 |
+| edit | 599 | 181 | 352 | 101 |
+| copy | 498 | 188 | 289 | 101 |
+
+**Decision:** Muse stays on the main machine (M5 Max), Qwen4 on Splash on the second (M4 Max). **Not measured:** answer quality of Qwen4 on Splash (speed and a few functional probes only), and prompts over 65k.
+
+**Learned.** (1) A profile file cannot `extends` another profile FILE, only a built-in: `qwen4-splash.json` is `qwen4.json` copied whole, with `engine: splash` and `think_off: {enable_thinking: false}` — the llama field `reasoning_budget_tokens: 0` does not stop the thinking on Splash. (2) After `use_model.py switch` the second machine's agent still held the old profile minutes later, until it was restarted (idle); cause not looked into.
