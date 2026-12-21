@@ -413,3 +413,14 @@ def test_samples_keep_a_long_reply_whole_enough_to_audit():
     resp = {"choices": [{"finish_reason": "stop", "message": {"content": long, "reasoning_content": "r" * 5000 + "END"}}]}
     s = DR.run_arms({"a": {}}, 1, DR.make_decider(regex="gray"), gate, lambda p: resp)["a"][0]
     assert "gray ground" in s["reply"] and s["reasoning"].endswith("END")
+
+
+def test_the_preamble_decision_needs_a_call_and_text_beside_it():
+    def resp(text, call=True):
+        m = {"role": "assistant", "content": text}
+        if call:
+            m["tool_calls"] = [{"id": "c1", "type": "function", "function": {"name": "introspect", "arguments": "{}"}}]
+        return {"choices": [{"message": m}]}
+    d = DR.make_decider(preamble=True)
+    assert d(resp("Hello — checking in on myself first."))
+    assert not d(resp("")) and not d(resp("Hello — checking in on myself first.", call=False))

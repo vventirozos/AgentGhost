@@ -999,12 +999,19 @@ PARALLEL EXECUTION: You may call MULTIPLE tools in a single turn. If you need to
 #: (what the Qwen wording says, the tag-free wording); applied in this order.
 #: A test fails when a pair no longer matches the text above, or a tag is left.
 THINK_TAG_REWORDINGS = (
+    # Replayed 12-21 on Muse: the rule reworded word for word was ignored (21 of 26
+    # runs came with "just checking in on myself first…", glued onto the streamed reply); this
+    # wording 2 of 26, with the tool called as often. "a message that calls a tool holds the call and
+    # nothing else" also stopped it but skipped the call in 4 of 10.
+    ('NO CONVERSATIONAL FILLER: After closing the </think> tag, DO NOT output any conversational text or narration '
+     '(e.g., "I will now use the tool..."). Call the tool IMMEDIATELY.',
+     'NO TEXT BEFORE A TOOL CALL: when you call a tool, write no words at all in that message — not a greeting, '
+     'not a step announcement. Speak only in your final reply, after the results.'),
     ("state your immediate next step inside <think></think> tags", "settle your immediate next step in your reasoning"),
     ("inside the <think> block", "in your reasoning"),
     ("immediately close the </think> tag, and", "stop reasoning, and"),
     ("inside the think block", "while you reason"),
     ("make a decision, close the </think> tag, and", "make a decision, stop reasoning, and"),
-    ("After closing the </think> tag, DO NOT", "After your reasoning, DO NOT"),
     ("step by step in <think> for as long", "step by step in your reasoning for as long"),
     ("before closing </think>", "before you stop reasoning"),
     ("DO NOT draft runnable code inside <think>", "DO NOT draft runnable code in your reasoning"),

@@ -194,7 +194,7 @@ def apply_swaps(payload: dict, swaps: List[Tuple[str, str]]) -> Tuple[dict, Dict
     return p, hits
 
 
-def make_decider(tool: str = "", regex: str = "") -> Callable[[Any], bool]:
+def make_decider(tool: str = "", regex: str = "", preamble: bool = False) -> Callable[[Any], bool]:
     """The decision to count. `tool` = NAME or NAME:key=value (a call with that argument); NAME may list
     alternatives (`file_system|execute`) or be `*` (any tool call at all — "it did not stop to reply"); `regex` =
     searched in the reply, the reasoning and the tool arguments. Both given → either counts."""
@@ -205,6 +205,8 @@ def make_decider(tool: str = "", regex: str = "") -> Callable[[Any], bool]:
 
     def decide(resp: Any) -> bool:
         content, reasoning, calls = response_parts(resp)
+        if preamble:
+            return bool(calls) and len(content.strip()) >= 15
         if names and any(("*" in names or n in names) and (not k or str(a.get(k)) == v) for n, a in calls):
             return True
         if rx is not None:
@@ -341,6 +343,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     ap.add_argument("--swap", nargs=2, action="append", default=[], metavar=("OLD", "NEW"))
     ap.add_argument("--decide-tool", default="", help="NAME or NAME:key=value")
     ap.add_argument("--decide-re", default="", help="regex over reply + reasoning + tool args")
+    ap.add_argument("--decide-preamble", action="store_true",
+                    help="decision = the step made a tool call AND wrote 15+ chars of reply text beside it")
     ap.add_argument("--llama", default=os.getenv("GHOST_REPLAY_LLAMA", "http://127.0.0.1:8088"))
     ap.add_argument("--agent", default="http://127.0.0.1:8000")
     ap.add_argument("--timeout", type=float, default=600.0)
@@ -355,8 +359,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     if a.list or not a.step:
         print("\n".join(describe(recs)))
         return 0
-    if not (a.decide_tool or a.decide_re):
-        sys.exit("say what decision to count: --decide-tool and/or --decide-re")
+    if not (a.decide_tool or a.decide_re or a.decide_preamble):
+        sys.exit("say what decision to count: --decide-tool and/or --decide-re, or --decide-preamble")
+    if a.decide_preamble and (a.decide_tool or a.decide_re):
+        sys.exit("--decide-preamble counts its own decision: give it without --decide-tool / --decide-re")
     live = select_live_profile(a.llama)
     if not live and not a.any_model:
         sys.exit(f"the server at {a.llama} did not say which model it serves — the replay could not be shaped for "
@@ -373,7 +379,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         if missing:
             sys.exit(f"swap text not found in step {a.step}: {missing!r}")
         arms["swapped"] = swapped
-    decide = make_decider(a.decide_tool, a.decide_re)
+    decide = make_decider(a.decide_tool, a.decide_re, preamble=a.decide_preamble)
     key = (Path.home() / "Data" / "AI" / ".ghost_api_key").read_text().strip()
     gate = Gate(a.agent, key)
 
@@ -406,7 +412,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{a.req}-step{a.step}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.write_text(json.dumps({"req": a.req, "step": a.step, "swaps": a.swap, "decide_tool": a.decide_tool,
-                               "decide_re": a.decide_re, "n": a.n, "results": results}, indent=1))
+                               "decide_re": a.decide_re, "decide_preamble": a.decide_preamble, "n": a.n, "results": results}, indent=1))
     print(f"samples: {out}")
     return 0
 

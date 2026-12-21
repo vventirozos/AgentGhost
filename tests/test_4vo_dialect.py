@@ -111,7 +111,9 @@ SOURCES = (P.QWEN_TOOL_PROMPT_NATIVE, P.THINK_BUDGET_TIGHT, P.THINK_BUDGET_EXTEN
 def test_every_rewording_still_matches_the_text_it_was_written_for():
     whole = "\n".join(SOURCES)
     for old, new in P.THINK_TAG_REWORDINGS:
+        # counted in order: a pair an earlier one has used up is dead
         assert whole.count(old) >= 1, f"no longer in the prompt: {old!r}"
+        whole = whole.replace(old, new)
         assert "think>" not in new and "think block" not in new
 
 
@@ -572,3 +574,12 @@ def test_the_acquire_tool_returns_that_message():
              and ast.unparse(n.value.func) == "acquired_text"]
     assert calls == ["return acquired_text(name)"]
 
+
+
+def test_a_model_without_think_tags_is_told_to_write_nothing_beside_a_call():
+    """12-21 replay: Muse ignored the reworded filler rule; Qwen's own text must not change."""
+    from ghost_agent.core import prompts as P
+    told = P.without_think_tags(P.QWEN_TOOL_PROMPT_NATIVE)
+    assert "NO TEXT BEFORE A TOOL CALL: when you call a tool, write no words at all" in told
+    assert "NO CONVERSATIONAL FILLER" not in told
+    assert "NO CONVERSATIONAL FILLER: After closing the </think> tag" in P.QWEN_TOOL_PROMPT_NATIVE
