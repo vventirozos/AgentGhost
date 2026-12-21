@@ -8,7 +8,7 @@ operation outside host_paths: `read_text`, `read_bytes`, `write_text`,
 `write_bytes`, `unlink`, `mkdir`, `rename`/`replace`, `chmod`, `open()`,
 `shutil.rmtree/copy*/move/copytree`, `os.replace/rename/unlink/remove/
 rmdir/makedirs/chmod/open`, `tempfile.mkstemp/NamedTemporaryFile`,
-`fitz.open` — called, or handed to a thread as a callable
+`pymupdf.open` — called, or handed to a thread as a callable
 (`to_thread(path.write_bytes, …)`). A call carrying `dir_fd=` /
 `src_dir_fd=` is fd-relative and not listed.
 
@@ -49,16 +49,16 @@ MODULE_FUNCS = {("shutil", "rmtree"), ("shutil", "copy"), ("shutil", "copy2"), (
                 ("shutil", "copytree"), ("shutil", "move"), ("os", "replace"), ("os", "rename"),
                 ("os", "unlink"), ("os", "remove"), ("os", "rmdir"), ("os", "makedirs"), ("os", "chmod"),
                 ("os", "open"), ("tempfile", "mkstemp"), ("tempfile", "NamedTemporaryFile"),
-                ("fitz", "open"), ("os", "walk")}     # §4XC r1b: a by-path walk followed a swapped folder
+                ("pymupdf", "open"), ("fitz", "open"), ("os", "walk")}     # §4XC r1b: a by-path walk followed a swapped folder
 FD_KW = {"dir_fd", "src_dir_fd", "dst_dir_fd"}
-_NOT_PATHS = {"os", "shutil", "tempfile", "fitz", "io", "codecs", "re"}
+_NOT_PATHS = {"os", "shutil", "tempfile", "pymupdf", "fitz", "io", "codecs", "re"}
 
 
 #: §4XC r2: by-path shapes that are bare calls (not methods): a response that
 #: re-opens the path, a PDF writer that writes by path
 NAME_FUNCS = {"open", "FileResponse"}
-#: §4XC r2: method shapes beyond PATH_METHODS — fitz writes by path
-WRITER_ATTRS = {("fitz", "DocumentWriter")}
+#: §4XC r2: method shapes beyond PATH_METHODS — pymupdf writes by path
+WRITER_ATTRS = {("pymupdf", "DocumentWriter"), ("fitz", "DocumentWriter")}
 #: §4XC r2 D (MAJOR-3): a by-path LISTING returned HOST names (a folder swapped for a link mid-walk) into the
 #: prompt / DB; os.fwalk (MAJOR-2) opens sub-folders without O_NOFOLLOW|O_NONBLOCK. Listings by fd are fine.
 LISTING_FUNCS = {("os", "listdir"), ("os", "scandir"), ("os", "fwalk"), ("glob", "glob"), ("glob", "iglob"),
@@ -209,8 +209,8 @@ ALLOWED = {
     ("tools/file_system.py", "write_text_nofollow", "os.open"): "leaf O_NOFOLLOW primitive",
     ("tools/file_system.py", "write_text_nofollow_in_dir", "os.open"): "opens the dir O_NOFOLLOW, then dir_fd-relative",
     ("tools/file_system.py", "tool_list_files._build_map", "os.open"): "opens the RESOLVED outer root itself",
-    ("tools/file_system.py", "tool_read_document_chunked._extract_chunk", "fitz.open"):
-        "fitz.open(stream=…) on bytes read through the pinned walk",
+    ("tools/file_system.py", "tool_read_document_chunked._extract_chunk", "pymupdf.open"):
+        "pymupdf.open(stream=…) on bytes read through the pinned walk",
     # --- tools/image_gen.py
     ("tools/image_gen.py", "_png_transparent_share", ".open"): "PIL Image.open on in-memory bytes",
     # --- tools/memory.py
@@ -231,7 +231,7 @@ ALLOWED = {
     ("tools/outline.py", "build_symbol_index", ".open"):
         "`_os.open(root)` only when no sandbox_dir is given (a host-side caller's own tree); "
         "the `symbols` tool passes sandbox_dir → open_scope_dir from the outer root",
-    ("memory/pdf_ingest.py", "iter_pdf_chunks", "fitz.open"):
+    ("memory/pdf_ingest.py", "iter_pdf_chunks", "pymupdf.open"):
         "the PATH branch is for host-side callers; the sandbox ingest passes bytes read through the pinned walk",
     ("memory/audio_ingest.py", "extract_window_wav", ".read_bytes"): "ffmpeg's output WAV in a private host temp dir",
     ("tools/subject_photos.py", "_open_photo", ".open"): "PIL Image.open on in-memory bytes",
@@ -341,7 +341,7 @@ def test_the_scan_flags_the_round_1_versions_of_the_r2_sites():
         "C1 trash": "import shutil\ndef trash(fpath, dest):\n    shutil.move(str(fpath), str(dest))\n",
         "C1 rmdir": "def prune(d):\n    d.rmdir()\n",
         "C1 walk": "import os\ndef walk(root):\n    os.walk(root, topdown=True, followlinks=False)\n",
-        "C2 writer": "import fitz\ndef render(out_path):\n    fitz.DocumentWriter(str(out_path))\n",
+        "C2 writer": "import pymupdf\ndef render(out_path):\n    pymupdf.DocumentWriter(str(out_path))\n",
         "C2 read": "def src(fp):\n    fp.read_text(encoding='utf-8')\n",
         "C2 save": "def save(doc, path):\n    doc.save(path)\n",
         "M1 read": "def files(p):\n    p.read_text(encoding='utf-8', errors='replace')\n",
@@ -355,7 +355,7 @@ def test_the_scan_flags_the_round_1_versions_of_the_r2_sites():
     for what, src in old.items():
         assert scan(src), what
     assert ("dl", "FileResponse") in scan(old["M5 download"])
-    assert ("render", "fitz.DocumentWriter") in scan(old["C2 writer"])
+    assert ("render", "pymupdf.DocumentWriter") in scan(old["C2 writer"])
     assert ("ro", ".chmod (follows links)") in scan(old["chmod path"])
     assert ("ro", "os.chmod (follows links)") in scan(old["chmod os"])
     # the fixed spellings are not flagged
@@ -389,7 +389,7 @@ def test_the_scan_fires_on_an_injected_call():
         "shutil.copy2(path, other)": "shutil.copy2",
         "os.replace(tmp, path)": "os.replace",
         "open(path, 'rb')": "open",
-        "fitz.open(path)": "fitz.open",
+        "pymupdf.open(path)": "pymupdf.open",
         "tempfile.mkstemp(dir=str(path.parent))": "tempfile.mkstemp",
     }
     for stmt, op in shapes.items():

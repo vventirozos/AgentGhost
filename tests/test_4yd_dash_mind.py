@@ -423,7 +423,8 @@ console.log(JSON.stringify({done,quiet,...got}));""")
 
 
 def _stage_tools():
-    return re.findall(r"\['([A-Z][\w ]+)','(\w+)','\w+','\w+'\]", (DASH / "stage.js").read_text())
+    """(name, colour) of each cube, in ring order."""
+    return re.findall(r"\['([A-Z][\w ]+)','(#[0-9a-f]{6})',", (DASH / "stage.js").read_text())
 
 
 def _head(name):
@@ -435,7 +436,7 @@ def test_the_ring_is_the_twelve_tools_again_and_the_mind_has_no_shape():
     over the network shows thinking / progress"."""
     src = (DASH / "stage.js").read_text()
     tools = _stage_tools()
-    assert len(tools) == 12 and not [n for n, fam in tools if fam == "mind"] and "Mind" not in [n for n, _ in tools]
+    assert len(tools) == 12 and "Mind" not in [n for n, _ in tools]
     for gone in ("mindShape", "MIND_R", "N_TOOLS", "SLOT", "OctahedronGeometry", "'l mind'", "bulb:"):
         assert gone not in src, gone
     assert "const ang=(75-30*i)*Math.PI/180" in src and "const RX=5.15, RY=3.2, HALF=.41;" in src, "where the cubes stood before"
@@ -461,7 +462,7 @@ reading=true; r.push(onCloud(750,390)); console.log(JSON.stringify(r));"""], cap
     # a cube wins over the cloud behind it; panels and the conversation are not the cloud
     assert ("over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); if(over<0&&!e.target.closest?.("
             "'#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY)) over=MIND;") in src
-    assert "name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:FAMILY[TOOLS[id(n)][1]]," in src
+    assert "name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:TOOLS[id(n)][1]," in src
     assert "cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el," in src, "live 12-19: a card reads its cube's label; the Mind has none"
     assert "if(i<0){ if(reading?plain:Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit) ui.toggle(); return; } ui.clickCube(i); });" in src, "a click on the cloud still changes the view"
 
@@ -481,8 +482,11 @@ def test_the_minds_card_is_for_the_resting_pointer_on_the_stage_only():
 
 def test_the_page_without_the_3d_scene_is_as_it_was():
     boot = (DASH / "boot.js").read_text()
-    was = re.sub(r"\?v=\d+", "?v=N", _head("boot.js"))
-    assert re.sub(r"\?v=\d+", "?v=N", boot) == was and was, "only the module versions differ: no Mind without the scene"
+
+    def plain(t):
+        return re.sub(r"#[0-9a-f]{6}", "#C", re.sub(r"\?v=\d+", "?v=N", t))
+    was = plain(_head("boot.js"))
+    assert plain(boot) == was and was, "only the module versions and the colours differ: no Mind without the scene"
     assert "'Mind'" not in boot
 
 
@@ -554,3 +558,72 @@ def test_beside_a_reply_a_click_on_empty_space_shows_the_stage_and_text_keeps_it
     page = (DASH / "index.html").read_text()
     assert 'id="log"' in page and "#chat>*{pointer-events:auto}" in page, "the conversation's scroller is what a click on a gap lands on"
     assert "h('div','msg bot')" in (DASH / "ui.js").read_text()
+
+
+@needs_node
+def test_a_running_tile_reads_the_clock_not_its_frames():
+    """12-21, the operator's screenshot: 92 s on the tile of a render that had run 326 s. The tile added up
+    the time its frames were drawn for, .05 s at most each; a slow or hidden page lost the rest."""
+    got = _js("""
+const T = { steps: [], idle: 1000 }, L = [];
+const s = landStep(T, { seq: 1, tools: { image_generation: 1 }, label: 'Running image generation' }, 5000);
+L.push(runSecs(s, 5000), runSecs(s, 331400));
+landStep(T, { seq: 1, detail: 'still at it' }, 200000);            // a later frame of the step does not restart it
+L.push(runSecs(s, 331400));
+const t = landStep(T, { seq: 2, in: 1, tools: { browser: 1 } }, 300000);      // a project task's step has a start too
+L.push(runSecs(t, 310000), runSecs(s, 4000), runSecs(null, 9));
+console.log(JSON.stringify(L));
+""")
+    assert got == [0, 326, 326, 10, 0, 0]
+    ui = (DASH / "ui.js").read_text()
+    assert "runSecs(c.since,Date.now())" in ui and "c.since=s;" in ui and "c.t+=" not in ui
+
+
+def test_every_tool_box_has_its_own_colour_and_both_lists_agree():
+    """12-21 operator: one colour per box, once round the wheel. boot.js draws the tiles when the scene cannot start."""
+    import colorsys
+    import re
+    stage, boot = (DASH / "stage.js").read_text(), (DASH / "boot.js").read_text()
+    tools = re.findall(r"\['([A-Z][^']+)','(#[0-9a-f]{6})','", stage)
+    assert len(tools) == 12 and len({c for _, c in tools}) == 12
+    names = re.findall(r"'([^']+)'", re.search(r"const TOOLS = \[([^\]]*)\]", boot)[1])
+    colours = re.findall(r"'([^']+)'", re.search(r"const COLOR = \[([^\]]*)\]", boot)[1])
+    assert list(zip(names, colours)) == tools
+    hsv = [colorsys.rgb_to_hsv(*(int(c[i:i + 2], 16) / 255 for i in (1, 3, 5))) for _, c in tools]
+    assert all(s > .6 and v > .9 for _, s, v in hsv), "bright and vivid"
+    steps = [(b[0] - a[0]) % 1 * 360 for a, b in zip(hsv, hsv[1:] + hsv[:1])]
+    assert abs(sum(steps) - 360) < .01 and min(steps) > 12, steps       # one turn, no two neighbours alike
+
+
+@needs_node
+def test_every_box_called_gathers_the_cloud_into_its_own_icon(tmp_path):
+    """12-21 operator: "make sure that all boxes animate the cloud to their icon when called". Memory had no shape,
+    seven boxes shared three, and a call soon after another, or while one was on screen, could show nothing."""
+    import json
+    import subprocess
+    stage = (DASH / "stage.js").read_text()
+    form = dict(re.findall(r"'?([A-Z][\w ]*?)'?:'(\w+)'", re.search(r"const FORM = \{([^}]*)\}", stage)[1]))
+    assert set(form) == {n for n, _ in _stage_tools()} and len(set(form.values())) == 12
+    three = DASH.parent / "vendor" / "three" / "three.module.js"
+    (tmp_path / "cloud.mjs").write_text((DASH / "cloud.js").read_text().replace("from 'three'", f"from '{three.as_uri()}'"))
+    (tmp_path / "t.mjs").write_text("""
+import { createCloud } from './cloud.mjs';
+const names = %s, on = () => true, off = () => false;
+const make = () => createCloud({ add(){} }, { uT:{value:0}, uAnchor:{value:[]}, uPull:{value:[]}, uHue:{value:[]} }, [], 1);
+// calls = [second, icon, still running]; what stood fully formed, in order
+function play(calls, secs) { const c = make(), seen = []; let was = '';
+  for (let f = 0; f < secs * 20; f++) { for (const [at, n, run] of calls) if (Math.round(at * 20) === f) c.form(n, run ? on : off);
+    c.step(.05, { busy:0, think:0, voice:0, hist:new Float32Array(97), out:false, vol:0, swirl:0 });
+    const { shape, morph } = c.stats(), now = morph > .95 ? shape : ''; if (now && now !== was) seen.push(now); was = now; }
+  return seen; }
+console.log(JSON.stringify({
+  parallel: play(names.map(n => [0, n, true]), 50), quick: play([[0,'search'],[.4,'graph'],[.8,'page']], 14),
+  again: play([[0,'search'],[5,'search']], 9), same: play([[0,'search'],[.5,'search']], 9), stale: play(names.map(n => [0, n, false]), 50) }));
+""" % json.dumps(list(form.values())))
+    out = subprocess.run(["node", str(tmp_path / "t.mjs")], capture_output=True, text=True, timeout=100)
+    assert out.returncode == 0, out.stderr[-1500:]
+    got = json.loads(out.stdout)
+    assert got["parallel"] == list(form.values()), "all twelve at once: each in turn"
+    assert got["quick"] == ["search", "graph", "page"], "calls that ended before their turn still show"
+    assert got["again"] == ["search", "search"] and got["same"] == ["search"]
+    assert 2 <= len(got["stale"]) <= 5, "finished long ago: skipped, not played for half a minute"

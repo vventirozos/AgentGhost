@@ -3,11 +3,10 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { createCloud } from './cloud.js?v=2';
-import { initUI } from './ui.js?v=25';
-import { plainClick } from './live.js?v=17';
+import { createCloud } from './cloud.js?v=3';
+import { initUI } from './ui.js?v=26';
+import { plainClick } from './live.js?v=18';
 
-const FAMILY = { web:'#48b4ff', code:'#2fe0cb', work:'#ffae57', memory:'#a566ff', media:'#86e07a' };
 const FAIL = new THREE.Color('#ff4150');
 const ICON = {
   search:'M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM21 21l-4.3-4.3',
@@ -22,15 +21,16 @@ const ICON = {
   clock:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM12 6v6l4 2',
   terminal:'M4 17l6-6-6-6M12 19h8', code:'M16 18l6-6-6-6M8 6l-6 6 6 6' };
 // clockwise from just right of the top
+// each its own colour, once round the wheel (operator 12-21); boot.js holds the same list for a page without the scene
 const TOOLS = [
-  ['Web Search','web','search','radar'],['Browser','web','globe','radar'],['Dark Web','web','onion','radar'],
-  ['Knowledge Base','memory','book','nodes'],['Memory','memory','graph','nodes'],['Vision','media','eye','pixels'],
-  ['Image Generation','media','image','pixels'],['Files','work','file','text'],['Projects','work','folder','text'],
-  ['Tasks','work','clock','text'],['System','code','terminal','circuit'],['Code Sandbox','code','code','circuit']];
+  ['Web Search','#3d9bff','search','radar'],['Browser','#5b6cff','globe','radar'],['Dark Web','#9a5cff','onion','radar'],
+  ['Knowledge Base','#d64dff','book','nodes'],['Memory','#ff4fd2','graph','nodes'],['Vision','#ff4f93','eye','pixels'],
+  ['Image Generation','#ff4a36','image','pixels'],['Files','#ff9430','file','text'],['Projects','#ffd52e','folder','text'],
+  ['Tasks','#a6f03a','clock','text'],['System','#3cea74','terminal','circuit'],['Code Sandbox','#2cebe8','code','circuit']];
 
 const N_CUBES = TOOLS.length;
-// what the cloud gathers into; Memory is the cloud itself
-const FORM = {'Web Search':'globe',Browser:'globe','Dark Web':'globe','Knowledge Base':'book',Vision:'eye','Image Generation':'frame',Files:'page',Projects:'page',Tasks:'clock',System:'code','Code Sandbox':'code'};
+// what the cloud gathers into: the icon on the cube, one for each (operator 12-21)
+const FORM = {'Web Search':'search',Browser:'globe','Dark Web':'onion','Knowledge Base':'book',Memory:'graph',Vision:'eye','Image Generation':'frame',Files:'page',Projects:'folder',Tasks:'clock',System:'terminal','Code Sandbox':'code'};
 const INK = '#ff1238';
 const Q = new URLSearchParams(location.search);
 const renderer = new THREE.WebGLRenderer({ antialias:false, powerPreference:'high-performance' });
@@ -113,7 +113,7 @@ const CUBE_F=`varying vec3 vL; varying vec3 vN; varying vec3 vLC; varying vec3 v
     gl_FragColor=vec4(c,al); }`;
 const iso=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1,0,0),.6155).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0),Math.PI/4));
 const labels=document.getElementById('labels'); const cubes=[];
-TOOLS.forEach(([name,fam,icon,pat],i)=>{ const ang=(75-30*i)*Math.PI/180, pos=new THREE.Vector3(Math.cos(ang)*RX,Math.sin(ang)*RY,0);
+TOOLS.forEach(([name,hue,icon,pat],i)=>{ const ang=(75-30*i)*Math.PI/180, pos=new THREE.Vector3(Math.cos(ang)*RX,Math.sin(ang)*RY,0);
   const u={tI:{value:iconTex(icon)},tP:{value:pats[pat]},uC:{value:new THREE.Color()},uOn:{value:0},uPh:{value:i},uHover:{value:0}};
   const g=new THREE.Group(); g.position.copy(pos);
   for(const back of [1,0]){ const m=new THREE.Mesh(geo,new THREE.ShaderMaterial({uniforms:{...u,uBack:{value:back}},vertexShader:CUBE_V,fragmentShader:CUBE_F,transparent:true,depthWrite:false,side:back?THREE.BackSide:THREE.FrontSide})); m.renderOrder=5-back; g.add(m); if(!back) m.userData.i=i, g.userData.hit=m; }
@@ -124,7 +124,7 @@ TOOLS.forEach(([name,fam,icon,pat],i)=>{ const ang=(75-30*i)*Math.PI/180, pos=ne
   const anchor=new THREE.Vector3(pos.x/RX*.80,pos.y/RY*.80,.66).normalize(); U.uAnchor.value[i].copy(anchor);
   const b={...U,uFrom:{value:new THREE.Vector3()},uDir:{value:anchor},uC:u.uC,uPow:{value:0},uGrow:{value:0},uRun:{value:rnd()*9}};
   const el=document.createElement('div'); el.className='l'; const t=document.createElement('b'); t.textContent=name; const s=document.createElement('span'); el.append(t,s); labels.append(el); el.tabIndex=0; el.setAttribute('role','button'); el.setAttribute('aria-label',`${name}: what it did`); el.addEventListener('keydown',e=>{ if(e.key!=='Enter'&&e.key!==' ') return; e.preventDefault(); ui?.clickCube(i); }); const cx=Math.cos(ang); el.style.textAlign=Math.abs(cx)<.4?'center':cx<0?'right':'left';
-  cubes.push({name,i,ang,pos,home:pos.clone(),anchor,g,u,b,link:0,el,s,halo,color:new THREE.Color(FAMILY[fam]),on:0,target:0,fail:0,dir:1,flow:1,until:0,shake:0,hover:0});
+  cubes.push({name,i,ang,pos,home:pos.clone(),anchor,g,u,b,link:0,el,s,halo,color:new THREE.Color(hue),on:0,target:0,fail:0,dir:1,flow:1,until:0,shake:0,hover:0});
 });
 
 // ---------- orbit line, broken where a cube sits ----------
@@ -207,7 +207,7 @@ function step(dt){ clock+=dt;
 let voiceWho=null, voiceLevel=0, histT=0;
 const noLabel=document.createElement('div');      // the Mind has no name on the stage: what a card does to its cube's label lands here
 const coreBox=()=>{ const r=2.0*U.uPx.value/renderer.getPixelRatio(); return {x:W/2-r,y:CY-r,w:r*2,h:r*2}; };
-ui=initUI({ calm:calm<1, id, name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:FAMILY[TOOLS[id(n)][1]], ink:()=>INK, W:()=>W, H:()=>H, cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el,
+ui=initUI({ calm:calm<1, id, name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:TOOLS[id(n)][1], ink:()=>INK, W:()=>W, H:()=>H, cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el,
   reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); }, core:coreBox, said:()=>cloud.speak(calm), start:i=>{ cubes[i].until=0; start(i,''); }, stop:(i,bad)=>stop(i,'',bad), think:v=>thinking=v, voice:(w,l)=>{ voiceWho=w; voiceLevel=l; } });
 step(1/60); ui.boot();
 let last=0, slow=0, moved=performance.now(); window.__fps=0;

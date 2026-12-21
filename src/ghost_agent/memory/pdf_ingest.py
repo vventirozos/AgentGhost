@@ -17,7 +17,7 @@ This module fixes all four:
   1. **Streaming.** Pages are read one at a time and flushed to the store
      in batches (``BATCH_CHUNKS``); peak memory is one batch, not one
      document. A 3,000-page manual ingests in bounded RAM.
-  2. **TOC breadcrumbs.** ``fitz`` exposes the PDF outline
+  2. **TOC breadcrumbs.** ``pymupdf`` exposes the PDF outline
      (``doc.get_toc()``), which maps *page → chapter/section*. Every chunk
      is prefixed with its breadcrumb, so the embedded text carries the
      structure the raw page text lost. This is the single biggest
@@ -254,16 +254,16 @@ def iter_pdf_chunks(
     A section longer than the chunk size is split internally by
     ``semantic_split_text`` — every resulting piece keeps the breadcrumb.
     """
-    import fitz  # PyMuPDF — imported here so the module is import-safe
+    import pymupdf  # imported here so the module is import-safe
 
     st = stats if stats is not None else IngestStats()
     # §4XC r1b: bytes already read through the pinned walk are parsed from memory
     # (the caller never hands a sandbox PATH here any more); a path is still accepted
     # for host-side callers (tests, the KB rebuild of agent-owned files).
     if isinstance(file_path, (bytes, bytearray, memoryview)):
-        doc = fitz.open(stream=bytes(file_path), filetype="pdf")
+        doc = pymupdf.open(stream=bytes(file_path), filetype="pdf")
     else:
-        doc = fitz.open(str(file_path))
+        doc = pymupdf.open(str(file_path))
     try:
         page_count = len(doc)
         if page_count > max_pages:

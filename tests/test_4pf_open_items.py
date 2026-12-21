@@ -273,8 +273,8 @@ def test_the_outer_root_needs_the_project_workspace_shape(tmp_path):
 
 
 async def test_a_pdf_page_is_bounded_like_a_text_chunk(tmp_path):
-    fitz = pytest.importorskip("fitz")
-    doc = fitz.open(); page = doc.new_page()
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open(); page = doc.new_page()
     for i in range(60):
         page.insert_text((40, 40 + i * 12), "word " * 40)
     doc.save(str(tmp_path / "big.pdf")); doc.close()

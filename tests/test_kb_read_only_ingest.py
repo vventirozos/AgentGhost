@@ -8,7 +8,7 @@ blamed the PDF ("probably image-heavy") and dropped the paper from the review.
 """
 import asyncio
 
-import fitz
+import pymupdf
 import pytest
 
 from ghost_agent.memory.readonly import READ_ONLY_INGEST, ReadOnlyVectorMemory, ingest_batch
@@ -29,7 +29,7 @@ class _Store:
 
 
 def _pdf_bytes(pages=3):
-    doc = fitz.open()
+    doc = pymupdf.open()
     for i in range(pages):
         doc.new_page().insert_text((72, 72), f"Section {i}: the global workspace broadcasts content. " * 8)
     data = doc.tobytes()
@@ -129,3 +129,13 @@ def test_a_writable_store_still_ingests_the_pdf(tmp_path):
     store = _Store()
     stats = ingest_pdf_streaming(_pdf_bytes(), "paper.pdf", store)
     assert stats.chunks > 0 and store.calls
+
+
+def test_the_pdf_library_is_loaded_by_its_own_name():
+    """12-21: `import fitz` prints a deprecation warning into the log (PyMuPDF 1.28) and will stop working."""
+    import re
+    from pathlib import Path
+    src = Path(__file__).resolve().parents[1] / "src"
+    old = [str(p.relative_to(src)) for p in src.rglob("*.py")
+           if re.search(r"^\s*(import|from) fitz\b|import_module\(.fitz", p.read_text(encoding="utf-8"), re.M)]
+    assert old == []

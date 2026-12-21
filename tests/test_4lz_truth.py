@@ -77,7 +77,7 @@ def test_a_declared_success_is_believed():
 # ── B4: an incomplete report is partial ──
 
 async def test_a_report_with_missing_sources_is_partial(tmp_path):
-    pytest.importorskip("fitz")
+    pytest.importorskip("pymupdf")
     from ghost_agent.tools.report_pdf import tool_generate_pdf
     (tmp_path / "a.md").write_text("# A\nhello")
     out = await tool_generate_pdf(title="R", sections=[{"heading": "H", "body": "text"}],

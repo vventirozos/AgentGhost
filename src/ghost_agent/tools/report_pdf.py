@@ -10,7 +10,7 @@ existing ``/api/download/<filename>`` route.
 sandbox's Chromium (``report_runner.py``). Without a working sandbox the basic engine below prints the
 same page without charts.
 
-Basic engine: PyMuPDF (``fitz``) + the pure-Python ``markdown`` library.
+Basic engine: PyMuPDF (``pymupdf``) + the pure-Python ``markdown`` library.
 PyMuPDF is already a hard dependency (it backs ``vision_analysis`` /
 ``read_chunked``), so no new system libraries are required — unlike
 WeasyPrint which would pull in Pango/Cairo. ``markdown`` is a small
@@ -375,18 +375,18 @@ def _md_to_html(md_text: str) -> str:
 def _render_to_pdf(full_html: str, out_path: Path, archive=None) -> "tuple[int, bool]":
     """Render ``full_html`` into a multi-page A4 PDF at ``out_path``.
 
-    Uses ``fitz.Story`` + ``fitz.DocumentWriter`` to flow arbitrary
+    Uses ``pymupdf.Story`` + ``pymupdf.DocumentWriter`` to flow arbitrary
     HTML across as many pages as needed. Returns ``(page_count, truncated)``
     where ``truncated`` is True when the 200-page safety cap cut content off.
     Raises on a hard render failure — the caller wraps the exception
     into a SYSTEM ERROR string for the LLM."""
-    import fitz  # PyMuPDF
+    import pymupdf
 
-    mediabox = fitz.Rect(0, 0, _PAGE_W, _PAGE_H)
-    where = fitz.Rect(*_CONTENT_RECT)
-    story = fitz.Story(html=full_html, archive=archive)
+    mediabox = pymupdf.Rect(0, 0, _PAGE_W, _PAGE_H)
+    where = pymupdf.Rect(*_CONTENT_RECT)
+    story = pymupdf.Story(html=full_html, archive=archive)
 
-    writer = fitz.DocumentWriter(str(out_path))
+    writer = pymupdf.DocumentWriter(str(out_path))
     pages = 0
     more = True
     truncated = False
@@ -692,7 +692,7 @@ async def tool_generate_pdf(
                 pretty_log("PDF Report", f"sandbox print failed, using the basic layout: {str(e)[:200]}",
                            level="WARNING", icon=Icons.REPORT_PDF)
         _basic = _pdf_bytes is None
-        # §4XC r2: fitz wrote `out_path` BY PATH inside the sandbox (a planted
+        # §4XC r2: pymupdf wrote `out_path` BY PATH inside the sandbox (a planted
         # link at the name or a swapped parent overwrote a host file). Render
         # into a private HOST temp folder, then write the bytes once, atomically,
         # through the pinned walk from the outer root.
@@ -710,7 +710,7 @@ async def tool_generate_pdf(
         await asyncio.to_thread(write_into_sandbox, sandbox_dir, out_path, _pdf_bytes)
     except ImportError as e:
         return (
-            f"SYSTEM ERROR: PDF engine unavailable ({e}). PyMuPDF (fitz) is "
+            f"SYSTEM ERROR: PDF engine unavailable ({e}). PyMuPDF is "
             "a hard dependency — reinstall via `pip install -r requirements.txt`."
         )
     except Exception as e:

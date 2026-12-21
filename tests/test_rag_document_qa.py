@@ -86,7 +86,7 @@ class _FakePage:
 
 
 class _FakeDoc:
-    """Minimal fitz.Document stand-in."""
+    """Minimal pymupdf.Document stand-in."""
 
     def __init__(self, pages, toc):
         self._pages = [_FakePage(p) for p in pages]
@@ -126,7 +126,7 @@ def test_streaming_ingest_stamps_breadcrumbs_on_every_chunk(tmp_path):
     mem = MagicMock()
     mem.ingest_document.return_value = (True, "ok")
 
-    with patch.dict("sys.modules", {"fitz": fake_mod}):
+    with patch.dict("sys.modules", {"pymupdf": fake_mod}):
         stats = ingest_pdf_streaming(
             tmp_path / "pg.pdf", "pg.pdf", mem)
 
@@ -157,7 +157,7 @@ def test_streaming_ingest_flushes_in_bounded_batches(tmp_path):
     mem = MagicMock()
     mem.ingest_document.return_value = (True, "ok")
 
-    with patch.dict("sys.modules", {"fitz": fake_mod}):
+    with patch.dict("sys.modules", {"pymupdf": fake_mod}):
         stats = ingest_pdf_streaming(tmp_path / "big.pdf", "big.pdf", mem)
 
     from ghost_agent.memory.pdf_ingest import BATCH_CHUNKS
@@ -176,7 +176,7 @@ def test_streaming_ingest_skips_a_bad_page_not_the_document(tmp_path):
     mem = MagicMock()
     mem.ingest_document.return_value = (True, "ok")
 
-    with patch.dict("sys.modules", {"fitz": fake_mod}):
+    with patch.dict("sys.modules", {"pymupdf": fake_mod}):
         stats = ingest_pdf_streaming(tmp_path / "x.pdf", "x.pdf", mem)
 
     assert stats.skipped_pages == 1
@@ -186,7 +186,7 @@ def test_streaming_ingest_skips_a_bad_page_not_the_document(tmp_path):
 def test_streaming_ingest_refuses_an_absurd_page_count(tmp_path):
     fake_mod, _ = _fake_fitz(["p"] * 3, [])
     mem = MagicMock()
-    with patch.dict("sys.modules", {"fitz": fake_mod}):
+    with patch.dict("sys.modules", {"pymupdf": fake_mod}):
         with pytest.raises(ValueError, match="refuses more than"):
             ingest_pdf_streaming(tmp_path / "x.pdf", "x.pdf", mem, max_pages=2)
 

@@ -621,8 +621,8 @@ def pdf_text(data: bytes, max_pages: int = 20, max_chars: int = 200_000) -> str:
         return ""
     parts = []
     try:
-        import fitz  # PyMuPDF
-        with fitz.open(stream=bytes(data), filetype="pdf") as doc:
+        import pymupdf
+        with pymupdf.open(stream=bytes(data), filetype="pdf") as doc:
             if doc.needs_pass:                     # §4UN-fetch r1: a password-protected PDF has no readable text
                 return ""
             for i, page in enumerate(doc):

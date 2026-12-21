@@ -8236,18 +8236,18 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
             nonlocal page
             if str(filename).lower().endswith(".pdf"):
                 try:
-                    import fitz # PyMuPDF
+                    import pymupdf
                 except ImportError:
-                    return "Error: PyMuPDF (fitz) is not installed. PDF chunked reading requires it."
+                    return "Error: PyMuPDF is not installed. PDF chunked reading requires it."
                     
                 # §4XC r1: the bytes through the pinned walk, then parsed from
-                # memory (`fitz.open(path)` re-opened it by path)
+                # memory (`pymupdf.open(path)` re-opened it by path)
                 from ..utils.host_paths import read_capped as _rc
                 _pdf = _rc(path, _PDF_READ_CAP + 1, root=_root)
                 if len(_pdf) > _PDF_READ_CAP:
                     return (f"Error: '{filename}' is over {_PDF_READ_CAP // (1024 * 1024)} MB — too large "
                             f"to page through here; use knowledge_base(action='ingest_document').")
-                doc = fitz.open(stream=_pdf, filetype="pdf")
+                doc = pymupdf.open(stream=_pdf, filetype="pdf")
                 total_pages = len(doc)
                 
                 if page > total_pages:
@@ -8262,7 +8262,7 @@ async def tool_read_document_chunked(filename: str, sandbox_dir: Path, page: int
                         f"page — re-read with page=1..{total_pages} if needed."
                     )
 
-                # 1-indexed to 0-indexed for fitz
+                # 1-indexed to 0-indexed for pymupdf
                 text = doc[page - 1].get_text()
                 last = page >= total_pages
                 doc.close()

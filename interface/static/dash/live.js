@@ -83,11 +83,15 @@ export function newlySaid(T) {
  *  changes nothing for the steps seen before; one first seen after it (`T.gap`) has no time: its start was missed. */
 export function clockStep(T, s, f, isNew, now) {
   const done = T.clocked ||= [];
+  if (isNew) s.at = now;
   if (isNew && !s.inside) { s.from = T.idle; s.thought = T.gap ? 0 : Math.max(0, now - T.idle); }
   if (done.includes(s.seq) || !(f.summary || f.gone === true)) return;
   done.push(s.seq);
   T.idle = f.gone === true ? s.from ?? T.idle : now;
 }
+/** Whole seconds since step `s` was first seen, by the clock. The tile used to add up the time its frames were drawn
+ *  for, at most .05 s each: a page drawn slowly, or not in front, showed 92 s for a render of five and a half minutes. */
+export const runSecs = (s, now) => Math.max(0, Math.floor((now - (s?.at ?? now)) / 1000));
 /** One progress frame onto a turn: the step it is about (null when there is none), its clock kept. */
 export function landStep(T, f, now) {
   const known = T.steps.some((x) => x.seq === Number(f?.seq)), s = mergeStep(T.steps, f);

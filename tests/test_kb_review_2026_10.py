@@ -352,8 +352,8 @@ def test_a_name_with_an_extension_is_not_swapped_for_its_stem_twin(tmp_path):
 
 
 def _toc_pdf(path):
-    import fitz
-    doc = fitz.open()
+    import pymupdf
+    doc = pymupdf.open()
     p1 = doc.new_page()
     p1.insert_text((72, 72), "1. Alpha\nalpha text about apples\n2. Beta\nbeta text about bananas\n3. Gamma\ngamma text")
     p2 = doc.new_page()
@@ -389,13 +389,13 @@ def test_split_page_keeps_text_before_the_first_title_under_the_previous_section
 
 def test_a_mostly_scanned_pdf_is_declared_partial(tmp_path):
     # world: 9 of 10 pages image-only → "SUCCESS … 1 pages, 1 chunks"
-    import fitz
-    doc = fitz.open()
+    import pymupdf
+    doc = pymupdf.open()
     p = doc.new_page()
     p.insert_text((72, 72), "the only page with text on it")
-    _pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), 0)
+    _pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), 0)
     for _ in range(9):
-        doc.new_page().insert_image(fitz.Rect(10, 10, 200, 200), pixmap=_pix)   # a scan: an image, no text
+        doc.new_page().insert_image(pymupdf.Rect(10, 10, 200, 200), pixmap=_pix)   # a scan: an image, no text
     doc.new_page()                                                               # a blank page is no scan
     f = tmp_path / "scan.pdf"
     doc.save(str(f))

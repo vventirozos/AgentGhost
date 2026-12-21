@@ -53,8 +53,8 @@ async def test_pdf_from_source_files_is_detailed(tmp_path):
     assert m
     pdf = tmp_path / m.group(1)
     assert pdf.exists()
-    import fitz
-    doc = fitz.open(pdf)
+    import pymupdf
+    doc = pymupdf.open(pdf)
     txt = "".join(p.get_text() for p in doc)
     # The full file content made it into the PDF — NOT a thin summary.
     assert len(txt) > 1500

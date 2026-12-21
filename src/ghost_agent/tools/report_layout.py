@@ -546,8 +546,8 @@ def render_in_sandbox(r: Report, manager: Any) -> Tuple[bytes, List[dict]]:
 
 def finish_pdf(pdf: bytes, r: Report, title: str, author: str) -> Tuple[bytes, int, bool]:
     """(bytes, pages, cut): page numbers in the contents, the 200-page cap, title and author."""
-    import fitz
-    doc = fitz.open(stream=pdf, filetype="pdf")
+    import pymupdf
+    doc = pymupdf.open(stream=pdf, filetype="pdf")
     try:
         total = doc.page_count
         if r.toc:
@@ -562,16 +562,16 @@ def finish_pdf(pdf: bytes, r: Report, title: str, author: str) -> Tuple[bytes, i
 
 def _number_contents(doc) -> None:
     """Chromium links each contents line to its heading; the page it lands on is written at the line's end."""
-    import fitz
+    import pymupdf
     for p in range(min(doc.page_count, 6)):
         page = doc[p]
         done = False
         for ln in page.get_links():
-            target, box = ln.get("page", -1), fitz.Rect(ln["from"])
+            target, box = ln.get("page", -1), pymupdf.Rect(ln["from"])
             if target is None or target < 0 or box.width < page.rect.width * 0.5:
                 continue
             text = str(target + 1)
-            page.insert_text((box.x1 - fitz.get_text_length(text, "helv", 10), box.y1 - box.height * 0.3), text,
+            page.insert_text((box.x1 - pymupdf.get_text_length(text, "helv", 10), box.y1 - box.height * 0.3), text,
                              fontname="helv", fontsize=10, color=(0.4, 0.4, 0.4))
             done = True
         if not done and p:
@@ -579,9 +579,9 @@ def _number_contents(doc) -> None:
 
 
 def basic_html(r: Report, css: str) -> Tuple[str, Any, List[str]]:
-    """(html, fitz.Archive, what it cannot show) for the engine that needs no sandbox: pictures, but no charts."""
-    import fitz
-    archive, lost = fitz.Archive(), []
+    """(html, pymupdf.Archive, what it cannot show) for the engine that needs no sandbox: pictures, but no charts."""
+    import pymupdf
+    archive, lost = pymupdf.Archive(), []
     out = re.sub(r"<style>.*?</style>", "", r.html, count=1, flags=re.S)
     out = re.sub(r"<title>.*?</title>", "", out, count=1, flags=re.S)
     out = re.sub(r"<nav class=\"toc\">.*?</nav>", "", out, count=1, flags=re.S)

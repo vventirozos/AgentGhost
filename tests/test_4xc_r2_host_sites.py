@@ -126,7 +126,7 @@ def test_C1_empty_folder_prune_is_relative_to_a_pinned_parent(tmp_path):
 # ---------------------------------------------------------------- C2
 @pytest.mark.asyncio
 async def test_C2_the_pdf_never_writes_through_a_link_planted_at_its_name(tmp_path, monkeypatch):
-    pytest.importorskip("fitz")
+    pytest.importorskip("pymupdf")
     from ghost_agent.tools import report_pdf
     sb = tmp_path / "sandbox"
     sb.mkdir()
@@ -419,7 +419,7 @@ async def test_M5_upload_never_writes_through_a_link_planted_at_the_name(tmp_pat
 async def test_C2_a_project_folder_that_is_a_link_gets_no_pdf(tmp_path):
     """The reviewer's pdf_link.py shape: `projects/<id>` is a link to a host folder — the render is refused,
     the host file keeps its bytes (round 1: overwritten)."""
-    pytest.importorskip("fitz")
+    pytest.importorskip("pymupdf")
     from ghost_agent.tools import report_pdf
     sb = tmp_path / "sandbox"
     (sb / "projects").mkdir(parents=True)

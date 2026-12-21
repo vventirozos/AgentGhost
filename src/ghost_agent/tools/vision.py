@@ -563,14 +563,14 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
         # PDF rasterisation is gated on the file ACTUALLY being a PDF.
         # Previously `action='extract_text_pdf'` forced this branch for ANY
         # target, so calling it on an image REPLACED the already-extracted
-        # image data with a doomed fitz parse — the working analysis was
+        # image data with a doomed pymupdf parse — the working analysis was
         # thrown away. For a non-PDF target that action is now just a prompt
         # choice (OCR-style extraction over the image).
         if is_pdf:
             try:
-                import fitz # PyMuPDF
+                import pymupdf
                 def _process_pdf():
-                    doc = fitz.open(stream=file_bytes, filetype="pdf")
+                    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
                     try:
                         total = len(doc)
                         imgs = []
@@ -581,7 +581,7 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                             # per page regardless of declared page size.
                             _pts = max(1.0, float(page.rect.width) * float(page.rect.height))
                             _zoom = min(2.0, (_MAX_PDF_PAGE_PIXELS / _pts) ** 0.5)
-                            pix = page.get_pixmap(matrix=fitz.Matrix(_zoom, _zoom))
+                            pix = page.get_pixmap(matrix=pymupdf.Matrix(_zoom, _zoom))
                             imgs.append(("image/jpeg", base64.b64encode(pix.tobytes("jpeg")).decode('utf-8')))
                         return imgs, total
                     finally:
@@ -589,7 +589,7 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
                 b64_images, pdf_total_pages = await asyncio.to_thread(_process_pdf)
                 pdf_pages_analyzed = len(b64_images)
             except ImportError:
-                return "Error: PyMuPDF (fitz) is not installed."
+                return "Error: PyMuPDF is not installed."
             except Exception as e:
                 return f"Error processing PDF: {e}"
 

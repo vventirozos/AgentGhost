@@ -48,7 +48,7 @@
     "unused-import|src/ghost_agent/tools/darkweb_search.py|Unused _WEB_SUMMARY_TIMEOUT_S imported from search": 1,
     "unused-import|src/ghost_agent/tools/execute.py|Unused import datetime": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused List imported from typing": 1,
-    "unused-import|src/ghost_agent/tools/memory.py|Unused import fitz": 1,
+    "unused-import|src/ghost_agent/tools/memory.py|Unused import pymupdf": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused import hashlib": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused import time": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused recursive_split_text imported from utils.helpers": 1,

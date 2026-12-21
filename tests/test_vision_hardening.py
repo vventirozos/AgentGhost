@@ -134,7 +134,7 @@ async def test_garbage_content_length_does_not_crash(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_extract_text_pdf_on_image_keeps_the_image(tmp_path):
-    """The action used to force the fitz branch for ANY target, replacing the
+    """The action used to force the pymupdf branch for ANY target, replacing the
     already-extracted image data with a doomed PDF parse."""
     (tmp_path / "shot.png").write_bytes(PNG_BYTES)
     llm = _llm("OCR text here")
@@ -201,8 +201,8 @@ async def test_prompt_aliases_are_healed(tmp_path):
 
 @pytest.mark.asyncio
 async def test_pdf_page_cap_is_announced(tmp_path):
-    fitz = pytest.importorskip("fitz")
-    doc = fitz.open()
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
     for _ in range(12):
         doc.new_page(width=72, height=72)
     pdf_path = tmp_path / "big.pdf"

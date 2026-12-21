@@ -884,7 +884,7 @@ SITES = {
         'the quarantine dir under GHOST_HOME (never inside the sandbox)',
     ('tools/registry.py', 'get_available_tools.make_skill_runner._run', '.read_text'):
         "a skill's source in the GHOST_HOME skills dir",
-    ('tools/report_layout.py', 'finish_pdf', 'fitz.open'):
+    ('tools/report_layout.py', 'finish_pdf', 'pymupdf.open'):
         '§4XS: opens the printed PDF from IN-MEMORY bytes (stream=), read through read_in_sandbox',
     ('tools/report_layout.py', 'runner_source', '.read_text'):
         "§4XS: the agent's own source file report_runner.py — no sandbox path",
@@ -894,7 +894,7 @@ SITES = {
         'PIL on in-memory bytes / BytesIO',
     ('tools/report_runner.py', 'main', 'open'):
         '§4XS: runs INSIDE the container (copied there and started by render_in_sandbox); it cannot name a host file',
-    ('tools/report_pdf.py', '_render_to_pdf', 'fitz.DocumentWriter'):
+    ('tools/report_pdf.py', '_render_to_pdf', 'pymupdf.DocumentWriter'):
         'renders into a private host temp dir (TemporaryDirectory); the bytes reach the sandbox via write_into_sandbox',
     ('tools/report_pdf.py', 'tool_generate_pdf', '.read_bytes'):
         'reads the render back from that private host temp dir',
@@ -933,15 +933,15 @@ SITES = {
     ('tools/turn_scratch.py', 'purge_old_trash', 'shutil.rmtree'):
         'the turn-scratch ledger and its trash under GHOST_HOME',
     ('tools/vision.py', '_alpha_may_matter', '.open'):
-        'PIL/fitz on in-memory bytes',
+        'PIL/pymupdf on in-memory bytes',
     ('tools/vision.py', '_normalize_for_node', '.open'):
-        'PIL/fitz on in-memory bytes',
+        'PIL/pymupdf on in-memory bytes',
     ('tools/vision.py', '_normalize_for_node', '.save'):
-        'PIL/fitz on in-memory bytes',
-    ('tools/vision.py', 'tool_vision_analysis._process_pdf', 'fitz.open'):
-        'PIL/fitz on in-memory bytes',
-    ('utils/content_check.py', 'pdf_text', 'fitz.open'):
-        'fitz.open(stream=bytes) — in memory',
+        'PIL/pymupdf on in-memory bytes',
+    ('tools/vision.py', 'tool_vision_analysis._process_pdf', 'pymupdf.open'):
+        'PIL/pymupdf on in-memory bytes',
+    ('utils/content_check.py', 'pdf_text', 'pymupdf.open'):
+        'pymupdf.open(stream=bytes) — in memory',
     ('utils/edit_ledger.py', 'read_ledger', '.open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('utils/edit_ledger.py', 'record_edit', '.mkdir'):

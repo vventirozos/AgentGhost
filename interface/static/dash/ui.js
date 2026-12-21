@@ -1,8 +1,8 @@
 // The dashboard's chat, tool tiles and voice. stage.js owns the 3D scene; live.js talks to the agent.
-import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, stepHead, taskTitle, thoughtMs } from './live.js?v=17';
+import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=18';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
-import { initExtras } from './extras.js?v=11';
+import { initExtras } from './extras.js?v=12';
 import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from './chart.js?v=2';
 const clamp=x=>Math.max(0,Math.min(1,x)), nap=ms=>new Promise(r=>setTimeout(r,ms));
 // each browser tab keeps its own conversation; a new tab starts from the one used last
@@ -120,7 +120,7 @@ export function initUI(stage){
   function taskList(t,over){ const e=h('div','k-tasks'); e.append(h('em','',`${t.done} of ${t.of} tasks done`),...t.items.map(x=>{ const st=over&&x.state==='now'?'open':x.state, r=h('div',st), m=h('i','',MARK[st]||'·'); m.title=STATE[st]||''; r.append(m,h('span','',x.title)); return r; })); return e; }
   const resultsOf=(s,tool)=>s.results.filter(r=>!tool||cubesOf({[r.tool]:1}).includes(tool)).map(result).filter(Boolean);
   function openTile(tool,mine){ const i=stage.id(tool), el=h('section',mine?'tile peek mind':'tile'), head=h('header'), sub=h('span'), pc=h('em'), list=h('div','k-list'), out=h('div','out'), bar=h('div','bar'); bar.append(h('i')); head.append(h('b','',tool),pc); el.append(head,sub,list,out,bar); el.style.setProperty('--c',stage.color(tool)); tiles.append(el);
-    const ln=document.createElementNS('http://www.w3.org/2000/svg','path'); lines.append(ln); const c={i,tool,el,sub,pc,list,out,ln,rows:[],t:0,left:0,live:false,hover:false,peek:!!mine,mind:!!mine,tick:0}; el.onpointerenter=()=>c.hover=true; el.onpointerleave=()=>c.hover=false; cards.push(c); place(c);
+    const ln=document.createElementNS('http://www.w3.org/2000/svg','path'); lines.append(ln); const c={i,tool,el,sub,pc,list,out,ln,rows:[],since:null,left:0,live:false,hover:false,peek:!!mine,mind:!!mine,tick:0}; el.onpointerenter=()=>c.hover=true; el.onpointerleave=()=>c.hover=false; cards.push(c); place(c);
     const b=stage.cube(i); el.animate([{opacity:0,transform:`translate(${b.x+b.w/2-c.pos.x-el.offsetWidth/2}px,${b.y+b.h/2-c.pos.y-el.offsetHeight/2}px) scale(.15)`},{opacity:1,transform:'none'}],{duration:stage.calm?1:520,easing:'cubic-bezier(.2,1.15,.35,1)'}); stage.label(i).classList.add('held'); return c; }
   function close(c,still){ if(c.gone) return; c.gone=true; if(c.live) stage.stop(c.i,false); cards=cards.filter(k=>k!==c); c.ln.remove(); stage.label(c.i).classList.remove('held'); const r=(stage.reading()&&turn?turn.fold:caption).getBoundingClientRect(), e=c.el.getBoundingClientRect(); const to=still||c.peek?'none':r.width?`translate(${r.left+r.width/2-e.left-e.width/2}px,${Math.min(innerHeight-120,Math.max(60,r.top))+12-e.top-e.height/2}px) scale(.2)`:'scale(.9)';
     const a=c.el.animate([{opacity:1,transform:'none'},{opacity:0,transform:to}],{duration:stage.calm?1:still||c.peek?140:480,easing:'cubic-bezier(.5,0,.8,.4)'}); a.onfinish=a.oncancel=()=>c.el.remove(); }
@@ -140,7 +140,7 @@ export function initUI(stage){
       if(s.gone){ if(c){ c.rows=c.rows.filter(x=>x!==s); if(!c.rows.length) close(c); else{ if(c.live&&c.rows.every(x=>x.done)){ stage.stop(c.i,false); c.live=false; c.left=1; } paintTile(c); } } continue; }
       if(!c){ if(s.done&&f.text) continue; c=openTile(tool); }            // a late sentence does not bring a closed tile back
       if(c.info){ c.info=''; c.rows=[]; } if(!c.rows.includes(s)) c.rows.push(s);
-      if(!s.done&&!c.live){ c.live=true; c.t=0; stage.start(c.i); }
+      if(!s.done&&!c.live){ c.live=true; c.since=s; stage.start(c.i); }
       else if(s.done&&c.rows.every(x=>x.done)&&!f.text&&!(f.none&&!f.summary)){ if(!c.live) stage.start(c.i); c.live=false; stage.stop(c.i,s.failed>0); c.left=s.settled?5:9; }
       if(s.settled&&!c.live) c.left=Math.max(Math.min(c.left,6),s.results.length?6:3.5); paintTile(c); } }
 
@@ -332,7 +332,7 @@ export function initUI(stage){
     if(turn?.dirty&&performance.now()-turn.drawn>pace(turn)) flush(turn);
     if(over>=0&&(own(over)?!stage.reading():stage.reading()&&!(turn&&!turn.answering))&&(rest+=dt)>.12) (own(over)?peekMind:peek)(over);
     
-    for(const c of [...cards]){ c.t+=dt; if(c.mind&&turn&&(c.tick+=dt)>=1){ c.tick=0; mindSub(c); } if(c.kept) c.left=1; else if(c.peek&&over===c.i) c.left=.4; if(c.live){ const t=`${Math.floor(c.t)} s`; if(c.pc.textContent!==t) c.pc.textContent=t; } else if(!c.hover&&(c.left-=dt)<=0){ close(c); continue; }
+    for(const c of [...cards]){ if(c.mind&&turn&&(c.tick+=dt)>=1){ c.tick=0; mindSub(c); } if(c.kept) c.left=1; else if(c.peek&&over===c.i) c.left=.4; if(c.live){ const t=`${runSecs(c.since,Date.now())} s`; if(c.pc.textContent!==t) c.pc.textContent=t; } else if(!c.hover&&(c.left-=dt)<=0){ close(c); continue; }
       const b=stage.cube(c.i), w=c.el.offsetWidth, hh=c.el.offsetHeight, left=c.pos.x<b.x-20, x2=left?c.pos.x+w:c.pos.x, y1=b.y+b.h/2, y2=Math.max(c.pos.y+18,Math.min(c.pos.y+hh-18,y1)), x1=left?b.x+3:b.x+b.w-3, m=(x1+x2)/2;
       c.ln.setAttribute('d',`M${x1.toFixed(1)} ${y1.toFixed(1)}C${m.toFixed(1)} ${y1.toFixed(1)} ${m.toFixed(1)} ${y2.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`); c.ln.style.stroke=c.el.classList.contains('bad')?'#ff4150':stage.color(c.tool); } }
   const used=tool=>all.flatMap(T=>T.steps).filter(s=>s.done&&cubesOf(s.tools).includes(tool));

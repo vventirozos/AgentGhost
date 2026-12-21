@@ -53,8 +53,8 @@ PARTS = 2
 
 
 def _make_pdf(path, toc=TOC, pages=6):
-    import fitz
-    doc = fitz.open()
+    import pymupdf
+    doc = pymupdf.open()
     for i in range(pages):
         page = doc.new_page()
         page.insert_text(

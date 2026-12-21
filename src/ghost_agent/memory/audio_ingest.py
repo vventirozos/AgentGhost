@@ -340,7 +340,7 @@ def _post_json(url: str, payload: dict, timeout: float) -> dict:
     """POST JSON and return the decoded body.
 
     httpx is imported lazily so this module stays import-safe in environments
-    that never ingest audio — the same reason pdf_ingest defers ``import fitz``.
+    that never ingest audio — the same reason pdf_ingest defers ``import pymupdf``.
     The timeout is split: ``timeout`` is the READ budget (the node generating),
     the connect budget is short — a node that does not accept the connection
     is down, not slow.

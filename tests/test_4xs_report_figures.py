@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import fitz
+import pymupdf
 import pytest
 from PIL import Image
 
@@ -329,7 +329,7 @@ class Box:
     def execute(self, cmd, timeout=600, quiet=False):
         job = Path(self.host_workspace) / cmd.split("/workspace/")[-1]
         self.calls.append((cmd, timeout, json.loads((job / "job.json").read_text()), (job / "draw.py").read_text()))
-        doc = fitz.open()
+        doc = pymupdf.open()
         for _ in range(self.pages):
             doc.new_page()
         (job / "out.pdf").write_bytes(self.pdf if self.pdf is not None else doc.tobytes())
@@ -356,7 +356,7 @@ def test_the_sandbox_prints_and_the_model_is_told_the_ranges(tmp_path):
     assert "{{CHART:%s:0}}" % job["nonce"] in job["html"] and job["charts"][0]["series"][0]["name"] == "a1"
     assert runner == RL.runner_source() and 0 < timeout <= 300 and cmd.startswith("python3 -I ")
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".ghost_report")] == []
-    doc = fitz.open(tmp_path / "r.pdf")
+    doc = pymupdf.open(tmp_path / "r.pdf")
     assert doc.metadata["title"] == "T" and doc.metadata["author"] == "Elena"
 
 
@@ -375,10 +375,10 @@ def test_a_sandbox_that_cannot_print_falls_back_and_says_so(tmp_path, kw):
     (tmp_path / "p.png").write_bytes(png())
     plain = make(tmp_path, Box(tmp_path, **kw), sections=[{"heading": "A", "body": "![x](p.png)"}])
     assert plain.startswith("SUCCESS") and "basic layout" in plain
-    assert fitz.open(tmp_path / "r.pdf")[0].get_images()                       # the picture is really in it
+    assert pymupdf.open(tmp_path / "r.pdf")[0].get_images()                       # the picture is really in it
     r = make(tmp_path, Box(tmp_path, **kw), sections=[{"heading": "A", "body": "x", "charts": [SPEC]}])
     assert str(r).startswith("PARTIAL") and "chart 1" in r and r.reason_code == "report_incomplete"
-    assert "Chart not drawn" in fitz.open(tmp_path / "r.pdf")[0].get_text()
+    assert "Chart not drawn" in pymupdf.open(tmp_path / "r.pdf")[0].get_text()
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".ghost_report")] == []
 
 
@@ -411,17 +411,17 @@ def test_charts_beside_the_sections_are_not_lost(tmp_path):
 
 def test_the_page_cap_cuts_and_says_so(tmp_path):
     r = make(tmp_path, Box(tmp_path, pages=RL.MAX_PAGES + 5))
-    assert str(r).startswith("PARTIAL") and "TRUNCATED" in r and fitz.open(tmp_path / "r.pdf").page_count == RL.MAX_PAGES
+    assert str(r).startswith("PARTIAL") and "TRUNCATED" in r and pymupdf.open(tmp_path / "r.pdf").page_count == RL.MAX_PAGES
 
 
 def test_contents_get_page_numbers():
-    doc = fitz.open()
+    doc = pymupdf.open()
     for _ in range(3):
         doc.new_page()
-    doc[0].insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(50, 100, 545, 118), "page": 2, "to": fitz.Point(50, 50)})
-    doc[0].insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(50, 300, 90, 318), "page": 1, "to": fitz.Point(50, 50)})
+    doc[0].insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(50, 100, 545, 118), "page": 2, "to": pymupdf.Point(50, 50)})
+    doc[0].insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(50, 300, 90, 318), "page": 1, "to": pymupdf.Point(50, 50)})
     pdf, n, cut = RL.finish_pdf(doc.tobytes(), RL.Report(toc=True), "T", "")
-    assert (n, cut) == (3, False) and fitz.open(stream=pdf, filetype="pdf")[0].get_text().split() == ["3"]
+    assert (n, cut) == (3, False) and pymupdf.open(stream=pdf, filetype="pdf")[0].get_text().split() == ["3"]
 
 
 def test_the_runner_shuts_scripts_and_the_network():

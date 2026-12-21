@@ -110,8 +110,8 @@ def test_page_meta_reads_title_and_dates():
 
 
 def test_pdf_text_reads_pages_and_refuses_non_pdfs():
-    fitz = pytest.importorskip("fitz")
-    doc = fitz.open()
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
     for i in range(3):
         doc.new_page().insert_text((72, 72), f"Page {i + 1} says hello")
     data = doc.tobytes()
@@ -581,10 +581,10 @@ async def test_r1_the_challenge_wait_polls_the_title_and_honours_the_budget():
 
 
 def test_r1_an_encrypted_pdf_reads_as_empty():
-    fitz = pytest.importorskip("fitz")
-    doc = fitz.open()
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
     doc.new_page().insert_text((72, 72), "secret")
-    data = doc.tobytes(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o")
+    data = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o")
     assert CC.pdf_text(data) == ""
 
 

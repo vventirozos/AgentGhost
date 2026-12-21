@@ -200,8 +200,8 @@ async def test_sources_with_nothing_relevant_are_one_line_and_still_count_as_rea
 # ── M5: PDFs ────────────────────────────────────────────────────────────────
 
 def _pdf_bytes(text="PostgreSQL 19 release notes: released 2026-09-25."):
-    import fitz
-    doc = fitz.open()
+    import pymupdf
+    doc = pymupdf.open()
     doc.new_page().insert_text((72, 72), text)
     data = doc.tobytes()
     doc.close()
@@ -268,8 +268,8 @@ def test_a_pdf_link_that_serves_a_page_is_read_as_the_page():
 def test_other_binary_is_still_refused_and_a_scanned_pdf_says_so():
     assert isinstance(_helper([_resp(200, b"PK\x03\x04zip", "application/octet-stream")], read_pdf=True),
                       FetchError)
-    import fitz
-    doc = fitz.open()
+    import pymupdf
+    doc = pymupdf.open()
     doc.new_page()
     blank = doc.tobytes()
     out = _helper([_resp(200, blank, "application/pdf")], read_pdf=True)
@@ -638,8 +638,8 @@ async def test_r2_the_question_numbers_are_never_tagged_in_the_report(monkeypatc
 
 
 def _pdf_pages(n, text="PostgreSQL 19 page"):
-    import fitz
-    doc = fitz.open()
+    import pymupdf
+    doc = pymupdf.open()
     for i in range(n):
         doc.new_page().insert_text((72, 72), f"{text} {i}")
     data = doc.tobytes()

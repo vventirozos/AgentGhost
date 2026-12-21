@@ -974,7 +974,7 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
             f"documents), so '{filename}' was not ingested. {_how}",
             world_changed=False, reason_code="kb_read_only")
     import time
-    import fitz  # PyMuPDF
+    import pymupdf
     import re
 
     # ULTRA-AGGRESSIVE SELF-HEALING: 
@@ -1293,7 +1293,7 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
 
             # §4XC r1b: the PDF's bytes read ONCE through the pinned walk from the OUTER
             # sandbox root (O_NOFOLLOW at every folder, regular files only, capped) and
-            # parsed from memory — `fitz.open(path)` re-opened the checked path, so a
+            # parsed from memory — `pymupdf.open(path)` re-opened the checked path, so a
             # folder swapped for a link in between put a host PDF into durable memory.
             from ..utils.host_paths import read_in_sandbox
             try:

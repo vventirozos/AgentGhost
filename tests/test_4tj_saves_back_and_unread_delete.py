@@ -606,8 +606,8 @@ async def test_a_chunked_page_of_a_binary_earns_nothing(req, tmp_path):
 
 
 def _pdf(path, pages, text="hello", pad=0, lines=1, blank=()):
-    fitz = pytest.importorskip("fitz")
-    doc = fitz.open()
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
     for i in range(pages):
         page = doc.new_page()
         if i in blank:

@@ -1,8 +1,8 @@
 // The neural cloud: nodes on springs, threads between neighbours, signals that travel from node to node.
-// It gathers into a simple shape when a tool starts, then falls apart into the cloud again.
+// It gathers into the icon of a tool when that tool starts, then falls apart into the cloud again.
 import * as THREE from 'three';
 export const N = 1500;
-const ROW = N, SHAPES = ['globe','code','page','book','clock','eye','frame'], MAX_PULSE = 900, LINKS = 9;
+const ROW = N, SHAPES = ['globe','code','page','book','clock','eye','frame','search','onion','graph','folder','terminal'], MAX_PULSE = 900, LINKS = 9;
 let seed = 11; const rnd = () => { seed = (seed*1664525+1013904223)>>>0; return seed/4294967296; };
 const gauss = () => (rnd()+rnd()+rnd()+rnd()-2)/1.15;
 
@@ -23,7 +23,16 @@ function restCloud(){ const P=new Float32Array(N*3); let n=0, gap=.135, miss=0;
 // ---------- the shapes ----------
 // strokes: [weight-free polylines]; points are spread evenly along them, with a little thickness
 const arc=(cx,cy,rx,ry,a,b,m=40)=>Array.from({length:m+1},(_,i)=>{ const t=a+(b-a)*i/m; return [cx+Math.cos(t)*rx,cy+Math.sin(t)*ry,0]; });
+// the same drawing as the icon on the cube: its 24-unit square, y down
+const icon=(k,lines)=>lines.map(l=>l.map(([x,y])=>[(x-12)*k,(12-y)*k,0]));
+const bez=(a,b,c,d,m=24)=>Array.from({length:m+1},(_,i)=>{ const t=i/m,u=1-t; return [0,1].map(q=>u*u*u*a[q]+3*u*u*t*b[q]+3*u*t*t*c[q]+t*t*t*d[q]); });
+const drop=(top,c1,c2,y,rx,ry)=>[1,-1].map(s=>bez([12,top],[12,c1],[12+s*(rx-c2[0]),c2[1]],[12+s*rx,y])).concat([arc(12,y,rx,ry,0,3.1416)]);
 const DRAW = {
+  search:()=>icon(.19,[arc(11,11,8,8,0,6.2832,60),[[16.7,16.7],[21.6,21.6]]]),
+  onion:()=>icon(.185,[...drop(2,6,[0,8],14.5,9,7.5),...drop(8,10,[0,11.5],15,5,4),[[12,13],[12,16]]]),
+  graph:()=>icon(.2,[arc(12,12,3,3,0,6.2832,30),...[[4,5],[20,5],[4,19],[20,19]].flatMap(([x,y])=>{ const s=x<12?-1:1,v=y<12?-1:1; return [arc(x,y,2,2,0,6.2832,24),[[x-s*1.6,y-v*1.3],[12+s*2.4,12+v*2]]]; })]),
+  folder:()=>icon(.185,[[[4,3],[9,3],[11,6],[20,6],...arc(20,8,2,2,-1.5708,0,8),[22,19],...arc(20,19,2,2,0,1.5708,8),[4,21],...arc(4,19,2,2,1.5708,3.1416,8),[2,5],...arc(4,5,2,2,3.1416,4.7124,8)]]),
+  terminal:()=>icon(.2,[[[4,17],[10,11],[4,5]],[[12,19],[20,19]]]),
   globe:()=>{ const out=[],R=1.75; for(const la of [-60,-30,0,30,60]){ const f=la*Math.PI/180; out.push(Array.from({length:61},(_,i)=>[R*Math.cos(f)*Math.cos(i/60*6.2832),R*Math.sin(f),R*Math.cos(f)*Math.sin(i/60*6.2832)])); }
     for(let k=0;k<6;k++){ const a=k*Math.PI/6; out.push(Array.from({length:61},(_,i)=>{ const t=i/60*6.2832; return [R*Math.cos(t)*Math.cos(a),R*Math.sin(t),R*Math.cos(t)*Math.sin(a)]; })); } return out; },
   code:()=>[[[-.95,1.15,0],[-2.05,0,0],[-.95,-1.15,0]],[[.95,1.15,0],[2.05,0,0],[.95,-1.15,0]],[[.42,1.45,0],[-.42,-1.45,0]]],
@@ -33,7 +42,7 @@ const DRAW = {
   eye:()=>[Array.from({length:61},(_,i)=>{ const t=i/60*2-1; return [t*2.2,1.22*Math.pow(1-t*t,.8),0]; }),Array.from({length:61},(_,i)=>{ const t=i/60*2-1; return [t*2.2,-1.22*Math.pow(1-t*t,.8),0]; }),arc(0,0,.82,.82,0,6.2832,50),arc(0,0,.30,.30,0,6.2832,20),...Array.from({length:14},(_,i)=>{ const a=i/14*6.2832; return [[Math.cos(a)*.44,Math.sin(a)*.44,0],[Math.cos(a)*.70,Math.sin(a)*.70,0]]; })],
   frame:()=>[[[-1.95,1.4,0],[1.95,1.4,0],[1.95,-1.4,0],[-1.95,-1.4,0],[-1.95,1.4,0]],arc(-.95,.62,.34,.34,0,6.2832,24),[[-1.95,-.85,0],[-.75,.02,0],[.05,-.72,0],[.95,.48,0],[1.95,-.45,0]]] };
 function shapePoints(name){ const segs=[]; let total=0; for(const line of DRAW[name]()) for(let i=0;i+1<line.length;i++){ const a=line[i],b=line[i+1],l=Math.hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2]); segs.push([a,b,total,l]); total+=l; }
-  const P=new Float32Array(N*3), thick=name==='globe'?.028:name==='code'?.10:.045; let s=0;
+  const P=new Float32Array(N*3), thick=name==='globe'?.028:name==='code'||name==='terminal'?.10:.045; let s=0;
   for(let i=0;i<N;i++){ const at=(i+.5)/N*total; while(s+1<segs.length&&segs[s+1][2]<=at) s++; const [a,b,o,l]=segs[s], t=(at-o)/l; for(let k=0;k<3;k++) P[i*3+k]=a[k]+(b[k]-a[k])*t+gauss()*thick*(k===2&&name!=='globe'?1.8:1); }
   return P; }
 
@@ -125,7 +134,7 @@ export function createCloud(world, U, cubes, calm){
   // ---------- movement ----------
   const pos=new Float32Array(N*3), vel=new Float32Array(N*3), glow=new Float32Array(N), late=new Float32Array(N), stiff=new Float32Array(N), map=new Int32Array(N), slot=new Int32Array(N).fill(-1);
   pos.set(rest); for(let i=0;i<N;i++){ late[i]=rnd(); stiff[i]=5.2+3.2*rnd(); map[i]=i; slot[i]=i; }
-  const pulses=[], grid=new Float32Array(48*48), rim=new Float32Array(N); const shown=new Array(SHAPES.length).fill(-99); let next=null, shape=-1, morph=0, hold=0, now=0, turn=0, sparkDue=0, idleTurn=0;
+  const pulses=[], grid=new Float32Array(48*48), rim=new Float32Array(N); const queue=[]; let shownAt=-99, shape=-1, morph=0, hold=0, now=0, turn=0, sparkDue=0, idleTurn=0;
   const hot=[[0,0,0],[0,0,0],[0,0,0]];
   const onShape=()=>shape>=0&&morph>.55;
   function send(e,from,k,hops){ if(pulses.length<MAX_PULSE) pulses.push({e,rev:EB[e]===from,t:0,k,hops}); }
@@ -137,15 +146,21 @@ export function createCloud(world, U, cubes, calm){
   function arrive(c,k){ for(const i of c.b.uNode.value) fire(i,k,12,2); }
   // a sentence was written about a step: signals start all over the cloud at once
   function speak(k=1){ for(let n=0;n<26;n++) fire(Math.floor(rnd()*N),k,10,2); }
+  // every tool called gets its icon, in the order they were called: one on screen is cut short for the next, and one
+  // that has waited too long is skipped unless its tool still runs
+  const WAIT=8, free=()=>shape<0||hold<=0&&morph<=.28;
+  function form(name,running){ const k=SHAPES.indexOf(name); if(k<0) return; const held=shape===k&&hold>0;
+    if(held&&!queue.length){ hold=Math.max(hold,1.2); return; }
+    if(!queue.length&&free()){ gather(k); return; }
+    const w=queue.find(q=>q.k===k); if(w){ w.at=now; w.running=running; } else if(!held) queue.push({k,running,at:now});
+    hold=Math.min(hold,Math.max(.1,1.9-(now-shownAt))); }
   // nodes fly to the nearest free place: columns left to right, then bottom to top inside each
-  // the newest tool gets its turn: a shape on screen is cut short for it, and one just seen is not repeated
-  function form(name,running){ const k=SHAPES.indexOf(name); if(k<0) return; if(shape===k&&hold>0){ hold=Math.max(hold,1.2); return; } if(now-shown[k]<9) return; if(morph>.28){ next=[name,running,now]; hold=Math.min(hold,Math.max(.1,1.9-(now-shown[shape]))); return; }
-    shape=k; shown[k]=now; next=null; hold=2.5; U.uShape.value=k+1; const T=shapes[k], cols=30, per=N/cols; const order=(P)=>{ const ix=Array.from({length:N},(_,i)=>i).sort((a,b)=>P[a*3]-P[b*3]); for(let c=0;c<cols;c++){ const part=ix.slice(c*per,(c+1)*per).sort((a,b)=>P[a*3+1]-P[b*3+1]); part.forEach((v,j)=>ix[c*per+j]=v); } return ix; };
+  function gather(k){ shape=k; shownAt=now; hold=queue.length?1.9:2.5; U.uShape.value=k+1; const T=shapes[k], cols=30, per=N/cols; const order=(P)=>{ const ix=Array.from({length:N},(_,i)=>i).sort((a,b)=>P[a*3]-P[b*3]); for(let c=0;c<cols;c++){ const part=ix.slice(c*per,(c+1)*per).sort((a,b)=>P[a*3+1]-P[b*3+1]); part.forEach((v,j)=>ix[c*per+j]=v); } return ix; };
     const from=order(pos),to=order(T); for(let i=0;i<N;i++){ map[to[i]]=from[i]; slot[from[i]]=to[i]; }
     const used=new Set(); for(const c of cubes) if(c.link>.05){ const want=toward(c.anchor,LINKS); c.b.uNode.value.forEach((n,j)=>{ const o=want[j]; if(o===n||used.has(o)||used.has(n)) return; used.add(n); const a=slot[n],b=slot[o]; slot[n]=b; slot[o]=a; map[b]=n; map[a]=o; }); } }
   function step(dt,o){ now+=dt; const {busy:B,think:K,voice,hist,out,swirl}=o, T=U.uT.value;
     if(shape>=0){ hold-=dt; const to=hold>0?1:0; morph=to?Math.min(1,morph+dt/.95):Math.max(0,morph-dt/1.25); if(!to&&morph<=0){ shape=-1; } }
-    if(next&&morph<=.28){ const [name,running,at]=next; next=null; if(running()||now-at<1.2) form(name,running); }
+    while(queue.length&&free()){ const q=queue.shift(); if(q.running()||now-q.at<WAIT){ gather(q.k); break; } }
     const m=morph*morph*(3-2*morph); U.uMorph.value=m;
     turn+=dt*(.10+.05*B+.42*K)*calm*(1-.85*m); idleTurn+=dt*calm*.5;
     // it turns and tips unevenly, and always shows a lopsided side

@@ -59,11 +59,11 @@
 
   <p><strong>Since &sect;4XS the page is normally printed by the sandbox's Chromium, with charts and pictures</strong>: see <a href="#4xs">below</a>.</p>
   <h3>Basic engine (the fallback)</h3>
-  <p>PyMuPDF (<code>fitz</code>) + the pure-Python <code>markdown</code> library:</p>
+  <p>PyMuPDF (<code>pymupdf</code>) + the pure-Python <code>markdown</code> library:</p>
   <ul>
     <li><code>markdown.markdown(body, extensions=["extra","sane_lists","tables","nl2br"])</code> renders each section body into HTML.</li>
     <li>A small inline CSS block styles headings, code, tables, lists, blockquotes.</li>
-    <li><code>fitz.Story(html=...)</code> + <code>fitz.DocumentWriter</code> flow the assembled HTML across as many A4 pages as needed (hard-capped at 200 pages to guard against runaway outputs).</li>
+    <li><code>pymupdf.Story(html=...)</code> + <code>pymupdf.DocumentWriter</code> flow the assembled HTML across as many A4 pages as needed (hard-capped at 200 pages to guard against runaway outputs).</li>
   </ul>
   <p>PyMuPDF is already a hard dependency (it backs <code>vision_analysis</code> and <code>file_system</code>'s <code>read_chunked</code> path), so this adds no new system-level libraries — unlike WeasyPrint, which would pull in Pango and Cairo.</p>
 

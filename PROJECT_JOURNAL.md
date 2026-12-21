@@ -63439,3 +63439,15 @@ Tokens per second, one round of Qwen4 per machine:
 **Decision:** Muse stays on the main machine (M5 Max), Qwen4 on Splash on the second (M4 Max). **Not measured:** answer quality of Qwen4 on Splash (speed and a few functional probes only), and prompts over 65k.
 
 **Learned.** (1) A profile file cannot `extends` another profile FILE, only a built-in: `qwen4-splash.json` is `qwen4.json` copied whole, with `engine: splash` and `think_off: {enable_thinking: false}` — the llama field `reasoning_budget_tokens: 0` does not stop the thinking on Splash. (2) After `use_model.py switch` the second machine's agent still held the old profile minutes later, until it was restarted (idle); cause not looked into.
+
+## §4YS — Dashboard: true timer, twelve colours, twelve icons; PyMuPDF under its own name (operator 12-21)
+
+**Timer.** A running tile added up the time of its drawn frames (0.05 s at most each), so a slow or hidden page lost the rest: 92 s shown for a render that had run 326 s. It now reads the clock from the moment the page saw the step (`live.js` `runSecs`). After a page reload a running step counts from when it is seen again: the frames carry no start time.
+
+**Colours.** One per cube, once round the wheel in ring order, in place of five group colours. `stage.js` TOOLS and `boot.js` COLOR hold the same list (test).
+
+**Icons.** Every cube gathers the cloud into its own icon; before, Memory had none and seven cubes shared three shapes. The rule "one just seen is not repeated for 9 s" is gone and calls wait in a queue: about 3 s each, skipped when the tool ended more than 8 s before its turn. Two slips of the first version, both caught by the test that plays the real `cloud.js` in node: a shape that has only begun to gather counts as on screen, both when a call arrives and when the queue moves on.
+
+**PyMuPDF.** 1.28 prints a deprecation warning on `import fitz`; the agent, tests and docs use `pymupdf` (requirement now >=1.24.3), and a test keeps the old name out of `src`. `git grep` on macOS does not know `\b` with -E: it silently finds nothing, use `grep -w`.
+
+Full suite 47,072 passed; a fresh reader found no bug.

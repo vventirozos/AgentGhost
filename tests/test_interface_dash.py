@@ -114,7 +114,7 @@ def test_every_tool_of_the_agent_has_a_cube_that_exists():
     tools = {k.split(".")[0] for k in _VERBS}
     cube = _js("console.log(JSON.stringify(CUBE))")
     assert tools - set(cube) == set(), "a tool with no cube lights Code Sandbox: give it one in live.js CUBE"
-    on_stage = set(re.findall(r"\['([A-Z][\w ]+)','(?:web|memory|media|work|code)'", (DASH / "stage.js").read_text()))
+    on_stage = set(re.findall(r"\['([A-Z][\w ]+)','#[0-9a-f]{6}'", (DASH / "stage.js").read_text()))
     assert len(on_stage) == 12 and set(cube.values()) == on_stage
 
 

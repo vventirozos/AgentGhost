@@ -54,9 +54,9 @@ async def test_generate_pdf_long_body_spans_multiple_pages(tmp_path):
     )
     assert res.startswith("SUCCESS")
 
-    import fitz
+    import pymupdf
     pdfs = list(tmp_path.glob("report_*.pdf"))
-    doc = fitz.open(pdfs[0])
+    doc = pymupdf.open(pdfs[0])
     try:
         assert doc.page_count >= 2
     finally:
@@ -194,9 +194,9 @@ async def test_generate_pdf_json_string_sections_multipage(tmp_path):
     )
     assert res.startswith("SUCCESS")
 
-    import fitz
+    import pymupdf
     pdfs = list(tmp_path.glob("report_*.pdf"))
-    doc = fitz.open(pdfs[0])
+    doc = pymupdf.open(pdfs[0])
     try:
         # Two long sections must overflow past a single page, and the raw
         # JSON braces must NOT appear as literal body text.
