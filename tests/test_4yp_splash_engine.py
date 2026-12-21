@@ -790,7 +790,7 @@ def test_a_model_file_no_rule_reproduces_is_read_once_on_splash_every_time_on_ll
     f.write_bytes(b"GGUF")
     calls = []
 
-    def fake(path, sysdir, base, timeout):
+    def fake(path, sysdir, base, timeout, expected_miss=False):
         calls.append(path)
         mb._gguf.last_outcome = mb._gguf.NO_RULE
         return None
@@ -825,7 +825,7 @@ def test_a_server_that_did_not_answer_is_asked_again(monkeypatch, tmp_path):
     f.write_bytes(b"GGUF")
     calls = []
 
-    def fake(path, sysdir, base, timeout):
+    def fake(path, sysdir, base, timeout, expected_miss=False):
         calls.append(path)
         mb._gguf.last_outcome = mb._gguf.SERVER_SILENT
         return None
@@ -872,3 +872,51 @@ def test_health_engine_after_a_failed_boot_is_empty_and_read_as_llama(monkeypatc
     from ghost_agent.core import model_boot as mb
     monkeypatch.setattr(mb, "last", lambda: {"profile": "qwen", "max_context": 1, "error": "x"})
     assert routes._model_facts()["engine"] == ""
+
+
+def test_the_tokenizer_miss_is_expected_only_on_splash_with_a_profile_tokenizer(monkeypatch, tmp_path):
+    """12-21 operator saw a WARNING at every boot: on Splash the GGUF-built tokenizer
+    misses by design (the profile carries Splash's own) — that is INFO; on llama, or with
+    no profile tokenizer to fall back to, a miss stays a WARNING."""
+    from ghost_agent.core import model_boot as mb
+    f = tmp_path / "M.gguf"
+    f.write_bytes(b"GGUF")
+    seen = []
+    monkeypatch.setattr(mb._gguf, "from_model_file",
+                        lambda p, s, b, t, expected_miss=False: seen.append(expected_miss))
+    monkeypatch.setattr(mb._tc, "load_tokenizer", lambda *a, **k: None)
+    named = mp.from_dict({"name": "p", "tokenizer": {"repo": "org/tok"}})
+    bare = mp.from_dict({"name": "q", "tokenizer": None})
+    for eng, prof, want in (("splash", named, True), ("splash", bare, False), ("llama", named, False)):
+        mb.reset()
+        E.set_main(eng)
+        mb._load_counting(prof, str(f), None, "http://x", 1.0)
+        assert seen[-1] is want, (eng, prof.name)
+    mb.reset()
+
+
+def test_an_expected_miss_whose_profile_tokenizer_cannot_load_warns(monkeypatch, tmp_path, caplog):
+    """Review: the GGUF miss goes to INFO on the promise of the profile's tokenizer —
+    if that promise fails too, a WARNING says the counts are estimated."""
+    from ghost_agent.core import model_boot as mb
+    f = tmp_path / "M.gguf"
+    f.write_bytes(b"GGUF")
+    outcome = {}
+
+    def fake(*a, **k):
+        mb._gguf.last_outcome = outcome["v"]
+        return None
+    monkeypatch.setattr(mb._gguf, "from_model_file", fake)
+    monkeypatch.setattr(mb._tc, "load_tokenizer", lambda *a, **k: None)
+    named = mp.from_dict({"name": "p", "tokenizer": {"repo": "org/tok"}})
+    # review r2: only a real miss (NO_RULE) — a silent /tokenize checked nothing, so it says nothing here
+    for eng, why, want in (("splash", mb._gguf.NO_RULE, True), ("llama", mb._gguf.NO_RULE, False),
+                           ("splash", mb._gguf.SERVER_SILENT, False)):
+        outcome["v"] = why
+        mb.reset()
+        E.set_main(eng)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="GhostAgent"):
+            assert mb._load_counting(named, str(f), tmp_path, "http://x", 1.0) == "none"
+        assert any("could not be loaded" in r.getMessage() for r in caplog.records) is want, eng
+    mb.reset()

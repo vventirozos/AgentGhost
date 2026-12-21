@@ -372,6 +372,11 @@ def test_a_tokenizer_that_differs_from_the_server_in_one_id_is_not_adopted(tmp_p
         assert G.from_model_file(str(model), tmp_path / "system", server(one_off).url) is None
     assert [r for r in caplog.records if "no known split rule" in r.getMessage() and "m.gguf" in r.getMessage()]
     assert not (tmp_path / "system" / "tokenizers-gguf").exists()           # nothing unverified is kept
+    caplog.clear()
+    with caplog.at_level("INFO", logger="GhostAgent"):                        # §4YP: an expected miss is INFO
+        assert G.from_model_file(str(model), tmp_path / "system", server(one_off).url, expected_miss=True) is None
+    hits = [r for r in caplog.records if "no known split rule" in r.getMessage()]
+    assert hits and all(r.levelname == "INFO" for r in hits)
 
 
 @pytest.mark.parametrize("answer", [None, lambda t: [], lambda t: ["a", "b"], lambda t: 1 / 0, lambda t: [True, False]])

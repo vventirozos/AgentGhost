@@ -1597,7 +1597,7 @@ def test_a_tokenizer_build_the_server_did_not_answer_is_owed(server, loaded, tmp
     exact.exact = True
     builds = []
 
-    def build(model_path, sysdir, base, timeout):
+    def build(model_path, sysdir, base, timeout, expected_miss=False):
         builds.append(model_path)
         B._gguf.last_outcome = next(outcomes)
         return exact if B._gguf.last_outcome == B._gguf.ADOPTED else None

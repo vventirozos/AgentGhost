@@ -104,6 +104,7 @@ _NO_RULE_SEEN: set = set()
 def _load_counting(profile, model_path: str, sysdir: Optional[Path], base: str, timeout: float) -> str:
     """Step 4. Returns where the tokenizer came from: "model file", "profile" or "none"."""
     seen_key = None
+    expected = False
     if model_path and _engine.is_splash():          # (on llama every full sync checks the file again, as it always did)
         try:
             st = os.stat(model_path)
@@ -114,7 +115,11 @@ def _load_counting(profile, model_path: str, sysdir: Optional[Path], base: str, 
         enc = None
         _gguf.last_outcome = _gguf.NO_RULE          # review r4: never another model's outcome (`build_again`)
     else:
-        enc = _gguf.from_model_file(model_path, sysdir, base, timeout) if model_path else None
+        # §4YP: on Splash a profile that names its own tokenizer (Splash's tokenizer.json)
+        # expects the GGUF-built one to miss — that miss is the plan, not news
+        expected = _engine.is_splash() and bool(getattr(profile, "tokenizer_repo", ""))
+        enc = (_gguf.from_model_file(model_path, sysdir, base, timeout, expected_miss=expected)
+               if model_path else None)
         if enc is None and seen_key is not None and _gguf.last_outcome == _gguf.NO_RULE:
             _NO_RULE_SEEN.add(seen_key)
     if enc is not None:
@@ -127,6 +132,10 @@ def _load_counting(profile, model_path: str, sysdir: Optional[Path], base: str, 
                                     profile_name=profile.name)
     if loaded is None:
         _tc.set_encoder(None)                       # never the previous model's tokenizer
+        if expected and _gguf.last_outcome == _gguf.NO_RULE:   # the miss went to INFO on this promise
+            logger.warning("tokenizer: the model file's tokenizer does not match the server and the "
+                           "profile's (%s) could not be loaded — token counts are estimated",
+                           profile.tokenizer_repo)
     _tc.reset_calibration()
     return "profile" if loaded is not None else "none"
 

@@ -1,0 +1,1052 @@
+#!/usr/bin/env python3
+"""
+splash-top — a btop/htop-style live dashboard for a Splash server (§4YP).
+
+The Splash twin of llama-top. Splash logs one line per request start and end
+instead of llama's slot timings, and tells the rest through GET /status, so
+this tails the log for finished requests and polls /status for the live one:
+  • server status + Splash version + model + context window + watch time
+  • context-fill gauge and live prefill / generation meters
+  • the request in progress (prefill % with ETA, or tokens generated)
+  • cache and memory: prompt-cache hit rate, SSD cache, memory headroom,
+    released weights, memory pressure and heat
+  • a table of the most recent finished requests
+  • scrolling graphs of context, prefill and generation throughput
+  • a session footer (totals, averages, share of the prompt read from cache)
+
+Standalone: stdlib only, imports nothing from the agent or llama-top.
+
+Usage:
+    splash-top                       # follow the default log, seed from history
+    splash-top /path/to/splash.log
+    splash-top --from-start          # seed graphs from the whole file
+    splash-top --tail 8000           # seed from the last 8000 lines (default 4000)
+    splash-top --interval 0.1        # redraw cadence in seconds (default 0.2)
+    splash-top --server http://host:8088   # where to poll /status ('' = log only)
+    splash-top --no-color
+    splash-top --self-test           # exercise parser/graph logic without a TTY
+
+Keys:  q / Esc quit   ·   c cycle color theme (C reverse)   ·   b cycle
+       background (B reverse)   ·   x clear session stats   ·   p pause
+"""
+import argparse
+import json
+import locale
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+
+DEFAULT_LOG = os.path.expanduser("~/Data/AI/Logs/llama-server.log")   # the launcher logs Splash here too
+DEFAULT_CTX_MAX = 524288          # fallback until /status or the Ready line tells us
+DEFAULT_SERVER = "http://127.0.0.1:8088"
+PP_FULL = 1000.0  # prefill t/s that fills the meter bar
+TG_FULL = 150.0   # generation t/s that fills the meter bar
+STATUS_POLL_S = 0.5
+
+# ----------------------------------------------------------------------------
+# Parser — parse_line(text) -> (kind, groups) | None
+#
+# Splash's own lines start with HH:MM:SS (llama's with a dotted uptime, which
+# never matches): a log that holds both engines shows only Splash's.
+# ----------------------------------------------------------------------------
+
+_LINE = re.compile(r"^(\d{2}:\d{2}:\d{2}) (.*)$")
+_N = r"([\d,]+)"
+_PATTERNS = [
+    ("started",  re.compile(r"^Started · request (\d+) · input " + _N + r" · cached " + _N
+                            + r"(?:.*?· effort (\S+(?: → \S+)?))?")),
+    ("done",     re.compile(r"^Done · request (\d+) · input " + _N + r" · cached " + _N
+                            + r" · output " + _N + r"(?: · tools \S+)?"
+                            + r"(?: · TTFT ([\d.]+)s)?(?: · ([\d.]+) tok/s)?(?: · ([\d.]+) tok/cycle)?")),
+    ("ttft",     re.compile(r"^TTFT of request (\d+): ([\d.]+) ms: own prefill ([\d.]+)")),
+    ("error",    re.compile(r"^Error · request (\d+) · (\S+)")),
+    ("loading",  re.compile(r"^Loading · (\S+)")),
+    ("ready",    re.compile(r"^Ready · (\S+) · context ([\d,]+)([KM]?)")),
+    ("released", re.compile(r"^Weights released after")),
+    ("restored", re.compile(r"^Weights restored in ([\d.]+) s")),
+    ("failed",   re.compile(r"^Engine failed · (.*)")),
+    ("restart",  re.compile(r"^Engine restarted")),
+    ("stopping", re.compile(r"^Stopping · ")),
+]
+
+
+def parse_line(text):
+    m = _LINE.match(text)
+    if not m:
+        return None
+    body = m.group(2)
+    for kind, rx in _PATTERNS:
+        g = rx.search(body)
+        if g:
+            return kind, g.groups(), m.group(1)
+    return None
+
+
+def _int(s):
+    return int(str(s).replace(",", "")) if s else 0
+
+
+# ----------------------------------------------------------------------------
+# Small helpers (as in llama-top)
+# ----------------------------------------------------------------------------
+
+def human_k(n):
+    n = float(n or 0)
+    return ("%.1fk" % (n / 1000.0)) if n >= 1000 else ("%d" % n)
+
+
+ZONES = [  # (label, upper bound as fraction of the context window, pp t/s, tg t/s)
+    ("short",     0.125, 700, 55),
+    ("medium",    0.30,  500, 48),
+    ("long",      0.50,  350, 38),
+    ("very-long", 0.75,  250, 30),
+    ("extreme",   None,  190, 25),
+]
+
+
+
+def ctx_zone(ctx, n_ctx):
+    frac = ctx / float(n_ctx) if n_ctx else 0.0
+    for label, hi, pp, tg in ZONES:
+        if hi is None or frac < hi:
+            return label, pp, tg
+
+
+
+# zone fill colors, gradient green -> red across the five ctx_zone bands
+ZONE_COLOR = {
+    "short": "grn", "medium": "grn", "long": "yel",
+    "very-long": "red", "extreme": "red",
+}
+
+# ----------------------------------------------------------------------------
+# Color themes — mactop-style rotating schemes, dark-leaning 256-color values.
+# Roles: grn=ctx, mag=processing/prefill, cyn=generating, yel=warn, red=crit,
+# blu=footer/accent, gry=chrome. 'alts' are spare colors used to keep the
+# ctx/processing/generating trio distinct when a background collides.
+# ----------------------------------------------------------------------------
+
+THEMES = [
+    dict(name="classic", grn=2,   mag=5,   cyn=6,   yel=3,   red=1,
+         blu=4,   gry=245, alts=[10, 13, 14]),
+    dict(name="ember",   grn=130, mag=125, cyn=136, yel=180, red=124,
+         blu=95,  gry=101, alts=[166, 208, 88]),
+    dict(name="ocean",   grn=30,  mag=61,  cyn=38,  yel=143, red=167,
+         blu=25,  gry=60,  alts=[45, 105, 24]),
+    dict(name="forest",  grn=28,  mag=100, cyn=37,  yel=136, red=88,
+         blu=65,  gry=102, alts=[34, 71, 22]),
+    dict(name="dusk",    grn=96,  mag=61,  cyn=132, yel=180, red=125,
+         blu=104, gry=59,  alts=[139, 97, 55]),
+    # mactop built-ins. 1977: fixed retro ANSI per component (CPU green,
+    # GPU magenta, MEM blue, ANE red, gray labels) -> ctx=blue (memory),
+    # prefill=green (cpu), gen=magenta (gpu), orange accent for the '77 logo.
+    dict(name="1977",    grn=4,   mag=2,   cyn=5,   yel=3,   red=1,
+         blu=208, gry=245, alts=[166, 33, 129]),
+    # macchiato: Catppuccin Macchiato pastels, nearest xterm-256 — ctx=Green,
+    # prefill=Mauve, gen=Sapphire (mactop's primary), warn=Yellow, crit=Red,
+    # accent=Blue, chrome=Subtext0.
+    dict(name="macchiato", grn=150, mag=183, cyn=116, yel=223, red=210,
+         blu=111, gry=146, alts=[147, 218, 216]),
+]
+BACKGROUNDS = [
+    ("default", -1), ("black", 16), ("charcoal", 234),
+    ("navy", 17), ("ink", 53),
+]
+
+# 8-color terminals: single theme, default/black backgrounds only
+THEMES_BASIC = [
+    dict(name="classic", grn=2, mag=5, cyn=6, yel=3, red=1, blu=4, gry=7,
+         alts=[]),
+]
+BACKGROUNDS_BASIC = [("default", -1), ("black", 0)]
+
+
+def compose(theme, bg, limit=256):
+    """Resolve a theme against a background: ctx (grn), processing (mag) and
+    generating (cyn) must stay mutually distinct and never match the bg."""
+    out = dict(theme)
+    spare = [c for c in list(theme.get("alts", ())) + [208, 39, 205, 118, 250, 15]
+             if c < limit]
+    used = {bg}
+    for role in ("grn", "mag", "cyn"):
+        c = out[role]
+        while c in used and spare:
+            c = spare.pop(0)
+        used.add(c)
+        out[role] = c
+    for role in ("yel", "red", "blu", "gry"):
+        while out[role] == bg and spare:
+            out[role] = spare.pop(0)
+    return out
+
+
+def meter(frac, width):
+    frac = max(0.0, min(1.0, frac))
+    f = int(round(frac * width))
+    return "▕" + "█" * f + "░" * (width - f) + "▏"
+
+
+def gauge(frac, width):
+    frac = max(0.0, min(1.0, frac))
+    f = int(round(frac * width))
+    return "[" + "█" * f + "░" * (width - f) + "]"
+
+
+def _stat_label(win, fmt, w):
+    """'┤ peak X · avg Y · low Z ├' over the visible window (dashes if empty).
+
+    Numbers are right-padded to width w so the label keeps a fixed length and
+    stays put frame-to-frame; the ┤ ├ caps merge into the box's top border.
+    """
+    if win:
+        nums = [(fmt % v).rjust(w)
+                for v in (max(win), sum(win) / len(win), min(win))]
+    else:
+        nums = ["—".rjust(w)] * 3
+    return "┤ peak %s · avg %s · low %s ├" % (nums[0], nums[1], nums[2])
+
+
+_BLOCKS = " ▁▂▃▄▅▆▇█"
+
+
+def graph_rows(vals, width, height, floor=1.0):
+    """Return (rows, max) for an area chart; newest sample at the right."""
+    vals = list(vals)[-width:]
+    mx = max(vals) if vals else 0.0
+    mx = max(mx, floor)
+    if len(vals) < width:
+        vals = [0.0] * (width - len(vals)) + vals
+    cols = [int(round((v / mx) * height * 8)) for v in vals]
+    rows = []
+    for r in range(height):
+        cb = (height - 1 - r) * 8
+        line = "".join(
+            "█" if (h - cb) >= 8 else (" " if (h - cb) <= 0 else _BLOCKS[h - cb])
+            for h in cols)
+        rows.append(line)
+    return rows, mx
+
+
+# ----------------------------------------------------------------------------
+# Shared state, updated by the tail and poll threads, read by the draw loop
+# ----------------------------------------------------------------------------
+
+class State:
+    def __init__(self, ctx_max):
+        self.lock = threading.Lock()
+        self.start = time.time()
+        self.status = "INIT"
+        self.log_status = "INIT"     # what the log alone says (used when /status is off)
+        self.version = "?"
+        self.model = "?"
+        self.n_ctx = ctx_max
+        self.last_ctx = 0
+        self.note = ""               # the last engine event worth showing (error, restart)
+        # the request in progress, from /status
+        self.live = None             # dict(id, phase, prompt, done, gen, age_s)
+        self.live_pp_rate = 0.0
+        self.live_gen_rate = 0.0
+        self._prev = None            # (t, id, processed, generated) of the last poll
+        # server facts from /status
+        self.server_ok = False
+        self.pressure = "?"
+        self.thermal = "?"
+        self.hit_rate = None
+        self.disk_used = 0
+        self.disk_limit = 0
+        self.mem_charged = 0
+        self.mem_limit = 0
+        self.released = False
+        self.waiting = 0
+        # per request, from the log, until its Done line
+        self.pending = {}            # id -> dict(input, cached, effort, own_ms, ttft_ms)
+        # last finished request
+        self.pp_rate = 0.0
+        self.tg_rate = 0.0
+        self.ttft = 0.0
+        self.cycle = None
+        self.cache_share = None
+        # history / table / session
+        self.pp_hist = deque(maxlen=400)
+        self.tg_hist = deque(maxlen=400)
+        self.ctx_hist = deque(maxlen=400)
+        self.turns = deque(maxlen=200)
+        self.s_turns = 0
+        self.s_gen = 0
+        self.s_input = 0
+        self.s_cached = 0
+        self.s_errors = 0
+
+
+SANE_MIN_TOK = 4
+SANE_MIN_MS = 50.0
+# a reply read almost all from the cache spends its few fresh tokens' time on
+# overhead: its "prefill rate" is no rate. Only reads of this many fresh tokens count.
+PP_MIN_FRESH = 512
+
+
+def apply_event(stt, kind, g, ts=""):
+    """``ts``: the line's own HH:MM:SS (a replayed line keeps its time)."""
+    ts = ts or time.strftime("%H:%M:%S")
+    with stt.lock:
+        if kind == "loading":
+            stt.log_status = "LOADING"
+            stt.model = g[0][:60]
+        elif kind == "ready":
+            stt.log_status = "IDLE"
+            stt.model = g[0][:60]
+            n = _int(g[1]) * {"K": 1024, "M": 1048576}.get(g[2], 1)
+            if n:
+                stt.n_ctx = n
+        elif kind == "started":
+            rid = g[0]
+            stt.pending[rid] = dict(input=_int(g[1]), cached=_int(g[2]),
+                                    effort=(g[3] or "").split("→")[-1].strip()[:7])
+            if len(stt.pending) > 64:                 # a Done line lost to rotation
+                stt.pending.pop(next(iter(stt.pending)))
+            stt.log_status = "PREFILL"
+        elif kind == "ttft":
+            p = stt.pending.get(g[0])
+            if p is not None:
+                p["ttft_ms"] = float(g[1])
+                p["own_ms"] = float(g[2])
+                stt.log_status = "GENERATING"
+            else:                                     # written after its Done line (seen: 2 in 223)
+                _late_ttft(stt, g[0], float(g[2]))
+        elif kind == "done":
+            _finish(stt, g)
+        elif kind == "error":
+            stt.pending.pop(g[0], None)
+            stt.s_errors += 1
+            if stt.log_status != "ERROR":             # the engine-failed line comes first: keep it
+                stt.note = "%s request %s: %s" % (ts, g[0], g[1])
+                stt.log_status = "IDLE"
+        elif kind == "released":
+            stt.log_status = "RELEASED"
+        elif kind == "restored":
+            stt.log_status = "IDLE"
+        elif kind == "failed":
+            stt.log_status = "ERROR"
+            stt.note = "%s engine failed: %s" % (ts, g[0][:60])
+        elif kind == "restart":
+            stt.log_status = "IDLE"
+            stt.note = "%s engine restarted" % ts
+        elif kind == "stopping":
+            stt.log_status = "DOWN"
+
+
+def _late_ttft(stt, rid, own_ms):
+    for t in list(stt.turns)[:8]:
+        if t["req"] == rid:
+            if not t["pp_ok"] and t["fresh"] >= PP_MIN_FRESH and own_ms >= SANE_MIN_MS:
+                t["pp"] = t["fresh"] / (own_ms / 1000.0)
+                t["pp_ok"] = True
+                stt.pp_rate = t["pp"]
+                stt.pp_hist.append(t["pp"])
+            return
+
+
+def _finish(stt, g):
+    rid = g[0]
+    p = stt.pending.pop(rid, {})
+    inp, cached, out = _int(g[1]), _int(g[2]), _int(g[3])
+    ttft = float(g[4]) if g[4] else (p.get("ttft_ms", 0.0) / 1000.0)
+    tg = float(g[5]) if g[5] else 0.0
+    cycle = float(g[6]) if g[6] else None
+    fresh = max(0, inp - cached)
+    own = p.get("own_ms") or 0.0
+    pp = fresh / (own / 1000.0) if own > 0 else 0.0
+    pp_ok = fresh >= PP_MIN_FRESH and own >= SANE_MIN_MS
+    tg_ok = bool(g[5]) and out >= SANE_MIN_TOK
+    ctx = inp + out
+    stt.last_ctx = ctx
+    stt.log_status = "IDLE"
+    if pp_ok:
+        stt.pp_rate = pp
+        stt.pp_hist.append(pp)
+    if tg_ok:
+        stt.tg_rate = tg
+        stt.tg_hist.append(tg)
+    stt.ctx_hist.append(ctx)
+    stt.ttft = ttft
+    stt.cycle = cycle
+    stt.cache_share = (cached / float(inp)) if inp else None
+    stt.turns.appendleft(dict(
+        req=rid, ctx=ctx, out=out, fresh=fresh, cached=stt.cache_share, pp=pp, tg=tg,
+        pp_ok=pp_ok, tg_ok=tg_ok, ttft=ttft, cycle=cycle,
+        effort=p.get("effort", ""), zone=ctx_zone(ctx, stt.n_ctx)[0]))
+    stt.s_turns += 1
+    stt.s_gen += out
+    stt.s_input += inp
+    stt.s_cached += cached
+
+
+# ----------------------------------------------------------------------------
+# /status poller — the request in progress and the server's state
+# ----------------------------------------------------------------------------
+
+def _get_json(url, timeout=1.5):
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _num(x, default=0.0):
+    """A finite number from a /status field, else ``default`` (bools are not numbers)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or x != x or x in (float("inf"), float("-inf")):
+        return default
+    return x
+
+
+def _dict(x):
+    return x if isinstance(x, dict) else {}
+
+
+def apply_status(stt, d, now=None):
+    """Fold one /status reply into the state (pure: tested by --self-test)."""
+    now = time.time() if now is None else now
+    d = _dict(d)
+    with stt.lock:
+        stt.server_ok = True
+        n = _num(d.get("maximum_context_tokens"), 0)
+        if n > 0:
+            stt.n_ctx = int(n)
+        model = _dict(d.get("instance")).get("model")
+        if isinstance(model, str) and model:
+            stt.model = model[:60]
+        stt.pressure = str(d.get("memory_pressure") or "?")[:12]
+        stt.thermal = str(d.get("thermal_state") or "?")[:12]
+        hit = _dict(d.get("cache")).get("token_hit_rate")
+        stt.hit_rate = _num(hit, None)
+        disk = _dict(d.get("disk"))
+        stt.disk_used = _num(disk.get("used_bytes"))
+        stt.disk_limit = _num(disk.get("limit_bytes"))
+        gov = _dict(d.get("memory_governor"))
+        stt.mem_charged = _num(gov.get("charged_bytes"))
+        stt.mem_limit = _num(gov.get("limit_bytes"))
+        stt.released = _dict(d.get("weights")).get("released") is True
+        stt.waiting = int(_num(_dict(d.get("admission")).get("waiting")))
+        reqs = d.get("active_requests")
+        act = [a for a in (reqs if isinstance(reqs, list) else []) if isinstance(a, dict)]
+        if act:
+            # the request doing work leads: prefill or decode before one that waits
+            a = next((x for x in act if str(x.get("phase") or "").lower().startswith(("prefill", "decod", "generat"))), act[0])
+            rid = a.get("id")
+            prompt = int(_num(a.get("prompt_tokens")))
+            if not prompt:                            # older Splash: the size is on the Started line
+                prompt = int(_num(stt.pending.get(str(rid), {}).get("input")))
+            live = dict(id=rid, phase=str(a.get("phase") or "?")[:16], prompt=prompt,
+                        done=int(_num(a.get("prompt_processed"))),
+                        gen=int(_num(a.get("generated_tokens"))),
+                        age_s=_num(a.get("age_ms")) / 1000.0, more=len(act) - 1)
+            # rates from the last CHANGE, not the last poll: prefill moves in units of
+            # ~1k tokens / ~1.7 s, so a per-poll delta would read a whole unit in 0.5 s
+            base = stt._prev
+            if not base or base["id"] != rid:
+                stt.live_pp_rate = stt.live_gen_rate = 0.0
+                base = dict(id=rid, pt=now, p=live["done"], gt=now, g=live["gen"])
+            else:
+                if live["done"] != base["p"]:
+                    if live["done"] > base["p"] and now > base["pt"]:
+                        stt.live_pp_rate = (live["done"] - base["p"]) / (now - base["pt"])
+                    base["pt"], base["p"] = now, live["done"]
+                if live["gen"] != base["g"]:
+                    if live["gen"] > base["g"] and now > base["gt"]:
+                        r = (live["gen"] - base["g"]) / (now - base["gt"])
+                        stt.live_gen_rate = r if not stt.live_gen_rate else 0.6 * stt.live_gen_rate + 0.4 * r
+                    base["gt"], base["g"] = now, live["gen"]
+            stt._prev = base
+            stt.live = live
+            ph = live["phase"].lower()
+            if ph.startswith("prefill"):
+                stt.status = "PREFILL"
+            elif ph.startswith(("decod", "generat")):
+                stt.status = "GENERATING"
+            else:                                     # queued, waiting, restoring, …
+                stt.status = "QUEUED"
+        else:
+            stt.live = None
+            stt._prev = None
+            if not d.get("ready", True):
+                stt.status = "LOADING"
+            elif stt.released:
+                stt.status = "RELEASED"
+            else:
+                stt.status = "IDLE"
+
+
+def poll_thread(server, stt, stop):
+    while not stop.is_set():
+        try:
+            d = _get_json(server.rstrip("/") + "/status")
+        except Exception:
+            with stt.lock:
+                stt.server_ok = False
+                stt.live = None
+                stt.status = "LOADING" if stt.log_status in ("LOADING", "ERROR") else "DOWN"
+        else:
+            try:
+                apply_status(stt, d)
+            except Exception:                         # an odd reply: the server answered, keep the last view
+                pass
+        stop.wait(STATUS_POLL_S)
+
+
+def splash_version():
+    exe = shutil.which("splash") or "/opt/homebrew/bin/splash"
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", out or "")
+    return m.group(1) if m else None
+
+
+# ----------------------------------------------------------------------------
+# Tail thread
+# ----------------------------------------------------------------------------
+
+def tail_thread(path, stt, from_start, tail_n, stop):
+    while not stop.is_set():
+        try:
+            f = open(path, "r", errors="replace")
+        except FileNotFoundError:
+            time.sleep(0.5)
+            continue
+        inode = os.fstat(f.fileno()).st_ino
+        if from_start:
+            pass
+        elif tail_n:
+            for ln in f.read().splitlines()[-tail_n:]:
+                ev = parse_line(ln)
+                if ev:
+                    apply_event(stt, *ev)
+            with stt.lock:                            # history's notes are old news
+                stt.note = ""
+        else:
+            f.seek(0, os.SEEK_END)
+        buf = ""
+        while not stop.is_set():
+            chunk = f.readline()
+            if chunk:
+                buf += chunk
+                if buf.endswith("\n"):
+                    ev = parse_line(buf.rstrip("\n"))
+                    if ev:
+                        apply_event(stt, *ev)
+                    buf = ""
+                continue
+            time.sleep(0.2)
+            try:
+                sres = os.stat(path)
+                if sres.st_ino != inode or sres.st_size < f.tell():
+                    break  # rotated/truncated -> reopen
+            except FileNotFoundError:
+                break
+        f.close()
+
+
+# ----------------------------------------------------------------------------
+# Curses rendering (as in llama-top)
+# ----------------------------------------------------------------------------
+
+STATUS_COLOR = {
+    "GENERATING": "cyn", "PREFILL": "mag", "IDLE": "grn",
+    "LOADING": "yel", "ERROR": "red", "INIT": "gry",
+}
+
+
+class UI:
+    def __init__(self, scr, use_color):
+        import curses
+        self.curses = curses
+        self.scr = scr
+        self.right = None                             # text stops before this column (a box's right border)
+        self.color = use_color and curses.has_colors()
+        self.pairs = {}
+        self.theme_i = 0
+        self.bg_i = 0
+        self.many = False
+        self.theme_name = ""
+        self.bg_name = ""
+        if self.color:
+            curses.start_color()
+            curses.use_default_colors()
+            self.many = curses.COLORS >= 256
+            self.apply_colors()
+
+    def apply_colors(self):
+        """(Re)build the 7 role pairs from the active theme/background; the
+        whole UI recolors on the next draw since attrs reference the pairs."""
+        curses = self.curses
+        themes = THEMES if self.many else THEMES_BASIC
+        bgs = BACKGROUNDS if self.many else BACKGROUNDS_BASIC
+        theme = themes[self.theme_i % len(themes)]
+        bg_name, bg = bgs[self.bg_i % len(bgs)]
+        colors = compose(theme, bg, curses.COLORS)
+        for i, name in enumerate(("grn", "yel", "red", "cyn", "mag", "blu",
+                                  "gry"), 1):
+            curses.init_pair(i, colors[name], bg)
+            self.pairs[name] = curses.color_pair(i) | (
+                curses.A_DIM if name == "gry" and not self.many else 0)
+        curses.init_pair(8, colors["gry"], bg)   # fills blank cells too
+        self.scr.bkgd(" ", curses.color_pair(8))
+        self.theme_name = theme["name"]
+        self.bg_name = bg_name
+
+    def cycle_theme(self, step=1):
+        if self.color:
+            self.theme_i += step
+            self.apply_colors()
+
+    def cycle_bg(self, step=1):
+        if self.color:
+            self.bg_i += step
+            self.apply_colors()
+
+    def attr(self, *styles):
+        a = 0
+        for s in styles:
+            if s == "bold":
+                a |= self.curses.A_BOLD
+            elif self.color and s in self.pairs:
+                a |= self.pairs[s]
+        return a
+
+    def aw(self, y, x, s, *styles):
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        if x < 0:
+            s = s[-x:]
+            x = 0
+        s = s[:max(0, w - x)]
+        if self.right is not None:                    # (text starting AT the border is clipped to nothing)
+            s = s[:max(0, self.right - x)]
+        try:
+            self.scr.addstr(y, x, s, self.attr(*styles))
+        except self.curses.error:
+            pass
+
+    def box(self, y, x, h, w, title="", *styles):
+        if h < 2 or w < 2:
+            return
+        right, self.right = self.right, None          # the frame itself reaches the last column
+        try:
+            self._box(y, x, h, w, title, *styles)
+        finally:
+            self.right = right
+
+    def _box(self, y, x, h, w, title, *styles):
+        self.aw(y, x, "┌" + "─" * (w - 2) + "┐", *styles)
+        for i in range(1, h - 1):
+            self.aw(y + i, x, "│", *styles)
+            self.aw(y + i, x + w - 1, "│", *styles)
+        self.aw(y + h - 1, x, "└" + "─" * (w - 2) + "┘", *styles)
+        if title:
+            self.aw(y, x + 2, " " + title + " ", "bold", *styles)
+
+
+
+STATUS_COLOR.update({"QUEUED": "yel", "RELEASED": "blu", "DOWN": "red"})
+
+
+def human_b(n):
+    n = float(n or 0)
+    for unit, div in (("GB", 1e9), ("MB", 1e6)):
+        if n >= div:
+            return "%.1f %s" % (n / div, unit)
+    return "%d B" % n
+
+
+def pct(x):
+    return ("%d%%" % round(x * 100)) if x is not None else "—"
+
+
+def draw(ui, stt, paused):
+    scr = ui.scr
+    scr.erase()
+    H, W = scr.getmaxyx()
+    ui.right = W - 1
+    if H < 16 or W < 60:
+        ui.aw(0, 0, "terminal too small (need >= 60x16)", "yel")
+        scr.noutrefresh()
+        return
+
+    with stt.lock:
+        s = _snapshot(stt)
+    status = s["status"] if s["server_ok"] or s["status"] in ("DOWN", "LOADING") else s["log_status"]
+
+    iw = W - 4
+
+    # ---- header ----
+    title = "splash"
+    if s["version"] not in (None, "", "?"):
+        title += " " + s["version"]
+    ui.box(0, 0, 3, W, title, "gry")
+    dot_c = STATUS_COLOR.get(status, "gry")
+    ui.aw(1, 2, "●", dot_c, "bold")
+    ui.aw(1, 4, "%-11s" % status, dot_c, "bold")
+    up = int(time.time() - s["start"])
+    hdr = "model %s   ctx %s   watching %02d:%02d:%02d" % (
+        s["model"], human_k(s["n_ctx"]), up // 3600, (up % 3600) // 60, up % 60)
+    ui.aw(1, 16, hdr, "gry")
+    if paused:
+        ui.aw(1, W - 9, "[PAUSED]", "yel", "bold")
+    y = 3
+
+    # ---- current request ----
+    ui.box(y, 0, 3, W, "Current request", "gry")
+    lv = s["live"]
+    if lv and status == "PREFILL":
+        tot = lv["prompt"]
+        rate = s["live_pp_rate"]
+        if tot:
+            p = min(100, round(100 * lv["done"] / tot))
+            eta = ("ETA %.1fs" % max(0.0, (tot - lv["done"]) / rate)) if rate else "ETA —"
+            line = "req %s  prefill %3d%% %s %s/%s tok  %.0f t/s  %s  age %.0fs" % (
+                lv["id"], p, meter(p / 100.0, max(6, min(20, iw - 62))), human_k(lv["done"]),
+                human_k(tot), rate, eta, lv["age_s"])
+        else:                                         # prompt size unknown
+            line = "req %s  prefill %s tok  %.0f t/s  age %.0fs" % (
+                lv["id"], human_k(lv["done"]), rate, lv["age_s"])
+        ui.aw(y + 1, 2, line, "mag")
+    elif lv and status == "GENERATING":
+        line = "req %s  %s  %s tok  %.1f t/s  ctx %s  age %.0fs" % (
+            lv["id"], lv["phase"], human_k(lv["gen"]), s["live_gen_rate"],
+            human_k(lv["prompt"] + lv["gen"]), lv["age_s"])
+        ui.aw(y + 1, 2, line, "cyn")
+    elif lv:
+        ui.aw(y + 1, 2, "req %s  %s  age %.0fs" % (lv["id"], lv["phase"], lv["age_s"]), "yel")
+    elif status == "LOADING":
+        ui.aw(y + 1, 2, "loading the model…", "yel")
+    elif status == "RELEASED":
+        ui.aw(y + 1, 2, "weights released while idle — the next request restores them", "blu")
+    elif status == "DOWN":
+        ui.aw(y + 1, 2, "no answer from %s/status" % (s["server"] or "?"), "red")
+    else:
+        ui.aw(y + 1, 2, "idle — waiting for next request", "gry")
+    if lv and lv.get("more"):
+        tag = " +%d more " % lv["more"]
+        ui.aw(y + 1, W - len(tag) - 2, tag, "yel", "bold")
+    y += 3
+
+    # ---- now panel ----
+    ui.box(y, 0, 6, W, "Now", "gry")
+    ctx = (lv["prompt"] + lv["gen"]) if lv else s["last_ctx"]
+    frac = ctx / float(s["n_ctx"]) if s["n_ctx"] else 0
+    zone = ctx_zone(ctx, s["n_ctx"])[0]
+    fcol = "red" if frac >= 0.95 else ("yel" if frac >= 0.85 else "grn")
+    ui.aw(y + 1, 2, "context  ", "gry")
+    gline = "%s %s/%s  %d%%  " % (gauge(frac, max(10, min(34, iw - 30))), human_k(ctx),
+                                  human_k(s["n_ctx"]), round(frac * 100))
+    ui.aw(y + 1, 11, gline, fcol)
+    ui.aw(y + 1, 11 + len(gline), "zone %s" % zone, ZONE_COLOR.get(zone, "gry"))
+    pp = s["live_pp_rate"] if status == "PREFILL" else s["pp_rate"]
+    tg = s["live_gen_rate"] if status == "GENERATING" else s["tg_rate"]
+    mw = max(8, min(28, iw - 50))
+    ui.aw(y + 2, 2, "prefill  ", "gry")
+    ui.aw(y + 2, 11, "%s %5.0f t/s" % (meter(pp / PP_FULL, mw), pp), "mag")
+    ui.aw(y + 3, 2, "gen      ", "gry")
+    ui.aw(y + 3, 11, "%s %5.1f t/s" % (meter(tg / TG_FULL, mw), tg), "cyn")
+    extra = "  TTFT %.1fs  %s tok/cycle  cached %s" % (
+        s["ttft"], ("%.1f" % s["cycle"]) if s["cycle"] is not None else "—", pct(s["cache_share"]))
+    ui.aw(y + 3, 11 + mw + 12, extra, "gry")
+    mem = "memory %s of %s  ·  %s  ·  heat %s  ·  SSD cache %s of %s  ·  cache hits %s" % (
+        human_b(s["mem_charged"]), human_b(s["mem_limit"]), s["pressure"], s["thermal"],
+        human_b(s["disk_used"]), human_b(s["disk_limit"]), pct(s["hit_rate"]))
+    if s["waiting"]:
+        mem += "  ·  %d waiting" % s["waiting"]
+    mcol = "red" if s["pressure"] not in ("normal", "?") or s["thermal"] in ("serious", "critical") else "gry"
+    ui.aw(y + 4, 2, mem, mcol)
+    if s["note"]:
+        note = s["note"]
+        room = max(0, W - 18)                         # keep the corner and the "Now" title visible
+        if len(note) > room:
+            note = note[:max(0, room - 1)] + "…"
+        if note:
+            ui.aw(y, W - len(note) - 6, "┤ " + note + " ├", "yel", "bold")
+    y += 6
+
+    # ---- size the three graphs + table for remaining vertical space ----
+    foot_h = 1
+    rest = H - (y + foot_h)
+    if rest < 12:                                     # three graph boxes would be one row each: the table says more
+        gh = 0
+        table_h = rest if rest >= 4 else 0
+    else:
+        gh = max(4, min(9, (rest - 4) // 3))
+        table_h = rest - 3 * gh
+        if table_h < 4:
+            table_h = 0
+            gh = max(4, rest // 3)
+
+    # ---- recent requests table ----
+    if table_h >= 4:
+        ui.box(y, 0, table_h, W, "Recent requests", "gry")
+        cols = "%-6s %7s %6s %7s %8s %8s %7s %6s %-7s %s" % (
+            "req", "ctx", "out", "cached", "pp t/s", "gen t/s", "TTFT", "tok/cy", "effort", "zone")
+        ui.aw(y + 1, 2, cols, "gry", "bold")
+        for i, t in enumerate(s["turns"][:table_h - 3]):
+            zc = ZONE_COLOR.get(t["zone"], "gry")
+            row = "%-6s %7s %6s %7s %8s %8s %6.1fs %6s %-7s %s" % (
+                t["req"], human_k(t["ctx"]), human_k(t["out"]), pct(t["cached"]),
+                ("%.0f" % t["pp"]) if t["pp_ok"] else "—",
+                ("%.1f" % t["tg"]) if t["tg_ok"] else "—",
+                t["ttft"], ("%.1f" % t["cycle"]) if t["cycle"] is not None else "—",
+                t["effort"] or "—", t["zone"])
+            ui.aw(y + 2 + i, 2, row, zc)
+        y += table_h
+
+    # ---- graphs ----
+    for title, hist, floor, fmt, wd, col in (
+            ("Context over requests  tokens", s["ctx_hist"], s["n_ctx"] or 1.0, "%.0f", 6, "grn"),
+            ("Prefill throughput  t/s", s["pp_hist"], PP_FULL, "%.0f", 4, "mag"),
+            ("Generation throughput  t/s", s["tg_hist"], TG_FULL, "%.1f", 5, "cyn")):
+        if gh < 3:
+            break
+        ui.box(y, 0, gh, W, title, "gry")
+        rows, _ = graph_rows(hist, iw, gh - 2, floor=floor)
+        for i, row in enumerate(rows):
+            ui.aw(y + 1 + i, 2, row, col)
+        lbl = _stat_label(hist[-iw:], fmt, wd)
+        ui.aw(y, W - len(lbl) - 2, lbl, col, "bold")
+        y += gh
+
+    # ---- footer ----
+    last = list(s["turns"])[:20]
+    pps = [t["pp"] for t in last if t["pp_ok"]]
+    tgs = [t["tg"] for t in last if t["tg_ok"]]
+    apv = sum(pps) / len(pps) if pps else 0
+    atv = sum(tgs) / len(tgs) if tgs else 0
+    cpct = (100.0 * s["s_cached"] / s["s_input"]) if s["s_input"] else 0
+    foot = ("q quit  p pause  x clear  c theme:%s  b bg:%s   │   %d requests · "
+            "%s gen tok · avg pp %.0f · avg gen %.1f · %.0f%% of prompts cached%s") % (
+        ui.theme_name or "-", ui.bg_name or "-", s["s_turns"], human_k(s["s_gen"]),
+        apv, atv, cpct, (" · %d errors" % s["s_errors"]) if s["s_errors"] else "")
+    ui.aw(H - 1, 0, foot[:W - 1], "blu")
+
+    scr.noutrefresh()
+
+
+def _snapshot(stt):
+    """Copy the fields draw() needs, under lock, into a plain dict."""
+    d = {k: v for k, v in stt.__dict__.items() if k not in ("lock", "pending", "_prev")}
+    for k in ("pp_hist", "tg_hist", "ctx_hist", "turns"):
+        d[k] = list(d[k])
+    d["live"] = dict(stt.live) if stt.live else None
+    d.setdefault("server", "")
+    return d
+
+
+def run(scr, args):
+    import curses
+    curses.curs_set(0)
+    scr.nodelay(True)
+    ui = UI(scr, not args.no_color)
+
+    stt = State(args.ctx_max)
+    stt.server = args.server or ""
+    stop = threading.Event()
+    threading.Thread(target=tail_thread, args=(args.path, stt, args.from_start, args.tail, stop),
+                     daemon=True).start()
+    if args.server:
+        threading.Thread(target=poll_thread, args=(args.server, stt, stop), daemon=True).start()
+
+    def _ver():
+        host = re.sub(r"^\w+://", "", args.server or "").split(":")[0].split("/")[0]
+        v = splash_version() if host in ("127.0.0.1", "localhost", "::1", "") else None   # the local binary only speaks for a local server
+        if v:
+            with stt.lock:
+                stt.version = v
+    threading.Thread(target=_ver, daemon=True).start()
+
+    paused = False
+    try:
+        while True:
+            if not paused:
+                draw(ui, stt, paused)
+                curses.doupdate()
+            ch = scr.getch()
+            if ch in (ord("q"), ord("Q"), 27):
+                break
+            elif ch in (ord("p"), ord("P")):
+                paused = not paused
+                if paused:
+                    draw(ui, stt, paused)
+                    curses.doupdate()
+            elif ch in (ord("c"), ord("C")):
+                ui.cycle_theme(-1 if ch == ord("C") else 1)
+                draw(ui, stt, paused)
+                curses.doupdate()
+            elif ch in (ord("b"), ord("B")):
+                ui.cycle_bg(-1 if ch == ord("B") else 1)
+                draw(ui, stt, paused)
+                curses.doupdate()
+            elif ch in (ord("x"), ord("X")):
+                with stt.lock:
+                    stt.turns.clear()
+                    stt.pp_hist.clear()
+                    stt.tg_hist.clear()
+                    stt.ctx_hist.clear()
+                    stt.s_turns = stt.s_gen = stt.s_input = stt.s_cached = stt.s_errors = 0
+                    stt.note = ""
+                    stt.pp_rate = stt.tg_rate = stt.ttft = 0.0
+                    stt.cycle = stt.cache_share = None
+                    stt.last_ctx = 0
+            elif ch == curses.KEY_RESIZE:
+                scr.erase()
+            time.sleep(args.interval)
+    finally:
+        stop.set()
+
+
+# ----------------------------------------------------------------------------
+# Self-test (no TTY needed)
+# ----------------------------------------------------------------------------
+
+def self_test():
+    samples = [
+        "0.00.049.371 I system_info: n_threads = 10 (n_threads_batch = 10) / 14 | MTL",   # llama: ignored
+        "12:34:45 Loading · meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
+        "12:34:58 Ready · meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K · context 512K · http://127.0.0.1:8088",
+        "11:26:23 Started · request 66 · input 27,940 · cached 26,848 · reuse ended: KV matched 64 tokens past the last state · effort absent → medium",
+        "11:26:24 TTFT of request 66: 1404.19 ms: own prefill 1343.36, claim wait 0, decode 59.8873, other prefill 0, unit wait 0, rest 0.938707",
+        "11:26:30 Done · request 66 · input 27,940 · cached 26,848 · output 614 · tools 29·66304bf4 · TTFT 1.4s · 97.6 tok/s · 5.1 tok/cycle",
+        # a one-token reply: no tok/s, rates must not count
+        "13:39:03 Started · request 28 · input 30,575 · cached 30,560 · reuse ended: prompt parts from the cache at 30,560 · effort absent → medium",
+        "13:39:03 TTFT of request 28: 89.3894 ms: own prefill 85.919, claim wait 0, decode 2.20729",
+        "13:39:03 Done · request 28 · input 30,575 · cached 30,560 · output 1 · tools 33·1cf5b56a · TTFT 0.1s",
+        "11:23:24 Error · request 62 · runtime_unavailable",
+        "11:23:24 Engine failed · the engine was killed by SIGKILL, likely because memory ran out",
+        "11:23:36 Engine restarted",
+    ]
+    stt = State(DEFAULT_CTX_MAX)
+    parsed = 0
+    for ln in samples:
+        ev = parse_line(ln)
+        if ev:
+            parsed += 1
+            apply_event(stt, *ev)
+    print("parsed %d/%d lines" % (parsed, len(samples)))
+    assert parsed == len(samples) - 1, parsed
+    assert stt.model.startswith("meta-models/Muse"), stt.model
+    assert stt.n_ctx == 524288, stt.n_ctx
+    assert stt.s_turns == 2 and stt.s_errors == 1
+    t66 = stt.turns[1]
+    assert t66["req"] == "66" and t66["ctx"] == 27940 + 614 and t66["out"] == 614
+    assert abs(t66["pp"] - 1092 / 1.34336) < 0.01 and t66["pp_ok"], t66["pp"]
+    assert t66["tg"] == 97.6 and t66["tg_ok"] and t66["cycle"] == 5.1 and t66["effort"] == "medium"
+    t28 = stt.turns[0]
+    assert t28["pp_ok"] is False and not t28["tg_ok"] and t28["cycle"] is None and t28["ttft"] == 0.1
+    assert list(stt.tg_hist) == [97.6], list(stt.tg_hist)
+    assert stt.log_status == "IDLE" and stt.note == "11:23:36 engine restarted", stt.note
+    assert not stt.pending
+    # /status: a request in prefill, then decoding; rates from the deltas
+    st = {"ready": True, "maximum_context_tokens": 524288, "memory_pressure": "normal", "thermal_state": "nominal",
+          "instance": {"model": "m"}, "cache": {"token_hit_rate": 0.9}, "disk": {"used_bytes": 2e9, "limit_bytes": 3e10},
+          "memory_governor": {"charged_bytes": 2e10, "limit_bytes": 3e10}, "weights": {"released": False},
+          "admission": {"waiting": 0},
+          "active_requests": [{"id": 2, "phase": "prefill", "prompt_tokens": 27498, "prompt_processed": 7536,
+                               "generated_tokens": 0, "age_ms": 1000}]}
+    apply_status(stt, st, now=100.0)
+    assert stt.status == "PREFILL" and stt.live["done"] == 7536 and stt.live_pp_rate == 0.0
+    st["active_requests"][0]["prompt_processed"] = 9536
+    apply_status(stt, st, now=102.0)
+    assert abs(stt.live_pp_rate - 1000.0) < 1e-6, stt.live_pp_rate
+    st["active_requests"][0].update(phase="decode", prompt_processed=27498, generated_tokens=50)
+    apply_status(stt, st, now=103.0)
+    assert stt.status == "GENERATING" and stt.live_gen_rate > 0
+    st["active_requests"] = []
+    st["weights"]["released"] = True
+    apply_status(stt, st, now=104.0)
+    assert stt.status == "RELEASED" and stt.live is None
+    st["ready"] = False
+    apply_status(stt, st, now=105.0)
+    assert stt.status == "LOADING"
+    # a unit lands between polls: the rate is over the time since the last CHANGE
+    st["active_requests"] = [{"id": 9, "phase": "prefill", "prompt_processed": 0, "generated_tokens": 0}]
+    st["ready"] = True
+    stt.pending["9"] = {"input": 30000}
+    apply_status(stt, st, now=200.0)
+    assert stt.live["prompt"] == 30000                  # no prompt_tokens (Splash 1.9.0): from the Started line
+    apply_status(stt, st, now=200.5)
+    apply_status(stt, st, now=201.0)
+    st["active_requests"][0]["prompt_processed"] = 1360
+    apply_status(stt, st, now=201.7)
+    assert abs(stt.live_pp_rate - 800.0) < 1e-6, stt.live_pp_rate
+    # odd replies neither crash nor store junk
+    for odd in ([], "x", {"cache": {"token_hit_rate": "0.9"}, "disk": {"used_bytes": "n/a"},
+                          "maximum_context_tokens": True, "instance": "x",
+                          "active_requests": [{"id": 1, "phase": "prefill", "age_ms": "x"}, 3]}):
+        apply_status(stt, odd, now=300.0)
+    assert stt.hit_rate is None and stt.disk_used == 0 and stt.n_ctx == 524288 and stt.live["age_s"] == 0
+    # a TTFT line after its Done line still gives the prefill rate, and leaves nothing pending
+    for ln in ("14:00:00 Started · request 1 · input 30,000 · cached 0 · reuse ended: nothing matched · effort absent → medium · enable_thinking false",
+               "14:00:35 Done · request 1 · input 30,000 · cached 0 · output 1 · TTFT 34.6s",
+               "14:00:35 TTFT of request 1: 34600 ms: own prefill 34500, claim wait 0"):
+        apply_event(stt, *parse_line(ln))
+    assert stt.turns[0]["pp_ok"] and abs(stt.turns[0]["pp"] - 30000 / 34.5) < 0.01
+    assert stt.turns[0]["effort"] == "medium" and "1" not in stt.pending and stt.log_status == "IDLE"
+    ev = parse_line("14:01:00 Started · request 2 · input 10 · cached 0 · effort xhigh (chat_template_kwargs)")
+    assert ev[1][3] == "xhigh", ev
+    # the engine-failed line comes before its request's Error line; a stop is DOWN, not loading
+    apply_event(stt, *parse_line("11:23:24 Engine failed · killed"))
+    apply_event(stt, *parse_line("11:23:24 Error · request 62 · runtime_unavailable"))
+    assert stt.log_status == "ERROR" and "engine failed" in stt.note
+    apply_event(stt, *parse_line("11:49:56 Stopping · releasing engine resources"))
+    assert stt.log_status == "DOWN"
+    assert parse_line("12:00:00 Ready · m · context 131,072 · http://x")[1][1] == "131,072"
+    snap = _snapshot(stt)
+    assert "lock" not in snap and isinstance(snap["turns"], list)
+    rows, mx = graph_rows([10, 20, 40], width=3, height=2, floor=1.0)
+    assert len(rows) == 2 and all(len(r) == 3 for r in rows) and mx == 40
+    for themes, bgs, lim in ((THEMES, BACKGROUNDS, 256), (THEMES_BASIC, BACKGROUNDS_BASIC, 8)):
+        for th in themes:
+            for bg_name, bg in bgs:
+                c = compose(th, bg, lim)
+                trio = {c["grn"], c["mag"], c["cyn"]}
+                assert len(trio) == 3 and bg not in trio, (th["name"], bg_name)
+    print("pp=%.0f tg=%.1f last ctx=%d status=%s" % (t66["pp"], t66["tg"], stt.last_ctx, stt.status))
+    print("ALL PASS")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="btop-style Splash server dashboard")
+    ap.add_argument("path", nargs="?", default=DEFAULT_LOG)
+    ap.add_argument("--from-start", action="store_true", help="seed graphs/stats from the whole file")
+    ap.add_argument("--tail", type=int, default=4000, metavar="N",
+                    help="seed from the last N lines (default 4000; 0 = none)")
+    ap.add_argument("--ctx-max", type=int, default=DEFAULT_CTX_MAX,
+                    help="fallback context window if it cannot be detected")
+    ap.add_argument("--server", default=DEFAULT_SERVER, metavar="URL",
+                    help="Splash URL for /status (live request, memory, cache); '' = log only")
+    ap.add_argument("--interval", type=float, default=0.2, help="redraw cadence in seconds (default 0.2)")
+    ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+    if not sys.stdout.isatty():
+        sys.stderr.write("splash-top needs an interactive terminal "
+                         "(use --self-test to validate logic headlessly).\n")
+        return 2
+
+    locale.setlocale(locale.LC_ALL, "")
+    import curses
+    try:
+        curses.wrapper(run, args)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

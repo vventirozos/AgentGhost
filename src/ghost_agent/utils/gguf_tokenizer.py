@@ -256,13 +256,17 @@ def _prune(d: Path, keep: Path) -> None:
 
 
 def from_model_file(model_path: str, system_dir: Optional[Path], base_url: str,
-                    timeout: float = 5.0) -> Optional[Encoder]:
+                    timeout: float = 5.0, expected_miss: bool = False) -> Optional[Encoder]:
     """The server's own tokenizer, or None.
 
     None when: switched off; the file is not readable here (a server on
     another machine); ``gguf`` / ``tokenizers`` are missing; the server's
     ``/tokenize`` does not answer; the vocabulary is not byte-pair; or no
     split rule reproduces the server's ids on ``CHECK_STRINGS``. Never raises.
+
+    ``expected_miss`` (§4YP): the caller already has a tokenizer meant for this
+    server (Splash's own, named by the profile), so "no rule reproduces the
+    server" is the known case, logged at INFO instead of WARNING.
 
     The built tokenizer is kept in ``<system_dir>/tokenizers-gguf/<key>.json``
     (about 20 MB; reading the vocabulary from a 17 GB file takes ~4 s, the
@@ -314,9 +318,9 @@ def from_model_file(model_path: str, system_dir: Optional[Path], base_url: str,
             last_outcome = ADOPTED
             return enc
         last_outcome = NO_RULE
-        logger.warning("model-file tokenizer: no known split rule reproduces the server's tokens for %s "
-                       "(tokenizer.ggml.pre=%r) — counting with the profile's tokenizer instead",
-                       name, vocab["pre"])
+        (logger.info if expected_miss else logger.warning)(
+            "model-file tokenizer: no known split rule reproduces the server's tokens for %s "
+            "(tokenizer.ggml.pre=%r) — counting with the profile's tokenizer instead", name, vocab["pre"])
     except Exception as exc:  # noqa: BLE001 — the fallback is the profile's tokenizer
         last_outcome = FAILED
         logger.info("model-file tokenizer not built for %s: %s: %s", name, type(exc).__name__, str(exc)[:200])
