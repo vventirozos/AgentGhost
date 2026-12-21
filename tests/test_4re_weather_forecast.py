@@ -272,3 +272,35 @@ def test_open_meteo_text_fields_are_single_bounded_lines():
     out, _ = _run({"geocoding-api": _Resp(200, geo), "api.open-meteo.com": _Resp(200, js)})
     assert not any(l.startswith("IMPORTANT") for l in out.splitlines())
     assert all(len(l) <= 200 for l in out.splitlines())
+
+
+def _run_logged(routes):
+    logs, seen = [], []
+    with patch.object(SYS, "curl_requests", SimpleNamespace(AsyncSession=_session(routes, seen))), \
+         patch.object(SYS, "request_new_tor_identity", lambda: None), \
+         patch.object(SYS.asyncio, "sleep", AsyncMock()), \
+         patch.object(SYS, "pretty_log", lambda *a, **k: logs.append(" ".join(map(str, a)))):
+        out = asyncio.run(SYS.tool_get_weather("socks5://127.0.0.1:9050", None, "Athens"))
+    return out, seen, logs
+
+
+def test_a_rate_limited_forecast_is_retried_on_a_new_exit_like_a_refusal():
+    """12-21 operator: "Open-Meteo failed: None" — Open-Meteo answers 429 to busy Tor
+    exits; that was a give-up with no reason. Now a new exit is asked, as for 403."""
+    calls = {"n": 0}
+
+    def forecast(url):
+        calls["n"] += 1
+        return _Resp(429, {}) if calls["n"] == 1 else _Resp(200, _forecast(hourly=False))
+    out, seen, logs = _run_logged({"geocoding-api": _Resp(200, GEO), "api.open-meteo.com": forecast})
+    assert calls["n"] == 2 and "Weather in Athens" in out
+    assert not any("Open-Meteo failed" in l for l in logs)
+
+
+def test_a_failure_says_why_never_none():
+    for routes, want in (({"geocoding-api": _Resp(200, GEO), "api.open-meteo.com": _Resp(500, {})}, "forecast: HTTP 500"),
+                         ({"geocoding-api": _Resp(502, {})}, "geocoder: HTTP 502"),
+                         ({"geocoding-api": _Resp(200, {"results": []})}, "no such place")):
+        _, _, logs = _run_logged(routes)
+        line = [l for l in logs if "Open-Meteo failed" in l]
+        assert line and want in line[0] and "None" not in line[0], (want, line)

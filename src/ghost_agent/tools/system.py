@@ -278,14 +278,14 @@ def _home_note(report, suburb, used, asked: str, hint: str = ""):
 async def _suburb_match(client, suburb: str, anchor, tor: bool):
     """§4WL: ``(status, place)`` for the suburb's name — one geocoder request.
     ``ok`` with a place (lat, lon, name) or with None (no match near the
-    town); ``refused`` (the exit was refused: 401/403/503 under Tor);
+    town); ``refused`` (the exit was refused or rate-limited: 401/403/429/503 under Tor);
     ``failed`` (any other answer, or an error). Never raises: a fault here
     must not cost the town's forecast."""
     try:
         url = (f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(suburb)}"
                f"&count=10&language=en&format=json")
         resp = await client.get(url)
-        if resp.status_code in [401, 403, 503] and tor:
+        if resp.status_code in [401, 403, 429, 503] and tor:
             return "refused", None
         if resp.status_code != 200:
             return "failed", None
@@ -330,7 +330,7 @@ async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: s
                     if location and anchor is None:
                         geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(location)}&count=1&language=en&format=json"
                         geo_resp = await client.get(geo_url)
-                        if geo_resp.status_code in [401, 403, 503] and mode == "TOR":
+                        if geo_resp.status_code in [401, 403, 429, 503] and mode == "TOR":
                             last_error = f"HTTP {geo_resp.status_code} from {_server_name(geo_resp)}"  # §4FS: record the refusal
                             await asyncio.to_thread(request_new_tor_identity)
                             await asyncio.sleep(5)
@@ -353,6 +353,7 @@ async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: s
                             last_error = None  # a definitive answer outranks an earlier transient refusal (review, 2026-09-09)
                             break
                         else:
+                            last_error = f"geocoder: HTTP {geo_resp.status_code} from {_server_name(geo_resp)}"
                             break
                     place = anchor
                     if suburb:
@@ -377,13 +378,14 @@ async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: s
                             continue
                 lat, lon, name = place
                 w_resp = await client.get(_forecast_url(lat, lon, hourly))
-                if w_resp.status_code in [401, 403, 503] and mode == "TOR":
+                if w_resp.status_code in [401, 403, 429, 503] and mode == "TOR":
                     last_error = f"HTTP {w_resp.status_code} from {_server_name(w_resp)}"  # §4FS: record the refusal
                     await asyncio.to_thread(request_new_tor_identity)
                     await asyncio.sleep(5)
                     continue
                 if w_resp.status_code == 200:
                     return _open_meteo_report(name, w_resp.json() or {}, hourly), used
+                last_error = f"forecast: HTTP {w_resp.status_code} from {_server_name(w_resp)}"
                 break
         except Exception as e:
             last_error = e
@@ -392,7 +394,8 @@ async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: s
                 await asyncio.sleep(5)
                 continue
 
-    pretty_log("Weather Warn", f"Open-Meteo failed: {last_error}", level="WARNING", icon=Icons.WARN)
+    _why = last_error or ("the geocoder knows no such place" if geo_not_found else "no answer recorded")
+    pretty_log("Weather Warn", f"Open-Meteo failed: {_why}", level="WARNING", icon=Icons.WARN)
 
     # §4RE: by the geocoder's coordinates when it answered — by name, wttr.in's
     # "Athens" was Athens, Georgia (US) while Open-Meteo's was Greece
