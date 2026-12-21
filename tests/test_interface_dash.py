@@ -28,7 +28,10 @@ def _client():
     return TestClient(server.app)
 
 
-def test_dash_is_behind_the_key_and_the_key_is_not_in_the_static_file():
+def test_dash_is_behind_the_key_and_the_key_is_not_in_the_static_file(monkeypatch):
+    # a key no page holds by chance: in a full run another file may set it to "x" before the
+    # server is imported, and "x" is in every page (failed all three full runs of 12-21, never alone)
+    monkeypatch.setattr(server, "GHOST_API_KEY", "dash-test-key-5f1c9a")
     c = _client()
     r = c.get("/dash")
     assert r.status_code == 401 and server.GHOST_API_KEY not in r.text

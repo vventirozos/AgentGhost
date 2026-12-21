@@ -334,7 +334,7 @@ async def _weather_lookup(tor_proxy: str, location: str, hourly: bool, suburb: s
                         if (len(_parts) >= 3 and geo_resp.status_code == 200
                                 and not (geo_resp.json() or {}).get("results")):
                             # 12-21: Open-Meteo reads "place, country" but finds nothing for
-                            # "place, town, country" (a profile town "Thrakomakedones, Athens,
+                            # "place, town, country" (a profile town "Kalopetres, Athens,
                             # Greece" fell back to wttr.in's "Athens" every time)
                             geo_resp = await _place_near_its_town(client, _parts)
                         if geo_resp.status_code in [401, 403, 429, 503] and mode == "TOR":

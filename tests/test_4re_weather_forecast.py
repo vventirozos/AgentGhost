@@ -333,13 +333,13 @@ def _three_part(location, short_rows, town_rows=GEO["results"]):
 
 
 def test_a_three_part_place_is_asked_again_as_place_and_country_near_its_town():
-    """12-21: the profile town "Thrakomakedones, Athens, Greece" found nothing (Open-Meteo
+    """12-21: the profile town "Kalopetres, Athens, Greece" found nothing (Open-Meteo
     takes "place, country"), so every owner weather call fell back to wttr.in's "Athens"."""
-    out, seen, logs = _three_part("Thrakomakedones, Athens, Greece",
-                                  [_row("Thrakomakedones", 38.13, 23.76, "Attica")])
+    out, seen, logs = _three_part("Kalopetres, Athens, Greece",
+                                  [_row("Kalopetres", 38.05, 23.81, "Attica")])
     geos = [u for u in seen if "geocoding-api" in u]
-    assert len(geos) == 3 and "Athens%2C%20Greece" in geos[1] and "Thrakomakedones%2C%20Greece" in geos[2]
-    assert "latitude=38.13" in next(u for u in seen if u.startswith("https://api.open-meteo.com"))
+    assert len(geos) == 3 and "Athens%2C%20Greece" in geos[1] and "Kalopetres%2C%20Greece" in geos[2]
+    assert "latitude=38.05" in next(u for u in seen if u.startswith("https://api.open-meteo.com"))
     assert out.startswith("REPORT") and not any("wttr.in" in u for u in seen)
     assert not any("Open-Meteo failed" in l for l in logs)
 
@@ -381,8 +381,8 @@ def test_a_refused_town_lookup_is_retried_on_a_new_exit():
         if "name=Athens%2C%20Greece&" in url:
             calls["n"] += 1
             return _Resp(429, {}) if calls["n"] == 1 else _Resp(200, GEO)
-        if "name=Thrakomakedones%2C%20Greece&" in url:
-            return _Resp(200, {"results": [_row("Thrakomakedones", 38.13, 23.76, "Attica")]})
+        if "name=Kalopetres%2C%20Greece&" in url:
+            return _Resp(200, {"results": [_row("Kalopetres", 38.05, 23.81, "Attica")]})
         return _Resp(200, {"results": []})
     seen = []
     with patch.object(SYS, "curl_requests", SimpleNamespace(AsyncSession=_session(
@@ -390,7 +390,7 @@ def test_a_refused_town_lookup_is_retried_on_a_new_exit():
          patch.object(SYS, "request_new_tor_identity", lambda: None), \
          patch.object(SYS.asyncio, "sleep", AsyncMock()), \
          patch.object(SYS, "pretty_log", lambda *a, **k: None):
-        out = asyncio.run(SYS.tool_get_weather("socks5://127.0.0.1:9050", None, "Thrakomakedones, Athens, Greece"))
+        out = asyncio.run(SYS.tool_get_weather("socks5://127.0.0.1:9050", None, "Kalopetres, Athens, Greece"))
     assert calls["n"] == 2 and out.startswith("REPORT")
 
 
