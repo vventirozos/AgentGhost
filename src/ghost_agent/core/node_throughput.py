@@ -46,6 +46,8 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
+from . import engine as _engine
+
 from ..utils.logging import pretty_log, Icons
 
 # ── Sampling guards ────────────────────────────────────────────────────────
@@ -480,7 +482,8 @@ class NodeThroughput:
                 return sample
             return prev * (1 - SLOW_RECOVERY_BETA) + sample * SLOW_RECOVERY_BETA
 
-        p_n, p_ms = timings.get("prompt_n"), timings.get("prompt_ms")
+        # §4YP: tokens READ, not the whole prompt (Splash counts its cached part in prompt_n)
+        p_n, p_ms = _engine.prompt_read(response), timings.get("prompt_ms")
         if (isinstance(p_n, (int, float)) and isinstance(p_ms, (int, float))
                 and p_n >= MIN_PREFILL_SAMPLE_TOKENS and p_ms > 0):
             rate = self._sane(self._scale(

@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from . import engine as _engine
 from . import model_profile as _mp
 from .head_saves import server_base
 from ..utils import gguf_tokenizer as _gguf
@@ -92,11 +93,30 @@ def reset() -> None:
     with _lock:
         _state.clear()
         _state.update(_FRESH)
+        _NO_RULE_SEEN.clear()
+
+
+#: §4YP (review r3): model files whose own tokenizer no split rule reproduced, by
+#: file as it is now, on Splash — not re-read (seconds, and a warning) on every full sync
+_NO_RULE_SEEN: set = set()
 
 
 def _load_counting(profile, model_path: str, sysdir: Optional[Path], base: str, timeout: float) -> str:
     """Step 4. Returns where the tokenizer came from: "model file", "profile" or "none"."""
-    enc = _gguf.from_model_file(model_path, sysdir, base, timeout) if model_path else None
+    seen_key = None
+    if model_path and _engine.is_splash():          # (on llama every full sync checks the file again, as it always did)
+        try:
+            st = os.stat(model_path)
+            seen_key = (model_path, st.st_size, st.st_mtime_ns)
+        except (OSError, ValueError):
+            seen_key = None
+    if seen_key is not None and seen_key in _NO_RULE_SEEN:
+        enc = None
+        _gguf.last_outcome = _gguf.NO_RULE          # review r4: never another model's outcome (`build_again`)
+    else:
+        enc = _gguf.from_model_file(model_path, sysdir, base, timeout) if model_path else None
+        if enc is None and seen_key is not None and _gguf.last_outcome == _gguf.NO_RULE:
+            _NO_RULE_SEEN.add(seen_key)
     if enc is not None:
         _tc.set_encoder(enc)
         _tc.reset_calibration()
@@ -179,23 +199,30 @@ def _sync(args, system_dir, boot: bool, timeout: float, now: float) -> Dict[str,
         seen = _mp.probe_server(base, timeout) if base else {}
         if not boot and not seen:
             return last()                               # silent, or it named no model: nothing to decide
+        if seen:
+            # §4YP: llama answers /props; Splash says so itself. The same file on another engine is a change.
+            _engine.set_main(seen.get("engine") or _engine.LLAMA)
         # `build_again`: last time the model file's tokenizer could not be CHECKED (the
         # server's /tokenize did not answer) — the fallback is in use; the build is owed
         model_changed = (boot or seen.get("model_path") != seen_before.get("model_path")
+                         or seen.get("engine", "") != seen_before.get("engine", "")
                          or files != files_before or build_again)
         if model_changed:
             path = seen.get("model_path", "")
             meta = None
-            if path and _mp.resolve(_mp.profiles(), path) is None:
+            eng = seen.get("engine", "")
+            if path and _mp.resolve(_mp.profiles(), path, engine=eng) is None:
                 meta = _file_meta(path)             # the name fits nothing: what does the file say it is?
-            profile, why, sure = _mp.choose_main(str(getattr(args, "model", "") or ""), path, meta=meta)
+            profile, why, sure = _mp.choose_main(str(getattr(args, "model", "") or ""), path, meta=meta,
+                                                 engine=eng)
             if not sure and path and meta is None:
                 why += " (its file cannot be read from here, so its family is not known)"
             source = _load_counting(profile, seen.get("model_path", ""), sysdir, base, timeout)
             build_again = source != "model file" and _gguf.last_outcome == _gguf.SERVER_SILENT
             _mp.announce_main(profile, why, sure)
             out = {"profile": profile.name, "why": why, "tokenizer": source,
-                   "server_model": os.path.basename(seen.get("model_path", ""))}
+                   "server_model": os.path.basename(seen.get("model_path", "")),
+                   "engine": eng or _engine.LLAMA}
             calibrated = False
         if seen and not calibrated:
             out["tokens"] = _tc.calibrate(base, timeout)
@@ -212,8 +239,12 @@ def _sync(args, system_dir, boot: bool, timeout: float, now: float) -> Dict[str,
             out.update(n_ctx=n_ctx, max_context=budget, max_context_flag=flag)
         done = True
     except Exception as exc:  # noqa: BLE001 — never stop a boot or a warm-up on this
+        # §4YP: the engine is what the server said, whatever failed after (it shapes every request)
+        eng_now = _engine.main() or _engine.LLAMA
         logger.warning("model sync failed (%s: %s) — %s", type(exc).__name__, exc,
-                       "booting on the default profile" if boot else "everything stays as it was; tried again in a minute")
+                       "booting on the default profile" if boot else
+                       "the profile and tokenizer stay as they were (requests are shaped for %s); "
+                       "tried again in a minute" % eng_now)
         if boot:
             # a boot must end with a profile, a tokenizer when one can be had, and a budget
             profile = _mp.main()

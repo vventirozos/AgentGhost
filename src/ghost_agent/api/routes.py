@@ -742,6 +742,8 @@ def _model_facts() -> dict:
         from ..utils.token_counter import calibration
         return {"name": _model_profile.main().name, "why": _model_profile.main_why(),
                 "server_model": model_boot.last().get("server_model", ""),
+                # §4YP: the engine of the last FINISHED sync (profile and tokenizer made for it)
+                "engine": model_boot.last().get("engine", ""),
                 "tokens": calibration()}
     except Exception:  # noqa: BLE001
         return {}
@@ -1054,7 +1056,7 @@ async def api_slot_outside_call(request: Request):
         fg = int(getattr(llm, "foreground_requests", 0) or 0)
         streams = int(getattr(llm, "_main_streams_open", 0) or 0)
         why = f"{fg} request(s) live" if fg > 0 or streams > 0 else ""
-        if not why and slot_kept(llm):
+        if not why and slot_kept(llm):            # (§4YP: never kept on Splash)
             _displace = getattr(agent, "_conv_before_outside", None)
             if (conv_keep_enabled() and callable(getattr(llm, "before_background_dispatch", None))
                     and callable(_displace)):

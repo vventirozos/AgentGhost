@@ -50,6 +50,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -125,7 +126,16 @@ _unsupported: set = set()
 
 
 def enabled() -> bool:
-    return (os.getenv(ENV) or "").strip() == "1"
+    """GHOST_HEAD_SAVES=1, and the main server is not Splash (§4YP: it has no
+    slot save or restore, and keeps prompts itself, on disk, across restarts)."""
+    if (os.getenv(ENV) or "").strip() != "1":
+        return False
+    # the agent's engine module, if loaded (this file runs standalone too, with
+    # `python -I` and the standard library only: no import of the package here)
+    pkg = __name__.rpartition(".")[0]
+    eng = sys.modules.get(pkg + ".engine") if pkg else None
+    is_splash = getattr(eng, "is_splash", None)
+    return not (callable(is_splash) and is_splash())
 
 
 def head_dir() -> Optional[Path]:

@@ -492,6 +492,8 @@ _IMAGE_NO_RETRY_HINT = {
 
 from .node_throughput import NodeThroughput, DistillPlan
 from . import model_profile as _mp
+from . import engine as _engine
+from .head_saves import server_base as _hs_server_base
 from .think_split import repair_message as _repair_think_split, repair_stream as _repair_think_split_stream
 
 
@@ -950,6 +952,14 @@ def conv_keep_enabled() -> bool:
     """One gate (review: the parts are useless apart): GHOST_CONV_KEEP=1 with
     the head saves (the files) and the §4RC state anchor (the stable first
     message needs the request's state block kept in place)."""
+    from . import engine as _engine      # §4YP: Splash keeps conversations itself (no slot saves)
+    return conv_keep_configured() and not _engine.is_splash()
+
+
+def conv_keep_configured() -> bool:
+    """§4YP: the three switches are set, whatever serves the model — what
+    the prompt's LAYOUT follows (the stable first message helps any prefix
+    cache), where `conv_keep_enabled` is what the slot saves follow."""
     return all((os.getenv(k) or "").strip() == "1"
                for k in (CONV_KEEP_ENV, "GHOST_HEAD_SAVES", "GHOST_STATE_ANCHOR"))
 
@@ -960,8 +970,8 @@ def slot_kept(llm, now: Optional[float] = None) -> bool:
     (GHOST_CONV_KEEP=1): a known conversation owns the slot, however long
     ago — there is no window; work that must displace it saves it first."""
     try:
-        if not getattr(llm, "_slot_session", None):
-            return False
+        if not getattr(llm, "_slot_session", None) or _engine.is_splash():
+            return False                   # §4YP: Splash keeps many conversations — no slot to guard
         if conv_keep_enabled() and callable(getattr(llm, "before_background_dispatch", None)):
             # (review: only while the agent's hook can free it — no hook, and
             # the window applies as before. §4UD: the hook is installed whenever
@@ -2617,8 +2627,13 @@ class LLMClient:
         return prof
 
     def _for_node(self, node, payload):
-        """§4VM: ``payload`` as the model on ``node`` must receive it."""
-        return _mp.shape(payload, self.node_profile(node))
+        """§4VM: ``payload`` as the model on ``node`` must receive it. §4YP: a
+        node that IS the main server gets the main server's engine shaping too."""
+        shaped = _mp.shape(payload, self.node_profile(node))
+        url = (node or {}).get("url") or ""
+        if url and _same_server(url, self.__dict__.get("upstream_url", "")):
+            shaped = _engine.shape(shaped)
+        return shaped
 
     async def _node_capacity(self, node: Dict[str, Any]) -> int:
         """How many requests this node can genuinely serve at once.
@@ -2695,6 +2710,15 @@ class LLMClient:
                          "default %d, re-probing in %ds", url,
                          type(e).__name__, cap, int(_NODE_CAP_RETRY_S))
             self._node_cap_retry_at[url] = time.monotonic() + _NODE_CAP_RETRY_S
+            if _engine.is_splash() and url and _same_server(url, self.__dict__.get("upstream_url", "")):
+                # §4YP: the main server on Splash has no /props — its window from /v1/models
+                # (the default cap stands: Splash schedules its own requests; re-probed as above,
+                # in case the server goes back to llama)
+                try:
+                    got = await asyncio.to_thread(_engine.probe_splash, _hs_server_base(url), 5.0)
+                    self.node_throughput.note_context(url, got.get("n_ctx"))
+                except Exception:  # noqa: BLE001
+                    pass
             return cap
         self._node_slot_caps[url] = cap
         self._node_cap_retry_at.pop(url, None)
@@ -3970,8 +3994,8 @@ class LLMClient:
         fails the call). Not for the head's own warm-ups, which decide that
         themselves (`main-prefix*`)."""
         hook = getattr(self, "before_background_dispatch", None)
-        if not callable(hook) or str(task_label or "").startswith("main-prefix"):
-            return
+        if not callable(hook) or str(task_label or "").startswith("main-prefix") or _engine.is_splash():
+            return                         # §4YP: on Splash nothing is saved or restored around a call
         worked = False                     # (the hook works only with no request live)
         try:
             from ..utils.aio import wait_for as _wait_for
@@ -3999,6 +4023,8 @@ class LLMClient:
     async def _before_side_main_dispatch(self, payload) -> None:
         """§4RW-g: the agent's hook, bounded; it never fails the call."""
         hook = getattr(self, "before_side_main_dispatch", None)
+        if _engine.is_splash():
+            return                         # §4YP: Splash keeps the conversation itself
         if not callable(hook):
             if conv_keep_enabled():
                 # §4TJ: req c6751cb9 lost 80k tokens here without one log line
@@ -4018,8 +4044,8 @@ class LLMClient:
     async def _before_main_dispatch(self, payload) -> None:
         """§4RP: the agent's hook, bounded; it never fails the call."""
         hook = getattr(self, "before_main_dispatch", None)
-        if not callable(hook):
-            return
+        if not callable(hook) or _engine.is_splash():
+            return                         # §4YP: Splash has no slot to restore a head into
         try:
             from ..utils.aio import wait_for as _wait_for
             # pylint infers the __init__ None; callable() checked just above

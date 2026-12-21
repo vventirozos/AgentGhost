@@ -91,6 +91,20 @@ def launcher_model(path: Path) -> str:
     return "" if "$" in value else value
 
 
+def launcher_engine(path: Path) -> str:
+    """§4YP: the engine a launcher starts — "splash" when it runs ``splash
+    serve``, else "llama"."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "llama"
+    # the command outside comments: the `splash` program (a path ending /splash, or the bare word — not
+    # splash-lora/… folders) and its `serve`, wherever they sit (the real launcher puts them in an array)
+    code = "\n".join(ln.split("#", 1)[0] for ln in text.splitlines())
+    program = re.search(r'(?:^|[\s/"=\'])splash(?=["\'\s]|$)', code, re.M)
+    return "splash" if program and re.search(r"(?:^|\s)serve(?=\s|$)", code, re.M) else "llama"
+
+
 def launchers(bindir: Path) -> List[Dict[str, object]]:
     """Every named launcher: its name, model file, whether that file exists,
     and whether it is the one that is live (same bytes)."""
@@ -103,11 +117,12 @@ def launchers(bindir: Path) -> List[Dict[str, object]]:
             continue
         model = launcher_model(p)
         out.append({"name": name, "model": model, "exists": bool(model) and os.path.isfile(model),
+                    "engine": launcher_engine(p),
                     "live": live_bytes is not None and p.read_bytes() == live_bytes})
     return out
 
 
-def profile_for(model_path: str) -> str:
+def profile_for(model_path: str, engine: str = "") -> str:
     """The profile the agent would choose for a model file, by its name and —
     when the name fits nothing — by what the file says it is. "?" when the
     agent's code cannot be imported here."""
@@ -117,9 +132,9 @@ def profile_for(model_path: str) -> str:
         from ghost_agent.utils import gguf_tokenizer as gg
         known = mp.profiles()
         meta = None
-        if mp.resolve(known, model_path) is None and os.path.isfile(model_path):
+        if mp.resolve(known, model_path, engine=engine) is None and os.path.isfile(model_path):
             meta = gg.read_meta(model_path)
-        return mp.choose_main("", model_path, known, "", meta=meta)[0].name
+        return mp.choose_main("", model_path, known, "", meta=meta, engine=engine)[0].name
     except Exception:  # noqa: BLE001
         return "?"
     finally:
@@ -136,10 +151,28 @@ def _get(url: str, headers: Optional[dict] = None, timeout: float = 5.0) -> dict
 
 def server_model(server: str) -> str:
     """The model file the server says it runs ("" = it does not answer)."""
+    return server_facts(server)[0]
+
+
+def server_facts(server: str):
+    """``(model file, engine)`` the server says it runs; ("", "") = it does not
+    answer. §4YP: llama answers ``/props``; Splash its ``/v1/models`` and
+    ``/status`` (read the way the agent reads them)."""
     try:
-        return str(_get(server.rstrip("/") + "/props").get("model_path") or "")
+        return str(_get(server.rstrip("/") + "/props").get("model_path") or ""), "llama"
+    except Exception as e:  # noqa: BLE001
+        if getattr(e, "code", None) != 404:      # down or loading: one read, as before
+            return "", ""
+    try:
+        sys.path.insert(0, str(REPO / "src"))
+        from ghost_agent.core import engine as eng
+        got = eng.probe_splash(server)
+        return (str(got.get("model_path") or ""), "splash") if got else ("", "")
     except Exception:  # noqa: BLE001
-        return ""
+        return "", ""
+    finally:
+        if sys.path and sys.path[0] == str(REPO / "src"):
+            sys.path.pop(0)
 
 
 def api_keys() -> List[str]:
@@ -249,17 +282,20 @@ def switch(bindir: Path, name: str, *, server: str, agent: str, restart: Optiona
     restart = restart or [str(bindir / "restart-llama-server.sh")]
     if not dry_run and not Path(restart[0]).exists() and shutil.which(restart[0]) is None:
         raise SwitchError(f"no restart command: {restart[0]}")
-    running = server_model(server)
+    running, running_engine = server_facts(server)
+    engine = launcher_engine(src)
     new_bytes, new_mode = src.read_bytes(), src.stat().st_mode & 0o7777
     had_live = live.is_file()
     old_bytes = live.read_bytes() if had_live else b""
     old_mode = (live.stat().st_mode & 0o7777) if had_live else new_mode
     live_mode = new_mode | (old_mode & 0o111) | 0o100       # launchd executes it: never left unrunnable
     same_launcher = had_live and old_bytes == new_bytes
-    if same_launcher and running and os.path.realpath(running) == os.path.realpath(model):
+    if (same_launcher and running and running_engine == engine
+            and os.path.realpath(running) == os.path.realpath(model)):
         say(f"{name} is already live and the server runs {os.path.basename(model)} — nothing to do")
         return agent_health(agent).get("model_profile") or {}
-    say(f"switch to {name}: {os.path.basename(model)} (profile: {profile_for(model)})")
+    on = f" on {engine}" if engine != "llama" else ""
+    say(f"switch to {name}: {os.path.basename(model)}{on} (profile: {profile_for(model, engine)})")
     previous = bindir / f"{LIVE}.{PREVIOUS}"
     had_previous = previous.is_file()
     prev_bytes = previous.read_bytes() if had_previous else b""
@@ -308,7 +344,8 @@ def switch(bindir: Path, name: str, *, server: str, agent: str, restart: Optiona
             raise RestartFailed(f"{' '.join(restart)} failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
 
     def _up() -> bool:
-        return os.path.realpath(server_model(server) or "/") == os.path.realpath(model)
+        got, got_engine = server_facts(server)
+        return got_engine == engine and os.path.realpath(got or "/") == os.path.realpath(model)
     try:
         if not same_launcher:
             if had_live:
@@ -352,7 +389,8 @@ def switch(bindir: Path, name: str, *, server: str, agent: str, restart: Optiona
     def _followed() -> bool:
         nonlocal got
         got = agent_health(agent).get("model_profile") or {}
-        return got.get("server_model") == want
+        # §4YP: the same file on another engine is another setup — the agent must report the engine too
+        return got.get("server_model") == want and (got.get("engine") or "llama") == engine
     if not _wait(_followed, follow_wait, step, sleep, clock):
         raise SwitchError(f"the server runs {want} but the agent has not followed after {int(follow_wait)} s "
                           f"(it follows at its next head warm-up; it reports {got.get('server_model') or 'nothing'})")
@@ -411,11 +449,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             for r in rows:
                 model = str(r["model"])
                 note = " (what the last switch replaced)" if r["name"] == PREVIOUS else ""
+                on = " on splash" if r["engine"] == "splash" else ""
                 print(f"{'*' if r['live'] else ' '} {r['name']:<24} {os.path.basename(model) or '(no MODEL= line it can read)':<52} "
-                      f"{'profile ' + profile_for(model) if r['exists'] else 'MODEL FILE MISSING'}{note}")
+                      f"{'profile ' + profile_for(model, str(r['engine'])) if r['exists'] else 'MODEL FILE MISSING'}{on}{note}")
         elif a.cmd == "status":
-            running = server_model(a.server)
-            print(f"server: {os.path.basename(running) if running else 'does not answer'}")
+            running, running_engine = server_facts(a.server)
+            on = f" on {running_engine}" if running_engine == "splash" else ""
+            print(f"server: {os.path.basename(running) + on if running else 'does not answer'}")
             live = [r["name"] for r in launchers(bindir) if r["live"]]
             print(f"launcher: {', '.join(map(str, live)) if live else 'the live one matches no named launcher (use: save NAME)'}")
             state, health, why = ask_agent(a.agent)

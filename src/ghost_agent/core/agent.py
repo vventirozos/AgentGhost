@@ -59,6 +59,7 @@ from . import effort as _effort
 from . import model_profile as _mp
 from . import arg_shapes as _arg_shapes
 from . import head_saves as _head_saves
+from . import engine as _engine
 from .isolation import is_simulated_context   # §4TD: THE marker of a simulated context (was skill_memory.is_read_only)
 from ..utils.constraints import extract_constraints, render_constraint_block, request_forbids_running
 # Live randomized arms + the risk governor that is measured by one of them.
@@ -3860,8 +3861,8 @@ _REQUEST_CONTEXT_HEAD = "CONTEXT FOR THIS REQUEST (background — not the reques
 def _stable_first_message() -> bool:
     """§4RV: on with GHOST_CONV_KEEP=1 under the §4RC state anchor (the
     request's first state block stays where it was shown)."""
-    from .llm import conv_keep_enabled
-    return conv_keep_enabled() and _state_anchor_enabled()
+    from .llm import conv_keep_configured       # §4YP: the layout stays on Splash (its cache resumes too)
+    return conv_keep_configured() and _state_anchor_enabled()
 
 
 def _split_request_context(tool_header_block: str, think_guidance: str, persona: str,
@@ -21215,7 +21216,8 @@ class GhostAgent:
         every 10 min (a llama restart may change it); 0 = unknown."""
         now = time.monotonic()
         c = getattr(self, "_main_window_cache", None)
-        if isinstance(c, tuple) and len(c) == 2 and now < c[1]:
+        # §4YP: read again when the engine changed (the same file on another server, another window)
+        if isinstance(c, tuple) and len(c) == 3 and now < c[1] and c[2] == _engine.main():
             return c[0]
         n = 0
         try:
@@ -21225,7 +21227,14 @@ class GhostAgent:
                 n = int(((p or {}).get("default_generation_settings") or {}).get("n_ctx") or 0)
         except Exception:  # noqa: BLE001 — unknown window = the 16k floor
             n = 0
-        self._main_window_cache = (max(0, n), now + (600.0 if n > 0 else 60.0))
+        if n <= 0 and _engine.is_splash():
+            # §4YP: Splash has no /props — its /v1/models states the window
+            try:
+                base = _head_saves.server_base(getattr(self.context.llm_client, "upstream_url", ""))
+                n = int((await asyncio.to_thread(_engine.probe_splash, base, 5.0)).get("n_ctx") or 0) if base else 0
+            except Exception:  # noqa: BLE001
+                n = 0
+        self._main_window_cache = (max(0, n), now + (600.0 if n > 0 else 60.0), _engine.main())
         return max(0, n)
 
     async def _tool_turn_room(self, payload) -> int:
@@ -21593,11 +21602,37 @@ class GhostAgent:
                     return r.read().decode("utf-8", "replace")
             text = await asyncio.to_thread(_fetch)
             proc = total = None
+            splash: Dict[str, float] = {}
             for line in text.splitlines():
                 if line.startswith("llamacpp:requests_processing "):
                     proc = int(float(line.split()[1]))
                 elif line.startswith("llamacpp:prompt_tokens_total "):
                     total = int(float(line.split()[1]))
+                elif line.startswith("splash_") and " " in line:
+                    # a labelled sample adds to its name's total (".. {}" keeps the
+                    # labelled sum apart: an unlabelled total, if given, stands)
+                    # (review r3: the name ends at the label's closing brace; a value may be followed by a timestamp)
+                    _k, _v = (line.rsplit("}", 1)[0] + "}", line.rsplit("}", 1)[1]) if "}" in line else line.split(" ", 1)
+                    try:
+                        _val = float(_v.split()[0])
+                    except (ValueError, IndexError):
+                        continue
+                    if "{" in _k:
+                        _k = _k.split("{", 1)[0] + "{}"
+                        splash[_k] = splash.get(_k, 0.0) + _val
+                    else:
+                        splash[_k] = _val
+            for _k in [k for k in splash if k.endswith("{}")]:
+                splash.setdefault(_k[:-2], splash[_k])
+            if proc is None and total is None and "splash_requests_submitted_total" in splash:
+                # §4YP: Splash's names — requests in flight = submitted minus every way one ends;
+                # prompt tokens = the rows its scheduler prefilled
+                ended = sum(splash.get(k, 0.0) for k in (
+                    "splash_requests_completed_total", "splash_requests_cancelled_total",
+                    "splash_requests_failed_total", "splash_requests_timed_out_total"))
+                proc = max(0, int(splash["splash_requests_submitted_total"] - ended))
+                if "splash_scheduler_prefill_rows_total" in splash:
+                    total = int(splash["splash_scheduler_prefill_rows_total"])
             return (proc, total)
         except Exception:  # noqa: BLE001
             return (None, None)

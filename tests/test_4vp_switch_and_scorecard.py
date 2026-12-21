@@ -41,8 +41,10 @@ SC = _load("model_scorecard")
 class _World:
     """A model server (/props) and an agent (/api/health) that follows it."""
 
-    def __init__(self, tmp_path, follows=True, busy=0, status=200, key=None, no_count=False):
+    def __init__(self, tmp_path, follows=True, busy=0, status=200, key=None, no_count=False, follows_engine=True):
         self.state = tmp_path / "running.txt"          # what the "server" runs: the restart script writes it
+        self.engine = tmp_path / "engine.txt"          # §4YP: on what engine (absent = llama)
+        self.follows_engine = follows_engine
         self.follows, self.busy, self.health_hits = follows, busy, 0
         self.status, self.key, self.no_count, self.keys_seen = status, key, no_count, []
         outer = self
@@ -50,16 +52,22 @@ class _World:
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 running = outer.state.read_text().strip() if outer.state.exists() else ""
+                engine = (outer.engine.read_text().strip() if outer.engine.exists() else "") or "llama"
                 code = 200
                 if self.path == "/props":
-                    body = {"model_path": running} if running else None
+                    body = {"model_path": running} if running and engine == "llama" else None
+                elif self.path == "/v1/models" and running and engine == "splash":   # Splash's own id, not the file
+                    body = {"data": [{"id": "meta-models/Model-GGUF:Q4", "owned_by": "splash", "context_length": 524288}]}
+                elif self.path == "/status" and running and engine == "splash":      # the file, as Splash 1.9 names it
+                    body = {"memory_plan": {"model": {"model_name": running}}}
                 elif self.path == "/api/health":
                     outer.health_hits += 1
                     outer.keys_seen.append(self.headers.get("X-Ghost-Key"))
                     assert self.headers.get("X-Ghost-Origin") == "probe"
                     busy = 1 if outer.health_hits <= outer.busy else 0
                     seen = os.path.basename(running) if outer.follows else "Old-Model.gguf"
-                    body = {"model_profile": {"name": "p", "why": "w", "server_model": seen, "tokens": {"exact": True}}}
+                    body = {"model_profile": {"name": "p", "why": "w", "server_model": seen, "tokens": {"exact": True},
+                                              "engine": engine if outer.follows_engine else "llama"}}
                     if not outer.no_count:
                         body["foreground_requests"] = busy
                     if outer.status != 200:
@@ -129,6 +137,8 @@ def bindir(tmp_path):
     (b / "start-llama-server.sh.nomodel").write_text("#!/bin/bash\nexec true\n")
     (b / "start-llama-server.sh.dense.daisy_rose-2").write_text(launcher("Model-A.gguf", "# another\n"))
     (b / "start-llama-server.sh.bad name").write_text(launcher("Model-A.gguf"))
+    (b / "start-llama-server.sh.a-splash").write_text(   # §4YP: the same model on Splash
+        f'#!/bin/bash\nMODEL="{models / "Model-A.gguf"}"\nexec /opt/homebrew/bin/splash serve --model-dir "$MODEL"\n')
     restart = b / "restart-llama-server.sh"
     restart.write_text(f"""#!{sys.executable}
 import re, sys
@@ -139,7 +149,10 @@ model = re.search(r'^MODEL="(.+?)"', live, re.M).group(1)
 if "REFUSE" in live:
     sys.stderr.write("Still alive after 120s")
     sys.exit(3)
+if "STAYLLAMA" in live:                    # §4YP: the server never left llama
+    sys.exit(3)
 open({str(tmp_path / 'running.txt')!r}, "w").write("" if "NEVERUP" in live else model)
+open({str(tmp_path / 'engine.txt')!r}, "w").write("splash" if re.search(r"^exec \\S*splash serve", live, re.M) else "llama")
 if "LATE" in live:
     sys.exit(3)
 """)
@@ -169,7 +182,8 @@ FAST = dict(idle_wait=2.0, load_wait=2.0, follow_wait=2.0, step=0.05)
 
 def test_the_launchers_and_what_each_starts(bindir):
     rows = {r["name"]: r for r in UM.launchers(bindir)}
-    assert set(rows) == {"a", "b", "gone", "nomodel", "dense.daisy_rose-2"}   # every well-formed name; the live file is not one
+    assert set(rows) == {"a", "b", "gone", "nomodel", "dense.daisy_rose-2", "a-splash"}   # every well-formed name; the live file is not one
+    assert rows["a-splash"]["engine"] == "splash" and rows["a"]["engine"] == "llama"
     assert rows["a"]["live"] and not rows["b"]["live"] and not rows["dense.daisy_rose-2"]["live"]
     assert rows["b"]["model"].endswith("Model-B.gguf") and rows["b"]["exists"]
     assert rows["gone"]["exists"] is False and rows["nomodel"]["model"] == "" and rows["nomodel"]["exists"] is False
@@ -252,6 +266,42 @@ def test_another_launcher_for_the_same_model_is_a_switch(bindir, world, tmp_path
     UM.switch(bindir, "dense.daisy_rose-2", server=w.url, agent=w.url, say=lambda s: None, **FAST)
     assert (bindir / "start-llama-server.sh").read_text() == (bindir / "start-llama-server.sh.dense.daisy_rose-2").read_text()
     assert _restarts(tmp_path) == 1 and (bindir / "start-llama-server.sh.previous").exists()
+
+
+def test_the_same_model_on_another_engine_is_a_switch_and_back(bindir, world, tmp_path):
+    """§4YP: one model file, two engines — the server is up when it runs the file ON the launcher's engine,
+    and the agent has followed when it reports both."""
+    w = world()
+    said = []
+    got = UM.switch(bindir, "a-splash", server=w.url, agent=w.url, say=said.append, **FAST)
+    assert got["engine"] == "splash" and (tmp_path / "engine.txt").read_text() == "splash" and _restarts(tmp_path) == 1
+    assert any("on splash" in s for s in said)
+    assert UM.server_facts(w.url) == (str(tmp_path / "models" / "Model-A.gguf"), "splash")
+    UM.switch(bindir, "a", server=w.url, agent=w.url, say=said.append, **FAST)
+    assert (tmp_path / "engine.txt").read_text() == "llama" and _restarts(tmp_path) == 2
+
+
+def test_a_server_still_on_the_old_engine_is_not_up(bindir, world, tmp_path):
+    """§4YP: the same file on llama after a switch to Splash means the switch did not take."""
+    w = world()
+    f = bindir / "start-llama-server.sh.a-splash"
+    f.write_text(f.read_text().replace("# STAYLLAMA\n", "") + "# STAYLLAMA\n")
+    with pytest.raises(UM.SwitchError, match="NOT signalled again"):     # (not "has not followed": never up)
+        UM.switch(bindir, "a-splash", server=w.url, agent=w.url, say=lambda s: None, **FAST)
+
+
+def test_an_agent_still_on_the_old_engine_has_not_followed(bindir, world, tmp_path):
+    w = world(follows_engine=False)
+    with pytest.raises(UM.SwitchError, match="has not followed"):
+        UM.switch(bindir, "a-splash", server=w.url, agent=w.url, say=lambda s: None, **FAST)
+
+
+def test_the_live_launcher_on_another_engine_than_the_server_is_restarted(bindir, world, tmp_path):
+    """§4YP: the Splash launcher is live but the server runs its model on llama — not "nothing to do"."""
+    w = world()
+    (bindir / "start-llama-server.sh").write_text((bindir / "start-llama-server.sh.a-splash").read_text())
+    UM.switch(bindir, "a-splash", server=w.url, agent=w.url, say=lambda s: None, **FAST)
+    assert _restarts(tmp_path) == 1 and (tmp_path / "engine.txt").read_text() == "splash"
 
 
 def test_what_is_already_live_is_left_alone(bindir, world, tmp_path):
@@ -609,7 +659,7 @@ def test_an_agent_that_is_down_does_not_block_the_switch(bindir, world, tmp_path
 
 def test_the_command_line(bindir, world, capsys, monkeypatch, tmp_path):
     w = world()
-    monkeypatch.setattr(UM, "profile_for", lambda path: "p")
+    monkeypatch.setattr(UM, "profile_for", lambda path, engine="": "p")
     base = ["--bin", str(bindir), "--server", w.url, "--agent", w.url]
     assert UM.main(base + ["list"]) == 0
     out = capsys.readouterr().out
@@ -632,7 +682,7 @@ def test_an_interrupt_or_a_kill_ends_with_its_own_exit_code_and_the_launcher_bac
     import signal
     w = world()
     base = ["--bin", str(bindir), "--server", w.url, "--agent", w.url]
-    monkeypatch.setattr(UM, "profile_for", lambda path: "p")
+    monkeypatch.setattr(UM, "profile_for", lambda path, engine="": "p")
     before = signal.getsignal(signal.SIGTERM)
     real = UM.subprocess.run
 

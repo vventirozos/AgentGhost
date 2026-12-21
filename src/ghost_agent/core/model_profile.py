@@ -49,6 +49,8 @@ THINK_KEY = "enable_thinking"
 EFFORT_KEY = "reasoning_effort"
 #: The agent's effort scale, lowest first. A profile maps each to its own word.
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
+#: §4YP: what a profile's ``engine`` may say ("" = any engine)
+ENGINES = ("", "llama", "splash")
 
 
 def no_think_kwargs() -> Dict[str, Any]:
@@ -204,6 +206,12 @@ class ModelProfile:
     reply_reserve: int = 22608
     #: history form, think tags, soft switch (see ``Dialect``)
     dialect: Dialect = field(default_factory=Dialect)
+    #: §4YP: the inference engine this profile is for ("llama", "splash"); ""
+    #: = any. A profile for one engine is never chosen for a model another
+    #: engine serves, and wins over an any-engine profile that fits as well
+    #: (the same model file can run on both: Muse on llama has no thinking
+    #: off, on Splash it has).
+    engine: str = ""
 
     def sampler(self, role: str = "default") -> Dict[str, Any]:
         """A copy of the sampler settings for ``role`` — its own set, else
@@ -306,7 +314,7 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
     if not isinstance(name, str) or not _NAME_RE.match(name):
         raise ProfileError("'name' must be lower-case letters, digits, '.', '_' or '-'")
     extra = set(d) - {"name", "extends", "match", "arch", "sampling", "think_off", "think_off_request", "effort",
-                      "tokenizer", "reply_reserve", "dialect"}
+                      "tokenizer", "reply_reserve", "dialect", "engine"}
     if extra:
         raise ProfileError(f"unknown key(s): {', '.join(sorted(extra))}")
     base = GENERIC
@@ -325,7 +333,14 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
                           "think_off_request": base.think_off_request,
                           "effort": base.effort, "tokenizer_repo": base.tokenizer_repo,
                           "tokenizer_dir": base.tokenizer_dir, "reply_reserve": base.reply_reserve,
-                          "dialect": base.dialect}
+                          "dialect": base.dialect, "engine": base.engine}
+    if "engine" in d:
+        e = d["engine"]
+        if e is None:
+            e = ""
+        if e not in ENGINES:
+            raise ProfileError(f"'engine' is one of {', '.join(repr(x) for x in ENGINES)}")
+        kw["engine"] = e
     if "match" in d:
         m = d["match"]
         if not isinstance(m, list) or not all(isinstance(x, str) and len(x.strip()) >= MATCH_MIN for x in m):
@@ -523,31 +538,44 @@ def load_all(directory: Optional[Path] = None) -> Tuple[Dict[str, ModelProfile],
     return out, bad
 
 
-def resolve(profiles: Mapping[str, ModelProfile], *names) -> Optional[ModelProfile]:
+def _for_engine(p: ModelProfile, engine: str) -> bool:
+    """§4YP: ``p`` may serve a model the engine ``engine`` runs ("" = llama)."""
+    return not p.engine or p.engine == (engine or "llama")
+
+
+def resolve(profiles: Mapping[str, ModelProfile], *names, engine: str = "") -> Optional[ModelProfile]:
     """The profile that fits one of ``names`` (a model file path, a node
-    label), or None. Among several the longest matching piece wins ("qwen4"
-    over "qwen"); at the same length an operator's file wins over a built-in
+    label), or None. A profile made for the serving ``engine`` ("" = llama)
+    wins over an any-engine one (§4YP, review r3: whatever its match's
+    length); then the longest matching piece wins ("qwen4" over "qwen"), then
+    an operator's file over a built-in
     (also one that replaces a built-in), and between two operator files the
-    one read first (the earlier file name)."""
-    best: Tuple[int, int, Optional[ModelProfile]] = (0, 0, None)
+    one read first (the earlier file name). A profile for another engine never fits."""
+    best: Tuple[int, int, int, Optional[ModelProfile]] = (0, 0, 0, None)
     low = [os.path.basename(str(n or "")).lower() for n in names]
     for p in profiles.values():
+        if not _for_engine(p, engine):
+            continue
         for m in p.match:
             if m and any(m in n for n in low if n):
-                rank = (len(m), 0 if BUILTIN.get(p.name) is p else 1)
-                if rank > best[:2]:
-                    best = (rank[0], rank[1], p)
-    return best[2]
+                rank = (1 if p.engine else 0, len(m), 0 if BUILTIN.get(p.name) is p else 1)
+                if rank > best[:3]:
+                    best = (rank[0], rank[1], rank[2], p)
+    return best[3]
 
 
-def resolve_by_arch(profiles: Mapping[str, ModelProfile], meta: Optional[Mapping[str, Any]]) -> Optional[ModelProfile]:
+def resolve_by_arch(profiles: Mapping[str, ModelProfile], meta: Optional[Mapping[str, Any]],
+                    engine: str = "") -> Optional[ModelProfile]:
     """The profile for what a model file says it is (``meta``: its
-    ``architecture`` and vocabulary name ``pre``), or None. An operator's
-    file wins over a built-in; among the operator's, the first read."""
+    ``architecture`` and vocabulary name ``pre``), or None. A profile for the
+    serving ``engine`` wins over an any-engine one (§4YP; one for another
+    engine never fits), then an operator's file over a built-in; among the
+    operator's, the first read."""
     said = {str(v).strip().lower() for v in (meta or {}).values() if isinstance(v, str) and v.strip()}
     if not said:
         return None
-    hits = [p for p in profiles.values() if said & set(p.arch)]
+    hits = [p for p in profiles.values() if said & set(p.arch) and _for_engine(p, engine)]
+    hits = [p for p in hits if p.engine] or hits
     mine = [p for p in hits if BUILTIN.get(p.name) is not p]
     return (mine or hits or [None])[0]
 
@@ -614,7 +642,7 @@ def set_main(profile: Optional[ModelProfile], why: str = "") -> None:
 def choose_main(model_arg: str = "", server_model: str = "",
                 known: Optional[Mapping[str, ModelProfile]] = None,
                 override: Optional[str] = None,
-                meta: Optional[Mapping[str, Any]] = None) -> Tuple[ModelProfile, str, bool]:
+                meta: Optional[Mapping[str, Any]] = None, engine: str = "") -> Tuple[ModelProfile, str, bool]:
     """Which profile the main model gets: ``(profile, why, sure)``.
 
     1. ``GHOST_MODEL_PROFILE`` (``override``) names one — the operator's word.
@@ -635,11 +663,12 @@ def choose_main(model_arg: str = "", server_model: str = "",
             return known[want], f"GHOST_MODEL_PROFILE={want}", True
         logger.warning("GHOST_MODEL_PROFILE=%s names no profile (known: %s)", want, ", ".join(sorted(known)))
     served = os.path.basename(str(server_model or ""))
+    on = f" on {engine}" if engine and engine != "llama" else ""
     if served:
-        p = resolve(known, served)
+        p = resolve(known, served, engine=engine)
         if p is not None:
-            return p, f"the server runs {served}", True
-        p = resolve_by_arch(known, meta)
+            return p, f"the server runs {served}{on}", True
+        p = resolve_by_arch(known, meta, engine)
         if p is not None:
             said = ", ".join(sorted({str(v) for v in (meta or {}).values() if v}))
             return p, f"the server runs {served}, which says it is {said}", True
@@ -681,13 +710,24 @@ def probe_server(base_url: str, timeout: float = 3.0) -> Dict[str, Any]:
     """What the server at ``base_url`` says about itself: ``model_path`` and
     ``n_ctx`` (its per-slot window; 0 when it gave none, or one outside
     ``MIN_WINDOW``..``MAX_WINDOW``) from ``/props``. Empty when it does not
-    answer or its answer names no model. Read-only: ``/props`` touches no slot."""
+    answer or its answer names no model. Read-only: ``/props`` touches no slot.
+    §4YP: a server without ``/props`` that is Splash answers from its
+    ``/v1/models`` and ``/status`` instead, with ``engine: "splash"``."""
     try:
         from ..utils.egress_guard import direct_urlopen   # §4XC: never a system/env proxy
         with direct_urlopen(str(base_url).rstrip("/") + "/props", timeout=timeout) as r:
             p = json.loads(r.read().decode("utf-8", "replace")) or {}
-    except Exception:  # noqa: BLE001 — a server that is down is not an error here
-        return {}
+    except Exception as e:  # noqa: BLE001 — a server that is down is not an error here
+        # §4YP: Splash has no /props (a 404); its /v1/models and /status say the same
+        # (``engine`` = "splash"). Only on a 404: a llama that is down, loading or slow
+        # costs what it did before — one read.
+        if getattr(e, "code", None) != 404:
+            return {}
+        from . import engine as _engine
+        got = _engine.probe_splash(base_url, timeout)
+        if got and not MIN_WINDOW <= got.get("n_ctx", 0) <= MAX_WINDOW:
+            got["n_ctx"] = 0
+        return got
     # An ANSWER names the model file. A 200 with anything else in it — {}, an
     # error object, a list (llama while it loads, a proxy's page) — is "did not
     # say", exactly like a refused connection: nothing may be decided from it.
@@ -845,7 +885,8 @@ def shape_main(payload, *, quiet: bool = False):
     reasoning it put on is logged, one line per call (the only place the
     request as sent can be seen). ``quiet`` = shaped for a render, not a send."""
     profile = main()
-    shaped = shape(payload, profile)
+    from . import engine as _engine
+    shaped = _engine.shape(shape(payload, profile))      # §4YP: Splash: strict tools, no model name
     if not quiet:
         try:
             added = think_cap_added(payload, shaped, profile)

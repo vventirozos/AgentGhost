@@ -273,6 +273,8 @@
     <li>Files from another model, build or template are never restored (the key and identity differ). They are kept for 3 days after their last use and then deleted; inside the counts they always rank behind the running server's files (<a href="#4ud">§4UD</a>).</li>
   </ul>
 
+  <p><strong>On Splash (§4YP)</strong> none of this runs, whatever the switches say: Splash has no slot to save or restore and keeps many conversations' prompts itself (in memory, and on disk with <code>--persistent-cache</code>, across restarts). The gates (<code>head_saves.enabled</code>, <code>conv_keep_enabled</code>, <code>slot_kept</code>) say no while the main server is Splash; the stable first message stays. See <a href="model_profile.html#splash">the second engine</a>.</p>
+
   <h2 id="settings">Settings</h2>
   <div class="scroll"><table>
     <thead><tr><th>Setting</th><th>Where</th><th>Live value</th><th>Effect</th></tr></thead>

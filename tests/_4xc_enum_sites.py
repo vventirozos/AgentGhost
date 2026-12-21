@@ -1146,6 +1146,14 @@ SITES = {
         '§4XC E stat: GHOST_HOME logs/optimiser files — agent data',
     ('core/model_boot.py', '_file_meta', 'os.stat (stat)'):
         '§4XC E stat: the model GGUF on the host (configuration)',
+    ('core/model_boot.py', '_load_counting', 'os.stat (stat)'):
+        '§4YP E stat: the model GGUF on the host (configuration), keying the no-rule memo',
+    ('core/engine.py', '_splash_model_file', 'os.path.isfile (stat)'):
+        "§4YP E stat: the model file Splash's /status names, on the host (configuration)",
+    ('core/engine.py', '_splash_model_file', 'os.path.isdir (stat)'):
+        "§4YP E stat: the model folder Splash's /status names, on the host (configuration)",
+    ('core/engine.py', '_splash_model_file', 'os.listdir (listing)'):
+        "§4YP E listing: the GGUF inside the model folder Splash's /status names (configuration)",
     ('core/model_profile.py', 'files_signature', '.stat (stat)'):
         "§4XC E stat: the agent's model-profile files",
     ('core/model_profile.py', 'load_all', '.stat (stat)'):
