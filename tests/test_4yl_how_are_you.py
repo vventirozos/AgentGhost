@@ -161,7 +161,8 @@ def test_many_self_questions_do_not_push_the_work_out(sm, n):
     for i in range(n):
         _add(sm, f"how are you {i}", 1, tools=["introspect"])
     text = I._overview_selfhood(sm)
-    assert [f"trip task {i}" in text for i in range(4)] == [False, True, True, True] and "how are you" not in text
+    assert [f'I worked on "trip task {i}"' in text for i in range(4)] == [False, True, True, True]
+    assert 'the owner said: "trip task 0"' in text and "how are you" not in text      # §4YT: the talk they belong to
 
 
 def _call(name="introspect", **args):

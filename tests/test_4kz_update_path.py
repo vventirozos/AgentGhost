@@ -122,7 +122,9 @@ def test_no_model_call_deletes_a_stored_fact(tmp_path):
     a.context.memory_system.add("The user lives in Athens.", {"type": "auto", "timestamp": "2026-01-01T00:00:00Z"})
     _run(a, "USER: I moved, I live in Berlin now\nAI: noted")
     docs = a.context.memory_system.collection.get(include=["documents"])["documents"]
-    assert "The user lives in Athens." in docs and a.context.llm_client.chat_completion.await_count == 1
+    assert "The user lives in Athens." in docs
+    # the extraction and the §4YT tag question (it can only add a tag) — no judge
+    assert [c.kwargs["task_label"] for c in a.context.llm_client.chat_completion.await_args_list] == ["memory extract", "memory matter"]
 
 
 def test_an_owner_profile_value_from_the_extractor_syncs_the_mirrors(tmp_path):

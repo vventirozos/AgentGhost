@@ -63451,3 +63451,15 @@ Tokens per second, one round of Qwen4 per machine:
 **PyMuPDF.** 1.28 prints a deprecation warning on `import fitz`; the agent, tests and docs use `pymupdf` (requirement now >=1.24.3), and a test keeps the old name out of `src`. `git grep` on macOS does not know `\b` with -E: it silently finds nothing, use `grep -w`.
 
 Full suite 47,072 passed; a fresh reader found no bug.
+
+## §4YT — News told in several clauses, and what is going on in the owner's life (operator 12-22: "analyze the agent, what should we implement next", "do 2")
+
+**What failed.** The owner told of one relative's bad news; hours later "how's things today ?" was answered by asking about ANOTHER relative. (Details left out: this file is public. The examples in tests and docs are invented.) Two causes. (1) The extractor read the news right (score 1.0) and `fact_said` dropped it: it wants half the fact's words in ONE clause, and the message was three. (2) The overview's "lately" listed the last three messages; the one naming the person was the fourth.
+
+**Built.** (1) `_sentence_states`: the clauses of one sentence together, 80% of the words, no denial, supposition or second relative in it. On 54 recorded facts one answer changed, that one. (2) Up to five earlier messages of the same talk before the three. (3) `memory/matters.py`: a stored fact gets a tag from one short worker call (continues matter N / something new going on). No second store: a matter is its facts. Shown in the private overview, 21 days after the last mention, raised once in 18 h. The extractor's and the system prompt are unchanged.
+
+**Replay of the recorded decision on Muse.** Old overview: the wrong relative 1 of 6, the right one 0 of 6. New: the right one 5 of 6, the wrong one 0. Then the same question at every "how are you", so the "already raised" line: 0 of 9.
+
+**Review (a reader who did not write it): 3 MAJOR, 3 MINOR, all in the new code, all fixed.** Forgetting the first fact left a nameless "she is home now"; the joined clauses accepted suppositions, "cannot" and two relatives in one sentence (the very mix-up); a probe saw the matters. "Already raised" was guessed from the diary (now marked on the row), an old journal item moved a matter back, earlier messages skipped the hidden-value filter.
+
+**Left.** The one-clause rule still mixes two people when half the words are in one clause, and does not know "can't" as a denial (both older). `forget` does not edit the diary, so "lately" and the earlier messages can still show a forgotten matter until newer messages replace them. The nova question also calls short-lived plans ("I'll take the car") going on. News dropped before this fix is not restored.

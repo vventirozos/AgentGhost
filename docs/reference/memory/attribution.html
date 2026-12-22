@@ -164,5 +164,16 @@
 <p><strong>Known limits.</strong> A wrong fact can still fill an EMPTY field or be kept as an auto memory (an office town, a future move). Pasted text without one of the cut shapes is read as the owner's. Lost: bullet lists, sentences with no subject, a fact after a writing request in the same message, answers to questions about other people or the past.</p>
 <p>Pins: <code>tests/test_4wm_extraction.py</code>.</p>
 
+<h2 id="4yt">§4YT (2026-12-22): news told in several clauses, and what is going on in the owner's life</h2>
+<p><strong>What failed.</strong> The owner told of a relative's bad news, and hours later "how's things today?" was answered with a question about a different relative. The extractor had read the news correctly, but the sentence ("I have to go to Volos to visit my cousin, he's in the clinic, recovering slowly" is an invented one of that shape) was three clauses long and no single clause held half of the fact's words, so it was dropped as "not stated by the owner".</p>
+<ul>
+  <li><strong>One sentence may state a fact together.</strong> When no single clause does, the clauses of ONE sentence are read together (<code>_sentence_states</code>). This is stricter than the one-clause rule: 80% of the fact's words, never across sentences, and not when the sentence denies or supposes something ("cannot", "if", "could") or names two relatives. Every name and number must still be the owner's. On 54 recorded facts it changed one answer, the news above.</li>
+  <li><strong>Matters</strong> (<code>memory/matters.py</code>). A fact about to be stored is put to the worker with one short question: does it continue something already open, or is it something new going on (an illness, an exam, a coming trip)? The answer only adds a tag to the stored row, <code>matter</code> (made from its first fact), <code>matter_at</code> and <code>matter_stored</code>. If that call fails, the fact is stored without a tag.</li>
+  <li><strong>There is no second store.</strong> A matter exists only as its remembered facts, so <code>forget</code>, backups and the privacy rules cover it as they cover them. A model never closes or deletes one: "she is home now" becomes a later note, and a matter nobody mentions for 21 days is no longer shown. The first fact names the person: once it is forgotten or replaced, the rest is not shown as a matter.</li>
+  <li><strong>Where it is seen.</strong> Only in the private <a href="../selfhood/introspect.html#4yt">"how are you" overview</a>.</li>
+</ul>
+<p><strong>Known limit.</strong> The older one-clause rule can still accept a fact that mixes two people when half of its words are in one clause ("my aunt is in Athens, my brother has a cold"), and it does not know "can't" as a denial.</p>
+<p>Pins: <code>tests/test_4yt_matters.py</code>.</p>
+
 </body>
 </html>

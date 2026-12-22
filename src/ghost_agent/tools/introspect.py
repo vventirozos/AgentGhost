@@ -28,6 +28,7 @@ degrades to a clear message instead of crashing.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import re
@@ -126,13 +127,15 @@ _LEARNING_CACHE_TTL_S = 600.0
 _LEARNING_CACHE: Dict[str, Tuple[float, str]] = {}
 
 # action='overview' — the one-call "how are you" briefing.
-_OVERVIEW_MAX_CHARS = 3900     # §4SV-b: 3200 + the longest self-image line, so no other section pays for it;
-#                                §4YL: + the owner's line and the longer jobs heading. The closing rule comes on top
+_OVERVIEW_MAX_CHARS = 4500     # §4SV-b: 3200 + the longest self-image line, so no other section pays for it;
+#                                §4YL: + the owner's line and the longer jobs heading; §4YT: + the earlier messages (600). The closing rule comes on top
 _OVERVIEW_BUSY_N = 10          # §4YL: from this many requests on, the overview says in words that it was a busy day
 _OVERVIEW_BUSY_RECENT_H = 12.0 #                 … when the last of them is not older than this
 _OVERVIEW_OWNER_SCAN = 250     # §4YL: the owner's requests counted at most ("at least N" beyond it)
 _OVERVIEW_ACTIVITY_HOURS = 24.0
 _OVERVIEW_RECENT_N = 3
+_OVERVIEW_EARLIER_N = 5        # §4YT: earlier messages of the same conversation named beside those three
+_OVERVIEW_SAME_TALK_S = 1800.0 #       … a longer silence than this starts another conversation
 # (§4PJ removed the COMPETENCE/CALIBRATION headlines, §4TD the LESSONS one:
 # the overview shows the loop-health report's warning lines)
 _OVERVIEW_LEARNING_MAX_LINES = 6
@@ -817,12 +820,65 @@ def _overview_selfhood(self_model, context=None, public: Optional[bool] = None) 
             lines.append(image)
         if recent:
             lines.append("  lately:")
+            try:
+                lines.extend(_earlier_in_that_talk(self_model, recent[0][0], getattr(context, "profile_memory", None)))
+            except Exception as e:  # noqa: BLE001 — an odd diary row costs these lines, never the section
+                logger.debug("earlier messages not listed: %s: %s", type(e).__name__, e)
             for exp, n in recent:
                 lines.append("  " + _format_experience(exp, count=n)
                              .replace("\n      ", "\n        "))
         return "\n".join(lines)
     except Exception as e:  # noqa: BLE001
         return f"How I am: unavailable ({type(e).__name__}: {e})"
+
+
+def _is_probe() -> bool:
+    from ..utils.logging import request_kind
+    return request_kind() == "probe"
+
+
+def _earlier_in_that_talk(self_model, oldest, profile_memory=None) -> list:
+    """§4YT: the owner's messages that came before the oldest one listed, in the SAME conversation. The list holds
+    three; with the message that named a relative cut off, the "she" of the later ones was read as someone else.
+    Words only, no answers, none that holds a hidden profile value; [] when the oldest one listed opened
+    its conversation, and for a probe."""
+    if _is_probe():
+        return []
+    from ..core.agent import _holds_hidden_value
+    from ..selfhood.autobiographical import _template_marker_for
+    from ..selfhood.mood import parse_iso_utc
+    at = parse_iso_utc(oldest.timestamp)
+    if at is None:
+        return []
+    pool = self_model.autobio.recent(limit=_OVERVIEW_OWNER_SCAN, include_boots=False)
+    ids = [e.id for e in pool]
+    if oldest.id not in ids:
+        return []
+    said = []
+    for e in reversed(pool[:ids.index(oldest.id)]):
+        t = parse_iso_utc(e.timestamp)
+        if t is None or (at - t).total_seconds() > _OVERVIEW_SAME_TALK_S or len(said) >= _OVERVIEW_EARLIER_N:
+            break
+        at = t
+        words = " ".join(str(e.user_first_words or "").split())
+        if words and not _holds_hidden_value(profile_memory, words) and not _only_about_me(e) and not _template_marker_for(e.user_first_words):
+            said.append(f'    - earlier in that conversation the owner said: "{words}"')
+    return said[::-1]
+
+
+def _overview_matters(context) -> str:
+    """§4YT: what is going on in the owner's life (memory/matters.py). Only in the private overview, and
+    never for a probe (it is no owner, and it would use up the day's one question)."""
+    ms = getattr(context, "memory_system", None)
+    if ms is None or _is_probe():
+        return ""
+    try:
+        from ..core.agent import _holds_hidden_value
+        from ..memory.matters import render
+        pm = getattr(context, "profile_memory", None)
+        return render(ms, hidden=(lambda t: _holds_hidden_value(pm, t)) if pm is not None else None)
+    except Exception:  # noqa: BLE001 — a section of the overview never breaks it
+        return ""
 
 
 def _overview_owner(self_model) -> str:
@@ -1116,8 +1172,9 @@ async def _render_overview(self_model, context, public: Optional[bool] = None) -
         return "\n\n".join([OVERVIEW_HEALTH_LINE + ("\n" + _known if _known else ""),
                             _overview_selfhood(self_model, context, public=True), OVERVIEW_PRIVATE_NOTE,
                             _overview_use(public=True)])
+    matters = await asyncio.to_thread(_overview_matters, context)
     parts = [OVERVIEW_HEALTH_LINE + ("\n" + _known if _known else ""),
-             _overview_owner(self_model),
+             "\n\n".join(p for p in (_overview_owner(self_model), matters) if p),
              _overview_selfhood(self_model, context),
              _overview_activity(context),
              await _overview_learning(context),
@@ -1128,7 +1185,8 @@ async def _render_overview(self_model, context, public: Optional[bool] = None) -
     # give up their room first, each pointing at its own full view.
     _shrink = ((4, "learning"), (3, "activity"), (2, "summary"))
     parts = [p or "" for p in parts]
-    over = len("\n\n".join(p for p in parts if p)) - _OVERVIEW_MAX_CHARS
+    cap = _OVERVIEW_MAX_CHARS + len(matters)       # §4YT: no other section pays for what is going on
+    over = len("\n\n".join(p for p in parts if p)) - cap
     for idx, view in _shrink:
         if over <= 0:
             break
@@ -1138,8 +1196,8 @@ async def _render_overview(self_model, context, public: Optional[bool] = None) -
             parts[idx] = p[:keep].rstrip() + f"… (action='{view}' for the rest)"
             over -= len(p) - len(parts[idx])
     text = "\n\n".join(p for p in parts if p).rstrip()
-    if len(text) > _OVERVIEW_MAX_CHARS:
-        text = (text[:_OVERVIEW_MAX_CHARS - 1].rstrip()
+    if len(text) > cap:
+        text = (text[:cap - 1].rstrip()
                 + "…\n(overview truncated — ask for one surface: "
                 "summary / activity / learning)")
     return text + "\n\n" + _overview_use()          # §4YL: after the cut, so it is never what the cut takes

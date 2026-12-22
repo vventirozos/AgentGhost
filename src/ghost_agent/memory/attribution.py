@@ -257,10 +257,12 @@ class Claim:
     pronoun-continued sentence after one), "answer" (a short reply to the
     assistant's question), "about" (a plain sentence naming someone the profile
     knows); ``cue_text``: what a predicate cue is searched in (the clause, plus
-    the question it answers)."""
-    __slots__ = ("text", "negated", "raw", "kind", "cue_text")
+    the question it answers); ``sentence``: which sentence of the episode it was
+    cut from (None: not known — such a clause is never read together with another)."""
+    __slots__ = ("text", "negated", "raw", "kind", "cue_text", "sentence")
 
-    def __init__(self, text, negated, raw, kind="statement", cue_text=None):
+    def __init__(self, text, negated, raw, kind="statement", cue_text=None, sentence=None):
+        self.sentence = sentence
         self.text, self.negated, self.raw, self.kind = text, bool(negated), raw, kind
         self.cue_text = cue_text if cue_text is not None else text
 
@@ -551,6 +553,7 @@ def _scan(episode: str, asked: str = None, known_names=()):
                    key=len, reverse=True)
     names_rx = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in names) + r")(?!\w)") if names else None
     void = False                                   # a role-play scene was set
+    sent_no = 0                                    # §4YT: which sentence a claim was cut from
     messages = _owner_messages(episode)
     for mi, msg in enumerate(messages):
         reported = False                           # the rest of THIS message is material
@@ -575,6 +578,7 @@ def _scan(episode: str, asked: str = None, known_names=()):
             kept = []
             for m in re.finditer(r"[^.!?;\n]+[.!?;]?", _dequote(_EG.sub("for example", body))):
                 piece = m.group(0)
+                sent_no += 1
                 sent = _LEAD_IN.sub("", piece.strip())
                 if not sent:
                     continue
@@ -681,7 +685,7 @@ def _scan(episode: str, asked: str = None, known_names=()):
                     # question (review r3)
                     if _CLAUSE_ASKS.search(fc) or _SPEECH.search(fc):
                         continue
-                    claims.append(Claim(fc, _NEGATION.search(fc), rc, kind))
+                    claims.append(Claim(fc, _NEGATION.search(fc), rc, kind, sentence=sent_no))
                     got += 1
                 prev_ok = bool(got) and (own or kind == "followup")
             if kept:
@@ -1436,7 +1440,43 @@ def fact_said(fact, claims, said_at=None):
     got = claims_said(letters, claims, minimum=0.5, digits=False) if _words(letters) - _UNIT_WORDS else None
     if got is None:
         got = value_stated(body, claims, said_at=said_at)      # "born ~1985" from "I'm 41"
+    if got is None and _sentence_states(letters, claims):
+        got = "stated"
     return got
+
+
+#: §4YT: how much of a fact ONE sentence must say when no single clause of it says half
+_SENTENCE_COVERS = 0.8
+#: a sentence that denies or only supposes something is not read as a whole (`_NEGATION` does not know "cannot")
+_NOT_PLAINLY_SAID = re.compile(
+    r"\b(?:cannot|without|if|could|would|should|might|may|maybe|perhaps|unless|hop(?:e|es|ing)|wish\w*|"
+    r"\w+n['’]t|(?:ca|wo|do|does|did|has|have|had|is|are|was|were|would|could|should)nt)\b", re.IGNORECASE)
+_RELATIVE = re.compile(r"\b" + _RELATION + r"\b", re.IGNORECASE)
+
+
+def _sentence_states(text, claims) -> bool:
+    """§4YT: does one owner SENTENCE, its clauses read together, say ``text``?
+
+    What failed: news told as "i probably have to go to volos to visit my cousin, he's in the clinic , recovering
+    slowly" (an invented example) is three clauses. The extracted fact joined them, so no ONE clause held half of its
+    words, and it was dropped as "not stated by the owner". Stricter than the one-clause rule:
+    most of the fact's words, clauses of one sentence only, no clause of it negated or supposed (which part a "not"
+    or an "if" belongs to cannot be told once they are joined), and at most one relative named ("my aunt is in the
+    clinic, my cousin is moving" would otherwise state that the aunt is moving)."""
+    words = _words(text) - _UNIT_WORDS - {"owner", "owners"}
+    if not words:
+        return False
+    by_sentence = {}
+    for c in claims:
+        if c.sentence is not None:
+            by_sentence.setdefault(c.sentence, []).append(c)
+    for cs in by_sentence.values():
+        whole = " ".join(c.text for c in cs)
+        if (len(cs) > 1 and not any(c.negated for c in cs) and not _NOT_PLAINLY_SAID.search(whole)
+                and len({m.group(0).lower() for m in _RELATIVE.finditer(whole)}) <= 1
+                and _coverage(words, whole) >= _SENTENCE_COVERS):
+            return True
+    return False
 
 
 _CONTROL_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")

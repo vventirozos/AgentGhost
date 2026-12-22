@@ -8,6 +8,15 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Ghost keeps track of what is going on in your life
+
+- News told in one long sentence ("I have to visit my cousin, he's in the clinic, …") is now remembered.
+  Before, a check could drop it because no single part of the sentence said enough.
+- Ghost keeps such news together with what you say about it later, and can ask about it when you ask how it is.
+  It asks once a day at most, and stops showing a matter you have not mentioned for 21 days.
+- It no longer loses who a conversation was about: it could ask about the wrong relative.
+- Only you see this, in private. Forgetting the fact removes it here too. (§4YT)
+
 ## 2026-12-15 — PDF reports with charts and pictures
 
 - A PDF report can now hold charts (line, area, bar, stacked bar, scatter, pie) and pictures from the workspace.

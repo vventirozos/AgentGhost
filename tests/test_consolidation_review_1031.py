@@ -280,7 +280,7 @@ def test_a_long_reply_mentioning_summary_does_not_skip_the_owner(tmp_path):
     a = _agent(tmp_path, {"score": 0.95, "fact": "The user's wife is named Maria.", "graph_triplets": []})
     reply = "Here is a summary of the options. " + "x " * 800
     _run(a, f"USER: my wife's name is Maria. can you compare these two laptops?\nAI: {reply}")
-    assert a.context.llm_client.chat_completion.await_count == 1
+    assert a.context.llm_client.chat_completion.await_args_list[0].kwargs["task_label"] == "memory extract"
 
 
 # ── C7: anchored to when it was said ────────────────────────────────────────

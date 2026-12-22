@@ -106,7 +106,8 @@ def _asked_model(a):
 
 
 def _prompt(a):
-    return a.context.llm_client.chat_completion.await_args.args[0]["messages"][0]["content"]
+    # the FIRST call: a fact that is stored is followed by the matter question (§4YT)
+    return a.context.llm_client.chat_completion.await_args_list[0].args[0]["messages"][0]["content"]
 
 
 # ── 1. the pre-model stop: only empty, a bare acknowledgement, a pure question ──

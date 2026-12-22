@@ -18267,6 +18267,33 @@ class GhostAgent:
                 confirmed.append(field)
         return written, reasons, age_conflict, refused, values, confirmed
 
+    async def _matter_tag(self, fact: str, as_of, model_name: str) -> dict:
+        """§4YT: the tag of a fact about something going on in the owner's life (memory/matters.py), {} for any other
+        fact. One short worker call for a fact that is about to be stored; when it fails the fact is stored untagged."""
+        from ..memory import matters as _matters
+        try:
+            _open = await asyncio.to_thread(_matters.open_matters, self.context.memory_system)
+            _said_at = float(as_of) if as_of else time.time()
+            _again = _matters.restated(fact, _open, _said_at)
+            if _again:
+                return _again
+            payload = {"model": model_name, "stream": False, "temperature": 0.0, "max_tokens": 200,
+                       "messages": [{"role": "user", "content": _matters.build_prompt(fact, _open)}],
+                       "response_format": {"type": "json_object"}}
+            data = await self.context.llm_client.chat_completion(
+                payload, use_worker=True, is_background=True, off_main_only=True, timeout=45.0,
+                task_label="memory matter")
+            answer = extract_json_from_text(data["choices"][0]["message"]["content"])
+            tag = _matters.tag_for(fact, answer, _open, _said_at)
+            if tag:
+                pretty_log("Memory Matter", "something going on in the owner's life — "
+                           + ("one more note on it" if any(m["id"] == tag["matter"] for m in _open) else "a new one"),
+                           icon=Icons.MEM_SAVE)
+            return tag
+        except Exception as exc:  # noqa: BLE001 — the fact itself is never lost to this
+            logger.debug("matter tag skipped: %s: %s", type(exc).__name__, exc)
+            return {}
+
     async def run_smart_memory_task(self, interaction_context: str, model_name: str, selectivity: float,
                                     as_of: float = None, req_id: str = "", owner_text: str = "",
                                     committed: dict = None):
@@ -18975,6 +19002,8 @@ class GhostAgent:
                     _fields_here = list(dict.fromkeys(_written_fields + _confirmed_fields))
                     if len(_fields_here) == 1 and _fact_states_values(fact, _field_values.get(_fields_here[0])):
                         _meta["field"] = _fields_here[0]
+                    # §4YT: is this something GOING ON in the owner's life?
+                    _meta.update(await self._matter_tag(fact, as_of, model_name))
                     _res = await asyncio.to_thread(self.context.memory_system.add, fact, _meta)
                     if isinstance(_res, str) and _res.startswith("refused"):
                         _why_nothing.append(f"fact: the store {_res}")

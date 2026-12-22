@@ -29,7 +29,9 @@ async def test_run_smart_memory_task_never_lets_the_model_delete(mock_context):
         {"id": "123", "text": "User is building a Vue app.", "score": 0.30}]
     await agent.run_smart_memory_task("User: I am building a React app.\nAI: Got it.", "test-model", 0.5)
     mock_context.memory_system.collection.delete.assert_not_called()
-    assert mock_context.llm_client.chat_completion.await_count == 1      # no judge call
+    # no judge call: the extraction, and the §4YT tag question, which can only add a tag
+    assert [c.kwargs["task_label"] for c in mock_context.llm_client.chat_completion.await_args_list] \
+        == ["memory extract", "memory matter"]
 
 
 @pytest.mark.asyncio
