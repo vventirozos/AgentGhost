@@ -38,7 +38,6 @@ function sendMessage() { sends++; }
 const state = () => ({ on: isTTSActive, setting: speakReplies, lit: classes.has('active'),
                        pressed: attrs['aria-pressed'], label: attrs['aria-label'], title: btn.title,
                        saved, stops, sends, unlocks });
-const micSent = () => { isTTSActive = true; showSpeechState(); };
 """ + engine + typed
 
 
@@ -83,18 +82,13 @@ def test_typing_keeps_the_button_on():
     assert out["on"] is True and out["lit"] is True and out["saved"] == ["1"]
 
 
-def test_a_mic_turn_lights_the_button_and_typing_ends_it_and_its_speech():
-    out = eval_js(_env(), """(() => { micSent(); const during = state(); sendTypedMessage();
-        return [during, state()]; })()""")
-    assert out[0]["on"] is True and out[0]["lit"] is True and out[0]["setting"] is False
-    assert out[0]["saved"] == [], "a mic turn is not a change of setting"
-    assert out[1]["on"] is False and out[1]["lit"] is False and out[1]["unlocks"] == 0
-    assert out[1]["stops"] == 1, "a dim button with speech still playing"
-
-
-def test_a_press_during_a_mic_turn_silences_it_rather_than_saving_on():
-    out = eval_js(_env(), "(() => { micSent(); handler(); return state(); })()")
-    assert out["on"] is False and out["setting"] is False and out["stops"] == 1 and out["saved"] == ["0"]
+def test_the_button_alone_decides_also_for_a_message_from_the_mic():
+    """Operator 2026-12-22: "with speech off, if i speak something it replies in voice"."""
+    out = eval_js(_env(), """(() => { spokenTurnSpeech(); const off = {...state(), saved: [...saved]}; handler(); spokenTurnSpeech();
+        return [off, _voiceSession, state()]; })()""")
+    assert out[0]["on"] is False and out[0]["lit"] is False and out[0]["saved"] == []
+    assert out[1] is True, "the reply may be talked over"
+    assert out[2]["on"] is True and out[2]["lit"] is True
 
 
 def test_blocked_storage_leaves_a_working_button():
@@ -108,15 +102,13 @@ def test_audio_refused_still_sends_the_message():
     assert out["sends"] == 1 and out["on"] is True
 
 
-def test_only_a_sent_transcript_switches_speech_on():
-    """A denied mic, a quick tap or an empty transcript left the button lit with no spoken turn."""
+def test_only_a_sent_transcript_starts_a_spoken_turn():
+    """A denied mic, a quick tap or an empty transcript is no turn."""
     app = _js("app.js")
-    assert app.count("isTTSActive = true") == 2     # the button, and this
+    assert app.count("isTTSActive = true") == 1     # the button
     sent = app[app.index("function _voiceWords("):]
     assert sent.index("else spokenTurnSpeech();") < sent.index("_sendVoice(text)")
     assert "_voiceWords(data.text, spokenIn, voiceToken)" in app[app.index("if (data.text) {"):]
-    spoken = app[app.index("function spokenTurnSpeech() {"):]
-    assert spoken.index("isTTSActive = true") < spoken.index("}")
 
 
 def test_every_typed_send_applies_the_setting():

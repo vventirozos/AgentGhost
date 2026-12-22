@@ -718,9 +718,9 @@
     <li><strong>Update 2026-11-07 — the speaker button is back, in the composer.</strong>
     <code>#tts-toggle-btn</code> now sits beside the mic, because the phone header has 35px spare at
     375px and a button takes 46px. Its setting is per browser (<code>localStorage</code>
-    <code>ghost-speak-replies</code>), so a phone can stay silent while a desktop speaks. A transcript
-    sent from the mic speaks with the button off and lights it; a typed message, a held message or an
-    upload returns to the setting; a press while lit stops speech at once. <code>isTTSActive</code> is
+    <code>ghost-speak-replies</code>), so a phone can stay silent while a desktop speaks. The button
+    alone decides, for typed and spoken messages (until 2026-12-22 a message from the mic was always
+    answered aloud); turning it off stops speech at once. <code>isTTSActive</code> is
     decided when a turn is sent, so a page load or a press during a reply never starts speech mid-reply. If the browser refuses a clip's <code>Audio</code> element, as iOS may when it starts seconds after the tap, that clip and the later ones play through the unlocked <code>AudioContext</code>; this path has not been run on a real iPhone. Pinned by <code>tests/test_interface_tts_button.py</code>. The
     two paragraphs below are the history of how it left.</li>
     <li><strong>TTS voice toggle removed</strong> (same day, operator request — voice unused):

@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.42';
+import * as matrixGraphFace from './matrix_graph.js?v=19.43';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -8,7 +8,7 @@ import { createBargeIn, isStopWord } from './bargein.js?v=1.5';   // talk over a
 // --- Voice Globals ---
 let isTTSActive = false;
 // The speaker button's setting, kept per browser. isTTSActive is what the current reply does,
-// decided when a turn is sent: the setting, or on for a turn sent from the mic. A page load or
+// taken from the setting when a turn is sent, typed or from the mic. A page load or
 // a press during a reply leaves it alone, so speech never starts part-way through a reply.
 let speakReplies = false;
 let ttsTextQueue = [];
@@ -30,7 +30,7 @@ let _speechCut = false;
 // content received on this pass and _replayUpTo the most any earlier pass got to: at or
 // behind that, nothing is new. _replayHadText: reply text was on the stream when it broke.
 let _streamChars = 0, _replayUpTo = 0, _replayHadText = false;
-let _speechOffSeq = 0;   // the speaker button was turned off: spoken messages waiting lose that
+let _speechOffSeq = 0;   // counts presses that turn the speaker off: a spoken message still waiting then goes out as a typed one
 let _voiceSession = false;
 let _bargeHold = false;
 let _bargeToken = 0;
@@ -5060,25 +5060,22 @@ async function sendMessage(isResume = false, queuedText = null) {
     }
 }
 
-// A TYPED message goes back to the speaker button's setting: a mic turn's speech
-// ends here unless the button is on. After a reload this send may be the first
-// gesture the page has seen, which is what audio needs to play.
+// The speaker button alone decides whether a reply is read aloud, also for a message from the
+// mic (operator 2026-12-22). After a reload this send may be the first gesture the page has
+// seen, which is what audio needs to play.
 function typedTurnSpeech(byOperator = true) {
     _voiceSession = false;
     // The operator typed: that takes over. A held message going out on its own is no
     // reason to drop what the operator is saying.
     if (byOperator) _bargeCancel();
-    if (isTTSActive && !speakReplies) stopTTS();
     isTTSActive = speakReplies;
-    showSpeechState();
     if (speakReplies) unlockAudio();
 }
 
-// A message from the microphone gets a spoken reply, whatever the button says.
+// A message from the microphone: while its reply is read aloud, the microphone listens.
 function spokenTurnSpeech() {
     _voiceSession = true;
-    isTTSActive = true;
-    showSpeechState();
+    isTTSActive = speakReplies;
 }
 
 function sendTypedMessage() {
@@ -6822,10 +6819,9 @@ window.addEventListener('pagehide', (e) => {
 const ttsToggleBtn = document.getElementById('tts-toggle-btn');
 const SPEAK_REPLIES_KEY = 'ghost-speak-replies';
 
-// Lit for the setting, and from a mic turn until the next typed message.
 function showSpeechState() {
     if (!ttsToggleBtn) return;
-    const on = isTTSActive || speakReplies;
+    const on = speakReplies;
     const text = on ? 'Spoken replies on' : 'Spoken replies off';
     ttsToggleBtn.classList.toggle('active', on);
     ttsToggleBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -6855,8 +6851,7 @@ if (ttsToggleBtn) {
     try { speakReplies = localStorage.getItem(SPEAK_REPLIES_KEY) === '1'; } catch (_) { /* stays off */ }
     showSpeechState();
     ttsToggleBtn.addEventListener('click', () => {
-        // From what the button shows: lit by a mic turn, a press means stop.
-        speakReplies = !(isTTSActive || speakReplies);
+        speakReplies = !speakReplies;
         try { localStorage.setItem(SPEAK_REPLIES_KEY, speakReplies ? '1' : '0'); } catch (_) { /* this page only */ }
         if (speakReplies) {
             if (!isProcessingRequest) isTTSActive = true;   // otherwise from the next reply
@@ -7505,11 +7500,9 @@ if (micBtn) {
         _micSpokenIn = { sid: _queuedSid(), epoch: _convEpoch };
         _interruptSpeech();
 
-        // Voice in → voice out. Holding the mic is both the intent signal
-        // ("I'm hands-free") and the user gesture browsers require before
-        // they will play audio, so we unlock autoplay HERE. Speech itself is
-        // switched on when the transcript is sent: a denied mic, a quick tap
-        // or an empty transcript is not a spoken turn.
+        // Holding the mic is the user gesture browsers require before they will
+        // play audio, so we unlock autoplay HERE. Whether the reply is read aloud
+        // is the speaker button's setting, applied when the transcript is sent.
         try {
             if (!audioCtx) {
                 audioCtx = new (window.AudioContext || window.webkitAudioContext)();

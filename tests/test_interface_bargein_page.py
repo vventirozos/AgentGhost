@@ -193,7 +193,7 @@ def run(tmp_path):
     """run(backend, mic=[(seconds, amplitude), ...], storage={...}) opens the page."""
     opened = []
 
-    def _run(backend, *, mic, storage=None, script=None):
+    def _run(backend, *, mic, storage=None, script=None, speaker=True):
         file = tmp_path / f"mic{len(opened)}.wav"
         _wav(file, mic)
         pw = playwright_api.sync_playwright().start()
@@ -213,6 +213,8 @@ def run(tmp_path):
         page.add_init_script(_SPY)
         if script:
             page.add_init_script(script)
+        if speaker:
+            storage = {"ghost-speak-replies": "1", **(storage or {})}
         if storage:
             page.add_init_script("".join(f"if (window === top) localStorage.setItem({json.dumps(k)},{json.dumps(v)});"
                                          for k, v in storage.items()))
@@ -663,6 +665,17 @@ def test_a_typed_turn_never_opens_the_microphone(run):
         assert page.evaluate(_MIC)["listening"] is False
         page.wait_for_timeout(100)
     assert page.evaluate(_CLIP)["paused"] is False
+
+
+def test_with_the_speaker_off_a_mic_message_is_answered_in_silence(run):
+    """Operator 2026-12-22: the button is off, so nothing is read aloud and the microphone stays closed."""
+    backend = Backend(["first question"])
+    page = run(backend, mic=SILENT, speaker=False)
+    _hold_mic(page)
+    _wait(page, lambda: backend.chat == ["first question"], what="the message")
+    page.wait_for_timeout(5000)
+    assert backend.spoken == [] and page.evaluate(_MIC)["listening"] is False
+    assert page.get_attribute("#tts-toggle-btn", "aria-pressed") == "false"
 
 
 def test_the_setting_turns_it_off(run):

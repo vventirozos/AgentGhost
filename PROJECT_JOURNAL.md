@@ -63685,3 +63685,9 @@ Performance page gave the old one as today's.
 `remote.sh funnel|serve` always proxied to `http://127.0.0.1:<port>`; the web interface on 8080 is TLS only, so it could not be
 mapped. `local_target` now tries a TLS handshake (curl `time_appconnect`, max 3 s): finished → `https+insecure://127.0.0.1:<port>`,
 else `http://` as before. Pinned in `tests/test_remote_serve_scripts.py` with a real TLS and a real plain server.
+
+## §4ZJ — Classic page: the speaker button alone decides (operator 12-22: "also fix the classic page")
+
+`spokenTurnSpeech` switched speech on for every message from the mic and lit the button; it now takes `speakReplies`, as a typed message does.
+So `isTTSActive` is never on with the button off, and the "lit by a mic turn" cases are gone. The microphone still listens for talking over
+only while a reply is read aloud. Known and unchanged: button off and on again while a spoken message waits → its reply cannot be talked over.
