@@ -918,6 +918,15 @@
 <p><strong>Known limits.</strong> Raw turn records, the log and the backups keep the messages. A message being read at that moment is checked again before its fact is stored; its graph or profile entry can still land in that second. Words are compared, not meanings: "illness" does not find "hospital", such a message is shown as a partial match. Workspace activity notes and an old self narrative are not searched.</p>
 <p>Pins: <code>tests/test_4yv_forget_words.py</code>.</p>
 
+<h2 id="4yw">§4YW (2026-12-22): what is stored reaches the reply</h2>
+<ul>
+  <li><strong>The documents are named.</strong> Nothing in the prompt said which documents the knowledge base holds, so questions the PostgreSQL manual answers went to the web (6 of 6 live, 20–55 s). <code>documents_note</code> (<code>core/prompts.py</code>) lists the names in the owner's turn, outside the stable head: at most 12, the rest counted; a name that cannot be shown as stored is only counted. Not for members, public replies, greetings, benchmark arms or runs without the owner's memory. The line says that "latest / new / current" is a web question; without that sentence the manual was asked for the latest version, 3 of 3. A document is also found by its file name without the folder; two with one name are listed.</li>
+  <li><strong>The location opens by its own name.</strong> The profile's note tells the model to query <code>user &lt;field name&gt;</code>, and for <code>root.location</code> that found nothing: only "address" words opened an address field. Now that exact form does ("user location", "user root.location", "my location"). "File location", "root user location", "show me the location" do not. Opened this way, the field alone is shown, not the notes that repeat an address.</li>
+  <li><strong>Ages.</strong> The age beside a birth date was derived for <code>birthdate</code> keys only; <code>birth_date</code>, the spelling in use, got none. <code>is_birth_key</code> is the one rule now.</li>
+</ul>
+<p><strong>Known cost.</strong> A how-to question no document covers can still get one document search first.</p>
+<p>Pins: <code>tests/test_4yw_memory_in_replies.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

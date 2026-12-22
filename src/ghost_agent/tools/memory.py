@@ -1629,6 +1629,11 @@ def _match_library_name(filename, library):
         return exact[0], None
     stem = want.rsplit(".", 1)[0]
     by_stem = [f for f in library if f.lower().rsplit(".", 1)[0] == stem]
+    if not by_stem and want:
+        # §4YW: a file's name without its folder ("manual.pdf" for "/workspace/manual.pdf"): the miss said "ingest it
+        # first", and the model tried to. A name with its extension first, then without; never a URL's last part.
+        files = [(f, f.lower().rsplit("/", 1)[-1]) for f in library if "://" not in f]
+        by_stem = ([f for f, n in files if n == want] or [f for f, n in files if n.rsplit(".", 1)[0] == stem])
     if len(by_stem) > 1:
         return None, (f"Error: '{filename}' matches several documents: {by_stem}. "
                       f"Pass one exact name.")
@@ -2556,6 +2561,7 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     # live"): 8 of 9 such forms returned nothing, and the profile's own note
     # tells the model to `recall` them.
     _od: list = []
+    _named_by_key: set = set()          # §4YW: address fields only their own name opened
     if profile_memory is not None:
         try:
             if _about_owner:
@@ -2564,13 +2570,17 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                 for _f in _idx.hidden_named(str(query)):
                     if not any(x.startswith(f"- {_f.ident}:") for x in _od):
                         _od.append(f"- {_f.ident}: " + _neutralise_recall_text("; ".join(_f.hidden_values)[:400]))
+                        if _f.kind == "address" and not _rr.address_named(str(query), _owner_names):
+                            _named_by_key.add(_f.ident)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
             _recall_tier_failed(_notes, "on-request profile", e)
     _opened = {ln[2:].split(":", 1)[0] for ln in _od}
     _addr_open = _rr.address_named(str(query), _owner_names) or (
-        _idx is not None and any(f.kind == "address" and f.ident in _opened for f in _idx.fields))
+        _idx is not None and any(f.kind == "address" and f.ident in _opened
+                                 # §4YW: a field opened by its key shows that field, not the notes with an address
+                                 and f.ident not in _named_by_key for f in _idx.fields))
     _remember_recall_opened(_opened, _addr_open)
 
     def _hidden_gate(text, loose: bool = False):

@@ -300,6 +300,22 @@ def address_named(query, owner_names=()) -> bool:
             and (has_owner or bool(wset & _NAMED_ON_FILE)))
 
 
+def _by_its_key(fld, query, owner_names=()) -> bool:
+    """§4YW: the query has the form the profile's note asks for: ``user <field name>`` ("user location", "user
+    root.location"), after it at most address nouns or "where the user lives". Only `address` nouns opened an address
+    field, so that form found nothing for ``root.location``. An exact form, not a set of words: two reviews found
+    "file location", "root user location", "show me the location" and "a user's location" printing the home address."""
+    words = _words(_POSSESSIVE_RE.sub(" ", _fold(query)))
+    cat, _, name = str(fld.ident).partition(".")
+    cat, key = _words(cat), _words(name)
+    if len(words) < 2 or not key or words[0] not in {"user", "owner", "my"} | {str(n) for n in (owner_names or ()) if n}:
+        return False
+    rest = words[1:]
+    if cat and rest[:len(cat)] == cat:
+        rest = rest[len(cat):]
+    return rest[:len(key)] == key and set(rest[len(key):]) <= _ADDR_NAMED_NOUNS | {"where", "the", "user", "lives"}
+
+
 def description_named(query, person_words=(), owner_names=()) -> bool:
     """The same shape for a hidden `*_description`: a describing word, the
     person it describes (their stored name or relation word; for the owner's
@@ -635,7 +651,7 @@ class OwnerIndex:
             if not fld.hidden:
                 continue
             if fld.kind == "address":
-                if addr:
+                if addr or _by_its_key(fld, query, self.owner_names):
                     out.append(fld)
             elif fld.kind == "description":
                 if description_named(query, self.person_words(fld), self.owner_names):
@@ -644,7 +660,7 @@ class OwnerIndex:
                 # any other field the policy hides: its key's words and nothing else
                 need = {_stem(t) for t in fld.key_tokens}
                 core = need - {_stem(w) for w in _NAMED_FILLER | _NAMED_OWNER}
-                if core and whose and core <= rstems <= need:
+                if (core and whose and core <= rstems <= need) or _by_its_key(fld, query, self.owner_names):
                     out.append(fld)
         return out
 

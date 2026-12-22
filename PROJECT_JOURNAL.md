@@ -63491,3 +63491,16 @@ Full suite 47,072 passed; a fresh reader found no bug.
 **Two reviews by readers who did not write it: 4 MAJOR + 10 MINOR, then 4 MAJOR + 7 MINOR, all in the new code.** Round 1: the failure reason stayed in the row; a document's name and any common word swept the diary; three shared words were enough; the drain's batch escaped. Round 2: a missing rotated file was reported as a failure on every forget; an item being read still became a fact; a file with a fact about it was no file; the queue dropped a message for what only the reply said.
 
 **Left.** Turn records, the log and the backups keep the messages. Words are compared, not meanings; a message with only part of the words is shown. Workspace notes and an old self narrative are not searched. `update_outcome` and the rollup also cut rows at U+2028 (older): fixed with the shared reader.
+
+## §4YW — What memory and documents add to a reply (operator 12-22: review, then "go ahead with the fixes")
+
+**Review.** 294 owner turns read, 26 lookups replayed on a copy, 17 questions asked live twice. The document search is good (the right passage in 14 of 14), and a document the owner names is used well. What failed:
+- Documents not named by the owner were never used: 6 of 6 questions the manual answers went to the web.
+- "Where do I live" → `recall("user location")`, the form the profile's own note asks for, → birth dates. Twice for the owner.
+- Ages were never derived: the rule knew `birthdate`, the profile says `birth_date` ("nine-year-old", three weeks after ten).
+
+**Fixed.** `documents_note` in the per-turn context, `_by_its_key`, `is_birth_key`. Wording replayed on Muse at the decision point: manual questions 15 of 15 to the manual (0 of 8 without it); "latest version / any news / new minor release" 12 of 12 to the web (the first wording sent the latest PostgreSQL version to the manual 3 of 3). Known cost: "configure nginx" asks the documents once first, 3 of 3. Live after the first restart: 5 of 5 right, the manual answer 13 s (55 s before); one query dropped the folder from the name and was told to ingest the file, so the file name alone now matches.
+
+**Review by a reader who did not write it: 2 MAJOR + 5 MINOR.** "file location" printed the home address (`file`/`stored`/`profile` counted as saying whose); opening a clinic's address opened the notes that hold the home address. The word lists written against that failed the second review the same way ("root user location", "show me the location"; notes that opened before were withheld): 2 MAJOR + 4 MINOR. The rule is now the exact form the prompt asks for, and it opens the field only. Old, not changed: "give me the address" and "what is my clinic address?" open the home address.
+
+**Seen, not changed.** The automatic injection repeats profile fields that are already in the prompt. Some notes are requests, not facts ("requested a healthcheck"). Nothing the agent can look up says which model and engine are running: one of two live answers was wrong.

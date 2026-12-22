@@ -263,7 +263,16 @@ def mirror_name(category: str, key: str) -> str:
 
 
 #: the keys that hold a person's own birth date in a category (not `wife_birthdate`)
-BIRTH_KEYS = ("birthdate", "birthday", "dob", "date_of_birth")
+BIRTH_KEYS = ("birthdate", "birthday", "birth_date", "dob", "date_of_birth")
+
+
+def is_birth_key(key) -> bool:
+    """A field that holds someone's birth date: `birth_date`, `wife_birthdate`. §4YW: the lists had `birthdate` only
+    and the live profile says `birth_date`, so no age was ever derived ("a nine-year-old", three weeks after ten)."""
+    k = re.sub(r"[\s-]+", "_", str(key).strip().lower())
+    return k in BIRTH_KEYS or k.endswith(tuple("_" + b for b in BIRTH_KEYS))
+
+
 _AGE_IN_TEXT_RE = re.compile(r"(?<![\w.])(\d{1,3})(?![\w.]|\s*(?:months?|weeks?|days?)\b)")
 #: "I am 47 years old" as its own clause: at the start of the message or after a full stop, comma or "and".
 #: The unit is required ("I am 1.85 m tall", "I'm 30, maybe 40 minutes away" are not ages) and so is the
@@ -645,7 +654,7 @@ class ProfileMemory:
         date gives no age."""
         if not isinstance(fields, dict):
             return None
-        for key in BIRTH_KEYS:
+        for key in (k for b in BIRTH_KEYS for k in fields if re.sub(r"[\s-]+", "_", str(k).strip().lower()) == b):
             item = fields.get(key)
             if item is None:
                 continue
@@ -1609,9 +1618,7 @@ class ProfileMemory:
         # `wife_birthdate` were shown raw and "how old am I?" left the model
         # to subtract (the design: it never does). A birth-date KEY's value
         # gets the same gloss, the value itself unchanged.
-        _kl = str(key).strip().lower()
-        if (_kl in ("birthdate", "birthday", "dob", "date_of_birth") or _kl.endswith(("_birthdate", "_birthday"))) \
-                and "born" not in text.lower():
+        if is_birth_key(key) and "born" not in text.lower():
             _g = _derive(f"born {text}")
             if " → " in _g:
                 text = f"{text} → {_g.split(' → ', 1)[1]}"
@@ -1625,7 +1632,7 @@ class ProfileMemory:
         # a person's birthdate or name never goes stale, whoever's it is
         # ("son_markos_birthdate" — data audit §4KW)
         # (not every "_name": an employer_name can go stale — third review)
-        if not as_of or _k in _DURABLE_KEYS or _k.endswith(("_birthdate", "_birthday")) \
+        if not as_of or _k in _DURABLE_KEYS or is_birth_key(_k) \
                 or (_k.endswith("_name") and _k[:-5] in _DURABLE_KEYS):
             return ""
         try:

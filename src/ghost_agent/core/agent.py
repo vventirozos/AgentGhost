@@ -35868,6 +35868,20 @@ class GhostAgent:
                 except Exception as e:
                     logger.debug(f"workspace wake-up prefix skipped: {type(e).__name__}: {e}")
 
+                # §4YW: the documents on file, by name (the owner's, so never for a member or a public reply)
+                try:
+                    from .isolation import is_contained_context as _contained
+                    if not (requester_is_member() or reply_is_public() or _glog.plain_arm()
+                            or getattr(self.context, "owner_memory_isolated", False) is True or _contained(self.context)
+                            or self._is_strict_trivial_chat(lc)):
+                        from .prompts import documents_note
+                        _lib = getattr(getattr(self.context, "memory_system", None), "get_library", None)
+                        _names = await asyncio.to_thread(_lib) if callable(_lib) else None
+                        if isinstance(_names, list) and _names:
+                            continuity_blocks.append(documents_note(_names))
+                except Exception as e:  # noqa: BLE001 — a missing line never breaks a turn
+                    logger.warning("documents on file not named this turn: %s: %s", type(e).__name__, e)
+
                 # Dynamic "Perfect It" Protocol Injection
                 if getattr(self.context.args, 'perfect_it', False):
                     # Inject as item 5 before Tool Orchestration. This runs at

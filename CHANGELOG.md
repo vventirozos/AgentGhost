@@ -8,6 +8,13 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Ghost uses its documents and your profile better
+
+- Ghost now knows which documents you gave it, and reads them first for questions they cover, also when you do not
+  mention them. "What is the latest version" still goes to the web.
+- "Where do I live" finds the answer at the first try.
+- The ages of your family are worked out for Ghost instead of by it, so it does not get them wrong. (§4YW)
+
 ## 2026-12-22 — "Forget" now also forgets what you said
 
 - Forgetting something used to remove the stored facts and leave your own words in Ghost's diary, so the topic could

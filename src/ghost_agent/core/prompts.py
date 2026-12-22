@@ -1148,6 +1148,29 @@ USER PROFILE: {{PROFILE}}
 # and the main prompt's UI-verification line.
 
 
+#: §4YW: documents named in a turn; the rest are counted
+DOCUMENTS_NAMED_MAX = 12
+
+
+def documents_note(names) -> str:
+    """§4YW: which documents the knowledge base holds, for the per-turn context ("" for none). Nothing said so: with
+    the PostgreSQL manual on file, 6 of 6 questions it answers went to the web (20-55 s). The names only: a document's
+    text never rides in every turn. The second sentence is measured: without it "what is the latest version of
+    postgresql?" was asked of the manual, 3 of 3."""
+    held = [str(n) for n in names or () if str(n or "").strip()]
+    if not held:
+        return ""
+    # as stored or not at all: a cut or tidied name finds no document, and a line break would start a line of its own
+    shown = [n for n in held if len(n) <= 200 and n == " ".join(n.split())][-DOCUMENTS_NAMED_MAX:]
+    more = len(held) - len(shown)
+    return ("### DOCUMENTS ON FILE" + "".join(f"\n- '{n}'" for n in shown)
+            + (f"\n- {'and ' if shown else ''}{more} more: knowledge_base(action='list_docs')" if more else "")
+            + "\nA question about how something these cover works or is configured: query the document first "
+              "(knowledge_base action='query'), also when the user does not mention it. What is latest, new, released "
+              "or current is never answered from a document: use the web for that, and for what the document does not "
+              "answer.")
+
+
 # §4WM (memory-pipeline review 2026-12-06): brought in line with the code that
 # reads the output — the prompt demanded triplets "ALWAYS" while free-form graph
 # writes are off (§4OM: only a removal/negation triplet does anything); its 0.8
