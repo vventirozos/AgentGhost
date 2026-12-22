@@ -364,6 +364,16 @@ def _swap_verdict_clause(summary: str, new_clause: str) -> str:
     return summary[:best] + new_clause + tail
 
 
+#: §4YV: what stands for a message whose words the owner had me forget
+FORGOTTEN_SUMMARY = "I worked on something the owner asked me to forget."
+
+
+def _file_lines(path: Path) -> List[str]:
+    """The file's rows. Not `splitlines`: it also cuts at U+2028 and the like, which a row may hold — a rewrite then
+    broke that row in two and lost it."""
+    return path.read_text(encoding="utf-8").rstrip("\n").split("\n")
+
+
 class AutobiographicalMemory:
     """Append-only first-person experience log.
 
@@ -487,7 +497,7 @@ class AutobiographicalMemory:
                 lines: List[str] = []
             else:
                 try:
-                    lines = self.path.read_text(encoding="utf-8").splitlines()
+                    lines = _file_lines(self.path)
                 except OSError as e:
                     logger.warning("autobiographical rollup read failed: %s", e)
                     lines = []
@@ -806,7 +816,7 @@ class AutobiographicalMemory:
             return False
         try:
             with self._lock:
-                lines = self.path.read_text(encoding="utf-8").splitlines()
+                lines = _file_lines(self.path)
                 for i in range(len(lines) - 1, -1, -1):
                     s = lines[i].strip()
                     if not s:
@@ -839,6 +849,43 @@ class AutobiographicalMemory:
         except Exception as e:
             logger.warning("autobiographical update_outcome failed: %s", e)
             return False
+
+    def forget_rows(self, match) -> tuple:
+        """§4YV: ``match(exp)`` is "all" (take out the owner's words, my answer, the topic and the prose with its
+        failure reason), "reply" (my answer only) or "". The row stays (when, which tools, how it went), so no count
+        changes. Returns ``(rows emptied, replies removed, the words removed)``; raises when the file cannot be read
+        or written: a forget must not report what it did not do."""
+        if not self.path.exists():
+            return 0, 0, []
+        with self._lock:
+            lines, words = _file_lines(self.path), []
+            n = replies = 0
+            for i, line in enumerate(lines):
+                try:
+                    d = json.loads(line)
+                    exp = Experience.from_dict(d)
+                except Exception:  # noqa: BLE001 — an unreadable row is left as it is, like in every reader
+                    continue
+                if (exp.outcome == "boot" or str(exp.summary).startswith(("[Consolidated]", FORGOTTEN_SUMMARY))
+                        or _template_marker_for(exp.user_first_words)):
+                    continue
+                what = match(exp)
+                if what == "all":
+                    words.append(str(exp.user_first_words or ""))
+                    d.update(summary=FORGOTTEN_SUMMARY, user_first_words="", answer_gist="", cluster=None)
+                    n += 1
+                elif what == "reply":
+                    d["answer_gist"] = ""
+                    replies += 1
+                else:
+                    continue
+                lines[i] = json.dumps(d, ensure_ascii=False)
+            if n or replies:
+                tmp = self.path.with_suffix(".jsonl.tmp")
+                tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                tmp.replace(self.path)
+                self._search_cache = {}
+            return n, replies, words
 
     def cluster_counts(self) -> Dict[str, int]:
         """How many experiences fall into each derived cluster. Lets the

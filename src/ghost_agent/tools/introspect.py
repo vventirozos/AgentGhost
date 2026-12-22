@@ -251,6 +251,8 @@ def _recent_collapsed(self_model, limit: int, *, hours=None, skip=None):
     # the rows ``skip`` drops must not use up the fetch: six "how are you" in a row left no work to list
     pool = self_model.autobio.recent(limit=limit * _COLLAPSE_OVERSCAN if skip is None else _OVERVIEW_OWNER_SCAN,
                                      include_boots=False, hours=hours)
+    from ..selfhood.autobiographical import FORGOTTEN_SUMMARY
+    pool = [e for e in pool if not str(e.summary).startswith(FORGOTTEN_SUMMARY)]       # §4YV: nothing to tell about it
     if skip is not None:
         pool = [e for e in pool if not skip(e)][-limit * _COLLAPSE_OVERSCAN:]      # "(×N)" counts as before
     return _collapse_repeats(pool, keep_newest=True)[-limit:]

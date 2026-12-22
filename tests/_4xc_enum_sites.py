@@ -648,9 +648,17 @@ SITES = {
         'renames the registry entry itself (a link is renamed, never its target)',
     ('tools/introspect.py', '_overview_owner', '.open'):
         'host state under GHOST_HOME (the diary, opened only to see that it can be read) — no sandbox path reaches it',
+    ('selfhood/autobiographical.py', '_file_lines', '.read_text'):
+        'host state under GHOST_HOME (the diary rows, before a rewrite) — no sandbox path reaches it',
+    ('selfhood/autobiographical.py', 'AutobiographicalMemory.forget_rows', '.replace'):
+        'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
+    ('selfhood/autobiographical.py', 'AutobiographicalMemory.forget_rows', '.write_text'):
+        'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
+    ('selfhood/sentiment.py', 'forget_texts', 'os.open'):
+        'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
+    ('selfhood/sentiment.py', 'forget_texts', 'os.replace'):
+        'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory._bump_template_rollup', '.mkdir'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/autobiographical.py', 'AutobiographicalMemory._bump_template_rollup', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory._bump_template_rollup', '.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -675,8 +683,6 @@ SITES = {
     ('selfhood/autobiographical.py', 'AutobiographicalMemory.iter_experiences', '.open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory.recent', '.open'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/autobiographical.py', 'AutobiographicalMemory.update_outcome', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory.update_outcome', '.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',

@@ -3586,12 +3586,28 @@ class _PlanVector(_Passthrough):
 
 
 async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_memory=None, graph_memory=None,
-                         project_store=None, episodic_memory=None, run_now=None):
+                         project_store=None, episodic_memory=None, run_now=None, said=None):
     """Run the forget sweep in PLAN mode and return the numbered list plus a
     token. Nothing is deleted — unless ``run_now`` is a selection ("all" =
     the default list, or "1,3"): §4UK (operator 11-12, no confirmations) the
-    model-facing forget deletes at once and lists what it kept."""
+    model-facing forget deletes at once and lists what it kept. ``said``
+    (§4YV): the stores that hold the owner's own words (`_forget_words`)."""
     import time as _t
+    from .forget_said import ALL_SAID
+    if str(run_now).strip().lower() == ALL_SAID:       # §4YV: the messages an earlier forget showed and kept
+        from ..utils.logging import request_id_context as _ridc
+        _why = _confirm_allowed({"rid": str(_ridc.get() or "")})
+        if _why or _member_block() is not None:
+            return _member_block() or ToolOutcome.rejected(f"NOT removed: {_why}.", reason_code="forget_not_confirmed")
+        _words = await _forget_words(target, [], said, profile_memory, sure=True)
+        if any(ln.startswith("⚠️") for ln in _words):
+            _some = any(ln.startswith("✅") for ln in _words)
+            return (ToolOutcome.partial if _some else ToolOutcome.failed)(
+                "\n".join([f"forget {target!r} — not complete:"] + _words), world_changed=_some,
+                reason_code="forget_items_partial" if _some else "forget_items_failed")
+        if any(ln.startswith("✅") for ln in _words):
+            return ToolOutcome.ok("\n".join([f"forget {target!r} — done (the messages only):"] + _words), world_changed=True)
+        return "\n".join([f"No message of the owner that names {target!r} was found. Nothing was changed."] + _words)
     plan = _Plan()
     tok = _FORGET_PLAN.set(plan)
     try:
@@ -3621,7 +3637,15 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
     # partial file names, and then said "Nothing stored matches"). Its ✅
     # lines are plan-mode fiction and are not shown.
     warn = [ln for ln in notes.splitlines() if ln.startswith(("⚠️", "ℹ️"))]
+    # §4YV: the words go with the default forget; picked numbers mean those items and what was said about THEM
+    _by_name = run_now is not None and str(run_now).strip().lower() in ("all", "*", "yes", "")
     if not plan.items:
+        # what never became a fact is still in the diary: "nothing stored matches" was not true
+        _words = await _forget_words(target, [], said, profile_memory) if _by_name else []
+        if any(ln.startswith("✅") for ln in _words):
+            return ToolOutcome.ok("\n".join([f"forget {target!r} — done (no stored fact matched it):"] + _words + warn),
+                                  world_changed=True)
+        warn = _words + warn
         head = (f"Nothing was changed, and nothing stored matches {target!r} exactly."
                 if warn else f"Nothing stored matches {target!r}. Nothing was changed.")
         return "\n".join([head] + warn)
@@ -3640,13 +3664,19 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
     extra = [f"{n}. {it['label']}" for n, it in enumerate(plan.items, 1) if not it["default"]]
     if run_now is not None and not main and str(run_now).strip().lower() in ("all", "*", "yes", ""):
         # nothing is the same thing by name: delete nothing, list what was found
+        _words = await _forget_words(target, [], said, profile_memory)
         out = [f"forget {target!r}: nothing matches it by name, so nothing was deleted. Related items found — "
                f"to remove some, call knowledge_base(action='forget', confirm='{token}', items='<their numbers>'):"]
-        out += extra + (["Notes from the search:"] + warn if warn else [])
-        return "\n".join(out)
+        if any(ln.startswith("✅") for ln in _words):
+            out[0] = out[0].replace("nothing matches it by name, so nothing was deleted.",
+                                    "no stored fact matches it by name, but its words were removed (below).")
+        out += extra + _words + (["Notes from the search:"] + warn if warn else [])
+        _text = "\n".join(out)
+        return ToolOutcome.ok(_text, world_changed=True) if any(ln.startswith("✅") for ln in _words) else _text
     if run_now is not None:
         done = await forget_execute(token, run_now, sandbox_dir, memory_system, profile_memory, graph_memory,
-                                    project_store=project_store, episodic_memory=episodic_memory)
+                                    project_store=project_store, episodic_memory=episodic_memory,
+                                    said=said)
         from .outcome import OutcomeStatus as _OS
         if getattr(done, "status", _OS.OK) == _OS.REJECTED:
             if getattr(done, "reason_code", "") in ("forget_bad_selection", "forget_empty_selection"):
@@ -3928,8 +3958,8 @@ def _pick(items: list, selection):
 
 
 async def forget_execute(token, selection="all", sandbox_dir=None, memory_system=None, profile_memory=None,
-                         graph_memory=None, project_store=None, episodic_memory=None):
-    """Delete exactly the confirmed items of a preview."""
+                         graph_memory=None, project_store=None, episodic_memory=None, said=None):
+    """Delete exactly the confirmed items of a preview (and, §4YV, the owner's words behind them)."""
     token, plan = _resolve_plan(token, "forget")
     if plan is None:
         _why = plan_miss_reason()
@@ -3955,10 +3985,14 @@ async def forget_execute(token, selection="all", sandbox_dir=None, memory_system
         _before = (profile_memory.load() or {}) if profile_memory is not None else {}
     except Exception:  # noqa: BLE001
         _before = {}
-    for it in chosen:
+    _facts = await asyncio.to_thread(_fact_sources, chosen, memory_system)      # read before they go
+    _gone = []
+    for _n, it in enumerate(chosen):
         try:
             report.append(await asyncio.to_thread(_execute_item, it, memory_system, profile_memory, graph_memory,
                                                   project_store, episodic_memory))
+            if report[-1].startswith("✅") and _facts[_n]:
+                _gone.append(_facts[_n])
         except Exception as e:  # noqa: BLE001
             report.append(f"⚠️ {it['label']}: {e}")
         if it.get("kind") in ("profile_field", "profile_item", "profile_previous"):
@@ -3975,6 +4009,10 @@ async def forget_execute(token, selection="all", sandbox_dir=None, memory_system
                                         previous=_sub.get(_kc))
         if _lag:
             report.append(f"⚠️ the {', '.join(_lag)} copy of {_c}.{_k} could not be updated yet")
+    # by its name only for the whole list (a direct forget, or the list confirmed with 'all')
+    _whole = str(selection if selection is not None else "all").strip().lower() in ("all", "*", "yes", "")
+    report += await _forget_words(str(plan.get("target") or "") if _whole else "", _gone, said, profile_memory,
+                                  document=any(it["kind"] in ("file", "document") for it in chosen))
     # §4PE (K4): declared — a report of ❌/⚠️ lines was booked OK, and the
     # model was never told the token is spent
     _bad = [r for r in report if r.lstrip().startswith(("❌", "⚠️", "⚠"))]
@@ -3985,6 +4023,43 @@ async def forget_execute(token, selection="all", sandbox_dir=None, memory_system
     if len(_bad) == len(report):
         return ToolOutcome.failed(text, world_changed=False, reason_code="forget_items_failed")
     return ToolOutcome.partial(text, world_changed=True, reason_code="forget_items_partial")
+
+
+def _fact_sources(items, memory_system) -> list:
+    """§4YV: per item, ``(text, time it was said)`` of a remembered fact, None for anything else."""
+    import hashlib
+    out = []
+    for it in items:
+        src = None
+        if it.get("kind") in ("fact", "fragment"):
+            text = str(it["ref"].get("text") or "")
+            try:
+                _id = it["ref"].get("id") or hashlib.md5(text.encode("utf-8")).hexdigest()
+                got = memory_system.collection.get(ids=[_id], include=["documents", "metadatas"])
+                if got.get("ids"):
+                    src = (str(got["documents"][0] or ""), (got["metadatas"][0] or {}).get("timestamp"))
+            except Exception as exc:  # noqa: BLE001 — the words are then found by what the target says
+                logger.debug("forget: source of a fact not read: %s", exc)
+            src = src or ((text, None) if text else None)
+        out.append(src)
+    return out
+
+
+async def _forget_words(target, gone, said, profile_memory, document=False, sure=False) -> list:
+    """§4YV: report lines of removing the owner's own words (tools/forget_said.py); [] without those stores, and for
+    anyone but the owner in their own conversation."""
+    if not said or _member_block() is not None:
+        return []
+    from ..utils.logging import active_session_context, request_id_context
+    if _confirm_allowed({"rid": str(request_id_context.get() or "")}):
+        return []
+    from .forget_said import Matcher, forget_said
+    if target and getattr(profile_memory, "_degraded", False) is True:
+        return ["⚠️ The owner's messages: not searched — the profile cannot be read, so it is not known whose name "
+                "this is."]
+    m = await asyncio.to_thread(Matcher, target, gone, profile_memory, document)
+    return await forget_said(m, str(target or ""), session_id=str(active_session_context.get() or ""),
+                             profile_memory=profile_memory, sure=sure, **said)
 
 
 def _execute_item(it, memory_system, profile_memory, graph_memory, project_store, episodic_memory) -> str:
@@ -4886,7 +4961,8 @@ async def _forget_traces(report, clean_target, memory_system, profile_memory) ->
                            "is removed whole: forget it by its file name.")
         if removed_something:
             out.append("ℹ️ Backups: the daily store snapshots (7 kept) and the 30-day removal archives still hold "
-                       "what was removed until they rotate out.")
+                       "what was removed until they rotate out. The raw turn records and the log on this machine "
+                       "hold the messages too.")
     except Exception as exc:  # noqa: BLE001
         logger.debug("forget trace notes skipped: %s", exc)
     return out
@@ -5903,13 +5979,14 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                 _TOOL_INGEST_IN_FLIGHT.discard(_claim)
 
     elif action == "forget":
+        _said = {k: kwargs.get(k) for k in ("self_model", "journal", "session_store", "scratchpad")}      # §4YV
         # §4UK: with `confirm` (a token from a LIST or a kept-items line) it deletes exactly those items;
         # without, the sweep deletes its default list at once (items='list' only lists).
         if kwargs.get("confirm"):
             return await forget_execute(kwargs.get("confirm"), kwargs.get("items") or "all", sandbox_dir,
                                         memory_system, kwargs.get("profile_memory"), kwargs.get("graph_memory"),
                                         project_store=kwargs.get("project_store"),
-                                        episodic_memory=kwargs.get("episodic_memory"))
+                                        episodic_memory=kwargs.get("episodic_memory"), said=_said)
         subject, err = _kb_target_or_error(
             kwargs, action_as_called, "target",
             "pass the topic, entity or filename to erase",
@@ -5923,7 +6000,7 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                                     kwargs.get("graph_memory"), project_store=kwargs.get("project_store"),
                                     episodic_memory=kwargs.get("episodic_memory"),
                                     # items='list': the numbered list only, nothing deleted (to pick a part)
-                                    run_now=None if str(_sel0).strip().lower() == "list" else _sel0)
+                                    run_now=None if str(_sel0).strip().lower() == "list" else _sel0, said=_said)
 
     elif action == "query":
         return await tool_query_document(

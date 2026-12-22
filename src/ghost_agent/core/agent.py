@@ -2629,6 +2629,12 @@ def _owner_sentence_for(value: str, episode: str, cue: str = None) -> str:
         return ""
 
 
+def _after_forgets(journal, item):
+    """§4YV: a waiting item without what the owner had forgotten since; None when nothing is left of it."""
+    from ..memory.journal import MemoryJournal
+    return journal.after_forgets(item) if isinstance(journal, MemoryJournal) and isinstance(item, dict) else item
+
+
 #: §4YU: why the extractor kept a value out of the profile although the owner said it
 _NOT_LASTING = "it is how things are at the moment, not a lasting fact"
 _PASSING_FACT_BAR = 0.5         # under this the agent already saved it with a tool
@@ -17863,7 +17869,9 @@ class GhostAgent:
             # are NOT acked: their staged copy is the crash backstop until
             # the requeued copy is durably back in the queue file.
             try:
-                self.context.journal.ack([entry])
+                # §4YV: a forget may have edited the staged copy while the item was being read
+                _left = _after_forgets(self.context.journal, entry)
+                self.context.journal.ack([entry] if _left is entry or _left is None else [entry, _left])
             except Exception as _ack_exc:
                 logger.debug("journal ack failed (non-fatal): %s", _ack_exc)
 
@@ -17881,6 +17889,13 @@ class GhostAgent:
             # was applied again (+1 weight per retry — and weight > 1 reads
             # as "reinforced" to `prune_stale_edges`, so one statement plus
             # one retry never decayed). Kept on the item across re-queues.
+            _wanted = await asyncio.to_thread(_after_forgets, self.context.journal, item)      # §4YV
+            if _wanted is None:
+                await asyncio.to_thread(_ack_terminal, item)
+                skipped += 1
+                skip_reasons["the owner had it forgotten"] = skip_reasons.get("the owner had it forgotten", 0) + 1
+                continue
+            item = _wanted                                          # its staged copy was edited the same way
             _committed = dict(item.get("committed") or {}) if isinstance(item.get("committed"), dict) else {}
             try:
                 _outcome = "skipped"
@@ -18371,6 +18386,7 @@ class GhostAgent:
         # §4WM (F1): the question the owner's message answers, read BEFORE the
         # cut ("Which city do you live in?" — "Athens")
         _asked = _asked_before(interaction_context)
+        _item = {"ts": as_of or time.time(), "data": {"text": interaction_context, "user": owner_text}}     # §4YV
         interaction_context = _latest_ep(interaction_context)
         if not interaction_context.strip():
             return _MemorySkip("empty")
@@ -18471,6 +18487,9 @@ class GhostAgent:
                     if _iut(_ue):
                         raise _RetryableConsolidation(f"{type(_ue).__name__}: {_ue}") from _ue
                     raise
+                # §4YV: the owner had it forgotten while the model was reading it (up to 90 s)
+                if _after_forgets(getattr(self.context, "journal", None), _item) is None:
+                    return _MemorySkip("the owner had it forgotten")
                 # §4WM r2 (E10): a malformed reply ({"choices": []}, None, a
                 # string, no content) is the server's, not the item's — it is
                 # re-queued like a transient error. What failed: it raised
@@ -19065,6 +19084,8 @@ class GhostAgent:
                         _meta["field"] = _fields_here[0]
                     # §4YT: is this something GOING ON in the owner's life?
                     _meta.update(await self._matter_tag(fact, as_of, model_name))
+                    if _after_forgets(getattr(self.context, "journal", None), _item) is None:       # §4YV
+                        return _MemorySkip("the owner had it forgotten")
                     _res = await asyncio.to_thread(self.context.memory_system.add, fact, _meta)
                     if isinstance(_res, str) and _res.startswith("refused"):
                         _why_nothing.append(f"fact: the store {_res}")
@@ -42386,6 +42407,9 @@ class GhostAgent:
                     cluster=traj.cluster,
                     user_handle=user_handle,
                     about_me=_about_me,
+                    forgot=any(call_runs_a_memory_wipe(tc.name, tc.arguments,
+                                                       available=list(getattr(self, "available_tools", None) or ()))
+                               for tc in traj.tool_calls),
                 )
         except Exception as e:
             logger.debug(

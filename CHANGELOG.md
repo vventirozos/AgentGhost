@@ -8,6 +8,13 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — "Forget" now also forgets what you said
+
+- Forgetting something used to remove the stored facts and leave your own words in Ghost's diary, so the topic could
+  come back in a "how are you". Your messages about it now go too, also those not yet processed.
+- When it is not sure (a file, a word in many messages, a name your profile still holds), it shows them first.
+- Past conversations are not edited. Ghost says when one still holds it. (§4YV)
+
 ## 2026-12-22 — Passing news no longer ends up in your profile
 
 - "My cousin is home from the clinic" used to be filed as a permanent fact about your cousin. Ghost now asks itself

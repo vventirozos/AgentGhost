@@ -268,6 +268,7 @@ class MemoryJournal:
         self.max_capacity = max_capacity
         self._lock = threading.RLock()
         self._recovered = False
+        self._forgets: list = []         # §4YV: (when, edit) of this process's forgets
         if not self.file_path.exists():
             self._save([])
         try:
@@ -680,6 +681,34 @@ class MemoryJournal:
     def pop_all(self):
         return self._take_all()
 
+    def edit_pending(self, edit) -> int:
+        """§4YV: ``edit(item) -> (item or None, changed)`` over everything still waiting: the hot buffer, the overflow
+        and the batch a drain has taken. None drops the item. The drain holds that batch in memory, so the edit is
+        kept: `after_forgets` applies it to each item before it is read, and to what comes back. Returns how many
+        changed."""
+        import time as _t
+        with self._lock:
+            hot, over, staged = self.load(), self._read_overflow(), self._read_inflight()
+            seen = set()                # a re-queued item also stands in the staging file: one message, not two
+            for items, save in ((over, self._write_overflow), (hot, self._save),
+                                (staged, lambda left: self._atomic_write(self.inflight_path, left))):
+                done = [edit(it) for it in items]
+                hits = [self._dedup_key(it) for it, (_left, changed) in zip(items, done) if changed]
+                if hits:
+                    save([it for it, _c in done if it is not None])
+                    seen.update(hits)
+            self._forgets = [*self._forgets[-31:], (_t.time(), edit)]
+            return len(seen)
+
+    def after_forgets(self, item):
+        """``item`` as the forgets made since it was said leave it; None when nothing of it is left."""
+        with self._lock:
+            forgets = list(self._forgets)
+        for at, edit in forgets:
+            if item is not None and float(item.get("ts") or 0) <= at:
+                item = edit(item)[0]
+        return item
+
     def push_front(self, items: list):
         """Return ``items`` to the FRONT of the logical queue — the drain
         requeues work it could not finish (the user came back, or a transient
@@ -687,6 +716,7 @@ class MemoryJournal:
         so the next drain takes them FIRST. Lossless: unlike the old
         capacity-bounded merge (which dropped the surplus), nothing is ever
         discarded — the overflow file absorbs any amount."""
+        items = [it for it in map(self.after_forgets, items or []) if it is not None]
         if not items:
             return
         with self._lock:

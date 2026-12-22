@@ -198,9 +198,11 @@ class SelfModel:
         user_handle: str = "",
         cluster: Optional[str] = None,
         about_me: Optional[bool] = None,
+        forgot: bool = False,
     ) -> Optional[Experience]:
         """Write a first-person experience record for the turn that
-        just finished. Never raises — selfhood capture is secondary."""
+        just finished. Never raises — selfhood capture is secondary.
+        ``forgot``: the turn ran a forget — its own words name what was to be forgotten (§4YV)."""
         if not self.enabled or self.autobio is None:
             return None
         try:
@@ -241,6 +243,9 @@ class SelfModel:
                 answer_gist=answer_gist(final_response),
                 about_me=about_me,
             )
+            if forgot:
+                from .autobiographical import FORGOTTEN_SUMMARY
+                exp.summary, exp.user_first_words, exp.answer_gist, exp.cluster = FORGOTTEN_SUMMARY, "", "", None
             self.autobio.append(exp)
             if self.state is not None:
                 self.state.touch_session()

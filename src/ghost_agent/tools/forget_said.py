@@ -1,0 +1,250 @@
+"""§4YV: a forget also removes the owner's WORDS, not only the facts made from them.
+
+What failed: `forget` swept the facts, the profile, the graph and the episodes. The diary
+(selfhood/autobiographical.jsonl) kept the message itself, and "how are you" and `introspect recall` read it. News that
+never became a fact was "nothing stored matches" while the diary held it. A message still waiting in the memory queue
+became a fact minutes after the forget, and the diary then wrote down the forget request.
+
+Removed at once: the message a removed fact was made from (a fact carries the time of its turn), one that says nearly
+all a removed fact says, and up to five messages that say what the owner named — the name, or every distinct word of
+the target. Where only my REPLY says it, only the reply goes. Shown instead, with the call that removes them: more than
+five, a name a kept profile value still holds, a target that is a file or document, and messages with only some of the
+target's words (review of §4YV: "forget the Postgres handbook" also took what the owner had said about it)."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from typing import Callable, List, Optional, Tuple
+
+logger = logging.getLogger("GhostAgent")
+
+_SAME_TURN_S = 2.0          # a fact and the diary row of its turn carry the same time (13 of 13 within 0.1 s)
+_LONG_TEXT = 300            # over this the words must stand in ONE sentence: a long text holds any two words
+_SHOW_KEPT = 3
+_DIARY_HEAD = 80            # the diary keeps this much of a message (`SelfModel.capture_turn`); shorter is all of it
+_AT_ONCE = 5                # more messages than this on a word are shown first: "python" is no secret
+ALL_SAID = "said"           # knowledge_base(action='forget', target=…, items='said'): the shown messages too
+
+
+def _at(stamp) -> Optional[float]:
+    from ..selfhood.mood import parse_iso_utc
+    t = parse_iso_utc(str(stamp or ""))
+    return t.timestamp() if t is not None else None
+
+
+class Matcher:
+    """``target``: what the owner named ("" when they picked items by number: only what was removed counts then).
+    ``removed``: ``(text, timestamp)`` of the removed facts."""
+
+    def __init__(self, target: str = "", removed=(), profile_memory=None, document: bool = False):
+        from . import memory as M
+        self._word = M._word_matches
+        self.times = [t for t in (_at(ts) for _x, ts in removed) if t is not None]
+        self.facts = [w for w in (M._distinct_words(x) for x, _ts in removed) if len(w) >= 3]
+        self.name, self.words, self.why_ask = "", set(), ""
+        t = str(target or "").strip()
+        if not t or getattr(profile_memory, "_degraded", False) is True:
+            return                                     # an unreadable profile protects nobody
+        name = M._entity_of(t.lower())
+        if M._is_owner_name(profile_memory, name or t):
+            return
+        self.words = {w for w in M._distinct_words(t) if len(w) >= 3}
+        if len(self.words) == 1:
+            self.name = name if len(name) >= 3 else next(iter(self.words))
+            if not M._names_an_entity(t):
+                self.why_ask = "it is a common word"                 # "birthday", "wife": many things
+            elif self._still_in_profile(M, profile_memory, self.name):
+                self.why_ask = "the profile still holds that name"
+        if document or re.search(r"\w\.\w{1,5}$", t):
+            self.why_ask = "it is the name of a file or document, and these are the owner's own messages"
+
+    @staticmethod
+    def _still_in_profile(M, profile_memory, name) -> bool:
+        """The name stands in a value the forget kept ("Athens" of one removed trip, and of the home)."""
+        try:
+            data = profile_memory.load() or {} if profile_memory is not None else {}
+        except Exception:  # noqa: BLE001
+            return True
+        return any(M._value_mentions_target(str(x), name) for sub in data.values() if isinstance(sub, dict)
+                   for v in sub.values() for x in (v if isinstance(v, list) else [v]) if x not in (None, ""))
+
+    def _hits(self, text: str) -> int:
+        from ..memory.request_text import content_words
+        have = content_words(text)
+        return sum(1 for w in self.words if any(self._word(w, h) for h in have))
+
+    def _parts(self, text) -> List[str]:
+        t = str(text or "")
+        return [t] if len(t) <= _LONG_TEXT else [p for p in re.split(r"(?<=[.!?;])\s+|\n+", t) if p.strip()]
+
+    def names(self, text) -> bool:
+        """``text`` says what the owner named."""
+        from . import memory as M
+        return any((self.name and M._value_mentions_target(p, self.name))
+                   or (len(self.words) >= 2 and self._hits(p) == len(self.words)) for p in self._parts(text))
+
+    def retells(self, text) -> bool:
+        """``text`` says nearly all a removed fact says."""
+        from . import memory as M
+        for part in self._parts(text) if self.facts else ():
+            have = M._distinct_words(part)
+            for f in self.facts:
+                n = sum(1 for w in f if any(self._word(w, h) for h in have))
+                if n >= 0.75 * len(f):
+                    return True
+        return False
+
+    def says(self, text) -> bool:
+        return self.names(text) or self.retells(text)
+
+    def same_turn(self, stamp) -> bool:
+        t = _at(stamp) if self.times else None
+        return t is not None and any(abs(t - x) <= _SAME_TURN_S for x in self.times)
+
+    def partly(self, text) -> bool:
+        return len(self.words) >= 2 and any(self._hits(p) for p in self._parts(text))
+
+    def __bool__(self) -> bool:
+        return bool(self.times or self.facts or self.name or len(self.words) >= 2)
+
+
+def _owner_said(exp) -> List[str]:
+    """The request as the row holds it: its first words, and the longer quote in the summary."""
+    quote = re.match(r'I worked on "(.*)"\. I ', str(exp.summary or ""), re.DOTALL)
+    return [str(exp.user_first_words or ""), quote.group(1) if quote else str(exp.summary or "")]
+
+
+def _a_message(exp) -> bool:
+    from ..selfhood.autobiographical import FORGOTTEN_SUMMARY, _template_marker_for
+    return (exp.outcome != "boot" and not str(exp.summary).startswith(("[Consolidated]", FORGOTTEN_SUMMARY))
+            and not _template_marker_for(exp.user_first_words))
+
+
+def strip_queue_item(item: dict, says: Callable[[str], bool]) -> Tuple[Optional[dict], bool]:
+    """One waiting memory item without the messages ``says`` is true for: ``(item or None, changed)``. A message goes
+    with the replies to it; where only a reply says it, only the reply goes (as in the diary). None: the message it
+    was queued for (its last one) is one of them."""
+    data = item.get("data") if isinstance(item, dict) else None
+    if not isinstance(data, dict):
+        return item, False
+    if says(str(data.get("user") or "")):
+        return None, True
+    blocks = re.split(r"(?m)^(?=\s*(?:USER|AI|ASSISTANT|SYSTEM|TOOL)\s*:)", str(data.get("text") or ""), flags=re.I)
+    turns: List[List[str]] = [[]]
+    for b in blocks:
+        if re.match(r"\s*USER\s*:", b, re.IGNORECASE):
+            turns.append([])
+        turns[-1].append(b)
+    if len(turns) > 1 and says(turns[-1][0]):
+        return None, True
+    text = "".join(b for k, t in enumerate(turns) if not (k and says(t[0])) for b in t if not says(b))
+    if text == "".join(b for t in turns for b in t):
+        return item, False
+    return {**item, "data": {**data, "text": text}}, True
+
+
+async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None, session_store=None, scratchpad=None,
+                      session_id: str = "", profile_memory=None, sure: bool = False) -> List[str]:
+    """Remove the matching words from the diary, the tone log and the waiting queue; report lines for the owner.
+    ``sure``: also what a first forget only showed."""
+    out: List[str] = []
+    gone_words: List[str] = []      # the first words of the removed diary messages: the tone log holds them too
+    if not m:
+        return out
+    autobio = getattr(self_model, "autobio", None)
+    ask = "" if sure else m.why_ask
+
+    async def _leg(name, fn: Callable):
+        try:
+            await asyncio.to_thread(fn)
+        except Exception as exc:  # noqa: BLE001 — a leg that failed is said, never hidden
+            logger.warning("forget: %s not cleaned (%s: %s)", name, type(exc).__name__, exc)
+            out.append(f"⚠️ {name}: could not be cleaned ({type(exc).__name__}) — run the forget again.")
+
+    def _shown(texts) -> str:
+        from ..core.agent import _holds_hidden_value
+        return "; ".join(f'"{k}"' for k in [k for k in dict.fromkeys(texts)
+                                            if k and not _holds_hidden_value(profile_memory, k)][-_SHOW_KEPT:])
+
+    def _count():
+        nonlocal ask
+        named = [e for e in autobio.iter_experiences() if _a_message(e) and any(map(m.names, _owner_said(e)))
+                 and not m.same_turn(e.timestamp) and not any(map(m.retells, _owner_said(e)))]
+        if not sure and not ask and len(named) > _AT_ONCE:
+            ask = f"more than {_AT_ONCE} name it"
+        mine = [e for e in autobio.iter_experiences() if ask and _a_message(e) and e not in named
+                and m.names(e.answer_gist) and not m.same_turn(e.timestamp)]
+        if ask and (named or mine):
+            what = [f"{len(named)} message(s) of the owner"] * bool(named) + [f"{len(mine)} of my replies"] * bool(mine)
+            shown = f" The messages: {_shown(e.user_first_words for e in named)}." if named else ""
+            out.append(f"ℹ️ Diary: {' and '.join(what)} name {target!r} — kept: {ask}.{shown} Only if the owner meant "
+                       f"what was SAID about it: knowledge_base(action='forget', target={target!r}, "
+                       f"items='{ALL_SAID}').")
+
+    def _gone(text) -> bool:
+        return m.retells(text) or (not ask and m.names(text))
+
+    def _queue():
+        n = journal.edit_pending(lambda it: strip_queue_item(it, _gone))
+        if n:
+            out.append(f"✅ Waiting to be remembered: removed it from {n} message(s) not yet processed.")
+
+    def _diary():
+        def which(e):
+            if m.same_turn(e.timestamp) or any(map(_gone, _owner_said(e))):
+                return "all"
+            return "reply" if _gone(e.answer_gist) else ""
+        rows, replies, words = autobio.forget_rows(which)
+        gone_words.extend(words)
+        if rows:
+            out.append(f"✅ Diary: removed the words of {rows} message(s), each as a whole.")
+        if replies:
+            out.append(f"✅ Diary: removed {replies} repl{'y' if replies == 1 else 'ies'} of mine that named it.")
+        part = [e.user_first_words for e in autobio.iter_experiences() if _a_message(e)
+                and m.partly(e.user_first_words) and not any(map(m.names, _owner_said(e)))]
+        if part:
+            out.append(f"ℹ️ Diary: {len(part)} message(s) name only a part of {target!r} — kept: {_shown(part)}. If the "
+                       "owner meant these too, run forget again with the word they share.")
+
+    def _tone():
+        from ..selfhood.sentiment import forget_texts, prepare_text
+
+        def norm(x):
+            return " ".join(prepare_text(str(x)).split())
+        whole = {norm(w) for w in gone_words if len(w) < _DIARY_HEAD} - {""}
+        cut = tuple(norm(w)[:_DIARY_HEAD - 20] for w in gone_words if len(w) >= _DIARY_HEAD and norm(w))
+        forget_texts(autobio.root, lambda t: _gone(t) or norm(t) in whole or bool(cut and norm(t).startswith(cut)))
+
+    def _notes():
+        from ..memory.scratchpad import is_internal_key
+        keys = [k for k, v in scratchpad.export_state().items()          # (a `get` would renew its lifetime)
+                if not is_internal_key(k) and m.says(f"{k} {v.get('value')}")]
+        if keys:
+            out.append(f"ℹ️ Scratchpad: {len(keys)} note(s) of mine name it — kept: {', '.join(map(repr, keys[:5]))}. "
+                       "The scratchpad tool deletes them.")
+
+    def _talks():
+        if not any(len(w) > 3 for w in m.words):
+            out.append("ℹ️ Past conversations: not searched (the name is too short for the search).")
+            return
+        hits = {h.get("session_id") for h in session_store.search_messages(target, 50, exclude_session_id=session_id)
+                if m.says(h.get("text"))}
+        if hits:
+            out.append(f"ℹ️ NOT forgotten, tell the owner: {len(hits)} past conversation(s) still hold it, and `recall` "
+                       "can find it there until the conversation is deleted.")
+
+    if autobio is not None:
+        await _leg("Diary count", _count)
+    if journal is not None and hasattr(journal, "edit_pending"):
+        await _leg("Waiting messages", _queue)
+    if autobio is not None:
+        await _leg("Diary", _diary)
+        await _leg("Tone log", _tone)
+    if target and hasattr(scratchpad, "export_state"):
+        await _leg("Scratchpad", _notes)
+    if target and hasattr(session_store, "search_messages"):
+        await _leg("Past conversations", _talks)
+        if any(ln.startswith("✅") for ln in out):
+            out.append("ℹ️ This conversation keeps what was said in it until it is cleared or deleted.")
+    return out

@@ -906,6 +906,18 @@
 <p><strong>Any future change to the rule</strong> must keep every check that passes today: <code>tests/test_4wp_recall_scorecard.py</code> pins the results both ways (135 pass, 51 known failures, B1's general queries among them).</p>
 <p>Pins: <code>tests/test_4wn_ranking.py</code>, <code>tests/test_4wp_recall_scorecard.py</code>.</p>
 
+<h2 id="4yv">§4YV (2026-12-22): a forget also removes the owner's words</h2>
+<p><strong>What failed.</strong> <code>forget</code> removed the facts, and the diary kept the message they came from; "how are you" and <code>introspect recall</code> read it. News that never became a fact was "nothing stored matches". A message still waiting to be processed became a fact after the forget, and the diary then recorded the forget request.</p>
+<ul>
+  <li><strong>Removed at once</strong> (<code>tools/forget_said.py</code>): the message a removed fact came from (a fact carries the time of its turn), one that says at least 75% of a removed fact's words, and up to five messages that say what the owner named: the name, or every distinct word of the target. A message goes whole. Where only the agent's reply names it, only the reply goes.</li>
+  <li><strong>Shown first, and kept:</strong> more than five such messages, a name a kept profile value still holds, a common word ("birthday"), and a target that is a file or document. <code>items='said'</code> removes them. Messages with only some of the target's words are shown too.</li>
+  <li><strong>Where.</strong> The diary (the row stays without words, reply, topic and failure reason, so no count changes), the text in the tone log (the reading stays), and messages waiting in the memory queue, also those a running drain has already taken (<code>MemoryJournal.edit_pending</code>, <code>after_forgets</code>). The turn that runs a forget is written to the diary without its words.</li>
+  <li><strong>Named, not removed:</strong> other conversations that hold it, scratchpad notes, and this conversation.</li>
+  <li><strong>Who.</strong> Only the owner's own request; never a probe, a scheduled turn or a channel member.</li>
+</ul>
+<p><strong>Known limits.</strong> Raw turn records, the log and the backups keep the messages. A message being read at that moment is checked again before its fact is stored; its graph or profile entry can still land in that second. Words are compared, not meanings: "illness" does not find "hospital", such a message is shown as a partial match. Workspace activity notes and an old self narrative are not searched.</p>
+<p>Pins: <code>tests/test_4yv_forget_words.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

@@ -314,6 +314,31 @@ def _append_locked(path: Path, row: Dict[str, object]) -> None:
         os.close(fd)
 
 
+def forget_texts(root, match) -> int:
+    """§4YV: take the message text out of the rows ``match(text)`` is true for (this file and its rotated ``.1``);
+    the reading itself stays, the day's counts are made of it. Raises when a file cannot be read or rewritten."""
+    from .schema import read_jsonl_rows
+    n = 0
+    with _JOURNAL_LOCK:
+        for path in (Path(root) / JOURNAL_FILENAME, Path(root) / (JOURNAL_FILENAME + ".1")):
+            try:
+                os.close(os.open(path, os.O_RDONLY))      # the reader answers [] for a file it may not open
+            except FileNotFoundError:
+                continue
+            rows, hits = read_jsonl_rows(path, what="the tone log"), 0
+            for row in rows:
+                if row.get("text") and match(str(row["text"])):
+                    row["text"], hits = "", hits + 1
+            if hits:
+                tmp = path.with_name(path.name + ".tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+                os.replace(tmp, path)
+                n += hits
+    return n
+
+
 HELD_PRAISED = "the praise check counted it"
 HELD_NO_MOOD = "no mood to move"
 #: §4UB (evaluation: "great, you broke it again" scored positive 0.94; "delete the failed jobs" negative 0.87)

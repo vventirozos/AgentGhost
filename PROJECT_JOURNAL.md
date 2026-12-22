@@ -63462,7 +63462,7 @@ Full suite 47,072 passed; a fresh reader found no bug.
 
 **Review (a reader who did not write it): 3 MAJOR, 3 MINOR, all in the new code, all fixed.** Forgetting the first fact left a nameless "she is home now"; the joined clauses accepted suppositions, "cannot" and two relatives in one sentence (the very mix-up); a probe saw the matters. "Already raised" was guessed from the diary (now marked on the row), an old journal item moved a matter back, earlier messages skipped the hidden-value filter.
 
-**Left.** The one-clause rule still mixes two people when half the words are in one clause, and does not know "can't" as a denial (both older). `forget` does not edit the diary, so "lately" and the earlier messages can still show a forgotten matter until newer messages replace them. The nova question also calls short-lived plans ("I'll take the car") going on. News dropped before this fix is not restored.
+**Left.** The one-clause rule still mixes two people when half the words are in one clause, and does not know "can't" as a denial (both older). `forget` did not edit the diary (closed by §4YV). The nova question also calls short-lived plans ("I'll take the car") going on. News dropped before this fix is not restored.
 
 ## §4YU — A passing state is not filed in the profile (operator 12-22: "do the profile fix")
 
@@ -63479,3 +63479,15 @@ Full suite 47,072 passed; a fresh reader found no bug.
 **Review (a reader who did not write it): 2 MAJOR, 4 MINOR, all fixed.** A temporary address kept out of the profile was no longer recognised as hidden, so its fact was stored with the street and the egress scrubber did not know it: hidden fields are never asked about. A fact under the bar lost the news altogether. An empty reply was not logged; a recent death, an operation and studies were judged passing (prompt); values `add_only` would refuse were asked about; a test comment.
 
 **Left.** Of a message over 400 characters only the clause is quoted. A bare place name with no verb reads as lasting. `update_profile` is not checked.
+
+## §4YV — A forget also removes the owner's words (operator 12-22: "do forget")
+
+**What failed.** `forget` removed the facts and left the diary, which "how are you" and `introspect recall` read. News that never became a fact was "nothing stored matches". A message still in the memory queue became a fact after the forget. The diary then wrote down the forget request.
+
+**Measured first.** The live model passes a short topic ("mother", "mother in hospital", "mother's illness"), 14 replays. All 13 stored facts carry the time of their turn, equal to the diary row's.
+
+**Built.** `tools/forget_said.py`: which messages (docstring), diary rows emptied but kept, the tone log's text, the queue with the batch a drain holds. Uncertain matches are shown with the call that removes them (`items='said'`), no confirmation asked. On the live model: "everything about docker" follows up by itself 6 of 6; a forgotten file does not take the owner's messages 3 of 3; a past conversation that still holds the topic is told to the owner 3 of 3 (before the wording "NOT forgotten, tell the owner": 0 of 3).
+
+**Two reviews by readers who did not write it: 4 MAJOR + 10 MINOR, then 4 MAJOR + 7 MINOR, all in the new code.** Round 1: the failure reason stayed in the row; a document's name and any common word swept the diary; three shared words were enough; the drain's batch escaped. Round 2: a missing rotated file was reported as a failure on every forget; an item being read still became a fact; a file with a fact about it was no file; the queue dropped a message for what only the reply said.
+
+**Left.** Turn records, the log and the backups keep the messages. Words are compared, not meanings; a message with only part of the words is shown. Workspace notes and an old self narrative are not searched. `update_outcome` and the rollup also cut rows at U+2028 (older): fixed with the shared reader.
