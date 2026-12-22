@@ -28,6 +28,10 @@ import hashlib
 import re
 
 
+#: reason code of a file write blocked for having no content
+EMPTY_WRITE = "empty_write_blocked"
+
+
 def note_repeated_failure(sigs: dict, fname, error, threshold: int = 3):
     """Record one structural tool failure and report whether the SAME
     failure has now recurred enough times to be a persistent loop.
@@ -571,6 +575,10 @@ class StrikeLedger:
         self.persistent_failure_seen: bool = False
         self.persistent_warned_sigs: set = set()
         self.consecutive_clean_successes: int = 0
+        #: §4ZB: strikes booked for file writes that came without their text, since the last write that landed
+        self.empty_write_strikes: int = 0
+        self.empty_write_misses: int = 0        # the same, not lowered by the ordinary decay ("number N in a row")
+        self._landed_texts: set = set()
         #: §4UR-w r2: the latest structural failure when it was a who-may-act
         #: wall ("" otherwise) and how often that same wall has repeated — the
         #: pivot and the strike cap read them (a wall's end is "tell the user
@@ -638,6 +646,39 @@ class StrikeLedger:
                 self.persistent_warned_sigs.add(sig)
                 is_first_warning = True
         return sig, count, is_persistent, is_first_warning
+
+    # -- writes without their text (§4ZB) -----------------------------------
+
+    def note_empty_write(self) -> int:
+        """One more blocked write without content; how many since a write landed."""
+        self.empty_write_strikes += 1
+        self.empty_write_misses += 1
+        return self.empty_write_misses
+
+    def forgive_empty_writes(self, text, upto: int) -> int:
+        """A write of ``text`` landed: how many strikes to give back, at most ``upto`` (those booked before its batch:
+        a miss beside a good write in one reply is a new one). Such a miss ran nothing and changed nothing, so once
+        the model gets its text through they say nothing about the task (req 96653946: five misses, one good 6.8 KB
+        part, one more miss, and the turn ended at strike six). Only NEW text counts: an empty write or the same
+        text again is no progress, and giving strikes back for it would let the pair run without end."""
+        if not isinstance(text, str) or not text.strip() or hash(text) in self._landed_texts:
+            return 0
+        self._landed_texts.add(hash(text))
+        self.empty_write_misses = 0
+        n = max(0, min(upto, self.empty_write_strikes))
+        if not n:
+            return 0
+        self.empty_write_strikes -= n
+        for sig in [s for s in self.failure_sigs if EMPTY_WRITE in str(s)]:
+            self.failure_sigs[sig] = self.empty_write_strikes
+            self.persistent_warned_sigs.discard(sig)
+        if not any(c >= 3 for c in self.failure_sigs.values()):
+            self.persistent_failure_seen = False
+        return n
+
+    def strikes_decayed(self, n: int) -> None:
+        """The loop took ``n`` strikes off by itself: they are not given back a second time."""
+        self.empty_write_strikes = max(0, self.empty_write_strikes - n)
 
     # -- success path ------------------------------------------------------
 

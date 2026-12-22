@@ -11638,6 +11638,35 @@ def _with_failure_banner(shown, first_err_line) -> str:
     return f"[FAILURE BANNER] {_banner_label(line)}\n" + text
 
 
+#: §4ZB: the turn ended on writes that kept coming without their text; nothing in the request was wrong
+EMPTY_WRITE_CAP_NOTE = ("[ATTEMPT_ABORTED_STRIKE_CAP] I stopped: my file writes kept going out without the text that "
+                        "belongs in the file. That is a fault on my side, not in your request. What was written before "
+                        "that is saved; tell me to continue and I will go on from there.")
+
+
+def _strike_cap_note(wall: str, strikes, failures: int = 0) -> str:
+    """The last line of a turn that the strike cap ended after ``failures`` failures."""
+    if wall:
+        return _wall_cap_note(wall)
+    missed = getattr(strikes, "empty_write_strikes", 0)
+    if isinstance(missed, int) and missed >= 3 and missed * 2 > failures:       # most of them
+        return EMPTY_WRITE_CAP_NOTE
+    return ("[ATTEMPT_ABORTED_STRIKE_CAP] I hit a hard limit after "
+            "repeated failures and could not complete this task. "
+            "Please rephrase or break it into smaller steps.")
+
+
+def empty_write_message(path: str, finish_hint: str, miss: int) -> str:
+    """What the model is told about a write without content (§4ZB). From the second one in a row it is given another
+    way to write the call: the same sentence five times changed nothing (req 96653946)."""
+    way = ("Send the call again with the file's text in 'content'" if miss < 2 else
+           f"This is number {miss} in a row: write the call differently. Put 'content' DIRECTLY after 'path', and "
+           "'append' / 'more_parts' after it, and send a shorter part (under ~5KB)")
+    return (f"SYSTEM BLOCK: file_system operation='write' on path={path!r} was not run: empty or missing 'content' "
+            f"argument, so nothing was written. {way}{finish_hint}. (Only these files may be empty: __init__.py, "
+            "py.typed, .gitkeep, .nojekyll, .gitignore, conftest.py.)")
+
+
 def _wall_cap_note(wall_text) -> str:
     """§4UR-w r2 M1: the strike-cap reply when the turn ended on a wall."""
     return ("[ATTEMPT_ABORTED_STRIKE_CAP] I could not do this from here — it was refused on who may "
@@ -27666,6 +27695,7 @@ class GhostAgent:
                     opaque=lambda _n: getattr((self.available_tools or {}).get(_n), "_ghost_opaque", False) is True)
             except Exception:  # noqa: BLE001
                 _batch_writes_ws = True
+            _empty_before_batch = strikes.empty_write_strikes      # §4ZB
             _batch_msg_start = len(messages)    # §4UY image-4: the batch's results go in call order
             _scope_batch = _batch_has_scope_change(tool_calls)
             for _tc_idx, tool in enumerate(tool_calls):
@@ -28286,7 +28316,8 @@ class GhostAgent:
                                              "string) with append=true; do not re-send the file"
                                              if _app_flag is True or str(_app_flag).strip().lower() in ("true", "1", "yes")
                                              else "")      # §4SH r3
-                                err_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname, "content": _TO.rejected(f"SYSTEM BLOCK: You invoked file_system operation='write' on path={_p_raw!r} but provided an empty or missing 'content' argument. This is completely useless and causes context bloat. Review your task and provide the ACTUAL FULL CONTENT when writing a file{_fin_hint}. (If you genuinely meant to create an empty file, only these basenames are allowed empty: __init__.py, py.typed, .gitkeep, .nojekyll, .gitignore, conftest.py.) The operation was aborted before execution.", reason_code="empty_write_blocked")}
+                                _miss = strikes.note_empty_write()
+                                err_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname, "content": _TO.rejected(empty_write_message(_p_raw, _fin_hint, _miss), reason_code="empty_write_blocked")}
                                 messages.append(err_msg)
                                 tools_run_this_turn.append({**err_msg, "_synthetic": True})
                                 execution_failure_count += 1
@@ -29821,6 +29852,11 @@ class GhostAgent:
                             and _outcome.changed_the_world
                             and not _outcome.is_rejection):
                         strikes.note_world_changed()
+                        if str(ptool_op or "") == "write":      # §4ZB: the text got through
+                            _given_back = strikes.forgive_empty_writes(
+                                (_recorded_args or {}).get("content"), _empty_before_batch)
+                            _empty_before_batch -= _given_back
+                            execution_failure_count = max(0, execution_failure_count - _given_back)
                         repeated_action_steered.clear()
                         # NOT `_noprogress_trip = None` here — see the
                         # per-batch flag above.
@@ -30970,6 +31006,7 @@ class GhostAgent:
                         # (11 pivots in 25 all-failing turns, the cap never reached).
                         if pivot_num == 1 and not _wall_loop:
                             execution_failure_count = max(0, execution_failure_count - 2)
+                            strikes.strikes_decayed(2)
                         transient_failure_count = 0
                         last_was_failure = False
                         strikes.member_refused_batches = 0   # this batch ran a call (§4KL); the tail is skipped
@@ -31023,6 +31060,7 @@ class GhostAgent:
                     if execution_failure_count > 0 and not strikes.decay_frozen \
                             and not binding_failure_count and not _batch_all_stopped:
                         execution_failure_count = max(0, execution_failure_count - 1)
+                        strikes.strikes_decayed(1)
 
             # §4KL R4/R5: a member who keeps making refused calls AFTER reading
             # the refusal ends in a report, not the turn cap. Counted in whole
@@ -36323,10 +36361,7 @@ class GhostAgent:
                             # §4UR-w r2 M1: a turn that ends on a who-may-act wall is
                             # told so — "rephrase it" was wrong advice for a refusal
                             # no rewording passes
-                            _wall_cap_note(_cap_wall) if _cap_wall else
-                            "[ATTEMPT_ABORTED_STRIKE_CAP] I hit a hard limit after "
-                            "repeated failures and could not complete this task. "
-                            "Please rephrase or break it into smaller steps.")
+                            _strike_cap_note(_cap_wall, strikes, total_failures))
                         _note_turn_cut(self.context, req_id, "the strike cap")   # §4WN (C1)
                         break
 

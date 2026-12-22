@@ -9,7 +9,11 @@ these, measured 2026-12-21 (Muse Glimmer 1.5 + LoRA):
 
 - tool calls are free text unless a tool is ``strict`` (llama constrains every
   call with a grammar on its own); unconstrained, Muse named 6 of 25 calls
-  after an action (``file_system.write``) and left the argument out;
+  after an action (``file_system.write``) and left the argument out. ONE strict
+  tool holds the NAME of every call to the tools offered, the others' too;
+- a strict tool's fields can only be written in the order its schema lists them
+  (§4ZB): after ``more_parts`` a call could not go back to ``content``, so a file
+  written in parts went out without its text (24 of 25 replays; 0 of 25 freed);
 - a request that names a model Splash does not serve is a 404, so the model
   field is left out (Splash answers with the model it has loaded);
 - ``timings.prompt_n`` is the WHOLE prompt (llama: only what it read; the rest
@@ -127,24 +131,39 @@ def probe_splash(base_url: str, timeout: float = 3.0) -> Dict[str, Any]:
 
 def shape(payload: Any) -> Any:
     """``payload`` as the main server's engine must receive it. The SAME
-    object for llama (and an unknown engine); for Splash a copy whose tools
-    are all ``strict`` and which names no model."""
+    object for llama (and an unknown engine); for Splash a copy which names no
+    model and whose tools say ``strict``: true for a tool with at most one
+    optional field, false for the others (``_order_matters``)."""
     if not is_splash() or not isinstance(payload, dict):
         return payload
     out = {k: v for k, v in payload.items() if k != "model"}
     tools = payload.get("tools")
     if isinstance(tools, list) and tools:
         strict = []
+        fns = [t["function"] for t in tools if isinstance(t, dict) and isinstance(t.get("function"), dict)]
+        # one strict tool keeps the names right for all; with none, every tool stays strict
+        may_free = any(f["strict"] is True if "strict" in f else not _order_matters(f) for f in fns)
         for t in tools:
             fn = t.get("function") if isinstance(t, dict) else None
             if isinstance(fn, dict) and "strict" not in fn:
-                fn = {**fn, "strict": True}
+                fn = {**fn, "strict": not (may_free and _order_matters(fn))}
                 if "parameters" in fn:
                     fn["parameters"] = open_schema(fn["parameters"])
                 t = {**t, "function": fn}
             strict.append(t)
         out["tools"] = strict
     return out
+
+
+def _order_matters(fn: Dict[str, Any]) -> bool:
+    """§4ZB: can strict mode's fixed field order cost this tool a field? Yes with two or more optional ones: a
+    model that writes the later one first cannot write the earlier one any more. (Required fields are always
+    written, so their order costs nothing.)"""
+    p = fn.get("parameters")
+    if not isinstance(p, dict) or not isinstance(p.get("properties"), dict):
+        return False
+    required = p.get("required")
+    return len(set(p["properties"]) - set(required if isinstance(required, list) else ())) >= 2
 
 
 #: keywords by which an object says what it takes beyond its declared properties

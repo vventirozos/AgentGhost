@@ -63559,3 +63559,23 @@ Performance page gave the old one as today's.
    fixes: 5 MINOR (right-click held the redraw, a failed picture never asked again, chat over the boxes in low windows …), fixed.
 4. **Lessons.** Without the 3D scene the page falls back silently and position checks pass on empty lists: assert 12 `.l`
    first. The scene clock adds at most .05 s a frame, so under software rendering timed effects look stuck.
+
+## §4ZB — File writes without their text: strict mode fixes the field order (operator 12-22: req 96653946, "evaluate the mechanism"; "proceed")
+
+1. **Finding.** A WebOS build ended after 53 s at strike six: six `file_system write` calls had no `content`. Splash writes a
+   strict tool's fields in schema order (its `tool_schema._argument_grammar`); `content` stands before `more_parts`, so a
+   call that said `more_parts` first could not add it (the model's own notes: "Must include content param"). Recorded
+   calls: 340 of 340 in schema order on Splash, 38 out of order on llama.cpp. Replays, content present: as it was 1 of
+   25, flags listed first 24 of 25, strict off for the tool 25 of 25.
+2. **Fix.** `engine.shape`: a tool with two or more optional fields says `strict: false`. Names stay right because Splash
+   holds the name of EVERY call to the tools offered as soon as one tool is strict; if none would be, all stay strict.
+   Reordering was rejected: with the flags first, a call that starts with `content` cannot add `append` and would
+   replace the file. Freed against strict on 40 calls to 15 tools: 0 against 1 faults, and `introspect` (limit),
+   `deep_research` (question), `workspace_track` (label) got back fields they had lost.
+3. **Guard.** The block was right; what followed was not. From the second miss the model is told another way to write the
+   call; a write that lands gives these strikes back (`StrikeLedger.forgive_empty_writes`), without one six still end the
+   turn, with a note that says the fault is Ghost's. Review: 2 MAJOR in this part (an empty append, or a miss beside a good
+   write in one reply, gave strikes back for ever: now only NEW text does, and only for misses of earlier replies) + 4 MINOR, fixed.
+4. **Lesson.** The first replay said the order was NOT the cause: the script changed the shared tool definition in
+   place, so "as is" ran with the changed one. Copy per call, and assert at the end that the source is untouched.
+5. **Live.** Restarted on the reviewed code; a page asked for in three parts (6.5 + 5.2 + 1.2 KB) was written first time, no block.

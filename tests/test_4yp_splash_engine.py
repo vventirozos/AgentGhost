@@ -153,7 +153,7 @@ def test_the_real_tools_open_only_where_llama_reads_them_open():
                 walk(x, y, f"{path}[{i}]")
     for t, u in zip(tools, out):
         walk(t["function"].get("parameters"), u["function"].get("parameters"), t["function"]["name"])
-        assert u["function"]["strict"] is True
+        assert u["function"]["strict"] is not E._order_matters(t["function"])          # §4ZB
     assert "browser/properties/actions/items/additionalProperties" in opened
     for path in opened:                                                     # only objects with no properties
         assert path.endswith("/additionalProperties") or path.endswith("/items")

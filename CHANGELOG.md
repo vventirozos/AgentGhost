@@ -8,6 +8,14 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Big files are written again
+
+- Building a large file in parts could stop after a minute with "I hit a hard limit". The new model server held Ghost to a
+  fixed order of the fields in a tool call, and in that order a part could go out without its text. Ghost is free to order
+  the fields now; a few other tools (reading its own code, deep research) lost details the same way.
+- A write that goes out without its text no longer counts against a job once the text gets through, and if it keeps
+  happening Ghost says the fault is on its side instead of asking you to rephrase. (§4ZB)
+
 ## 2026-12-22 — A calmer dashboard
 
 - The tool boxes on `/dash` stand still in two half-ellipses at the sides, and the chat opens between them. A new or
