@@ -8,6 +8,21 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Interrupt the reading by talking
+
+- While a reply is read aloud, just talk: Ghost lowers its voice at once, stops reading when it hears real words, and listens ten
+  seconds for what you want instead. What you said over it is not sent. A cough or its own echo lets it read on.
+- "Stop", "that's enough" and "OK, thanks" only end the reading. "OK, thanks" is not sent as a message, unless Ghost had asked you
+  something. "Okay Ghost, stop" is heard much better over loudspeakers. For "Hey Ghost" on the dashboard.
+- With headphones any word stops the reading, also a "stop" that was misheard. If Ghost reads on, the page shows what it heard. (§4ZH)
+
+## 2026-12-22 — Say "Hey Ghost" once, then just talk
+
+- After a reply the dashboard listens for your next words without the phrase: 10 seconds after a spoken reply, 20 after one that
+  was only written. Every reply opens this window again; silence closes it. While Ghost works or speaks, begin with the phrase.
+- You can see it: the microphone button is red while it listens and its ring runs down, the message box says "Listening, just talk" and the browser tab
+  "● Listening". With the speaker button on there is a rising sound when it opens and a falling one when the time ran out. (§4ZG)
+
 ## 2026-12-22 — "Hey Ghost"
 
 - The dashboard can wait for "Hey Ghost" or "Okay Ghost" and take a request without a click: turn on "Listen for Hey Ghost" in the +

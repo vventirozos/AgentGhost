@@ -71,7 +71,7 @@
   </table></div>
 
   <h2 id="hands-free">Hands-free conversation (the dashboard)</h2>
-  <p>On the dashboard (<code>/dash</code>), one click on the mic opens a conversation. The button turns blue, with a ring that follows your voice, and stays on until you click it again.</p>
+  <p>On the dashboard (<code>/dash</code>), one click on the mic opens a conversation. The button turns red, with a ring that follows your voice, and stays on until you click it again.</p>
   <ul>
     <li><strong>Sending:</strong> you never press send. A pause of 0.7 seconds sends what you said when it sounds finished, 1.8 seconds when it does not. Going on after a short pause keeps it one message.</li>
     <li><strong>Interrupting:</strong> start talking and the reply pauses. Words stop it, and are sent; a cough or a door lets it go on. “Stop” alone only ends the speech, or stops the request if Ghost is still working.</li>
@@ -84,7 +84,14 @@
   <p>Open the <strong>+</strong> menu on the dashboard and turn on <em>Listen for “Hey Ghost”</em>. While the page is open, also in a background tab, you can then start without a click:</p>
   <ul>
     <li><strong>In one breath:</strong> “Hey Ghost, what's the weather tomorrow?”. Or say only “Hey Ghost”, wait for the short sound, and say your request within ten seconds. “Okay Ghost”, “Hi Ghost” and “Hello Ghost” work too.</li>
-    <li><strong>One phrase, one request.</strong> After it Ghost waits for the phrase again, and ignores everything else that is said. The mic button has a thin blue frame while it waits. To interrupt a reply, or add something while Ghost works, begin with the phrase too: “Okay Ghost, stop”.</li>
+    <li><strong>After the reply, just talk.</strong> For a short while your next words need no phrase: 10 seconds after a reply that was read aloud, 20 seconds after one you only read. You have to begin in that time, not finish. Every reply opens the window again. If you say nothing, Ghost waits for the phrase again.</li>
+    <li><strong>What you see:</strong> while Ghost waits for the phrase the mic button has a thin blue frame. While it listens the button is red with a ring that runs down, the message box says “Listening, just talk”, and the browser tab starts with “● Listening”. While you speak the box says “Hearing you…”.</li>
+    <li><strong>What you hear:</strong> a rising sound when it begins to listen and a falling one when the time ran out, only with the speaker button on.</li>
+    <li><strong>To interrupt the reading, just talk.</strong> Ghost lowers its voice as soon as it hears somebody. Noise or its own echo: the voice comes back. Real words: the reading stops, and Ghost listens for ten seconds for what you want instead. What you said while interrupting is not sent, it may have been for somebody else. After “Stop”, “That's enough” or “OK, thanks” the reading just ends. Work that still runs goes on.</li>
+    <li><strong>With headphones</strong> any word stops the reading, also a “stop” that was heard as “so” or “top”. When Ghost reads on although it heard words, the line under the picture says which: <em>Heard “…” and read on</em>. A headset's own microphone often makes short words unclear; the computer's microphone, or a few words instead of one, helps.</li>
+    <li><strong>“OK, thanks”</strong> in the window after a reply closes it and is not sent, unless Ghost had asked you something: then it is your answer.</li>
+    <li><strong>While Ghost works</strong> begin with the phrase to add something; over the reading “Hey Ghost, …” sends a request at once. “Okay Ghost, stop” also stops the work. After a stop there is no window.</li>
+    <li><strong>In the window everything said near the microphone goes to Ghost</strong>, also what was meant for somebody else. A click on the mic or Esc closes it early.</li>
     <li><strong>For a conversation without the phrase</strong> click the mic. It goes back to waiting when you click again, press Esc, or say nothing for 45 seconds.</li>
     <li><strong>What leaves the browser:</strong> the first two seconds or so of anything said near the microphone go to the speech service on your Mac mini, to look for the phrase. They are not stored or logged. The rest is not sent; of talk that never pauses, a short piece is checked every few seconds. The browser shows the microphone as in use the whole time.</li>
     <li><strong>In noise</strong> “Hey Ghost” is sometimes missed; “Okay Ghost” is heard better. It must be the first thing you say after a pause.</li>

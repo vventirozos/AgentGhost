@@ -63643,3 +63643,33 @@ Performance page gave the old one as today's.
 6. **One phrase, one request.** It first stayed open as a conversation after the phrase. Operator 12-22: "it listens everything, not just for the
    next ok ghost command". Woken by the phrase it now sleeps right after the request (`once`); a click still opens a conversation.
 7. **Not done.** The laptop app (works without a page). Not tested: the operator's room, a tab hidden for hours.
+
+## §4ZG — A window for the next words after a reply (operator 12-22: the phrase "before every request afterall ... it's annoying"; approved plan)
+
+1. **What.** A request that came by the phrase marks its reply (`chat` in `ui.js`). When that reply is finished, and read to the end, the
+   detector wakes for one message: 10 s after a reply read aloud, 20 s after a text. Only the start has to be in time. No window after a typed
+   request, a stop, a failure or in another conversation. This replaces item 6 of §4ZF (one phrase, one request).
+2. **Shown.** Ring on the mic button, message box, tab title; tones only with the speaker button on.
+3. **Edges.** Who begins up to about a second before the reply ends is heard from the first word; the reply's own echo does not use the
+   window up; longer talk that ran before is waited out. The time is counted in sound received, so a background tab is not slower.
+4. **Review.** 1 MAJOR (a request typed in the window left it open, so room talk went out while Ghost worked), 3 MINOR (cancel read by the
+   agent, a typed message that waited, noise while the transcriber fails), fixed and confirmed by the reader before going live.
+5. **Known.** What is said to somebody else in the window goes to Ghost. Guessing who is meant was not built: it would drop requests.
+
+## §4ZH — Talking over the reading (operator 12-22: "ok ghost, stop doesn't really work well"; "would clearly interupting it ... make this easier")
+
+1. **Cause, reproduced.** With the reply leaking into the microphone (rms .008, the person at .05) "Okay Ghost, stop" worked 3/12, at .02 0/12:
+   the detector took the reply's own sentence, looked for the phrase at its start only, then skipped the rest. "Stop" alone was often shorter
+   than the 260 ms it needed, also without a leak (6/12).
+2. **Now.** Sound over the reply lowers its voice to a tenth, then the transcript decides: stop words end the reading, other real words end it
+   and open a 10 s window, the rest lets the voice come back. Nothing of it is sent. 12/12 at both levels; "Stop" 12/12 and 8/12.
+3. **Its own voice.** Level learned only from clips that are the reply's words; garbled words are told by a tolerant comparison with the
+   text and by whether the voice stayed when the reply's was lowered. By itself the reading stopped in 1 of 108 runs.
+4. **Review.** Three rounds: 3 MAJOR (real answers like "Yes, thanks" swallowed; deaf after the owner said a word of the reply; a window
+   that opened minutes later), 11 MINOR, all fixed with tests. The last one-line music fix is the reader's own.
+5. **Lesson.** What teaches the detector must not be able to come from the owner's voice.
+6. **Second round** (operator: "it lowers its own voice but stop doesn't easily picked up, even with headphones"; AirPods Pro). Not reproduced:
+   simulated "stop" worked 24/24. Found in the code: a misheard short word ("So.", "Top.") resembles a piece of any reply and was thrown away.
+   Now `apart` proves that the reply is not in the microphone, and then any word counts; the page says what it heard when it reads on.
+   By itself the reading stopped 0/72 (before the reader's last fixes 2/240). My first try stopped itself 12/24 at one leak level: measured, not shipped.
+7. **Not tested.** Real loudspeakers, AirPods and echo cancellation: all numbers are from mixed recordings.

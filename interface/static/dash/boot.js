@@ -2,12 +2,12 @@
 // graphics driver that gave up, a file that did not load), the page runs without it and says so.
 const note = (text) => { const n = document.getElementById('nogl'); n.replaceChildren(text + ' '); const a = document.createElement('a'); a.href = '/'; a.textContent = 'Open the classic view'; n.append(a, '.'); n.className = 'note'; n.hidden = false; };
 try {
-  await import('./stage.js?v=39');
+  await import('./stage.js?v=42');
 } catch (e) {
   console.error(e);
   if (window.__dashUI) note('The 3D scene stopped: ' + (e?.message || e) + '.');      // the chat had started already
   else try {
-    const { initUI } = await import('./ui.js?v=32');
+    const { initUI } = await import('./ui.js?v=35');
     const TOOLS = ['Web Search', 'Browser', 'Dark Web', 'Knowledge Base', 'Memory', 'Vision', 'Image Generation', 'Files', 'Projects', 'Tasks', 'System', 'Code Sandbox'];
     const COLOR = ['#3d9bff', '#5b6cff', '#9a5cff', '#d64dff', '#ff4fd2', '#ff4f93', '#ff4a36', '#ff9430', '#ffd52e', '#a6f03a', '#3cea74', '#2cebe8'];
     const labels = TOOLS.map(() => document.createElement('div')); let reading = false;

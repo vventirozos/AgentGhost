@@ -6,6 +6,13 @@ export const TALK = {
   roomMs: 320,        // the first look at the room: long enough for a gap between two syllables, short enough for prerollMs
   startMs: 160,       // voiced this long before it is someone talking
   overMs: 260,        // the same while Ghost speaks: the loudspeakers can leak into the microphone
+  duckMs: 130,        // and while it waits for the phrase: "stop" is a short word, and being wrong only lowers the reply's voice for a moment
+  apartMs: 2000,      // the reply was read this long and the microphone heard nothing of it: headphones, or good echo cancellation
+  jump: 2.5,          // then a sound this much louder than what it did hear is a person
+  stayMs: 350,        // after this long the lowered voice is lower in the microphone too, also with wireless loudspeakers
+  duckPreMs: 350,     // of what was heard before that: mostly the reply itself
+  ownMs: 40000,       // the reply's level is half forgotten after this long: somebody turned the sound down
+  ownRatio: 1.3,      // so much louder than the reply's own sound in the microphone, once that is known
   minRms: .003, overRms: .006, ratio: 3, maxFloor: .03, firstFloor: .006,      // firstFloor: they may talk already while the room is measured
   echoMs: 500,        // the reply is paused when sound is heard: its own echo ends within this, a person goes on
   steadyMs: 2000,     // a sound that never dips for this long is a machine, not talk
@@ -21,6 +28,7 @@ export const TALK = {
   idleMs: 180000,     // nobody spoke for this long: the microphone closes
   napMs: 45000,       // or, where it waits for "Hey Ghost", goes back to waiting
   onceMs: 10000,      // the phrase alone was said: so long it waits for the one request that goes with it
+  earlyMs: 1000,      // someone who began at most about this long before the reply window opened is answering already
   skipMs: 3000,       // talk or music that never pauses: after this long it is the room, and a louder voice is heard over it
   keepMs: 10000,      // and stays the room's level this long, unless it is quiet for longer than music pauses (gapMs)
   gapMs: 400,
@@ -52,24 +60,68 @@ const WAKE = /^[^\p{L}\p{N}]*(?:(?:hey|hay)[^\p{L}\p{N}]+(?:ghosts?|goast|gose?|
 /** What was said after "Hey Ghost" at the start ('' when nothing), or null when it does not start with that. */
 export function afterWake(text) { let r = null, t = String(text || ''); for (let m; (m = t.match(WAKE));) r = t = t.slice(m[0].length); return r && r.charAt(0).toUpperCase() + r.slice(1); }
 
+// Said to end the reading, not to ask for anything. Only when it is all that was said: "stop the server" is a request.
+const STOP = /^(?:(?:(?:no|hey|ok|okay|oh|please|just) )*(?:stop ?)+(?:(?:it|that|talking|reading|speaking|now))?(?: ?please)?|(?:please )?(?:be )?quiet(?: please)?|silence|hush|shut up|(?:ok(?:ay)? )?(?:that s |that is )?enough)$/;
+const THANKS = /^(?:(?:ok(?:ay)?|alright|all right|great|perfect|cool|good|nice|fine|got it|no) )*(?:(?:thanks|thank you)(?: (?:a lot|very much|so much))?|got it|that s all|that is all|that will do|that ll do)(?: (?:thanks|thank you))?$/;
+/** 'stop', 'thanks' or ''. A name at either end does not matter. */
+export function endWord(text) { const t = words(text).join(' ').replace(/^ghost | ghost$/g, ''); return STOP.test(t) ? 'stop' : THANKS.test(t) ? 'thanks' : ''; }
+
+const plainWords = (t) => words(t).join(' ');
+/** Is this a word that ends the reading of `reply`? The start may be the reply's own sound; what the reply says itself is not somebody's word. */
+export function endsReading(text, reply) {
+  const stop = (t) => /^(?:stop|cancel|abort)$/.test(plainWords(t));
+  const own = (t) => !stop(t) && isEcho(t, reply) || String(reply).split(/[.!?…:;\n]+/).some((s) => plainWords(s) === plainWords(t)), is = (t) => stop(t) || !!endWord(t);
+  if (is(text)) return !own(text);
+  const parts = String(text).match(/[^.!?…,]+[.!?…,]*/g) || [];
+  for (let i = 1; i < parts.length; i++) { const tail = parts.slice(i).join(''); if (is(tail)) return !own(tail) && isEcho(parts.slice(0, i).join(' '), reply); }
+  return false;
+}
+const SOUNDS = new Set(['mm', 'mmm', 'hm', 'hmm', 'mhm', 'uh', 'um', 'ah', 'eh', 'oh', 'er', 'ha', 'haha']);
+// how much of `text` must be changed to make it a piece of `reply`, 0 to 1 (Sellers): "nothing means you're attacking" is "nothing needs your attention"
+function unlike(text, reply) {
+  const a = words(text).join(''), b = words(reply).join(''); let row = new Array(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) { const next = [i]; for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); row = next; }
+  return a ? Math.min(...row) / a.length : 0;
+}
+/** A short "stop" comes back as "So.", "Top.", "Stuff." from a headset's microphone. Only for sound that cannot be the reply itself. */
+export function likeStop(text) { const w = words(text); return w.length === 1 && w[0].length > 1 && w[0].length < 6 && !['stay', 'step', 'sorry', 'start', 'also', 'just', 'last', 'skip', 'slow', 'show', 'soon', 'some'].includes(w[0]) && unlike('stop', w[0]) <= .5 && Math.abs(w[0].length - 4) < 3; }
+/** Did somebody talk over `reply`? `stayed`: the voice went on after the reply's was lowered. Without that it must not even resemble the reply. Half of the words from the reply is the reply itself, written down with a mistake; a cough comes back as "Mm.". */
+export function talkedOver(text, reply, stayed = true, apart = false) {
+  if (apart && words(text).join('').length > 4 && unlike(text, reply) === 0) return false;      // word for word the reply after all
+  if (apart) return words(text).some((x) => !SOUNDS.has(x));      // it cannot be the reply: whatever word was heard, or misheard, is a person's
+  if (unlike(text, reply) < (stayed ? .35 : .5)) return false;
+  if (!stayed && /\d/.test(reply)) return false;      // "23 degrees" is heard as "twenty three degrees"
+  const own = new Set(words(reply)), w = words(text).filter((x) => !SOUNDS.has(x));
+  return w.some((x) => x.length > 1) && w.filter((x) => own.has(x)).length < w.length / 2;
+}
+// over a reply the phrase may stand behind a piece of it
+const wakeOver = (t) => { const i = [...t.matchAll(/(?<![\p{L}\p{N}])(?:hey|hay|hi|hello|ok|okay)[^\p{L}\p{N}]+(?:ghosts?|goast|gose?|goes)(?![\p{L}\p{N}])/giu)].at(-1)?.index; return i === undefined ? null : afterWake(t.slice(i)); };
+
 /** on = {openMic(onFrame, onLost) -> Promise<{close()}>, hear(wav) -> Promise<{text, ended}>, speaking(), working(), deaf(),
  *        speech() -> tag, nothing(info), words(text, info), error(e, atStart, textSoFar, info), closed(why)}
  *        dead(name): the microphone gives only silence
  *        standby(): is there a wake phrase to go back to? ignore(): not now; woke(bare), tag(): what speech() gives, without pausing anything}. Asleep, nothing is reported but woke, dead, closed
- *  info = {tag, over, after}: what speech() gave, whether it began over a reply, how long the voice went on after that. */
+ *        window(): ms to listen without the phrase, asked while it waits for it; opened(talking): that began, and someone talks already. words() gives false when it was no message
+ *        quiet(text, stayed, apart): what was said over a reply without the phrase, or the start of it
+ *        sounding(): does the reply make a sound at this moment? A gap between two sentences says nothing about headphones
+ *        mine(text): are these words of the reply being read?
+ *        duck(on): lower the reply's voice while somebody may be talking over it
+ *  info = {tag, over, after, once}: what speech() gave, whether it began over a reply, how long the voice went on after that. */
 export function createConversation(on, options = {}) {
   const o = { ...TALK, ...options };
-  let state = 'off', asleep = false, once = false, mic = null, rate = 16000, session = 0, level = 0;
-  let floor = null, room = 0, lowest = 1, run = 0, runOver = false, pre = [], quietFor = 0, sinceOver = 1e9, stalled = 0, dead = 0, hold = 0, gap = 0, before = 0, endless = 0;      // endless: how often in a row one stretch had to be made the room's level
+  // once: awake for one message only, and for how long it waits for that
+  let state = 'off', asleep = false, once = 0, mic = null, rate = 16000, session = 0, level = 0;
+  let floor = null, room = 0, lowest = 1, run = 0, runOver = false, pre = [], quietFor = 0, sinceOver = 1e9, stalled = 0, dead = 0, hold = 0, gap = 0, before = 0, own = 0, empty = 0, apartFor = 0, near = 0, burst = 0, ducked = false, endless = 0;      // own: how loud the reply is in the microphone
+  const duck = (v) => { if (v !== ducked) { ducked = v; on.duck?.(v); } };      // endless: how often in a row one stretch had to be made the room's level
   let u = null;      // the message being said: {frames, ms, voiced, silence, blip, bar, low, lowFor, info, parts, checking, moved, result}
   const len = (fs) => fs.reduce((n, f) => n + f.length, 0) / rate * 1000;
-  const listen = () => { u = null; pre = []; run = 0; quietFor = 0; state = 'listening'; };
-  const shut = (why) => { session++; state = 'off'; u = null; pre = []; level = 0; const m = mic, awake = !asleep; mic = null; try { m?.close(); } catch { /* already gone */ } on.closed(why, awake); };
+  const listen = () => { duck(false); u = null; pre = []; run = 0; quietFor = 0; state = 'listening'; };
+  const shut = (why) => { duck(false); session++; state = 'off'; u = null; pre = []; level = 0; const m = mic, awake = !asleep; mic = null; try { m?.close(); } catch { /* already gone */ } on.closed(why, awake); };
 
   // the room was louder than thought: what was just heard as speech is its new level
   function nothing() { const l = u.frames.map(rms).sort((a, b) => a - b); floor = Math.min(o.maxFloor, Math.max(floor, l[Math.floor(l.length * .2)] || 0)); const i = u.info, q = quietFor + u.ms; listen(); if (once) quietFor = q; on.nothing(i); }
-  const said = (m, last) => { const t = [...m.parts, last].filter(Boolean).join(' '); return m.woke || on.standby?.() ? afterWake(t) ?? t : t; };
-  function deliver() { const text = said(u, u.result?.text || ''); const i = u.info; if (!text && (u.result?.text || u.parts.length)) { listen(); on.woke(true); on.nothing({ ...i, over: false }); return; } if (!text) return nothing(); listen(); on.words(text, i); if (once) { if (on.standby?.()) nap('sent'); else shut('sent'); } }      // one phrase, one request: what is said after it is not for Ghost
+  const said = (m, last) => { const t = [...m.parts, last].filter(Boolean).join(' '); return m.woke || on.standby?.() ? afterWake(t) ?? (m.behind ? wakeOver(t) : null) ?? t : t; };
+  function deliver() { const text = said(u, u.result?.text || ''); const i = u.info; if (!text && (u.result?.text || u.parts.length)) { listen(); on.woke(true); on.nothing({ ...i, over: false }); return; } if (!text) return nothing(); const q = quietFor + u.ms; listen(); const kept = on.words(text, { ...i, once: once > 0 }) === false; if (once) { if (kept) quietFor = q; else if (on.standby?.()) nap('sent'); else shut('sent'); } }      // one message: what is said after it is not for Ghost
   const keep = (n, text) => { if (text) u.parts.push(text); u.frames = u.frames.slice(n); u.ms = len(u.frames); u.result = null; };
 
   // asleep: does it start with the phrase? What does not is dropped here, and the rest of it is not even kept
@@ -78,22 +130,24 @@ export function createConversation(on, options = {}) {
     const m = u, n = m.frames.length, atPause = m.silence >= o.checkMs, mine = session, a = to16k(m.frames, rate); m.checking = true; m.moved = false; let r = null;
     try { r = await on.hear(encodeWav([a.samples], a.rate)); } catch { /* nobody asked for anything: no complaint. The next thing said tries again */ }
     if (mine !== session || u !== m) return;
-    m.checking = false; const text = String(r?.text || '').trim(), rest = afterWake(text), paused = !m.moved && m.silence >= o.checkMs;
+    m.checking = false; const text = String(r?.text || '').trim(), rest = afterWake(text) ?? (m.info.over && wakeOver(String(m.info.tag?.aloud || '')) === null ? wakeOver(text) : null), paused = !m.moved && m.silence >= o.checkMs;
     if (rest === null) {
+      empty = text ? 0 : empty + 1; if (m.loud && !m.apart) apartFor = 0; if (asleep && m.loud) { if (on.mine?.(text)) own = Math.max(own, m.loud); else if (empty > 1) own = Math.max(own, Math.min(m.loud, o.maxFloor)); }      // music is learned too, but no louder than a person: coughs must not make it deaf
       if (!asleep) { cut(m, m.from ?? n); m.from = undefined; if (m.voiced < o.minVoicedMs && m.silence >= o.checkMs) return listen(); m.info.tag = on.speech(); return; }      // a click woke it meanwhile: only what was said after the click is for Ghost
+      const ended = m.info.over && on.quiet?.(text, m.stayed >= 100, m.apart) === true; if (text && !ended) apartFor = 0;
       if (paused) return listen();
-      if (atPause) cut(m, n);      // a cough, and then something new: that is looked at by itself
-      else { m.skip = 1; m.frames = []; m.levels = []; }
+      if (atPause && !ended) cut(m, n);      // a cough, and then something new: that is looked at by itself
+      else { duck(false); m.skip = 1; m.frames = []; m.levels = []; }
       return;
     }
-    once = asleep; asleep = false; m.woke = true; m.from = undefined; m.info.over = false; { const g = on.speech(); m.info.tag ??= g; } on.woke(!rest && paused);
+    once = asleep ? o.onceMs : 0; asleep = false; m.woke = true; m.behind = m.info.over; m.from = undefined; m.info.over = false; { const g = on.speech(); m.info.tag ??= g; } on.woke(!rest && paused);
     if (!paused) return;                                      // they go on: from here it is a message like any other
-    if (!rest) { const i = m.info; listen(); on.nothing(i); return; }
+    if (!rest) { const i = m.info; listen(); pre = m.frames.slice(-Math.ceil(200 / (1000 * m.frames[0].length / rate))); on.nothing(i); return; }      // the next word may have begun in these last frames
     m.result = { text, ended: r?.ended === true, n: m.frames.length, ms: m.ms }; settle();
   }
   async function check(forced = false) {
     const m = u, n = m.frames.length, ms = m.ms, mine = session, a = to16k(m.frames, rate); m.checking = true; m.moved = false;
-    let r; try { r = await on.hear(encodeWav([a.samples], a.rate)); } catch (e) { if (mine === session && u === m) { listen(); on.error(e, false, said(m, ''), m.info); } return; }
+    let r; try { r = await on.hear(encodeWav([a.samples], a.rate)); } catch (e) { if (mine === session && u === m) { const q = quietFor + m.ms; listen(); if (once) quietFor = q; on.error(e, false, said(m, ''), m.info); } return; }
     if (mine !== session || u !== m) return;
     m.checking = false; const text = String(r?.text || '').trim();
     if (forced) { if (!text) return m.parts.length ? deliver() : nothing(); keep(n, text); return; }
@@ -107,31 +161,39 @@ export function createConversation(on, options = {}) {
     stalled = 0; rate = sampleRate; const ms = samples.length / rate * 1000, v = rms(samples); level = v;
     if (dead >= 0) { dead = v > 1e-6 ? -1 : dead + ms; if (dead >= o.deadMs) { dead = -1; on.dead(mic?.name || ''); } }
     if (asleep && on.ignore?.()) { if (state === 'speech') listen(); pre = []; run = 0; return; }
+    if (asleep) { const w = on.window?.(); if (w > 0) invite(w); }
     hold -= ms; gap = v < floor * .4 ? gap + ms : 0; if (gap >= o.gapMs && endless) { hold = endless = 0; floor = Math.min(floor, before); }
     if (state === 'listening') {
       pre.push(samples); while (pre.length > 1 && len(pre) - pre[0].length / rate * 1000 >= o.prerollMs) pre.shift();
       if (floor === null) { room += ms; lowest = Math.min(lowest, v); if (room >= o.roomMs) floor = Math.min(o.firstFloor, lowest); return; }
-      sinceOver = on.speaking() ? 0 : sinceOver + ms; const over = sinceOver < o.prerollMs, bar = Math.max(over ? o.overRms : o.minRms, floor * o.ratio);
-      if (v > bar && !(over && on.deaf())) { if (!run) runOver = false; if (sinceOver < 200) runOver = true; run += ms;
-        if (run >= (over ? o.overMs : o.startMs)) { u = { frames: pre, ms: len(pre), voiced: run, silence: 0, blip: 0, bar: Math.max(Math.min(bar * .5, .02), floor * 1.5), low: 1, lowFor: 0, info: { tag: null, over: runOver, after: 0 }, parts: [], checking: false, moved: false, result: null }; pre = []; run = 0; state = 'speech'; u.info.tag = asleep ? on.tag?.() ?? null : on.speech(); }
-      } else { run = Math.max(0, run - ms); if (v <= bar && !(hold > 0 && v < floor)) floor = Math.min(hold > 0 ? o.loudFloor : o.maxFloor, floor + (v - floor) * Math.min(1, ms / (v > floor ? 5000 : 800))); }
-      quietFor = !once && (over || on.working()) ? 0 : quietFor + ms; if (state === 'listening' && !asleep && quietFor >= (once ? o.onceMs : on.standby?.() ? o.napMs : o.idleMs)) { if (on.standby?.()) nap('idle'); else shut(once ? 'sent' : 'idle'); }
+      sinceOver = on.speaking() ? 0 : sinceOver + ms; const over = sinceOver < o.prerollMs, low = asleep && over; if (low) own *= .5 ** (ms / o.ownMs);      /* near: the loudest that did not count as a sound while the reply is read */ const bar = Math.max(over ? o.overRms : o.minRms, floor * o.ratio, low ? own * o.ownRatio : 0);
+      if (v > bar && !(over && on.deaf())) { if (!run) runOver = false; if (sinceOver < 200) runOver = true; run += ms; if (low) burst = Math.max(burst, v);
+        if (run >= (low ? o.duckMs : over ? o.overMs : o.startMs)) { if (low) { if (empty < 2) duck(true);      /* twice nothing but noise: music. The next words bring it back */ while (pre.length > 1 && len(pre) - pre[0].length / rate * 1000 >= o.duckPreMs) pre.shift(); } u = { apart: low && apartFor >= o.apartMs && Math.max(...pre.map(rms)) > o.jump * near, stayed: 0, since: 0, loud: low ? Math.max(...pre.map(rms)) : 0, frames: pre, ms: len(pre), voiced: run, silence: 0, blip: 0, bar: Math.max(Math.min(bar * .5, .02), floor * 1.5), low: 1, lowFor: 0, info: { tag: null, over: runOver, after: 0 }, parts: [], checking: false, moved: false, result: null }; pre = []; run = burst = 0; state = 'speech'; u.info.tag = asleep ? on.tag?.() ?? null : on.speech(); }
+      } else { if (low && on.sounding?.()) { apartFor += ms; near = Math.max(v, burst, near * .5 ** (ms / 3000)); } burst = 0; run = Math.max(0, run - ms); if (v <= bar && !(hold > 0 && v < floor) && !(low && v > floor)) floor = Math.min(hold > 0 ? o.loudFloor : o.maxFloor, floor + (v - floor) * Math.min(1, ms / (v > floor ? 5000 : 800))); }
+      quietFor = !once && (over || on.working()) ? 0 : quietFor + ms; if (state === 'listening' && !asleep && quietFor >= (once || (on.standby?.() ? o.napMs : o.idleMs))) { if (on.standby?.()) nap('idle'); else shut(once ? 'sent' : 'idle'); }
       return;
     }
-    if (!u.skip) u.frames.push(samples); u.ms += ms;
+    if (!u.skip) u.frames.push(samples); u.ms += ms; u.since += ms;
     u.low = Math.min(u.low, v); u.lowFor += ms; if (u.lowFor >= o.steadyMs) { if (u.low > u.bar) { u.bar = u.low * 1.5; floor = Math.min(o.maxFloor, u.low); } u.low = 1; u.lowFor = 0; }
-    if (v > u.bar) { u.blip += ms; u.voiced += ms; u.info.after += ms; } else { u.blip = 0; u.silence += ms; }
+    if (v > u.bar) { u.blip += ms; u.voiced += ms; if (u.since > o.stayMs && v > u.loud * .3) u.stayed += ms; u.info.after += ms; } else { u.blip = 0; u.silence += ms; }
     if (u.blip >= 60) { u.silence = 0; u.moved = true; if (u.result) { if (u.result.ms > o.partMs) keep(u.result.n, u.result.text); u.result = null; } }
-    if (u.skip) { u.levels.push(v); u.skip += ms; if (u.silence >= o.checkMs) listen(); else if (u.skip >= o.skipMs) { const l = u.levels.sort((a, b) => a - b); if (!endless) before = floor; floor = Math.min(o.loudFloor, Math.max(floor, l[l.length >> 1])); hold = o.keepMs * 2 ** Math.min(3, endless++); listen(); } return; }
-    if (u.checking) return;
-    if (asleep) { if (u.silence >= o.checkMs && u.voiced < o.minVoicedMs) listen(); else if (u.silence >= o.checkMs || u.ms >= o.headMs) checkWake(); return; }
+    if (u.skip) { u.levels.push(v); u.skip += ms; if (u.silence >= o.checkMs) listen(); else if (u.skip >= o.skipMs) { const l = u.levels.sort((a, b) => a - b); if (u.info.over && on.speaking()) return listen(); if (!endless) before = floor; floor = Math.min(o.loudFloor, Math.max(floor, l[l.length >> 1])); hold = o.keepMs * 2 ** Math.min(3, endless++); listen(); } return; }
+    if (u.checking) { if (u.silence >= 1000) duck(false);      /* the transcriber hangs */ return; }
+    if (asleep) { if (u.silence >= o.checkMs && !u.apart && u.voiced < o.minVoicedMs) listen();      /* where it can only be a person even a very short sound is looked at */ else if (u.silence >= o.checkMs || u.ms >= o.headMs) checkWake(); return; }
     if (u.result) return settle();
     if (u.silence >= o.checkMs) { if (u.voiced < o.minVoicedMs && !u.parts.length) return nothing(); check(); }
     else if (u.ms >= o.maxMs) check(true);
   }
 
   // back to waiting for the phrase, with the microphone open
-  function nap(why) { asleep = true; once = false; listen(); on.closed(why); }
+  function nap(why) { const timed = once > 0; asleep = true; once = 0; listen(); on.closed(why, true, timed); }
+  // Ghost finished its reply: for a while the next message needs no phrase. Someone who just began is heard from the first word; of longer talk the end is waited for
+  function invite(ms) {
+    const early = state === 'speech'; if (early && (u.checking || u.skip || u.ms - o.prerollMs > o.earlyMs)) return;
+    asleep = false; once = ms; quietFor = 0;
+    if (early) { u.info.after = 0; const g = on.speech(); u.info.tag ??= g; }      // the reply is over: its echo ends within echoMs from here
+    on.opened(early);
+  }
   async function end(why, keepWords) {
     if (state === 'off') return; if (u?.from !== undefined) cut(u, u.from); const m = state === 'speech' && keepWords && !asleep && (u.voiced >= o.minVoicedMs || u.parts.length) ? u : null, r = rate; if (why === 'owner' && on.standby?.() && mic) nap(why); else shut(why); if (!m) return;
     const a = to16k(m.frames, r);
@@ -140,10 +202,12 @@ export function createConversation(on, options = {}) {
   }
 
   return {
-    on: () => state !== 'off' && !asleep, asleep: () => asleep && (state === 'listening' || state === 'speech'), live: () => !asleep && (state === 'listening' || state === 'speech'), capturing: () => !asleep && state === 'speech', level: () => level, name: () => mic?.name || '',
+    on: () => state !== 'off' && !asleep, asleep: () => asleep && (state === 'listening' || state === 'speech'), live: () => !asleep && (state === 'listening' || state === 'speech'), capturing: () => !asleep && state === 'speech', level: () => level,
+    /** How much of the window is left, 1 to 0; null when there is none. */
+    left: () => once && !asleep && state === 'listening' ? Math.max(0, 1 - quietFor / once) : null, name: () => mic?.name || '',
     /** `sleep`: open it to wait for the phrase. A click on a sleeping one wakes it. */
     async open(sleep = false) {
-      if (state !== 'off') { if (asleep && !sleep) { asleep = once = false; hold = endless = 0; if (floor !== null) floor = Math.min(floor, o.firstFloor); if (u?.checking) u.from = u.frames.length; else if (mic) listen(); } return; } asleep = sleep; once = false; state = 'opening'; floor = null; room = stalled = dead = hold = 0; lowest = 1; sinceOver = 1e9; const mine = ++session; let m;
+      if (state !== 'off') { if (asleep && !sleep) { asleep = false; once = 0; hold = endless = 0; if (floor !== null) floor = Math.min(floor, o.firstFloor); if (u?.checking) u.from = u.frames.length; else if (mic) listen(); } return; } asleep = sleep; once = 0; state = 'opening'; floor = null; room = stalled = dead = hold = 0; lowest = 1; sinceOver = 1e9; const mine = ++session; let m;
       try { m = await on.openMic(frame, () => { if (mine === session) end('lost', true); }); } catch (e) { if (mine === session) { state = 'off'; on.error(e, true); on.closed('error'); } return; }
       if (mine !== session) { try { m.close(); } catch { /* already gone */ } return; }
       mic = m; listen();
