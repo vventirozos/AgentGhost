@@ -453,6 +453,12 @@ def test_the_window_closes_by_itself_and_noise_does_not_keep_it_open():
     assert "closed:idle:window" in out["log"] and not [x for x in out["log"] if str(x).startswith("words")]
 
 
+def test_the_window_gives_way_to_a_reading_and_counts_from_its_end():
+    """Operator 12-22: it ran out in the middle of a long reading. "X duration after interrupted or after finishing instead"."""
+    out = node("win = 3000; await quiet(2000); speaking = true; win = 0; await quiet(20000); log.push(c.asleep()); speaking = false; win = 3000; await quiet(2800); log.push(c.on()); await quiet(400); log.push(c.on());", WAKE)
+    assert out["log"] == ["opened", "closed:reading", True, "opened", True, "closed:idle:window", False]
+
+
 def test_a_transcriber_that_fails_does_not_keep_the_window_open():
     out = node("win = 4000; for (let i = 0; i < 4; i++) { await quiet(500); pending = true; await talk(600); await quiet(330); if (pending?.n) pending.n(new Error('down')); await tick(); pending = null; }", WAKE)
     assert "closed:idle:window" in out["log"]
@@ -936,6 +942,27 @@ def test_a_back_and_forth_needs_the_phrase_once(page):
         _say(page, "And tomorrow?")
         _until(page, lambda: len(page.agent.chats) == n)
         page.wait_for_function(WAITS)
+
+
+def test_the_phrase_alone_while_ghost_works_leaves_the_whole_window_for_after_the_reading(page):
+    _asked(page)
+    _say(page, "Okay Ghost.")
+    _until(page, lambda: page.evaluate(OPEN))
+    page.evaluate("__tones.length = 0")
+    page.unroute("**/api/tts")
+    held = []
+    page.route("**/api/tts", lambda r: held.append(r))
+    page.agent.answer("It is sunny in Kos.")
+    _until(page, lambda: held)
+    page.evaluate("__sound(12000, .001)")
+    page.wait_for_function(WAITS)
+    assert page.evaluate("__tones") == [], "no sound for a window that only waits"
+    held[0].fulfill(body=SHORT, content_type="audio/wav")
+    _until(page, lambda: page.evaluate("() => { __sound(32, .001); return %s; }" % OPEN))
+    page.evaluate("__sound(9400, .001)")
+    assert page.evaluate(OPEN)
+    page.evaluate("__sound(700, .001)")
+    page.wait_for_function(WAITS)
 
 
 @pytest.mark.parametrize("how", ["typed", "typed early", "mic twice", "stop", "button", "escape", "new"])

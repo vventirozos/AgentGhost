@@ -63675,4 +63675,7 @@ Performance page gave the old one as today's.
 7. **Third round** (operator: "the voice replay sometimes sounds broken"). The speech is clean (22 sentences: no holes, no clicks, ready in a
    quarter of a second). The lowering was the likely cause: with headphones a small sound every 4 to 8 s cut the voice 5 to 7 times a minute, half a second
    each. It exists only so that the transcriber hears a person over the leak, so with `apart` it is skipped: 0 cuts, "stop" as before (47/48).
-8. **Not tested here.** Real loudspeakers and AirPods: all numbers are from mixed recordings. The operator confirmed "stop" with AirPods Pro.
+8. **Fourth round** (operator: "if it reads something long it timeouts before it finishes"). A window already open when the reading began (the bare
+   phrase while Ghost works) kept counting and none came after. Now it closes without a sound when the reading begins (`nap('reading')`), and a
+   whole one opens at the end. An open window and a reading never overlap.
+9. **Not tested here.** Real loudspeakers and AirPods: all numbers are from mixed recordings. The operator confirmed "stop" with AirPods Pro.

@@ -3,7 +3,7 @@ import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, 
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
 import { initExtras } from './extras.js?v=14';
-import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=8';
+import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=9';
 import { openMic } from './mic.js?v=2';
 import { isStopWord } from '../bargein.js?v=1.5';
 import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from './chart.js?v=2';
@@ -66,7 +66,7 @@ export function initUI(stage){
     // the bare phrase gets a sound; with a request behind it the answer is the sign
     woke(bare){ misses=0; cutIn=false; audio(); if(bare){ mute(); hush(); chime(true); } buttons(); },
     dead(name){ say(`${name||'The microphone'} gives only silence. It may be muted, or in a closed laptop: choose another microphone in the computer’s sound settings, then click here again.`,30); stale=true; },
-    closed(why,awake,timed){ hold_(false); cutIn=false; if(why==='owner'||!turn&&!settling) chat=false; if(why==='idle'&&timed) chime(false); if(wakes){ if(C.asleep()){ if(stale){ C.shut(); waitFor(); } } else again_(); if(why==='lost'&&awake) say('The microphone went away. Ghost listens again when it is back.',8); } else if(why==='idle') say('The microphone is off: nobody spoke for three minutes.',8); else if(why==='lost') say('The microphone went away, so the conversation ended.',8); buttons(); } };
+    closed(why,awake,timed){ hold_(false); cutIn=false; if(why==='reading') chat=true; else if(why==='owner'||!turn&&!settling) chat=false; if(why==='idle'&&timed) chime(false); if(wakes){ if(C.asleep()){ if(stale){ C.shut(); waitFor(); } } else again_(); if(why==='lost'&&awake) say('The microphone went away. Ghost listens again when it is back.',8); } else if(why==='idle') say('The microphone is off: nobody spoke for three minutes.',8); else if(why==='lost') say('The microphone went away, so the conversation ended.',8); buttons(); } };
   C=createConversation(talkOf);
   // ----- "Hey Ghost": the microphone waits for the phrase. One tab of this browser does it (a lock), or all of them would answer -----
   const WAKES='ghost_dash_wake', wakeItem=$('#files [data-do=wake]'); let wakes=false, wanted=false, release=null, asked_wake=null, retry=0, told=false, inputs='', stale=false;      // stale: the open microphone is not the one to use any more
