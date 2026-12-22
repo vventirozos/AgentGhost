@@ -156,7 +156,7 @@
   <p>Reference: <a href="../reference/coding/build_mechanics.html">build mechanics</a>.</p>
 
     <h2 id="guards-4ui">Fewer brakes on a coding turn (§4UI, 2026-11-12)</h2>
-  <p>On 2026-11-12 the main model was a dense model and coded much better than the MoE model many coding guards were written for (today's model, Qwen4-35B-A3B, is a mixture-of-experts again; the relaxed guards were kept). Guards that second-guessed the model were relaxed; guards that protect your data, honest "it works" claims and destructive commands stay.</p>
+  <p>On 2026-11-12 the main model was a dense model and coded much better than the MoE model many coding guards were written for (the relaxed guards were kept for the models that came after). Guards that second-guessed the model were relaxed; guards that protect your data, honest "it works" claims and destructive commands stay.</p>
   <ul>
     <li><strong>A failing test run is not a failure strike.</strong> When <code>execute</code> runs your program and the program itself fails (a red test, a traceback), and the output changed since the last such failure, it is logged as "Program Fail" and costs no strike. An output that matches one of the last 8 failures still counts, and after 12 free failures in one request every further one counts again, so a stuck or endlessly varying loop still reaches the cap.</li>
     <li><strong>A refused edit is not a strike.</strong> An edit that would break the file's syntax is still refused (the file stays intact), but the refusal now shows the current lines where the edit began and asks for one edit covering the whole change.</li>

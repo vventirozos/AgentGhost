@@ -63504,3 +63504,19 @@ Full suite 47,072 passed; a fresh reader found no bug.
 **Review by a reader who did not write it: 2 MAJOR + 5 MINOR.** "file location" printed the home address (`file`/`stored`/`profile` counted as saying whose); opening a clinic's address opened the notes that hold the home address. The word lists written against that failed the second review the same way ("root user location", "show me the location"; notes that opened before were withheld): 2 MAJOR + 4 MINOR. The rule is now the exact form the prompt asks for, and it opens the field only. Old, not changed: "give me the address" and "what is my clinic address?" open the home address.
 
 **Seen, not changed.** The automatic injection repeats profile fields that are already in the prompt. Some notes are requests, not facts ("requested a healthcheck"). Nothing the agent can look up says which model and engine are running: one of two live answers was wrong.
+
+## §4YX — The running model and engine, where the agent looks (operator 12-22: "add the model and engine lookup")
+
+Found in the §4YW review: "which inference engine do you run on ?", 2 runs, 1 wrong (llama-server and Qwen4; it was Splash
+and Muse). Both runs read the manual, the overview and the health check. None named the model, and the manual's
+Performance page gave the old one as today's.
+
+- `model_boot.running_now()` asks the main server at the lookup (under 10 ms live): model file, server program, window. No
+  answer: "not known now … the last known was …". "" when no server ever named a model, so nothing is guessed.
+- Said by `check_health` (Models line) and the overview through one reader (`introspect.main_model_reading`), and by
+  `introspect(action="manual")` under its first line, where it wins over the pages. Not where others read the reply.
+- The pages that called Qwen4 today's model are corrected (22 doc files still call the agent's machine eva; it is eve). No prompt or tool description changed.
+- The first version read the last sync. A review showed it stating the OLD model as "right now" after a switch: the re-sync
+  waits for an idle warm-up, and never replaces the name when the new server gives none. Hence the question at the lookup.
+- Known, not changed: when Splash's `/status` leads to no readable file, `probe_splash` keeps the file last read for the same
+  model id, so another build under the same id would be named by the old file until `/status` answers.

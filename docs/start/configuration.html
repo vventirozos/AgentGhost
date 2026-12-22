@@ -63,8 +63,9 @@
   </table>
   </div>
 
-  <h2 id="main-model">The production main model (2026-12-08)</h2>
-  <p>The main box runs <strong>Qwen4-35B-A3B</strong>, an abliterated GSQ-RCO IQ3_XXS build (<code>Models/qwen4-sc117-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf</code>, the model's own MTP head embedded; vision through <code>Models/qwen4/mmproj-BF16.gguf</code>), on Homebrew llama.cpp, since 2026-12-08 (journal §4WS). The agent knows it through the <code>qwen4</code> <a href="../reference/performance/model_profile.html">model profile</a> (a file in <code>$GHOST_HOME/system/model_profiles</code>, matched by the model file name; tokens counted exactly from the model file). Flags live in <code>~/Data/AI/bin/start-llama-server.sh</code> (outside this repository); earlier launchers are kept beside it as <code>start-llama-server.sh.*</code>.</p>
+  <h2 id="main-model">The production main model, and the llama-server setup kept beside it</h2>
+  <p>Since 2026-12-21 the main box runs Muse Glimmer 1.5 30B on <a href="../reference/performance/model_profile.html#splash">Splash</a>. The llama-server setup it can go back to is <strong>Qwen4-35B-A3B</strong>, an abliterated GSQ-RCO IQ3_XXS build (<code>Models/qwen4-sc117-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf</code>, the model's own MTP head embedded; vision through <code>Models/qwen4/mmproj-BF16.gguf</code>), on Homebrew llama.cpp, since 2026-12-08 (journal §4WS). The agent knows it through the <code>qwen4</code> <a href="../reference/performance/model_profile.html">model profile</a> (a file in <code>$GHOST_HOME/system/model_profiles</code>, matched by the model file name; tokens counted exactly from the model file). Flags live in <code>~/Data/AI/bin/start-llama-server.sh</code> (outside this repository); earlier launchers are kept beside it as <code>start-llama-server.sh.*</code>.</p>
+  <p>The flags and measurements below are for that llama-server setup, not for Splash.</p>
   <div class="scroll">
   <table>
     <thead><tr><th>Flag</th><th>Value</th><th>Why</th></tr></thead>

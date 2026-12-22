@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -69,23 +70,66 @@ def last() -> Dict[str, Any]:
     return dict(_state["last"])
 
 
+def _model_name(path: Any) -> str:
+    """A model file's name: no folder, no extension."""
+    name = os.path.basename(str(path or ""))
+    for ext in (".gguf", ".safetensors", ".bin"):
+        if name.lower().endswith(ext):
+            return name[:-len(ext)]
+    return name
+
+
 def served_model_record() -> Dict[str, str]:
     """§4VS-3: what a turn record says about the model that answered — the
     file the server reported it runs (its name without the extension) and the
     profile in force. Empty when no sync has named a model (a test, a script,
     a server that reports none): the caller then keeps its own label."""
     cur = _state["last"] or {}
-    name = os.path.basename(str(cur.get("server_model") or ""))
-    for ext in (".gguf", ".safetensors", ".bin"):
-        if name.lower().endswith(ext):
-            name = name[:-len(ext)]
-            break
+    name = _model_name(cur.get("server_model"))
     out: Dict[str, str] = {}
     if name:
         out["server_model"] = name
         if cur.get("profile"):
             out["profile"] = str(cur["profile"])
     return out
+
+
+def _running_text(seen: Dict[str, Any]) -> str:
+    """A server's answer (`model_profile.probe_server`) in words; "" when it names no model. Only ``/props``
+    (llama-server) and Splash name a model file, so the program is never a guess."""
+    name = " ".join(_model_name(seen.get("model_path")).split())
+    name = re.sub(r"-\d{5}-of-\d{5}$", "", name)[:120]
+    if not name:
+        return ""
+    n = seen.get("n_ctx")
+    return (name + ", served by " + ("Splash" if seen.get("engine") == _engine.SPLASH else "llama-server (llama.cpp)")
+            + (f", context window {n:,} tokens" if n else ""))
+
+
+def last_known_text() -> str:
+    """What `running_now` says when the server does not: the last known model, said as that. No I/O."""
+    with _lock:
+        before = _running_text(dict(_state["seen"]))
+    return f"not known now, its server did not say; the last known was {before}" if before else ""
+
+
+def running_now(args, timeout: float = 2.0) -> str:
+    """§4YX: which model, server program and context window the agent runs on, ASKED NOW (a few ms; Splash and llama
+    answer while they generate). For what the agent reads about itself: nothing it could look up said this, and it
+    named the previous model and engine. The last sync is not enough: it can be minutes old, and stays for good when
+    a new server names no model (review). No answer: the last known one, said as that. "" before a boot (tests,
+    scripts) and when no server ever named a model. Blocking: call it off the event loop. Never raises."""
+    if not booted():
+        return ""
+    try:
+        base = server_base(getattr(args, "upstream_url", ""))
+        now = _running_text(_mp.probe_server(base, timeout)) if base else ""
+        if now:
+            return now + " (its server said so just now)"
+        return last_known_text()
+    except Exception as e:  # noqa: BLE001 — a line of a report
+        logger.debug("running model not read: %s: %s", type(e).__name__, e)
+        return ""
 
 
 def reset() -> None:

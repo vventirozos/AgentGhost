@@ -1138,7 +1138,25 @@ def _known_nodes(context) -> List[Tuple[str, object]]:
             for u, ns in names.items()]
 
 
-def _overview_health(context) -> str:
+async def running_model(context) -> str:
+    """§4YX: `model_boot.running_now` off the event loop, at most 3 s. "" where others read the reply: how the agent is
+    built is the owner's."""
+    if _reply_is_public():
+        return ""
+    from ..core.model_boot import last_known_text, running_now
+    from ..utils.aio import wait_for
+    try:
+        return await wait_for(asyncio.to_thread(running_now, getattr(context, "args", None)), 3.0)
+    except asyncio.TimeoutError:        # a slow server: 2 s is per read, and Splash is read three times
+        return last_known_text()
+
+
+def main_model_reading(which: str = "") -> str:
+    """The main model's part of the "known state" lines (the overview, `check_health`)."""
+    return "main model answering (it is writing this)" + (f": {which}" if which else "")
+
+
+def _overview_health(context, which: str = "") -> str:
     """§4QJ: what the agent already knows about its own parts, read from
     the circuit breaker of its own calls — instant, no live test. The
     live checks (internet, Tor, Docker) stay behind check_health."""
@@ -1147,7 +1165,7 @@ def _overview_health(context) -> str:
         if not nodes:
             return ""
         return ("Last known state of my parts (from my own recent calls — no live test was run now): "
-                "main model answering (it is writing this); " + "; ".join(nodes) + ".")
+                + main_model_reading(which) + "; " + "; ".join(nodes) + ".")
     except Exception as e:  # noqa: BLE001
         return f"Last known state of my parts: unavailable ({type(e).__name__})"
 
@@ -1166,7 +1184,7 @@ OVERVIEW_PRIVATE_NOTE = "(Background work, the loops' report and the workspace a
 
 async def _render_overview(self_model, context, public: Optional[bool] = None) -> str:
     public = _reply_is_public() if public is None else bool(public)
-    _known = _overview_health(context)
+    _known = _overview_health(context, await running_model(context))
     if public:
         # §4UD review r2: the activity brief prints the ledger's own summaries (what ran for the owner, by
         # name), the loops' report and the workspace counts are about the owner's work too — a public
@@ -1887,6 +1905,11 @@ async def _render_self_knowledge(action, context, *, query=None, limit=None, hou
                 text = await _asyncio.to_thread(_sk.manual_section, system_dir, section)
             else:
                 text = await _asyncio.to_thread(_sk.manual_overview, system_dir)
+            which = await running_model(context)
+            if which:       # §4YX: the pages name the model of the day they were written; the server knows today's
+                head, _, rest = text.partition("\n")
+                text = (f"{head}\nMy main model: {which}. This wins over any "
+                        f"model or server the text below names.\n{rest}")
         elif action == "code":
             if path is not None and str(path).strip():
                 text = await _asyncio.to_thread(_sk.read_code, system_dir, path, line, limit, query)

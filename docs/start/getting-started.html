@@ -51,7 +51,7 @@
     <ol class="flow">
       <li>
         <h4>An LLM server</h4>
-        <p>Anything that speaks the OpenAI chat API: llama.cpp's <code>llama-server</code>, vLLM, or Ollama (llama.cpp is what it is run and measured on). Production today runs <strong>Qwen4-35B-A3B</strong> (one slot, a 524k context). What Ghost knows about the model — sampling, thinking switch, effort levels, tokenizer — comes from a <em>model profile</em>, picked from the server's model file name (built-ins in <code>src/ghost_agent/core/model_profile.py</code>, overrides as JSON files in <code>$GHOST_HOME/system/model_profiles</code>); an unknown model gets a generic profile. A much smaller model will follow the tool-calling format badly and you'll see a lot of failed turns.</p>
+        <p>Anything that speaks the OpenAI chat API: llama.cpp's <code>llama-server</code>, vLLM, or Ollama (llama.cpp is what it is run and measured on). Production has run <strong>Muse Glimmer 1.5 30B</strong> on Splash since 2026-12-21 (before that Qwen4-35B-A3B on llama-server). What Ghost knows about the model — sampling, thinking switch, effort levels, tokenizer — comes from a <em>model profile</em>, picked from the server's model file name (built-ins in <code>src/ghost_agent/core/model_profile.py</code>, overrides as JSON files in <code>$GHOST_HOME/system/model_profiles</code>); an unknown model gets a generic profile. A much smaller model will follow the tool-calling format badly and you'll see a lot of failed turns.</p>
         <span class="where">Ghost connects to this via <code>--upstream-url</code>. Default: <code>http://127.0.0.1:8088</code></span>
       </li>
       <li>
@@ -107,7 +107,7 @@ export TOR_PROXY="socks5://127.0.0.1:9050"</pre>
       <tr>
         <td><code>GHOST_MODEL</code></td>
         <td><code>qwen3.8-27b</code></td>
-        <td>The model name Ghost answers to (same as <code>--model</code>). A client that sends a different <code>model</code> gets a 404; leaving it out is fine. It is mostly a label — the real model is whatever the LLM server loaded, and the model profile is picked from that server's model file name first (<code>GHOST_MODEL_PROFILE=&lt;name&gt;</code> forces one). Production still passes <code>qwen3.8-27b</code> while serving Qwen4.</td>
+        <td>The model name Ghost answers to (same as <code>--model</code>). A client that sends a different <code>model</code> gets a 404; leaving it out is fine. It is mostly a label — the real model is whatever the LLM server loaded, and the model profile is picked from that server's model file name first (<code>GHOST_MODEL_PROFILE=&lt;name&gt;</code> forces one). Production still passes <code>qwen3.8-27b</code> whatever it serves.</td>
       </tr>
       <tr>
         <td><code>TOR_PROXY</code></td>

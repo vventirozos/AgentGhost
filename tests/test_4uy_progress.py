@@ -795,7 +795,7 @@ async def test_the_real_overview_shows_its_content_to_the_narrator(monkeypatch):
     line, or a changed separator, in one place only)."""
     from ghost_agent.core.receipt_marks import OVERVIEW_HEALTH_LINE
     from ghost_agent.tools import introspect as I
-    monkeypatch.setattr(I, "_overview_health", lambda context: _KNOWN)
+    monkeypatch.setattr(I, "_overview_health", lambda context, *a: _KNOWN)
     text = await I._render_overview(MagicMock(), MagicMock(), public=True)
     assert text.startswith(OVERVIEW_HEALTH_LINE + "\n" + _KNOWN + "\n\n")
     rest = text[len(OVERVIEW_HEALTH_LINE + "\n" + _KNOWN):].strip()

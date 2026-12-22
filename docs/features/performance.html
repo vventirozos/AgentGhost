@@ -51,9 +51,9 @@
   <section class="hero">
     <span class="eyebrow">Feature</span>
     <h1>Performance</h1>
-    <p class="subtitle">The agent runs a 35-billion-parameter mixture-of-experts model (about 3 billion active per token) on one desk computer, with no cloud behind it. A handful of tricks keep it from re-reading the same text again and again, so a follow-up question starts in about a second instead of after a full re-read of its instructions.</p>
+    <p class="subtitle">The agent runs one large language model on one desk computer, with no cloud behind it. A handful of tricks keep it from re-reading the same text again and again, so a follow-up question starts in about a second instead of after a full re-read of its instructions.</p>
     <div class="hero-meta">
-      <span class="badge">Runs on: eva (main model) and nova (helper model)</span>
+      <span class="badge">Runs on: the agent's machine (main model) and nova (helper model)</span>
       <span class="badge good">Local only</span>
     </div>
   </section>
@@ -95,7 +95,7 @@
   <p>For effort, where the level is written depends on the model's chat template. Qwen 3.8 ran a modified template that wrote it near the end of the system text, so changing it re-read only the conversation. Qwen4's own template writes it first, so changing the level re-reads the whole prompt once (about 40 s); staying on one level costs nothing, and the agent asks the server which kind of template it runs. When a request gets stuck, the agent adds one short “think harder” note at the end of the history for the rest of that request; a level you picked yourself always wins.</p>
 
   <h2 id="where">Where it runs</h2>
-  <p>The main model (today Qwen4-35B-A3B, a GSQ IQ3_XXS abliterated build with an MTP draft head, 524,288 tokens of context) runs in llama-server on the Mac Studio <strong>eva</strong>, with one slot; it also answers picture questions. Save files sit on eva's disk. The helper model (Gemma E4B) runs on the Mac mini <strong>nova</strong> and takes small side calls. The two talk over the private tailnet. See <a href="infrastructure.html">Infrastructure</a> for the full machine map.</p>
+  <p>The main model (since 2026-12-21 Muse Glimmer 1.5 30B, a Q4_K_M build with 1,048,576 tokens of context, served by Splash) runs on the same machine as the agent; it also answers picture questions. Which model and server run right now is in the health check and in the agent's own manual, read from the server (§4YX). The slot and save-file parts of this page are about llama-server, which can still be used. Save files sit on that machine's disk. The helper model (Gemma E4B) runs on the Mac mini <strong>nova</strong> and takes small side calls. The two talk over the private tailnet. See <a href="infrastructure.html">Infrastructure</a> for the full machine map.</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>

@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Ghost can say which model it runs on
+
+- The health check, the "how are you" overview and Ghost's own manual now name the main model, the program that serves
+  it and its context size, as the server itself reports them. Before, nothing did, and Ghost could name the previous
+  ones. Replies that others read do not name them. (§4YX)
+
 ## 2026-12-22 — Ghost uses its documents and your profile better
 
 - Ghost now knows which documents you gave it, and reads them first for questions they cover, also when you do not

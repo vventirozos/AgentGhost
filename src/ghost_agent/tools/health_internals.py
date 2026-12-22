@@ -252,18 +252,18 @@ class _Parts:
 
 # ── Models ──────────────────────────────────────────────────────────────────
 
-def _models(context, out: _Parts) -> None:
+def _models(context, out: _Parts, which: str = "") -> None:
     """Last known state of every model server, from the circuit breaker of the
     agent's own calls (`introspect._known_nodes` — the overview's reader, so
     both surfaces name the nodes alike). No live test: the check itself is
     being written by the main model. Runs ON the event loop (no I/O; the
     breaker's dict is written there)."""
-    from .introspect import _known_nodes, _node_reading
+    from .introspect import _known_nodes, _node_reading, main_model_reading
     if getattr(context, "llm_client", None) is None:
         out.parts.append("no model client attached")
         out.problem("no model client is attached")
         return
-    out.parts.append("main model answering (it is writing this)")
+    out.parts.append(main_model_reading(which))
 
     def _nodes():
         bits = []
@@ -676,7 +676,10 @@ async def internals_report(context) -> Tuple[List[str], List[str], List[str]]:
         return (f"{label}: " + ("; ".join(out.parts) or "nothing to report"), list(out.problems),
                 list(out.unchecked))
 
-    got = await asyncio.gather(*(_one(label, fn, threaded) for label, fn, threaded in SECTIONS))
+    from functools import partial
+    from .introspect import running_model
+    which = await running_model(context)            # §4YX: asked off the loop; `_models` itself does no I/O
+    got = await asyncio.gather(*(_one(label, partial(fn, which=which) if fn is _models else fn, threaded) for label, fn, threaded in SECTIONS))
     return ([line for line, _p, _u in got], [p for _l, ps, _u in got for p in ps],
             [u for _l, _p, us in got for u in us])
 
