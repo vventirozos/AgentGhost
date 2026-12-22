@@ -63586,8 +63586,9 @@ Performance page gave the old one as today's.
    on nova: ~9 s of English 2.70 → 0.15 s, Greek 3.49 → 0.19 s; WER 5.0 → 5.5 % and 12.2 → 8.3 % (10 clips each). Nano alone on
    100 clips each with Gemma generating: 4.9 % / 8.1 %, slowest 0.81 s.
 2. **Now.** `interface/stt-service` (`com.local.stt-service`, nova :8090) answers whisper.cpp's `/inference`, so callers and
-   `GHOST_STT_URL` are unchanged. It binds the tailnet address only (whisper-server listened on every interface). Whisper's job is
-   kept as `/Library/LaunchDaemons/com.local.whisper-server.plist.off`, the way back is in the service's README.
+   `GHOST_STT_URL` are unchanged. It binds the tailnet address only (whisper-server listened on every interface). Whisper was
+   kept switched off at first and deleted from nova later on 12-22 (operator: "delete whisper"): job, start script, 1.8 GB of weights, log
+   and the Homebrew package. Going back means installing it again; the service's README has the settings.
 3. **Lost.** 14 languages instead of ~100, and the model does not say which it heard: Russian or Turkish speech comes out as wrong text.
 4. **Review.** No MAJOR, 4 MINOR, fixed. My re-read of cut audio in pieces rested on a wrong reading (the runtime carries on after a
    cut piece), so it was removed. A cut is `"truncated": true`: ingest reports a gap, the interface logs a warning.

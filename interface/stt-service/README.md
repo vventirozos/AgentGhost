@@ -32,13 +32,7 @@ Copy `stt_service.py` to `app/` and `deploy/start-stt-service.sh` to `$S/`. Fill
 
 ## Back to Whisper
 
-Both use port 8090, so only one may be installed. Whisper's job is kept as `com.local.whisper-server.plist.off`, which launchd ignores:
-
-```
-cd /Library/LaunchDaemons
-sudo launchctl bootout system/com.local.stt-service; sudo mv com.local.stt-service.plist com.local.stt-service.plist.off
-sudo mv com.local.whisper-server.plist.off com.local.whisper-server.plist; sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.whisper-server.plist
-```
+Whisper was removed from the service machine on 2026-12-22, so going back means installing it again: `brew install whisper.cpp`, the `ggml-large-v3-q5_0.bin` and `ggml-silero-v5.1.2.bin` weights, and a launchd job that runs `whisper-server` on port 8090 with `--vad -vp 300 -vsd 500 -vt 0.35`. The voice activity detection is required; the measurements are in `docs/reference/voice/voice_loop.html` (§4SL). Stop this service first, both use port 8090.
 
 ## API
 

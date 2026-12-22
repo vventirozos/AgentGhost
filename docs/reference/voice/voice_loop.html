@@ -182,7 +182,7 @@
   <p>Gemma wrote 30 of the 100 Greek clips in Latin letters ("Oflios eche ipachos…"); 55 of 100
   had more than half their words wrong. The agent only ever sees the transcript, so that is what it
   received. Large-v3 beat turbo on 34 Greek clips and lost on 18 (same clips), for ~1.3&nbsp;s more
-  per clip; switching is one line in nova's <code>bin/start-whisper-server.sh</code>.</p>
+  per clip.</p>
   <p><strong>VAD is required.</strong> Without it, Whisper answers silence or background noise with a
   subtitle credit it learned in training ("Υπότιτλοι AUTHORWAVE"), and a clip with 4&nbsp;s of room
   noise around real speech came back as <em>only</em> that phrase — the speech was lost. With
@@ -191,8 +191,8 @@
   of sentences — English rose from 4.8&nbsp;% to 7.8&nbsp;% ("In fact, it is not easy…" became
   "not easy…"); the production flags <code>-vp 300 -vsd 500 -vt 0.35</code> (300&nbsp;ms padding,
   split only on 0.5&nbsp;s silences, threshold 0.35) brought it back to 5.2&nbsp;% and still return
-  <code>""</code> on silence and noise. The server runs as the LaunchDaemon <code>com.local.whisper-server</code>
-  on nova, beside the Gemma llama-server (about 1.1&nbsp;GB of weights).</p>
+  <code>""</code> on silence and noise. The server ran as a LaunchDaemon on nova until 2026-12-22, when
+  §4ZC replaced it; its program and weights were then deleted.</p>
   <p>A reply with no word outside Whisper's own tags (<code>[BLANK_AUDIO]</code>, <code>(music)</code>,
   <code>♪</code>, a lone <code>.</code>) is silence; any word keeps the whole reply — push-to-talk
   and ingest use the same rule; segment line breaks are joined with spaces so the agent receives one
