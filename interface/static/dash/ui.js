@@ -2,8 +2,8 @@
 import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=19';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
-import { initExtras } from './extras.js?v=13';
-import { createConversation, isEcho, TALK } from './converse.js?v=2';
+import { initExtras } from './extras.js?v=14';
+import { createConversation, isEcho, TALK } from './converse.js?v=4';
 import { openMic } from './mic.js?v=2';
 import { isStopWord } from '../bargein.js?v=1.5';
 import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from './chart.js?v=2';
@@ -25,7 +25,7 @@ export function initUI(stage){
   if(!sid){ sid=uuid(); perTab.set(SID,sid); }
   let all=[], pinned=true; log.addEventListener('scroll',()=>{ pinned=log.scrollHeight-log.scrollTop-log.clientHeight<60; }); const bottom=f=>{ if(f) pinned=true; if(pinned) log.scrollTop=log.scrollHeight; };
   const say=(t,secs=6)=>{ hold=t; holdT=secs; };                       // a line under the stage, for a few seconds
-  const buttons=()=>{ const text=!!input.value.trim(), files=X.attached(), b=sending||(!!turn||talking())&&!text&&!files; input.style.height=''; input.style.height=Math.min(168,input.scrollHeight)+'px'; input.placeholder=files?'Ask about it, or send it without a question':turn?'Add something while Ghost works':'Ask something'; go.replaceChildren(icon(b?I.stop:I.send)); go.title=!b?files&&!text?'Upload':'Send':sending||turn?'Stop':'Stop speaking'; go.setAttribute('aria-label',go.title); const talk=C?.on(); mic.disabled=!talk&&(sending||!!editing||X.busy()||clearing); mic.title=talk?'End the conversation':'Talk with Ghost. Hold to record one message'; mic.setAttribute('aria-label',mic.title); if(!rec) mic.setAttribute('aria-pressed',!!talk); mic.classList.toggle('live',!!talk); shown=busy(); fresh.disabled=shown; };
+  const buttons=()=>{ const text=!!input.value.trim(), files=X.attached(), b=sending||(!!turn||talking())&&!text&&!files; input.style.height=''; input.style.height=Math.min(168,input.scrollHeight)+'px'; input.placeholder=files?'Ask about it, or send it without a question':turn?'Add something while Ghost works':C?.asleep()?'Ask something, or say “Hey Ghost”':'Ask something'; go.replaceChildren(icon(b?I.stop:I.send)); go.title=!b?files&&!text?'Upload':'Send':sending||turn?'Stop':'Stop speaking'; go.setAttribute('aria-label',go.title); const talk=C?.on(); mic.disabled=!talk&&(sending||!!editing||X.busy()||clearing); mic.title=talk?'End the conversation':C?.asleep()?'Waiting for “Hey Ghost”. Click to talk now, hold to record one message':'Talk with Ghost. Hold to record one message'; mic.classList.toggle('wait',!!C?.asleep()); mic.setAttribute('aria-label',mic.title); if(!rec) mic.setAttribute('aria-pressed',!!talk); mic.classList.toggle('live',!!talk); shown=busy(); fresh.disabled=shown; };
   const setSound=()=>{ snd.replaceChildren(icon(sound?I.on:I.off)); snd.title=sound?'Replies are spoken':'Replies are silent'; snd.setAttribute('aria-label',snd.title); snd.setAttribute('aria-pressed',sound); };
 
   // ----- the agent's voice: chunks of the reply, spoken in order; the wave follows the real sound -----
@@ -47,13 +47,30 @@ export function initUI(stage){
   const MISSES=3, ECHO='This sounded like Ghost’s own voice, so it was not sent';
   const talkOf={ openMic, hear:wav=>api.hear(new Blob([wav],{type:'audio/wav'}),'voice.wav',true),
     speaking:()=>talking(), working:()=>!!turn||!!settling, deaf:()=>misses>=MISSES,
-    speech(){ hold_(true); buttons(); return {room,aloud:aloud.join(' ')}; },
+    tag:()=>({room,aloud:aloud.join(' ')}), speech(){ hold_(true); buttons(); return talkOf.tag(); },
     nothing(i){ if(i.over&&++misses===MISSES) say('The microphone seems to hear the loudspeakers. This reply can be stopped with the button; a headset avoids it.',8); hold_(false); buttons(); },
     words(t,i){ if(i.over&&i.after<TALK.echoMs&&!isStopWord(t)&&isEcho(t,i.tag.aloud)){ Q=Q.filter(q=>q.note!==ECHO); later_(t,ECHO,i.tag.room); talkOf.nothing(i); return; } hold_(false); said(t,i.tag.room); buttons(); },
-    error(e,start,sofar,i){ hold_(false); if(sofar) later_(sofar,'The rest of this could not be written down',i.tag.room); say(start?micError(e):'That could not be written down: '+e.message,8); buttons(); },
-    dead(name){ say(`${name||'The microphone'} gives only silence. It may be muted, or in a closed laptop: choose another microphone in the computer’s sound settings, then click here again.`,30); },
-    closed(why){ hold_(false); if(why==='idle') say('The microphone is off: nobody spoke for three minutes.',8); else if(why==='lost') say('The microphone went away, so the conversation ended.',8); buttons(); } };
+    error(e,start,sofar,i){ hold_(false); if(start&&wakes&&e.name!=='NotAllowedError'){ if(!told) say(micError(e)+' Ghost keeps trying.',8); told=true; buttons(); return; } if(start&&wakes) setWake(false); if(sofar) later_(sofar,'The rest of this could not be written down',i.tag.room); say(start?micError(e):'That could not be written down: '+e.message,8); buttons(); },
+    standby:()=>wakes, ignore:()=>!!rec||asking,
+    // the bare phrase gets a sound; with a request behind it the answer is the sign
+    woke(bare){ misses=0; audio(); if(bare){ mute(); hush(); chime(); } buttons(); },
+    dead(name){ say(`${name||'The microphone'} gives only silence. It may be muted, or in a closed laptop: choose another microphone in the computer’s sound settings, then click here again.`,30); stale=true; },
+    closed(why,awake){ hold_(false); if(wakes){ if(C.asleep()){ if(stale){ C.shut(); waitFor(); } } else again_(); if(why==='lost'&&awake) say('The microphone went away. Ghost listens again when it is back.',8); } else if(why==='idle') say('The microphone is off: nobody spoke for three minutes.',8); else if(why==='lost') say('The microphone went away, so the conversation ended.',8); buttons(); } };
   C=createConversation(talkOf);
+  // ----- "Hey Ghost": the microphone waits for the phrase. One tab of this browser does it (a lock), or all of them would answer -----
+  const WAKES='ghost_dash_wake', wakeItem=$('#files [data-do=wake]'); let wakes=false, wanted=false, release=null, asked_wake=null, retry=0, told=false, inputs='', stale=false;      // stale: the open microphone is not the one to use any more
+  const chime=()=>{ const c=audio(), g=c.createGain(); g.connect(c.destination); g.gain.setValueAtTime(0,c.currentTime); g.gain.linearRampToValueAtTime(.07,c.currentTime+.02); g.gain.exponentialRampToValueAtTime(.0005,c.currentTime+.32); [660,990].forEach((f,i)=>{ const n=c.createOscillator(); n.frequency.value=f; n.connect(g); n.start(c.currentTime+i*.09); n.stop(c.currentTime+.34); }); };
+  const waitFor=()=>{ clearTimeout(retry); if(!inputs) mics().then(l=>{ inputs||=l; },()=>{}); if(C.on()||C.asleep()) return; stale=false; if(wakes) C.open(true).then(async()=>{ if(C.asleep()){ told=false; inputs=await mics().catch(()=>''); } buttons(); }); };
+  function again_(){ clearTimeout(retry); retry=setTimeout(waitFor,15000); }
+  function setWake(on,keep=true){ told=false; if(keep) store.set(WAKES,on?'1':null); wanted=on; wakeItem.setAttribute('aria-checked',on); wakeItem.querySelector('i').textContent=on?'On':'Off';
+    if(on&&!asked_wake){ const L=navigator.locks, stop=asked_wake=new AbortController(), held=()=>new Promise(r=>{ release=r; wakes=true; waitFor(); }); if(L) L.request('ghost-dash-wake',{signal:stop.signal},held).catch(()=>{}); else held(); }
+    if(!on){ asked_wake?.abort(); asked_wake=null; clearTimeout(retry); const talk=C.on(); wakes=false; if(!talk) C.shut(); release?.(); release=null; }
+    buttons(); }
+  addEventListener('storage',e=>{ if(e.key===WAKES&&(e.newValue==='1')!==wanted) setWake(e.newValue==='1',false); });
+  // a page that was just loaded may not use sound before the first touch; a microphone that was plugged in is not used by itself
+  addEventListener('pointerdown',()=>{ if(wakes&&!C.on()&&!C.asleep()) waitFor(); },true);
+  let plug=0; const mics=async()=>(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='audioinput').map(d=>d.deviceId+d.label).sort().join();
+  navigator.mediaDevices?.addEventListener?.('devicechange',()=>{ clearTimeout(plug); plug=setTimeout(async()=>{ const now=await mics().catch(()=>inputs); if(now===inputs) return; const first=!inputs; inputs=now; if(!first&&wakes){ if(C.asleep()){ C.shut(); waitFor(); } else stale=true; } },1500); });      // opening a headset's microphone is a change of its own: only another list of microphones counts
   const micError=e=>e.name==='NotAllowedError'?'No microphone access. Allow it in the browser and try again.':e.name==='NotFoundError'?'No microphone was found.':e.message;
   // what was said, by where the page stands. It is never dropped: what cannot go out now waits over the composer
   // a conversation being cleared or deleted empties its list: words wait until that is over
@@ -63,7 +80,7 @@ export function initUI(stage){
     const T=turn; mute(); hush(); if(T||settling) enqueue(t); else if(!send(t,true)) putBack(t,'Not sent yet'); }
   // the rest of the reply being written is not read aloud; the agent's next step, or a new request, is
   const mute=()=>{ if(turn&&(talking()||turn.answering)){ turn.cut=true; turn.speech=''; } };
-  function converse(){ if(C.on()){ C.close(true); return; } if(rec||asking) return; if(turn&&!turn.answering) turn.voiced=true; misses=0; audio(); C.open().then(buttons); buttons(); }
+  function converse(){ if(C.on()){ C.close(true); return; } if(rec||asking) return; misses=0; told=false; audio(); if(stale&&C.asleep()) C.shut(); clearTimeout(retry); stale=false; C.open().then(buttons); buttons(); }
   snd.onclick=()=>{ sound=!sound; store.set(SOUND,sound?'1':'0'); setSound(); if(sound) audio(); else{ hush(); if(turn) turn.voiced=false; } };
   const BAR=new Float32Array(160); let barT=0;
   function drawBars(cv,color){ const r=Math.min(devicePixelRatio||1,2), w=cv.clientWidth, hh=cv.clientHeight; if(!w) return; if(cv.width!==Math.round(w*r)){ cv.width=Math.round(w*r); cv.height=Math.round(hh*r); } const x=cv.getContext('2d'); x.setTransform(r,0,0,r,0,0); x.clearRect(0,0,w,hh); x.fillStyle=color; const n=Math.min(160,Math.floor(w/5)); for(let i=0;i<n;i++){ const v=BAR[i], b=Math.max(2.5,v*hh*.92); x.globalAlpha=.35+.65*(1-i/n); x.beginPath(); x.roundRect(w-(i+1)*5,(hh-b)/2,3,b,1.5); x.fill(); } }
@@ -190,7 +207,7 @@ export function initUI(stage){
     retract(){ if(!T.acc) return; T.acc=''; T.prefix=0; T.held=T.cut=false; T.speech=''; T.first=false; T.dirty=false; T.body.replaceChildren(); if(V) hush(); if(T.answering){ T.answering=false; T.wait.hidden=false; T.idle=Date.now()-(T.lastThought||0); T.lastThought=0; stage.think(1); show(talked()); mind(T); }      /* the wait before the answer that was taken back goes on */ },
     text(t,isPrefix){ T.took?.(); T.acc+=t; if(isPrefix) T.prefix=T.acc.length; T.dirty=true; if(document.hidden&&performance.now()-T.drawn>pace(T)) flush(T); if(T.voiced&&!T.held&&!T.cut){ const s=_speechLive(T.speech+=t,T.first); T.speech=s.rest; T.first=s.firstSaid; speak(s.chunks); } },
     error(m){ T.failed=true; sysMsg(m); }, usage(u){ if(u&&typeof u==='object') T.usage=u; }, id:v=>{ T.req??=v; }, unlabelable:()=>{ T.nolabel=true; } });
-  function begin(text,spoken,again){ freshPics(); audioReady(spoken); for(const e of log.querySelectorAll('.again')) e.remove(); caption.textContent=text; misses=0; show(talked()); turn={...botMsg(),text,steps:[],acc:'',prefix:0,speech:'',first:false,held:false,voiced:!again&&(sound||spoken||C.on()), cut:false,answering:false,dirty:false,drawn:0,failed:false,stopped:false,task:null,typed:[],posts:[],unread:[],stopping:null,reply:null,took:null,undo:null,ask:null,req:null,nolabel:false,sure:false,good:false,resumed:!!again,began:Date.now(),idle:Date.now(),lastThought:0,usage:null,ended:0,kept:false}; all=[...all.slice(-20),turn]; stage.think(1); mind(turn); buttons(); return turn; }
+  function begin(text,spoken,again){ freshPics(); audioReady(spoken); for(const e of log.querySelectorAll('.again')) e.remove(); caption.textContent=text; misses=0; show(talked()); turn={...botMsg(),text,steps:[],acc:'',prefix:0,speech:'',first:false,held:false,voiced:!again&&sound, cut:false,answering:false,dirty:false,drawn:0,failed:false,stopped:false,task:null,typed:[],posts:[],unread:[],stopping:null,reply:null,took:null,undo:null,ask:null,req:null,nolabel:false,sure:false,good:false,resumed:!!again,began:Date.now(),idle:Date.now(),lastThought:0,usage:null,ended:0,kept:false}; all=[...all.slice(-20),turn]; stage.think(1); mind(turn); buttons(); return turn; }
   const audioReady=spoken=>{ if(sound||spoken||C.on()) audio(); };
   // leaving the page aborts its requests; a page on its way out must not write that down as the end of the request
   let leaving=false; addEventListener('pagehide',()=>{ leaving=true; }); addEventListener('pageshow',e=>{ if(e.persisted) location.reload(); });
@@ -354,7 +371,7 @@ export function initUI(stage){
   for(const t of ['pointerup','pointercancel','blur']) addEventListener(t,letGo);
   mic.addEventListener('contextmenu',e=>e.preventDefault()); mic.addEventListener('keydown',e=>{ if(e.repeat) e.preventDefault(); });
   mic.onclick=()=>{ if(wasHeld){ wasHeld=false; return; } if(rec){ rec.r.stop(); return; } converse(); };
-  async function record(){ if(rec||asking||sending||editing||clearing||X.busy()) return; mute(); hush(); asking=true; audio(); let stream=null;
+  async function record(){ if(C.on()||rec||asking||sending||editing||clearing||X.busy()) return; mute(); hush(); asking=true; audio(); let stream=null;
     try{ if(!navigator.mediaDevices?.getUserMedia) throw new Error('The microphone needs the https address.'); stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
       const type=['audio/mp4','audio/webm;codecs=opus','audio/webm'].find(t=>MediaRecorder.isTypeSupported(t)), r=new MediaRecorder(stream,type?{mimeType:type}:{}), an=audio().createAnalyser(), parts=[]; an.fftSize=1024; const src=audio().createMediaStreamSource(stream); src.connect(an);
       r.ondataavailable=e=>{ if(e.data.size) parts.push(e.data); }; r.onstop=async()=>{ const drop=rec?.drop; stream.getTracks().forEach(t=>t.stop()); src.disconnect(); rec=null; mic.setAttribute('aria-pressed','false'); form.classList.remove('rec'); if(drop){ say('The recording was discarded.'); buttons(); return; } asking=true; stage.think(1); say('Writing down what you said',60);
@@ -382,7 +399,7 @@ export function initUI(stage){
   function clickCube(i){ if(own(i)) return;      /* a click on the cloud changes the view (stage.js): the Mind's card is for the resting pointer only */
     const c=cards.find(k=>k.i===i); if(c?.kept){ quiet=i; close(c); } else peek(i,true); }
   function relayout(){ cards.forEach(place); }
-  more.onclick=flip; addEventListener('keydown',e=>{ if(e.key!=='Escape'||document.querySelector('dialog[open]')||X.escape()) return; if(rec){ rec.drop=true; rec.r.stop(); return; } if(C.on()){ C.close(); mute(); if(turn&&!sound) turn.voiced=false; hush(); say('The conversation ended.'); return; } if(!drawer.hidden){ drawerTo(false); tab.focus(); } else if(cards.length){ quiet=over; clearTiles(true); } else if(!endEdit()&&stage.reading()) show(false); });
+  more.onclick=flip; addEventListener('keydown',e=>{ if(e.key!=='Escape'||document.querySelector('dialog[open]')||X.escape()) return; if(rec){ rec.drop=true; rec.r.stop(); return; } if(C.on()){ C.close(); mute(); hush(); say('The conversation ended.'); return; } if(!drawer.hidden){ drawerTo(false); tab.focus(); } else if(cards.length){ quiet=over; clearTiles(true); } else if(!endEdit()&&stage.reading()) show(false); });
   new ResizeObserver(()=>bottom()).observe(log);
 
   // ----- opening the page: the saved conversation, and a request that was still running -----
@@ -400,6 +417,6 @@ export function initUI(stage){
       if(turn||sid!==mine) return;
       if(!(last?.role==='user'&&plain(last.content)===f.text)){ const u={role:'user',content:f.text}; userMsg(f.text,u); history.push(u); }
       const T=begin(f.text,false,true); T.task=f.task; T.ask=history[history.length-1]; T.began=f.at||T.began; run(T,()=>api.resume(f.task)); }catch(e){ say('The running request could not be picked up: '+e.message,8); } }
-  X=initExtras({form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,history:()=>history,adopt(messages){ leave(uuid()); fill(messages); show(true); }});
-  show(false); setSound(); buttons(); window.__dashUI=true; return {step,clickCube,hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },marked:i=>stage.reading()&&!(turn&&!turn.answering)&&!own(i)&&!turn&&usedBy(stage.name(i)).length>0,toggle:flip,relayout,boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
+  X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,history:()=>history,adopt(messages){ leave(uuid()); fill(messages); show(true); }});
+  show(false); setSound(); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step,clickCube,hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },marked:i=>stage.reading()&&!(turn&&!turn.answering)&&!own(i)&&!turn&&usedBy(stage.name(i)).length>0,toggle:flip,relayout,boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
 }

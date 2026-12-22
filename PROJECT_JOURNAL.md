@@ -63625,3 +63625,20 @@ Performance page gave the old one as today's.
    report put into a project from outside, "in general" against one product).
 4. **Left alone.** Mood remarks (one per conversation is the design; every probe is a new conversation). One answer gave a
    page's title as its "heading" though the page has none: seen once, not reproduced, not fixed.
+
+## §4ZF — "Hey Ghost" on the dashboard (operator 12-22: "we need a wake up word now"; chose the page over the laptop app)
+
+1. **How.** No wake-word model. Asleep, the microphone stays open and the first 2.2 s of each stretch of speech goes to the transcriber;
+   `afterWake` looks for the phrase at its start. `converse.js` has the states, `ui.js` the switch, the one-tab lock and the retries.
+2. **Measured.** Synthetic voices: "Hey Ghost" 32/32 in quiet, echo and 20 dB noise, 24/32 at 10 dB; echo plus noise 53/78 at 20 dB.
+   "Okay Ghost" 32/32 at 10 dB. Through the real code path 44/44, and no false alarm in 6 min of read speech, a fifth of which was sent.
+3. **Review.** Round 1: 2 MAJOR (the phrase right after a cough, and over music that never pauses, was not heard), 8 MINOR. Round 2:
+   3 MAJOR inside those fixes (deaf for 10 s after a long talk; a click during a check sent or lost words). All fixed with tests and
+   undo checks. Rounds 3 and 4: 2 more MAJOR (missed under long music; the microphone stayed open when switched off while awake), fixed.
+4. **Lesson.** Feeding sound faster than real time made the real-path check miss 6 of 8: the answers came after the end. Slow the clock
+   down while an answer is pending.
+5. **Speaker button.** A spoken question was answered aloud with the button off (rule copied from the classic page). Operator 12-22: wrong;
+   on `/dash` the button alone decides now. The classic page still has the old rule.
+6. **One phrase, one request.** It first stayed open as a conversation after the phrase. Operator 12-22: "it listens everything, not just for the
+   next ok ghost command". Woken by the phrase it now sleeps right after the request (`once`); a click still opens a conversation.
+7. **Not done.** The laptop app (works without a page). Not tested: the operator's room, a tab hidden for hours.

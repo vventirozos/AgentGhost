@@ -46,7 +46,7 @@
   <section class="hero">
     <span class="eyebrow">Feature</span>
     <h1>Voice</h1>
-    <p class="subtitle">Click the mic and talk: Ghost hears when you have finished, answers out loud, and listens again. Talk over a reply to stop it or change course. Your voice never leaves your own network.</p>
+    <p class="subtitle">Click the mic and talk: Ghost hears when you have finished, answers (out loud when the speaker button is on), and listens again. Talk over a reply to stop it or change course. Your voice never leaves your own network.</p>
     <div class="hero-meta">
       <span class="badge">Runs on: Mac mini (nova) + Mac Studio (eve)</span>
       <span class="badge good">No cloud speech service</span>
@@ -80,6 +80,15 @@
     <li><strong>If nothing happens:</strong> the line over the message box names the microphone in use, and says so when it gives only silence. The built-in microphone of a closed MacBook is switched off: choose another one in the sound settings.</li>
     <li><strong>One message only:</strong> hold the mic button while you speak and let go to send.</li>
   </ul>
+  <h3 id="hey-ghost">“Hey Ghost”</h3>
+  <p>Open the <strong>+</strong> menu on the dashboard and turn on <em>Listen for “Hey Ghost”</em>. While the page is open, also in a background tab, you can then start without a click:</p>
+  <ul>
+    <li><strong>In one breath:</strong> “Hey Ghost, what's the weather tomorrow?”. Or say only “Hey Ghost”, wait for the short sound, and say your request within ten seconds. “Okay Ghost”, “Hi Ghost” and “Hello Ghost” work too.</li>
+    <li><strong>One phrase, one request.</strong> After it Ghost waits for the phrase again, and ignores everything else that is said. The mic button has a thin blue frame while it waits. To interrupt a reply, or add something while Ghost works, begin with the phrase too: “Okay Ghost, stop”.</li>
+    <li><strong>For a conversation without the phrase</strong> click the mic. It goes back to waiting when you click again, press Esc, or say nothing for 45 seconds.</li>
+    <li><strong>What leaves the browser:</strong> the first two seconds or so of anything said near the microphone go to the speech service on your Mac mini, to look for the phrase. They are not stored or logged. The rest is not sent; of talk that never pauses, a short piece is checked every few seconds. The browser shows the microphone as in use the whole time.</li>
+    <li><strong>In noise</strong> “Hey Ghost” is sometimes missed; “Okay Ghost” is heard better. It must be the first thing you say after a pause.</li>
+  </ul>
   <p>The classic page and the handheld still work with single recordings, as described below.</p>
 
   <h2 id="how">How it works</h2>
@@ -92,7 +101,8 @@
   <h3 id="talk-over">Talking over a reply on the classic page</h3>
   <p>After a message you sent from the mic, the microphone keeps listening while the reply is spoken and for three seconds after. The mic button shows a ring while it does. A typed message never opens it. When it hears you, the reply pauses: real words stop it and are sent, noise or an empty transcript lets it continue. With loudspeakers the mic may hear the reply itself; after three false starts it stops listening for that reply and says so. A headset avoids this. Turn the feature off with <em>Toggle voice interrupt</em> in the command palette (⌘K).</p>
   <h3 id="speaker">The speaker button</h3>
-  <p>A message sent from the mic is always spoken, even with the button off, and the button stays lit until your next typed message. Turning it on during a reply starts speech with the next reply. Reloading the page does not read out a reply already running.</p>
+  <p>On the dashboard the button alone decides: off means that no reply is read aloud, also in a hands-free conversation or after “Hey Ghost”.</p>
+  <p>On the classic page a message sent from the mic is always spoken, even with the button off, and the button stays lit until your next typed message. Turning it on during a reply starts speech with the next reply. Reloading the page does not read out a reply already running.</p>
 
   <h2 id="where">Where it runs</h2>
   <p>The web console server on the Mac Studio (eve) receives the audio and passes it on. Speech-to-text (Cohere Transcribe 2 Nano) and English speech (Phonon) run as services on the Mac mini (nova). The macOS <code>say</code> voices used for Greek (Melina) and as the fallback (Ava (Premium)) run on the machine with the console server. Everything travels only over your private network.</p>

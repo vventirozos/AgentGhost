@@ -230,11 +230,27 @@
     <li><strong>Why not trust the model alone:</strong> on 60 read sentences per language, whole and cut at an inner pause, Smart Turn v3.2 with the punctuation called 95% of the whole ones finished in both languages, and also 67% of the cut English ones (Greek 52%). Punctuation alone said yes to 93% of the cut English ones (Greek 72%). So the answer only chooses how long to wait. Of ten synthetic test phrases, whole and broken off ("Send an email to"), nine were judged right.</li>
     <li><strong>Long talk:</strong> text of a stretch over 20 s is kept at the next pause, and a stretch without any pause is written down every 60 s, so a clip is never sent again and again.</li>
     <li><strong>Over a reply:</strong> speech suspends the audio context, so the reply stops where it is and can go on. No words resume it. So does the reply's own echo: words that stand in the last chunks played (<code>isEcho</code>) <em>and</em> a voice that ended within 0.5 s of the pause, because an echo stops with the reply and a person goes on. What was taken for an echo waits over the composer, one click from being sent: a one-word answer in the reply's words looks the same. Three of those in one reply stop the listening until that reply ends.</li>
-    <li><strong>Where the words go (<code>said</code>):</strong> to the running request's inbox, else a new request with a spoken reply. In an edit, an upload, a clear, or another conversation than the one they were said in, they wait over the composer; so does the first part of a long talk when a later part cannot be written down. A stop word ends the request or the speech.</li>
+    <li><strong>Where the words go (<code>said</code>):</strong> to the running request's inbox, else a new request. The reply is read aloud only when the speaker button is on (<code>voiced</code>; until 2026-12-22 a spoken message was always answered aloud, which the operator rejected). In an edit, an upload, a clear, or another conversation than the one they were said in, they wait over the composer; so does the first part of a long talk when a later part cannot be written down. A stop word ends the request or the speech.</li>
     <li><strong>What stays cut (<code>T.cut</code>):</strong> after an interruption the rest of the text being written is not spoken, until the agent starts another step or takes the text back. Esc and holding the button cut it too. Words that came too late for the running reply go out as the next request.</li>
     <li><strong>A microphone that gives no sound</strong> for 4 s after it opened, or for 3 s later on, is reported and closed (what was said is still sent): a stuck audio device gives no error, and the page would claim to listen. Pure zeros for 4 s after opening (<code>deadMs</code>) get a line with the microphone's name: that is what a closed MacBook's own microphone delivers, and what the first live try probably met.</li>
   </ul>
   <p><strong>Not covered:</strong> real rooms and loudspeakers; the thresholds are untuned there. The reply stays whole in the agent's history, so it does not know how much was heard. Pinned by <code>tests/test_dash_converse.py</code> and <code>tests/test_stt_service.py</code>.</p>
+
+  <h2 id="4zf">§4ZF — “Hey Ghost” on the dashboard (2026-12-22)</h2>
+  <p>No wake-word model: the transcriber reads the start of what is said, and <code>afterWake</code> (<code>converse.js</code>) looks for the phrase there. Asleep, a stretch of speech is checked at its first pause or after 2.2 s (<code>headMs</code>), whichever is first; without the phrase it is dropped and the rest is not kept. Sound that goes on for 3 s after that without a pause (<code>skipMs</code>: music, a television, a long talk) becomes the room's level, so a louder “Hey Ghost” is heard over it. With it, the same stretch goes on as an ordinary message, and the phrase is cut from its text.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>16 synthetic voices × 2 sentences</th><th>quiet</th><th>echo</th><th>noise 20 dB</th><th>noise 10 dB</th></tr></thead>
+    <tbody>
+      <tr><td>Hey Ghost</td><td>32</td><td>32</td><td>32</td><td>24</td></tr>
+      <tr><td>Okay Ghost</td><td>32</td><td>30</td><td>32</td><td>32</td></tr>
+    </tbody>
+  </table></div>
+  <p>With echo and noise together “Hey Ghost” fell to 53 of 78 at 20 dB and 31 of 78 at 10 dB. No false alarm in 130 sentences like “Hey guys, what's up?”, clean and in noise, nor in 100 clips of read speech. In noise “ghost” is often heard as “goes”, so “hey goes” counts; “hey guys” does not.</p>
+  <ul>
+    <li><strong>One tab:</strong> a lock (<code>ghost-dash-wake</code>) lets one tab of a browser listen; the next one takes over when it closes. The choice (<code>ghost_dash_wake</code>) is per browser.</li>
+    <li><strong>Keeping going:</strong> a microphone that fails or goes away is tried again every 15 s and at the next click; another list of microphones reopens it. A refused permission turns the switch off.</li>
+    <li><strong>Back to sleep:</strong> woken by the phrase, right after the one request (<code>once</code>), or 10 s after a bare phrase (<code>onceMs</code>). It first stayed open as a conversation; the operator rejected that. Opened by a click: after 45 s without speech (<code>napMs</code>), not while Ghost works or speaks.</li>
+  </ul>
 
   <h2 id="bargein">Talking over a reply on the classic page (2026-11-07)</h2>
   <p>The classic web client only; the dashboard has <a href="#4zd">its own</a>. <code>interface/static/bargein.js</code> holds the decisions and has no browser code; <code>app.js</code> supplies the microphone and acts on the results.</p>

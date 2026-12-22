@@ -58,7 +58,7 @@ export function initExtras(c) {
 
   const open = (v) => { menu.hidden = !v; plus.setAttribute('aria-expanded', v); if (v) { for (const b of menu.children) b.disabled = (b.dataset.do === 'save' || b.dataset.do === 'load') && c.busy() || b.dataset.do === 'save' && !c.history().length; menu.querySelector('button').focus(); } };
   plus.onclick = () => open(menu.hidden);
-  menu.onclick = (e) => { const what = e.target.closest('button')?.dataset.do; if (!what) return; open(false); if (what === 'attach') pick.click(); else if (what === 'get') show(get); else if (what === 'save') save(); else zip.click(); };
+  menu.onclick = (e) => { const what = e.target.closest('button')?.dataset.do; if (!what) return; open(false); if (what === 'attach') pick.click(); else if (what === 'get') show(get); else if (what === 'save') save(); else if (what === 'wake') c.wake(); else zip.click(); };
   menu.onkeydown = (e) => { const d = { ArrowDown: 1, ArrowUp: -1 }[e.key]; if (!d) return; e.preventDefault(); const l = [...menu.children].filter((b) => !b.disabled); l[(l.indexOf(document.activeElement) + d + l.length) % l.length].focus(); };
   async function long(text, job) { working = text; say(text, 600); c.changed(); try { await job(); } finally { working = ''; c.changed(); } }
   const tell = (t) => { sysMsg(t); say(t, 8); };

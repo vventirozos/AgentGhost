@@ -8,6 +8,17 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — "Hey Ghost"
+
+- The dashboard can wait for "Hey Ghost" or "Okay Ghost" and take a request without a click: turn on "Listen for Hey Ghost" in the +
+  menu. The page must be open, a background tab is enough. "Hey Ghost, what's the weather?" works in one breath.
+- One phrase is one request: after it Ghost ignores what is said until the phrase comes again. Click the microphone for a
+  conversation without the phrase.
+- While it waits, the start of what is said near the microphone goes to the Mac mini to look for the phrase; it is not
+  stored or logged. Off unless you turn it on, and remembered per browser.
+- On the dashboard the speaker button alone decides whether answers are read aloud. A spoken question was always answered
+  aloud before, even with the button off. (§4ZF)
+
 ## 2026-12-22 — Talk with Ghost hands-free, and much faster listening
 
 - On the dashboard a click on the microphone opens a conversation: talk, pause, and what you said is sent; the answer is
