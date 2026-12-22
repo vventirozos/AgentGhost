@@ -40,6 +40,7 @@ import asyncio
 import html
 import json
 import re
+import stat
 import textwrap
 import time
 import uuid
@@ -441,6 +442,37 @@ def _sanitize_filename(raw: Optional[str]) -> Optional[str]:
     return s
 
 
+def _requested_folder(raw: Any, sandbox_dir: Path) -> Optional[str]:
+    """§4ZE: the folder part of a requested name, as "reports/2026/" ("" = none asked for). It used to be dropped
+    without a word, so "zcheck/report.pdf" landed in the main folder. None = a folder this tool does not write to:
+    outside the workspace, another project's, hidden, a file or a link, or with characters a download link cannot carry."""
+    s = str(raw or "").strip().replace("\\", "/")
+    parts = [x for x in s.split("/")[:-1] if x not in ("", ".")]
+    if parts[:1] == ["workspace"]:                        # as file_system reads it, with or without the "/"
+        parts = parts[1:]
+    elif s.startswith("/") and parts:
+        return None
+    scope = Path(sandbox_dir)
+    if scope.parent.name == "projects" and parts[:2] == ["projects", scope.name]:
+        parts = parts[2:]
+    elif scope.parent.name == "projects" and parts[:1] == ["projects"]:
+        return None                                       # another project's folder
+    if any(".." in x or not _SAFE_FILENAME_RE.match(x) for x in parts):       # (the download route refuses "..")
+        return None
+    from ..utils.host_paths import lstat_in_sandbox
+    here = scope
+    for x in parts:                                       # a file or a link in the way: known before the render
+        here = here / x
+        try:
+            if not stat.S_ISDIR(lstat_in_sandbox(sandbox_dir, here).st_mode):
+                return None
+        except FileNotFoundError:
+            break
+        except (OSError, ValueError):
+            return None
+    return "".join(x + "/" for x in parts)
+
+
 _IN_TITLE_RE = re.compile(r"\n(subtitle|author|filename|summary|sections|contents|source_files|charts|images)\s*[>:][ \t]*")
 
 
@@ -654,14 +686,19 @@ async def tool_generate_pdf(
             "alphanumeric and contain only letters/digits/./_/-"
         )
     final_name = safe_name or f"report_{uuid.uuid4().hex[:8]}.pdf"
-    out_path = sandbox_dir / final_name
+    folder = _requested_folder(requested_name, sandbox_dir) if safe_name else ""
+    _folder_note = ("" if folder is not None else
+                    f"\n\n(Note: the folder in {str(requested_name)[:200]!r} cannot be used, so the report is in the main "
+                    f"folder as {final_name}. Tell the user.)")
+    folder = folder or ""
+    out_path = sandbox_dir / folder / final_name
 
     # The /api/download/<path> route resolves against the sandbox ROOT, but
     # when a project is active sandbox_dir is scoped to <root>/projects/<id>.
     # Build the download link RELATIVE TO THE ROOT so the file is reachable
     # (the route accepts a sub-path and containment-checks it).
     from .file_system import project_download_prefix
-    download_rel = f"{project_download_prefix(sandbox_dir)}{final_name}"
+    download_rel = f"{project_download_prefix(sandbox_dir)}{folder}{final_name}"
 
     pretty_log("PDF Report", f"Title: {title[:60]} | sections={len(secs)}", icon=Icons.REPORT_PDF)
 
@@ -707,7 +744,13 @@ async def tool_generate_pdf(
                     _pdf_bytes = _tmp_out.read_bytes()
                 except OSError as e:
                     return f"SYSTEM ERROR: PDF render reported success but the file is missing ({e})."
+        _in_project = folder.startswith("projects/")      # no project active: that folder is not watched (registry)
+        if _in_project:
+            from .file_system import note_project_write_hook, prepare_project_write_hook
+            prepare_project_write_hook(sandbox_dir, out_path)
         await asyncio.to_thread(write_into_sandbox, sandbox_dir, out_path, _pdf_bytes)
+        if _in_project:
+            _folder_note += note_project_write_hook(sandbox_dir, out_path) or ""
     except ImportError as e:
         return (
             f"SYSTEM ERROR: PDF engine unavailable ({e}). PyMuPDF is "
@@ -735,7 +778,7 @@ async def tool_generate_pdf(
     # live 12-15: "do not call again with the same title" made the model rename a corrected report "… · final" and leave
     # three PDFs behind
     _again = ("DO NOT REPEAT THIS CALL. Only if the PDF itself must change (a mistake, something missing), call again with "
-              f"the SAME title and filename=\"{final_name}\": the new one replaces it. ")
+              f"the SAME title and filename=\"{folder}{final_name}\": the new one replaces it. ")
     if not report.figures:
         _again = "It holds NO charts and NO pictures. " + _again
     _text = (
@@ -744,7 +787,7 @@ async def tool_generate_pdf(
         "to the user by including this exact markdown so the file is "
         f"offered for download:\n\n"
         f"[📄 {title} (PDF)](/api/download/{download_rel})"
-        f"{_miss_note}{_trunc_note}"
+        f"{_miss_note}{_trunc_note}{_folder_note}"
     )
     if _lost and _basic:
         if sandbox_manager is not None and time.monotonic() - _RETRY_OFFERED.get(title, -1e9) > 900:

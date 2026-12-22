@@ -864,7 +864,7 @@ TOOL_DEFINITIONS.append({
                 "contents": {"type": "boolean", "description": "Table of contents. By default only in long reports."},
                 "filename": {
                     "type": "string",
-                    "description": "OPTIONAL output name, e.g. 'q4_report.pdf': letters, digits, '.', '_', '-'.",
+                    "description": "OPTIONAL output name, with a folder if the user named one, e.g. 'q4_report.pdf' or 'reports/q4.pdf': letters, digits, '.', '_', '-'.",
                 },
             },
             "required": ["title"],

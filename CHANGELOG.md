@@ -8,6 +8,13 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Fewer needless lookups, and reports in the right folder
+
+- A general explanation (why the sky is blue, how a lock works) is answered directly, without a web search and so without
+  sources. Dates, versions, prices, names and what a product supports are still searched first.
+- A plain "hello" no longer makes Ghost look up its own state first; "how are you?" still does.
+- A PDF report goes into the folder you name. If that folder cannot be used, Ghost is told to say so. (§4ZE)
+
 ## 2026-12-22 — Big files are written again
 
 - Building a large file in parts could stop after a minute with "I hit a hard limit". The new model server held Ghost to a

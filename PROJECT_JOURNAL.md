@@ -63579,3 +63579,17 @@ Performance page gave the old one as today's.
 4. **Lesson.** The first replay said the order was NOT the cause: the script changed the shared tool definition in
    place, so "as is" ran with the changed one. Copy per call, and assert at the end that the source is untouched.
 5. **Live.** Restarted on the reviewed code; a page asked for in three parts (6.5 + 5.2 + 1.2 KB) was written first time, no block.
+
+## §4ZE — Live tool-call check, and what the thinking argued about (operator 12-22: "make sure all tool calls behave", "also examine the agents thinking")
+
+1. **Live check.** 38 requests, 70 calls, 26 tools: no missing, blank, mistyped or unknown field. Not exercised: writes a
+   probe may not make (schedule, workspace ledger, scratchpad), notifications, the profile.
+2. **Found and fixed.** `report_pdf` dropped the folder of `filename` without a word; `_requested_folder` keeps it, and the
+   answer says when it cannot be used.
+3. **Wording** (1,366 steps read; replay old against new): WEB FACTS, SELF SURFACE and the arithmetic line narrowed.
+   Numbers and the two dropped ideas: docs/reference/infrastructure/prompts.html#4ze. §4YI's false-premise trap was re-run
+   on both models BEFORE shipping: no false premise was accepted.
+   Review: 0 MAJOR, 5 MINOR, fixed (a bare `workspace/` prefix, ".." inside a folder name, a file or link in the way, a
+   report put into a project from outside, "in general" against one product).
+4. **Left alone.** Mood remarks (one per conversation is the design; every probe is a new conversation). One answer gave a
+   page's title as its "heading" though the page has none: seen once, not reproduced, not fixed.

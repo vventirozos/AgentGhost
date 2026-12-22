@@ -119,6 +119,8 @@ exact markdown so the file is offered for download:
   <p><code>tools/report_markdown.py</code> renders with <code>markdown-it-py</code>, which follows GitHub's rules: a list or a table may come right after a sentence, and nested lists need two spaces. The older <code>markdown</code> library printed those as plain text; it remains the fallback. Footnotes are added by the module. Checked on 1,024 real README and docs files: the same lists, tables, headings and code blocks as GitHub's rules give.</p>
   <h3>A call typed into the title</h3>
   <p>The model sometimes writes the whole call into <code>title</code> (<code>T\nsubtitle&gt;…\nsections&gt;\n- heading: …</code>). <code>_split_title</code> takes it apart. The sections are used only when they read cleanly as YAML with no key written twice; otherwise the usual refusal follows.</p>
+  <h3>Where the file goes</h3>
+  <p>A folder in <code>filename</code> is kept: <code>reports/q4.pdf</code> goes into <code>reports/</code>, which is created when missing. A folder that is hidden, outside the workspace, in another project, a file or a link, or has characters a download link cannot carry is not used: the report goes to the main folder and the answer says so. (&sect;4ZE)</p>
   <h3>Repeating a call</h3>
   <p>The answer names the file and says that a corrected report replaces it under the same title and filename. It also says when a report holds no charts and no pictures.</p>
   <h3>Markdown inside html</h3>

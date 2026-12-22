@@ -248,7 +248,7 @@
     <li><code>LESSONS SURFACE</code> — <strong>removed 2026-11-06 (§4TD)</strong> with the <code>list_lessons</code> tool and the lesson store (504 characters of the system prompt).</li>
     <li><code>SKILLS SURFACE</code> → <code>manage_skills(action="list")</code> — for "show me your skills", "list your skills", "what skills do you have", "show me your custom skills". A SKILL is a TOOL or set of tools. (Until §4TD the rule also sent lesson questions to <code>list_lessons</code>.)</li>
     <li><code>KNOWLEDGE &amp; RAG</code> → <code>knowledge_base(action="query", filename=…)</code> for a question about one ingested document; <code>recall</code> for past conversations or general memory.</li>
-    <li><code>WEB FACTS</code> → <code>web_search</code> first; <code>fact_check</code> / <code>deep_research</code> only for complex verification.</li>
+    <li><code>WEB FACTS</code> → a specific outside fact: <code>web_search</code> first; how or why something works in general: answered without a search (&sect;4ZE); <code>fact_check</code> / <code>deep_research</code> only for complex verification.</li>
     <li><code>SYNTHESIS OVER LARGE DATA FILES</code> → <code>execute</code> a digest script, not whole-file <code>file_system(read)</code> (see below).</li>
   </ul>
 
@@ -339,6 +339,16 @@
     <li><strong>Order.</strong> The constraint alert and the edit-churn note now come after the tool result they speak about.</li>
   </ul>
   <p><code>utils.constraints</code> no longer takes pasted program output (two or more log lines, plan nodes or traceback lines in a row), or database and network acronyms, for the user's rules. <code>classify_thinking_budget</code> matches its short words whole ("tune" in "fortune"). A message that asks for words is not answered with the "brief" register.</p>
+  <h2 id="4ze">Searching and self-lookup, narrowed <span class="tag">2026-12-22 &sect;4ZE</span></h2>
+  <p>The reasoning of 1,366 steps was read again, and the new wording replayed against the old: Muse 5 samples per question, Qwen4 3.</p>
+  <ul>
+    <li><strong>Search.</strong> WEB FACTS names what is searched first: a date, number, name, place, price, version, or what a product does or supports. How or why something works in general, and an analysis of the user's own material, is answered directly. Muse searched for 9 of 10 such explanations, now for none; specific facts are still searched (20 of 20).</li>
+    <li><strong>Questions with a false premise</strong> (&sect;4YI dropped a milder rule over these): 8 questions, 3 samples each. Looked up first: Muse 24 of 24 with the old wording, 23 with the new; Qwen4 22 and 19. The answers given without a lookup all rejected the premise.</li>
+    <li><strong>One product is not "in general"</strong> (review): "how does Redis Cluster handle resharding?" fitted both sentences. The rule now excludes one product's behaviour and what a document on file covers. Muse, final wording, 4 samples each: 3 general questions 0 of 12 looked up, 5 product questions 19 of 20.</li>
+    <li><strong>Self-lookup.</strong> A bare greeting or a what-if about the agent is conversation. Muse had called <code>introspect</code> in 8 of 10, now in none; "how are you?" and "what have you been doing?" still call it every time.</li>
+    <li><strong>Arithmetic.</strong> The rule names what goes to <code>execute</code>: a power, compound interest, a weekday from a date.</li>
+    <li><strong>Tried and dropped:</strong> a rewritten source-marker rule (reasoning 470 &rarr; 548 characters, quotes no better), and allowing several calls in the thinking-depth guidance (three independent calls already went out together, 5 of 5).</li>
+  </ul>
 </main>
 </body>
 </html>
