@@ -3,7 +3,7 @@ import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, 
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
 import { initExtras } from './extras.js?v=14';
-import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=7';
+import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=8';
 import { openMic } from './mic.js?v=2';
 import { isStopWord } from '../bargein.js?v=1.5';
 import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from './chart.js?v=2';

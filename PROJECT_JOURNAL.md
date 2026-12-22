@@ -63672,4 +63672,7 @@ Performance page gave the old one as today's.
    simulated "stop" worked 24/24. Found in the code: a misheard short word ("So.", "Top.") resembles a piece of any reply and was thrown away.
    Now `apart` proves that the reply is not in the microphone, and then any word counts; the page says what it heard when it reads on.
    By itself the reading stopped 0/72 (before the reader's last fixes 2/240). My first try stopped itself 12/24 at one leak level: measured, not shipped.
-7. **Not tested.** Real loudspeakers, AirPods and echo cancellation: all numbers are from mixed recordings.
+7. **Third round** (operator: "the voice replay sometimes sounds broken"). The speech is clean (22 sentences: no holes, no clicks, ready in a
+   quarter of a second). The lowering was the likely cause: with headphones a small sound every 4 to 8 s cut the voice 5 to 7 times a minute, half a second
+   each. It exists only so that the transcriber hears a person over the leak, so with `apart` it is skipped: 0 cuts, "stop" as before (47/48).
+8. **Not tested here.** Real loudspeakers and AirPods: all numbers are from mixed recordings. The operator confirmed "stop" with AirPods Pro.

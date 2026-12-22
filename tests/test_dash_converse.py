@@ -375,7 +375,13 @@ def test_words_that_only_look_like_stop():
 
 def test_a_very_short_sound_over_the_reading_is_still_looked_at():
     out = node("answers = [{text: 'Stop.', ended: true}]; speaking = sounding = true; await quiet(2500); await sound(160, .02); await quiet(400);", WAKE)
-    assert out["log"] == ["low", "quiet:Stop.", "back"]
+    assert out["log"] == ["quiet:Stop."]
+
+
+def test_with_headphones_small_sounds_do_not_make_the_reading_sound_broken():
+    """Operator 12-22: "the voice replay sometimes sounds broken". Every breath lowered the voice for half a second."""
+    out = node("answers = Array(40).fill(0).map((_, i) => ({text: i % 2 ? 'Mm.' : ''})); speaking = sounding = true; await quiet(2500); for (let i = 0; i < 8; i++) { await sound(220, .03); await quiet(3000); }", WAKE)
+    assert len(out["asked"]) == 8 and not [x for x in out["log"] if x in ("low", "back")]
 
 
 def test_a_misheard_stop_counts_only_where_it_cannot_be_the_reply():

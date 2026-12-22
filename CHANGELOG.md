@@ -14,7 +14,8 @@ Entries before 2026-12-08 were written afterwards from that journal.
   seconds for what you want instead. What you said over it is not sent. A cough or its own echo lets it read on.
 - "Stop", "that's enough" and "OK, thanks" only end the reading. "OK, thanks" is not sent as a message, unless Ghost had asked you
   something. "Okay Ghost, stop" is heard much better over loudspeakers. For "Hey Ghost" on the dashboard.
-- With headphones any word stops the reading, also a "stop" that was misheard. If Ghost reads on, the page shows what it heard. (§4ZH)
+- With headphones any word stops the reading, also a "stop" that was misheard. If Ghost reads on, the page shows what it heard.
+  Its voice is not lowered then: small sounds had made the reading sound broken. (§4ZH)
 
 ## 2026-12-22 — Say "Hey Ghost" once, then just talk
 
