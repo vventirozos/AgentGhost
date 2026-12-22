@@ -174,7 +174,10 @@ def agent(tmp_path):
 
 def _tell(agent, message, fact, matter, as_of):
     """One owner message through the extractor; ``matter``: the worker's second answer, or an exception."""
-    answers = [{"score": 1.0, "fact": fact, "profile_update": None, "graph_triplets": []}, matter]
+    from ghost_agent.memory.attribution import maybe_a_request
+    # §4YZ: a note worded like a request ("needs to …") is first asked about: it is about the owner
+    about = [{"about_user": True}] if maybe_a_request(fact) else []
+    answers = [{"score": 1.0, "fact": fact, "profile_update": None, "graph_triplets": []}, *about, matter]
     replies = [a if isinstance(a, Exception) else {"choices": [{"message": {"content": json.dumps(a)}}]}
                for a in answers]
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=replies)

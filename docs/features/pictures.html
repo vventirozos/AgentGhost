@@ -50,7 +50,7 @@
     <h1>Pictures</h1>
     <p class="subtitle">Ghost can draw a picture from a sentence, edit a photo you give it, and put real people into a scene from their real photos. It also looks at pictures: it describes them, reads the text in them, and checks its own drawings before showing them to you.</p>
     <div class="hero-meta">
-      <span class="badge">Runs on: ghost (Jetson Orin) for drawing, eva (Mac Studio) for looking</span>
+      <span class="badge">Runs on: ghost (Jetson Orin) for drawing, eve (Mac Studio) for looking</span>
       <span class="badge good">Tor-only</span>
     </div>
   </section>
@@ -88,7 +88,7 @@
   </ol>
 
   <h2 id="where">Where it runs</h2>
-  <p>The agent on <strong>eva</strong> (Mac Studio) decides what to draw and keeps the files in its sandbox. Drawing happens on <strong>ghost</strong> (Jetson Orin), which runs the image server. Looking happens on <strong>eva</strong> too: in production the vision node (<code>--visual-nodes</code>) is the main model's own server, so the main model reads the images. Photo lookups for subjects go out over Tor like all of the agent's web traffic.</p>
+  <p>The agent on <strong>eve</strong> (Mac Studio) decides what to draw and keeps the files in its sandbox. Drawing happens on <strong>ghost</strong> (Jetson Orin), which runs the image server. Looking happens on <strong>eve</strong> too: in production the vision node (<code>--visual-nodes</code>) is the main model's own server, so the main model reads the images. Photo lookups for subjects go out over Tor like all of the agent's web traffic.</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>

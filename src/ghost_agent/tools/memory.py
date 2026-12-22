@@ -2474,6 +2474,60 @@ def _recall_history_lines(fact_ledger, profile_memory, idx, profile_failed: bool
     return [(scrub(ln) or ln) for ln in out] if callable(scrub) else out
 
 
+#: §4YZ: how many of the newest notes a recall about the owner shows when nothing matched
+_LATEST_NOTES_MAX = 5
+#: …and the words that make a query one about the owner here (or their name). Not "i" ("how do i vacuum postgres", "I/O")
+#: nor "user" ("user permissions in linux")
+_LATEST_NOTES_CUE = frozenset({"my", "mine", "myself", "μου"})
+#: read by core/evidence_gate.py: a result with this section is not an empty one
+LATEST_NOTES_HEAD = "### THE LAST THINGS THE OWNER TOLD ME"
+
+
+def _latest_notes_asked(query, owner_names) -> bool:
+    """Is the query about the owner, for the newest-notes section? "about me", not "tell me about postgres"."""
+    from ..memory.recall_rules import _words
+    words = _words(str(query))
+    return bool(set(words) & (_LATEST_NOTES_CUE | set(owner_names or ()))) or any(
+        b == "me" and a in ("about", "with", "for") for a, b in zip(words, words[1:]))
+
+
+def _near_a_hidden_value(text, idx) -> bool:
+    """Does the text hold an on-request value, or two of its words (its only one)? `hidden_hits` finds a description word
+    for word; these notes matched nothing, so a reworded one is kept back too (review: "has a scar on the left cheek and
+    is tall" came out for "my trip"). Holding back one note too many costs nothing."""
+    from ..memory.recall_rules import _stem, _words
+    if idx.hidden_hits(text):
+        return True
+    content = lambda t: {_stem(w) for w in _words(t) if len(w) > 2 and w not in _HIDDEN_SMALL_WORDS}   # noqa: E731
+    said = content(text)
+    for f in idx.fields:
+        for value in f.hidden_values or ():
+            words = content(str(value))
+            if words and len(words & said) >= min(2, len(words)):
+                return True
+    return False
+
+
+_HIDDEN_SMALL_WORDS = frozenset({"the", "and", "with", "has", "have", "his", "her", "their", "for", "from", "user", "that",
+                                 "was", "are", "not", "but", "who", "very"})
+
+
+def _latest_notes(memory_system, visible) -> list:
+    """The newest remembered notes (kept from a conversation, or on "remember that …"), newest first, one line each. ``visible(text)``: may it be shown?
+    Superseded notes are left out. [] when the store cannot be read."""
+    try:
+        got = memory_system.collection.get(where={"type": {"$in": ["auto", "manual"]}},
+                                           include=["documents", "metadatas"])
+        rows = [(str((m or {}).get("timestamp") or ""), str(d or "")) for d, m in
+                zip(got["documents"], got["metadatas"])
+                if not _meta_flag((m or {}).get("superseded")) and not (m or {}).get("task_id")]     # a scheduled job's row
+    except Exception as e:  # noqa: BLE001 — an addition: recall says what it said before
+        logger.debug("latest notes not read: %s: %s", type(e).__name__, e)
+        return []
+    rows = sorted((r for r in rows if r[1].strip() and visible(r[1])), reverse=True)[:_LATEST_NOTES_MAX]
+    return [f"- {at[:10] or 'undated'}: {_neutralise_recall_text(text)[:300]}" for at, text in rows]
+
+
 async def tool_recall(query: str = None, memory_system=None, graph_memory=None, session_store=None,
                       fact_ledger=None, profile_memory=None, episodic_memory=None, **kwargs):
     _blocked = _member_block()
@@ -3196,6 +3250,26 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             "different wording (a synonym, or just the key entity's name). Ingested "
             "documents are not searched here: use knowledge_base(action='query', filename=…)."
         )
+    # §4YZ: a question about the owner that no fact or note answered: the few newest notes, said as unmatched. "What do
+    # you remember about my trip" found nothing, over "they are probably going to get the BMW and go on their own": no
+    # distance links the two, and the same notes in every prompt had the agent raise a hospital at "hello".
+    # Only with a profile that was READ, on-request rule included: these rows matched nothing, and it alone says what is
+    # hidden (review: a description came out over a corrupt profile). A past conversation does not count as an answer: it
+    # is often this very question, asked before.
+    if (_idx is not None and not getattr(_idx, "rule_failures", None)
+            and _latest_notes_asked(query, _owner_names)
+            and not _owner_answered and not _graph_section and not _history_section
+            and not any(r["score"] < RECALL_MEDIUM_D and r["type"] != "episode" and not r["superseded"]
+                        for r in valid_rows)):
+        _shown_now = {str(r["res"].get("text")) for r in valid_rows}
+        _latest = await asyncio.to_thread(_latest_notes, memory_system,
+                                          lambda t: t not in _shown_now and not _near_a_hidden_value(t, _idx))
+        if _latest:
+            out = out.replace(" Say that it is not stored instead of repeating the recall.",
+                              " When the notes at the end do not answer it either, say that it is not stored instead "
+                              "of repeating the recall.")
+            out += (f"\n\n{LATEST_NOTES_HEAD} (NOT matched to the query; one may be about it in other words. Use one "
+                    "only if it plainly is, and say what it does not tell you):\n" + "\n".join(_latest))
     # §4WM r1 (F6): rows held back because the profile could not be read are said
     if _held_back[0]:
         _notes.append(f"NOTE: the profile could not be read, so {_held_back[0]} stored row(s) that could hold the "

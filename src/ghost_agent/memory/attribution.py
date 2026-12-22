@@ -1370,6 +1370,40 @@ def restates_a_request(fact) -> bool:
     return bool(_REQUEST_FACT.search(t)) and not _DURABLE_CUE.search(t)
 
 
+#: §4YZ: the words of a note that MAY only repeat a request or a topic ("The user requested a healthcheck."). A note
+#: without one is never asked about, so a fact stated plainly cannot be lost to the question.
+_MAYBE_REQUEST = re.compile(r"\b(?:request(?:s|ed)?|ask(?:s|ed)?|wants?|wanted|needs?|needed|would\s+like|"
+                            r"mention(?:s|ed)?|instruct(?:s|ed)?|told|tells)\b", re.IGNORECASE)
+
+_ABOUT_OWNER_PROMPT = """An assistant keeps notes about its user. Below is one note it is about to keep, and what the user wrote.
+Is the note about the USER (their life, people, things, work, plans, opinions, habits, their computers, how they want to be answered), or does it only repeat what they asked the assistant to do or talked about in passing?
+
+"about_user": true when a friend who reads the note next month learns something about the user.
+"about_user": false when it only says that the user requested, asked for, wanted or mentioned something in a conversation, and nothing else about them.
+A request that holds from now on ("wants short answers", "asked never to be called sir") is about the user: true.
+A task or project the ASSISTANT is to carry out ("wants a new project where the assistant studies whales") is not: false. A plan the user will carry out themselves ("wants to learn to sail") is: true.
+Something the user asked of ANOTHER person ("asked their boss for a raise") is about the user: true.
+
+Return ONLY JSON: {{"about_user": true}}
+
+NOTE:
+{fact}
+
+THE USER WROTE:
+{said}
+"""
+
+
+def maybe_a_request(fact) -> bool:
+    """§4YZ: must the worker be asked whether this note is about the owner at all? `restates_a_request` knows a fixed
+    list of things one asks for; "a healthcheck", "a new table", "a new project" were stored as facts."""
+    return bool(_MAYBE_REQUEST.search(str(fact or ""))) and not _DURABLE_CUE.search(str(fact or ""))
+
+
+def about_owner_prompt(fact, said) -> str:
+    return _ABOUT_OWNER_PROMPT.format(fact=str(fact), said=str(said)[:1200])
+
+
 #: §4WM r1 (D1): the owner says it is THEIR home — the only sentence the
 #: extractor fills root.address from. What failed: "Our office moved to Ermou
 #: 5, Athens 10563" replaced the address, and "Send the parcel to my work

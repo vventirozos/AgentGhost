@@ -51,7 +51,7 @@
     <h1>Mood and character</h1>
     <p class="subtitle">The agent has a mood that moves with what happens, wears off by itself, and is audible in how it words its replies, never in what they say. It also has a <strong>character that evolves</strong>: three dials (warmth, humour, directness) that move by themselves, a step at a time, from how its days go, and one sentence that says them and shapes how its replies to you are phrased.</p>
     <div class="hero-meta">
-      <span class="badge">Runs on: Mac Studio (eva) + Mac mini (nova)</span>
+      <span class="badge">Runs on: Mac Studio (eve) + Mac mini (nova)</span>
     </div>
   </section>
 
@@ -194,10 +194,10 @@
 
   <h2 id="where">Where it runs</h2>
   <ul>
-    <li>The mood, the journal, the character, the day record and introspect live in the agent on the Mac Studio (eva). None of them calls a model themselves; the mood hears from two services on the worker machine (nova): the sentiment service (the tone, emotions and intent reading of each owner message) and the correction judge, asked only when a message may be a correction.</li>
+    <li>The mood, the journal, the character, the day record and introspect live in the agent on the Mac Studio (eve). None of them calls a model themselves; the mood hears from two services on the worker machine (nova): the sentiment service (the tone, emotions and intent reading of each owner message) and the correction judge, asked only when a message may be a correction.</li>
     <li>The <strong>sentiment service</strong> runs on the Mac mini (nova): three models behind a fastText language check that lets only English through: a RoBERTa sentiment model (the tone), a GoEmotions model (the emotions), and, since 2026-11-20, a zero-shot DeBERTa model (the intent). Each extra model is optional: without it the service answers without that part.</li>
     <li>The face runs in your browser and on the handheld; it reads the mood from the agent's health endpoint.</li>
-    <li>The deploy record, the code snapshot and the manual are kept in the agent's data folder on eva (<code>system/self/</code>), never in the published source tree.</li>
+    <li>The deploy record, the code snapshot and the manual are kept in the agent's data folder on eve (<code>system/self/</code>), never in the published source tree.</li>
   </ul>
 
   <h2 id="limits">Limits and switches</h2>

@@ -63,7 +63,7 @@
     <h1>Memory</h1>
     <p class="subtitle">Closing the chat does not erase anything. Ghost keeps several kinds of memory, each good at a different question, and you can see, correct and delete what it holds.</p>
     <div class="hero-meta">
-      <span class="badge">Runs on: eva (Mac Studio)</span>
+      <span class="badge">Runs on: eve (Mac Studio)</span>
       <span class="badge good">Tor-only</span>
     </div>
   </section>
@@ -107,7 +107,7 @@
   <p>Not the same as memory: asking about one document you fed it ("in the Postgres manual, how do I…") uses <code>knowledge_base</code> query, which searches only that document. See <a href="documents.html">Documents</a>.</p>
 
   <h2 id="where">Where it runs</h2>
-  <p>Everything lives on <strong>eva</strong>, as plain files under <code>$GHOST_HOME/system/</code>: the stores in <code>system/memory/</code>, past conversations in <code>system/sessions/</code>. There is no outside database. Backing up <code>$GHOST_HOME</code> backs up the agent's whole memory; deleting it makes Ghost forget you completely. The embedding model runs locally; nothing about you is sent to a keyed service.</p>
+  <p>Everything lives on <strong>eve</strong>, as plain files under <code>$GHOST_HOME/system/</code>: the stores in <code>system/memory/</code>, past conversations in <code>system/sessions/</code>. There is no outside database. Backing up <code>$GHOST_HOME</code> backs up the agent's whole memory; deleting it makes Ghost forget you completely. The embedding model runs locally; nothing about you is sent to a keyed service.</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>

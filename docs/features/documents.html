@@ -49,13 +49,13 @@
     <h1>Documents</h1>
     <p class="subtitle">Hand Ghost a 400-page manual, a two-hour recording or a YouTube link, and it reads or transcribes it once, then answers questions with the section or timestamp the answer came from. It can also write its findings up as a clean PDF report.</p>
     <div class="hero-meta">
-      <span class="badge">Runs on: eva (Mac Studio), nova (Mac mini) for speech</span>
+      <span class="badge">Runs on: eve (Mac Studio), nova (Mac mini) for speech</span>
       <span class="badge good">Tor-only</span>
     </div>
   </section>
 
   <h2 id="what">What it does</h2>
-  <p>The <strong>knowledge_base</strong> tool is Ghost's document library. It takes text files, PDFs, web pages, audio and video files, and YouTube links. Each document is split into passages, each passage keeps its heading or its time range, and the whole thing is stored on eva.</p>
+  <p>The <strong>knowledge_base</strong> tool is Ghost's document library. It takes text files, PDFs, web pages, audio and video files, and YouTube links. Each document is split into passages, each passage keeps its heading or its time range, and the whole thing is stored on eve.</p>
   <p>Later, you ask about <em>that</em> document and only that document is searched. This matters: searching all of memory for an answer buried in a big manual works badly, because the manual competes with everything else. A document-scoped question returns more passages, with the section headings they came from.</p>
   <p>Going the other way, <strong>report_pdf</strong> turns research into a styled, multi-page A4 PDF that you can download from the reply.</p>
 
@@ -86,7 +86,7 @@
   </ol>
 
   <h2 id="where">Where it runs</h2>
-  <p>The library, ingestion and PDF writing run on <strong>eva</strong>. Speech-to-text runs on <strong>nova</strong> (Whisper). YouTube fetching goes over Tor from eva, helped by a local token service. Nothing is sent to a keyed outside API.</p>
+  <p>The library, ingestion and PDF writing run on <strong>eve</strong>. Speech-to-text runs on <strong>nova</strong> (Whisper). YouTube fetching goes over Tor from eve, helped by a local token service. Nothing is sent to a keyed outside API.</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>

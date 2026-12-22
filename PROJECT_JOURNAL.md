@@ -63515,8 +63515,30 @@ Performance page gave the old one as today's.
   answer: "not known now … the last known was …". "" when no server ever named a model, so nothing is guessed.
 - Said by `check_health` (Models line) and the overview through one reader (`introspect.main_model_reading`), and by
   `introspect(action="manual")` under its first line, where it wins over the pages. Not where others read the reply.
-- The pages that called Qwen4 today's model are corrected (22 doc files still call the agent's machine eva; it is eve). No prompt or tool description changed.
+- The pages that called Qwen4 today's model are corrected (the machine name: §4YZ). No prompt or tool description changed.
 - The first version read the last sync. A review showed it stating the OLD model as "right now" after a switch: the re-sync
   waits for an idle warm-up, and never replaces the name when the new server gives none. Hence the question at the lookup.
 - Known, not changed: when Splash's `/status` leads to no readable file, `probe_splash` keeps the file last read for the same
   model id, so another build under the same id would be named by the old file until `/status` answers.
+
+## §4YZ — Notes: requests kept out, the newest ones shown when a search finds nothing (operator 12-22: "proceed with all three")
+
+1. **Requests stored as facts.** 4 of 13 notes only repeated a request or a topic ("requested a healthcheck", "a new
+   table"). `restates_a_request` is a fixed list of nouns and missed all of them. A note worded like a request
+   (`attribution.maybe_a_request`) now gets one short worker question ("is this about the user?"); only a clear no drops
+   it. 46 invented cases twice on the live worker: 89 of 92 right, no real fact lost, 3 misses kept a throwaway note.
+   Not asked: a plain statement, "remember that …", a fact a profile field was written with.
+2. **Automatic memory.** Measured on 270 owner turns, not rebuilt: the note closest to "hello" is "the user's name is …"
+   (0.40), as close as a right one (0.27-0.40), so no distance picks them. The few newest notes in every prompt, replayed on
+   Muse: a bare "hello ghost." raised the hospital 2 of 2 (0 of 2 without), and the trip questions called recall either way. DO NOT
+   put notes into every prompt. Instead `recall` shows the 5 newest notes, said as unmatched, when a question about the
+   owner is answered by nothing. Review: 2 MAJOR (a corrupt profile let a hidden
+   description out; the evidence gate told the model "you have NO evidence" over the shown note) + 7 MINOR, fixed but one
+   (the 1200-character cut is never reached: the stored message is cut at 500). Second review: 1 MAJOR (a description
+   in other words than the stored one came out; now two shared words keep a note back) + 3 MINOR, fixed. Replay: the
+   trip question reached the BMW note, "blood type" and "mother's name" still say not stored.
+3. **Machine name.** The feature pages and the docs front page say eve. Dated records in the reference pages and the
+   clients' defaults (`http://eva:8000`, set by environment in use) are left.
+4. **Live after the deploy.** One trip question: the note was shown and not used. Replayed to the final answer, 10 runs each:
+   the live wording used it in 7, a rewording in 8, and neither brought it into 6 questions whose answer is not stored. Left
+   as it is. Judge such a wording on FINAL answers: on first steps alone the live one looked like 0 of 6.

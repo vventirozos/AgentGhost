@@ -65,7 +65,7 @@
 
   <h2 id="what">Four machines, what runs where</h2>
   <div class="machines">
-    <div class="machine"><h4>eve</h4><span class="spec">M5 Max, 36 GB; took over from eva, the Mac Studio, on 2026-12-16</span>
+    <div class="machine"><h4>eve</h4><span class="spec">Mac Studio, M5 Max, 36 GB; took over from eva on 2026-12-16</span>
       <ul>
         <li>The agent itself (launchd daemon, restarted if it dies)</li>
         <li>Main model: since 2026-12-21 Muse Glimmer 1.5 30B (a Q4_K_M build, 1,048,576 tokens of context), served by Splash. It also answers picture questions (vision). The agent adapts to whatever model is loaded through its model profile, and to the server that runs it: llama-server or <a href="../reference/performance/model_profile.html#splash">Splash</a> (§4YP)</li>
@@ -95,14 +95,14 @@
   <h2 id="flow">One request, across the machines</h2>
   <p>Say Elena asks by voice from the handheld: “Draw me a lighthouse at dusk and tell me tomorrow's weather.”</p>
   <ol class="flow">
-    <li><h4>Client → eva</h4><p>The handheld sends the audio to the agent's API on eva, with the owner's key.</p></li>
-    <li><h4>eva → nova</h4><p>The audio goes to Whisper on nova and comes back as text.</p></li>
-    <li><h4>eva: main model</h4><p>The agent builds the prompt (head, memories, conversation) and the main model on eva decides which tools to call.</p></li>
-    <li><h4>eva → Tor → internet</h4><p>The weather lookup leaves through Tor. Nothing goes out directly.</p></li>
-    <li><h4>eva → ghost</h4><p>The picture request goes to the Jetson; the finished image comes back and is looked at before the reply mentions it.</p></li>
-    <li><h4>eva → nova → client</h4><p>The reply text is spoken by Phonon on nova and streamed back to the handheld.</p></li>
+    <li><h4>Client → eve</h4><p>The handheld sends the audio to the agent's API on eve, with the owner's key.</p></li>
+    <li><h4>eve → nova</h4><p>The audio goes to Whisper on nova and comes back as text.</p></li>
+    <li><h4>eve: main model</h4><p>The agent builds the prompt (head, memories, conversation) and the main model on eve decides which tools to call.</p></li>
+    <li><h4>eve → Tor → internet</h4><p>The weather lookup leaves through Tor. Nothing goes out directly.</p></li>
+    <li><h4>eve → ghost</h4><p>The picture request goes to the Jetson; the finished image comes back and is looked at before the reply mentions it.</p></li>
+    <li><h4>eve → nova → client</h4><p>The reply text is spoken by Phonon on nova and streamed back to the handheld.</p></li>
   </ol>
-  <pre>handheld ─► eva (agent + main model) ─► nova (Whisper)
+  <pre>handheld ─► eve (agent + main model) ─► nova (Whisper)
                  │  ├─► Tor ─► internet (weather)
                  │  ├─► ghost (image)
                  │  └─► nova (helper model, TTS)
@@ -112,10 +112,10 @@
   <div class="scroll"><table>
     <thead><tr><th>You say or do</th><th>Which machines work</th></tr></thead>
     <tbody>
-      <tr><td>“What's new in astronomy this week?”</td><td>eva (model, Tor, browser in the sandbox)</td></tr>
-      <tr><td>Send a photo: “What plant is this?”</td><td>eva (vision runs on the main model)</td></tr>
-      <tr><td>“Paint Markos a cat in a raincoat”</td><td>eva and ghost</td></tr>
-      <tr><td>“Check your health”</td><td>eva reads its own records, including the state of nova, ghost and the labs</td></tr>
+      <tr><td>“What's new in astronomy this week?”</td><td>eve (model, Tor, browser in the sandbox)</td></tr>
+      <tr><td>Send a photo: “What plant is this?”</td><td>eve (vision runs on the main model)</td></tr>
+      <tr><td>“Paint Markos a cat in a raincoat”</td><td>eve and ghost</td></tr>
+      <tr><td>“Check your health”</td><td>eve reads its own records, including the state of nova, ghost and the labs</td></tr>
     </tbody>
   </table></div>
 
@@ -126,14 +126,14 @@
   <p><strong>One model slot.</strong> The main model has one slot, so the agent works hard to keep it for the conversation that matters; see <a href="performance.html">Performance</a>.</p>
 
   <h2 id="where">Where it runs</h2>
-  <p>Everything that holds data or decides anything runs on eva. nova, ghost and disorder are helpers: if one is off, the agent carries on without that ability (or, for side calls, falls back to the main model).</p>
+  <p>Everything that holds data or decides anything runs on eve. nova, ghost and disorder are helpers: if one is off, the agent carries on without that ability (or, for side calls, falls back to the main model).</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>
-    <li>eva has 36 GB of memory shared between the main model, the sandbox and the stores; that is why the model has a single slot.</li>
+    <li>eve has 36 GB of memory shared between the main model, the sandbox and the stores; that is why the model has a single slot.</li>
     <li>If Tor is down, the agent cannot reach the web at all. This is on purpose.</li>
     <li>Sandbox Tor has no off switch: its firewall rules live in the container's own <code>GHOST_TOR</code> chain, which code in the sandbox cannot flush. Provisioning (apt, pip, browser download) happens before the rules go in.</li>
-    <li>The handheld depends on eva; it does no model work itself.</li>
+    <li>The handheld depends on eve; it does no model work itself.</li>
   </ul>
 
   <!-- refs -->

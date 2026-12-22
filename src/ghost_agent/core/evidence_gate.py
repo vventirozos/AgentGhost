@@ -123,6 +123,11 @@ def row_call_facts(t: Dict[str, Any]) -> Tuple[Dict[str, Any], str, bool]:
     return args, content, is_error
 
 
+def _latest_notes_head() -> str:
+    from ..tools.memory import LATEST_NOTES_HEAD
+    return LATEST_NOTES_HEAD
+
+
 def _no_facts_head() -> str:
     """The research tools' no-facts banner head (one source of truth, §4NK r1)."""
     try:
@@ -154,7 +159,8 @@ def _empty_reason(name: str, args: Dict[str, Any], content: str,
             return f"{name}: no results"
         if name in ("deep_research", "darkweb_research") and _no_facts_head() in text:
             return f"{name}: no relevant facts in any loaded source"     # §4NJ banner
-    if name in ("recall", "knowledge_base"):
+    if name in ("recall", "knowledge_base") and not (name == "recall" and _latest_notes_head() in text):
+        # §4YZ: …unless recall showed the newest notes: "you have NO evidence" over the note that answers
         if _RECALL_ZERO_RE.search(text) or not text.strip():
             return f"{name}: nothing found"
         if _RECALL_WEAK_RE.search(text):

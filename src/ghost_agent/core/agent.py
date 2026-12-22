@@ -18337,6 +18337,24 @@ class GhostAgent:
                 out.append(pair)
         return out
 
+    async def _only_a_request(self, fact: str, said: str, model_name: str) -> bool:
+        """§4YZ: does this note only repeat what the owner asked for, or a topic they touched? One short worker call, only
+        for a note worded like one. No clear answer: the note is stored, as before."""
+        from ..memory.attribution import about_owner_prompt, maybe_a_request
+        if not maybe_a_request(fact):
+            return False
+        try:
+            payload = {"model": model_name, "stream": False, "temperature": 0.0, "max_tokens": 60,
+                       "messages": [{"role": "user", "content": about_owner_prompt(fact, said)}],
+                       "response_format": {"type": "json_object"}}
+            data = await self.context.llm_client.chat_completion(
+                payload, use_worker=True, is_background=True, off_main_only=True, timeout=45.0,
+                task_label="memory about")
+            return extract_json_from_text(data["choices"][0]["message"]["content"]).get("about_user") is False
+        except Exception as exc:  # noqa: BLE001 — a fact is never lost to this
+            logger.debug("request check skipped: %s: %s", type(exc).__name__, exc)
+            return False
+
     async def _matter_tag(self, fact: str, as_of, model_name: str) -> dict:
         """§4YT: the tag of a fact about something going on in the owner's life (memory/matters.py), {} for any other
         fact. One short worker call for a fact that is about to be stored; when it fails the fact is stored untagged."""
@@ -19057,6 +19075,11 @@ class GhostAgent:
                     if not (is_personal or is_technical):
                         pretty_log("Auto Memory Skip", f"Discarded generic knowledge [score {score:.2f}]: "
                                    f"{_shown(fact, 200)}", icon=Icons.SKIP)
+                        return "extracted"
+                    # §4YZ: not when the owner said "remember that …", nor for a fact a profile field was written with
+                    if (not _written_fields and not _asked_to_remember(fact, _claims)
+                            and await self._only_a_request(fact, _owner_only, model_name)):
+                        _skip_fact("it only repeats a request or a topic, not a fact about the owner")
                         return "extracted"
                     # `identity` still requires genuine high confidence. This
                     # one IS a semantic judgement about what deserves to be a

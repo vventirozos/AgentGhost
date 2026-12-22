@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Better notes about you
+
+- What you ask Ghost to do ("run a health check") is no longer kept as a fact about you.
+- When Ghost searches its memory about you and nothing matches, it now sees the last few things you told it. "What do
+  you remember about my trip" used to find nothing, although the note about taking the BMW was there. (§4YZ)
+
 ## 2026-12-22 — Ghost can say which model it runs on
 
 - The health check, the "how are you" overview and Ghost's own manual now name the main model, the program that serves
