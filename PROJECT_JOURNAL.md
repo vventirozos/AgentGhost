@@ -63542,3 +63542,20 @@ Performance page gave the old one as today's.
 4. **Live after the deploy.** One trip question: the note was shown and not used. Replayed to the final answer, 10 runs each:
    the live wording used it in 7, a rewording in 8, and neither brought it into 6 questions whose answer is not stored. Left
    as it is. Judge such a wording on FINAL answers: on first steps alone the live one looked like 0 of 6.
+
+## §4ZA — Dashboard: two fixed arcs, the chat between them (operator 12-22: likes, dislikes and a sketch; demo; "i like it"; "wire it up")
+
+1. **Asked for.** Kept: the cloud, the boxes, how they interact, colours spreading into the cloud. Disliked: boxes flying between
+   ring and edges, red wording ("looks like errors"), generated content that cannot be closed. Built first as a demo with a
+   made-up agent (`~/Data/AI/dashboard-demo`, :8123), then ported.
+2. **Now.** `arcs()` (stage.js) places six boxes a side for good and cuts the chat (`--chat`) to fit; the arcs keep to the cloud,
+   not to the window's edges. `talked()` (ui.js): the first reply moves the focus to the chat, later requests run behind it.
+   `sync(T)` replaces the automatic tiles: a box is lit and has one line under its name; cards open on hover or click only
+   (operator agreed). `closable`/`view`: pictures and chart files fold away, pictures open in full size. Red is for the cloud,
+   tool colours and failures; the dark red reply boxes of §4XZ are blue. Without WebGL there are no cards, only the step list.
+3. **Review.** First reader 2 MAJOR: `e.target.closest` in the window click handler missed a hit icon that its button had just
+   redrawn, so the arrow, speaker, bell and Stop also swapped the view (now `composedPath`; pinned by a test on the REAL
+   scene: the stub stage hid it); `decodeURIComponent` on `growth_50%.png` froze the page. 9 smaller. Second reader, of the
+   fixes: 5 MINOR (right-click held the redraw, a failed picture never asked again, chat over the boxes in low windows …), fixed.
+4. **Lessons.** Without the 3D scene the page falls back silently and position checks pass on empty lists: assert 12 `.l`
+   first. The scene clock adds at most .05 s a frame, so under software rendering timed effects look stuck.

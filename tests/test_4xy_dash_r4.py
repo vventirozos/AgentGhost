@@ -390,9 +390,9 @@ def test_a_step_that_began_while_the_tab_was_hidden_gets_its_tile_when_the_tab_i
     _hide(page, True)
     page.evaluate("t => window.__push(t)", _frame(seq=1, tools={"execute": 1}, label="Running the tests", running=True))
     page.wait_for_timeout(300)
-    assert page.locator(".tile").count() == 0                      # a hidden page draws none
+    assert page.evaluate("Object.keys(window.__boxes)") == []      # a hidden page draws nothing
     _hide(page, False)
-    page.wait_for_function("document.querySelectorAll('.tile').length === 1")
+    page.wait_for_function("window.__boxes['Code Sandbox']?.on && window.__boxes['Code Sandbox'].text === 'Running the tests'")
 
 
 def test_a_hidden_tab_still_writes_the_reply_and_catches_up_at_once_when_shown(page):

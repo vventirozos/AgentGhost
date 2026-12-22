@@ -472,13 +472,12 @@ def _hide(page, hidden):
 def test_a_step_that_ended_while_the_tab_was_hidden_does_not_leave_its_tile_running(page):
     push = _run_steps(page)
     push(seq=1, tools={"execute": 1}, label="One", running=True)
-    page.wait_for_selector(".tile")
+    page.wait_for_function("window.__boxes['Code Sandbox']?.on")
     _hide(page, True)
     push(seq=1, tools={"execute": 1}, summary="Ran a command", none="off")
     page.wait_for_timeout(200)
     _hide(page, False)
-    page.wait_for_selector(".tile.ok")                                        # before: "Working, 143 s" until the reply
-    assert page.text_content(".tile.ok header b") == "Code Sandbox"
+    page.wait_for_function("window.__boxes['Code Sandbox'].on === false")     # before: "Working, 143 s" until the reply
 
 
 def test_a_hidden_tab_draws_a_long_reply_at_the_pace_of_a_visible_one(page):

@@ -11,10 +11,12 @@ STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 STAGE = """
 import { initUI } from './ui.js?v=14';
 const TOOLS = ['Files', 'Web Search', 'Code Sandbox', 'System', 'Projects'];
-const box = {x: 700, y: 300, w: 40, h: 40}, el = document.createElement('div'); let reading = false;
+const box = {x: 700, y: 300, w: 40, h: 40}, el = document.createElement('div'); let reading = false; window.__boxes = {};
 const ui = initUI({calm: true, id: t => TOOLS.indexOf(t), name: i => TOOLS[i], color: () => '#fff', ink: () => '#fff', W: () => innerWidth, H: () => innerHeight,
   lit: () => false, cube: () => box, label: () => el, reading: () => reading, read: v => { reading = v; document.body.classList.toggle('reading', v); },
-  core: () => box, start() {}, stop() {}, think() {}, voice() {}});
+  core: () => box, think() {}, voice() {},
+  start: (i, text) => { window.__boxes[TOOLS[i]] = {on: true, bad: false, text}; }, text: (i, text) => { window.__boxes[TOOLS[i]].text = text; },
+  stop: (i, bad, text) => { Object.assign(window.__boxes[TOOLS[i]], {on: false, bad, text}); }});
 window.__stageClicks = 0; addEventListener('click', e => { if (!e.target.closest('button,#chat,#sessions')) window.__stageClicks++; });
 window.__hover = t => ui.hover(t ? TOOLS.indexOf(t) : -1); window.__marked = t => ui.marked(TOOLS.indexOf(t)); window.__click = t => ui.clickCube(TOOLS.indexOf(t));
 let last = performance.now(); requestAnimationFrame(function loop(n) { ui.step(Math.min(.05, (n - last) / 1000)); last = n; requestAnimationFrame(loop); });
@@ -1401,8 +1403,10 @@ def test_the_conversation_cannot_be_left_during_an_upload(page):
 
 
 # ---------- a project's tasks ----------
-def _tiles(page):
-    return page.evaluate("Object.fromEntries([...document.querySelectorAll('.tile')].map(e => [e.querySelector('header b').textContent, e.innerText]))")
+def _box(page, tool, on=True, bad=False):
+    """Waits until a tool's box is lit (or has gone dark, as a failure or not) and returns the line under its name."""
+    page.wait_for_function("([t, on, bad]) => { const b = window.__boxes[t]; return !!b && b.on === on && b.bad === bad; }", arg=[tool, on, bad])
+    return page.evaluate("t => window.__boxes[t].text", tool)
 
 
 def test_a_tasks_steps_light_their_own_cubes_under_their_task(page):
@@ -1415,23 +1419,26 @@ def test_a_tasks_steps_light_their_own_cubes_under_their_task(page):
     push(seq=1, tools={"manage_projects.autoadvance": 1}, label="Advancing the project", running=True)
     push(seq=1, tasks=tasks("now", "next", 0))
     push(**{"seq": 2, "in": 1, "task": "a", "tools": {"file_system.write": 1}, "label": "Writing a file", "running": True})
-    page.wait_for_function("document.querySelectorAll('.tile').length === 2")
-    t = _tiles(page)
-    assert "Writing a file" in t["Files"] and "0 of 2 tasks done" in t["Projects"] and "Write the <b>data</b>" in t["Projects"]
+    assert _box(page, "Files") == "Writing a file" and _box(page, "Projects") == "Advancing the project"
+    assert page.locator(".tile").count() == 0                            # no card opens by itself (operator 12-22)
+    _hover(page, "Projects")
+    page.wait_for_selector(".tile .k-tasks .now")
+    assert "0 of 2 tasks done" in page.inner_text(".tile") and "Write the <b>data</b>" in page.inner_text(".tile")
     push(**{"seq": 2, "in": 1, "task": "a", "tools": {"file_system.write": 1}, "summary": "Wrote a file", "none": "task"})
     push(**{"seq": 3, "in": 1, "task": "a", "tools": {"manage_projects.task_update": 1}, "label": "Updating a task", "running": True})
     push(**{"seq": 3, "in": 1, "task": "a", "tools": {"manage_projects.task_update": 1}, "summary": "Updated a task", "none": "task"})
-    page.wait_for_function("document.querySelector('.tile.ok header b')?.textContent === 'Files'")
-    assert page.locator(".tile.ok").count() == 1                         # Projects still works, whatever its own steps did
+    assert _box(page, "Files", on=False) == "Wrote a file"
+    _box(page, "Projects")                                               # still works, whatever its own steps did
     push(seq=1, tasks=tasks("done", "now", 1))
     push(**{"seq": 4, "in": 1, "task": "b", "tools": {"execute": 1}, "label": "Running a command", "running": True})
     push(**{"seq": 4, "in": 1, "task": "b", "tools": {"execute": 1}, "summary": "Ran a command (failed)", "failed": 1, "none": "task",
             "results": [{"tool": "execute", "kind": "code", "rows": [["cmd", "$ python train.py"]]}]})
-    page.wait_for_function("document.querySelector('.tile.bad header b')?.textContent === 'Code Sandbox'")
-    assert "1 of 2 tasks done" in _tiles(page)["Projects"]
+    assert _box(page, "Code Sandbox", on=False, bad=True) == "Ran a command (failed)"
+    page.wait_for_function("document.querySelector('.tile').innerText.includes('1 of 2 tasks done')")    # an open card moves along
+    _hover(page, None)
     push(seq=1, tasks={"done": 2, "of": 2, "items": [{"id": "b", "title": "Train it", "state": "done"}]})
     push(seq=1, tools={"manage_projects.autoadvance": 1}, summary="Advanced the project's tasks", none="off")
-    page.wait_for_function("[...document.querySelectorAll('.tile')].find(e => e.textContent.includes('Projects'))?.classList.contains('ok') ?? true")
+    assert _box(page, "Projects", on=False) == "Advanced the project's tasks"
     page.evaluate("t => window.__push(t)", "data: " + json.dumps({"choices": [{"delta": {"content": "All done."}}]}) + "\n\ndata: [DONE]\n\n")
     page.evaluate("window.__end()")
     _idle(page)
@@ -1456,25 +1463,25 @@ def test_a_step_that_goes_while_the_tab_is_hidden_does_not_keep_the_tile_running
     push = _run_steps(page)
     push(seq=1, tools={"execute": 1}, label="One", running=True)
     push(seq=2, tools={"execute": 1}, label="Two", running=True)
-    page.wait_for_selector(".tile")
+    _box(page, "Code Sandbox")
     page.evaluate("Object.defineProperty(document, 'hidden', {value: true, configurable: true})")
     push(seq=1, gone=True)
     page.wait_for_timeout(200)
     page.evaluate("delete document.hidden")
     push(seq=2, tools={"execute": 1}, summary="Ran a command", none="off")
-    page.wait_for_selector(".tile.ok")
+    assert _box(page, "Code Sandbox", on=False) == "Ran a command"
 
 
-@pytest.mark.parametrize("outer, inner, end", [(1, 0, "bad"), (0, 1, "ok")])
-def test_the_projects_tile_ends_as_the_whole_call_did(page, outer, inner, end):
+@pytest.mark.parametrize("outer, inner", [(1, 0), (0, 1)])
+def test_the_projects_box_ends_as_the_whole_call_did(page, outer, inner):
     push = _run_steps(page)
     tool = {"manage_projects.autoadvance": 1}
     push(seq=1, tools=tool, label="Advancing", running=True)
     push(seq=1, tasks={"done": 0, "of": 1, "items": [{"id": "a", "title": "Only task", "state": "now"}]})
-    page.wait_for_selector(".tile .k-tasks .now")
+    _box(page, "Projects")
     push(**{"seq": 2, "in": 1, "task": "a", "tools": tool, "summary": "Updated a task", "failed": inner, "none": "task"})
     push(seq=1, tools=tool, summary="Advanced the tasks", failed=outer, none="off")
-    page.wait_for_selector(".tile." + end)
+    assert _box(page, "Projects", on=False, bad=bool(outer)) == "Advanced the tasks"
     assert page.locator(".steps .k-tasks .now").count() == 0 and page.locator(".steps .k-tasks .open").count() == 1    # over: nothing runs
 
 

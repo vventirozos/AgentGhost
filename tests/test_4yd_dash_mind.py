@@ -439,9 +439,7 @@ def test_the_ring_is_the_twelve_tools_again_and_the_mind_has_no_shape():
     assert len(tools) == 12 and "Mind" not in [n for n, _ in tools]
     for gone in ("mindShape", "MIND_R", "N_TOOLS", "SLOT", "OctahedronGeometry", "'l mind'", "bulb:"):
         assert gone not in src, gone
-    assert "const ang=(75-30*i)*Math.PI/180" in src and "const RX=5.15, RY=3.2, HALF=.41;" in src, "where the cubes stood before"
-    assert "row=i<6?i:11-i, top=60+u*.75, y=top+row*(H-top-u*.8)/5;" in src
-    assert "atan(p.y,p.x)/6.28318*12.;" in src and "const any=cubes.some(c=>c.target);" in src
+    assert "const any=cubes.some(c=>c.target);" in src
     page = (DASH / "index.html").read_text()
     assert ".l.mind" not in page
     live = (DASH / "live.js").read_text()
@@ -464,20 +462,19 @@ reading=true; r.push(onCloud(750,390)); console.log(JSON.stringify(r));"""], cap
             "'#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY)) over=MIND;") in src
     assert "name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:TOOLS[id(n)][1]," in src
     assert "cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el," in src, "live 12-19: a card reads its cube's label; the Mind has none"
-    assert "if(i<0){ if(reading?plain:Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit) ui.toggle(); return; } ui.clickCube(i); });" in src, "a click on the cloud still changes the view"
+    assert "if(i<0){ if(plain) ui.toggle(); return; } ui.clickCube(i); });" in src, "a click on the cloud still changes the view"
 
 
 def test_the_minds_card_is_for_the_resting_pointer_on_the_stage_only():
     ui = (DASH / "ui.js").read_text()
     assert "const MIND=stage.id('Mind'), own=i=>i>=0&&i===MIND," in ui
-    assert "(own(over)?!stage.reading():stage.reading()&&!(turn&&!turn.answering))" in ui
+    assert "if(over>=0&&over!==quiet&&(!own(over)||!stage.reading())&&" in ui
     assert "function peekMind(i){ if(stage.reading()||!ofTurn()||cards.some(c=>c.i===i)) return null;" in ui, "not beside a reply, not before the first question"
     assert "function clickCube(i){ if(own(i)) return;" in ui
     assert "for(const c of [...cards]) if(v?c.mind:c.peek&&!(c.mind&&c.kept)) close(c);" in ui, "the reply view closes it"
-    assert "!own(i)&&usedBy(stage.name(i)).length>0" in ui
+    assert "!own(i)&&!turn&&usedBy(stage.name(i)).length>0" in ui
     for gone in ("lightMind", "saidLeft", "mindLit", "stage.sub", "stage.start(MIND"):
         assert gone not in ui, gone
-    assert "[...Array(12).keys()].map(i=>stage.label(i).getBoundingClientRect())" in ui
 
 
 def test_the_page_without_the_3d_scene_is_as_it_was():
@@ -554,7 +551,7 @@ def test_beside_a_reply_a_click_on_empty_space_shows_the_stage_and_text_keeps_it
     assert "const emptyOfLog=t=>t.id==='log'||!!t.classList?.contains('msg');" in src, "the scroller and a message's row: never a paragraph, a link, a chart"
     assert "const t=e.target, plain=plainClick(down,e.clientX,e.clientY,picked());" in src
     assert "if(reading&&plain&&emptyOfLog(t)){ ui.toggle(); return; }" in src
-    assert "if(t.closest?.('#sessions,#alerts,#chat,.tile,dialog,.l,button,a,input,textarea,select,summary,[role=button]')) return;" in src, "nothing that is clicked for itself changes the view"
+    assert "if(e.composedPath().some(n=>n.matches?.('#sessions,#alerts,#chat,.tile,dialog,.l,button,a,input,textarea,select,summary,[role=button]'))) return;" in src, "nothing that is clicked for itself changes the view"
     page = (DASH / "index.html").read_text()
     assert 'id="log"' in page and "#chat>*{pointer-events:auto}" in page, "the conversation's scroller is what a click on a gap lands on"
     assert "h('div','msg bot')" in (DASH / "ui.js").read_text()
@@ -576,7 +573,7 @@ console.log(JSON.stringify(L));
 """)
     assert got == [0, 326, 326, 10, 0, 0]
     ui = (DASH / "ui.js").read_text()
-    assert "runSecs(c.since,Date.now())" in ui and "c.since=s;" in ui and "c.t+=" not in ui
+    assert "runSecs(s,Date.now())" in ui and "c.t+=" not in ui
 
 
 def test_every_tool_box_has_its_own_colour_and_both_lists_agree():

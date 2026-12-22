@@ -8,6 +8,14 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — A calmer dashboard
+
+- The tool boxes on `/dash` stand still in two half-ellipses at the sides, and the chat opens between them. A new or
+  cleared conversation shows the cloud; from the first reply on the chat stays in front and the work runs behind it.
+- Each box says in one line what it is doing. Cards open only when you point at a box or click it, and close with × or Esc.
+- Pictures and charts Ghost made can be folded away and brought back; a click opens a picture in full size.
+- Red wording is gone from the page: red is for the cloud and for what failed. (§4ZA)
+
 ## 2026-12-22 — Better notes about you
 
 - What you ask Ghost to do ("run a health check") is no longer kept as a fact about you.
