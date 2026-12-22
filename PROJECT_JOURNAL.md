@@ -63679,3 +63679,9 @@ Performance page gave the old one as today's.
    phrase while Ghost works) kept counting and none came after. Now it closes without a sound when the reading begins (`nap('reading')`), and a
    whole one opens at the end. An open window and a reading never overlap.
 9. **Not tested here.** Real loudspeakers and AirPods: all numbers are from mixed recordings. The operator confirmed "stop" with AirPods Pro.
+
+## §4ZI — `remote.sh` and services that speak HTTPS (operator 12-22: "how to do it with remote.sh ?")
+
+`remote.sh funnel|serve` always proxied to `http://127.0.0.1:<port>`; the web interface on 8080 is TLS only, so it could not be
+mapped. `local_target` now tries a TLS handshake (curl `time_appconnect`, max 3 s): finished → `https+insecure://127.0.0.1:<port>`,
+else `http://` as before. Pinned in `tests/test_remote_serve_scripts.py` with a real TLS and a real plain server.

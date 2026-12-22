@@ -11,13 +11,17 @@ What matters (each was a bug, or would be one):
   * `off --public` never removes a tailnet-only mapping; `off` on an unmapped port is quiet and exit 0;
   * a bare call, a bad port or an unknown option exits 2 BEFORE tailscale is called;
   * the CLI is found in the macOS app bundle (it is not on PATH there);
+  * a local service that speaks HTTPS itself (the web interface) is proxied over https, everything else over http;
   * the agent's own hint is a command this script accepts.
 """
 import json
 import os
 import shutil
+import ssl
 import stat
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -50,7 +54,7 @@ if [ "$off" = 1 ]; then
   jq --arg k "box.example.ts.net:$p" --arg p "$p" 'del(.Web[$k]) | del(.TCP[$p]) | del(.AllowFunnel[$k])' "$FAKE_STATE" > "$new"
 else
   echo "Available within your tailnet: noise the script must not print"
-  jq --arg k "$key" --arg p "$port" --arg t "http://127.0.0.1:$local_port" --argjson pub "$([ "$cmd" = funnel ] && echo true || echo false)" \
+  jq --arg k "$key" --arg p "$port" --arg t "$local_port" --argjson pub "$([ "$cmd" = funnel ] && echo true || echo false)" \
      '.TCP[$p] = {HTTPS: true} | .Web[$k] = {Handlers: {"/": {Proxy: $t}}} | if $pub then .AllowFunnel[$k] = true else del(.AllowFunnel[$k]) end' "$FAKE_STATE" > "$new"
 fi
 mv "$new" "$FAKE_STATE"
@@ -108,7 +112,7 @@ def test_the_agents_hint_is_a_command_the_script_accepts(run):
 def test_serve_is_one_to_one_tailnet_only_and_quiet(run):
     rc, out, err = run("serve", "8100")
     assert rc == 0 and _targets(run) == {"8100": ("http://127.0.0.1:8100", False)}
-    assert run.calls() == ["serve --bg --yes --https=8100 8100"]
+    assert run.calls() == ["serve --bg --yes --https=8100 http://127.0.0.1:8100"]
     assert "https://box.example.ts.net:8100/" in out and "remote.sh off 8100" in out
     assert "noise" not in out + err and len(out.splitlines()) == 2
     run("serve", "8101", "9000")
@@ -148,7 +152,7 @@ def test_serve_over_a_public_mapping_takes_it_off_the_internet_first(run):
     run("funnel", "8100", "8443")
     assert run("serve", "--force", "8100", "8443")[0] == 0
     assert _targets(run)["8443"] == ("http://127.0.0.1:8100", False)
-    assert run.calls()[1:] == ["funnel --https=8443 off", "serve --bg --yes --https=8443 8100"]
+    assert run.calls()[1:] == ["funnel --https=8443 off", "serve --bg --yes --https=8443 http://127.0.0.1:8100"]
 
 
 def test_a_dry_run_changes_nothing(run):
@@ -218,3 +222,37 @@ def test_a_missing_tailscale_is_said(run, tmp_path):
     if rc == 0:
         pytest.skip("a tailscale is installed at one of the fixed paths")
     assert rc == 1 and "tailscale CLI not found" in err
+
+
+class _Refuses(BaseHTTPRequestHandler):
+    """Answers 401 like the web interface without its key: the scheme must not depend on the answer."""
+    def do_GET(self):
+        self.send_response(401); self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.mark.parametrize("tls", [True, False])
+@pytest.mark.parametrize("cmd,port", [("funnel", "443"), ("serve", "8443")])
+def test_the_scheme_follows_what_the_local_service_speaks(run, tmp_path, tls, cmd, port):
+    """12-22: `funnel 8080` proxied plain http to the HTTPS web interface, which cannot answer it."""
+    if not shutil.which("curl") or not shutil.which("openssl"):
+        pytest.skip("curl and openssl are needed")
+    srv = HTTPServer(("127.0.0.1", 0), _Refuses)
+    if tls:
+        crt, key = str(tmp_path / "c.pem"), str(tmp_path / "k.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=box",
+                        "-keyout", key, "-out", crt], check=True, capture_output=True)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        local = str(srv.server_port)
+        want = f"{'https+insecure' if tls else 'http'}://127.0.0.1:{local}"
+        assert run(cmd, local, port)[0] == 0
+        assert _targets(run)[port] == (want, cmd == "funnel")
+        assert "Nothing to do" in run(cmd, local, port)[1]
+    finally:
+        srv.shutdown(); srv.server_close()

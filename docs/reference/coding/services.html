@@ -271,7 +271,9 @@
 bin/remote.sh off 8100       # remove it (`off` alone, or `off all`: every mapping)
 bin/remote.sh status         # what is mapped now
 bin/remote.sh funnel 8100    # PUBLIC internet, on 443 (or 8443, 10000); `off --public` removes only public ones
+bin/remote.sh funnel 8080    # the web interface on the PUBLIC internet; its API key is the only protection
 bin/remote.sh --help</code></pre>
+    <p>A local service that speaks HTTPS itself, like the web interface, is detected and reached over HTTPS; everything else over plain HTTP.</p>
     It refuses to replace a different mapping on the same port without <code>--force</code>, <code>-n</code> shows what would happen and changes nothing, and it needs <code>jq</code>.
     The helper self-discovers the <code>tailscale</code> CLI (including the
     macOS GUI app bundle, where it is <em>not</em> on <code>PATH</code>), maps

@@ -32,6 +32,8 @@ Usage:
            The port defaults to the local port.
   funnel   Anyone on the internet can reach it: the service must do its own
            authentication. The port is 443 (default), 8443 or 10000.
+           (serve and funnel: a local service that speaks HTTPS itself is
+           detected and reached over HTTPS.)
   off      Removes the mapping on that port, public or not. "all" (the
            default) removes every mapping. With --public only public
            mappings are removed; tailnet-only ones stay.
@@ -52,6 +54,7 @@ Examples:
   funnel
     remote.sh funnel 8100           public: https://<host>/ (port 443) -> local 8100
     remote.sh funnel 8100 8443      public: https://<host>:8443/ -> local 8100
+    remote.sh funnel 8080           public: the web interface (HTTPS, needs its key)
     remote.sh funnel -f 8100        make public a port 443 that is mapped already
 
   off
@@ -176,6 +179,19 @@ quiet() {
 
 MAP="$(mappings)" || die "cannot read the tailscale config (is tailscale running?)"
 
+# local_target <port>: the address tailscale must proxy to. A service that speaks HTTPS itself (the web
+# interface on 8080) answers plain HTTP with nothing, so it needs https; "+insecure" because its certificate
+# is for the host's name, not for 127.0.0.1 (this hop never leaves the host). A finished TLS handshake
+# decides, not the HTTP answer. Nothing listening, or no curl: plain http, as before.
+local_target() {
+    local tls
+    tls="$(curl -sk --noproxy '*' --max-time 3 -o /dev/null -w '%{time_appconnect}' "https://127.0.0.1:$1/" 2>/dev/null)" || true
+    case "$tls" in
+        *[1-9]*) echo "https+insecure://127.0.0.1:$1" ;;
+        *) echo "http://127.0.0.1:$1" ;;
+    esac
+}
+
 # remove_port <port>: whatever is on it
 remove_port() {
     local kind target
@@ -194,7 +210,7 @@ status)
     ;;
 
 serve|funnel)
-    WANT="http://127.0.0.1:$LOCAL_PORT"
+    WANT="$(local_target "$LOCAL_PORT")"
     if [ "$CMD" = funnel ]; then KIND=public; LABEL="PUBLIC"; else KIND=tailnet; LABEL="Tailnet only"; fi
     NOW_KIND="$(field "$MAP" "$PORT" 2)"; NOW_TARGET="$(field "$MAP" "$PORT" 3)"
     if [ "$NOW_KIND" = "$KIND" ] && [ "$NOW_TARGET" = "$WANT" ]; then
@@ -216,7 +232,7 @@ serve|funnel)
     if [ "$CMD" = serve ] && [ "$NOW_KIND" = public ]; then
         remove_port "$PORT" || die "could not take port $PORT off the public internet first"
     fi
-    quiet "$TS" "$CMD" --bg --yes --https="$PORT" "$LOCAL_PORT" || die "tailscale could not make the mapping"
+    quiet "$TS" "$CMD" --bg --yes --https="$PORT" "$WANT" || die "tailscale could not make the mapping"
     MAP="$(mappings)" || die "cannot read the tailscale config back"
     if [ "$(field "$MAP" "$PORT" 2)" != "$KIND" ] || [ "$(field "$MAP" "$PORT" 3)" != "$WANT" ]; then
         die "tailscale reported success, but port $PORT is not mapped as asked; check: $ME status"

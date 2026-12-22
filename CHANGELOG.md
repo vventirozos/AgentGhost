@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — remote.sh can publish the web interface
+
+- `remote.sh funnel 8080` (public) and `remote.sh serve 8080 <port>` (tailnet) now work: the script notices that the interface speaks
+  HTTPS and connects that way. Before, it always used plain HTTP. (§4ZI)
+
 ## 2026-12-22 — Interrupt the reading by talking
 
 - While a reply is read aloud, just talk: Ghost lowers its voice at once, stops reading when it hears real words, and listens ten
