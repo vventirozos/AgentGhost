@@ -83,7 +83,8 @@ logger = logging.getLogger("GhostAgent")   # §4NV: __name__ reached neither the
 # The address is a SETTING, never a default here: the tree is published (12-08). Unset = no audio node.
 AUDIO_NODE_URL = os.environ.get("GHOST_AUDIO_NODE_URL", "").strip().rstrip("/")
 AUDIO_NODE_MODEL = os.environ.get("GHOST_AUDIO_NODE_MODEL", "gemma")
-# §4SL (2026-10-31): whisper.cpp `whisper-server` on nova. When set, every
+# The speech server on nova (§4SL whisper-server; since 2026-12-22 stt-service with
+# Cohere Transcribe 2 Nano, which answers the same call). When set, every
 # window goes to `{STT_URL}/inference` and the Gemma chat path above is not
 # used (measured on nova: Greek WER 60.8 % on Gemma vs 12.2 % on Whisper
 # large-v3 q5_0 + tuned VAD, 9.1 s vs 3.4 s per clip). Whisper decodes long audio itself in 30 s
@@ -368,7 +369,7 @@ def _post_json(url: str, payload: dict, timeout: float) -> dict:
 
 def _backend_name() -> str:
     """What failure messages call the transcription backend."""
-    return "whisper server" if STT_URL else "audio node"
+    return "speech server" if STT_URL else "audio node"
 
 
 def _post_inference(url: str, payload: dict, timeout: float) -> dict:
@@ -387,17 +388,17 @@ def _post_inference(url: str, payload: dict, timeout: float) -> dict:
             resp = client.post(url, files={"file": ("window.wav", payload["wav"], "audio/wav")},
                                data=payload.get("fields") or {})
     except httpx.TransportError as exc:
-        raise TransientNodeError(f"whisper server unreachable: {type(exc).__name__}: {exc}") from exc
+        raise TransientNodeError(f"speech server unreachable: {type(exc).__name__}: {exc}") from exc
     if resp.status_code in (429, 500, 502, 503, 504):
         raise TransientNodeError(
-            f"whisper server returned HTTP {resp.status_code}: {(resp.text or '')[:200]}")
+            f"speech server returned HTTP {resp.status_code}: {(resp.text or '')[:200]}")
     if resp.status_code != 200:
         raise RuntimeError(
-            f"whisper server returned HTTP {resp.status_code}: {(resp.text or '')[:200]}")
+            f"speech server returned HTTP {resp.status_code}: {(resp.text or '')[:200]}")
     try:
         return resp.json()
     except ValueError as exc:
-        raise TransientNodeError("whisper server returned a non-JSON body") from exc
+        raise TransientNodeError("speech server returned a non-JSON body") from exc
 
 
 _audio_model = {"path": ""}
@@ -520,7 +521,7 @@ def transcribe_window_full(wav_bytes: bytes, *, post_fn: Optional[Callable] = No
     if STT_URL:
         return _transcribe_window_whisper(wav_bytes, post_fn=post_fn)
     if post_fn is None and not AUDIO_NODE_URL:
-        raise RuntimeError("no speech-to-text service is configured: set GHOST_STT_URL (whisper) "
+        raise RuntimeError("no speech-to-text service is configured: set GHOST_STT_URL (stt-service) "
                            "or GHOST_AUDIO_NODE_URL (an audio-capable llama-server)")
     post = post_fn or _post_json
     data = post(f"{AUDIO_NODE_URL}/v1/chat/completions", _for_audio_node(build_payload(wav_bytes)), WINDOW_TIMEOUT_S)
@@ -558,18 +559,19 @@ def whisper_reply_is_silence(text: str) -> bool:
 
 
 def _transcribe_window_whisper(wav_bytes: bytes, *, post_fn: Optional[Callable] = None) -> Tuple[str, bool]:
-    """§4SL: one window through whisper-server. Whisper has no token budget
-    to exhaust, so a window is never TRUNCATED; ``{"error": …}`` in a 200
-    body is a failure (a gap), never silence."""
+    """One window through the speech server (whisper.cpp's ``/inference``, answered
+    by stt-service since 2026-12-22). ``truncated`` in the reply says the model ran
+    into its output cap; ``{"error": …}`` in a 200 body is a failure (a gap),
+    never silence."""
     post = post_fn or _post_inference
     data = post(f"{STT_URL}/inference",
                 {"wav": wav_bytes,
                  "fields": {"response_format": "json", "temperature": "0.0", "language": STT_LANGUAGE}},
                 WINDOW_TIMEOUT_S)
     if not isinstance(data, dict):
-        raise RuntimeError("malformed response from the whisper server: not a JSON object")
+        raise RuntimeError("malformed response from the speech server: not a JSON object")
     if data.get("error"):
-        raise RuntimeError(f"whisper server error: {str(data['error'])[:200]}")
+        raise RuntimeError(f"speech server error: {str(data['error'])[:200]}")
     # segment line breaks → spaces; the chunker re-splits by sentence anyway
     text = " ".join(str(data.get("text") or "").split())
     # Whisper's tags are not the Gemma sentinels: "(Music) Thanks everyone
@@ -578,7 +580,7 @@ def _transcribe_window_whisper(wav_bytes: bytes, *, post_fn: Optional[Callable] 
     # rule as interface/voice.py, so the mic and ingest agree.
     if whisper_reply_is_silence(text):
         return "", False
-    return text, False
+    return text, data.get("truncated") is True
 
 
 def transcribe_window(wav_bytes: bytes, *, post_fn: Optional[Callable] = None) -> str:
@@ -732,9 +734,12 @@ def iter_audio_chunks(
         covered_to = max(covered_to, end)       # the window RAN; its tail is a gap, not a redo
         if cut:
             st.truncated_windows += 1
-            st.errors.append(f"{format_timestamp(start)}: transcript cut short at the "
-                             f"{WINDOW_MAX_TOKENS}-token budget")
-            st.gaps.append(f"{format_timestamp(start)}–{format_timestamp(end)} (tail cut at the token budget)")
+            # The speech server's cap is per ~35 s piece and is no setting of ours; its later pieces are kept.
+            cap, lost = (("speech model's output cap", "part of it") if STT_URL
+                         else (f"{WINDOW_MAX_TOKENS}-token budget", "tail"))
+            st.errors.append(f"{format_timestamp(start)}: transcript cut short at the {cap}")
+            st.gaps.append(f"{format_timestamp(start)}–{format_timestamp(end)} ({lost} cut at the "
+                           f"{'output cap' if STT_URL else 'token budget'})")
         if text:
             st.chars += len(text)
             st.transcript.append((start, end, text))

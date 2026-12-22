@@ -89,7 +89,7 @@ Two tiers. The **guide** is written for a beginner-to-intermediate reader:
 | [What Ghost Agent can do](https://vventirozos.github.io/AgentGhost/) | Every feature on one page, the four machines, and whether it's a good fit. |
 | [Getting started](https://vventirozos.github.io/AgentGhost/start/getting-started.html) | Prerequisites in order, environment variables, verifying the install. |
 | [Interfaces](https://vventirozos.github.io/AgentGhost/features/interfaces.html) | Web console, Slack, the handheld, the CLI and the API. |
-| [Voice](https://vventirozos.github.io/AgentGhost/features/voice.html) | Talk to it and hear it answer: Whisper speech-to-text, Phonon (English) and macOS (Greek) voices. |
+| [Voice](https://vventirozos.github.io/AgentGhost/features/voice.html) | Talk to it and hear it answer: local speech-to-text (Cohere Transcribe 2 Nano), Phonon (English) and macOS (Greek) voices. |
 | [Search & the web](https://vventirozos.github.io/AgentGhost/features/search.html) | Web search, deep research and the browser — over Tor only. |
 | [Dark-web search](https://vventirozos.github.io/AgentGhost/features/darkweb.html) | Search and research .onion sites through Ahmia, Torch and Torgle. |
 | [Pictures](https://vventirozos.github.io/AgentGhost/features/pictures.html) | Generate and edit images, likeness from real photos, and vision. |

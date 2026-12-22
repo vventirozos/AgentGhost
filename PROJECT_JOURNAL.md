@@ -63580,6 +63580,38 @@ Performance page gave the old one as today's.
    place, so "as is" ran with the changed one. Copy per call, and assert at the end that the source is untouched.
 5. **Live.** Restarted on the reviewed code; a page asked for in three parts (6.5 + 5.2 + 1.2 KB) was written first time, no block.
 
+## §4ZC — Speech-to-text: Cohere Transcribe 2 Nano replaces Whisper on nova (operator 12-22: "i don't like how voice works"; "build stage 1")
+
+1. **Why.** Listening was the slow part: Whisper large-v3 needed 2.6 s for a 5.4 s sentence, speaking takes 0.08-0.2 s. Same clips
+   on nova: ~9 s of English 2.70 → 0.15 s, Greek 3.49 → 0.19 s; WER 5.0 → 5.5 % and 12.2 → 8.3 % (10 clips each). Nano alone on
+   100 clips each with Gemma generating: 4.9 % / 8.1 %, slowest 0.81 s.
+2. **Now.** `interface/stt-service` (`com.local.stt-service`, nova :8090) answers whisper.cpp's `/inference`, so callers and
+   `GHOST_STT_URL` are unchanged. It binds the tailnet address only (whisper-server listened on every interface). Whisper's job is
+   kept as `/Library/LaunchDaemons/com.local.whisper-server.plist.off`, the way back is in the service's README.
+3. **Lost.** 14 languages instead of ~100, and the model does not say which it heard: Russian or Turkish speech comes out as wrong text.
+4. **Review.** No MAJOR, 4 MINOR, fixed. My re-read of cut audio in pieces rested on a wrong reading (the runtime carries on after a
+   cut piece), so it was removed. A cut is `"truncated": true`: ingest reports a gap, the interface logs a warning.
+5. **Next.** Stage 2 = §4ZD. Not tested: the operator's own voice.
+
+## §4ZD — Hands-free conversation on the dashboard (operator 12-22: "proceed with stage 2.")
+
+1. **What.** On `/dash` a click on the mic opens a conversation: it stays open, a pause sends (0.7 s when the sentence sounds
+   finished, 1.8 s when not), talking over a reply pauses it, words interrupt, noise lets it go on. Holding the button records one
+   message. `static/dash/converse.js` (decisions, no browser code), `mic.js` + `mic-worklet.js`, wiring in `ui.js`.
+2. **End of turn.** Smart Turn v3.2 (11 MB, CPU, 0.02 s) in `stt-service`, asked with `turn=1`. As shipped, on 60 read sentences per
+   language: 95 % of whole ones called finished, but also 67 % (English) / 52 % (Greek) of ones cut at an inner pause. So it only
+   chooses how long to wait. Punctuation alone was worse (93 % / 72 % of cut ones).
+3. **Echo.** Matching text alone threw away real answers in the reply's words ("the evening ferry"). Now also physical: the reply
+   is paused when sound is heard, so its echo ends within 0.5 s and a person goes on.
+4. **Review.** 6 MAJOR, 7 MINOR, all fixed, each with a test; 20 undo checks. The tests had missed them because every reply came in one piece
+   and every test began with silence. Lesson: a fake that delivers all at once hides everything that happens in between.
+5. **Environment.** Chromium's audio output on eve was stuck that day (`AudioContext` stays suspended), which broke a test of the
+   untouched tree too. The dash tests now run with `--disable-audio-output`; `mic.js` reports a microphone that gives no sound.
+6. **First live try failed.** The microphone opened, no speech was detected, nothing told the operator why. The laptop's lid was closed and
+   macOS then switches its own microphone, the system default, off (likely cause, not proven). Now the page names the microphone, says when it
+   gives only zeros, and hears speech down to half the level. The operator then confirmed that it works. The earlier tests all used clean, loud recordings.
+7. **Not tested.** Loudspeakers, Safari. Classic page and handheld: unchanged, a later step.
+
 ## §4ZE — Live tool-call check, and what the thinking argued about (operator 12-22: "make sure all tool calls behave", "also examine the agents thinking")
 
 1. **Live check.** 38 requests, 70 calls, 26 tools: no missing, blank, mistyped or unknown field. Not exercised: writes a

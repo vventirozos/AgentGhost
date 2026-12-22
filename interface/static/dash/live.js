@@ -153,7 +153,8 @@ export const api = {
   sessions: async () => (await ok(await call('/api/sessions'))).json(),
   forget: async (id) => { const r = await call(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }); if (r.status !== 404) await ok(r); },
   say: async (text) => (await ok(await post('/api/tts', { text }))).arrayBuffer(),
-  hear: async (blob, name) => { const f = new FormData(); f.append('file', blob, name); return (await ok(await call('/api/stt', { method: 'POST', body: f }))).json(); },
+  // `turn`: a pause in a conversation; the answer then also says whether the speaker seems to have finished ({text, ended})
+  hear: async (blob, name, turn) => { const f = new FormData(); f.append('file', blob, name); if (turn) f.append('turn', '1'); return (await ok(await call('/api/stt', { method: 'POST', body: f, ...(turn ? { signal: AbortSignal.timeout(20000) } : {}) }))).json(); },
   health: async () => (await ok(await call('/api/health', { signal: AbortSignal.timeout(10000) }))).json(),
   upload: async (file, name, session_id, signal) => { const f = new FormData(); f.append('file', file, name); const d = await (await ok(await call('/api/upload?on_conflict=rename&session_id=' + encodeURIComponent(session_id), { method: 'POST', body: f, signal }))).json(); if (d.error) throw new Error(String(d.error)); return typeof d.filename === 'string' && d.filename ? d.filename : name; },
   download: async (name, session_id) => (await ok(await call('/api/download/' + encodeURIComponent(name), { headers: { 'X-Ghost-Session': session_id } }))).blob(),

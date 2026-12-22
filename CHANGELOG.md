@@ -8,6 +8,15 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Talk with Ghost hands-free, and much faster listening
+
+- On the dashboard a click on the microphone opens a conversation: talk, pause, and what you said is sent; the answer is
+  spoken and Ghost listens again. Talk over an answer to interrupt it. Hold the button to record a single message.
+- The line over the message box names the microphone in use, and says so when it gives only silence (as the built-in one
+  of a closed MacBook does).
+- Speech is written down in 0.1-0.2 seconds instead of 2-3, by a new model on the Mac mini, with fewer mistakes in Greek
+  and in noise. It knows 14 languages; speech in any other comes out as wrong text. (§4ZC, §4ZD)
+
 ## 2026-12-22 — Fewer needless lookups, and reports in the right folder
 
 - A general explanation (why the sky is blue, how a lock works) is answered directly, without a web search and so without

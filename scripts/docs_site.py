@@ -33,7 +33,7 @@ DOCS = Path(__file__).resolve().parents[1] / "docs"
 # (slug, title, one-line summary) — the order is the order on the home page and in the sidebar
 FEATURES = [
     ("interfaces", "Interfaces", "Web console, Slack, the handheld, the CLI and the API."),
-    ("voice", "Voice", "Talk to it and hear it answer: Whisper speech-to-text, Phonon (English) and macOS (Greek) voices."),
+    ("voice", "Voice", "Talk to it and hear it answer: local speech-to-text (Cohere Transcribe 2 Nano), Phonon (English) and macOS (Greek) voices."),
     ("search", "Search & the web", "Web search, deep research and the browser — over Tor only."),
     ("darkweb", "Dark-web search", "Search and research .onion sites through Ahmia, Torch and Torgle."),
     ("pictures", "Pictures", "Generate and edit images, likeness from real photos, and vision."),

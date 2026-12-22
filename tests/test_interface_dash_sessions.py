@@ -127,7 +127,7 @@ class Agent:
 @pytest.fixture(scope="module")
 def browser():
     with playwright_api.sync_playwright() as p:
-        b = p.chromium.launch()
+        b = p.chromium.launch(args=["--disable-audio-output"])      # silent, and the clock runs whatever the state of this machine's speakers
         yield b
         b.close()
 

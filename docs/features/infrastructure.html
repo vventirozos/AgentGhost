@@ -76,7 +76,7 @@
     <div class="machine"><h4>nova</h4><span class="spec">Mac mini, M4, 16 GB</span>
       <ul>
         <li>Helper model: Gemma E4B (small side calls such as search-query rewriting, the correction judge and the live step lines)</li>
-        <li>Whisper speech-to-text</li>
+        <li>Speech-to-text (Cohere Transcribe 2 Nano)</li>
         <li>Phonon text-to-speech</li>
         <li>Sentiment service</li>
         <li>Portfolio service</li>
@@ -96,13 +96,13 @@
   <p>Say Elena asks by voice from the handheld: “Draw me a lighthouse at dusk and tell me tomorrow's weather.”</p>
   <ol class="flow">
     <li><h4>Client → eve</h4><p>The handheld sends the audio to the agent's API on eve, with the owner's key.</p></li>
-    <li><h4>eve → nova</h4><p>The audio goes to Whisper on nova and comes back as text.</p></li>
+    <li><h4>eve → nova</h4><p>The audio goes to the speech-to-text service on nova and comes back as text.</p></li>
     <li><h4>eve: main model</h4><p>The agent builds the prompt (head, memories, conversation) and the main model on eve decides which tools to call.</p></li>
     <li><h4>eve → Tor → internet</h4><p>The weather lookup leaves through Tor. Nothing goes out directly.</p></li>
     <li><h4>eve → ghost</h4><p>The picture request goes to the Jetson; the finished image comes back and is looked at before the reply mentions it.</p></li>
     <li><h4>eve → nova → client</h4><p>The reply text is spoken by Phonon on nova and streamed back to the handheld.</p></li>
   </ol>
-  <pre>handheld ─► eve (agent + main model) ─► nova (Whisper)
+  <pre>handheld ─► eve (agent + main model) ─► nova (speech-to-text)
                  │  ├─► Tor ─► internet (weather)
                  │  ├─► ghost (image)
                  │  └─► nova (helper model, TTS)

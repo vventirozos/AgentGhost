@@ -4,8 +4,8 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { createCloud } from './cloud.js?v=3';
-import { initUI } from './ui.js?v=27';
-import { plainClick } from './live.js?v=18';
+import { initUI } from './ui.js?v=29';
+import { plainClick } from './live.js?v=19';
 
 const FAIL = new THREE.Color('#ff4150');
 const ICON = {

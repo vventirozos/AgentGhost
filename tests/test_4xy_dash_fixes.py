@@ -772,7 +772,8 @@ def test_escape_throws_a_recording_away(page):
       const A = AudioContext.prototype; A.createMediaStreamSource = () => ({connect() {}, disconnect() {}}); }""")
     heard = []
     page.on("request", lambda r: heard.append(r.url) if "/api/stt" in r.url else None)
-    page.click("#mic")
+    page.hover("#mic")
+    page.mouse.down()                                                    # held down: one recording (a click opens a conversation)
     page.wait_for_function("document.querySelector('#mic').getAttribute('aria-pressed') === 'true'")
     assert "Esc to discard" in page.text_content("#note")
     page.keyboard.press("Escape")

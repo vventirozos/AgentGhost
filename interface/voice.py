@@ -3,6 +3,9 @@
 node), TTS via nova's tts-service for English when ``GHOST_TTS_URL`` is set
 (Phonon, interface/tts-service) and the local macOS speech synthesiser otherwise.
 
+**Since 2026-12-22 the speech server is interface/stt-service** (Cohere Transcribe 2 Nano,
+same ``/inference`` call; ~9 s clips in 0.15-0.19 s against 2.7-3.5 s on Whisper).
+
 **§4SL (2026-10-31): Whisper replaces Gemma for speech.** Measured on nova
 with this module's exact Gemma request (FLEURS read speech, 16-bit WAV):
 Greek WER 60.8 % / CER 40.9 % on Gemma — 30 of 100 clips came back in Latin
@@ -72,7 +75,8 @@ logger = logging.getLogger(__name__)
 # The address is a SETTING, never a default here: the tree is published (12-08). Unset = no audio node.
 AUDIO_NODE_URL = os.environ.get("GHOST_AUDIO_NODE_URL", "").strip().rstrip("/")
 AUDIO_NODE_MODEL = os.environ.get("GHOST_AUDIO_NODE_MODEL", "gemma")
-# §4SL: whisper.cpp `whisper-server` base URL (nova, tailnet ip, port 8090).
+# The speech server's base URL (nova, tailnet ip, port 8090): interface/stt-service, which
+# answers the same `/inference` as the whisper-server it replaced on 2026-12-22 (§4SL).
 # Empty = the Gemma path above. STT_LANGUAGE goes to whisper as `language`:
 # "auto" detects per clip (~0.8 s on nova); "el"/"en" skips detection.
 STT_URL = os.environ.get("GHOST_STT_URL", "").strip().rstrip("/")
@@ -407,7 +411,7 @@ def _audio_message_payload(wav_bytes: bytes) -> dict:
     }
 
 
-async def transcribe(raw: bytes, *, client) -> str:
+async def transcribe(raw: bytes, *, client, turn: dict | None = None) -> str:
     """Transcode an uploaded clip and transcribe it on the audio node.
 
     ``client`` is an httpx.AsyncClient supplied by the caller so the endpoint
@@ -416,12 +420,15 @@ async def transcribe(raw: bytes, *, client) -> str:
     Returns "" for genuinely speechless audio (the caller reports "transcribed
     nothing"); raises :class:`VoiceError` for every real failure, so a broken
     backend can never masquerade as silence.
+
+    ``turn``: a dict to fill with ``ended`` (did the speaker seem to have finished?)
+    when the speech server can tell; it stays empty otherwise.
     """
     async with _voice_slot("stt"):
-        return await _transcribe(raw, client=client)
+        return await _transcribe(raw, client=client, turn=turn)
 
 
-async def _transcribe(raw: bytes, *, client) -> str:
+async def _transcribe(raw: bytes, *, client, turn: dict | None = None) -> str:
     wav = await transcode_to_wav16k(raw)
     duration = wav_duration_seconds(wav)
     if duration < STT_MIN_SECONDS:
@@ -437,9 +444,9 @@ async def _transcribe(raw: bytes, *, client) -> str:
                "a single request near 10 min of audio)."), 413)
 
     if STT_URL:
-        return await _transcribe_whisper(wav, duration, client=client)
+        return await _transcribe_whisper(wav, duration, client=client, turn=turn)
     if not AUDIO_NODE_URL:
-        raise VoiceError("No speech-to-text service is configured: set GHOST_STT_URL (whisper) "
+        raise VoiceError("No speech-to-text service is configured: set GHOST_STT_URL (stt-service) "
                          "or GHOST_AUDIO_NODE_URL (an audio-capable llama-server).", 503)
 
     resp = await client.post(f"{AUDIO_NODE_URL}/v1/chat/completions",
@@ -479,7 +486,7 @@ async def _transcribe(raw: bytes, *, client) -> str:
 _WHISPER_TAG = re.compile(r"[\[(][^\])]{0,40}[\])]")
 
 
-async def _transcribe_whisper(wav: bytes, duration: float, *, client) -> str:
+async def _transcribe_whisper(wav: bytes, duration: float, *, client, turn: dict | None = None) -> str:
     """§4SL: one clip through whisper.cpp's ``/inference`` (multipart).
 
     The server answers ``{"text": …}``; a failure arrives either as a non-200
@@ -489,22 +496,28 @@ async def _transcribe_whisper(wav: bytes, duration: float, *, client) -> str:
     resp = await client.post(
         f"{STT_URL}/inference",
         files={"file": ("clip.wav", wav, "audio/wav")},
-        data={"response_format": "json", "temperature": "0.0", "language": STT_LANGUAGE},
+        data={"response_format": "json", "temperature": "0.0", "language": STT_LANGUAGE,
+              **({"turn": "1"} if turn is not None else {})},
         timeout=STT_TIMEOUT_S)
     if resp.status_code != 200:
-        raise VoiceError(f"Whisper server returned HTTP {resp.status_code}: {(resp.text or '')[:200]}", 502)
+        raise VoiceError(f"Speech server returned HTTP {resp.status_code}: {(resp.text or '')[:200]}", 502)
     try:
         data = resp.json()
     except ValueError as exc:
-        raise VoiceError(f"Malformed response from the whisper server: {exc}", 502) from exc
+        raise VoiceError(f"Malformed response from the speech server: {exc}", 502) from exc
     if not isinstance(data, dict):
-        raise VoiceError("Malformed response from the whisper server: not a JSON object", 502)
+        raise VoiceError("Malformed response from the speech server: not a JSON object", 502)
     if data.get("error"):
-        raise VoiceError(f"Whisper server error: {str(data['error'])[:200]}", 502)
+        raise VoiceError(f"Speech server error: {str(data['error'])[:200]}", 502)
     text = " ".join(str(data.get("text") or "").split())
     if not re.search(r"\w", _WHISPER_TAG.sub(" ", text)):
         return ""
-    logger.info("STT (whisper): %.1fs audio -> %d chars", duration, len(text))
+    if turn is not None and isinstance(data.get("ended"), bool):
+        turn["ended"] = data["ended"]
+    if data.get("truncated") is True:
+        logger.warning("STT: the model ran into its output cap on a %.1fs clip; the text may be cut or repeat itself",
+                       duration)
+    logger.info("STT: %.1fs audio -> %d chars", duration, len(text))
     return text
 
 

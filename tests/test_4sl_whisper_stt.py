@@ -314,7 +314,7 @@ def test_whisper_windows_are_short_and_gemma_windows_unchanged(monkeypatch):
         monkeypatch.setenv("GHOST_STT_URL", URL)
         importlib.reload(ai)
         assert (ai.WINDOW_SECONDS, ai.WINDOW_OVERLAP_SECONDS) == (120.0, 5.0)
-        assert ai.WINDOW_TIMEOUT_S == 180.0, "a hung whisper server must not cost 900 s a window"
+        assert ai.WINDOW_TIMEOUT_S == 180.0, "a hung speech server must not cost 900 s a window"
         monkeypatch.setenv("GHOST_STT_WINDOW_S", "90")
         importlib.reload(ai)
         assert ai.WINDOW_SECONDS == 90.0
@@ -333,13 +333,13 @@ def test_failure_messages_name_the_whisper_server(monkeypatch):
     monkeypatch.setattr(ai, "STT_URL", URL)
 
     def post(url, payload, timeout):
-        raise ai.TransientNodeError("whisper server unreachable: ConnectError")
+        raise ai.TransientNodeError("speech server unreachable: ConnectError")
     stats = ai.AudioIngestStats()
     with patch.object(ai, "probe_duration_seconds", return_value=600), \
          patch.object(ai, "extract_window_wav", return_value=b"WAVE"):
         list(ai.iter_audio_chunks(Path("t.mp3"), "t.mp3", stats=stats, post_fn=post,
                                   window_seconds=60, window_overlap=5, sleep=lambda s: None))
-    assert "whisper server is not answering" in stats.aborted
+    assert "speech server is not answering" in stats.aborted
     assert "audio node" not in stats.aborted
 
 
@@ -352,7 +352,7 @@ def test_ingest_unreachable_server_is_transient(monkeypatch):
     _install_transport(monkeypatch, refuse)
     with pytest.raises(ai.TransientNodeError) as exc:
         ai.transcribe_window_full(_wav())
-    assert "whisper server unreachable" in str(exc.value)
+    assert "speech server unreachable" in str(exc.value)
 
 
 def test_ingest_non_json_body_is_transient(monkeypatch):

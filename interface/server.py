@@ -2336,8 +2336,8 @@ async def download_proxy(filename: str, request: Request, session_id: str = ""):
 
 @app.post("/api/stt", dependencies=[Depends(verify_interface_key)])
 async def stt_proxy(request: Request):
-    """Transcribe an uploaded voice clip on nova (whisper-server when
-    GHOST_STT_URL is set — §4SL — else the Gemma 4 audio node).
+    """Transcribe an uploaded voice clip on nova (stt-service when
+    GHOST_STT_URL is set, else the Gemma 4 audio node).
 
     Formerly a proxy to a Raspberry-Pi voice server that no longer exists;
     now ffmpeg transcode + nova (see interface/voice.py). The wire contract
@@ -2355,8 +2355,10 @@ async def stt_proxy(request: Request):
         if not hasattr(file, "read"):
             return _err_json(400, "'file' must be an uploaded file, not a text field")
         file_content = await _read_capped_upload(file)
-        text = await voice.transcribe(file_content, client=_get_http_client())
-        return {"text": text}
+        # turn=1 (a hands-free conversation): also say whether the speaker seems to have finished
+        turn = {} if form.get("turn") == "1" else None
+        text = await voice.transcribe(file_content, client=_get_http_client(), **({} if turn is None else {"turn": turn}))
+        return {"text": text, **(turn or {})}
     except voice.VoiceError as e:
         # Carries its own status so a client-side problem (unusable upload,
         # over-length clip) isn't reported as a backend failure.

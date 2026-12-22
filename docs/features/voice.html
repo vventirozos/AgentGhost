@@ -46,7 +46,7 @@
   <section class="hero">
     <span class="eyebrow">Feature</span>
     <h1>Voice</h1>
-    <p class="subtitle">Hold the mic, speak in Greek or English, and Ghost answers out loud. You can even talk over a reply to stop it or change course, and your voice never leaves your own network.</p>
+    <p class="subtitle">Click the mic and talk: Ghost hears when you have finished, answers out loud, and listens again. Talk over a reply to stop it or change course. Your voice never leaves your own network.</p>
     <div class="hero-meta">
       <span class="badge">Runs on: Mac mini (nova) + Mac Studio (eve)</span>
       <span class="badge good">No cloud speech service</span>
@@ -62,7 +62,7 @@
   <div class="scroll"><table>
     <thead><tr><th>You do</th><th>What happens</th></tr></thead>
     <tbody>
-      <tr><td>Hold the mic and say “Τι καιρό θα κάνει αύριο στη Θεσσαλονίκη;”</td><td>Whisper writes it down in Greek, Ghost checks the weather, and the answer is spoken in Greek.</td></tr>
+      <tr><td>Hold the mic and say “Τι καιρό θα κάνει αύριο στη Θεσσαλονίκη;”</td><td>The speech service writes it down in Greek, Ghost checks the weather, and the answer is spoken in Greek.</td></tr>
       <tr><td>While the answer is being spoken, say “actually, make it Athens”</td><td>The reply pauses, your words are sent to the running turn, and Ghost carries on with the new place.</td></tr>
       <tr><td>Say only “stop” during a reply</td><td>The speech ends and no new turn starts.</td></tr>
       <tr><td>Cough while it talks</td><td>The reply pauses, finds no words, and carries on.</td></tr>
@@ -70,29 +70,42 @@
     </tbody>
   </table></div>
 
+  <h2 id="hands-free">Hands-free conversation (the dashboard)</h2>
+  <p>On the dashboard (<code>/dash</code>), one click on the mic opens a conversation. The button turns blue, with a ring that follows your voice, and stays on until you click it again.</p>
+  <ul>
+    <li><strong>Sending:</strong> you never press send. A pause of 0.7 seconds sends what you said when it sounds finished, 1.8 seconds when it does not. Going on after a short pause keeps it one message.</li>
+    <li><strong>Interrupting:</strong> start talking and the reply pauses. Words stop it, and are sent; a cough or a door lets it go on. “Stop” alone only ends the speech, or stops the request if Ghost is still working.</li>
+    <li><strong>While Ghost works:</strong> what you say is added to the running request, as if you had typed it.</li>
+    <li><strong>Ending:</strong> click the mic (what you were saying is still sent), press Esc (it is thrown away), or open another conversation. After three minutes without speech the mic turns off by itself.</li>
+    <li><strong>If nothing happens:</strong> the line over the message box names the microphone in use, and says so when it gives only silence. The built-in microphone of a closed MacBook is switched off: choose another one in the sound settings.</li>
+    <li><strong>One message only:</strong> hold the mic button while you speak and let go to send.</li>
+  </ul>
+  <p>The classic page and the handheld still work with single recordings, as described below.</p>
+
   <h2 id="how">How it works</h2>
   <ol class="flow">
     <li><h4>Record</h4><p>The browser records while you hold the mic. Its face “breathes” with your voice.</p></li>
-    <li><h4>Transcribe</h4><p>The clip goes through the console server to Whisper large-v3 on the Mac mini. Voice-activity detection cuts the silence before and after you speak, because Whisper tends to invent a phrase on silence.</p></li>
+    <li><h4>Transcribe</h4><p>The clip goes through the console server to the speech-to-text service (Cohere Transcribe 2 Nano) on the Mac mini, which writes a sentence down in a fraction of a second. Silence and room noise give no text.</p></li>
     <li><h4>Answer</h4><p>The text is sent as a normal chat message, so everything Ghost can do in text it can do by voice.</p></li>
     <li><h4>Speak</h4><p>The reply is split into chunks while it streams: the first sentence alone, so the voice starts quickly, then up to three sentences (about 300 characters) at a time, never across a paragraph break. Code blocks, the sources list and markdown marks are not read, and a link is read as its label. Phonon starts a new melody for every chunk it gets, so several sentences in one chunk sound less flat than one sentence at a time. Dashes, "..." and brackets become commas, the pause Phonon does say. Chunks written mostly in Greek letters go to the macOS Greek voice; the rest go to Phonon on the Mac mini. If the Mac mini does not answer, the macOS English voice takes over so the reply is never silent.</p></li>
   </ol>
-  <h3 id="talk-over">Talking over a reply</h3>
+  <h3 id="talk-over">Talking over a reply on the classic page</h3>
   <p>After a message you sent from the mic, the microphone keeps listening while the reply is spoken and for three seconds after. The mic button shows a ring while it does. A typed message never opens it. When it hears you, the reply pauses: real words stop it and are sent, noise or an empty transcript lets it continue. With loudspeakers the mic may hear the reply itself; after three false starts it stops listening for that reply and says so. A headset avoids this. Turn the feature off with <em>Toggle voice interrupt</em> in the command palette (⌘K).</p>
   <h3 id="speaker">The speaker button</h3>
   <p>A message sent from the mic is always spoken, even with the button off, and the button stays lit until your next typed message. Turning it on during a reply starts speech with the next reply. Reloading the page does not read out a reply already running.</p>
 
   <h2 id="where">Where it runs</h2>
-  <p>The web console server on the Mac Studio (eve) receives the audio and passes it on. Speech-to-text (Whisper) and English speech (Phonon) run as services on the Mac mini (nova). The macOS <code>say</code> voices used for Greek (Melina) and as the fallback (Ava (Premium)) run on the machine with the console server. Everything travels only over your private network.</p>
+  <p>The web console server on the Mac Studio (eve) receives the audio and passes it on. Speech-to-text (Cohere Transcribe 2 Nano) and English speech (Phonon) run as services on the Mac mini (nova). The macOS <code>say</code> voices used for Greek (Melina) and as the fallback (Ava (Premium)) run on the machine with the console server. Everything travels only over your private network.</p>
   <p>The separate sentiment service on the Mac mini reads the tone of what you say (in English) and nudges Ghost's mood a little. It does not change the answer itself.</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>
-    <li>Measured on read speech, Whisper gets about 1 word in 8 wrong in Greek and 1 in 20 in English, in about 3 seconds per clip. Noisy rooms do worse.</li>
-    <li>There is no fallback for speech-to-text: if Whisper is down, voice input fails rather than handing Ghost wrong words.</li>
+    <li>Measured on read speech, speech-to-text gets about 1 word in 12 wrong in Greek and 1 in 20 in English, in about 0.2 seconds per clip. It knows 14 languages: English, French, German, Italian, Spanish, Portuguese, Greek, Dutch, Polish, Chinese, Japanese, Korean, Vietnamese and Arabic. Speech in any other language comes out wrong, without a warning. Noisy rooms do worse.</li>
+    <li>There is no fallback for speech-to-text: if the service is down, voice input fails rather than handing Ghost wrong words.</li>
     <li>Phonon has no emotion or style control; tone is not carried into the voice. A question mark raises the pitch; an exclamation mark does not. Each request gets a fresh random seed, so the same words do not always get the same melody.</li>
-    <li>Talk-over has been tested in the web browser; real rooms and iPhones are less tested.</li>
-    <li>Switches: <code>GHOST_STT_URL</code> (Whisper service, set in production; unset, speech goes to the audio model of the worker node instead), <code>GHOST_TTS_URL</code> (Phonon; empty means macOS <code>say</code> for everything), <code>GHOST_TTS_VOICE</code> and <code>GHOST_TTS_VOICE_EL</code> (the English and Greek <code>say</code> voices), <code>GHOST_TTS_RATE</code>.</li>
+    <li>Talk-over and hands-free conversation have been tested in the web browser with made-up sound; real rooms, loudspeakers and iPhones are less tested.</li>
+    <li>Ghost cannot always tell a pause for thought from the end of a sentence. If it answers too early, keep talking: what you add goes to the same request.</li>
+    <li>Switches: <code>GHOST_STT_URL</code> (the speech-to-text service, set in production; unset, speech goes to the audio model of the worker node instead), <code>GHOST_TTS_URL</code> (Phonon; empty means macOS <code>say</code> for everything), <code>GHOST_TTS_VOICE</code> and <code>GHOST_TTS_VOICE_EL</code> (the English and Greek <code>say</code> voices), <code>GHOST_TTS_RATE</code>.</li>
   </ul>
 
   <!-- refs -->
