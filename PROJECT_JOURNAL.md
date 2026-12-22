@@ -63463,3 +63463,19 @@ Full suite 47,072 passed; a fresh reader found no bug.
 **Review (a reader who did not write it): 3 MAJOR, 3 MINOR, all in the new code, all fixed.** Forgetting the first fact left a nameless "she is home now"; the joined clauses accepted suppositions, "cannot" and two relatives in one sentence (the very mix-up); a probe saw the matters. "Already raised" was guessed from the diary (now marked on the row), an old journal item moved a matter back, earlier messages skipped the hidden-value filter.
 
 **Left.** The one-clause rule still mixes two people when half the words are in one clause, and does not know "can't" as a denial (both older). `forget` does not edit the diary, so "lately" and the earlier messages can still show a forgotten matter until newer messages replace them. The nova question also calls short-lived plans ("I'll take the car") going on. News dropped before this fix is not restored.
+
+## §4YU — A passing state is not filed in the profile (operator 12-22: "do the profile fix")
+
+**What failed.** Seen in the end-to-end run of §4YT: "my cousin is home from the clinic" became `relationships.cousin = is home from the clinic`. Nothing ends a profile value and the extractor only adds, so the field was also closed to the cousin's name.
+
+**Why not the matter tag.** "It is a matter, so keep it out of the profile" would lose a new diagnosis or the name said in the same sentence. The question is about the VALUE: still true in a year?
+
+**Built.** `_passing_values`: one worker call per value the profile does not hold yet, before `add_only`. Only a clear no keeps it out; the fact is then its only home and its score bar drops to 0.5. No clear answer: written as before, with a log line.
+
+**Measured on nova.** 82 invented cases with the final prompt: 80 (missed: "had a baby", "sold the boat", both kept as facts only). Recorded real values, first wording: 2 of 32 refused, both rightly.
+
+**The flip.** "In Volos" about a relative in a clinic there was written in 2 of 19 end-to-end passes. Quoting only the clause it came from ("i have to go to volos to visit …") the answer was wrong 20 of 20 with the final prompt; with the whole message right 20 of 20. An earlier 12 of 12 with the clause, under another wording, had hidden it.
+
+**Review (a reader who did not write it): 2 MAJOR, 4 MINOR, all fixed.** A temporary address kept out of the profile was no longer recognised as hidden, so its fact was stored with the street and the egress scrubber did not know it: hidden fields are never asked about. A fact under the bar lost the news altogether. An empty reply was not logged; a recent death, an operation and studies were judged passing (prompt); values `add_only` would refuse were asked about; a test comment.
+
+**Left.** Of a message over 400 characters only the clause is quoted. A bare place name with no verb reads as lasting. `update_profile` is not checked.

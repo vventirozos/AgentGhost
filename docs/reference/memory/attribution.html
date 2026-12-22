@@ -175,5 +175,11 @@
 <p><strong>Known limit.</strong> The older one-clause rule can still accept a fact that mixes two people when half of its words are in one clause ("my aunt is in Athens, my brother has a cold"), and it does not know "can't" as a denial.</p>
 <p>Pins: <code>tests/test_4yt_matters.py</code>.</p>
 
+<h2 id="4yu">§4YU (2026-12-22): a passing state is not filed in the profile</h2>
+<p><strong>What failed.</strong> "My cousin is home from the clinic" was filed as <code>relationships.cousin = is home from the clinic</code>. Nothing ends a profile value, and the extractor never replaces one, so it would also have kept the cousin's name out of that field.</p>
+<p><strong>The question.</strong> Before the extractor writes a value the profile does not hold yet, one short worker call asks whether it will most likely still be true in a year (<code>_passing_values</code>, prompt in <code>memory/matters.py</code>). It quotes everything the owner said, or the one clause when that is over 400 characters. Only a clear <code>"lasting": false</code> keeps it out. The remembered fact is then its only home, so its score bar drops to 0.5; it is stored with its date and can become a matter (above). When the extractor wrote no fact, or one the owner did not say, nothing is kept.</p>
+<p><strong>Limits.</strong> Addresses and other hidden fields are never asked about: being in the profile is what hides them. No clear answer means the value is written, with a "Profile Check" line in the log. More than five new values at once are a list of things and are not asked about. The owner's own <code>update_profile</code>, and the agent's use of it, are not checked.</p>
+<p>Pins: <code>tests/test_4yu_lasting_profile.py</code>.</p>
+
 </body>
 </html>

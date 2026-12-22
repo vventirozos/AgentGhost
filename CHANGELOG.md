@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-22 — Passing news no longer ends up in your profile
+
+- "My cousin is home from the clinic" used to be filed as a permanent fact about your cousin. Ghost now asks itself
+  whether something will still be true in a year before filing it; if not, it only remembers it with its date. (§4YU)
+
 ## 2026-12-22 — Ghost keeps track of what is going on in your life
 
 - News told in one long sentence ("I have to visit my cousin, he's in the clinic, …") is now remembered.

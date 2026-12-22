@@ -164,3 +164,25 @@ def render(memory_system, now: Optional[float] = None, hidden: Optional[Callable
         return ""
     return ("Going on in the owner's life (what they told me; it may have changed since. Who it is about is written "
             "here: never name anyone else for it):\n" + "\n".join(lines))
+
+
+#: §4YU: asked before the extractor files a value in the PROFILE, which has no end date
+LASTING_PROMPT = '''A profile keeps LASTING facts about a user. Someone wants to file one value in it. Decide whether it belongs there.
+
+"lasting": true when it will most likely still be true a year from now: a name, a birth date, a relation, a home, a job, studies, a possession or how it is set up, a taste or a preference, a habit or a regular schedule, a standing instruction, a chronic illness, an allergy, an event that is over, however recent (died, was operated on, got divorced).
+"lasting": false when it is how things are at the moment and will change by itself within weeks: being in or back from a hospital, feeling better or worse, a cold, a broken arm, an exam or a match next week, a trip, being busy, waiting for something, anything still under way (is dying, is getting divorced, is recovering).
+
+Judge the VALUE, not the sentence around it: in "my son Leo has a cold", son = "Leo" is lasting and son = "has a cold" is not.
+
+Return ONLY JSON: {"lasting": true}
+
+'''
+
+
+def build_lasting_prompt(said: str, field: str, value: str) -> str:
+    return f"{LASTING_PROMPT}THE USER SAID:\n{str(said)[:400]}\n\nVALUE TO FILE:\n{field} = {str(value)[:200]}\n"
+
+
+def is_passing(answer: Any) -> bool:
+    """Only a clear "no" keeps a value out of the profile."""
+    return isinstance(answer, dict) and answer.get("lasting") is False

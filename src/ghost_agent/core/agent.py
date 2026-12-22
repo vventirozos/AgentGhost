@@ -2629,6 +2629,11 @@ def _owner_sentence_for(value: str, episode: str, cue: str = None) -> str:
         return ""
 
 
+#: §4YU: why the extractor kept a value out of the profile although the owner said it
+_NOT_LASTING = "it is how things are at the moment, not a lasting fact"
+_PASSING_FACT_BAR = 0.5         # under this the agent already saved it with a tool
+
+
 def turn_may_teach(context) -> bool:
     """§4KD/§4KJ: may THIS turn leave something the owner's later turns
     learn from (the conversation archive, the user-correction machinery)?
@@ -18111,7 +18116,7 @@ class GhostAgent:
     # update_profile (or forget) replaces and removes.
 
     async def _extractor_profile_write(self, profile_up: dict, items: list, claims: list, episode: str,
-                                       req_id: str = "", said_iso: str = None) -> tuple:
+                                       req_id: str = "", said_iso: str = None, model_name: str = "") -> tuple:
         """Write the extractor's owner-stated profile value(s); returns
         ``(fields written, reasons for what was not written, age conflict,
         the values the owner-singleton gate refused)``.
@@ -18213,6 +18218,15 @@ class GhostAgent:
             groups.setdefault((cat, key), []).append((raw, value))
         for (cat, key), _vals in groups.items():
             field = f"{cat}.{key}"
+            # §4YU: "mother: is home from the hospital" would stand in the profile for good. The value is not
+            # `refused`: it is true, and is kept as a remembered fact with its date (the score bar is lowered for it)
+            _passing = await self._passing_values(field, _vals, _stored_profile_values(pm, cat, key), claims, episode,
+                                                   model_name)
+            if _passing:
+                _not_written(field, _NOT_LASTING)
+                _vals = [p for p in _vals if p not in _passing]
+                if not _vals:
+                    continue
             # §4QM: the ledger row names the owner's own sentence behind this
             # value, not the request in flight (the drain runs under SYSTEM,
             # minutes after the turn)
@@ -18266,6 +18280,47 @@ class GhostAgent:
                 values[field] = [v for _r, v in _vals]
                 confirmed.append(field)
         return written, reasons, age_conflict, refused, values, confirmed
+
+    async def _passing_values(self, field: str, vals: list, stored: list, claims: list, episode: str,
+                              model_name: str) -> list:
+        """§4YU: the ``(raw, value)`` pairs that say how things are at the moment (memory/matters.py). One short worker
+        call per value that `add_only` could write; a failed or unclear answer leaves the value to be written, and
+        more than five values are a list of things, not a state."""
+        from ..memory import matters as _matters
+        from ..memory.attribution import cue_for_field as _cue_for, plural_key as _plural, same_fact_relation as _rel
+        cat, key = field.split(".", 1)
+        if stored and not _plural(key):
+            return []                       # one value is held: nothing will be written
+        # an address or another hidden field is never asked about: the profile is what hides it. Kept out, "I live at
+        # Kaledonias 83 while the house is painted" became an ordinary fact, with the street (review of §4YU)
+        new = [p for p in vals if not self.context.profile_memory.is_on_demand(cat, key, value=str(p[1]))
+               and not any(_rel(s, p[1]) in ("same", "stored_richer") for s in stored)]
+        if len(new) > 5:
+            return []
+        # everything the owner said, when it is short: from "i have to go to volos to visit my cousin" alone, "in Volos"
+        # was judged lasting 20 times of 20; with ", he's in the clinic" behind it, never
+        whole = ", ".join(str(c.raw).strip() for c in claims or [])
+        out = []
+        for pair in new:
+            try:
+                said = whole if 0 < len(whole) <= 400 else _owner_sentence_for(str(pair[0]), episode, _cue_for(cat, key))
+                payload = {"model": model_name, "stream": False, "temperature": 0.0, "max_tokens": 60,
+                           "messages": [{"role": "user",
+                                         "content": _matters.build_lasting_prompt(said, field, str(pair[1]))}],
+                           "response_format": {"type": "json_object"}}
+                data = await self.context.llm_client.chat_completion(
+                    payload, use_worker=True, is_background=True, off_main_only=True, timeout=45.0,
+                    task_label="memory lasting")
+                answer = extract_json_from_text(data["choices"][0]["message"]["content"])
+                if not isinstance(answer.get("lasting"), bool):
+                    raise ValueError("no clear answer")
+            except Exception as exc:  # noqa: BLE001 — as before the question existed: the value is written
+                pretty_log("Profile Check", f"{field}: not known whether the value lasts ({type(exc).__name__}) — "
+                           "written as before", icon=Icons.WARN)
+                break                       # a worker that does not answer is not asked again for the next value
+            if _matters.is_passing(answer):
+                out.append(pair)
+        return out
 
     async def _matter_tag(self, fact: str, as_of, model_name: str) -> dict:
         """§4YT: the tag of a fact about something going on in the owner's life (memory/matters.py), {} for any other
@@ -18814,6 +18869,7 @@ class GhostAgent:
                 # saved with a tool scores < 0.5, and "remember that I moved"
                 # never reached the profile) — and the mirrors follow it.
                 _age_refused = False
+                _p_whys: list = []
                 _written_fields: list = []
                 _field_values: dict = {}
                 _confirmed_fields: list = []
@@ -18830,7 +18886,7 @@ class GhostAgent:
                     # singleton gate, duplicates, append — is one method.
                     (_written_fields, _p_whys, _age_refused, _refused_vals, _field_values,
                      _confirmed_fields) = await self._extractor_profile_write(
-                        profile_up, _pv_items, _claims, interaction_context, req_id, _said_iso)
+                        profile_up, _pv_items, _claims, interaction_context, req_id, _said_iso, model_name)
                     _stored_any = _stored_any or bool(_written_fields)
                     _why_nothing.extend(f"profile: {w}" for w in _p_whys)
                     # the SAME claim as a remembered fact ("The user lives in
@@ -18933,6 +18989,11 @@ class GhostAgent:
                                   effective_threshold=effective_threshold)
                     except Exception:
                         pass
+
+                # §4YU: a value kept out of the profile as passing has the fact as its only home. The profile write never
+                # looked at the score, so a fact at 0.8 would now lose the news altogether
+                if _NOT_LASTING in _p_whys:
+                    effective_threshold = min(effective_threshold, _PASSING_FACT_BAR)
 
                 # §4WM (D4, F16): the silent endings say why — a score under the
                 # bar, no fact, a fact too short to hold one
