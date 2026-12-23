@@ -605,6 +605,15 @@ _SUPERVISOR_WRITE_TOKEN_RE = re.compile(
     r"""\b(?:rm|rmdir|mv|cp|ln|dd|install|rsync|truncate|unlink|shred|tee|xargs|rmtree|remove|removedirs|"""
     r"""unlink_?|write_text|write_bytes)\b|-(?:delete|exec|execdir)\b|\bsed\b[^;&|\n]*\s(?:-[a-zA-Z]*i|--in-place)|"""
     r"""\bperl\b[^;&|\n]*\s-[a-zA-Z]*i|>|\bopen\([^)]*['"][wa]b?\+?['"]""")
+#: §4ZQ (2026-12-23, req 1cf8e9e5): a redirect that can write no file — to `/dev/null`, `/dev/stdout`,
+#: `/dev/stderr`, or onto another descriptor (`2>&1`, `>&2`, `2>&-`). The bare `>` above read these as writes, so
+#: `ls .services 2>/dev/null` and `cat .services/x.log 2>&1 | tail` were refused although the refusal itself says
+#: reads are fine. They are taken out before the write tokens are looked for; every other `>` still counts.
+#: The target must END there, at the end of the command or at a character that ends a shell word: bash writes a
+#: FILE for `>&2"x"`, `>&2,x`, `>&2}` (the word is not a number), which the review of this fix found allowed.
+#: Space, tab and newline only: to bash a form feed, a carriage return or a no-break space is part of the word.
+_NO_FILE_REDIRECT_RE = re.compile(
+    r"""(?:\d*|&)>>?[ \t]*(?:/dev/(?:null|stdout|stderr)|&(?:\d+|-))(?=$|[ \t\n;|&()<>])""")
 
 
 _SUPERVISOR_FILES_REFUSAL = ("SYSTEM BLOCK: this command writes or removes files under `/workspace/.services/` — the run "
@@ -628,7 +637,7 @@ def _supervisor_files_block(command: str, workdir: str = "") -> str:
     wd = str(workdir or "").rstrip("/")
     at_root = wd in ("", "/workspace", ".")
     names = bool(_SUPERVISOR_ABS_RE.search(cmd)) or (at_root and bool(_SUPERVISOR_REL_RE.search(cmd)))
-    if not names or not _SUPERVISOR_WRITE_TOKEN_RE.search(cmd):
+    if not names or not _SUPERVISOR_WRITE_TOKEN_RE.search(_NO_FILE_REDIRECT_RE.sub(" ", cmd)):
         return ""
     return _SUPERVISOR_FILES_REFUSAL
 

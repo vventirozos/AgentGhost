@@ -63843,3 +63843,31 @@ Self-test on the key being taken, the stop, and the key given back. Not pressed 
 Same day, operator: "esc also cancels listening". The key is held while the state is listening or hearing too (not while waiting for
 the phrase); `esc()` drops what is being said first. Cost: the 10 or 20 seconds after every reply are listening, so other apps get no
 Esc then either. Self-test with the real rules: listening, key held, Esc, back to waiting, nothing sent.
+
+## §4ZQ — Reading the run records was refused as a write (operator 12-23: "we should be looking for bugs, deficiencies and gaps")
+
+Found by reading the week's owner requests in the live log (425, plus 10 project task turns), not by reading code. Request 1cf8e9e5
+(12-19): `grep … .services 2>/dev/null` was refused twice with "this command writes or removes files under `/workspace/.services/`".
+Cause: `_SUPERVISOR_WRITE_TOKEN_RE` (§4XO run 7) has a bare `>`, so `2>/dev/null` and `2>&1` were write tokens, while the refusal's
+own text says reads are fine. Fix (`tools/execute.py`): `_NO_FILE_REDIRECT_RE` takes out, before the write tokens are looked for, a
+redirect to `/dev/null`, `/dev/stdout`, `/dev/stderr` or onto a descriptor (`2>&1`, `>&2`, `2>&-`). Everything else that has a `>`
+is refused as before, also `cat .services/a.log > /tmp/copy`. The sibling rule for released projects did not have the fault (checked).
+
+Review (one reader who did not write it, two rounds): round 1 found 1 defect class inside the fix. My first lookahead was a list of
+characters that may NOT follow; bash writes a FILE for `>&2"x"`, `>&2,x`, `>&2}`, `>&2$n` (the word is no number), so
+`cd .services && echo x >&2"x"` was newly allowed (confirmed in bash). Now the target must be followed by the end of the command or
+by space, tab, line break, `; | & ( ) < >`. I then found `\s` wrong myself (form feed, carriage return, no-break space are part of
+the word to bash); round 2 confirmed that in bash for 26 forms and found no bypass, only unpinned characters, now pinned.
+Pins: `tests/test_4zq_services_reads.py` (73), one of them asks bash itself (the host's 3.2, not the sandbox's). 34 weakened
+versions of the pattern (fix removed, no lookahead, `\s`, each extra or missing word-ending character): 34 fail the tests, the
+unchanged control passes. Defects found inside this section's own fix: 2 (the character list, `\s`).
+Known and left, older than this change (reviewer): `echo x > projects/../.services/registry.json`, `touch .services/x`,
+`sort -o .services/registry.json` pass; `… | grep "=>"`, `2>|/dev/null`, `>& /dev/null`, `| xargs cat`, `| tee /tmp/o` are
+still refused reads. Not built: no evidence of either in the log.
+
+Same sweep, not changed. (1) A request id the owner quotes ("look at 685d10e1 like you didnt write it") cannot be looked up:
+28 model calls, 32 tool calls, 356 s searching the sandbox for the string, cancelled. (2) Source markers: on 12-22/23, 150 of 828
+thinking lines of owner requests are about placing `[src: "…"]` or counting its words, in 63 of 135 requests (lines, not seconds).
+(3) I reported ~20 stray voice requests as noise; the operator: "mostly my own testing" (the cancelled ones at 15:42–15:45 are the
+Esc work of §4ZP). The listening rules were left alone. Lesson: a log of days on which a feature was being built is not evidence
+about its use.
