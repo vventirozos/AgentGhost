@@ -31,7 +31,8 @@ import re
 # of tokens. Since the §4OY Turbo swap (2026-10-14) the node runs one fixed
 # distilled schedule at 12 steps (§4VJ; 16 from §4QR, 8 before), CFG-free for edits too: measured
 # ~245 s for a new 1152x768 image, ~375 s for an edit (the base model's edits needed CFG, ~8 min).
-# The cap mirrors the node's MAX_REFERENCES. Measured §4JW: a second
+# The cap mirrors the Jetson node's MAX_REFERENCES (the node on nova takes up to three small
+# ones: GHOST_IMAGE_NODE_REFERENCES, §4ZU). Measured §4JW: a second
 # reference at 768×512 OOMs the DiT after 921 s of sampling — the cap is what
 # stops the model spending a quarter-hour of GPU on a guaranteed failure.
 MAX_REFERENCES = 1
@@ -735,6 +736,18 @@ async def _face_only_plan(face_only, photos, sandbox_dir=None):
     return got, ""
 
 
+def _fits_alone(data: bytes) -> bool:
+    """§4ZU: a photo the node can read as a reference of its own: at least 64 px a side and
+    no longer than 4:1. An icon or a banner stays in the joined strip, which scales it."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+    except Exception:  # noqa: BLE001
+        return False
+    return min(w, h) >= 64 and max(w, h) <= 4 * min(w, h)
+
+
 def _join_label(path, i: int) -> str:
     """What the image model is told a joined file is."""
     return f"{'generated' if Path(path.name).name.startswith('gen_') else 'uploaded'} picture {i}"
@@ -922,6 +935,9 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
     _face_note = ""
     _face_caveat = ""          # ...the swap may not have applied: replaces the result's closing instructions
     _panels = 0                # photos in the joined reference (the collage check needs > 1)
+    _separate: list = []       # §4ZU: the same photos as separate references, when the node takes several
+    _strip_b64 = _strip_prompt = ""   # ...and the joined strip + its wording, if the node refuses them
+    _tail = ""                 # ...and what follows the scene in the prompt for separate references
     _scene = False
     if _truthy(face_only) and (not ref_paths or len(ref_paths) + len(subj) != 2):
         # §4VQ-b r1: with `face_only` the prompt is only the list of what to KEEP — an edit
@@ -1108,13 +1124,24 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                     pass
                 from ..utils.host_paths import write_into_sandbox
                 await asyncio.to_thread(write_into_sandbox, sandbox_dir, Path(sandbox_dir) / ref_name, data)
+                if 1 < len(photos) <= _image_node.references() and not _scene:
+                    # §4ZU (req 08420b28): the node's model on nova copied the joined strip, 3 of 3
+                    # renders came back as the two portraits side by side. It reads several
+                    # references as "image 1", "image 2": each photo goes as its own reference,
+                    # in its own shape. The strip above stays the file the result names and the
+                    # verifier compares with.
+                    _own = [await asyncio.to_thread(pad_photo, p, None) for p in photos]
+                    if all(len(b) <= MAX_REFERENCE_BYTES and _fits_alone(b) for b in _own):
+                        _separate = _own
         except Exception as e:  # noqa: BLE001 — a corrupt photo must be a result, not a crash
             return f"ERROR: could not prepare the reference pictures ({e.__class__.__name__}). Nothing was rendered."
         if len(data) > MAX_REFERENCE_BYTES:
             return ("ERROR: the joined reference is larger than the node accepts "
                     f"({len(data) // (1024*1024)} MB). Nothing was rendered.")
-        ref_bytes.append(data)
-        ref_b64.append(base64.b64encode(data).decode("ascii"))
+        _strip_b64 = base64.b64encode(data).decode("ascii") if _separate else ""
+        for _one in (_separate or [data]):
+            ref_bytes.append(_one)
+            ref_b64.append(base64.b64encode(_one).decode("ascii"))
         if _keep:
             # Req 8473053b, measured on the node: "create ONE single picture"
             # came back as two panels with the change not made, 6 of 6; this
@@ -1143,6 +1170,24 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                     "face, identity and appearance). Create ONE single photograph of ONE continuous "
                     "scene: the existing picture with them added into it, in the same frame — not a "
                     "collage, not split panels, not side-by-side pictures. The change: ")
+        elif _separate:
+            # what the joined strip would be sent with, if the node refuses several references
+            _strip_lead = (f"The reference image is {len(names)} separate photos side by side; left to right: "
+                           + ", ".join(names) + ". Keep each of them looking exactly as in their photo (same "
+                           "faces, identities and appearance). Create ONE single photograph of ONE continuous "
+                           "scene with all of them together in the same frame — not a collage, not split "
+                           "panels, not side-by-side pictures. The scene: ")
+            _strip_prompt = (_strip_lead + prompt)[:MAX_PROMPT_CHARS]
+            # Measured on the node, on the three seeds the first wording split on (it began
+            # "The reference images are separate photos … Keep each of them looking exactly as
+            # in their photo", scene last: two portraits side by side, 3 of 3): the scene FIRST,
+            # new poses in one shared place, and "do not copy the photos' backgrounds" = one
+            # scene, 3 of 3.
+            lead = "A new picture of this scene: "
+            _tail = (". " + ", ".join(f"image {i} shows {n}" for i, n in enumerate(names, 1))
+                     + ". Keep their faces and identities, and draw them in new poses inside ONE shared "
+                     "place with ONE continuous background, all in the same frame at the same moment. "
+                     "Do not copy the backgrounds, framing or borders of the reference photos.")
         else:
             # Live 2026-10-07 (probe-4mg-kiss): without the ONE-photograph
             # sentence and the negative prompt the model copied the joined
@@ -1158,11 +1203,11 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 negative_prompt = ", ".join(str(x) for x in negative_prompt if x)
             negative_prompt = (f"{negative_prompt}, {_no_panels}"
                                if isinstance(negative_prompt, str) and negative_prompt.strip() else _no_panels)
-        if len(lead) + len(prompt) > MAX_PROMPT_CHARS:
-            prompt = prompt[:max(0, MAX_PROMPT_CHARS - len(lead))]
+        if len(lead) + len(prompt) + len(_tail) > MAX_PROMPT_CHARS:
+            prompt = prompt[:max(0, MAX_PROMPT_CHARS - len(lead) - len(_tail))]
             _prompt_note = (f"NOTE: the prompt was truncated to fit the node's {MAX_PROMPT_CHARS}-character "
                             "limit together with the subjects' lead; the tail was dropped. ")
-        prompt = lead + prompt
+        prompt = lead + (prompt.rstrip().rstrip(".") + _tail if _tail else prompt)
         # §4PB: say WHICH article each photo came from — a surname alone can
         # match a relative's or a cabinet's article and nothing showed it
         _arts = [(s, p, photo_title(p)) for s, p in zip(names, photos) if p not in _uploads]
@@ -1248,7 +1293,19 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 _prompt_note += f"NOTE: the negative prompt was truncated to {MAX_PROMPT_CHARS} characters. "
             payload["negative_prompt"] = negative_prompt
         _kind = "edit" if (ref_b64 or subject_note) else "generate"
-        resp_data = await _render_leg(llm_client, payload, _kind)
+        try:
+            resp_data = await _render_leg(llm_client, payload, _kind)
+        except Exception as e:  # noqa: BLE001
+            if not (_separate and re.search(r"at most \d+ reference image", str(e))):
+                raise
+            # §4ZU: the launcher says the node takes several references and the node refused
+            # them (the pool moved, or its limit was lowered): the joined strip, as before
+            pretty_log("Image Generation", "the node refused several references — sending the joined strip",
+                       icon=Icons.IMAGE_GEN)
+            _separate = []
+            payload["reference_images"] = [_strip_b64]
+            payload["prompt"] = _strip_prompt
+            resp_data = await _render_leg(llm_client, payload, _kind)
 
         # A backend content-filter refusal can return HTTP 200 with an empty
         # b64 → a 0-byte PNG that we'd otherwise report as SUCCESS with a dead

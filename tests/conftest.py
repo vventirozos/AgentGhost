@@ -23,7 +23,7 @@ os.environ["GHOST_SEARCH_NO_NETWORK"] = "1"
 # §4ZS: the image texts follow these four; a shell that has the launcher's values (a live replay,
 # a deploy shell) must not change what the tests that pin the wording read
 for _k in ("GHOST_IMAGE_NODE_MODEL", "GHOST_IMAGE_GENERATE_SECONDS", "GHOST_IMAGE_EDIT_SECONDS",
-           "GHOST_IMAGE_TRANSPARENT"):
+           "GHOST_IMAGE_TRANSPARENT", "GHOST_IMAGE_NODE_REFERENCES"):
     os.environ.pop(_k, None)
 import huggingface_hub.constants  # noqa: E402,F401  (freezes the cache path now)
 

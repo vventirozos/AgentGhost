@@ -14,6 +14,13 @@ the node the launcher describes:
   GHOST_IMAGE_TRANSPARENT       0 = the model has no transparent background (default 1)
 
 With nothing set every text is returned as it is written.
+
+One more setting says what the node ACCEPTS, not what the texts say (§4ZU):
+
+  GHOST_IMAGE_NODE_REFERENCES   how many reference pictures one request may carry (default 1)
+
+With 2 or 3 the image tool sends the photos of several subjects as separate references
+instead of one joined strip (`references`).
 """
 import os
 import re
@@ -54,6 +61,15 @@ def seconds(kind: str) -> float:
 
 def transparent() -> bool:
     return (os.environ.get("GHOST_IMAGE_TRANSPARENT") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def references() -> int:
+    """How many reference pictures the node takes in one request: 1 (the default) to 3."""
+    try:
+        v = int((os.environ.get("GHOST_IMAGE_NODE_REFERENCES") or "1").strip())
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(3, v))
 
 
 def about(secs: float) -> str:
