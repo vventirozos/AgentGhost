@@ -337,8 +337,8 @@
 --visual-nodes "http://127.0.0.1:8088|Eva"     # vision runs on the main model
 --worker-nodes "http://127.0.0.1:8088|Eva"     # the small jobs run on the main model too (§4ZR)
 --critic-nodes "http://127.0.0.1:8088|Eva"     # the same server
---image-gen-nodes "http://100.64.0.x:8000|Nova"  # with GHOST_IMAGE_NODE_MODEL, GHOST_IMAGE_GENERATE_SECONDS,
-                                               # GHOST_IMAGE_EDIT_SECONDS, GHOST_IMAGE_TRANSPARENT=0 exported
+--image-gen-nodes "http://100.64.0.x:8000|Nova"  # with GHOST_IMAGE_GENERATE_SECONDS=150 and
+                                               # GHOST_IMAGE_EDIT_SECONDS=200 exported
 --smart-memory 0.9 --max-context 500000 --mandatory-tor --autoadvance-idle --enable-metacog
 --self-narrative-cooldown 86400 --workspace-narrative-cooldown 21600</pre>
   <p>No <code>--model</code> (the default label is used), no notification target, no coding nodes. <code>/api/health</code> shows every <code>arg.*</code> and <code>GHOST_*</code> value the running agent started with, under <code>config</code> (keys masked).</p>

@@ -63967,3 +63967,25 @@ the package for the old wording anywhere else); `tests/conftest.py` clears the f
 Left as it is: the description still offers face swaps at length and says the model renders legible text, though on this model the
 one swap test failed and a sign lost a letter (operator: no further work on face swaps). The client still joins several pictures into one reference (`MAX_REFERENCES = 1`) though the server takes two; prompt
 advice written for the old model's text encoder (no attention-weight syntax, text in double quotes) was not re-measured on klein.
+
+### §4ZS-b — The node's model changed the same evening (operator 12-23: "switch the model to qwen, delete klein", "keep the 8 rounds")
+
+A request for a nude came back in a swimsuit: klein 4B has no filter to remove, it was not trained on that content, and no finetune
+for the 4B was found (only text encoders with refusals removed, which their authors say are not enough alone). Tried: Chroma (4-bit,
+stable-diffusion.cpp with Metal) ran at about 47 s a step on nova and was cancelled. Qwen-Image-2.1 Turbo with an uncensored text
+encoder, as an MLX build (the picture model is the official 8-step Turbo; saved locally as 4-bit): draws what was asked, 3 of 3.
+
+Measured on nova at 1152x768, 8 steps: a new picture 150 s, an edit with one reference 200 s (klein: 42 s and 89 s; the Jetson: about
+253 s and 385 s). About 17 s a step; a kept-loaded model would save only ~15 s. It fits only when the picture model is dropped before
+the decode (peak 7.3 GiB new, 8.5 GiB edit; without that the decode passes 11 GiB), so the server builds the model per request and
+keeps nothing loaded. 6-bit showed no visible gain and its edit did not fit. Two references reached 10.9 GiB: the server takes one.
+A transparent background is real for a single subject and partial for a scene. Steps: the model is distilled for 8; 4 is unusable.
+
+The server on nova was converted with the same HTTP contract and tested through the installed service (new, edit, busy queue, bad
+key, oversized body, largest sizes, a client that leaves, transparency). klein and the trial files were deleted afterwards. On the
+agent's side only the launcher changed: `GHOST_IMAGE_GENERATE_SECONDS=150`, `GHOST_IMAGE_EDIT_SECONDS=200`; the model name and
+transparency are the texts' defaults again. This is what `utils/image_node.py` was for: no code change for a second model in one day.
+
+Left: the Jetson's image service was stopped and disabled the same evening, so there is no running fallback; nova's other services
+have more of their memory in swap than before the trials (3.3 GB against 1.7 GB); the model's licence is non-commercial; the
+uncensored build comes from a two-day-old community upload, quantized locally.
