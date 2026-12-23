@@ -414,6 +414,11 @@ def maybe_record(kind: str, payload: Dict[str, Any], response: Any,
     singleton lazily so the env can be flipped without a restart."""
     if not recording_enabled() or recording_suppressed():
         return
+    # §4ZM: a question about the screen keeps nothing (§4YN), and a recording is a file with the question, the
+    # window titles and the answer in it for a week.
+    from ..utils.logging import is_screen_turn
+    if is_screen_turn():
+        return
     global _recorder
     with _recorder_lock:
         if _recorder is None:

@@ -1,7 +1,7 @@
 import AppKit
 import ScreenCaptureKit
 
-/// `open -n "Ghost Screen.app" --args --check-capture report.txt`: what only a Mac with the permission can show.
+/// `open -n "Ghost AI.app" --args --check-capture report.txt`: what only a Mac with the permission can show.
 /// It writes numbers, never a picture. A magenta window stands for "must not be in a picture": ours, and one of a
 /// second process with a title that is on the list or not.
 @MainActor

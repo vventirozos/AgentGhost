@@ -60,6 +60,26 @@ class TestRecorder:
         maybe_record("chat_completion", _payload("x"), {})
         assert not list(tmp_path.rglob("*.jsonl"))
 
+    def test_a_screen_question_is_never_recorded(self, monkeypatch, tmp_path):
+        """§4ZM (review of the screen app): with recording on, the question, the window titles in the captions and
+        the answer of a screen question sat in a file for a week, though such a turn "keeps nothing". The ordinary
+        call beside it is recorded: a hook that records nothing at all would pass a test of the screen turn alone."""
+        import ghost_agent.core.llm_recording as mod
+        from ghost_agent.utils.logging import screen_turn_context
+        monkeypatch.setenv("GHOST_LLM_RECORD", "1")
+        monkeypatch.setenv("GHOST_HOME", str(tmp_path))
+        monkeypatch.setattr(mod, "_recorder", None)
+        mod.reset_suppression_for_tests()
+        token = screen_turn_context.set(True)
+        try:
+            maybe_record("chat_completion", _payload("what is in the window titled Lighthouse budget"), {})
+        finally:
+            screen_turn_context.reset(token)
+        assert not list(tmp_path.rglob("*.jsonl"))
+        maybe_record("chat_completion", _payload("an ordinary question"), {})
+        text = "".join(f.read_text() for f in tmp_path.rglob("*.jsonl"))
+        assert "an ordinary question" in text and "Lighthouse" not in text
+
     def test_fingerprint_ignores_sampling_params(self):
         a = {"messages": [{"role": "user", "content": "q"}],
              "temperature": 0.6}

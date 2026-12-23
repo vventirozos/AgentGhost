@@ -23,6 +23,7 @@ final class Chat: ObservableObject {
     @Published var attached: [UUID] = []            // the ones chosen
     @Published var queued: String?                  // asked while an answer was coming: asked next
     @Published var notice = ""                      // something the owner should know until the next step
+    var voice: Voice?                               // for the question box's microphone and "Read aloud"
     var selectArea: () -> Void = {}
     var answered: () -> Void = {}
     var following = true                            // the conversation keeps to its end while the reader is there
@@ -52,7 +53,7 @@ final class Chat: ObservableObject {
     private func dropPictures() {
         last = nil
         for i in exchanges.indices { exchanges[i].shots = [] }       // a question under way has its own copy in the request
-        preview = []; previewNote = ""; pinned = nil; earlier = []; attached = []; browsing = false; queued = nil
+        preview = []; previewNote = ""; pinned = nil; earlier = []; attached = []; browsing = false; unqueue()
         closeEnlarged(); forgotten()
         if previewing != nil { opened() }
     }
@@ -69,8 +70,14 @@ final class Chat: ObservableObject {
     func closed() {
         previewing?.cancel(); previewing = nil
         preview = []; previewNote = ""; closeEnlarged()
-        target = .front; pinned = nil; earlier = []; attached = []; browsing = false; queued = nil; notice = ""
+        target = .front; pinned = nil; earlier = []; attached = []; browsing = false; unqueue(); notice = ""
         forgotten()
+    }
+    /// The question that waited is not asked after all: it goes back to the field, behind what is typed there.
+    private func unqueue() {
+        guard let q = queued else { return }
+        queued = nil
+        draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? q : draft + "\n" + q
     }
     /// An area just marked: it replaces every other choice.
     func pin(_ s: Shot) { browsing = false; attached = []; earlier = []; notice = ""; pinned = s; target = .front }
@@ -103,6 +110,7 @@ final class Chat: ObservableObject {
             guard !Task.isCancelled, watcher.epoch == begun, !working else { return }
             preview = []; previewNote = error.localizedDescription
             if case ScreenError.gone = error, target == aim { target = .front }
+            if case ScreenError.nothing = error, case .display = aim, target == aim { target = .front }
         }
     }
     func show(_ now: Shot) {
@@ -112,9 +120,9 @@ final class Chat: ObservableObject {
     }
     /// What goes with a question asked now: the preview and the question use the same rule. Earlier pictures the owner
     /// chose go as chosen; a marked area goes alone.
-    private func pictures(_ now: Shot, chosen: [Shot]? = nil) -> [Shot] {
+    private func pictures(_ now: Shot, chosen: [Shot]? = nil, browsed: Bool? = nil) -> [Shot] {
         let picked = chosen ?? self.chosen
-        if !picked.isEmpty || (chosen == nil && browsing) { return picked + (last?.jpeg == now.jpeg ? [] : [now]) }
+        if !picked.isEmpty || (browsed ?? browsing) { return picked + (last?.jpeg == now.jpeg ? [] : [now]) }
         if now.area { return [now] }
         let recent = Settings.sendRecent && !Settings.paused ? watcher.recent.pick(Chat.earlier, now: now.at, since: last?.at) : []
         return Chat.toSend(now, recent: recent, last: last)
@@ -147,7 +155,10 @@ final class Chat: ObservableObject {
     /// A failed question, asked again as it is now: the failed one goes.
     func retry(_ id: UUID) {
         guard !working, let e = exchanges.last, e.id == id, e.answer.isEmpty || !e.error.isEmpty else { return }
-        exchanges.removeLast(); draft = e.question; ask()      // (through the field: without an address it stays there)
+        guard ready else { settings(); return }                 // (the failed question stays where it is)
+        exchanges.removeLast(); last = nil                      // the agent has no picture of a question that failed
+        if !allowed { textOnly = true }                         // it was asked without pictures, and there can be none
+        ask(e.question)
     }
     func copy(_ e: Exchange) {
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.answer, forType: .string)
@@ -170,7 +181,7 @@ final class Chat: ObservableObject {
         let begun = watcher.epoch
         working = true
         following = true
-        let words = textOnly, pin = pinned, picked = chosen, aim = target
+        let words = textOnly, pin = pinned, picked = chosen, aim = target, browsed = browsing
         textOnly = false; pinned = nil; attached = []; browsing = false; earlier = []
         preview = []; previewNote = ""
         let sent = Wire.withPictures(exchanges)                 // pictures too old to be sent again are not kept
@@ -178,7 +189,7 @@ final class Chat: ObservableObject {
         let e = Exchange(question: q, shots: [], status: "Looking…")
         exchanges.append(e)
         job = Task {
-            await run(e.id, words: words, pin: pin, chosen: picked, target: aim, begun: begun); working = false; focusTick += 1
+            await run(e.id, words: words, pin: pin, chosen: picked, browsed: browsed, target: aim, begun: begun); working = false; focusTick += 1
             if let q = queued { queued = nil; ask(q) } else if previewing != nil { opened() }
         }
     }
@@ -210,7 +221,7 @@ final class Chat: ObservableObject {
         edit(id) { $0.answer += t; $0.status = "" }
     }
 
-    private func run(_ id: UUID, words: Bool = false, pin: Shot? = nil, chosen: [Shot] = [], target aim: Target = .front, begun: Int) async {
+    private func run(_ id: UUID, words: Bool = false, pin: Shot? = nil, chosen: [Shot] = [], browsed: Bool = false, target aim: Target = .front, begun: Int) async {
         guard let url = Settings.endpoint(Settings.address), !Settings.key.isEmpty else {
             edit(id) { $0.error = "Set the agent's address and key first (menu bar → Settings)."; $0.done = true; $0.status = "" }
             return
@@ -222,12 +233,13 @@ final class Chat: ObservableObject {
         if !words { do {
             let now: Shot
             if let pin { now = pin } else { now = try await watcher.now(target: aim) }
-            let shots = pictures(now, chosen: chosen), t = Date()
+            let shots = pictures(now, chosen: chosen, browsed: browsed), t = Date()
             edit(id) { $0.shots = shots.map { ($0, $0.caption(now: t)) } }
             last = now
         } catch {
             edit(id) { $0.error = Task.isCancelled ? "Stopped." : error.localizedDescription; $0.status = "" }
             if case ScreenError.gone = error, target == aim { target = .front }
+            if case ScreenError.nothing = error, case .display = aim, target == aim { target = .front }
             if case ScreenError.hidden = error {} else { edit(id) { $0.done = true }; return }
         } }
         if Task.isCancelled || watcher.epoch != begun {          // Stop, New, or something was hidden meanwhile
@@ -453,6 +465,10 @@ struct ExchangeView: View {
             if e.done {
                 HStack(spacing: 14) {
                     if !e.answer.isEmpty { CopyButton(text: e.answer, label: "Copy answer") }
+                    if !e.answer.isEmpty, let v = chat.voice {
+                        Button { v.readAloud(e.answer) } label: { Label("Read aloud", systemImage: "speaker.wave.2").font(.system(size: 11)) }
+                            .buttonStyle(.plain).foregroundStyle(.secondary).help("Read this answer aloud")
+                    }
                     if last && (e.answer.isEmpty || !e.error.isEmpty) && !chat.working {
                         Button { chat.retry(e.id) } label: { Label("Try again", systemImage: "arrow.clockwise").font(.system(size: 11)) }
                             .buttonStyle(.plain).foregroundStyle(Look.accent).help("Ask this again, with a new picture")
@@ -485,7 +501,7 @@ struct PanelView: View {
         }
         .padding(16)
         .frame(width: 600).frame(height: chat.exchanges.isEmpty ? nil : chat.tallest)
-        .panelSurface()
+        .surface(24)
         .onAppear { typing = true }
         .onChange(of: chat.focusTick) { typing = true }
         .onChange(of: chat.wholeScreen) { chat.choiceChanged() }
@@ -495,9 +511,9 @@ struct PanelView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Badge()
+            Orb(size: 30)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Ghost Screen").font(.system(size: 13, weight: .semibold))
+                Text("Ask about your screen").font(.system(size: 13, weight: .semibold))
                 Menu {
                     Button("The window in front") { chat.pinned = nil; chat.target = .front }
                     Section("Windows") {
@@ -518,6 +534,10 @@ struct PanelView: View {
                 .help("What the next question is about: click to choose another window, a display or an area")
             }
             Spacer()
+            HStack(spacing: 5) { Image(systemName: "lock.fill").font(.system(size: 9, weight: .semibold)); Text("Private").font(.system(size: 10, weight: .medium)) }
+                .foregroundStyle(.green.opacity(0.9)).padding(.horizontal, 9).frame(height: 22).background(Capsule().fill(Color.green.opacity(0.12)))
+                .help("Questions asked here are not kept in the agent's memory or diary, unlike what you say to Ghost by voice or on the dashboard.")
+                .accessibilityLabel("Private: not kept in the agent's memory")
             if !chat.exchanges.isEmpty {
                 Button { chat.clear() } label: { Image(systemName: "square.and.pencil") }.buttonStyle(RoundButton()).keyboardShortcut("n", modifiers: .command)
                     .help("New: forget this conversation and its pictures (⌘N)").accessibilityLabel("New conversation")
@@ -573,6 +593,10 @@ struct PanelView: View {
             Spacer(minLength: 0)
             if !chat.allowed {
                 Button("Allow…") { chat.permission() }.controlSize(.small).help("Open System Settings → Screen & System Audio Recording")
+                Button { chat.textOnly.toggle() } label: { Image(systemName: chat.textOnly ? "photo" : "eye.slash") }
+                    .buttonStyle(RoundButton(filled: chat.textOnly)).keyboardShortcut("3", modifiers: .command)
+                    .help(chat.textOnly ? "Send pictures again (⌘3)" : "Ask the next question without pictures (⌘3)")
+                    .accessibilityLabel(chat.textOnly ? "Send pictures" : "Without pictures")
             } else {
                 if chat.pinned != nil {
                     Button { chat.pinned = nil; chat.choiceChanged() } label: { Image(systemName: "xmark") }.buttonStyle(RoundButton())
@@ -636,6 +660,11 @@ struct PanelView: View {
                     chat.draft = q; return .handled
                 }
                 .onSubmit { chat.ask() }
+            if let v = chat.voice {
+                Button { v.dictation { t in chat.draft = chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? t : chat.draft + " " + t; chat.focusTick += 1 } } label: { Image(systemName: "mic.fill") }
+                    .buttonStyle(RoundButton()).keyboardShortcut("d", modifiers: .command)
+                    .help("Say the question: it is written here, not sent (⌘D)").accessibilityLabel("Say the question")
+            }
             if chat.working {
                 Button { chat.stop() } label: { Image(systemName: "stop.fill") }.buttonStyle(RoundButton(filled: true))
                     .keyboardShortcut(".", modifiers: .command).help("Stop (⌘.)").accessibilityLabel("Stop")
@@ -663,6 +692,9 @@ struct Enlarged: View {
 @MainActor
 final class SettingsForm: ObservableObject {
     @Published var address = Settings.address
+    @Published var dashboard = Settings.dashboard
+    @Published var talkKey = Settings.talkKey
+    @Published var cancelEcho = Settings.cancelEcho
     @Published var key = Settings.key
     @Published var words = Settings.hiddenWords.joined(separator: ", ")
     @Published var apps = Settings.userHidden
@@ -679,25 +711,30 @@ struct SettingsView: View {
     var body: some View {
         Form {
             TextField("Agent address", text: $f.address, prompt: Text("http://host:8000"))
+            TextField("Dashboard address", text: $f.dashboard, prompt: Text(Settings.interface("", agent: f.address)?.absoluteString ?? "https://host:8080"))
+            Text("The dashboard's address is also where voice goes. Empty: the agent's host, port 8080, over https.").font(.caption).foregroundStyle(.secondary)
             SecureField("Agent key", text: $f.key)
             TextField("Never capture windows titled", text: $f.words, axis: .vertical).lineLimit(2...4)
             if f.apps.isEmpty { Text("Password managers are never captured. Add an app from the menu bar while it is in front.").font(.caption).foregroundStyle(.secondary) }
             ForEach(f.apps, id: \.self) { a in
                 HStack { Text(a).font(.caption); Spacer(); Button("Capture again") { f.apps.removeAll { $0 == a }; f.shownAgain.insert(a) }.controlSize(.small) }
             }
-            Picker("Open the box with", selection: $f.hotKey) { ForEach(Settings.hotKeys.indices, id: \.self) { Text(Settings.hotKeys[$0].name).tag($0) } }
+            Picker("Ask about the screen with", selection: $f.hotKey) { ForEach(Settings.hotKeys.indices, id: \.self) { Text(Settings.hotKeys[$0].name).tag($0) } }
+            Picker("Talk with", selection: $f.talkKey) { ForEach(Settings.talkKeys.indices, id: \.self) { Text(Settings.talkKeys[$0].name).tag($0) } }
+            Toggle("Cancel echo (for loudspeakers)", isOn: $f.cancelEcho)
+            Text("With headphones leave it off: it uses the Mac's current microphone and speaker, and can change how other sound plays while Ghost listens.").font(.caption).foregroundStyle(.secondary)
             Toggle("Open at login", isOn: $f.atLogin)
             Text("At login it starts remembering the last 5 minutes too, unless that is switched off in the box.").font(.caption).foregroundStyle(.secondary)
             if !f.problem.isEmpty { Label(f.problem, systemImage: "exclamationmark.triangle.fill").font(.caption) }
             HStack { Spacer(); Button("Cancel", action: close).keyboardShortcut(.cancelAction); Button("Save") {
                 guard Settings.setKey(f.key) else { f.problem = "The key could not be saved in the Keychain."; return }
-                Settings.address = f.address
+                Settings.address = f.address; Settings.dashboard = f.dashboard; Settings.talkKey = f.talkKey; Settings.cancelEcho = f.cancelEcho
                 Settings.hiddenWords = Settings.words(f.words); Settings.show(f.shownAgain)
                 Settings.hotKey = f.hotKey
                 if let m = saved() { f.hotKey = Settings.hotKey; f.problem = m; return }
                 if f.atLogin != Settings.atLogin, let m = Settings.setAtLogin(f.atLogin) { f.problem = m; return }
                 close()
             }.keyboardShortcut(.defaultAction).disabled(Settings.endpoint(f.address) == nil || f.key.isEmpty) }
-        }.padding(20).frame(width: 460)
+        }.padding(20).frame(width: 500)
     }
 }

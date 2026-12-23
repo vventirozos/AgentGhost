@@ -8,6 +8,26 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-23 — Ghost Screen becomes Ghost AI
+
+- The Mac app has a new name and look. A click on the ghost in the menu bar opens one panel: Talk, Ask about screen, Dashboard, Pause
+  looking, the voice switches, and a choice of microphone and speaker.
+- Voice in the app: "Hey Ghost" without a browser tab, replies read aloud, the same rules as on the dashboard (it runs the same
+  file). A slim bar at the top of the screen shows what it hears and reads. The Mac's echo cancelling is off unless you switch it on,
+  so other sound is not changed while it listens.
+- The dashboard opens in a window of its own, with the key filled in.
+- Screen questions work as before and stay private; what you say by voice is remembered like any other request. Fixed there: "Try
+  again" could send no picture, the history strip could send more pictures than it showed, a waiting question could vanish, and
+  asking without pictures was impossible without the screen permission.
+- The agent no longer writes screen questions into its LLM recordings. Until now, with recording on, the question, the window
+  titles and the answer were in a file for 7 days, although such questions are meant to leave nothing.
+- Not installed on the laptop yet, and not tried with a real microphone. (§4ZM)
+
+## 2026-12-23 — "Stop" over the reading: Ghost listens afterwards
+
+- After "stop" or "that's enough" said over a reply being read, Ghost now listens for ten seconds, as after any other interruption, so
+  you can say what you want next without "Hey Ghost". "OK, thanks" still just ends the reading. (§4ZL)
+
 ## 2026-12-23 — A cough no longer stops the reading
 
 - Clearing your throat, coughing or laughing while Ghost reads aloud often stopped it: the speech model writes such sounds down as

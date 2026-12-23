@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Carbon.HIToolbox
 import SwiftUI
@@ -45,10 +46,17 @@ final class AskPanel: NSPanel {
 }
 
 @MainActor
-final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class App: NSObject, NSApplicationDelegate {
     let watcher = Watcher()
     lazy var chat = Chat(watcher: watcher)
+    let voice = Voice()
+    let shell = Shell()
     private var item: NSStatusItem!
+    private var popover: AskPanel!
+    private var bar: NSPanel!
+    private var dash: NSWindow?
+    private var talkHotkey: EventHotKeyRef?
+    private var talkKeyWorks = false
     private var panel: AskPanel!
     private var enlarged: AskPanel?
     private var settings: NSWindow?
@@ -60,11 +68,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         Importer.run()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let menu = NSMenu(); menu.delegate = self; item.menu = menu
+        item.button?.target = self; item.button?.action = #selector(togglePopover)
         icon()
+        buildPopover(); buildBar()
         panel = AskPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         panel.show(PanelView(chat: chat))
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.level = .floating; panel.isMovableByWindowBackground = true; panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.inScreenshots = false
@@ -75,7 +85,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         chat.permission = { [weak self] in self?.permission() }
         chat.selectArea = { [weak self] in self?.selectArea() }
         chat.answered = { [weak self] in guard let self, !self.panel.isVisible else { return }; self.unread = true; self.icon() }
-        panel.title = "Ghost Screen"
+        panel.title = "Ghost AI"
+        chat.voice = voice
         chat.enlarge = { [weak self] s, c in self?.enlarge(s, c) }
         // on the next turn: New and the toggles forget from inside the view that is replaced
         chat.forgotten = { [weak self] in DispatchQueue.main.async { self.map { $0.panel.show(PanelView(chat: $0.chat)); $0.chat.focusTick += 1 } } }
@@ -83,8 +94,104 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.mainMenu = editMenu()
         registerHotkey()
         watcher.start()
+        voice.onActive = { [weak self] in self?.showBar() }
+        voice.start()
+        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.voice.devicesChanged() } }
+        NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.voice.devicesChanged() } }
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
         if Settings.address.isEmpty || Settings.key.isEmpty { openSettings() }
+    }
+
+    // MARK: the panel under the menu-bar ghost
+
+    private func buildPopover() {
+        popover = AskPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        popover.isOpaque = false; popover.backgroundColor = .clear; popover.hasShadow = true
+        popover.level = .popUpMenu; popover.hidesOnDeactivate = false; popover.isReleasedWhenClosed = false
+        popover.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; popover.sharingType = .none
+        popover.title = "Ghost AI"
+        let host = NSHostingController(rootView: PopoverView(voice: voice, shell: shell))
+        host.sizingOptions = .preferredContentSize
+        popover.contentViewController = host
+        shell.ask = { [weak self] in self?.toggle() }
+        shell.area = { [weak self] in self?.selectArea() }
+        shell.dashboard = { [weak self] in self?.openDashboard() }
+        shell.pause = { [weak self] in self?.pause() }
+        shell.settings = { [weak self] in self?.openSettings() }
+        shell.quit = { NSApp.terminate(nil) }
+        shell.close = { [weak self] in self?.popover.close() }
+        shell.screenshots = { [weak self] in self?.screenshots() }
+        shell.permission = { [weak self] in self?.permission() }
+        shell.hide = { [weak self] bundle, hide in
+            if hide { if !Settings.userHidden.contains(bundle) { Settings.userHidden.append(bundle); self?.watcher.forget() } } else { Settings.userHidden.removeAll { $0 == bundle } }
+            self?.fillShell()
+        }
+        // a click anywhere else puts it away, as a menu would
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: popover, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.popover.attachedSheet == nil { self?.popover.close() } }
+        }
+    }
+    private func fillShell() {
+        shell.paused = Settings.paused
+        shell.askKey = hotkeyWorks ? Settings.hotKeys[Settings.hotKey].name : ""
+        shell.talkKey = talkKeyWorks ? Settings.talkKeys[Settings.talkKey].name : ""
+        shell.inScreenshots = panel.inScreenshots
+        shell.allowed = CGPreflightScreenCaptureAccess()
+        shell.front = Watcher.front().flatMap { f in Settings.builtInHidden.contains(f.bundle) ? nil : (f.app, f.bundle, Settings.userHidden.contains(f.bundle)) }
+    }
+    @objc func togglePopover() {
+        if popover.isVisible { popover.close(); return }
+        fillShell(); shell.check(); voice.devicesChanged()
+        popover.layoutIfNeeded()
+        if let b = item.button?.window?.frame, let s = item.button?.window?.screen ?? NSScreen.main {
+            let w = popover.frame.width, x = min(max(b.midX - w / 2, s.visibleFrame.minX + 8), s.visibleFrame.maxX - w - 8)
+            popover.setFrameTopLeftPoint(NSPoint(x: x, y: b.minY - 6))
+        }
+        popover.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: the voice bar
+
+    private func buildBar() {
+        bar = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        bar.isOpaque = false; bar.backgroundColor = .clear; bar.hasShadow = true
+        bar.level = .statusBar; bar.hidesOnDeactivate = false; bar.isReleasedWhenClosed = false
+        bar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]; bar.sharingType = .none
+        bar.title = "Ghost AI voice"
+        let host = NSHostingController(rootView: VoiceBarView(voice: voice))
+        host.sizingOptions = .preferredContentSize
+        bar.contentViewController = host
+    }
+    /// Shown while there is something to see, on the screen the pointer is on; it never takes the keyboard.
+    private func showBar() {
+        icon()
+        guard voice.active else { bar.orderOut(nil); return }
+        guard !bar.isVisible else { return }
+        bar.layoutIfNeeded()
+        if let s = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            let f = s.visibleFrame
+            bar.setFrameTopLeftPoint(NSPoint(x: f.midX - bar.frame.width / 2, y: f.maxY - 12))
+        }
+        bar.orderFrontRegardless()
+    }
+
+    // MARK: the dashboard
+
+    /// The dashboard in a window of the app's own. While it is open the app has a Dock icon and a place in ⌘Tab.
+    @objc func openDashboard() {
+        if let d = dash { NSApp.activate(ignoringOtherApps: true); d.makeKeyAndOrderFront(nil); return }
+        guard let base = Settings.interfaceURL, !Settings.key.isEmpty, let url = VoiceWire.dashboard(base: base, key: Settings.key) else { openSettings(); return }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 860), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.title = "Ghost"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.isRestorable = false
+        w.appearance = NSAppearance(named: .darkAqua); w.backgroundColor = NSColor(red: 0.07, green: 0.06, blue: 0.11, alpha: 1)
+        w.minSize = NSSize(width: 720, height: 520); w.setFrameAutosaveName("dashboard")
+        w.contentView = NSHostingView(rootView: DashboardView(url: url).ignoresSafeArea())
+        if w.frame.origin == .zero { w.center() }
+        dash = w
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dash?.contentView = nil; self?.dash = nil; NSApp.setActivationPolicy(.accessory) }
+        }
+        NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true); w.makeKeyAndOrderFront(nil)
     }
 
     /// Never shown (the app has no menu of its own), but ⌘V, ⌘C and ⌘A reach a text field only through one.
@@ -102,34 +209,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func icon() {
-        item.button?.image = Look.menuBar(paused: Settings.paused, dot: unread)
-    }
-
-    func menuNeedsUpdate(_ m: NSMenu) {
-        m.removeAllItems()
-        func add(_ t: String, _ a: Selector, _ k: String = "", _ mods: NSEvent.ModifierFlags = [.command]) {
-            let i = m.addItem(withTitle: t, action: a, keyEquivalent: k); i.target = self; i.keyEquivalentModifierMask = mods
-        }
-        let key = Settings.hotKeys[Settings.hotKey].name
-        add(hotkeyWorks ? "Ask About the Screen   \(key)" : "Ask About the Screen (\(key) is taken: choose another in Settings)", #selector(toggle))
-        add("Ask About an Area…", #selector(selectArea))
-        add(Settings.paused ? "Resume Remembering" : "Pause Remembering", #selector(pause))
-        if let f = Watcher.front(), !Settings.builtInHidden.contains(f.bundle) {
-            m.addItem(.separator())
-            if f.bundle.isEmpty {                       // nothing to remember it by: a title word still hides it
-                m.addItem(withTitle: "\(f.app) can't be hidden by name: use a title word in Settings", action: nil, keyEquivalent: "").isEnabled = false
-            } else {
-                let again = Settings.userHidden.contains(f.bundle)
-                add(again ? "Capture \(f.app) Again" : "Never Capture \(f.app)", again ? #selector(showApp(_:)) : #selector(hideApp(_:)))
-                m.items.last?.representedObject = f.bundle      // the app named, even if another comes to the front meanwhile
-            }
-        }
-        m.addItem(.separator())
-        add("Show in Screenshots", #selector(screenshots)); m.items.last?.state = panel.inScreenshots ? .on : .off
-        m.items.last?.toolTip = "Also in recordings and shared screens. Off again when the app restarts."
-        if !CGPreflightScreenCaptureAccess() { add("Allow Screen Recording…", #selector(permission)) }
-        add("Settings…", #selector(openSettings), ",")
-        add("Quit Ghost Screen", #selector(quit), "q")
+        let live = voice.state == .listening || voice.state == .hearing
+        item.button?.image = Look.menuBar(paused: Settings.paused, dot: unread || live)
+        item.button?.contentTintColor = live ? .systemRed : nil
     }
 
     /// The box steps aside while an area is marked, and comes back with it.
@@ -189,17 +271,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         w.setFrameOrigin(NSPoint(x: v.midX - w.frame.width / 2, y: v.midY - w.frame.height / 2))
         w.makeKeyAndOrderFront(nil)
     }
-    @objc func pause() { Settings.paused.toggle(); if Settings.paused { watcher.forget() }; icon() }
-    @objc func hideApp(_ i: NSMenuItem) {
-        guard let b = i.representedObject as? String, !Settings.userHidden.contains(b) else { return }
-        Settings.userHidden.append(b)
-        watcher.forget()                                  // pictures that may already show it
-    }
-    @objc func showApp(_ i: NSMenuItem) {
-        guard let b = i.representedObject as? String else { return }
-        Settings.userHidden.removeAll { $0 == b }
-    }
-    @objc func screenshots() { panel.inScreenshots.toggle(); enlarged?.inScreenshots = panel.inScreenshots }
+    @objc func pause() { Settings.paused.toggle(); if Settings.paused { watcher.forget() }; icon(); fillShell() }
+    @objc func screenshots() { panel.inScreenshots.toggle(); enlarged?.inScreenshots = panel.inScreenshots; fillShell() }
     @objc func permission() {
         CGRequestScreenCaptureAccess()
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
@@ -208,10 +281,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings?.close()
         let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(f: SettingsForm(), saved: { [weak self] in
             guard let self else { return nil }
-            self.watcher.forget()
-            return self.registerHotkey() ? nil : "That key is taken by another app. The box still opens with \(Settings.hotKeys[Settings.hotKey].name)."
+            self.watcher.forget(); self.voice.devicesChanged()
+            let box = self.registerHotkey()
+            if box && !self.talkKeyWorks {
+                let t = Settings.talkKeys[Settings.talkKey], a = Settings.hotKeys[Settings.hotKey]
+                return t.code == a.code && t.mods == a.mods ? "The same key can't both ask about the screen and talk: \(t.name) asks. Choose another key to talk."
+                    : "The key to talk, \(t.name), is taken by another app. Choose another one."
+            }
+            return box ? nil : "That key is taken by another app. The box still opens with \(Settings.hotKeys[Settings.hotKey].name)."
         }) { [weak self] in self?.settings?.close() }))
-        w.title = "Ghost Screen Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false; w.isRestorable = false; w.sharingType = .none
+        w.title = "Ghost AI Settings"; w.styleMask = [.titled, .closable]; w.isReleasedWhenClosed = false; w.isRestorable = false; w.sharingType = .none
         settings = w
         NSApp.activate(ignoringOtherApps: true); w.center(); w.makeKeyAndOrderFront(nil)
     }
@@ -225,13 +304,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !handler {
             handler = true
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
+            InstallEventHandler(GetApplicationEventTarget(), { _, ev, me in
                 let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
-                MainActor.assumeIsolated { app.toggle() }
+                var id = EventHotKeyID()
+                GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                MainActor.assumeIsolated { if id.id == 2 { app.voice.talk() } else { app.toggle() } }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         }
         if let h = hotkey { UnregisterEventHotKey(h); hotkey = nil }
+        if let h = talkHotkey { UnregisterEventHotKey(h); talkHotkey = nil }
+        defer {                                             // talking gets its key after the question box: the same key goes to the box
+            let t = Settings.talkKeys[Settings.talkKey], a = Settings.hotKeys[Settings.hotKey]
+            talkKeyWorks = !(hotkeyWorks && t.code == a.code && t.mods == a.mods) && RegisterEventHotKey(UInt32(t.code), UInt32(t.mods), EventHotKeyID(signature: 0x47485343, id: 2),
+                GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &talkHotkey) == noErr
+        }
         let k = Settings.hotKeys[Settings.hotKey]
         // exclusive: an app that asks for it later gets an error. One that holds it without asking for that cannot
         // be seen from here (measured: both get it, and both react).
@@ -250,10 +337,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 /// Keychain at the next start, and the file is deleted.
 enum Importer {
     static func run() {
-        let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Ghost Screen/setup.json")
-        guard let d = try? Data(contentsOf: f), let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] else { return }
-        if let a = o["address"] { Settings.address = a }
-        if o["key"] == nil || Settings.setKey(o["key"]!) { try? FileManager.default.removeItem(at: f) }
+        for name in ["Ghost AI", "Ghost Screen"] {              // (the second: an install made before the app was renamed)
+            let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/\(name)/setup.json")
+            guard let d = try? Data(contentsOf: f), let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] else { continue }
+            if let a = o["address"] { Settings.address = a }
+            if let a = o["dashboard"] { Settings.dashboard = a }
+            if o["key"] == nil || Settings.setKey(o["key"]!) { try? FileManager.default.removeItem(at: f) }
+        }
     }
 }
 

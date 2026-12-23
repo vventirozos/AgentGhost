@@ -1,7 +1,9 @@
+import AVFoundation
 import AppKit
+import JavaScriptCore
 import SwiftUI
 
-/// `Ghost Screen --self-test [--ask picture.jpg "question" …] [--render out.png]`: no screen is captured.
+/// `Ghost AI --self-test [--ask picture.jpg "question" …] [--render out.png]`: no screen is captured.
 /// `--ask` uses GHOST_SCREEN_URL and GHOST_SCREEN_KEY and sends each question of one conversation in turn.
 @MainActor
 enum SelfTest {
@@ -180,7 +182,10 @@ enum SelfTest {
         let rc = Chat(watcher: Watcher())
         rc.exchanges = [Exchange(question: "first", shots: [], answer: "", error: "Can't reach the agent", done: true)]
         Settings.address = ""; rc.retry(rc.exchanges[0].id)
-        check("a failed question comes back to be asked again; without an address it waits", rc.exchanges.isEmpty && rc.draft == "first" && !rc.working)
+        rc.draft = "half typed"
+        check("without an address a failed question stays, and so does what is typed", rc.exchanges.count == 1 && rc.exchanges[0].question == "first" && rc.draft == "half typed" && !rc.working)
+        rc.queued = "and the next one?"; rc.watcher.forget()
+        check("a question that waited goes back to the field, behind what is typed", rc.queued == nil && rc.draft == "half typed\nand the next one?")
         Settings.address = "my-agent.example"
 
         let fitted = Pixels.fit(CGSize(width: 5120, height: 2880))
@@ -222,11 +227,100 @@ enum SelfTest {
         let plainIcon = Look.menuBar(paused: false).tiffRepresentation, dotIcon = Look.menuBar(paused: false, dot: true).tiffRepresentation
         check("a waiting answer shows on the ghost", plainIcon != dotIcon)
 
+        // ----- voice -----
+        check("the dashboard is found from the agent's address", Settings.interface("", agent: "my-agent.example")?.absoluteString == "https://my-agent.example:8080")
+        check("a typed dashboard address is kept", Settings.interface("http://h:9000/dash?key=x", agent: "a")?.absoluteString == "http://h:9000" && Settings.interface("h", agent: "")?.absoluteString == "https://h:8080" && Settings.interface("", agent: "") == nil)
+        check("the dashboard link carries the key", VoiceWire.dashboard(base: URL(string: "https://h:8080")!, key: "k y")?.absoluteString == "https://h:8080/dash?key=k%20y")
+        check("a stream line gives the id and the text", VoiceWire.parse(#"data: {"id":"chatcmpl-ab12","choices":[{"delta":{"content":"Hi"}}]}"#) == [.id("ab12"), .text("Hi")])
+        check("progress, retract, the end and errors are told apart", VoiceWire.parse(#"data: {"ghost":{"progress":{"label":"Searching"}}}"#) == [.step("Searching")]
+              && VoiceWire.parse(#"data: {"ghost":{"retract":true}}"#) == [.retract] && VoiceWire.parse("data: [DONE]") == [.finished]
+              && VoiceWire.parse(#"data: {"ghost":{"reasoning_unparsed":true}}"#) == [.unparsed]
+              && VoiceWire.parse(#"data: {"error":{"message":"no"}}"#) == [.failed("no")] && VoiceWire.parse(": keep-alive").isEmpty)
+        var wav = Data()
+        let head: [UInt8] = [16, 0, 0, 0, 1, 0, 1, 0, 0xC0, 0x5D, 0, 0, 0x80, 0xBB, 0, 0, 2, 0, 16, 0], samples: [UInt8] = [0, 0, 0xFF, 0x7F, 0, 0x80, 0, 0x40]
+        for part in [Data("RIFF".utf8), Data([44, 0, 0, 0]), Data("WAVEfmt ".utf8), Data(head), Data("data".utf8), Data([8, 0, 0, 0]), Data(samples)] { wav.append(part) }
+        let clip = Speaker.clip(wav)
+        check("a clip of the speech service is read", clip?.frameLength == 4 && clip?.format.sampleRate == 24000 && abs((clip?.floatChannelData?[0][1] ?? 0) - 1) < 0.001 && clip?.floatChannelData?[0][2] == -1)
+        check("anything else is no clip", Speaker.clip(Data("hello".utf8)) == nil && Speaker.clip(Data()) == nil)
+        if let f = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2), let b = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: 48000) {
+            b.frameLength = 48000
+            for ch in 0..<2 { for i in 0..<48000 { b.floatChannelData![ch][i] = 0.5 * sin(Float(i) * 0.05) } }
+            let frames = Chunker(from: f).take(b), loud = frames.first.map { $0.map { $0 * $0 }.reduce(0, +) / Float($0.count) } ?? 0
+            check("a second of the microphone becomes frames of 512 at 16 kHz", (29...31).contains(frames.count) && frames.allSatisfy { $0.count == 512 } && loud > 0.05)
+        } else { check("a sound buffer can be made", false) }
+        check("a tone for listening exists", Speaker.tone([660, 990])?.frameLength ?? 0 > 10000)
+        check("the Mac's devices are listed", !Devices.all().contains { $0.uid.isEmpty } && Devices.chosen("no-such-device", input: true, among: Devices.all()) == nil)
+        let home = URL(string: "https://my-agent.example:8080/dash")!
+        check("the dashboard window keeps to the dashboard", DashboardView.Guide.outside(URL(string: "https://example.org/x"), home: home) && DashboardView.Guide.outside(URL(string: "https://my-agent.example/x"), home: home)
+              && !DashboardView.Guide.outside(URL(string: "https://my-agent.example:8080/api/x"), home: home) && !DashboardView.Guide.outside(URL(string: "blob:abc"), home: home))
+        check("the keys to talk are all different", Set(Settings.talkKeys.map { "\($0.code)/\($0.mods)" }).count == Settings.talkKeys.count)
+        // the dashboard's listening rules, in this app: frames in, a request out
+        var asked: [String] = [], notes: [String] = []
+        let heardNow: @convention(block) (JSValue, Bool) -> JSValue = { _, _ in JSValue(newPromiseResolvedWithResult: ["text": "Hey Ghost, what time is it?", "ended": true], in: JSContext.current()) }
+        let mic: @convention(block) () -> String = { "Test Mic" }
+        let no: @convention(block) () -> Bool = { false }
+        let nothing: @convention(block) () -> Void = {}
+        let empty: @convention(block) () -> String = { "" }
+        let flag: @convention(block) (Bool) -> Void = { _ in }
+        let sendIt: @convention(block) (String) -> Void = { asked.append($0) }
+        let noteIt: @convention(block) (String) -> Void = { notes.append($0) }
+        if let rules = Rules(host: ["openMic": mic, "closeMic": nothing, "hear": heardNow, "speaking": no, "sounding": no, "working": no, "wasRead": no, "aloud": empty, "lastReply": empty,
+                                    "send": sendIt, "add": sendIt, "note": noteIt, "cancel": nothing, "hush": nothing, "changed": nothing, "retry": nothing, "pause": flag, "duck": flag, "chime": flag,
+                                    "silence": nothing, "mute": nothing, "refused": nothing, "dictating": no]) {
+            rules.call("setWake", true)
+            func feed(_ ms: Int, _ level: Float) { for _ in 0..<(ms / 32) { rules.frame([Float](repeating: level, count: 512)); rules.call("tick", 0.032) } }
+            feed(400, 0.001); let waiting = rules.call("state")?.toString()
+            for _ in 0..<3 { feed(288, 0.1); feed(32, 0.002) }
+            feed(1500, 0.001)
+            check("the rules wait for the phrase and send what follows it", waiting == "waiting" && asked == ["What time is it?"] && rules.problem.isEmpty)
+            let s = rules.speech("Here is **the plan**. First, open `a.py` and", first: false, final: false)
+            check("a reply is cut into sentences to read", s.chunks == ["Here is the plan."] && s.rest.contains("First"))
+            check("the end of a reply is read whole", rules.speech("Done. See you.", first: false, final: true).chunks == ["Done.", "See you."])
+        } else { check("the listening rules load (GHOST_AI_RULES names them outside the app)", false) }
+
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--render"), args.count > i + 1 { render(args[i + 1]) }
+        if let i = args.firstIndex(of: "--voice"), args.count > i + 1 { if await !voiceCheck(Array(args[(i + 1)...])) { bad += 1 } }
         if let i = args.firstIndex(of: "--ask"), args.count > i + 2 { if await !ask(args[i + 1], Array(args[(i + 2)...])) { bad += 1 } }
         print(bad == 0 ? "all passed" : "\(bad) failed")
         return bad == 0 ? 0 : 1
+    }
+
+    /// `--voice a.wav [pause b.wav …]`: recordings (16 kHz mono 16-bit) as the microphone, in real time, against the
+    /// real services (GHOST_AI_DASH and GHOST_SCREEN_KEY). Nothing is played: every clip only takes its time. A number
+    /// between two files is the silence in seconds; `during` plays the next file while the reply is read.
+    private static func voiceCheck(_ items: [String]) async -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        guard let dash = env["GHOST_AI_DASH"], let key = env["GHOST_SCREEN_KEY"] else { print("FAIL  --voice needs GHOST_AI_DASH and GHOST_SCREEN_KEY"); return false }
+        Settings.keyForCheck = key; Settings.dashboard = dash; Settings.wake = false; Settings.speak = true
+        let v = Voice(); v.start(); v.wakeForCheck()
+        let began = Date(); var n = 0
+        func frame(_ f: [Float]) async {
+            n += 1; v.feed(f)
+            let wait = began.addingTimeInterval(Double(n) * 0.032).timeIntervalSinceNow
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) } else { await Task.yield() }
+        }
+        func quiet(_ s: Double) async { for _ in 0..<Int(s / 0.032) { await frame((0..<512).map { _ in Float.random(in: -0.0015...0.0015) }) } }
+        await quiet(0.6)
+        var during = false
+        for item in items {
+            if item == "during" { during = true; continue }
+            if let s = Double(item) { await quiet(s); continue }
+            guard let d = try? Data(contentsOf: URL(fileURLWithPath: item)), let clip = Speaker.clip(d), clip.format.sampleRate == 16000, let p = clip.floatChannelData?[0] else { print("FAIL  no 16 kHz recording:", item); return false }
+            if during { let until = Date().addingTimeInterval(60); while !v.speaking, Date() < until { await quiet(0.1) }; await quiet(2.6); during = false }
+            else { let until = Date().addingTimeInterval(90); while v.working || v.speaking, Date() < until { await quiet(0.1) } }
+            v.trace?.append("said: " + (item as NSString).lastPathComponent)
+            var at = 0, loud: Float = 0
+            for i in 0..<Int(clip.frameLength) { loud = max(loud, abs(p[i])) }
+            let gain = loud > 0 ? 0.35 / loud : 1
+            while at + 512 <= Int(clip.frameLength) { await frame((0..<512).map { p[at + $0] * gain }); at += 512 }
+            await quiet(1.6)
+        }
+        let until = Date().addingTimeInterval(90); while v.working || v.speaking, Date() < until { await quiet(0.1) }
+        await quiet(0.5)
+        for l in v.trace ?? [] { print("   ", l.prefix(150)) }
+        print("    state at the end:", v.state.rawValue, v.note)
+        return true
     }
 
     private static func ask(_ picture: String, _ questions: [String]) async -> Bool {
@@ -281,6 +375,29 @@ enum SelfTest {
         guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
         v.cacheDisplay(in: v.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        // the menu-bar panel and the voice bar, in two moments each
+        func picture<V: View>(_ view: V, _ name: String) {
+            let h = NSHostingView(rootView: view.padding(20).background(Color(red: 0.3, green: 0.25, blue: 0.5)))
+            h.frame = NSRect(origin: .zero, size: h.fittingSize)
+            let win = NSWindow(contentRect: h.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            win.contentView = h; h.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            guard let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) else { return }
+            h.cacheDisplay(in: h.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + "." + name + ".png"))
+        }
+        let voice = Voice(), shell = Shell()
+        shell.askKey = "⌃⌥S"; shell.talkKey = "⌃⌥Space"; shell.link = "Connected to your agent"; shell.linked = true; shell.front = ("Editor", "com.example.editor", false)
+        voice.pose(.waiting, level: 0.3)
+        picture(PopoverView(voice: voice, shell: shell), "popover")
+        voice.pose(.listening, left: 0.7, level: 0.4)
+        picture(VoiceBarView(voice: voice), "bar-listening")
+        voice.pose(.waiting, speaking: true, said: "What time does the ferry leave tomorrow?", reply: "The ferry leaves at 9:40 tomorrow, from pier two.")
+        picture(VoiceBarView(voice: voice), "bar-reading")
+        voice.pose(.waiting, working: true, said: "What time does the ferry leave tomorrow?")
+        picture(VoiceBarView(voice: voice), "bar-working")
+        voice.pose(.off); voice.note = "Ghost AI may not use the microphone. Switch it on in System Settings → Privacy & Security → Microphone."
+        picture(VoiceBarView(voice: voice), "bar-note")
         for (i, paused) in [false, true].enumerated() {              // the menu bar's two pictures, enlarged
             let m = Look.menuBar(paused: paused), big = NSImage(size: NSSize(width: 180, height: 180), flipped: false) { r in NSColor.white.setFill(); r.fill(); m.draw(in: r.insetBy(dx: 9, dy: 9)); return true }
             try? NSBitmapImageRep(data: big.tiffRepresentation!)?.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + ".menu\(i).png"))

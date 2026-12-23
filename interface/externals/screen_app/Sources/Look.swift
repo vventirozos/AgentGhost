@@ -68,7 +68,7 @@ enum Look {
             return true
         }
         i.isTemplate = true
-        i.accessibilityDescription = paused ? "Ghost Screen, paused" : "Ghost Screen"
+        i.accessibilityDescription = paused ? "Ghost AI, not looking at the screen" : "Ghost AI"
         return i
     }
 

@@ -1,18 +1,19 @@
 #!/bin/bash
-# build.sh — compile, test and sign "Ghost Screen.app" into build/. Needs only Apple's Command Line Tools.
+# build.sh — compile, test and sign "Ghost AI.app" into build/. Needs only Apple's Command Line Tools.
 # The signature is made with a certificate of your own, created once in its own keychain: macOS ties the screen
 # permission to the signer, so an update signed the same way keeps it. Keep that keychain (GHOST_SCREEN_SIGN_DIR).
 set -euo pipefail
 cd "$(dirname "$0")"
 SIGN_DIR="${GHOST_SCREEN_SIGN_DIR:-$HOME/.ghost-screen-signing}"; CERT="Ghost Screen Signing"
 KC="$SIGN_DIR/signing.keychain-db"; PW="$SIGN_DIR/password"
-APP="build/Ghost Screen.app"
-rm -rf build; mkdir -p "$APP/Contents/MacOS"
-swiftc -O -target arm64-apple-macos15.0 Sources/*.swift -o "$APP/Contents/MacOS/Ghost Screen"
+APP="build/Ghost AI.app"
+rm -rf build; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+swiftc -O -target arm64-apple-macos15.0 Sources/*.swift -o "$APP/Contents/MacOS/Ghost AI"
 cp Info.plist "$APP/Contents/Info.plist"
-"$APP/Contents/MacOS/Ghost Screen" --self-test | tail -1
-mkdir -p build/Ghost.iconset "$APP/Contents/Resources"       # the icon is drawn by the app's own code (Look.swift)
-"$APP/Contents/MacOS/Ghost Screen" --icons build/Ghost.iconset
+./bundle.sh > "$APP/Contents/Resources/voice-rules.js"       # the dashboard's listening rules and the app's own, one script
+GHOST_AI_RULES="$APP/Contents/Resources/voice-rules.js" "$APP/Contents/MacOS/Ghost AI" --self-test | tail -1
+mkdir -p build/Ghost.iconset                                 # the icon is drawn by the app's own code (Look.swift)
+"$APP/Contents/MacOS/Ghost AI" --icons build/Ghost.iconset
 iconutil -c icns build/Ghost.iconset -o "$APP/Contents/Resources/Ghost.icns"
 
 # (secrets go through files and standard input: an argument is readable in `ps`)
@@ -39,7 +40,8 @@ restore() { security list-keychains -d user -s ${OLD[@]+"${OLD[@]}"}; }
 trap 'restore; if [ -n "${T:-}" ]; then rm -rf "$T"; fi' EXIT
 security list-keychains -d user -s ${OLD[@]+"${OLD[@]}"} "$KC"
 SHA="$(security find-certificate -c "$CERT" -Z "$KC" | sed -n 's/^SHA-1 hash: //p' | head -1)"
-codesign --force --options runtime --sign "$SHA" --keychain "$KC" "$APP"
+codesign --force --options runtime --entitlements Entitlements.plist --sign "$SHA" --keychain "$KC" "$APP"
+codesign -d --entitlements - "$APP" 2>/dev/null | grep -q audio-input || { echo "the microphone entitlement is missing from the signature" >&2; exit 1; }
 codesign --verify --strict "$APP"
 codesign -d -r- "$APP" 2>&1 | grep designated
 echo "built: $PWD/$APP"

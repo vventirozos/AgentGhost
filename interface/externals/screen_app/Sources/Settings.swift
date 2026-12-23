@@ -30,6 +30,59 @@ enum Settings {
         get { min(max(defaults.integer(forKey: "hotKey"), 0), hotKeys.count - 1) }
         set { defaults.set(newValue, forKey: "hotKey") }
     }
+    // MARK: voice and the dashboard
+
+    /// Where the web interface is: the dashboard, and the speech services behind it.
+    static var dashboard: String {
+        get { defaults.string(forKey: "dashboard") ?? "" }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "dashboard") }
+    }
+    /// `https://host:8080` from whatever was typed, or nil. Without one, the agent's host with the interface's port.
+    static func interface(_ typed: String, agent: String) -> URL? {
+        var s = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty {
+            guard let a = endpoint(agent), var c = URLComponents(url: a, resolvingAgainstBaseURL: false) else { return nil }
+            c.scheme = "https"; c.port = 8080; c.path = ""
+            return c.url
+        }
+        if !s.contains("://") { s = "https://" + s }
+        guard var c = URLComponents(string: s), let h = c.host, !h.isEmpty, ["http", "https"].contains(c.scheme ?? "") else { return nil }
+        if c.port == nil && c.scheme == "https" && typed.range(of: #":\d+"#, options: .regularExpression) == nil { c.port = 8080 }
+        c.path = ""; c.query = nil; c.fragment = nil
+        return c.url
+    }
+    static var interfaceURL: URL? { interface(dashboard, agent: address) }
+    static var wake: Bool {
+        get { defaults.bool(forKey: "wake") }
+        set { defaults.set(newValue, forKey: "wake") }
+    }
+    static var speak: Bool {
+        get { defaults.object(forKey: "speak") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "speak") }
+    }
+    /// The Mac's echo cancelling, for loudspeakers. Off: headphones, and nothing else on the Mac sounds different.
+    static var cancelEcho: Bool {
+        get { defaults.bool(forKey: "cancelEcho") }
+        set { defaults.set(newValue, forKey: "cancelEcho") }
+    }
+    /// "" is whatever the Mac uses.
+    static var micUID: String {
+        get { defaults.string(forKey: "micUID") ?? "" }
+        set { defaults.set(newValue, forKey: "micUID") }
+    }
+    static var speakerUID: String {
+        get { defaults.string(forKey: "speakerUID") ?? "" }
+        set { defaults.set(newValue, forKey: "speakerUID") }
+    }
+    /// The keys that start talking. The first is also a choice for the question box: whoever asks first gets it.
+    static let talkKeys: [(name: String, code: Int, mods: Int)] = [
+        ("⌃⌥Space", kVK_Space, controlKey | optionKey), ("⌃⌥T", kVK_ANSI_T, controlKey | optionKey), ("⌃⇧T", kVK_ANSI_T, controlKey | shiftKey),
+    ]
+    static var talkKey: Int {
+        get { min(max(defaults.integer(forKey: "talkKey"), 0), talkKeys.count - 1) }
+        set { defaults.set(newValue, forKey: "talkKey") }
+    }
+
     static var paused: Bool {
         get { defaults.bool(forKey: "paused") }
         set { defaults.set(newValue, forKey: "paused") }
@@ -79,8 +132,11 @@ enum Settings {
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "Ghost Screen", kSecAttrAccount as String: "agent key",
     ]
+    /// For the checks that talk to a real agent: its key for this run only, never written to the Keychain.
+    nonisolated(unsafe) static var keyForCheck: String?
     static var key: String {
         get {
+            if let k = keyForCheck { return k }
             var q = item
             q[kSecReturnData as String] = true
             var out: AnyObject?

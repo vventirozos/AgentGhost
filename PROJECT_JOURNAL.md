@@ -63704,3 +63704,48 @@ only while a reply is read aloud. Known and unchanged: button off and on again w
 4. **Review.** 1 fault, fixed with tests: over loudspeakers "yeah" had left the count that tells the reply's own echo ("Yeah, nose." stopped its own
    reading, "Yeah, which boats?" no longer did). A name in Japanese letters in the reply had switched the rule off. Known: in a conversation
    opened by a click with "Hey Ghost" off, a cough written as "Yeah." is still sent as a message, as before.
+
+## §4ZL — A window after "stop" (operator 12-23: "stop still opens a window")
+
+`quiet()` in `ui.js`: a stop word over the reading sets `cutIn` like any talking over (10 s window, nothing sent); only a thanks keeps the old
+rule (no window unless Ghost asked something). The same day's evaluation of this window (not fixed here): a request begun under ~0.6 s after
+the interrupting words is dropped, and one with a pause in it is sent as its tail only.
+Review: 2 faults, fixed with tests: a thanks behind a piece of the reply ("There was a lighthouse, thanks.") or broken in two ("Thanks. Ghost.")
+opened the window. Known: a lone "Stop." that is also a word of the reply ends the reading (as before) and now opens the window.
+
+## §4ZM — Ghost Screen becomes Ghost AI (operator 12-23: "we will extend ghost screen. we will rename it to Ghost AI ...")
+
+1. **Asked for.** Rename; modern look; voice in and out with a choice of device for both; the dashboard opening like an app, with the key;
+   screen questions kept, and reviewed for gaps and bugs. The look was shown as a drawing first and approved ("the look is right").
+2. **One set of listening rules.** Probed first: `converse.js` + `bargein.js` + `shared.js` run unchanged in JavaScriptCore once `import`/`export`
+   are stripped (`bundle.sh`). `Resources/voice.js` is the app's `talkOf`/`said()`; Swift does sound, requests and windows only (`Voice.swift`,
+   `Audio.swift`). 10 node tests on the bundle (`tests/test_ghost_ai_voice.py`), 15 new self-tests in the app.
+3. **Why native.** The page opens the microphone with the browser's echo cancelling, which on a Mac can lower and flatten all other sound
+   (operator: "it distorts or lowers the volume a bit"). Here it is a switch, off by default.
+4. **Checked.** `--voice` with recordings against the live services, nothing played: phrase + request → reply read in sentences → "Stop." over
+   it → the next words without the phrase → answered. Pictures of the real panels from `--render`.
+   Not checked: a real microphone, echo cancelling, device switching during playback, the hot keys, the windows on a real desktop.
+5. **Screen review** (a reader who did not write it), fixed in the app: "Try again" kept `last` and could send no picture; the history strip
+   with nothing chosen sent the automatic three; a queued question was dropped by Esc, a setting or a lock (now back in the field); "Try again"
+   overwrote the field; text-only could not be reached without the permission; an unplugged display kept being the target.
+   **Agent side, fixed:** `llm_recording.maybe_record` had no screen-turn check, so with `GHOST_LLM_RECORD=1` the question, captions and
+   answer of a screen question were in `system/llm_recordings` for 7 days (pictures elided). It returns early on `is_screen_turn()` now
+   (test beside an ordinary call that IS recorded). Rows written before the fix age out within 7 days; not deleted by hand.
+   **Still open:** memory tools stay callable on a screen turn, held back by a prompt line only; plain HTTP to the agent on :8000.
+6. **Kept on purpose.** Bundle id `local.ghost.screen`, Keychain entry "Ghost Screen", directory `screen_app`: the screen permission and
+   the settings are tied to the first two.
+7. **Review of the new code** (a reader who did not write it; build + node probes): fixed — the dictation callback stayed set after a silent
+   dictation and swallowed the next spoken request (and "stop" said into the box stopped the running request); one `muted` flag did the
+   work of the dashboard's `voiced`/`cut`/`held`, so a reply was never read after an addition; a refused microphone retried every 15 s;
+   echo setting and a new microphone were not applied until a restart; the speaker had no configuration-change handling and failed silently;
+   leftovers of the inbox were never fetched; the dashboard window had no delegates and kept the key cookie on disk (now a non-persistent
+   store); a talk key equal to the ask key failed without a word; "Try again" lost the question without an address; an abandoned speech
+   request delayed the next reply; the microphone tap named a format (crash if the device changed it).
+   Left: a request stopped before its id arrives is only disconnected; switching speaker drops the sentence being read.
+   Suite before these fixes: 47,612 passed, 0 failed.
+8. **Second review + first use.** Second reader: a slow answer to the permission prompt turned a dictation into a request; a new microphone
+   chosen during the reading lost the follow-up window; only the newest speech task was cancelled; leftovers skipped beside `later`; a
+   failed speaker was retried at every panel opening. All fixed. Installed on the laptop (operator: "install it on the laptop").
+   Operator's first try: no permission prompt and a cut-off note. Cause: signed with the hardened runtime and NO audio-input entitlement, so
+   macOS refused without asking: a thing no check on eve could show (no microphone, never launched). `Entitlements.plist` + a build check;
+   notes wrap and link to the Microphone pane. Operator: "it works now". Final suite: 47,611 passed, 0 failed.

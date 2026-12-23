@@ -1,0 +1,489 @@
+import AppKit
+import JavaScriptCore
+
+/// The web interface's side of a spoken conversation: speech to text, text to speech, and ordinary requests in a
+/// conversation the dashboard shows too. Unlike a screen question, these are remembered by the agent like any other.
+enum VoiceWire {
+    private static let net = URLSession(configuration: Wire.plain, delegate: Wire.NoRedirect(), delegateQueue: nil)
+    static func request(_ base: URL, _ path: String, key: String, json: [String: Any]? = nil, timeout: TimeInterval = 30) -> URLRequest {
+        var r = URLRequest(url: base.appendingPathComponent(path), timeoutInterval: timeout)
+        r.setValue(key, forHTTPHeaderField: "X-Ghost-Key")
+        if let o = ProcessInfo.processInfo.environment["GHOST_SCREEN_ORIGIN"] { r.setValue(o, forHTTPHeaderField: "X-Ghost-Origin") }
+        if let json { r.httpMethod = "POST"; r.setValue("application/json", forHTTPHeaderField: "Content-Type"); r.httpBody = try? JSONSerialization.data(withJSONObject: json) }
+        return r
+    }
+    private static func checked(_ r: URLRequest) async throws -> Data {
+        let (d, resp) = try await net.data(for: r)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else {
+            let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+            let m = (o?["error"] as? [String: Any])?["message"] as? String ?? o?["error"] as? String ?? o?["detail"] as? String
+            throw VoiceError(code == 401 || code == 403 ? "The agent refused the key. Check it in Settings." : m ?? "The agent answered with error \(code).")
+        }
+        return d
+    }
+    /// What was said in this clip, and whether the speaker seems to have finished.
+    static func hear(_ wav: Data, base: URL, key: String) async throws -> (text: String, ended: Bool) {
+        var r = request(base, "api/stt", key: key, timeout: 20)
+        let mark = "ghost-" + UUID().uuidString
+        r.httpMethod = "POST"; r.setValue("multipart/form-data; boundary=\(mark)", forHTTPHeaderField: "Content-Type")
+        var b = Data()
+        b.append(Data("--\(mark)\r\nContent-Disposition: form-data; name=\"turn\"\r\n\r\n1\r\n".utf8))
+        b.append(Data("--\(mark)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8))
+        b.append(wav); b.append(Data("\r\n--\(mark)--\r\n".utf8))
+        r.httpBody = b
+        let o = (try? JSONSerialization.jsonObject(with: try await checked(r))) as? [String: Any]
+        return (o?["text"] as? String ?? "", o?["ended"] as? Bool ?? false)
+    }
+    static func say(_ text: String, base: URL, key: String) async throws -> Data {
+        try await checked(request(base, "api/tts", key: key, json: ["text": text], timeout: 60))
+    }
+    /// A message for the request that runs. The agent says what it did with it: "queue" means "ask it afterwards".
+    static func add(_ text: String, session: String, base: URL, key: String) async throws -> String {
+        let o = (try? JSONSerialization.jsonObject(with: try await checked(request(base, "api/turn/inbox", key: key, json: ["session_id": session, "text": text], timeout: 35)))) as? [String: Any]
+        return o?["path"] as? String ?? ""
+    }
+    static func cancel(_ task: String, base: URL, key: String) async {
+        guard let t = task.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
+        _ = try? await checked(request(base, "api/chat/cancel/\(t)", key: key, json: [:], timeout: 15))
+    }
+
+    /// What the agent accepted for a request and never read: to be asked as a request of its own.
+    static func leftovers(session: String, base: URL, key: String) async -> [String] {
+        let d = try? await checked(request(base, "api/turn/inbox/leftovers", key: key, json: ["session_id": session], timeout: 15))
+        return ((d.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["messages"] as? [String]) ?? []
+    }
+    /// Does the interface answer, with this key?
+    static func reachable(base: URL, key: String) async -> Bool { (try? await checked(request(base, "api/health", key: key, timeout: 8))) != nil }
+    /// The dashboard's address with the key in it, as its first visit needs it.
+    static func dashboard(base: URL, key: String) -> URL? {
+        var c = URLComponents(url: base.appendingPathComponent("dash"), resolvingAgainstBaseURL: false)
+        c?.queryItems = [URLQueryItem(name: "key", value: key)]
+        return c?.url
+    }
+
+    enum Event: Equatable { case id(String), text(String), retract, step(String), failed(String), finished, unparsed }
+    /// One line of the interface's reply stream. A line may carry the request's id and a piece of text at once.
+    static func parse(_ line: String) -> [Event] {
+        guard line.hasPrefix("data:") else { return [] }
+        let data = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+        if data == "[DONE]" { return [.finished] }
+        guard let o = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any] else { return [] }
+        var out: [Event] = []
+        if let id = o["id"] as? String, !id.isEmpty { out.append(.id(id.hasPrefix("chatcmpl-") ? String(id.dropFirst(9)) : id)) }
+        if let g = o["ghost"] as? [String: Any] {
+            if g["retract"] as? Bool == true { return out + [.retract] }
+            if g["reasoning_unparsed"] != nil { return out + [.unparsed] }
+            if g["usage"] != nil { return out }
+            if let p = g["progress"] as? [String: Any] { return out + ((p["label"] as? String).map { [.step($0)] } ?? []) }
+        }
+        let t = ((o["choices"] as? [[String: Any]])?.first?["delta"] as? [String: Any])?["content"] as? String ?? (o["message"] as? [String: Any])?["content"] as? String
+        if (t ?? "").isEmpty, let e = o["error"], !(e is NSNull) { return out + [.failed((e as? [String: Any])?["message"] as? String ?? "\(e)")] }
+        if let t, !t.isEmpty { out.append(.text(t)) }
+        return out
+    }
+    static func chat(_ messages: [[String: String]], session: String, base: URL, key: String, on event: @escaping @MainActor (Event) -> Void) async {
+        var r = request(base, "api/chat", key: key, json: ["messages": messages, "session_id": session, "stream": true], timeout: 120)
+        r.setValue("900", forHTTPHeaderField: "X-Ghost-Client-Timeout")
+        do {
+            let (bytes, resp) = try await net.bytes(for: r)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else { await event(.failed(code == 401 || code == 403 ? "The agent refused the key. Check it in Settings." : "The agent answered with error \(code).")); return }
+            var buf: [UInt8] = [], failed = false
+            func line() async -> Bool {                              // true: the stream is over
+                defer { buf.removeAll(keepingCapacity: true) }
+                for e in parse(String(decoding: buf, as: UTF8.self)) {
+                    if case .text = e, failed { continue }           // after an error the agent repeats it as text: not a reply
+                    await event(e)
+                    if case .failed = e { failed = true }
+                    if e == .finished { return true }
+                }
+                return false
+            }
+            for try await b in bytes { if b != 10 { buf.append(b) } else if await line() { return } }
+            if await line() { return }
+            await event(failed ? .finished : .failed("The reply was cut off."))
+        } catch is CancellationError { await event(.finished) }
+        catch let e as URLError where e.code == .cancelled { await event(.finished) }
+        catch { await event(.failed("Can't reach the agent: \(error.localizedDescription)")) }
+    }
+}
+
+/// The listening rules, the same file the dashboard runs, in JavaScriptCore. Everything here happens on the main thread.
+@MainActor
+final class Rules {
+    let context = JSContext()!
+    private(set) var voice: JSValue?
+    private(set) var problem = ""
+
+    init?(host: [String: Any]) {
+        guard let url = Bundle.main.url(forResource: "voice-rules", withExtension: "js") ?? Rules.beside(), let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        context.exceptionHandler = { [weak self] _, e in
+            let m = "listening rules: " + (e?.toString() ?? "?")
+            MainActor.assumeIsolated { self?.problem = m }
+            FileHandle.standardError.write(Data((m + "\n").utf8))
+        }
+        context.evaluateScript(text)
+        let h = JSValue(newObjectIn: context)!
+        for (k, v) in host { h.setObject(v, forKeyedSubscript: k as NSString) }
+        voice = context.objectForKeyedSubscript("createVoice")?.call(withArguments: [h])
+        guard voice?.isObject == true else { return nil }
+    }
+    /// For the self-test, which runs outside an app bundle: `GHOST_AI_RULES` names the file.
+    private static func beside() -> URL? { ProcessInfo.processInfo.environment["GHOST_AI_RULES"].map { URL(fileURLWithPath: $0) } }
+
+    @discardableResult func call(_ name: String, _ args: Any...) -> JSValue? { voice?.invokeMethod(name, withArguments: args) }
+    func frame(_ f: [Float]) {
+        let n = f.count * MemoryLayout<Float>.size
+        let p = UnsafeMutableRawPointer.allocate(byteCount: n, alignment: MemoryLayout<Float>.alignment)
+        f.withUnsafeBytes { p.copyMemory(from: $0.baseAddress!, byteCount: n) }
+        guard let a = JSObjectMakeTypedArrayWithBytesNoCopy(context.jsGlobalContextRef, kJSTypedArrayTypeFloat32Array, p, n, { b, _ in b?.deallocate() }, nil, nil),
+              let v = JSValue(jsValueRef: a, in: context) else { p.deallocate(); return }
+        call("frame", v, Mic.rate)
+    }
+    /// The bytes of a `Uint8Array`.
+    func bytes(_ v: JSValue) -> Data {
+        guard let o = v.jsValueRef, let p = JSObjectGetTypedArrayBytesPtr(context.jsGlobalContextRef, o, nil) else { return Data() }
+        return Data(bytes: p + JSObjectGetTypedArrayByteOffset(context.jsGlobalContextRef, o, nil), count: JSObjectGetTypedArrayByteLength(context.jsGlobalContextRef, o, nil))
+    }
+    /// What of a reply is read aloud, sentence by sentence: the dashboard's own rule.
+    /// A reply without the model's own tags, as the dashboard reads a held one.
+    func clean(_ t: String) -> String { context.objectForKeyedSubscript("_stripInternalTags")?.call(withArguments: [t])?.toString() ?? t }
+    func speech(_ buffer: String, first: Bool, final: Bool) -> (chunks: [String], rest: String, first: Bool) {
+        if final { return ((context.objectForKeyedSubscript("_speechChunks")?.call(withArguments: [buffer, first])?.toArray() as? [String]) ?? [], "", true) }
+        guard let r = context.objectForKeyedSubscript("_speechLive")?.call(withArguments: [buffer, first]), r.isObject else { return ([], buffer, first) }
+        return ((r.objectForKeyedSubscript("chunks")?.toArray() as? [String]) ?? [], r.objectForKeyedSubscript("rest")?.toString() ?? "", r.objectForKeyedSubscript("firstSaid")?.toBool() ?? first)
+    }
+}
+
+/// A spoken conversation with the agent: the microphone, the rules, the requests and the voice.
+@MainActor
+final class Voice: ObservableObject {
+    enum State: String { case off, waiting, listening, hearing }
+    @Published private(set) var state = State.off
+    @Published private(set) var working = false
+    @Published private(set) var speaking = false
+    @Published private(set) var said = ""               // the request that was heard
+    @Published private(set) var reply = ""              // what Ghost says now: the sentence being read, or the last words written
+    @Published private(set) var step = ""               // what the agent is doing
+    @Published var note = ""
+    @Published private(set) var left: Double?           // of the time to answer without the phrase, 1 to 0
+    @Published private(set) var level: Double = 0       // the microphone, 0 to 1
+    @Published private(set) var out: Double = 0         // the voice, 0 to 1
+    @Published private(set) var trail = [Double](repeating: 0, count: 22)      // the last levels of whoever makes a sound, for the wave
+    @Published private(set) var devices: [AudioDevice] = []
+    /// Words for the question box instead of a request: the next thing heard goes there, and the listening ends.
+    var dictate: ((String) -> Void)?
+    @Published var wake = Settings.wake { didSet { guard wake != oldValue else { return }; Settings.wake = wake; rules?.call("setWake", wake) } }
+    @Published var speak = Settings.speak { didSet { Settings.speak = speak; if !speak { hush() } } }
+    @Published var micUID = Settings.micUID { didSet { guard micUID != oldValue else { return }; Settings.micUID = micUID; micChanged() } }
+    @Published var speakerUID = Settings.speakerUID { didSet { guard speakerUID != oldValue else { return }; Settings.speakerUID = speakerUID; speaker.use(Devices.chosen(speakerUID, input: false, among: devices)?.id) } }
+    @Published var cancelEcho = Settings.cancelEcho { didSet { guard cancelEcho != oldValue else { return }; Settings.cancelEcho = cancelEcho; micChanged() } }
+    /// Shown while there is something to see: someone is heard, Ghost works on what was said, or reads.
+    var active: Bool { state == .listening || state == .hearing || working || speaking || !note.isEmpty }
+    var ready: Bool { Settings.interfaceURL != nil && !Settings.key.isEmpty }
+    var onActive: () -> Void = {}
+
+    private var rules: Rules?
+    private let mic = Mic()
+    let speaker = Speaker()
+    private var micOpen = false
+    private var session = UUID().uuidString
+    private var history: [[String: String]] = []
+    private var job: Task<Void, Never>?
+    private var task = ""                               // the running request's id, to stop it
+    private var text = "", pending = "", first = false, read = false, lastReply = ""
+    /// As on the dashboard: `voiced` — this reply is read at all; `cut` — not the rest of what is being written, until
+    /// the agent's next step; `held` — the agent's thinking may be in the text, so nothing is read before the end.
+    private var voiced = false, cut = false, held = false
+    private var fetching = 0, voiceTurn = 0, added = 0
+    private var dictating = false, micStale = false     // the dictation has begun to listen; another microphone was chosen meanwhile
+    private var later: [String] = []                    // said while Ghost worked and not taken into that request
+    private var clock: Timer?
+    private var retry: Task<Void, Never>?
+    private var noteTask: Task<Void, Never>?
+    private var lastTick = Date()
+    private var deviceWatch: NSObjectProtocol?
+
+    init() {
+        speaker.onChange = { [weak self] in self?.refresh() }
+        speaker.onTrouble = { [weak self] t in self?.say(t) }
+        mic.onFrame = { [weak self] f in self?.rules?.frame(f) }
+        mic.onLost = { [weak self] in self?.rules?.call("micLost") }
+        rules = Rules(host: host())
+        if rules == nil { note = "The listening rules are missing from the app: build it again." }
+        devices = Devices.all()
+        speaker.use(Devices.chosen(speakerUID, input: false, among: devices)?.id)
+    }
+
+    /// Starts the clock and, when it was on, the waiting for "Hey Ghost".
+    func start() {
+        guard clock == nil else { return }
+        clock = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        if wake { rules?.call("setWake", true) }
+    }
+    private func tick() {
+        let now = Date(); rules?.call("tick", min(1, now.timeIntervalSince(lastTick))); lastTick = now
+        refresh()
+    }
+    private func refresh() {
+        let was = active
+        let s = State(rawValue: rules?.call("state")?.toString() ?? "") ?? .off
+        if s != state { state = s }
+        let l = rules?.call("left"), newLeft = l?.isNumber == true ? l!.toDouble() : nil
+        if newLeft != left { left = newLeft }
+        let lv = state == .off ? 0 : min(1, (rules?.call("level")?.toDouble() ?? 0) * 8)
+        if abs(lv - level) > 0.02 { level = lv }
+        let o = min(1, Double(speaker.level) * 5)
+        if abs(o - out) > 0.02 { out = o }
+        let sp = speaker.busy || fetching > 0
+        if sp != speaking { speaking = sp }
+        let line = speaker.current
+        if speaking, !line.isEmpty, line != reply { reply = line }
+        if active { trail.removeFirst(); trail.append(speaking ? out : state == .hearing || state == .listening ? level : 0) }
+        // the dictation ended without a word (silence, Esc, the bar's button): the next request is a request again
+        if dictate != nil { if s == .listening || s == .hearing { dictating = true } else if dictating { dictate = nil; dictating = false } }
+        if micStale, s == .waiting || s == .off, !working, !speaker.busy, fetching == 0 { micStale = false; if micOpen { rules?.call("again", true) } }
+        if was != active { onActive() }
+    }
+    /// The question box's microphone: listen once, and hand over the words.
+    func dictation(_ to: @escaping (String) -> Void) {
+        if dictate != nil { dictate = nil; dictating = false; rules?.call("drop"); refresh(); return }
+        guard ready else { say("Set the dashboard's address and the key in Settings first."); return }
+        hush(); dictate = to; dictating = state == .listening || state == .hearing
+        if state != .listening && state != .hearing { rules?.call("talk") }
+        refresh()
+    }
+    private func dictated(_ t: String) -> Bool {
+        guard let d = dictate else { return false }
+        dictate = nil; dictating = false; d(t); rules?.call("drop"); refresh()
+        return true
+    }
+    func devicesChanged() {
+        devices = Devices.all()
+        speaker.use(Devices.chosen(speakerUID, input: false, among: devices)?.id)
+        if cancelEcho != Settings.cancelEcho { cancelEcho = Settings.cancelEcho }      // saved in the settings window
+    }
+    /// Another microphone: at once while it only waits for the phrase, after the conversation otherwise.
+    private func micChanged() { micStale = micOpen; refresh() }
+
+    /// For the self-test's pictures of the bar: a moment of a conversation, made up.
+    func pose(_ s: State, working w: Bool = false, speaking sp: Bool = false, said q: String = "", reply a: String = "", left l: Double? = nil, level lv: Double = 0) {
+        state = s; working = w; speaking = sp; said = q; reply = a; left = l; level = lv
+        let seed: Double = sp ? 5 : 2
+        trail = (0..<22).map { (i: Int) -> Double in
+            let x: Double = sin((Double(i) * 7 + seed) * 0.9), y: Double = cos((Double(i) + 2) * 0.37)
+            return 0.15 + 0.8 * abs(x * y)
+        }
+    }
+
+    /// For the check with recordings: the microphone is a file, the loudspeaker is nobody. Gives the events in order.
+    var trace: [String]?
+    func feed(_ f: [Float]) { rules?.frame(f) }
+    func wakeForCheck() { speaker.dry = true; trace = []; rules?.call("setWake", true) }
+
+    // MARK: what the owner does
+
+    /// The Talk button and its key: listen now, or end the conversation.
+    func talk() {
+        guard ready else { say("Set the dashboard's address and the key in Settings first."); return }
+        rules?.call("talk"); refresh()
+    }
+    /// The bar's button: whatever happens now ends. Reading first, then listening, then the request.
+    func stopNow() {
+        dictate = nil; dictating = false
+        if speaking { voiced = false; hush() } else if state == .listening || state == .hearing { rules?.call("drop") } else if working { cancel() }
+        note = ""; refresh()
+    }
+    func newConversation() { cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = "" }
+    /// A typed or dictated request from elsewhere in the app, in the same conversation.
+    func ask(_ t: String) { if working { add(t) } else { send(t) } }
+    /// One sentence read aloud on request (an answer about the screen).
+    func readAloud(_ t: String) { hush(); reply = ""; speakText(rules?.speech(t, first: false, final: true).chunks ?? [], always: true) }
+
+    private func say(_ t: String) {
+        note = t; noteTask?.cancel()
+        noteTask = Task { try? await Task.sleep(for: .seconds(t.contains("System Settings") ? 30 : 8)); if !Task.isCancelled, note == t { note = ""; refresh() } }
+        refresh()
+    }
+
+    // MARK: what the rules ask for
+
+    private func host() -> [String: Any] {
+        func on(_ f: @escaping @MainActor () -> Void) -> @convention(block) () -> Void { { MainActor.assumeIsolated { f() } } }
+        func flag(_ f: @escaping @MainActor () -> Bool) -> @convention(block) () -> Bool { { MainActor.assumeIsolated { f() } } }
+        func word(_ f: @escaping @MainActor () -> String) -> @convention(block) () -> String { { MainActor.assumeIsolated { f() } } }
+        func take(_ f: @escaping @MainActor (String) -> Void) -> @convention(block) (String) -> Void { { s in MainActor.assumeIsolated { f(s) } } }
+        func set(_ f: @escaping @MainActor (Bool) -> Void) -> @convention(block) (Bool) -> Void { { b in MainActor.assumeIsolated { f(b) } } }
+        let openMic: @convention(block) () -> JSValue = { [weak self] in MainActor.assumeIsolated { self?.promise {
+            // a microphone that does not open ends a dictation: what is said later is a request again
+            do { return try await self?.openMic() ?? "" } catch { self?.dictate = nil; self?.dictating = false; throw error }
+        } ?? JSValue() } }
+        let hear: @convention(block) (JSValue, Bool) -> JSValue = { [weak self] wav, _ in
+            MainActor.assumeIsolated {
+                guard let self, let rules = self.rules else { return JSValue() }
+                let data = rules.bytes(wav)
+                return self.promise {
+                    guard let base = Settings.interfaceURL else { throw VoiceError("Set the dashboard's address in Settings.") }
+                    let r = try await VoiceWire.hear(data, base: base, key: Settings.key)
+                    return ["text": r.text, "ended": r.ended]
+                }
+            }
+        }
+        return [
+            "openMic": openMic, "hear": hear,
+            "closeMic": on { [weak self] in self?.mic.stop(); self?.micOpen = false },
+            "speaking": flag { [weak self] in self.map { $0.speaker.busy || $0.fetching > 0 } ?? false },
+            "sounding": flag { [weak self] in (self?.speaker.level ?? 0) > 0.02 },
+            "working": flag { [weak self] in self?.working ?? false },
+            "wasRead": flag { [weak self] in self?.read ?? false },
+            "aloud": word { [weak self] in self?.speaker.aloud.joined(separator: " ") ?? "" },
+            "lastReply": word { [weak self] in self?.lastReply ?? "" },
+            "send": take { [weak self] t in self?.send(t) }, "add": take { [weak self] t in self?.add(t) },
+            "note": take { [weak self] t in self?.say(t) },
+            "cancel": on { [weak self] in self?.cancel() }, "hush": on { [weak self] in self?.hush() },
+            "mute": on { [weak self] in guard let self, self.working, self.speaker.busy || self.fetching > 0 || !self.text.isEmpty else { return }; self.cut = true; self.pending = "" },
+            "silence": on { [weak self] in self?.voiced = false; self?.pending = "" },
+            "dictating": flag { [weak self] in self?.dictate != nil },
+            "refused": on { [weak self] in DispatchQueue.main.async { self?.wake = false } },
+            "changed": on { [weak self] in self?.refresh() },
+            "retry": on { [weak self] in self?.tryAgain() },
+            "pause": set { [weak self] v in self?.speaker.pause(v) }, "duck": set { [weak self] v in self?.speaker.duck(v) },
+            "chime": set { [weak self] up in if self?.speak == true { self?.speaker.chime(up: up) } },
+        ]
+    }
+    /// A promise the rules wait for. A failure reaches them as an object with a `name` and a `message`.
+    private func promise(_ work: @escaping @MainActor () async throws -> Any) -> JSValue {
+        guard let c = rules?.context ?? JSContext.current() else { return JSValue() }
+        return JSValue(newPromiseIn: c) { resolve, reject in
+            Task { @MainActor in
+                do { let v = try await work(); resolve?.call(withArguments: [v]) }
+                catch { reject?.call(withArguments: [["name": (error as? VoiceError)?.refused == true ? "NotAllowedError" : "Error", "message": error.localizedDescription]]) }
+            }
+        }
+    }
+    private func openMic() async throws -> String {
+        if trace != nil { micOpen = true; return "a recording" }
+        guard await Mic.allowed() else { throw VoiceError("Ghost AI may not use the microphone. Switch it on in System Settings → Privacy & Security → Microphone.", refused: true) }
+        devices = Devices.all()
+        let d = Devices.chosen(micUID, input: true, among: devices)
+        try mic.start(device: d?.id, cancelEcho: cancelEcho)
+        micOpen = true
+        return Devices.name(input: true, uid: micUID, among: devices)
+    }
+    /// After a failure, or when the microphone went away: once more in a while, as long as "Hey Ghost" is on.
+    private func tryAgain() {
+        retry?.cancel()
+        retry = Task { try? await Task.sleep(for: .seconds(15)); if !Task.isCancelled { rules?.call("again", false) } }
+    }
+
+    // MARK: requests
+
+    private func send(_ t: String) {
+        if dictated(t) { return }
+        guard let base = Settings.interfaceURL, !Settings.key.isEmpty else { say("Set the dashboard's address and the key in Settings first."); return }
+        trace?.append("send: " + t)
+        hush()
+        working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; note = ""
+        voiced = speak; cut = false; held = false; added = 0
+        history.append(["role": "user", "content": t])
+        if history.count > 40 { history.removeFirst(history.count - 40) }
+        let messages = history, id = session, turn = voiceTurn
+        job = Task {
+            var failure = ""
+            await VoiceWire.chat(messages, session: id, base: base, key: Settings.key) { e in
+                guard self.voiceTurn == turn, self.session == id else { return }
+                switch e {
+                case .id(let i): self.task = i
+                case .text(let s): self.text += s; self.step = ""; self.heard(s)
+                case .retract: self.text = ""; self.pending = ""; self.first = false; self.held = false; self.cut = false; self.hush()
+                case .step(let s): self.step = s; self.cut = false
+                case .unparsed: self.held = true
+                case .failed(let m): failure = m
+                case .finished: break
+                }
+            }
+            guard voiceTurn == turn, session == id else { return }
+            finish(failure)
+        }
+        refresh()
+    }
+    /// A piece of the reply as it is written: whole sentences go to the voice.
+    private func heard(_ piece: String) {
+        if !speaking { reply = String(text.suffix(160)) }
+        guard speak, voiced, !cut, !held, let rules else { return }
+        pending += piece
+        let s = rules.speech(pending, first: first, final: false)
+        pending = s.rest; first = s.first
+        speakText(s.chunks)
+    }
+    private func finish(_ failure: String) {
+        let answer = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if speak, voiced, !cut, failure.isEmpty, let rules {
+            // a held reply is read whole at the end, when it is known to be only the answer
+            if held { speakText(rules.speech(rules.clean(answer), first: false, final: true).chunks) }
+            else if !pending.isEmpty { speakText(rules.speech(pending, first: first, final: true).chunks) }
+        }
+        pending = ""
+        if answer.isEmpty { if history.last?["role"] == "user" { history.removeLast() } } else { history.append(["role": "assistant", "content": answer]); lastReply = answer }
+        trace?.append(failure.isEmpty ? "answer: " + answer : "failed: " + failure)
+        if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }
+        working = false; step = ""; job = nil; task = ""
+        let unread = added > 0; added = 0
+        if !later.isEmpty { let t = later.joined(separator: "\n"); later = []; send(t) }
+        if unread, let base = Settings.interfaceURL {              // said meanwhile, accepted, and never read by the agent
+            let id = session, turn = voiceTurn
+            Task {
+                let left = await VoiceWire.leftovers(session: id, base: base, key: Settings.key)
+                guard !left.isEmpty, session == id, voiceTurn == turn else { return }
+                if working { later += left } else { send(left.joined(separator: "\n")) }
+            }
+        }
+        refresh()
+    }
+    private func add(_ t: String) {
+        if dictated(t) { return }
+        guard let base = Settings.interfaceURL else { return }
+        let id = session, turn = voiceTurn
+        said = t; voiced = speak; added += 1
+        Task {
+            let path = (try? await VoiceWire.add(t, session: id, base: base, key: Settings.key)) ?? "queue"
+            guard session == id, voiceTurn == turn else { return }          // stopped meanwhile: it was for that request
+            if path == "queue" || path.isEmpty { if working { later.append(t) } else { send(t) } }
+        }
+    }
+    private func cancel() {
+        guard working else { return }
+        let t = task
+        voiceTurn += 1; job?.cancel(); job = nil; later = []
+        if history.last?["role"] == "user" { history.removeLast() }
+        working = false; step = ""; task = ""
+        if !t.isEmpty, let base = Settings.interfaceURL { Task { await VoiceWire.cancel(t, base: base, key: Settings.key) } }
+        hush(); say("Stopped.")
+    }
+
+    // MARK: the voice
+
+    private var speechTurn = 0
+    private func hush() { if speaking { trace?.append("hush") }; speechTurn += 1; for l in lines { l.cancel() }; lines = []; line = nil; fetching = 0; pending = ""; speaker.stop(); refresh() }
+    /// Sentences are fetched one at a time and played in order; a stop meanwhile drops what is still on its way.
+    private var line: Task<Void, Never>?
+    private var lines: [Task<Void, Never>] = []          // all of them since the last stop: the one fetching is the oldest
+    private func speakText(_ chunks: [String], always: Bool = false) {
+        guard !chunks.isEmpty, speak || always, let base = Settings.interfaceURL else { return }
+        let mine = speechTurn, before = line
+        fetching += chunks.count; refresh()
+        line = Task {
+            await before?.value
+            for c in chunks {
+                guard speechTurn == mine else { return }
+                let wav = try? await VoiceWire.say(c, base: base, key: Settings.key)
+                guard speechTurn == mine else { return }
+                fetching = max(0, fetching - 1)
+                if let wav, speaker.say(wav, text: c) { read = true; trace?.append("read: " + c) } else if wav == nil { say("The voice did not work."); fetching = 0; refresh(); return }
+                refresh()
+            }
+        }
+        if let line { lines.append(line) }
+    }
+}

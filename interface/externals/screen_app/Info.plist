@@ -2,16 +2,19 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>local.ghost.screen</string>
-  <key>CFBundleName</key><string>Ghost Screen</string>
-  <key>CFBundleExecutable</key><string>Ghost Screen</string>
+  <key>CFBundleName</key><string>Ghost AI</string>
+  <key>CFBundleDisplayName</key><string>Ghost AI</string>
+  <key>CFBundleExecutable</key><string>Ghost AI</string>
   <key>CFBundleIconFile</key><string>Ghost</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.2</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <!-- the agent speaks plain http; reach it over a VPN such as Tailscale, which encrypts it -->
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+  <!-- the identifier stays what it was before the app was renamed: macOS ties the screen permission and the settings to it -->
+  <key>NSMicrophoneUsageDescription</key><string>To hear what you say to Ghost.</string>
   <key>NSLocalNetworkUsageDescription</key><string>To reach your agent.</string>
 </dict></plist>

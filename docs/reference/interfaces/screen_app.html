@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ghost Screen — Ghost Agent</title>
+<title>Ghost AI — Ghost Agent</title>
 <link rel="stylesheet" href="../../assets/style.css?v=ab96635d7c">
 </head>
 <body>
@@ -24,7 +24,7 @@
       <a href="cli.html">Ghost CLI</a>
       <a href="cli_reference.html">CLI Reference</a>
       <a href="clockwork_ghost.html">Clockwork Ghost</a>
-      <a class="current" href="screen_app.html">Ghost Screen</a>
+      <a class="current" href="screen_app.html">Ghost AI</a>
       <a href="sessions.html">Sessions &amp; turn cancellation</a>
       <a href="slack_bot.html">Slack bot</a>
       <a href="web_server.html">Web server</a>
@@ -51,11 +51,34 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>interface / externals / screen_app</h1>
-  <p class="subtitle">"Ghost Screen": a macOS menu-bar app to ask the agent about what is on the screen (§4YN, 2026-12-20). It only looks: it cannot click or type.</p>
+  <p class="subtitle">"Ghost AI": a macOS menu-bar app to talk with the agent, ask it about what is on the screen, and open the dashboard in a window of its own. Until 2026-12-23 it was "Ghost Screen" and did only the screen part (§4YN). It only looks at the screen: it cannot click or type.</p>
 
-  <h2>What it does</h2>
+  <h2 id="panel">The panel under the ghost</h2>
   <ul>
-    <li><strong>Control-Option-S</strong>, or the ghost in the menu bar (crossed out while remembering is paused), opens a question box. The window that was in front stays in front and is the one asked about.</li>
+    <li>A click on the ghost in the menu bar opens one panel: <strong>Talk</strong>, <strong>Ask about screen</strong>, <strong>Dashboard</strong> and <strong>Pause looking</strong>, then the two voice switches (<em>Listen for “Hey Ghost”</em>, <em>Read replies aloud</em>), the microphone with a live level and the speaker. The first line says what Ghost does now, the last whether the agent answers. A click anywhere else closes it.</li>
+    <li><strong>Microphone and speaker</strong> are chosen here, each from the Mac's devices or “What the Mac uses”. The choice is kept by the device's identity, so it survives replugging; a device that is gone falls back to the Mac's own.</li>
+    <li>The <strong>…</strong> menu holds what the old menu had: Never Capture the app in front, Ask About an Area, Show the Question Box in Screenshots, New Voice Conversation, Settings, Quit.</li>
+    <li>The ghost in the menu bar turns red with a dot while the microphone listens to you (not while it only waits for the phrase).</li>
+  </ul>
+
+  <h2 id="voice">Voice</h2>
+  <ul>
+    <li><strong>Talk</strong> (the tile, or ⌃⌥Space; ⌃⌥T and ⌃⇧T can be chosen) listens at once; a pause sends what was said. <strong>“Hey Ghost”</strong>, when switched on, keeps the microphone open and waits for the phrase. After a reply Ghost listens for the next words without the phrase, 10 s after a reply that was read and 20 s after text. Talking over the reading stops it; “stop” does too, and Ghost listens then; “OK, thanks” only ends it.</li>
+    <li><strong>The rules are the dashboard's own.</strong> <code>bundle.sh</code> joins <code>static/bargein.js</code>, <code>static/dash/converse.js</code> and <code>shared.js</code> (their <code>import</code>/<code>export</code> words taken out) with the app's <code>Resources/voice.js</code>, and <code>Voice.swift</code> runs that script in JavaScriptCore (<code>Rules</code>). <code>voice.js</code> is the app's counterpart of <code>talkOf</code> and <code>said()</code> in <code>ui.js</code>; <code>tests/test_ghost_ai_voice.py</code> runs the same bundle under node. See <a href="../voice/voice_loop.html">the voice loop</a> for the rules themselves.</li>
+    <li><strong>Sound:</strong> <code>Audio.swift</code>. The microphone is an <code>AVAudioEngine</code> tap, converted to 16 kHz mono and cut into frames of 512 samples. The Mac's echo cancelling is <em>off</em> unless “Cancel echo (for loudspeakers)” is set: it changes how everything else sounds while the microphone is open, and with headphones it is not needed. With it on, the Mac's current devices are used, whatever was chosen. Replies are fetched sentence by sentence and played in order on the chosen speaker; two short tones say “listening” and “stopped” (only with Read replies aloud on).</li>
+    <li><strong>The voice bar</strong> at the top of the screen shows only while there is something to see: listening (with a ring for the time left), hearing, working (the agent's step and what was asked), reading (the sentence), or a note. Its button stops what happens now: the reading first, then the listening, then the request. It never takes the keyboard.</li>
+    <li><strong>Where it goes:</strong> the web interface (<em>Dashboard address</em> in the settings; empty means the agent's host, port 8080, https): <code>/api/stt</code>, <code>/api/tts</code>, <code>/api/chat</code>, <code>/api/turn/inbox</code>, <code>/api/chat/cancel</code>. Spoken requests are <strong>ordinary requests</strong>: the agent remembers them like those of the dashboard, in a conversation of their own that the dashboard lists. Screen questions stay apart and are marked <em>Private</em> in their box.</li>
+    <li><strong>In the question box</strong> the microphone (⌘D) writes what is said into the field, without sending it, and “Read aloud” under an answer reads it.</li>
+    <li>A refused microphone permission switches “Hey Ghost” off with a note, instead of asking again. Another microphone chosen while Ghost listens is taken after that conversation. If the chosen speaker fails, the Mac's own is used and a note says so; when headphones are plugged or pulled, the sentence in the air is given up and the next one plays on the new output.</li>
+    <li>Not checked on real hardware when this was written: a real microphone, the echo cancelling, switching devices while something plays. The path from recordings to a spoken reply was run against the live services with <code>--voice</code> (below).</li>
+  </ul>
+
+  <h2 id="dashboard">The dashboard as a window</h2>
+  <p><strong>Dashboard</strong> opens <code>/dash</code> in a window of the app (WebKit), with the key from the Keychain in the address. Nothing of the page is written to disk (a non-persistent store): the key stays in the Keychain only, and the page's own settings start as new at every opening, so its own “Hey Ghost” never answers beside the app's. Links to other sites open in the browser; a dashboard that can't be reached says so in the window. While it is open the app has a Dock icon and a place in ⌘Tab. The page's own microphone button does not work in this window: talk through the app.</p>
+
+  <h2>Screen questions</h2>
+  <ul>
+    <li><strong>Control-Option-S</strong>, or <em>Ask about screen</em> in the panel (the ghost is crossed out while looking is paused), opens a question box. The window that was in front stays in front and is the one asked about.</li>
     <li>While the box is open it shows the pictures a question would send now, taken again every 3 seconds. A click on any picture, there or in the conversation, shows it at the size it is sent. The question itself takes a new picture when it is asked. The eye button (⌘3) sends the next question without pictures. Earlier pictures always show the whole screen, and their captions say so.</li>
     <li>Answers show tables, lists, quotes and code with a Copy bar; "Copy answer" takes the whole reply. A failed question has "Try again", and ↑ in an empty field brings back the last question. ⌘N new, ⌘. stop, ⌘1 and ⌘2 the two switches. ⌃⌥S brings back a box left open behind another window.</li>
     <li>"Sees: …" at the top is a menu: the window in front, any other window (never a hidden one, nor its title), a whole display, or <strong>Mark an Area</strong> (⌘4, also in the menu bar): drag over a part of any display; that part goes alone, sharp, instead of a new picture. ⌘5 shows the pictures kept from the last 5 minutes to choose from; the chosen ones go instead of the automatic three. All of these are dropped when the box closes.</li>
@@ -78,15 +101,17 @@
   <p><code>core/screen_turn.py</code>. On such a request (never a member's):</p>
   <ul>
     <li>the main model sees the pictures itself (a picture attached in a chat is written into the sandbox and looked at with <code>vision_analysis</code>). Each one's <code>caption</code> is shown beside it and is not part of the owner's words: a window title is whatever a page wrote. A main model that takes no pictures says so;</li>
-    <li>nothing keeps them: no file, no stored session (<code>session_id</code> is <code>screen:…</code>, a key only: the app sends the whole conversation each time), and the conversation's model state is never saved to disk. <code>turn_may_teach</code> is False, so the exchange feeds neither the memory, the episodes nor the compaction archive. It does not enter the agent's diary, its mood is not read, and no state of work or project focus is stored for it. A project in use keeps which files changed and which tools ran, with a line in place of the question, the answer and the commands. On the Mac, <code>open -n "Ghost Screen.app" --args --check-capture report.txt</code> checks with real captures, in numbers only, that hidden windows are in no picture. Its record says <code>surface: screen</code> and the experience store skips it. The text of the question and the answer is in the logs and records like any other request's.</li>
+    <li>nothing keeps them (and <code>llm_recording.maybe_record</code> skips such a turn, §4ZM: with <code>GHOST_LLM_RECORD=1</code> its text had been in the recordings for a week): no file, no stored session (<code>session_id</code> is <code>screen:…</code>, a key only: the app sends the whole conversation each time), and the conversation's model state is never saved to disk. <code>turn_may_teach</code> is False, so the exchange feeds neither the memory, the episodes nor the compaction archive. It does not enter the agent's diary, its mood is not read, and no state of work or project focus is stored for it. A project in use keeps which files changed and which tools ran, with a line in place of the question, the answer and the commands. On the Mac, <code>open -n "Ghost Screen.app" --args --check-capture report.txt</code> checks with real captures, in numbers only, that hidden windows are in no picture. Its record says <code>surface: screen</code> and the experience store skips it. The text of the question and the answer is in the logs and records like any other request's.</li>
   </ul>
 
   <h2>Build and install</h2>
   <pre><code>cd interface/externals/screen_app
 ./build.sh                                             # Apple's Command Line Tools are enough
-./install.sh mylaptop http://my-agent.example:8000 ~/Data/AI/.ghost_api_key</code></pre>
+./install.sh mylaptop http://my-agent.example:8000 ~/Data/AI/.ghost_api_key https://my-agent.example:8080</code></pre>
+  <p>The bundle identifier is still <code>local.ghost.screen</code>, and the Keychain entry is still named “Ghost Screen”: macOS ties the screen permission and the settings to them, so an older Ghost Screen is replaced without asking again. The microphone permission is asked once, at the first Talk. The app is signed with the hardened runtime, so <code>Entitlements.plist</code> (<code>com.apple.security.device.audio-input</code>) must be in the signature: without it macOS refuses the microphone and never asks, and <code>build.sh</code> fails if it is missing.</p>
+  <p><code>"Ghost AI" --self-test --voice a.wav [during] b.wav …</code> feeds recordings (16 kHz mono) as the microphone in real time against the real services (<code>GHOST_AI_DASH</code>, <code>GHOST_SCREEN_KEY</code>, <code>GHOST_AI_RULES</code>) and prints what was sent and read; nothing is played. <code>--render out.png</code> also writes pictures of the panel and the voice bar.</p>
 <p>Give the key with every update too. macOS lets only the build that saved a Keychain entry read it without asking for the login password, so the installer removes the old entry and the new build saves its own.</p>
   <p>macOS asks for the Screen Recording permission once. It is tied to the certificate <code>build.sh</code> makes in <code>~/.ghost-screen-signing</code>: keep that folder, or the permission has to be given again after an update. The agent speaks plain HTTP: reach it over a VPN.</p>
-  <p><code>"Ghost Screen" --self-test</code> checks everything that needs no screen; <code>--ask picture.jpg "question" …</code> sends a picture file through the same code (<code>GHOST_SCREEN_URL</code>, <code>GHOST_SCREEN_KEY</code>, <code>GHOST_SCREEN_ORIGIN=probe</code>).</p>
+  <p><code>"Ghost AI" --self-test</code> checks everything that needs no screen; <code>--ask picture.jpg "question" …</code> sends a picture file through the same code (<code>GHOST_SCREEN_URL</code>, <code>GHOST_SCREEN_KEY</code>, <code>GHOST_SCREEN_ORIGIN=probe</code>).</p>
 </body>
 </html>

@@ -104,7 +104,7 @@ enum ScreenError: LocalizedError {
     }
     var errorDescription: String? {
         switch self {
-        case .noPermission: return "Ghost Screen may not see the screen yet. Allow it in System Settings → Privacy & Security → Screen & System Audio Recording, then open the app again."
+        case .noPermission: return "Ghost AI may not see the screen yet. Allow it in System Settings → Privacy & Security → Screen & System Audio Recording, then open the app again."
         case .hidden(let a, let why): return "No picture of \(a) was taken: \(why)."
         case .unsettled: return "The windows kept changing while the picture was taken. Ask again."
         case .slow: return "macOS did not deliver a picture of the screen. Ask again."
