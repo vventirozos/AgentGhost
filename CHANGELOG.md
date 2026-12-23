@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-23 — A browser for the agent's log
+
+- `bin/ghost.log.parser`: a terminal browser that lists the requests in the agent's log (time, id, source, duration, how it
+  ended), each in its own colour, and opens one to read its lines alone. It reads only the end of the file and goes further
+  back a page at a time. `--list` and `--show ID` print plain text. (§4ZO)
+
 ## 2026-12-23 — Docs: a guide to Ghost AI and how to install it
 
 - New page "Ghost AI (Mac app)" under Features: what it does, a first try, how to install and update it, the two permissions,

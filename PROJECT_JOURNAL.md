@@ -63774,3 +63774,23 @@ the mini window to see the whole reply in writing. make all UI macos like."
    Suite: 47,614 passed, 2 failed, both pass alone 3x: the docs test ran while the docs were being written, and
    `test_4ve_intent_register::test_mode_0_and_journal_send_exactly...` fails now and then under -n 8 (seen 12-23 twice, [0] and [1]).
 6. Docs: `features/mac-app.html` (new feature page with install steps), Voice and Installation sections (operator asked for all three).
+
+## §4ZO — bin/ghost.log.parser: the console log by request (operator 12-23)
+
+Operator: a TUI that lists all requests with timestamps and ids, opens one for its details, caches 50 requests and paginates instead of
+reading the whole log, one colour per request; in `bin/ghost.log.parser`, linked from `~/Data/AI/bin/`.
+1. Reads backwards in 512 KB pieces until a page is full: the first page of the live 11.4 MB log read 0.5 MB (0.4 s). All 1,254 requests of
+   that log parse with a colour, a finish and events when read to the beginning.
+2. Colour = the request's own from the log's start frame. Lines are assigned by tag to the newest request with that tag.
+3. The log has no dates: worked out backwards from mtime. First rule (a jump of more than 12 h) was wrong for a request at 09:00 followed
+   by one at 08:00 the next day; start frames are in order, so any later time of day than the next request = the day before.
+4. Found by the tests: a piece that ended exactly at a line end made no progress (endless loop).
+5. Checked: 11 tests on made-up lines, plain modes on the live log, the keys through a pseudo-terminal (no crash, expected views).
+   Not seen by a person in a real terminal; no second reader yet.
+6. **A reader who did not write it** (12 findings + 10 mutants the tests let live), fixed: crash on terminals that cannot hide the cursor;
+   lines given to another request with the same tag (now tag + colour; the live log had 23 such lines); `--show` could reach only the
+   newest of the requests sharing an 8-character id (`--at`); dates wrong after a night without requests; `n` in a search stuck near the
+   end; Esc took a second; "⤷ repeated" counted as a tool; an end line without a time taken; an unknown locale; a log replaced between
+   reads; lines without a picture; reading far back was quadratic (the pieces double now: the whole 11.4 MB in 0.26 s).
+   My first fix for the dates counted EVERY line later than the next one and put requests in 1916 (lines are a little out of order in
+   the log); measured on the live log before it left my hands. 24 tests now.

@@ -88,6 +88,22 @@
   <p>The fix is a <strong>level</strong> change, not mirror-collapse (collapsing the mirror would break the instruments that count it). Background plumbing — self-play, REM, failure-dimension tagging (all since removed) — routes verification constantly while idle and nobody reads it; a real user turn is exactly what the operator IS watching. <code>request_id_context</code> already distinguishes them (<code>"SYSTEM"</code> = not request-scoped), so those two routing lines now log at DEBUG when background and INFO when request-scoped. Node <em>failures</em> were untouched: they are WARNING and always were — making them visible is the point. Measured effect: the INFO view halves, <strong>3783 → 1900 lines</strong>.</p>
   <p>Read it with <a href="../interfaces/cli_reference.html"><code>scripts/ghostlog.py</code></a>: INFO+ with repeats collapsed for ambient health, <code>--req &lt;id&gt;</code> for one request in full, <code>--all</code> when you want the raw archive back.</p>
 
+<h2 id="browser">Browsing the console log by request: <code>bin/ghost.log.parser</code> <span class="tag">2026-12-23</span></h2>
+  <p>A terminal browser for the console log (launchd's stdout of the agent, by default <code>~/Data/AI/Logs/ghost-agent.log</code>; <code>--file</code> or <code>$GHOST_LOG</code> names another). It lists the requests, newest first, with when each began, its tag and id, where it came from, how long it took, how many model and tool calls it made, and how it ended. Each request has its own colour: the one the agent gave it in the log. Enter opens a request and shows its lines alone, though in the file they are mixed with those of requests that ran beside it.</p>
+  <div class="scroll"><table>
+    <tr><th>Where</th><th>Keys</th></tr>
+    <tr><td>The list</td><td>↑ ↓ or j k move · Enter opens · n older page · p newer page · / filter (looks through everything the requests hold) · r read the file again · q quit</td></tr>
+    <tr><td>A request</td><td>↑ ↓ PgUp PgDn scroll · / search, then n and N · t hide or show the thinking · [ and ] the request before and after · q or ← back</td></tr>
+  </table></div>
+  <ul>
+    <li><strong>It never reads the whole file.</strong> It reads backwards from the end, in pieces that begin at half a megabyte and double (everything held is parsed again for each piece), until it has one page (50 requests, <code>--page-size</code>), and further back only for an older page, a filter that wants more matches, or <code>--show</code> of an old request. The top line says how much of the file was read. What was read stays in memory until <code>r</code>.</li>
+    <li><strong>Whose line it is</strong> is told by the two-letter tag and the line's colour: a line goes to the newest request that began with that tag in that colour, also after its “request finished” (late verdicts). Two requests can share a tag; the colour keeps them apart. Lines of a request that began before the part that was read, and the agent's own lines (<code>**</code>), belong to no request and are not shown.</li>
+    <li><strong>Dates are worked out</strong>, because the log holds only times: backwards from the file's last change. A midnight lies between two lines when the earlier one is more than 12 hours later in the day (the agent's own lines count, so a quiet night is seen), or when a request began at a later time of day than the request after it. A day on which the agent wrote nothing at all makes every older date one day too late.</li>
+    <li>A request with no “request finished” shows <em>running</em>; if the agent's start banner follows it, <em>cut off</em>.</li>
+    <li>Without a terminal: <code>--list [--page N] [--filter words]</code> prints a page and <code>--show ID</code> one request (the start of its id, or its tag), as plain text. The log keeps 8 characters of an id, so many requests share one (<code>probe-03</code>): <code>--show</code> takes the newest, and <code>--at 11:06</code> the one that began then.</li>
+    <li>Standard library only (curses). Tests: <code>tests/test_ghost_log_parser.py</code>, on made-up log lines. The browser's keys were tried through a pseudo-terminal only (256 colours, <code>vt100</code> and <code>dumb</code>), not by a person. If the file is replaced while it is open, it starts over on the new one and says so.</li>
+  </ul>
+
 <h2>Two sinks, and the durable narrative mirror (2026-07-24)</h2>
   <p>There are <strong>two</strong> physical destinations, and they are NOT the same content:</p>
   <div class="scroll"><table>

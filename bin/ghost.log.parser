@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""ghost.log.parser: browse the agent's console log request by request.
+
+The console log (launchd's stdout of the agent, by default
+`~/Data/AI/Logs/ghost-agent.log`) is a stream of framed requests:
+
+    ┌─ 6E 6ef767d0  request started  11:09:26 ─────────── · user
+    │  6E  11:09:26  💬  +0.05s  llm request               Turn 1 | Temp 1.00
+                                                           (a wrapped line)
+    └─ 6E  request finished  +24.6s  11:09:51 ─────────── · user
+
+Requests run side by side, so their lines are mixed; the two-letter tag says
+whose line it is. This tool lists the requests (newest first), each in its own
+colour (the one the agent gave it), and opens one to read it alone.
+
+It never reads the whole file at once. It reads backwards from the end, a
+piece at a time, until it has one page of requests (50), and reads further
+back only when you ask for an older page.
+
+    ghost.log.parser                  # the browser
+    ghost.log.parser --file other.log
+    ghost.log.parser --list           # the newest page as plain text
+    ghost.log.parser --list --page 2  # the page before it
+    ghost.log.parser --show 6ef767d0  # one request as plain text
+    ghost.log.parser --show probe-03 --at 11:06   # ids repeat (the log keeps 8 characters): the one from then
+
+Keys, in the list: ↑ ↓ (j k) move · Enter opens · n / p older / newer page ·
+/ filter · r read the file again · q quit. In a request: ↑ ↓ PgUp PgDn scroll ·
+/ search, then n / N · t hide or show the thinking · [ ] the request before or
+after · q or ← back.
+
+The log has no dates, only times: the date of each request is worked out
+backwards from the file's last change (a jump back over midnight is one day
+earlier). A pause of more than a day in the log makes older dates wrong.
+
+Standard library only; Python 3.9 or later.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import os
+import re
+import sys
+import unicodedata
+
+PAGE = 50
+CHUNK = 512 * 1024
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+COLOUR = re.compile(r"\x1b\[38;5;(\d+)m")
+START = re.compile(r"^┌─ (\S+) (.*?)  request started  (\d\d:\d\d:\d\d)(?: ─*)?(?: · (.+?))?\s*$")
+END = re.compile(r"^└─ (\S+)  request finished  (.*?)\s*(\d\d:\d\d:\d\d)")
+ROW = re.compile(r"^│  (\S+)  (\d\d:\d\d:\d\d)  (.*)$")
+# after the time: a small picture, the time since the request began (not on every line), a title, the text
+# (the time is "+0.05s", "+17.7s" or "+ 300s", and two spaces follow it: "+5 rows" in a text is not one)
+DELTA = r"\+\s*[\d.]+s(?=\s{2,}|$)"
+REST = re.compile(r"^(?:(?!\+)(\S+)\s+)?(?:(" + DELTA + r")\s*)?(.*)$")
+TOOL = re.compile(r"^[A-Za-z_][\w.-]*$")
+SYSTEM_TAG = "**"
+
+
+class Event:
+    __slots__ = ("time", "icon", "delta", "title", "text")
+
+    def __init__(self, time, icon, delta, title, text):
+        self.time, self.icon, self.delta, self.title, self.text = time, icon, delta, title, text
+
+
+class Request:
+    def __init__(self, tag, rid, time, origin, colour):
+        self.tag, self.rid, self.time, self.origin, self.colour = tag, rid, time, origin or "", colour
+        self.events = []
+        self.took = ""          # "+24.6s", when it finished
+        self.ended = ""         # the time it finished
+        self.cut = False        # the agent started again before it finished
+        self.date = None        # worked out afterwards
+
+    @property
+    def state(self):
+        return self.took.replace(" ", "") if self.took else ("cut off" if self.cut else "running")
+
+    def count(self, title):
+        return sum(1 for e in self.events if e.title == title)
+
+    def tools(self):
+        seen = []
+        for e in self.events:
+            if e.title == "tool call":
+                name = e.text.split(" ", 1)[0].strip("·")
+                if TOOL.match(name) and name not in seen:       # (not the "⤷ repeated ×3" line)
+                    seen.append(name)
+        return seen
+
+    def summary(self):
+        """One line about what happened: how it ended, else what it used."""
+        for e in reversed(self.events):
+            if e.title == "turn outcome":
+                return e.text
+        tools = self.tools()
+        return ("used " + ", ".join(tools)) if tools else (self.events[-1].title if self.events else "")
+
+    def haystack(self):
+        return " ".join([self.rid, self.tag, self.origin, self.stamp()] + [e.title + " " + e.text for e in self.events]).lower()
+
+    def stamp(self):
+        return (self.date.strftime("%m-%d ") if self.date else "") + self.time
+
+
+def split_row(rest):
+    """`💬  +0.05s  llm request               Turn 1` → icon, delta, title, text."""
+    rest = rest.strip()
+    m = REST.match(rest)
+    icon, delta, tail = m.group(1) or "", (m.group(2) or "").replace(" ", ""), m.group(3)
+    if icon and not re.search(r"[^\x00-\x7f]", icon):           # no picture on this line: it is the title's first word
+        icon, delta, tail = "", "", rest
+        m = re.match(r"^(" + DELTA + r")\s*(.*)$", rest)
+        if m:
+            delta, tail = m.group(1).replace(" ", ""), m.group(2)
+    parts = re.split(r"\s{2,}", tail.strip(), maxsplit=1)
+    return icon, delta, parts[0], (parts[1] if len(parts) > 1 else "")
+
+
+class Parsed(list):
+    """The requests, oldest first; `clock` is every timed line in file order (seconds of the day, its request or
+    None): what the dates are worked out from."""
+    clock = ()
+
+
+def parse(lines):
+    """The requests whose first line is among `lines`, oldest first. A line of a request that began before them
+    belongs to nobody here."""
+    requests, by_tag, last = Parsed(), {}, None
+    clock = []
+
+    def whose(tag, raw, unfinished=False):
+        """The newest request with this tag, and of this line's colour: two requests can share a tag, and a request
+        whose first line is not here must not give its lines to an older one."""
+        c = COLOUR.search(raw)
+        colour = int(c.group(1)) if c else None
+        for req in reversed(by_tag.get(tag, ())):
+            if unfinished and req.took:
+                continue
+            if colour is None or req.colour is None or req.colour == colour:
+                return req
+        return None
+
+    for raw in lines:
+        line = ANSI.sub("", raw).rstrip()
+        if not line:
+            continue
+        if line[0] == "│":
+            m = ROW.match(line)
+            last = None
+            if not m:
+                continue
+            req = whose(m.group(1), raw)
+            clock.append((seconds(m.group(2)), None))
+            if req is None:
+                continue
+            icon, delta, title, text = split_row(m.group(3))
+            last = Event(m.group(2), icon, delta, title, text)
+            req.events.append(last)
+        elif line[0] == " ":                                        # a wrapped line of the one before
+            if last is not None and line.startswith(" " * 12):
+                last.text = (last.text + " " + line.strip()).strip()
+        elif line[0] == "┌":
+            m = START.match(line)
+            last = None
+            if m:
+                c = COLOUR.search(raw)
+                req = Request(m.group(1), m.group(2).strip(), m.group(3), m.group(4), int(c.group(1)) if c else None)
+                requests.append(req)
+                by_tag.setdefault(req.tag, []).append(req)
+                clock.append((seconds(req.time), req))
+        elif line[0] == "└":
+            m = END.match(line)
+            last = None
+            if m:
+                req = whose(m.group(1), raw, unfinished=True)
+                clock.append((seconds(m.group(3)), None))
+                if req is not None:
+                    req.took, req.ended = m.group(2).strip() or "finished", m.group(3)
+        else:
+            last = None
+            if line.startswith("👻"):                                # the agent's banner: it started again
+                for r in requests:
+                    if not r.took:
+                        r.cut = True
+    requests.clock = clock
+    return requests
+
+
+def seconds(hms):
+    h, m, s = hms.split(":")
+    return int(h) * 3600 + int(m) * 60 + int(s)
+
+
+def put_dates(requests, last_change):
+    """Dates, backwards from the file's last change; the log holds only times of day. Two signs of a midnight
+    between two lines: the earlier line is more than 12 hours "later" in the day (any timed line counts, the agent's
+    own too, so a night with no request is still seen); or a request began at a later time of day than the request
+    after it (first lines of requests are in order; other lines can be a little out of order, so they only count
+    for the 12 hours)."""
+    day, later = last_change.date(), seconds(last_change.strftime("%H:%M:%S"))
+    later_start = later
+    clock = getattr(requests, "clock", None) or [(seconds(r.time), r) for r in requests]
+    for now, req in reversed(clock):
+        if now > later + 12 * 3600 or (req is not None and now > later_start + 60):
+            day -= datetime.timedelta(days=1)
+            later_start = now
+        later = now
+        if req is not None:
+            req.date, later_start = day, now
+
+
+class Log:
+    """The end of a log file, and as much before it as was asked for."""
+
+    def __init__(self, path, chunk=CHUNK):
+        self.path, self.first_chunk, self.swapped = path, chunk, False
+        self.reload()
+
+    def reload(self):
+        st = os.stat(self.path)
+        self.size, self.inode = st.st_size, st.st_ino
+        self.changed = datetime.datetime.fromtimestamp(st.st_mtime)
+        self.chunk = self.first_chunk
+        self.start = self.size          # everything from here to `size` is in `lines`
+        self.lines = []
+        self.requests = []
+        self.read_bytes = 0
+
+    @property
+    def more(self):
+        return self.start > 0
+
+    def back(self):
+        """One more piece, before what is held. False at the beginning of the file."""
+        if self.start <= 0:
+            return False
+        st = os.stat(self.path)
+        if st.st_ino != self.inode or st.st_size < self.size:        # rotated or emptied meanwhile: start over on the new file
+            self.reload()
+            self.swapped = True
+            if self.start <= 0:
+                return False
+        lo = max(0, self.start - self.chunk)
+        with open(self.path, "rb") as f:
+            f.seek(lo)
+            data = f.read(self.start - lo)
+        if lo > 0:                                   # begin at a whole line: the rest comes with the next piece
+            cut = data.find(b"\n")
+            if cut < 0 or cut + 1 >= len(data):      # no whole line in it: take a larger piece next time
+                self.chunk *= 2
+                return True
+            lo, data = lo + cut + 1, data[cut + 1:]
+        self.read_bytes += len(data)
+        self.start = lo
+        self.lines[:0] = data.decode("utf-8", "replace").split("\n")
+        self.requests = parse(self.lines)
+        put_dates(self.requests, self.changed)
+        # everything held is read again for each piece, so the pieces grow: far back in a large log stays quick
+        self.chunk = min(self.chunk * 2, 32 * 1024 * 1024)
+        return True
+
+    def need(self, count, enough=lambda reqs: len(reqs)):
+        """Read back until `enough(requests)` reaches `count`, or the file's beginning."""
+        while enough(self.requests) < count and self.more:
+            self.back()
+
+
+class View:
+    """The requests on show, newest first, a page at a time; with a filter, only those that hold its words."""
+
+    def __init__(self, log, size=PAGE):
+        self.log, self.size, self.words = log, size, ""
+
+    def all(self):
+        reqs = self.log.requests
+        if self.words:
+            w = self.words.lower()
+            reqs = [r for r in reqs if w in r.haystack()]
+        return reqs[::-1]
+
+    def page(self, k):
+        want = (k + 1) * self.size
+        self.log.need(want, lambda reqs: len(self.all()))
+        return self.all()[k * self.size: want]
+
+    def has_older(self, k):
+        return len(self.all()) > (k + 1) * self.size or self.log.more
+
+
+# ----- plain text -----
+
+def width(s):
+    return sum(0 if unicodedata.combining(c) or c in "\ufe0f\u200d" else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def clip(s, w):
+    """`s` cut to `w` columns of a terminal."""
+    if width(s) <= w:
+        return s
+    out, used = [], 0
+    for c in s:
+        cw = width(c)
+        if used + cw > max(0, w - 1):
+            break
+        out.append(c)
+        used += cw
+    return "".join(out) + "…"
+
+
+def row_text(r):
+    llm, tools = r.count("llm request"), r.count("tool call")
+    return "%-14s  %-3s %-10s %-9s %9s  %2d llm %3d tools  %s" % (r.stamp(), r.tag, r.rid[:10], r.origin[:9], r.state, llm, tools, r.summary())
+
+
+def wrap(text, w):
+    out = []
+    for para in text.split("\n"):
+        line = ""
+        for word in para.split(" "):
+            while width(word) > w:                                   # a word longer than the line
+                room = w - width(line) - (1 if line else 0)
+                if room < 8:
+                    out.append(line)
+                    line, room = "", w
+                head = clip(word, room + 1)[:-1] if width(word) > room else word
+                head = head or word[:1]
+                out.append((line + " " if line else "") + head)
+                line, word = "", word[len(head):]
+            if width(line) + width(word) + (1 if line else 0) > w:
+                out.append(line)
+                line = word
+            else:
+                line = (line + " " + word) if line else word
+        out.append(line)
+    return out or [""]
+
+
+def detail_lines(r, w, thinking=True):
+    """The request as lines for a screen `w` wide: (kind, text) pairs. Kinds: head, title, text, gap."""
+    out = [("head", "%s  %s  %s  started %s  %s" % (r.tag, r.rid, r.origin or "-", r.stamp(), r.state)),
+           ("head", "%d steps · %d model calls · %d tool calls%s" % (len(r.events), r.count("llm request"), r.count("tool call"),
+                                                                    (" · " + ", ".join(r.tools())) if r.tools() else "")),
+           ("gap", "")]
+    for e in r.events:
+        if not thinking and e.title in ("thinking", "thought"):
+            continue
+        out.append((kind_of(e), "%s %8s  %s %s" % (e.time, e.delta, e.icon, e.title)))
+        if e.text:
+            for line in wrap(e.text, max(20, w - 6)):
+                out.append(("text", "      " + line))
+    return out
+
+
+def kind_of(e):
+    t = e.title
+    if re.search(r"fail|error|refus|denied|timeout|cut", t):
+        return "bad"
+    if t in ("thinking", "thought"):
+        return "dim"
+    if t in ("tool call", "llm request"):
+        return "call"
+    if t in ("final reply", "turn outcome", "execution ok"):
+        return "good"
+    return "title"
+
+
+def find(log, rid, at=""):
+    """The newest request whose id begins with `rid` (or whose tag is `rid`), reading back as far as needed. The log
+    holds only the first 8 characters of an id, so many share one: `at` names the one that began then ("11:06",
+    "12-23 11:06")."""
+    rid = rid.lower()
+    while True:
+        for r in reversed(log.requests):
+            if (r.rid.lower().startswith(rid) or r.tag.lower() == rid) and at in r.stamp():
+                return r
+        if not log.back():
+            return None
+
+
+# ----- the browser -----
+
+def browse(log, size):
+    import curses
+    import locale
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    os.environ.setdefault("ESCDELAY", "25")          # Esc acts at once, not after a second
+
+    def run(scr):
+        def cursor(on):
+            try:
+                curses.curs_set(1 if on else 0)
+            except curses.error:                     # a terminal that cannot hide it
+                pass
+        cursor(False)
+        try:
+            curses.use_default_colors()
+        except curses.error:
+            pass
+        scr.keypad(True)
+        pairs = {}
+        many = curses.has_colors() and curses.COLORS >= 256
+        basic = [curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_MAGENTA, curses.COLOR_BLUE, curses.COLOR_RED]
+        spread = [39, 208, 77, 213, 220, 141, 45, 203, 114, 179, 105, 81]      # for requests the log gave no colour
+
+        def colour(n):
+            """A curses attribute for terminal colour `n`."""
+            if not curses.has_colors():
+                return 0
+            if not many:
+                n = basic[n % len(basic)]
+            if n not in pairs:
+                try:
+                    curses.init_pair(len(pairs) + 1, n, -1)
+                    pairs[n] = curses.color_pair(len(pairs) + 1)
+                except curses.error:
+                    pairs[n] = 0
+            return pairs[n]
+
+        def of(r):
+            n = r.colour if (r.colour is not None and many) else spread[sum(map(ord, r.rid + r.tag)) % len(spread)]
+            return colour(n)
+
+        kinds = {"head": curses.A_BOLD, "title": curses.A_BOLD, "text": 0, "gap": 0, "dim": curses.A_DIM,
+                 "call": colour(39 if many else 0) | curses.A_BOLD, "good": colour(77 if many else 1) | curses.A_BOLD,
+                 "bad": colour(203 if many else 5) | curses.A_BOLD}
+
+        def put(y, x, text, attr=0):
+            h, w = scr.getmaxyx()
+            if 0 <= y < h and x < w:
+                try:
+                    scr.addstr(y, x, clip(text, w - x - 1), attr)
+                except curses.error:
+                    pass
+
+        def ask(prompt):
+            h, _ = scr.getmaxyx()
+            cursor(True)
+            text = ""
+            while True:
+                put(h - 1, 0, " " * 400)
+                put(h - 1, 0, prompt + text, curses.A_BOLD)
+                scr.refresh()
+                try:
+                    k = scr.get_wch()
+                except curses.error:
+                    continue
+                if k in ("\n", "\r", curses.KEY_ENTER):
+                    break
+                if k == "\x1b":
+                    text = None
+                    break
+                if k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    text = text[:-1]
+                elif isinstance(k, str) and k.isprintable():
+                    text += k
+            cursor(False)
+            return text
+
+        view = View(log, size)
+        page, cur, note = 0, 0, ""
+
+        def show(req):
+            """One request. Returns -1 / +1 to go to the one before / after in the list, 0 to go back."""
+            top, thinking, needle, hits, hit = 0, True, "", [], -1
+            while True:
+                h, w = scr.getmaxyx()
+                lines = detail_lines(req, w - 3, thinking)
+                room = max(1, h - 2)
+                top = max(0, min(top, len(lines) - room))
+                hits = [i for i, (_, t) in enumerate(lines) if needle and needle in t.lower()]
+                scr.erase()
+                c = of(req)
+                for i, (kind, text) in enumerate(lines[top: top + room]):
+                    put(i, 0, "▌", c)
+                    attr = kinds.get(kind, 0) | (c if kind == "head" else 0)
+                    if needle and needle in text.lower():
+                        attr |= curses.A_REVERSE | (curses.A_BOLD if hits and 0 <= hit < len(hits) and hits[hit] == top + i else 0)
+                    put(i, 2, text, attr)
+                end = min(len(lines), top + room)
+                foot = " %d–%d of %d lines%s   ↑↓ PgUp PgDn · / search%s · t thinking %s · [ ] other request · q back " % (
+                    top + 1, end, len(lines), ("   “%s”: %d" % (needle, len(hits))) if needle else "", " n N" if needle else "", "on" if thinking else "off")
+                put(h - 1, 0, foot, curses.A_REVERSE)
+                scr.refresh()
+                try:
+                    k = scr.get_wch()
+                except curses.error:
+                    continue
+                if k in ("q", "\x1b", curses.KEY_LEFT, curses.KEY_BACKSPACE, "\x7f", "h"):
+                    return 0
+                if k in (curses.KEY_DOWN, "j"):
+                    top += 1
+                elif k in (curses.KEY_UP, "k"):
+                    top -= 1
+                elif k in (curses.KEY_NPAGE, " ", "f"):
+                    top += room - 1
+                elif k in (curses.KEY_PPAGE, "b"):
+                    top -= room - 1
+                elif k in ("g", curses.KEY_HOME):
+                    top = 0
+                elif k in ("G", curses.KEY_END):
+                    top = len(lines)
+                elif k == "t":
+                    thinking = not thinking
+                elif k == "/":
+                    got = ask("search: ")
+                    if got is not None:
+                        needle = got.lower()
+                        found = [i for i, (_, t) in enumerate(lines) if needle and needle in t.lower()]
+                        hit = next((n for n, i in enumerate(found) if i >= top), 0 if found else -1)
+                        if found:
+                            top = found[hit]
+                elif k == "n" and hits:                              # by its number: near the end the screen cannot move
+                    hit = (hit + 1) % len(hits)
+                    top = hits[hit]
+                elif k == "N" and hits:
+                    hit = (hit - 1) % len(hits)
+                    top = hits[hit]
+                elif k == "]":
+                    return 1
+                elif k == "[":
+                    return -1
+
+        while True:
+            h, w = scr.getmaxyx()
+            rows = view.page(page)
+            if not rows and page > 0:
+                page -= 1
+                continue
+            cur = max(0, min(cur, len(rows) - 1))
+            room = max(1, h - 3)
+            first = max(0, min(cur - room // 2, len(rows) - room))
+            scr.erase()
+            head = " %s   page %d   %s%s" % (os.path.basename(log.path), page + 1,
+                                              "read the last %.1f of %.1f MB" % (log.read_bytes / 1e6, log.size / 1e6),
+                                              ("   filter “%s”" % view.words) if view.words else "")
+            put(0, 0, head + " " * w, curses.A_REVERSE)
+            put(1, 0, "  %-14s  %-3s %-10s %-9s %9s  %s" % ("started", "tag", "request", "from", "took", "calls and how it ended"), curses.A_DIM)
+            for i, r in enumerate(rows[first: first + room]):
+                n = first + i
+                attr = of(r) | (curses.A_REVERSE if n == cur else 0) | (curses.A_BOLD if not r.took and not r.cut else 0)
+                put(2 + i, 0, "▌ " + row_text(r) + (" " * w if n == cur else ""), attr)
+            if not rows:
+                put(3, 2, "No requests" + (" hold “%s”." % view.words if view.words else " in this log."))
+            if log.swapped:
+                log.swapped, note = False, "The log was replaced: reading the new one."
+            foot = " %s   ↑↓ move · Enter open · n older%s · p newer · / filter · r read again · q quit " % (
+                note or "%d requests read" % len(log.requests), "" if view.has_older(page) else " (none)")
+            put(h - 1, 0, foot + " " * w, curses.A_REVERSE)
+            scr.refresh()
+            note = ""
+            try:
+                k = scr.get_wch()
+            except curses.error:
+                continue
+            if k in ("q", "\x1b"):
+                return
+            if k in (curses.KEY_DOWN, "j"):
+                if cur + 1 < len(rows):
+                    cur += 1
+                elif view.has_older(page) and view.page(page + 1):
+                    page, cur = page + 1, 0
+            elif k in (curses.KEY_UP, "k"):
+                if cur > 0:
+                    cur -= 1
+                elif page > 0:
+                    page, cur = page - 1, size - 1
+            elif k in (curses.KEY_NPAGE, " "):
+                cur = min(len(rows) - 1, cur + room - 1)
+            elif k == curses.KEY_PPAGE:
+                cur = max(0, cur - room + 1)
+            elif k in ("g", curses.KEY_HOME):
+                cur = 0
+            elif k in ("G", curses.KEY_END):
+                cur = len(rows) - 1
+            elif k == "n":
+                if view.has_older(page) and view.page(page + 1):
+                    page, cur = page + 1, 0
+                else:
+                    note = "This is the oldest page."
+            elif k == "p":
+                if page > 0:
+                    page, cur = page - 1, 0
+                else:
+                    note = "This is the newest page."
+            elif k == "/":
+                got = ask("filter (empty: all): ")
+                if got is not None:
+                    view.words, page, cur = got.strip(), 0, 0
+            elif k == "r":
+                log.reload()
+                page, cur, note = 0, 0, "Read again."
+            elif k in ("\n", "\r", curses.KEY_ENTER, curses.KEY_RIGHT, "l") and rows:
+                while True:
+                    step = show(rows[cur])
+                    if step == 0:
+                        break
+                    # ] is the request after this one in time (the row above), [ the one before (the row below)
+                    if step == 1 and cur > 0:
+                        cur -= 1
+                    elif step == 1 and page > 0:
+                        page -= 1
+                        rows = view.page(page)
+                        cur = len(rows) - 1
+                    elif step == -1 and cur + 1 < len(rows):
+                        cur += 1
+                    elif step == -1 and view.has_older(page) and view.page(page + 1):
+                        page += 1
+                        rows, cur = view.page(page), 0
+
+    curses.wrapper(run)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ghost.log.parser", description="Browse the agent's console log request by request.")
+    ap.add_argument("--file", default=os.environ.get("GHOST_LOG") or os.path.expanduser("~/Data/AI/Logs/ghost-agent.log"),
+                    help="the log to read (default: $GHOST_LOG, else ~/Data/AI/Logs/ghost-agent.log)")
+    ap.add_argument("--page-size", type=int, default=PAGE, help="requests on a page (default %d)" % PAGE)
+    ap.add_argument("--list", action="store_true", help="print one page as plain text and stop")
+    ap.add_argument("--page", type=int, default=1, help="with --list: which page, 1 is the newest")
+    ap.add_argument("--filter", default="", help="with --list: only requests that hold these words")
+    ap.add_argument("--show", metavar="ID", help="print one request as plain text (the start of its id, or its tag); the newest that fits")
+    ap.add_argument("--at", default="", metavar="TIME", help="with --show: the one that began then, e.g. 11:06 or '12-23 11:06'")
+    a = ap.parse_args(argv)
+    if not os.path.isfile(a.file):
+        print("ghost.log.parser: no such log: %s" % a.file, file=sys.stderr)
+        return 2
+    log = Log(a.file)
+    size = max(1, a.page_size)
+    if a.show:
+        r = find(log, a.show, a.at)
+        if r is None:
+            print("ghost.log.parser: no request begins with %s" % a.show, file=sys.stderr)
+            return 1
+        for _, text in detail_lines(r, 110):
+            print(text)
+        return 0
+    if a.list:
+        view = View(log, size)
+        view.words = a.filter
+        for r in view.page(max(0, a.page - 1)):
+            print(row_text(r))
+        return 0
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("ghost.log.parser: the browser needs a terminal; use --list or --show", file=sys.stderr)
+        return 2
+    browse(log, size)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, BrokenPipeError):
+        sys.exit(130)
