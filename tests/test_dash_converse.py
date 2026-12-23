@@ -390,6 +390,21 @@ def test_a_misheard_stop_counts_only_where_it_cannot_be_the_reply():
     assert json.loads(out) == [[True, True, False], [True, True, False], [True, True, True], [False, True, True], [False, False, False], [False, False, False]]
 
 
+def test_a_cough_that_is_written_down_as_a_word_does_not_stop_the_reading():
+    """Operator 12-23: "slightly clearing my throat while it speaks stops it". All of these came back for real coughs, sneezes and laughs."""
+    code = "import { talkedOver } from %s; const [r, ...t] = process.argv.slice(1); console.log(JSON.stringify(t.map((x) => [talkedOver(x, r, true, true), talkedOver(x, r, true)])))" % json.dumps((STATIC / "dash" / "converse.js").as_uri())
+    def over(reply, *heard):
+        return json.loads(subprocess.run(["node", "--input-type=module", "-e", code, "--", reply, *heard], capture_output=True, text=True, check=True).stdout)
+    noise = ["Yeah.", "Uh-huh.", "Mm-hmm.", "Huh.", "はい。", "ハハハ!", "ああ。", "是。", "네."]
+    assert over("The keeper lit the lamp.", *noise) == [[False, False]] * len(noise)
+    talk = ["Wait.", "Yeah, but not today.", "No.", "Σταμάτα.", "Hold on."]
+    assert over("The keeper lit the lamp.", *talk) == [[True, True]] * len(talk)
+    assert over("灯台は島にあります。", "待って。")[0][0], "over a reply in those letters they are words"
+    assert over("In Tokyo (東京) the harbour opens at nine.", "はい。", "ー。") == [[False, False]] * 2, "a name in the reply does not make it one"
+    assert not over("Yeah, I know the harbour opens at nine.", "Yeah, nose.")[0][1], "its own echo, misheard"
+    assert over("The harbour opens at nine and seven boats wait outside.", "Yeah, which boats?") == [[True, True]]
+
+
 def test_wordless_noise_is_learned_but_never_louder_than_a_person():
     out = node("answers = Array(60).fill({text: ''}); speaking = true; for (let i = 0; i < 20; i++) { await talk(900, .02); await quiet(320); } log.push(log.filter((x) => x === 'low').length);", WAKE)
     assert out["log"][-1] <= 6, "music does not make the voice pulse"

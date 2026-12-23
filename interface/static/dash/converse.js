@@ -76,7 +76,11 @@ export function endsReading(text, reply) {
   for (let i = 1; i < parts.length; i++) { const tail = parts.slice(i).join(''); if (is(tail)) return !own(tail) && isEcho(parts.slice(0, i).join(' '), reply); }
   return false;
 }
-const SOUNDS = new Set(['mm', 'mmm', 'hm', 'hmm', 'mhm', 'uh', 'um', 'ah', 'eh', 'oh', 'er', 'ha', 'haha']);
+// What the transcriber writes for a cough, a cleared throat or a laugh. "Yeah" is the usual one, and somebody who does say it is listening, not interrupting.
+const SOUNDS = new Set(['mm', 'mmm', 'hm', 'hmm', 'mhm', 'uh', 'um', 'ah', 'eh', 'oh', 'er', 'ha', 'haha', 'huh', 'hah', 'ugh', 'yeah']);
+// It also writes them in Japanese or Chinese ("はい。", "ハハハ!"): over a reply that is not written in such letters that is a noise too.
+const EAST = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}ー]/gu, eastern = (t) => (t.match(EAST) || []).length > (t.match(/\p{L}/gu) || []).length / 4;      // a name in a reply does not make it one
+const spokenWords = (text, reply) => words(text).filter((x) => !SOUNDS.has(x) && (!eastern(x) || eastern(reply)));
 // how much of `text` must be changed to make it a piece of `reply`, 0 to 1 (Sellers): "nothing means you're attacking" is "nothing needs your attention"
 function unlike(text, reply) {
   const a = words(text).join(''), b = words(reply).join(''); let row = new Array(b.length + 1).fill(0);
@@ -88,11 +92,11 @@ export function likeStop(text) { const w = words(text); return w.length === 1 &&
 /** Did somebody talk over `reply`? `stayed`: the voice went on after the reply's was lowered. Without that it must not even resemble the reply. Half of the words from the reply is the reply itself, written down with a mistake; a cough comes back as "Mm.". */
 export function talkedOver(text, reply, stayed = true, apart = false) {
   if (apart && words(text).join('').length > 4 && unlike(text, reply) === 0) return false;      // word for word the reply after all
-  if (apart) return words(text).some((x) => !SOUNDS.has(x));      // it cannot be the reply: whatever word was heard, or misheard, is a person's
+  if (apart) return spokenWords(text, reply).length > 0;      // it cannot be the reply: whatever word was heard, or misheard, is a person's
   if (unlike(text, reply) < (stayed ? .35 : .5)) return false;
   if (!stayed && /\d/.test(reply)) return false;      // "23 degrees" is heard as "twenty three degrees"
-  const own = new Set(words(reply)), w = words(text).filter((x) => !SOUNDS.has(x));
-  return w.some((x) => x.length > 1) && w.filter((x) => own.has(x)).length < w.length / 2;
+  const own = new Set(words(reply)), w = words(text).filter((x) => x === 'yeah' || !SOUNDS.has(x));      // a "yeah" may be the reply's own: it counts there
+  return spokenWords(text, reply).some((x) => x.length > 1) && w.filter((x) => own.has(x)).length < w.length / 2;
 }
 // over a reply the phrase may stand behind a piece of it
 const wakeOver = (t) => { const i = [...t.matchAll(/(?<![\p{L}\p{N}])(?:hey|hay|hi|hello|ok|okay)[^\p{L}\p{N}]+(?:ghosts?|goast|gose?|goes)(?![\p{L}\p{N}])/giu)].at(-1)?.index; return i === undefined ? null : afterWake(t.slice(i)); };
@@ -134,7 +138,7 @@ export function createConversation(on, options = {}) {
     if (rest === null) {
       empty = text ? 0 : empty + 1; if (m.loud && !m.apart) apartFor = 0; if (asleep && m.loud) { if (on.mine?.(text)) own = Math.max(own, m.loud); else if (empty > 1) own = Math.max(own, Math.min(m.loud, o.maxFloor)); }      // music is learned too, but no louder than a person: coughs must not make it deaf
       if (!asleep) { cut(m, m.from ?? n); m.from = undefined; if (m.voiced < o.minVoicedMs && m.silence >= o.checkMs) return listen(); m.info.tag = on.speech(); return; }      // a click woke it meanwhile: only what was said after the click is for Ghost
-      const ended = m.info.over && on.quiet?.(text, m.stayed >= 100, m.apart) === true; if (!ended && words(text).some((x) => !SOUNDS.has(x))) apartFor = 0;
+      const ended = m.info.over && on.quiet?.(text, m.stayed >= 100, m.apart) === true; if (!ended && spokenWords(text, String(m.info.tag?.aloud || '')).length) apartFor = 0;
       if (paused) return listen();
       if (atPause && !ended) cut(m, n);      // a cough, and then something new: that is looked at by itself
       else { duck(false); m.skip = 1; m.frames = []; m.levels = []; }

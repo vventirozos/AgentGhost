@@ -63691,3 +63691,16 @@ else `http://` as before. Pinned in `tests/test_remote_serve_scripts.py` with a 
 `spokenTurnSpeech` switched speech on for every message from the mic and lit the button; it now takes `speakReplies`, as a typed message does.
 So `isTTSActive` is never on with the button off, and the "lit by a mic turn" cases are gone. The microphone still listens for talking over
 only while a reply is read aloud. Known and unchanged: button off and on again while a spoken message waits → its reply cannot be talked over.
+
+## §4ZK — A cough stopped the reading (operator 12-23: "slightly clearing my throat while it speaks stops it")
+
+1. **Cause, reproduced.** With headphones any word counts (§4ZH, second round), and Nano writes words for noises. 232 real coughs, throat sounds,
+   laughs, sneezes and breaths (ESC-50, Wikimedia Commons) through the real detector and transcriber: 77 stopped the reading, 75 when quiet.
+   Most often "Yeah.", then Japanese ("はい。", "ハハハ!").
+2. **Now.** `SOUNDS` also holds yeah, huh, hah, ugh; letters of Chinese, Japanese or Korean count only when the reply is written in them (`spokenWords`). 15 and 11
+   of 232. Short interruptions (16 phrases, 5 synthetic voices, two levels): 157/160; the 3 lost are "Hey." written as "はい。" or alike.
+3. **Left.** Noises written as "Okay.", "Thank you.", "So.": the same words from a person must work, so the text cannot tell them apart.
+   No loudness limit was raised: quiet noises were as frequent as loud ones, and the operator is happy with how "stop" is heard.
+4. **Review.** 1 fault, fixed with tests: over loudspeakers "yeah" had left the count that tells the reply's own echo ("Yeah, nose." stopped its own
+   reading, "Yeah, which boats?" no longer did). A name in Japanese letters in the reply had switched the rule off. Known: in a conversation
+   opened by a click with "Hey Ghost" off, a cough written as "Yeah." is still sent as a message, as before.
