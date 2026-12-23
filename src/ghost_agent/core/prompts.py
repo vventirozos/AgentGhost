@@ -1115,6 +1115,9 @@ Estimating fixture counts from your own thinking is the #1 source of false test 
 ### CONTEXT
 USER PROFILE: {{PROFILE}}
 """
+# §4ZS: the image lines above describe the node of 2026-09; say what this node is
+from ..utils.image_node import node_words as _node_words  # noqa: E402
+SYSTEM_PROMPT = _node_words(SYSTEM_PROMPT)
 
 # ── §4FF: the COMPILED system prompt ─────────────────────────────────
 #

@@ -30,6 +30,8 @@ import json
 import os
 import re
 import threading
+
+from ..utils.image_node import node_words as _node_words   # §4ZS
 from collections import OrderedDict
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -162,8 +164,8 @@ def block(args, results: Iterable) -> Optional[Tuple[str, str]]:
         if cap and done >= cap:
             return (NOT_RUN
                     + f"This request already rendered from {root} {done} times; one request runs at most {cap} "
-                      "renders that start from the same picture (each holds the image node for minutes). Do not "
-                      "call image_generation again for it. Show the best result with its markdown line and say "
+                    + _node_words("renders that start from the same picture (each holds the image node for minutes). Do not ")
+                    + "call image_generation again for it. Show the best result with its markdown line and say "
                       "plainly which part of what the user asked for is there and which is not; the user can "
                       "ask for another attempt.",
                     f"{done} renders from {root} already ran in this request (limit {cap})")
@@ -172,8 +174,8 @@ def block(args, results: Iterable) -> Optional[Tuple[str, str]]:
     if cap and fresh >= cap:
         return (NOT_RUN
                 + f"This request already rendered {fresh} pictures; one request runs at most {cap} renders that "
-                  "start from no picture (each holds the image node for minutes). Do not call image_generation "
-                  "again. Show the pictures that exist with their markdown lines and say plainly what is "
+                + _node_words("start from no picture (each holds the image node for minutes). Do not call image_generation ")
+                + "again. Show the pictures that exist with their markdown lines and say plainly what is "
                   "missing; the user can ask for more.",
                 f"{fresh} renders already ran in this request (limit {cap})")
     return None

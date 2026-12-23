@@ -12,6 +12,7 @@ import base64
 import io
 from pathlib import Path
 from ..utils.logging import Icons, pretty_log
+from ..utils import image_node as _image_node   # §4ZS: what the texts say about the node
 import os
 import re
 
@@ -622,9 +623,10 @@ FACE_RETRIES = 1
 
 
 #: how every failed face swap starts: the model reads what to do before why
-_FACE_FAILED = ("ERROR: the face swap did not work this time. Do NOT call image_generation again for this swap in "
-                "this turn (each try takes about 6 minutes): tell the user plainly that it did not work and that "
-                "they can ask again. ")
+_FACE_FAILED = _image_node.node_words(
+    "ERROR: the face swap did not work this time. Do NOT call image_generation again for this swap in "
+    "this turn (each try takes about 6 minutes): tell the user plainly that it did not work and that "
+    "they can ask again. ")
 
 
 def _face_no_picture(kept: str) -> str:
@@ -1192,7 +1194,8 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                   "portrait, not this scene). "
                 + ("If the photo found was of the wrong person or thing, a retry needs a MORE SPECIFIC "
                    "name (the same name finds the same photo); " if subj else "")
-                + "Each render from photos takes about 6 minutes (up to ~20 when the layout check re-renders).\n"
+                + _image_node.node_words(
+                    "Each render from photos takes about 6 minutes (up to ~20 when the layout check re-renders).\n")
                 + _articles_note + "\n")
     transparent =str(transparent).strip().lower() in ("1", "true", "yes") if not isinstance(transparent, bool) else transparent
 
@@ -1329,7 +1332,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                                     + (", in both of its renders" if _both_little else "")
                                     + " — and that they can ask again. Do not describe the picture: you have not "
                                     "seen it. Do NOT call image_generation again for this swap in this turn (each "
-                                    "try takes about 6 minutes).")
+                                    + _image_node.node_words("try takes about 6 minutes)."))
                 _whole_render = image_bytes             # the render that was kept
             else:
                 _cut = await asyncio.to_thread(crop_first_panel, image_bytes, _crop_box, _strip_bytes)
@@ -1532,7 +1535,9 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                f"; edited from {len(ref_b64)} reference images" if ref_b64 else "")
             + ("; transparent background: the PNG has an alpha channel (the background is really transparent — it shows as a checkerboard or the page colour)"
                if transparent and _see_through else
-               "; NOTE: the node returned an OPAQUE image although a transparent background was asked for — tell the user" if transparent else "")
+               _image_node.node_words(
+                   "; NOTE: the node returned an OPAQUE image although a transparent background was asked for — tell the user")
+               if transparent else "")
             + ".\n\n" + _transparent_note
             # The node picks a random seed when none was given and reports it.
             # §4KD: this line is INFORMATION, not a next action. It used to end
@@ -1560,7 +1565,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             "re-attempt AT MOST ONCE with a differently-worded instruction; if "
             "it still did not apply, STOP and tell the user plainly which part "
             "changed and which did not. Do NOT keep retrying — each attempt "
-            "occupies the image node for about 6 minutes.\n\n"
+            + _image_node.node_words("occupies the image node for about 6 minutes.\n\n")
         ) if ref_b64 and not subject_note and not _face_caveat else ""
         if _edit_note and _truthy(face_only):
             # §4VQ-b r1: the swap instruction is the tool's — only the keep list can be reworded
@@ -1645,7 +1650,7 @@ RECENT_RENDER_SECONDS = {"edit": collections.deque(maxlen=3), "generate": collec
 #: 10-08: edits 205–860 s) — ×3.8 for a 2-subject ladder = 2370 s, past
 #: every channel's 1800 s budget, so after each restart (empty history)
 #: every multi-subject call was refused by the deadline check.
-DEFAULT_RENDER_SECONDS = {"edit": 375.0, "generate": 245.0}     # §4VJ: 1152x768, 12 steps (measured 375 / 245 s); §4QR 16 steps at 768x512 was 185 / 115
+DEFAULT_RENDER_SECONDS = {"edit": _image_node.seconds("edit"), "generate": _image_node.seconds("generate")}     # §4VJ: 1152x768, 12 steps (measured 375 / 245 s); §4QR 16 steps at 768x512 was 185 / 115
 #: §4QG-b: slack on top of a collage re-render's estimate before it starts
 COLLAGE_LEG_MARGIN_S = 30.0
 

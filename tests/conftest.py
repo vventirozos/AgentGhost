@@ -20,6 +20,11 @@ from unittest.mock import MagicMock, AsyncMock
 os.environ.setdefault("HF_HOME", os.path.join(os.path.expanduser("~"), ".cache", "huggingface"))
 # §4VA r1: from the first import of the session, search._direct_fetch dials nothing (see no_search_page_reads)
 os.environ["GHOST_SEARCH_NO_NETWORK"] = "1"
+# §4ZS: the image texts follow these four; a shell that has the launcher's values (a live replay,
+# a deploy shell) must not change what the tests that pin the wording read
+for _k in ("GHOST_IMAGE_NODE_MODEL", "GHOST_IMAGE_GENERATE_SECONDS", "GHOST_IMAGE_EDIT_SECONDS",
+           "GHOST_IMAGE_TRANSPARENT"):
+    os.environ.pop(_k, None)
 import huggingface_hub.constants  # noqa: E402,F401  (freezes the cache path now)
 
 # ⚠ COLLECTION-TIME live-path isolation. Must run at MODULE level, before

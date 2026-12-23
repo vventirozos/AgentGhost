@@ -50,6 +50,11 @@
   <p class="subtitle">Image generation routed to the external GPU node (ghost: Qwen-Image-2.1 via stable-diffusion.cpp since 2026-09-22).</p>
 
   <div class="note">
+    <strong>The node since 2026-12-23 (§4ZS).</strong> Production draws on <strong>nova</strong> (Mac mini): FLUX.2 klein 4B, 4 steps, through a server that speaks the same HTTP API as the one this page describes. Measured through the agent: a new picture about 50&nbsp;s, an edit 70 to 95&nbsp;s (the Jetson: about 4 and 6 minutes). What that model does not do: a transparent background (the picture comes back opaque and the tool says so), and in the one live test a face swap did not carry the face over. The Jetson's server still runs and is the rollback: point <code>--image-gen-nodes</code> back at it.
+    The texts the model reads (tool description, system prompt, tool results) keep the Jetson's wording in the source and are rewritten for the node the launcher describes, by <code>utils/image_node.py</code>: <code>GHOST_IMAGE_NODE_MODEL</code> (model name), <code>GHOST_IMAGE_GENERATE_SECONDS</code> and <code>GHOST_IMAGE_EDIT_SECONDS</code> (also the first deadline estimate, before a render has been timed), <code>GHOST_IMAGE_TRANSPARENT=0</code> (the model has no transparency). With none of them set every text is as written, so the timings and the model name further down this page are the Jetson's.
+  </div>
+
+  <div class="note">
     <strong>Turbo node (§4OY, 2026-10-14).</strong> The node now runs Qwen-Image-2.1-Turbo: one fixed 8-step schedule, CFG-free edits. The tool therefore <em>never sends <code>steps</code></em> (the schema no longer offers it; a <code>steps</code> the model still emits is dropped), and every timing the model reads — tool description, <code>seed</code>, <code>subjects</code>, the system prompt, the subjects and edit notes — says about 1 minute for a new image and about 2 for an edit or a <code>subjects</code> render (measured ~70 s and ~2 min at 768×512). Older figures below (~3.3 min, ~8 min, 30/20 steps) are the base model's. Pinned in <code>tests/test_image_gen_node_retune.py</code>, <code>tests/test_image_gen.py</code> and <code>tests/test_image_gen_model_swap.py</code>.
   </div>
 

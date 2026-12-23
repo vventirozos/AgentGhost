@@ -63922,3 +63922,48 @@ Known and left:
 - Tooltips still say "the side model" (`progress.NO_SENTENCE`); spelling the pool URL another way than `--upstream-url` gives the
   old off-main behaviour.
 - Not measured: Muse's recall of episodes worth storing; cold timing of low-thinking summaries beyond the 8-page run (7.6 s a page).
+
+## §4ZS — Pictures are drawn on the Mac mini; the texts say what the node is (operator 12-23: "do the switch and run functional tests", "fix the tool texts, update docs and journal")
+
+With the helper model gone from nova (§4ZR) the machine was free. Trial of FLUX.2 klein 4B there (4-bit, mflux on MLX, 4 steps, 1152x768
+budget): a new picture 42 s, an edit with one reference 89 s, with two 139 s; on the Jetson about 253 s and 385 s, two references not
+possible. About 90 % of a render is the denoising steps, so keeping the model loaded saves only ~1.5 s a picture. A plain edit peaked at
+10.5–11.6 GiB and pushed 3.5 GB of nova's other services into swap; the server therefore drops the text encoder after the prompt is
+encoded, encodes the references in 512 px tiles and casts back to bfloat16 (edits then peak at 6.2 / 6.7 GiB at the same speed).
+
+The server (on nova, not in this repository) speaks the Jetson server's HTTP API: same endpoints, key header, size rules, busy and
+error answers. The agent's client and the image tool drove it with no code change; the switch was the launcher's `--image-gen-nodes`.
+The Jetson's server still runs and is the rollback.
+
+Live through the agent (8 renders, all looked at): new picture 50 s, edit 72–96 s end to end, peaks at most 6.1 GiB, no swap added.
+Good: a full-body face, a coat recoloured with nothing else changed, the Parthenon from a looked-up photo. Not good: the FACE SWAP did
+not carry the face (a grey-bearded older man onto a young hiker gave the young man a black beard); a sign came out "=RESH BREAD"; a
+transparent background comes back opaque (the model has none). Operator: keep nova, no further work on face swaps.
+
+What the model read was then false in three ways: the model's name (Qwen-Image-2.1), the time ("about 4 MINUTES", "about 6", "~6 min",
+"about 13 with the second render") and a "REALLY transparent background". Change:
+- `utils/image_node.py`: `node_words(text)` rewrites exactly those phrases, in one pass, from what the launcher states:
+  `GHOST_IMAGE_NODE_MODEL`, `GHOST_IMAGE_GENERATE_SECONDS`, `GHOST_IMAGE_EDIT_SECONDS`, `GHOST_IMAGE_TRANSPARENT=0`. With nothing set
+  every text is byte for byte as written, so the Jetson wording (and every test that pins it) stays, and a rollback is truthful again.
+- Applied to `SYSTEM_PROMPT` (`core/prompts.py`), to the `image_generation` description and parameter texts (`tools/registry.py`) and
+  to four result texts in `tools/image_gen.py`; `DEFAULT_RENDER_SECONDS` (the first deadline estimate) reads the same two numbers.
+- Launcher: the four variables exported (FLUX.2 klein 4B, 45, 90, 0).
+- Docs: `reference/pictures/image_gen.html`, `image_gen_server.html` (now the fallback node), `features/pictures.html`,
+  `features/infrastructure.html`, `start/configuration.html`, three one-line mentions.
+
+Two defects inside the first version, both found by its tests: replacements were chained, so the freshly written "about 4 minutes with
+the second render" was rewritten again to "under a minute with the second render" (now one regex pass); and the "~4 min" / "~6 min"
+form in two parameter texts was missed.
+
+Review (a reader who did not write it, one round): no blocking defect; with nothing set the prompt, every tool definition and
+the constants are byte-identical to HEAD (154,194 bytes compared). Fixed from it: six more fixed texts said a render "occupies the
+image node for minutes" (`core/render_budget.py`, `core/agent.py`), now through `node_words`; the rewritten `transparent` text
+contradicted itself ("has no real transparency" beside "the tool adds the model's own transparency wording") and promised a plain
+background nothing guarantees; the opaque-result note read as a one-off fault, so it now says another render will not help;
+`GHOST_IMAGE_TRANSPARENT` took only a literal 0; capitals stressed the article ("under A MINUTE"); half minutes rounded to even;
+three of the four rewritten result texts had no test (each fixed text is now pinned to its `node_words` call, and one test scans
+the package for the old wording anywhere else); `tests/conftest.py` clears the four variables. Mutants: 21 of 21 fail the tests.
+
+Left as it is: the description still offers face swaps at length and says the model renders legible text, though on this model the
+one swap test failed and a sign lost a letter (operator: no further work on face swaps). The client still joins several pictures into one reference (`MAX_REFERENCES = 1`) though the server takes two; prompt
+advice written for the old model's text encoder (no attention-weight syntax, text in double quotes) was not re-measured on klein.

@@ -33,6 +33,7 @@ from pathlib import Path
 from itertools import zip_longest
 
 from .prompts import SYSTEM_PROMPT, SMART_MEMORY_PROMPT, THINK_BUDGET_TIGHT, THINK_BUDGET_EXTENDED
+from ..utils.image_node import node_words as _node_words   # §4ZS: what the texts say about the image node
 # Shared "what did this call operate on" helper — same definition the
 # in-run no-progress loop-breaker and the pre-flight guard agree on what
 # "the same target" means.
@@ -13508,7 +13509,7 @@ def _blind_regeneration_block(fname, tools_run_this_turn, messages, user_text,
         # a second image in the SAME batch is blind, repair or not (R6)
         return _BlockText(_BLIND_REGEN_NOT_RUN
                           + "One image per batch: present or inspect the first one before generating "
-                          "another; each generation occupies the image node for minutes.",
+                          + _node_words("another; each generation occupies the image node for minutes."),
                           why="a second image in the same batch — one image per batch")
     # §4QP r2 M2 / r3 M1+m3: the tool's own hold ("Do NOT render again" — the
     # collage ladder spent its attempts, had no time for another, or could not
@@ -13533,7 +13534,7 @@ def _blind_regeneration_block(fname, tools_run_this_turn, messages, user_text,
                 + "The earlier call's result says not to render again on your own"
                 + (f" ({names[-1]} is a two-panel picture: {_hm.group(1)})" if names else f" ({_hm.group(1)})")
                 + ": present that picture with its markdown line, say plainly it is a two-panel picture, "
-                "and ask the user whether they want another attempt. Each generation occupies the image node for minutes.",
+                + _node_words("and ask the user whether they want another attempt. Each generation occupies the image node for minutes."),
                 why="the earlier render's result says not to render again — the user's call")
         break                                            # only the NEWEST render's note counts
     if repair_active:
@@ -13557,7 +13558,7 @@ def _blind_regeneration_block(fname, tools_run_this_turn, messages, user_text,
         "it shows — you have not seen it), or inspect it first "
         f"— vision_analysis(action='describe_picture', "
         f"target='{first}') — and only then decide whether a second take is needed. "
-        "Each generation occupies the image node for minutes.",
+        + _node_words("Each generation occupies the image node for minutes."),
         why=f"{first}, generated earlier in this request, was never inspected or shown"
     )
 
@@ -13812,8 +13813,8 @@ def _clarify_first_block(fname, user_text, messages, costly_record: bool):
     return (
         f"SYSTEM BLOCK — clarify first: the user's message ({str(user_text or '')[:40]!r}) "
         f"is a single token or not intelligible, and an earlier turn of this "
-        f"conversation already ran '{fname}', which occupies the image node for minutes. Do NOT run "
-        f"'{fname}' on a guess. Reply to the user in ONE short sentence asking "
+        + _node_words(f"conversation already ran '{fname}', which occupies the image node for minutes. Do NOT run ")
+        + f"'{fname}' on a guess. Reply to the user in ONE short sentence asking "
         f"what they would like (a change to the last image, another one, or "
         f"something else). Nothing was generated."
     )

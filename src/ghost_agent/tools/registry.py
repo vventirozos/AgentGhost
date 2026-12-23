@@ -1105,6 +1105,14 @@ def get_active_tool_definitions(context, query: str = None, *,
                 }
             }
         })
+        # §4ZS: the texts above describe the node of 2026-09 (model, minutes, transparency); say what
+        # THIS node is (utils/image_node.py — unchanged when the launcher sets nothing)
+        from ..utils.image_node import node_words as _node_words
+        _img = active_tools[-1]["function"]
+        _img["description"] = _node_words(_img["description"])
+        for _p in _img["parameters"]["properties"].values():
+            if isinstance(_p.get("description"), str):
+                _p["description"] = _node_words(_p["description"])
         
     from ..utils.logging import plain_arm as _plain_arm         # §4YH: the benchmark sees no installation's own skills
     if (context and getattr(context, 'sandbox_dir', None) and getattr(context, 'memory_system', None)
