@@ -106,8 +106,12 @@ def test_redeploy_keeps_data_and_seed_refused(labs, kept):  # noqa: F811
     assert get(labs, kept, "/count") == "2"
     st, out = labs.call("POST", f"/v1/labs/{kept}/deploy", {"archive_b64": archive("v1c"), "data_seed": ["other"]})
     assert st == 409 and out["error"] == "data_exists"
-    assert get(labs, kept, "/") == "ok v1b"          # a refused deploy leaves the running version alone
-    assert app_state(labs, kept)["state"] == "up"
+    # a refused deploy leaves the running version in place. A second deploy takes its pre-deploy copy first
+    # (§4XM-d), which stops and starts the app, so the refusal can come back while the app is still "starting":
+    # ~1.5 s on the Jetson (2026-12-23; the slower Pi never showed the gap). Wait for it, then check the version.
+    wait_for(lambda: get(labs, kept, "/"), 60, 1, "the app to answer again after the refused deploy")
+    assert get(labs, kept, "/") == "ok v1b"
+    wait_for(lambda: app_state(labs, kept)["state"] == "up", 120, 2, "the app to be marked up again")
 
 
 def test_kept_survives_gc_and_bulk_destroy(labs, kept):  # noqa: F811

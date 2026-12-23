@@ -42,12 +42,12 @@ FEATURES = [
     ("documents", "Documents (RAG)", "Ask questions over your PDFs, audio and videos; get PDF reports."),
     ("coding", "Coding & sandbox", "Writes and runs code in a Docker sandbox, with services and jobs."),
     ("projects", "Projects & autonomy", "Multi-step projects, scheduled tasks and an autopilot that works while idle."),
-    ("labs", "Labs", "Throwaway real machines on a Raspberry Pi for experiments."),
+    ("labs", "Labs", "Throwaway real machines on a separate small computer for experiments."),
     ("selfhood", "Selfhood", "Mood, tone, the evolving character, tastes, the sentiment model and the face."),
     ("performance", "Performance", "Head and slot saves, cache protection, MTP, node offload and time budgets."),
     ("reliability", "Reliability", "The verifier, guards and breakers, health checks and feedback."),
     ("personal", "Personal services", "Portfolio, weather and games."),
-    ("infrastructure", "Infrastructure", "The four machines, Tor-only egress, isolation and supervision."),
+    ("infrastructure", "Infrastructure", "The three machines, Tor-only egress, isolation and supervision."),
 ]
 FEATURE_TITLE = {s: t for s, t, _ in FEATURES}
 

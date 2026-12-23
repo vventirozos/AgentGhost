@@ -11,6 +11,16 @@ for i in $(seq 1 30); do
   [ -n "$EGRESS_IF" ] && break; sleep 1
 done
 [ -n "$EGRESS_IF" ] || { echo "no egress interface on $EGRESS_SUBNET" >&2; exit 1; }
+# Backend: the image's default iptables speaks nf_tables. A host kernel without nf_tables NAT (the Jetson's
+# 5.15-tegra, 2026-12-23: "CHAIN_ADD failed ... chain PREROUTING", Tor never came up) needs the legacy one.
+# Whichever is chosen, every rule below still runs under `set -e`: a rule that fails stops this script
+# before tor starts.
+IPT=iptables
+if ! iptables -t nat -F PREROUTING 2>/dev/null; then
+  IPT=iptables-legacy
+  echo "iptables (nf_tables) has no nat table on this kernel: using iptables-legacy"
+fi
+iptables() { command "$IPT" "$@"; }
 iptables -t nat -F PREROUTING
 iptables -t nat -A PREROUTING ! -i "$EGRESS_IF" -p tcp -j REDIRECT --to-ports 9040
 iptables -t nat -A PREROUTING ! -i "$EGRESS_IF" -p udp --dport 53 -j REDIRECT --to-ports 5353

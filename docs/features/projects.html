@@ -136,7 +136,7 @@
   <p>A project can use disposable machines on the labs host, for example a real PostgreSQL to test a migration. Autopilot may create labs for its own project; they are destroyed when its step ends, except a lab you have used, which is yours from then on. When the labs host cannot make a lab right now (unreachable, no room, its Tor gateway or firewall not up), the task goes back to the queue with a hold and is picked again when the host has room; after three waits it asks you (until 12-11 such a task ended as failed). See <a href="labs.html">Labs</a>.</p>
 
   <h2 id="where">Where it runs</h2>
-  <p>Everything runs on the Mac Studio (eve): the project store, the scheduler, the sandbox where code is written and tested, and the main model that does the work. Research goes out over Tor like all of the agent's web traffic. You reach projects through the conversation (any client), the CLI and the agent's HTTP API (<code>/api/projects</code>); the web console has no separate projects page. Labs used by a project run on the Raspberry Pi (disorder).</p>
+  <p>Everything runs on the Mac Studio (eve): the project store, the scheduler, the sandbox where code is written and tested, and the main model that does the work. Research goes out over Tor like all of the agent's web traffic. You reach projects through the conversation (any client), the CLI and the agent's HTTP API (<code>/api/projects</code>); the web console has no separate projects page. Labs used by a project run on the Jetson (fox).</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>

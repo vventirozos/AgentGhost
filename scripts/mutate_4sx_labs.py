@@ -129,7 +129,7 @@ MUTANTS = [
     ("r3#12 adopted row KeyError", K, '        if not a.get("name"):\n            # an adopted row', '        if False:\n            # an adopted row'),
     ("K7 marker not read back", K, '            known = sorted(marked or app.get("data_seed") or [])', '            known = sorted(app.get("data_seed") or [])'),
     ("r2#4 staged seed dropped", K, '            app["data_seed"] = check_seeds(seed)', "            pass"),
-    # ---- seed shell, judged in the real image on disorder
+    # ---- seed shell, judged in the real image on the labs host
     ("r2#1 link guard off", K, 'f"case \\"$d/\\" in \\"$w\\"/*) ;; *) echo \\"unsafe link parent $d\\" >&2; exit 9;; esac; "', 'f""', "shell"),
     ("K7 seed overwrites data", K, 'f"if [ ! -e {dp} ]; then if [ -e {ap} ]; then mv {ap} {dp}; else "\n            f"echo \'seed path is in neither the archive nor /data\' >&2; exit 8; fi; fi; "',
      'f"if [ -e {ap} ]; then rm -rf {dp}; mv {ap} {dp}; fi; "', "shell"),
@@ -153,7 +153,7 @@ MUTANTS = [
     ("r6#4 no throttle", K, '            if time.time() < float(app.get("lease_retry_at") or 0):\n                continue', '            pass'),
     ("r5#3 ensure_leases skips moved rows", K, 'if r and r[0]["lab_id"] == lab_id and r[0]["member"] == app["member"] and not app.get("lease_pending"):',
      'if r and not app.get("lease_pending"):'),
-    # ---- §4SX-C job group (judged by tests/integration/test_job_script.py on disorder)
+    # ---- §4SX-C job group (judged by tests/integration/test_job_script.py on the labs host)
     ("D repeat destroy hides leftovers", L, "            if left:\n                return dict(zero, leftovers=left)", "            if False:\n                return dict(zero, leftovers=left)"),
     ("D leftovers only within memory", L, "            left = self.leftovers(lab_id)\n            if left:", "            left = self.leftovers(lab_id) if self.store.destroyed(lab_id, self.cfg.destroyed_memory_s) else []\n            if left:"),
     ("C job no group TERM", L, "echo $r > {d}.rc.tmp; kill -TERM 0 2>/dev/null; sleep 2; ", "echo $r > {d}.rc.tmp; sleep 2; ", "shell", "tests/integration/test_job_script.py"),
@@ -338,7 +338,7 @@ MUTANTS = [
 ]
 
 
-REMOTE = "disorder"     # mutants tagged "shell" are judged by tests/integration/test_seed_cmd.py there (real GNU shell)
+REMOTE = "fox"          # mutants tagged "shell" are judged by tests/integration/test_seed_cmd.py there (real GNU shell)
 
 
 NO_SHELL = False

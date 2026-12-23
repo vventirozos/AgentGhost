@@ -13,7 +13,7 @@
 LAB may be the full id (lab_1a2b3c4d), its hex part, or a unique prefix of either; omitted, the
 newest lab is used. API calls go to GHOST_LABS_HOST with the key in GHOST_LABS_KEY_FILE
 (default ~/Data/AI/.ghost_labs_key), each from the environment or ~/.config/lab/config; the shell goes over `ssh -t $GHOST_LABS_SSH` (default
-"disorder") + `docker exec`, because the labs API runs one command at a time with no terminal.
+"fox") + `docker exec`, because the labs API runs one command at a time with no terminal.
 While a shell is open the lab is touched every few minutes, so its idle clean-up never removes
 it under you. Every lab made here is owned by `project:labcli`, which the agent ignores.
 Standard library only.
@@ -96,7 +96,7 @@ def labs_key(env=None) -> str:
 
 def ssh_host(env=None) -> str:
     env = settings() if env is None else env
-    return (env.get("GHOST_LABS_SSH") or "disorder").strip()
+    return (env.get("GHOST_LABS_SSH") or "fox").strip()
 
 
 # ----------------------------------------------------------------- API

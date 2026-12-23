@@ -106,8 +106,8 @@ def test_member_choice():
 
 
 def test_exec_argv_quotes_every_remote_word():
-    argv = C.exec_argv("disorder", "lab_1a2b3c4d", "pg1", ["bash", "-lc", 'exec psql "$@"', "psql", "-c", "select 'a; b'"])
-    assert argv[:3] == ["ssh", "-t", "disorder"]
+    argv = C.exec_argv("fox", "lab_1a2b3c4d", "pg1", ["bash", "-lc", 'exec psql "$@"', "psql", "-c", "select 'a; b'"])
+    assert argv[:3] == ["ssh", "-t", "fox"]
     remote = shlex.split(argv[3])
     assert remote[:4] == ["sudo", "docker", "exec", "-it"]
     assert "ghost-lab-lab_1a2b3c4d-pg1" in remote

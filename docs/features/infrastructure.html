@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Infrastructure — Ghost Agent</title>
-<meta name="description" content="The four machines the agent runs on, what each one does, and how one request travels between them.">
+<meta name="description" content="The three machines the agent runs on, what each one does, and how one request travels between them.">
 <link rel="stylesheet" href="../assets/style.css?v=ab96635d7c">
 </head>
 <body>
@@ -57,14 +57,14 @@
   <section class="hero">
     <span class="eyebrow">Feature</span>
     <h1>Infrastructure</h1>
-    <p class="subtitle">Ghost Agent lives on four small computers at home, joined by a private network. Nothing runs in a cloud, and the agent reaches the internet only through Tor.</p>
+    <p class="subtitle">Ghost Agent lives on three small computers at home, joined by a private network. Nothing runs in a cloud, and the agent reaches the internet only through Tor.</p>
     <div class="hero-meta">
-      <span class="badge">Runs on: eve, nova, ghost, disorder</span>
+      <span class="badge">Runs on: eve, nova, fox</span>
       <span class="badge good">Tor-only</span>
     </div>
   </section>
 
-  <h2 id="what">Four machines, what runs where</h2>
+  <h2 id="what">Three machines, what runs where</h2>
   <div class="machines">
     <div class="machine"><h4>eve</h4><span class="spec">Mac Studio, M5 Max, 36 GB; took over from eva on 2026-12-16</span>
       <ul>
@@ -83,16 +83,13 @@
         <li>Sentiment service</li>
         <li>Portfolio service</li>
       </ul></div>
-    <div class="machine"><h4>ghost</h4><span class="spec">Jetson Orin</span>
+    <div class="machine"><h4>fox</h4><span class="spec">Jetson Orin Nano, 8 GB; named ghost until 2026-12-23</span>
       <ul>
-        <li>Image generation until 2026-12-23 (Qwen-Image-2.1-Turbo via stable-diffusion.cpp); kept running as the fallback. Pictures are now drawn on nova (FLUX.2 klein 4B)</li>
-      </ul></div>
-    <div class="machine"><h4>disorder</h4><span class="spec">Raspberry Pi 5</span>
-      <ul>
-        <li>ghost-labs: small long-running experiments</li>
+        <li>ghost-labs since 2026-12-23: throwaway lab machines and kept apps, in containers. Until then they ran on a Raspberry Pi 5 ("disorder"), which no longer has a part</li>
+        <li>Image generation until 2026-12-23 (Qwen-Image-2.1-Turbo via stable-diffusion.cpp); that service is stopped. Pictures are drawn on nova</li>
       </ul></div>
   </div>
-  <p>A fifth device, a ClockworkPi uConsole handheld, is only a client: it talks to the agent the same way the web console does. All machines reach each other over a private tailnet.</p>
+  <p>A fourth device, a ClockworkPi uConsole handheld, is only a client: it talks to the agent the same way the web console does. All machines reach each other over a private tailnet.</p>
 
   <h2 id="flow">One request, across the machines</h2>
   <p>Say Elena asks by voice from the handheld: “Draw me a lighthouse at dusk and tell me tomorrow's weather.”</p>
@@ -101,13 +98,12 @@
     <li><h4>eve → nova</h4><p>The audio goes to the speech-to-text service on nova and comes back as text.</p></li>
     <li><h4>eve: main model</h4><p>The agent builds the prompt (head, memories, conversation) and the main model on eve decides which tools to call.</p></li>
     <li><h4>eve → Tor → internet</h4><p>The weather lookup leaves through Tor. Nothing goes out directly.</p></li>
-    <li><h4>eve → ghost</h4><p>The picture request goes to the Jetson; the finished image comes back and is looked at before the reply mentions it.</p></li>
+    <li><h4>eve → nova</h4><p>The picture request goes to the image service on nova; the finished image comes back and is looked at before the reply mentions it.</p></li>
     <li><h4>eve → nova → client</h4><p>The reply text is spoken by Phonon on nova and streamed back to the handheld.</p></li>
   </ol>
   <pre>handheld ─► eve (agent + main model) ─► nova (speech-to-text)
                  │  ├─► Tor ─► internet (weather)
-                 │  ├─► ghost (image)
-                 │  └─► nova (helper model, TTS)
+                 │  └─► nova (image, TTS)
                  └─────────────────────────► reply to handheld</pre>
 
   <h2 id="try">Try it</h2>
@@ -116,8 +112,8 @@
     <tbody>
       <tr><td>“What's new in astronomy this week?”</td><td>eve (model, Tor, browser in the sandbox)</td></tr>
       <tr><td>Send a photo: “What plant is this?”</td><td>eve (vision runs on the main model)</td></tr>
-      <tr><td>“Paint Markos a cat in a raincoat”</td><td>eve and ghost</td></tr>
-      <tr><td>“Check your health”</td><td>eve reads its own records, including the state of nova, ghost and the labs</td></tr>
+      <tr><td>“Paint Markos a cat in a raincoat”</td><td>eve and nova</td></tr>
+      <tr><td>“Check your health”</td><td>eve reads its own records, including the state of nova and the labs</td></tr>
     </tbody>
   </table></div>
 
@@ -128,7 +124,7 @@
   <p><strong>One model slot.</strong> The main model has one slot, so the agent works hard to keep it for the conversation that matters; see <a href="performance.html">Performance</a>.</p>
 
   <h2 id="where">Where it runs</h2>
-  <p>Everything that holds data or decides anything runs on eve. nova, ghost and disorder are helpers: if one is off, the agent carries on without that ability (or, for side calls, falls back to the main model).</p>
+  <p>Everything that holds data or decides anything runs on eve. nova and fox are helpers: if one is off, the agent carries on without that ability (or, for side calls, falls back to the main model).</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>

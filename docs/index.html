@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ghost Agent — a self-hosted AI agent</title>
-<meta name="description" content="Ghost Agent is a self-hosted AI agent on four machines at home: it talks, listens, searches the web and the dark web over Tor, draws, remembers, codes in a sandbox, runs its own labs and has a mood.">
+<meta name="description" content="Ghost Agent is a self-hosted AI agent on three machines at home: it talks, listens, searches the web and the dark web over Tor, draws, remembers, codes in a sandbox, runs its own labs and has a mood.">
 <link rel="stylesheet" href="assets/style.css?v=ab96635d7c">
 </head>
 <body>
@@ -44,7 +44,7 @@
   <section class="hero">
     <span class="eyebrow">Documentation</span>
     <h1>Ghost Agent</h1>
-    <p class="subtitle">A personal AI agent that runs on four machines at home. It talks and listens, searches the web and the dark web over Tor, draws pictures, remembers you, writes and runs code in a sandbox, spins up its own lab machines — and has a mood and a character of its own.</p>
+    <p class="subtitle">A personal AI agent that runs on three machines at home. It talks and listens, searches the web and the dark web over Tor, draws pictures, remembers you, writes and runs code in a sandbox, spins up its own lab machines — and has a mood and a character of its own.</p>
     <div class="hero-meta">
       <span class="badge">Runs at home</span>
       <span class="badge good">Tor-only egress</span>
@@ -92,7 +92,7 @@
     <span class="fd">Multi-step projects, scheduled tasks and an autopilot that works while idle.</span>
     <span class="fm">18 reference pages</span></a>
   <a class="feature" href="features/labs.html"><span class="ft">Labs</span>
-    <span class="fd">Throwaway real machines on a Raspberry Pi for experiments.</span>
+    <span class="fd">Throwaway real machines on a separate small computer for experiments.</span>
     <span class="fm">1 reference page</span></a>
   <a class="feature" href="features/selfhood.html"><span class="ft">Selfhood</span>
     <span class="fd">Mood, tone, the evolving character, tastes, the sentiment model and the face.</span>
@@ -107,12 +107,12 @@
     <span class="fd">Portfolio, weather and games.</span>
     <span class="fm">3 reference pages</span></a>
   <a class="feature" href="features/infrastructure.html"><span class="ft">Infrastructure</span>
-    <span class="fd">The four machines, Tor-only egress, isolation and supervision.</span>
+    <span class="fd">The three machines, Tor-only egress, isolation and supervision.</span>
     <span class="fm">11 reference pages</span></a>
 </div>
 <!-- /features -->
 
-  <h2 id="machines">Four machines</h2>
+  <h2 id="machines">Three machines</h2>
   <p>The work is split by what each machine is good at. The agent itself lives on the Mac Studio; the others serve it over a private network.</p>
   <div class="machines">
     <div class="machine">
@@ -128,21 +128,14 @@
       <h4>Mac mini</h4>
       <span class="spec">M4 · 16 GB · "nova"</span>
       <ul>
-        <li>Helper model (Gemma E4B)</li>
+        <li>Image generation</li>
         <li>Speech-to-text and voices</li>
         <li>Sentiment model, portfolio service</li>
       </ul>
     </div>
     <div class="machine">
       <h4>Jetson Orin</h4>
-      <span class="spec">GPU · "ghost"</span>
-      <ul>
-        <li>Image generation</li>
-      </ul>
-    </div>
-    <div class="machine">
-      <h4>Raspberry Pi 5</h4>
-      <span class="spec">"disorder"</span>
+      <span class="spec">8 GB · "fox"</span>
       <ul>
         <li>Labs: throwaway machines for experiments</li>
       </ul>

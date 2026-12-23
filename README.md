@@ -86,7 +86,7 @@ Two tiers. The **guide** is written for a beginner-to-intermediate reader:
 
 | Page | What's in it |
 | --- | --- |
-| [What Ghost Agent can do](https://vventirozos.github.io/AgentGhost/) | Every feature on one page, the four machines, and whether it's a good fit. |
+| [What Ghost Agent can do](https://vventirozos.github.io/AgentGhost/) | Every feature on one page, the three machines, and whether it's a good fit. |
 | [Getting started](https://vventirozos.github.io/AgentGhost/start/getting-started.html) | Prerequisites in order, environment variables, verifying the install. |
 | [Interfaces](https://vventirozos.github.io/AgentGhost/features/interfaces.html) | Web console, Slack, the handheld, the CLI and the API. |
 | [Voice](https://vventirozos.github.io/AgentGhost/features/voice.html) | Talk to it and hear it answer: local speech-to-text (Cohere Transcribe 2 Nano), Phonon (English) and macOS (Greek) voices. |
@@ -97,12 +97,12 @@ Two tiers. The **guide** is written for a beginner-to-intermediate reader:
 | [Documents (RAG)](https://vventirozos.github.io/AgentGhost/features/documents.html) | Ask questions over your PDFs, audio and videos; get PDF reports. |
 | [Coding & sandbox](https://vventirozos.github.io/AgentGhost/features/coding.html) | Writes and runs code in a Docker sandbox, with services and jobs. |
 | [Projects & autonomy](https://vventirozos.github.io/AgentGhost/features/projects.html) | Multi-step projects, scheduled tasks and an autopilot that works while idle. |
-| [Labs](https://vventirozos.github.io/AgentGhost/features/labs.html) | Throwaway real machines on a Raspberry Pi for experiments. |
+| [Labs](https://vventirozos.github.io/AgentGhost/features/labs.html) | Throwaway real machines on a separate small computer for experiments. |
 | [Selfhood](https://vventirozos.github.io/AgentGhost/features/selfhood.html) | Mood, tone, the evolving character, the sentiment model and the face. |
 | [Performance](https://vventirozos.github.io/AgentGhost/features/performance.html) | Head and slot saves, cache protection, MTP, node offload and time budgets. |
 | [Reliability](https://vventirozos.github.io/AgentGhost/features/reliability.html) | The verifier, guards and breakers, health checks and feedback. |
 | [Personal services](https://vventirozos.github.io/AgentGhost/features/personal.html) | Portfolio, weather and games. |
-| [Infrastructure](https://vventirozos.github.io/AgentGhost/features/infrastructure.html) | The four machines, Tor-only egress, isolation and supervision. |
+| [Infrastructure](https://vventirozos.github.io/AgentGhost/features/infrastructure.html) | The three machines, Tor-only egress, isolation and supervision. |
 | [Settings that matter](https://vventirozos.github.io/AgentGhost/start/configuration.html) | The flags worth knowing. |
 | [When something breaks](https://vventirozos.github.io/AgentGhost/start/troubleshooting.html) | Sorted by symptom. |
 | [Glossary](https://vventirozos.github.io/AgentGhost/start/glossary.html) | Plain-English definitions for this project's shorthand. |

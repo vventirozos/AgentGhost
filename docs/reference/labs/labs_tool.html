@@ -445,7 +445,7 @@ PostgreSQL 19.0 …</pre>
   <h3>Kept allowance</h3>
   <p>Kept capacity already counts each member's own <code>mem_mb</code> (<code>need = sum(m.mem_mb)</code> in <code>_keep</code>), so a python-pg keep is charged 256 + 512&nbsp;MB since the review (it was 512 + 768).</p>
   <h3>Deploying it</h3>
-  <p>Sync <code>interface/ghost-labs</code> to <code>/opt/ghost-labs</code> on disorder. Then build the two new images there, after base, with <code>sudo ghost-labs build-images static</code> and <code>sudo ghost-labs build-images node-app</code> (both in <code>cli.IMAGES</code>), and restart the service. Templates whose image is not built still list, and a create with them fails at the image.</p>
+  <p>Sync <code>interface/ghost-labs</code> to <code>/opt/ghost-labs</code> on the labs host (fox). Then build the two new images there, after base, with <code>sudo ghost-labs build-images static</code> and <code>sudo ghost-labs build-images node-app</code> (both in <code>cli.IMAGES</code>), and restart the service. Templates whose image is not built still list, and a create with them fails at the image.</p>
   <p class="note">Tests: <code>tests/test_4ul_labs.py</code> (agent: bundle filter, .deployignore, subdir, build param, rolled back/still starting texts, re-keep update, template-filled keep, owner composition, description); <code>interface/ghost-labs/tests/unit/test_4ul_kept.py</code> (host: build parse/order/failure, revert rules, update_app, template app defaults, overrides and the owner wall, images, route).</p>
 
   <h2 id="4ul-review">Labs review fixes <span class="tag">2026-11-12 &sect;4UL</span></h2>
@@ -551,7 +551,7 @@ PostgreSQL 19.0 …</pre>
   <p class="note">Tests: <code>interface/ghost-labs/tests/unit/test_4ul_round6_kept.py</code> (round-7 section: postgres back before the clear, saved complete before a later error, an old host script, the held deploy, the reused pre-restore copy); <code>tests/test_4ul_labs_rereview.py</code> (the hold reason's tail).</p>
   <h3>Deploy order</h3>
   <ol>
-    <li>Host first: sync <code>interface/ghost-labs</code> to <code>/opt/ghost-labs</code> on disorder, owned by root.</li>
+    <li>Host first: sync <code>interface/ghost-labs</code> to <code>/opt/ghost-labs</code> on the labs host (fox), owned by root.</li>
     <li>Build the images there: <code>sudo ghost-labs build-images base</code> (the entrypoint clears <code>watch.pid</code>), then <code>pg</code> (the keeper's member; round 5: its <code>10-postgres.sh</code> honours the restore marker — a running pg member gets the new script when it is recreated or restored; round 6: also rebuild <code>mysql</code> (not built on base) — its <code>10-mysql.sh</code> honours the marker), <code>static</code> and <code>node-app</code>, which are built on it. Existing containers keep their entrypoint until recreated; the keeper's environ check covers them meanwhile.</li>
     <li><code>sudo systemctl restart ghost-labs</code>. The kept webOS app is untouched: it keeps its 512&nbsp;MB and its https lease (its health is HTTP).</li>
     <li>Then the agent (gated restart).</li>

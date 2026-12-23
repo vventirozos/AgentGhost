@@ -49,7 +49,7 @@
     <h1>Labs</h1>
     <p class="subtitle">When a task needs a real PostgreSQL server, a three-node cluster or a running web app, the agent does not fake it. It asks a separate small machine for disposable containers, works on them, and throws them away.</p>
     <div class="hero-meta">
-      <span class="badge">Runs on: Raspberry Pi 5 (disorder)</span>
+      <span class="badge">Runs on: Jetson Orin (fox)</span>
       <span class="badge good">Tor-only</span>
     </div>
   </section>
@@ -119,7 +119,7 @@
   </table></div>
 
   <h2 id="where">Where it runs</h2>
-  <p>The labs service runs on a Raspberry Pi 5 called <strong>disorder</strong>. It holds the templates, the reaper that removes idle labs, the kept-app supervisor, a Tor gateway for labs that may go online, and a read-only Apps page listing kept apps. The agent on the Mac Studio (eve) talks to it over the private network with a key. A host firewall stops labs from reaching the agent or the home network.</p>
+  <p>The labs service runs on a Jetson Orin Nano (8 GB) called <strong>fox</strong>; until 2026-12-23 it ran on a Raspberry Pi 5. It holds the templates, the reaper that removes idle labs, the kept-app supervisor, a Tor gateway for labs that may go online, and a read-only Apps page listing kept apps. The agent on the Mac Studio (eve) talks to it over the private network with a key. A host firewall stops labs from reaching the agent or the home network.</p>
 
   <h2 id="limits">Limits and switches</h2>
   <ul>
