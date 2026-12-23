@@ -501,7 +501,7 @@ struct PanelView: View {
         }
         .padding(16)
         .frame(width: 600).frame(height: chat.exchanges.isEmpty ? nil : chat.tallest)
-        .surface(24)
+        .panelSurface()
         .onAppear { typing = true }
         .onChange(of: chat.focusTick) { typing = true }
         .onChange(of: chat.wholeScreen) { chat.choiceChanged() }

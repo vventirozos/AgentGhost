@@ -167,6 +167,15 @@ final class Voice: ObservableObject {
     @Published private(set) var reply = ""              // what Ghost says now: the sentence being read, or the last words written
     @Published private(set) var step = ""               // what the agent is doing
     @Published var note = ""
+    @Published private(set) var answer = ""             // the whole reply so far, for reading it in writing
+    /// The bar is opened to the whole reply. It stays until it is closed.
+    @Published var open = false { didSet { if open != oldValue { idleSince = nil; refresh() } } }
+    @Published private(set) var recent = false          // a reply just ended: the bar stays a while, to be clicked
+    /// The pointer is on the bar: it does not go away under it.
+    var hovering = false
+    private var idleSince: Date?
+    private var shown = false                           // what the app was last told about `active`
+    static let stays: TimeInterval = 12, staysOpen: TimeInterval = 45
     @Published private(set) var left: Double?           // of the time to answer without the phrase, 1 to 0
     @Published private(set) var level: Double = 0       // the microphone, 0 to 1
     @Published private(set) var out: Double = 0         // the voice, 0 to 1
@@ -180,7 +189,9 @@ final class Voice: ObservableObject {
     @Published var speakerUID = Settings.speakerUID { didSet { guard speakerUID != oldValue else { return }; Settings.speakerUID = speakerUID; speaker.use(Devices.chosen(speakerUID, input: false, among: devices)?.id) } }
     @Published var cancelEcho = Settings.cancelEcho { didSet { guard cancelEcho != oldValue else { return }; Settings.cancelEcho = cancelEcho; micChanged() } }
     /// Shown while there is something to see: someone is heard, Ghost works on what was said, or reads.
-    var active: Bool { state == .listening || state == .hearing || working || speaking || !note.isEmpty }
+    var active: Bool { state == .listening || state == .hearing || working || speaking || !note.isEmpty || open || recent }
+    /// Nothing happens any more: the bar only shows what was said.
+    var idle: Bool { state != .listening && state != .hearing && !working && !speaking }
     var ready: Bool { Settings.interfaceURL != nil && !Settings.key.isEmpty }
     var onActive: () -> Void = {}
 
@@ -227,7 +238,12 @@ final class Voice: ObservableObject {
         refresh()
     }
     private func refresh() {
-        let was = active
+        // with nothing going on, the bar leaves by itself: soon when it is small, later when the reply is open in it
+        if idle, open || recent {
+            let now = Date()
+            if hovering || idleSince == nil { idleSince = now }
+            if let t = idleSince, now.timeIntervalSince(t) > (open ? Voice.staysOpen : Voice.stays) { idleSince = nil; recent = false; open = false }
+        } else { idleSince = nil }
         let s = State(rawValue: rules?.call("state")?.toString() ?? "") ?? .off
         if s != state { state = s }
         let l = rules?.call("left"), newLeft = l?.isNumber == true ? l!.toDouble() : nil
@@ -244,7 +260,7 @@ final class Voice: ObservableObject {
         // the dictation ended without a word (silence, Esc, the bar's button): the next request is a request again
         if dictate != nil { if s == .listening || s == .hearing { dictating = true } else if dictating { dictate = nil; dictating = false } }
         if micStale, s == .waiting || s == .off, !working, !speaker.busy, fetching == 0 { micStale = false; if micOpen { rules?.call("again", true) } }
-        if was != active { onActive() }
+        if shown != active { shown = active; onActive() }
     }
     /// The question box's microphone: listen once, and hand over the words.
     func dictation(_ to: @escaping (String) -> Void) {
@@ -269,7 +285,7 @@ final class Voice: ObservableObject {
 
     /// For the self-test's pictures of the bar: a moment of a conversation, made up.
     func pose(_ s: State, working w: Bool = false, speaking sp: Bool = false, said q: String = "", reply a: String = "", left l: Double? = nil, level lv: Double = 0) {
-        state = s; working = w; speaking = sp; said = q; reply = a; left = l; level = lv
+        state = s; working = w; speaking = sp; said = q; reply = a; left = l; level = lv; answer = a
         let seed: Double = sp ? 5 : 2
         trail = (0..<22).map { (i: Int) -> Double in
             let x: Double = sin((Double(i) * 7 + seed) * 0.9), y: Double = cos((Double(i) + 2) * 0.37)
@@ -292,10 +308,11 @@ final class Voice: ObservableObject {
     /// The bar's button: whatever happens now ends. Reading first, then listening, then the request.
     func stopNow() {
         dictate = nil; dictating = false
+        if idle { recent = false; note = ""; open = false; refresh(); return }      // only the bar is left: it goes
         if speaking { voiced = false; hush() } else if state == .listening || state == .hearing { rules?.call("drop") } else if working { cancel() }
         note = ""; refresh()
     }
-    func newConversation() { cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = "" }
+    func newConversation() { cancel(); hush(); history = []; session = UUID().uuidString; said = ""; reply = ""; lastReply = ""; answer = ""; open = false; recent = false }
     /// A typed or dictated request from elsewhere in the app, in the same conversation.
     func ask(_ t: String) { if working { add(t) } else { send(t) } }
     /// One sentence read aloud on request (an answer about the screen).
@@ -385,7 +402,7 @@ final class Voice: ObservableObject {
         trace?.append("send: " + t)
         hush()
         working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; note = ""
-        voiced = speak; cut = false; held = false; added = 0
+        voiced = speak; cut = false; held = false; added = 0; answer = ""; recent = false
         history.append(["role": "user", "content": t])
         if history.count > 40 { history.removeFirst(history.count - 40) }
         let messages = history, id = session, turn = voiceTurn
@@ -395,8 +412,8 @@ final class Voice: ObservableObject {
                 guard self.voiceTurn == turn, self.session == id else { return }
                 switch e {
                 case .id(let i): self.task = i
-                case .text(let s): self.text += s; self.step = ""; self.heard(s)
-                case .retract: self.text = ""; self.pending = ""; self.first = false; self.held = false; self.cut = false; self.hush()
+                case .text(let s): self.text += s; self.step = ""; if !self.held { self.answer = self.text }; self.heard(s)
+                case .retract: self.text = ""; self.answer = ""; self.pending = ""; self.first = false; self.held = false; self.cut = false; self.hush()
                 case .step(let s): self.step = s; self.cut = false
                 case .unparsed: self.held = true
                 case .failed(let m): failure = m
@@ -425,6 +442,12 @@ final class Voice: ObservableObject {
             else if !pending.isEmpty { speakText(rules.speech(pending, first: first, final: true).chunks) }
         }
         pending = ""
+        self.answer = rules?.clean(answer).trimmingCharacters(in: .whitespacesAndNewlines) ?? answer
+        // the reply stays to be clicked and read; one that is not read aloud is shown in writing at once
+        if !answer.isEmpty {
+            if !(speak && voiced) { open = true }
+            recent = true
+        }
         if answer.isEmpty { if history.last?["role"] == "user" { history.removeLast() } } else { history.append(["role": "assistant", "content": answer]); lastReply = answer }
         trace?.append(failure.isEmpty ? "answer: " + answer : "failed: " + failure)
         if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }

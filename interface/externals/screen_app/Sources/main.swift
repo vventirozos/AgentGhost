@@ -54,6 +54,7 @@ final class App: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
     private var popover: AskPanel!
     private var bar: NSPanel!
+    private var barTop: NSPoint?                       // the middle of the bar's top edge, on the screen it was shown on
     private var dash: NSWindow?
     private var talkHotkey: EventHotKeyRef?
     private var talkKeyWorks = false
@@ -74,7 +75,6 @@ final class App: NSObject, NSApplicationDelegate {
         panel = AskPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         panel.show(PanelView(chat: chat))
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
-        panel.appearance = NSAppearance(named: .darkAqua)
         panel.level = .floating; panel.isMovableByWindowBackground = true; panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.inScreenshots = false
@@ -161,6 +161,10 @@ final class App: NSObject, NSApplicationDelegate {
         let host = NSHostingController(rootView: VoiceBarView(voice: voice))
         host.sizingOptions = .preferredContentSize
         bar.contentViewController = host
+        // it grows downwards when it is opened to the whole reply: the top stays where it is
+        NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: bar, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { guard let self, let top = self.barTop else { return }; self.bar.setFrameTopLeftPoint(NSPoint(x: top.x - self.bar.frame.width / 2, y: top.y)) }
+        }
     }
     /// Shown while there is something to see, on the screen the pointer is on; it never takes the keyboard.
     private func showBar() {
@@ -170,7 +174,8 @@ final class App: NSObject, NSApplicationDelegate {
         bar.layoutIfNeeded()
         if let s = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             let f = s.visibleFrame
-            bar.setFrameTopLeftPoint(NSPoint(x: f.midX - bar.frame.width / 2, y: f.maxY - 12))
+            barTop = NSPoint(x: f.midX, y: f.maxY - 10 + VoiceBarView.margin)
+            bar.setFrameTopLeftPoint(NSPoint(x: f.midX - bar.frame.width / 2, y: barTop!.y))
         }
         bar.orderFrontRegardless()
     }

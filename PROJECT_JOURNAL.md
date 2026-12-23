@@ -63749,3 +63749,18 @@ opened the window. Known: a lone "Stop." that is also a word of the reply ends t
    Operator's first try: no permission prompt and a cut-off note. Cause: signed with the hardened runtime and NO audio-input entitlement, so
    macOS refused without asking: a thing no check on eve could show (no microphone, never launched). `Entitlements.plist` + a build check;
    notes wrap and link to the Microphone pane. Operator: "it works now". Final suite: 47,611 passed, 0 failed.
+
+## §4ZN — Ghost AI: working light, written reply, system look (operator 12-23)
+
+Operator: "while running a request after speaking ... some sort of animation like for example siri does. also i should be able to click in
+the mini window to see the whole reply in writing. make all UI macos like."
+1. `Glow` (rotating angular gradient on the bar's edge) + `Thinking` (coloured wave) while `working` and nobody talks or reads.
+   First render was one flat violet: the angle was seconds-since-2001 × 110 degrees, too large for the gradient; taken modulo an hour.
+2. `Voice.answer` (whole reply), `open`, `recent` (15 s after a reply); a click on the bar opens the transcript (`Reply` of the question box);
+   a reply that is not read aloud opens by itself; the bar's button closes it when nothing else happens. The window re-anchors its top on resize.
+3. Look: forced dark and own colours removed; system material/glass, `.primary`/`.secondary`, accent colour, `.switch` toggles, `.menu` pickers.
+   Checked by pictures (`--render`) and the self-test only; the animation and the click were not seen live on eve. No second reader for this pass.
+4. Operator: "closing the pop-up window doesn't close it, also the window should autohide after a short while of idleness". Cause: `refresh()`
+   compared `active` with a value read AFTER the caller had already changed it, so the app was never told the bar had become inactive
+   (closing, the 15 s timer and notes alike). Now it remembers what it last told (`shown`). Idle hiding: 12 s small, 45 s open, not under the
+   pointer. Self-test on the told sequence.

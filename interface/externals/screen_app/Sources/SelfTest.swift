@@ -253,6 +253,12 @@ enum SelfTest {
         let home = URL(string: "https://my-agent.example:8080/dash")!
         check("the dashboard window keeps to the dashboard", DashboardView.Guide.outside(URL(string: "https://example.org/x"), home: home) && DashboardView.Guide.outside(URL(string: "https://my-agent.example/x"), home: home)
               && !DashboardView.Guide.outside(URL(string: "https://my-agent.example:8080/api/x"), home: home) && !DashboardView.Guide.outside(URL(string: "blob:abc"), home: home))
+        check("a reply as one line loses its formatting", VoiceBarView.line("The ferry leaves at **9:40**.\n\n- Tickets: `kiosk`\n- No Sundays") == "The ferry leaves at 9:40. · Tickets: kiosk · No Sundays")
+        let bar = Voice(); var told: [Bool] = []
+        bar.onActive = { told.append(bar.active) }
+        bar.pose(.off, said: "q", reply: "a"); bar.open = true
+        let opened = told; bar.stopNow()
+        check("the bar's button closes the written reply, and the app is told", opened == [true] && told == [true, false] && !bar.open && !bar.active)
         check("the keys to talk are all different", Set(Settings.talkKeys.map { "\($0.code)/\($0.mods)" }).count == Settings.talkKeys.count)
         // the dashboard's listening rules, in this app: frames in, a request out
         var asked: [String] = [], notes: [String] = []
@@ -396,6 +402,10 @@ enum SelfTest {
         picture(VoiceBarView(voice: voice), "bar-reading")
         voice.pose(.waiting, working: true, said: "What time does the ferry leave tomorrow?")
         picture(VoiceBarView(voice: voice), "bar-working")
+        voice.pose(.off, said: "What time does the ferry leave tomorrow?", reply: "The ferry leaves at **9:40** tomorrow, from pier two.\n\n- Tickets: at the kiosk, from 8:30\n- The 11:15 does not run on Sundays\n\nShall I set a reminder?")
+        voice.open = true
+        picture(VoiceBarView(voice: voice), "bar-open")
+        voice.open = false
         voice.pose(.off); voice.note = "Ghost AI may not use the microphone. Switch it on in System Settings → Privacy & Security → Microphone."
         picture(VoiceBarView(voice: voice), "bar-note")
         for (i, paused) in [false, true].enumerated() {              // the menu bar's two pictures, enlarged
