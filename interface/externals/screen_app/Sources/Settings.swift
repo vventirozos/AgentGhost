@@ -60,10 +60,12 @@ enum Settings {
         get { defaults.object(forKey: "speak") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "speak") }
     }
-    /// The Mac's echo cancelling, for loudspeakers. Off: headphones, and nothing else on the Mac sounds different.
-    static var cancelEcho: Bool {
-        get { defaults.bool(forKey: "cancelEcho") }
-        set { defaults.set(newValue, forKey: "cancelEcho") }
+    /// How Ghost is heard: "headphones", "speakers" (the microphone hears them, so it is not listened to while Ghost
+    /// reads) or "auto" (by the output device).
+    static let outputs = [(name: "Automatic", id: "auto"), (name: "Headphones", id: "headphones"), (name: "Speakers", id: "speakers")]
+    static var output: String {
+        get { let v = defaults.string(forKey: "output") ?? "auto"; return outputs.contains { $0.id == v } ? v : "auto" }
+        set { defaults.set(newValue, forKey: "output") }
     }
     /// "" is whatever the Mac uses.
     static var micUID: String {

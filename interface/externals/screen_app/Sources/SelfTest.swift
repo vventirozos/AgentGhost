@@ -231,6 +231,25 @@ enum SelfTest {
         check("the dashboard is found from the agent's address", Settings.interface("", agent: "my-agent.example")?.absoluteString == "https://my-agent.example:8080")
         check("a typed dashboard address is kept", Settings.interface("http://h:9000/dash?key=x", agent: "a")?.absoluteString == "http://h:9000" && Settings.interface("h", agent: "")?.absoluteString == "https://h:8080" && Settings.interface("", agent: "") == nil)
         check("the dashboard link carries the key", VoiceWire.dashboard(base: URL(string: "https://h:8080")!, key: "k y")?.absoluteString == "https://h:8080/dash?key=k%20y")
+        do {
+            let bt = kAudioDeviceTransportTypeBluetooth, own = kAudioDeviceTransportTypeBuiltIn, usb = kAudioDeviceTransportTypeUSB, dp = kAudioDeviceTransportTypeDisplayPort
+            check("wireless earphones and a USB headset are for the ears", !Devices.loud(transport: bt, source: 0, name: "Somebody’s AirPods Pro") && !Devices.loud(transport: usb, source: 0, name: "Desk USB Headset"))
+            check("the jack may hold loudspeakers, whatever macOS calls it", Devices.loud(transport: own, source: 0x6864706E, name: "External Headphones") && Devices.loud(transport: own, source: 0, name: "External Headphones"))
+            check("the Mac's speakers, a display, a wireless speaker and an unknown USB output fill the room", Devices.loud(transport: own, source: 0x6973706B, name: "MacBook Pro Speakers") && Devices.loud(transport: dp, source: 0, name: "Wide Display")
+                  && Devices.loud(transport: bt, source: 0, name: "Kitchen Speaker") && Devices.loud(transport: bt, source: 0, name: "Boom 3") && Devices.loud(transport: usb, source: 0, name: "USB Audio Device"))
+        }
+        do {
+            let b = URL(string: "https://h:8080")!
+            let byTask = VoiceWire.cancelRequest(task: "523877b7-b3ba-449a-a89f-008e2ea3a2e7", turn: "ad437884", base: b, key: "k")
+            let byTurn = VoiceWire.cancelRequest(task: "", turn: "ad437884", base: b, key: "k")
+            check("a request is stopped by the interface's task id, not the agent's short one", byTask?.url?.absoluteString == "https://h:8080/api/chat/cancel/523877b7-b3ba-449a-a89f-008e2ea3a2e7")
+            check("without a task id the agent's own id goes to the turn route", byTurn?.url?.path == "/api/turn/cancel" && String(decoding: byTurn?.httpBody ?? Data(), as: UTF8.self).contains("ad437884"))
+            func ans(_ t: String) -> Data { Data(t.utf8) }
+            check("a stop counts only when the agent says it stopped", VoiceWire.stopped(code: 200, body: ans(#"{"status":"cancelled","agent":{"cancelled":true}}"#))
+                  && !VoiceWire.stopped(code: 200, body: ans(#"{"status":"cancelled","agent":{"cancelled":false,"error":"busy"}}"#)) && !VoiceWire.stopped(code: 500, body: ans("{}")))
+            check("a request that had just finished is as good as stopped; an unknown one is not", VoiceWire.stopped(code: 404, body: ans(#"{"error":"not_found_or_done"}"#)) && !VoiceWire.stopped(code: 404, body: ans(#"{"detail":"Not Found"}"#)))
+            check("with no id at all nothing is sent", VoiceWire.cancelRequest(task: "", turn: "", base: b, key: "k") == nil)
+        }
         check("a stream line gives the id and the text", VoiceWire.parse(#"data: {"id":"chatcmpl-ab12","choices":[{"delta":{"content":"Hi"}}]}"#) == [.id("ab12"), .text("Hi")])
         check("progress, retract, the end and errors are told apart", VoiceWire.parse(#"data: {"ghost":{"progress":{"label":"Searching"}}}"#) == [.step("Searching")]
               && VoiceWire.parse(#"data: {"ghost":{"retract":true}}"#) == [.retract] && VoiceWire.parse("data: [DONE]") == [.finished]

@@ -8,9 +8,9 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent.parent / "interface" / "externals" / "screen_app"
 
 HARNESS = r"""
-const log = [], H = { speaking: false, working: false, sounding: false, aloud: '', lastReply: '', wasRead: true, dictating: false, refuse: false }; let answers = [];
+const log = [], H = { speaking: false, working: false, sounding: false, aloud: '', lastReply: '', wasRead: true, dictating: false, refuse: false, loud: false }; let answers = [];
 const host = { openMic: () => { log.push('mic'); return H.refuse ? Promise.reject({ name: 'NotAllowedError', message: 'No microphone access.' }) : 'Desk Mic'; },
-  silence: () => log.push('silence'), dictating: () => H.dictating, refused: () => log.push('refused'), closeMic: () => log.push('mic closed'),
+  loud: () => H.loud, silence: () => log.push('silence'), dictating: () => H.dictating, refused: () => log.push('refused'), closeMic: () => log.push('mic closed'),
   hear: () => Promise.resolve(answers.length ? answers.shift() : { text: '', ended: true }),
   speaking: () => H.speaking, sounding: () => H.sounding, working: () => H.working, aloud: () => H.aloud, lastReply: () => H.lastReply, wasRead: () => H.wasRead,
   send: (t) => { log.push('send:' + t); H.working = true; },      // the app marks the request as running before it returns
@@ -55,6 +55,72 @@ def test_stop_over_the_reading_ends_it_and_ghost_listens_for_the_next_words():
     """Operator 12-23: "stop still opens a window"."""
     out = run(WAKE + "await reading('Once there was a lighthouse.'); await say('Stop.'); await quiet(100); log.push(V.state()); await say('The one about the island.');")
     assert out["log"] == ["hush", "chime up", "listening", "send:The one about the island."]
+
+
+def test_never_mind_after_cutting_the_reading_off_closes_the_listening():
+    """Operator 12-23: "after I interrupt it, if I say nothing or nevermind I want it to stop listening". Fails where
+    the word is sent to the agent as a request, or where the window stays open."""
+    for word in ("Never mind.", "Nevermind.", "Nothing.", "No, nothing, thanks.", "Not now."):
+        out = run(WAKE + "await reading('Once there was a lighthouse.'); await say('Stop.'); await quiet(100); log.push(V.state()); await say(%r); log.push(V.state()); await say('Dinner is ready.');" % word)
+        assert out["log"] == ["hush", "chime up", "listening", "chime down", "waiting"], (word, out["log"])
+
+
+def test_never_mind_after_cutting_off_a_question_is_still_no_answer():
+    """The reply that was cut off ended in a question: the owner stopped it, so "nothing" answers nothing."""
+    out = run(WAKE + "await reading('Shall I go on with the story?'); await say('Stop.'); await quiet(100); await say('Nothing.');")
+    assert out["log"] == ["hush", "chime up", "chime down"] and out["state"] == "waiting"
+
+
+def test_nothing_in_the_window_after_a_reply_closes_it_unless_ghost_asked():
+    after = WAKE + "await say('Hey Ghost, what time is it?'); await quiet(500); H.working = false; H.lastReply = %r; await quiet(200); log.push(V.state()); await say('Nothing.');"
+    out = run(after % "It is ten.")
+    assert out["log"] == ["send:What time is it?", "chime up", "listening", "chime down"] and out["state"] == "waiting"
+    out = run(after % "It is ten. Anything else?")
+    assert out["log"] == ["send:What time is it?", "chime up", "listening", "send:Nothing."]
+
+
+def test_forget_that_is_a_request_ghost_can_forget_things():
+    """Review 12-23: "forget it" closed the listening, and "forget that" after a fact never reached the agent."""
+    for word in ("Forget that.", "Forget it."):
+        out = run(WAKE + "await say('Hey Ghost, my flight is on the fifth.'); await quiet(500); H.working = false; H.lastReply = 'Noted.'; await quiet(200); await say(%r);" % word)
+        assert out["log"][-1] == "send:" + word, out["log"]
+
+
+def test_a_request_that_begins_with_never_mind_is_a_request():
+    out = run(WAKE + "await reading('Once there was a lighthouse.'); await say('Stop.'); await quiet(100); await say('Never mind the story, what time is it?');")
+    assert out["log"] == ["hush", "chime up", "send:Never mind the story, what time is it?"]
+
+
+def test_the_talk_button_then_never_mind_closes_the_microphone():
+    out = run("V.talk(); await quiet(400); await say('Never mind.'); await quiet(50);")
+    assert out["log"] == ["mic closed"] and out["state"] == "off"
+
+
+def test_through_loudspeakers_no_word_interrupts_the_reading():
+    """Operator 12-23: with loudspeakers the microphone hears Ghost itself, "impossible to use". In speakers mode
+    nothing said over the reading counts: not talk, not "stop", not "Hey Ghost". Fails where any of them ends it."""
+    loud = WAKE + "H.loud = true; await reading('Once there was a lighthouse.'); "
+    for words in ("No, wait, that is not what I meant.", "Stop.", "Hey Ghost, what time is it?", "Once there was a lighthouse."):
+        out = run(loud + "await say(%r); log.push(H.speaking ? 'still reading' : 'ended');" % words)
+        assert out["log"] == ["still reading"] and out["state"] == "waiting", (words, out["log"])
+    # the same words with headphones do end it: the mode is what made the difference
+    out = run(WAKE + "await reading('Once there was a lighthouse.'); await say('Stop.'); log.push(H.speaking ? 'still reading' : 'ended');")
+    assert "ended" in out["log"]
+
+
+def test_esc_interrupts_the_reading_through_loudspeakers_and_ghost_listens():
+    out = run(WAKE + "H.loud = true; await reading('Once there was a lighthouse.'); V.interrupt(); H.sounding = false; await quiet(600); log.push(V.state()); await say('The one about the island.');")
+    assert out["log"] == ["hush", "chime up", "listening", "send:The one about the island."]
+
+
+def test_esc_with_nothing_being_read_does_nothing():
+    out = run(WAKE + "H.loud = true; V.interrupt(); await quiet(300);")
+    assert out["log"] == [] and out["state"] == "waiting"
+
+
+def test_after_the_reading_through_loudspeakers_hey_ghost_is_heard_again():
+    out = run(WAKE + "H.loud = true; await reading('Once there was a lighthouse.'); H.speaking = H.sounding = false; await quiet(1500); await say('Hey Ghost, what time is it?');")
+    assert [x for x in out["log"] if x.startswith("send:")] == ["send:What time is it?"]
 
 
 def test_thanks_over_the_reading_ends_it_and_nothing_more():

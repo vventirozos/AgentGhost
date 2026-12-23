@@ -43,9 +43,28 @@ enum VoiceWire {
         let o = (try? JSONSerialization.jsonObject(with: try await checked(request(base, "api/turn/inbox", key: key, json: ["session_id": session, "text": text], timeout: 35)))) as? [String: Any]
         return o?["path"] as? String ?? ""
     }
-    static func cancel(_ task: String, base: URL, key: String) async {
-        guard let t = task.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
-        _ = try? await checked(request(base, "api/chat/cancel/\(t)", key: key, json: [:], timeout: 15))
+    /// The request that stops a running one. The interface knows it by the task id it gave in the reply's header
+    /// (`X-Task-ID`); the id in the stream's lines is the agent's own, shorter one, and the task route answers 404 to
+    /// it: the reading stopped and the agent worked on. Without a task id the agent's id goes to the route that takes it.
+    static func cancelRequest(task: String, turn: String, base: URL, key: String) -> URLRequest? {
+        // (an id is letters, digits and dashes. It is not percent-encoded here: the path is encoded once more when the
+        // address is built, and a dash sent as %252D is another id that nobody knows)
+        if !task.isEmpty, task.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) { return request(base, "api/chat/cancel/\(task)", key: key, json: [:], timeout: 15) }
+        return turn.isEmpty ? nil : request(base, "api/turn/cancel", key: key, json: ["request_id": turn], timeout: 15)
+    }
+    /// Did the answer to a stop say that the agent stopped? The interface answers 200 also when the agent refused
+    /// (its verdict is under `agent`), and 404 when the request had just finished: that one is as good as stopped.
+    static func stopped(code: Int, body: Data) -> Bool {
+        let o = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        if code == 404 { return (o?["error"] as? String ?? (o?["error"] as? [String: Any])?["message"] as? String ?? o?["detail"] as? String) == "not_found_or_done" }
+        guard code == 200 else { return false }
+        if let a = o?["agent"] as? [String: Any] { return a["cancelled"] as? Bool == true }
+        return o?["cancelled"] as? Bool ?? true            // (the turn route answers with the verdict itself)
+    }
+    /// False when the agent was not stopped (no id, or it refused).
+    @discardableResult static func cancel(task: String, turn: String, base: URL, key: String) async -> Bool {
+        guard let r = cancelRequest(task: task, turn: turn, base: base, key: key), let (d, resp) = try? await net.data(for: r) else { return false }
+        return stopped(code: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: d)
     }
 
     /// What the agent accepted for a request and never read: to be asked as a request of its own.
@@ -62,7 +81,7 @@ enum VoiceWire {
         return c?.url
     }
 
-    enum Event: Equatable { case id(String), text(String), retract, step(String), failed(String), finished, unparsed }
+    enum Event: Equatable { case task(String), id(String), text(String), retract, step(String), failed(String), finished, unparsed }
     /// One line of the interface's reply stream. A line may carry the request's id and a piece of text at once.
     static func parse(_ line: String) -> [Event] {
         guard line.hasPrefix("data:") else { return [] }
@@ -89,6 +108,7 @@ enum VoiceWire {
             let (bytes, resp) = try await net.bytes(for: r)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else { await event(.failed(code == 401 || code == 403 ? "The agent refused the key. Check it in Settings." : "The agent answered with error \(code).")); return }
+            if let t = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Task-ID"), !t.isEmpty { await event(.task(t)) }
             var buf: [UInt8] = [], failed = false
             func line() async -> Bool {                              // true: the stream is over
                 defer { buf.removeAll(keepingCapacity: true) }
@@ -196,8 +216,27 @@ final class Voice: ObservableObject {
     @Published var wake = Settings.wake { didSet { guard wake != oldValue else { return }; Settings.wake = wake; rules?.call("setWake", wake) } }
     @Published var speak = Settings.speak { didSet { Settings.speak = speak; if !speak { hush() } } }
     @Published var micUID = Settings.micUID { didSet { guard micUID != oldValue else { return }; Settings.micUID = micUID; micChanged() } }
-    @Published var speakerUID = Settings.speakerUID { didSet { guard speakerUID != oldValue else { return }; Settings.speakerUID = speakerUID; speaker.use(Devices.chosen(speakerUID, input: false, among: devices)?.id, again: true) } }
-    @Published var cancelEcho = Settings.cancelEcho { didSet { guard cancelEcho != oldValue else { return }; Settings.cancelEcho = cancelEcho; micChanged() } }
+    @Published var speakerUID = Settings.speakerUID { didSet { guard speakerUID != oldValue else { return }; Settings.speakerUID = speakerUID; loudAt = nil; speaker.use(Devices.chosen(speakerUID, input: false, among: devices)?.id, again: true) } }
+    /// "auto", "headphones" or "speakers" (Settings.outputs).
+    @Published var output = Settings.output { didSet { guard output != oldValue else { return }; Settings.output = output; loudAt = nil; refresh() } }
+    private var loudAt: Date?, loudNow = false
+    private var soundAt = Date(), sounds = false
+    /// Ghost is heard through loudspeakers: the microphone hears its voice, and no rule can tell that for sure from the
+    /// owner's. So while it reads nothing is listened to, and Esc (or the bar's button) is what interrupts it.
+    var loud: Bool {
+        if output == "speakers" { return true }
+        if output == "headphones" { return false }
+        if let t = loudAt, Date().timeIntervalSince(t) < 2 { return loudNow }                // asked at every frame of sound
+        let id = Devices.chosen(speakerUID, input: false, among: devices)?.id ?? Devices.system(input: false)
+        loudNow = id.map { Devices.loud($0) } ?? true; loudAt = Date()
+        return loudNow
+    }
+    /// Esc is Ghost's while this is so (the app takes the key from whatever is in front).
+    var onEsc: (Bool) -> Void = { _ in }
+    private var escOn = false
+    /// Esc, while Ghost reads through loudspeakers: what talking over it does with headphones.
+    /// A reading asked for in the question box ("Read aloud") only ends: nobody was talking with Ghost.
+    func interrupt() { guard speaking else { return }; voiced = false; if aside { hush() } else { rules?.call("interrupt") }; refresh() }
     /// Shown while there is something to see: someone is heard, Ghost works on what was said, or reads.
     var active: Bool { state == .listening || state == .hearing || working || speaking || !note.isEmpty || open || recent }
     /// Nothing happens any more: the bar only shows what was said.
@@ -209,10 +248,12 @@ final class Voice: ObservableObject {
     private let mic = Mic()
     let speaker = Speaker()
     private var micOpen = false
+    private var micOpening = 0
     private var session = UUID().uuidString
     private var history: [[String: String]] = []
     private var job: Task<Void, Never>?
-    private var task = ""                               // the running request's id, to stop it
+    private var orphan: (turn: Int, job: Task<Void, Never>)?      // stopped before it had a name
+    private var task = "", turnID = ""                  // the running request, as the interface and as the agent name it: to stop it
     private var text = "", pending = "", first = false, read = false, lastReply = ""
     /// As on the dashboard: `voiced` — this reply is read at all; `cut` — not the rest of what is being written, until
     /// the agent's next step; `held` — the agent's thinking may be in the text, so nothing is read before the end.
@@ -264,6 +305,12 @@ final class Voice: ObservableObject {
         if abs(o - out) > 0.02 { out = o }
         let sp = speaker.busy || fetching > 0
         if sp != speaking { speaking = sp }
+        // heard now, or about to be: a speech service that hangs (its limit is a minute) must not keep the microphone
+        // deaf and Esc away from every app with nothing in the air
+        if speaker.busy || !sp { soundAt = Date() }
+        sounds = sp && (speaker.busy || Date().timeIntervalSince(soundAt) < 8)
+        let esc = sounds && loud
+        if esc != escOn { escOn = esc; onEsc(esc) }
         let line = speaker.current
         if speaking, !line.isEmpty, line != reply { reply = line }
         if active { trail.removeFirst(); trail.append(speaking ? out : state == .hearing || state == .listening ? level : 0) }
@@ -296,10 +343,11 @@ final class Voice: ObservableObject {
     func devicesChanged() {
         devices = Devices.all()
         speaker.use(Devices.chosen(speakerUID, input: false, among: devices)?.id)
-        if cancelEcho != Settings.cancelEcho { cancelEcho = Settings.cancelEcho }      // saved in the settings window
+        loudAt = nil
+        if output != Settings.output { output = Settings.output }      // saved in the settings window
     }
     /// Another microphone: at once while it only waits for the phrase, after the conversation otherwise.
-    private func micChanged() { micStale = micOpen; refresh() }
+    private func micChanged() { micStale = micOpen || micOpening > 0; refresh() }
 
     /// For the self-test's pictures of the bar: a moment of a conversation, made up.
     func pose(_ s: State, working w: Bool = false, speaking sp: Bool = false, said q: String = "", reply a: String = "", left l: Double? = nil, level lv: Double = 0) {
@@ -352,7 +400,8 @@ final class Voice: ObservableObject {
         func set(_ f: @escaping @MainActor (Bool) -> Void) -> @convention(block) (Bool) -> Void { { b in MainActor.assumeIsolated { f(b) } } }
         let openMic: @convention(block) () -> JSValue = { [weak self] in MainActor.assumeIsolated { self?.promise {
             // a microphone that does not open ends a dictation: what is said later is a request again
-            do { return try await self?.openMic() ?? "" } catch { self?.dictate = nil; self?.dictating = false; throw error }
+            // (a start that a newer one replaced ends as cancelled: the dictation is the newer one's)
+            do { return try await self?.openMic() ?? "" } catch { if !(error is CancellationError) { self?.dictate = nil; self?.dictating = false }; throw error }
         } ?? JSValue() } }
         let hear: @convention(block) (JSValue, Bool) -> JSValue = { [weak self] wav, _ in
             MainActor.assumeIsolated {
@@ -371,6 +420,7 @@ final class Voice: ObservableObject {
             "speaking": flag { [weak self] in self.map { $0.speaker.busy || $0.fetching > 0 } ?? false },
             "sounding": flag { [weak self] in (self?.speaker.level ?? 0) > 0.02 },
             "working": flag { [weak self] in self?.working ?? false },
+            "loud": flag { [weak self] in self.map { $0.loud && ($0.sounds || !$0.speaking) } ?? false },
             "wasRead": flag { [weak self] in self?.read ?? false },
             "aloud": word { [weak self] in self?.speaker.aloud.joined(separator: " ") ?? "" },
             "lastReply": word { [weak self] in self?.lastReply ?? "" },
@@ -402,7 +452,9 @@ final class Voice: ObservableObject {
         guard await Mic.allowed() else { throw VoiceError("Ghost AI may not use the microphone. Switch it on in System Settings → Privacy & Security → Microphone.", refused: true) }
         devices = Devices.all()
         let d = Devices.chosen(micUID, input: true, among: devices)
-        try mic.start(device: d?.id, cancelEcho: cancelEcho)
+        micOpening += 1                 // a headset takes seconds: a microphone chosen meanwhile must not be lost
+        defer { micOpening -= 1 }
+        try await mic.start(device: d?.id)
         micOpen = true
         return Devices.name(input: true, uid: micUID, among: devices)
     }
@@ -422,7 +474,7 @@ final class Voice: ObservableObject {
         if !follow { hush() }
         if !said.isEmpty, !answer.isEmpty { past.append(Turn(said: said, answer: answer)); if past.count > 12 { past.removeFirst() } }
         aside = false
-        working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; note = ""
+        working = true; said = t; reply = ""; step = ""; text = ""; pending = ""; first = false; read = false; task = ""; turnID = ""; note = ""
         voiced = speak; cut = false; held = false; added = 0; answer = ""; recent = false
         history.append(["role": "user", "content": t])
         if history.count > 40 { history.removeFirst(history.count - 40) }
@@ -430,9 +482,12 @@ final class Voice: ObservableObject {
         job = Task {
             var failure = ""
             await VoiceWire.chat(messages, session: id, base: base, key: Settings.key) { e in
+                // stopped before the interface had named the request: its name arrives here, and the stop goes out now
+                if case .task(let i) = e, let o = self.orphan, o.turn == turn { self.orphan = nil; o.job.cancel(); Task { await VoiceWire.cancel(task: i, turn: "", base: base, key: Settings.key) }; return }
                 guard self.voiceTurn == turn, self.session == id else { return }
                 switch e {
-                case .id(let i): self.task = i
+                case .task(let i): self.task = i
+                case .id(let i): self.turnID = i
                 case .text(let s): self.text += s; self.step = ""; if !self.held { self.answer = self.text }; self.heard(s)
                 case .retract: self.text = ""; self.answer = ""; self.pending = ""; self.first = false; self.held = false; self.cut = false; self.hush()
                 case .step(let s): self.step = s; self.cut = false
@@ -472,7 +527,7 @@ final class Voice: ObservableObject {
         if answer.isEmpty { if history.last?["role"] == "user" { history.removeLast() } } else { history.append(["role": "assistant", "content": answer]); lastReply = answer }
         trace?.append(failure.isEmpty ? "answer: " + answer : "failed: " + failure)
         if !failure.isEmpty { say(failure) } else if answer.isEmpty && !Task.isCancelled { say("The agent sent no answer.") }
-        working = false; step = ""; job = nil; task = ""
+        working = false; step = ""; job = nil; task = ""; turnID = ""
         let unread = added > 0; added = 0
         if !later.isEmpty { let t = later.joined(separator: "\n"); later = []; send(t, follow: true) }
         if unread, let base = Settings.interfaceURL {              // said meanwhile, accepted, and never read by the agent
@@ -498,12 +553,16 @@ final class Voice: ObservableObject {
     }
     private func cancel() {
         guard working else { return }
-        let t = task
-        voiceTurn += 1; job?.cancel(); job = nil; later = []
+        let t = task, id = turnID
+        // without a name yet the stream is kept until the name comes (the interface works on when a client only hangs up)
+        if t.isEmpty, id.isEmpty, let j = job { orphan?.job.cancel(); orphan = (voiceTurn, j) } else { job?.cancel() }
+        let named = !(t.isEmpty && id.isEmpty)
+        voiceTurn += 1; job = nil; later = []
         if history.last?["role"] == "user" { history.removeLast() }
-        working = false; step = ""; task = ""
-        if !t.isEmpty, let base = Settings.interfaceURL { Task { await VoiceWire.cancel(t, base: base, key: Settings.key) } }
+        working = false; step = ""; task = ""; turnID = ""
         hush(); say("Stopped.")
+        // said only when it is so: "Stopped." over an agent that works on is what this was
+        if named, let base = Settings.interfaceURL { Task { if !(await VoiceWire.cancel(task: t, turn: id, base: base, key: Settings.key)) { say("The agent could not be told to stop: it may work on.") } } }
     }
 
     // MARK: the voice

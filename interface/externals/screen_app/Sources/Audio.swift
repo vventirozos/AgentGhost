@@ -62,6 +62,32 @@ enum Devices {
         if let d = chosen(uid, input: input, among: all) { return d.name }
         return system(input: input).flatMap { id in all.first { $0.id == id }?.name } ?? (input ? "No microphone" : "No loudspeaker")
     }
+    /// Tells, on the main queue, when the Mac's own choice of microphone changes. The result ends it.
+    static func onInputChange(_ then: @escaping () -> Void) -> () -> Void {
+        var a = address(kAudioHardwarePropertyDefaultInputDevice)
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        let block: AudioObjectPropertyListenerBlock = { _, _ in then() }
+        guard AudioObjectAddPropertyListenerBlock(sys, &a, .main, block) == noErr else { return {} }
+        return { var a = address(kAudioHardwarePropertyDefaultInputDevice); AudioObjectRemovePropertyListenerBlock(sys, &a, .main, block) }
+    }
+    private static func number(_ id: AudioObjectID, _ s: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> UInt32 {
+        var a = address(s, scope), v: UInt32 = 0, size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &a, 0, nil, &size, &v) == noErr ? v : 0
+    }
+    /// Does this output fill the room, so that the microphone hears it? Not known for sure: a wrong "no" makes Ghost
+    /// interrupt itself, a wrong "yes" only takes away talking over it, so what is not clearly for the ears is loud.
+    static func loud(transport: UInt32, source: UInt32, name: String) -> Bool {
+        let n = name.lowercased(), ears = ["headphone", "headset", "earphone", "earbud", "earpods", "airpods", "buds", "beats", "wh-1000", "wf-1000", "quietcomfort"].contains { n.contains($0) }
+        switch transport {
+                // the Mac's own speakers, and its jack: macOS calls that "External Headphones" whatever is plugged in, and
+        // on the operator's desk it is a pair of loudspeakers (12-23). Real headphones there: set Headphones.
+        case kAudioDeviceTransportTypeBuiltIn: return true
+        default: return !ears
+        }
+    }
+    static func loud(_ id: AudioDeviceID) -> Bool {
+        loud(transport: number(id, kAudioDevicePropertyTransportType), source: number(id, kAudioDevicePropertyDataSource, kAudioDevicePropertyScopeOutput), name: string(id, kAudioObjectPropertyName))
+    }
     static func use(_ id: AudioDeviceID, on unit: AudioUnit?) -> Bool {
         guard let unit else { return false }
         var d = id
@@ -72,8 +98,9 @@ enum Devices {
 /// The microphone as frames of 512 samples at 16 kHz, mono: what the listening rules take.
 final class Mic {
     static let rate = 16000.0, frame = 512
-    private var engine: AVAudioEngine?
-    private var watch: NSObjectProtocol?
+    private var capture: Capture?
+    private var watch: [NSObjectProtocol] = []
+    private var follow: (() -> Void)?           // ends the watch on the Mac's own choice of microphone
     /// Called on the main queue.
     var onFrame: ([Float]) -> Void = { _ in }
     var onLost: () -> Void = {}
@@ -86,37 +113,127 @@ final class Mic {
         }
     }
 
-    /// `cancelEcho`: the Mac's own echo cancelling, for loudspeakers. It takes the Mac's current devices and may change
-    /// how everything else sounds, so it is off unless asked for.
-    func start(device: AudioDeviceID?, cancelEcho: Bool) throws {
-        stop()
-        let e = AVAudioEngine(), input = e.inputNode
-        if cancelEcho {
-            try input.setVoiceProcessingEnabled(true)
-            input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
-        } else if let device, !Devices.use(device, on: input.audioUnit) { throw VoiceError("That microphone can't be used.") }
-        let from = input.outputFormat(forBus: 0)
-        guard from.sampleRate > 0, from.channelCount > 0 else { throw VoiceError("The microphone gives no sound.") }
-        guard Chunker(from: from).ready else { throw VoiceError("The microphone's sound can't be read.") }
-        // the tap takes whatever the device gives (a format of ours that the device no longer has is a crash), and the
-        // converter follows the buffers
-        let tap = Tap()
-        input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buf, _ in
-            if tap.chunker?.from != buf.format { tap.chunker = Chunker(from: buf.format) }
-            for f in tap.chunker?.take(buf) ?? [] { DispatchQueue.main.async { self?.onFrame(f) } }
+    /// How many openings the last start took, and how each went: for the check on a real Mac.
+    private(set) var tries = 0
+    private(set) var gives: [String] = []
+    private var got = 0                 // frames of what is open now (main queue)
+    private var turn = 0                // which opening: a frame of one that was given up is dropped
+    private var asks = 0                // which start: a stop from outside ends it
+    private var opening = false         // a change under a start is part of the start, not a lost microphone
+
+    /// A wireless headset changes its sound format at the moment its microphone opens (48 kHz for music, 24 or 16 for
+    /// a call). An audio engine is set up for the format it found, and then does not start or starts and gives nothing
+    /// (seen with AirPods: error -10868). So the microphone is read as a capture session, which follows the device, and
+    /// an opening counts only when sound arrives.
+    @MainActor func start(device: AudioDeviceID?) async throws {
+        var last: Error?, unreadable = false
+        asks += 1
+        let ask = asks
+        gives = []; opening = true
+        defer { if asks == ask { opening = false } }
+        for n in 1...3 {
+            if n > 1 { try await Task.sleep(for: .milliseconds(300)) }
+            guard asks == ask else { throw CancellationError() }
+            tries = n
+            do { try await openCapture(device) }
+            catch let e as VoiceError { close(); throw e }      // no such device: trying again changes nothing
+            catch { close(); last = error; gives.append("no start"); continue }
+            // a headset takes a moment to change to its call sound
+            for _ in 0..<25 where got == 0 && asks == ask { try? await Task.sleep(for: .milliseconds(100)) }
+            guard asks == ask else { throw CancellationError() }
+            if Task.isCancelled { close(); throw CancellationError() }
+            if got > 0 { gives.append("sound"); follow = device == nil ? Devices.onInputChange { [weak self] in self?.lost() } : nil; return }
+            last = nil; unreadable = (capture?.refused ?? 0) > 0; gives.append(unreadable ? "a format that can't be read" : "silent"); close()
         }
-        e.prepare(); try e.start()
-        engine = e
-        // unplugged, or the Mac switched devices: the rules are told, and try again
-        watch = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: .main) { [weak self] _ in self?.onLost() }
+        throw VoiceError("The microphone can't be opened" + (last.map { " (\($0.localizedDescription))" } ?? (unreadable ? ": its sound can't be read" : ": it gives no sound")) + ". Try another one in the settings.")
     }
-    func stop() {
-        if let w = watch { NotificationCenter.default.removeObserver(w); watch = nil }
-        engine?.inputNode.removeTap(onBus: 0); engine?.stop(); engine = nil
+    private func lost() { if !opening { onLost() } }
+
+    @MainActor private func openCapture(_ device: AudioDeviceID?) async throws {
+        close()
+        let uid = device.flatMap { id in Devices.all().first { $0.id == id }?.uid }
+        guard let d = device == nil ? AVCaptureDevice.default(for: .audio) : uid.flatMap({ AVCaptureDevice(uniqueID: $0) }) else {
+            throw VoiceError(device == nil ? "No microphone." : "That microphone can't be used.")
+        }
+        turn += 1; got = 0
+        let mine = turn
+        let c = try Capture(d) { [weak self] f in DispatchQueue.main.async { if let self, self.turn == mine { self.got += 1; self.onFrame(f) } } }
+        capture = c
+        let n = NotificationCenter.default
+        watch = [n.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: c.session, queue: .main) { [weak self] _ in self?.lost() },
+                 n.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: d, queue: .main) { [weak self] _ in self?.lost() }]
+        // not on the main thread: it waits for the headset. One that never answers must not leave "Hey Ghost" deaf
+        // without a word, and another try would wait as long
+        guard await c.run() else { throw VoiceError("The microphone does not answer. Try another one in the settings.") }
+    }
+    func stop() { asks += 1; opening = false; close() }
+    private func close() {
+        turn += 1
+        watch.forEach { NotificationCenter.default.removeObserver($0) }; watch = []
+        follow?(); follow = nil
+        capture?.end(); capture = nil
     }
 }
 
-private final class Tap: @unchecked Sendable { var chunker: Chunker? }          // the audio thread's own
+/// A microphone read by a capture session, which gives 16 kHz mono whatever the device does.
+private final class Capture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    let session = AVCaptureSession()
+    private let control = DispatchQueue(label: "local.ghost.mic.control")       // start and end, in order
+    private let sound = DispatchQueue(label: "local.ghost.mic.sound")
+    private let give: ([Float]) -> Void
+    private var rest: [Float] = []              // the sound queue's own
+    private var chunker: Chunker?               // the sound queue's own: the device's own format, converted here
+    static var native = ProcessInfo.processInfo.environment["GHOST_MIC"] == "native"
+
+    init(_ device: AVCaptureDevice, give: @escaping ([Float]) -> Void) throws {
+        self.give = give
+        super.init()
+        let input = try AVCaptureDeviceInput(device: device), out = AVCaptureAudioDataOutput()
+        if !Capture.native { out.audioSettings = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: Mic.rate, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32,
+                             AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false] }
+        guard session.canAddInput(input), session.canAddOutput(out) else { throw VoiceError("That microphone can't be used.") }
+        session.addInput(input); session.addOutput(out)
+        out.setSampleBufferDelegate(self, queue: sound)
+    }
+    /// False when the device did not start within six seconds.
+    func run() async -> Bool {
+        await withCheckedContinuation { c in
+            let once = Once()
+            control.async { self.session.startRunning(); if once.take() { c.resume(returning: true) } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 6) { if once.take() { c.resume(returning: false) } }
+        }
+    }
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock(); private var taken = false
+        func take() -> Bool { lock.lock(); defer { lock.unlock() }; if taken { return false }; taken = true; return true }
+    }
+    /// Buffers in a format that was not asked for: a microphone that "gives no sound" for that reason says so.
+    var refused: Int { lock.lock(); defer { lock.unlock() }; return odd }
+    private let lock = NSLock(); private var odd = 0
+    func end() { control.async { self.session.stopRunning() } }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput buf: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if Capture.native {
+            guard let d = CMSampleBufferGetFormatDescription(buf) else { return }
+            let format = AVAudioFormat(cmAudioFormatDescription: d), n = CMSampleBufferGetNumSamples(buf)
+            guard n > 0, let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)) else { return }
+            pcm.frameLength = AVAudioFrameCount(n)
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(buf, at: 0, frameCount: Int32(n), into: pcm.mutableAudioBufferList) == noErr else { return }
+            if chunker?.from != format { chunker = Chunker(from: format) }
+            for f in chunker?.take(pcm) ?? [] { give(f) }
+            return
+        }
+        guard let d = CMSampleBufferGetFormatDescription(buf), let f = CMAudioFormatDescriptionGetStreamBasicDescription(d)?.pointee,
+              f.mFormatID == kAudioFormatLinearPCM, f.mFormatFlags & kAudioFormatFlagIsFloat != 0, f.mBitsPerChannel == 32,
+              f.mChannelsPerFrame == 1, f.mSampleRate == Mic.rate, let block = CMSampleBufferGetDataBuffer(buf) else { lock.lock(); odd += 1; lock.unlock(); return }
+        let n = CMSampleBufferGetNumSamples(buf), bytes = n * MemoryLayout<Float>.size
+        guard n > 0, CMBlockBufferGetDataLength(block) >= bytes else { return }
+        var s = [Float](repeating: 0, count: n)
+        guard s.withUnsafeMutableBytes({ CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes, destination: $0.baseAddress!) }) == kCMBlockBufferNoErr else { return }
+        rest += s
+        while rest.count >= Mic.frame { give(Array(rest[..<Mic.frame])); rest.removeFirst(Mic.frame) }
+    }
+}
 
 /// Any sound format to 16 kHz mono, cut into frames. Used from the audio thread only (and from the self-test).
 final class Chunker {

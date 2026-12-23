@@ -239,7 +239,7 @@ struct VoiceBarView: View {
         if voice.speaking { return ("Ghost", voice.reply.isEmpty ? "…" : voice.reply, Look.accent) }
         if voice.working { return (voice.step.isEmpty ? "Working on it" : voice.step, voice.said, Look.accent) }
         if voice.idle, !voice.aside { return ("Ghost", voice.answer.isEmpty ? voice.said : VoiceBarView.line(voice.answer), Look.accent) }
-        return ("Listening", voice.dictate != nil ? "Say your question" : voice.left != nil ? "Go on, no need for “Hey Ghost”" : "Say what you want", .red)
+        return ("Listening", voice.dictate != nil ? "Say your question" : voice.left != nil ? "Waiting for you to speak" : "Say what you want", .red)
     }
     private var thinking: Bool { voice.working && !voice.speaking && voice.state != .listening && voice.state != .hearing }
     private var canOpen: Bool { !voice.aside && (!voice.said.isEmpty || !voice.answer.isEmpty) }

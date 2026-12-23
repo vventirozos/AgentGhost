@@ -8,6 +8,14 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-23 — Ghost AI: the microphone opens, stop stops, speakers mode
+
+The Mac app's microphone now opens with a wireless headset (it failed with "The operation couldn't be
+completed"). Stopping a request from the app stops the agent too; before, only the reading ended. "Nothing"
+or "never mind" closes the listening. Settings has "Ghost is heard through": with Speakers nothing is
+listened to while Ghost reads, and Esc stops it; with Headphones you talk over it as before. A wireless
+headset used as the microphone makes everything sound like a phone call: use another microphone with it. §4ZP
+
 ## 2026-12-23 — A browser for the agent's log
 
 - `bin/ghost.log.parser`: a terminal browser that lists the requests in the agent's log (time, id, source, duration, how it

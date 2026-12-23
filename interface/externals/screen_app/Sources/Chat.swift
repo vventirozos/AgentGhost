@@ -694,7 +694,7 @@ final class SettingsForm: ObservableObject {
     @Published var address = Settings.address
     @Published var dashboard = Settings.dashboard
     @Published var talkKey = Settings.talkKey
-    @Published var cancelEcho = Settings.cancelEcho
+    @Published var output = Settings.output
     @Published var key = Settings.key
     @Published var words = Settings.hiddenWords.joined(separator: ", ")
     @Published var apps = Settings.userHidden
@@ -721,14 +721,14 @@ struct SettingsView: View {
             }
             Picker("Ask about the screen with", selection: $f.hotKey) { ForEach(Settings.hotKeys.indices, id: \.self) { Text(Settings.hotKeys[$0].name).tag($0) } }
             Picker("Talk with", selection: $f.talkKey) { ForEach(Settings.talkKeys.indices, id: \.self) { Text(Settings.talkKeys[$0].name).tag($0) } }
-            Toggle("Cancel echo (for loudspeakers)", isOn: $f.cancelEcho)
-            Text("With headphones leave it off: it uses the Mac's current microphone and speaker, and can change how other sound plays while Ghost listens.").font(.caption).foregroundStyle(.secondary)
+            Picker("Ghost is heard through", selection: $f.output) { ForEach(Settings.outputs, id: \.id) { Text($0.name).tag($0.id) } }
+            Text("Speakers: the microphone hears Ghost's own voice, so nothing is listened to while it reads. Esc or the bar's button stops the reading, and Ghost listens. Headphones: talk over it to stop it. Automatic goes by the output in use.").font(.caption).foregroundStyle(.secondary)
             Toggle("Open at login", isOn: $f.atLogin)
             Text("At login it starts remembering the last 5 minutes too, unless that is switched off in the box.").font(.caption).foregroundStyle(.secondary)
             if !f.problem.isEmpty { Label(f.problem, systemImage: "exclamationmark.triangle.fill").font(.caption) }
             HStack { Spacer(); Button("Cancel", action: close).keyboardShortcut(.cancelAction); Button("Save") {
                 guard Settings.setKey(f.key) else { f.problem = "The key could not be saved in the Keychain."; return }
-                Settings.address = f.address; Settings.dashboard = f.dashboard; Settings.talkKey = f.talkKey; Settings.cancelEcho = f.cancelEcho
+                Settings.address = f.address; Settings.dashboard = f.dashboard; Settings.talkKey = f.talkKey; Settings.output = f.output
                 Settings.hiddenWords = Settings.words(f.words); Settings.show(f.shownAgain)
                 Settings.hotKey = f.hotKey
                 if let m = saved() { f.hotKey = Settings.hotKey; f.problem = m; return }

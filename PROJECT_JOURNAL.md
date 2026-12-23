@@ -63794,3 +63794,42 @@ reading the whole log, one colour per request; in `bin/ghost.log.parser`, linked
    reads; lines without a picture; reading far back was quadratic (the pieces double now: the whole 11.4 MB in 0.26 s).
    My first fix for the dates counted EVERY line later than the next one and put requests in 1916 (lines are a little out of order in
    the log); measured on the live log before it left my hands. 24 tests now.
+
+
+## §4ZP — Ghost AI: microphone, stop, "never mind", speakers mode (operator 12-23)
+
+Operator, in order: "i get an error when i enable the mic that the operation could not be completed"; "the voice breaks up a little and
+that it's not natural"; "after i interupt it, if i say nothing or nevermind i want it to stop listening"; "change that 'go on, no need
+for hey ghost' wording"; "closing the request from the app doesn't cancel it"; "using external speakers make it impossible to use ...
+a toggle ... speakers mode doesn't have interrupt by voice, just by hitting ESC".
+
+1. **Microphone.** With a wireless headset the engine tap failed (error -10868): the headset changes its format (48 → 24 kHz) at the
+   moment its microphone opens. Making a new engine and trying again worked in one run and failed in the next. The microphone is now
+   read by a capture session (16 kHz mono asked for); an opening counts only when frames arrive, three tries, six seconds at most to
+   start. `--check-mic /full/path/report.txt [uid]` runs as the app on the Mac with the permission; `GHOST_MIC=engine|native` compare.
+2. **What I broke while checking:** some thirty openings of the headset's microphone in a few minutes left it giving zeros for every
+   program, until the operator reconnected it. Restarting the audio service (which I did without asking) did not help. A check of a
+   wireless microphone opens it a few times, with pauses, and blank frames mean "ask for a reconnect" before more code.
+3. **"Not natural" was the headset, not the voice:** while its microphone is open, macOS keeps a wireless headset in call mode. On
+   the operator's reply: call mode all the time, 137 patched packets in 269 link reports, more than a fifth sent again in 29% of
+   them. Another microphone with the headset as the speaker: "worked fine". Written in the guide.
+4. **"Nothing", "never mind", "leave it", "not now"** as all that was said close the listening and send nothing, unless Ghost asked a
+   question and was not cut off. After the Talk button they close the microphone. App only (`wantsNothing` in voice.js), not the page.
+   Not "forget it": the review found that "forget that" after a fact never reached the agent, which can forget things.
+5. **Stop did not stop the agent.** The app sent the short id from the stream's lines to `/api/chat/cancel/<task>`, which knows the
+   task id of the `X-Task-ID` header: 404, swallowed by `try?`, and "Stopped." on the bar. The id was also percent-encoded twice.
+   Found in the interface's log (three 404 from the laptop), confirmed with a probe request (short id 404; task id 200, agent
+   cancelled, no turn left). Now: the header's id; the agent's verdict is read (the interface answers 200 to a refused stop); a stop
+   before the name arrives is sent when it does; the bar says when the agent could not be told.
+6. **Speakers or headphones** (operator's design; Settings, "Ghost is heard through": Automatic, Headphones, Speakers). Through
+   loudspeakers nothing is listened to while Ghost reads; Esc, a hot key only for that time, ends the reading and Ghost listens.
+   Automatic goes by the output; what is not clearly for the ears is loud, the Mac's jack included (operator: "External Headphones
+   (jack) is speakers"). The "Cancel echo" switch and the engine microphone are removed.
+7. **Two readers who did not write it.** First (microphone): no time limit on a start, a stale start ending a new dictation, a
+   microphone chosen during an opening lost, a wrong format read as silence. Second (speakers mode, stop, never mind): points 4 and 5
+   above, Esc taken from the app's own windows, a hanging speech fetch keeping the microphone deaf for a minute, wireless
+   loudspeakers taken for headphones, a stretch open when the reading resumes. All fixed. Left: no visible state while a slow
+   headset opens; a failed chosen output that fell back to the Mac's own is still judged by the chosen one.
+8. Checked: self-test, 23 rule tests (speakers mode with its headphones contrast, never mind, forget), 196 page listening tests, the
+   microphone on the laptop (first try every time after the change; AirPods and a USB camera), the outputs as Automatic takes them
+   there. Not checked by me: sound through real loudspeakers, Esc and the stop button pressed in the app.

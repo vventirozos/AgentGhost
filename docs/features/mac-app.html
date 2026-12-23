@@ -101,7 +101,7 @@
     <tr><td>Microphone</td><td>the first Talk, or switching on “Hey Ghost”</td><td>System Settings → Privacy &amp; Security → Microphone → Ghost AI</td></tr>
     <tr><td>Screen Recording</td><td>the first question about the screen</td><td>System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording → Ghost AI, then quit and reopen the app</td></tr>
   </table></div>
-  <p>Addresses, the key, the two keys on the keyboard, “Open at login” and echo cancelling are under <strong>… → Settings</strong> in the panel.</p>
+  <p>Addresses, the key, the two keys on the keyboard, “Open at login” and whether Ghost is heard through speakers or headphones are under <strong>… → Settings</strong> in the panel.</p>
 
   <h2 id="how">How it works</h2>
   <ol class="flow">
@@ -119,7 +119,7 @@
   <h2 id="limits">Limits and switches</h2>
   <ul>
     <li>It only looks. It cannot click, type or change anything on the Mac.</li>
-    <li>Echo cancelling is off unless you switch it on in Settings. With headphones leave it off. With loudspeakers and no echo cancelling, Ghost can hear its own voice; it recognises most of it, but headphones are more reliable. With echo cancelling on, the Mac's current microphone and speaker are used whatever you chose, and other sound may be changed while Ghost listens.</li>
+    <li>Settings has “Ghost is heard through”: Automatic, Headphones or Speakers. With headphones you stop a reading by talking over it. Through loudspeakers the microphone hears Ghost's own voice, so nothing is listened to while it reads: press Esc (from any app) or the bar's button to stop it, and Ghost then listens. Automatic goes by the output in use; the Mac's jack counts as speakers, so with real headphones plugged in there choose Headphones. A wireless headset used as the <em>microphone</em> lowers the sound quality of everything you hear: use another microphone with it.</li>
     <li>The voice bar leaves by itself when nothing is going on: after 12 seconds when small, after 45 with the written reply open, and not while the pointer is on it.</li>
     <li>The dashboard window stores nothing on disk, so the page's own settings start as new each time it opens. The page's own microphone button does not work there: talk through the app.</li>
     <li>The app talks to the agent over plain HTTP on port 8000, so use it on a private network or a VPN. The dashboard and voice go over HTTPS.</li>

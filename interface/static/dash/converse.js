@@ -195,6 +195,7 @@ export function createConversation(on, options = {}) {
   function nap(why) { const timed = once > 0; asleep = true; once = 0; listen(); on.closed(why, true, timed); }
   // Ghost finished its reply: for a while the next message needs no phrase. Someone who just began is heard from the first word; of longer talk the end is waited for
   function invite(ms) {
+    if (state === 'speech' && on.loud?.()) listen();      // through loudspeakers what was heard until now can be the reply's own end: only what follows is somebody's
     const early = state === 'speech'; if (early && (u.checking || u.skip || u.ms - o.prerollMs > o.earlyMs)) return;
     asleep = false; once = ms; quietFor = 0;
     if (early) { u.info.after = 0; const g = on.speech(); u.info.tag ??= g; }      // the reply is over: its echo ends within echoMs from here

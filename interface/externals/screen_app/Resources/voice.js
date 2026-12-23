@@ -9,9 +9,14 @@
 //          mute() (the rest of what is being written is not read; the agent's next step is), silence() (nothing more of
 //          this reply is read), dictating() (the words go to a text field: no rule reads them), refused() (no microphone
 //          permission: "Hey Ghost" goes off), chime(up), note(text), changed(), retry() }
+// "Nothing", "never mind": said when Ghost listens and nothing is wanted after all. Only when it is all that was said:
+// "never mind the weather, what time is it" is a request. No "forget it": Ghost can forget things, and that asks for it.
+const NO_MORE = /^(?:(?:no|nah|oh|ah|ok|okay|well|actually|sorry) )*(?:(?:nothing|never ?mind|it s nothing|it is nothing|leave it|not now)(?: (?:it|that|then|now|really|thanks|thank you|sorry))*(?: |$))+$/;
+function wantsNothing(text) { return NO_MORE.test(words(text).join(' ').replace(/^ghost | ghost$/g, '')); }
+
 function createVoice(host) {
   const READ_MS = 10000, TEXT_MS = 20000, MISSES = 3;
-  let chat = false, cutIn = false, misses = 0, wakes = false, frame = null, lost = null, told = false;
+  let chat = false, cutIn = false, cutOff = false, over = false, misses = 0, wakes = false, frame = null, lost = null, told = false;
   // Ghost's last words were a question: "ok, thanks" is the answer to it
   const asks = () => !host.working() && /[?;]\W*$/.test(String(host.lastReply() || '').trim());
   const lastPart = (t) => (String(t).match(/[^.!?…,]+/g) || []).filter((x) => /\p{L}/u.test(x)).at(-1) || '';
@@ -19,6 +24,9 @@ function createVoice(host) {
   // what was said, by where things stand: a request, an addition to the one that runs, or only the end of the reading
   function said(t) {
     if (isStopWord(t)) { if (host.working()) host.cancel(); else host.hush(); return false; }
+    // nothing is wanted: the listening ends, with its sound, and whatever runs goes on. After the owner cut the reading
+    // off Ghost asked nothing; else "nothing" may be the answer to its question, and that is sent
+    if (wantsNothing(t) && (cutOff || !asks())) { if (host.speaking()) { host.silence(); host.hush(); } if (C.left() != null) host.chime(false); over = true; return false; }
     const e = endWord(t);
     if (e && (e === 'thanks' ? !asks() : host.speaking() || !host.working() && !asks())) {
       if (host.speaking()) { host.silence(); host.hush(); return false; }
@@ -33,14 +41,20 @@ function createVoice(host) {
   const on = {
     openMic: (f, l) => { frame = f; lost = l; return Promise.resolve(host.openMic()).then((name) => ({ name: String(name || ''), close: () => host.closeMic() })); },
     hear: (wav) => host.hear(new Uint8Array(wav), true),
-    speaking: () => !!host.speaking(), working: () => !!host.working(), deaf: () => misses >= MISSES,
+    speaking: () => !!host.speaking(), working: () => !!host.working(), loud: () => !!(host.loud && host.loud()),
+    // through loudspeakers the microphone hears the reply itself: while it is read, and for a moment after, no sound
+    // starts anything. Not "stop", not "Hey Ghost": the owner's Esc does (interrupt, below)
+    deaf: () => misses >= MISSES || on.loud(),
     tag: () => ({ aloud: String(host.aloud() || '') }), speech() { host.pause(true); host.changed(); return on.tag(); },
-    nothing(i) { if (i.over && ++misses === MISSES) host.note('The microphone seems to hear the loudspeakers. Stop this reply with the button; headphones avoid it.'); host.pause(false); host.changed(); },
+    nothing(i) { if (i.over && ++misses === MISSES) host.note('The microphone seems to hear the loudspeakers. Stop this reply with the button, and set “Ghost is heard through” to Speakers in Settings.'); host.pause(false); host.changed(); },
     words(t, i) {
       if (i.over && i.after < TALK.echoMs && !isStopWord(t) && !endsReading(t, i.tag.aloud) && isEcho(t, i.tag.aloud)) { host.note('That sounded like Ghost’s own voice, so it was not sent.'); on.nothing(i); return false; }
       host.pause(false);
       if (host.dictating()) { host.send(t); chat = false; host.changed(); return; }       // "stop" too is only a word there
-      chat = said(t) && i.once; host.changed();
+      chat = said(t) && i.once;
+      // a conversation begun with the Talk button has no window that ends by itself: "never mind" ends it
+      if (over) { over = false; if (!i.once && C.on()) C.close(false); }
+      host.changed();
     },
     error(e, start, sofar) {
       host.pause(false);
@@ -62,12 +76,12 @@ function createVoice(host) {
       host.silence(); host.hush(); return true;
     },
     window() { if (cutIn) return READ_MS; if (!chat || host.working() || host.speaking()) return 0; return host.wasRead() ? READ_MS : TEXT_MS; },
-    opened(early) { chat = cutIn = false; misses = 0; if (!early) host.chime(true); host.changed(); },
+    opened(early) { cutOff = cutIn; chat = cutIn = false; misses = 0; if (!early) host.chime(true); host.changed(); },
     // the bare phrase gets a sound; with a request behind it the answer is the sign
     woke(bare) { misses = 0; cutIn = false; if (bare) { host.mute(); host.hush(); host.chime(true); } host.changed(); },
     dead(name) { host.note((name || 'The microphone') + ' gives only silence. It may be muted: choose another one.'); },
     closed(why, awake, timed) {
-      host.pause(false); cutIn = false;
+      host.pause(false); cutIn = cutOff = false;
       if (why === 'reading') chat = true; else if (why === 'owner' || !host.working()) chat = false;
       if (why === 'idle' && timed) host.chime(false);
       if (wakes) { if (!C.asleep()) host.retry(); if (why === 'lost' && awake) host.note('The microphone went away. Ghost listens again when it is back.'); }
@@ -88,6 +102,9 @@ function createVoice(host) {
     again(fresh) { if (fresh && (C.asleep() || !C.on())) C.shut(); if (wakes && !C.on() && !C.asleep()) C.open(true); },
     /** The Talk button: start listening now, or end the conversation (what was said so far still counts). */
     talk() { misses = 0; told = false; if (C.on()) { C.close(true); return; } C.open(); host.changed(); },
+    /** Esc while Ghost reads through loudspeakers, where words cannot: the reading ends and Ghost listens for what is
+     *  wanted instead, as after "stop" said over it. Whatever the agent works on goes on. */
+    interrupt() { if (!host.speaking()) return; if (C.asleep()) cutIn = true; chat = false; host.silence(); host.hush(); host.changed(); },
     /** Esc: stop listening without sending. */
     drop() { if (C.on()) C.close(false); },
     /** 'off', 'waiting' (for the phrase), 'listening', 'hearing' */

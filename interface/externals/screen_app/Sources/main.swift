@@ -99,6 +99,7 @@ final class App: NSObject, NSApplicationDelegate {
         watcher.start()
         voice.onActive = { [weak self] in self?.showBar() }
         voice.onState = { [weak self] in self?.icon() }
+        voice.onEsc = { [weak self] on in self?.escKey(on) }
         voice.pointerOnBar = { [weak self] in guard let b = self?.bar, b.isVisible else { return false }; return b.frame.insetBy(dx: VoiceBarView.margin, dy: VoiceBarView.margin).contains(NSEvent.mouseLocation) }
         voice.start()
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.voice.devicesChanged() } }
@@ -307,11 +308,29 @@ final class App: NSObject, NSApplicationDelegate {
     }
     @objc func quit() { NSApp.terminate(nil) }
 
+    /// Esc belongs to Ghost only while it reads through loudspeakers: then no word can stop it, and the bar has no
+    /// keyboard of its own. For that time the app in front does not get the key.
+    private var escHotkey: EventHotKeyRef?
+    /// The hot key takes Esc from the app's own windows too: the question box still closes with it, a half-typed
+    /// character is still given up, the settings still cancel.
+    func escToOwnWindow() {
+        guard NSApp.isActive || NSApp.keyWindow is NSPanel, let w = NSApp.keyWindow, w.isVisible,
+              let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                       context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: UInt16(kVK_Escape)) else { return }
+        w.sendEvent(e)
+    }
+    func escKey(_ on: Bool) {
+        if let h = escHotkey { UnregisterEventHotKey(h); escHotkey = nil }
+        guard on else { return }
+        registerHandler()
+        RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: 0x47485343, id: 3), GetApplicationEventTarget(), 0, &escHotkey)
+    }
+
     /// ⌃⌥S, through the hot-key service: it needs no permission to watch the keyboard.
     private var handler = false
     private var lastKey = Settings.hotKey
     /// The key chosen in the settings; one taken by another app gives way to the one before it.
-    @discardableResult func registerHotkey() -> Bool {
+    private func registerHandler() {
         if !handler {
             handler = true
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -319,10 +338,13 @@ final class App: NSObject, NSApplicationDelegate {
                 let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
                 var id = EventHotKeyID()
                 GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-                MainActor.assumeIsolated { if id.id == 2 { app.voice.talk() } else { app.toggle() } }
+                MainActor.assumeIsolated { if id.id == 3 { app.voice.interrupt(); app.escToOwnWindow() } else if id.id == 2 { app.voice.talk() } else { app.toggle() } }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         }
+    }
+    @discardableResult func registerHotkey() -> Bool {
+        registerHandler()
         if let h = hotkey { UnregisterEventHotKey(h); hotkey = nil }
         if let h = talkHotkey { UnregisterEventHotKey(h); talkHotkey = nil }
         defer {                                             // talking gets its key after the question box: the same key goes to the box
@@ -373,6 +395,11 @@ if let i = CommandLine.arguments.firstIndex(of: "--marker"), CommandLine.argumen
 if let i = CommandLine.arguments.firstIndex(of: "--check-capture"), CommandLine.arguments.count > i + 1 {
     let path = CommandLine.arguments[i + 1]
     Task { @MainActor in NSApplication.shared.setActivationPolicy(.accessory); await CaptureCheck.run(path); exit(0) }
+    NSApplication.shared.run()
+}
+if let i = CommandLine.arguments.firstIndex(of: "--check-mic"), CommandLine.arguments.count > i + 1 {
+    let path = CommandLine.arguments[i + 1]
+    Task { @MainActor in NSApplication.shared.setActivationPolicy(.accessory); await MicCheck.run(path, uid: CommandLine.arguments.count > i + 2 ? CommandLine.arguments[i + 2] : nil); exit(0) }
     NSApplication.shared.run()
 }
 MainActor.assumeIsolated {
