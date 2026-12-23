@@ -231,9 +231,21 @@ final class Voice: ObservableObject {
         loudNow = id.map { Devices.loud($0) } ?? true; loudAt = Date()
         return loudNow
     }
-    /// Esc is Ghost's while this is so (the app takes the key from whatever is in front).
+    /// Esc is Ghost's while this is so (the app takes the key from whatever is in front): while it reads through
+    /// loudspeakers, while the agent works on a spoken request, and while Ghost listens (not while it only waits for
+    /// "Hey Ghost").
     var onEsc: (Bool) -> Void = { _ in }
-    private var escOn = false
+    @Published private(set) var escOn = false
+    /// Esc (operator 12-23: "Esc also cancels a request", "Esc also cancels listening"): what is being said is given
+    /// up and not sent, the reading ends, and a request the agent still works on is stopped. Only after a reading
+    /// through loudspeakers does Ghost listen afterwards, as before: there Esc is the way to say something else.
+    func esc() {
+        let busy = working
+        if state == .listening || state == .hearing { dictate = nil; dictating = false; rules?.call("drop") }
+        interrupt()
+        if busy, working { cancel() }
+        refresh()
+    }
     /// Esc, while Ghost reads through loudspeakers: what talking over it does with headphones.
     /// A reading asked for in the question box ("Read aloud") only ends: nobody was talking with Ghost.
     func interrupt() { guard speaking else { return }; voiced = false; if aside { hush() } else { rules?.call("interrupt") }; refresh() }
@@ -309,7 +321,7 @@ final class Voice: ObservableObject {
         // deaf and Esc away from every app with nothing in the air
         if speaker.busy || !sp { soundAt = Date() }
         sounds = sp && (speaker.busy || Date().timeIntervalSince(soundAt) < 8)
-        let esc = sounds && loud
+        let esc = sounds && loud || working || s == .listening || s == .hearing
         if esc != escOn { escOn = esc; onEsc(esc) }
         let line = speaker.current
         if speaking, !line.isEmpty, line != reply { reply = line }

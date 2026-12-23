@@ -280,6 +280,26 @@ enum SelfTest {
         check("the bar's button closes the written reply, and the app is told", opened == [true] && told == [true, false] && !bar.open && !bar.active)
         bar.pose(.off, said: "q", reply: "a"); bar.readAloud("")
         check("reading a screen answer aloud does not offer the voice conversation's reply", bar.aside && !bar.open)
+        let ev = Voice(); var keys: [Bool] = []
+        ev.onEsc = { keys.append($0) }
+        ev.pose(.off, working: true, said: "q"); ev.open = true          // (opening it looks at everything again)
+        let taken = keys; ev.esc()
+        check("Esc is Ghost's while it works on a request, stops the request, and is given back", taken == [true] && !ev.working && keys == [true, false] && ev.note == "Stopped.")
+        ev.esc()
+        check("Esc with nothing going on changes nothing", keys == [true, false] && !ev.working)
+        // listening, with the real rules and a microphone that is nobody: Esc gives it up, and nothing is sent
+        let was = (Settings.keyForCheck, Settings.dashboard)
+        Settings.keyForCheck = "k"; Settings.dashboard = "https://ghost.invalid:8080"
+        let el = Voice(); var held: [Bool] = []
+        el.onEsc = { held.append($0) }
+        el.wakeForCheck(); el.talk()
+        try? await Task.sleep(for: .milliseconds(300))
+        el.open = true; el.open = false                                  // (looks at everything again)
+        let listening = el.state == .listening, heldThen = held
+        el.esc()
+        check("Esc is Ghost's while it listens, ends the listening, and nothing is sent", listening && heldThen == [true] && el.state == .waiting && held == [true, false]
+              && el.trace?.contains { $0.hasPrefix("send") } == false)
+        Settings.keyForCheck = was.0; Settings.dashboard = was.1
         check("the keys to talk are all different", Set(Settings.talkKeys.map { "\($0.code)/\($0.mods)" }).count == Settings.talkKeys.count)
         // the dashboard's listening rules, in this app: frames in, a request out
         var asked: [String] = [], notes: [String] = []

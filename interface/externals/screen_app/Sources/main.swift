@@ -308,8 +308,8 @@ final class App: NSObject, NSApplicationDelegate {
     }
     @objc func quit() { NSApp.terminate(nil) }
 
-    /// Esc belongs to Ghost only while it reads through loudspeakers: then no word can stop it, and the bar has no
-    /// keyboard of its own. For that time the app in front does not get the key.
+    /// Esc belongs to Ghost only while it reads through loudspeakers (no word can stop it then), while the agent
+    /// works on a spoken request and while Ghost listens: the bar has no keyboard of its own. For that time the app in front does not get the key.
     private var escHotkey: EventHotKeyRef?
     /// The hot key takes Esc from the app's own windows too: the question box still closes with it, a half-typed
     /// character is still given up, the settings still cancel.
@@ -338,7 +338,7 @@ final class App: NSObject, NSApplicationDelegate {
                 let app = Unmanaged<App>.fromOpaque(me!).takeUnretainedValue()
                 var id = EventHotKeyID()
                 GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-                MainActor.assumeIsolated { if id.id == 3 { app.voice.interrupt(); app.escToOwnWindow() } else if id.id == 2 { app.voice.talk() } else { app.toggle() } }
+                MainActor.assumeIsolated { if id.id == 3 { app.voice.esc(); app.escToOwnWindow() } else if id.id == 2 { app.voice.talk() } else { app.toggle() } }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         }

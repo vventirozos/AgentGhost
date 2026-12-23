@@ -63833,3 +63833,13 @@ a toggle ... speakers mode doesn't have interrupt by voice, just by hitting ESC"
 8. Checked: self-test, 23 rule tests (speakers mode with its headphones contrast, never mind, forget), 196 page listening tests, the
    microphone on the laptop (first try every time after the change; AirPods and a USB camera), the outputs as Automatic takes them
    there. Not checked by me: sound through real loudspeakers, Esc and the stop button pressed in the app.
+
+## §4ZP — Ghost AI: Esc stops a request (operator 12-23: "ESC also cancels a request in the ghost app")
+
+Read as a wish, not a report: until now Esc only ended a reading through loudspeakers and "whatever the agent works on goes on".
+`Voice.esc()`: the reading ends (as before), and a request still running is cancelled; the hot key is held while `working` too, in every
+output mode, and the bar shows "esc". Cost, told to the operator: for as long as a spoken request runs, no other app gets Esc.
+Self-test on the key being taken, the stop, and the key given back. Not pressed in the real app by me; no second reader.
+Same day, operator: "esc also cancels listening". The key is held while the state is listening or hearing too (not while waiting for
+the phrase); `esc()` drops what is being said first. Cost: the 10 or 20 seconds after every reply are listening, so other apps get no
+Esc then either. Self-test with the real rules: listening, key held, Esc, back to waiting, nothing sent.

@@ -263,8 +263,10 @@ struct VoiceBarView: View {
                 Spacer(minLength: 8)
                 if thinking { Thinking() } else if !voice.idle { Wave(levels: voice.trail, color: voice.speaking ? Look.accent : .primary) }
                 if canOpen { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary).rotationEffect(.degrees(voice.open ? 180 : 0)).accessibilityHidden(true) }
+                if voice.escOn { Text("esc").font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.primary.opacity(0.25))).help("Esc stops this, from any app").accessibilityLabel("Escape stops this") }
                 Button { voice.stopNow() } label: { Image(systemName: voice.idle ? "xmark" : voice.speaking || voice.working && !mic ? "stop.fill" : "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary).frame(width: 28, height: 28).background(Circle().fill(Color.primary.opacity(0.1))) }
-                    .buttonStyle(.plain).help(voice.idle ? "Close" : voice.speaking ? "Stop reading" : mic ? "Stop listening" : "Stop the request").accessibilityLabel(voice.idle ? "Close" : "Stop")
+                    .buttonStyle(.plain).help(voice.idle ? "Close" : voice.speaking ? "Stop reading" : mic ? "Stop listening (Esc)" : "Stop the request (Esc)").accessibilityLabel(voice.idle ? "Close" : "Stop")
             }
             .padding(.horizontal, 14).frame(minHeight: 68).padding(.vertical, voice.note.isEmpty ? 0 : 8)
             .contentShape(Rectangle()).onTapGesture { if canOpen { voice.open.toggle() } }

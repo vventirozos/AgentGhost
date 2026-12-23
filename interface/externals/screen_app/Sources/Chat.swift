@@ -722,7 +722,7 @@ struct SettingsView: View {
             Picker("Ask about the screen with", selection: $f.hotKey) { ForEach(Settings.hotKeys.indices, id: \.self) { Text(Settings.hotKeys[$0].name).tag($0) } }
             Picker("Talk with", selection: $f.talkKey) { ForEach(Settings.talkKeys.indices, id: \.self) { Text(Settings.talkKeys[$0].name).tag($0) } }
             Picker("Ghost is heard through", selection: $f.output) { ForEach(Settings.outputs, id: \.id) { Text($0.name).tag($0.id) } }
-            Text("Speakers: the microphone hears Ghost's own voice, so nothing is listened to while it reads. Esc or the bar's button stops the reading, and Ghost listens. Headphones: talk over it to stop it. Automatic goes by the output in use.").font(.caption).foregroundStyle(.secondary)
+            Text("Speakers: the microphone hears Ghost's own voice, so nothing is listened to while it reads. Esc or the bar's button stops the reading, and Ghost listens. Headphones: talk over it to stop it. Automatic goes by the output in use. In every mode Esc also stops the listening (nothing is sent) and a request Ghost is working on; for that time other apps do not get the key.").font(.caption).foregroundStyle(.secondary)
             Toggle("Open at login", isOn: $f.atLogin)
             Text("At login it starts remembering the last 5 minutes too, unless that is switched off in the box.").font(.caption).foregroundStyle(.secondary)
             if !f.problem.isEmpty { Label(f.problem, systemImage: "exclamationmark.triangle.fill").font(.caption) }

@@ -16,6 +16,11 @@ or "never mind" closes the listening. Settings has "Ghost is heard through": wit
 listened to while Ghost reads, and Esc stops it; with Headphones you talk over it as before. A wireless
 headset used as the microphone makes everything sound like a phone call: use another microphone with it. §4ZP
 
+## 2026-12-23 — Ghost AI: Esc stops a request
+
+- While Ghost works on something you said, Esc stops it, from any app. While Ghost listens, Esc ends the listening and nothing
+  is sent. The bar shows a small "esc" while the key is Ghost's; for that time other apps do not get Esc. (§4ZP)
+
 ## 2026-12-23 — A browser for the agent's log
 
 - `bin/ghost.log.parser`: a terminal browser that lists the requests in the agent's log (time, id, source, duration, how it
