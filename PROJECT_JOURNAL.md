@@ -63764,3 +63764,13 @@ the mini window to see the whole reply in writing. make all UI macos like."
    compared `active` with a value read AFTER the caller had already changed it, so the app was never told the bar had become inactive
    (closing, the 15 s timer and notes alike). Now it remembers what it last told (`shown`). Idle hiding: 12 s small, 45 s open, not under the
    pointer. Self-test on the told sequence.
+5. **Third reader** (the parts nobody had re-read), all fixed: the Talk key ending a dictation sent the words to the agent as a remembered
+   request (dictation was cleared the moment listening ended, before the words were written down; now 6 s later); a queued follow-up
+   stopped the reading of the reply before it and blanked its text (`send(follow:)` keeps the reading; `past` keeps earlier exchanges);
+   "Read aloud" of a PRIVATE screen answer let the bar open the voice conversation's reply (`aside`); a speaker that failed once was never
+   retried when chosen again; the menu-bar ghost stayed red after listening; the bar could hide under a resting pointer (the pointer is
+   asked now, no hover events); a new microphone during a request cost the follow-up window (applied after 3 s of calm); scrolling up in
+   a reply being written was undone; text in the bar could not be selected (`BarPanel`, key only if needed).
+   Suite: 47,614 passed, 2 failed, both pass alone 3x: the docs test ran while the docs were being written, and
+   `test_4ve_intent_register::test_mode_0_and_journal_send_exactly...` fails now and then under -n 8 (seen 12-23 twice, [0] and [1]).
+6. Docs: `features/mac-app.html` (new feature page with install steps), Voice and Installation sections (operator asked for all three).

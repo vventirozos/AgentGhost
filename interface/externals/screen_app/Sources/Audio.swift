@@ -170,7 +170,9 @@ final class Speaker {
     /// How loud the voice is at this moment, 0 to about 0.3; 0 between two sentences.
     var level: Float { playing && !held ? meter.value : 0 }
 
-    func use(_ id: AudioDeviceID?) {
+    /// `again`: the owner chose it just now, so a device that failed before is tried once more.
+    func use(_ id: AudioDeviceID?, again: Bool = false) {
+        if again { broken = nil }
         guard id != device, id == nil || id != broken else { return }
         device = id; broken = nil
         let was = queue; stop(); rebuild(); queue = was; next()

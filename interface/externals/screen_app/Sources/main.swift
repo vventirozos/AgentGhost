@@ -4,6 +4,9 @@ import Carbon.HIToolbox
 import SwiftUI
 
 /// Takes the keyboard without bringing the app to the front: the window being asked about stays in front.
+/// The voice bar: it may take the keyboard, and does only when text in it is selected.
+final class BarPanel: NSPanel { override var canBecomeKey: Bool { true } }
+
 final class AskPanel: NSPanel {
     var onClose: () -> Void = {}
     /// Off: macOS leaves the window out of screenshots, recordings and calls. Our own pictures never hold it either way
@@ -95,6 +98,8 @@ final class App: NSObject, NSApplicationDelegate {
         registerHotkey()
         watcher.start()
         voice.onActive = { [weak self] in self?.showBar() }
+        voice.onState = { [weak self] in self?.icon() }
+        voice.pointerOnBar = { [weak self] in guard let b = self?.bar, b.isVisible else { return false }; return b.frame.insetBy(dx: VoiceBarView.margin, dy: VoiceBarView.margin).contains(NSEvent.mouseLocation) }
         voice.start()
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.voice.devicesChanged() } }
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.voice.devicesChanged() } }
@@ -153,7 +158,8 @@ final class App: NSObject, NSApplicationDelegate {
     // MARK: the voice bar
 
     private func buildBar() {
-        bar = NSPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        bar = BarPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        bar.becomesKeyOnlyIfNeeded = true                   // only to select text of the written reply
         bar.isOpaque = false; bar.backgroundColor = .clear; bar.hasShadow = true
         bar.level = .statusBar; bar.hidesOnDeactivate = false; bar.isReleasedWhenClosed = false
         bar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]; bar.sharingType = .none

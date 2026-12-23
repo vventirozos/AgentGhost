@@ -34,6 +34,7 @@ DOCS = Path(__file__).resolve().parents[1] / "docs"
 FEATURES = [
     ("interfaces", "Interfaces", "Web console, Slack, the handheld, the CLI and the API."),
     ("voice", "Voice", "Talk to it and hear it answer: local speech-to-text (Cohere Transcribe 2 Nano), Phonon (English) and macOS (Greek) voices."),
+    ("mac-app", "Ghost AI (Mac app)", "A menu-bar app: talk with Ghost, ask about what is on your screen, and open the dashboard in its own window."),
     ("search", "Search & the web", "Web search, deep research and the browser — over Tor only."),
     ("darkweb", "Dark-web search", "Search and research .onion sites through Ahmia, Torch and Torgle."),
     ("pictures", "Pictures", "Generate and edit images, likeness from real photos, and vision."),

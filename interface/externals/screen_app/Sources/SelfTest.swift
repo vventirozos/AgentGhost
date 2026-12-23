@@ -259,6 +259,8 @@ enum SelfTest {
         bar.pose(.off, said: "q", reply: "a"); bar.open = true
         let opened = told; bar.stopNow()
         check("the bar's button closes the written reply, and the app is told", opened == [true] && told == [true, false] && !bar.open && !bar.active)
+        bar.pose(.off, said: "q", reply: "a"); bar.readAloud("")
+        check("reading a screen answer aloud does not offer the voice conversation's reply", bar.aside && !bar.open)
         check("the keys to talk are all different", Set(Settings.talkKeys.map { "\($0.code)/\($0.mods)" }).count == Settings.talkKeys.count)
         // the dashboard's listening rules, in this app: frames in, a request out
         var asked: [String] = [], notes: [String] = []

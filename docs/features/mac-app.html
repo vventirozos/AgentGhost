@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ghost AI (Mac app) — Ghost Agent</title>
+<meta name="description" content="Speak to Ghost in Greek or English and hear the reply, with speech handled on your own machines.">
+<link rel="stylesheet" href="../assets/style.css?v=ab96635d7c">
+</head>
+<body>
+<aside class="sidebar">
+  <a class="brand" href="../index.html"><span class="mark"></span>Ghost Agent</a>
+  <nav>
+    <a href="../index.html">What it can do</a>
+    <h3>Start</h3>
+    <a href="../start/getting-started.html">Getting started</a>
+    <a href="../start/installation.html">Installation</a>
+    <a href="../start/configuration.html">Settings that matter</a>
+    <a href="../start/troubleshooting.html">When something breaks</a>
+    <a href="../start/glossary.html">Glossary</a>
+    <h3>Features</h3>
+    <a href="interfaces.html">Interfaces</a>
+    <a href="voice.html">Voice</a>
+    <a class="current" href="mac-app.html">Ghost AI (Mac app)</a>
+    <a href="search.html">Search &amp; the web</a>
+    <a href="darkweb.html">Dark-web search</a>
+    <a href="pictures.html">Pictures</a>
+    <a href="memory.html">Memory</a>
+    <a href="documents.html">Documents (RAG)</a>
+    <a href="coding.html">Coding &amp; sandbox</a>
+    <a href="projects.html">Projects &amp; autonomy</a>
+    <a href="labs.html">Labs</a>
+    <a href="selfhood.html">Selfhood</a>
+    <a href="performance.html">Performance</a>
+    <a href="reliability.html">Reliability</a>
+    <a href="personal.html">Personal services</a>
+    <a href="infrastructure.html">Infrastructure</a>
+    <h3>Reference</h3>
+    <a href="../reference/index.html">All reference pages</a>
+  </nav>
+</aside>
+
+<main>
+  <section class="hero">
+    <span class="eyebrow">Feature</span>
+    <h1>Ghost AI (Mac app)</h1>
+    <p class="subtitle">A small app that lives in the Mac's menu bar. Say “Hey Ghost” and talk, ask a question about whatever is on your screen, or open the dashboard in a window of its own. It only looks at the screen: it cannot click or type.</p>
+    <div class="hero-meta">
+      <span class="badge">Runs on: your own Mac (macOS 15 or later, Apple silicon)</span>
+      <span class="badge good">Screen questions are not remembered</span>
+    </div>
+  </section>
+
+  <h2 id="what">What it does</h2>
+  <p>Click the ghost in the menu bar and one panel opens with four buttons and the voice settings.</p>
+  <div class="scroll"><table>
+    <tr><th>Button</th><th>What happens</th><th>Key</th></tr>
+    <tr><td>Talk</td><td>Ghost listens at once. A pause sends what you said. The reply is read aloud and shown in a slim bar at the top of the screen.</td><td>⌃⌥Space</td></tr>
+    <tr><td>Ask about screen</td><td>A question box opens over your work. The window that was in front goes with your question as a picture.</td><td>⌃⌥S</td></tr>
+    <tr><td>Dashboard</td><td>The dashboard opens in a window of the app, already signed in.</td><td></td></tr>
+    <tr><td>Pause looking</td><td>The app stops keeping pictures of the screen until you resume.</td><td></td></tr>
+  </table></div>
+  <p>Below the buttons: <em>Listen for “Hey Ghost”</em>, <em>Read replies aloud</em>, and a choice of microphone and speaker. The microphone line shows a live level, so you can see that the right one is picked.</p>
+  <p>Two kinds of conversation live in the app, and they are kept apart on purpose:</p>
+  <ul>
+    <li><strong>What you say by voice</strong> is an ordinary request. Ghost remembers it like anything typed on the dashboard, and the dashboard lists the conversation.</li>
+    <li><strong>What you ask about the screen</strong> is private. The question, the pictures and the answer are not kept in Ghost's memory, diary or recordings. The box carries a green “Private” badge.</li>
+  </ul>
+
+  <h2 id="try">Try it</h2>
+  <ol>
+    <li>Install the app (<a href="#install">below</a>) and click the ghost in the menu bar.</li>
+    <li>Click <strong>Talk</strong> and say “What is the weather like today?”. macOS asks once whether Ghost AI may use the microphone: allow it.</li>
+    <li>While Ghost works, a coloured light moves around the bar at the top of the screen. Then the reply is read aloud.</li>
+    <li>Click the bar. It opens downwards and shows the whole reply in writing, with a Copy button.</li>
+    <li>Talk over the reading to stop it. Say “stop” and Ghost listens for what you want instead; say “OK, thanks” and it only goes quiet.</li>
+    <li>Switch on <strong>Listen for “Hey Ghost”</strong>. From now on say “Hey Ghost, …” at any time, with no window open.</li>
+    <li>Open a document, press ⌃⌥S and ask “What is this about?”. macOS asks once for the Screen Recording permission.</li>
+  </ol>
+
+  <h2 id="install">Install it</h2>
+  <p>The app is built from this repository on a Mac and copied to the Mac you want to use it on. Both can be the same machine. Nothing is downloaded from a store, and Apple's free Command Line Tools are enough (<code>xcode-select --install</code>); Xcode is not needed.</p>
+  <p>You need three things first:</p>
+  <ul>
+    <li>the agent's address, for example <code>http://my-agent.example:8000</code>;</li>
+    <li>the dashboard's address, for example <code>https://my-agent.example:8080</code> (voice goes through it);</li>
+    <li>the agent's key in a file, for example <code>~/Data/AI/.ghost_api_key</code>.</li>
+  </ul>
+  <pre><code>cd interface/externals/screen_app
+./build.sh
+./install.sh mylaptop http://my-agent.example:8000 ~/Data/AI/.ghost_api_key https://my-agent.example:8080</code></pre>
+  <ul>
+    <li><code>build.sh</code> compiles the app, runs its own tests and signs it. The first run makes a signing certificate in <code>~/.ghost-screen-signing</code>. Keep that folder: macOS ties the permissions to it, and with a new certificate you have to allow everything again after each update.</li>
+    <li><code>install.sh</code> copies the app to <code>~/Applications</code> on the other Mac over <code>ssh</code>, puts the key into that Mac's Keychain, and starts the app. <code>mylaptop</code> is the name you would give to <code>ssh</code>; for the Mac you are sitting at, use <code>localhost</code> with Remote Login switched on in System Settings → General → Sharing.</li>
+    <li>Always give the key file. Without it the app starts with no key and asks for it in its settings.</li>
+    <li>To update, run the same two commands again. Settings and permissions carry over.</li>
+  </ul>
+  <p>At first use macOS asks for two permissions, once each:</p>
+  <div class="scroll"><table>
+    <tr><th>Permission</th><th>Asked when</th><th>If you said no</th></tr>
+    <tr><td>Microphone</td><td>the first Talk, or switching on “Hey Ghost”</td><td>System Settings → Privacy &amp; Security → Microphone → Ghost AI</td></tr>
+    <tr><td>Screen Recording</td><td>the first question about the screen</td><td>System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording → Ghost AI, then quit and reopen the app</td></tr>
+  </table></div>
+  <p>Addresses, the key, the two keys on the keyboard, “Open at login” and echo cancelling are under <strong>… → Settings</strong> in the panel.</p>
+
+  <h2 id="how">How it works</h2>
+  <ol class="flow">
+    <li>The app records the microphone you chose and cuts the sound into short frames.</li>
+    <li>The same listening rules as the dashboard decide when you started, when you finished, and whether you said “Hey Ghost”. The app runs the dashboard's own rule file, so both behave alike.</li>
+    <li>What you said is turned into text by the speech-to-text service and sent to the agent as a request.</li>
+    <li>The reply comes back as it is written. Whole sentences are sent to the speech service and played on the speaker you chose.</li>
+    <li>After a reply Ghost listens for your next words without the phrase: 10 seconds after a reply it read aloud, 20 after one it only showed.</li>
+  </ol>
+  <p>For a screen question the app takes a picture of the front window when you ask, adds up to three earlier pictures of the last five minutes, and sends them with your question. Pictures live in the app's memory only and are never written to disk. Password managers are never captured, and a window whose title holds a word like “bank” or “incognito” is left out.</p>
+
+  <h2 id="where">Where it runs</h2>
+  <p>The app runs on your Mac. Everything it needs is on your own network: the agent, the dashboard server, and the speech services behind it. See <a href="voice.html">Voice</a> for those services. Nothing goes to a cloud service.</p>
+
+  <h2 id="limits">Limits and switches</h2>
+  <ul>
+    <li>It only looks. It cannot click, type or change anything on the Mac.</li>
+    <li>Echo cancelling is off unless you switch it on in Settings. With headphones leave it off. With loudspeakers and no echo cancelling, Ghost can hear its own voice; it recognises most of it, but headphones are more reliable. With echo cancelling on, the Mac's current microphone and speaker are used whatever you chose, and other sound may be changed while Ghost listens.</li>
+    <li>The voice bar leaves by itself when nothing is going on: after 12 seconds when small, after 45 with the written reply open, and not while the pointer is on it.</li>
+    <li>The dashboard window stores nothing on disk, so the page's own settings start as new each time it opens. The page's own microphone button does not work there: talk through the app.</li>
+    <li>The app talks to the agent over plain HTTP on port 8000, so use it on a private network or a VPN. The dashboard and voice go over HTTPS.</li>
+    <li>Safari's private windows do not say so in their title, so they are not left out by themselves: pause looking, or add Safari to the never-capture list from the panel's … menu.</li>
+    <li>A screen question needs a main model that can read pictures.</li>
+    <li>Tried with recordings against the real services, and by the owner with a real microphone on one Mac. Other microphones, rooms and several displays are less tested.</li>
+  </ul>
+  <p>Maintainers: every mechanism is on the reference page, <a href="../reference/interfaces/screen_app.html">Ghost AI (screen_app)</a>.</p>
+
+  <!-- refs --><!-- /refs -->
+</main>
+</body>
+</html>

@@ -238,11 +238,11 @@ struct VoiceBarView: View {
         if voice.state == .hearing { return (voice.dictate != nil ? "Hearing your question" : "Hearing you", "…", .red) }
         if voice.speaking { return ("Ghost", voice.reply.isEmpty ? "…" : voice.reply, Look.accent) }
         if voice.working { return (voice.step.isEmpty ? "Working on it" : voice.step, voice.said, Look.accent) }
-        if voice.idle { return ("Ghost", voice.answer.isEmpty ? voice.said : VoiceBarView.line(voice.answer), Look.accent) }
+        if voice.idle, !voice.aside { return ("Ghost", voice.answer.isEmpty ? voice.said : VoiceBarView.line(voice.answer), Look.accent) }
         return ("Listening", voice.dictate != nil ? "Say your question" : voice.left != nil ? "Go on, no need for “Hey Ghost”" : "Say what you want", .red)
     }
     private var thinking: Bool { voice.working && !voice.speaking && voice.state != .listening && voice.state != .hearing }
-    private var canOpen: Bool { !voice.said.isEmpty || !voice.answer.isEmpty }
+    private var canOpen: Bool { !voice.aside && (!voice.said.isEmpty || !voice.answer.isEmpty) }
     var body: some View {
         let s = show, mic = voice.state == .listening || voice.state == .hearing, radius: CGFloat = voice.open ? 24 : 34
         VStack(spacing: 0) {
@@ -275,6 +275,13 @@ struct VoiceBarView: View {
                 ScrollViewReader { scroll in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
+                            ForEach(voice.past) { t in
+                                Text(t.said).font(.system(size: 13)).foregroundStyle(.white).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 13).padding(.vertical, 8)
+                                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.accent.opacity(0.75)))
+                                    .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 60)
+                                Reply(text: t.answer).font(.system(size: 13)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }
                             if !voice.said.isEmpty {
                                 Text(voice.said).font(.system(size: 13)).foregroundStyle(.white).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                                     .padding(.horizontal, 13).padding(.vertical, 8)
@@ -287,7 +294,12 @@ struct VoiceBarView: View {
                         }.padding(16)
                     }
                     .frame(maxHeight: 380)
-                    .onChange(of: voice.answer) { if voice.working { scroll.scrollTo("end", anchor: .bottom) } }
+                    .onScrollGeometryChange(for: CGPoint.self) { g in
+                        CGPoint(x: g.contentOffset.y, y: g.contentSize.height - g.contentOffset.y - g.containerSize.height)
+                    } action: { old, new in if new.y < 40 { voice.following = true } else if new.x < old.x - 1 { voice.following = false } }
+                    .onChange(of: voice.answer) { if voice.following { scroll.scrollTo("end", anchor: .bottom) } }
+                    .onChange(of: voice.said) { voice.following = true; scroll.scrollTo("end", anchor: .bottom) }
+                    .onAppear { voice.following = true; scroll.scrollTo("end", anchor: .bottom) }
                 }
                 if !voice.answer.isEmpty {
                     Divider()
@@ -297,7 +309,6 @@ struct VoiceBarView: View {
             }
         }
         .frame(width: 560).surface(radius)
-        .onHover { voice.hovering = $0 }
         .overlay { if thinking { Glow(radius: radius) } }
         .padding(VoiceBarView.margin)                         // room for the light around the edge
         .accessibilityElement(children: .contain).accessibilityLabel("Ghost AI voice")

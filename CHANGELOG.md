@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-23 — Docs: a guide to Ghost AI and how to install it
+
+- New page "Ghost AI (Mac app)" under Features: what it does, a first try, how to install and update it, the two permissions,
+  limits. The Voice page says what is the same and what differs in the app; Installation has the short version.
+
 ## 2026-12-23 — Ghost AI: a light while it works, the reply in writing, the Mac's own look
 
 - While Ghost works on something you said, a coloured light moves around the voice bar.
