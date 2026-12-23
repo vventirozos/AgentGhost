@@ -1098,16 +1098,23 @@ def _reading(p, text="Once there was a lighthouse."):
     p.wait_for_timeout(200)
 
 
-@pytest.mark.parametrize("words", ["Stop.", "Ok, thanks.", "That's enough."])
+@pytest.mark.parametrize("words", ["Stop.", "Ok, thanks.", "That's enough.", "There was a lighthouse, thanks.", "Thanks. Ghost.", "There was a lighthouse, stop."])
 def test_the_reading_is_ended_without_the_phrase_and_nothing_is_sent(page, words):
-    """Operator 12-22: words like "stop" and "ok, thanks" stop the reading but are not sent."""
+    """Operator 12-22: words like "stop" and "ok, thanks" stop the reading but are not sent. 12-23: "stop still opens a window"; thanks does not."""
     _reading(page)
     _say(page, words)
     page.wait_for_function("document.querySelector('#go').title === 'Send'")
     for _ in range(8):
         page.evaluate("__sound(100, .001)")
         page.wait_for_timeout(30)
-    assert len(page.agent.chats) == 1 and not page.agent.inbox and page.text_content("#queue") == "" and page.evaluate(WAITS) and not page.evaluate(OPEN)
+    assert len(page.agent.chats) == 1 and not page.agent.inbox and page.text_content("#queue") == ""
+    if "thanks" in words.lower():
+        assert page.evaluate(WAITS) and not page.evaluate(OPEN)
+        return
+    assert page.evaluate(OPEN)
+    _say(page, "The one about the island.")
+    _until(page, lambda: len(page.agent.chats) == 2)
+    assert page.agent.chats[1]["messages"][-1]["content"] == "The one about the island."
 
 
 def test_noise_and_the_replys_own_words_do_not_end_the_reading(page):
@@ -1144,7 +1151,7 @@ def test_a_misheard_stop_ends_the_reading_with_headphones_and_else_the_page_says
     _say(page, "So.")
     page.wait_for_function("document.querySelector('#go').title === 'Send'", timeout=1500)
     page.evaluate("__sound(600, .001)")
-    assert not page.evaluate(OPEN) and len(page.agent.chats) == 1
+    assert page.evaluate(OPEN) and len(page.agent.chats) == 1
 
 
 def test_saying_a_word_of_the_reply_does_not_make_it_deaf(page):
