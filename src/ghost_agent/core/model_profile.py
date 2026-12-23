@@ -79,6 +79,34 @@ def set_no_think(payload: dict, force: bool = False) -> None:
     payload["chat_template_kwargs"] = kw
 
 
+#: §4ZR: tokens added to a worker job's ``max_tokens`` when its node's profile
+#: gives the job an effort level — reasoning tokens count against the limit,
+#: and the caller sized its limit for the answer alone.
+WORKER_THINK_ROOM = 384
+
+
+def set_worker_thinking(payload: dict, profile: Optional["ModelProfile"], task_label: str = "") -> str:
+    """§4ZR: how a worker-pool job reasons, on ``payload`` in place. No
+    reasoning (``set_no_think``) — unless the profile of the model that will
+    serve it names an effort level for this job (``worker_effort``, keyed by
+    the call's ``task_label``): then that level is asked for and
+    ``max_tokens`` gets ``WORKER_THINK_ROOM`` more. A caller that wrote the
+    thinking switch or a level itself keeps its choice, as before. Returns the
+    level applied ("" = none)."""
+    level = ""
+    if profile is not None and isinstance(task_label, str) and task_label:
+        level = profile.worker_effort.get(task_label, "")
+    kw = payload.get("chat_template_kwargs")
+    if not level or (isinstance(kw, dict) and (THINK_KEY in kw or EFFORT_KEY in kw)):
+        set_no_think(payload)
+        return ""
+    payload["chat_template_kwargs"] = {**(kw if isinstance(kw, dict) else {}), EFFORT_KEY: level}
+    limit = payload.get("max_tokens")
+    if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+        payload["max_tokens"] = limit + WORKER_THINK_ROOM
+    return level
+
+
 # --- the profile ---------------------------------------------------------------
 
 #: Sampler settings a profile may set (llama-server request fields). An
@@ -212,6 +240,12 @@ class ModelProfile:
     #: (the same model file can run on both: Muse on llama has no thinking
     #: off, on Splash it has).
     engine: str = ""
+    #: §4ZR: worker-pool job (its ``task_label``) → the agent effort level it
+    #: runs at on this model. A job not named runs with no reasoning, as every
+    #: worker job always has. For a large model serving the worker pool: Muse
+    #: with reasoning off answered "nothing relevant" on 5 of 21 web pages
+    #: that held the facts asked for, at "low" on 2 (the old helper model: 2).
+    worker_effort: Mapping[str, str] = field(default_factory=dict)
 
     def sampler(self, role: str = "default") -> Dict[str, Any]:
         """A copy of the sampler settings for ``role`` — its own set, else
@@ -314,7 +348,7 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
     if not isinstance(name, str) or not _NAME_RE.match(name):
         raise ProfileError("'name' must be lower-case letters, digits, '.', '_' or '-'")
     extra = set(d) - {"name", "extends", "match", "arch", "sampling", "think_off", "think_off_request", "effort",
-                      "tokenizer", "reply_reserve", "dialect", "engine"}
+                      "tokenizer", "reply_reserve", "dialect", "engine", "worker_effort"}
     if extra:
         raise ProfileError(f"unknown key(s): {', '.join(sorted(extra))}")
     base = GENERIC
@@ -333,7 +367,8 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
                           "think_off_request": base.think_off_request,
                           "effort": base.effort, "tokenizer_repo": base.tokenizer_repo,
                           "tokenizer_dir": base.tokenizer_dir, "reply_reserve": base.reply_reserve,
-                          "dialect": base.dialect, "engine": base.engine}
+                          "dialect": base.dialect, "engine": base.engine,
+                          "worker_effort": base.worker_effort}
     if "engine" in d:
         e = d["engine"]
         if e is None:
@@ -473,6 +508,20 @@ def from_dict(d: Mapping[str, Any], known: Optional[Mapping[str, ModelProfile]] 
         if not (isinstance(r, int) and not isinstance(r, bool) and r >= 0):
             raise ProfileError("'reply_reserve' is a number of tokens")
         kw["reply_reserve"] = r
+    if "worker_effort" in d:
+        w = d["worker_effort"]
+        if w is None:
+            w = {}
+        if not (isinstance(w, Mapping) and all(
+                isinstance(k, str) and k and k == k.strip() and len(k) <= 60
+                and isinstance(v, str) for k, v in w.items())):
+            raise ProfileError("'worker_effort' maps a worker job's label to an effort level")
+        kw["worker_effort"] = dict(w)
+    # checked against the effort the profile ENDS with: an inherited map must fit a replaced effort too
+    for job, level in kw["worker_effort"].items():
+        if kw["effort"] is None or level not in kw["effort"].levels:
+            raise ProfileError(f"worker_effort gives {job!r} the level {level!r}, which this profile's "
+                               "effort does not have")
     return ModelProfile(**kw)
 
 

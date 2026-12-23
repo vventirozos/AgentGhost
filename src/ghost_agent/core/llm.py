@@ -145,6 +145,10 @@ class OffMainNodeUnavailable(Exception):
 def _disable_thinking(node_payload: Dict[str, Any]) -> None:
     """Turn OFF chain-of-thought for a WORKER-routed call (2026-07-11).
 
+    §4ZR: the worker leg itself now calls ``model_profile.set_worker_thinking``
+    (the same switch, unless the node's profile names a level for the job);
+    this stays for `write_continuation` and as the record of the measurement.
+
     Worker-pool work is mechanical by definition — rewrite a query, classify a
     task into one word, extract JSON, summarise. Hidden reasoning buys nothing
     and costs everything.
@@ -1850,6 +1854,11 @@ class LLMClient:
                                  "another pool — skipping", label, _url)
                     continue
                 _seen_urls.add(_url)
+                if _url and _same_server(_url, self.__dict__.get("upstream_url", "")):
+                    # §4ZR: a pool on the main server has no path or slot of
+                    # its own to warm (the keepalive loop skips it likewise)
+                    logger.debug("warm_up: %s node %s is the main server — skipping", label, _url)
+                    continue
                 payload = {
                     "model": node.get("model", "default"),
                     "messages": [{"role": "user", "content": "ok"}],
@@ -1979,6 +1988,11 @@ class LLMClient:
                     if url in _pinged:
                         continue
                     _pinged.add(url)
+                    if url and _same_server(url, self.__dict__.get("upstream_url", "")):
+                        # §4ZR: a pool that points at the main server has no
+                        # network path to keep warm, and the docstring's "never
+                        # the main node" held only while no pool did
+                        continue
                     try:
                         payload = {
                             "model": node.get("model", "default"),
@@ -3360,7 +3374,13 @@ class LLMClient:
                     try:
                         node_payload = payload.copy()
                         node_payload["model"] = node["model"]
-                        _disable_thinking(node_payload)
+                        # §4ZR: no reasoning, unless this node's model profile gives the job a level
+                        _level = _mp.set_worker_thinking(node_payload, self.node_profile(node), task_label)
+                        if _level and not _quiet:
+                            # said, or a profile that lost its map turns the level off without a trace
+                            pretty_log("Worker Compute", f"{task_label} reasons at '{_level}' on {node['model']}",
+                                       level="DEBUG" if request_id_context.get() == "SYSTEM" else "INFO",
+                                       icon=Icons.NODE_WORKER, durable_only=True)
 
                         import json
 

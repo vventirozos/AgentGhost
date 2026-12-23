@@ -213,7 +213,11 @@ async def constraint_gate(context, constraints: List[str],
             total_budget=_GATE_TIMEOUT_S,
             task_label="constraint gate")
         if use_worker:
-            screened_off_main = served_leg(data).get("served_by") == "worker"
+            # §4ZR: …and the worker is another model than the main one (a pool that
+            # names the main server would have the same model confirm itself)
+            _on_main = getattr(llm, "_served_on_main_box", None)
+            screened_off_main = (served_leg(data).get("served_by") == "worker"
+                                 and not (callable(_on_main) and _on_main("worker") is True))
         return (data.get("choices", [{}])[0].get("message", {})
                 .get("content") or "")
 

@@ -63871,3 +63871,54 @@ thinking lines of owner requests are about placing `[src: "…"]` or counting it
 (3) I reported ~20 stray voice requests as noise; the operator: "mostly my own testing" (the cancelled ones at 15:42–15:45 are the
 Esc work of §4ZP). The listening rules were left alone. Lesson: a log of days on which a feature was being built is not evidence
 about its use.
+
+## §4ZR — The helper model's jobs move to the main model (operator 12-23: "maybe remove gemma altogether and use the mini for something else ?")
+
+Question: is Gemma E4B on nova still worth a machine. Seven days of `llm_recordings`: 13,757 worker calls, 12,967 of them keepalive or
+warm-up; the real jobs were web summaries (151), step sentences (378), memory extraction (172), probe-model (45), the constraint gate (8)
+and 15 critic calls. No picture or audio call.
+
+Measured before deciding (replays of recorded jobs, only while no owner request ran):
+- Splash keeps the conversation through side calls: a recorded 34,478-token request (33 tools) re-read 14 tokens (0.06-0.11 s) after
+  every job type and after 4 jobs at once. Engine counters over the test: 461 hits, 5 cold misses, 0 lost-state misses.
+- Speed, 173 jobs, thinking off: web summary median 7.6 -> 4.0 s (p90 17.9 -> 8.4), constraint gate 3.2 -> 1.4, the rest about equal.
+- Blind grading. Memory extraction (60): Muse 59 right, Gemma 48. Web summaries: Muse with thinking OFF answered NONE for 5 of 21
+  relevant pages and gave one wrong year; at `reasoning_effort: low` with 384 more tokens it missed 2 of 21 (Gemma: 2), kept NONE on
+  14 of 14 irrelevant pages, used a median of 100 reasoning tokens (max 299).
+- Running summaries at once buys nothing: 8 uncached pages (46,915 tokens) took 60.7 / 58.4 / 60.0 / 61.9 s at 1, 2, 4, 8 at once.
+  The engine's lanes help a short job beside a generation (a step sentence: 0.75 s against 0.70 s alone), not total throughput.
+
+Change:
+- `core/model_profile.py`: profile key `worker_effort` (job label -> reasoning level, each must be a level of the profile's `effort`),
+  `set_worker_thinking` (level + `WORKER_THINK_ROOM` = 384 tokens, or reasoning off as before; a caller's own switch wins).
+- `core/llm.py`: the worker leg uses it and logs "<label> reasons at '<level>' on <model>"; keepalive and boot warm-up leave a node
+  that is the main server alone.
+- `core/progress.py`: `worker_shares_main` / `can_narrate`: on Splash a pool on the main server writes the step sentences, as a
+  foreground call (a background call would wait for the turn to end).
+- `core/build_gates.py`: no confirm pass when the screen itself ran on the main model.
+- `tools/introspect.py`: the health line says what each pool on the main server carries (all three read "picture calls").
+- `tools/probe_model.py`: node='worker' is refused when the worker is the main model (no second subject).
+- Outside the repository: launcher `--worker-nodes` and `--critic-nodes` = the main server; profile `muse15-splash.json` gets
+  `"worker_effort": {"web summary": "low", "web summary recheck": "low"}`. Gemma's llama-server on nova stopped.
+- Docs: `reference/performance/node_offload.html#same-server`, `model_profile.html`, `start/configuration.html`,
+  `features/performance.html`, `features/infrastructure.html`.
+
+Review (a reader who did not write it, two rounds). Round 1, 8 findings, all in what the layout changes besides thinking: step
+sentences would have turned off silently (`worker_is_off_main`), the summary recheck would have run with thinking off, the boot
+warm-up pinged the main server, the gate had the main model confirm itself, the level was in no log. Fixed, except the two below.
+My fix for the sentences had its own defect, found by my test: two notions of "the same server" (`_same_server` ignores `/v1`, case and
+`localhost`; `_node_key` does not), so a pool spelled `localhost` was "shared" for the narrator and "off-main" for the client's
+background wait. `worker_shares_main` now follows the client's notion. Round 2: no blocking defect; the foreground sentence was run
+beside an open stream (0.32 s, no shared lock, a hung server = "slow" at 4 s with no breaker charge); two false wordings fixed.
+Mutants: 44 weakened versions, 44 fail the tests (2 survivors on the way: a redundant level check, removed; the `for_request` gate
+had no test, added). The harness's no-op control once "failed" because the copied tree lacked `tests/helpers.py` and `interface/`.
+
+Known and left:
+- The summary time plan does not know about the 384 reasoning tokens; a plan at its minimum can time out (raw page text is used).
+- Background jobs (memory extraction, lasting-fact checks) now wait until the owner's request ends.
+- One breaker for the main server: three failed pool calls stop the `require_healthy` callers for 60 s.
+- With `GHOST_VERIFIER_JUDGE=1` the judge's fallback is a background call behind its own request: needs a critic on another server.
+  The verifier's "cheap route" readers of a configured critic pool were not traced (judge is off).
+- Tooltips still say "the side model" (`progress.NO_SENTENCE`); spelling the pool URL another way than `--upstream-url` gives the
+  old off-main behaviour.
+- Not measured: Muse's recall of episodes worth storing; cold timing of low-thinking summaries beyond the 8-page run (7.6 s a page).

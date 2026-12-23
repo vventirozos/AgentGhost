@@ -175,6 +175,26 @@ def worker_is_off_main(llm) -> bool:
         return False
 
 
+def worker_shares_main(llm) -> bool:
+    """§4ZR: the worker pool is the main server itself AND that server answers a small call beside the
+    one it is writing (Splash: a sentence during a reply took 0.75 s against 0.70 alone, and the
+    conversation stayed cached). On llama-server such a call waits for the slot and then displaces the
+    conversation (§4RI), so there the steps keep their fixed summaries."""
+    try:
+        from . import engine as _engine
+        nodes = [n for n in (getattr(llm, "worker_clients", None) or []) if isinstance(n, dict) and n.get("url")]
+        # "the main server" as `worker_is_off_main` and the client's background wait read it (`_node_key`):
+        # a pool the client would not hold back is never called shared here
+        return bool(nodes) and not worker_is_off_main(llm) and _engine.is_splash()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def can_narrate(llm) -> bool:
+    """Is there a model a sentence may be asked of while the main model works?"""
+    return worker_is_off_main(llm) or worker_shares_main(llm)
+
+
 def enabled() -> bool:
     return os.environ.get(ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
@@ -914,7 +934,8 @@ class ProgressNarrator:
             llm = getattr(context, "llm_client", None)
             # §4UY S10: `X-Ghost-Progress: steps` — steps without sentences (no Nova call). r1: without an
             # off-main worker a call would wait for, then take, the main model's slot — the steps still show
-            if getattr(tap, "progress_sentences", True) is False or not worker_is_off_main(llm):
+            # §4ZR: …unless that server takes a small call beside its reply (`worker_shares_main`)
+            if getattr(tap, "progress_sentences", True) is False or not can_narrate(llm):
                 llm = None
             n = cls(tap, llm, request)
             try:
@@ -1105,7 +1126,10 @@ class ProgressNarrator:
         from ..utils.aio import wait_for
         try:
             data = await wait_for(
-                self.llm.chat_completion(payload, use_worker=True, is_background=True, off_main_only=True,
+                # §4ZR: a background call to a pool on the main server waits for the request to END —
+                # this request. There the sentence is asked as part of the turn it describes.
+                self.llm.chat_completion(payload, use_worker=True, is_background=not worker_shares_main(self.llm),
+                                         off_main_only=True,
                                          timeout=NARRATE_NODE_TIMEOUT_S, slot_wait=NARRATE_TIMEOUT_S,
                                          task_label="progress"),
                 NARRATE_TIMEOUT_S)

@@ -94,7 +94,7 @@
   <pre class="shell">--worker-nodes "http://100.64.0.2:8088|gemma-4-e4b"
 --critic-nodes "http://100.64.0.2:8088|gemma-4-e4b"</pre>
 
-  <p>Production points both at the same single server on the helper box Nova (Gemma 4 E4B, four slots). The separate critic server it used to run beside it was removed on 2026-10-25. The verifier's LLM judge is off (§4OW, 2026-10-14), and the pixel check moved to the main model on 2026-11-07 (<code>GHOST_VISUAL_CHECK_POOL</code> unset), so today the critic pool has no regular work. If you turn the judge back on (<code>GHOST_VERIFIER_JUDGE=1</code>), the old advice applies again: the critic must return verdicts inside <code>GHOST_VERIFY_WORKER_TIMEOUT</code> (45&nbsp;s) under real load, or its verdicts fall back onto your main model — see the verifier reference's <a href="../reference/reliability/verifier.html">judge-model selection</a> section.</p>
+  <p>Since 2026-12-23 (§4ZR) production points both at the main model's own server (<code>http://127.0.0.1:8088|Eva</code>): the Splash engine runs the small jobs beside the conversation and keeps the conversation cached, and the main model does them better than the helper model did. What changes in that layout is listed under <a href="../reference/performance/node_offload.html#same-server">a pool that names the main server</a>. Until then both named one server on the helper box Nova (Gemma 4 E4B, four slots), as in the example above; do not use the same-server layout with llama-server as the main engine. The separate critic server was removed on 2026-10-25. The verifier's LLM judge is off (§4OW, 2026-10-14), and the pixel check moved to the main model on 2026-11-07 (<code>GHOST_VISUAL_CHECK_POOL</code> unset), so today the critic pool has no regular work. If you turn the judge back on (<code>GHOST_VERIFIER_JUDGE=1</code>), the old advice applies again: the critic must return verdicts inside <code>GHOST_VERIFY_WORKER_TIMEOUT</code> (45&nbsp;s) under real load, or its verdicts fall back onto your main model — see the verifier reference's <a href="../reference/reliability/verifier.html">judge-model selection</a> section.</p>
 
   <div class="scroll">
   <table>
@@ -335,8 +335,8 @@
   <pre class="shell">--host 0.0.0.0 --port 8000                     # 127.0.0.1 if the key file is missing
 --upstream-url http://127.0.0.1:8088
 --visual-nodes "http://127.0.0.1:8088|Eva"     # vision runs on the main model
---worker-nodes "http://100.64.0.x:8088|Nova"   # the helper model (Gemma 4 E4B)
---critic-nodes "http://100.64.0.x:8088|Nova"   # the same server
+--worker-nodes "http://127.0.0.1:8088|Eva"     # the small jobs run on the main model too (§4ZR)
+--critic-nodes "http://127.0.0.1:8088|Eva"     # the same server
 --image-gen-nodes "http://100.64.0.x:8000|Ghost"
 --smart-memory 0.9 --max-context 500000 --mandatory-tor --autoadvance-idle --enable-metacog
 --self-narrative-cooldown 86400 --workspace-narrative-cooldown 21600</pre>

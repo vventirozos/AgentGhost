@@ -1025,6 +1025,9 @@ from ..core.receipt_marks import OVERVIEW_USE_LINE, OVERVIEW_USE_LINE_PUBLIC  # 
 #: §4QJ: the off-main pools the breaker tracks, in the order they are named
 _HEALTH_POOLS = (("vision", "vision"), ("image_gen", "image node"),
                  ("worker", "worker"), ("critic", "critic"))
+#: §4ZR: what a pool on the main server carries, for the health line
+_ON_MAIN_SERVER = {"vision": "picture calls", "worker": "side jobs such as page summaries",
+                   "critic": "check calls"}
 
 
 def _ago(ts, now=None) -> str:
@@ -1132,7 +1135,8 @@ def _known_nodes(context) -> List[Tuple[str, object]]:
                 # r1: the vision pool IS the main server here — a trip
                 # means its picture calls failed (busy or slow), not that
                 # the server that writes this reply is down
-                name += " (picture calls to the main model's own server)"
+                # §4ZR: …and so may the worker and critic pools be, with jobs of their own
+                name += " (" + _ON_MAIN_SERVER.get(pool, "calls") + " to the main model's own server)"
             names.setdefault(u, []).append(name)
     return [("/".join(ns) + (" (one server)" if len(ns) > 1 else ""), status.get(u))
             for u, ns in names.items()]

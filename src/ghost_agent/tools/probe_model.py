@@ -224,6 +224,14 @@ async def tool_probe_model(context, prompts: Any = None, chain: bool = False,
     if llm is None:
         return ToolOutcome.failed("Error: no model client is available. Nothing ran.",
                                   world_changed=False, reason_code="no_llm")
+    # §4ZR: a worker pool that names the main server is the SAME model — an
+    # experiment that takes it for a second subject compares a model with itself
+    _same = getattr(llm, "_served_on_main_box", None)
+    if node == "worker" and callable(_same) and _same("worker") is True:
+        return ToolOutcome.failed(
+            "Error: node='worker' is not a second model here — the worker jobs run on the main "
+            "model itself. Use node='main'; no second subject is available. Nothing ran.",
+            world_changed=False, reason_code="probe_failed")
     temperature = _clamp(temperature, 0.0, 1.5, 0.7)
     max_tokens = _clamp(max_tokens, 64, MAX_TOKENS_CAP, DEFAULT_MAX_TOKENS)
     model = getattr(getattr(context, "args", None), "model", "default")

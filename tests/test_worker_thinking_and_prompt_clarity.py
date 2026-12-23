@@ -70,8 +70,10 @@ class TestDisableThinking:
         # Must be applied to the node_payload COPY (so a fallback to the main
         # model keeps the caller's original payload intact). Anchor on the
         # pretty_log CALL, not the bare phrase — a comment elsewhere quotes it.
-        worker = src.split('pretty_log("Worker Compute"', 1)[1][:500]
-        assert "_disable_thinking(node_payload)" in worker
+        worker = src.split('pretty_log("Worker Compute"', 1)[1][:700]
+        # §4ZR: reasoning stays off unless the node's profile names a level for the job
+        # (tests/test_4zr_worker_effort.py drives the leg itself)
+        assert "_mp.set_worker_thinking(node_payload, self.node_profile(node), task_label)" in worker
         assert "node_payload = payload.copy()" in worker
 
     def test_route_timeout_bounds_the_critical_path(self):
