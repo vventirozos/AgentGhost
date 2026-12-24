@@ -42,8 +42,9 @@ in its colour that says what was asked and closes with one that says how it
 ended, with an empty line around it; every line carries its request's tag in
 that colour; when the lines of two requests are mixed, a short line says
 whose come next. The top line says what runs now. Scrolling up holds the
-screen still (G goes back to the end), t hides the thinking, and Enter opens
-the request whose lines are lowest on the screen. Dashboard is the same
+screen still (G goes back to the end), t hides the thinking, Ctrl-L clears
+the screen so that only what is written from then on shows (r brings the log
+back), and Enter opens the request whose lines are lowest on the screen. Dashboard is the same
 moment in numbers: the requests running now (how long, how long since their
 last line, what they do), the ten that finished last, today's count and the
 agent's own latest lines; Enter on a request there opens it. The four tabs after Requests count the requests read so
@@ -331,8 +332,8 @@ def split_row(rest):
 class Parsed(list):
     """The requests, oldest first; `clock` is every timed line in file order (seconds of the day, its request or
     None): what the dates are worked out from. `own` is the agent's own latest lines (tag `**`). `stream` is
-    everything in the order of the file, for the live tail: (what, request or None, line or None), where `what`
-    is "start", "line", "end" or "boot" (the agent started again)."""
+    everything in the order of the file, for the live tail: (what, request or None, line or None, its number among
+    the lines that were parsed), where `what` is "start", "line", "end" or "boot" (the agent started again)."""
     clock = ()
     own = ()
     stream = ()
@@ -356,7 +357,7 @@ def parse(lines):
                 return req
         return None
 
-    for raw in lines:
+    for n, raw in enumerate(lines):
         line = ANSI.sub("", raw).rstrip()
         if not line:
             continue
@@ -371,7 +372,7 @@ def parse(lines):
                 continue
             icon, delta, title, text = split_row(m.group(3))
             last = Event(m.group(2), icon, delta, title, text)
-            stream.append(("line", req, last))
+            stream.append(("line", req, last, n))
             if req is None:
                 own.append(last)
                 del own[:-50]
@@ -389,7 +390,7 @@ def parse(lines):
                 requests.append(req)
                 by_tag.setdefault(req.tag, []).append(req)
                 clock.append((seconds(req.time), req))
-                stream.append(("start", req, None))
+                stream.append(("start", req, None, n))
         elif line[0] == "└":
             m = END.match(line)
             last = None
@@ -398,11 +399,11 @@ def parse(lines):
                 clock.append((seconds(m.group(3)), None))
                 if req is not None:
                     req.took, req.ended = m.group(2).strip() or "finished", m.group(3)
-                    stream.append(("end", req, None))
+                    stream.append(("end", req, None, n))
         else:
             last = None
             if line.startswith("👻"):                                # the agent's banner: it started again
-                stream.append(("boot", None, None))
+                stream.append(("boot", None, None, n))
                 for r in requests:
                     if not r.took:
                         r.cut = True
@@ -449,6 +450,7 @@ class Log:
         self.lines = []
         self.requests = []
         self.read_bytes = 0
+        self.added = 0                  # whole lines that forward() added since this reading began
 
     @property
     def more(self):
@@ -510,12 +512,18 @@ class Log:
             self.lines = [""]
         self.lines[-1] += parts[0]
         self.lines.extend(parts[1:])
+        self.added += len(parts) - 1
         self.size += len(data)
         self.read_bytes += len(data)
         self.changed = datetime.datetime.fromtimestamp(st.st_mtime)
         self.requests = parse(self.lines)
         put_dates(self.requests, self.changed)
         return True
+
+    def after(self, added):
+        """The number of the first line that forward() added after `added` lines had been added (see `added`):
+        where a cleared live screen begins. Lines read later from further back do not move it."""
+        return max(0, len(self.lines) - 1 - (self.added - added))
 
     def need(self, count, enough=lambda reqs: len(reqs)):
         """Read back until `enough(requests)` reaches `count`, or the file's beginning."""
@@ -654,7 +662,19 @@ def time_line(requests):
 
 
 def step_line(e):
-    return "%s %8s  %s %s" % (e.time, e.delta, e.icon, e.title)
+    return "%s  %s  %7s  %s" % (e.time, e.icon, e.delta, e.title)
+
+
+def log_lines(e, w, indent=0):
+    """A line as the log writes it, for a screen `w` wide: time, picture, time since the request began, title,
+    text; a long text goes on under its own beginning (under the title's on a narrow screen)."""
+    head = " " * indent + "%s  %s  %7s  %-24s  " % (e.time, e.icon, e.delta, e.title)
+    if not e.text:
+        return [head.rstrip()]
+    if w - width(head) < 30:                                    # too narrow for both: the text under the title
+        return [head.rstrip()] + [" " * (indent + 6) + line for line in wrap(e.text, max(20, w - indent - 6))]
+    lines = wrap(e.text, w - width(head))
+    return [head + lines[0]] + [" " * width(head) + line for line in lines[1:]]
 
 
 def request_lines(r, tab, w, thinking=True, warnings=True):
@@ -673,9 +693,9 @@ def request_lines(r, tab, w, thinking=True, warnings=True):
         for e in events:
             if not thinking and e.title in ("thinking", "thought"):
                 continue
-            add(kind_of(e), " " * indent + step_line(e), e)
-            if e.text:
-                para(e.text, indent + 6, e=e)
+            kind = kind_of(e)
+            for line in log_lines(e, w, indent):
+                add("text" if kind == "title" else kind, line, e)
 
     asked = r.asked()
     for line in (wrap(asked, max(20, w)) if asked else []):
@@ -747,17 +767,14 @@ def request_lines(r, tab, w, thinking=True, warnings=True):
                                                (" · %d warnings" % sum(1 for e in found if e.level == "warn")) if warnings else " · warnings hidden"))
         add("gap", "")
         for e in found:
-            add(kind_of(e), "%-5s %s" % (e.level, step_line(e)), e)
-            if e.text:
-                para(e.text, e=e)
+            for i, line in enumerate(log_lines(e, w, 6)):
+                add(kind_of(e), ("%-5s " % e.level + line[6:]) if i == 0 else line, e)
         if not found:
             add("text", "  Nothing went wrong in this request, as far as its lines say.")
     elif tab == "reply":
         add("gap", "")
         said = [e for e in r.events if e.title in ("final reply", "progress", "answer streaming")]
-        for e in said:
-            add(kind_of(e), step_line(e), e)
-            para(e.text, e=e)
+        steps(said)
         if not any(e.title == "final reply" for e in said):
             add("text", "  The log holds no reply for this request.")
         else:
@@ -1033,7 +1050,7 @@ def tail_lines(stream, w, thinking=True, depth=TAIL):
         if out and out[-1][0] != "gap":
             add("gap")
 
-    for what, r, e in (stream[-depth:] if depth else stream):
+    for what, r, e in (item[:3] for item in (stream[-depth:] if depth else stream)):
         if what == "boot":
             gap()
             add("boot", "═══ the agent started again ═══")
@@ -1064,13 +1081,9 @@ def tail_lines(stream, w, thinking=True, depth=TAIL):
                 elif prev is not None:
                     gap()
                 prev = r
-            head = "%s  %s %-18s " % (e.time, e.icon, e.title)
-            indent = width(head) if w - width(head) >= 40 else 6
             kind = kind_of(e)
-            lines = wrap(e.text, max(20, w - indent)) if e.text else [""]
-            add("text" if kind == "title" else kind, head + lines[0], r, e)
-            for line in lines[1:]:
-                add("text" if kind == "title" else kind, " " * indent + line, r, e)
+            for line in log_lines(e, w):
+                add("text" if kind == "title" else kind, line, r, e)
     while out and out[-1][0] == "gap":
         out.pop()
     return out
@@ -1207,7 +1220,7 @@ def browse(log, size):
             return text
 
         view = View(log, size)
-        state = {"warnings": True, "thinking": True}
+        state = {"warnings": True, "thinking": True, "cleared": None}
         made = {}                                    # the reports, until what they count changes
 
         def show(req, at=None):
@@ -1306,9 +1319,14 @@ def browse(log, size):
                 grew = log.forward()
                 if grew:
                     made.clear()
+                if log.swapped:
+                    state["cleared"] = None
                 h, w = scr.getmaxyx()
                 room = max(1, h - 3)
                 stream = getattr(log.requests, "stream", ())
+                if state["cleared"] is not None:                 # Ctrl-L: only what was written since
+                    first = log.after(state["cleared"])
+                    stream = [item for item in stream if item[3] >= first]
                 if follow or held is None:                       # paused: the screen keeps what it shows
                     held = tail_lines(stream, w - 5, state["thinking"], depth)
                 lines = held
@@ -1327,9 +1345,11 @@ def browse(log, size):
                     elif kind != "gap":
                         put(2 + i, 0, gutter(r), of(r) if r is not None else curses.A_DIM)
                         put(2 + i, 4, text, kinds.get(kind, 0) if r is not None or kind != "text" else curses.A_DIM)
+                if not lines and state["cleared"] is not None:
+                    put(3, 4, "Cleared. New lines of the log will appear here; r shows the log again.", curses.A_DIM)
                 if log.swapped:
                     log.swapped, held = False, None
-                foot = " %s   Tab 1–7 tabs · ↑↓ PgUp PgDn scroll · Enter open the request · t thinking %s · q quit " % (
+                foot = " %s   Tab 1–7 tabs · ↑↓ PgUp PgDn scroll · Enter open the request · t thinking %s · Ctrl-L clear · q quit " % (
                     "● live" if follow else "paused: G goes back to the end", "on" if state["thinking"] else "off")
                 put(h - 1, 0, foot, curses.A_REVERSE, fill=True)
                 scr.refresh()
@@ -1337,6 +1357,8 @@ def browse(log, size):
                     k = scr.get_wch()
                 except curses.error:
                     continue
+                if k == "\x0c":                                  # Ctrl-L: an empty screen, then only what comes
+                    state["cleared"], follow, depth = log.added, True, TAIL
                 if k in (curses.KEY_RESIZE, "\x0c"):
                     scr.clear()
                     held = None
@@ -1366,7 +1388,7 @@ def browse(log, size):
                 elif k == "r":
                     log.reload()
                     made.clear()
-                    follow, held = True, None
+                    follow, held, state["cleared"] = True, None, None
                 elif k in ("\n", "\r", curses.KEY_ENTER, curses.KEY_RIGHT, "l"):
                     shown = [r for _, _, r, _ in lines[top: top + room] if r is not None]
                     if shown:                                    # the request whose lines are lowest on the screen

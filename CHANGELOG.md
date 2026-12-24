@@ -15,6 +15,9 @@ Entries before 2026-12-08 were written afterwards from that journal.
   says whose lines come next when two requests are mixed.
 - The earlier live view (what runs now, what finished lately, today) is the second tab, Dashboard.
 - The screen is drawn again after the terminal changes size (a pane that shrank kept it shifted); Ctrl-L does it on demand.
+- In Live, Ctrl-L clears the screen: only what is written from then on shows, and `r` brings the log back.
+- A line in an opened request now reads as the log writes it: title and text on one line, a long text under its own
+  beginning.
 
 ## 2026-12-24 — Every request says what it was sent
 

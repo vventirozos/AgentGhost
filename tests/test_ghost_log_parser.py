@@ -136,13 +136,36 @@ def test_the_request_as_text_fits_the_screen_and_can_leave_the_thinking_out(glp)
     assert max(glp.width(t) for _, t in lines) <= 60
     kinds = [k for k, _ in lines]
     assert "dim" in kinds and "bad" in kinds and "call" in kinds
-    assert "".join(t.strip() for k, t in lines if k == "text").count("x") == 300, "a long word is cut into lines, not lost"
+    assert "".join(t.strip() for k, t in lines if k == "bad").count("x") == 300, "a long word is cut into lines, not lost"
     assert "dim" not in [k for k, _ in glp.detail_lines(r, 60, thinking=False)]
 
 
 def test_no_room_means_no_text(glp):
     """A pane narrower than the tab bar: a cut that still returned "…" wrote into the last column of the line."""
     assert glp.clip("Statistics", 0) == "" and glp.clip("Statistics", -3) == "" and glp.clip("Statistics", 1) == "…"
+
+
+def test_a_line_reads_as_the_log_writes_it_and_live_can_begin_at_a_line(glp, tmp_path):
+    """Time, picture, time since the start, title and text on one line, a long text under its own beginning: a
+    title on one line and its text on the next was harder to read than the log itself."""
+    e = glp.Event("22:46:44", "👣", "+6.59s", "progress", "I checked the weather for home and found light rain. " * 3)
+    lines = glp.log_lines(e, 110)
+    assert lines[0].startswith("22:46:44  👣   +6.59s  progress                  I checked the weather")
+    assert len(lines) > 1 and all(l.startswith(" " * 46 + "I") or l.startswith(" " * 46) for l in lines[1:]) and max(glp.width(l) for l in lines) <= 110
+    assert glp.log_lines(glp.Event("22:46:44", "💬", "+0.10s", "llm request", ""), 110) == ["22:46:44  💬   +0.10s  llm request"]
+    narrow = glp.log_lines(e, 60)
+    assert narrow[0] == "22:46:44  👣   +6.59s  progress" and narrow[1].startswith("      I checked") and max(glp.width(l) for l in narrow) <= 60
+    path = tmp_path / "ghost-agent.log"
+    path.write_text(start("A1", "a1b2c3d4", "10:00:00") + "\n" + row("A1", "10:00:01", "llm request", "Turn 1", "+1.00s") + "\n", encoding="utf-8")
+    log = glp.Log(str(path))
+    log.forward()
+    cleared = log.added                                                             # Ctrl-L here
+    shown = lambda: [item[2].title if item[2] else item[0] for item in log.requests.stream if item[3] >= log.after(cleared)]
+    assert shown() == []
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(row("A1", "10:00:02", "tool call", "recall", "+2.00s", "🧰") + "\n" + end("A1", "10:00:04", "+4.00s") + "\n")
+    assert log.forward() and shown() == ["tool call", "end"]
+    assert [k for k, _, _, _ in glp.tail_lines([i for i in log.requests.stream if i[3] >= log.after(cleared)], 100)] == ["switch", "call", "end"]
 
 
 def test_wide_characters_count_as_two_columns(glp):
