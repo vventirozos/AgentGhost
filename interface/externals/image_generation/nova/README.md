@@ -1,15 +1,18 @@
-# Image node on nova (FLUX.2 klein 9B with a LoRA, or Qwen-Image-2.1 Turbo)
+# Image node on nova (Qwen-Image-2.1 Turbo, or FLUX.2 klein 9B with a LoRA)
 
 One server, two model families, chosen by `IMAGE_NODE_FAMILY` in the service file. Both run 4-bit
 through mflux / MLX with the same HTTP API as the image node on ghost (`~/Data/AI/ImgGen/server.py`
 there). Installed as the LaunchDaemon `com.local.image-node`, bound to the tailnet address
 `100.64.0.2:8000`.
 
-- **`klein-9b` (served since 2026-12-24):** FLUX.2 klein 9B, 4 steps, with the SNOFS LoRA applied
-  when the model is built. See "klein 9B" below.
-- **`qwen` (the default of the file, served 2026-12-23 to 12-24):** Qwen-Image-2.1 Turbo with the
-  Heretic (refusal-ablated) text encoder, 8 steps. Every section below without "klein" in its
-  title describes this family.
+- **`qwen` (the default of the file; served since 2026-12-23, except one hour on 12-24):**
+  Qwen-Image-2.1 Turbo with the Heretic (refusal-ablated) text encoder, 8 steps. Every section
+  below without "klein" in its title describes this family.
+  Since 2026-12-24 12:24 the service file points `IMAGE_NODE_MODEL` at the Sakura folder
+  instead of the Heretic one (see "Sakura text encoder"); the picture model is the same.
+- **`klein-9b` (served 2026-12-24 from about 10:10 to 11:10, then dropped by the operator):**
+  FLUX.2 klein 9B, 4 steps, with the SNOFS LoRA applied when the model is built. See "klein 9B"
+  below, which also says why it was dropped.
 
 Until 2026-12-23 this node served FLUX.2 klein 4B. The klein server file is kept as
 `server.py.pre-qwen-20261223`; its weights were deleted, so it cannot run without downloading
@@ -19,6 +22,26 @@ This folder in the agent's repository (`interface/externals/image_generation/nov
 the node runs a copy in `~/Data/AI/image-node/` on nova. After a change here: copy `server.py`
 there and restart the service (see Service). The address `100.64.0.2` in this copy is a placeholder
 for nova's tailnet address.
+
+## Sakura text encoder (served since 2026-12-24)
+
+`~/Data/AI/Models/sakura-qwen21-q4` on nova: the stock Turbo picture model and decoder at 4-bit
+(`OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit`, as links into `qwen-image-2.1-turbo-stock-q4`, which
+must stay on disk) with the Sakura text encoder
+(`webmp3/Sakura-Qwen-Image-2.1-Turbo-Uncensored-GGUF`, file
+`Sakura-TextEncoder-Qwen3VL-8B-Uncensored-bf16.safetensors`) saved at 4-bit by
+`~/Data/AI/Models/sakura-src/export_text_encoder.py` (peak 3.2 GB, under a minute).
+
+- Sakura's own picture model is the stock Turbo model, only compressed, and its GGUF files are not
+  read by mflux; the stock 4-bit picture model is byte-identical to the one in the Heretic folder.
+- Measured (1152x768, 8 steps): 143 s and 151 s for new pictures, 199 s for a one-picture edit,
+  peak 7.9 to 9.1 GiB, no swap growth. With the same prompts and seeds the Heretic, official and
+  Sakura encoders gave nearly the same pictures on three neutral prompts. Not measured: restricted
+  prompts.
+- `/health` still prints the label "Qwen-Image-2.1 Turbo Heretic" (fixed text in `server.py`).
+- Published as `Sakura-Qwen-Image-2.1-Turbo-Uncensored-mflux-4bit` on Hugging Face.
+- Back to Heretic: remove the `IMAGE_NODE_MODEL` key from the service file (copy without it:
+  `com.local.image-node.plist.pre-sakura-20261224`), then `launchctl bootout` and `bootstrap`.
 
 ## Files
 
@@ -167,7 +190,12 @@ subjects, not scenes. Without the flag the PNG is always RGB.
 | PNG | RGBA | RGB; RGBA only for a see-through result | |
 | `/health` | `ok`, `ready`, `load_error` | the same three, plus `model`, `busy`, `footprint_gib`, `swap_used_mb`, `last_render` | for the test script |
 
-## klein 9B (served since 2026-12-24)
+## klein 9B (served for one hour on 2026-12-24)
+
+**Dropped the same day.** The operator: "i don't like klein, faceswaps don't work and i got out of
+memory errors". The log shows one `507` at 10:53: a one-picture edit grew swap by 0.9 GB in its
+first step and the guard stopped it. The service file has no family setting again, so the node
+serves Qwen-Image. The klein files stay on nova; to serve klein again, set the two values below.
 
 Service file settings: `IMAGE_NODE_FAMILY=klein-9b` and
 `IMAGE_NODE_LORA=~/Data/AI/Models/snofs-klein9b/Klein9b/klein_snofs_v1_4.safetensors` (written

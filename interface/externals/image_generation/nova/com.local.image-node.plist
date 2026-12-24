@@ -6,12 +6,10 @@
 	<dict>
 		<key>HOME</key>
 		<string>/Users/vasilis</string>
-		<key>IMAGE_NODE_FAMILY</key>
-		<string>klein-9b</string>
 		<key>IMAGE_NODE_HOST</key>
 		<string>tailnet</string>
-		<key>IMAGE_NODE_LORA</key>
-		<string>/Users/vasilis/Data/AI/Models/snofs-klein9b/Klein9b/klein_snofs_v1_4.safetensors</string>
+		<key>IMAGE_NODE_MODEL</key>
+		<string>/Users/vasilis/Data/AI/Models/sakura-qwen21-q4</string>
 	</dict>
 	<key>ExitTimeOut</key>
 	<integer>30</integer>
