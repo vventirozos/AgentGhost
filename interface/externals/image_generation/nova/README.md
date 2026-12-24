@@ -1,9 +1,15 @@
-# Image node on nova (Qwen-Image-2.1 Turbo, Heretic text encoder)
+# Image node on nova (FLUX.2 klein 9B with a LoRA, or Qwen-Image-2.1 Turbo)
 
-Serves Qwen-Image-2.1 Turbo with the Heretic (refusal-ablated) text encoder, 4-bit, through
-mflux / MLX, with the same HTTP API as the image node on ghost (`~/Data/AI/ImgGen/server.py`
+One server, two model families, chosen by `IMAGE_NODE_FAMILY` in the service file. Both run 4-bit
+through mflux / MLX with the same HTTP API as the image node on ghost (`~/Data/AI/ImgGen/server.py`
 there). Installed as the LaunchDaemon `com.local.image-node`, bound to the tailnet address
 `100.64.0.2:8000`.
+
+- **`klein-9b` (served since 2026-12-24):** FLUX.2 klein 9B, 4 steps, with the SNOFS LoRA applied
+  when the model is built. See "klein 9B" below.
+- **`qwen` (the default of the file, served 2026-12-23 to 12-24):** Qwen-Image-2.1 Turbo with the
+  Heretic (refusal-ablated) text encoder, 8 steps. Every section below without "klein" in its
+  title describes this family.
 
 Until 2026-12-23 this node served FLUX.2 klein 4B. The klein server file is kept as
 `server.py.pre-qwen-20261223`; its weights were deleted, so it cannot run without downloading
@@ -73,8 +79,12 @@ Test (the service must be running; pictures go to `test-out-qwen/`; about 30 min
 | `GHOST_API_KEY` | file `~/Data/AI/.ghost_api_key` | the key; `''` turns auth off |
 | `IMAGE_NODE_HOST` | `0.0.0.0` | as ghost. The service sets `tailnet` = the tailnet address only |
 | `IMAGE_NODE_PORT` | `8000` | |
-| `IMAGE_NODE_MODEL` | `~/Data/AI/Models/qwen-image-2.1-turbo-heretic-q4` | the model folder |
-| `IMAGE_NODE_STEPS` | `8` | default step count, 4 to 8. `6` saves about 35 s a picture |
+| `IMAGE_NODE_FAMILY` | `qwen` | `qwen` or `klein-9b`. Another value stops the start |
+| `IMAGE_NODE_MODEL` | `~/Data/AI/Models/qwen-image-2.1-turbo-heretic-q4`; for klein `~/Data/AI/Models/flux2-klein-9b-q4` | the model folder |
+| `IMAGE_NODE_LORA` | none | klein only: one LoRA file, applied at build time and never merged into the weights |
+| `IMAGE_NODE_LORA_SCALE` | `1.0` | klein only: 0 to 2 |
+| `IMAGE_NODE_STEPS` | `8`; for klein `4` | default step count, 4 to 8. For Qwen `6` saves about 35 s a picture |
+| `IMAGE_NODE_VAE_ENCODE_TILE` | `512` | klein only: reference pictures are encoded in tiles of this many pixels; `0` = untiled |
 | `IMAGE_NODE_BUSY_WAIT_S` | `780` | how long a second request queues before `503 GPU busy` |
 | `IMAGE_NODE_GEN_TIMEOUT_S` | `600` | a render past this stops at its next step, `504` |
 | `IMAGE_NODE_MAX_REFERENCES` | `3` | 1 to 3. One reference is an edit (full size). Several are photos of subjects, read small (see Memory) |
@@ -143,7 +153,7 @@ subjects, not scenes. Without the flag the PNG is always RGB.
 | Guidance | clamped to 1.0 | always 1.0 | distilled model |
 | `negative_prompt` | used only above guidance 1, so never | accepted, never used | same effect |
 | `transparent` | RGBA through a prompt template | the same, and RGB when nothing came out see-through | see above |
-| References | 1 at most | 1 at most | two do not fit in memory |
+| References | 1 at most | up to 3: one full-size (an edit) or several small ones | two full-size ones do not fit in memory |
 | First reference | fitted to the render size (crop or white bars) | same | the agent pastes parts of the result back |
 | Body cap | 24 MB | 56.5 MB | up to three references |
 | Sizes | 256-1152 per side, 1152x768 pixels, /32 | same | the agent's texts name this budget |
@@ -153,9 +163,72 @@ subjects, not scenes. Without the flag the PNG is always RGB.
 | Out of memory | `507` from sd-cli's output, NvMap retry | `507` when swap grows 700 MB in one render; process ends at 1400 MB | no NvMap here; other services share the machine |
 | `501` editing unavailable | when the vision projector is missing | never | no separate file for edits |
 | PNG | RGBA | RGB; RGBA only for a see-through result | |
-| `/health` | `ok`, `ready`, `load_error` | the same three, plus `busy`, `footprint_gib`, `swap_used_mb`, `last_render` | for the test script |
+| `/health` | `ok`, `ready`, `load_error` | the same three, plus `model`, `busy`, `footprint_gib`, `swap_used_mb`, `last_render` | for the test script |
 
-## Rollback to klein
+## klein 9B (served since 2026-12-24)
+
+Service file settings: `IMAGE_NODE_FAMILY=klein-9b` and
+`IMAGE_NODE_LORA=~/Data/AI/Models/snofs-klein9b/Klein9b/klein_snofs_v1_4.safetensors` (written
+as a full path).
+
+- **Model:** `mflux-community/flux2-klein-9b-mflux-q4` in `~/Data/AI/Models/flux2-klein-9b-q4`
+  (8.9 GB, public, not gated). The base model is under the FLUX Non-Commercial License.
+- **LoRA:** SNOFS v1.4 for klein 9B from its author's repository `Ashen3/SNOFS` (1.09 GB,
+  sha256 `512c7f1d...`). Its licence allows local use and forbids merging it into another weights
+  file and passing it on, so the server builds the model with `bake_lora=False` and the file is not
+  in this repository. The licence text is beside the file on nova.
+- **Why this model:** the operator asked for it as the main model. It draws nudity without the
+  refusals of plain klein, and a new picture takes 107 s against 150 s.
+
+Measured through the service on 2026-12-24 (1152x768, 4 steps, LoRA scale 1.0, swap never grew):
+
+| Request | Seconds | Peak footprint |
+|---|---|---|
+| new picture | 107 | 9.1 GiB |
+| edit with one reference (full size) | 225 | 10.5 GiB |
+| two references (each scaled to 512 x 512 of area) | 176 | 10.0 GiB |
+| three references | 210 | 10.5 GiB |
+| two references at FULL size, outside the service | 401 | 12.0 GiB, swap grew 1.6 GB |
+
+A step takes 25 s for a new picture, 54 s with one full-size reference, 42 s and 51 s with two and
+three small ones. Start-up render (256x256): 22 s. This family uses about 2 GiB more than Qwen at
+every request type.
+
+How it differs from the Qwen family inside the server:
+
+- two mflux classes, `Flux2Klein` for a new picture and `Flux2KleinEdit` when the request has
+  references; both are built per request with lazy weights, as for Qwen;
+- the text encoder is dropped right after the prompt is encoded, one stage before mflux's memory
+  saver would drop it, so the references are encoded without it;
+- klein reads a reference at the size of its file. With several references the server scales each
+  down to `IMAGE_NODE_MULTI_REF_RES` squared of area itself (Qwen gets mflux's
+  `output_resolution` for the same purpose);
+- reference pictures are VAE-encoded in tiles, and the latents are cast back to the model's
+  precision (the tiled encoder returns float32, which made every step slower on klein 4B);
+- no transparent output: `transparent: true` is accepted and the PNG is opaque. The agent's
+  launcher sets `GHOST_IMAGE_TRANSPARENT=0` so its texts say so.
+
+Seen in the test pictures: sign text spelled right; an edit ("change the coat to yellow") changed
+the coat and also redrew the shop front, so edits do not keep the rest of the picture exactly; with
+two and three photos of people the scene is one shared place, and the likeness is good for a
+distinctive face and weaker for a plain one. Not tested: face swap, adding a subject to an existing
+picture, long runs (idle footprint over many renders).
+
+At start the klein family renders twice at 256x256, a new picture and then an edit of it (51 s
+together): the two request types use different mflux classes, so both are proven before the node
+says ready.
+
+Open: the idle footprint rises by about 0.08 GiB with every render until the process restarts, in
+both families (seen in the log since 2026-12-23; not MLX's buffer cache, cause not found). With
+klein's higher peaks this leaves less room: after some tens of renders without a restart the swap
+guard may stop a render with `507`. Restarting the service resets it. One real two-photo request
+on 2026-12-24 grew swap by 0.3 GB at its highest point, inside the guard's 0.7 GB.
+
+Back to Qwen: remove `IMAGE_NODE_FAMILY` and `IMAGE_NODE_LORA` from the service file, restart the
+service, and put the agent's launcher back (`start-ghost-agent.sh.pre-klein9b-20261224`). The
+server file before this change is `server.py.pre-klein9b-20261224` on nova.
+
+## Rollback to klein 4B
 
 The klein weights are gone, so a rollback needs them again:
 

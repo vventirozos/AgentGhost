@@ -1,7 +1,9 @@
 """
 Image node on nova: Qwen-Image-2.1 Turbo with the Heretic text encoder (4-bit, mflux / MLX)
 behind the SAME HTTP contract as the image node on ghost (ImgGen/server.py there: Qwen-Image 2.1
-Turbo through sd-cli).
+Turbo through sd-cli). With IMAGE_NODE_FAMILY=klein-9b the same server serves FLUX.2 klein 9B
+(4 steps) with an optional LoRA instead; what differs for it is marked "klein" below and in the
+README under "klein 9B".
 
   POST /v1/images/generations  (alias /generate)   key in X-Ghost-Key
   GET  /health   GET /ready   GET /props            open
@@ -11,7 +13,8 @@ client reads ("GPU busy", "do not retry", 503 while warming up). What differs is
 README under "Differences from ghost".
 
 How it runs here
-  * ONE model (mflux's QwenImage21Edit) makes new pictures and edits.
+  * ONE model (mflux's QwenImage21Edit) makes new pictures and edits. (The klein family has two
+    classes, one for each; the rest of this list holds for it with its own figures, see README.)
   * NOTHING of the model stays loaded between requests. The machine has 16 GB and other services;
     the text encoder (4.9 GB), the transformer (4.0 GB) and the float32 VAE decode (about 6 GiB
     for a few seconds) do not fit together. Each request therefore runs what mflux's `--low-ram`
@@ -65,8 +68,21 @@ def _env_float(name: str, default: float) -> float:
 # ---------------------------------------------------------------------------
 # Tunables. Measured on nova (base M4 Mac mini, 16 GB) at 1152x768, 8 steps.
 # ---------------------------------------------------------------------------
-MODEL_DIR = Path(os.environ.get(
-    "IMAGE_NODE_MODEL", str(Path.home() / "Data/AI/Models/qwen-image-2.1-turbo-heretic-q4")))
+# Which model family this node serves. "qwen" = Qwen-Image-2.1 Turbo (the figures in this file
+# without another label are its figures). "klein-9b" = FLUX.2 klein 9B, with an optional LoRA
+# (IMAGE_NODE_LORA) that is applied when the model is built and never merged into the weights.
+# An unknown value stops the start: a node must not serve another model than the one asked for.
+FAMILY = (os.environ.get("IMAGE_NODE_FAMILY") or "").strip().lower() or "qwen"
+if FAMILY not in ("qwen", "klein-9b"):
+    raise SystemExit(f"IMAGE_NODE_FAMILY={FAMILY!r} is not one of: qwen, klein-9b")
+KLEIN = FAMILY == "klein-9b"
+MODEL_DIR = Path(os.environ.get("IMAGE_NODE_MODEL", str(Path.home() / (
+    "Data/AI/Models/flux2-klein-9b-q4" if KLEIN else "Data/AI/Models/qwen-image-2.1-turbo-heretic-q4"))))
+# klein only. The file is read at every render (the weights are lazy), scale 1.0 = as trained.
+LORA_PATH = (os.environ.get("IMAGE_NODE_LORA") or "").strip() if KLEIN else ""
+if LORA_PATH:
+    LORA_PATH = str(Path(LORA_PATH).expanduser())
+LORA_SCALE = max(0.0, min(2.0, _env_float("IMAGE_NODE_LORA_SCALE", 1.0)))
 OUT_DIR = Path(os.environ.get("IMAGE_NODE_TMP", str(ROOT / "tmp")))
 HOST = os.environ.get("IMAGE_NODE_HOST", "0.0.0.0")          # as ghost binds
 PORT = int(os.environ.get("IMAGE_NODE_PORT", "8000") or 8000)
@@ -85,11 +101,15 @@ ASPECT_BAND = 0.02
 # The Turbo checkpoint is distilled to 8 steps on fixed sigma nodes (model_index.json). mflux
 # samples the same curve at evenly spaced points for another count. Measured: 6 is clean and a
 # little softer, 4 leaves a grid pattern. IMAGE_NODE_STEPS sets the default without a code change.
+# klein 9B is distilled to 4 steps (measured: 25 s a step for a new picture); 8 was no better on
+# klein 4B, so 4 is its default and 8 its ceiling.
 MIN_STEPS = 4
 MAX_STEPS = 8                 # a caller may ask up to this; GEN_TIMEOUT_S covers it
-DEFAULT_STEPS = int(max(MIN_STEPS, min(MAX_STEPS, _env_float("IMAGE_NODE_STEPS", 8))))
+DEFAULT_STEPS = int(max(MIN_STEPS, min(MAX_STEPS, _env_float("IMAGE_NODE_STEPS", 4 if KLEIN else 8))))
 GUIDANCE = 1.0                # distilled: guidance stays 1.0, whatever is asked (ghost clamps to 1 too)
 
+# klein 9B at its 4 steps: new image 107 s, 1 reference 225 s (2.7x under the limit); at the
+# 8 steps a caller may ask, an edit is about 445 s (54 s a step), still inside it.
 # Measured here (8 steps, 1152x768): new image ~155 s, 1 reference ~200 s. 600 s is 3x the
 # slowest measured and leaves room for a second reference.
 GEN_TIMEOUT_S = _env_float("IMAGE_NODE_GEN_TIMEOUT_S", 600.0)
@@ -116,6 +136,10 @@ MAX_BODY_BYTES = int(MAX_REFERENCES * 16.5 * 1024 * 1024) + 7 * 1024 * 1024
 
 MLX_CACHE_LIMIT_GB = _env_float("IMAGE_NODE_MLX_CACHE_GB", 1.0)   # what --low-ram sets; the figures were measured with it
 BASE_MODEL = "qwen-image-2.1-turbo"
+MODEL_LABEL = ("FLUX.2 klein 9B" + (" + LoRA" if LORA_PATH else "")) if KLEIN else "Qwen-Image-2.1 Turbo Heretic"
+# klein: the reference pictures are VAE-encoded in tiles of this many pixels (0 = untiled).
+# Untiled, one 1152x768 reference cost ~4.3 GiB for a second on klein 4B, the peak of every edit.
+VAE_ENCODE_TILE = int(_env_float("IMAGE_NODE_VAE_ENCODE_TILE", 512))
 # The model's own wording for a picture with a transparent background (Qwen-Image-2.1 model card).
 TRANSPARENT_PREFIX = "This is an RGBA image with transparency. "
 TRANSPARENT_SUFFIX = " The image has alpha channel and the background is transparent."
@@ -161,7 +185,7 @@ def _log(msg: str) -> None:
 def _public(msg) -> str:
     """An error text a caller may see: server paths reduced to their last part."""
     s = str(msg)
-    for p in (str(OUT_DIR.resolve()), str(OUT_DIR), str(MODEL_DIR), str(ROOT)):
+    for p in (str(OUT_DIR.resolve()), str(OUT_DIR), str(MODEL_DIR), LORA_PATH, str(ROOT)):
         if p and p in s:
             s = s.replace(p, Path(p).name)
     return s.replace(str(Path.home()), "~")
@@ -356,38 +380,98 @@ class Engine:
         os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
         os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
         os.environ.setdefault("MFLUX_CACHE_DIR", str(ROOT / "mflux-cache"))
-        for part in ("transformer", "vae", "text_encoder", "processor"):
-            if not (MODEL_DIR / part / ("config.json" if part != "processor" else "tokenizer.json")).is_file():
-                raise FileNotFoundError(f"missing model part: {part}")
+        if KLEIN:
+            for part in ("transformer", "vae", "text_encoder", "tokenizer"):
+                if not (MODEL_DIR / part).is_dir():
+                    raise FileNotFoundError(f"missing model part: {part}")
+            if LORA_PATH and not Path(LORA_PATH).is_file():
+                raise FileNotFoundError("missing LoRA file (IMAGE_NODE_LORA)")
+        else:
+            for part in ("transformer", "vae", "text_encoder", "processor"):
+                if not (MODEL_DIR / part / ("config.json" if part != "processor" else "tokenizer.json")).is_file():
+                    raise FileNotFoundError(f"missing model part: {part}")
         t = time.monotonic()
         import mlx.core as mx
         from mflux.callbacks.instances.memory_saver import MemorySaver
-        from mflux.models.common.resolution.config_resolution import ConfigResolution
-        from mflux.models.qwen21.variants.edit.qwen_image_21_edit import QwenImage21Edit
         self.mx = mx
         self._MemorySaver = MemorySaver
-        self._Model = QwenImage21Edit
-        self._config = ConfigResolution.resolve_restricted(
-            str(MODEL_DIR), "qwen-image-2.1", model_path=str(MODEL_DIR),
-            extra_keys=(BASE_MODEL,), base_model=BASE_MODEL)
+        if KLEIN:
+            from mflux.models.common.config.model_config import ModelConfig
+            from mflux.models.common.vae.tiling_config import TilingConfig
+            from mflux.models.flux2.variants import Flux2Klein, Flux2KleinEdit
+            self._Model, self._EditModel = Flux2Klein, Flux2KleinEdit
+            self._config = ModelConfig.flux2_klein_9b()
+            # decode tiles None: this VAE decodes in strips on its own; were mflux ever to send
+            # it through the tiled decoder, the tiles would show as colour offsets
+            self._tiling = (TilingConfig(vae_decode_tiles_per_dim=None,
+                                         vae_encode_tiled=True, vae_encode_tile_size=VAE_ENCODE_TILE,
+                                         vae_encode_tile_overlap=min(64, VAE_ENCODE_TILE // 4))
+                            if VAE_ENCODE_TILE > 0 else None)
+            self._patch_reference_encode(ModelConfig.precision)
+        else:
+            from mflux.models.common.resolution.config_resolution import ConfigResolution
+            from mflux.models.qwen21.variants.edit.qwen_image_21_edit import QwenImage21Edit
+            self._Model = self._EditModel = QwenImage21Edit
+            self._config = ConfigResolution.resolve_restricted(
+                str(MODEL_DIR), "qwen-image-2.1", model_path=str(MODEL_DIR),
+                extra_keys=(BASE_MODEL,), base_model=BASE_MODEL)
         mx.set_cache_limit(int(MLX_CACHE_LIMIT_GB * 1000**3))
         self.loaded = True
         _log(f"mflux imported in {time.monotonic() - t:.1f}s (nothing of the model stays loaded; "
              f"footprint {footprint_gib():.2f} GiB)")
 
-    def _build(self):
+    def _patch_reference_encode(self, precision) -> None:
+        """klein: the tiled encoder assembles its tiles in numpy and returns FLOAT32 latents;
+        joined to the picture's own latents they made every step run in float32 (measured on
+        klein 4B: 24 s a step instead of 20, and 1.25 GiB more). Cast them back to the model's
+        precision, evaluated here so that the encode is finished (and its memory returned)
+        before the first step. A patch on mflux's class, applied once."""
+        from mflux.models.flux2.variants.edit import flux2_klein_edit_helpers as helpers_mod
+        H = helpers_mod._Flux2KleinEditHelpers
+        if getattr(H, "_image_node_patched", False):
+            return
+        orig = H.prepare_reference_image_conditioning
+        mx = self.mx
+
+        def prepare(*a, **k):
+            _checkpoint("before the references")
+            latents, ids = orig(*a, **k)
+            if latents is not None:
+                if latents.dtype != precision:
+                    latents = latents.astype(precision)
+                mx.eval(latents, ids)
+                gc.collect()
+                mx.clear_cache()
+            return latents, ids
+
+        H.prepare_reference_image_conditioning = staticmethod(prepare)
+        H._image_node_patched = True
+
+    def _build(self, editing: bool = False):
         """A model object with LAZY weights (each is read when a forward pass first needs it),
         mflux's memory saver (text encoder dropped before the steps, transformer dropped before
-        the decode, tiled reference encode, buffer-cache limit) and the step guard."""
+        the decode, tiled reference encode, buffer-cache limit) and the step guard.
+        klein has one class for new pictures and one for pictures with references; its LoRA is
+        applied to the layers at build time (`bake_lora=False`: the weights are never merged)."""
         try:
-            model = self._Model(quantize=None, model_path=str(MODEL_DIR), model_config=self._config)
+            if KLEIN:
+                extra = (dict(lora_paths=[LORA_PATH], lora_scales=[LORA_SCALE], bake_lora=False)
+                         if LORA_PATH else {})
+                model = (self._EditModel if editing else self._Model)(
+                    quantize=None, model_path=str(MODEL_DIR), model_config=self._config, **extra)
+            else:
+                model = self._Model(quantize=None, model_path=str(MODEL_DIR), model_config=self._config)
         except Exception as e:  # noqa: BLE001
             raise RenderLoadError(f"model could not be loaded: {type(e).__name__}: {e}") from e
         saver = self._MemorySaver(model=model, keep_transformer=False,
                                   cache_limit_bytes=int(MLX_CACHE_LIMIT_GB * 1000**3), num_seeds=1)
+        if KLEIN and self._tiling is not None and getattr(model, "tiling_config", None) is None:
+            # mflux does not tile this VAE on its own; the decode ignores this setting
+            model.tiling_config = self._tiling
         model.callbacks.register(saver)          # first: it frees, then the guard measures
         model.callbacks.register(_StepGuard())
-        orig = model._encode_prompt
+        name = "_encode_prompt_pair" if KLEIN else "_encode_prompt"
+        orig = getattr(model, name)
 
         def encode(*a, **k):
             _checkpoint("before the prompt")
@@ -396,10 +480,17 @@ class Engine:
             self.mx.eval(*[x for x in out if isinstance(x, self.mx.array)])
             self.timing["prompt"] = self.timing.get("prompt", 0.0) + time.monotonic() - t
             _stage("prompt")
+            if KLEIN:
+                # one stage earlier than the memory saver: the references are VAE-encoded
+                # without the text encoder in memory
+                model.text_encoder = None
+                gc.collect()
+                self.mx.clear_cache()
+                _stage("dropped")
             _checkpoint("after the prompt")
             return out
 
-        model._encode_prompt = encode
+        setattr(model, name, encode)
         return model
 
     def render(self, prompt: str, width: int, height: int, steps: int, seed: int,
@@ -412,9 +503,11 @@ class Engine:
         model = None
         data = b""
         try:
-            model = self._build()
+            model = self._build(editing=bool(ref_paths))
             self.timing["build"] = time.monotonic() - t
             _stage("build")
+            if KLEIN:
+                transparent = False        # this model has no alpha output: the PNG is opaque
             if transparent:
                 prompt = TRANSPARENT_PREFIX + prompt.rstrip() + ("" if prompt.rstrip().endswith((".", "!", "?")) else ".") \
                     + TRANSPARENT_SUFFIX
@@ -422,7 +515,9 @@ class Engine:
                       guidance=GUIDANCE)
             if ref_paths:
                 kw["image_paths"] = list(ref_paths)
-                if len(ref_paths) > 1:
+                # klein reads each reference at the size of its file: `_generate_png` has
+                # already scaled several references down to MULTI_REF_RES
+                if len(ref_paths) > 1 and not KLEIN:
                     # mflux scales EVERY reference to this area (default 1024: a full picture each)
                     kw["output_resolution"] = MULTI_REF_RES
             img = model.generate_image(**kw)
@@ -452,7 +547,8 @@ class Engine:
                 model.text_encoder = None
                 model.transformer = None
                 model.vae = None
-                model.prompt_cache = {}
+                if not KLEIN:
+                    model.prompt_cache = {}
             model = None
             gc.collect()
             self.mx.clear_cache()
@@ -706,7 +802,7 @@ def fit_reference(data: bytes, width: int, height: int) -> bytes:
 
 
 @_reference_errors
-def fit_extra_reference(data: bytes) -> bytes:
+def fit_extra_reference(data: bytes, max_pixels: int = 0) -> bytes:
     """A second (third...) reference keeps its OWN shape — it is a source of content, not the
     canvas — and is scaled down to the pixel budget, so that each reference costs at most one
     more picture of tokens (what the memory figures were measured with)."""
@@ -715,8 +811,9 @@ def fit_extra_reference(data: bytes) -> bytes:
     if im.width < 32 or im.height < 32:
         raise ValueError("reference image is too small (needs at least 32 px per side)")
     area = im.width * im.height
-    if area > MAX_PIXELS:
-        s = math.sqrt(MAX_PIXELS / area)
+    cap = int(max_pixels) if max_pixels and max_pixels > 0 else MAX_PIXELS
+    if area > cap:
+        s = math.sqrt(cap / area)
         im = im.resize((max(32, int(im.width * s)), max(32, int(im.height * s))), Image.LANCZOS)
     buf = BytesIO()
     im.save(buf, format="PNG")
@@ -791,8 +888,10 @@ def _generate_png(prompt: str, width: int, height: int, steps: int, seed: int,
             try:
                 # one reference = the picture being edited, fitted to the canvas; several = photos
                 # of the subjects, none of them the canvas
+                # (klein reads a reference at its file size, so several are scaled down HERE to
+                # the area the other family asks mflux for)
                 fitted = (fit_reference(data, width, height) if len(references) == 1
-                          else fit_extra_reference(data))
+                          else fit_extra_reference(data, MULTI_REF_RES * MULTI_REF_RES if KLEIN else 0))
             except ValueError as e:
                 raise ReferenceUnusable(str(e)) from e
             rp.write_bytes(fitted)
@@ -832,6 +931,12 @@ def _load_model_blocking():
     try:
         png = _generate_png("preflight: a grey pebble on white paper", PREFLIGHT_SIZE, PREFLIGHT_SIZE,
                             DEFAULT_STEPS, seed=0)
+        if KLEIN:
+            # klein draws with references through ANOTHER class (and this file's patch on the
+            # reference encode): prove that path too, or a node could say ready while every
+            # edit fails
+            _generate_png("preflight: make the pebble blue", PREFLIGHT_SIZE, PREFLIGHT_SIZE,
+                          DEFAULT_STEPS, seed=0, references=[png])
     finally:
         m = _watch.end()
     _log(f"preflight OK ({len(png)} bytes, {time.monotonic() - t0:.1f}s, peak {m['peak_footprint_gib']} GiB, "
@@ -897,7 +1002,7 @@ async def lifespan(app: FastAPI):
     _gpu.shutdown(wait=False, cancel_futures=True)
 
 
-app = FastAPI(title="Image node (Qwen-Image-2.1 Turbo Heretic, MLX)", lifespan=lifespan,
+app = FastAPI(title=f"Image node ({MODEL_LABEL}, MLX)", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -962,7 +1067,7 @@ class ImageRequest(BaseModel):
     seed: "int | None" = None
     clip_skip: int = 0                    # accepted for wire compatibility, ignored
     reference_images: "list[str] | None" = None   # base64 PNG/JPEG/WEBP, at most MAX_REFERENCES
-    transparent: bool = False             # the model's RGBA prompt wording; the PNG is RGBA when the background came out see-through
+    transparent: bool = False             # the model's RGBA prompt wording; the PNG is RGBA when the background came out see-through (klein: accepted, the PNG is opaque)
 
 
 def _require_key(request: Request) -> None:
@@ -977,7 +1082,7 @@ def _require_key(request: Request) -> None:
 async def health():
     # ghost's three fields first; the rest is extra (no client reads it)
     return {"ok": True, "ready": _ready, "load_error": (_public(_load_error) if _load_error else _load_error),
-            "busy": _gpu_lock.locked(), "footprint_gib": round(footprint_gib(), 2),
+            "model": MODEL_LABEL, "busy": _gpu_lock.locked(), "footprint_gib": round(footprint_gib(), 2),
             "swap_used_mb": round(swap_used_mb()), "last_render": _last_render}
 
 

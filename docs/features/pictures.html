@@ -59,7 +59,7 @@
   <h2 id="what">What it does</h2>
   <p>There are two tools, one for each direction.</p>
   <ul>
-    <li><strong>image_generation</strong> makes pictures. It sends your request to an image model on its own machine (Qwen-Image-2.1 Turbo; since 2026-12-23 on the Mac mini, before that on the Jetson). It can start from nothing, or from up to three pictures you give it. The finished image is saved in the agent's sandbox and shown in the reply, with one or two sentences saying what it drew.</li>
+    <li><strong>image_generation</strong> makes pictures. It sends your request to an image model on its own machine (FLUX.2 klein 9B with a LoRA since 2026-12-24, Qwen-Image-2.1 Turbo before that; on the Mac mini since 2026-12-23, earlier on the Jetson). It can start from nothing, or from up to three pictures you give it. The finished image is saved in the agent's sandbox and shown in the reply, with one or two sentences saying what it drew.</li>
     <li><strong>vision_analysis</strong> looks at pictures. It describes a photo, reads the text in a screenshot (OCR), pulls numbers out of a chart, reads the pages of a PDF, or answers one exact question about an image ("is the button green?").</li>
   </ul>
   <p>The interesting part is likeness. An image model cannot draw a real person from a name: ask for "Markos on a beach" with no photo and you get a stranger. So when you name a real, well-known subject, the tool itself goes and fetches a photo of that subject and uses it as the reference. The model never has to guess a face.</p>
