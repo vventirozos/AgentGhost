@@ -8,6 +8,14 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-24 — The log browser: Live is a readable tail of the log
+
+- `bin/ghost.log.parser` opens on Live, now the end of the log as it is written: each request opens with a bar that
+  says what was asked and closes with how it ended, every line carries its request's tag and colour, and a short line
+  says whose lines come next when two requests are mixed.
+- The earlier live view (what runs now, what finished lately, today) is the second tab, Dashboard.
+- The screen is drawn again after the terminal changes size (a pane that shrank kept it shifted); Ctrl-L does it on demand.
+
 ## 2026-12-24 — Every request says what it was sent
 
 - The agent writes one new log line per request, `request text`, with the message it was sent. Before, only the memory

@@ -140,6 +140,11 @@ def test_the_request_as_text_fits_the_screen_and_can_leave_the_thinking_out(glp)
     assert "dim" not in [k for k, _ in glp.detail_lines(r, 60, thinking=False)]
 
 
+def test_no_room_means_no_text(glp):
+    """A pane narrower than the tab bar: a cut that still returned "…" wrote into the last column of the line."""
+    assert glp.clip("Statistics", 0) == "" and glp.clip("Statistics", -3) == "" and glp.clip("Statistics", 1) == "…"
+
+
 def test_wide_characters_count_as_two_columns(glp):
     assert glp.width("ab") == 2 and glp.width("💬a") == 3 and glp.width(glp.clip("💬" * 30, 20)) <= 20
 
@@ -471,10 +476,47 @@ def test_the_log_is_read_on_as_it_grows_and_a_running_request_is_found_again(glp
     assert log.forward() and [r.rid for r in log.requests] == ["c3c3c3c3"] and log.swapped
 
 
-def test_the_live_tab_says_what_runs_now_and_what_finished(glp):
+def test_the_live_tail_keeps_requests_apart_and_says_what_runs(glp):
+    """A plain tail mixes the lines of two requests: here each opens with what was asked, closes with how it ended,
+    and a line says whose lines come next when they are mixed."""
+    reqs = glp.parse([
+        row("**", "09:59:00", "idle cycle", "nothing to do", icon="📡"),
+        start("A1", "a1b2c3d4", "10:00:00"), row("A1", "10:00:00", "request text", "when is high tide ?", "+0.01s", "📩"),
+        row("A1", "10:00:01", "thinking", "look it up", "+1.00s", "💭"),
+        start("B2", "probe-b2", "10:00:02", "probe", colour=159), row("B2", "10:00:02", "request text", "ferry times", "+0.01s", "📩", colour=159),
+        row("A1", "10:00:03", "tool call", "web_search · query=tide " + "table " * 30, "+3.00s", "🧰"),
+        row("B2", "10:00:04", "execution fail", "failure 1 -> no such file", "+2.00s", "❌", colour=159),
+        row("B2", "10:00:05", "turn outcome", "failed · no tools · 3 chars", "+3.00s", "❌", colour=159), end("B2", "10:00:05", "+3.00s", "probe", colour=159),
+        "👻 Ghost Agent",
+        start("C3", "c3c3c3c3", "10:05:00"),
+    ])
+    glp.put_dates(reqs, datetime.datetime(2026, 12, 24, 10, 5, 30))
+    a, b, c = reqs
+    tail = glp.tail_lines(reqs.stream, 100)
+    kinds = [k for k, _, _, _ in tail]
+    texts = [t for _, t, _, _ in tail]
+    assert kinds[0] == "text" and tail[0][2] is None and glp.gutter(None) == "·   " and glp.gutter(a) == "▌A1 "
+    assert texts[kinds.index("start")] == "▛ A1  a1b2c3d4 · user · 10:00:00   when is high tide ?" and kinds[kinds.index("start") - 1] == "gap"
+    assert not any(e is not None and e.title == "request text" for _, _, _, e in tail)          # the bar says it once
+    assert [(t, r.rid) for k, t, r, _ in tail if k == "switch"] == [("┆ A1  when is high tide ?  (goes on)", "a1b2c3d4"), ("┆ B2  ferry times  (goes on)", "probe-b2")]
+    assert "▙ B2  finished in 3.00s · failed · no tools · 3 chars" in texts and kinds[texts.index("▙ B2  finished in 3.00s · failed · no tools · 3 chars") + 1] == "gap"
+    assert "═══ the agent started again ═══" in texts and kinds[-1] == "start" and "gap" not in (kinds[0], kinds[-1])
+    assert not any(kinds[i] == kinds[i + 1] == "gap" for i in range(len(kinds) - 1))
+    call = [t for k, t, r, e in tail if e is not None and e.title == "tool call"]
+    assert len(call) > 1 and all(glp.width(t) <= 100 for t in texts) and call[1].startswith(" " * 20)      # wrapped under its own text
+    assert [k for k, _, _, e in tail if e is not None and e.title in ("thinking", "execution fail")] == ["dim", "bad"]
+    assert not any(e is not None and e.title == "thinking" for _, _, _, e in glp.tail_lines(reqs.stream, 100, thinking=False))
+    assert [k for k, _, _, _ in glp.tail_lines(reqs.stream, 100, depth=1)] == ["start"] and glp.tail_lines([], 100) == []
+    now = datetime.datetime(2026, 12, 24, 10, 5, 30)
+    assert glp.status_line(reqs, now) == "● running: C3 c3c3c3c3 (30.0s)"          # A1 was cut off by the restart
+    assert glp.status_line(reqs[:2], now) == "○ nothing is running · the last request finished at 10:00:05, 5m 25s ago"
+    assert glp.status_line([], now) == "○ nothing is running"
+
+
+def test_the_dashboard_says_what_runs_now_and_what_finished(glp):
     reqs = a_day_of_requests(glp)
     now = datetime.datetime(2026, 12, 24, 10, 5, 0)
-    idle = glp.live_lines(reqs, now, now - datetime.timedelta(seconds=30))
+    idle = glp.dash_lines(reqs, now, now - datetime.timedelta(seconds=30))
     assert idle[0][1] == "○ Nothing is running. The last request finished at 10:02:01, 2m 59s ago. · the log was last written 30.0s ago"
     assert [t[1].rid for _, _, t in idle if t] == ["c3c3c3c3", "probe-b2", "a1b2c3d4"]           # finished lately, newest first
     assert "3 requests · ok 1 · failed 1 · stopped 1" in "\n".join(t for _, t, _ in idle)
@@ -484,7 +526,7 @@ def test_the_live_tab_says_what_runs_now_and_what_finished(glp):
         row("**", "10:04:30", "idle cycle", "nothing to do", icon="📡"),
     ])
     glp.put_dates(more, now)
-    live = glp.live_lines(more, now, now, more.own)
+    live = glp.dash_lines(more, now, now, more.own)
     assert live[0][:2] == ("good", "● 1 request running · the log was last written 0.00s ago")
     kind, text, target = next(row for row in live if row[2])
     assert kind == "req" and target == ("request", more[0], None)
