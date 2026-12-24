@@ -1,4 +1,4 @@
-"""bin/ghost.log.parser (2026-12-23): the console log, request by request. The log lines here are made up; each test
+"""bin/ghost.log.parser (2026-12-23; titles, tabs and reports 2026-12-24): the console log, request by request. The log lines here are made up; each test
 names a world in which it would fail."""
 import datetime
 import importlib.machinery
@@ -260,3 +260,222 @@ def test_the_filter_of_the_command_line_is_used(tmp_path):
     p = big_log(tmp_path, 60)
     out = subprocess.run([sys.executable, str(TOOL), "--file", str(p), "--list", "--filter", "probe"], capture_output=True, text=True, timeout=30).stdout.splitlines()
     assert len(out) == 12 and all(" probe " in line for line in out)
+
+
+def test_the_message_that_was_sent_is_the_title_of_the_request(glp):
+    """A tool that showed only how a request ended would leave the reader to open each one to learn what was asked;
+    one that kept the whole line would show the numbers of the memory bus as part of the message."""
+    bus = lambda tag, text, **k: row(tag, "10:00:01", "memory bus", text, icon="🧩", **k)
+    reqs = glp.parse([
+        start("A1", "a1b2c3d4", "10:00:00"), bus("A1", "Hydration ran, injected nothing for: when does the ferry to Kos"),
+        " " * 55 + "leave ? | tiers v=- g=0 e=- sess=- x=0 h=0 | injected: nothing | 0 chars",
+        row("A1", "10:00:03", "turn outcome", "ok · no tools · 40 chars"), end("A1", "10:00:04"),
+        start("B2", "b2b2b2b2", "10:01:00"), bus("B2", "Hydrated context for: a | b, and the lighthouse | tie…"),
+        start("C3", "c3c3c3c3", "10:02:00"), bus("C3", "Hydrated context for: a long message that the log cut before its…"),
+        start("D4", "probe-d4", "10:03:00", "probe"), row("D4", "10:03:01", "memory bus", "Hydration tiers: 3 survivors"),
+        row("D4", "10:03:03", "turn outcome", "ok · no tools · 2 chars"),
+        start("E5", "e5e5e5e5", "10:04:00"), bus("E5", "Hydration ran, injected nothing for: " + "word " * 30 + "| tiers v=-"),
+    ])
+    a, b, c, d, e = reqs
+    assert a.asked() == "when does the ferry to Kos leave ?"
+    assert b.asked() == "a | b, and the lighthouse"             # the log cut the line inside "| tiers"
+    assert c.asked() == "a long message that the log cut before its…"
+    assert d.asked() == ""                                      # no line names the message: the row is as it was
+    assert glp.row_text(a).endswith("when does the ferry to Kos leave ?  → ok · no tools · 40 chars")
+    assert glp.row_text(d).endswith("tools  ok · no tools · 2 chars")
+    assert glp.row_text(b).endswith("tools  a | b, and the lighthouse  → memory bus")
+    shown = glp.row_text(e).split("tools  ", 1)[1]
+    assert shown.startswith("word word") and "…  → " in shown and glp.width(shown.split("  → ")[0]) <= glp.TITLE
+    lines = glp.detail_lines(a, 30)
+    assert lines[:3] == [("head", "when does the ferry to Kos"), ("head", "leave ?"), ("head", "A1  a1b2c3d4  user  started 10:00:00  +24.6s")]
+    assert glp.detail_lines(d, 60)[0][1].startswith("D4  probe-d4")
+
+
+def a_day_of_requests(glp):
+    """Three requests: one that searched and answered, one whose tool failed, one that the owner stopped."""
+    reqs = glp.parse([
+        start("A1", "a1b2c3d4", "10:00:00"),
+        row("A1", "10:00:00", "reasoning effort", "high — picked for this request", "+0.10s", "🔌"),
+        row("A1", "10:00:01", "llm request", "Turn 1 | Temp 1.00", "+1.00s"),
+        row("A1", "10:00:03", "thought", "reasoning: 20 tokens / 80 chars | content: 1 tokens / 0 chars | tool args: 9 chars | 2.0s", "+3.00s", "🧠"),
+        row("A1", "10:00:03", "tool call", "web_search · query=ferry times", "+3.00s", "🧰"),
+        row("A1", "10:00:04", "fetch failure", "example.org: HTTP 403 — gave up", "+4.00s", "🔶"),
+        row("A1", "10:00:08", "llm request", "Turn 2 | Temp 1.00", "+8.00s"),
+        row("A1", "10:00:10", "thought", "reasoning: 30 tokens / 90 chars | content: 49 tokens / 200 chars | 2.0s", "+10.0s", "🧠"),
+        row("A1", "10:00:10", "turn outcome", "ok · tools: web_search · 200 chars", "+10.0s", "✅"),
+        row("A1", "10:00:10", "final reply", "The ferry leaves at nine.", "+10.0s", "🤖"), end("A1", "10:00:10", "+10.0s"),
+        start("B2", "probe-b2", "10:01:00", "probe"),
+        row("B2", "10:01:01", "llm request", "Turn 1 | Temp 1.00", "+1.00s"),
+        row("B2", "10:01:02", "tool call", "execute · command=python3 tide.py", "+2.00s", "🧰"),
+        row("B2", "10:01:03", "execution fail", "failure 1 — the turn stops at 6 (fatal) -> no such file", "+3.00s", "❌"),
+        row("B2", "10:01:03", "tool call", "execute", "+3.00s", "🧰"),
+        row("B2", "10:01:04", "execution ok", "exit 0 · high tide 14:20", "+4.00s", "✅"),
+        row("B2", "10:01:05", "execution task", "tide.py", "+4.50s", "🐍"),
+        row("B2", "10:01:06", "turn outcome", "failed · tools: execute, execute · 12 chars", "+6.00s", "❌"), end("B2", "10:01:06", "+6.00s", "probe"),
+        start("C3", "c3c3c3c3", "10:02:00"),
+        row("C3", "10:02:01", "turn cancelled", "c3c3c3c3: cancelled by user", "+1.00s", "🛑"), end("C3", "10:02:01", "+1.00s"),
+    ])
+    glp.put_dates(reqs, datetime.datetime(2026, 12, 24, 10, 5, 0))
+    return reqs
+
+
+def test_a_line_is_an_error_a_stop_or_a_warning_by_the_agents_own_mark(glp):
+    """A tool that looked for "cut" in the title called every "execution ok" an error; one that read only titles
+    would miss the outcome that says failed."""
+    a, b, c = a_day_of_requests(glp)
+    assert [(e.title, e.level) for e in a.problems()] == [("fetch failure", "warn")] and a.problems(warnings=False) == []
+    assert [(e.title, e.level) for e in b.problems()] == [("execution fail", "error"), ("turn outcome", "error")]
+    assert [e.level for e in c.problems()] == ["stop"]
+    assert [glp.kind_of(e) for e in b.events if e.title in ("execution ok", "execution task")] == ["good", "title"]
+    assert glp.Event("10:00:00", "📌", "", "turn outcome", "CORRECTED ok → failed (late verdict)").level == "error"
+    assert glp.Event("10:00:00", "", "", "upstream failed", "503").level == "error"
+    assert (a.outcome(), b.outcome(), c.outcome()) == ("ok", "failed", "stopped")
+    assert [glp.row_text(r).split(" llm")[0][-4] for r in (a, b, c)] == [" ", "!", "-"]      # the mark after the time taken
+
+
+def test_model_calls_and_tool_calls_are_measured_from_the_lines(glp):
+    """A tool call lasts until the next tool call or model call of its request: one that measured to the request's
+    end would give the first of two calls the time of both."""
+    a, b, _ = a_day_of_requests(glp)
+    assert [(t.n, t.at, t.secs, t.thinking, t.reply, t.tools) for t in a.turns()] == [(1, 1.0, 2.0, 20, 1, ["web_search"]), (2, 8.0, 2.0, 30, 49, [])]
+    assert [(c.name, c.args, c.secs, c.status) for c in a.calls()] == [("web_search", "query=ferry times", 5.0, "warning")]
+    assert [(c.name, c.secs, c.status, c.result.title) for c in b.calls()] == [("execute", 1.0, "failed", "execution fail"), ("execute", 3.0, "ok", "execution ok")]
+    assert glp.where_time_went([a]) == (10.0, 4.0, 5.0, 1.0) and a.effort() == "high"
+    assert (glp.dur(0.85), glp.dur(16), glp.dur(331), glp.dur(7620), glp.dur(None)) == ("0.85s", "16.0s", "5m 31s", "2h 07m", "-")
+    assert (glp.quantile([3, 1, 2, 10], 0.5), glp.quantile([3, 1, 2, 10], 0.9), glp.quantile([], 0.5)) == (2, 10, None)
+
+
+def test_each_tab_of_a_request_says_its_part(glp):
+    a, b, _ = a_day_of_requests(glp)
+    text = lambda r, tab, **k: "\n".join(t for _, t, _ in glp.request_lines(r, tab, 100, **k))
+    assert "the model 4.00s (40%) · tools about 5.00s (50%) · the rest 1.00s (10%)" in text(a, "summary")
+    assert "2 calls · 50 thinking tokens · 50 reply tokens · 25 tokens a second" in text(a, "summary")
+    assert "1 called, 0 failed: web_search" in text(a, "summary") and "0 errors · 0 stops · 1 warnings" in text(a, "summary")
+    assert "2 tool calls · 1 failed" in text(b, "tools") and "execute   about 1.00s   failed" in text(b, "tools") and "command=python3 tide.py" in text(b, "tools")
+    assert "fetch failure" in text(a, "errors") and "fetch failure" not in text(a, "errors", warnings=False)
+    assert "Nothing went wrong" in text(a, "errors", warnings=False)
+    assert "The ferry leaves at nine." in text(a, "reply") and "no reply" in text(b, "reply")
+    assert glp.detail_lines(a, 100) == [(k, t) for k, t, _ in glp.request_lines(a, "timeline", 100)]
+    warned = next(e for e in a.events if e.title == "fetch failure")
+    assert any(e is warned for _, _, e in glp.request_lines(a, "errors", 100))      # Enter on an error finds its line
+
+
+def test_the_reports_count_the_requests_and_say_where_enter_leads(glp):
+    reqs = a_day_of_requests(glp)[::-1]                                             # newest first, as the browser holds them
+    stats = glp.stats_lines(reqs)
+    text = "\n".join(t for _, t, _ in stats)
+    assert "how they ended    ok 1 · failed 1 · stopped 1" in text and "1 with an error · 1 with a stop · 1 with a warning" in text
+    assert "3 in 2 requests · 1 failed (33%)" in text and "reasoning effort  high 1" in text
+    user = next(t for _, t, _ in stats if t.startswith("  user"))
+    assert user.split()[:6] == ["user", "2", "67%", "1.00s", "1.00s", "5.50s"]
+    only = next(target for _, t, target in stats if t.lstrip().startswith("error") and "execution fail" in t)
+    assert only[0] == "only" and [r.rid for r in reqs if only[2](r)] == ["probe-b2"]
+    assert [t[1].rid for _, _, t in stats if t and t[0] == "request"] == ["a1b2c3d4", "probe-b2", "c3c3c3c3"]      # the slowest first
+    tools = glp.tools_lines(reqs)
+    assert [t.split()[:5] for _, t, _ in tools[1:]] == [["execute", "2", "1", "1", "50%"], ["web_search", "1", "1", "0", "5.00s"]]
+    assert [r.rid for r in reqs if tools[1][2][2](r)] == ["probe-b2"]
+    errors = glp.errors_lines(reqs)
+    assert [(t.split()[4], target[1].rid, target[2].title) for _, t, target in errors[1:]] == [
+        ("stop", "c3c3c3c3", "turn cancelled"), ("error", "probe-b2", "turn outcome"), ("error", "probe-b2", "execution fail"), ("warn", "a1b2c3d4", "fetch failure")]
+    assert len(glp.errors_lines(reqs, warnings=False)) == 4 and "No errors or stops" in glp.errors_lines(reqs[2:], warnings=False)[1][1]
+    days = glp.days_lines(reqs)
+    assert days[1][1].split()[:6] == ["12-24", "3", "1", "1", "0", "1"] and len(days) == 2
+    assert glp.stats_lines([]) == [("text", "No requests.", None)]
+
+
+def test_a_report_narrows_the_list_and_the_command_line_prints_the_reports(glp, tmp_path):
+    lines = []
+    for i in range(6):
+        lines += [start("A%d" % i, "req0000%d" % i, "10:0%d:00" % i), row("A%d" % i, "10:0%d:01" % i, "tool call", ("execute" if i % 2 else "recall"), icon="🧰"),
+                  end("A%d" % i, "10:0%d:02" % i, "+2.00s")]
+    path = tmp_path / "ghost-agent.log"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    view = glp.View(glp.Log(str(path)), 2)
+    view.only = ("tool execute", lambda r: "execute" in r.tools())
+    assert [r.rid for r in view.page(0)] == ["req00005", "req00003"] and [r.rid for r in view.page(1)] == ["req00001"]
+    assert "only tool execute" in view.said()
+    run = lambda *args: subprocess.run([sys.executable, str(TOOL), "--file", str(path)] + list(args), capture_output=True, text=True)
+    out = run("--stats", "--tools", "--errors", "--days")
+    assert out.returncode == 0 and "Statistics: 6 requests" in out.stdout and "how they ended    no outcome 6" in out.stdout
+    assert "Tools: 6 requests" in out.stdout and "No errors, stops or warnings" in out.stdout and "Days: 6 requests" in out.stdout
+    assert "Tools: 2 requests" in run("--tools", "--last", "2").stdout and "Tools: 3 requests" in run("--tools", "--filter", "recall").stdout
+    shown = run("--show", "req00005", "--tab", "all").stdout
+    assert all("===== %s =====" % t in shown for t in ("timeline", "summary", "tools", "errors", "reply"))
+
+
+def test_calls_the_agent_runs_together_share_their_lines_and_their_time(glp):
+    """Two call lines in a row are one run: a tool that closed the first at once gave it 0 s and no lines, and the
+    last one the failure of whichever call it was."""
+    r, = glp.parse([
+        start("A1", "a1b2c3d4", "10:00:00"), row("A1", "10:00:01", "llm request", "Turn 1", "+1.00s"),
+        row("A1", "10:00:02", "tool call", "deep_research · query=tides", "+2.00s", "🧰"),
+        row("A1", "10:00:02", "tool call", "web_search · query=ferry", "+2.00s", "🧰"),
+        row("A1", "10:00:05", "execution fail", "failure 1 (unknown) -> no results", "+5.00s", "❌"),
+        row("A1", "10:00:06", "tool call", "⤷ repeated ×3", "+6.00s", "🧰"),
+        row("A1", "10:00:08", "llm request", "Turn 2", "+8.00s"),
+        row("A1", "10:00:09", "tool call", "recall", "+9.00s", "🧰"), row("A1", "10:00:09", "memory recall", "ferry", ""),
+        end("A1", "10:00:12", "+12.0s"),
+    ])
+    assert [(c.name, c.secs, c.status, len(c.group)) for c in r.calls()] == [
+        ("deep_research", 6.0, "failed", 2), ("web_search", 6.0, "failed", 2), ("recall", 3.0, "ok", 1)]     # the last: to the request's end
+    assert r.failed_calls() == 1 and glp.where_time_went([r])[2] == 9.0
+    assert "  3 tools" in glp.row_text(r) and "3 tool calls · 1 failed · about 9.00s" in "\n".join(t for _, t, _ in glp.request_lines(r, "tools", 100))
+    assert "these 2 ran together: about 6.00s   failed" in "\n".join(t for _, t, _ in glp.request_lines(r, "tools", 100))
+    table = {t.split()[0]: t.split() for _, t, _ in glp.tools_lines([r])[1:]}
+    assert table["web_search"][1:5] == ["1", "1", "1", "0"] and table["recall"][1:4] == ["1", "1", "0"]      # together 1, failed 0: not its own
+
+
+def test_a_message_with_a_pipe_keeps_its_end_and_an_error_past_midnight_its_day(glp):
+    asked = lambda text: glp.parse([start("A1", "a1b2c3d4", "10:00:00"), row("A1", "10:00:01", "memory bus", "Hydrated context for: " + text)])[0].asked()
+    assert asked("cat a.log | tr…") == "cat a.log | tr…" and asked("why does ls | s…") == "why does ls | s…"
+    assert asked("a | tiers of cake | tiers v=- g…") == "a | tiers of cake" and asked("hi | tiers…") == "hi" and asked("hi |…") == "hi"
+    reqs = glp.parse([start("A1", "a1b2c3d4", "23:59:50"), row("A1", "00:00:05", "upstream failed", "503", "+15.0s", "❌")])
+    glp.put_dates(reqs, datetime.datetime(2026, 12, 24, 0, 1, 0))
+    assert glp.errors_lines(reqs)[1][1].split()[:2] == ["12-24", "00:00:05"] and reqs[0].stamp() == "12-23 23:59:50"
+
+
+def test_the_log_is_read_on_as_it_grows_and_a_running_request_is_found_again(glp, tmp_path):
+    """A live view that read the file once would show a request as running for ever; one that took half a line
+    would break the line in two."""
+    path = tmp_path / "ghost-agent.log"
+    first = [start("A1", "a1b2c3d4", "10:00:00"), row("A1", "10:00:01", "llm request", "Turn 1", "+1.00s")]
+    path.write_text("\n".join(first) + "\n", encoding="utf-8")
+    log = glp.Log(str(path))
+    assert log.forward() and [r.state for r in log.requests] == ["running"] and not log.forward()
+    was = log.requests[0]
+    half = row("A1", "10:00:02", "tool call", "recall · query=the lighthouse keeper", "+2.00s", "🧰")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(half[:40])
+    assert not log.forward() and len(log.requests[0].events) == 1                  # half a line waits for its end
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(half[40:] + "\n" + row("**", "10:00:03", "idle cycle", "the agent's own line", icon="📡") + "\n" + end("A1", "10:00:04", "+4.00s") + "\n"
+                + start("B2", "b2b2b2b2", "10:00:05") + "\n")
+    assert log.forward()
+    now = glp.same(log.requests, was)
+    assert now is not was and now.state == "+4.00s" and now.events[1].text == "recall · query=the lighthouse keeper"
+    assert [r.state for r in log.requests] == ["+4.00s", "running"] and [e.title for e in log.requests.own] == ["idle cycle"]
+    assert glp.same(log.requests, glp.Request("ZZ", "nobody00", "09:00:00", "user", 117)) is None
+    path.write_text(start("C3", "c3c3c3c3", "11:00:00") + "\n", encoding="utf-8")                # the agent started again: a new, shorter log
+    assert log.forward() and [r.rid for r in log.requests] == ["c3c3c3c3"] and log.swapped
+
+
+def test_the_live_tab_says_what_runs_now_and_what_finished(glp):
+    reqs = a_day_of_requests(glp)
+    now = datetime.datetime(2026, 12, 24, 10, 5, 0)
+    idle = glp.live_lines(reqs, now, now - datetime.timedelta(seconds=30))
+    assert idle[0][1] == "○ Nothing is running. The last request finished at 10:02:01, 2m 59s ago. · the log was last written 30.0s ago"
+    assert [t[1].rid for _, _, t in idle if t] == ["c3c3c3c3", "probe-b2", "a1b2c3d4"]           # finished lately, newest first
+    assert "3 requests · ok 1 · failed 1 · stopped 1" in "\n".join(t for _, t, _ in idle)
+    more = glp.parse([
+        start("D4", "d4d4d4d4", "10:04:00"), row("D4", "10:04:00", "memory bus", "Hydration ran, injected nothing for: when is high tide ? | tiers v=-"),
+        row("D4", "10:04:10", "llm request", "Turn 1", "+10.0s"), row("D4", "10:04:20", "tool call", "web_search · query=tide", "+20.0s", "🧰"),
+        row("**", "10:04:30", "idle cycle", "nothing to do", icon="📡"),
+    ])
+    glp.put_dates(more, now)
+    live = glp.live_lines(more, now, now, more.own)
+    assert live[0][:2] == ("good", "● 1 request running · the log was last written 0.00s ago")
+    kind, text, target = next(row for row in live if row[2])
+    assert kind == "req" and target == ("request", more[0], None)
+    assert text.split()[:7] == ["10:04:00", "D4", "d4d4d4d4", "user", "60.0s", "40.0s", "1"]     # running for a minute, quiet for 40 s
+    assert text.endswith("when is high tide ?  ▸ tool call: web_search · query=tide")
+    assert "No request has finished" in "\n".join(t for _, t, _ in live) and "idle cycle  nothing to do" in live[-1][1]

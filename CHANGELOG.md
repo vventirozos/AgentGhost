@@ -8,6 +8,19 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-24 — The log browser: a live view, titles, tabs, statistics and errors
+
+- `bin/ghost.log.parser`: the message a request was sent is now its title, in the list (before how it ended) and at the
+  top of an opened request. It is read from the request's memory bus line; a request without that line has no title.
+- It opens on a new Live tab that looks at the log every second: the requests running now, what each is doing, the ones
+  that finished lately. Enter on a running request follows its lines as they arrive.
+- Five more tabs: Requests, Statistics, Tools, Errors, Days. Statistics shows how requests ended, the time they took by origin,
+  where the time went (model, tools, the rest), tokens, and problems by kind. Enter on an error opens its request at that
+  line; Enter on a tool or a day lists its requests.
+- An opened request has five tabs: Timeline, Summary, Tools, Errors, Reply.
+- Without a terminal: `--live`, `--stats`, `--tools`, `--errors`, `--days`, and `--show ID --tab summary`.
+- Fixed: every "execution ok" line was coloured as an error, because the title holds the letters "cut".
+
 ## 2026-12-23 — Ghost AI: the microphone opens, stop stops, speakers mode
 
 The Mac app's microphone now opens with a wireless headset (it failed with "The operation couldn't be
