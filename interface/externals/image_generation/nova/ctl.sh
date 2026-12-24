@@ -7,6 +7,8 @@ case "${1:-status}" in
     shift
     [ -n "$(pids)" ] && { echo "already listening (pid $(pids))"; exit 1; }
     [ -f .test_key ] && export GHOST_API_KEY="$(cat .test_key)"
+    # no launchd here to start the process again, so the idle restart is off unless asked for
+    export IMAGE_NODE_IDLE_RESTART_GIB=0
     for kv in "$@"; do export "$kv"; done
     nohup ./start-image-node.sh >> test-run.log 2>&1 &
     for _ in $(seq 1 60); do sleep 2; curl -s -m 2 http://127.0.0.1:${IMAGE_NODE_PORT:-8000}/ready | grep -q true && { echo "ready (pid $(pids))"; exit 0; }; done

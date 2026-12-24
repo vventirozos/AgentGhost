@@ -92,6 +92,8 @@ Test (the service must be running; pictures go to `test-out-qwen/`; about 30 min
 | `IMAGE_NODE_MLX_CACHE_GB` | `1` | MLX buffer cache limit |
 | `IMAGE_NODE_SWAP_ABORT_MB` | `700` | swap growth during one render that stops it with `507` |
 | `IMAGE_NODE_SWAP_EXIT_MB` | `1400` | swap growth during one render that ends the process |
+| `IMAGE_NODE_IDLE_RESTART_GIB` | `3.0` | idle footprint at which the process ends itself so that launchd starts a fresh one; `0` = never |
+| `IMAGE_NODE_IDLE_RESTART_QUIET_S` | `600` | the restart waits until no request arrived or ended for this long (at least 30) |
 
 A request may also send `steps` (4 to 8; other values are clamped).
 
@@ -218,11 +220,19 @@ At start the klein family renders twice at 256x256, a new picture and then an ed
 together): the two request types use different mflux classes, so both are proven before the node
 says ready.
 
-Open: the idle footprint rises by about 0.08 GiB with every render until the process restarts, in
-both families (seen in the log since 2026-12-23; not MLX's buffer cache, cause not found). With
-klein's higher peaks this leaves less room: after some tens of renders without a restart the swap
-guard may stop a render with `507`. Restarting the service resets it. One real two-photo request
-on 2026-12-24 grew swap by 0.3 GB at its highest point, inside the guard's 0.7 GB.
+**Idle restart.** The idle footprint rises by about 0.08 GiB with every render until the process
+restarts, in both families (seen in the log since 2026-12-23; not MLX's buffer cache, cause not
+found). With klein's higher peaks this leaves less room, so the server ends itself when it holds
+`IMAGE_NODE_IDLE_RESTART_GIB` (3.0, about 23 renders after a start) and has been quiet for
+`IMAGE_NODE_IDLE_RESTART_QUIET_S` (10 minutes); launchd starts it again, ready in about a minute.
+It never does this with a request rendering, queued or uploading. One second before it ends it
+answers `503 node warming up`; if a request came in that second the restart is called off, so the
+client's next try is served. A restart that could not win back 0.5 GiB over what a fresh process
+holds is never due, and `ctl.sh start` turns the restart off (nothing would start the process again). A request that arrives in that minute is retried by the
+agent's client after 10 s and 35 s, which is shorter than the restart, so such a request can fail;
+the quiet time is there to make that rare. The log line starts with `IDLE RESTART`.
+One real two-photo request on 2026-12-24 grew swap by 0.3 GB at its highest point, inside the
+guard's 0.7 GB.
 
 Back to Qwen: remove `IMAGE_NODE_FAMILY` and `IMAGE_NODE_LORA` from the service file, restart the
 service, and put the agent's launcher back (`start-ghost-agent.sh.pre-klein9b-20261224`). The

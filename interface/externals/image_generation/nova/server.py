@@ -147,6 +147,15 @@ ALPHA_SEE_THROUGH = 128       # an alpha value below this counts as see-through
 ALPHA_MIN_SHARE = 0.01        # at least this share of see-through pixels makes the PNG RGBA
 SWAP_ABORT_MB = _env_float("IMAGE_NODE_SWAP_ABORT_MB", 700.0)     # stop the render, answer 507
 SWAP_EXIT_MB = _env_float("IMAGE_NODE_SWAP_EXIT_MB", 1400.0)      # end the process
+# Idle restart. The idle footprint of this process rises by about 0.08 GiB with every render
+# (both families, cause not found) and only a new process gives it back. When the node has been
+# quiet for IDLE_RESTART_QUIET_S and holds more than IDLE_RESTART_GIB, it ends itself and launchd
+# starts it again (about a minute with the start-up renders). 0 turns it off. The quiet time is
+# there because a request that arrives during the restart gets 503 "warming up" and the agent's
+# client waits 45 s in all before it gives up: requests come in runs, so a restart waits for a gap.
+IDLE_RESTART_GIB = max(0.0, _env_float("IMAGE_NODE_IDLE_RESTART_GIB", 3.0))
+IDLE_RESTART_QUIET_S = max(30.0, _env_float("IMAGE_NODE_IDLE_RESTART_QUIET_S", 600.0))
+IDLE_RESTART_CHECK_S = 30.0
 PREFLIGHT_SIZE = 256
 LOAD_RETRIES = 5
 LOAD_RETRY_DELAY_S = 20.0
@@ -570,6 +579,9 @@ _recheck_task = None
 _last_render: "dict | None" = None
 _gpu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
 _gpu_lock = asyncio.Lock()
+_inflight = 0                       # requests inside the generate handler, queued ones included
+_last_activity = time.monotonic()   # when a request last arrived or ended
+_idle_baseline = 0.0                # idle footprint right after the first start-up check
 
 
 async def _run_on_gpu(fn):
@@ -972,7 +984,7 @@ async def _background_load(initial_delay: float = 0.0):
 
 
 async def _background_load_attempts():
-    global _ready, _load_error
+    global _ready, _load_error, _idle_baseline
     for attempt in range(1, LOAD_RETRIES + 1):
         try:
             async with _gpu_lock:
@@ -980,6 +992,8 @@ async def _background_load_attempts():
                 await _run_on_gpu(_load_model_blocking)
             _ready = True
             _load_error = None
+            if not _idle_baseline:
+                _idle_baseline = footprint_gib()      # what a fresh process holds
             return
         except Exception as e:  # noqa: BLE001 — stay up and report
             _load_error = f"{type(e).__name__}: {e}"
@@ -989,12 +1003,60 @@ async def _background_load_attempts():
     _log("PREFLIGHT: all retries failed; answering errors until restart.")
 
 
+IDLE_RESTART_MIN_GAIN_GIB = 0.5
+
+
+def idle_restart_due(footprint: float, quiet_s: float, *, ready: bool, inflight: int, busy: bool,
+                     baseline: float = 0.0) -> bool:
+    """True when the process should end itself to give its memory back: switched on, ready,
+    no request being handled or queued, nothing rendering, quiet for long enough, and over the
+    limit. `baseline` is the footprint right after the start: a restart that could not win back
+    at least IDLE_RESTART_MIN_GAIN_GIB is not due, or a low limit would restart the node every
+    quiet period for nothing. Pure."""
+    return bool(IDLE_RESTART_GIB > 0 and ready and inflight <= 0 and not busy
+                and quiet_s >= IDLE_RESTART_QUIET_S
+                and footprint >= max(IDLE_RESTART_GIB, baseline + IDLE_RESTART_MIN_GAIN_GIB))
+
+
+def _exit_for_restart() -> None:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)             # launchd (KeepAlive) starts the service again
+
+
+async def _idle_restart_loop() -> None:
+    global _ready
+    while True:
+        await asyncio.sleep(IDLE_RESTART_CHECK_S)
+        fp = footprint_gib()
+        if not idle_restart_due(fp, time.monotonic() - _last_activity, ready=_ready,
+                                inflight=_inflight, busy=_gpu_lock.locked(), baseline=_idle_baseline):
+            continue
+        # from here a request that arrives is told "warming up" (the client waits and asks
+        # again) instead of losing its connection in the middle
+        seen = _last_activity
+        _ready = False
+        await asyncio.sleep(1.0)
+        if _last_activity != seen or _inflight > 0 or _gpu_lock.locked():
+            # someone asked in that second (and was told "warming up"): stay, so that the
+            # client's next try in 10 s is served; the restart waits for the next quiet period
+            _ready = True
+            continue
+        _log(f"IDLE RESTART: footprint {fp:.2f} GiB (limit {IDLE_RESTART_GIB:g}) after "
+             f"{time.monotonic() - _last_activity:.0f}s without a request — ending the process, "
+             f"launchd starts it again")
+        _exit_for_restart()
+        return
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _sweep_out_dir()
     if not _watch.is_alive():
         _watch.start()
     app.state.loader = asyncio.create_task(_background_load())
+    if IDLE_RESTART_GIB > 0:
+        app.state.idle_restart = asyncio.create_task(_idle_restart_loop())
     _log(f"port open on {HOST}:{PORT}; model loading in the background. Requests get 503 until ready.")
     yield
     # stopping: a render in flight stops at its next step instead of holding the exit
@@ -1034,6 +1096,11 @@ class _BodyCapMiddleware:
             provided = headers.get(API_KEY_NAME.lower().encode(), b"").decode("utf-8", "replace")
             if not hmac.compare_digest(provided.encode(), API_KEY.encode()):
                 return await _send_json(send, 401, {"detail": f"invalid or missing {API_KEY_NAME}"})
+        if scope.get("path") in ("/generate", "/v1/images/generations"):
+            # the body is still to be read and parsed before the handler runs: mark the
+            # arrival here, so the idle restart does not end the process under an upload
+            global _last_activity
+            _last_activity = time.monotonic()
         declared = headers.get(b"content-length", b"").decode("ascii", "replace")
         if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
             return await _send_json(send, 413, {"detail": "request body too large"})
@@ -1168,6 +1235,18 @@ def _release_if_granted(acq) -> None:
 @app.post("/generate")
 @app.post("/v1/images/generations")
 async def generate_image(req: ImageRequest, request: Request):
+    """Counts the request as in flight (the idle restart waits for none) and handles it."""
+    global _inflight, _last_activity
+    _inflight += 1
+    _last_activity = time.monotonic()
+    try:
+        return await _generate_image(req, request)
+    finally:
+        _inflight -= 1
+        _last_activity = time.monotonic()
+
+
+async def _generate_image(req: ImageRequest, request: Request):
     global _last_render
     t_arrival = time.monotonic()
     _require_key(request)

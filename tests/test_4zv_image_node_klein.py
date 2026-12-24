@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 SERVER = Path(__file__).resolve().parent.parent / "interface/externals/image_generation/nova/server.py"
-_NODE_ENV = ("IMAGE_NODE_FAMILY", "IMAGE_NODE_MODEL", "IMAGE_NODE_LORA", "IMAGE_NODE_LORA_SCALE",
+_NODE_ENV = ("IMAGE_NODE_IDLE_RESTART_GIB", "IMAGE_NODE_IDLE_RESTART_QUIET_S", "IMAGE_NODE_FAMILY", "IMAGE_NODE_MODEL", "IMAGE_NODE_LORA", "IMAGE_NODE_LORA_SCALE",
              "IMAGE_NODE_STEPS", "IMAGE_NODE_MULTI_REF_RES", "IMAGE_NODE_MAX_REFERENCES")
 
 
@@ -394,3 +394,192 @@ def test_reference_encode_patch_casts_once_and_passes_nothing_through(monkeypatc
     assert Helpers.prepare_reference_image_conditioning()[0].dtype == "bf16"
     assert Helpers.prepare_reference_image_conditioning()[0].dtype == "bf16"
     assert Helpers.prepare_reference_image_conditioning() == (None, None)
+
+
+# --- idle restart: the process ends itself when it is quiet and holds too much memory -------------
+def test_idle_restart_defaults_and_switch_off(monkeypatch):
+    m = _load(monkeypatch)
+    assert m.IDLE_RESTART_GIB == 3.0 and m.IDLE_RESTART_QUIET_S == 600.0
+    off = _load(monkeypatch, IMAGE_NODE_IDLE_RESTART_GIB="0")
+    assert off.IDLE_RESTART_GIB == 0.0
+    assert off.idle_restart_due(99.0, 99999.0, ready=True, inflight=0, busy=False) is False
+    assert _load(monkeypatch, IMAGE_NODE_IDLE_RESTART_QUIET_S="1").IDLE_RESTART_QUIET_S == 30.0
+
+
+@pytest.mark.parametrize("kw,expected", [
+    (dict(footprint=3.2, quiet_s=700.0, ready=True, inflight=0, busy=False), True),
+    (dict(footprint=3.0, quiet_s=600.0, ready=True, inflight=0, busy=False), True),
+    (dict(footprint=2.9, quiet_s=700.0, ready=True, inflight=0, busy=False), False),    # under the limit
+    (dict(footprint=3.2, quiet_s=599.0, ready=True, inflight=0, busy=False), False),    # not quiet yet
+    (dict(footprint=3.2, quiet_s=700.0, ready=False, inflight=0, busy=False), False),   # starting up
+    (dict(footprint=3.2, quiet_s=700.0, ready=True, inflight=1, busy=False), False),    # a request is queued
+    (dict(footprint=3.2, quiet_s=700.0, ready=True, inflight=0, busy=True), False),     # rendering
+])
+def test_idle_restart_due(monkeypatch, kw, expected):
+    m = _load(monkeypatch)
+    fp, quiet = kw.pop("footprint"), kw.pop("quiet_s")
+    assert m.idle_restart_due(fp, quiet, **kw) is expected
+
+
+def _run_idle_loop(monkeypatch, m, *, footprint, quiet_s, ready=True, inflight=0, arrive_during_wait=False,
+                   busy=False, baseline=0.0):
+    import asyncio
+    import time as _time
+    exits, sleeps = [], []
+    m._ready = ready
+    m._inflight = inflight
+    m._last_activity = _time.monotonic() - quiet_s
+    monkeypatch.setattr(m, "footprint_gib", lambda: footprint)
+    monkeypatch.setattr(m, "_exit_for_restart", lambda: exits.append(m._ready))
+
+    class Stop(Exception):
+        pass
+
+    async def fake_sleep(sec):
+        sleeps.append(sec)
+        if sec == 1.0 and arrive_during_wait:
+            # what a real arrival does: it is answered "warming up" at once, so nothing stays
+            # in flight; only the time of the last request moves
+            assert m._ready is False
+            m._last_activity = _time.monotonic()
+        if len(sleeps) > 3:
+            raise Stop
+
+    monkeypatch.setattr(m.asyncio, "sleep", fake_sleep)
+
+    m._idle_baseline = baseline
+
+    async def main():
+        m._gpu_lock = asyncio.Lock()
+        if busy:
+            await m._gpu_lock.acquire()
+        try:
+            await m._idle_restart_loop()
+        except Stop:
+            pass
+
+    asyncio.run(main())
+    return exits, sleeps
+
+
+def test_idle_loop_ends_the_process_after_saying_not_ready(monkeypatch):
+    m = _load(monkeypatch)
+    exits, sleeps = _run_idle_loop(monkeypatch, m, footprint=3.4, quiet_s=900.0)
+    assert exits == [False]                  # not ready at the moment of the exit
+    assert sleeps == [m.IDLE_RESTART_CHECK_S, 1.0]
+
+
+def test_idle_loop_leaves_a_small_or_busy_or_recent_node_alone(monkeypatch):
+    m = _load(monkeypatch)
+    assert _run_idle_loop(monkeypatch, m, footprint=1.2, quiet_s=900.0)[0] == []
+    assert _run_idle_loop(monkeypatch, m, footprint=3.4, quiet_s=60.0)[0] == []
+    assert _run_idle_loop(monkeypatch, m, footprint=3.4, quiet_s=900.0, inflight=1)[0] == []
+    assert _run_idle_loop(monkeypatch, m, footprint=3.4, quiet_s=900.0, ready=False)[0] == []
+    assert m._ready is False                 # a node that was not ready is not made ready
+
+
+def test_idle_loop_steps_back_when_a_request_is_in_flight_after_the_wait(monkeypatch):
+    m = _load(monkeypatch)
+    exits, _ = _run_idle_loop(monkeypatch, m, footprint=3.4, quiet_s=900.0, arrive_during_wait=True)
+    assert exits == [] and m._ready is True
+
+
+def test_every_request_counts_as_in_flight_and_marks_activity(monkeypatch):
+    import asyncio
+    m = _load(monkeypatch)
+    seen = {}
+
+    async def inner(req, request):
+        seen["inflight"] = m._inflight
+        raise m.HTTPException(status_code=503, detail="node warming up, retry shortly")
+
+    monkeypatch.setattr(m, "_generate_image", inner)
+    m._last_activity = 0.0
+    with pytest.raises(m.HTTPException):
+        asyncio.run(m.generate_image(None, None))
+    assert seen["inflight"] == 1 and m._inflight == 0 and m._last_activity > 0.0
+
+
+def test_lifespan_is_still_the_app_lifespan_and_starts_the_idle_loop(monkeypatch):
+    import asyncio
+    m = _load(monkeypatch)
+    started = []
+
+    async def fake_loader():
+        started.append("loader")
+
+    async def fake_idle():
+        started.append("idle")
+
+    monkeypatch.setattr(m, "_background_load", fake_loader)
+    monkeypatch.setattr(m, "_idle_restart_loop", fake_idle)
+    monkeypatch.setattr(m, "_sweep_out_dir", lambda: 0)
+    monkeypatch.setattr(m._watch, "is_alive", lambda: True)
+    monkeypatch.setattr(m._gpu, "shutdown", lambda **k: None)
+
+    async def main():
+        async with m.lifespan(m.app):
+            await asyncio.sleep(0)
+
+    asyncio.run(main())
+    assert sorted(started) == ["idle", "loader"]
+    off = _load(monkeypatch, IMAGE_NODE_IDLE_RESTART_GIB="0")
+    started.clear()
+    monkeypatch.setattr(off, "_background_load", fake_loader)
+    monkeypatch.setattr(off, "_idle_restart_loop", fake_idle)
+    monkeypatch.setattr(off, "_sweep_out_dir", lambda: 0)
+    monkeypatch.setattr(off._watch, "is_alive", lambda: True)
+    monkeypatch.setattr(off._gpu, "shutdown", lambda **k: None)
+
+    async def main_off():
+        async with off.lifespan(off.app):
+            await asyncio.sleep(0)
+
+    asyncio.run(main_off())
+    assert started == ["loader"]
+
+
+def test_idle_loop_waits_while_a_render_holds_the_lock(monkeypatch):
+    m = _load(monkeypatch)
+    assert _run_idle_loop(monkeypatch, m, footprint=3.4, quiet_s=900.0, busy=True)[0] == []
+
+
+def test_no_restart_that_could_not_win_memory_back(monkeypatch):
+    m = _load(monkeypatch, IMAGE_NODE_IDLE_RESTART_GIB="1")
+    kw = dict(ready=True, inflight=0, busy=False)
+    assert m.idle_restart_due(1.3, 900.0, baseline=1.16, **kw) is False     # a fresh process holds this
+    assert m.idle_restart_due(1.7, 900.0, baseline=1.16, **kw) is True
+    assert _run_idle_loop(monkeypatch, m, footprint=1.3, quiet_s=900.0, baseline=1.16)[0] == []
+    assert _run_idle_loop(monkeypatch, m, footprint=1.7, quiet_s=900.0, baseline=1.16)[0] == [False]
+
+
+def test_both_routes_go_through_the_counting_handler(monkeypatch):
+    m = _load(monkeypatch)
+    ends = {r.path: r.endpoint for r in m.app.routes if getattr(r, "path", "") in ("/generate", "/v1/images/generations")}
+    assert ends == {"/generate": m.generate_image, "/v1/images/generations": m.generate_image}
+
+
+def test_an_arriving_upload_marks_activity_before_its_body_is_read(monkeypatch):
+    import asyncio
+    m = _load(monkeypatch)
+    seen = {}
+
+    async def inner_app(scope, receive, send):
+        seen["at_app"] = m._last_activity
+
+    async def run(path, key):
+        m._last_activity = 0.0
+        scope = {"type": "http", "method": "POST", "path": path,
+                 "headers": [(b"x-ghost-key", key), (b"content-length", b"10")]}
+        sent = []
+
+        async def send(msg):
+            sent.append(msg)
+
+        await m._BodyCapMiddleware(inner_app)(scope, None, send)
+        return m._last_activity
+
+    assert asyncio.run(run("/generate", b"test-key")) > 0.0 and seen["at_app"] > 0.0
+    assert asyncio.run(run("/v1/images/generations", b"test-key")) > 0.0
+    assert asyncio.run(run("/generate", b"wrong")) == 0.0          # a stranger does not hold the restart off
+    assert asyncio.run(run("/other", b"test-key")) == 0.0
