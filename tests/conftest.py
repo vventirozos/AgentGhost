@@ -608,7 +608,11 @@ def no_search_page_reads(monkeypatch):
     # switched off here (the operator's own switch) and the transport refuses
     # outright, so no test can dial out; tests/test_4va_search_engines.py
     # turns them on with a scripted transport.
-    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "brave_onion,wikipedia")
+    # §4ZW: Startpage and 4get are fetched the same way (table kind "direct"):
+    # switched off with them. A test of the bench's arithmetic that needs more
+    # than the three ddgs engines sets the variable itself (nothing is dialled
+    # either way: the transport refuses).
+    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "brave_onion,wikipedia,startpage,fourget")
     # r1: the refusal lives INSIDE `search._direct_fetch`, keyed on this variable — so it holds for
     # both import paths the suites use and for a module first imported in the middle of a test
     # (a patch of the function object depended on what had been imported when the fixture ran)

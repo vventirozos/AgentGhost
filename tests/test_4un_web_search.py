@@ -200,7 +200,7 @@ def test_a_low_relevance_batch_does_not_win_while_a_better_one_is_coming():
     def by_engine(q, **kw):
         if kw["backend"] == "duckduckgo":
             return [{"title": "Kubernetes pricing", "body": "cloud", "href": "https://k.example/a"}]
-        if kw["backend"] == "yandex":
+        if kw["backend"] == "yahoo":
             time.sleep(0.3)
             return [{"title": "Kubernetes ingress nginx timeout settings", "body": "ingress nginx timeout",
                      "href": "https://docs.example/ingress"}]
@@ -227,17 +227,19 @@ def test_a_low_relevance_batch_is_the_fallback_when_nothing_beats_it():
     assert stats["cats"].get("low-relevance") == 1
     lines = [str(c.args[1]) for c in log.call_args_list if c.args and c.args[0] == "Search Wave Empty"]
     # 12. every category names its engines
-    assert lines and "duckduckgo low-relevance" in lines[0] and "yandex" in lines[0] and "empty" in lines[0]
+    assert lines and "duckduckgo low-relevance" in lines[0] and "yahoo" in lines[0] and "empty" in lines[0]
     assert "using duckduckgo's low-relevance batch" in lines[0]
 
 
 # ── 6. the hedge — gone (§4VA) ───────────────────────────────────────────────
 
-def test_the_hedge_is_gone_and_yandex_races_three_circuits_from_the_start():
-    """The engine that works is asked on fresh circuits at once (the engine table), not again after 6 s."""
+def test_the_hedge_is_gone_and_the_engines_that_work_race_two_circuits_from_the_start():
+    """The engines that work are asked on fresh circuits at once (the engine table), not again after 6 s.
+    (§4ZW: Startpage and 4get on two each; yandex, which rode three, is gone from the table.)"""
     assert not hasattr(S, "_RACE_HEDGE_ENGINES") and not hasattr(S, "_race_hedge_at")
-    assert S.ENGINE_TABLE["yandex"].circuits == 3
-    assert all(s.circuits == 1 for n, s in S.ENGINE_TABLE.items() if n != "yandex")
+    assert S.ENGINE_TABLE["startpage"].circuits == 2 and S.ENGINE_TABLE["fourget"].circuits == 2
+    assert all(s.circuits == 1 for n, s in S.ENGINE_TABLE.items() if n not in ("startpage", "fourget"))
+    assert "yandex" not in S.ENGINE_TABLE
 
 
 # ── 7. numbers rank ──────────────────────────────────────────────────────────

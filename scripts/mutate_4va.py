@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 r"""§4VA battery — which search engines a wave races over Tor, and how (2026-11-19): one engine table
-(name, kind, circuits, timeout, salt); yandex on three fresh circuits with ONE outcome per wave; Brave's
+(name, kind, circuits, timeout, salt); an engine on several fresh circuits with ONE outcome per wave (yandex
+on three then; §4ZW 12-24: that row is gone — Startpage and 4get on two each); Brave's
 onion service fetched directly (`_direct_fetch`, `parse_brave_onion`, wrapped links asked once, not
 followed); the bench's outcomes kept across restarts, written off the wave's thread; Wikipedia beside
 every wave as a supplement (two on-topic rows after the winner's, never a win, a failure silent). The
@@ -16,7 +17,8 @@ MUT = [
     ("CONTROL no-op", SE, r'''def _engine_spec(engine: str) -> EngineSpec:''', r'''def _engine_spec(engine: str) -> EngineSpec:  # no-op'''),
     ("CONTROL known-bad", SE, r'''                    return WaveBatch(order_with_wikipedia(query, valid, _wiki), _wiki)''', r'''                    return WaveBatch([], _wiki)'''),
     # T — the one table
-    ("T1 yandex-one-circuit", SE, r'''    EngineSpec("yandex", "ddgs", 3, _DDGS_FAST_ENGINE_TIMEOUT, "yand"),''', r'''    EngineSpec("yandex", "ddgs", 1, _DDGS_FAST_ENGINE_TIMEOUT, "yand"),'''),
+    ("T1 startpage-one-circuit", SE, r'''    EngineSpec(STARTPAGE_ENGINE, "direct", 2, 10, "stpg"),''', r'''    EngineSpec(STARTPAGE_ENGINE, "direct", 1, 10, "stpg"),'''),
+    ("T1b fourget-one-circuit", SE, r'''    EngineSpec(FOURGET_ENGINE, "direct", 2, 16, "4get"),''', r'''    EngineSpec(FOURGET_ENGINE, "direct", 1, 16, "4get"),'''),
     ("T2 brave-onion-not-raced", SE, r'''    EngineSpec(BRAVE_ONION_ENGINE, "direct", 1, 16, "bron"),''', r'''    EngineSpec(BRAVE_ONION_ENGINE, "supplement", 1, 16, "bron"),'''),
     ("T3 onion-shares-braves-circuit", SE, r'''    EngineSpec(BRAVE_ONION_ENGINE, "direct", 1, 16, "bron"),''', r'''    EngineSpec(BRAVE_ONION_ENGINE, "direct", 1, 16, "brav"),'''),
     ("T4 circuits-share-one-identity", SE, r'''    return _engine_salt(engine) + (f"c{circuit}" if circuit else "")''', r'''    return _engine_salt(engine)'''),
@@ -67,7 +69,9 @@ MUT = [
         raise RuntimeError(f"blocked: HTTP {status} from {BRAVE_ONION_ENGINE}")'''),
     ("B4 wrapped-link-followed", SE, r'''                    impersonate=_brave_impersonate(), follow=False, max_bytes=_BRAVE_GO_BODY_MAX_BYTES)''', r'''                    impersonate=_brave_impersonate(), follow=True, max_bytes=_BRAVE_GO_BODY_MAX_BYTES)'''),
     ("B9 one-markup-only", SE, r'''        blocks = soup.select('[data-type="web"]') or soup.select(".result-wrapper")''', r'''        blocks = soup.select('[data-type="web"]')'''),
-    ("B12 parse-error-raises", SE, r'''    except Exception as exc:  # noqa: BLE001 — an unparsable page is an empty page''', r'''    except ZeroDivisionError as exc:  # noqa: BLE001 — an unparsable page is an empty page'''),
+    ("B12 parse-error-raises", SE, r'''    except Exception as exc:  # noqa: BLE001 — an unparsable page is an empty page
+        logger.debug("brave onion page not parsed: %s", exc)''', r'''    except ZeroDivisionError as exc:  # noqa: BLE001 — an unparsable page is an empty page
+        logger.debug("brave onion page not parsed: %s", exc)'''),
     ("B18 every-wrapped-link-asked", SE, r'''    wrapped = [r for r in rows[:BRAVE_ONION_SHOWN] if not r.get("href")]''', r'''    wrapped = [r for r in rows if not r.get("href")]'''),
     ("B19 links-asked-all-at-once", SE, r'''    gate = asyncio.Semaphore(BRAVE_ONION_RESOLVE_WIDTH)''', r'''    gate = asyncio.Semaphore(64)'''),
     ("B20 links-asked-one-at-a-time", SE, r'''    gate = asyncio.Semaphore(BRAVE_ONION_RESOLVE_WIDTH)''', r'''    gate = asyncio.Semaphore(1)'''),
@@ -166,8 +170,10 @@ MUT = [
         raise RuntimeError(f"blocked: challenge page from {BRAVE_ONION_ENGINE}")''', r'''    if False:
         raise RuntimeError(f"blocked: challenge page from {BRAVE_ONION_ENGINE}")'''),
     ("B2b challenge-not-classified", SE, r'''    if engine_page_is_challenge(html_text, query):
-        return "blocked", []''', r'''    if False:
-        return "blocked", []'''),
+        return "blocked", []
+    keep_empty_page_sample(BRAVE_ONION_ENGINE, html_text, query)''', r'''    if False:
+        return "blocked", []
+    keep_empty_page_sample(BRAVE_ONION_ENGINE, html_text, query)'''),
     ("B5b private-addresses-taken", SE, r'''    return h if is_public_source_url(h) else None''', r'''    return h'''),
     ("B5c userinfo-taken", SE, r'''        if parts.username is not None or parts.password is not None or "@" in parts.netloc or "\\" in h:''', r'''        if False:'''),
     ("B5d whitespace-and-length-taken", SE, r'''    if not h or len(h) > _URL_MAX or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in h):''', r'''    if not h:'''),
@@ -265,7 +271,7 @@ MUT = [
             out.append({"title": r["title"], "href": r["href"], "body": r["body"]})''', r'''        if True:
             seen.add(_row_key(r))
             out.append({"title": r["title"], "href": r["href"], "body": r["body"]})'''),
-    ("B5 braves-own-links-are-results", SE, r'''    if not host or _brave_own_host(host):
+    ("B5 braves-own-links-are-results", SE, r'''    if not host or own_host(host):
         return None
     # r2: the host in ONE spelling''', r'''    if not host:
         return None
@@ -276,7 +282,8 @@ _P = "tests/test_4va_search_engines.py::"
 _TABLE = [_P + "test_one_table_names_every_engine_its_kind_circuits_and_timeout"]
 #: module-level code (a table row, a constant), or a line coverage cannot tie to the test that judges it
 FORCE = {
-    "T1 yandex-one-circuit": _TABLE + [_P + "test_yandex_refused_on_two_circuits_wins_on_the_third_as_one_outcome"],
+    "T1 startpage-one-circuit": _TABLE + [_P + "test_an_engine_refused_on_its_other_circuits_wins_on_one_as_one_outcome"],
+    "T1b fourget-one-circuit": _TABLE + [_P + "test_an_engine_refused_on_its_other_circuits_wins_on_one_as_one_outcome"],
     "T2 brave-onion-not-raced": _TABLE + [_P + "test_the_brave_onion_wins_late_when_every_other_engine_refused"],
     "T3 onion-shares-braves-circuit": _TABLE,
     "T5 supplement-raced": _TABLE + [_P + "test_wikipedia_alone_never_wins_a_wave"],

@@ -43,13 +43,19 @@ def test_timeout_clears_tor_latency():
 
 def test_every_timeout_comes_from_the_table():
     from ghost_agent.tools.search import ENGINE_TABLE
-    for eng in ("yahoo", "yandex", "brave", "duckduckgo"):
-        assert _engine_timeout(eng) == _DDGS_FAST_ENGINE_TIMEOUT
+    for eng in ("yahoo", "brave", "duckduckgo"):
+        assert _engine_timeout(eng) == ENGINE_TABLE[eng].timeout == _DDGS_FAST_ENGINE_TIMEOUT
+    # §4ZW: Startpage's page (worst 6.3 s measured 12-24) gets 10; a 4get attempt (worst 15.7 s, and
+    # its second instance still to ask) gets 16
+    assert _engine_timeout("startpage") == ENGINE_TABLE["startpage"].timeout == 10
+    assert _engine_timeout("fourget") == ENGINE_TABLE["fourget"].timeout == 16
     # §4VA: the Brave onion's page takes a median 6.1 s (up to ~9 s) and its
     # wrapped links ~2.5 s more (measured 11-19) — its whole attempt gets 16
     assert _engine_timeout("brave_onion") == ENGINE_TABLE["brave_onion"].timeout == 16
-    # A name the table does not hold (mojeek left it, §4HR) falls back to the fast ceiling.
-    assert _engine_timeout("mojeek") == _engine_timeout("somenewengine") == _DDGS_FAST_ENGINE_TIMEOUT
+    # A name the table does not hold (mojeek left it, §4HR; yandex, §4ZW) falls back to the fast ceiling.
+    assert "mojeek" not in ENGINE_TABLE and "yandex" not in ENGINE_TABLE
+    assert _engine_timeout("mojeek") == _engine_timeout("yandex") == _engine_timeout("somenewengine") \
+        == _DDGS_FAST_ENGINE_TIMEOUT
 
 
 @pytest.mark.asyncio

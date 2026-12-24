@@ -49,7 +49,7 @@
 
   <h2>Why a separate tool</h2>
   <p>
-    The clearnet search tool (<a href="../search/search.html"><code>search.py</code></a>) queries scraper backends — DuckDuckGo, Yandex, Brave, Yahoo — that <strong>do not index Tor hidden services</strong>. Discovering <code>.onion</code> content requires querying <em>dedicated onion search engines</em> (Ahmia, Torch, Torgle, …) and parsing their result pages. The transport is the same Tor SOCKS proxy the rest of the agent already uses; what is new is the engine set and the result parsing.
+    The clearnet search tool (<a href="../search/search.html"><code>search.py</code></a>) queries clearnet engines — Startpage, 4get instances, DuckDuckGo, Brave, Yahoo — that <strong>do not index Tor hidden services</strong>. Discovering <code>.onion</code> content requires querying <em>dedicated onion search engines</em> (Ahmia, Torch, Torgle, …) and parsing their result pages. The transport is the same Tor SOCKS proxy the rest of the agent already uses; what is new is the engine set and the result parsing.
   </p>
 
   <h2>Tools</h2>

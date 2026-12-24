@@ -25,7 +25,8 @@ from src.ghost_agent.tools.search import (
 )
 
 # §4VA: the engines that go through ddgs (the suite switches the direct ones off — conftest), and the
-# ddgs calls one wave makes: one per CIRCUIT of each (yandex rides three)
+# ddgs calls one wave makes: one per CIRCUIT of each (§4ZW: one each since the yandex row went; the
+# engines raced on two circuits, Startpage and 4get, are direct ones)
 _DDGS_ENGINES = tuple(e for e in _RACE_ENGINES if _engine_spec(e).kind == "ddgs")
 _WAVE_CALLS = sum(_engine_spec(e).circuits for e in _DDGS_ENGINES)
 
@@ -47,8 +48,8 @@ async def test_slow_valid_engine_beats_fast_junk_and_errors():
     back the slow engine's results — junk/empty/error must never win."""
     def by_engine(q, **kw):
         engine = kw["backend"]
-        if engine == "yandex":
-            time.sleep(0.3)  # slow but real (§4HR: mojeek retired; the shape is the pin)
+        if engine == "yahoo":
+            time.sleep(0.3)  # slow but real (§4HR: mojeek retired, §4ZW: yandex removed; the shape is the pin)
             return [{"title": "Real", "body": "b", "href": "http://real-site.com/x"}]
         if engine == "brave":
             return [{"title": "Junk", "body": "b", "href": "http://facebook.com/y"}]
@@ -59,9 +60,8 @@ async def test_slow_valid_engine_beats_fast_junk_and_errors():
         results = await _race_search_wave("some query", "socks5h://127.0.0.1:9050", 0)
 
     assert [r["href"] for r in results] == ["http://real-site.com/x"]
-    # Every engine was actually raced, on every circuit of it — the slow winner
-    # was one of yandex's three; its siblings answer the same (no winner
-    # existed until then).
+    # Every engine was actually raced, on every circuit of it (no winner
+    # existed until the slow one answered).
     assert inst.text.call_count == _WAVE_CALLS
     assert {c.kwargs["backend"] for c in inst.text.call_args_list} == set(_DDGS_ENGINES)
 
@@ -109,12 +109,22 @@ async def test_wave_deadline_bounds_a_wedged_engine():
 
 
 @pytest.mark.asyncio
-async def test_failure_log_is_one_terse_categorized_line():
+async def test_failure_log_is_one_terse_categorized_line(monkeypatch):
     """The operator stream gets ONE compact line per failed wave — terse
     categories, not exception reprs (operator request 2026-07-08: the
     grouped-repr format was still a wall of text). Boring "No results
     found" collapses to a bare count; engines are named only for
     non-default categories; no URL or repr plumbing appears."""
+    # §4ZW: the engine raced on several circuits is a direct one now (yandex was a ddgs engine on
+    # three) — Startpage is switched on for this wave, on a scripted transport that refuses both circuits
+    import src.ghost_agent.tools.search as S
+    fetched = []
+
+    async def _refuse(url, proxy, timeout, **kw):
+        fetched.append(proxy)
+        return 429, "<html>Too many requests</html>", ""
+    monkeypatch.setattr(S, "_direct_fetch", _refuse)
+    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "brave_onion,wikipedia,fourget")
     def by_engine(q, **kw):
         if kw["backend"] == "yahoo":
             raise Exception(
@@ -125,9 +135,10 @@ async def test_failure_log_is_one_terse_categorized_line():
     mod, _ = _mock_ddgs_module(by_engine)
     with patch.dict("sys.modules", {"ddgs": mod}), \
          patch("src.ghost_agent.tools.search.pretty_log") as mock_log:
-        results = await _race_search_wave("some concurrent query", None, 0)
+        results = await _race_search_wave("some concurrent query", "socks5h://127.0.0.1:9050", 0)
 
     assert results == []
+    assert len(fetched) == len(set(fetched)) == _engine_spec("startpage").circuits > 1
     warn_lines = [c.args[1] for c in mock_log.call_args_list
                   if c.kwargs.get("level") == "INFO" and c.args[0] == "Search Wave Empty"]
     assert len(warn_lines) == 1
@@ -137,7 +148,7 @@ async def test_failure_log_is_one_terse_categorized_line():
     # §4UN-web: the empty engines are NAMED (which engine failed how is what
     # the operator acts on), still in one short line
     assert "empty" in line and all(e in line for e in _DDGS_ENGINES)
-    assert line.count("yandex") == 1          # §4VA: one outcome per engine, however many circuits
+    assert line.count("startpage") == 1 and "startpage blocked" in line   # §4VA: one outcome per engine, however many circuits
     assert "yahoo conn-error" in line
     assert "‹some concurrent query›" in line
     assert "https://" not in line

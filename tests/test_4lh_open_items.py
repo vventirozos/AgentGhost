@@ -142,9 +142,11 @@ def test_long_or_only_pre_tool_text_is_kept():
     assert drop_pre_tool_segments("Checking.", ["Checking."]) == "Checking."   # never empties
 
 
-# ── fresh circuits (§4LH's hedge after 6 s → §4VA: three circuits from the start) ──────────
+# ── fresh circuits (§4LH's hedge after 6 s → §4VA: several circuits from the start) ────────
 class _FakeDDGS:
-    """Engines on their first circuit hang empty; yandex's SECOND circuit answers."""
+    """Engines on their first circuit hang empty; yahoo's SECOND circuit answers. (§4ZW: yandex, the
+    ddgs engine the table raced on three, is gone; the table's ``circuits`` column is what is pinned —
+    here on a ddgs row given three.)"""
     def __init__(self, **kw):
         self.proxy = str(kw.get("proxy") or "")
 
@@ -155,7 +157,7 @@ class _FakeDDGS:
         return False
 
     def text(self, q, **kw):
-        if "yandc1" in self.proxy:
+        if "yahoc1" in self.proxy:
             return [{"title": "Python 3.13", "body": "release", "href": "https://python.org/x"}]
         time.sleep(1.2)
         return []
@@ -171,7 +173,8 @@ async def test_a_fresh_circuit_of_the_engine_that_works_wins_the_wave(monkeypatc
     import ghost_agent.tools.search as S
     mod = MagicMock()
     mod.DDGS = _FakeDDGS
-    monkeypatch.setitem(S.ENGINE_TABLE, "yandex", dataclasses.replace(S.ENGINE_TABLE["yandex"], circuits=circuits))
+    assert S._circuit_salt("yahoo", 1) == "yahoc1"
+    monkeypatch.setitem(S.ENGINE_TABLE, "yahoo", dataclasses.replace(S.ENGINE_TABLE["yahoo"], circuits=circuits))
     monkeypatch.setattr(S, "_race_wave_deadline", lambda: 2.0)
     t0 = time.monotonic()
     # §4VP: not patch.dict("sys.modules") — leaving it REPLACES the whole import table while this

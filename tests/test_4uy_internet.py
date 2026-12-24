@@ -148,14 +148,14 @@ def test_every_race_is_soft_on_a_low_batch():
 # ── N3: a low batch whose rivals were only refused gets a wave on fresh circuits ────────────────
 
 def test_low_batch_unheard_reads_the_rivals():
-    assert S.low_batch_unheard("yandex", [("yandex", "low-relevance"), ("yahoo", "blocked: HTTP 403"),
-                                          ("brave", "engine brave timed out after 12s")]) is True
-    assert S.low_batch_unheard("yandex", [("yandex", "low-relevance"), ("yahoo", "No results found.")]) is False
-    assert S.low_batch_unheard("yandex", [("yandex", "low-relevance"), ("yahoo", "off-topic")]) is False
-    assert S.low_batch_unheard("yandex", [("yandex", "low-relevance"), ("yahoo", "low-relevance")]) is False
+    assert S.low_batch_unheard("startpage", [("startpage", "low-relevance"), ("yahoo", "blocked: HTTP 403"),
+                                             ("brave", "engine brave timed out after 12s")]) is True
+    assert S.low_batch_unheard("startpage", [("startpage", "low-relevance"), ("yahoo", "No results found.")]) is False
+    assert S.low_batch_unheard("startpage", [("startpage", "low-relevance"), ("yahoo", "off-topic")]) is False
+    assert S.low_batch_unheard("startpage", [("startpage", "low-relevance"), ("yahoo", "low-relevance")]) is False
     # §4VA: the Brave onion is a general engine like the others — its answer counts as heard
-    assert S.low_batch_unheard("yandex", [("yandex", "low-relevance"), (S.BRAVE_ONION_ENGINE, "empty"),
-                                          ("yahoo", "blocked: x")]) is False
+    assert S.low_batch_unheard("startpage", [("startpage", "low-relevance"), (S.BRAVE_ONION_ENGINE, "empty"),
+                                             ("yahoo", "blocked: x")]) is False
 
 
 def _race_stats(by_engine, monkeypatch):
@@ -169,14 +169,14 @@ def _race_stats(by_engine, monkeypatch):
 
 def test_the_race_says_when_the_low_batch_stood_only_because_every_rival_was_refused(monkeypatch):
     def refused(q, **kw):
-        if kw["backend"] == "yandex":
+        if kw["backend"] == "yahoo":
             return [{"title": "Kubernetes pricing", "body": "cloud", "href": "https://k.example/a"}]
         raise Exception("blocked: HTTP 403 from engine")
     rows, stats = _race_stats(refused, monkeypatch)
     assert rows and stats["low_unheard"] is True
 
     def answered(q, **kw):
-        if kw["backend"] == "yandex":
+        if kw["backend"] == "yahoo":
             return [{"title": "Kubernetes pricing", "body": "cloud", "href": "https://k.example/a"}]
         raise Exception("No results found.")
     rows, stats = _race_stats(answered, monkeypatch)
@@ -414,6 +414,10 @@ def test_voice_never_reads_the_list_on_the_handheld():
 def _ledger(monkeypatch):
     monkeypatch.setattr(S, "_ENGINE_WAVES", __import__("collections").deque(maxlen=4000))
     monkeypatch.setattr(S, "_bench_state", {"waves": 0})
+    # §4ZW: with the yandex row gone only three engines go through ddgs, and benching two of three
+    # would leave one (the floor is two). Startpage and 4get are switched back on for these — they
+    # only ask WHO would race (`raced_engines`); no wave runs, nothing is fetched.
+    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "brave_onion,wikipedia")
     return S._ENGINE_WAVES
 
 
@@ -427,26 +431,27 @@ def _waves(ledger, n, pairs, t0=None, step=60.0):
 
 
 def test_an_engine_that_only_refused_for_thirty_waves_sits_out(_ledger):
-    _waves(_ledger, 30, [("duckduckgo", "blocked"), ("yandex", "win"), ("brave", "blocked"), ("yahoo", "empty")])
+    _waves(_ledger, 30, [("duckduckgo", "blocked"), ("startpage", "win"), ("brave", "blocked"), ("yahoo", "empty")])
     raced = S.raced_engines(None)
-    assert "duckduckgo" not in raced and "brave" not in raced and {"yandex", "yahoo"} <= set(raced)
+    assert "duckduckgo" not in raced and "brave" not in raced and {"startpage", "yahoo"} <= set(raced)
+    assert raced == ("startpage", "fourget", "yahoo")
 
 
 def test_one_answer_or_a_short_burst_keeps_an_engine_racing(_ledger):
-    _waves(_ledger, 29, [("duckduckgo", "blocked"), ("yandex", "win")])
-    _waves(_ledger, 1, [("duckduckgo", "empty"), ("yandex", "win")], t0=2_000_000.0)
+    _waves(_ledger, 29, [("duckduckgo", "blocked"), ("startpage", "win")])
+    _waves(_ledger, 1, [("duckduckgo", "empty"), ("startpage", "win")], t0=2_000_000.0)
     assert "duckduckgo" in S.raced_engines(None)
     _ledger.clear()
-    _waves(_ledger, 40, [("brave", "blocked"), ("yandex", "win")], step=1.0)       # 40 s of bad Tor
+    _waves(_ledger, 40, [("brave", "blocked"), ("startpage", "win")], step=1.0)    # 40 s of bad Tor
     assert "brave" in S.raced_engines(None)
 
 
 def test_a_benched_engine_is_probed_and_two_always_race(_ledger):
     _waves(_ledger, 30, [(e, "blocked") for e in S._RACE_ENGINES])
-    # never below two (the Brave onion is switched off in the suite and needs a proxy — conftest, §4VA)
+    # never below two (the Brave onion is switched off here and needs a proxy — conftest, §4VA)
     assert S.raced_engines(None) == tuple(e for e in S._RACE_ENGINES if e != S.BRAVE_ONION_ENGINE)
     _ledger.clear()
-    _waves(_ledger, 30, [("duckduckgo", "blocked"), ("yandex", "win"), ("yahoo", "win"), ("brave", "win")])
+    _waves(_ledger, 30, [("duckduckgo", "blocked"), ("startpage", "win"), ("yahoo", "win"), ("brave", "win")])
     seen = [("duckduckgo" in S.raced_engines(None)) for _ in range(S.ENGINE_BENCH_PROBE_EVERY)]
     assert seen.count(True) == 1
 
@@ -526,19 +531,28 @@ def test_a_failed_page_read_is_named_in_the_result(monkeypatch):
 
 # ── N12: the recency limit the winner ignored is said ─────────────────────────────────────────
 
-def test_the_engines_own_request_builder_says_whether_it_limits():
+def test_the_engines_own_request_builder_says_whether_it_limits(monkeypatch):
     assert S.engine_honours_timelimit("yahoo") is True
+    # §4ZW: the installed ddgs ships its Yandex engine switched off (not in its table), so the plain
+    # question is answered "cannot be told". The class is still shipped: its request builder is read
+    # here as the library's engine, to keep the pin that a per-request random key is not a limit.
+    from ddgs.engines import ENGINES
+    from ddgs.engines.yandex import Yandex
+    if "yandex" not in ENGINES["text"]:
+        assert S.engine_honours_timelimit("yandex") is False
+        monkeypatch.setitem(ENGINES["text"], "yandex", Yandex)
+    monkeypatch.setattr(S, "_TIMELIMIT_HONOURED", {})
     assert S.engine_honours_timelimit("yandex") is False                          # random searchid is noise
     assert S.engine_honours_timelimit("brave_onion") is False                     # §4VA: not a ddgs engine: never claimed
     assert S.engine_honours_timelimit("no-such-engine") is False
 
 
 def test_a_time_limited_wave_won_by_an_engine_that_ignores_it_says_so(monkeypatch):
-    monkeypatch.setattr(S, "engine_honours_timelimit", lambda e: not e.startswith("yandex"))
+    monkeypatch.setattr(S, "engine_honours_timelimit", lambda e: not e.startswith("yahoo"))
     S._SEARCH_CACHE.clear()
 
     def by_engine(q, **kw):
-        if kw["backend"] == "yandex":
+        if kw["backend"] == "yahoo":
             return [{"title": "Latest Python release 3.14", "body": "latest python release notes 3.14",
                      "href": "https://py.example/rel"}]
         raise Exception("blocked: HTTP 403")
@@ -548,7 +562,7 @@ def test_a_time_limited_wave_won_by_an_engine_that_ignores_it_says_so(monkeypatc
     monkeypatch.setattr(S.importlib.util, "find_spec", lambda name: True)
     with patch.dict("sys.modules", {"ddgs": mod}):
         out = asyncio.run(S.tool_search_ddgs("latest python release", None))
-    assert "recency limit was NOT applied" in out and "(yandex)" in out
+    assert "recency limit was NOT applied" in out and "(yahoo)" in out
     assert S.timelimit_ignored_note(None) == ""
 
 

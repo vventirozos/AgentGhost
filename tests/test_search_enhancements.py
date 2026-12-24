@@ -7,8 +7,9 @@ from src.ghost_agent.tools.search import tool_search_ddgs, tool_deep_research
 
 
 def _wave_calls() -> int:
-    """§4VA: the ddgs calls of one wave — one per circuit of every ddgs engine of the table (yandex
-    rides three; the engines search.py fetches itself are switched off in the suite, conftest)."""
+    """§4VA: the ddgs calls of one wave — one per circuit of every ddgs engine of the table (§4ZW: one
+    each since the yandex row went; the engines search.py fetches itself — Startpage and 4get, two
+    circuits each, among them — are switched off in the suite, conftest)."""
     from src.ghost_agent.tools.search import _RACE_ENGINES, _engine_spec
     return sum(_engine_spec(e).circuits for e in _RACE_ENGINES if _engine_spec(e).kind == "ddgs")
 

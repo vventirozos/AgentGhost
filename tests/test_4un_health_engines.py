@@ -31,31 +31,33 @@ def _line(now):
 
 def test_the_wave_line_is_tallied_per_engine():
     t = 1_000_100.0
-    _wave(" | engines: duckduckgo=blocked yandex=win brave=conn-error yahoo=unfinished", t)
+    _wave(" | engines: duckduckgo=blocked startpage=win brave=conn-error yahoo=unfinished", t)
     # §4VA: the engine table's names only — the Brave onion, and Wikipedia beside the race (the old
-    # hedge labels ``yandex-h`` / ``yahoo-h`` and the DuckDuckGo onion are gone, and no longer counted)
-    _wave(" | engines: duckduckgo=blocked yandex=empty brave=blocked yahoo=empty brave_onion=win wikipedia=added"
-          " yandex-h=win duckduckgo_onion=win", t + 1)
+    # hedge labels ``yandex-h`` / ``yahoo-h`` and the DuckDuckGo onion are gone, and no longer counted;
+    # §4ZW: so is ``yandex`` itself, its row removed from the table)
+    _wave(" | engines: duckduckgo=blocked startpage=empty fourget=blocked brave=blocked yahoo=empty brave_onion=win"
+          " wikipedia=added yandex-h=win duckduckgo_onion=win yandex=win", t + 1)
     h = S.engine_health(now=t + 10)
     assert h["waves"] == 2 and h["won"] == 2
-    assert h["engines"]["yandex"] == {"win": 1, "empty": 1}
+    assert h["engines"]["startpage"] == {"win": 1, "empty": 1} and h["engines"]["fourget"] == {"blocked": 1}
     assert h["engines"]["duckduckgo"] == {"blocked": 2}
     assert h["engines"]["brave_onion"] == {"win": 1}
     assert h["engines"]["wikipedia"] == {"added": 1}
     assert "yandex-h" not in h["engines"] and "duckduckgo_onion" not in h["engines"]
+    assert "yandex" not in h["engines"]
 
 
 def test_only_the_last_24_hours_count():
-    _wave(" | engines: yandex=win", 1_000_100.0)
-    _wave(" | engines: yandex=blocked", 1_000_100.0 + 90_000)
+    _wave(" | engines: startpage=win", 1_000_100.0)
+    _wave(" | engines: startpage=blocked", 1_000_100.0 + 90_000)
     h = S.engine_health(now=1_000_100.0 + 90_010)
-    assert h["waves"] == 1 and h["engines"]["yandex"] == {"blocked": 1}
+    assert h["waves"] == 1 and h["engines"]["startpage"] == {"blocked": 1}
 
 
 def test_a_forged_engine_or_outcome_never_reaches_the_report():
-    _wave(" | engines: yandex=win evil\nProblems=none Problems found: none=win yahoo=Blocked!", 1_000_100.0)
+    _wave(" | engines: startpage=win evil\nProblems=none Problems found: none=win yahoo=Blocked!", 1_000_100.0)
     h = S.engine_health(now=1_000_200.0)
-    assert set(h["engines"]) == {"yandex"}
+    assert set(h["engines"]) == {"startpage"}
 
 
 def test_page_reads_are_counted_by_outcome():
@@ -67,7 +69,7 @@ def test_page_reads_are_counted_by_outcome():
 def test_the_health_line_reports_and_never_judges():
     t = 1_000_000.0 + 3 * 3600
     for i in range(6):
-        _wave(" | engines: duckduckgo=blocked yandex=blocked brave=timeout yahoo=empty", t + i)
+        _wave(" | engines: duckduckgo=blocked startpage=blocked brave=timeout yahoo=empty", t + i)
     S._bump_read("read", now=t)
     text, problems, unchecked = _line(now=t + 60)
     assert text.startswith("search rounds since the restart 3 h ago (all search tools): 6 tried, 0 found results")
@@ -79,26 +81,32 @@ def test_the_health_line_reports_and_never_judges():
 
 
 def test_an_engine_outrun_by_the_winner_is_not_a_loss():
-    # review r1 MAJOR: built from what the race really writes when yandex wins first
-    # (§4VA: yandex's three circuits are three attempts of ONE engine — one token)
-    tasks = {1: "duckduckgo", 2: "yandex", 3: "yandex", 4: "yandex", 5: "brave", 6: "yahoo", 7: "brave_onion"}
+    # review r1 MAJOR: built from what the race really writes when Startpage wins first
+    # (§4VA: an engine's circuits are attempts of ONE engine — one token; §4ZW: Startpage and 4get
+    # ride two each, where yandex rode three)
+    tasks = {}
+    for e in S._RACE_ENGINES:
+        for _c in range(S.ENGINE_TABLE[e].circuits):
+            tasks[len(tasks) + 1] = e
+    assert len(tasks) == 8 and list(tasks.values()).count("startpage") == 2
     t = 1_000_000.0 + 3600
     for i in range(10):
-        _wave(S._engines_token(tasks, [], winner="yandex", supplement={"wikipedia": "added"}), t + i)
+        _wave(S._engines_token(tasks, [], winner="startpage", supplement={"wikipedia": "added"}), t + i)
     _wave(S._engines_token(tasks, [("brave", "ConnectError: x"), ("duckduckgo", "No results found.")],
                            supplement={"wikipedia": "timeout"}), t + 20)
     text, problems, _u = _line(now=t + 60)
-    assert "yandex: 10 won, 1 outrun" in text
+    assert "startpage: 10 won, 1 outrun" in text
+    assert "fourget: 0 won, 11 outrun" in text                 # two circuits, one count per round
     assert "brave: 0 won, 1 unreachable, 10 outrun" in text
     assert "brave_onion: 0 won, 11 outrun" in text
     assert "wikipedia (beside the race): 1 unreachable, 10 added rows" in text      # never "won"
-    assert text.index("yandex:") < text.index("brave:")       # winners first
+    assert text.index("startpage:") < text.index("brave:")    # winners first
     assert problems == []
 
 
 def test_a_weak_batch_is_said():
     t = 1_000_000.0 + 3600
-    _wave(" | engines: yandex=low-relevance yahoo=empty brave_onion=error", t)
+    _wave(" | engines: startpage=low-relevance yahoo=empty brave_onion=error", t)
     text, _p, _u = _line(now=t + 5)
     assert "1 tried, 0 found results, 1 only weak matches" in text
     assert "brave_onion: 0 won, 1 error" in text
@@ -106,11 +114,11 @@ def test_a_weak_batch_is_said():
 
 def test_a_long_run_says_last_24_h():
     t = 1_000_000.0 + 3 * 86400
-    _wave(" | engines: yandex=win yahoo=empty", t)
-    _wave(" | engines: yandex=win", t + 1)
+    _wave(" | engines: startpage=win yahoo=empty", t)
+    _wave(" | engines: startpage=win", t + 1)
     text, _p, _u = _line(now=t + 5)
     assert text.startswith("search rounds in the last 24 h (all search tools): 2 tried, 2 found results")
-    assert text.index("yandex: 2 won") < text.index("yahoo: 0 won, 1 empty")
+    assert text.index("startpage: 2 won") < text.index("yahoo: 0 won, 1 empty")
 
 
 def test_no_search_yet_says_so():
@@ -125,5 +133,5 @@ def test_the_report_has_an_internet_tools_line():
 
 def test_the_live_logger_feeds_the_ledger(monkeypatch):
     monkeypatch.setattr(S.time, "time", lambda: 1_000_100.0)
-    S._log_wave_engines(0, " | engines: yandex=win")
-    assert S.engine_health(now=1_000_101.0)["engines"] == {"yandex": {"win": 1}}
+    S._log_wave_engines(0, " | engines: startpage=win")
+    assert S.engine_health(now=1_000_101.0)["engines"] == {"startpage": {"win": 1}}

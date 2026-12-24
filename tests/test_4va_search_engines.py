@@ -8,7 +8,9 @@ dead engines lived in memory, so six restarts in one day reset it six times.
 
 Pinned here (no network: ddgs is faked, and the transport of the engines search.py fetches itself is a
 script):
-  a. an engine raced on several circuits wins on any of them and has ONE outcome per wave;
+  a. an engine raced on several circuits wins on any of them and has ONE outcome per wave (§4ZW: the
+     ``yandex`` row, three ddgs circuits, is gone — the engines raced on several circuits are Startpage
+     and 4get, two each, fetched by search.py itself: scripted through the transport below);
   b. a fast win returns without waiting for slower engines or for Wikipedia;
   c. the Brave onion's results page → rows; a page without the markup is empty, a challenge is blocked;
   d. the Brave onion wins late, inside the wave deadline, when the others refused;
@@ -49,7 +51,18 @@ ROWS = [{"title": "PostgreSQL 18 release date", "href": "https://db.example/news
          "body": "PostgreSQL 18 release date: the release notes list asynchronous I/O."},
         {"title": "PostgreSQL 18 released", "href": "https://blog.example/postgresql-18",
          "body": "The PostgreSQL 18 release date and what changed in this release."}]
-DDGS_ENGINES = ("duckduckgo", "yandex", "brave", "yahoo")
+DDGS_ENGINES = ("duckduckgo", "brave", "yahoo")
+#: the engines of the table raced on several circuits (§4ZW; both fetched through `S._direct_fetch`)
+MULTI_ENGINES = ("startpage", "fourget")
+STARTPAGE_HOST = urlparse(S.STARTPAGE_URL).hostname
+
+
+def _circuits(engine):
+    return S.ENGINE_TABLE[engine].circuits
+
+
+#: ddgs calls of one wave in which nobody wins: one per circuit of every ddgs engine of the table
+DDGS_ATTEMPTS = sum(_circuits(e) for e in DDGS_ENGINES)
 
 
 # ── scripted engines ─────────────────────────────────────────────────────────────────────────
@@ -126,9 +139,45 @@ BRAVE_ROWS = [{"title": "PostgreSQL 18 release date — Markos' notes", "href": 
                "body": "The <strong>PostgreSQL</strong> 18 release date, announced by the project."}]
 
 
+def startpage_page(rows) -> str:
+    """A small page in the shape of Startpage's result list (synthetic; class names as `parse_startpage`
+    reads them)."""
+    out = ['<html><head><title>Startpage Search Results</title></head><body><div class="w-gl">']
+    for r in rows:
+        out.append(f'<div class="result"><a class="result-title result-link" href="{r["href"]}">'
+                   f'<h2>{r["title"]}</h2></a><p class="description">{r["body"]}</p></div>')
+    out.append('</div></body></html>')
+    return "".join(out)
+
+
+def fourget_body(rows) -> str:
+    """A 4get API answer (synthetic; the fields `parse_fourget` reads)."""
+    return json.dumps({"status": "ok", "web": [{"title": r["title"], "url": r["href"], "description": r["body"]}
+                                               for r in rows]})
+
+
+#: a results page that is neither a result list nor a bot check: the engine ANSWERED, with nothing
+STARTPAGE_EMPTY = (200, '<html><body><div class="w-gl"></div>'
+                   + "<p>No results found for your search, try other words.</p>" * 80 + "</body></html>")
+
+
+def _answers(engine, rows=None):
+    """What the transport returns when ``engine`` (one of MULTI_ENGINES) answers with ``rows``."""
+    rows = ROWS if rows is None else rows
+    return (200, startpage_page(rows)) if engine == "startpage" else (200, fourget_body(rows))
+
+
+def _on_circuit(engine, n, proxy) -> bool:
+    """Is ``proxy`` the SOCKS identity of circuit ``n`` (0-based) of ``engine``? The salt sits between
+    the query hash and the attempt index of the identity."""
+    return f"{S._circuit_salt(engine, n)}a" in str(proxy)
+
+
 class Net:
     """The scripted transport for the engines search.py fetches itself. Each handler may be a value, an
-    exception to raise, or a callable; ``*_delay`` seconds are awaited first (cancellable)."""
+    exception to raise, or a callable; ``*_delay`` seconds are awaited first (cancellable). The handlers
+    of the engines raced on several circuits (``startpage``, ``fourget``) are called with (url, proxy) —
+    the proxy says which circuit asks — and may be coroutine functions (a per-circuit delay)."""
 
     def __init__(self):
         self.calls = []                 # (kind, url, proxy, headers, impersonate, follow)
@@ -144,18 +193,27 @@ class Net:
         self.wiki = {"query": {"search": []}}
         self.wiki_status = 200
         self.wiki_delay = 0.0
+        #: §4ZW: Startpage and the 4get instances refuse by default, like the onion — a test that wants
+        #: one to answer sets ``net.startpage`` / ``net.fourget`` (`_answers`, `_circuit`)
+        self.startpage = (429, "<html>Too many requests</html>")
+        self.startpage_delay = 0.0
+        self.fourget = (429, "Too many requests")
+        self.fourget_delay = 0.0
 
     async def fetch(self, url, proxy, timeout, *, headers=None, impersonate=None, follow=True, max_bytes=0):
         u = urlparse(url)
         host = u.hostname or ""
         kind = ("wikipedia" if host.endswith("wikipedia.org") else
-                "go" if u.path.startswith("/go/") else "brave" if host == S.BRAVE_ONION_HOST else "other")
+                "go" if u.path.startswith("/go/") else "brave" if host == S.BRAVE_ONION_HOST else
+                "startpage" if host == STARTPAGE_HOST else
+                "fourget" if host in S.fourget_instances() else "other")
         self.calls.append((kind, url, proxy, dict(headers or {}), impersonate, follow))
         if kind == "go":
             self.go_now += 1
             self.go_peak = max(self.go_peak, self.go_now)
         try:
-            delay = {"wikipedia": self.wiki_delay, "go": self.go_delay, "brave": self.brave_delay}.get(kind, 0.0)
+            delay = {"wikipedia": self.wiki_delay, "go": self.go_delay, "brave": self.brave_delay,
+                     "startpage": self.startpage_delay, "fourget": self.fourget_delay}.get(kind, 0.0)
             if delay:
                 await asyncio.sleep(delay)
         except asyncio.CancelledError:
@@ -179,10 +237,26 @@ class Net:
             if isinstance(v, BaseException):
                 raise v
             return v[0], v[1], ""
+        if kind in MULTI_ENGINES:
+            v = getattr(self, kind)
+            if callable(v):
+                v = v(url, proxy)
+                if asyncio.iscoroutine(v):
+                    try:
+                        v = await v
+                    except asyncio.CancelledError:
+                        self.cancelled.append(kind)
+                        raise
+            if isinstance(v, BaseException):
+                raise v
+            return v[0], v[1], ""
         raise AssertionError(f"unexpected fetch: {url}")
 
     def kinds(self):
         return [c[0] for c in self.calls]
+
+    def proxies(self, kind):
+        return [c[2] for c in self.calls if c[0] == kind]
 
     def urls(self, kind):
         return [c[1] for c in self.calls if c[0] == kind]
@@ -229,15 +303,11 @@ def _wave(by_engine, query=QUERY, proxy=PROXY, stats=None, wave=0, **kw):
     return rows, calls, took, tokens
 
 
-def _circuit(n):
-    """A yandex answer on circuit ``n`` (0-based) only; the other circuits of it are refused."""
-    salt = S._circuit_salt("yandex", n)
-
-    def f(proxy):
-        # the salt sits between the query hash and the attempt index of the SOCKS identity
-        if f"{salt}a" in proxy:
-            return [dict(r) for r in ROWS]
-        raise RuntimeError("blocked: HTTP 403 from yandex")
+def _circuit(n, engine="startpage"):
+    """The transport handler of ``engine`` (one of MULTI_ENGINES): an answer on circuit ``n`` (0-based)
+    only; its other circuits are refused."""
+    def f(url, proxy):
+        return _answers(engine) if _on_circuit(engine, n, proxy) else (403, "Forbidden")
     return f
 
 
@@ -246,20 +316,23 @@ def _circuit(n):
 def test_one_table_names_every_engine_its_kind_circuits_and_timeout():
     t = S.ENGINE_TABLE
     assert {n: (s.kind, s.circuits) for n, s in t.items()} == {
-        "duckduckgo": ("ddgs", 1), "yandex": ("ddgs", 3), "brave": ("ddgs", 1), "yahoo": ("ddgs", 1),
-        "brave_onion": ("direct", 1), "wikipedia": ("supplement", 1)}
-    assert t["brave_onion"].timeout == 16 and t["yandex"].timeout == 12
-    assert S._RACE_ENGINES == ("duckduckgo", "yandex", "brave", "yahoo", "brave_onion")
+        "duckduckgo": ("ddgs", 1), "startpage": ("direct", 2), "fourget": ("direct", 2), "brave": ("ddgs", 1),
+        "yahoo": ("ddgs", 1), "brave_onion": ("direct", 1), "wikipedia": ("supplement", 1)}
+    assert t["brave_onion"].timeout == 16 and t["startpage"].timeout == 10 and t["fourget"].timeout == 16
+    assert t["duckduckgo"].timeout == t["brave"].timeout == t["yahoo"].timeout == 12
+    assert S._RACE_ENGINES == ("duckduckgo", "startpage", "fourget", "brave", "yahoo", "brave_onion")
+    assert tuple(n for n, s in t.items() if s.circuits > 1) == MULTI_ENGINES
     assert all(s.name == n for n, s in t.items())
     # the names every other reader uses come from it
     for n, s in t.items():
         assert S._engine_timeout(n) == s.timeout and S._engine_salt(n) == s.salt and S._known_engine(n)
     assert not S._known_engine("duckduckgo_onion") and not S._known_engine("yandex-h")
+    assert not S._known_engine("yandex")                          # §4ZW: the row is gone
     # one circuit tag per (engine, circuit) — "brave" and "brave_onion" must not share one
     tags = [S._circuit_salt(n, c) for n, s in t.items() for c in range(s.circuits)]
-    assert len(set(tags)) == len(tags) == 8
+    assert len(set(tags)) == len(tags) == 9
     # the race pool holds a thread per ddgs circuit of 8 concurrent waves (direct engines take none)
-    assert S._RACE_POOL._max_workers == 6 * 8
+    assert S._RACE_POOL._max_workers == 3 * 8 and DDGS_ATTEMPTS == 3
 
 
 def test_the_wave_deadline_covers_the_slowest_raced_engines_whole_timeout(monkeypatch):
@@ -274,73 +347,96 @@ def test_the_wave_deadline_covers_the_slowest_raced_engines_whole_timeout(monkey
 
 def test_the_operator_switch_and_the_proxy_decide_what_races(monkeypatch, net):
     assert S.raced_engines(PROXY) == S._RACE_ENGINES
-    assert S.raced_engines(None) == DDGS_ENGINES                  # an onion service needs Tor
+    # an onion service needs Tor — and it is the only engine of the table that does
+    assert S.raced_engines(None) == ("duckduckgo", "startpage", "fourget", "brave", "yahoo")
     monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "Brave_Onion, yahoo ,no_such_engine")
     assert S.engines_switched_off() == {"brave_onion", "yahoo"}
-    assert S.raced_engines(PROXY) == ("duckduckgo", "yandex", "brave")
+    assert S.raced_engines(PROXY) == ("duckduckgo", "startpage", "fourget", "brave")
 
 
-# ── a. three circuits, one outcome ───────────────────────────────────────────────────────────
+# ── a. several circuits, one outcome ─────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("winning", [0, 1, 2])
-def test_yandex_refused_on_two_circuits_wins_on_the_third_as_one_outcome(net, winning):
+@pytest.mark.parametrize("engine,winning", [(e, c) for e in MULTI_ENGINES for c in range(_circuits(e))],
+                         ids=lambda v: str(v))
+def test_an_engine_refused_on_its_other_circuits_wins_on_one_as_one_outcome(net, engine, winning):
+    """(§4ZW: was yandex on three ddgs circuits; the engines raced on several circuits are now
+    Startpage and 4get.)"""
     net.brave = RuntimeError("blocked: HTTP 429 from brave_onion")
+    setattr(net, engine, _circuit(winning, engine))
+    setattr(net, engine + "_delay", 0.3)                          # the ddgs engines have all refused by then
     stats = {}
-    rows, calls, _took, tokens = _wave({"yandex": _circuit(winning)}, stats=stats)
+    rows, calls, _took, tokens = _wave({}, stats=stats)
     assert [r["href"] for r in rows] == [r["href"] for r in ROWS]
-    yandex = [p for e, p, _q in calls if e == "yandex"]
-    assert len(yandex) == 3 and len(set(yandex)) == 3             # three attempts, three SOCKS identities
-    assert all(len([1 for e, _p, _q in calls if e == other]) == 1 for other in ("duckduckgo", "brave", "yahoo"))
+    asked = set(net.proxies(engine))
+    assert len(asked) == _circuits(engine) > 1                    # an attempt per circuit, each its own SOCKS identity
+    if engine == "startpage":
+        assert len(net.proxies(engine)) == _circuits(engine)      # one request per attempt
+    assert all(any(_on_circuit(engine, c, p) for p in asked) for c in range(_circuits(engine)))
+    assert all(len([1 for e, _p, _q in calls if e == other]) == 1 for other in DDGS_ENGINES)
+    # the other engine raced on several circuits was asked on all of its own too
+    other = [e for e in MULTI_ENGINES if e != engine][0]
+    assert len(set(net.proxies(other))) == _circuits(other) and not asked & set(net.proxies(other))
     # ONE outcome for the engine: on the line, in the ledger the bench reads, in the search's tally
-    assert len(tokens) == 1 and tokens[0]["yandex"] == "win"
-    assert [o for e, o in S._ENGINE_WAVES[-1][1] if e == "yandex"] == ["win"]
-    assert stats["engines"]["yandex"] == {"win": 1}
+    assert len(tokens) == 1 and tokens[0][engine] == "win"
+    assert [o for e, o in S._ENGINE_WAVES[-1][1] if e == engine] == ["win"]
+    assert stats["engines"][engine] == {"win": 1}
 
 
-def test_three_refusals_of_one_engine_count_once(net):
+def test_refusals_on_every_circuit_of_one_engine_count_once(net):
     """FAILS IF the bench (or the reword-or-retry tally) sees one refusal per circuit."""
     net.brave = RuntimeError("blocked: HTTP 429 from brave_onion")
     net.wiki = RuntimeError("connect failed")
     stats = {}
     rows, calls, _took, tokens = _wave({}, stats=stats)
-    assert rows == [] and len(calls) == 6
-    assert tokens == [{"duckduckgo": "blocked", "yandex": "blocked", "brave": "blocked", "yahoo": "blocked",
-                       "brave_onion": "blocked", "wikipedia": "conn-error"}]
+    assert rows == [] and len(calls) == DDGS_ATTEMPTS
+    # every circuit of the two engines raced on several was refused (4get: on each of its instances)
+    assert len(net.urls("startpage")) == len(set(net.proxies("startpage"))) == _circuits("startpage") == 2
+    assert len(set(net.proxies("fourget"))) == _circuits("fourget") == 2
+    assert len(net.urls("fourget")) == _circuits("fourget") * len(S.fourget_instances())
+    assert tokens == [{"duckduckgo": "blocked", "startpage": "blocked", "fourget": "blocked", "brave": "blocked",
+                       "yahoo": "blocked", "brave_onion": "blocked", "wikipedia": "conn-error"}]
     assert sorted(S._ENGINE_WAVES[-1][1]) == sorted(tokens[0].items())
-    assert stats["cats"] == {"blocked": 5}                        # five engines, not seven attempts
-    assert stats["engines"]["yandex"] == {"blocked": 1}
-    assert S.search_failure_counts(stats) == (5, 0, 0)
+    assert stats["cats"] == {"blocked": 6}                        # six engines, not eight attempts
+    assert stats["engines"]["startpage"] == {"blocked": 1} and stats["engines"]["fourget"] == {"blocked": 1}
+    assert S.search_failure_counts(stats) == (6, 0, 0)
 
 
 def test_an_engines_outcome_is_its_most_informative_attempt(net):
     net.brave = RuntimeError("blocked: HTTP 429 from brave_onion")
 
-    def yandex(proxy):
-        if f"{S._circuit_salt('yandex', 1)}a" in proxy:
-            return []                                             # this circuit reached the index: empty
-        if f"{S._circuit_salt('yandex', 2)}a" in proxy:
-            raise ConnectionError("error sending request")
-        raise RuntimeError("blocked: HTTP 403 from yandex")
-    _rows, _calls, _took, tokens = _wave({"yandex": yandex})
-    assert tokens[0]["yandex"] == "empty"                         # an answer before a refusal
+    def startpage(url, proxy):
+        if _on_circuit("startpage", 1, proxy):
+            return STARTPAGE_EMPTY                                # this circuit reached the index: empty
+        return (403, "Forbidden")
+
+    def fourget(url, proxy):
+        if _on_circuit("fourget", 1, proxy):
+            raise ConnectionError("error sending request")       # this circuit reached no instance
+        return (403, "Forbidden")
+    net.startpage, net.fourget = startpage, fourget
+    _rows, _calls, _took, tokens = _wave({})
+    assert tokens[0]["startpage"] == "empty"                      # an answer before a refusal
+    assert tokens[0]["fourget"] == "blocked"                      # a refusal before a transport failure
     assert S._best_attempt(["error sending request", "blocked: HTTP 403"]) == "blocked: HTTP 403"
     assert S._best_attempt(["engine x timed out after 12s", "error sending request"]).endswith("after 12s")
     assert S._best_attempt(["blocked: x", "low-relevance", "No results found."]) == "low-relevance"
 
 
 def test_an_engine_with_a_circuit_still_out_is_not_refused_yet(net):
-    """yandex: one circuit refused at once, two still running when another engine wins — the bench must
-    not read that as a refusal."""
+    """Startpage: one circuit refused at once, the other still running when another engine wins — the
+    bench must not read that as a refusal."""
     net.brave_delay = 30.0
 
-    def yandex(proxy):
-        if f"{S._circuit_salt('yandex', 0)}a" in proxy:
-            raise RuntimeError("blocked: HTTP 403 from yandex")
-        time.sleep(1.0)
-        raise RuntimeError("blocked: HTTP 403 from yandex")
-    _rows, _calls, _took, tokens = _wave({"yandex": yandex, "yahoo": _answer(after=0.3)})
-    assert tokens[0]["yahoo"] == "win" and tokens[0]["yandex"] == "unfinished"
+    async def startpage(url, proxy):
+        if not _on_circuit("startpage", 0, proxy):
+            await asyncio.sleep(1.0)
+        return (403, "Forbidden")
+    net.startpage = startpage
+    _rows, _calls, _took, tokens = _wave({"yahoo": _answer(after=0.3)})
+    assert tokens[0]["yahoo"] == "win" and tokens[0]["startpage"] == "unfinished"
+    assert len(net.urls("startpage")) == _circuits("startpage") and net.cancelled.count("startpage") == 1
     assert tokens[0]["duckduckgo"] == "blocked"                   # a one-circuit engine that finished: refused
+    assert tokens[0]["fourget"] == "blocked"                      # every circuit of it finished: refused
 
 
 # ── b. a fast win returns at once ────────────────────────────────────────────────────────────
@@ -348,12 +444,15 @@ def test_an_engine_with_a_circuit_still_out_is_not_refused_yet(net):
 def test_a_fast_win_does_not_wait_for_slower_engines_or_wikipedia(net):
     net.brave_delay = 60.0                                        # the Brave onion would take a minute
     net.wiki_delay = 60.0                                         # and so would Wikipedia
-    rows, _calls, took, tokens = _wave({"yandex": _answer(), "yahoo": _answer(after=3.0)})
+    net.startpage_delay = net.fourget_delay = 60.0                # …and every circuit of Startpage and 4get
+    rows, _calls, took, tokens = _wave({"yahoo": _answer(), "brave": _answer(after=3.0)})
     assert [r["href"] for r in rows] == [r["href"] for r in ROWS]
     assert took < 10.0, took
-    assert tokens[0]["yandex"] == "win" and tokens[0]["brave_onion"] == "unfinished"
+    assert tokens[0]["yahoo"] == "win" and tokens[0]["brave_onion"] == "unfinished"
+    assert tokens[0]["startpage"] == tokens[0]["fourget"] == "unfinished"
     assert tokens[0]["wikipedia"] == "unfinished"
     assert "brave" in net.cancelled and "wikipedia" in net.cancelled   # their requests were aborted
+    assert all(net.cancelled.count(e) == _circuits(e) for e in MULTI_ENGINES)   # on every circuit
 
 
 # ── c. the Brave onion's page ────────────────────────────────────────────────────────────────
@@ -609,10 +708,12 @@ def test_the_brave_onion_wins_late_when_every_other_engine_refused(net):
     rows, calls, took, tokens = _wave({}, stats=stats)
     assert [r["href"] for r in rows] == [r["href"] for r in BRAVE_ROWS]
     assert took >= 0.9 and took < 10.0                             # waited for it; not for the deadline
-    assert tokens == [{"duckduckgo": "blocked", "yandex": "blocked", "brave": "blocked", "yahoo": "blocked",
-                       "brave_onion": "win", "wikipedia": "empty"}]
+    assert tokens == [{"duckduckgo": "blocked", "startpage": "blocked", "fourget": "blocked", "brave": "blocked",
+                       "yahoo": "blocked", "brave_onion": "win", "wikipedia": "empty"}]
     assert stats["engines"]["brave_onion"] == {"win": 1}
-    assert "socks5h://" in net.calls[0][2] and net.calls[0][2] != PROXY       # its own circuit, Tor resolves
+    (onion_proxy,) = net.proxies("brave")
+    assert "socks5h://" in onion_proxy and onion_proxy != PROXY               # its own circuit, Tor resolves
+    assert onion_proxy not in net.proxies("startpage") + net.proxies("fourget") + net.proxies("wikipedia")
 
 
 def test_the_wave_is_not_called_empty_while_the_onion_is_inside_its_timeout(net, monkeypatch):
@@ -649,8 +750,9 @@ def _dead_week(n=30, step=60.0, end_ago=30.0):
     Returns the time of the last one."""
     t0 = time.time() - end_ago - (n - 1) * step
     for i in range(n):
-        S._record_wave_engines(_token(duckduckgo="blocked", yandex="win", brave="timeout", yahoo="empty",
-                                      brave_onion="unfinished", wikipedia="added"), now=t0 + i * step)
+        S._record_wave_engines(_token(duckduckgo="blocked", startpage="win", fourget="empty", brave="timeout",
+                                      yahoo="empty", brave_onion="unfinished", wikipedia="added"),
+                               now=t0 + i * step)
     return t0 + (n - 1) * step
 
 
@@ -679,7 +781,7 @@ def test_the_outcomes_are_written_bounded_and_without_a_query(net):
     data = json.load(open(S.bench_file(), encoding="utf-8"))
     assert data["version"] == 1
     # the raced engines' DECISIVE outcomes only: no supplement, no "unfinished"
-    assert set(data["engines"]) == {"duckduckgo", "yandex", "brave", "yahoo"}
+    assert set(data["engines"]) == {"duckduckgo", "startpage", "fourget", "brave", "yahoo"}
     assert all(len(v) == S.ENGINE_BENCH_KEEP for v in data["engines"].values())
     assert {o for _t, o in data["engines"]["brave"]} == {"timeout"}
     ts = [t for t, _o in data["engines"]["duckduckgo"]]
@@ -691,12 +793,12 @@ def test_a_fresh_process_benches_the_dead_engines_on_its_first_wave(net, monkeyp
     _dead_week()
     _restart(monkeypatch)
     assert len(S._ENGINE_WAVES) == 0
-    assert S.raced_engines(PROXY) == ("yandex", "yahoo", "brave_onion")          # the FIRST wave already
+    assert S.raced_engines(PROXY) == ("startpage", "fourget", "yahoo", "brave_onion")   # the FIRST wave already
     # …and the first real wave of the new process asks neither of them
     _restart(monkeypatch)
-    rows, calls, _took, tokens = _wave({"yandex": _answer()})
-    assert rows and {e for e, _p, _q in calls} == {"yandex", "yahoo"}
-    assert set(tokens[0]) == {"yandex", "yahoo", "brave_onion", "wikipedia"}
+    rows, calls, _took, tokens = _wave({"yahoo": _answer()})
+    assert rows and {e for e, _p, _q in calls} == {"yahoo"}       # of the ddgs engines: not duckduckgo, not brave
+    assert set(tokens[0]) == {"startpage", "fourget", "yahoo", "brave_onion", "wikipedia"}
 
 
 def test_what_the_last_process_kept_is_never_a_wave_of_this_one(net, monkeypatch):
@@ -718,7 +820,7 @@ def test_a_record_before_the_first_bench_question_keeps_the_history(net, monkeyp
     _restart(monkeypatch)
     # the first thing this process does is RECORD (no bench question yet): the kept rows are read first,
     # so the write that follows does not replace the file with one wave
-    S._record_wave_engines(_token(duckduckgo="empty", yandex="win"), now=time.time())
+    S._record_wave_engines(_token(duckduckgo="empty", startpage="win"), now=time.time())
     raced = S.raced_engines(PROXY)
     assert "duckduckgo" in raced and "brave" not in raced                         # one answer: back in the race
     _restart(monkeypatch)
@@ -740,9 +842,9 @@ def test_a_missing_or_damaged_bench_file_is_an_empty_bench(net, monkeypatch, con
     assert len(S._ENGINE_WAVES) == 0 and not S._bench_state.get("extra")
     # and the next wave writes a good file over it
     now = time.time()
-    S._record_wave_engines(_token(yandex="win"), now=now)
+    S._record_wave_engines(_token(startpage="win"), now=now)
     S.bench_flush()
-    assert json.load(open(S.bench_file(), encoding="utf-8"))["engines"] == {"yandex": [[now, "win"]]}
+    assert json.load(open(S.bench_file(), encoding="utf-8"))["engines"] == {"startpage": [[now, "win"]]}
 
 
 def test_only_rows_of_the_tables_shape_and_of_the_last_day_are_taken(net):
@@ -752,9 +854,9 @@ def test_only_rows_of_the_tables_shape_and_of_the_last_day_are_taken(net):
         "mojeek": _refusals(),                                    # not an engine of the table
         "brave": [[time.time() + 86400 * 365 + i * 60, "blocked"] for i in range(40)],   # from the future
         "yahoo": [[t, "Blocked!"] for t, _o in _refusals()],
-        "yandex": _refusals(newest_ago=S.ENGINE_BENCH_MAX_AGE_S + 3600),    # r1: older than a day — expired
+        "startpage": _refusals(newest_ago=S.ENGINE_BENCH_MAX_AGE_S + 3600),    # r1: older than a day — expired
     })
-    assert S.raced_engines(PROXY) == ("yandex", "brave", "yahoo", "brave_onion")
+    assert S.raced_engines(PROXY) == ("startpage", "fourget", "brave", "yahoo", "brave_onion")
     assert {e for _t, e, _o in S._bench_state["extra"]} == {"duckduckgo"}
 
 
@@ -782,63 +884,63 @@ def test_the_probe_wave_and_the_minimum_still_hold_after_a_restart(net, monkeypa
     assert S.raced_engines(PROXY) == S._RACE_ENGINES
     # …and a burst of refusals inside ten minutes is not a dead engine, kept or not
     _restart(monkeypatch)
-    _write_bench({"yandex": _refusals(step=1.0), "yahoo": _refusals(outcome="win")})
-    assert "yandex" in S.raced_engines(PROXY)
+    _write_bench({"startpage": _refusals(step=1.0), "yahoo": _refusals(outcome="win")})
+    assert "startpage" in S.raced_engines(PROXY)
 
 
 def test_the_two_engine_floor_counts_the_engines_that_can_race(net, monkeypatch):
     """r1: with two engines switched off (or the onion without a proxy), benching two more left ONE."""
     _write_bench({"duckduckgo": _refusals(), "brave": _refusals()})
-    assert S.raced_engines(PROXY) == ("yandex", "yahoo", "brave_onion")          # 5 can race: 3 left
+    assert S.raced_engines(PROXY) == ("startpage", "fourget", "yahoo", "brave_onion")   # 6 can race: 4 left
+    # (§4ZW: the table has one engine more than it had — one more is switched off to stand at the floor)
+    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "yahoo,brave_onion,fourget")
+    assert S.raced_engines(PROXY) == ("duckduckgo", "startpage", "brave")        # 3 can race: benching 2 leaves 1 — nobody sits out
+    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "yahoo,fourget")
+    assert S.raced_engines(None) == ("duckduckgo", "startpage", "brave")         # the onion cannot race without Tor
+    assert S.raced_engines(PROXY) == ("startpage", "brave_onion")
     monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "yahoo,brave_onion")
-    assert S.raced_engines(PROXY) == ("duckduckgo", "yandex", "brave")           # 3 can race: benching 2 leaves 1 — nobody sits out
-    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "yahoo")
-    assert S.raced_engines(None) == ("duckduckgo", "yandex", "brave")            # the onion cannot race without Tor
-    assert S.raced_engines(PROXY) == ("yandex", "brave_onion")
+    assert S.raced_engines(PROXY) == ("startpage", "fourget")                    # 4 can race: benching 2 leaves the two
 
 
 def test_a_benched_engine_is_raced_again_by_the_clock_whatever_the_wave_count(net, monkeypatch):
-    """r1 (the reviewer's file): 30 yandex refusals, three hours old — 8 restarts of 6 waves each raced
-    yandex in 0 of 48 waves (the probe was wave 10 of a counter that restarts at 0)."""
+    """r1 (the reviewer's file, then of yandex): 30 refusals of one engine, three hours old — 8 restarts
+    of 6 waves each raced it in 0 of 48 waves (the probe was wave 10 of a counter that restarts at 0)."""
     raced_per_process = []
     for _process in range(8):
         _restart(monkeypatch)
-        _write_bench({"yandex": _refusals(newest_ago=3 * 3600.0)})
-        assert "yandex" in S.raced_engines(PROXY) and S.probed_engines() == {"yandex"}   # the FIRST wave: a probe
-        raced_per_process.append(1 + sum("yandex" in S.raced_engines(PROXY) for _ in range(5)))
+        _write_bench({"startpage": _refusals(newest_ago=3 * 3600.0)})
+        assert "startpage" in S.raced_engines(PROXY) and S.probed_engines() == {"startpage"}   # the FIRST wave: a probe
+        raced_per_process.append(1 + sum("startpage" in S.raced_engines(PROXY) for _ in range(5)))
         assert S.probed_engines() == frozenset()
     # r2: one probe in flight at a time — the five waves behind it leave the engine benched
     assert all(n == 1 for n in raced_per_process), raced_per_process
     # inside the half hour it rests; past it, it is due
     _restart(monkeypatch)
-    _write_bench({"yandex": _refusals(newest_ago=60.0)})
-    newest = max(t for t, _o in json.load(open(S.bench_file()))["engines"]["yandex"])
-    assert "yandex" in S.benched_engines(now=newest + S.ENGINE_BENCH_PROBE_AFTER_S - 5)
+    _write_bench({"startpage": _refusals(newest_ago=60.0)})
+    newest = max(t for t, _o in json.load(open(S.bench_file()))["engines"]["startpage"])
+    assert "startpage" in S.benched_engines(now=newest + S.ENGINE_BENCH_PROBE_AFTER_S - 5)
     assert S.probed_engines() == frozenset()
-    assert "yandex" not in S.benched_engines(now=newest + S.ENGINE_BENCH_PROBE_AFTER_S + 5)
-    assert S.probed_engines() == {"yandex"}
+    assert "startpage" not in S.benched_engines(now=newest + S.ENGINE_BENCH_PROBE_AFTER_S + 5)
+    assert S.probed_engines() == {"startpage"}
 
 
 @pytest.mark.parametrize("late,then_raced", [("blocked", False), ("answer", True)])
 def test_a_probe_another_engine_beats_still_books_its_outcome(net, monkeypatch, late, then_raced):
-    """r1: on the probe wave yahoo wins at once; yandex's circuits answer 0.3 s later. The caller has its
-    rows without waiting — and yandex's outcome is booked: a refusal renews its rest, an answer ends it."""
-    _write_bench({"yandex": _refusals(newest_ago=3 * 3600.0)})
-
-    def yandex(proxy):
-        time.sleep(0.3)
-        if late == "blocked":
-            raise RuntimeError("blocked: HTTP 403 from yandex")
-        return [dict(r) for r in ROWS]
-    rows, calls, took, tokens = _wave({"yandex": yandex, "yahoo": _answer()})
-    assert rows and tokens[0]["yahoo"] == "win" and tokens[0]["yandex"] == "probe-unfinished"   # r2: said to be a probe
-    assert len([1 for e, _p, _q in calls if e == "yandex"]) == 3 and took < 10.0
-    assert "yandex" not in S.engine_health()["engines"]
-    assert ("yandex" in S.raced_engines(PROXY)) is then_raced
+    """r1: on the probe wave yahoo wins at once; Startpage's circuits answer 0.3 s later. The caller has
+    its rows without waiting — and Startpage's outcome is booked: a refusal renews its rest, an answer ends it."""
+    _write_bench({"startpage": _refusals(newest_ago=3 * 3600.0)})
+    net.startpage_delay = 0.3
+    net.startpage = (403, "Forbidden") if late == "blocked" else _answers("startpage")
+    rows, calls, took, tokens = _wave({"yahoo": _answer()})
+    assert rows and tokens[0]["yahoo"] == "win" and tokens[0]["startpage"] == "probe-unfinished"   # r2: said to be a probe
+    assert len(net.urls("startpage")) == len(set(net.proxies("startpage"))) == _circuits("startpage") and took < 10.0
+    assert "startpage" not in net.cancelled                                      # every circuit of it finished
+    assert "startpage" not in S.engine_health()["engines"]
+    assert ("startpage" in S.raced_engines(PROXY)) is then_raced
     assert S.probed_engines() == frozenset()                                     # either way: no longer due
     assert S.engine_health()["waves"] == 1                                       # the late outcome is not a wave
     _restart(monkeypatch)
-    assert ("yandex" in S.raced_engines(PROXY)) is then_raced                    # and it was written
+    assert ("startpage" in S.raced_engines(PROXY)) is then_raced                 # and it was written
 
 
 def test_the_file_is_written_off_the_waves_thread(net, monkeypatch):
@@ -853,7 +955,7 @@ def test_the_file_is_written_off_the_waves_thread(net, monkeypatch):
     monkeypatch.setattr(S, "_bench_write", _slow_disk)
     try:
         t0 = time.monotonic()
-        S._record_wave_engines(_token(yandex="win", duckduckgo="blocked"), now=time.time())
+        S._record_wave_engines(_token(startpage="win", duckduckgo="blocked"), now=time.time())
         took = time.monotonic() - t0
         assert started.wait(10) and took < 10.0                   # returned while the disk is stuck
         assert not os.path.exists(S.bench_file())
@@ -867,17 +969,18 @@ def test_the_file_is_written_off_the_waves_thread(net, monkeypatch):
 
 def test_a_disk_that_refuses_never_reaches_the_wave(net, monkeypatch):
     monkeypatch.setenv("GHOST_HOME", "/dev/null/not-a-directory")
-    rows, _calls, _took, _tokens = _wave({"yandex": _answer()})
+    rows, _calls, _took, _tokens = _wave({"yahoo": _answer()})
     assert rows and S.bench_flush() is True                       # the wave won; the write failed quietly
     assert S.raced_engines(PROXY) == S._RACE_ENGINES
 
 
 def test_a_real_wave_feeds_the_bench_file(net):
-    _wave({"yandex": _answer(after=0.4)})                          # the one-circuit engines have refused by then
+    _wave({"yahoo": _answer(after=0.4)})                           # the other engines have refused by then
     S.bench_flush()
     engines = json.load(open(S.bench_file(), encoding="utf-8"))["engines"]
-    assert [o for _t, o in engines["yandex"]] == ["win"]
+    assert [o for _t, o in engines["yahoo"]] == ["win"]
     assert [o for _t, o in engines["duckduckgo"]] == ["blocked"] and "wikipedia" not in engines
+    assert all([o for _t, o in engines[e]] == ["blocked"] for e in MULTI_ENGINES)   # one row each, not one per circuit
 
 
 def test_the_bench_rule(net):
@@ -937,14 +1040,14 @@ def test_hits_become_rows_with_the_markup_stripped_and_the_articles_address():
 
 def test_two_on_topic_rows_are_appended_after_the_winners(net):
     net.wiki = WIKI_HITS
-    rows, _calls, _took, tokens = _wave({"yandex": _answer()})
+    rows, _calls, _took, tokens = _wave({"yahoo": _answer()})
     assert [r["href"] for r in rows] == [ROWS[0]["href"], ROWS[1]["href"],
                                          "https://en.wikipedia.org/wiki/PostgreSQL",
                                          "https://en.wikipedia.org/wiki/PostgreSQL_release_history_(18)"]
     assert [r.get("engine") for r in rows] == [None, None, "wikipedia", "wikipedia"]      # marked; at most two
     assert rows[2]["body"] == "The PostgreSQL 18 release date was in the autumn; a -> b & c"
     assert S.wave_wikipedia(rows) == rows[2:]
-    assert tokens[0]["wikipedia"] == "added" and tokens[0]["yandex"] == "win"
+    assert tokens[0]["wikipedia"] == "added" and tokens[0]["yahoo"] == "win"
 
 
 GREEK_QUERY = "Οδύσσεια περίληψη ραψωδιών"
@@ -963,12 +1066,12 @@ def test_for_a_greek_query_the_best_wikipedia_row_leads_the_batch(net):
     stays last), still two rows at most, still about the subject, still never a win alone. Any other
     query: after the winner's rows."""
     net.wiki = GREEK_HITS
-    rows, _calls, _took, tokens = _wave({"yandex": _answer(GREEK_ROWS)}, query=GREEK_QUERY)
+    rows, _calls, _took, tokens = _wave({"yahoo": _answer(GREEK_ROWS)}, query=GREEK_QUERY)
     assert [r["title"] for r in rows] == ["Οδύσσεια", GREEK_ROWS[0]["title"], GREEK_ROWS[1]["title"],
                                           "Ραψωδίες της Οδύσσειας"]
     assert rows[0]["href"] == "https://el.wikipedia.org/wiki/%CE%9F%CE%B4%CF%8D%CF%83%CF%83%CE%B5%CE%B9%CE%B1"
     assert [r.get("engine") for r in rows] == ["wikipedia", None, None, "wikipedia"]
-    assert tokens[0]["yandex"] == "win" and tokens[0]["wikipedia"] == "added"
+    assert tokens[0]["yahoo"] == "win" and tokens[0]["wikipedia"] == "added"
     assert S.wikipedia_first(GREEK_QUERY) and not S.wikipedia_first(QUERY)
     web, wiki = [{"href": "w1"}, {"href": "w2"}], [{"href": "k1"}, {"href": "k2"}]
     assert S.order_with_wikipedia(GREEK_QUERY, web, wiki) == [wiki[0]] + web + [wiki[1]]
@@ -981,7 +1084,7 @@ def test_for_a_greek_query_the_best_wikipedia_row_leads_the_batch(net):
     # and articles that are not about the subject are not placed anywhere
     net.wiki = _hits(("Όμηρος", "Ο Όμηρος, η Οδύσσεια και μια περίληψη των ραψωδιών"),
                      ("Φούρνος της Έλενας", "Ο φούρνος του Μάρκου στην Αθήνα φτιάχνει ψωμί και γλυκά κάθε πρωί εδώ και χρόνια."))
-    rows, _calls, _took, tokens = _wave({"yandex": _answer(GREEK_ROWS)}, query=GREEK_QUERY)
+    rows, _calls, _took, tokens = _wave({"yahoo": _answer(GREEK_ROWS)}, query=GREEK_QUERY)
     assert [r["href"] for r in rows] == [r["href"] for r in GREEK_ROWS] and tokens[0]["wikipedia"] == "off-topic"
 
 
@@ -1000,7 +1103,7 @@ def test_the_rows_pass_the_relevance_rule_every_row_passes(net):
     off = _hits(("Elena's bakery", "A bakery run by Markos; nothing about databases at all, only bread and cake."),
                 ("Release (music)", "A release date in music is the day an album is first sold to the public."))
     net.wiki = off
-    rows, _calls, _took, tokens = _wave({"yandex": _answer()})
+    rows, _calls, _took, tokens = _wave({"yahoo": _answer()})
     assert [r["href"] for r in rows] == [r["href"] for r in ROWS] and tokens[0]["wikipedia"] == "off-topic"
     # each row is judged alone — no best-of-the-rest backfill
     hits = S.parse_wikipedia_hits(off, "en")
@@ -1021,7 +1124,7 @@ def test_a_page_the_winner_already_lists_is_not_added_twice(net):
     net.wiki = WIKI_HITS
     winner = ROWS + [{"title": "PostgreSQL - Wikipedia", "href": "https://en.wikipedia.org/wiki/PostgreSQL#History",
                       "body": "PostgreSQL 18 release date and history."}]
-    rows, _calls, _took, _tokens = _wave({"yandex": _answer(winner)})
+    rows, _calls, _took, _tokens = _wave({"yahoo": _answer(winner)})
     assert [r["href"] for r in rows].count("https://en.wikipedia.org/wiki/PostgreSQL") == 0
     assert [r["href"] for r in rows if r.get("engine") == "wikipedia"] == [
         "https://en.wikipedia.org/wiki/PostgreSQL_release_history_(18)",
@@ -1036,7 +1139,7 @@ def test_wikipedia_alone_never_wins_a_wave(net):
     assert rows == [] and not rows                                 # the wave is LOST: the caller retries
     assert [r["title"] for r in S.wave_wikipedia(rows)] == ["PostgreSQL", "PostgreSQL release history (18)"]
     assert tokens[0]["wikipedia"] == "added" and "win" not in tokens[0].values()
-    assert "wikipedia" not in stats.get("engines", {}) and stats["cats"] == {"blocked": 5}
+    assert "wikipedia" not in stats.get("engines", {}) and stats["cats"] == {"blocked": len(S._RACE_ENGINES)}
     assert S.engine_health()["won"] == 0
 
 
@@ -1047,10 +1150,10 @@ LOW = [{"title": "PostgreSQL pricing", "body": "cloud plans", "href": "https://c
 def test_a_low_relevance_batch_stays_low_with_wikipedia_beside_it(net):
     net.wiki = WIKI_HITS
     with patch.object(S, "LOW_RELEVANCE_GRACE_S", 0.2):
-        rows, _calls, _took, tokens = _wave({"yandex": _answer(LOW)}, query=LOW_QUERY)
+        rows, _calls, _took, tokens = _wave({"yahoo": _answer(LOW)}, query=LOW_QUERY)
     assert [r["href"] for r in rows] == ["https://cloud.example/pricing"]      # not turned into a win
     assert S.prune_off_topic(LOW_QUERY, list(rows))[1] is True
-    assert len(S.wave_wikipedia(rows)) == 2 and tokens[0]["yandex"] == "low-relevance"
+    assert len(S.wave_wikipedia(rows)) == 2 and tokens[0]["yahoo"] == "low-relevance"
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("connect failed"), asyncio.TimeoutError(),
@@ -1081,7 +1184,7 @@ def test_a_wikipedia_failure_is_silent(net, monkeypatch, failure):
         return rows
     calls = []
     by = {e: _blocked(e) for e in DDGS_ENGINES}
-    by["yandex"] = _answer()
+    by["yahoo"] = _answer()
     with _use_ddgs(_fake_ddgs(by, calls)), \
             patch.object(S, "pretty_log", lambda title, *a, **k: logged.append(title)):
         rows = asyncio.run(_main())
@@ -1141,7 +1244,7 @@ def test_a_search_no_engine_wins_retries_as_before_then_shows_wikipedia_and_says
 def test_a_low_batch_lists_wikipedia_after_it_outside_the_low_note(net, monkeypatch):
     net.wiki = WIKI_HITS
     by = {e: (lambda proxy: []) for e in DDGS_ENGINES}             # the rivals ANSWERED: the low batch stands
-    by["yandex"] = _answer(LOW)
+    by["yahoo"] = _answer(LOW)
     with _use_ddgs(_fake_ddgs(by, [])), patch.object(S, "LOW_RELEVANCE_GRACE_S", 0.2):
         out = asyncio.run(S.tool_search_ddgs(LOW_QUERY, PROXY))
     assert out.startswith(S.LOW_RELEVANCE_NOTE)
@@ -1152,7 +1255,7 @@ def test_a_low_batch_lists_wikipedia_after_it_outside_the_low_note(net, monkeypa
 def test_the_supplement_can_be_switched_off(net, monkeypatch):
     monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "wikipedia")
     net.wiki = WIKI_HITS
-    rows, _calls, _took, tokens = _wave({"yandex": _answer()})
+    rows, _calls, _took, tokens = _wave({"yahoo": _answer()})
     assert [r["href"] for r in rows] == [r["href"] for r in ROWS]
     assert "wikipedia" not in tokens[0] and "wikipedia" not in net.kinds()
 
@@ -1177,19 +1280,22 @@ def _callers():
 
 
 @pytest.mark.parametrize("name,run", _callers(), ids=[n for n, _ in _callers()])
-def test_every_caller_gets_three_circuits_the_onion_and_wikipedia(net, name, run):
+def test_every_caller_gets_every_circuit_the_onion_and_wikipedia(net, name, run):
     net.brave = RuntimeError("blocked: HTTP 429 from brave_onion")
     net.wiki = WIKI_HITS
     calls = []
     by = {e: _blocked(e) for e in DDGS_ENGINES}
-    by["yandex"] = _circuit(2)                                     # refused on two circuits, answers on the third
+    last = _circuits("startpage") - 1
+    net.startpage = _circuit(last)                                 # refused on its other circuits, answers on the last
     with _use_ddgs(_fake_ddgs(by, calls)):
         out = asyncio.run(run(by, calls))
     text = str(getattr(out, "text", out))
-    yandex = [p for e, p, _q in calls if e == "yandex"]
-    assert len(yandex) == 3 and len(set(yandex)) == 3, name
+    for engine in MULTI_ENGINES:                                   # Startpage and 4get: every circuit, each its own identity
+        assert len(set(net.proxies(engine))) == _circuits(engine) > 1, (name, engine)
+    assert len(net.urls("startpage")) == _circuits("startpage"), name
+    assert {urlparse(u).hostname for u in net.urls("fourget")} == set(S.fourget_instances()), name
     assert "brave" in net.kinds() and "wikipedia" in net.kinds(), name
-    assert dict(S._ENGINE_WAVES[-1][1])["yandex"] == "win" and len(S._ENGINE_WAVES) == 1, name
+    assert dict(S._ENGINE_WAVES[-1][1])["startpage"] == "win" and len(S._ENGINE_WAVES) == 1, name
     if name == "deep_research":
         fetched = [u for k, u, _ in calls if k == "fetch"]
         assert ROWS[0]["href"] in fetched and "https://en.wikipedia.org/wiki/PostgreSQL" in fetched
@@ -1234,8 +1340,8 @@ def test_deep_research_reads_wikipedia_when_no_engine_wins_and_says_so(net, monk
 
 @pytest.mark.parametrize("tool", ["web_search", "deep_research"])
 def test_the_owners_address_reaches_no_engine_of_the_table(net, tmp_path, tool):
-    """The guard sits at the tool boundary (`registry._egress_scrubbed`); every engine — ddgs, the Brave
-    onion, Wikipedia — gets the query from the wave behind it."""
+    """The guard sits at the tool boundary (`registry._egress_scrubbed`); every engine — ddgs, Startpage,
+    4get, the Brave onion, Wikipedia — gets the query from the wave behind it."""
     from ghost_agent.memory.profile import ProfileMemory
     from ghost_agent.tools.registry import _egress_scrubbed
     pm = ProfileMemory(tmp_path)
@@ -1257,7 +1363,9 @@ def test_the_owners_address_reaches_no_engine_of_the_table(net, tmp_path, tool):
     kinds = {e for e, _p, _q in calls} | set(net.kinds())
     # every engine of the table was asked, and none of them saw the street
     assert kinds == set(S.ENGINE_TABLE) - {"brave_onion"} | {"brave"}, kinds
-    assert set(net.kinds()) == {"brave", "wikipedia"}
+    assert set(net.kinds()) == {"startpage", "fourget", "brave", "wikipedia"}
+    for engine in MULTI_ENGINES:                                   # …on every circuit of the ones raced on several
+        assert len(set(net.proxies(engine))) == _circuits(engine), engine
     assert sent and not [s for s in sent if "kaledonias" in s.lower() or "83" in s], sent
     assert all("kalopetres" in s.lower() for s in sent)            # the area took its place, in every request
 
@@ -1267,12 +1375,15 @@ def test_the_owners_address_reaches_no_engine_of_the_table(net, tmp_path, tool):
 @pytest.mark.parametrize("stage", ["page", "links"])
 def test_cancelling_a_wave_cancels_every_attempt_and_leaves_no_task(net, stage):
     net.wiki_delay = 60.0
+    net.startpage, net.fourget = _answers("startpage"), _answers("fourget")
+    net.startpage_delay = net.fourget_delay = 60.0
     if stage == "page":
         net.brave, net.brave_delay = net.page, 60.0
     else:
         net.brave = (200, brave_page(_wrapped(4)))
         net.go, net.go_delay = _targets(4), 60.0
     started = []
+    direct_out = sum(_circuits(e) for e in MULTI_ENGINES)          # one request in flight per circuit
 
     def hang(proxy):
         started.append(proxy)
@@ -1283,7 +1394,8 @@ def test_cancelling_a_wave_cancels_every_attempt_and_leaves_no_task(net, stage):
         task = asyncio.ensure_future(S._race_search_wave(QUERY, PROXY, 0))
         t0 = time.monotonic()
         while time.monotonic() - t0 < 10 and not (
-                len(started) == 6 and "wikipedia" in net.kinds()
+                len(started) == DDGS_ATTEMPTS and "wikipedia" in net.kinds()
+                and len(net.urls("startpage") + net.urls("fourget")) == direct_out
                 and ("go" if stage == "links" else "brave") in net.kinds()):
             await asyncio.sleep(0.02)
         task.cancel()
@@ -1297,7 +1409,9 @@ def test_cancelling_a_wave_cancels_every_attempt_and_leaves_no_task(net, stage):
     with _use_ddgs(_fake_ddgs({e: hang for e in DDGS_ENGINES}, [])):
         left = asyncio.run(_main())
     assert left == []
-    assert len(started) == 6                                       # every circuit of every ddgs engine was out
+    assert len(started) == DDGS_ATTEMPTS                           # every circuit of every ddgs engine was out
+    assert all(len(net.urls(e)) == _circuits(e) for e in MULTI_ENGINES)   # …and of Startpage and 4get
+    assert all(net.cancelled.count(e) == _circuits(e) for e in MULTI_ENGINES)   # each one aborted in flight
     assert "wikipedia" in net.cancelled
     assert ("go" if stage == "links" else "brave") in net.cancelled
     assert len(S._ENGINE_WAVES) == 0                               # a cancelled wave records no outcome
@@ -1387,13 +1501,17 @@ def test_the_suite_cannot_reach_the_transport_by_accident(monkeypatch):
     function reads, so it holds for both import paths and whatever was imported when (r1)."""
     import src.ghost_agent.tools.search as S2
     seen = []
-    assert S.engines_switched_off() == {"brave_onion", "wikipedia"} and os.environ["GHOST_SEARCH_NO_NETWORK"] == "1"
+    # every engine search.py fetches itself: the table's "direct" and "supplement" rows (§4ZW: two more)
+    assert S.engines_switched_off() == {n for n, s in S.ENGINE_TABLE.items() if s.kind != "ddgs"} == {
+        "startpage", "fourget", "brave_onion", "wikipedia"} and os.environ["GHOST_SEARCH_NO_NETWORK"] == "1"
     fake = SimpleNamespace(AsyncSession=lambda **kw: seen.append(kw))
     monkeypatch.setitem(sys.modules, "curl_cffi.requests", fake)
     for mod in (S, S2):
         assert mod._direct_fetch is not None and mod is not (S2 if mod is S else S)
-        with pytest.raises(RuntimeError, match="NO_NETWORK"):
-            asyncio.run(mod._direct_fetch("https://en.wikipedia.org/w/api.php", PROXY, 1.0))
+        for url in ("https://en.wikipedia.org/w/api.php", S.STARTPAGE_URL + "?query=x",
+                    f"https://{S.fourget_instances()[0]}/api/v1/web?s=x", f"https://{S.BRAVE_ONION_HOST}/search?q=x"):
+            with pytest.raises(RuntimeError, match="NO_NETWORK"):
+                asyncio.run(mod._direct_fetch(url, PROXY, 1.0))
     assert seen == []
     # …and a whole wave with the engines switched ON still dials nothing
     monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "")
@@ -1409,20 +1527,27 @@ def test_the_engines_line_names_every_engine_once_and_carries_no_query(net, capl
     import logging
     net.wiki = WIKI_HITS
     with caplog.at_level(logging.INFO):
-        _wave({"yandex": _circuit(1)})
+        net.startpage = _circuit(1)
+        _wave({})
     lines = [r.getMessage() for r in caplog.records if "search wave engines" in r.getMessage()]
     assert len(lines) == 1 and "postgresql" not in lines[0].lower()
     names = [t.split("=")[0] for t in lines[0].split("engines: ", 1)[1].split()]
-    assert names == ["duckduckgo", "yandex", "brave", "yahoo", "brave_onion", "wikipedia"]   # launch order, once each
+    assert names == ["duckduckgo", "startpage", "fourget", "brave", "yahoo", "brave_onion",
+                     "wikipedia"]                                  # launch order, once each
+    assert all("postgresql" not in r.getMessage().lower() for r in caplog.records
+               if r.getMessage().startswith("fourget:"))           # 4get's own lines name the instance only
     brave_line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("brave_onion page:")]
     assert all("postgresql" not in m.lower() for m in brave_line)
 
 
 def test_the_win_line_says_which_circuit_won(net):
     logged = []
+    n = _circuits("startpage")
+    net.startpage = _circuit(n - 1)
     with patch.object(S, "pretty_log", lambda title, msg="", **k: logged.append(str(msg))):
-        _wave({"yandex": _circuit(2)})
-    assert [m for m in logged if "yandex won wave 0" in m and m.endswith("[circuit 3/3]")]
+        _wave({})
+    assert n > 1 and [m for m in logged if "startpage won wave 0" in m and m.endswith(f"[circuit {n}/{n}]")]
+    net.startpage = (429, "<html>Too many requests</html>")
     logged.clear()
     with patch.object(S, "pretty_log", lambda title, msg="", **k: logged.append(str(msg))):
         _wave({"yahoo": _answer()})
@@ -1701,9 +1826,9 @@ def test_an_attempt_that_cancels_itself_does_not_sink_the_wave(net, which):
         net.brave = asyncio.CancelledError()
     else:
         net.wiki = asyncio.CancelledError()
-    rows, _calls, _took, tokens = _wave({"yandex": _answer(after=0.3)})
+    rows, _calls, _took, tokens = _wave({"yahoo": _answer(after=0.3)})
     assert [r["href"] for r in rows] == [r["href"] for r in ROWS]
-    assert tokens[0]["yandex"] == "win"
+    assert tokens[0]["yahoo"] == "win"
     assert tokens[0]["brave_onion" if which == "brave" else "wikipedia"] in ("error", "blocked")
     if which == "brave":
         assert tokens[0]["brave_onion"] == "error"
@@ -1754,7 +1879,8 @@ def test_a_page_that_arrived_but_ran_out_of_time_is_unfinished_not_an_error(net)
     stats = {}
     with patch.dict(S.ENGINE_TABLE, {"brave_onion": dataclasses.replace(S.ENGINE_TABLE["brave_onion"], timeout=0.3)}):
         _rows, _calls, _took, tokens = _wave({}, stats=stats)
-    assert tokens[0]["brave_onion"] == "unfinished" and stats["cats"] == {"blocked": 4}
+    # every other raced engine refused: the three ddgs engines, Startpage, 4get
+    assert tokens[0]["brave_onion"] == "unfinished" and stats["cats"] == {"blocked": len(S._RACE_ENGINES) - 1}
     assert "brave_onion" not in S._bench_recent()
     # links that all ANSWERED and named nothing: that is an error
     net.go, net.go_delay = {}, 0.0
@@ -1783,7 +1909,7 @@ def test_one_article_is_one_row_whatever_its_host_or_query_string(net):
     net.wiki = WIKI_HITS
     winner = ROWS + [{"title": "PostgreSQL - Wikipedia", "href": "https://en.m.wikipedia.org/wiki/PostgreSQL?useskin=x",
                       "body": "PostgreSQL 18 release date and history."}]
-    rows, _calls, _took, _tokens = _wave({"yandex": _answer(winner)})
+    rows, _calls, _took, _tokens = _wave({"yahoo": _answer(winner)})
     assert [r["title"] for r in rows if r.get("engine") == "wikipedia"] == [
         "PostgreSQL release history (18)", "Release date of PostgreSQL 18"]
 
@@ -1807,7 +1933,7 @@ def test_the_wikipedia_wait_never_takes_a_wave_past_its_deadline(net, monkeypatc
     assert rows == [] and took < 10.0, took                        # the deadline, not deadline + the wait
     assert tokens[0]["wikipedia"] == "unfinished"
     # a win just before the deadline waits only what is left of it
-    rows, _calls, took, _tokens = _wave({e: hang for e in DDGS_ENGINES if e != "yandex"} | {"yandex": _answer(after=0.7)})
+    rows, _calls, took, _tokens = _wave({e: hang for e in DDGS_ENGINES if e != "yahoo"} | {"yahoo": _answer(after=0.7)})
     assert rows and took < 10.0, took
 
 
@@ -1818,7 +1944,10 @@ def _search_with_duckduckgo(net, monkeypatch, newest_ago, duck):
     (text the model gets, waves run, first wave's tokens, first wave's stats)."""
     _restart(monkeypatch)
     S._SEARCH_CACHE.clear()
-    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "wikipedia")
+    # §4ZW: the table has one raced engine more; 4get is switched off so the wave still stands at
+    # 2 refused against 2 empty (an odd number of engines cannot tie, and the tie is the point)
+    monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "wikipedia,fourget")
+    net.startpage = STARTPAGE_EMPTY
     _write_bench({"duckduckgo": _refusals(newest_ago=newest_ago)})
     waves, lines, stats0 = [], [], {}
     real, real_log = S._race_search_wave, S._log_wave_engines
@@ -1836,7 +1965,7 @@ def _search_with_duckduckgo(net, monkeypatch, newest_ago, duck):
 
     async def _no_sleep(_s):
         return None
-    by = {"duckduckgo": duck, "yandex": lambda p: [], "yahoo": lambda p: [], "brave": _blocked("brave")}
+    by = {"duckduckgo": duck, "yahoo": lambda p: [], "brave": _blocked("brave")}
     monkeypatch.setattr(S, "_race_search_wave", _counted)
     with _use_ddgs(_fake_ddgs(by, [])), patch.object(S, "_log_wave_engines", _log), \
             patch.object(S.asyncio, "sleep", _no_sleep), patch.object(S, "_proxy_reachable", lambda *a, **k: True):
@@ -1846,7 +1975,7 @@ def _search_with_duckduckgo(net, monkeypatch, newest_ago, duck):
 
 
 def test_a_probes_refusal_changes_no_retry_decision_and_no_text_the_model_reads(net, monkeypatch):
-    """yandex and yahoo answer empty; brave and the Brave onion refuse: 2 refused, 2 empty — the query is
+    """Startpage and yahoo answer empty; brave and the Brave onion refuse: 2 refused, 2 empty — the query is
     reworded, not retried. A probed duckduckgo refusing too would make it 3 against 2 (a transport
     retry, and "3 engine answer(s) were refusals" in the text): the wave must read as if it sat out."""
     resting = _search_with_duckduckgo(net, monkeypatch, 60.0, _blocked("duckduckgo"))
@@ -1896,16 +2025,16 @@ def test_the_shutdown_hook_gets_the_last_bench_write_to_disk_within_its_bound(ne
         time.sleep(0.4)
         real(path, snapshot)
     monkeypatch.setattr(S, "_bench_write", _slow_disk)
-    S._record_wave_engines(_token(yandex="win", duckduckgo="blocked"), now=time.time())
+    S._record_wave_engines(_token(startpage="win", duckduckgo="blocked"), now=time.time())
     assert not os.path.exists(S.bench_file())                      # still queued when the shutdown starts
     t0 = time.monotonic()
     assert asyncio.run(M.flush_search_bench()) is True
     assert time.monotonic() - t0 < 10.0 and os.path.exists(S.bench_file())
-    assert set(json.load(open(S.bench_file(), encoding="utf-8"))["engines"]) == {"yandex", "duckduckgo"}
+    assert set(json.load(open(S.bench_file(), encoding="utf-8"))["engines"]) == {"startpage", "duckduckgo"}
     # a disk that never answers holds the shutdown for the bound, no longer — and never raises into it
     gate = threading.Event()
     monkeypatch.setattr(S, "_bench_write", lambda path, snapshot: gate.wait(30))
-    S._record_wave_engines(_token(yandex="win"), now=time.time())
+    S._record_wave_engines(_token(startpage="win"), now=time.time())
     try:
         t0 = time.monotonic()
         assert asyncio.run(M.flush_search_bench(0.3)) is False
@@ -2047,23 +2176,38 @@ def test_a_title_that_is_only_a_word_of_the_query_is_not_its_subject(query, titl
 
 # probe bookkeeping
 
-def _probe_bench(engine="yandex"):
+def _probe_bench(engine="startpage"):
     _write_bench({engine: _refusals(newest_ago=3 * 3600.0)})
+
+
+#: (the benched engine raced as a probe, the engine that wins the wave) — a probe in a ddgs thread, which
+#: nothing can stop (it ends itself, after the wave), and one search.py fetches itself on two circuits,
+#: whose requests are aborted (§4ZW: yandex was three ddgs threads)
+_PROBE_AND_WINNER = [("yahoo", "brave"), ("startpage", "yahoo")]
+
+
+def _slow_empty_probe(net, by, engine, seconds=0.6):
+    """Script ``engine`` to answer EMPTY after ``seconds``, on every circuit of it."""
+    if S.ENGINE_TABLE[engine].kind == "ddgs":
+        by[engine] = lambda proxy: (time.sleep(seconds), [])[1]
+    else:
+        assert engine == "startpage"
+        net.startpage, net.startpage_delay = STARTPAGE_EMPTY, seconds
 
 
 def test_one_probe_of_an_engine_at_a_time(net, monkeypatch):
     _probe_bench()
     t0 = time.time()
-    assert "yandex" not in S.benched_engines(now=t0) and S.probed_engines() == {"yandex"}
+    assert "startpage" not in S.benched_engines(now=t0) and S.probed_engines() == {"startpage"}
     for i in range(1, 30):                                         # 27 watchers and a full pool, reproduced (r2)
-        assert "yandex" in S.benched_engines(now=t0 + i * 0.1) and S.probed_engines() == frozenset()
+        assert "startpage" in S.benched_engines(now=t0 + i * 0.1) and S.probed_engines() == frozenset()
     # the probe's own time passes with nothing booked: the next may fly
-    late = t0 + S._engine_timeout("yandex") + S._RACE_WAVE_GRACE + 1
-    assert "yandex" not in S.benched_engines(now=late) and S.probed_engines() == {"yandex"}
+    late = t0 + S._engine_timeout("startpage") + S._RACE_WAVE_GRACE + 1
+    assert "startpage" not in S.benched_engines(now=late) and S.probed_engines() == {"startpage"}
     # booked (an answer): no longer benched at all; booked (a refusal): rests, without waiting out the flight
-    S._bench_note("yandex", "blocked", now=late + 1)
+    S._bench_note("startpage", "blocked", now=late + 1)
     assert S._bench_state["in_flight"] == {}
-    assert "yandex" in S.benched_engines(now=late + 2) and S.probed_engines() == frozenset()
+    assert "startpage" in S.benched_engines(now=late + 2) and S.probed_engines() == frozenset()
 
 
 def test_a_wave_nobody_wins_does_not_wait_for_its_probe(net, monkeypatch):
@@ -2071,72 +2215,77 @@ def test_a_wave_nobody_wins_does_not_wait_for_its_probe(net, monkeypatch):
     monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "wikipedia")
     done = []
 
-    def yandex(proxy):
-        time.sleep(0.8)
+    async def startpage(url, proxy):
+        await asyncio.sleep(0.8)
         done.append(1)
-        raise RuntimeError("blocked: HTTP 403 from yandex")
+        return (403, "Forbidden")
+    net.startpage = startpage
     seen_at_end = []
     real_log = S._log_wave_engines
     monkeypatch.setattr(S, "_log_wave_engines", lambda w, tok: (seen_at_end.append(len(done)), real_log(w, tok)))
-    rows, _calls, took, tokens = _wave({"yandex": yandex})
-    assert rows == [] and tokens[0]["yandex"] == "probe-unfinished" and took < 10.0
-    assert seen_at_end == [0]                                      # the wave ended with yandex's circuits still out
-    assert tokens[0]["duckduckgo"] == "blocked"
-    # …and the probe went on in the background and was booked: yandex rests again
-    assert len(done) == 3 and S._bench_recent()["yandex"][0][1] == "blocked"
-    assert time.time() - S._bench_recent()["yandex"][0][0] < 60 and S._bench_state["in_flight"] == {}
+    rows, _calls, took, tokens = _wave({})
+    assert rows == [] and tokens[0]["startpage"] == "probe-unfinished" and took < 10.0
+    assert seen_at_end == [0]                                      # the wave ended with Startpage's circuits still out
+    assert tokens[0]["duckduckgo"] == "blocked" and tokens[0]["fourget"] == "blocked"
+    # …and the probe went on in the background, on every circuit, and was booked: Startpage rests again
+    assert len(done) == _circuits("startpage") > 1 and S._bench_recent()["startpage"][0][1] == "blocked"
+    assert time.time() - S._bench_recent()["startpage"][0][0] < 60 and S._bench_state["in_flight"] == {}
 
 
-def test_a_wave_the_caller_cancels_books_nothing_for_its_probe(net, monkeypatch):
-    """r2: the caller cancelled during the short wait after the win — yandex's stopped attempts were
-    booked as an `error`, and it rested two more hours for it."""
-    _probe_bench()
+@pytest.mark.parametrize("probe,winner", _PROBE_AND_WINNER)
+def test_a_wave_the_caller_cancels_books_nothing_for_its_probe(net, monkeypatch, probe, winner):
+    """r2: the caller cancelled during the short wait after the win — the probed engine's stopped
+    attempts were booked as an `error`, and it rested two more hours for it."""
+    _probe_bench(probe)
     monkeypatch.setattr(S, "WIKI_WAIT_S", 30.0)
     net.wiki_delay = 60.0
     by = {e: _blocked(e) for e in DDGS_ENGINES}
-    by["yahoo"] = _answer()
-    by["yandex"] = lambda proxy: (time.sleep(0.6), [])[1]
+    by[winner] = _answer()
+    _slow_empty_probe(net, by, probe)
     before = None
 
     async def _main():
         nonlocal before
         task = asyncio.ensure_future(S._race_search_wave(QUERY, PROXY, 0))
         t0 = time.monotonic()
-        while time.monotonic() - t0 < 10 and not S._PROBE_TASKS:   # yahoo has won; the wave waits for Wikipedia
+        while time.monotonic() - t0 < 10 and not S._PROBE_TASKS:   # the winner has won; the wave waits for Wikipedia
             await asyncio.sleep(0.02)
         assert S._PROBE_TASKS
-        before = list(S._bench_recent()["yandex"])
+        before = list(S._bench_recent()[probe])
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        await asyncio.sleep(1.0)                                   # yandex's threads end; nothing may be booked
+        await asyncio.sleep(1.0)                                   # the probe's attempts end; nothing may be booked
         return [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
     with _use_ddgs(_fake_ddgs(by, [])):
         left = asyncio.run(_main())
     assert left == [] and not [w for w in S._PROBE_TASKS if not w.done()]
-    assert S._bench_recent()["yandex"] == before                   # no outcome booked
+    assert S._bench_recent()[probe] == before                      # no outcome booked
     assert len(S._ENGINE_WAVES) == 0
+    if probe in MULTI_ENGINES:
+        assert net.cancelled.count(probe) == _circuits(probe)      # its requests were aborted, on every circuit
 
 
-def test_the_shutdown_hook_stops_probes_before_it_flushes(net, monkeypatch):
+@pytest.mark.parametrize("probe,winner", _PROBE_AND_WINNER)
+def test_the_shutdown_hook_stops_probes_before_it_flushes(net, monkeypatch, probe, winner):
     from ghost_agent import main as M
-    _probe_bench()
+    _probe_bench(probe)
     monkeypatch.setenv("GHOST_SEARCH_ENGINES_OFF", "wikipedia")
     by = {e: _blocked(e) for e in DDGS_ENGINES}
-    by["yahoo"] = _answer()
-    by["yandex"] = lambda proxy: (time.sleep(0.6), [])[1]
+    by[winner] = _answer()
+    _slow_empty_probe(net, by, probe)
 
     async def _main():
         rows = await S._race_search_wave(QUERY, PROXY, 0)
         assert rows and [w for w in S._PROBE_TASKS if not w.done()]
-        before = list(S._bench_recent()["yandex"])
+        before = list(S._bench_recent()[probe])
         assert await M.flush_search_bench() is True
         await asyncio.sleep(1.0)
         return before
     with _use_ddgs(_fake_ddgs(by, [])):
         before = asyncio.run(_main())
     assert not [w for w in S._PROBE_TASKS if not w.done()]
-    assert S._bench_recent()["yandex"] == before                   # nothing booked after the shutdown began
+    assert S._bench_recent()[probe] == before                      # nothing booked after the shutdown began
     assert S.cancel_probes() == 0
 
 

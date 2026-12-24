@@ -58,10 +58,22 @@ _JUNK_DOMAINS = [
 # 509); §4UN-onion's DuckDuckGo onion won 0 of 72 live and is gone (§4VA), as is the §4LH hedge
 # (yandex+yahoo again after 6 s — three circuits from the start is that idea done early).
 # Re-add an engine only with a fresh per-exit measurement.
+#
+# §4ZW (2026-12-24): the ``yandex`` row is GONE. The installed ddgs ships its Yandex engine switched
+# off, and a backend the library does not have is answered by its ``auto`` mode (Wikipedia, Grokipedia,
+# one engine picked at random) — every "yandex" win since the December reinstall was that mix, on three
+# circuits. Yandex itself, fetched directly on 36 fresh circuits that day: 0 result pages (captcha or
+# 403). `_run_engine` now refuses a backend the library does not hold (`ddgs_has_engine`). In its place,
+# measured that day on 40 questions x 2 fresh circuits: Startpage's results page (Google's results)
+# answered 66 of 80 tries, median 2.1 s, worst 6.3 s — the misses were refused connections, which follow
+# the exit, hence two circuits; two public 4get instances (DuckDuckGo's results, scraped from the
+# instance's own address, JSON API, no pass) answered 159 of 160, median 2.6 s and 4.8 s, worst 15.7 s.
 _DDGS_FAST_ENGINE_TIMEOUT = 12
 BRAVE_ONION_HOST = "search.brave4u7jddbv7cyviptqjc7jusxh72uik7zt6adtckl5f4nwy2v72qd.onion"
 BRAVE_ONION_ENGINE = "brave_onion"
 WIKIPEDIA_ENGINE = "wikipedia"
+STARTPAGE_ENGINE = "startpage"
+FOURGET_ENGINE = "fourget"
 
 
 @dataclass(frozen=True)
@@ -75,10 +87,12 @@ class EngineSpec:
 
 ENGINE_TABLE: Dict[str, EngineSpec] = {s.name: s for s in (
     EngineSpec("duckduckgo", "ddgs", 1, _DDGS_FAST_ENGINE_TIMEOUT, "duck"),
-    EngineSpec("yandex", "ddgs", 3, _DDGS_FAST_ENGINE_TIMEOUT, "yand"),
+    EngineSpec(STARTPAGE_ENGINE, "direct", 2, 10, "stpg"),
+    # circuit i starts on instance i (`_fourget_search`): two circuits ask the two instances at once
+    EngineSpec(FOURGET_ENGINE, "direct", 2, 16, "4get"),
     EngineSpec("brave", "ddgs", 1, _DDGS_FAST_ENGINE_TIMEOUT, "brav"),
     EngineSpec("yahoo", "ddgs", 1, _DDGS_FAST_ENGINE_TIMEOUT, "yaho"),
-    # slower than yandex but reliable: the page takes a median 6.1 s (up to ~9 s) and its wrapped
+    # slow but reliable: the page takes a median 6.1 s (up to ~9 s) and its wrapped
     # links ~2.5 s more (measured 11-19) — 16 s for the whole attempt (`_brave_onion_search`)
     EngineSpec(BRAVE_ONION_ENGINE, "direct", 1, 16, "bron"),
     EngineSpec(WIKIPEDIA_ENGINE, "supplement", 1, 8, "wiki"),
@@ -1965,10 +1979,17 @@ def _brave_own_host(host: str) -> bool:
 
 
 def _brave_page_address(href: str) -> Optional[str]:
+    """`_result_address` for the Brave onion: not one of Brave's own hosts."""
+    return _result_address(href, _brave_own_host)
+
+
+def _result_address(href: str, own_host: Callable[[str], bool]) -> Optional[str]:
     """``href`` when it is a result's address, else None: ONE line of at most `_URL_MAX` characters with
     no whitespace or control character, http(s), no userinfo (``https://brave.com@evil.example/``), not
-    one of Brave's own hosts, and public by the predicate the Sources list uses
-    (`link_grounding.is_public_source_url`: never loopback, a private or tailnet address, an onion)."""
+    one of the engine's own hosts (``own_host(host)``), and public by the predicate the Sources list uses
+    (`link_grounding.is_public_source_url`: never loopback, a private or tailnet address, an onion).
+    The ONE rule for every engine whose page or answer this module reads itself (§4ZW: Startpage and
+    4get had none, and a result's address is printed to the model as it is)."""
     from urllib.parse import urlsplit as _us
     h = str(href or "").strip()
     if not h or len(h) > _URL_MAX or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in h):
@@ -1976,13 +1997,15 @@ def _brave_page_address(href: str) -> Optional[str]:
     if not h.lower().startswith(("http://", "https://")):
         return None
     try:
+        h.encode("utf-8")                                  # §4ZW r2: a lone surrogate (JSON can carry one)
         parts = _us(h)
         host = parts.hostname or ""
         if parts.username is not None or parts.password is not None or "@" in parts.netloc or "\\" in h:
             return None
-    except ValueError:
+        parts.port                                         # §4ZW r2: raises for a port that is not one
+    except ValueError:                                     # (UnicodeEncodeError is a ValueError)
         return None
-    if not host or _brave_own_host(host):
+    if not host or own_host(host):
         return None
     # r2: the host in ONE spelling — a compatibility form (``①②⑦.0.0.1``, full-width letters) is refused,
     # and an all-numeric host must be a canonical dotted quad (``127.1``, ``0177.0.0.1``, ``0x7f.1`` are
@@ -2170,6 +2193,245 @@ async def _brave_onion_search(query: str, proxy: Optional[str], timeout: float, 
             raise EngineUnfinished(f"page in, {sum(1 for r in wrapped if not r.get('asked'))} link(s) not answered in time")
         raise RuntimeError(f"{addressed} of {len(rows)} result link(s) resolved ({len(wrapped)} wrapped asked)")
     return out
+
+
+# ── Startpage and the public 4get instances (§4ZW) ─────────────────────────
+STARTPAGE_URL = "https://www.startpage.com/sp/search"
+STARTPAGE_HEADERS = {"Accept-Language": "en-US,en;q=0.8"}
+STARTPAGE_PARSE_MAX_CHARS = 1_000_000
+#: result blocks read from one page (a page holds about 10, with as many hidden copies)
+STARTPAGE_MAX_BLOCKS = 60
+#: the values Startpage's ``with_date`` takes — the same letters the wave's ``timelimit`` uses
+_STARTPAGE_DATES = frozenset("dwmy")
+_DIRECT_TITLE_MAX, _DIRECT_BODY_MAX = 300, 1000
+
+
+def ddgs_has_engine(engine: str) -> bool:
+    """Does the installed ddgs hold this text engine, switched on? True when it cannot be told (the
+    library's table could not be read) — the check exists to stop ONE thing: ddgs answering a backend it
+    does not hold with its ``auto`` mode, i.e. other engines' results under this engine's name (§4ZW:
+    "yandex" was that for weeks)."""
+    try:
+        from ddgs.engines import ENGINES
+        table = ENGINES["text"]
+        return str(engine or "") in table
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _startpage_own_host(host: str) -> bool:
+    """Startpage's own pages, and Google's search site itself (what a result links to when it is a
+    "more on Google" row). Google's OTHER sites — support, cloud, developers, docs — are results."""
+    h = str(host or "").lower().rstrip(".")
+    return h == "startpage.com" or h.endswith(".startpage.com") or h in ("google.com", "www.google.com")
+
+
+def _without_srsltid(u: str) -> str:
+    """``u`` without Google's ``srsltid`` click parameter. Only the query is read — the text between
+    the first ``?`` and the ``#`` — and only parameters NAMED srsltid (any case) are cut; when none is
+    there the address comes back as it was, byte for byte."""
+    head, sep, frag = u.partition("#")
+    base, q, query = head.partition("?")
+    if not q:
+        return u
+    parts = query.split("&")
+    kept = [part for part in parts if part.partition("=")[0].lower() != "srsltid"]
+    if len(kept) == len(parts):
+        return u
+    return base + ("?" + "&".join(kept) if kept else "") + sep + frag
+
+
+def _startpage_address(href: str) -> str:
+    """The page a Startpage result points at, or "" for a link that is not one (`_result_address`: a
+    relative address — the hidden copies of a result carry ``/clev?…``, a click counter — Startpage's
+    or Google's search pages, anything that is not one public http(s) address). Google's ``srsltid``
+    click parameter is cut out (`_without_srsltid`)."""
+    u = _result_address(href, _startpage_own_host)
+    return _without_srsltid(u) if u else ""
+
+
+def parse_startpage(html_text: str) -> List[Dict]:
+    """The web results of a Startpage results page, in the shape every engine returns ([] for a page
+    without one, or one that cannot be parsed). A result is a ``div.result`` with an ``a.result-title``;
+    the page repeats some results in a hidden ``div.result.h`` whose link is a click counter — skipped
+    by its class and, were the class renamed, by `_startpage_address`."""
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(str(html_text or "")[:STARTPAGE_PARSE_MAX_CHARS], "html.parser")
+        rows: List[Dict] = []
+        seen: set = set()
+        # a bound on the blocks read: each is searched for its link and text, and a page of blocks
+        # nested in blocks would be searched block by block (r2: 8,000 nested took 13 s)
+        for div in soup.select("div.result", limit=STARTPAGE_MAX_BLOCKS):
+            if "h" in (div.get("class") or []):
+                continue
+            a = div.select_one("a.result-title")
+            href = _startpage_address(a.get("href") if a is not None else "")
+            if not href:
+                continue
+            # (the title holds a <style> block; get_text leaves stylesheet and script text out)
+            title = " ".join(a.get_text(" ")[:_DIRECT_TITLE_MAX * 4].split())[:_DIRECT_TITLE_MAX]
+            p = div.select_one("p.description")
+            body = " ".join(p.get_text(" ")[:_DIRECT_BODY_MAX * 4].split())[:_DIRECT_BODY_MAX] if p is not None else ""
+            row = {"title": title, "href": href, "body": body}
+            if not title or _row_key(row) in seen:
+                continue
+            seen.add(_row_key(row))
+            rows.append(row)
+        return rows
+    except Exception as exc:  # noqa: BLE001 — an unparsable page is an empty page
+        logger.debug("startpage page not parsed: %s", exc)
+        return []
+
+
+def _read_startpage_page(html_text: str, query: str) -> Tuple[str, List[Dict]]:
+    """("rows", rows) / ("blocked", []) / ("empty", []) for a results page that came back 200 (the
+    same three a ddgs engine's page gets, in one step off the loop)."""
+    rows = parse_startpage(html_text)
+    if rows:
+        return "rows", rows
+    if engine_page_is_challenge(html_text, query):
+        return "blocked", []
+    keep_empty_page_sample(STARTPAGE_ENGINE, html_text, query)
+    return "empty", []
+
+
+async def _startpage_search(query: str, proxy: Optional[str], timeout: float, max_results: int = 20,
+                            timelimit: Optional[str] = None) -> List[Dict]:
+    """One Startpage attempt: its results page, one GET. Raises ``blocked: …`` on a non-200 answer (a
+    redirect included — not followed) or a bot-check page; a page with no result is []. ``timelimit``
+    (d/w/m/y) goes into the request as ``with_date`` (measured 12-24: the page then holds only results
+    of that period)."""
+    from urllib.parse import urlencode
+    params = {"query": query}
+    if timelimit and str(timelimit) in _STARTPAGE_DATES:
+        params["with_date"] = str(timelimit)
+    status, html_text, _loc = await _direct_fetch(
+        STARTPAGE_URL + "?" + urlencode(params), proxy, timeout,
+        headers=dict(STARTPAGE_HEADERS), impersonate=_brave_impersonate(), follow=False)
+    if status != 200:
+        raise RuntimeError(f"blocked: HTTP {status} from {STARTPAGE_ENGINE}")
+    kind, rows = await _off_loop(_read_startpage_page, html_text, query)
+    if kind == "blocked":
+        raise RuntimeError(f"blocked: challenge page from {STARTPAGE_ENGINE}")
+    return rows[:max(1, int(max_results))] if kind == "rows" else []
+
+
+#: public 4get instances whose API answered over Tor without a captcha pass on 12-24 (2 of the 22 the
+#: project lists; the others want a pass, switched the API off, sit behind a bot wall or were down)
+FOURGET_INSTANCES_DEFAULT: Tuple[str, ...] = ("4get.canine.tools", "search.yonderly.org")
+#: the scraper asked of an instance: the one measured (the "google" of the instance that offers it
+#: returned DuckDuckGo's list)
+FOURGET_SCRAPER = "ddg"
+#: of an attempt's time, the share its FIRST instance may use, so that the next one is still asked
+FOURGET_FIRST_SHARE = 0.6
+#: a LATER instance is asked only with at least this much of the attempt left (with the two default
+#: instances the second always has 40 % of 16 s; this is for a longer list)
+FOURGET_MIN_ASK_S = 3.0
+_HOSTNAME_RE = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}")
+
+
+def fourget_instances() -> Tuple[str, ...]:
+    """The 4get instances asked, in order: ``GHOST_SEARCH_4GET_INSTANCES`` (a comma list of host names,
+    read per attempt; anything that is not a plain host name is dropped) or the measured default.
+    A setting that leaves no valid name means the default — the engine is switched off with
+    ``GHOST_SEARCH_ENGINES_OFF=fourget``, not by emptying its list."""
+    raw = os.environ.get("GHOST_SEARCH_4GET_INSTANCES", "")
+    hosts: List[str] = []
+    for part in raw.split(","):
+        h = part.strip().lower()
+        if h and _HOSTNAME_RE.fullmatch(h) and h not in hosts:
+            hosts.append(h)
+    return tuple(hosts) or FOURGET_INSTANCES_DEFAULT
+
+
+def _no_own_host(host: str) -> bool:
+    """4get has no pages of its own among its results."""
+    return False
+
+
+def fourget_refusal_kind(status: Any) -> str:
+    """What an instance's refusal is, as ONE of a few fixed words — never the instance's own text, which
+    it writes and which may repeat the search words (the note goes to the log and into the outcome)."""
+    low = str(status if status is not None else "")[:400].lower()
+    if not low.strip():
+        return "no status"
+    for word, kind in (("pass", "pass wanted"), ("disabled", "api off"), ("captcha", "scraper blocked"),
+                       ("api key", "scraper not set up"), ("4play", "scraper not set up"),
+                       ("rate", "rate limited"), ("too many", "rate limited")):
+        if word in low:
+            return kind
+    return "other refusal"
+
+
+def parse_fourget(body: str) -> Tuple[str, List[Dict]]:
+    """("rows", rows) / ("empty", []) / ("refused", [note]) for a 4get API answer. The API says ``ok``
+    in ``status`` when the scraper behind it answered; anything else is the instance refusing (a pass
+    wanted, the API switched off, its scraper blocked) and the note is its kind (`fourget_refusal_kind`).
+    A row's address passes `_result_address` or the row is dropped."""
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError, RecursionError):     # RecursionError: a body of nested brackets
+        return "refused", [{"note": "not JSON"}]
+    if not isinstance(data, dict):
+        return "refused", [{"note": "not an object"}]
+    if data.get("status") != "ok":
+        return "refused", [{"note": fourget_refusal_kind(data.get("status"))}]
+    rows: List[Dict] = []
+    seen: set = set()
+    web = data.get("web")
+    for item in (web if isinstance(web, list) else []):
+        if not isinstance(item, dict):
+            continue
+        href = _result_address(item.get("url") if isinstance(item.get("url"), str) else "", _no_own_host)
+        if not href:
+            continue
+        row = {"title": " ".join(str(item.get("title") or "")[:_DIRECT_TITLE_MAX * 4].split())[:_DIRECT_TITLE_MAX],
+               "href": href,
+               "body": " ".join(str(item.get("description") or "")[:_DIRECT_BODY_MAX * 4].split())[:_DIRECT_BODY_MAX]}
+        if not row["title"] or _row_key(row) in seen:
+            continue
+        seen.add(_row_key(row))
+        rows.append(row)
+    return ("rows", rows) if rows else ("empty", [])
+
+
+async def _fourget_search(query: str, proxy: Optional[str], timeout: float, max_results: int = 20,
+                          circuit: int = 0) -> List[Dict]:
+    """One 4get attempt, whole inside ``timeout``: the instances in turn until one answers, starting
+    with instance ``circuit`` (0-based, wrapping) — so the two circuits of a wave ask two instances at
+    once, and each still falls over to the other. An instance that answered with results or with none ends
+    the attempt (an empty answer is an answer). When none answered: ``blocked: …`` if the last one
+    asked refused, else its transport failure as it was raised."""
+    from urllib.parse import urlencode
+    hosts = fourget_instances()
+    first = max(0, int(circuit)) % len(hosts)
+    order = hosts[first:] + hosts[:first]
+    t0 = time.monotonic()
+    last: Optional[BaseException] = None
+    for i, host in enumerate(order):
+        left = float(timeout) - (time.monotonic() - t0)
+        if left < (FOURGET_MIN_ASK_S if i else 0.5):
+            break                                          # too little left for a request over Tor
+        budget = min(left, float(timeout) * FOURGET_FIRST_SHARE) if i == 0 and len(order) > 1 else left
+        try:
+            status, body, _loc = await _direct_fetch(
+                f"https://{host}/api/v1/web?" + urlencode({"s": query, "scraper": FOURGET_SCRAPER}),
+                proxy, budget, impersonate=_brave_impersonate(), follow=False)
+        except Exception as e:  # noqa: BLE001 — the next instance is asked (a cancellation is not an Exception)
+            last = e
+            logger.info("fourget: %s did not answer (%s)", host, _failure_category(_brief_engine_error(e)))
+            continue
+        kind, rows = ("refused", [{"note": f"HTTP {status}"}]) if status != 200 else await _off_loop(parse_fourget, body)
+        if kind == "refused":
+            last = RuntimeError(f"blocked: {host} refused ({rows[0]['note']})")
+            logger.info("fourget: %s refused (%s)", host, rows[0]["note"])
+            continue
+        logger.info("fourget: %s answered with %d row(s) in %.1fs", host, len(rows), time.monotonic() - t0)
+        return rows[:max(1, int(max_results))]
+    if last is None:
+        raise RuntimeError(f"{FOURGET_ENGINE} timed out before an instance could be asked")
+    raise last
 
 
 # ── Wikipedia, a supplement (§4VA; replaces §4JO's Greek-only lookup) ─────
@@ -2422,7 +2684,13 @@ def is_wikipedia_row(r: Dict) -> bool:
 
 #: the search function of each engine this module fetches itself (table kind "direct" / "supplement"),
 #: by NAME — read at call time
-_DIRECT_SEARCH = {BRAVE_ONION_ENGINE: "_brave_onion_search", WIKIPEDIA_ENGINE: "_wikipedia_search"}
+_DIRECT_SEARCH = {BRAVE_ONION_ENGINE: "_brave_onion_search", WIKIPEDIA_ENGINE: "_wikipedia_search",
+                  STARTPAGE_ENGINE: "_startpage_search", FOURGET_ENGINE: "_fourget_search"}
+#: the direct engines whose search function takes the wave's recency limit (``timelimit=``) and puts
+#: it into the request; every other direct engine ignores it (`engine_honours_timelimit`)
+_DIRECT_TIMELIMIT = frozenset({STARTPAGE_ENGINE})
+#: the direct engines whose search function takes the attempt's circuit number (``circuit=``)
+_DIRECT_CIRCUIT = frozenset({FOURGET_ENGINE})
 
 
 def _direct_search(engine: str):
@@ -2485,6 +2753,10 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
         if proxy:
             kwargs["proxy"] = proxy
         t_start = time.monotonic()
+        if not ddgs_has_engine(engine):
+            # §4ZW: ddgs answers a backend it does not hold with its ``auto`` mode — other engines'
+            # results under this engine's name. Never ask.
+            raise RuntimeError(f"engine {engine} is not in the installed ddgs (switched off or removed there)")
         try:
             _text_kw: Dict[str, Any] = {"timelimit": timelimit} if timelimit else {}   # §4UN-web freshness
             with DDGS(**kwargs) as ddgs:
@@ -2519,7 +2791,10 @@ async def _race_search_wave(query: str, tor_proxy: Optional[str], wave: int,
         spec = _engine_spec(engine)
         proxy = _proxy_for_attempt(tor_proxy, query, wave, salt=_circuit_salt(engine, circuit))
         if spec.kind == "direct":
-            task = asyncio.ensure_future(_direct_search(engine)(query, proxy, spec.timeout, max_results))
+            _dkw: Dict[str, Any] = {"timelimit": timelimit} if timelimit and engine in _DIRECT_TIMELIMIT else {}
+            if engine in _DIRECT_CIRCUIT:
+                _dkw["circuit"] = circuit
+            task = asyncio.ensure_future(_direct_search(engine)(query, proxy, spec.timeout, max_results, **_dkw))
         else:
             # Dedicated _RACE_POOL, NOT to_thread: uncancellable loser threads
             # must queue against other WAVES, not against the process-wide
@@ -3151,6 +3426,10 @@ def engine_honours_timelimit(engine: str) -> bool:
     between the two plain ones are per-request randomness, e.g. yandex's ``searchid``). False when it
     cannot be told (an unknown engine is never claimed to have limited anything)."""
     base = str(engine or "")
+    _spec = ENGINE_TABLE.get(base)
+    if _spec is not None and _spec.kind != "ddgs":
+        # §4ZW: a direct engine is fetched by this module, whatever ddgs has under the same name
+        return base in _DIRECT_TIMELIMIT
     if base in _TIMELIMIT_HONOURED:
         return _TIMELIMIT_HONOURED[base]
     ok = False
