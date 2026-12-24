@@ -1339,7 +1339,11 @@ def scan_log_line(line: str, rid8: str, armed):
             m = _FRAME_TAG_RE.match(_ANSI_RE.sub("", line))
             return (m.group(1) if m and m.group(2) == rid8 else True), None
         return False, None
-    if "request finished" in line:
+    if "  request text  " in line or "] request text — " in line:
+        return armed, None      # the message itself: its words and emoji are not the agent's status
+    _plain = _ANSI_RE.sub("", line)
+    if "request finished" in line and (_plain.lstrip().startswith("└─") or "] request finished" in _plain):
+        # (the frame's own line, by its place: a line that only holds the words does not end the request)
         # §4VV: a streamed turn's frame now closes when its answer has finished
         # streaming — after a later turn may have opened. Another request's
         # END frame (a different tag) does not end ours.

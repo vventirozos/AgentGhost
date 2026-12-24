@@ -12,9 +12,10 @@ The console log (launchd's stdout of the agent, by default
 Requests run side by side, so their lines are mixed; the two-letter tag says
 whose line it is. This tool lists the requests (newest first), each in its own
 colour (the one the agent gave it), and opens one to read it alone. A request's
-title is the message that was sent, as far as the log holds it (its "memory
-bus" line names it, cut after about three lines; a request without that line
-has no title and shows only how it ended).
+title is the message that was sent: its "request text" line, which the agent
+writes for every request (the log cuts it after about three lines). A log
+from before 2026-12-24 has no such line: there the "memory bus" line names
+the message, and a request without that line has no title.
 
 It never reads the whole file at once. It reads backwards from the end, a
 piece at a time, until it has one page of requests (50), and reads further
@@ -195,7 +196,10 @@ class Request:
 
     def asked(self):
         """The message this request was sent, as far as the log holds it ("" when no line names it)."""
-        for e in self.events:
+        for e in self.events:                                   # the agent's own line for it (since 2026-12-24)
+            if e.title == "request text":
+                return e.text
+        for e in self.events:                                   # before that: only the memory bus named it
             if e.title == "memory bus":
                 m = ASKED.match(e.text)
                 if m:

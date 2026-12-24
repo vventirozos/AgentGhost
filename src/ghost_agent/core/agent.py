@@ -13583,6 +13583,29 @@ def _request_with_added(first, req_id) -> str:
     return "\n".join([str(first or "")] + list(added)) if added else first
 
 
+def _last_user_text(messages) -> str:
+    """The text of the last user message as the client sent it (the text parts of a message in parts)."""
+    row = next((m for m in reversed(messages or []) if isinstance(m, dict) and m.get("role") == "user"), None)
+    content = row.get("content", "") if row else ""
+    if isinstance(content, list):
+        return " ".join(str(i.get("text", "")) for i in content if isinstance(i, dict) and i.get("type") == "text")
+    return str(content or "")
+
+
+def _log_request_text(text) -> None:
+    """The message this request was sent, on its own log line (2026-12-24). Until now only the memory bus named
+    it, so a request that hydrates nothing (a member's, a probe on the plain arm) had no line saying what was
+    asked; `bin/ghost.log.parser` shows this line as the request's title. The console cuts it like any long line;
+    a message with no text (a picture alone) logs nothing."""
+    text = str(text or "").strip()
+    if not text:
+        return
+    try:
+        pretty_log("Request Text", text, icon=Icons.REQUEST_TEXT)
+    except Exception:  # noqa: BLE001 — a log line must never break a request
+        pass
+
+
 def _users_own_texts(messages, last_user_content=None, limit: int = 4) -> List[str]:
     """The user's OWN recent messages (newest first): the current one, then
     earlier user rows — never a row the loop appended (SYSTEM ALERT …) nor
@@ -35447,6 +35470,8 @@ class GhostAgent:
                 await self._effort_default_refresh(req_id)   # §4RC: the server's level, for the record
                 pretty_log("Request Initialized", special_marker="BEGIN",
                            origin=_turn_origin)
+                # right under the frame: before the exits below that answer without a model call
+                _log_request_text(_last_user_text(body.get("messages") if isinstance(body, dict) else None))
                 # §4JP: say on the turn's first lines whether a client deadline
                 # is known — the live evidence that the header made it here.
                 _cdl = float(_glog.client_deadline_context.get() or 0.0)

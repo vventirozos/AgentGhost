@@ -8,6 +8,13 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-24 — Every request says what it was sent
+
+- The agent writes one new log line per request, `request text`, with the message it was sent. Before, only the memory
+  bus line named the message, so probes, project tasks and members' requests had none.
+- `bin/ghost.log.parser` shows that line as the request's title, so every new request has a title. Older parts of the
+  log keep the titles they had.
+
 ## 2026-12-24 — The log browser: a live view, titles, tabs, statistics and errors
 
 - `bin/ghost.log.parser`: the message a request was sent is now its title, in the list (before how it ended) and at the

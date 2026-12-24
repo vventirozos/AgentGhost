@@ -355,7 +355,9 @@ def _count_user_turns(home: Path, window_h: float) -> tuple:
     if entries is None:
         return (None, 0, "no-log")
     for ts, line in entries:
-        if ts < cutoff or "request started" not in line:
+        # the "request text" line carries what anyone wrote: a message that holds the words is not a
+        # request starting
+        if ts < cutoff or "request started" not in line or "] request text — " in line:
             continue
         total += 1
         o = origin_rx.search(line)
@@ -402,7 +404,7 @@ PROBES: List[Probe] = [
                      # verifier running. 12/1370 matches were such prose.
                      # §4KV: a reply drafted with thinking off is the same
                      # prose under its own title ("drafting —").
-                     exclude=r"(?:thinking|drafting) —"),
+                     exclude=r"(?:thinking|drafting|request text) —"),
           denominator=DEN_REQUESTS),
 ]
 

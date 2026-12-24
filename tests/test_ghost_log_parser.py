@@ -291,6 +291,18 @@ def test_the_message_that_was_sent_is_the_title_of_the_request(glp):
     assert glp.detail_lines(d, 60)[0][1].startswith("D4  probe-d4")
 
 
+def test_the_agents_own_line_for_the_message_is_the_title_before_the_memory_bus(glp):
+    """A probe hydrates nothing, so only its "request text" line says what was asked; and that line holds the
+    message alone, so a pipe in it is no tail to cut."""
+    reqs = glp.parse([
+        start("A1", "probe-a1", "10:00:00", "probe"), row("A1", "10:00:00", "request text", "ps aux | sort | tiers v=1 of cake", "+0.01s", "📩"),
+        start("B2", "b2b2b2b2", "10:01:00"), row("B2", "10:01:00", "request text", "when does the ferry leave ?", "+0.01s", "📩"),
+        row("B2", "10:01:01", "memory bus", "Hydrated context for: when does the ferry… | tiers v=-"),
+    ])
+    assert [r.asked() for r in reqs] == ["ps aux | sort | tiers v=1 of cake", "when does the ferry leave ?"]
+    assert glp.row_text(reqs[0]).endswith("tools  ps aux | sort | tiers v=1 of cake  → request text")
+
+
 def a_day_of_requests(glp):
     """Three requests: one that searched and answered, one whose tool failed, one that the owner stopped."""
     reqs = glp.parse([
