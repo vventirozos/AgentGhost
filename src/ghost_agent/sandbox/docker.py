@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 from ..utils.logging import Icons, pretty_log
+from ..utils.pysyntax import SANDBOX_PYTHON
 
 logger = logging.getLogger("GhostAgent")
 
@@ -131,6 +132,26 @@ SANDBOX_TOOL_BINARIES = tuple("nc socat jq unzip zip tree nano bc gawk rsync pkg
 SANDBOX_PG_PACKAGES = ("postgresql-common", "postgresql-client-18")
 SANDBOX_PG_BINARIES = ("/usr/lib/postgresql/18/bin/psql", "/usr/lib/postgresql/18/bin/pg_dump",
                        "/usr/lib/postgresql/18/bin/pg_basebackup")
+
+
+#: 3.12+ prints a SyntaxWarning, with the source line, for "\\d" in a plain string; 3.11 kept quiet. The echoed
+#: line can hold words such as ERROR, and a clean run was then read as a failed one (`strikes.error_line`).
+SANDBOX_ENV = {"PYTHONWARNINGS": "ignore:invalid escape sequence:SyntaxWarning,"
+                                 "ignore:invalid octal escape sequence:SyntaxWarning"}
+
+
+def _python_of(thing):
+    """(major, minor) of the Python in a docker image or container, or None when it does not say.
+    The official python images set PYTHON_VERSION; a commit and a container carry it on."""
+    try:
+        for line in thing.attrs["Config"]["Env"]:
+            m = re.match(r"PYTHON_VERSION=(\d+)\.(\d+)", line)
+            if m:
+                return int(m[1]), int(m[2])
+    except (AttributeError, KeyError, TypeError):
+        pass
+    return None
+
 
 # Client-side deadline (seconds) for a container exec when the caller gives no
 # explicit one. docker-py's exec socket read blocks in poll() with NO timeout
@@ -511,7 +532,7 @@ class DockerSandbox:
         _net = str(network or "").strip().lower()
         self.network_override = _net if _net in ("host", "bridge", "none") else None
         self.container = None
-        self.image = "python:3.11-slim-bookworm"
+        self.image = "python:3.13-slim-bookworm"
         # The service ports docker ACTUALLY published for the live container
         # (loopback bridge-publish), set at (re)create. None until then →
         # is_published_port falls back to the configured range (2026-07-15).
@@ -959,6 +980,7 @@ class DockerSandbox:
                 # §4XC review r3: checked on the live inspect BEFORE anything runs in it
                 # (resume, rejoin restart, readiness probe, provisioning all exec or start)
                 self._gate_adopted_sandbox()
+                self._retire_other_python()
         except self.NotFound:
             pass
 
@@ -1041,6 +1063,7 @@ class DockerSandbox:
                     "detach": True,
                     "tty": True,
                     "volumes": {str(self.host_workspace): {'bind': CONTAINER_WORKDIR, 'mode': 'rw'}},
+                    "environment": dict(SANDBOX_ENV),
                     "mem_limit": mem_limit,
                 }
 
@@ -1190,8 +1213,10 @@ class DockerSandbox:
                 # bricking the sandbox until process restart.
                 boot_image = self.image
                 try:
-                    self.client.images.get("ghost-agent-base:latest")
+                    _cached = self.client.images.get("ghost-agent-base:latest")
                     boot_image = "ghost-agent-base:latest"
+                    if _python_of(_cached) not in (None, SANDBOX_PYTHON):
+                        self._say_other_python(_python_of(_cached))
                 except self.docker_lib.errors.ImageNotFound:
                     pass
                 run_kwargs["image"] = boot_image
@@ -1289,6 +1314,10 @@ class DockerSandbox:
                             raise RuntimeError(
                                 "the sandbox another process created could step around the network "
                                 "sidecar's rules and was removed — the next command recreates it")
+                        if self._retire_other_python():
+                            raise RuntimeError(
+                                "the sandbox another process created runs another Python version — "
+                                "the next command replaces it")
                         # §4XC review r2: the adopted container goes through the SAME
                         # join check as a normal adoption — one in its own network is
                         # restarted into the sidecar or removed, before anything runs in it
@@ -1484,7 +1513,7 @@ class DockerSandbox:
                     try:
                         pretty_log("Sandbox Cache", "Committing fast-boot image cache…",
                                    icon=Icons.SANDBOX_BOX)
-                        self.container.commit(repository="ghost-agent-base", tag="latest")
+                        self._commit_image()
                     except Exception as e:  # noqa: BLE001
                         logger.warning(f"Failed to commit sandbox image cache: {e}")
                     marker_ok = True
@@ -1658,7 +1687,7 @@ class DockerSandbox:
             # the full multi-minute provision again, forever.
             try:
                 pretty_log("Sandbox Cache", "Committing fast-boot image cache…", icon=Icons.SANDBOX_BOX)
-                self.container.commit(repository="ghost-agent-base", tag="latest")
+                self._commit_image()
             except Exception as e:
                 logger.warning(f"Failed to commit sandbox image cache: {e}")
 
@@ -2478,6 +2507,49 @@ class DockerSandbox:
     #: shared namespace's rules/sockets — a sandbox holding one is NOT confined.
     _SIDECAR_FORBIDDEN_CAPS = frozenset({"SETUID", "SETGID", "NET_RAW", "NET_ADMIN", "SYS_ADMIN",
                                          "SYS_PTRACE", "SETPCAP", "ALL"})
+
+    def _retire_other_python(self) -> bool:
+        """An adopted sandbox on another Python than `SANDBOX_PYTHON` is let go when the cached
+        image has the right one: the create path below then replaces it (after its mount check).
+        Without such an image it is KEPT, and the log says how to build one: a provision from
+        scratch runs over Tor, on the owner's next request. The marker cannot tell the two apart
+        (it names the packages), and an in-place upgrade cannot change the interpreter."""
+        have = _python_of(self.container)
+        if have in (None, SANDBOX_PYTHON):
+            return False
+        try:
+            ready = _python_of(self.client.images.get("ghost-agent-base:latest")) == SANDBOX_PYTHON
+        except Exception as exc:  # noqa: BLE001 — no image, or a daemon hiccup: keep what works
+            logger.debug("cached sandbox image not readable: %s", exc)
+            ready = False
+        if not ready:
+            self._say_other_python(have)
+            return False
+        pretty_log("Sandbox Python",
+                   f"the sandbox runs Python {have[0]}.{have[1]} and the image has "
+                   f"{SANDBOX_PYTHON[0]}.{SANDBOX_PYTHON[1]} — replacing it (files in the workspace stay; "
+                   "running services and packages installed by hand go)", icon=Icons.SANDBOX_BOX)
+        self.container = None
+        self.invalidate_ready()
+        return True
+
+    @staticmethod
+    def _say_other_python(have) -> None:
+        pretty_log("Sandbox Python",
+                   f"the sandbox runs Python {have[0]}.{have[1]}, this version expects "
+                   f"{SANDBOX_PYTHON[0]}.{SANDBOX_PYTHON[1]} — kept for now; build the new image once with "
+                   "scripts/build_sandbox_image.sh, then restart the agent", level="WARNING", icon=Icons.WARN)
+
+    def _commit_image(self) -> None:
+        """Save the container as the fast-boot image, unless that would put an older Python over
+        a newer image built meanwhile."""
+        if _python_of(self.container) not in (None, SANDBOX_PYTHON):
+            try:
+                if _python_of(self.client.images.get("ghost-agent-base:latest")) == SANDBOX_PYTHON:
+                    return
+            except self.docker_lib.errors.ImageNotFound:
+                pass
+        self.container.commit(repository="ghost-agent-base", tag="latest")
 
     def _gate_adopted_sandbox(self) -> bool:
         """A container this process did NOT create (adopted by name, or after a 409)

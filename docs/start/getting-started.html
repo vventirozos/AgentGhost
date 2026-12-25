@@ -58,7 +58,7 @@
       <li>
         <h4>Docker</h4>
         <p>The daemon needs to be running before Ghost starts. Every piece of code the agent executes goes into a container — no Docker means the <code>execute</code>, <code>browser</code> and file tools can't work.</p>
-        <span class="where">Ghost talks to the Docker socket directly. You don't need to build anything; it pulls <code>python:3.11-slim-bookworm</code> on first use.</span>
+        <span class="where">Ghost talks to the Docker socket directly. You don't need to build anything; it pulls <code>python:3.13-slim-bookworm</code> on first use. After an update that changes the sandbox's Python, run <code>scripts/build_sandbox_image.sh</code> and restart.</span>
       </li>
       <li>
         <h4>Tor</h4>

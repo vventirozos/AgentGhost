@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-25 — Code runs on Python 3.13
+
+- The sandbox, where the agent runs its code, moves from Python 3.11 to 3.13, the version the agent itself uses. Newer
+  syntax now works there, and the packages that come with it are the current ones.
+- Files stay. Packages installed by hand in the old sandbox and services running in it do not carry over. (§5AB)
+
 ## 2026-12-25 — PDF reports keep their charts
 
 - A report asked for with charts sometimes came out as raw data text with no charts, and the agent said it was done.

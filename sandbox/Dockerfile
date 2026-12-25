@@ -27,7 +27,7 @@
 # stack adds another ~1 GB. This is the tradeoff for zero-wait sandbox
 # startup on a privacy-first agent that can't pull images at runtime.
 
-FROM python:3.11-slim-bookworm
+FROM python:3.13-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \

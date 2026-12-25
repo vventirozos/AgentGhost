@@ -78,7 +78,7 @@ def test_no_file_gives_a_backslash_warning():
 
 # ── code the model writes is read by the SANDBOX's Python ────────────────
 
-#: what 3.11 cannot read and 3.12+ can; the sandbox runs 3.11
+#: what 3.12+ reads and 3.11 did not; the sandbox runs 3.13 since §5AB, so none of it may be refused
 NEW_SYNTAX = [
     'x = f"{d["a"]}"\n', "x = f'{d['a']}'\n", 'x = f"{\'\\n\'.join(a)}"\n', 'x = f"{(a # c\n)}"\n', 'x = f"{(a,\n b)}"\n',
     'x = f"{a \\\n + b}"\n', 'x = f"{f"{a}"}"\n', 'x = f"""{"""a"""}"""\n', "type X = int\n", "def f[T](a: T): pass\n", "class A[T]: pass\n", 'x = f"""{(a # c\n)}"""\n',
@@ -90,12 +90,21 @@ OLD_SYNTAX = [
 ]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="this host's own parser cannot read it")
 @pytest.mark.parametrize("src", NEW_SYNTAX)
-def test_syntax_the_sandbox_cannot_read_is_an_error(src):
+def test_syntax_the_sandbox_reads_since_313_is_fine(src):
+    assert parse_python(src) is not None
+    assert fs._syntax_regression("x = 1\n", src, "a.py") == ""
+    code, err = sanitize_code(src, "a.py")
+    assert not err and code.strip() == src.strip()
+
+
+def test_the_parser_is_held_to_the_sandboxs_version(monkeypatch):
+    """A host newer than the sandbox must not wave through what the sandbox cannot start."""
+    from ghost_agent.utils import pysyntax
+    monkeypatch.setattr(pysyntax, "SANDBOX_PYTHON", (3, 9))
     with pytest.raises(SyntaxError):
-        parse_python(src)
-    assert fs._syntax_regression("x = 1\n", src, "a.py") != ""          # an edit that would break the file is refused
-    assert sanitize_code(src, "a.py")[1] or sanitize_code(src, "a.py")[0].strip() != src.strip()
+        parse_python("match a:\n    case 1: pass\n")
 
 
 @pytest.mark.parametrize("src", OLD_SYNTAX)
@@ -124,10 +133,6 @@ def test_an_odd_line_character_does_not_make_good_code_bad(ch):
     code, err = sanitize_code(src, "a.py")
     assert not err and code.strip() == kept.strip()
     assert fs._syntax_regression("x = 1\n", src, "a.py") == ""
-    with pytest.raises(SyntaxError):
-        parse_python(src + 'print(f"{S["a"]}")\n')
-    with pytest.raises(SyntaxError):
-        parse_python(src + 'print(f"{S + \\\n S}")\n')
 
 
 def test_a_page_break_above_a_function_is_fine():

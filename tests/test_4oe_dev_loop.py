@@ -161,8 +161,9 @@ def test_the_prompt_tells_the_truth_about_the_sandbox():
     # §4UI: the sandbox facts moved to the `execute` description (the
     # definition the model is sent, not the source file)
     from ghost_agent.tools.registry import TOOL_DEFINITIONS
+    from ghost_agent.utils.pysyntax import SANDBOX_PYTHON
     text = next(t for t in TOOL_DEFINITIONS if t["function"]["name"] == "execute")["function"]["description"]
-    assert "SANDBOX: Python 3.11" in text and "pytest" in text and "python-chess" in text and "already installed" in text
+    assert "SANDBOX: Python %d.%d with" % SANDBOX_PYTHON in text and "pytest" in text and "python-chess" in text and "already installed" in text
     assert "`pip install python-chess` in the sandbox if missing" not in text
     # ft live 11-18: importlib mode broke a flat `from ratelimit import …` run from /workspace (w2_async, w1_status)
     assert "cd <folder> && python -m pytest -q" in text and "do not add `--import-mode=importlib`" in text

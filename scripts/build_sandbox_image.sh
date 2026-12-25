@@ -26,17 +26,19 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 TAG="ghost-agent-base:latest"
+# The agent replaces its sandbox when TAG holds another Python: TAG moves only after the checks pass.
+NEW="ghost-agent-base:new"
 
 echo "==> Building ${TAG} from sandbox/Dockerfile"
 docker build \
     --file sandbox/Dockerfile \
-    --tag "${TAG}" \
+    --tag "${NEW}" \
     --progress=plain \
     .
 
 echo ""
 echo "==> Build complete. Verifying Chromium install..."
-docker run --rm "${TAG}" \
+docker run --rm "${NEW}" \
     python3 -c "
 from playwright.sync_api import sync_playwright
 with sync_playwright() as p:
@@ -49,5 +51,7 @@ with sync_playwright() as p:
     print('chromium smoke test ok')
 "
 
+docker tag "${NEW}" "${TAG}"
+docker rmi "${NEW}" >/dev/null
 echo ""
 echo "==> ${TAG} ready. Restart the agent to pick it up."
