@@ -61,6 +61,7 @@ from . import model_profile as _mp
 from . import arg_shapes as _arg_shapes
 from . import head_saves as _head_saves
 from . import engine as _engine
+from ..sandbox.docker import RUN_OUTPUT_VIEW_CHARS   # §4ZZ: the verifier reads as much of a run as the model saw
 from .isolation import is_simulated_context   # §4TD: THE marker of a simulated context (was skill_memory.is_read_only)
 from ..utils.constraints import extract_constraints, render_constraint_block, request_forbids_running
 # Live randomized arms + the risk governor that is measured by one of them.
@@ -3025,6 +3026,11 @@ def _evidence_is_external(tool) -> bool:
     return name.replace("-", "_").replace(" ", "_") in _EXTERNAL_EVIDENCE_TOOLS
 
 
+#: How much of a result is read when the verifier's sources are chosen: one whole run as the model saw it, with its
+#: header, cut marker and pointer. At 24,000 a fact from the middle of a longer table never brought its table (§4ZZ).
+_EVIDENCE_SCORE_CHARS = RUN_OUTPUT_VIEW_CHARS + 4096
+
+
 def _claim_overlap_scorer(claim_tokens, candidates):
     """Score a candidate by the claim tokens it shares, each weighted by
     how RARE that token is across this turn's candidates (log N/df).
@@ -3039,7 +3045,7 @@ def _claim_overlap_scorer(claim_tokens, candidates):
     everything. Returns ``(score_fn, raw_overlap_fn, near_duplicate_fn)``.
     """
     import math
-    toks = [(_claim_tokens(str(t.get("content", ""))[:24000])) for t in candidates]      # §4IY: two same-site pages share ~15k of nav
+    toks = [(_claim_tokens(str(t.get("content", ""))[:_EVIDENCE_SCORE_CHARS])) for t in candidates]      # §4IY: two same-site pages share ~15k of nav
     n = max(1, len(toks))
     df = {}
     for ts in toks:
@@ -3051,14 +3057,14 @@ def _claim_overlap_scorer(claim_tokens, candidates):
     def score(tool) -> float:
         ts = by_id.get(id(tool))
         if ts is None:
-            ts = _claim_tokens(str(tool.get("content", ""))[:24000])
+            ts = _claim_tokens(str(tool.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
         return sum(weight.get(w, 0.0) for w in (claim_tokens & ts))
     score.weight_of = lambda w: weight.get(w, 0.0)      # §4IT: the marginal pull sums per-token weights
 
     def raw(tool) -> int:
         ts = by_id.get(id(tool))
         if ts is None:
-            ts = _claim_tokens(str(tool.get("content", ""))[:24000])
+            ts = _claim_tokens(str(tool.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
         return len(claim_tokens & ts)
 
     def near_duplicate(tool, others) -> bool:
@@ -3068,11 +3074,11 @@ def _claim_overlap_scorer(claim_tokens, candidates):
         evidence buys the judge nothing and costs a slot."""
         ts = by_id.get(id(tool))
         if ts is None:
-            ts = _claim_tokens(str(tool.get("content", ""))[:24000])
+            ts = _claim_tokens(str(tool.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
         for o in others:
             os_ = by_id.get(id(o))
             if os_ is None:
-                os_ = _claim_tokens(str(o.get("content", ""))[:24000])
+                os_ = _claim_tokens(str(o.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
             union = len(ts | os_)
             if union and len(ts & os_) / union >= _EVIDENCE_DUP_JACCARD:
                 return True
@@ -4321,7 +4327,7 @@ def _collect_verifier_evidence(tools_run: Optional[list],
             def _toks(t):
                 k = id(t)
                 if k not in _tok_cache:
-                    _tok_cache[k] = _claim_tokens(str(t.get("content", ""))[:24000])
+                    _tok_cache[k] = _claim_tokens(str(t.get("content", ""))[:_EVIDENCE_SCORE_CHARS])
                 return _tok_cache[k]
             pulled = []
             for _round in range(_EVIDENCE_CLAIM_PULLS):
@@ -7794,7 +7800,7 @@ def failure_preview(body: str, limit: int = 200) -> str:
     found = ""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     # §4OE-2: a pytest run names its failing tests — the model used to get
-    # only the summary line and had to find them in a 24 KB view
+    # only the summary line and had to find them in a long view
     _named = re.findall(r"^FAILED (\S+::\S+)", text, re.M)
     if _named:
         _more = f" (+{len(_named) - 3} more)" if len(_named) > 3 else ""

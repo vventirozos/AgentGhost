@@ -51,7 +51,10 @@ CONTAINER_WORKDIR = "/workspace"
 #: How much of one run's output the model is shown (`spill_large_output`): past it the whole output is saved to a file
 #: and the view keeps the head and the tail (`truncate_head_tail`). SYSTEM_PROMPT's rule on large data files states
 #: this size to the model (§4ZX) — `tests/test_report_synthesis_steering.py` holds the two together.
-RUN_OUTPUT_VIEW_CHARS = 24 * 1024
+RUN_OUTPUT_VIEW_CHARS = 64 * 1024
+#: Past this size the whole output is ALSO saved, though the model sees all of it: when the conversation is thinned
+#: later, a long result keeps a few lines, and the pointer in its last line still leads to the rest (§4ZZ).
+RUN_OUTPUT_SAVE_CHARS = 24 * 1024
 
 #: The capabilities the sandbox KEEPS when `cap_drop=ALL` (the §4KF default).
 #: Everything the image's jobs need as ROOT: package files (CHOWN,
@@ -3137,7 +3140,7 @@ class DockerSandbox:
             # the whole blob is already in RAM via exec_result.output). Two
             # modes:
             #   - spill_large_output (the execute TOOL path): keep the returned
-            #     view SMALL (max_output_chars, default 24 KB head+tail) and
+            #     view SMALL (max_output_chars, default 64 KB head+tail) and
             #     write the FULL output to a run-log file under the workspace so
             #     the model can inspect it with file_system — truncation becomes
             #     an affordance instead of information loss.
@@ -3159,10 +3162,11 @@ class DockerSandbox:
                     budget = max_output_chars or RUN_OUTPUT_VIEW_CHARS
                     trimmed, was_trunc, _dropped = truncate_head_tail(
                         decoded, budget, label="run output")
-                    if was_trunc:
+                    if was_trunc or len(decoded) > RUN_OUTPUT_SAVE_CHARS:
                         rel = self._spill_run_output(decoded)
                         pointer = (
-                            f"\n[Full output ({len(decoded) // 1024} KB) saved to "
+                            f"\n[{'Full output' if was_trunc else 'Shown whole above; a copy'} "
+                            f"({len(decoded) // 1024} KB) saved to "
                             f"'{rel}' — inspect it with file_system "
                             f"operation='search' (find lines) or "
                             f"operation='read' start_line/end_line.]" if rel else ""

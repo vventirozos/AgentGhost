@@ -119,10 +119,19 @@ def test_an_early_137_with_a_kill_in_the_command_names_both_causes_and_keeps_the
     assert "PEAK MEMORY" in res and "timed out" not in res
 
 
-def test_pipestatus_survives_the_spill_pointer():
-    ptr = "[Full output (30 KB) saved to '.ghost_runs/run_1.log' — inspect it with file_system operation='read']"
-    out, codes = E._take_pipestatus_only("line\n" + E._PIPESTATUS_MARK + "0 1\n" + ptr)
-    assert codes == [0, 1] and ptr in out and E._PIPESTATUS_MARK not in out
+@pytest.mark.parametrize("kb", [30, 90])
+def test_pipestatus_survives_the_spill_pointer(tmp_path, kb):
+    """The line is written by the sandbox itself here: 30 KB is shown whole and saved as a copy, 90 KB is cut."""
+    from unittest.mock import MagicMock, patch
+    from ghost_agent.sandbox.docker import DockerSandbox
+    sb = DockerSandbox.__new__(DockerSandbox)
+    sb.host_workspace, sb.container, sb._last_ready_ok, sb._READY_TTL_S = tmp_path, MagicMock(), 0.0, 8.0
+    printed = "a line\n" * (kb * 1024 // 7) + "\n" + E._PIPESTATUS_MARK + "0 1\n"
+    sb.container.exec_run.return_value = MagicMock(output=printed.encode(), exit_code=0)
+    with patch.object(sb, "ensure_running"):
+        shown, _code = sb.execute("x | grep y", spill_large_output=True)
+    out, codes = E._take_pipestatus_only(shown)
+    assert codes == [0, 1] and "KB) saved to '.ghost_runs/run_" in out and E._PIPESTATUS_MARK not in out
 
 
 

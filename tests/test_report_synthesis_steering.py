@@ -12,9 +12,9 @@ drops the cap; it asks for columns by header name and for values over time.
 These are text pins: they prove each clause is in the prompt, never that it steers the model. That was measured by
 replaying the recorded request (`scripts/decision_replay.py`, PROJECT_JOURNAL §4ZX). The tests in the last section
 are not text pins: they hold what the rule tells the model about the read tool and about a run's output against
-those tools. Review r1: the first draft said "a few hundred lines from one script is fine" while a run shows 24 KB
+those tools. Review r1: the first draft said "a few hundred lines from one script is fine" while a run showed 24 KB
 and cuts the MIDDLE of anything longer — of a table over time, the part where the change may sit. The rule now
-states the room there really is (some 250 table lines, 24 KB) and what to do past it.
+states the room there really is (some 600 table lines, 64 KB) and what to do past it.
 """
 import os
 import re
@@ -73,7 +73,7 @@ def test_no_small_output_cap():
     assert not re.search(r"(?<!\d)50[ -]lines?", low) and "~50" not in line
     assert "keep its printed output" not in low
     assert "only the digest" not in low
-    assert "print what the question needs — you have room: a table of some 250 lines from one run is fine" in low
+    assert "print what the question needs — you have room: a table of some 600 lines from one run is fine" in low
     assert "and you run as many scripts as the question takes" in low
     assert "a digest that leaves out the answer costs more than a long table" in low
 
@@ -137,10 +137,10 @@ def test_the_rule_states_the_view_a_run_really_gets(tmp_path):
     the sentence is rewritten with it, instead of telling the model about a limit that is gone."""
     kb, lines = _stated_view_kb()
     assert kb * 1024 == RUN_OUTPUT_VIEW_CHARS
-    # "some 250 lines of a table": that many ~90-character lines come back whole...
+    # "some 600 lines of a table": that many ~90-character lines come back whole...
     table = "".join(f"12:{i % 60:02d} " + "x" * 84 + "\n" for i in range(lines))
     assert len(table) <= kb * 1024
-    assert _run(tmp_path, table) == table
+    assert _run(tmp_path, table).startswith(table + "\n[Shown whole above")
     # ...and the rule promises no more than it states: one line past the stated size is cut.
     longer = table + "y" * (kb * 1024 - len(table)) + "\nlast line\n"
     out = _run(tmp_path, longer)
@@ -153,7 +153,7 @@ def test_a_longer_output_loses_its_middle_as_the_rule_says(tmp_path):
     low = _rule().lower()
     assert "cuts the middle out of anything longer (the whole is saved to a file)" in low
     assert "so a longer table goes in slices, an hour or a few columns per script" in low
-    rows = [f"{12 + m // 60}:{m % 60:02d} " + "v" * 400 + "\n" for m in range(120)]
+    rows = [f"{12 + m // 60}:{m % 60:02d} " + "v" * 1000 + "\n" for m in range(120)]
     out = _run(tmp_path, "".join(rows))
     assert out.startswith("12:00 ") and "13:59 " in out
     assert "12:56 " not in out and "13:00 " not in out          # the middle of the period
@@ -164,11 +164,11 @@ def test_a_longer_output_loses_its_middle_as_the_rule_says(tmp_path):
     # A slice of the same table, as the rule advises, comes back whole.
     part = "".join(rows[40:90])                                   # 12:40-13:29, minutes lost above among them
     assert len(part) < RUN_OUTPUT_VIEW_CHARS
-    assert _run(tmp_path, part) == part and "12:56 " in part and "13:00 " in part
+    assert _run(tmp_path, part).startswith(part) and "12:56 " in part and "13:00 " in part
 
 
 def test_a_script_moved_to_the_background_hands_back_what_the_rule_says(monkeypatch):
-    """Review r2: the 24 KB view is not what a slow script gets. Still running after `promote_after_s()` it becomes a
+    """Review r2: the 64 KB view is not what a slow script gets. Still running after `promote_after_s()` it becomes a
     background job, and what lands later is the last `_SANDBOX_RESULT_LINES` lines of its log — of a table printed
     from the top, the END only. The rule states both numbers; this holds them against the code."""
     from ghost_agent.sandbox import jobs

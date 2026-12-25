@@ -1356,7 +1356,7 @@ _PIPESTATUS_TRAILER = (
 _PIPESTATUS_LINE_RE = re.compile(r"\n?" + re.escape(_PIPESTATUS_MARK) + r"([0-9 ]*)\n?\s*"
                                  # §4XC: the sandbox appends its spill pointer AFTER the run's tail when the
                                  # output was truncated (sandbox/docker.py) — the marker is then not last
-                                 r"(\n?\[Full output \(\d+ KB\) saved to '[^'\n]*'[^\n]*\])?\s*\Z")
+                                 r"(\n?\[(?:Full output|Shown whole above; a copy) \(\d+ KB\) saved to '[^'\n]*'[^\n]*\])?\s*\Z")
 
 
 def _grep_tail_after_pipe(command: str) -> bool:
@@ -3325,7 +3325,7 @@ if has_error:
 
         # Output truncation is owned by the sandbox layer now (one shared
         # head+tail policy via utils.text_truncate). The execute tool opts into
-        # SPILL mode: the returned view is small (~24 KB head+tail) and the FULL
+        # SPILL mode: the returned view is small (~64 KB head+tail) and the FULL
         # output is written to a workspace run-log the model can read with
         # file_system — so a noisy pip-install / test-run can no longer inject
         # ~70 KB of tokens that persist in history, and nothing is lost. The old

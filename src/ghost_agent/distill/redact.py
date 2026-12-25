@@ -794,6 +794,9 @@ def redact_text(text: str, config: RedactionConfig | None = None) -> str:
     for name, rx, repl in _BUILTIN_RULES:
         if name in disabled:
             continue
+        # no "@", no address: on one unbroken 64 KB line the rule tries every start (3 s on the event loop, §4ZZ)
+        if name == "email" and "@" not in out:
+            continue
         out = rx.sub(repl, out)
     for name, rx, repl in cfg.extra_rules:
         if name in disabled:

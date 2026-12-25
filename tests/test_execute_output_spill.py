@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from ghost_agent.utils.text_truncate import truncate_head_tail
-from ghost_agent.sandbox.docker import DockerSandbox
+from ghost_agent.sandbox.docker import RUN_OUTPUT_SAVE_CHARS, RUN_OUTPUT_VIEW_CHARS, DockerSandbox
 
 
 # ------------------------------------------------------ shared helper
@@ -66,7 +66,7 @@ def test_execute_spills_large_output_and_returns_pointer(tmp_path):
 
     assert code == 0
     # Returned view is small and points at the spill file.
-    assert len(out) < 40 * 1024
+    assert len(out) < RUN_OUTPUT_VIEW_CHARS + 1024      # the view, its marker and the pointer
     assert ".ghost_runs/run_" in out
     assert "saved to" in out
     # The spill file exists and holds the FULL output.
@@ -106,3 +106,61 @@ def test_execute_py_dead_512kb_layer_removed():
     assert "512 * 1024" not in src
     assert "truncated by execute.py" not in src
     assert "spill_large_output=True" in src
+
+
+# ---------------------------------------- the 64 KB view and what reads it (§4ZZ)
+
+
+def _run(tmp_path, text):
+    import unittest.mock as mock
+    sb = _sandbox(tmp_path)
+    sb.container.exec_run.return_value = MagicMock(output=text.encode(), exit_code=0)
+    with mock.patch.object(sb, "ensure_running"):
+        return sb.execute("table", spill_large_output=True)[0]
+
+
+def test_a_run_shown_whole_is_also_saved_once_it_is_long(tmp_path):
+    """Thinning the conversation later keeps a few lines of a long result: the pointer is its last line."""
+    text = "".join(f"row {i:05d} value\n" for i in range(2500))      # ~42 KB
+    assert RUN_OUTPUT_SAVE_CHARS < len(text) < RUN_OUTPUT_VIEW_CHARS
+    out = _run(tmp_path, text)
+    assert out.startswith(text) and "truncated" not in out
+    last = out.splitlines()[-1]
+    assert last.startswith("[Shown whole above; a copy (") and ".ghost_runs/run_" in last
+    saved = list((tmp_path / ".ghost_runs").glob("run_*.log"))
+    assert len(saved) == 1 and saved[0].read_text() == text
+
+
+def test_a_short_run_comes_back_as_it_was_and_is_not_saved(tmp_path):
+    text = "x" * RUN_OUTPUT_SAVE_CHARS
+    assert _run(tmp_path, text) == text
+    assert not (tmp_path / ".ghost_runs").exists()
+
+
+@pytest.mark.parametrize("pos", [0.1, 0.5, 0.95])
+def test_the_verifier_finds_a_fact_anywhere_in_a_full_view(tmp_path, pos):
+    """The sources for a claim are chosen by what they share with it. Only the first 24,000 characters were read, so
+    a fact from the middle of a 64 KB table did not bring the table to the judge."""
+    from ghost_agent.core import agent as A
+    fact = "13:07:00 bulk_update orders_archive holder=reporting blocked=8431"
+    rows = [f"12:{i // 10 % 60:02d}:{i % 10 * 6:02d} calls={100 + i % 7} idle={i % 5} " + "pad" * 18 for i in range(2000)]
+    rows[int(pos * 700)] = fact
+    shown = _run(tmp_path, "\n".join(rows[:800]))
+    assert len(shown) > 50_000 and fact in shown
+    head = "--- EXECUTION RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\n"
+    turn = [{"name": "execute", "content": head + shown}] + [
+        {"name": "execute", "content": head + f"file{i} header columns step{i} " + f"w{i} " * 200} for i in range(8)]
+    budget, items = A._evidence_budget_for(turn)
+    got = A._collect_verifier_evidence(turn, budget=budget, max_items=items, claim_text=
+                                       "At 13:07:00 a bulk_update on orders_archive by reporting blocked 8431 sessions.")
+    assert "8431" in got
+
+
+def test_redacting_one_unbroken_line_of_a_full_view_is_quick():
+    import time
+    from ghost_agent.distill.redact import redact_text
+    blob = "0123456789abcdef" * (RUN_OUTPUT_VIEW_CHARS // 16)
+    t0 = time.monotonic()
+    assert redact_text(blob) == blob
+    assert time.monotonic() - t0 < 2.0
+    assert redact_text("write to jo.doe@example.org now") == "write to <REDACTED_EMAIL> now"
