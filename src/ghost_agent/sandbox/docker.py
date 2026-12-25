@@ -48,6 +48,11 @@ def _pid_is_live(pid: str) -> bool:
 
 CONTAINER_WORKDIR = "/workspace"
 
+#: How much of one run's output the model is shown (`spill_large_output`): past it the whole output is saved to a file
+#: and the view keeps the head and the tail (`truncate_head_tail`). SYSTEM_PROMPT's rule on large data files states
+#: this size to the model (§4ZX) — `tests/test_report_synthesis_steering.py` holds the two together.
+RUN_OUTPUT_VIEW_CHARS = 24 * 1024
+
 #: The capabilities the sandbox KEEPS when `cap_drop=ALL` (the §4KF default).
 #: Everything the image's jobs need as ROOT: package files (CHOWN,
 #: DAC_OVERRIDE, FOWNER, FSETID), privilege DROPS to `_apt`/`debian-tor`
@@ -3151,7 +3156,7 @@ class DockerSandbox:
                 from ..utils.text_truncate import truncate_head_tail
                 decoded = stdout_bytes.decode("utf-8", errors="replace")
                 if spill_large_output:
-                    budget = max_output_chars or 24 * 1024
+                    budget = max_output_chars or RUN_OUTPUT_VIEW_CHARS
                     trimmed, was_trunc, _dropped = truncate_head_tail(
                         decoded, budget, label="run output")
                     if was_trunc:

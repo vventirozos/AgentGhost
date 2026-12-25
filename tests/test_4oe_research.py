@@ -68,6 +68,9 @@ def _scripted(monkeypatch, scripted, tools):
     monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
+    # The helper's 8000-token window is 85 % full with the system prompt alone: the 31-search run was compacted and
+    # the cap's message cut from the last call when the prompt grew by 230 tokens (§4ZX). Not what is tested here.
+    ctx.args.max_context = 64000
     agent = GhostAgent(ctx)
     agent.available_tools = tools
     ctx.llm_client.chat_completion = AsyncMock(side_effect=scripted)

@@ -2204,8 +2204,8 @@ async def tool_read_file(filename: str, sandbox_dir: Path, max_context: int = 81
                 f"data was already read into THIS turn and only "
                 f"{read_budget.remaining / 1024:.1f} KB of the read budget remains. "
                 f"Do NOT read more whole files this turn. Instead: process the data with "
-                f"a Python script via the 'execute' tool (load the file, compute a compact "
-                f"summary, print ~50 lines), or use file_system(operation='read_chunked', "
+                f"a Python script via the 'execute' tool (load the file, print what the "
+                f"question needs), or use file_system(operation='read_chunked', "
                 f"filename='{filename}') / operation='search' / operation='inspect' to pull "
                 f"only the parts you actually need."
             )
@@ -9208,7 +9208,7 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             return (f"Error: the read budget for THIS turn is exhausted "
                     f"({read_budget.spent / 1024:.1f} KB already read). Use "
                     f"operation='search', a ranged read, or an 'execute' "
-                    f"digest script.")
+                    f"script that prints what the question needs.")
         _ck_done = frozenset()
         if ".jobs/job-" in str(target_path):
             try:                                                            # §4UO r3: finished BEFORE the read

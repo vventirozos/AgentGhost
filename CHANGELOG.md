@@ -8,6 +8,21 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-25 — Large data files: a table over time before any totals
+
+- When an answer has to come out of big data files (logs, CSV, JSON), the agent still works on them with scripts and
+  does not read them whole. What it is told to do in those scripts changed: print the values over time across the whole
+  period before any totals, use columns by their header names, and print what the question needs.
+- The old rule capped a script's output at about 50 lines. It was written for a window of 131 thousand tokens; the
+  window is one million now. With the cap, four requests to find what happened to a database from its monitoring logs
+  described the symptom and missed the cause.
+- The rule now states the room there really is: one run shows about 24 KB (some 250 lines of a table) and cuts the
+  middle out of anything longer, so a longer table is printed in slices. A script that runs past about 90 seconds
+  hands back only its last 80 lines, so a slow script writes its table to a file.
+- Two refusal messages of the file tool still asked for a short digest, one of them for "about 50 lines"; they now
+  say the same as the rule.
+- Not live until the agent is restarted. §4ZX.
+
 ## 2026-12-24 — The log browser: Live is a readable tail of the log
 
 - `bin/ghost.log.parser` opens on Live, now the end of the log as it is written: each request opens with a bar that

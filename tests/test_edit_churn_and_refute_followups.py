@@ -39,7 +39,9 @@ def agent():
     ctx = MagicMock(spec=GhostContext)
     ctx.args = MagicMock()
     ctx.args.temperature = 0.7
-    ctx.args.max_context = 8000
+    # A window these tests do not depend on. At 8000 tokens the system prompt alone fills 85 % of it, so the long
+    # runs here were compacted and one tool call of 24 went missing when the prompt grew by 230 tokens (§4ZX).
+    ctx.args.max_context = 64000
     ctx.args.smart_memory = 0.0
     ctx.args.model = "Qwen-Test"
     ctx.llm_client = MagicMock()
