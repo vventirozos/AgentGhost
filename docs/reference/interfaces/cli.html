@@ -264,7 +264,7 @@
     <code>/effort</code> shows at once. The start-up banner is now the rule + hint line. Tests:
     <code>tests/test_ghost_cli.py::TestStatusToolbar</code>; <code>TestChrome</code>'s never-wrap / drop-order pins now
     measure the status line directly.
-    <strong>§4YK (2026-12-19): four bars</strong> (<code>▂▄▆█</code>, the first ones lit, as on the web page; <code>effort_bars</code>) replace the emoji below. <strong>§4RW-e (2026-10-27): the effort icon.</strong> The segment reads <code>effort 🪫 low</code>,
+    <strong>§4YK (2026-12-19): four bars</strong> (<code>▂▄▆█</code>, the first ones lit, as on the web page; <code>effort_bars</code>) replace the emoji below. Since 2026-12-25 the lit bars and the level's name are coloured by level: low green, med yellow, high orange, x-high red (<code>PALETTE</code> <code>effort1</code>–<code>effort4</code>), also when the level is the server's own. <strong>§4RW-e (2026-10-27): the effort icon.</strong> The segment reads <code>effort 🪫 low</code>,
     <code>effort 🔋 med</code> or <code>effort 🔥 x-high</code> — the agent's own <code>Icons.EFFORT_*</code>
     (<code>EFFORT_ICONS</code>, pinned equal by a test). With no level picked it shows the server's own level by name and icon, read from health's <code>reasoning_effort_default</code> (since §4WD, e.g. <code>effort ▂▄▆█ high</code> on Qwen4; it used to read <code>effort 🔥 default</code>); before that level is known it shows the middle level.</li>
     <li><strong>Token counter (2026-10-27, operator: "add token counters at the bottom"; then "just up and down, for context / generation").</strong> The status

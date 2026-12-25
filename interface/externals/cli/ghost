@@ -127,6 +127,11 @@ PALETTE = {
     "faint":  "#5f6675",     # rules, borders, separators — still legible as
                              # TEXT (the session id and link URLs use it), so
                              # it cannot go as dark as a pure border colour.
+    # The effort level in the status line, lowest to highest.
+    "effort1": "#7fd694",    # low — green
+    "effort2": "#ffd75f",    # med — yellow
+    "effort3": "#ff9f43",    # high — orange
+    "effort4": "#ff6b6b",    # x-high — red
 }
 
 # One console for all output. Rich handles non-tty and NO_COLOR by itself;
@@ -326,7 +331,8 @@ def effort_choices(names=None) -> str:
 #: The agent's levels, lowest first.
 EFFORT_SCALE = ("low", "medium", "high", "xhigh")
 #: The status line draws the level as the web page does (operator 12-19): four
-#: bars, the first ones lit, the others faint.
+#: bars, the first ones lit, the others faint. The lit ones and the level's
+#: name go green, yellow, orange, red (operator 12-25; PALETTE effort1-4).
 EFFORT_BARS = "▂▄▆█"
 
 
@@ -1727,10 +1733,11 @@ class GhostCLI:
             optional.insert(0, [sep] + tokens)
         if self._effort_switch:
             lit = effort_bars(effort_shown(self.effort, self._effort_names, self._effort_default), self._effort_names)
+            hue = f"effort{lit}" if lit else "mute"
             optional.insert(0, [sep, ("effort ", "faint")]
-                            + [(EFFORT_BARS[:lit], "you"), (EFFORT_BARS[lit:] + " ", "faint")]
+                            + [(EFFORT_BARS[:lit], hue), (EFFORT_BARS[lit:] + " ", "faint")]
                             + [(effort_label(self.effort, self._effort_names, self._effort_default).lower(),
-                                "you" if self.effort else "mute")])
+                                hue)])
         return _fit_line(
             head=[("  👻 ghost", "bold ghost")],
             optional=optional, tail=probe, width=width)

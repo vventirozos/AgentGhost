@@ -1717,7 +1717,18 @@ class TestEffortBanner:
         line = g._banner_line(200)
         at = line.plain.index(cli.EFFORT_BARS)
         style = {i: str(s.style) for s in line.spans for i in range(s.start, s.end)}
-        assert [style[at + i] for i in range(4)] == ["you"] * lit + ["faint"] * (4 - lit)
+        assert [style[at + i] for i in range(4)] == [f"effort{lit}"] * lit + ["faint"] * (4 - lit)
+        assert style[at + 5] == f"effort{lit}"         # the level's name, in the same colour
+
+    @pytest.mark.parametrize("level,rgb", [("low", "127;214;148"), ("medium", "255;215;95"),
+                                           ("high", "255;159;67"), ("xhigh", "255;107;107")])
+    def test_the_level_goes_green_yellow_orange_red(self, level, rgb):
+        # operator 12-25; read from the ANSI the pinned line really carries
+        g = cli.GhostCLI(cli.GhostAPI("http://eva:8000", "k"))
+        g._effort_switch, g.effort = True, level
+        g._effort_names = {k: k for k in cli.EFFORT_SCALE}
+        lit = cli.EFFORT_BARS[:cli.EFFORT_SCALE.index(level) + 1]
+        assert f"\x1b[38;2;{rgb}m{lit}" in g.status_toolbar().value
 
     def test_switch_off_shows_no_level(self, monkeypatch):
         assert "effort" not in self._line(monkeypatch, 100, switch=False, effort="xhigh")[0]
