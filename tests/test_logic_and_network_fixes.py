@@ -101,14 +101,11 @@ from ghost_agent.tools.search import tool_deep_research
 async def test_deep_research_gather_resilience(mock_find, mock_fetch):
     mock_find.return_value = True
     
-    class MockDDGS:
-        def __init__(self, **kwargs): pass
-        def __enter__(self): return self
-        def __exit__(self, exc_type, exc_val, exc_tb): pass
-        def text(self, *args, **kwargs):
-            return [{"url": "http://good.com"}, {"url": "http://bad.com"}]
-            
-    with patch("ghost_agent.tools.search.DDGS", MockDDGS, create=True):
+    # The wave itself is replaced. A patch of ``search.DDGS`` replaced nothing (the name is imported inside the
+    # wave, from the ddgs package), so this test asked the real engines and failed whenever they had no answer.
+    rows = [{"title": "test query one", "href": "http://good.com", "body": "about the test query"},
+            {"title": "test query two", "href": "http://bad.com", "body": "about the test query"}]
+    with patch("ghost_agent.tools.search._race_search_wave", new=AsyncMock(return_value=rows)) as wave:
         # Mock helper_fetch to fail for one, succeed for another
         async def mock_fetch_side_effect(url, *args, **kwargs):
             if "bad.com" in url:
@@ -120,8 +117,11 @@ async def test_deep_research_gather_resilience(mock_find, mock_fetch):
         result = await tool_deep_research("test query", anonymous=False, tor_proxy=None)
         
         assert "Good Content" in result
-        assert "Simulated network failure" not in result # Unhandled exceptions bubble up if not return_exceptions=True
+        # the failed page does not end the research, and is named as failed instead of being dropped
+        assert "### SOURCE: http://bad.com\nError: Simulated network failure" in result
         assert "DEEP RESEARCH RESULT" in result
+        wave.assert_awaited_once()
+        assert {"http://good.com", "http://bad.com"} <= {c.args[0] for c in mock_fetch.call_args_list}
 
 # 4. Test Interface Server chunk_size
 from interface.server import chat_proxy

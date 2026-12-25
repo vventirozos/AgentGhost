@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-25 — PDF reports keep their charts
+
+- A report asked for with charts sometimes came out as raw data text with no charts, and the agent said it was done.
+  The agent now reads that kind of call correctly, and when part of the report would be lost, it makes no PDF and is told what to correct. (§5AA)
+
 ## 2026-12-25 — "Delete everything you have on record" does that, and short names can be forgotten
 
 - Asked to delete everything on record, the agent now does: conversations, memories, profile, diary, scheduled tasks,

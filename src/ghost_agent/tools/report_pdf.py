@@ -560,6 +560,141 @@ def _yaml_sections(text: str) -> Any:
     return got if ok else None
 
 
+#: every parameter that can be typed after the list → the other names the tool takes for it
+_BESIDE_SECTIONS = {
+    "title": ("name", "report_title"), "subtitle": ("subheading",), "author": ("by",),
+    "filename": ("output", "path", "file"), "summary": ("abstract", "executive_summary"), "contents": (),
+    "source_files": ("files", "from_files", "source_file", "source"),
+    "charts": ("chart", "graphs"), "images": ("image", "pictures", "figures")}
+_WORDS = ("title", "subtitle", "author", "filename", "summary")
+_NOTHING = (None, "", [], {})                    # contents=False is a value
+_NEXT_PARAMETER_RE = re.compile(r',\s*"\w+"\s*:')
+_LIKE_SECTIONS_RE = re.compile(r"""["'](?:heading|body|content|sections)["']\s*:""")
+
+
+def _once(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a name is written twice")
+    return out
+
+
+def _wrong_value(name: str, v: Any) -> bool:
+    if name == "contents":
+        return not isinstance(v, bool) and str(v).lower() not in ("true", "false")
+    if name in _WORDS:
+        return isinstance(v, (list, dict, bool))
+    return not isinstance(v, (str, list, dict))
+
+
+#: keys of a section that say how it was meant to look, not what it says
+_SECTION_MARKS = frozenset(("level", "type", "kind", "id", "order", "index", "number", "style", "format",
+                             "page_break"))
+#: names of one thing: the page takes the first that is there
+_ONE_OF = (("heading", "title", "name"), ("body", "content", "text"), ("charts", "chart", "graphs"),
+           ("images", "image", "pictures", "figures"))
+
+
+def _lost_in(got: Any) -> str:
+    """What a section holds that the page would not show: named, never dropped."""
+    for s in got if isinstance(got, list) else [got]:
+        if isinstance(s, dict):
+            lost = [k for k, v in s.items() if k not in _SECTION_KEYS | _SECTION_MARKS and v not in _NOTHING]
+            for group in _ONE_OF:
+                there = [k for k in group if s.get(k)]
+                lost += [k for k in there[1:] if str(s[k]).strip() != str(s[there[0]]).strip()]
+            if lost:
+                return f"a section holds {', '.join(map(repr, lost))[:120]}, which would not be printed; put it in its body"
+        elif s is not None and not isinstance(s, str):
+            return f"{str(s)[:40]!r} is not a section"
+    return ""
+
+
+def _read_sections_text(text: str, depth: int = 0) -> "tuple[Any, dict, str]":
+    """``sections`` typed as text → (sections, the parameters typed with them, what could not be read).
+
+    Live 12-24/25, six calls: the list was right and the rest of the call was in the same text
+    (``[{…}], "charts": […], "filename": "x.pdf"}``). It did not read as JSON, so the raw text was printed as the report
+    and the charts were gone, under "SUCCESS". Text that is markdown comes back as it is.
+    """
+    whole = text
+    text = text.strip()
+    fence = re.fullmatch(r"```(?:json)?[ \t]*\n(.*?)\n?```", text, re.S)
+    text = fence.group(1).strip() if fence else text
+    if re.match(r'"\w+"\s*:', text) and '"sections"' in text:
+        text = "{" + text
+    if text[:1] not in ("[", "{"):
+        return whole, {}, ""
+    # strict=False: a real line break inside a body is not a reason to lose the report
+    try:
+        got, end = json.JSONDecoder(strict=False, object_pairs_hook=_once).raw_decode(text)
+    except (ValueError, RecursionError) as e:
+        if fence and "\n```" in text:
+            return whole, {}, ""                             # several blocks with prose between them
+        if text[0] == "{" and '"sections"' in text and not text.endswith("}") and depth < 3:
+            closed = _read_sections_text(text + "}", depth + 1)
+            return (whole, {}, "") if closed[0] == text + "}" else closed        # only the last brace is missing
+        if re.match(r"(?:\[\s*)?\{\s*[\"']", text) and _LIKE_SECTIONS_RE.search(text):
+            return None, {}, f"it is not valid JSON ({e})"
+        return whole, {}, ""
+    rest = text[end:].strip()
+    if fence and rest.startswith("```"):
+        return whole, {}, ""                                 # the same: the first block ends here
+    items = got if isinstance(got, list) else [got]
+    names = {k for i in items if isinstance(i, dict) for k in i}
+    glued = bool(_NEXT_PARAMETER_RE.match(rest))
+    if rest not in ("", "}") and not glued:
+        if names & {"heading", "sections"}:
+            return None, {}, f"after the list comes {rest[:80]!r}"
+        return whole, {}, ""                                 # prose that starts with a piece of JSON
+    if not glued and not names & (_SECTION_KEYS | set(_BESIDE_SECTIONS) | {"sections"}):
+        if names and not fence:                              # it would be an empty page
+            return None, {}, f"no section has a heading or a body, only {', '.join(sorted(names))[:80]!r}"
+        return whole, {}, ""
+    if (fence and not glued and not names & {"heading", "sections"}
+            and names - _SECTION_KEYS - set(_BESIDE_SECTIONS)):
+        return whole, {}, ""                                 # a block of data shown as it is
+    beside: dict = {}
+    if glued:
+        for candidate in ("{" + rest[1:], "{" + rest[1:] + "}"):
+            try:
+                beside = json.loads(candidate, strict=False, object_pairs_hook=_once)
+                break
+            except (ValueError, RecursionError):
+                continue
+        else:
+            return None, {}, f"after the list comes {rest[:80]!r}"
+    if isinstance(got, dict):
+        # the whole call typed into it, with or without a list; or one section with parameters among its keys
+        if "sections" in got:
+            call = dict(got)
+            got = call.pop("sections")
+        else:
+            section = names & {"heading", "body", "content", "text"} or not names - _SECTION_KEYS - _SECTION_MARKS
+            call = {k: v for k, v in got.items() if not section or (k in _BESIDE_SECTIONS and k not in _SECTION_KEYS)}
+            if section and got.get("heading") and got.get("title") not in (None, "", got["heading"]):
+                call["title"] = got["title"]                 # beside a heading it is the report's own
+            got = {k: v for k, v in got.items() if k not in call}
+        if set(call) & set(beside):
+            return None, {}, "a parameter is written twice"
+        beside = {**call, **beside}
+        if isinstance(got, str) and got.strip():
+            got, inner, problem = _read_sections_text(got, depth + 1) if depth < 3 else (None, {}, "it is nested too deep")
+            if problem or set(inner) & set(beside):
+                return None, {}, problem or "a parameter is written twice"
+            beside.update(inner)
+    beside = {k: v for k, v in beside.items() if v not in _NOTHING}
+    unknown = sorted(set(beside) - set(_BESIDE_SECTIONS))
+    if unknown:
+        return None, {}, f"with the list comes {', '.join(unknown)[:80]!r}, which is not a parameter"
+    wrong = [k for k, v in beside.items() if _wrong_value(k, v)]
+    if wrong:
+        return None, {}, f"the value of {', '.join(wrong)} typed with the list has the wrong type"
+    if got is not None and not isinstance(got, (list, dict, str)):
+        return None, {}, "it holds no list of sections"
+    return got or None, {k: str(v).strip() if k in _WORDS else v for k, v in beside.items()}, ""
+
+
 async def tool_generate_pdf(
     title: str = "",
     sections: Any = None,
@@ -591,6 +726,32 @@ async def tool_generate_pdf(
         filename = filename or _inside.get("filename", "")
         summary = summary or _inside.get("summary", "")
         sections = sections or _inside.get("sections")
+    if isinstance(sections, (str, list, dict)) and sections:
+        sections, _beside, _problem = (_read_sections_text(sections) if isinstance(sections, str) else (sections, {}, ""))
+        if not _problem and isinstance(sections, (list, dict)):
+            _problem = _lost_in(sections)
+        _given = {"title": title, "subtitle": subtitle, "author": author, "filename": filename, "summary": summary,
+                  "contents": contents, "source_files": source_files,
+                  "charts": kwargs.get("charts"), "images": kwargs.get("images")}
+        for k, others in _BESIDE_SECTIONS.items():
+            if _given[k] in _NOTHING:
+                _given[k] = next((kwargs[n] for n in others if kwargs.get(n)), _given[k])
+        _twice = [k for k, v in _beside.items() if _given[k] not in _NOTHING
+                  and (str(_given[k]).strip() if k in _WORDS else _given[k]) != v]
+        if _twice:
+            _problem = f"{', '.join(_twice)} is given both inside it and on its own, with different values"
+        if _problem:
+            from .outcome import ToolOutcome
+            return ToolOutcome.rejected(
+                f"SYSTEM ERROR: 'sections' could not be read: {_problem}. No PDF was made. Call report_pdf again with "
+                "sections as a list, [{'heading': '…', 'body': '…', 'charts': […]}], and every other parameter on its own, "
+                "not after the list.", world_changed=False, reason_code="report_sections_unread")
+        _all = {**_given, **_beside}
+        title, subtitle, author, filename, summary, contents, source_files = (
+            _all[k] for k in ("title", "subtitle", "author", "filename", "summary", "contents", "source_files"))
+        kwargs.update({k: _all[k] for k in ("charts", "images") if _all[k]})
+        if _beside:
+            pretty_log("PDF Report", f"read from the sections text: {', '.join(sorted(_beside))}", icon=Icons.REPORT_PDF)
     title = (title or kwargs.get("name") or kwargs.get("report_title") or "").strip()
     subtitle = (subtitle or kwargs.get("subheading") or "").strip()
     author = (author or kwargs.get("by") or "").strip()

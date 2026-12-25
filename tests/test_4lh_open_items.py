@@ -549,8 +549,12 @@ async def test_a_member_never_waits_on_a_verdict_in_sync_mode(agent, monkeypatch
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "0")
     monkeypatch.setenv("GHOST_CRITIC_GATE_TIMEOUT", "30")
 
+    # held on an event, not on a clock: `< 1.2 s` read 1.46 s under the 8-worker suite with no wait at all
+    # (12-25; the same change as in the gate test below)
+    release = asyncio.Event()
+
     async def slow(*a, **k):
-        await asyncio.sleep(1.5)
+        await release.wait()
         return _verdict(VerifyVerdict.CONFIRMED)
     verifier, vmock = _make_verifier([])
     vmock.side_effect = slow
@@ -560,11 +564,16 @@ async def test_a_member_never_waits_on_a_verdict_in_sync_mode(agent, monkeypatch
         {"choices": [{"message": {"content": "", "tool_calls": [
             {"id": "t1", "function": {"name": "web_search", "arguments": '{"query": "launch"}'}}]}}]},
         _final("It launched in 2017.")])
-    t0 = time.monotonic()
     with patch("ghost_agent.core.agent.pretty_log"):
-        await agent.handle_chat({"messages": [{"role": "user", "content": "when did it launch?"}]},
-                                background_tasks=MagicMock(), requester_role="member")
-    assert time.monotonic() - t0 < 1.2
+        try:
+            await asyncio.wait_for(
+                agent.handle_chat({"messages": [{"role": "user", "content": "when did it launch?"}]},
+                                  background_tasks=MagicMock(), requester_role="member"),
+                timeout=20.0)
+        except asyncio.TimeoutError:
+            pytest.fail("the member's reply waited for the verdict")
+        finally:
+            release.set()
 
 
 @pytest.mark.asyncio
