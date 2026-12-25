@@ -983,6 +983,8 @@ _SPAWN_SITES = {
     # client's own cap), and a member's / probe's read-only reading (in memory, read by that request alone;
     # the owner's scoring, "sentiment" above, writes the journal row and stays a writer)
     "intent-register-journal": True, "sentiment-read-only": True,
+    # §4ZY: waits for quiet, then ends the process; the request it serves is already on disk
+    "erase-all-restart": True,
 }
 
 

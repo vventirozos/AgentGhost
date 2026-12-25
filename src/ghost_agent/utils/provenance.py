@@ -41,7 +41,7 @@ UNTRUSTED_SOURCE_TOOLS = frozenset({
 #: §4PE (K1): the names must be the tool's REAL actions — `list`/`reset` were
 #: never actions, so `list_docs` before a confirm read as "outside content"
 #: and refused the user's yes. `expand` shows the agent's own records.
-_KB_NON_READS = frozenset({"insert_fact", "forget", "reset_all", "list_docs",
+_KB_NON_READS = frozenset({"insert_fact", "forget", "reset_all", "erase_all", "list_docs",
                            "reset", "delete", "list", "stats", "status",
                            "keep"})        # §4PP: marks a document kept; reads nothing
 #: file_system actions that READ content, or bring outside files in to be read

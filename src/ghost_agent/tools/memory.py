@@ -3691,7 +3691,10 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
                 reason_code="forget_items_partial" if _some else "forget_items_failed")
         if any(ln.startswith("✅") for ln in _words):
             return ToolOutcome.ok("\n".join([f"forget {target!r} — done (the messages only):"] + _words), world_changed=True)
-        return "\n".join([f"No message of the owner that names {target!r} was found. Nothing was changed."] + _words)
+        _none = (f"{target!r} is too short to look for in messages, so none was searched. Nothing was changed."
+                 if len(str(target).strip()) < 3 else
+                 f"No message of the owner that names {target!r} was found. Nothing was changed.")
+        return "\n".join([_none] + _words)
     plan = _Plan()
     tok = _FORGET_PLAN.set(plan)
     try:
@@ -3754,6 +3757,9 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
         if any(ln.startswith("✅") for ln in _words):
             out[0] = out[0].replace("nothing matches it by name, so nothing was deleted.",
                                     "no stored fact matches it by name, but its words were removed (below).")
+        if len(str(target).strip()) < 3:
+            out[0] = out[0].replace("nothing matches it by name, so nothing was deleted. Related items found",
+                                    "nothing was deleted. Stored values with exactly this name")
         out += extra + _words + (["Notes from the search:"] + warn if warn else [])
         _text = "\n".join(out)
         return ToolOutcome.ok(_text, world_changed=True) if any(ln.startswith("✅") for ln in _words) else _text
@@ -3777,10 +3783,16 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
         # §4UK review CRIT: `forget_execute` spent `token` — the kept items get a plan (and numbers) of their own
         _kept_items = ([it for it in plan.items if not it["default"]]
                        if str(run_now).strip().lower() in ("all", "*", "yes", "") else [])
+        if _kept_items and len(str(target).strip()) < 3 and graph_memory is not None:
+            # §4ZY: the graph copy of the field that just went is gone with it — not "kept"
+            _live = {tuple(e) for e in await asyncio.to_thread(graph_memory.edges_named, str(target))}
+            _kept_items = [it for it in _kept_items if it["kind"] != "graph_edge"
+                           or (it["ref"]["s"], it["ref"]["p"], it["ref"]["o"]) in _live]
         if _kept_items:
             _ktok = _store_plan({"target": str(target), "items": _kept_items, "rid": rid, "ts": _t.time(),
                                  "kind": "forget"})
-            out += ["Also found and KEPT (not the same thing by name). To remove some of these too, call "
+            _why_kept = "" if len(str(target).strip()) < 3 else " (not the same thing by name)"
+            out += [f"Also found and KEPT{_why_kept}. To remove some of these too, call "
                     f"knowledge_base(action='forget', confirm='{_ktok}', items='<their numbers>'):"]
             out += [f"{n}. {it['label']}" for n, it in enumerate(_kept_items, 1)]
         if warn:
@@ -4109,6 +4121,40 @@ async def forget_execute(token, selection="all", sandbox_dir=None, memory_system
     return ToolOutcome.partial(text, world_changed=True, reason_code="forget_items_partial")
 
 
+async def _erase_all(agent, quote, include_files) -> str:
+    """§4ZY: ask for the erase of everything on record (core/erase_all.py does it at the next start)."""
+    from ..core import erase_all as EA
+    from ..utils.logging import request_id_context
+    from ..utils.provenance import owner_acts, user_message
+    why = _confirm_allowed({"rid": str(request_id_context.get() or "")})
+    if why or not owner_acts():
+        return ToolOutcome.rejected("NOT erased: only the owner, in their own conversation, can have everything "
+                                    "deleted.", reason_code="erase_not_allowed")
+    if not EA.quotes_the_owner(quote, user_message()):
+        return ToolOutcome.rejected(
+            "NOT erased: 'quote' must be the WHOLE sentence of the owner's CURRENT message that asks for everything to be "
+            "deleted, copied exactly from its first word to its last. If this message does not ask for that, do not call erase_all (reset_all clears "
+            "documents and learned facts, forget removes one subject).", reason_code="erase_quote_missing")
+    context = getattr(agent, "context", None)
+    home = EA.home_of(getattr(context, "memory_dir", None))
+    if home is None:
+        return ToolOutcome.failed("NOT erased: this agent has no data folder of its own.", reason_code="erase_no_home")
+    files = str(include_files).strip().lower() in ("true", "yes", "1")
+    await asyncio.to_thread(EA.request, home, files)
+    now = EA.schedule_restart(context)
+    return ToolOutcome.ok(
+        "ACCEPTED, not done yet. " + ("As soon as this reply is finished the agent restarts, which takes a minute or "
+                                      "two, and erases" if now else "At its next start the agent erases")
+        + " everything on record: conversations, memories, profile, diary, scheduled tasks, learned skills, their rules and "
+        "checklists, backups, deleted projects still kept for recovery, turn records and logs. It cannot be undone. A message with the result follows.\n"
+        + ("The owner's projects and files go too.\n" if files else
+           "KEPT: the owner's projects (titles, goals, tasks, results) and files. Each project's history of what was "
+           "asked goes. If they want those gone too: erase_all with include_files='yes'.\n")
+        + f"NOT reached: {EA.NOT_REACHED}.\n"
+        "Tell the owner all of this in a few lines, and do not say that it is already done. Call no other tool.",
+        world_changed=True)
+
+
 def _fact_sources(items, memory_system) -> list:
     """§4YV: per item, ``(text, time it was said)`` of a remembered fact, None for anything else."""
     import hashlib
@@ -4219,6 +4265,47 @@ def _execute_item(it, memory_system, profile_memory, graph_memory, project_store
     return f"⚠️ unknown item kind {k}"
 
 
+def _forget_short(target: str, profile_memory, graph_memory) -> str:
+    """§4ZY: a target of one or two characters ("G", "Jo", "李明"). As a part of a text it stands in nearly everything,
+    so it matches only a WHOLE stored value: a profile field, an item of a profile list, a value kept as `previous`, a
+    graph name. One profile field is what the owner named and goes; when several hold it ("no", "5") all are listed.
+    A graph fact is listed too: the ones made from a profile field leave with the field. Fills the plan only."""
+    from ..memory.profile import _fold, unwrap
+    plan, t, fields, near, notes = _FORGET_PLAN.get(), _fold(target).strip(), [], [], []
+
+    def same(x) -> bool:
+        return _fold(x).strip() == t
+    if profile_memory is not None:
+        raw = profile_memory.load_raw() or {}
+        if getattr(profile_memory, "_degraded", False) is True:
+            notes.append("⚠️ Profile: the profile store could not be read — its fields were NOT searched.")
+            raw = {}
+        for cat, sub in raw.items():
+            for key, held in (sub.items() if isinstance(sub, dict) else []):
+                value, ref = unwrap(held), {"category": cat, "key": key}
+                for item in (value if isinstance(value, list) else []):
+                    if same(item):
+                        fields.append(("profile_item", {**ref, "item": str(item)}, f"profile {cat}.{key} item {item!r}"))
+                if same(value):
+                    fields.append(("profile_field", ref, f"profile {cat}.{key} = {value!r}"))
+                elif isinstance(held, dict) and "previous" in held and same(unwrap(held["previous"])):
+                    fields.append(("profile_previous", ref, f"profile {cat}.{key} previous value"))
+                elif same(cat) or same(key) or (isinstance(value, dict) and any(same(v) for v in value.values())):
+                    near.append(("profile_field", ref, f"profile {cat}.{key} = {value!r}"))     # more than the name
+    for kind, ref, label in fields:
+        plan.add(kind, ref, label, default=len(fields) == 1)
+    for kind, ref, label in near:
+        plan.add(kind, ref, label, default=False)
+    if graph_memory is not None:
+        for s_, p_, o_ in graph_memory.edges_named(target):
+            plan.add("graph_edge", {"s": s_, "p": p_, "o": o_}, f"graph {s_} {p_} {o_}", default=False)
+    if len(fields) > 1:
+        notes.append(f"ℹ️ {len(fields)} profile values are exactly {target!r}, so none was picked for you: name the numbers.")
+    notes.append(f"ℹ️ {target!r} is too short to search for inside texts: only values that are exactly {target!r} were "
+                 "looked at. Remembered facts, episodes, the diary, files and past conversations were NOT searched.")
+    return "\n".join(notes)
+
+
 async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memory_system=None, profile_memory=None, graph_memory=None, project_store=None, episodic_memory=None):
     _blocked = _member_block()
     if _blocked is not None:
@@ -4234,6 +4321,8 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
         return "SYSTEM ERROR: The 'target' parameter is MANDATORY. You must specify it."
     # Reject ultra-short targets that would match nearly everything.
     if len(str(target).strip()) < 3:
+        if _FORGET_PLAN.get() is not None:
+            return await asyncio.to_thread(_forget_short, str(target).strip(), profile_memory, graph_memory)
         return "Error: 'target' must be at least 3 characters. Be specific to avoid wiping unrelated memories."
     pretty_log("Memory Wipe", target, icon=Icons.MEM_WIPE)
     if not memory_system: return "Report: Memory disabled."
@@ -4991,7 +5080,9 @@ async def _forget_traces(report, clean_target, memory_system, profile_memory) ->
     out = []
     try:
         ent = _entity_of(str(clean_target or "").strip().lower()) or str(clean_target or "").strip().lower()
-        if len(ent) < 3 or not _names_an_entity(str(clean_target)) or _is_owner_name(profile_memory, ent):
+        short = len(str(clean_target or "").strip()) < 3      # §4ZY: only a value that IS it (`_forget_short`)
+        if not short and (len(ent) < 3 or not _names_an_entity(str(clean_target))
+                          or _is_owner_name(profile_memory, ent)):
             return out
         # r1: with an unreadable profile the owner's own name reads as "User" and was not protected
         if profile_memory is not None and getattr(profile_memory, "_degraded", False) is True:
@@ -4999,6 +5090,9 @@ async def _forget_traces(report, clean_target, memory_system, profile_memory) ->
         removed_something = any(str(line).startswith("✅") for line in report)
 
         def _mentions(text) -> bool:
+            if short:
+                from ..memory.profile import _fold
+                return _fold(text).strip() == _fold(clean_target).strip()
             return _value_mentions_target(text, ent)
         try:
             _now = (profile_memory.load() or {}) if profile_memory is not None else {}
@@ -5852,7 +5946,7 @@ def _video_retention_note(memory_system, res, had_before) -> str:
 #: advertised; see the branch at the end of `tool_knowledge_base`.)
 _KB_ACTIONS = (
     "transcribe", "ingest_document", "query", "outline", "transcript", "insert_fact",
-    "expand", "forget", "list_docs", "reset_all", "keep",
+    "expand", "forget", "list_docs", "reset_all", "erase_all", "keep",
 )
 
 
@@ -6407,6 +6501,9 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                 f"batch(es) failed and were left in place.{note}",
                 world_changed=True, reason_code="wipe_partial")
         return f"Success: Wiped clean ({deleted} entries removed).{note}"
+
+    elif action == "erase_all":
+        return await _erase_all(kwargs.get("owner_agent"), kwargs.get("quote"), kwargs.get("include_files"))
 
     elif action == "update_profile":
         # NOT a knowledge_base action. `update_profile` is advertised as its

@@ -125,6 +125,7 @@ WHO_MAY_ACT_REASONS = frozenset({
     "untrusted_content", "untrusted_egress",         # the request read outside content
     "keep_not_asked",                                # knowledge_base keep
     "forget_not_confirmed", "reset_not_confirmed",   # memory forget / reset_all walls
+    "erase_not_allowed",                             # §4ZY: erase_all from a turn that is not the owner's
     "owner_only",                                    # introspect set_mood / manner
     "owner_write_not_owner_turn",                    # owner facts from a probe / background turn
     "not_owner_write",                               # §4XK: scratchpad / workspace_track / skills, probe or member

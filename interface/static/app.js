@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.43';
+import * as matrixGraphFace from './matrix_graph.js?v=19.44';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -328,6 +328,7 @@ const ICON_CLASS = {
     '🔥': 'think',    // EFFORT_XHIGH
     '💭': 'think',    // BRAIN_THINK
     '💬': 'think',    // LLM_ASK
+    '📩': 'think',    // REQUEST_TEXT — the message a request was sent (2026-12-24)
     '🤖': 'think',    // LLM_REPLY
 
     // --- idle / skipped ---

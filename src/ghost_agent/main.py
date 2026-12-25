@@ -1765,6 +1765,8 @@ async def lifespan(app):
                     " / --notify-ntfy to enable)"),
             icon=Icons.ACTIVITY,
         )
+        from .core.erase_all import tell_owner
+        tell_owner(context)
     except Exception as e:
         pretty_log("Activity Ledger Failed", f"{type(e).__name__}: {e}",
                    level="WARNING", icon=Icons.WARN)
@@ -2760,6 +2762,13 @@ def main():
         print(f"⛔ {_lk} — exiting; launchd retries.", file=sys.stderr)
         sys.exit(75)
 
+    # §4ZY: "delete everything" — asked for in the last run, done here: under the lock, before any store is opened
+    from .core import erase_all as _erase_all
+    _erased = _erase_all.run_if_requested(base_dir, streams=(1, 2))
+    if _erased:
+        print("🧹 Erase request from the last run " + ("carried out" if _erased["ok"] else "was not valid: nothing erased"),
+              flush=True)
+
     # §4WU: this boot's code version → the deploy record + the snapshot of the
     # running code that `introspect` manual/code/changes read (a daemon thread:
     # ~1 s of hashing and copying; one 🪪 line when it is done). AFTER the
@@ -2840,8 +2849,11 @@ def _maybe_adaptive_threshold(context) -> None:
 
 def _serve(app, args) -> None:
     """The server, with the shutdown budget above (§4LD)."""
+    from .core import erase_all
+    erase_all.serving()
     uvicorn.run(app, host=args.host, port=args.port, log_config=None,
                 timeout_graceful_shutdown=_HTTP_SHUTDOWN_GRACE_S)
+    erase_all.restart_if_asked()
 
 
 if __name__ == "__main__":

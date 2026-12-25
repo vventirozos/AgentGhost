@@ -936,6 +936,31 @@
 <p><strong>Known cost.</strong> A how-to question no document covers can still get one document search first.</p>
 <p>Pins: <code>tests/test_4yw_memory_in_replies.py</code>.</p>
 
+<h2 id="4zy">Delete everything on record, and names of one or two characters <span class="tag">2026-12-25 &sect;4ZY</span></h2>
+<p><strong>What failed.</strong> An owner asked a Ghost to delete everything it had on record. <code>reset_all</code> cleared the documents and the learned facts, and the reply said the wipe went through. Turn records, the diary, model recordings, seven daily backups and both logs still held every conversation. In the same turn <code>forget</code> refused the owner's one-letter name: under three characters.</p>
+<p><strong><code>erase_all</code></strong> (<code>knowledge_base</code>, <code>core/erase_all.py</code>) is a request, not a deletion:</p>
+<ol>
+  <li>The call writes <code>system/erase_request.json</code> and answers "accepted, not done yet", with what is kept and what cannot be reached.</li>
+  <li>When no request has run for three seconds (at most ten minutes of waiting) the agent shuts down in the ordinary way and starts again in the same process. Where the server is not its own process, the erase waits for the next start.</li>
+  <li>The new start erases under the single-writer lock, before any store is opened. A step that fails is named and the rest goes on. The request is taken off last, so a crash in between starts the erase again.</li>
+  <li>The result waits in <code>system/erase_report.json</code> until it is the first row of the new activity ledger, which quiet hours do not hold back: it reaches every polling client and the next reply, and names what could not be removed.</li>
+</ol>
+<p>Why not in the call: a running agent holds its stores in memory, and the end of the very turn that asks writes the request down again.</p>
+<div class="scroll"><table>
+  <thead><tr><th>Under the data folder</th><th>What happens</th></tr></thead>
+  <tbody>
+    <tr><td><code>system/</code></td><td>Everything goes, also a store this list does not know, except the next two rows.</td></tr>
+    <tr><td>Settings</td><td>Stay: <code>model_profiles</code>, <code>tokenizer*</code>, <code>self</code> (the copy of the agent's code), <code>earn_keep</code>, <code>eval/bench</code>.</td></tr>
+    <tr><td>The owner's work</td><td>Stays unless <code>include_files='yes'</code>: <code>sandbox/</code>, the project, run and lab databases, earlier versions of files, and the records that mark a file as downloaded or as a member's. The browser profile and the old skill folder in the sandbox go in any case. The project database keeps titles, goals, tasks, their results, the list of changed files and the events its own state depends on; every other event goes, and with it what was asked and answered, conversation summaries, the agent's private notes, which chat had which project open, and the names of deleted projects. The agent's <code>PROJECT_CHANGES.md</code> in each project goes too, with its earlier versions; a file of that name the owner wrote stays.</td></tr>
+    <tr><td>The logs</td><td>Emptied in place: <code>ghost-agent.log</code> and, when the agent's output goes to a file, that file.</td></tr>
+    <tr><td>Top level</td><td>Only <code>quarantine/</code> and the two file records are touched; anything else there is the owner's.</td></tr>
+  </tbody>
+</table></div>
+<p>Not reached, and said so: chat history kept by a browser, an app or Slack, the Slack bot's own files, the model server's cache and log, the web page's log, sites on the labs machine, and backups made by other programs. With <code>include_files='yes'</code> the sandbox container is discarded before the files go, and released (write-protected) projects are unlocked first. A store that is a link to another disk loses the link only, and the result names it.</p>
+<p><strong>Who may ask.</strong> Only the owner in their own conversation, and the call must quote a whole sentence of their current message (<code>quote</code>). This is no confirmation, and it is no proof: a page read in that turn can still tell the model to quote what the owner really wrote (outside content does not block the owner's own turn, <a href="#no-confirm">&sect;4YB</a>). It stops a call that answers nothing the owner said, and half of "do not delete everything". The request names its data folder, so a copy of the folder erases nothing.</p>
+<p><strong>Short names.</strong> A <code>forget</code> target of one or two characters matches only a whole stored value: a profile field, an item of a profile list, a value kept as "previous", its fact-history rows. One match goes; several are listed with a token. Graph facts, a field or category with that name and a record that holds it are listed. Texts are not searched, and the result says so.</p>
+<p>Pins: <code>tests/test_4zy_erase_all_and_short_names.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

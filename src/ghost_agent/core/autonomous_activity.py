@@ -72,6 +72,7 @@ _PHASE_LABELS = {
     "gepa_autonomy": "GEPA autonomy",
     "youtube_canary": "YouTube route canary",
     "search_canary": "Search engine canary",
+    "erase_all": "delete everything",
 }
 
 # ── LIVENESS REGISTRY ───────────────────────────────────────────────────────
@@ -129,6 +130,7 @@ PHASE_EXPECTATION = {
     # a steady healthy route is silent for months by design. Liveness of the
     # probe itself is `youtube_route.last_run` on /api/health.
     "youtube_canary": EXPECT_ON_OUTPUT,
+    "erase_all": EXPECT_ON_DEMAND,    # §4ZY: the first message after an erase
 }
 
 
@@ -847,7 +849,7 @@ _QUIET_WARNED = False
 #: notice phases the OWNER asked for (the notify tool, the "notify me when
 #: done" backstop, finished jobs, late corrections — all "agent_message" —
 #: and scheduled-task results)
-OWNER_ASKED_PHASES = frozenset({"agent_message", "scheduled_task"})
+OWNER_ASKED_PHASES = frozenset({"agent_message", "scheduled_task", "erase_all"})
 #: the owner counts as present this long after their last message
 OWNER_PRESENT_S = 1800
 

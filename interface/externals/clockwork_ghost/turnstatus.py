@@ -176,6 +176,7 @@ ICON_CLASS = {
     "🔥": "think",    # EFFORT_XHIGH
     "💭": "think",
     "💬": "think",
+    "📩": "think",
     "🤖": "think",
 
     # --- idle / skipped ---

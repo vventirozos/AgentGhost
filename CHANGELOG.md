@@ -8,6 +8,19 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-25 — "Delete everything you have on record" does that, and short names can be forgotten
+
+- Asked to delete everything on record, the agent now does: conversations, memories, profile, diary, scheduled tasks,
+  learned skills, backups, turn records and logs. It answers first, then restarts and erases before it opens any store,
+  and a message says what went and what could not be removed. It cannot be undone.
+- Projects and files stay unless the owner says they go too. Copies outside the agent (chat history in a browser, an app
+  or Slack, the model server's cache, backups by other programs) are not reached, and the reply says so.
+- With the files kept, the projects lose their history of requests, answers and private notes; titles, goals, tasks, results stay.
+- Before, the nearest thing cleared only the documents and learned facts, and the reply sounded as if all was gone.
+- A name of one or two characters ("G", "Jo") can be forgotten: it matches only a whole stored value, never a part of
+  one. When several values are exactly that, they are listed instead.
+- §4ZY.
+
 ## 2026-12-25 — Large data files: a table over time before any totals
 
 - When an answer has to come out of big data files (logs, CSV, JSON), the agent still works on them with scripts and

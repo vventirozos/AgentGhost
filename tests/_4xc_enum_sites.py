@@ -1258,6 +1258,44 @@ SITES = {
         '§4XC E stat: GHOST_HOME workspace-state files',
     ('workspace/reactions.py', 'check_changed_python_files', '.stat (stat)'):
         '§4XC E stat: GHOST_HOME workspace-state files',
+    ('core/erase_all.py', '_Eraser.inside', '.iterdir (listing)'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system, before anything runs); links are removed, not followed",
+    ('core/erase_all.py', '_Eraser.remove', '.rmdir'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system, before anything runs); links are removed, not followed",
+    ('core/erase_all.py', '_Eraser.remove', '.unlink'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system, before anything runs); links are removed, not followed",
+    ('core/erase_all.py', '_Eraser.remove', 'os.chmod (follows links)'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system, before anything runs); links are removed, not followed (an lstat said it is a folder)",
+    ('core/erase_all.py', '_Eraser.workspace', '.unlink'):
+        '§4ZY: one entry directly under the sandbox root; rmtree works from open folders and refuses a link',
+    ('core/erase_all.py', '_Eraser.workspace', 'os.walk'):
+        '§4ZY: counts file names for the report; os.walk follows no link',
+    ('core/erase_all.py', '_Eraser.workspace', 'shutil.rmtree'):
+        '§4ZY: one entry directly under the sandbox root; rmtree works from open folders and refuses a link',
+    ('core/erase_all.py', '_reset_offsets', '.read_text'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system, before anything runs); links are removed, not followed",
+    ('core/erase_all.py', '_reset_offsets', '.unlink'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system, before anything runs); links are removed, not followed",
+    ('core/erase_all.py', 'run_if_requested', '.read_text'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system, before anything runs); links are removed, not followed",
+    ('core/erase_all.py', '_Eraser.listing', '.iterdir (listing)'):
+        "§4ZY: the system folders, and the sandbox ROOT (its own directory entry is the host's)",
+    ('core/erase_all.py', '_finish', '.unlink'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system)",
+    ('core/erase_all.py', '_unlock.free', 'os.chmod (follows links)'):
+        '§4ZY: at boot, only after the sandbox container is gone, so nothing can swap an entry; an lstat said it is a folder',
+    ('core/erase_all.py', '_unlock', 'os.walk'):
+        '§4ZY: at boot, only after the sandbox container is gone, so nothing can swap an entry; follows no link',
+    ('core/erase_all.py', 'tell_owner', '.read_text'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system)",
+    ('core/erase_all.py', 'tell_owner', '.unlink'):
+        "§4ZY: the agent's own data folder at boot (GHOST_HOME/system)",
+    ('core/erase_all.py', '_remove_change_logs', '.iterdir (listing)'):
+        '§4ZY: names of the project folders only; each removal goes through unlink_under (the pinned walk)',
+    ('core/erase_all.py', '_Eraser._leads_out', 'os.path.exists (stat)'):
+        '§4ZY: asks only whether a link points to something outside, for the report; nothing is opened',
+    ('core/erase_all.py', '_remove_change_logs', 'os.walk'):
+        "§4ZY: the agent's own version store under GHOST_HOME/system",
     ('workspace/state.py', '_file_snapshot', 'os.stat (stat)'):
         '§4XC E stat: GHOST_HOME workspace-state files',
 }

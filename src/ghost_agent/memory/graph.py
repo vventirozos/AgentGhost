@@ -569,6 +569,15 @@ class GraphMemory:
         # stored "rené lacoste" (r8 review) — 6 ms on the live 1k-edge graph
         return conn.execute(f"SELECT {cols} FROM triplets WHERE valid_until IS NULL").fetchall()
 
+    def edges_named(self, name: str) -> list:
+        """§4ZY: live (subject, predicate, object) edges with an end that IS ``name``, whole (case and accents folded):
+        for names of one or two characters, where `_node_is`'s "starts with" would take half the graph."""
+        n = _fold(name).strip()
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                rows = self._entity_candidates(conn, n)
+        return [r[1:4] for r in rows if n and n in (_fold(r[1]).strip(), _fold(r[3]).strip())]
+
     def owner_field_edges(self, entity: str) -> list:
         """Live `user HAS_<…>` edges whose PREDICATE names ``entity`` — the
         graph twins of profile fields like `elena_description` (r8 review:

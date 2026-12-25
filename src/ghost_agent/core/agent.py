@@ -9761,10 +9761,10 @@ from ..tools.browser_support import browser_outcome_note as _browser_outcome_not
 #: graph — a strictly larger wipe than `forget`, and it returns a SUCCESS
 #: string, so without this the turn's smart_memory / post_mortem / episode
 #: write all run afterwards and repopulate the store that was just emptied.
-_WIPE_ACTIONS = frozenset({"forget", "reset_all"})
+_WIPE_ACTIONS = frozenset({"forget", "reset_all", "erase_all"})
 
 _FORGET_ACTION_RE = re.compile(
-    r'"action"\s*:\s*"\s*(?:forget|reset_all)\s*"', re.IGNORECASE)
+    r'"action"\s*:\s*"\s*(?:forget|reset_all|erase_all)\s*"', re.IGNORECASE)
 
 
 #: The kwarg name in "got multiple values for keyword argument 'x'".
@@ -28179,7 +28179,7 @@ class GhostAgent:
                               (_cname == "run" and not _run_is_read_call(t_args)) or \
                               (_cname == "introspect" and _introspect_is_write_call(t_args)) or \
                               (_cname == "file_system" and str(t_args.get("operation") or "").strip().lower() in _FS_MUTATING_OPS) or \
-                              (_cname == "knowledge_base" and str(t_args.get("action") or "").strip().lower() in ["ingest_document", "forget", "reset_all", "insert_fact", "transcribe", "transcribe_document", "transcription", "ingest", "ingest_file", "update_profile"]) or \
+                              (_cname == "knowledge_base" and str(t_args.get("action") or "").strip().lower() in ["ingest_document", "forget", "reset_all", "erase_all", "insert_fact", "transcribe", "transcribe_document", "transcription", "ingest", "ingest_file", "update_profile"]) or \
                               (_cname == "checklist" and _checklist_call_writes(t_args))    # §4YF: items with no action write
 
                 # --- IDEMPOTENCY GUARD (production loop fix) ---

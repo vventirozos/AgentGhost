@@ -328,7 +328,7 @@ def is_designed_stop(result) -> bool:
 #: rule; only the turn's TERMINAL failure becomes "refused" (`refusal_ending`, `agent._turn_refusal`).
 ANSWERED_REFUSAL_REASONS = frozenset({
     "who_may_act", "lab_not_allowed", "run_not_allowed", "untrusted_content", "untrusted_egress",
-    "keep_not_asked", "forget_not_confirmed", "reset_not_confirmed", "owner_only",
+    "keep_not_asked", "forget_not_confirmed", "reset_not_confirmed", "erase_not_allowed", "owner_only",
     "owner_write_not_owner_turn", "owner_data_blocked", "quarantine_owner_only", "question_not_instruction",
     "plan_only_wall",
     "self_knowledge_miss",
