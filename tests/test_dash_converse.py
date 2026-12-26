@@ -1410,6 +1410,8 @@ def test_the_new_files_are_loaded_by_one_name_each():
     """Two different ?v= of one module are two copies of its state."""
     seen = {}
     for f in (STATIC / "dash").glob("*.*"):
+        if f.suffix == ".bin":                  # the face's numbers (§5AC), not text
+            continue
         for name, v in re.findall(r"([\w-]+\.js)\?v=([\d.]+)", f.read_text(encoding="utf8")):
             seen.setdefault(name, set()).add(v)
     assert {k: v for k, v in seen.items() if len(v) > 1} == {} and {"converse.js", "mic.js", "mic-worklet.js"} <= set(seen)

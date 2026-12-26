@@ -104,7 +104,7 @@ dialog{width:min(440px,calc(100vw - 40px));box-sizing:border-box;padding:20px;co
 .made.shut>:not(.back){display:none!important}.made.shut>.back{display:flex}.made.shut{min-height:0}
 #view{width:auto;max-width:94vw;max-height:94vh;padding:12px;overflow:hidden}#view::backdrop{background:#04060ad9}#view header{display:flex;align-items:center;gap:8px;margin:0 0 10px 4px}#view header b{flex:1;font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#view img{display:block;max-width:calc(94vw - 26px);max-height:calc(94vh - 74px);border-radius:8px}
 </style>
-<script type="importmap">{"imports":{"three":"/static/vendor/three/three.module.js","three/addons/":"/static/vendor/three/jsm/"}}</script>
+<link rel="preload" href="/static/dash/face.bin?v=1" as="fetch" crossorigin="anonymous"><script type="importmap">{"imports":{"three":"/static/vendor/three/three.module.js","three/addons/":"/static/vendor/three/jsm/"}}</script>
 <script src="/static/vendor/marked.min.js"></script><script src="/static/vendor/purify.min.js"></script></head>
 <body><div id="labels"></div><svg id="lines"></svg><div id="tiles"></div><nav id="sessions"><button type="button" id="tab" aria-expanded="false" aria-controls="drawer">Sessions</button><button type="button" id="new">New chat</button><section id="drawer" aria-label="Sessions" hidden><input id="sfind" type="search" placeholder="Find a session" aria-label="Find a session by its title" autocomplete="off" hidden><p id="snote" role="status"></p><ul id="slist"></ul><button type="button" id="wipe" hidden>Clear all sessions</button></section></nav>
 <p id="nogl" role="status" hidden>The page did not start. <a href="/">Open the classic view</a>.</p>
@@ -118,5 +118,5 @@ dialog{width:min(440px,calc(100vw - 40px));box-sizing:border-box;padding:20px;co
 <dialog id="get" aria-labelledby="get-t"><form method="dialog"><h2 id="get-t">Download a file</h2><label>Name in the sandbox<input name="name" autocomplete="off" spellcheck="false" placeholder="report.pdf"></label><p role="alert"></p><footer><button type="button" data-close>Cancel</button><button class="main">Download</button></footer></form></dialog>
 <dialog id="memory" aria-labelledby="mem-t"><form method="dialog"><h2 id="mem-t">Correct a memory</h2><p>Finds the one stored memory that contains this text. Keep only the part that is wrong.</p><label>Wrong text<textarea name="match" rows="3"></textarea></label><label>Correct text<textarea name="to" rows="3"></textarea></label><p role="alert"></p><footer><button type="button" data-forget>Forget it</button><i></i><button type="button" data-close>Cancel</button><button class="main">Correct it</button></footer></form></dialog>
 <dialog id="view" aria-label="Picture"><header><b></b><button type="button" data-save>Download</button><button type="button" data-close>Close</button></header><img alt=""></dialog>
-<script type="module" src="/static/dash/boot.js?v=34"></script>
+<script type="module" src="/static/dash/boot.js?v=35"></script>
 <script>setTimeout(()=>{ if(!window.__ready&&!document.hidden) document.getElementById("nogl").hidden=false; },8000)</script></body></html>

@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — The dashboard's cloud has a face when Ghost speaks
+
+- While a reply is read aloud on the dashboard, the cloud gathers into a face made of its own points; the mouth follows
+  the voice. It falls apart again when the voice ends. With the speaker button off nothing changes.
+- The cloud is a different one every time the page is loaded. (§5AC)
+
 ## 2026-12-25 — Code runs on Python 3.13
 
 - The sandbox, where the agent runs its code, moves from Python 3.11 to 3.13, the version the agent itself uses. Newer
