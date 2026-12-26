@@ -1,4 +1,4 @@
-"""§5AE, §5AF: the dashboard on a phone. The real page and the real scene, on a touch screen held upright."""
+"""§5AE, §5AF: the dashboard on a phone. The real page and the real scene, on a touch screen, held upright and on its side."""
 import json
 import sys
 from pathlib import Path
@@ -178,8 +178,8 @@ def test_beside_a_reply_all_of_it_keeps_its_place_and_steps_back_behind_the_text
 
 
 def test_an_idle_box_steps_back_further_than_one_that_was_used(phone):
-    """The pixels: what a box looks like behind the text, on a phone held sideways."""
-    pg = phone(734, 343)
+    """The pixels: what a box looks like behind the text, in a small window on a computer."""
+    pg = phone(734, 343, touch=False)
     code = """([name, on, dim]) => { const c = cubes.find(c => c.name === name); c.u.uOn.value = on; U.uDim.value = dim; const g = renderer.getContext(), r = renderer.getPixelRatio(), b = c.box; renderer.setRenderTarget(null);
       for (const o of [...world.children]) o.userData.was = o.visible, o.visible = o === c.g; const bg = scene.background; renderer.render(scene, camera);
       const w = Math.round(b.w * r), h = Math.round(b.h * r), px = new Uint8Array(w * h * 4); g.readPixels(Math.round(b.x * r), Math.round((H - b.y - b.h) * r), w, h, g.RGBA, g.UNSIGNED_BYTE, px);
@@ -394,34 +394,146 @@ def test_turned_or_widened_the_page_is_the_desktop_again(phone):
     assert sum(got["land"], []) == pytest.approx(sum(want["land"], []))
 
 
-@pytest.mark.parametrize("width, height", [(844, 390), (734, 343), (667, 325)])      # the last two: an iPhone without the strips beside its notch
-def test_held_sideways_the_desktop_view_fits(phone, width, height):
+SIDE = [(844, 390), (734, 331), (568, 230), (932, 380)]      # the second: an iPhone without the strips beside its notch
+
+
+@pytest.mark.parametrize("width, height", SIDE)
+def test_on_its_side_a_phone_shows_the_cloud_and_no_boxes_either(phone, width, height):
     pg = phone(width, height)
     s, ask = pg.evaluate("__scene()"), pg.evaluate(PLACE, "#composer")
-    assert "phone" not in s["phone"] and ask["bottom"] <= height and ask["bottom"] - ask["top"] < 70, "the message box of the desktop, one line high"
-    assert all(b["shown"] for b in s["boxes"])
+    assert "phone" in s["phone"] and "typing" not in s["phone"]
+    assert not any(b["shown"] for b in s["boxes"]) and not pg.evaluate("__threads()")
+    assert ask["bottom"] <= height and ask["bottom"] - ask["top"] < 60, "one line, not two"
+    assert ask["right"] - ask["left"] <= 720 and abs(ask["left"] + ask["right"] - width) < 2
+    assert s["cloud"]["y"] - s["cloud"]["r"] >= 0 and s["cloud"]["y"] + s["cloud"]["r"] <= ask["top"]
+    assert s["cloud"]["r"] > height * .15
+    middle = [(b["top"] + b["bottom"]) / 2 for b in (pg.evaluate(PLACE, "#ask"), pg.evaluate(PLACE, "#mic"))]
+    assert abs(middle[0] - middle[1]) < 2, "the words stand level with the buttons"
     pg.tap("#plus")
     menu = pg.evaluate(PLACE, "#files")
     assert menu["top"] >= 0 and menu["bottom"] <= ask["bottom"]
     pg.tap("#plus")
-    for side in (True, False):
-        ys = sorted((b["y"], b["y"] + b["h"]) for b in s["boxes"] if b["right"] is side)
-        assert ys[-1][1] <= height and all(low <= top + 6 for (_, low), (top, _) in zip(ys, ys[1:])), ys
+    pg.tap("#tab")
+    drawer = pg.evaluate(PLACE, "#drawer")
+    assert drawer["left"] >= 0 and drawer["right"] < width * .65 and drawer["bottom"] <= height
 
 
-def test_held_sideways_the_boxes_step_back_and_make_room_for_the_keyboard(phone):
-    pg = phone(734, 343)
-    _reply(pg)
-    assert pg.evaluate("__scene()")["dim"] < .6, "the text runs over them"
-    pg.set_viewport_size({"width": 734, "height": 130})
-    pg.wait_for_function("__scene().H === 130")
+@pytest.mark.parametrize("slid, safari", [(0, False), (190, False), (190, True)])
+@pytest.mark.parametrize("beside", [False, True], ids=["cloud", "reply"])
+def test_on_its_side_the_message_box_stands_above_the_keyboard(phone, beside, slid, safari):
+    pg = phone(844, 331)
+    if beside:
+        _reply(pg)
+        assert pg.evaluate("__scene()")["dim"] < .6, "behind the text"
+        pg.wait_for_function("getComputedStyle(document.querySelector('#log')).transform === 'none'")      # it has slid in
+    pg.evaluate(KEYBOARD, [141, slid, safari])
+    pg.wait_for_function("document.body.classList.contains('typing')")
+    ask, log = pg.evaluate(PLACE, "#composer"), pg.evaluate(PLACE, "#log" if beside else "#caption")
+    assert 0 <= ask["top"] and 141 - 12 < ask["bottom"] <= 141, ask
+    assert not pg.is_visible("#tab") and not pg.is_visible("#bell"), "no room for them"
+    if beside:
+        assert log["top"] < 20 and log["bottom"] - log["top"] > 40, log
     s = pg.evaluate("__scene()")
-    assert s["cloud"]["r"] > 0 and not any(b["shown"] for b in s["boxes"])
+    assert s["cloud"]["r"] > 0 and s["cloud"]["y"] - slid * safari < 141
+
+
+def test_on_its_side_a_session_can_be_searched_for(phone):
+    pg = phone(734, 331)
+    pg.agent.sessions.update({f"s{n}": [{"role": "user", "content": f"Talk number {n}"}] for n in range(9)})
+    pg.tap("#tab")
+    pg.wait_for_selector("#sfind")
+    pg.tap("#sfind")
+    pg.evaluate(KEYBOARD, [141, 0, False])
+    pg.wait_for_function("document.body.classList.contains('typing')")
+    pg.keyboard.type("haiku")
+    pg.wait_for_function("n => document.querySelectorAll('#slist li').length === n", arg=len(pg.agent.sessions) - 1)
+    assert pg.input_value("#sfind") == "haiku"
+    drawer, find, row = (pg.evaluate(PLACE, q) for q in ("#drawer", "#sfind", "#slist li"))
+    assert 0 <= drawer["top"] and drawer["bottom"] <= 141 and find["bottom"] < row["bottom"] <= 141, "the first one found is there to tap"
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["cloud", "reply"])
+def test_on_its_side_an_earlier_message_is_edited_above_the_keyboard(phone, beside):
+    pg = phone(734, 331)
+    _reply(pg)
+    pg.tap(".msg.user .acts button >> nth=-1")
+    pg.wait_for_function("document.querySelector('#edit').offsetHeight > 0")
+    if not beside:
+        pg.tap("#more")
+        pg.wait_for_function("!document.body.classList.contains('reading')")
+    pg.evaluate(KEYBOARD, [141, 0, False])
+    pg.wait_for_function("document.body.classList.contains('typing')")
+    ask, edit = pg.evaluate(PLACE, "#composer"), pg.evaluate(PLACE, "#edit")
+    assert edit["top"] >= 0 and edit["bottom"] <= ask["top"] and ask["bottom"] <= 141
+
+
+def test_a_very_small_phone_held_upright_is_not_on_its_side(phone):
+    pg = phone(320, 460)
+    ask = pg.evaluate(PLACE, "#ask")
+    assert ask["right"] - ask["left"] > 250, "a line of its own"
+    pg.tap("#tab")
+    drawer = pg.evaluate(PLACE, "#drawer")
+    assert drawer["left"] >= 0 and drawer["right"] <= 320
+
+
+def test_on_its_side_a_tap_goes_between_the_cloud_and_the_conversation(phone):
+    pg = phone(734, 331)
+    _reply(pg)
+    pg.wait_for_function("getComputedStyle(document.querySelector('#log')).transform === 'none'")
+    pg.touchscreen.tap(200, 64)
+    pg.wait_for_function("!document.body.classList.contains('reading')")
+    pg.touchscreen.tap(734 / 2, pg.evaluate("__scene()")["cloud"]["y"])
+    pg.wait_for_function("document.body.classList.contains('reading')")
+
+
+def test_turning_the_phone_there_and_back_leaves_nothing_behind(phone):
+    pg = phone()
+    before = pg.evaluate("__scene()")
+    pg.set_viewport_size({"width": 734, "height": 331})
+    pg.wait_for_function("__scene().H === 331")
+    pg.evaluate(KEYBOARD, [141, 0, False])
+    pg.wait_for_function("document.body.classList.contains('typing')")
+    pg.set_viewport_size({"width": W, "height": FULL})
+    pg.evaluate("() => { delete visualViewport.height; delete visualViewport.offsetTop; visualViewport.dispatchEvent(new Event('resize')); }")
+    pg.wait_for_function(f"__scene().H === {FULL} && !document.body.classList.contains('typing')")
+    after = pg.evaluate("__scene()")
+    assert after["cloud"] == pytest.approx(before["cloud"], abs=.5) and after["phone"] == before["phone"]
+
+
+def test_a_long_draft_is_all_there_after_a_turn(phone):
+    pg = phone()
+    pg.fill("#ask", "Please look at the disk and at the memory of the server, " * 2)
+    high = pg.evaluate("document.querySelector('#ask').offsetHeight")
+    pg.set_viewport_size({"width": 734, "height": 331})
+    pg.wait_for_function("h => { const a = document.querySelector('#ask'); return a.offsetHeight < 60 && a.offsetHeight < h && a.scrollHeight <= a.clientHeight + 1; }", arg=high)
+    pg.set_viewport_size({"width": W, "height": FULL})
+    pg.wait_for_function("h => document.querySelector('#ask').offsetHeight === h", arg=high)
+
+
+def test_a_turn_that_is_told_before_the_page_has_its_new_size(phone):
+    pg = phone()
+    # Safari may say "resize" while the page still has its old size, and nothing after that
+    pg.add_init_script("addEventListener('resize', e => e.stopImmediatePropagation(), true);")
+    pg.reload()
+    pg.wait_for_function("window.__ready")
+    pg.set_viewport_size({"width": 734, "height": 331})
+    pg.wait_for_function("[...document.querySelectorAll('canvas')].some(c => c.clientWidth === 734 && c.clientHeight === 331)", timeout=6000)
+    assert "phone" in pg.evaluate("__scene()")["phone"]
+
+
+@pytest.mark.parametrize("width, height, touch", [(W, FULL, True), (734, 331, True), (1000, 600, False)])
+def test_no_browser_enlarges_the_text_by_itself(phone, width, height, touch):
+    pg = phone(width, height, touch=touch)
+    assert pg.evaluate("getComputedStyle(document.documentElement).webkitTextSizeAdjust") == "100%"
+    if touch:
+        assert pg.evaluate("parseFloat(getComputedStyle(document.querySelector('#ask')).fontSize)") >= 16, "or an iPhone zooms in on it"
 
 
 def test_a_short_window_on_a_computer_keeps_the_size_of_its_boxes(phone):
     pg = phone(1280, 420, touch=False)
     assert pg.evaluate("__scene()")["boxes"][0]["w"] > 40
+    pg = phone(900, 420, touch=False)                # narrow too: a mouse is not a phone
+    assert "phone" not in pg.evaluate("__scene()")["phone"] and pg.is_visible("#tab")
 
 
 def test_with_little_room_a_menu_and_a_card_keep_their_upper_edge_on_the_page(phone):

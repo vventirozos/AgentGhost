@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — The dashboard on a phone held sideways
+
+- A phone that is turned on its side now shows the same clean view as upright: the cloud without the boxes, a message box
+  of one line, and all of it above the keyboard. Before, it got the desktop's layout: the boxes stood behind the text,
+  Safari could enlarge the text, and the keyboard covered the message box. (§5AI)
+
 ## 2026-12-26 — The dashboard's face is there for every reply
 
 - The cloud now gathers into the face whenever Ghost replies, with the speaker button on or off, on a computer and on a
