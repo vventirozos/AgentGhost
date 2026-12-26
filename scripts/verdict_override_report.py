@@ -40,7 +40,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=45)
     ap.add_argument("--home", default=os.getenv(
-        "GHOST_HOME", "/Users/vasilis/Data/AI/Data"))
+        "GHOST_HOME", os.path.expanduser("~/Data/AI/Data")))
     args = ap.parse_args()
     sysdir = Path(args.home) / "system"
     vdir = sysdir / "verdicts"

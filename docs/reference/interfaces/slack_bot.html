@@ -266,7 +266,8 @@
   (<code>chmod 600</code>, from <code>.env.example</code>) — never in the
   plist, never committed.</p>
   <pre>cp .env.example .env &amp;&amp; $EDITOR .env &amp;&amp; chmod 600 .env
-sudo cp com.local.ghost-slackbot.plist /Library/LaunchDaemons/
+# the file is a template: fill in your home folder and user name (launchd expands neither ~ nor $HOME)
+sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$(id -un)|g" com.local.ghost-slackbot.plist | sudo tee /Library/LaunchDaemons/com.local.ghost-slackbot.plist &gt;/dev/null
 sudo chown root:wheel /Library/LaunchDaemons/com.local.ghost-slackbot.plist
 sudo chmod 644       /Library/LaunchDaemons/com.local.ghost-slackbot.plist
 # logs MUST be writable by UserName — see the trap below

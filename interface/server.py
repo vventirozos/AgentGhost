@@ -486,11 +486,11 @@ async def _parse_json_body(request: Request):
 # NB: in the production deployment this module is loaded BY UVICORN
 # (`uvicorn server:app …`), so sys.argv belongs to uvicorn and --agent-log
 # can never actually arrive here — the env var is the real override. The
-# old default was ALSO wrong (`/Users/vasilis/AI/…`, missing `Data/`), so
+# old default was ALSO wrong (`~/AI/…`, missing `Data/`), so
 # the live-log tail followed a nonexistent file and the UI's log stream
 # (face pulses, planner monologue) was silently dead in prod.
 _DEFAULT_AGENT_LOG = os.environ.get(
-    "GHOST_AGENT_LOG", "/Users/vasilis/Data/AI/Logs/ghost-agent.log")
+    "GHOST_AGENT_LOG", os.path.expanduser("~/Data/AI/Logs/ghost-agent.log"))   # §5AL: the home of whoever runs it
 parser = argparse.ArgumentParser(description="Ghost Interface Server")
 parser.add_argument("--agent-log", default=_DEFAULT_AGENT_LOG, help="Path to the agent log file")
 args, unknown = parser.parse_known_args()

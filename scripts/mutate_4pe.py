@@ -5,7 +5,7 @@ no-op control must SURVIVE, a known-bad control must DIE.    python3 scripts/mut
 """
 import os, shutil, subprocess, sys, signal, filecmp, glob
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 FS = "src/ghost_agent/tools/file_system.py"; PJ = "src/ghost_agent/tools/projects.py"; MM = "src/ghost_agent/tools/memory.py"
 PV = "src/ghost_agent/utils/provenance.py"; ST = "src/ghost_agent/core/strikes.py"; WS = "src/ghost_agent/tools/workspace.py"
 WT = "src/ghost_agent/tools/workspace_track.py"; WM = "src/ghost_agent/workspace/model.py"

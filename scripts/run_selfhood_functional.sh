@@ -12,13 +12,13 @@
 
 set -u
 
-REPO=/Users/vasilis/Data/AI/Agent
-LOG=/Users/vasilis/Data/AI/Logs/ghost-agent.log
-SANDBOX=/Users/vasilis/Data/AI/Data/sandbox
-MEMDIR=/Users/vasilis/Data/AI/Data/system/memory
-SELFHOOD=/Users/vasilis/Data/AI/Data/system/selfhood
-TRAJ=/Users/vasilis/Data/AI/Data/system/trajectories
-REPORTS=/Users/vasilis/Data/AI/Logs/selfhood_func
+REPO=$HOME/Data/AI/Agent
+LOG=$HOME/Data/AI/Logs/ghost-agent.log
+SANDBOX=$HOME/Data/AI/Data/sandbox
+MEMDIR=$HOME/Data/AI/Data/system/memory
+SELFHOOD=$HOME/Data/AI/Data/system/selfhood
+TRAJ=$HOME/Data/AI/Data/system/trajectories
+REPORTS=$HOME/Data/AI/Logs/selfhood_func
 mkdir -p "$REPORTS"
 
 cyan() { printf "\033[36m%s\033[0m\n" "$1"; }
@@ -48,11 +48,11 @@ start_agent() {
     # Inline-substitute the extra flag into a fresh wrapper script so the
     # exec line in start-ghost-agent.sh stays unchanged.
     local wrapper=/tmp/selfhood_wrapper_$$.sh
-    sed "s|exec /Users/vasilis/Data/AI/.agent.venv/bin/python -m src.ghost_agent.main|exec /Users/vasilis/Data/AI/.agent.venv/bin/python -m src.ghost_agent.main $extra_flags|" \
+    sed "s|exec $HOME/Data/AI/.agent.venv/bin/python -m src.ghost_agent.main|exec $HOME/Data/AI/.agent.venv/bin/python -m src.ghost_agent.main $extra_flags|" \
         "$REPO/../bin/start-ghost-agent.sh" > "$wrapper"
     chmod +x "$wrapper"
 
-    GHOST_HOME=/Users/vasilis/Data/AI/Data/ "$wrapper" >> "$LOG" 2>&1 &
+    GHOST_HOME=$HOME/Data/AI/Data/ "$wrapper" >> "$LOG" 2>&1 &
     local script_pid=$!
     cyan "  wrapper pid=$script_pid (will exec into python)"
 

@@ -6,7 +6,7 @@ selection; no-op control must SURVIVE (full set), a known-bad control must DIE. 
 """
 import os, shutil, subprocess, sys, signal, filecmp, glob
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 YI = "src/ghost_agent/memory/youtube_ingest.py"; AI = "src/ghost_agent/memory/audio_ingest.py"
 YC = "src/ghost_agent/memory/youtube_canary.py"; TM = "src/ghost_agent/tools/memory.py"
 VE = "src/ghost_agent/memory/vector.py"; PR = "src/ghost_agent/core/prompts.py"; EX = "src/ghost_agent/tools/execute.py"

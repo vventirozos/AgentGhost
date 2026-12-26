@@ -26,8 +26,8 @@ What it does:
   3. `auto` memories that hold the street address (or a hidden field's
      value) are removed: the profile field is the address's only home now.
 
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/repair_4wm_live.py [--apply]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/repair_4wm_live.py [--apply]
 """
 import argparse
 import asyncio
@@ -215,7 +215,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
-    home = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/"))
+    home = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/")))
     mem = home / "system" / "memory"
     from ghost_agent.memory.profile import ProfileMemory
     if a.apply:

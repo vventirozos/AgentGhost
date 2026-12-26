@@ -3,7 +3,7 @@ llama log shows no other task between the two. Up to 4 attempts per template; ke
 import json, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import measure as M
-LOG = "/Users/vasilis/Data/AI/Logs/llama-server.log"
+LOG = os.path.expanduser("~/Data/AI/Logs/llama-server.log")
 
 def tasks_since(off):
     with open(LOG, "rb") as f:

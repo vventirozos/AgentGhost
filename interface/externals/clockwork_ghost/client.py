@@ -584,7 +584,7 @@ class CameraPreviewDialog(QDialog):
 
     def download_picture(self):
         if self.current_frame is not None:
-            filename, _ = QFileDialog.getSaveFileName(self, "Save Picture", "/home/vasilis/snapshot.jpg", "Images (*.jpg)")
+            filename, _ = QFileDialog.getSaveFileName(self, "Save Picture", os.path.expanduser("~/snapshot.jpg"), "Images (*.jpg)")
             if filename:
                 cv2.imwrite(filename, self.current_frame)
 

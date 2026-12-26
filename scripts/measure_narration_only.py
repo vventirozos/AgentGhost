@@ -1,7 +1,7 @@
 """Item 2 measurement: how many recorded replies would flip to "no answer"
 under each candidate relaxation of `narration_only`, and which ones."""
 import glob, json, os, re, sys
-sys.path.insert(0, "/Users/vasilis/Data/AI/Agent/src")
+sys.path.insert(0, os.path.expanduser("~/Data/AI/Agent/src"))
 os.environ.setdefault("GHOST_API_KEY", "x")
 from ghost_agent.core import reply_smoothing as rs
 

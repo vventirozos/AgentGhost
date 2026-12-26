@@ -5,7 +5,7 @@ Each mutant runs the pin file in a throwaway copy of src/ and tests/ — the rea
 """
 import os, shutil, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 SM, AG, CM = (f"src/ghost_agent/core/{n}.py" for n in ("step_memory", "agent", "context_manager"))
 PINS = ["tests/test_4xr_step_memory.py"]
 MUT = [

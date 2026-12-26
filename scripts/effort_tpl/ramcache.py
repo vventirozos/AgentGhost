@@ -10,7 +10,7 @@ import json, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import measure as M, render as R
 
-LOG = "/Users/vasilis/Data/AI/Logs/llama-server.log"
+LOG = os.path.expanduser("~/Data/AI/Logs/llama-server.log")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ramcache.jsonl")
 
 

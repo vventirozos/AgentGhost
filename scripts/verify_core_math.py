@@ -312,7 +312,7 @@ def verify_f8_ordering():
 # ───────────────────────── 5. live-number reconciliation ─────────────────────
 def verify_live_numbers():
     print("\n[5] live numbers — independent recomputation")
-    home = Path(os.getenv("GHOST_HOME", "/Users/vasilis/Data/AI/Data"))
+    home = Path(os.getenv("GHOST_HOME", os.path.expanduser("~/Data/AI/Data")))
     mem = home / "system" / "memory"
     if not (mem / "chroma.sqlite3").exists():
         skip("live-number reconciliation", f"no live store at {mem}")

@@ -56,14 +56,14 @@ xset s noblank 2>/dev/null
 # Settings that must not live in the published tree (the real tailnet name: GHOST_HOST).
 # deploy.sh writes this file from ~/Data/AI/bin/tailnet.env on the Mac.
 if [ -f "$HOME/.config/ghost/env" ]; then set -a; . "$HOME/.config/ghost/env"; set +a; fi
-source /home/vasilis/gui_env/bin/activate
+source "$HOME/gui_env/bin/activate"
 export QT_QPA_PLATFORM=xcb
 export PYTHONUNBUFFERED=1                   # prints reach the log as they happen
 
 crashes=0
 while :; do
     started=$(date +%s)
-    python3 /home/vasilis/bin/client.py
+    python3 "$HOME/bin/client.py"
     rc=$?
     case "$rc" in
         0|130|143) echo "[launch] $(date '+%F %T') client stopped (rc=$rc)"; break ;;

@@ -25,7 +25,7 @@ import sys
 import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 CACHE = os.path.join(os.path.dirname(ROOT), ".battery_cov")   # OUTSIDE the repo: repo-wide scans must never see the trees
 
 

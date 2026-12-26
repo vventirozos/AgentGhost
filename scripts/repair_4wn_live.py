@@ -16,8 +16,8 @@ What it does:
      their vector twins — archived to episodes_forgotten.jsonl first. Picked
      by a FIXED list of trigger openings, nothing else.
 
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/repair_4wn_live.py [--apply]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/repair_4wn_live.py [--apply]
 """
 import argparse
 import json
@@ -86,7 +86,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
-    home = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/"))
+    home = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/")))
     mem = home / "system" / "memory"
     from ghost_agent.memory.profile import ProfileMemory
     from ghost_agent.memory.recall_rules import owner_index

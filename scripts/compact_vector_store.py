@@ -13,8 +13,8 @@ A verified snapshot (`memory/snapshot.py`) is taken FIRST; nothing runs
 without one. Restore = copy the snapshot's `memory/` back (see
 `scripts/snapshot_stores.py`).
 
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/compact_vector_store.py [--dry-run] [--no-snapshot]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/compact_vector_store.py [--dry-run] [--no-snapshot]
 (`--no-snapshot` only for a scratch COPY in tests.)
 """
 import argparse
@@ -42,7 +42,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-snapshot", action="store_true")
     a = ap.parse_args(argv)
-    home = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/"))
+    home = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/")))
     mem = home / "system" / "memory"
     from ghost_agent.memory.store_lock import assert_no_other_writer
     assert_no_other_writer(mem, "compact_vector_store.py")

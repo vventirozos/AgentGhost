@@ -6,15 +6,15 @@ operator confirmed — "delete a b c broken wrist is wrong":
   (life facts) are KEPT. Graph rows go through `delete_edge` (archived);
   profile fields through `delete(exact=True)`. A row no longer live is
   skipped. Run with the agent STOPPED; memory dir backed up first.
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/memory_repair_4ky.py [--apply]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/memory_repair_4ky.py [--apply]
 """
 import os, shutil, sqlite3, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 APPLY = "--apply" in sys.argv
-MEM = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory"
+MEM = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory"
 EDGES = [
 [
 "user",
@@ -827,7 +827,7 @@ if __name__ == "__main__" and "--apply" in __import__("sys").argv:
     from pathlib import Path as _P4mr
     _sys4mr.path.insert(0, str(_P4mr(__file__).resolve().parents[1] / "src"))
     from ghost_agent.memory.store_lock import assert_no_other_writer as _no_other_writer
-    _no_other_writer(_P4mr(_os4mr.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory",
+    _no_other_writer(_P4mr(_os4mr.environ.get("GHOST_HOME", _os4mr.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory",
                      _P4mr(__file__).name)
 
 

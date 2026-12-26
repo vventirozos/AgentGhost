@@ -1,15 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
+<!-- §5AL: a TEMPLATE. launchd expands neither ~ nor $HOME, so fill in the two placeholders when installing:
+     sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$(id -un)|g" <this file> | sudo tee /Library/LaunchDaemons/<its name> >/dev/null -->
 <dict>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>HOME</key>
-		<string>/Users/vasilis</string>
+		<string>__HOME__</string>
 		<key>IMAGE_NODE_HOST</key>
 		<string>tailnet</string>
 		<key>IMAGE_NODE_MODEL</key>
-		<string>/Users/vasilis/Data/AI/Models/sakura-qwen21-q4</string>
+		<string>__HOME__/Data/AI/Models/sakura-qwen21-q4</string>
 	</dict>
 	<key>ExitTimeOut</key>
 	<integer>30</integer>
@@ -20,17 +22,17 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/bin/bash</string>
-		<string>/Users/vasilis/Data/AI/image-node/start-image-node.sh</string>
+		<string>__HOME__/Data/AI/image-node/start-image-node.sh</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StandardErrorPath</key>
-	<string>/Users/vasilis/Data/AI/Logs/image-node.log</string>
+	<string>__HOME__/Data/AI/Logs/image-node.log</string>
 	<key>StandardOutPath</key>
-	<string>/Users/vasilis/Data/AI/Logs/image-node.log</string>
+	<string>__HOME__/Data/AI/Logs/image-node.log</string>
 	<key>ThrottleInterval</key>
 	<integer>30</integer>
 	<key>UserName</key>
-	<string>vasilis</string>
+	<string>__USER__</string>
 </dict>
 </plist>

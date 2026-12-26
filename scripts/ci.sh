@@ -32,7 +32,7 @@ cd "$REPO_ROOT"
 
 # Prefer the project venv if present (deps are NOT installed in the base
 # interpreter); fall back to whatever python3 is on PATH.
-VENV_PY="/Users/vasilis/Data/AI/.agent.venv/bin/python"
+VENV_PY="$HOME/Data/AI/.agent.venv/bin/python"
 if [[ -x "$VENV_PY" ]]; then
     PY="$VENV_PY"
 else

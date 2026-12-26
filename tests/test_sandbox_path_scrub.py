@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../s
 from ghost_agent.core.agent import _scrub_host_sandbox_paths
 
 
-SB = "/Users/vasilis/Data/AI/Data/sandbox"
+SB = "/Users/elena/Data/AI/Data/sandbox"
 
 
 def test_rewrites_host_path_to_workspace():

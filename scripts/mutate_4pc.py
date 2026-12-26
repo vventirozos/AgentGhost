@@ -6,7 +6,7 @@ known-bad control must DIE.    python3 scripts/mutate_4pc.py [a|b|all]
 """
 import os, shutil, subprocess, sys, signal, filecmp, glob
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 R = "src/ghost_agent/tools/browser_runner.py"; B = "src/ghost_agent/tools/browser.py"
 BS = "src/ghost_agent/tools/browser_support.py"; HM = "src/ghost_agent/tools/host_memo.py"
 FM = "src/ghost_agent/core/fetch_memo.py"; AG = "src/ghost_agent/core/agent.py"; PR = "src/ghost_agent/core/prompts.py"

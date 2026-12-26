@@ -33,7 +33,8 @@ CANON="$HERE/../../static/matrix_graph.js"
 # imports and fails if one is missing from this line — a module that is not
 # deployed is an ImportError on the device and a client that will not start.
 MODULES="client.py icons.py webface.py chatlog.py turnstatus.py facestate.py markup.py speech.py devstatus.py agentapi.py commands.py device_probe.py"
-STAGE=/home/vasilis/bin/.stage
+# §5AL: relative to the device user's home, where ssh and scp both start: no user name in the path.
+STAGE=bin/.stage
 
 echo "→ syncing canonical face modules"
 cp "$CANON" "$HERE/webface/matrix_graph.js"
@@ -109,9 +110,9 @@ pkill -f 'python3.*client\.py' || true
 sleep 2
 # WAYLAND_DISPLAY / XDG_RUNTIME_DIR: a client started by the session has them;
 # one started from here did not, and the panel wake (wlopm) needs both.
-setsid env DISPLAY=:0 XAUTHORITY=/home/vasilis/.Xauthority \
+setsid env DISPLAY=:0 XAUTHORITY="$HOME/.Xauthority" \
   XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-0 \
-  /home/vasilis/bin/launch_ghost.sh > /dev/null 2>&1 < /dev/null &
+  "$HOME/bin/launch_ghost.sh" > /dev/null 2>&1 < /dev/null &
 sleep 6
 running=$(pgrep -fc 'python3.*client\.py' || true)
 case "$running" in

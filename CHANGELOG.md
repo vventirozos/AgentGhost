@@ -8,6 +8,14 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — No file names one computer's home folder any more
+
+- The web interface, the Slack bot, the handheld client and the maintenance scripts took several paths from a home folder
+  that exists on one computer only. They now use the home folder of whoever runs them. On a second host the web
+  interface no longer needs a setting to find the agent's log.
+- The launchd files in the tree are templates now: they say `__HOME__` and `__USER__`, and the install line fills them in.
+  A test fails when a file names a real home folder again. (§5AL)
+
 ## 2026-12-26 — The command for remote access is right on every host
 
 - When Ghost starts a small server and tells you how to reach it from another device, the command it prints now points

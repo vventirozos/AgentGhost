@@ -6,7 +6,7 @@ body-level `monkeypatch.undo()` popped `conftest._isolate_ghost_home` along
 with whatever the test meant to revert. Measured 2026-08-24:
 
     GHOST_HOME during test : .../isolated_ghost_homes0/0
-    GHOST_HOME after undo(): /Users/vasilis/Data/AI/Data   # the LIVE store
+    GHOST_HOME after undo(): ~/Data/AI/Data   # the LIVE store
 
 Four tests call `undo()` in their body today, and the surfacing symptom was
 unrelated and much smaller: `test_notify_promise.py` also lost its autouse
@@ -21,9 +21,11 @@ on the fixture's source: `guard-a-proxy-not-the-thing`,
 """
 
 import os
+import pwd
 from pathlib import Path
 
-LIVE = Path("/Users/vasilis/Data/AI/Data")
+# The home folder of whoever runs the suite, read from the user record: HOME itself may be patched by a test.
+LIVE = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Data" / "AI" / "Data"
 
 
 def _home() -> Path:

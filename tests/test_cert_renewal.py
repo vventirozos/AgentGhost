@@ -22,7 +22,7 @@ The restart cases run a fake web client (a python TLS listener whose argv
 matches uvicorn's) under a bash respawn loop standing in for launchd
 KeepAlive.
 
-The script lives at the ops-script location (/Users/vasilis/Data/AI/bin,
+The script lives at the ops-script location (~/Data/AI/bin,
 outside this repo), so every test SKIPS when it is not deployed — same
 convention as tests/test_service_autostart.py.
 """
@@ -36,7 +36,7 @@ import time
 
 import pytest
 
-OPS_BIN = os.environ.get("GHOST_OPS_BIN", "/Users/vasilis/Data/AI/bin")
+OPS_BIN = os.environ.get("GHOST_OPS_BIN") or os.path.expanduser("~/Data/AI/bin")
 RENEWER = os.path.join(OPS_BIN, "renew-ghost-cert.sh")
 AGENT_PLIST = os.path.expanduser("~/Library/LaunchAgents/com.local.ghost-cert-renew.plist")
 

@@ -1408,7 +1408,7 @@ def test_the_client_is_started_unbuffered_on_xcb(tmp_path):
     """Buffered, the last lines before a crash never reach the log."""
     _launch(tmp_path, [0])
     assert (tmp_path / "starts").read_text().strip() == \
-        "run 0 unbuffered=1 platform=xcb args=/home/vasilis/bin/client.py"
+        f"run 0 unbuffered=1 platform=xcb args={tmp_path / 'home'}/bin/client.py"      # §5AL: the user's own home
 
 
 def test_a_log_that_cannot_be_written_falls_back_to_home(tmp_path):
@@ -1484,9 +1484,9 @@ def _deploy(tmp_path, probe_rc=0, compile_rc=0, pids="4242 4242", crash_line="",
     for name, text in (static or {"matrix_graph.js": "// canonical\n"}).items():
         (tmp_path / "repo" / "interface" / "static" / name).write_text(text)
     deploy = (_DIR / "deploy.sh").read_text()
-    assert deploy.count("STAGE=/home/vasilis/bin/.stage") == 1
+    assert deploy.count("\nSTAGE=bin/.stage\n") == 1
     (tree / "deploy.sh").write_text(
-        deploy.replace("STAGE=/home/vasilis/bin/.stage", f"STAGE={home}/bin/.stage")
+        deploy      # §5AL: STAGE stays relative, as on the device; the fake ssh and scp start in its home
         .replace("/tmp/ghost_ui.log", str(log)))
     modules = re.search(r'^MODULES="([^"]+)"', deploy, re.M).group(1).split()
     for mod in modules + ["launch_ghost.sh"]:
@@ -1500,13 +1500,14 @@ def _deploy(tmp_path, probe_rc=0, compile_rc=0, pids="4242 4242", crash_line="",
         "ssh": f"""#!/bin/bash
 shift
 printf '%s\\n' "$*" >> "{rec}/ssh"
-HOME="{home}" bash -c "$*"
+cd "{home}" && HOME="{home}" bash -c "$*"      # an ssh command starts in the user's home
 """,
         "scp": f"""#!/bin/bash
 args=(); for a in "$@"; do case "$a" in -q|-r|-qr) ;; *) args+=("$a") ;; esac; done
 dest="${{args[${{#args[@]}}-1]}}"; unset "args[${{#args[@]}}-1]"
 printf '%s\\n' "$dest" >> "{rec}/scp"
-cp -R "${{args[@]}}" "${{dest#*:}}"
+d="${{dest#*:}}"; case "$d" in /*) ;; *) d="{home}/$d" ;; esac      # scp: relative to the user's home
+cp -R "${{args[@]}}" "$d"
 """,
         "python3": f"""#!/bin/bash
 printf '%s\\n' "$*" >> "{rec}/python3"
@@ -1623,7 +1624,7 @@ def test_the_relaunch_is_detached_so_ssh_can_return():
     """The one thing the fake device cannot show: a launcher left attached to
     the ssh session's stdio keeps the session — and the deploy — open."""
     deploy = (_DIR / "deploy.sh").read_text()
-    relaunch = next(ln for ln in deploy.splitlines() if "launch_ghost.sh >" in ln)
+    relaunch = next(ln for ln in deploy.splitlines() if 'launch_ghost.sh" >' in ln)
     assert relaunch.rstrip().endswith("> /dev/null 2>&1 < /dev/null &"), relaunch
 
 

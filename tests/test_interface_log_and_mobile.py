@@ -1,7 +1,7 @@
 """interface/server.py log-stream + robustness fixes (2026-07-12).
 
 Found via a live audit: the interface server's tail followed
-``/Users/vasilis/AI/Logs/ghost-agent.log`` — a path that DOES NOT EXIST
+``~/AI/Logs/ghost-agent.log`` — a path that DOES NOT EXIST
 (missing ``Data/``) — so the web UI's live log stream (face pulses, planner
 monologue) was silently dead in production. Compounding it, uvicorn owns
 sys.argv in the prod deployment, so the ``--agent-log`` flag could never
@@ -27,11 +27,13 @@ def _server():
 
 class TestAgentLogPath:
     def test_default_log_path_exists_family(self):
-        # The default must point under /Users/vasilis/Data/AI/Logs — the old
-        # default dropped the `Data/` segment and tailed a ghost file.
+        # The default must point under ~/Data/AI/Logs — the old default
+        # dropped the `Data/` segment and tailed a ghost file. §5AL: under
+        # the home of whoever runs the server, not one host's home folder.
         s = _server()
         assert "/Data/AI/Logs/" in s._DEFAULT_AGENT_LOG
-        assert "/Users/vasilis/AI/" not in s._DEFAULT_AGENT_LOG
+        if not os.environ.get("GHOST_AGENT_LOG"):
+            assert s._DEFAULT_AGENT_LOG == os.path.expanduser("~/Data/AI/Logs/ghost-agent.log")
 
     def test_env_var_is_the_override_mechanism(self):
         # uvicorn owns argv in prod, so GHOST_AGENT_LOG must be consulted.

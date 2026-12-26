@@ -84,7 +84,7 @@ _LOG_FMT = "%(asctime)s %(levelname)s:%(name)s:%(message)s"
 # file is its own sibling path.
 _BOT_LOG_PATH = os.environ.get(
     "GHOST_SLACKBOT_LOG",
-    "/Users/vasilis/Data/AI/Logs/ghost-slack-bot.info.log")
+    os.path.expanduser("~/Data/AI/Logs/ghost-slack-bot.info.log"))
 _stderr_handler = logging.StreamHandler()
 _stderr_handler.setLevel(logging.WARNING)
 _log_handlers: list = [_stderr_handler]
@@ -157,7 +157,7 @@ AUTH_HEADERS = {"X-Ghost-Key": GHOST_API_KEY} if GHOST_API_KEY else {}
 
 # The agent's LIVE pretty-log stream (for the status tailer). The old default
 # pointed at the bot's own stderr in a path tree that doesn't exist.
-DEFAULT_AGENT_LOG = "/Users/vasilis/Data/AI/Logs/ghost-agent.log"
+DEFAULT_AGENT_LOG = os.path.expanduser("~/Data/AI/Logs/ghost-agent.log")   # §5AL: no one host's home folder
 LOG_FILE_PATH = os.environ.get("GHOST_AGENT_LOG", DEFAULT_AGENT_LOG)
 
 # ---------------------------------------------------------------------------
@@ -172,7 +172,7 @@ LOG_FILE_PATH = os.environ.get("GHOST_AGENT_LOG", DEFAULT_AGENT_LOG)
 # ---------------------------------------------------------------------------
 MAINTENANCE_FILE = os.environ.get(
     "GHOST_SLACK_MAINTENANCE_FILE",
-    "/Users/vasilis/Data/AI/Logs/ghost-slack-maintenance")
+    os.path.expanduser("~/Data/AI/Logs/ghost-slack-maintenance"))
 MAINTENANCE_DEFAULT_TEXT = ("🔧 The agent is down for maintenance — "
                             "please try again later.")
 _MAINTENANCE_TEXT_MAX = 1500
@@ -561,7 +561,7 @@ def _log_unauthorized(kind: str, event: dict) -> None:
 # ---------------------------------------------------------------------------
 REPLY_INDEX_PATH = os.environ.get(
     "GHOST_SLACK_REPLY_INDEX",
-    "/Users/vasilis/Data/AI/Logs/ghost-slack-reply-index.json")
+    os.path.expanduser("~/Data/AI/Logs/ghost-slack-reply-index.json"))
 _REPLY_INDEX: "OrderedDict[str, dict]" = OrderedDict()
 _REPLY_INDEX_MAX = 500
 # Has this process actually LOADED the on-disk index? `_save_reply_index`

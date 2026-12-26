@@ -6,7 +6,7 @@ no-op control must SURVIVE (full set), a known-bad control must DIE.    python3 
 """
 import os, shutil, subprocess, sys, signal, filecmp, glob
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 AG = "src/ghost_agent/core/agent.py"; CC = "src/ghost_agent/core/code_claims.py"; ST = "src/ghost_agent/core/strikes.py"
 EX = "src/ghost_agent/tools/execute.py"; TF = "src/ghost_agent/tools/tool_failure.py"; DK = "src/ghost_agent/sandbox/docker.py"
 PR = "src/ghost_agent/core/prompts.py"; RG = "src/ghost_agent/tools/registry.py"; FS = "src/ghost_agent/tools/file_system.py"

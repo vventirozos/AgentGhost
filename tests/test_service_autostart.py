@@ -24,7 +24,7 @@ The two failures being pinned:
      data directory. The "live postgres is left alone" case is the important
      half and is tested with a real running process, not a mock.
 
-Both scripts live at the ops-script location (/Users/vasilis/Data/AI/bin,
+Both scripts live at the ops-script location (~/Data/AI/bin,
 outside this repo), so every test SKIPS when they are not deployed — same
 convention as tests/test_remote_serve_scripts.py.
 """
@@ -39,7 +39,7 @@ import tempfile
 
 import pytest
 
-OPS_BIN = os.environ.get("GHOST_OPS_BIN", "/Users/vasilis/Data/AI/bin")
+OPS_BIN = os.environ.get("GHOST_OPS_BIN") or os.path.expanduser("~/Data/AI/bin")
 AGENT_LAUNCHER = os.path.join(OPS_BIN, "start-ghost-agent.sh")
 POSTGRES_LAUNCHER = os.path.join(OPS_BIN, "start-postgres.sh")
 ORBSTACK_LAUNCHER = os.path.join(OPS_BIN, "start-orbstack-engine.sh")

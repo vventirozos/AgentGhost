@@ -82,12 +82,12 @@ def test_eviction_prefers_stale_credit_over_fresh_use(tmp_path):
 def test_an_episode_is_redacted(tmp_path):
     em = _em(tmp_path)
     em.record_episode("read my .env", actions=[{"tool": "file_system",
-                      "result": "OPENAI_API_KEY=sk-live-abcdefghijklmnopqrstuvwxyz123456 at /Users/vasilis/x"}],
+                      "result": "OPENAI_API_KEY=sk-live-abcdefghijklmnopqrstuvwxyz123456 at /Users/elena/x"}],
                       outcome="it holds OPENAI_API_KEY=sk-live-abcdefghijklmnopqrstuvwxyz123456", success=True)
     with sqlite3.connect(em.db_path) as c:
         blob = json.dumps(c.execute("SELECT outcome FROM episodes").fetchall()
                           + c.execute("SELECT result FROM episode_actions").fetchall())
-    assert "sk-live-abcdefghijklmnopqrstuvwxyz123456" not in blob and "/Users/vasilis" not in blob
+    assert "sk-live-abcdefghijklmnopqrstuvwxyz123456" not in blob and "/Users/elena" not in blob
 
 
 def test_a_reindexed_twin_carries_the_episodes_own_date(tmp_path):

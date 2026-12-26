@@ -4,9 +4,9 @@ versus (keep) with reasoning_content?  Uses /v1/chat/completions on the live ser
 and renders, as for the agent).  Clean only when the llama log shows no other task in the window.
 python -I hist.py [reps]"""
 import json, os, re, sys, time, urllib.request
-sys.path.insert(0, "/private/tmp/claude-501/-Users-vasilis-Data-AI-Agent/b215a9f5-572f-4cfd-8d27-27d2d096231c/scratchpad/effort_tpl")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import measure as M, render as R
-LOG = "/Users/vasilis/Data/AI/Logs/llama-server.log"
+LOG = os.path.expanduser("~/Data/AI/Logs/llama-server.log")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hist.jsonl")
 ASKS = ["What is the newest llama.cpp release, and what changed in it?",
         "Search the web for today's weather forecast in Athens and summarise it.",

@@ -18,8 +18,8 @@ the vectors change. The agent MUST be stopped first (Chroma is single-writer;
 a concurrent process risks HNSW corruption).
 
 Usage:
-    GHOST_HOME=/Users/vasilis/Data/AI/Data/ \
-    PYTHONPATH=src /Users/vasilis/Data/AI/.agent.venv/bin/python \
+    GHOST_HOME=~/Data/AI/Data/ \
+    PYTHONPATH=src ~/Data/AI/.agent.venv/bin/python \
         scripts/reembed_memory.py [--dry-run]
 """
 from __future__ import annotations
@@ -51,7 +51,7 @@ def main() -> int:
 
     ghost_home = os.environ.get("GHOST_HOME")
     if not ghost_home:
-        print("ERROR: set GHOST_HOME (e.g. /Users/vasilis/Data/AI/Data/)")
+        print("ERROR: set GHOST_HOME (e.g. ~/Data/AI/Data/)")
         return 2
     chroma_dir = Path(ghost_home) / "system" / "memory"
     if not chroma_dir.exists():

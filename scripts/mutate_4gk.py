@@ -30,7 +30,7 @@ import hashlib, os, shutil, signal, subprocess, sys, time
 
 TREE = sys.argv[sys.argv.index("--tree") + 1]
 PRIS = sys.argv[sys.argv.index("--pristine") + 1]
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 
 FS = "src/ghost_agent/tools/file_system.py"
 SEARCH = "src/ghost_agent/tools/search.py"

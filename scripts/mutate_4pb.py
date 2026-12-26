@@ -9,7 +9,7 @@ control that must SURVIVE and a known-bad control that must DIE.
 """
 import os, shutil, subprocess, sys, signal, filecmp
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 IG = "src/ghost_agent/tools/image_gen.py"
 SP = "src/ghost_agent/tools/subject_photos.py"
 NODE = "interface/externals/image_generation/img_gen_server.py"

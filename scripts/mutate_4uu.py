@@ -6,7 +6,7 @@ SURVIVE, a known-bad control must DIE.      python3 scripts/mutate_4uu.py [-jN] 
 """
 import os, subprocess, sys, glob
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 PC = "src/ghost_agent/core/page_check.py"; CC = "src/ghost_agent/core/code_claims.py"; EL = "src/ghost_agent/core/env_limits.py"
 CL = "src/ghost_agent/tools/checklist.py"; SC = "src/ghost_agent/tools/scaffold.py"; BT = "src/ghost_agent/tools/browser_tailnet.py"
 LB = "src/ghost_agent/tools/labs.py"; FS = "src/ghost_agent/tools/file_system.py"; AG = "src/ghost_agent/core/agent.py"

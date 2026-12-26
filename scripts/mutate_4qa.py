@@ -5,7 +5,7 @@ known-bad control must DIE.    python3 scripts/mutate_4qa.py [all|check|rerun M1
 """
 import os, shutil, subprocess, sys, signal, filecmp, glob
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 PA = "src/ghost_agent/core/project_advancer.py"; PR = "src/ghost_agent/core/project_research.py"
 TD = "src/ghost_agent/core/task_deliverable.py"; CE = "src/ghost_agent/core/coding_executor.py"
 PJ = "src/ghost_agent/tools/projects.py"; FS = "src/ghost_agent/tools/file_system.py"

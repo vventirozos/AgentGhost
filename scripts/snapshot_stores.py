@@ -4,8 +4,8 @@
 The agent takes one itself, at most daily, in its idle (dream) cycle. Use this
 before a repair or to check a snapshot:
 
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/snapshot_stores.py [--tag pre-repair] [--dest DIR]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/snapshot_stores.py [--tag pre-repair] [--dest DIR]
   ... scripts/snapshot_stores.py --verify <snapshot dir>
 
 RESTORE (agent STOPPED — `sudo launchctl bootout system/com.local.ghost-agent`):
@@ -42,19 +42,19 @@ def main(argv=None) -> int:
     from ghost_agent.memory.snapshot import restore_memory, take_snapshot, verify_snapshot
     if a.accept_empty:
         from ghost_agent.memory import store_watch
-        _mem = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory"
+        _mem = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory"
         done = store_watch.forget_known(_mem, a.accept_empty)
         print(json.dumps({"store": a.accept_empty, "cleared": done}))
         return 0 if done else 1
     if a.restore:
-        res = restore_memory(Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")), Path(a.restore))
+        res = restore_memory(Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/"))), Path(a.restore))
         print(json.dumps(res, indent=1))
         return 0 if res.get("ok") else 1
     if a.verify:
         problems = verify_snapshot(Path(a.verify))
         print(json.dumps({"snapshot": a.verify, "problems": problems}, indent=1))
         return 1 if problems else 0
-    home = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/"))
+    home = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/")))
     res = take_snapshot(home, Path(a.dest) if a.dest else None, a.tag)
     print(json.dumps(res, indent=1))
     return 0 if res.get("ok") else 1

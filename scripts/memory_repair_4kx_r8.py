@@ -5,15 +5,15 @@ graph_pruned_archive.jsonl. Only these five; each must be in the archive as a
 `prune_stale_edges` row, be an owner fact under the CURRENT rule, and not be
 live already — else nothing is applied.
 Run with the agent STOPPED; memory dir backed up first (without *.bak).
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/memory_repair_4kx_r8.py [--apply]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/memory_repair_4kx_r8.py [--apply]
 """
 import json, os, shutil, sqlite3, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 APPLY = "--apply" in sys.argv
-MEM = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory"
+MEM = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory"
 RESTORE_EDGES = [["user", "HAS_CONDITION", "asthma"], ["user", "HAS_CONDITION", "hay fever"],
                  ["user", "HAS_MEDICATION", "ventolin"], ["user", "TAKES_MEDICATION", "ventolin"],
                  ["user", "HAS_COMPANION", "elena"]]
@@ -70,7 +70,7 @@ if __name__ == "__main__" and "--apply" in __import__("sys").argv:
     from pathlib import Path as _P4mr
     _sys4mr.path.insert(0, str(_P4mr(__file__).resolve().parents[1] / "src"))
     from ghost_agent.memory.store_lock import assert_no_other_writer as _no_other_writer
-    _no_other_writer(_P4mr(_os4mr.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory",
+    _no_other_writer(_P4mr(_os4mr.environ.get("GHOST_HOME", _os4mr.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory",
                      _P4mr(__file__).name)
 
 

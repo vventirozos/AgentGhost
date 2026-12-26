@@ -7,12 +7,12 @@ trajectory corpus, against the LIVE critic/main nodes, so an OLD and a NEW
 copy of the verifier code can be compared on the same labelled set:
 
     # baseline snapshot
-    PYTHONPATH=src /Users/vasilis/Data/AI/.agent.venv/bin/python \\
+    PYTHONPATH=src ~/Data/AI/.agent.venv/bin/python \\
         scripts/refute_replay.py \\
-        --src /Users/vasilis/.claude/jobs/d97bd0f9/tmp/baseline/src \\
+        --src ~/.claude/jobs/d97bd0f9/tmp/baseline/src \\
         --out /tmp/refute_replay.baseline.jsonl
     # current repo
-    PYTHONPATH=src /Users/vasilis/Data/AI/.agent.venv/bin/python \\
+    PYTHONPATH=src ~/Data/AI/.agent.venv/bin/python \\
         scripts/refute_replay.py --out /tmp/refute_replay.new.jsonl
 
 WHAT IS FAITHFUL
@@ -66,11 +66,11 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_SRC = REPO / "src"
-DEFAULT_LABELS = Path("/Users/vasilis/.claude/jobs/d97bd0f9/tmp/labels.json")
-LIVE_HOME = Path("/Users/vasilis/Data/AI/Data")
+DEFAULT_LABELS = Path(os.path.expanduser("~/.claude/jobs/d97bd0f9/tmp/labels.json"))
+LIVE_HOME = Path(os.path.expanduser("~/Data/AI/Data"))
 TRAJ_ROOT = LIVE_HOME / "system" / "trajectories"
-LAUNCHER = Path("/Users/vasilis/Data/AI/bin/start-ghost-agent.sh")
-KEY_FILE = Path("/Users/vasilis/Data/AI/.ghost_api_key")
+LAUNCHER = Path(os.path.expanduser("~/Data/AI/bin/start-ghost-agent.sh"))
+KEY_FILE = Path(os.path.expanduser("~/Data/AI/.ghost_api_key"))
 
 # Used only if the launcher cannot be read/parsed (kept in sync by hand with
 # the 2026-09-25 exec line).

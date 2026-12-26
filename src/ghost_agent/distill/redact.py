@@ -219,7 +219,7 @@ def _redact_prose_secret(m: "re.Match[str]") -> str:
 
 
 # §4SH (req cb27058e): in CODE the "value" after a secret-ish name is often
-# code, not a secret — `case 'pwd': print('/home/ghost')` was recorded as
+# code, not a secret — `case 'pwd': print('/home/user')` was recorded as
 # `case 'pwd': <REDACTED>'/home/…')`, so the trajectory no longer held what
 # was written. r2: shape rules leaked both ways (`Sunshine(Summer)!` kept,
 # `sys.argv[1]` redacted), so a value is spared only as a call or index on a

@@ -5,7 +5,7 @@ breadcrumb fix, so most passages carry the page's first section. Deletes the
 document (rows, catalogue, outline) and streams the PDF in again.
 
 Run ONLY with the agent stopped (single-writer store); `--apply` writes.
-  PYTHONPATH=src /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/reingest_kb1030.py <pdf> [--apply]
+  PYTHONPATH=src ~/Data/AI/.agent.venv/bin/python scripts/reingest_kb1030.py <pdf> [--apply]
 """
 import os
 import sys
@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 APPLY = "--apply" in sys.argv
-HOME = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/"))
+HOME = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/")))
 MEM = Path(os.environ.get("GHOST_MEMORY_DIR") or HOME / "system" / "memory")
 NAME = "postgresql-18-A4.pdf"
 

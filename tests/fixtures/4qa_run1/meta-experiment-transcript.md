@@ -2,7 +2,7 @@
 
 _Recorded by `probe_model`: the system wrote this file. Each response is the model's verbatim output, unedited._
 
-- model: /Users/vasilis/Data/AI/Models/qwen3.6/heretic/Qwen3.6-35B-A3B-heretic-MTP-APEX-I-Compact.gguf · node: main · temperature: 0.7 · chain: true · thinking: off · recorded 2026-10-19 13:46
+- model: ~/Data/AI/Models/qwen3.6/heretic/Qwen3.6-35B-A3B-heretic-MTP-APEX-I-Compact.gguf · node: main · temperature: 0.7 · chain: true · thinking: off · recorded 2026-10-19 13:46
 
 ## 1. Prompt
 

@@ -976,7 +976,7 @@ arguments - Unterminated string", so it regenerated the same full-size write. Th
   <p>Also in §4SH:</p>
   <ul>
     <li><code>browser operation='evaluate'</code> (or <code>fill</code>, <code>dblclick</code>, <code>wait_for_selector</code>, <code>sleep</code>, <code>goto</code>), with an <code>actions</code> list or a top-level <code>js</code>, runs as <code>interact</code>. The result says the right form. Without actions it is refused with that form. The composed-URL 404 guard covers these too.</li>
-    <li>The trajectory redactor's <code>form_secret_assignment</code> no longer redacts a code value (a call, an index, a type word). <code>case 'pwd': print('/home/ghost')</code> had been recorded as <code>case 'pwd': &lt;REDACTED&gt;'/home/…')</code>.</li>
+    <li>The trajectory redactor's <code>form_secret_assignment</code> no longer redacts a code value (a call, an index, a type word). <code>case 'pwd': print('/home/user')</code> had been recorded as <code>case 'pwd': &lt;REDACTED&gt;'/home/…')</code>.</li>
   </ul>
   <h3 id="4sh-review">After the fresh-eye review (r1–r12) <span class="tag">2026-10-30 &sect;4SH</span></h3>
   <p>Twelve review rounds, each followed by a mutation battery. What the rules are now:</p>

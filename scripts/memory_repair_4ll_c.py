@@ -3,14 +3,14 @@
 (dup_probe, r5) and the 09-22 row of the image request whose lesson was
 retired. By id; each row must still carry its expected text, or nothing is
 applied. Agent STOPPED; backup first.
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/memory_repair_4ll_c.py [--apply]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/memory_repair_4ll_c.py [--apply]
 """
 import json, os, shutil, sys, time
 from pathlib import Path
 
 APPLY = "--apply" in sys.argv
-SYSTEM = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system"
+SYSTEM = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/"))) / "system"
 DIARY = SYSTEM / "selfhood" / "autobiographical.jsonl"
 DIARY_IDS = {  # id prefix -> text the row's summary must contain
     "1d578f23": 'path="dup_probe.py"',
@@ -72,7 +72,7 @@ if __name__ == "__main__" and "--apply" in __import__("sys").argv:
     from pathlib import Path as _P4mr
     _sys4mr.path.insert(0, str(_P4mr(__file__).resolve().parents[1] / "src"))
     from ghost_agent.memory.store_lock import assert_no_other_writer as _no_other_writer
-    _no_other_writer(_P4mr(_os4mr.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory",
+    _no_other_writer(_P4mr(_os4mr.environ.get("GHOST_HOME", _os4mr.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory",
                      _P4mr(__file__).name)
 
 

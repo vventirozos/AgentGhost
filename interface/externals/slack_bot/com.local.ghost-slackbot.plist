@@ -1,15 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
+<!-- §5AL: a TEMPLATE. launchd expands neither ~ nor $HOME, so fill in the two placeholders when installing:
+     sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$(id -un)|g" <this file> | sudo tee /Library/LaunchDaemons/<its name> >/dev/null -->
 <dict>
     <!-- Ghost Agent Slack bot (owner-locked) — system LaunchDaemon.
          Installed at /Library/LaunchDaemons/com.local.ghost-slackbot.plist,
          so it starts at BOOT (no login session needed — matching the prod
-         agent's job) but runs as `vasilis`, NEVER root: the venv, .env and
+         agent's job) but runs as the owner (`__USER__`), NEVER root: the venv, .env and
          logs are all user-owned and the bot needs no privileges.
 
          Install / replace:
-           sudo cp <this> /Library/LaunchDaemons/com.local.ghost-slackbot.plist
+           sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$(id -un)|g" <this> | sudo tee /Library/LaunchDaemons/com.local.ghost-slackbot.plist >/dev/null
            sudo chown root:wheel /Library/LaunchDaemons/com.local.ghost-slackbot.plist
            sudo chmod 644       /Library/LaunchDaemons/com.local.ghost-slackbot.plist
            # ⚠ The log files MUST be writable by UserName below, or launchd
@@ -17,8 +19,8 @@
            #   — silently, before producing ANY output, respawning forever.
            #   (Bit us live 2026-07-11: root-owned logs from an earlier
            #   root-run install; runs=10, no log lines, no clue.)
-           sudo touch /Users/vasilis/Data/AI/Logs/ghost-slack-bot.{log,err}
-           sudo chown vasilis:staff /Users/vasilis/Data/AI/Logs/ghost-slack-bot.{log,err}
+           sudo touch __HOME__/Data/AI/Logs/ghost-slack-bot.{log,err}
+           sudo chown __USER__:staff __HOME__/Data/AI/Logs/ghost-slack-bot.{log,err}
            sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-slackbot.plist
 
          Ops (same model as the prod agent): a plain kill of the bot process
@@ -33,17 +35,17 @@
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
-        <string>/Users/vasilis/Data/AI/Agent/interface/externals/slack_bot/run.sh</string>
+        <string>__HOME__/Data/AI/Agent/interface/externals/slack_bot/run.sh</string>
     </array>
 
     <!-- Run as the user, not root. -->
     <key>UserName</key>
-    <string>vasilis</string>
+    <string>__USER__</string>
     <key>GroupName</key>
     <string>staff</string>
 
     <key>WorkingDirectory</key>
-    <string>/Users/vasilis/Data/AI/Agent/interface/externals/slack_bot</string>
+    <string>__HOME__/Data/AI/Agent/interface/externals/slack_bot</string>
 
     <key>RunAtLoad</key>
     <true/>
@@ -57,8 +59,8 @@
     <integer>30</integer>
 
     <key>StandardOutPath</key>
-    <string>/Users/vasilis/Data/AI/Logs/ghost-slack-bot.log</string>
+    <string>__HOME__/Data/AI/Logs/ghost-slack-bot.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/vasilis/Data/AI/Logs/ghost-slack-bot.err</string>
+    <string>__HOME__/Data/AI/Logs/ghost-slack-bot.err</string>
 </dict>
 </plist>

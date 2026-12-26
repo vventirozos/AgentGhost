@@ -10,7 +10,7 @@ control must DIE.
 import filecmp, glob, os, shutil, signal, subprocess, sys
 
 ROOT = os.environ.get("BATTERY_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 FC = "src/ghost_agent/core/failure_census.py"
 OS_ = "src/ghost_agent/core/owner_seeds.py"
 AG = "src/ghost_agent/core/agent.py"

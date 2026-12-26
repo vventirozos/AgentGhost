@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 WORK = os.environ.get("BATTERY_4XN_DIR") or os.path.join(os.path.dirname(ROOT), ".battery_4xn_char")
 CH = "src/ghost_agent/selfhood/character.py"
 DY = "src/ghost_agent/selfhood/days.py"

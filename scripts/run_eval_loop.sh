@@ -17,9 +17,9 @@
 
 set -u  # catch typos in var names; don't use -e because kill/xargs can exit 1 harmlessly
 
-LOG=/Users/vasilis/Data/AI/Logs/ghost-agent.log
-SANDBOX=/Users/vasilis/Data/AI/Data/sandbox
-MEMDIR=/Users/vasilis/Data/AI/Data/system/memory
+LOG=$HOME/Data/AI/Logs/ghost-agent.log
+SANDBOX=$HOME/Data/AI/Data/sandbox
+MEMDIR=$HOME/Data/AI/Data/system/memory
 DEFAULT_PROMPT='Start a new project called "Build a log parser for Nginx access logs" — kind CODING, goal "Parse 1GB of access logs and emit per-endpoint latency stats".'
 
 RESET=true

@@ -17,7 +17,7 @@
 
 set -u
 
-REPO="${SELFHOOD_REPO:-/Users/vasilis/Data/AI/Agent}"
+REPO="${SELFHOOD_REPO:-$HOME/Data/AI/Agent}"
 GHOST_HOME_DEFAULT="${HOME}/ghost_llamacpp"
 GHOST_HOME="${GHOST_HOME:-$GHOST_HOME_DEFAULT}"
 REPORTS="${SELFHOOD_PROBES_DIR:-$GHOST_HOME/system/selfhood/probes}"

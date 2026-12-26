@@ -39,7 +39,7 @@ import sys
 import time
 from collections import deque
 
-DEFAULT_LOG = "/Users/vasilis/Data/AI/Logs/llama-server.log"
+DEFAULT_LOG = os.path.expanduser("~/Data/AI/Logs/llama-server.log")
 DEFAULT_CTX_MAX = 262144          # fallback until /props or the log tells us
 DEFAULT_SERVER = "http://127.0.0.1:8088"
 

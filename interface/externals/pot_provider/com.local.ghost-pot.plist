@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
+<!-- §5AL: a TEMPLATE. launchd expands neither ~ nor $HOME, so fill in the two placeholders when installing:
+     sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$(id -un)|g" <this file> | sudo tee /Library/LaunchDaemons/<its name> >/dev/null -->
 <dict>
     <!-- Ghost Agent PO-token helper (bgutil-ytdlp-pot-provider server) —
          system LaunchDaemon, §4KE 2026-09-24.
@@ -14,7 +16,7 @@
          only and holds no account, cookie or key.
 
          Install/replace:
-           sudo cp <this> /Library/LaunchDaemons/com.local.ghost-pot.plist
+           sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$(id -un)|g" <this> | sudo tee /Library/LaunchDaemons/com.local.ghost-pot.plist >/dev/null
            sudo chown root:wheel /Library/LaunchDaemons/com.local.ghost-pot.plist
            sudo chmod 644       /Library/LaunchDaemons/com.local.ghost-pot.plist
            sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-pot.plist
@@ -28,7 +30,7 @@
     <key>ProgramArguments</key>
     <array>
         <string>/opt/homebrew/bin/node</string>
-        <string>/Users/vasilis/Data/AI/PotProvider/build/main.js</string>
+        <string>__HOME__/Data/AI/PotProvider/build/main.js</string>
         <string>--port</string>
         <string>4416</string>
         <string>--host</string>
@@ -36,19 +38,19 @@
     </array>
 
     <key>UserName</key>
-    <string>vasilis</string>
+    <string>__USER__</string>
     <key>GroupName</key>
     <string>staff</string>
 
     <key>WorkingDirectory</key>
-    <string>/Users/vasilis/Data/AI/PotProvider</string>
+    <string>__HOME__/Data/AI/PotProvider</string>
 
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>HOME</key>
-        <string>/Users/vasilis</string>
+        <string>__HOME__</string>
     </dict>
 
     <key>RunAtLoad</key>
@@ -58,11 +60,11 @@
     <key>ThrottleInterval</key>
     <integer>15</integer>
 
-    <!-- Log files must be WRITABLE BY vasilis or launchd exits 78 before
+    <!-- Log files must be WRITABLE BY __USER__ or launchd exits 78 before
          the program runs (see memory: launchd UserName log ownership). -->
     <key>StandardOutPath</key>
-    <string>/Users/vasilis/Data/AI/Logs/ghost-pot.log</string>
+    <string>__HOME__/Data/AI/Logs/ghost-pot.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/vasilis/Data/AI/Logs/ghost-pot.err</string>
+    <string>__HOME__/Data/AI/Logs/ghost-pot.err</string>
 </dict>
 </plist>

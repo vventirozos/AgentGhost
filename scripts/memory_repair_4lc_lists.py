@@ -6,15 +6,15 @@ and must equal the live value, or nothing is applied. The vector identity rows
 (`User <key> is …`) are synced to the items; the graph already holds the
 per-item facts (HAS_SON ×2, OWNS ×3, HAS_HOBBY), so no HAS_SONS/HAS_VEHICLES
 edges are added beside them.
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/memory_repair_4lc_lists.py [--apply]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/memory_repair_4lc_lists.py [--apply]
 """
 import json, os, shutil, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 APPLY = "--apply" in sys.argv
-MEM = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory"
+MEM = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory"
 SPLIT = {
     ("relationships", "sons"): ("Markos (born 2016-11-22) and Kosmas (born 2026-03-09)",
                                 ["Markos (born 2016-11-22)", "Kosmas (born 2026-03-09)"]),
@@ -84,7 +84,7 @@ if __name__ == "__main__" and "--apply" in __import__("sys").argv:
     from pathlib import Path as _P4mr
     _sys4mr.path.insert(0, str(_P4mr(__file__).resolve().parents[1] / "src"))
     from ghost_agent.memory.store_lock import assert_no_other_writer as _no_other_writer
-    _no_other_writer(_P4mr(_os4mr.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory",
+    _no_other_writer(_P4mr(_os4mr.environ.get("GHOST_HOME", _os4mr.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory",
                      _P4mr(__file__).name)
 
 

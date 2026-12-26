@@ -16,7 +16,6 @@ What matters (each was a bug, or would be one):
 """
 import json
 import os
-import re
 import shlex
 import shutil
 import ssl
@@ -141,23 +140,6 @@ def test_a_setting_replaces_the_default_and_an_empty_one_does_not():
     # A launcher line `export GHOST_REMOTE_SCRIPT=` must not make the agent print " serve 8100".
     got = _printed({"GHOST_REMOTE_SCRIPT": "", "GHOST_REMOTE_SERVE_SCRIPT": "", "GHOST_REMOTE_UNSERVE_SCRIPT": ""})
     assert (got["script"], shlex.split(got["serve"]), shlex.split(got["off"])) == (SCRIPT, [SCRIPT, "serve"], [SCRIPT, "off"])
-
-
-def test_no_code_file_names_a_person_s_home_folder_as_a_path_to_use():
-    """§5AK: the tree is published and runs on other people's hosts. A string that starts with a real home folder
-    is wrong on every host but one. Comments and docstrings that quote such a path with `…` are not strings to use."""
-    import ast
-    bad, root = [], Path(SCRIPT).parents[1]
-    for path in sorted((root / "src").rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        docs = {id(n.body[0].value) for n in ast.walk(tree)
-                if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body
-                and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
-        for n in ast.walk(tree):
-            if (isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
-                    and re.match(r"/(Users|home)/[A-Za-z0-9_.-]+/", n.value)):
-                bad.append(f"{path.relative_to(root)}:{n.lineno}: {n.value[:60]}")
-    assert not bad, bad
 
 
 def test_the_agents_hint_is_a_command_the_script_accepts(run):

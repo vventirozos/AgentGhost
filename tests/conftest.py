@@ -460,7 +460,7 @@ def _isolate_ghost_home(_ghost_home_base):
     fixture's patch too. Measured 2026-08-24:
 
         GHOST_HOME during test : .../isolated_ghost_homes0/0
-        GHOST_HOME after undo(): /Users/vasilis/Data/AI/Data
+        GHOST_HOME after undo(): ~/Data/AI/Data
 
     — the live store, for the remainder of the test. Four tests call
     `undo()` in their body today; the guard above exists precisely
@@ -525,7 +525,7 @@ def _isolate_live_side_files():
     fixture's patch too. Measured 2026-08-24:
 
         GHOST_HOME during test : .../isolated_ghost_homes0/0
-        GHOST_HOME after undo(): /Users/vasilis/Data/AI/Data
+        GHOST_HOME after undo(): ~/Data/AI/Data
 
     — the live store, for the remainder of the test. Four tests call
     `undo()` in their body today; the guard above exists precisely

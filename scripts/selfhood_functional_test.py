@@ -14,7 +14,7 @@ five proposals:
 Assumes:
   - Agent live on http://127.0.0.1:8000 (the orchestrator script
     starts / kills it as needed; this script DOES NOT restart it)
-  - GHOST_HOME=/Users/vasilis/Data/AI/Data
+  - GHOST_HOME=~/Data/AI/Data
   - PYTHONPATH includes src/
 
 Usage:
@@ -46,7 +46,7 @@ import httpx
 from ghost_agent.selfhood import SelfModel
 from ghost_agent.selfhood.schema import Experience
 
-GHOST_HOME = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data"))
+GHOST_HOME = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data")))
 SELFHOOD_DIR = GHOST_HOME / "system" / "selfhood"
 
 

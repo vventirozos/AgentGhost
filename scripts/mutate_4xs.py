@@ -5,7 +5,7 @@ Each mutant runs the pin file in a throwaway copy of src/ and tests/ — the rea
 """
 import os, shutil, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PY = "/Users/vasilis/Data/AI/.agent.venv/bin/python"
+PY = sys.executable
 RC, RL, RP, RG, RH, RR = (f"src/ghost_agent/tools/{n}.py" for n in ("report_charts", "report_layout", "report_pdf", "registry", "report_html", "report_runner"))
 RM = "src/ghost_agent/tools/report_markdown.py"
 PINS = ["tests/test_4xs_report_figures.py", "tests/test_report_pdf_tool.py"]

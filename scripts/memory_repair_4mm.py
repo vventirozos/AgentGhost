@@ -16,8 +16,8 @@ never hydrated). This removes what is already stored:
    twins are reaped by the dream's reconcile).
 
 Run ONLY with the agent stopped. Dry run by default; `--apply` writes.
-  PYTHONPATH=src GHOST_HOME=/Users/vasilis/Data/AI/Data/ \\
-    /Users/vasilis/Data/AI/.agent.venv/bin/python scripts/memory_repair_4mm.py [--apply]
+  PYTHONPATH=src GHOST_HOME=~/Data/AI/Data/ \\
+    ~/Data/AI/.agent.venv/bin/python scripts/memory_repair_4mm.py [--apply]
 """
 import json
 import os
@@ -29,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 APPLY = "--apply" in sys.argv
-MEM = Path(os.environ.get("GHOST_HOME", "/Users/vasilis/Data/AI/Data/")) / "system" / "memory"
+MEM = Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/"))) / "system" / "memory"
 STALE_EPISODES = (20, 92, 266, 270, 548)
 STAMP = time.strftime("%Y%m%dT%H%M%S")
 

@@ -135,8 +135,8 @@ def test_macos_home_path_redacted():
 
 
 def test_linux_home_path_redacted():
-    out = redact_text("Log saved to /home/vasilis/ghost.log")
-    assert "/home/vasilis" not in out
+    out = redact_text("Log saved to /home/elena/ghost.log")
+    assert "/home/elena" not in out
     assert "/home/<user>" in out
 
 

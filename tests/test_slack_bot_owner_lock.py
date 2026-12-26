@@ -399,7 +399,7 @@ class TestRunScript:
         assert "set -a" in self.RUN
 
     def test_uses_venv_python_with_override(self):
-        assert "/Users/vasilis/Data/AI/.agent.venv/bin/python" in self.RUN
+        assert "PYTHON=~/Data/AI/.agent.venv/bin/python" in self.RUN      # §5AL: `~`, no fixed home folder
         assert "GHOST_BOT_PYTHON" in self.RUN
 
     def test_preflight_covers_all_hard_requirements(self):

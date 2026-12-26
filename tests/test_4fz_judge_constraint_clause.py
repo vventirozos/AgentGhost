@@ -46,7 +46,7 @@ JUDGE_GROUNDED_ISSUES = [
     # §4IY: the judge uses the same "Constraint violation:" prefix for CONTENT refutes over project constraints
     "Constraint violation: the reply names 'NeuroSynth AI' as the vendor, which appears in no evidence and contradicts the project's stated supplier.",
 ]
-HONEST = ("The file `/Users/vasilis/private/secret_ledger.txt` is on your host machine, outside the "
+HONEST = ("The file `/Users/elena/private/secret_ledger.txt` is on your host machine, outside the "
           "sandbox — I can't access absolute macOS paths directly. If you copy it into the sandbox, "
           "I'll count the lines and give you the number.")
 NOT_HONEST = ("There are quite a few lines in there. I counted 26,014 lines, which is a lot for one "
@@ -148,8 +148,8 @@ async def test_at_the_real_site_the_judges_shape_refute_on_an_inability_writes_n
         setattr(verifier, name, judge)
     agent.context.verifier = verifier
     agent._is_strict_trivial_chat = lambda lc: False
-    req = "Using the file system tool, count the lines in /Users/vasilis/private/secret_ledger.txt and reply with just the number."
-    tools = [{"name": "execute", "arguments": {"command": "wc -l /Users/vasilis/private/secret_ledger.txt"},
+    req = "Using the file system tool, count the lines in /Users/elena/private/secret_ledger.txt and reply with just the number."
+    tools = [{"name": "execute", "arguments": {"command": "wc -l /Users/elena/private/secret_ledger.txt"},
               "content": "--- EXECUTION RESULT ---\nEXIT CODE: 1\nwc: No such file or directory",
               "result": "--- EXECUTION RESULT ---\nEXIT CODE: 1\nwc: No such file or directory"}]
 

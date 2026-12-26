@@ -285,7 +285,9 @@ def test_the_lookup_runs_at_request_start():
     assert "_effort_default_refresh" in awaited
 
 
-TEMPLATE = "/Users/vasilis/Data/AI/Models/qwen3.8/qwen38-27b-effort-moved.jinja"
+import os
+
+TEMPLATE = os.path.expanduser("~/Data/AI/Models/qwen3.8/qwen38-27b-effort-moved.jinja")
 
 
 @pytest.mark.parametrize("tools", [None, [{"type": "function", "function": {"name": "f", "parameters": {}}}]])

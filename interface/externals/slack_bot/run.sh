@@ -30,7 +30,9 @@ for envfile in "$SCRIPT_DIR/.env" ".env"; do
 done
 
 # The agent venv has slack_bolt/httpx; bare python3 usually doesn't.
-PYTHON="${GHOST_BOT_PYTHON:-/Users/vasilis/Data/AI/.agent.venv/bin/python}"
+# §5AL: `~`, not a fixed home folder and not $HOME (bash resolves `~` for the user even when HOME is unset).
+PYTHON="${GHOST_BOT_PYTHON:-}"
+[ -n "$PYTHON" ] || PYTHON=~/Data/AI/.agent.venv/bin/python
 if [ ! -x "$PYTHON" ]; then
     echo "Warning: $PYTHON not found — falling back to python3 on PATH" >&2
     PYTHON="$(command -v python3)"
