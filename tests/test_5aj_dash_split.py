@@ -331,3 +331,13 @@ def test_the_row_at_the_top_is_quiet_until_it_is_needed(desk):
     pg.wait_for_function(f"({look})('#new').light > 210")
     pg.evaluate("document.querySelector('#bell').append(document.createElement('b'))")      # something new
     pg.wait_for_function(f"({look})('#bell').light > 210")
+
+
+def test_the_home_screen_shows_the_ghost(phone):  # noqa: F811
+    """§5AM: without an icon named in the page an iPhone may put a letter or a small picture of the page on its home screen."""
+    pg = phone()
+    href, title = pg.evaluate("[document.querySelector('link[rel=apple-touch-icon]').getAttribute('href'), document.querySelector('meta[name=apple-mobile-web-app-title]').content]")
+    assert title == "Ghost"
+    assert href.startswith("/static/") and "?" not in href, "Safari has skipped icons with a query"
+    png = (Path(H.__file__).resolve().parents[1] / "interface" / href.lstrip("/")).read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and int.from_bytes(png[16:20], "big") == int.from_bytes(png[20:24], "big") == 180

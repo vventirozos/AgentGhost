@@ -1178,12 +1178,15 @@ async def get_manifest(key: str | None = None, page: str | None = None):
         "background_color": "#05060a",
         "theme_color": "#05060a",
         "icons": [
-            # ?v= busts icon caches on artwork swaps (ghost since
-            # 2026-08-01); an installed PWA still shows the OLD icon until
-            # removed and re-added — iOS snapshots it at install time.
-            {"src": "/static/icons/icon-192.png?v=2", "sizes": "192x192",
+            # No ?v= (§5AM): Safari has been seen skipping icons with a query,
+            # so new artwork needs a new file name. An installed app shows its
+            # OLD icon until removed and re-added — iOS snapshots it at
+            # install time.
+            {"src": "/static/icons/ghost-180.png", "sizes": "180x180",
              "type": "image/png"},
-            {"src": "/static/icons/icon-512.png?v=2", "sizes": "512x512",
+            {"src": "/static/icons/ghost-192.png", "sizes": "192x192",
+             "type": "image/png"},
+            {"src": "/static/icons/ghost-512.png", "sizes": "512x512",
              "type": "image/png"},
         ],
     }
@@ -1201,7 +1204,7 @@ async def get_manifest(key: str | None = None, page: str | None = None):
 #: still has these to fall back on. Unauthenticated on purpose, exactly
 #: like the /static mount they alias: an icon is not a secret, and gating
 #: it is what produces a generated letter tile instead of the ghost.
-_ICON_180 = static_dir / "icons" / "icon-180.png"
+_ICON_180 = static_dir / "icons" / "ghost-180.png"
 
 
 @app.get("/apple-touch-icon.png", include_in_schema=False)

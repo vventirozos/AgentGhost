@@ -22,6 +22,11 @@ Entries before 2026-12-08 were written afterwards from that journal.
   at the `remote.sh` that came with its own code. Before, it printed a path that existed on one computer only, so on any
   other host the command failed. `GHOST_REMOTE_SCRIPT` still names a script of your own. (§5AK)
 
+## 2026-12-26 — The dashboard names the ghost as its icon
+
+- Browser tabs and saved pages of the dashboard have the ghost and the name "Ghost" to use. An iPhone may still show a letter
+  on its home screen; why is not known yet. (§5AM)
+
 ## 2026-12-26 — The dashboard without its boxes, with the conversation on both sides of the cloud
 
 - The twelve tool boxes are gone from the computer's view too. The cloud is larger and stands free in the middle: Ghost's

@@ -64246,3 +64246,11 @@ uncensored build comes from a two-day-old community upload, quantized locally.
 - **Mutants** (by hand, in the worktree): 20 breaks, 20 noticed. The first run was worthless: the suite's API key was missing, six tests failed before any break, and the guard failed on its own expected strings once the file was tracked. A baseline run before the breaks showed both.
 - **Not verified here:** the handheld deploy against the real device, and the three launchd templates installed from scratch (the installed copies on the hosts are untouched and keep working).
 - **Lesson.** Run the unbroken tree through the same command before counting kills. A guard that reads tracked files does not see itself until it is added.
+
+## §5AM — The dashboard names the ghost as its icon (operator 12-26: "when i save it's bookmark to the homescreen i want it to show a ghost as icon")
+
+- **Not solved on the operator's iPhone:** the home screen still shows the letter "G". The change below is right in itself and stays.
+- **Change.** The dashboard's page named no icon; the original interface does. `interface/static/dash/index.html` now has the touch icon, the icon for browser tabs and the name "Ghost". The web app manifest (`interface/server.py`) lists its icons without a query string and has the 180 px one too. New files `ghost-180/192/512.png`: the same picture without the metadata the old files carry.
+- **Tried and wrong:** first the missing link, then the `?v=2` in the manifest's addresses, then metadata in the files or an answer iOS remembered for the old names. The log shows the phone fetching the page's icons and the fallback addresses with status 200 each time, and drawing the letter all the same. Clearing Safari's website data was suggested; whether it was tried is not known.
+- An installed icon is a copy made when the page was added: remove it and add it again after a change.
+- **Checked:** the interface's tests, and the addresses on the live server. The home screen itself exists only on a real iPhone.

@@ -72,6 +72,9 @@ def test_the_app_installed_from_the_dashboard_opens_the_dashboard():
     c, key = D._client(), server.GHOST_API_KEY
     assert c.get("/manifest.webmanifest", params={"key": key, "page": "dash"}).json()["start_url"].startswith("/dash?key=")
     assert c.get("/manifest.webmanifest", params={"key": key}).json()["start_url"].startswith("/?key=")
+    icons = c.get("/manifest.webmanifest", params={"key": key, "page": "dash"}).json()["icons"]
+    assert {i["sizes"] for i in icons} >= {"180x180", "512x512"} and not any("?" in i["src"] for i in icons)      # §5AM: an iPhone skips those
+    assert all(c.get(i["src"]).headers["content-type"] == "image/png" for i in icons)
     assert c.get("/manifest.webmanifest", params={"key": key, "page": "//evil.example"}).json()["start_url"].startswith("/?key=")
     assert "&page=dash" in c.get("/dash", params={"key": key}).text
     assert "&page=dash" not in c.get("/", params={"key": key}).text
