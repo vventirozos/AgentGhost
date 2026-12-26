@@ -74,9 +74,14 @@ SUGGESTED_PORTS = "8100-8104"
 # 2026-12-18: ONE script, `remote.sh serve|funnel|off|status` (it replaced
 # serve-remote.sh / unserve-remote.sh). The two names below are COMMAND
 # PREFIXES, written before a port: `<prefix> 8100`.
-REMOTE_SCRIPT = os.environ.get("GHOST_REMOTE_SCRIPT", "/Users/vasilis/Data/AI/bin/remote.sh")
-REMOTE_SERVE_SCRIPT = os.environ.get("GHOST_REMOTE_SERVE_SCRIPT", f"{REMOTE_SCRIPT} serve")
-REMOTE_UNSERVE_SCRIPT = os.environ.get("GHOST_REMOTE_UNSERVE_SCRIPT", f"{REMOTE_SCRIPT} off")
+# §5AK: the default is THIS checkout's own `bin/remote.sh`, so the path the
+# agent prints exists on every host. It was one host's absolute path before,
+# and a second host printed a command that did not exist there.
+_OWN_REMOTE_SCRIPT = str(Path(__file__).resolve().parents[3] / "bin" / "remote.sh")
+REMOTE_SCRIPT = os.environ.get("GHOST_REMOTE_SCRIPT") or _OWN_REMOTE_SCRIPT
+# Quoted for the shell: the owner pastes the line, and a checkout may live in a folder with a space in its name.
+REMOTE_SERVE_SCRIPT = os.environ.get("GHOST_REMOTE_SERVE_SCRIPT") or f"{shlex.quote(REMOTE_SCRIPT)} serve"
+REMOTE_UNSERVE_SCRIPT = os.environ.get("GHOST_REMOTE_UNSERVE_SCRIPT") or f"{shlex.quote(REMOTE_SCRIPT)} off"
 
 MAX_SERVICES = 5
 #: §4UY C13: at the cap, on the OWNER's own turn, a conversation's (project-less) server IDLE this long (no start,

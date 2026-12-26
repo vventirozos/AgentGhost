@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — The command for remote access is right on every host
+
+- When Ghost starts a small server and tells you how to reach it from another device, the command it prints now points
+  at the `remote.sh` that came with its own code. Before, it printed a path that existed on one computer only, so on any
+  other host the command failed. `GHOST_REMOTE_SCRIPT` still names a script of your own. (§5AK)
+
 ## 2026-12-26 — The dashboard without its boxes, with the conversation on both sides of the cloud
 
 - The twelve tool boxes are gone from the computer's view too. The cloud is larger and stands free in the middle: Ghost's

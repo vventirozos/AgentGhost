@@ -266,7 +266,7 @@
     <code>127.0.0.1:&lt;port&gt;</code>.</li>
     <li><strong>Put it on the tailnet (operator, one command).</strong>
     Published ports bind host loopback only — deliberately, since the agent's
-    own API runs on this host. Expose one to your tailnet with the operator's helper script (<code>bin/remote.sh</code> in this repository, linked from the ops folder on <code>PATH</code>; the agent prints the path in <code>GHOST_REMOTE_SCRIPT</code>). Since 2026-12-18 it is one script, <code>remote.sh</code>, in place of <code>serve-remote.sh</code> / <code>unserve-remote.sh</code> (and the public pair <code>funnel-remote.sh</code> / <code>unfunnel-remote.sh</code>):
+    own API runs on this host. Expose one to your tailnet with the operator's helper script (<code>bin/remote.sh</code> in this repository). The agent prints the full path of that file in its own checkout, quoted for the shell, so the command is right wherever the checkout is; <code>GHOST_REMOTE_SCRIPT</code> names another script. Before 2026-12-26 the default was one host's absolute path, and an agent on a second host printed a command that did not exist there. Since 2026-12-18 it is one script, <code>remote.sh</code>, in place of <code>serve-remote.sh</code> / <code>unserve-remote.sh</code> (and the public pair <code>funnel-remote.sh</code> / <code>unfunnel-remote.sh</code>):
     <pre><code>bin/remote.sh serve 8100     # tailnet only
 # → https://&lt;this-host&gt;.&lt;tailnet&gt;.ts.net:8100/  →  127.0.0.1:8100
 bin/remote.sh off 8100       # remove it (`off` alone, or `off all`: every mapping)

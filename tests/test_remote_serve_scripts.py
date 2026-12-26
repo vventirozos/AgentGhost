@@ -1,8 +1,8 @@
 """The host helper that puts a local port on the tailnet or the public internet (`remote.sh`, 2026-12-18; it
 replaced serve-remote.sh / unserve-remote.sh / funnel-remote.sh / unfunnel-remote.sh).
 
-The script is `bin/remote.sh` in this repository; the ops folder on PATH (`GHOST_REMOTE_SCRIPT`, the path the agent
-prints) holds a link to it. These tests RUN the repository's copy against a fake `tailscale` (GHOST_TAILSCALE_BIN)
+The script is `bin/remote.sh` in this repository, and that file is the path the agent prints (§5AK; `GHOST_REMOTE_SCRIPT`
+names another). The ops folder on PATH may hold a link to it. These tests RUN the repository's copy against a fake `tailscale` (GHOST_TAILSCALE_BIN)
 that keeps a config file and logs each call: nothing here touches the real tailnet.
 
 What matters (each was a bug, or would be one):
@@ -16,10 +16,13 @@ What matters (each was a bug, or would be one):
 """
 import json
 import os
+import re
+import shlex
 import shutil
 import ssl
 import stat
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -95,15 +98,71 @@ def test_is_one_executable_strict_script():
 
 
 def test_the_path_the_agent_prints_is_the_repository_copy():
-    """Where the ops folder is deployed, its remote.sh is a link to this file (as `ghost` and `lab` are)."""
-    if not os.path.lexists(REMOTE_SCRIPT):
-        pytest.skip(f"no ops folder on this host ({REMOTE_SCRIPT})")
-    assert os.path.realpath(REMOTE_SCRIPT) == os.path.realpath(SCRIPT)
+    """§5AK: with no setting, the agent prints this checkout's own bin/remote.sh, a file that exists on every host.
+    Before, the default was one host's absolute path and a second host printed a command that was not there."""
+    got = _printed({})      # a fresh process: this one may have been started with a setting
+    assert got["script"] == SCRIPT and os.path.isfile(SCRIPT)
+    assert shlex.split(got["serve"]) == [SCRIPT, "serve"] and shlex.split(got["off"]) == [SCRIPT, "off"]
+
+
+def _printed(env):
+    """What a fresh agent process prints, with only `env` set of the three GHOST_REMOTE_* settings."""
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GHOST_REMOTE_")}
+    clean["PYTHONPATH"] = str(Path(SCRIPT).parents[1] / "src")
+    code = ("import json; from ghost_agent.sandbox import services as s; "
+            "print(json.dumps({'script': s.REMOTE_SCRIPT, 'serve': s.REMOTE_SERVE_SCRIPT, "
+            "'off': s.REMOTE_UNSERVE_SCRIPT, 'hint': s.remote_access_hint(8100)}))")
+    out = subprocess.run([sys.executable, "-c", code], env={**clean, **env}, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_the_default_does_not_depend_on_the_folder_the_agent_starts_in(tmp_path):
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GHOST_REMOTE_")}
+    clean["PYTHONPATH"] = str(Path(SCRIPT).parents[1] / "src")
+    out = subprocess.run([sys.executable, "-c", "from ghost_agent.sandbox import services as s; print(s.REMOTE_SCRIPT)"],
+                         env=clean, cwd=str(tmp_path), capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().splitlines()[-1] == SCRIPT
+
+
+def test_a_setting_replaces_the_default_and_an_empty_one_does_not():
+    got = _printed({"GHOST_REMOTE_SCRIPT": "/opt/ops/remote.sh"})
+    assert (got["script"], got["serve"], got["off"]) == ("/opt/ops/remote.sh", "/opt/ops/remote.sh serve",
+                                                         "/opt/ops/remote.sh off")
+    assert "    /opt/ops/remote.sh serve 8100\n" in got["hint"] and SCRIPT not in got["hint"]
+    # The owner pastes the printed line into a shell: a folder name with a space must stay one word.
+    got = _printed({"GHOST_REMOTE_SCRIPT": "/opt/my ops/remote.sh"})
+    assert shlex.split(got["serve"]) == ["/opt/my ops/remote.sh", "serve"]
+    assert shlex.split(got["off"]) == ["/opt/my ops/remote.sh", "off"]
+    assert "    '/opt/my ops/remote.sh' serve 8100\n" in got["hint"]
+    got = _printed({"GHOST_REMOTE_SERVE_SCRIPT": "expose", "GHOST_REMOTE_UNSERVE_SCRIPT": "hide"})
+    assert (got["script"], got["serve"], got["off"]) == (SCRIPT, "expose", "hide")
+    # A launcher line `export GHOST_REMOTE_SCRIPT=` must not make the agent print " serve 8100".
+    got = _printed({"GHOST_REMOTE_SCRIPT": "", "GHOST_REMOTE_SERVE_SCRIPT": "", "GHOST_REMOTE_UNSERVE_SCRIPT": ""})
+    assert (got["script"], shlex.split(got["serve"]), shlex.split(got["off"])) == (SCRIPT, [SCRIPT, "serve"], [SCRIPT, "off"])
+
+
+def test_no_code_file_names_a_person_s_home_folder_as_a_path_to_use():
+    """§5AK: the tree is published and runs on other people's hosts. A string that starts with a real home folder
+    is wrong on every host but one. Comments and docstrings that quote such a path with `…` are not strings to use."""
+    import ast
+    bad, root = [], Path(SCRIPT).parents[1]
+    for path in sorted((root / "src").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        docs = {id(n.body[0].value) for n in ast.walk(tree)
+                if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body
+                and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+        for n in ast.walk(tree):
+            if (isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
+                    and re.match(r"/(Users|home)/[A-Za-z0-9_.-]+/", n.value)):
+                bad.append(f"{path.relative_to(root)}:{n.lineno}: {n.value[:60]}")
+    assert not bad, bad
 
 
 def test_the_agents_hint_is_a_command_the_script_accepts(run):
     """`{REMOTE_SERVE_SCRIPT} <port>` and `{REMOTE_UNSERVE_SCRIPT} <port>` are printed to the owner as they stand."""
-    serve, off = REMOTE_SERVE_SCRIPT.split(), REMOTE_UNSERVE_SCRIPT.split()
+    serve, off = shlex.split(REMOTE_SERVE_SCRIPT), shlex.split(REMOTE_UNSERVE_SCRIPT)
     assert serve[0] == off[0] == REMOTE_SCRIPT
     assert run(*serve[1:], "8100")[0] == 0 and _targets(run) == {"8100": ("http://127.0.0.1:8100", False)}
     assert run(*off[1:], "8100")[0] == 0 and _targets(run) == {}

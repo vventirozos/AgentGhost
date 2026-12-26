@@ -9,9 +9,9 @@
 #   unserve-remote.sh [X]   -> remote.sh off [X]            (default: all)
 #   funnel-remote.sh A [B]  -> remote.sh funnel A [B]
 #   unfunnel-remote.sh [X]  -> remote.sh off --public [X]   (default: all)
-# The agent prints `remote.sh serve <port>` to its owner (GHOST_REMOTE_SCRIPT).
-# Lives in the agent repository (bin/remote.sh); the ops folder on PATH holds a
-# link to it. Behaviour is pinned by tests/test_remote_serve_scripts.py.
+# The agent prints the full path of THIS file with `serve <port>` to its owner
+# (GHOST_REMOTE_SCRIPT names another script). Lives in the agent repository
+# (bin/remote.sh); an ops folder on PATH may hold a link to it. Behaviour is pinned by tests/test_remote_serve_scripts.py.
 
 set -euo pipefail
 ME="$(basename "$0")"
