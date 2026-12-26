@@ -392,7 +392,11 @@ def test_a_step_that_began_while_the_tab_was_hidden_gets_its_tile_when_the_tab_i
     page.wait_for_timeout(300)
     assert page.evaluate("Object.keys(window.__boxes)") == []      # a hidden page draws nothing
     _hide(page, False)
-    page.wait_for_function("window.__boxes['Code Sandbox']?.on && window.__boxes['Code Sandbox'].text === 'Running the tests'")
+    page.wait_for_function("window.__boxes['Code Sandbox']?.on")
+    page.evaluate("__sides()")
+    page.wait_for_timeout(400)
+    H._hover(page, "Code Sandbox")
+    page.wait_for_function("document.querySelector('.tile.tip')?.innerText.includes('Running the tests')")
 
 
 def test_a_hidden_tab_still_writes_the_reply_and_catches_up_at_once_when_shown(page):

@@ -16,18 +16,17 @@ W, FULL, SEEN = 393, 695, 365      # an iPhone, measured: the page, and what the
 # The scene's own clock (drawn in software it is far slower than the real one), and what stands where. Places are inside what is seen.
 HOOK = """
 window.__pass = secs => { for (let t = 0; t < secs; t += .05) step(.05); };
-window.__mark = () => { ui = { ...ui, marked: () => true }; }; window.__glow = () => Math.max(...cubes.map(c => c.on));
-window.__pull = name => { const i = cubes.findIndex(c => c.name === name), c = U.uHue.value[i]; return { pull: U.uPull.value[i], red: c.r / (c.r + c.g + c.b) }; };
-window.__shown = () => cubes.some(c => c.g.visible || c.halo.visible); window.__shape = () => cloud.stats().shape; window.__threads = () => cubes.some(c => c.beam.some(o => o.visible));
-window.__work = (name, on = true) => { const i = cubes.findIndex(c => c.name === name); on === 'fails' ? stop(i, '', true) : on ? start(i, '') : stop(i, '', false); };
+window.__glow = () => Math.max(...tools.map(c => c.link));
+window.__pull = name => { const i = tools.findIndex(c => c.name === name), c = U.uHue.value[i]; return { pull: U.uPull.value[i], red: c.r / (c.r + c.g + c.b) }; };
+window.__shape = () => cloud.stats().shape;
+window.__work = (name, on = true) => { const i = tools.findIndex(c => c.name === name); on === 'fails' ? stop(i, true) : on ? start(i) : stop(i, false); };
 // the light of the cloud in its left and in its right half, as shares of red, green and blue
 window.__light = () => { composer.render(); const g = renderer.getContext(), w = g.drawingBufferWidth, h = g.drawingBufferHeight, px = new Uint8Array(w * h * 4), k = h / H, half = [[0, 0, 0], [0, 0, 0]];
   g.readPixels(0, 0, w, h, g.RGBA, g.UNSIGNED_BYTE, px); const R = 1.7 * unit;
   for (let y = Math.max(0, Math.round((H - CY - R) * k)); y < Math.min(h, (H - CY + R) * k); y++) for (let x = Math.round((W / 2 - R) * k); x < (W / 2 + R) * k; x++) { const i = (y * w + x) * 4, t = half[x < w / 2 ? 0 : 1]; if (px[i] + px[i + 1] + px[i + 2] > 150) for (const j of [0, 1, 2]) t[j] += px[i + j]; }
   return half.map(t => { const n = t[0] + t[1] + t[2] || 1; return t.map(v => v / n); }); };
 window.__over = () => over; window.__height = () => CY; window.__quiet = () => { moved = -1e9; }; window.__moving = () => performance.now() - moved < 3000;
-window.__scene = () => { __pass(4); const w = cubes[0].halo.scale.x; return { boxes: cubes.map(c => ({ name: c.name, right: c.right, shown: c.g.visible, ...c.box })),
-  cloud: { y: CY, r: 1.7 * unit }, H, dim: U.uDim.value, fade: U.uFade.value, halo: w, land: cubes.map((c, i) => U.uAnchor.value[i].toArray()), phone: document.body.className }; };
+window.__scene = () => { __pass(4); return { cloud: { y: CY, r: 1.7 * unit }, H, fade: U.uFade.value, phone: document.body.className }; };
 """
 # What a phone's keyboard does to the page. The page keeps its height; what is seen of it shrinks and may slide down over it. `safari`:
 # innerHeight shrinks with it and an element's place is told from the top of what is seen, not of the page.
@@ -99,7 +98,6 @@ def _middle(b):
 def test_the_cloud_has_the_page_to_itself(phone, width, height):
     pg = phone(width, height)
     s, line, bar = pg.evaluate("__scene()"), pg.evaluate(PLACE, "#caption"), pg.evaluate(PLACE, "#tab")
-    assert not any(b["shown"] for b in s["boxes"])
     assert bar["bottom"] < s["cloud"]["y"] - s["cloud"]["r"] and s["cloud"]["y"] + s["cloud"]["r"] < line["top"]
     assert s["cloud"]["r"] > width * .3
     assert pg.evaluate("document.documentElement.scrollWidth") <= width
@@ -115,8 +113,6 @@ def test_a_tool_shows_as_its_shape_and_its_colour_all_over_the_cloud(phone):
     left, right = red.evaluate("__light()")
     assert left[0] < .42 and right[0] < .42, (before, left, right)
     assert red.evaluate("__shape()"), "an icon"
-    assert not red.evaluate("__shown()")
-    assert not red.evaluate("__threads()"), "threads that lead to nothing"
     red.evaluate("__work('Code Sandbox', false)")
     red.evaluate("__pass(14)")
     assert red.evaluate("__shape()") == ""
@@ -142,25 +138,12 @@ def test_two_tools_at_once_blend_and_a_failure_turns_the_cloud_red(phone):
     assert failed["pull"] > .8 and failed["red"] > .6, "it stays, in red, for a moment"
 
 
-def test_nothing_is_left_of_the_boxes_for_a_keyboard_a_reader_or_the_battery(phone):
+def test_a_tool_that_has_ended_lets_the_page_rest(phone):
     pg = phone()
-    _reply(pg)
-    assert pg.evaluate("[...document.querySelectorAll('.l')].every(e => !e.offsetParent && !e.getClientRects().length)")
-    pg.evaluate("__mark()")
-    pg.evaluate("__pass(8)")
-    assert pg.evaluate("__glow()") < .03, "a box nobody sees keeps the page drawing at full speed"
-
-
-def test_on_a_desktop_the_colour_stays_where_the_threads_arrive(phone):
-    pg = phone(1000, 600, touch=False, seed="?seed=7")
-    pg.evaluate("__pass(2)")
-    before = pg.evaluate("__light()")
-    pg.evaluate("__work('Code Sandbox')")
-    pg.evaluate("__pass(3)")
-    left, right = pg.evaluate("__light()")
-    assert left[0] < before[0][0] - .06 and right[0] > .47, (before, left, right)
-    assert pg.evaluate("__threads()")
-    assert all(b["shown"] for b in pg.evaluate("__scene()")["boxes"])
+    pg.evaluate("() => { __work('Files'); __pass(2); }")
+    assert pg.evaluate("__glow()") > .9
+    pg.evaluate("() => { __work('Files', false); __pass(9); }")
+    assert pg.evaluate("__glow()") < .03, "a tool that is over keeps the page drawing at full speed"
 
 
 def test_beside_a_reply_all_of_it_keeps_its_place_and_steps_back_behind_the_text(phone):
@@ -168,31 +151,12 @@ def test_beside_a_reply_all_of_it_keeps_its_place_and_steps_back_behind_the_text
     before = pg.evaluate("__scene()")
     _reply(pg)
     after = pg.evaluate("__scene()")
-    assert before["dim"] == before["fade"] == 1
-    assert after["dim"] < .6 and after["fade"] < .6
+    assert before["fade"] == 1 and after["fade"] < .6
     assert abs(after["cloud"]["y"] - before["cloud"]["y"]) < 1 and abs(after["cloud"]["r"] - before["cloud"]["r"]) < 1
     pg.wait_for_function("getComputedStyle(document.querySelector('#log')).transform === 'none'")      # it has slid in
     log = pg.evaluate(PLACE, "#log")
     assert log["top"] < 60 and log["bottom"] > FULL - 130, "the conversation has the whole height"
     assert log["right"] - log["left"] > W - 30
-
-
-def test_an_idle_box_steps_back_further_than_one_that_was_used(phone):
-    """The pixels: what a box looks like behind the text, in a small window on a computer."""
-    pg = phone(734, 343, touch=False)
-    code = """([name, on, dim]) => { const c = cubes.find(c => c.name === name); c.u.uOn.value = on; U.uDim.value = dim; const g = renderer.getContext(), r = renderer.getPixelRatio(), b = c.box; renderer.setRenderTarget(null);
-      for (const o of [...world.children]) o.userData.was = o.visible, o.visible = o === c.g; const bg = scene.background; renderer.render(scene, camera);
-      const w = Math.round(b.w * r), h = Math.round(b.h * r), px = new Uint8Array(w * h * 4); g.readPixels(Math.round(b.x * r), Math.round((H - b.y - b.h) * r), w, h, g.RGBA, g.UNSIGNED_BYTE, px);
-      for (const o of world.children) o.visible = o.userData.was; let s = 0; for (let i = 0; i < px.length; i += 4) s += px[i] + px[i + 1] + px[i + 2]; return s / w / h; }"""
-    pg.route("**/static/dash/stage.js*", lambda r: r.fulfill(body=(DASH / "stage.js").read_text() + HOOK + f"\nwindow.__look = {code};", content_type="text/javascript"))
-    pg.reload()
-    pg.wait_for_function("window.__ready")
-    pg.evaluate("__scene()")
-    look = {(on, dim): pg.evaluate("a => __look(a)", ["Files", on, dim]) for on in (0, .34, 1) for dim in (1, .45)}
-    empty = pg.evaluate("a => __look(a)", ["Files", 0, 0])
-    kept = {on: (look[on, .45] - empty) / (look[on, 1] - empty) for on in (0, .34, 1)}
-    assert kept[0] < .35 < kept[1] < .8, kept
-    assert kept[.34] > kept[0]
 
 
 @pytest.mark.parametrize("slid, safari", [(0, False), (330, False), (0, True), (150, True), (330, True)])
@@ -209,7 +173,6 @@ def test_with_the_keyboard_open_everything_is_laid_out_in_what_is_left(phone, be
     assert SEEN - 20 < box["bottom"] <= SEEN, "right above the keyboard"
     assert abs(bar["top"] - 10) < 2 and abs(canvas["top"]) < 1
     assert bar["bottom"] <= chat["top"] < 70 and abs(chat["bottom"] - SEEN) < 2
-    assert not any(b["shown"] for b in s["boxes"]), "no boxes on a phone"
     room = box["top"] - bar["bottom"]
     assert s["cloud"]["r"] * 2 > room * .45, "a speck: the room was measured wrong"
     assert s["cloud"]["y"] - s["cloud"]["r"] > bar["bottom"] - 8 and s["cloud"]["y"] + s["cloud"]["r"] < box["top"]
@@ -373,8 +336,6 @@ def test_what_a_finger_needs(phone):
 def test_turned_or_widened_the_page_is_the_desktop_again(phone):
     fresh = phone(1280, 800, touch=False)
     want = fresh.evaluate("__scene()")
-    _reply(fresh)
-    assert fresh.evaluate("__scene()")["dim"] == want["dim"] == 1, "on a desktop nothing is written over the boxes"
     fresh.goto("about:blank")                        # two scenes drawn in software at once are slow
     pg = phone(W, 800, touch=False)
     pg.evaluate(KEYBOARD, [SEEN, 0, False])
@@ -384,25 +345,18 @@ def test_turned_or_widened_the_page_is_the_desktop_again(phone):
     pg.evaluate("delete visualViewport.height")
     pg.wait_for_function("!document.body.classList.contains('phone')")
     got = pg.evaluate("__scene()")
-    assert got["halo"] == want["halo"] == 3.6 and got["dim"] == 1 and "typing" not in got["phone"]
+    assert got["phone"].split() == want["phone"].split() == ["split"]
     assert got["cloud"] == pytest.approx(want["cloud"], abs=.5)
-    for a, b in zip(got["boxes"], want["boxes"]):
-        assert a["shown"] and abs(a["x"] - b["x"]) < 2 and abs(a["y"] - b["y"]) < 2
-    for b, (x, y, _) in zip(got["boxes"], got["land"]):
-        off = got["cloud"]["y"] - _middle(b)[1]
-        assert (x > 0) is b["right"] and (abs(off) < 60 or (y > 0) == (off > 0))
-    assert sum(got["land"], []) == pytest.approx(sum(want["land"], []))
 
 
 SIDE = [(844, 390), (734, 331), (568, 230), (932, 380)]      # the second: an iPhone without the strips beside its notch
 
 
 @pytest.mark.parametrize("width, height", SIDE)
-def test_on_its_side_a_phone_shows_the_cloud_and_no_boxes_either(phone, width, height):
+def test_on_its_side_a_phone_shows_the_cloud_above_one_line_to_write_in(phone, width, height):
     pg = phone(width, height)
     s, ask = pg.evaluate("__scene()"), pg.evaluate(PLACE, "#composer")
     assert "phone" in s["phone"] and "typing" not in s["phone"]
-    assert not any(b["shown"] for b in s["boxes"]) and not pg.evaluate("__threads()")
     assert ask["bottom"] <= height and ask["bottom"] - ask["top"] < 60, "one line, not two"
     assert ask["right"] - ask["left"] <= 720 and abs(ask["left"] + ask["right"] - width) < 2
     assert s["cloud"]["y"] - s["cloud"]["r"] >= 0 and s["cloud"]["y"] + s["cloud"]["r"] <= ask["top"]
@@ -424,7 +378,7 @@ def test_on_its_side_the_message_box_stands_above_the_keyboard(phone, beside, sl
     pg = phone(844, 331)
     if beside:
         _reply(pg)
-        assert pg.evaluate("__scene()")["dim"] < .6, "behind the text"
+        assert pg.evaluate("__scene()")["fade"] < .6, "behind the text"
         pg.wait_for_function("getComputedStyle(document.querySelector('#log')).transform === 'none'")      # it has slid in
     pg.evaluate(KEYBOARD, [141, slid, safari])
     pg.wait_for_function("document.body.classList.contains('typing')")
@@ -529,10 +483,8 @@ def test_no_browser_enlarges_the_text_by_itself(phone, width, height, touch):
         assert pg.evaluate("parseFloat(getComputedStyle(document.querySelector('#ask')).fontSize)") >= 16, "or an iPhone zooms in on it"
 
 
-def test_a_short_window_on_a_computer_keeps_the_size_of_its_boxes(phone):
-    pg = phone(1280, 420, touch=False)
-    assert pg.evaluate("__scene()")["boxes"][0]["w"] > 40
-    pg = phone(900, 420, touch=False)                # narrow too: a mouse is not a phone
+def test_a_low_and_narrow_window_on_a_computer_is_not_a_phone(phone):
+    pg = phone(900, 420, touch=False)
     assert "phone" not in pg.evaluate("__scene()")["phone"] and pg.is_visible("#tab")
 
 

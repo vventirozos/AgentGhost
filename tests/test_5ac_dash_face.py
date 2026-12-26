@@ -197,7 +197,7 @@ def test_a_reply_read_aloud_shows_the_face_on_the_real_page(browser, hz):
                        f"localStorage.setItem('ghost_dash_sound', '1');")
     pg.goto("http://localhost/dash")
     pg.wait_for_function("window.__ready")
-    if pg.locator(".l").count() != 12:
+    if not pg.evaluate("typeof window.__fps === 'number'"):
         pytest.skip("no WebGL here: " + pg.inner_text("#nogl"))
     _live_stream(pg)
     _ask(pg, "One")

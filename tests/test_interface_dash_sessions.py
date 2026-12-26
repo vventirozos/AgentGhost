@@ -1,4 +1,4 @@
-"""§4XU-c — the dashboard's Sessions tab, and the cubes beside a reply, on the real page in Chromium. The 3D scene is replaced by a stub, so no GPU
+"""§4XU-c — the dashboard's Sessions tab, and the dots above a reply, on the real page in Chromium. The 3D scene is replaced by a stub, so no GPU
 is needed; the agent's answers are made up here."""
 import json
 from pathlib import Path
@@ -11,14 +11,14 @@ STATIC = Path(__file__).resolve().parents[1] / "interface" / "static"
 STAGE = """
 import { initUI } from './ui.js?v=14';
 const TOOLS = ['Files', 'Web Search', 'Code Sandbox', 'System', 'Projects'];
-const box = {x: 700, y: 300, w: 40, h: 40}, el = document.createElement('div'); let reading = false; window.__boxes = {};
+const box = {x: 700, y: 300, w: 40, h: 40}; let reading = false; window.__boxes = {}; window.__split = false;
 const ui = initUI({calm: true, id: t => TOOLS.indexOf(t), name: i => TOOLS[i], color: () => '#fff', ink: () => '#fff', W: () => innerWidth, H: () => innerHeight,
-  lit: () => false, cube: () => box, label: () => el, reading: () => reading, read: v => { reading = v; document.body.classList.toggle('reading', v); },
+  split: () => window.__split, reading: () => reading, read: v => { reading = v; document.body.classList.toggle('reading', v); },
   core: () => box, think() {}, voice() {},
-  start: (i, text) => { window.__boxes[TOOLS[i]] = {on: true, bad: false, text}; }, text: (i, text) => { window.__boxes[TOOLS[i]].text = text; },
-  stop: (i, bad, text) => { Object.assign(window.__boxes[TOOLS[i]], {on: false, bad, text}); }});
+  start: i => { window.__boxes[TOOLS[i]] = {on: true, bad: false}; }, stop: (i, bad) => { Object.assign(window.__boxes[TOOLS[i]], {on: false, bad}); }});
 window.__stageClicks = 0; addEventListener('click', e => { if (!e.target.closest('button,#chat,#sessions')) window.__stageClicks++; });
-window.__hover = t => ui.hover(t ? TOOLS.indexOf(t) : -1); window.__marked = t => ui.marked(TOOLS.indexOf(t)); window.__click = t => ui.clickCube(TOOLS.indexOf(t));
+window.__cloud = on => ui.hover(on ? TOOLS.length : -1);      // the pointer on the cloud, or off it
+window.__sides = () => { window.__split = true; document.body.classList.add('split'); document.documentElement.style.setProperty('--gap', '200px'); document.documentElement.style.setProperty('--chat', '1240px'); ui.relayout(); };
 let last = performance.now(); requestAnimationFrame(function loop(n) { ui.step(Math.min(.05, (n - last) / 1000)); last = n; requestAnimationFrame(loop); });
 ui.boot(); window.__ready = true;
 """
@@ -240,38 +240,58 @@ def _reply(page):
 
 
 def _hover(page, tool):
-    page.evaluate("t => window.__hover(t)", tool)
+    """The pointer on a tool's dot above the newest reply; with no tool, off it."""
+    if tool:
+        page.locator(f'.fold .dot[data-tool="{tool}"]').last.hover()
+    else:
+        page.mouse.move(640, 5)
 
 
-def test_resting_on_a_cube_shows_what_it_did_for_this_reply(page):
+def test_a_dot_above_a_reply_shows_what_its_tool_did(page):
     _reply(page)
-    assert page.evaluate("[window.__marked('Web Search'), window.__marked('Code Sandbox'), window.__marked('Files')]") == [True, True, False]
+    page.wait_for_timeout(400)                                           # the conversation has slid in
+    assert page.evaluate("[...document.querySelectorAll('.fold .dot')].map(e => e.dataset.tool)") == ["Web Search", "Code Sandbox"]
     _hover(page, "Web Search")
-    page.wait_for_selector(".tile.peek")
-    card = page.inner_text(".tile.peek")
+    page.wait_for_selector(".tile.tip")
+    card = page.inner_text(".tile.tip")
     for part in ("Used in 2 steps of this reply", "Daily temperatures <b>x</b>", "weather.example", "news.example", "Third page"):
         assert part in card
-    assert "python t.py" not in card                                     # the other tool of that step has its own cube
+    assert "python t.py" not in card                                     # the other tool of that step has its own dot
     _hover(page, "Code Sandbox")
     page.wait_for_function("[...document.querySelectorAll('.tile')].map(e => e.innerText).join().includes('python t.py')")
+    assert page.locator(".tile").count() == 1
     _hover(page, None)
     page.wait_for_function("!document.querySelector('.tile')")
-    _hover(page, "Files")
-    page.wait_for_timeout(500)
-    assert page.locator(".tile").count() == 0
+    assert page.is_hidden(".steps") or page.locator(".steps .step:visible").count() == 0      # a dot does not open the list
 
 
 def test_a_click_keeps_the_card_and_another_conversation_clears_it(page):
     _reply(page)
-    _hover(page, "Web Search")
-    page.wait_for_selector(".tile.peek")
-    page.evaluate("window.__click('Web Search')")
+    page.wait_for_timeout(400)
+    page.click('.fold .dot[data-tool="Web Search"]')
     _hover(page, None)
     page.wait_for_timeout(900)
-    assert page.locator(".tile.peek").count() == 1
+    assert page.locator(".tile.tip").count() == 1
     page.click("#new")
     page.wait_for_function("!document.querySelector('.tile')")
-    assert page.evaluate("window.__marked('Web Search')") is False
+
+
+def test_the_dots_of_an_older_reply_keep_their_own_steps(page):
+    _reply(page)
+    _live_stream(page)
+    page.fill("#ask", "And now?")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.__push && document.querySelector('#go').title === 'Stop'")
+    page.evaluate("t => window.__push(t)", _frame(seq=1, tools={"web_search": 1}, summary="Searched again") + "data: "
+                  + json.dumps({"choices": [{"delta": {"content": "Colder."}}]}) + "\n\ndata: [DONE]\n\n")
+    page.evaluate("window.__end()")
+    page.wait_for_function("document.querySelector('#go').title === 'Send'")
+    page.wait_for_timeout(400)
+    page.locator('.fold .dot[data-tool="Web Search"]').nth(0).hover()
+    page.wait_for_selector(".tile.tip")
+    assert "weather.example" in page.inner_text(".tile.tip") and "Searched again" not in page.inner_text(".tile.tip")
+    page.locator('.fold .dot[data-tool="Web Search"]').nth(1).hover()
+    page.wait_for_function("document.querySelector('.tile.tip')?.innerText.includes('Searched again')")
 
 
 def _live_stream(page):
@@ -329,7 +349,7 @@ def test_a_new_chat_starts_empty(page):
     _open(page)
     page.click("#slist li:nth-child(1) button")
     page.wait_for_function("document.body.classList.contains('reading')")
-    assert page.evaluate("window.__marked('Web Search')") is False       # the cubes belong to the conversation on screen
+    assert page.locator(".fold .dot").count() == 0                       # the dots belong to the replies on screen
     page.click("#new")
     page.fill("#ask", "Hello")
     page.keyboard.press("Enter")
@@ -1404,13 +1424,13 @@ def test_the_conversation_cannot_be_left_during_an_upload(page):
 
 # ---------- a project's tasks ----------
 def _box(page, tool, on=True, bad=False):
-    """Waits until a tool's box is lit (or has gone dark, as a failure or not) and returns the line under its name."""
+    """Waits until the scene was told that a tool works (or has ended, as a failure or not)."""
     page.wait_for_function("([t, on, bad]) => { const b = window.__boxes[t]; return !!b && b.on === on && b.bad === bad; }", arg=[tool, on, bad])
-    return page.evaluate("t => window.__boxes[t].text", tool)
 
 
-def test_a_tasks_steps_light_their_own_cubes_under_their_task(page):
+def test_a_tasks_steps_show_their_own_tools_under_their_task(page):
     _live_stream(page)
+    page.evaluate("__sides()")
     page.fill("#ask", "Do all the tasks")
     page.keyboard.press("Enter")
     page.wait_for_function("window.__push && document.querySelector('#go').title === 'Stop'")
@@ -1419,7 +1439,9 @@ def test_a_tasks_steps_light_their_own_cubes_under_their_task(page):
     push(seq=1, tools={"manage_projects.autoadvance": 1}, label="Advancing the project", running=True)
     push(seq=1, tasks=tasks("now", "next", 0))
     push(**{"seq": 2, "in": 1, "task": "a", "tools": {"file_system.write": 1}, "label": "Writing a file", "running": True})
-    assert _box(page, "Files") == "Writing a file" and _box(page, "Projects") == "Advancing the project"
+    _box(page, "Files")
+    _box(page, "Projects")
+    page.wait_for_timeout(400)
     assert page.locator(".tile").count() == 0                            # no card opens by itself (operator 12-22)
     _hover(page, "Projects")
     page.wait_for_selector(".tile .k-tasks .now")
@@ -1427,22 +1449,23 @@ def test_a_tasks_steps_light_their_own_cubes_under_their_task(page):
     push(**{"seq": 2, "in": 1, "task": "a", "tools": {"file_system.write": 1}, "summary": "Wrote a file", "none": "task"})
     push(**{"seq": 3, "in": 1, "task": "a", "tools": {"manage_projects.task_update": 1}, "label": "Updating a task", "running": True})
     push(**{"seq": 3, "in": 1, "task": "a", "tools": {"manage_projects.task_update": 1}, "summary": "Updated a task", "none": "task"})
-    assert _box(page, "Files", on=False) == "Wrote a file"
+    _box(page, "Files", on=False)
     _box(page, "Projects")                                               # still works, whatever its own steps did
     push(seq=1, tasks=tasks("done", "now", 1))
     push(**{"seq": 4, "in": 1, "task": "b", "tools": {"execute": 1}, "label": "Running a command", "running": True})
     push(**{"seq": 4, "in": 1, "task": "b", "tools": {"execute": 1}, "summary": "Ran a command (failed)", "failed": 1, "none": "task",
             "results": [{"tool": "execute", "kind": "code", "rows": [["cmd", "$ python train.py"]]}]})
-    assert _box(page, "Code Sandbox", on=False, bad=True) == "Ran a command (failed)"
+    _box(page, "Code Sandbox", on=False, bad=True)
     page.wait_for_function("document.querySelector('.tile').innerText.includes('1 of 2 tasks done')")    # an open card moves along
     _hover(page, None)
     push(seq=1, tasks={"done": 2, "of": 2, "items": [{"id": "b", "title": "Train it", "state": "done"}]})
     push(seq=1, tools={"manage_projects.autoadvance": 1}, summary="Advanced the project's tasks", none="off")
-    assert _box(page, "Projects", on=False) == "Advanced the project's tasks"
+    _box(page, "Projects", on=False)
     page.evaluate("t => window.__push(t)", "data: " + json.dumps({"choices": [{"delta": {"content": "All done."}}]}) + "\n\ndata: [DONE]\n\n")
     page.evaluate("window.__end()")
     _idle(page)
     page.wait_for_function("!document.querySelector('.tile')")
+    page.wait_for_timeout(400)
     _hover(page, "Code Sandbox")
     page.wait_for_selector(".tile.peek")
     assert "Train it" in page.inner_text(".tile.peek") and "python train.py" in page.inner_text(".tile.peek")
@@ -1469,11 +1492,11 @@ def test_a_step_that_goes_while_the_tab_is_hidden_does_not_keep_the_tile_running
     page.wait_for_timeout(200)
     page.evaluate("delete document.hidden")
     push(seq=2, tools={"execute": 1}, summary="Ran a command", none="off")
-    assert _box(page, "Code Sandbox", on=False) == "Ran a command"
+    _box(page, "Code Sandbox", on=False)
 
 
 @pytest.mark.parametrize("outer, inner", [(1, 0), (0, 1)])
-def test_the_projects_box_ends_as_the_whole_call_did(page, outer, inner):
+def test_the_projects_tool_ends_as_the_whole_call_did(page, outer, inner):
     push = _run_steps(page)
     tool = {"manage_projects.autoadvance": 1}
     push(seq=1, tools=tool, label="Advancing", running=True)
@@ -1481,7 +1504,7 @@ def test_the_projects_box_ends_as_the_whole_call_did(page, outer, inner):
     _box(page, "Projects")
     push(**{"seq": 2, "in": 1, "task": "a", "tools": tool, "summary": "Updated a task", "failed": inner, "none": "task"})
     push(seq=1, tools=tool, summary="Advanced the tasks", failed=outer, none="off")
-    assert _box(page, "Projects", on=False, bad=bool(outer)) == "Advanced the tasks"
+    _box(page, "Projects", on=False, bad=bool(outer))
     assert page.locator(".steps .k-tasks .now").count() == 0 and page.locator(".steps .k-tasks .open").count() == 1    # over: nothing runs
 
 

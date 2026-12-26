@@ -8,6 +8,16 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — The dashboard without its boxes, with the conversation on both sides of the cloud
+
+- The twelve tool boxes are gone from the computer's view too. The cloud is larger and stands free in the middle: Ghost's
+  replies are on its left, your messages on its right, level with each other. Both stand on panes one can see through.
+- What a tool did is behind its coloured dot above the reply: rest the pointer on it, or tap it on a phone. Older replies keep theirs.
+- Esc while a reply is read aloud stops the voice and nothing else. It used to hide the conversation.
+- A long message of yours is folded, with "Show all", so the reply stays in view beside it.
+- Charts are drawn for the width they get, and a wide table scrolls instead of breaking its words.
+- On an iPhone a second touch on the cloud brings the conversation back. The buttons at the top are much quieter. (§5AJ)
+
 ## 2026-12-26 — The dashboard on a phone held sideways
 
 - A phone that is turned on its side now shows the same clean view as upright: the cloud without the boxes, a message box

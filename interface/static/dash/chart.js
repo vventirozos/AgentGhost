@@ -414,8 +414,12 @@ function shape(it) {
 const typeWord = (c) => ({ bar: 'Bar', stacked_bar: 'Stacked bar', line: 'Line', area: 'Area', pie: 'Pie', scatter: 'Scatter' })[c.type];
 
 /** Draws `c` into `box` (emptied first). `toggle(slot)`: the legend's names become switches (a table's chart). */
+const widthFor = (box) => Math.max(260, Math.min(640, box.clientWidth || (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--col')) || 670) - 30));
+/** Draws again when the room for the chart changes: a scaled drawing has labels too small or too large. */
+function follow(box, again) { new ResizeObserver(() => { if (box.clientWidth && box.drawn && Math.abs(widthFor(box) - box.drawn) > 8) again(); }).observe(box); }
 function paint(box, c, { toggle = null, all = null, hidden = null } = {}) {
-  const P = plan(c), plot = el('div', 'cplot' + (P.pie ? ' pie' : '')), svg = document.createElementNS(NS, 'svg'), hl = document.createElementNS(NS, 'g'), tip = el('div', 'ctip');
+  // drawn for the width it gets: a drawing that is scaled down has labels nobody can read
+  const P = plan(c, box.drawn = widthFor(box)), plot = el('div', 'cplot' + (P.pie ? ' pie' : '')), svg = document.createElementNS(NS, 'svg'), hl = document.createElementNS(NS, 'g'), tip = el('div', 'ctip');
   tip.setAttribute('role', 'status'); tip.setAttribute('aria-live', 'polite');
   svg.setAttribute('viewBox', `0 0 ${P.W} ${P.H}`); svg.setAttribute('role', 'img'); svg.setAttribute('tabindex', '0');
   svg.setAttribute('aria-label', `${typeWord(c)} chart${c.title ? ': ' + c.title : ''}. ${c.type === 'pie' ? c.categories.join(', ') : c.series.map((s) => s.name).join(', ')}. Arrow keys read the values.`);
@@ -456,7 +460,7 @@ function paint(box, c, { toggle = null, all = null, hidden = null } = {}) {
 export function chartEl(c) {
   const fig = el('figure', 'chart'), box = el('div', 'cbox');
   if (c.title) fig.append(el('figcaption', '', c.title));
-  fig.append(box); paint(box, c);
+  fig.append(box); paint(box, c); follow(box, () => paint(box, c));
   if (c.caption) fig.append(el('p', 'cnote', c.caption));
   for (const n of c.notes) fig.append(el('p', 'cnote', n));
   if (c.source) fig.append(el('p', 'cnote src', `Source: ${c.source}`));
@@ -485,7 +489,7 @@ export function tableChartEl(base, onResize = () => {}) {
     paint(box, c, { all: type === 'pie' ? null : base.series, hidden, toggle: base.series.length > 1 ? (slot) => { if (hidden.has(slot)) hidden.delete(slot); else if (hidden.size < base.series.length - 1) hidden.add(slot); draw(); onResize(); } : null });
     const notes = [...c.notes, ...(base.skipped.length ? [`Not drawn, another unit or scale: ${base.skipped.join(', ')}.`] : [])]; note.textContent = notes.join(' '); note.hidden = !notes.length;
   }
-  fig.append(bar, box, note); draw();
+  fig.append(bar, box, note); draw(); follow(box, draw);
   return fig;
 }
 

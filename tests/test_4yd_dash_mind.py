@@ -423,68 +423,19 @@ console.log(JSON.stringify({done,quiet,...got}));""")
 
 
 def _stage_tools():
-    """(name, colour) of each cube, in ring order."""
-    return re.findall(r"\['([A-Z][\w ]+)','(#[0-9a-f]{6})',", (DASH / "stage.js").read_text())
+    """(name, colour) of each tool."""
+    return re.findall(r"\['([A-Z][\w ]+)','(#[0-9a-f]{6})'\]", (DASH / "stage.js").read_text())
 
 
 def _head(name):
     return subprocess.run(["git", "-C", str(_ROOT), "show", f"HEAD:interface/static/dash/{name}"], capture_output=True, text=True).stdout
 
 
-def test_the_ring_is_the_twelve_tools_again_and_the_mind_has_no_shape():
-    """Operator 12-19, after two cubes, a diamond, a hypercube and a ball: "remove the ball altogether, hovering
-    over the network shows thinking / progress"."""
-    src = (DASH / "stage.js").read_text()
+def test_the_scene_has_twelve_tools_and_the_mind_is_none_of_them():
     tools = _stage_tools()
     assert len(tools) == 12 and "Mind" not in [n for n, _ in tools]
-    for gone in ("mindShape", "MIND_R", "N_TOOLS", "SLOT", "OctahedronGeometry", "'l mind'", "bulb:"):
-        assert gone not in src, gone
-    assert "const any=cubes.some(c=>c.target);" in src
-    page = (DASH / "index.html").read_text()
-    assert ".l.mind" not in page
     live = (DASH / "live.js").read_text()
     assert "'Mind'" not in re.search(r"export const CUBE = \{(.*?)\n\};", live, re.S).group(1), "no tool is the Mind"
-
-
-@needs_node
-def test_the_pointer_on_the_cloud_is_the_mind_only_on_the_stage():
-    src = (DASH / "stage.js").read_text()
-    decl = re.search(r"\nconst MIND=TOOLS\.length, onCloud=(\(x,y\)=>.*?);\nconst id=(n=>.*?);\n", src)
-    out = subprocess.run([_node, "-e", f"""
-const TOOLS=[...Array(12).keys()].map(i=>['T'+i]); let reading=false; const W=1500,H=900,CY=390,unit=86;
-const MIND=TOOLS.length, onCloud={decl.group(1)}; const id={decl.group(2)};
-const r=[MIND,id('Mind'),id('T3'),id('nothing'),onCloud(750,390),onCloud(750+1.69*86,390),onCloud(750+1.71*86,390),onCloud(750,390-1.71*86)];
-reading=true; r.push(onCloud(750,390)); console.log(JSON.stringify(r));"""], capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0, out.stderr[:1500]
-    assert json.loads(out.stdout) == [12, 12, 3, -1, True, True, False, False, False]
-    # a cube wins over the cloud behind it; panels and the conversation are not the cloud
-    assert ("over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); if(over<0&&!e.target.closest?.("
-            "'#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY-EY)) over=MIND;") in src
-    assert "name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:TOOLS[id(n)][1]," in src
-    assert "cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el," in src, "live 12-19: a card reads its cube's label; the Mind has none"
-    assert "if(i<0){ if(plain) ui.toggle(); return; } ui.clickCube(i); });" in src, "a click on the cloud still changes the view"
-
-
-def test_the_minds_card_is_for_the_resting_pointer_on_the_stage_only():
-    ui = (DASH / "ui.js").read_text()
-    assert "const MIND=stage.id('Mind'), own=i=>i>=0&&i===MIND," in ui
-    assert "if(over>=0&&over!==quiet&&(!own(over)||!stage.reading())&&" in ui
-    assert "function peekMind(i){ if(stage.reading()||!ofTurn()||cards.some(c=>c.i===i)) return null;" in ui, "not beside a reply, not before the first question"
-    assert "function clickCube(i){ if(own(i)) return;" in ui
-    assert "for(const c of [...cards]) if(v?c.mind:c.peek&&!(c.mind&&c.kept)) close(c);" in ui, "the reply view closes it"
-    assert "!own(i)&&!turn&&usedBy(stage.name(i)).length>0" in ui
-    for gone in ("lightMind", "saidLeft", "mindLit", "stage.sub", "stage.start(MIND"):
-        assert gone not in ui, gone
-
-
-def test_the_page_without_the_3d_scene_is_as_it_was():
-    boot = (DASH / "boot.js").read_text()
-
-    def plain(t):
-        return re.sub(r"#[0-9a-f]{6}", "#C", re.sub(r"\?v=\d+", "?v=N", t))
-    was = plain(_head("boot.js"))
-    assert plain(boot) == was and was, "only the module versions and the colours differ: no Mind without the scene"
-    assert "'Mind'" not in boot
 
 
 def test_the_module_versions_agree():
@@ -543,20 +494,6 @@ console.log(JSON.stringify([plainClick(d,100,100,false), plainClick(d,103,104,fa
     assert out == [True, True, False, False, False, True, False]
 
 
-def test_beside_a_reply_a_click_on_empty_space_shows_the_stage_and_text_keeps_its_clicks():
-    """Operator 12-19: "clicking on the cloud is going to the reply but the opposite doesn't happen. can it happen
-    without losing things like copy paste or clicking something specific?" """
-    src = (DASH / "stage.js").read_text()
-    assert "addEventListener('pointerdown',e=>{ down={x:e.clientX,y:e.clientY,sel:picked()}; },true);" in src
-    assert "const emptyOfLog=t=>t.id==='log'||!!t.classList?.contains('msg');" in src, "the scroller and a message's row: never a paragraph, a link, a chart"
-    assert "const t=e.target, plain=plainClick(down,e.clientX,e.clientY,picked());" in src
-    assert "if(reading&&plain&&!(PHONE&&kb)&&emptyOfLog(t)){ ui.toggle(); return; }" in src
-    assert "if(e.composedPath().some(n=>n.matches?.('#sessions,#alerts,#chat,.tile,dialog,.l,button,a,input,textarea,select,summary,[role=button]'))) return;" in src, "nothing that is clicked for itself changes the view"
-    page = (DASH / "index.html").read_text()
-    assert 'id="log"' in page and "#chat>*{pointer-events:auto}" in page, "the conversation's scroller is what a click on a gap lands on"
-    assert "h('div','msg bot')" in (DASH / "ui.js").read_text()
-
-
 @needs_node
 def test_a_running_tile_reads_the_clock_not_its_frames():
     """12-21, the operator's screenshot: 92 s on the tile of a render that had run 326 s. The tile added up
@@ -572,16 +509,14 @@ L.push(runSecs(t, 310000), runSecs(s, 4000), runSecs(null, 9));
 console.log(JSON.stringify(L));
 """)
     assert got == [0, 326, 326, 10, 0, 0]
-    ui = (DASH / "ui.js").read_text()
-    assert "runSecs(s,Date.now())" in ui and "c.t+=" not in ui
 
 
-def test_every_tool_box_has_its_own_colour_and_both_lists_agree():
+def test_every_tool_has_its_own_colour_and_both_lists_agree():
     """12-21 operator: one colour per box, once round the wheel. boot.js draws the tiles when the scene cannot start."""
     import colorsys
     import re
     stage, boot = (DASH / "stage.js").read_text(), (DASH / "boot.js").read_text()
-    tools = re.findall(r"\['([A-Z][^']+)','(#[0-9a-f]{6})','", stage)
+    tools = _stage_tools()
     assert len(tools) == 12 and len({c for _, c in tools}) == 12
     names = re.findall(r"'([^']+)'", re.search(r"const TOOLS = \[([^\]]*)\]", boot)[1])
     colours = re.findall(r"'([^']+)'", re.search(r"const COLOR = \[([^\]]*)\]", boot)[1])
@@ -593,7 +528,7 @@ def test_every_tool_box_has_its_own_colour_and_both_lists_agree():
 
 
 @needs_node
-def test_every_box_called_gathers_the_cloud_into_its_own_icon(tmp_path):
+def test_every_tool_called_gathers_the_cloud_into_its_own_icon(tmp_path):
     """12-21 operator: "make sure that all boxes animate the cloud to their icon when called". Memory had no shape,
     seven boxes shared three, and a call soon after another, or while one was on screen, could show nothing."""
     import json

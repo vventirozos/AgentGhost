@@ -6,7 +6,7 @@ import { initExtras } from './extras.js?v=14';
 import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=10';
 import { openMic } from './mic.js?v=2';
 import { isStopWord } from '../bargein.js?v=1.5';
-import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from './chart.js?v=2';
+import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from './chart.js?v=3';
 const clamp=x=>Math.max(0,Math.min(1,x)), nap=ms=>new Promise(r=>setTimeout(r,ms));
 // each browser tab keeps its own conversation; a new tab starts from the one used last
 const perTab={ get:k=>{ try{ return sessionStorage.getItem(k)??localStorage.getItem(k); }catch{ return null; } }, set:(k,v)=>{ try{ if(v==null){ if(localStorage.getItem(k)===sessionStorage.getItem(k)) localStorage.removeItem(k); sessionStorage.setItem(k,''); } else{ sessionStorage.setItem(k,v); localStorage.setItem(k,v); } }catch{} } };
@@ -20,7 +20,7 @@ const plain=c=>typeof c==='string'?c:Array.isArray(c)?c.map(p=>p?.type==='text'?
 const ago=ms=>{ const s=Math.round(ms/1000); return s<90?`${s} s`:`${Math.round(s/60)} min`; };
 
 export function initUI(stage){
-  const log=$('#log'), more=$('#more'), form=$('#composer'), input=$('#ask'), mic=$('#mic'), go=$('#go'), snd=$('#snd'), bars=$('#bars'), caption=$('#caption'), note=$('#note'), tiles=$('#tiles'), lines=$('#lines'), fresh=$('#new'), tab=$('#tab'), drawer=$('#drawer'), slist=$('#slist'), snote=$('#snote'), wipe=$('#wipe'), tray=$('#queue');
+  const log=$('#log'), more=$('#more'), form=$('#composer'), input=$('#ask'), mic=$('#mic'), go=$('#go'), snd=$('#snd'), bars=$('#bars'), caption=$('#caption'), note=$('#note'), tiles=$('#tiles'), fresh=$('#new'), tab=$('#tab'), drawer=$('#drawer'), slist=$('#slist'), snote=$('#snote'), wipe=$('#wipe'), tray=$('#queue');
   let X={attached:()=>false,busy:()=>false,moved(){}}, sending=false, editing=null; mic.append(icon(I.mic)); let sid=perTab.get(SID), history=[], trimmed=new Set(), cards=[], turn=null, sound=store.get(SOUND)==='1', rec=null, asking=false, hold='', holdT=0;
   if(!sid){ sid=uuid(); perTab.set(SID,sid); }
   let all=[], pinned=true; log.addEventListener('scroll',()=>{ pinned=log.scrollHeight-log.scrollTop-log.clientHeight<60; }); const bottom=f=>{ if(f) pinned=true; if(pinned) log.scrollTop=log.scrollHeight; };
@@ -111,11 +111,13 @@ export function initUI(stage){
 
   // ----- chat -----
   const talked=()=>history.some(m=>m.role==='assistant');            // the first reply moves the focus from the cloud to the chat
-  const flip=()=>{ if(stage.reading()||log.childElementCount) show(!stage.reading()); };
-  const show=v=>{ stage.read(v); for(const c of [...cards]) if(v?c.mind:c.peek&&!(c.mind&&c.kept)) close(c);      /* beside a reply the Mind is gone, and its card with it */ more.replaceChildren(icon(v?I.down:I.up)); more.title=v?'Back to the stage':'Show the conversation'; more.setAttribute('aria-label',more.title); log.inert=!v; if(v) bottom(true); };
+  const flip=()=>{ if(!stage.split?.()&&(stage.reading()||log.childElementCount)) show(!stage.reading()); };
+  const show=v=>{ if(stage.split?.()&&log.childElementCount) v=true;      /* beside the cloud the conversation is in nobody's way: it is always there */ stage.read(v); if(!stage.split?.()) clearTiles();      /* under the text there is no cloud to point at */ more.replaceChildren(icon(v?I.down:I.up)); more.title=v?'Back to the stage':'Show the conversation'; more.setAttribute('aria-label',more.title); log.inert=!v; if(v) bottom(true); };
   const hash=t=>{ let a=5381, b=52711; for(let i=0;i<t.length;i++){ const c=t.charCodeAt(i); a=a*33^c; b=b*31+c|0; } return (a>>>0).toString(36)+(b>>>0).toString(36); };
   const els=new WeakMap();                                            // a history entry -> its place on the page
-  function userEl(t,entry){ const e=h('div','msg user',t); if(entry){ els.set(entry,e); e.append(X.actions({copy:()=>t,edit:()=>edit(entry)})); } return e; }
+  // a long message is folded: the reply beside or under it stays in view
+  const LONG=600, folded=t=>{ const w=h('div','long'), b=h('button','all'), set=v=>{ w.classList.toggle('open',v); b.textContent=v?'Show less':'Show all'; b.setAttribute('aria-expanded',String(v)); }; b.type='button'; b.onclick=()=>set(!w.classList.contains('open')); w.append(h('div','',t),b); set(false); return w; };
+  function userEl(t,entry){ const big=t.length>LONG||t.split('\n').length>10, e=h('div','msg user',big?'':t); if(big) e.append(folded(t)); if(entry){ els.set(entry,e); e.append(X.actions({copy:()=>t,edit:()=>edit(entry)})); } return e; }
   const userMsg=(t,entry)=>{ log.append(userEl(t,entry)); bottom(true); };
   function replyBar(m,entry,text,req,once=true){ els.set(entry,m); m.append(X.actions({copy:()=>text,redo:()=>redo(entry),memory:m,req,key:once?`${sid}|${text.length}|${hash(text)}`:''})); }
   const sysMsg=t=>{ log.append(h('div','msg sys',t)); bottom(true); };
@@ -143,7 +145,7 @@ export function initUI(stage){
     if(!done) return;                                                   // a table still being written would be drawn anew at every word
     for(const tb of root.querySelectorAll('table')){ const base=fromTableEl(tb), f=base&&kept(body,nth('t'+hash(tableKey(tb))),()=>tableChartEl(base,()=>bottom())); if(f) tb.after(f); }
     for(const code of root.querySelectorAll('pre>code.language-csv')){ const base=fromCsv(code.textContent), f=base&&kept(body,nth('c'+hash(code.textContent)),()=>tableChartEl(base,()=>bottom())); if(f) code.parentNode.after(f); } }
-  function draw(body,text,done=true){ const t=document.createElement('template'); t.innerHTML=renderMarkdown(text); charts(body,t.content,done);
+  function draw(body,text,done=true){ const t=document.createElement('template'); t.innerHTML=renderMarkdown(text); for(const c of t.content.querySelectorAll('td')) if(c.textContent.length>24) c.classList.add('long'); charts(body,t.content,done);
     const nth=new Map();
     for(const at of t.content.querySelectorAll('img')){ const u=_ownApiUrl(at.getAttribute('src'),'/api/download/'); if(!u) continue; const path=u.pathname+u.search, n=nth.get(path)||0, name=fileName(u.pathname); nth.set(path,n+1);
       const box=kept(body,`p${path}#${n}`,()=>{ const i=h('img'); i.alt=at.alt; zoomable(i,name); i.onload=()=>bottom(); return closable(i,name); }), img=box.querySelector('img'); at.replaceWith(box);
@@ -154,7 +156,7 @@ export function initUI(stage){
   // ----- the Mind: the agent's own thinking and its account of the work. It has no shape: the pointer resting on the cloud opens its card -----
   const MIND=stage.id('Mind'), own=i=>i>=0&&i===MIND, ofTurn=()=>turn||all[all.length-1]||null, count=n=>`${n} ${n===1?'step':'steps'}`; let thinkOn=false;
   function mind(T){ thinkOn=mindOf(T).thinking; if(newlySaid(T)) stage.said?.();      // a sentence about a step arrived: the cloud stirs
-    for(const c of cards) if(c.mind) paintMind(c); }
+    for(const c of cards) paintMind(c); }
   // the line under the card's name: it counts time, so it is written again every second while the turn runs
   function mindSub(c){ const T=ofTurn(), n=T?T.steps.length:0, out=Number(T?.usage?.completion_tokens)||0;
     const t=!T?'No reply on this page yet. These details are not stored.':[n?count(n):T.ended?'This reply took no steps':'No step yet',...(T.resumed||T.gap?[]:[`thought for ${ago(thoughtMs(T,thinkOn&&T===turn?Date.now():0))}`]),...(out?[`${out.toLocaleString('en')} tokens written`]:[])].join(' · ');
@@ -169,18 +171,48 @@ export function initUI(stage){
       ...(plan?[taskList(plan,!!T.ended)]:[]),
       ...(T&&!n?[h('div','earlier',T.ended?'This reply took no steps.':'Each step shows here as it ends: what was thought, what ran, what came of it.')]:bare?[h('div','earlier','The thinking behind these steps was not sent to this page.')]:[]));
     if(c.el.offsetHeight!==ht) place(c); }
-  function peekMind(i){ if(stage.reading()||!ofTurn()||cards.some(c=>c.i===i)) return null;      /* nothing to show before the first question: no card for a pointer that only crosses the cloud */
-    for(const c of [...cards]) if(c.peek&&!c.kept) close(c); const c=openTile(stage.name(i),true); c.left=.4; paintMind(c); place(c); return c; }
-  function foldLine(T){ const n=T.steps.length; T.fold.hidden=!n; if(!n) return; const seen=[]; for(const s of T.steps) for(const c of cubesOf(s.tools)) if(!seen.includes(c)) seen.push(c);
-    T.fold.replaceChildren(...seen.map(c=>{ const d=h('i','dot'); d.style.setProperty('--c',stage.color(c)); d.title=c; return d; }),h('span','',`${n} ${n===1?'step':'steps'} · ${ago((T.ended||Date.now())-T.began)}`),...(lastSaid(T.steps)?[h('span','said',lastSaid(T.steps))]:[]));
+  function peekMind(i){ if(stage.reading()&&!stage.split?.()||!ofTurn()||cards.length) return null;      /* nothing to show before the first question: no card for a pointer that only crosses the cloud */
+    tipShut(); const c=openTile(stage.name(i)); c.left=.4; paintMind(c); place(c); return c; }
+  function foldLine(T){ T.fold.turn=T; const n=T.steps.length; T.fold.hidden=!n; if(!n) return; const seen=[]; for(const s of T.steps) for(const c of cubesOf(s.tools)) if(!seen.includes(c)) seen.push(c);
+    T.fold.replaceChildren(...seen.map(c=>{ const d=h('i','dot'); d.style.setProperty('--c',stage.color(c)); d.dataset.tool=c; d.setAttribute('aria-label',c); return d; }),h('span','',`${n} ${n===1?'step':'steps'} · ${ago((T.ended||Date.now())-T.began)}`),...(lastSaid(T.steps)?[h('span','said',lastSaid(T.steps))]:[]));
     let under=''; T.stepsEl.replaceChildren(...T.steps.flatMap(s=>{ const r=h('div','step'+(s.task?' sub':'')), name=s.task!==under&&s.task?h('div','undertask',taskTitle(T.steps,s)||'Project task'):null; under=s.task; const c=cubesOf(s.tools), d=h('i','dot'+(s.done?s.failed||s.cut?' bad':' ok':'')); d.style.setProperty('--c',stage.color(c[0]||'System')); const p=h('div'); p.append(h('b','',c.join(', ')+'  '),h('span','',stepHead(s)),...(s.text?[h('em','said',s.text)]:[]),...(s.tasks?[taskList(s.tasks,s.done)]:[]),...resultsOf(s)); r.append(d,p); return name?[name,r]:[r]; })); }
 
-  // ----- tiles: one per cube in use, left and right of the ring on its cube's side -----
-  function place(c){ const b=stage.cube(c.i), W=stage.W(), H=stage.H(), w=c.el.offsetWidth, ht=c.el.offsetHeight;
-    // the Mind's card opens beside the cloud, over whatever is there
-    if(c.mind){ const x=Math.round(Math.min(W-w-16,b.x+b.w+14)), y=Math.round(Math.max(16,Math.min(H-ht-124,b.y))); c.pos={x,y}; c.at={x:b.x,y:b.y}; c.el.style.left=x+'px'; c.el.style.top=y+'px'; return; }
-    const left=b.x+b.w/2<W/2, x=Math.max(16,Math.min(W-w-16,left?b.x+b.w+14:b.x-w-14)), y=Math.max(60,Math.min(b.y+b.h/2-ht/2,form.getBoundingClientRect().top-12-ht));
-    c.pos={x,y}; c.at={x:b.x,y:b.y}; c.el.style.left=x+'px'; c.el.style.top=y+'px'; }
+  // ----- what one tool did for a reply: its dot above the reply, under the pointer or a finger. A click keeps the card open -----
+  let tip=null, tipGo=0; const PEEK=12;
+  const tipShut=()=>{ clearTimeout(tipGo); tip?.el.remove(); tip=null; };
+  // the card follows its reply: a step that ends is in it at once, and it moves with its dot
+  function tipDraw(){ if(!tip) return; const {T,tool,el}=tip, rows=T.steps.filter(s=>cubesOf(s.tools).includes(tool)), n=rows.length, run=rows.findLast(s=>!s.done), sig=JSON.stringify(rows.map(s=>[s.done,stepHead(s),s.text,s.failed,s.cut,s.tasks,s.results.length])); if(!n){ tipShut(); return; }
+    const sub=run?`Working · ${runSecs(run,Date.now())} s`:n===1?'Used once for this reply':`Used in ${n} steps of this reply`; if(tip.sub.textContent!==sub) tip.sub.textContent=sub;
+    if(sig!==tip.sig){ tip.sig=sig; let under=''; tip.list.replaceChildren(...rows.slice(-PEEK).flatMap(s=>{ const r=h('div',(s.failed||s.cut)&&cubesOf(s.tools).length===1?'bad':''), name=s.task&&s.task!==under?h('div','undertask',taskTitle(T.steps,s)||'Project task'):null; under=s.task; r.append(h('b','',stepHead(s)),...(s.text?[h('span','said',s.text)]:[]),...(s.tasks&&tool==='Projects'?[taskList(s.tasks,s.done)]:[]),...resultsOf(s,tool)); return name?[name,r]:[r]; })); if(n>PEEK) tip.list.prepend(h('div','earlier',`${n-PEEK} earlier steps are in the list above the answer`)); }
+    const dot=[...T.fold.querySelectorAll('.dot')].find(d=>d.dataset.tool===tool), b=dot?.getBoundingClientRect(), view=log.getBoundingClientRect(); if(!b||b.bottom<view.top||b.top>view.bottom){ tipShut(); return; }
+    const room=form.getBoundingClientRect().top-12; el.style.maxHeight=document.body.classList.contains('phone')?'':`min(62vh,${Math.max(80,room-56)}px)`;
+    const w=el.offsetWidth, ht=el.offsetHeight, below=b.bottom+8, beside=b.top-8-ht<56&&below+ht>room, end=T.fold.querySelector('.dot:last-of-type').getBoundingClientRect().right+12;      /* no room above or below: beside the dots, never over the one it belongs to */
+    el.style.left=Math.round(Math.max(12,Math.min(stage.W()-w-12,beside?end:b.x+b.width/2-22)))+'px'; el.style.top=Math.round(b.top-8-ht>=56?b.top-8-ht:below+ht<=room?below:Math.max(56,room-ht))+'px'; }
+  function tipFor(dot,keep){ const T=dot.parentElement.turn, tool=dot.dataset.tool; if(!T) return; clearTimeout(tipGo); if(tip&&tip.T===T&&tip.tool===tool){ if(keep) tip.kept=true; return; } if(tip?.kept&&!keep) return; tipShut(); clearTiles();
+    const el=h('section','tile peek tip'), head=h('header'), x=h('button','x'), sub=h('span'), list=h('div','k-list'); x.type='button'; x.title='Close'; x.setAttribute('aria-label',`Close ${tool}`); x.append(icon(I.bad,14)); x.onclick=tipShut; head.append(h('b','',tool),x); el.append(head,sub,list); el.style.setProperty('--c',stage.color(tool)); tiles.append(el);
+    tip={el,T,tool,sub,list,sig:'',kept:!!keep}; tipDraw(); el.animate([{opacity:0,transform:'translateY(4px)'},{opacity:1,transform:'none'}],{duration:stage.calm?1:160}); el.onpointerenter=()=>clearTimeout(tipGo); el.onpointerleave=()=>leaveTip(); }
+  const leaveTip=()=>{ clearTimeout(tipGo); if(tip&&!tip.kept) tipGo=setTimeout(tipShut,220); }, dotAt=e=>e.target.closest?.('.fold .dot');
+  log.addEventListener('pointerover',e=>{ const d=dotAt(e); if(d&&e.pointerType!=='touch') tipFor(d); }); log.addEventListener('pointerout',e=>{ if(dotAt(e)) leaveTip(); });
+  let away=false; addEventListener('pointermove',e=>{ if(!tip||tip.kept){ away=false; return; } const off=!tip.el.contains(e.target)&&!dotAt(e); if(off&&!away) leaveTip(); away=off; });      // a dot that was drawn anew under the pointer never says that the pointer left
+  log.addEventListener('click',e=>{ const d=dotAt(e); if(d){ e.stopPropagation(); e.preventDefault(); if(tip?.kept&&tip.tool===d.dataset.tool&&tip.T===d.parentElement.turn) tipShut(); else tipFor(d,true); } },true);
+  addEventListener('pointerdown',e=>{ if(tip&&!tip.el.contains(e.target)&&!dotAt(e)) tipShut(); }); log.addEventListener('scroll',tipDraw);
+  // a question and its reply share a row: the question on the right of the cloud, the reply on its left
+  // While a long row is read, the shorter of the two stays in view beside it (.pin is sticky). A sticky thing in a grid is held by the whole
+  // grid, not by its row, so its `top` lets go in time: else every older message would stay at the top, under the newer ones.
+  let rows=[];
+  // One that is taller than the view stops at its lower end, so all of an opened message can be read. Everything is read before anything is
+  // written, and only rows at the edge of the view change: a scroll event costs one layout, however long the conversation is.
+  const unpin=e=>{ e.classList.remove('pin'); e.style.top=''; };
+  function pins(){ if(!stage.split?.()){ for(const e of log.querySelectorAll(':scope>.pin')) unpin(e); return; }
+    const pad=getComputedStyle(log), at=log.getBoundingClientRect().top+parseFloat(pad.paddingTop), high=log.clientHeight-parseFloat(pad.paddingTop)-parseFloat(pad.paddingBottom);      /* `top` counts from inside the padding */
+    const two=rows.filter(r=>r.length>1).map(([a,b])=>{ const x=a.offsetHeight, y=b.offsetHeight; return x>=y?[a,b,y]:[b,a,x]; });
+    for(const [long,short] of two){ if(long.classList.contains('pin')) unpin(long); if(!short.classList.contains('pin')) short.classList.add('pin'); }
+    const ends=two.map(([long])=>long.getBoundingClientRect().bottom-at);
+    two.forEach(([,short,tall],n)=>{ const top=ends[n]<-60?'-99999px':Math.round(Math.min(6,high-tall,ends[n]-tall))+'px'; if(short.style.top!==top) short.style.top=top; }); }
+  const rowsOf=()=>{ rows=[]; let open=false; for(const e of log.children){ const mine=e.classList.contains('user'); if(mine||!open) rows.push([]); const r=rows[rows.length-1]; r.push(e); open=mine; e.style.gridRow=rows.length; if(r.length<2) unpin(e); sizes.observe(e); } pins(); }, sizes=new ResizeObserver(()=>pins()); new MutationObserver(rowsOf).observe(log,{childList:true}); log.addEventListener('scroll',pins);
+
+  // ----- the Mind's card opens beside the cloud, over whatever is there -----
+  function place(c){ const b=stage.core(), W=stage.W(), H=stage.H(), x=Math.round(Math.min(W-c.el.offsetWidth-16,b.x+b.w+14)), y=Math.round(Math.max(16,Math.min(H-c.el.offsetHeight-124,b.y))); c.pos={x,y}; c.el.style.left=x+'px'; c.el.style.top=y+'px'; }
   // ----- something Ghost made: it can be put away, brought back, and looked at in full size -----
   // the state lives in the element, and `kept` hands the same element to every redraw of its reply: a new picture under an old name starts open
   function closable(el,name){ const w=h('div','made'), x=h('button','x'), back=h('button','back'), set=v=>{ w.classList.toggle('shut',v); (v?back:x).focus({preventScroll:true}); bottom(); };
@@ -199,29 +231,20 @@ export function initUI(stage){
   const MARK={done:'✓',now:'▸',failed:'✕',you:'?',paused:'‖'}, STATE={done:'done',now:'in progress',failed:'failed',you:'needs you',paused:'paused',open:'not finished',next:'not started'};
   function taskList(t,over){ const e=h('div','k-tasks'); e.append(h('em','',`${t.done} of ${t.of} tasks done`),...t.items.map(x=>{ const st=over&&x.state==='now'?'open':x.state, r=h('div',st), m=h('i','',MARK[st]||'·'); m.title=STATE[st]||''; r.append(m,h('span','',x.title)); return r; })); return e; }
   const resultsOf=(s,tool)=>s.results.filter(r=>!tool||cubesOf({[r.tool]:1}).includes(tool)).map(result).filter(Boolean);
-  function openTile(tool,mine){ const i=stage.id(tool), el=h('section',mine?'tile peek mind':'tile'), head=h('header'), sub=h('span'), pc=h('em'), list=h('div','k-list'); const shutIt=h('button','x'); shutIt.type='button'; shutIt.title='Close'; shutIt.setAttribute('aria-label',`Close ${tool}`); shutIt.append(icon(I.bad,14)); shutIt.onclick=()=>{ quiet=over; close(cards.find(k=>k.el===el)); }; head.append(h('b','',tool),pc,shutIt); el.append(head,sub,list); el.style.setProperty('--c',stage.color(tool)); tiles.append(el);
-    const ln=document.createElementNS('http://www.w3.org/2000/svg','path'); lines.append(ln); const c={i,tool,el,sub,pc,list,ln,left:0,hover:false,peek:!!mine,mind:!!mine,tick:0}; el.onpointerenter=()=>c.hover=true; el.onpointerleave=()=>c.hover=false; cards.push(c); place(c);
-    const b=stage.cube(i); el.animate([{opacity:0,transform:`translate(${b.x+b.w/2-c.pos.x-el.offsetWidth/2}px,${b.y+b.h/2-c.pos.y-el.offsetHeight/2}px) scale(.15)`},{opacity:1,transform:'none'}],{duration:stage.calm?1:520,easing:'cubic-bezier(.2,1.15,.35,1)'}); return c; }
-  function close(c){ if(!c||c.gone) return; c.gone=true; cards=cards.filter(k=>k!==c); c.ln.remove(); const a=c.el.animate([{opacity:1},{opacity:0}],{duration:stage.calm?1:140}); a.onfinish=a.oncancel=()=>c.el.remove(); }
-  // beside a finished reply: what one tool did for it, while the pointer rests on its cube; a click keeps it open
-  const usedBy=tool=>(all[all.length-1]?.steps||[]).filter(s=>s.done&&cubesOf(s.tools).includes(tool));
-  const PEEK=12; let over=-1, rest=0, quiet=-1;      // quiet: the box whose card was just closed; it opens no other until the pointer has left it
-  function peek(i,keep){ let c=cards.find(k=>k.i===i); if(c){ if(keep) c.kept=true; return c; } if(cards.some(k=>k.kept)&&!keep) return null;
-    if(!keep&&!used(stage.name(i)).length&&!lit[i]) return null; for(const k of [...cards]) close(k);
-    c=openTile(stage.name(i)); c.peek=true; c.kept=!!keep; c.left=.4; c.el.classList.add('peek'); paintCard(c); return c; }
-  // what the tool did for the latest message; when it did nothing there, what it did last in this conversation
-  function paintCard(c){ const T=turn||all[all.length-1], mine=s=>cubesOf(s.tools).includes(c.tool); let steps=T?T.steps:[], rows=steps.filter(mine), old=false; if(!rows.length){ const O=all.findLast(x=>x.steps.some(mine)); if(O){ old=true; steps=O.steps; rows=steps.filter(mine); } }
-    const n=rows.length, ht=c.el.offsetHeight; c.sub.textContent=!n?'Not used since this page was opened':lit[c.i]?'Working':(old?'Used for an earlier message':n===1?'Used once for this reply':`Used in ${n} steps of this reply`);
-    let under=''; c.list.replaceChildren(...rows.slice(-PEEK).flatMap(s=>{ const r=h('div',(s.failed||s.cut)&&cubesOf(s.tools).length===1?'bad':''), name=s.task&&s.task!==under?h('div','undertask',taskTitle(steps,s)||'Project task'):null; under=s.task; r.append(h('b','',stepHead(s)),...(s.text?[h('span','said',s.text)]:[]),...(s.tasks&&c.tool==='Projects'?[taskList(s.tasks,s.done)]:[]),...resultsOf(s,c.tool)); return name?[name,r]:[r]; })); if(n>PEEK) c.list.prepend(h('div','earlier',`${n-PEEK} earlier steps are in the list above the answer`)); if(c.el.offsetHeight!==ht) place(c); }
+  function openTile(tool){ const el=h('section','tile peek mind'), head=h('header'), sub=h('span'), list=h('div','k-list'), shutIt=h('button','x'); shutIt.type='button'; shutIt.title='Close'; shutIt.setAttribute('aria-label',`Close ${tool}`); shutIt.append(icon(I.bad,14)); shutIt.onclick=()=>{ quiet=over; clearTiles(); }; head.append(h('b','',tool),shutIt); el.append(head,sub,list); el.style.setProperty('--c',stage.color(tool)); tiles.append(el);
+    const c={tool,el,sub,list,left:0,hover:false,tick:0}; el.onpointerenter=()=>c.hover=true; el.onpointerleave=()=>c.hover=false; cards.push(c); place(c);
+    const b=stage.core(); el.animate([{opacity:0,transform:`translate(${b.x+b.w/2-c.pos.x-el.offsetWidth/2}px,${b.y+b.h/2-c.pos.y-el.offsetHeight/2}px) scale(.15)`},{opacity:1,transform:'none'}],{duration:stage.calm?1:520,easing:'cubic-bezier(.2,1.15,.35,1)'}); return c; }
+  function close(c){ if(!c||c.gone) return; c.gone=true; cards=cards.filter(k=>k!==c); const a=c.el.animate([{opacity:1},{opacity:0}],{duration:stage.calm?1:140}); a.onfinish=a.oncancel=()=>c.el.remove(); }
+  let over=-1, rest=0, quiet=-1;      // quiet: the card was just closed; it does not open again until the pointer has left the cloud
   const clearTiles=()=>{ for(const c of [...cards]) close(c); };
   function onStep(T,f){ const s=landStep(T,f,Date.now()); if(!s) return; if(!s.done) replies=0;      /* words before a tool: the tool is what happens now */ foldLine(T); mind(T); bottom(); sync(T); }
-  // the boxes follow the steps: lit while a step of theirs runs, its line under the name, then what came of it. Every frame may call this: it only acts on a change
+  // the cloud follows the steps: a tool's shape and colour while a step of its runs. Every frame may call this: it only acts on a change
   const lit=Array(12).fill(null), landed=new WeakSet();
   function sync(T){ if(document.hidden) return; for(let i=0;i<12;i++){ const tool=stage.name(i), mine=T.steps.filter(s=>cubesOf(s.tools).includes(tool)), run=T.ended?null:mine.findLast(s=>!s.done), last=mine[mine.length-1];
-      if(run){ const t=run.detail||run.label||'Working'; if(lit[i]!==run) stage.start(i,t); else stage.text?.(i,t); lit[i]=run; }
-      else if(lit[i]||last?.done&&!landed.has(last)){ const s=lit[i]&&!lit[i].gone?lit[i]:last; if(!lit[i]) stage.start(i,''); lit[i]=null; stage.stop(i,!!s&&s.failed>0,s?.cut?'Stopped':s?.summary||''); }
+      if(run){ if(lit[i]!==run) stage.start(i); lit[i]=run; }
+      else if(lit[i]||last?.done&&!landed.has(last)){ const s=lit[i]&&!lit[i].gone?lit[i]:last; if(!lit[i]) stage.start(i); lit[i]=null; stage.stop(i,!!s&&s.failed>0); }
       for(const s of mine) if(s.done) landed.add(s); }
-    for(const c of cards) if(!c.mind) paintCard(c); }
+    if(tip?.T===T) tipDraw(); }
   document.addEventListener('visibilitychange',()=>{ if(document.hidden) return; const T=turn||all[all.length-1]; if(T) sync(T); if(turn?.dirty) flush(turn); });
   // ----- a turn -----
   const visible=T=>_stripInternalTags(T.acc,T.prefix), pace=T=>Math.min(400,60+T.acc.length/60);
@@ -417,16 +440,13 @@ export function initUI(stage){
     barT+=dt; while(barT>1/24){ barT-=1/24; BAR.copyWithin(1,0); BAR[0]=level; } if(rec) drawBars(bars,'#e8eef7'); const R=turn||spoken; if(R){ const on=talking()&&R.answering; if(R.cv.hidden===on) R.cv.hidden=!on; if(on) drawBars(R.cv,stage.ink()); }
     holdT-=dt; if(holdT<=0) hold=''; mic.style.setProperty('--lvl',C.on()?clamp(C.level()*9).toFixed(2):0); { const l=C.left(); if(l!=null) mic.style.setProperty('--left',l.toFixed(3)); } const line=rec?'Listening. Let go to send, Esc to discard.':C.capturing()?'Listening':hold||(turn&&!stage.reading()?status(turn):C.live()&&!turn&&!talking()?`Go ahead, I am listening${C.name()?` (${C.name()})`:''}. Click the microphone to end.`:!turn&&input.value.startsWith('/')?'/clear empties this conversation. Anything else is sent as a message.':''); if(note.textContent!==line) note.textContent=line; if(turn&&!turn.answering){ const w=status(turn); if(turn.wait.textContent!==w) turn.wait.textContent=w; }
     if(turn?.dirty&&!pressed&&performance.now()-turn.drawn>pace(turn)) flush(turn);
-    if(over>=0&&over!==quiet&&(!own(over)||!stage.reading())&&(rest+=dt)>(own(over)?.12:.22)) (own(over)?peekMind:peek)(over);
-    
-    for(const c of [...cards]){ if(c.mind&&turn&&(c.tick+=dt)>=1){ c.tick=0; mindSub(c); } if(c.kept) c.left=1; else if(c.peek&&over===c.i) c.left=.4; if(!c.mind){ const s=lit[c.i], t=s?`${runSecs(s,Date.now())} s`:''; if(c.pc.textContent!==t) c.pc.textContent=t; } if(!c.hover&&(c.left-=dt)<=0){ close(c); continue; }
-      const b=stage.cube(c.i), w=c.el.offsetWidth, hh=c.el.offsetHeight, left=c.pos.x<b.x-20, x2=left?c.pos.x+w:c.pos.x, y1=b.y+b.h/2, y2=Math.max(c.pos.y+18,Math.min(c.pos.y+hh-18,y1)), x1=left?b.x+3:b.x+b.w-3, m=(x1+x2)/2;
-      c.ln.setAttribute('d',`M${x1.toFixed(1)} ${y1.toFixed(1)}C${m.toFixed(1)} ${y1.toFixed(1)} ${m.toFixed(1)} ${y2.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`); c.ln.style.stroke=c.el.classList.contains('bad')?'#ff4150':stage.color(c.tool); } }
-  const used=tool=>all.flatMap(T=>T.steps).filter(s=>s.done&&cubesOf(s.tools).includes(tool));
-  function clickCube(i){ if(own(i)) return;      /* a click on the cloud changes the view (stage.js): the Mind's card is for the resting pointer only */
-    const c=cards.find(k=>k.i===i); if(c?.kept){ quiet=i; close(c); } else peek(i,true); }
-  function relayout(){ cards.forEach(place); }
-  more.onclick=flip; addEventListener('keydown',e=>{ if(e.key!=='Escape'||document.querySelector('dialog[open]')||X.escape()) return; if(rec){ rec.drop=true; rec.r.stop(); return; } if(C.on()){ C.close(); mute(); hush(); say('The conversation ended.'); return; } if(!drawer.hidden){ drawerTo(false); tab.focus(); } else if(cards.length){ quiet=over; clearTiles(true); } else if(!endEdit()&&stage.reading()) show(false); });
+    if(over>=0&&over!==quiet&&(rest+=dt)>.12) peekMind(over);
+    tipT+=dt; if(tipT>=.5){ tipT=0; if(tip&&!tip.T.ended) tipDraw(); }
+    for(const c of [...cards]){ if(turn&&(c.tick+=dt)>=1){ c.tick=0; mindSub(c); } if(over>=0) c.left=.4; if(!c.hover&&(c.left-=dt)<=0) close(c); } }
+  let tipT=0;
+  function relayout(){ pins(); cards.forEach(place); tipDraw(); }
+  more.onclick=flip; addEventListener('keydown',e=>{ if(e.key!=='Escape'||document.querySelector('dialog[open]')||X.escape()) return; if(rec){ rec.drop=true; rec.r.stop(); return; } if(talking()||turn?.voiced&&turn.answering){ silence(); return; }      /* only the voice: what is written stays, and so does a conversation by voice */
+    if(C.on()){ C.close(); mute(); hush(); say('The conversation ended.'); return; } if(!drawer.hidden){ drawerTo(false); tab.focus(); } else if(tip) tipShut(); else if(cards.length){ quiet=over; clearTiles(true); } else endEdit(); });
   new ResizeObserver(()=>bottom()).observe(log);
 
   // ----- opening the page: the saved conversation, and a request that was still running -----
@@ -445,5 +465,5 @@ export function initUI(stage){
       if(!(last?.role==='user'&&plain(last.content)===f.text)){ const u={role:'user',content:f.text}; userMsg(f.text,u); history.push(u); }
       const T=begin(f.text,false,true); T.task=f.task; T.ask=history[history.length-1]; T.began=f.at||T.began; run(T,()=>api.resume(f.task)); }catch(e){ say('The running request could not be picked up: '+e.message,8); } }
   X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,history:()=>history,adopt(messages){ leave(uuid()); fill(messages); show(true); }});
-  show(false); setSound(); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step,clickCube,hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },marked:i=>stage.reading()&&!(turn&&!turn.answering)&&!own(i)&&!turn&&usedBy(stage.name(i)).length>0,toggle:flip,relayout:()=>{ relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
+  show(false); setSound(); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step,hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
 }

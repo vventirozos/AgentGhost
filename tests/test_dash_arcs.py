@@ -1,9 +1,7 @@
-"""The dashboard's two arcs (operator 12-22): the boxes never leave their places and the chat fits between them, the first
-reply moves the focus from the cloud to the chat, cards open only when asked for, and what Ghost made can be put away."""
+"""The dashboard's cards and what Ghost made (operator 12-22; the boxes in two arcs went on 12-26, §5AJ): the first reply moves the
+focus from the cloud to the chat, cards open only when asked for, and what Ghost made can be put away."""
 import json
 import re
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -16,33 +14,6 @@ from test_interface_dash_sessions import _box, _frame, _hover, _live_stream, _ru
 DASH = Path(__file__).resolve().parents[1] / "interface" / "static" / "dash"
 READING = "document.body.classList.contains('reading')"
 CARD = "document.querySelector('.tile header b')?.textContent"
-
-
-@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
-@pytest.mark.parametrize("w, h", [(800, 700), (900, 800), (1280, 600), (1440, 600), (1280, 650), (1100, 700), (1280, 720), (1440, 900), (1920, 1080), (2560, 1440), (3440, 1440)])
-def test_the_arcs_hold_twelve_boxes_clear_of_each_other_and_of_the_chat(w, h):
-    src = (DASH / "stage.js").read_text()
-    arcs = re.search(r"\nfunction arcs\(u,cy\)\{.*?\n\}\n", src, re.S).group(0)
-    unit = re.search(r"const unitS=(\(\)=>.*?);", src).group(1)
-    spread = re.search(r"SPREAD=([\d.]+)", src).group(1)
-    out = subprocess.run([shutil.which("node"), "-e", f"""
-const W={w},H={h},SPREAD={spread}; let HALF=0,chat=0; const document={{documentElement:{{style:{{setProperty:(k,v)=>chat=parseFloat(v)}}}}}};
-const cubes=[...Array(12).keys()].map(i=>({{right:i<6,t:1-(i<6?i:11-i)/2.5,pos:{{set(x,y){{this.x=x;this.y=y;}}}}}}));
-{arcs}
-const u=({unit})(), cy=(H-132)/2+6; arcs(u,cy); console.log(JSON.stringify({{chat,px:HALF*u,at:cubes.map(c=>[W/2+c.pos.x*u,cy-c.pos.y*u])}}));"""],
-                         capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0, out.stderr[:1500]
-    d = json.loads(out.stdout)
-    wide, tall = d["px"] * 1.42, d["px"] * 1.64
-    for x, y in d["at"]:
-        assert wide <= x <= w - wide and tall <= y and y + tall + 42 <= h, "on the screen, with the two lines under it"
-        assert abs(x - w / 2) - wide >= d["chat"] / 2, "beside the chat, not on it"
-    for side in (d["at"][:6], d["at"][6:][::-1]):
-        ys = [y for _, y in side]
-        assert min(b - a for a, b in zip(ys, ys[1:])) >= 2 * tall + 20, "a name fits under each box"
-        xs = [abs(x - w / 2) for x, _ in side]
-        assert xs[0] < xs[1] < xs[2] and xs[3] > xs[4] > xs[5], "half an ellipse, bowed outward"
-    assert d["chat"] >= 480
 
 
 def _answer(page, text):
@@ -77,44 +48,60 @@ def test_the_first_reply_moves_the_focus_from_the_cloud_to_the_chat(page):
     assert page.evaluate(READING) is False
 
 
-def test_no_card_opens_by_itself_and_moving_to_another_box_keeps_the_new_card(page):
+def test_no_card_opens_by_itself_and_moving_to_another_dot_opens_that_one(page):
     push = _run_steps(page)
+    page.evaluate("__sides()")
     push(seq=1, tools={"execute": 1, "web_search": 1}, label="Working on it", running=True)
-    assert _box(page, "Code Sandbox") == _box(page, "Web Search") == "Working on it"
-    page.wait_for_timeout(300)
+    _box(page, "Code Sandbox")
+    _box(page, "Web Search")
+    page.wait_for_timeout(400)
     assert page.locator(".tile").count() == 0
     _hover(page, "Web Search")
     page.wait_for_function(CARD + " === 'Web Search'")
+    assert "Working · " in page.inner_text(".tile")
     _hover(page, "Code Sandbox")
     page.wait_for_function(CARD + " === 'Code Sandbox' && document.querySelectorAll('.tile').length === 1")
     page.wait_for_timeout(1200)                                          # the pointer rests: the card stays
     assert page.evaluate(CARD) == "Code Sandbox"
+    push(seq=1, tools={"execute": 1, "web_search": 1}, summary="Ran and searched", none="off")      # the dots are drawn anew under it
+    page.wait_for_function("document.querySelector('.tile')?.innerText.includes('Ran and searched')")
+    assert "Used once for this reply" in page.inner_text(".tile")
+    _hover(page, None)
+    page.wait_for_function("!document.querySelector('.tile')")            # also from a dot that was drawn anew under the pointer
+    _hover(page, "Code Sandbox")
+    page.wait_for_selector(".tile")
     page.click(".tile .x")
     page.wait_for_function("!document.querySelector('.tile')")
+    _hover(page, None)
     page.wait_for_timeout(500)
     assert page.locator(".tile").count() == 0                            # and does not come back by itself
 
 
-def test_esc_closes_the_card_before_it_leaves_the_chat(page):
-    _live_stream(page)
-    _ask(page, "One")
+def test_esc_closes_the_card_and_never_the_conversation(page):
+    push = _run_steps(page)
+    push(seq=1, tools={"execute": 1}, summary="Ran a command", none="off")
     _answer(page, "First.")
-    page.evaluate("window.__click('Files')")
+    page.wait_for_timeout(400)
+    page.click('.dot[data-tool="Code Sandbox"]')
     page.wait_for_selector(".tile")
-    assert "Not used since this page was opened" in page.inner_text(".tile")
     page.keyboard.press("Escape")
     page.wait_for_function("!document.querySelector('.tile')")
-    assert page.evaluate(READING) is True
-    page.keyboard.press("Escape")
-    assert page.evaluate(READING) is False
+    for _ in range(2):
+        page.keyboard.press("Escape")
+        assert page.evaluate(READING) is True
 
 
-def test_a_stopped_tool_says_so_and_goes_dark(page):
+def test_a_stopped_tool_goes_dark_and_its_card_says_so(page):
     push = _run_steps(page)
+    page.evaluate("__sides()")
     push(seq=1, tools={"execute": 1}, label="A long job", running=True)
     _box(page, "Code Sandbox")
     page.click("#go")
-    assert _box(page, "Code Sandbox", on=False) == "Stopped"
+    _box(page, "Code Sandbox", on=False)
+    page.wait_for_timeout(400)
+    _hover(page, "Code Sandbox")
+    page.wait_for_selector(".tile .bad")
+    assert "Working" not in page.inner_text(".tile")
 
 
 def test_a_picture_can_be_put_away_brought_back_and_opened(page):
@@ -149,13 +136,15 @@ def test_a_picture_can_be_put_away_brought_back_and_opened(page):
 
 def test_a_second_click_closes_a_kept_card_under_the_resting_pointer(page):
     push = _run_steps(page)
+    page.evaluate("__sides()")
     push(seq=1, tools={"execute": 1}, label="Working", running=True)
-    _hover(page, "Code Sandbox")
+    page.wait_for_timeout(400)
+    dot = page.locator('.dot[data-tool="Code Sandbox"]').first
+    dot.click()
     page.wait_for_selector(".tile")
-    page.evaluate("window.__click('Code Sandbox')")
-    page.evaluate("window.__click('Code Sandbox')")
+    dot.click()
     page.wait_for_function("!document.querySelector('.tile')")
-    page.wait_for_timeout(700)
+    page.wait_for_timeout(500)
     assert page.locator(".tile").count() == 0
     _hover(page, None)
     _hover(page, "Code Sandbox")                                         # coming back opens it again
@@ -211,7 +200,7 @@ def test_an_icon_of_the_page_is_not_empty_space(browser):
     pg.add_init_script("window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 250)")
     pg.goto("http://localhost/dash")
     pg.wait_for_function("window.__ready")
-    if pg.locator(".l").count() != 12:
+    if not pg.evaluate("typeof window.__fps === 'number'"):
         pytest.skip("no WebGL here: " + pg.inner_text("#nogl"))
     _live_stream(pg)
     _ask(pg, "One")

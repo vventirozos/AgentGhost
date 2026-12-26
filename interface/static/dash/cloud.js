@@ -86,8 +86,8 @@ float deep(float z){ return mix(.22,1.,smoothstep(-1.5,1.35,z)); }
 vec4 ribbon(vec3 p,vec3 q,float side,float w,out float thin){ vec4 a=modelViewMatrix*vec4(p,1.),b=modelViewMatrix*vec4(q,1.); vec2 t=b.xy-a.xy; t/=max(length(t),1e-5); float h=max(w,.75/uPx); thin=w/h; a.xy+=vec2(-t.y,t.x)*side*h; return projectionMatrix*a; }
 `;
 
-export function createCloud(world, U, cubes, calm){
-  const n=cubes.length, common=COMMON(n), additive={transparent:true,depthWrite:false,depthTest:false,blending:THREE.CustomBlending,blendSrc:THREE.OneFactor,blendDst:THREE.OneMinusSrcAlphaFactor,side:THREE.DoubleSide};
+export function createCloud(world, U, tools, calm){
+  const n=tools.length, common=COMMON(n), additive={transparent:true,depthWrite:false,depthTest:false,blending:THREE.CustomBlending,blendSrc:THREE.OneFactor,blendDst:THREE.OneMinusSrcAlphaFactor,side:THREE.DoubleSide};
   const rest=restCloud(), shapes=SHAPES.map(shapePoints);
   // ---------- threads of the cloud and of every shape, in one list ----------
   const EA=[],EB=[],ES=[],EK=[]; const adj=[];
@@ -136,19 +136,6 @@ export function createCloud(world, U, cubes, calm){
       float t=aT.x-tail*(1.-position.x); float sd=aT.y<0.?1.:0.; float s=abs(aT.y); float u=clamp(t,0.,1.); vec3 p=curve(a.xyz,b.xyz,aE.z,sd>.5?1.-u:u),q=curve(a.xyz,b.xyz,aE.z,sd>.5?1.-u-.02:u+.02); float thin;
       gl_Position=ribbon(p,q,position.y,.017,thin); v=vec2(position.x,position.y); vC=mix(tool(tint(p),p),vec3(1.),.30)*s*on*deep(p.z)*step(t,1.)*step(0.,t)*(1.-smoothstep(1.,1.5,L))*uFade*uFade*2.1; }`,
     'varying vec3 vC; varying vec2 v; void main(){ gl_FragColor=vec4(vC*v.x*v.x*exp(-v.y*v.y*3.)*(1.-v.y*v.y),0.); }',5);
-  // threads that reach out to a cube: s = 0 in the cloud, 1 at the cube
-  const lg=strip(44); { const a=[]; for(let i=0;i<LINKS;i++) a.push(i,rnd(),rnd()); lg.setAttribute('aL',inst(a,3)); lg.instanceCount=LINKS; }
-  for(const c of cubes){ const u=c.b; u.uNode={value:new Array(LINKS).fill(0)}; u.uBack={value:-1}; Object.assign(u,{uPos:U.uPos,uMorph:U.uMorph,uShape:U.uShape});
-    c.beam=[add(lg,`attribute vec3 aL; uniform float uNode[${LINKS}]; uniform vec3 uFrom,uDir,uC; uniform float uPow,uGrow,uRun,uBack; varying vec3 vC; varying float vY; varying float vP;
-      vec3 at(vec3 a,float s){ vec3 k=normalize(cross(uDir,vec3(.2,.3,.93))),m=cross(uDir,k); float w=aL.x*2.399+.25*sin(uRun*.4+aL.y*9.); vec3 side=cos(w)*k+sin(w)*m; float D=distance(a,uFrom);
-        vec3 b=a+uDir*D*.42+side*.34*(.4+aL.y),c=uFrom-uDir*D*.30+side*.20*(.3+aL.z),d=uFrom+side*.05; float r=1.-s; return a*r*r*r+b*3.*r*r*s+c*3.*r*s*s+d*s*s*s; }
-      void main(){ vec3 a=nd(uNode[int(aL.x)],0.).xyz; float s=position.x; vec3 p=at(a,s),q=at(a,s+.01); float thin; float lead=aL.x<.5?1.:0.;
-        float seen=smoothstep(0.,.06,uGrow*1.02-s); float head=exp(-pow((s-uGrow)*14.,2.))*step(uGrow,1.06);
-        float f=fract(s*1.15-uRun*(.34+.22*aL.y)+aL.z); float out_=pow(f,11.)*smoothstep(1.,.985,f);
-        float b=(s-(1.-uBack))*-1.; float back=uBack<0.?0.:smoothstep(-.30,0.,-abs(s-(1.-uBack)))*step(0.,s-(1.-uBack));
-        vP=out_*.9+head*1.6+back*2.4; gl_Position=ribbon(p,q,position.y,(.012+.010*lead)*(1.+.9*min(vP,1.5)),thin); vY=position.y;
-        vC=(uC*(.34+.22*lead)+mix(uC,vec3(1.),.45)*vP)*seen*uPow*thin*smoothstep(1.,.97,s)*(.6+.4*smoothstep(0.,.12,s)); }`,
-      'varying vec3 vC; varying float vY; varying float vP; void main(){ float y=vY*vY; gl_FragColor=vec4(vC*exp(-y*2.5)*(1.-y),0.); }',6,u)]; c.beam[0].visible=false; }
 
   // ---------- movement ----------
   const pos=new Float32Array(N*3), vel=new Float32Array(N*3), glow=new Float32Array(N), late=new Float32Array(N), stiff=new Float32Array(N), map=new Int32Array(N), slot=new Int32Array(N).fill(-1);
@@ -160,10 +147,10 @@ export function createCloud(world, U, cubes, calm){
   function send(e,from,k,hops){ if(pulses.length<MAX_PULSE) pulses.push({e,rev:EB[e]===from,t:0,k,hops}); }
   function fire(node,k,hops,ways=1){ const s=onShape(), key=s?slot[node]:node, near=adj[s?shape+1:0][key]; glow[node]=Math.min(1.7,glow[node]+k*.75); if(!near?.length) return; for(let w=0;w<ways;w++) send(near[Math.floor(rnd()*near.length)],key,k,hops); }
   const toward=(d,out)=>{ const s=[], on=shape>=0&&hold>0; for(let i=0;i<N;i++){ const P=on?shapes[shape]:pos, j=(on?slot[i]:i)*3, x=P[j],y=P[j+1],z=P[j+2]; s.push([x*d.x+y*d.y+z*d.z*.4-.55*Math.hypot(x-d.x*(x*d.x+y*d.y),y-d.y*(x*d.x+y*d.y)),i]); } s.sort((a,b)=>b[0]-a[0]); for(let i=0;i<out;i++) s[i]=s[i*3][1]; return s.slice(0,out); };
-  // the nodes nearest the cube take hold of it
-  function attach(c){ c.b.uNode.value=toward(c.anchor,LINKS); }
+  // the nodes nearest the side a tool's colour comes from
+  function attach(c){ c.nodes=toward(c.anchor,LINKS); }
   function touch(d,k){ for(let i=0;i<N;i++){ const a=i*3,f=Math.max(0,pos[a]*d.x+pos[a+1]*d.y)*.9+.1; vel[a]-=d.x*k*f*1.6; vel[a+1]-=d.y*k*f*1.6; } }
-  function arrive(c,k){ for(const i of c.b.uNode.value) fire(i,k,12,2); }
+  function arrive(c,k){ for(const i of c.nodes) fire(i,k,12,2); }
   // a sentence was written about a step: signals start all over the cloud at once
   function speak(k=1){ for(let n=0;n<26;n++) fire(Math.floor(rnd()*N),k,10,2); }
   // every tool called gets its icon, in the order they were called: one on screen is cut short for the next, and one
@@ -177,7 +164,7 @@ export function createCloud(world, U, cubes, calm){
   // nodes fly to the nearest free place: columns left to right, then bottom to top inside each
   function gather(k){ shape=k; shownAt=now; hold=k===FACE?.5:queue.length?1.9:2.5; U.uShape.value=k+1; const T=shapes[k], cols=30, per=N/cols; const order=(P)=>{ const ix=Array.from({length:N},(_,i)=>i).sort((a,b)=>P[a*3]-P[b*3]); for(let c=0;c<cols;c++){ const part=ix.slice(c*per,(c+1)*per).sort((a,b)=>P[a*3+1]-P[b*3+1]); part.forEach((v,j)=>ix[c*per+j]=v); } return ix; };
     const from=order(pos),to=order(T); for(let i=0;i<N;i++){ map[to[i]]=from[i]; slot[from[i]]=to[i]; }
-    const used=new Set(); for(const c of cubes) if(c.link>.05){ const want=toward(c.anchor,LINKS); c.b.uNode.value.forEach((n,j)=>{ const o=want[j]; if(o===n||used.has(o)||used.has(n)) return; used.add(n); const a=slot[n],b=slot[o]; slot[n]=b; slot[o]=a; map[b]=n; map[a]=o; }); } }
+    const used=new Set(); for(const c of tools) if(c.link>.05){ const want=toward(c.anchor,LINKS); c.nodes.forEach((n,j)=>{ const o=want[j]; if(o===n||used.has(o)||used.has(n)) return; used.add(n); const a=slot[n],b=slot[o]; slot[n]=b; slot[o]=a; map[b]=n; map[a]=o; }); } }
   function step(dt,o){ now+=dt; const {busy:B,think:K,voice,hist,out,swirl}=o, T=U.uT.value;
     // Ghost speaks: the cloud is a face for as long as that lasts, over the short gap between two sentences too. A tool called meanwhile shows its icon first
     talked=o.speaks&&DATA?1.1:Math.max(0,talked-dt); if(talked>0&&!queue.length){ if(shape===FACE) hold=Math.max(hold,dt+.12); else if(free()) gather(FACE); }
@@ -193,7 +180,7 @@ export function createCloud(world, U, cubes, calm){
     // it turns and tips unevenly, and always shows a lopsided side
     const ya=turn+.35*Math.sin(T*.11), xa=.22*Math.sin(T*.09+1)+.10, cy=Math.cos(ya),sy=Math.sin(ya),cx=Math.cos(xa),sx=Math.sin(xa), ga=idleTurn*.9, gc=Math.cos(ga),gs=Math.sin(ga), globe=shape===0, tl=.35,tc=Math.cos(tl),ts=Math.sin(tl);
     hot.forEach((h,i)=>{ const a=T*(.55+.17*i)+i*2.1; h[0]=1.25*Math.cos(a)*Math.sin(a*.37+i); h[1]=.85*Math.sin(a*1.3+i); h[2]=.7*Math.cos(a*.8+i*2); });
-    const breathe=1+.022*Math.sin(T*.8)-.04*K, stir=.055+.05*B+.10*K, pulls=cubes.filter(c=>U.uPull.value[c.i]>.01), fade=Math.exp(-2.7*dt), V=voice>.002||o.vol>.02, h=Math.min(dt,1/40);
+    const breathe=1+.022*Math.sin(T*.8)-.04*K, stir=.055+.05*B+.10*K, pulls=tools.filter(c=>U.uPull.value[c.i]>.01), fade=Math.exp(-2.7*dt), V=voice>.002||o.vol>.02, h=Math.min(dt,1/40);
     for(let i=0;i<N;i++){ const a=i*3, rx=rest[a],ry=rest[a+1],rz=rest[a+2];
       // slow currents run through it: neighbours move together, far parts do not
       let x=rx+stir*(Math.sin(ry*2.1+T*.61)+Math.sin(rz*2.7-T*.43)), y=ry+stir*(Math.sin(rz*2.3+T*.53+1)+Math.sin(rx*1.9-T*.37)), z=rz+stir*(Math.sin(rx*2.2+T*.47+2)+Math.sin(ry*2.5-T*.59));
