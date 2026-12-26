@@ -1,4 +1,4 @@
-"""§5AE: the dashboard on a phone. The real page and the real scene, on a touch screen held upright."""
+"""§5AE, §5AF: the dashboard on a phone. The real page and the real scene, on a touch screen held upright."""
 import json
 import sys
 from pathlib import Path
@@ -16,6 +16,15 @@ W, FULL, SEEN = 393, 695, 365      # an iPhone, measured: the page, and what the
 # The scene's own clock (drawn in software it is far slower than the real one), and what stands where. Places are inside what is seen.
 HOOK = """
 window.__pass = secs => { for (let t = 0; t < secs; t += .05) step(.05); };
+window.__mark = () => { ui = { ...ui, marked: () => true }; }; window.__glow = () => Math.max(...cubes.map(c => c.on));
+window.__pull = name => { const i = cubes.findIndex(c => c.name === name), c = U.uHue.value[i]; return { pull: U.uPull.value[i], red: c.r / (c.r + c.g + c.b) }; };
+window.__shown = () => cubes.some(c => c.g.visible || c.halo.visible); window.__shape = () => cloud.stats().shape; window.__threads = () => cubes.some(c => c.beam.some(o => o.visible));
+window.__work = (name, on = true) => { const i = cubes.findIndex(c => c.name === name); on === 'fails' ? stop(i, '', true) : on ? start(i, '') : stop(i, '', false); };
+// the light of the cloud in its left and in its right half, as shares of red, green and blue
+window.__light = () => { composer.render(); const g = renderer.getContext(), w = g.drawingBufferWidth, h = g.drawingBufferHeight, px = new Uint8Array(w * h * 4), k = h / H, half = [[0, 0, 0], [0, 0, 0]];
+  g.readPixels(0, 0, w, h, g.RGBA, g.UNSIGNED_BYTE, px); const R = 1.7 * unit;
+  for (let y = Math.max(0, Math.round((H - CY - R) * k)); y < Math.min(h, (H - CY + R) * k); y++) for (let x = Math.round((W / 2 - R) * k); x < (W / 2 + R) * k; x++) { const i = (y * w + x) * 4, t = half[x < w / 2 ? 0 : 1]; if (px[i] + px[i + 1] + px[i + 2] > 150) for (const j of [0, 1, 2]) t[j] += px[i + j]; }
+  return half.map(t => { const n = t[0] + t[1] + t[2] || 1; return t.map(v => v / n); }); };
 window.__over = () => over; window.__height = () => CY; window.__quiet = () => { moved = -1e9; }; window.__moving = () => performance.now() - moved < 3000;
 window.__scene = () => { __pass(4); const w = cubes[0].halo.scale.x; return { boxes: cubes.map(c => ({ name: c.name, right: c.right, shown: c.g.visible, ...c.box })),
   cloud: { y: CY, r: 1.7 * unit }, H, dim: U.uDim.value, fade: U.uFade.value, halo: w, land: cubes.map((c, i) => U.uAnchor.value[i].toArray()), phone: document.body.className }; };
@@ -36,7 +45,7 @@ STILL = "document.querySelector('.tile').getAnimations().length === 0"
 def phone(browser):
     pages = []
 
-    def make(width=W, height=FULL, touch=True, webgl=True):
+    def make(width=W, height=FULL, touch=True, webgl=True, seed=""):
         ctx = browser.new_context(viewport={"width": width, "height": height}, is_mobile=touch, has_touch=touch, service_workers="block")
         pg, pg_agent = ctx.new_page(), H.Agent()
         pg.set_default_timeout(20000)
@@ -48,7 +57,7 @@ def phone(browser):
         pg.add_init_script("window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 200);")
         if not webgl:
             pg.add_init_script("HTMLCanvasElement.prototype.getContext = () => null;")
-        pg.goto("http://localhost/dash")
+        pg.goto("http://localhost/dash" + seed)
         pg.wait_for_function("window.__ready")
         if webgl and not pg.evaluate("!!window.__scene"):
             why = pg.inner_text("#nogl")
@@ -71,29 +80,87 @@ def _reply(pg, text="Here is a reply."):
     pg.wait_for_function("document.body.classList.contains('reading')")
 
 
+def _thinking(phone, **more):
+    """A narrow window with a mouse, a turn that runs, the pointer on the cloud: the one card there is without boxes."""
+    pg = phone(touch=False, **more)
+    _live_stream(pg)
+    _ask(pg, "One")
+    pg.mouse.move(W / 2, pg.evaluate("__scene()")["cloud"]["y"])
+    pg.wait_for_selector(".tile")
+    pg.wait_for_function(STILL)
+    return pg
+
+
 def _middle(b):
     return b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
 
 
 @pytest.mark.parametrize("width, height", [(320, 568), (W, FULL), (430, 932)])
-def test_six_boxes_stand_down_each_side_of_the_cloud(phone, width, height):
+def test_the_cloud_has_the_page_to_itself(phone, width, height):
     pg = phone(width, height)
     s, line, bar = pg.evaluate("__scene()"), pg.evaluate(PLACE, "#caption"), pg.evaluate(PLACE, "#tab")
-    boxes = s["boxes"]
-    assert [sum(b["right"] is side for b in boxes) for side in (True, False)] == [6, 6]
-    for b in boxes:
-        x, _ = _middle(b)
-        assert b["shown"] and (x > width * .8 if b["right"] else x < width * .2), b
-        assert b["x"] >= 0 and b["x"] + b["w"] <= width and b["y"] >= bar["bottom"] and b["y"] + b["h"] <= line["top"], b
-        assert b["w"] > 24
-    for side in (True, False):
-        ys = sorted((b["y"], b["y"] + b["h"]) for b in boxes if b["right"] is side)
-        assert all(low <= top for (_, low), (top, _) in zip(ys, ys[1:])), "one box over another"
+    assert not any(b["shown"] for b in s["boxes"])
     assert bar["bottom"] < s["cloud"]["y"] - s["cloud"]["r"] and s["cloud"]["y"] + s["cloud"]["r"] < line["top"]
-    assert s["cloud"]["r"] > width * .22, "the cloud is the main thing on the page"
+    assert s["cloud"]["r"] > width * .3
     assert pg.evaluate("document.documentElement.scrollWidth") <= width
-    for b, (x, y, _) in zip(boxes, s["land"]):      # a thread reaches the cloud on its box's side and at about its height
-        assert (x > 0) is b["right"] and (y > 0) == (_middle(b)[1] < s["cloud"]["y"])
+
+
+def test_a_tool_shows_as_its_shape_and_its_colour_all_over_the_cloud(phone):
+    red = phone(seed="?seed=7")
+    red.evaluate("__pass(2)")
+    before = red.evaluate("__light()")
+    assert all(r > .55 for r, _, _ in before), before
+    red.evaluate("__work('Code Sandbox')")                                   # teal, from the left
+    red.evaluate("__pass(3)")
+    left, right = red.evaluate("__light()")
+    assert left[0] < .42 and right[0] < .42, (before, left, right)
+    assert red.evaluate("__shape()"), "an icon"
+    assert not red.evaluate("__shown()")
+    assert not red.evaluate("__threads()"), "threads that lead to nothing"
+    red.evaluate("__work('Code Sandbox', false)")
+    red.evaluate("__pass(14)")
+    assert red.evaluate("__shape()") == ""
+    for now, was in zip(red.evaluate("__light()"), before):
+        assert now == pytest.approx(was, abs=.08), "red again"
+
+
+def test_two_tools_at_once_blend_and_a_failure_turns_the_cloud_red(phone):
+    pg = phone(seed="?seed=7")                       # another cloud at every load has other shares of colour
+    seen = {}
+    for name in ("Files", "Code Sandbox"):
+        pg.evaluate("n => { __work(n); __pass(3); }", name)
+        seen[name] = pg.evaluate("__light()")
+        pg.evaluate("n => { __work(n, false); __pass(14); }", name)
+    pg.evaluate("() => { __work('Files'); __work('Code Sandbox'); __pass(3); }")
+    both = pg.evaluate("__light()")
+    for half in (0, 1):
+        lo, hi = sorted(seen[n][half][2] for n in seen)      # how blue: orange and teal are far apart in it
+        assert lo + .02 < both[half][2] < hi - .02, (seen, both)
+    pg.evaluate("() => { __work('Files', false); __work('Code Sandbox', false); __pass(14); }")
+    pg.evaluate("() => { __work('Files'); __pass(3); __work('Files', 'fails'); __pass(1.5); }")
+    failed = pg.evaluate("__pull('Files')")
+    assert failed["pull"] > .8 and failed["red"] > .6, "it stays, in red, for a moment"
+
+
+def test_nothing_is_left_of_the_boxes_for_a_keyboard_a_reader_or_the_battery(phone):
+    pg = phone()
+    _reply(pg)
+    assert pg.evaluate("[...document.querySelectorAll('.l')].every(e => !e.offsetParent && !e.getClientRects().length)")
+    pg.evaluate("__mark()")
+    pg.evaluate("__pass(8)")
+    assert pg.evaluate("__glow()") < .03, "a box nobody sees keeps the page drawing at full speed"
+
+
+def test_on_a_desktop_the_colour_stays_where_the_threads_arrive(phone):
+    pg = phone(1000, 600, touch=False, seed="?seed=7")
+    pg.evaluate("__pass(2)")
+    before = pg.evaluate("__light()")
+    pg.evaluate("__work('Code Sandbox')")
+    pg.evaluate("__pass(3)")
+    left, right = pg.evaluate("__light()")
+    assert left[0] < before[0][0] - .06 and right[0] > .47, (before, left, right)
+    assert pg.evaluate("__threads()")
+    assert all(b["shown"] for b in pg.evaluate("__scene()")["boxes"])
 
 
 def test_beside_a_reply_all_of_it_keeps_its_place_and_steps_back_behind_the_text(phone):
@@ -104,8 +171,6 @@ def test_beside_a_reply_all_of_it_keeps_its_place_and_steps_back_behind_the_text
     assert before["dim"] == before["fade"] == 1
     assert after["dim"] < .6 and after["fade"] < .6
     assert abs(after["cloud"]["y"] - before["cloud"]["y"]) < 1 and abs(after["cloud"]["r"] - before["cloud"]["r"]) < 1
-    for a, b in zip(after["boxes"], before["boxes"]):
-        assert a["shown"] and abs(a["x"] - b["x"]) < 2 and abs(a["y"] - b["y"]) < 2
     pg.wait_for_function("getComputedStyle(document.querySelector('#log')).transform === 'none'")      # it has slid in
     log = pg.evaluate(PLACE, "#log")
     assert log["top"] < 60 and log["bottom"] > FULL - 130, "the conversation has the whole height"
@@ -113,8 +178,8 @@ def test_beside_a_reply_all_of_it_keeps_its_place_and_steps_back_behind_the_text
 
 
 def test_an_idle_box_steps_back_further_than_one_that_was_used(phone):
-    """The pixels: what a box looks like behind the text."""
-    pg = phone()
+    """The pixels: what a box looks like behind the text, on a phone held sideways."""
+    pg = phone(734, 343)
     code = """([name, on, dim]) => { const c = cubes.find(c => c.name === name); c.u.uOn.value = on; U.uDim.value = dim; const g = renderer.getContext(), r = renderer.getPixelRatio(), b = c.box; renderer.setRenderTarget(null);
       for (const o of [...world.children]) o.userData.was = o.visible, o.visible = o === c.g; const bg = scene.background; renderer.render(scene, camera);
       const w = Math.round(b.w * r), h = Math.round(b.h * r), px = new Uint8Array(w * h * 4); g.readPixels(Math.round(b.x * r), Math.round((H - b.y - b.h) * r), w, h, g.RGBA, g.UNSIGNED_BYTE, px);
@@ -144,7 +209,7 @@ def test_with_the_keyboard_open_everything_is_laid_out_in_what_is_left(phone, be
     assert SEEN - 20 < box["bottom"] <= SEEN, "right above the keyboard"
     assert abs(bar["top"] - 10) < 2 and abs(canvas["top"]) < 1
     assert bar["bottom"] <= chat["top"] < 70 and abs(chat["bottom"] - SEEN) < 2
-    assert not any(b["shown"] for b in s["boxes"]), "no room for the boxes"
+    assert not any(b["shown"] for b in s["boxes"]), "no boxes on a phone"
     room = box["top"] - bar["bottom"]
     assert s["cloud"]["r"] * 2 > room * .45, "a speck: the room was measured wrong"
     assert s["cloud"]["y"] - s["cloud"]["r"] > bar["bottom"] - 8 and s["cloud"]["y"] + s["cloud"]["r"] < box["top"]
@@ -158,7 +223,7 @@ def test_with_the_keyboard_open_everything_is_laid_out_in_what_is_left(phone, be
     pg.evaluate(KEYBOARD, [FULL, 0, safari])
     pg.wait_for_function("!document.body.classList.contains('typing')")
     after = pg.evaluate("__scene()")
-    assert after["cloud"] == pytest.approx(before["cloud"], abs=1) and all(b["shown"] for b in after["boxes"])
+    assert after["cloud"] == pytest.approx(before["cloud"], abs=1)
 
 
 def test_zooming_in_with_two_fingers_is_not_a_keyboard(phone):
@@ -171,18 +236,21 @@ def test_zooming_in_with_two_fingers_is_not_a_keyboard(phone):
     assert "typing" not in after["phone"] and after["cloud"] == before["cloud"]
 
 
-def test_a_tap_beside_a_box_opens_its_card_above_the_message_box(phone):
-    pg = phone()
-    box = next(b for b in pg.evaluate("__scene()")["boxes"] if b["name"] == "Files")
-    x, y = _middle(box)
-    pg.touchscreen.tap(x + 26, y)                    # a finger is wider than a box
-    pg.wait_for_selector(".tile")
-    pg.wait_for_function(STILL)
-    assert pg.inner_text(".tile header b") == "Files"
+def test_the_card_of_the_thinking_opens_above_the_message_box(phone):
+    pg = _thinking(phone)
     card, ask = pg.evaluate(PLACE, ".tile"), pg.evaluate(PLACE, "#composer")
-    assert card["left"] == 12 and card["right"] == W - 12 and 0 < ask["top"] - card["bottom"] < 20
-    pg.tap(".tile .x")
-    pg.wait_for_function("!document.querySelector('.tile')")
+    assert card["left"] == 12 and card["right"] == W - 12 and 0 < ask["top"] - card["bottom"] < 60
+
+
+def test_a_tap_where_a_box_stands_on_a_desktop_is_a_tap_on_nothing(phone):
+    pg = phone()
+    _reply(pg)
+    pg.touchscreen.tap(200, 90)
+    pg.wait_for_function("!document.body.classList.contains('reading')")
+    pg.evaluate("__scene()")
+    pg.touchscreen.tap(30, 300)
+    pg.wait_for_timeout(300)
+    assert not pg.query_selector(".tile")
 
 
 def test_taps_go_between_the_cloud_and_the_conversation(phone):
@@ -219,16 +287,6 @@ def test_a_tap_on_the_cloud_is_found_while_the_page_has_slid_up(phone, safari):
     assert pg.evaluate(move, y + down) == 12 and pg.evaluate(move, y + down - 150) == -1
 
 
-def test_with_the_keyboard_open_a_tap_finds_no_box_that_is_not_there(phone):
-    pg = phone()
-    pg.evaluate(KEYBOARD, [SEEN, 0, False])
-    pg.wait_for_function("document.body.classList.contains('typing')")
-    x, y = _middle(next(b for b in pg.evaluate("__scene()")["boxes"] if b["name"] == "Files"))
-    pg.touchscreen.tap(x, y)
-    pg.wait_for_timeout(300)
-    assert not pg.query_selector(".tile")
-
-
 @pytest.mark.parametrize("row", ["files", "waiting", "editing"])
 def test_nothing_covers_what_stands_above_the_message_box(phone, row):
     pg = phone()
@@ -251,26 +309,28 @@ def test_nothing_covers_what_stands_above_the_message_box(phone, row):
     pg.wait_for_timeout(400)
     s, line, top = pg.evaluate("__scene()"), pg.evaluate(PLACE, "#caption"), pg.evaluate(PLACE, what)["top"]
     note = pg.evaluate("document.querySelector('#note').offsetHeight")      # a passing note lifts the line, and moves nothing else
-    assert max(b["y"] + b["h"] for b in s["boxes"]) <= line["top"] + note - 4 and line["top"] <= top
+    assert line["top"] <= top
     if row == "files":
         assert pg.evaluate("document.querySelector('#chips').offsetHeight") < FULL * .27
-    assert s["cloud"]["y"] + s["cloud"]["r"] < line["top"]
-    pg.touchscreen.tap(*_middle(next(b for b in s["boxes"] if b["name"] == "Files")))
-    pg.wait_for_selector(".tile")
-    pg.wait_for_function(STILL)
-    assert pg.evaluate(PLACE, ".tile")["bottom"] < top
+    assert s["cloud"]["y"] + s["cloud"]["r"] < line["top"] + note
+
+
+def test_the_card_stays_clear_of_files_that_are_added(phone):
+    pg = _thinking(phone)
+    pg.set_input_files("#pick", [{"name": f"notes-{i}.txt", "mimeType": "text/plain", "buffer": b"x"} for i in range(4)])
+    pg.wait_for_function("document.querySelector('#chips').offsetHeight > 0")
+    pg.wait_for_timeout(400)
+    assert pg.evaluate(PLACE, ".tile")["bottom"] < pg.evaluate(PLACE, "#chips")["top"]
 
 
 def test_a_passing_note_moves_nothing_but_an_open_card(phone):
-    pg = phone()
-    before = pg.evaluate("__scene()")
-    pg.touchscreen.tap(*_middle(next(b for b in before["boxes"] if b["name"] == "Files")))
-    pg.wait_for_selector(".tile")
+    pg = _thinking(phone)
+    before = pg.evaluate("__height()")
     pg.evaluate("document.querySelector('#note').style.minHeight = '20px'")
     pg.wait_for_function(STILL)
     pg.wait_for_function("document.querySelector('#note').offsetHeight > 10")
     pg.wait_for_timeout(300)                         # not __scene(): the page's own clock takes the note away
-    assert pg.evaluate("__height()") == before["cloud"]["y"]
+    assert pg.evaluate("__height()") == before
     assert pg.evaluate(PLACE, ".tile")["bottom"] < pg.evaluate(PLACE, "#note")["top"]
 
 
@@ -365,18 +425,15 @@ def test_a_short_window_on_a_computer_keeps_the_size_of_its_boxes(phone):
 
 
 def test_with_little_room_a_menu_and_a_card_keep_their_upper_edge_on_the_page(phone):
-    pg = phone()
+    pg = _thinking(phone)
     pg.set_input_files("#pick", [{"name": f"notes-{i}.txt", "mimeType": "text/plain", "buffer": b"x"} for i in range(4)])
     pg.wait_for_function("document.querySelector('#chips').offsetHeight > 0")
     pg.wait_for_timeout(300)
-    pg.touchscreen.tap(*_middle(next(b for b in pg.evaluate("__scene()")["boxes"] if b["name"] == "Files")))
-    pg.wait_for_selector(".tile")
     pg.evaluate("() => { const d = document.createElement('div'); d.style.height = '900px'; document.querySelector('.tile').append(d); }")
     pg.evaluate(KEYBOARD, [SEEN, 0, False])
     pg.wait_for_function("document.body.classList.contains('typing')")
     pg.wait_for_function(STILL)
-    assert pg.evaluate(PLACE, ".tile .x")["top"] >= pg.evaluate(PLACE, "#tab")["bottom"] - 1
-    pg.evaluate("document.querySelector('.tile .x').click()")
+    assert pg.evaluate(PLACE, ".tile")["top"] >= pg.evaluate(PLACE, "#tab")["bottom"] - 1
     pg.evaluate(KEYBOARD, [300, 0, False])
     pg.wait_for_function("document.querySelector('#composer').getBoundingClientRect().bottom <= 300")
     pg.evaluate("document.querySelector('#plus').click()")

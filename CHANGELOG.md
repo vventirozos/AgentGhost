@@ -8,6 +8,12 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — On a phone the dashboard shows only the cloud
+
+- The tool boxes and their threads are gone from the phone view, which looked too busy with them. The cloud is larger.
+  It still turns into the icon of the tool at work, and now takes on that tool's colour all over.
+- What a tool did is in the list of steps above the answer. On a computer, and on a phone held sideways, the boxes stay. (§5AF)
+
 ## 2026-12-26 — The dashboard works on a phone
 
 - Opened on a phone held upright, the dashboard now has a layout of its own: the cloud, or the face, in the middle, six

@@ -71,12 +71,12 @@ function joinFace(P){ const over=(i,j)=>[.15,.3,.5,.7,.85].some(t=>Math.abs(P[i*
 const COMMON = n => /* glsl */`
 precision highp sampler2D;
 uniform sampler2D uPos; uniform float uPx,uFade,uT,uMorph,uShape,uBusy,uThink,uFace; uniform vec3 uA,uB;
-uniform vec3 uAnchor[${n}]; uniform float uPull[${n}]; uniform vec3 uHue[${n}];
+uniform vec3 uAnchor[${n}]; uniform float uPull[${n}]; uniform vec3 uHue[${n}]; uniform float uWide;
 vec4 nd(float i,float row){ return texelFetch(uPos,ivec2(int(i),int(row)),0); }
 float setOn(float s){ return s<.5?1.-smoothstep(.15,.75,uMorph):(abs(s-uShape)<.5?smoothstep(.35,.95,uMorph):0.); }
 vec3 curve(vec3 a,vec3 b,float s,float t){ vec3 k=vec3(sin(s*61.),cos(s*47.),sin(s*83.+2.)); return mix(a,b,t)+k*distance(a,b)*.42*t*(1.-t)*(1.-.85*uMorph*(1.-.7*uFace)); }
 vec3 tint(vec3 p){ return mix(uA,uB,smoothstep(-1.5,1.5,p.x*.75-p.y*.55+.55*sin(p.z*1.7+p.y*1.3+uT*.12))); }
-vec3 tool(vec3 c,vec3 p){ for(int i=0;i<${n};i++){ if(uPull[i]>.002){ vec3 e=p-uAnchor[i]*2.; c=mix(c,uHue[i],uPull[i]*.9*exp(-dot(e,e)*.75)); } } return c; }
+vec3 tool(vec3 c,vec3 p){ vec3 h=vec3(0.); float w=0.; for(int i=0;i<${n};i++){ if(uPull[i]>.002){ vec3 e=p-uAnchor[i]*2.; float d=dot(e,e), k=uPull[i]*exp(-d*.11); h+=uHue[i]*k; w+=k; c=mix(c,uHue[i],uPull[i]*.9*exp(-d*.75)*(1.-uWide)); } } return mix(c,h/max(w,.001),min(w,1.)*.9*uWide); }
 // the outline is lit, the inside stays dark until a signal passes
 float edge(float i){ return mix(.10,2.2,mix(nd(i,2.).x,1.,smoothstep(.2,.8,uMorph)*(1.-uFace))); }
 // in the face that light goes to the features; i is a place in the shape here

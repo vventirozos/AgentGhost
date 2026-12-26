@@ -119,8 +119,8 @@ body>canvas{top:var(--vtop,0px);touch-action:none}#log,.tile,#drawer,#notices,#a
 #composer button{width:42px;height:42px;border-radius:12px}#signal{width:42px;height:42px;padding-bottom:14px}#snd{margin-left:auto}#composer #go{border-radius:50%}
 #files{width:auto;right:0;box-sizing:border-box;max-height:calc(var(--seen,100dvh) - 170px);overflow-y:auto}#composer #files button{min-height:48px}#effort,dialog :is(input,textarea){font-size:16px}
 .acts button{width:36px;height:36px}.msg.user>.acts{top:3px}.fold{min-height:36px}
-.l{opacity:0!important;pointer-events:none}
-.tile,.tile.peek,.tile.mind{left:12px!important;right:12px;top:auto!important;bottom:calc(var(--foot,120px) + 10px);width:auto;max-height:min(calc(var(--seen,100dvh)*.46),var(--room,46vh));overflow-y:auto;z-index:3}.x{width:36px;height:36px;margin:-8px -8px -8px 0}#lines{display:none}#tiles{z-index:3}
+.l{display:none}
+.tile,.tile.peek,.tile.peek.mind{left:12px!important;right:12px;top:auto!important;bottom:calc(var(--foot,120px) + 10px);width:auto;max-height:min(calc(var(--seen,100dvh)*.46),var(--room,46vh));overflow-y:auto;z-index:3}.x{width:36px;height:36px;margin:-8px -8px -8px 0}#lines{display:none}#tiles{z-index:3}
 .say.two{display:block}.say table{display:block;overflow-x:auto;width:max-content;max-width:100%}
 #chips,#queue{box-sizing:border-box;max-height:calc(var(--seen,100dvh)*.26);overflow-y:auto;overscroll-behavior:contain}#composer,#edit{flex:none}.typing #composer{margin-bottom:8px}
 }
@@ -141,5 +141,5 @@ body>canvas{top:var(--vtop,0px);touch-action:none}#log,.tile,#drawer,#notices,#a
 <dialog id="get" aria-labelledby="get-t"><form method="dialog"><h2 id="get-t">Download a file</h2><label>Name in the sandbox<input name="name" autocomplete="off" spellcheck="false" placeholder="report.pdf"></label><p role="alert"></p><footer><button type="button" data-close>Cancel</button><button class="main">Download</button></footer></form></dialog>
 <dialog id="memory" aria-labelledby="mem-t"><form method="dialog"><h2 id="mem-t">Correct a memory</h2><p>Finds the one stored memory that contains this text. Keep only the part that is wrong.</p><label>Wrong text<textarea name="match" rows="3"></textarea></label><label>Correct text<textarea name="to" rows="3"></textarea></label><p role="alert"></p><footer><button type="button" data-forget>Forget it</button><i></i><button type="button" data-close>Cancel</button><button class="main">Correct it</button></footer></form></dialog>
 <dialog id="view" aria-label="Picture"><header><b></b><button type="button" data-save>Download</button><button type="button" data-close>Close</button></header><img alt=""></dialog>
-<script type="module" src="/static/dash/boot.js?v=36"></script>
+<script type="module" src="/static/dash/boot.js?v=37"></script>
 <script>setTimeout(()=>{ if(!window.__ready&&!document.hidden) document.getElementById("nogl").hidden=false; },8000)</script></body></html>

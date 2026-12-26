@@ -2,7 +2,7 @@
 // graphics driver that gave up, a file that did not load), the page runs without it and says so.
 const note = (text) => { const n = document.getElementById('nogl'); n.replaceChildren(text + ' '); const a = document.createElement('a'); a.href = '/'; a.textContent = 'Open the classic view'; n.append(a, '.'); n.className = 'note'; n.hidden = false; };
 try {
-  await import('./stage.js?v=47');
+  await import('./stage.js?v=48');
 } catch (e) {
   console.error(e);
   if (window.__dashUI) note('The 3D scene stopped: ' + (e?.message || e) + '.');      // the chat had started already

@@ -3,7 +3,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { createCloud } from './cloud.js?v=4';
+import { createCloud } from './cloud.js?v=5';
 import { initUI } from './ui.js?v=40';
 import { plainClick } from './live.js?v=19';
 
@@ -40,7 +40,7 @@ const scene = new THREE.Scene();
 const FOV = 27, CAM_Z = 21, VIEW_H = 2*CAM_Z*Math.tan(FOV*Math.PI/360);
 const camera = new THREE.PerspectiveCamera(FOV, 1, 1, 120);
 const world = new THREE.Group(); scene.add(world);
-const U = { uT:{value:0}, uBusy:{value:0}, uThink:{value:0}, uA:{value:new THREE.Color(INK)}, uB:{value:new THREE.Color('#c0052c')}, uFade:{value:1}, uDim:{value:1}, uHum:{value:0}, uHist:{value:null}, uVol:{value:0}, uOut:{value:0}, uPx:{value:1},
+const U = { uT:{value:0}, uBusy:{value:0}, uThink:{value:0}, uA:{value:new THREE.Color(INK)}, uB:{value:new THREE.Color('#c0052c')}, uFade:{value:1}, uDim:{value:1}, uWide:{value:0}, uHum:{value:0}, uHist:{value:null}, uVol:{value:0}, uOut:{value:0}, uPx:{value:1},
   uAnchor:{value:Array.from({length:N_CUBES},()=>new THREE.Vector3(0,0,1))}, uPull:{value:new Array(N_CUBES).fill(0)}, uHue:{value:Array.from({length:N_CUBES},()=>new THREE.Color())} };
 let seed = 7; const rnd = () => { seed = (seed*1664525+1013904223)>>>0; return seed/4294967296; };
 
@@ -152,13 +152,12 @@ function arcs(u,cy){ const fit=(H-224)/5, px=Math.max(H<440&&W<=1000?Math.max(6.
   const chat=W<760?W-24:Math.min(960,2*(tip-clear));      /* a phone has no room beside the chat */ document.documentElement.style.setProperty('--chat',Math.round(chat)+'px');
 }
 // ---------- a phone held upright: no room beside the chat ----------
-// The cloud with six boxes down each side, in both views. Beside a reply all of it stays where it is and steps back behind the text, as on a desktop.
-let PHONE=false, VT=0, EY=0, kb=0, kbE=0, foot=0; const chatEl=document.getElementById('chat'), composerEl=document.getElementById('composer'), captionEl=document.getElementById('caption'), noteEl=document.getElementById('note'), above=['queue','edit','chips'].map(i=>document.getElementById(i));      // what may stand between the line and the message box
+// Only the cloud (operator 12-26: the boxes "are too much clutter"), in both views. Beside a reply it stays where it is and steps back behind the text, as on a desktop.
+let PHONE=false, VT=0, EY=0, kb=0, low=0, foot=0; const chatEl=document.getElementById('chat'), composerEl=document.getElementById('composer'), captionEl=document.getElementById('caption'), noteEl=document.getElementById('note'), above=['queue','edit','chips'].map(i=>document.getElementById(i));      // what may stand between the line and the message box
 const TOP=52;
-function phone(){ const area=Math.max(60,foot-TOP-10);      // foot: where the line above the message box begins
-  const u=Math.max(14,Math.min(kb?W/5.1:(W-92)/4.9,area/4.7)), cy=TOP+area/2, px=Math.min(15,area/24), gap=Math.min(76,(area-px*3.4)/5);
-  HALF=px/u; for(const c of cubes){ const k=c.right?c.i:11-c.i, side=c.right?1:-1, bow=Math.pow(Math.abs(k-2.5)/2.5,2)*16, x=(W/2-px*1.42-8-bow)*side, y=cy+(k-2.5)*gap;      // k: 0 at the top of its side
-    c.pos.set(x/u,(cy-y)/u,0); c.anchor.set(side*.8,(cy-y)/u*.42,.6).normalize(); U.uAnchor.value[c.i].copy(c.anchor); }
+function phone(){ const area=Math.max(60,foot-TOP-10), u=Math.max(14,Math.min(W/5.1,area/4.7)), cy=TOP+area/2;      // foot: where the line above the message box begins
+  // no boxes: a tool shows as its shape and its colour, which enters from the side its box has on a desktop
+  for(const c of cubes){ const k=c.right?c.i:11-c.i; c.anchor.set(c.right?.8:-.8,(2.5-k)*.26,.6).normalize(); U.uAnchor.value[c.i].copy(c.anchor); }
   view(u,cy); }
 // The keyboard of an iPhone does not resize the page: it covers it, slides it up (offsetTop), and makes innerHeight smaller meanwhile. What
 // is fixed to all four sides (#labels) keeps the page's true height; the visual viewport is the part one can see. All of it is laid out in that part.
@@ -184,8 +183,7 @@ function stop(i,text,bad){ const c=cubes[i]; if(text) c.s.textContent=text; if(!
 const MIND=TOOLS.length, onCloud=(x,y)=>!reading&&Math.hypot(x-W/2,y-CY)<1.7*unit;
 const id=n=>n==='Mind'?MIND:TOOLS.findIndex(t=>t[0]===n);
 const ptr=new THREE.Vector2(0,0), ptrE=new THREE.Vector2(0,0), ray=new THREE.Raycaster(); let over=-1;
-const near=()=>{ const x=(ptr.x+1)/2*W, y=(1-ptr.y)/2*H; let best=-1, d=34; if(kb) return -1; for(const c of cubes){ const e=Math.hypot(c.box.x+c.box.w/2-x,c.box.y+c.box.h/2-y); if(e<d){ d=e; best=c.i; } } return best; };      // a finger is wider than a box: the nearest one
-const pick=()=>{ if(PHONE) return near(); if(kbE>.5) return -1; ray.setFromCamera(ptr,camera); const h=ray.intersectObjects(cubes.map(c=>c.g.userData.hit),false)[0]; return h?h.object.userData.i:-1; };
+const pick=()=>{ if(PHONE||low>.5) return -1; ray.setFromCamera(ptr,camera); const h=ray.intersectObjects(cubes.map(c=>c.g.userData.hit),false)[0]; return h?h.object.userData.i:-1; };
 addEventListener('pointermove',e=>{ if(e.pointerType==='touch') return;      /* a finger does not hover */ ptr.set(e.clientX/W*2-1,1-(e.clientY-EY)/H*2); over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); if(over<0&&!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY-EY)) over=MIND; document.body.style.cursor=over>=0||(!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit)?'pointer':''; ui?.hover(over); });
 document.addEventListener('pointerleave',()=>{ over=-1; ui?.hover(-1); });
 // A click on the cloud shows the conversation. The way back is the same gesture where the cloud now lies under the text (operator 12-19:
@@ -208,16 +206,16 @@ function step(dt){ clock+=dt;
   const any=cubes.some(c=>c.target); U.uBusy.value=ease(U.uBusy.value,Math.max(thinking,any?.8:0),1.3,dt); const B=U.uBusy.value; U.uThink.value=ease(U.uThink.value,thinking?(any?.4:1):0,thinking&&!any?1.1:1.6,dt); const K=U.uThink.value;
   U.uT.value+=dt*(1+.5*B+.6*K)*calm; cloud.step(dt,{busy:B,think:K,voice,hist:HIST,out:U.uOut.value>.5,vol:U.uVol.value,speaks:aloud,mouth:voiceWho==='agent'?voice:0,bright});
   ptrE.x=ease(ptrE.x,ptr.x,2.5,dt); ptrE.y=ease(ptrE.y,ptr.y,2.5,dt); world.rotation.set(-ptrE.y*.03*(1-.8*read),ptrE.x*.04*(1-.8*read),0); world.updateMatrixWorld();
-  { const to=reading?1:0, v=dt/(calm<1?.05:1.05); read=read<to?Math.min(to,read+v):Math.max(to,read-v); const s=read*read*(3-2*read); far=ease(far,B>.05?.50:.64,1.6,dt); kbE=ease(kbE,PHONE?kb:H<200?1:0,9,dt); U.uFade.value=1-far*s; U.uDim.value=W<760?1-s*.55:1; }      // behind the text: dimmer at rest than at work
+  { const to=reading?1:0, v=dt/(calm<1?.05:1.05); read=read<to?Math.min(to,read+v):Math.max(to,read-v); const s=read*read*(3-2*read); far=ease(far,B>.05?.50:.64,1.6,dt); low=ease(low,H<200?1:0,9,dt); U.uFade.value=1-far*s; U.uDim.value=W<760?1-s*.55:1; U.uWide.value=PHONE?1:0; }      // behind the text: dimmer at rest than at work
   for(const c of cubes){ 
     if(c.until&&clock>=c.until){ c.until=0; c.target=0; c.el.classList.remove('on'); }
-    c.link=ease(c.link,c.target,c.target?7:2.6,dt); c.on=ease(c.on,c.target&&c.b.uGrow.value>.8?1:ui.marked(c.i)?.34:0,c.target?7:2.6,dt); c.hover=ease(c.hover,over===c.i?1:0,8,dt); c.shake*=Math.exp(-3*dt);
+    c.link=ease(c.link,c.target,c.target?7:2.6,dt); c.on=ease(c.on,c.target&&c.b.uGrow.value>.8?1:!PHONE&&ui.marked(c.i)?.34:0,c.target?7:2.6,dt); c.hover=ease(c.hover,over===c.i?1:0,8,dt); c.shake*=Math.exp(-3*dt);
     c.u.uC.value.copy(c.color).lerp(FAIL,c.failE=ease(c.failE||0,c.fail&&(c.target||c.on>.05)?1:0,9,dt)); c.u.uOn.value=c.on; c.u.uHover.value=c.hover; c.u.uPh.value+=dt*(.3+c.on); if(c.on<.02&&!c.target) c.fail=0;
     const w=clock*calm, fl=0; tmp.copy(c.pos); tmp.x+=Math.sin(w*37)*.05*c.shake; tmp.multiplyScalar(1-.035*c.on); tmp.z+=.5*c.on; c.g.position.copy(tmp); c.halo.position.set(tmp.x,tmp.y,-.6);
-    const small=1-kbE; c.g.visible=c.halo.visible=small>.02; c.g.scale.setScalar(Math.max(1e-4,HALF*small*(1+(PHONE?.14:.22)*c.on+.05*c.hover))); c.halo.scale.setScalar(PHONE?HALF*9:3.6); eu.set(0,Math.sin(w*.9+c.i)*.10*c.on,0); look.subVectors(camera.position,tmp).normalize(); c.g.quaternion.setFromUnitVectors(FWD,look).multiply(q.setFromEuler(eu)).multiply(iso);
+    const small=PHONE?0:1-low; c.g.visible=c.halo.visible=small>.02; c.g.scale.setScalar(Math.max(1e-4,HALF*small*(1+.22*c.on+.05*c.hover))); eu.set(0,Math.sin(w*.9+c.i)*.10*c.on,0); look.subVectors(camera.position,tmp).normalize(); c.g.quaternion.setFromUnitVectors(FWD,look).multiply(q.setFromEuler(eu)).multiply(iso);
     const b=c.b; b.uFrom.value.copy(tmp).multiplyScalar(.95); b.uFrom.value.z+=.55;
     c.flow=ease(c.flow,c.until&&!c.fail?2.2:1,4,dt); b.uRun.value+=dt*c.flow*calm; b.uGrow.value=ease(b.uGrow.value,c.target?1.15:b.uGrow.value,2.6,dt); if(b.uBack.value>=0){ b.uBack.value+=dt/.62; if(b.uBack.value>=1&&!c.home_){ c.home_=true; cloud.arrive(c,1); cloud.touch(c.anchor,.5*calm); } if(b.uBack.value>1.35) b.uBack.value=-1; } if(c.link<.01&&!c.target) b.uGrow.value=0;
-    const cut=c.fail?Math.max(0,c.shake*1.6-.5)*(.6+.4*Math.sin(clock*55)):1; b.uPow.value=c.link*cut*(1-.42*read)*small; const land=Math.min(1,b.uGrow.value*1.4)*c.link*(c.fail?Math.min(1,cut+.25):1);
+    const cut=c.fail?Math.max(0,c.shake*1.6-.5)*(.6+.4*Math.sin(clock*55)):1; b.uPow.value=c.link*cut*(1-.42*read)*small; const land=Math.min(1,b.uGrow.value*1.4)*c.link*(c.fail&&!PHONE?Math.min(1,cut+.25):1);      // on a phone the red of a failure is all there is to see of it
     U.uPull.value[c.i]=ease(U.uPull.value[c.i],land,6,dt); if(U.uPull.value[c.i]<.002)U.uPull.value[c.i]=0; U.uHue.value[c.i].copy(c.u.uC.value); if(c.target&&!c.landed&&b.uGrow.value>.75){ c.landed=true; cloud.touch(c.anchor,-.45*calm); } const v=b.uPow.value>.004; c.beam.forEach(o=>o.visible=v);
     // label sits on the outer side of its cube
     tmp.copy(c.g.position).applyMatrix4(world.matrixWorld).project(camera); const x=(tmp.x*.5+.5)*W,y=(.5-tmp.y*.5)*H,px=U.uPx.value/renderer.getPixelRatio(), r=c.g.scale.x*px;
