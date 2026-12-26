@@ -13200,7 +13200,8 @@ _SUBJECT_REFERENCE_RE = re.compile(r"^REFERENCE PHOTO: (\S+) — (?:left to righ
                                    re.MULTILINE)
 #: §4PB: a plain edit's record of the picture it started from — "EDITED FROM: <file>"
 _EDIT_REFERENCE_RE = re.compile(r"^EDITED FROM: (\S+)\s*$", re.MULTILINE)
-_JOINED_EDIT_RE = re.compile(r"^REFERENCE: the model saw these pictures joined left to right: ", re.MULTILINE)
+_JOINED_EDIT_RE = re.compile(r"^REFERENCE: the model saw these pictures (?:joined left to right|as separate "
+                             r"references, the first one the picture it edited): ", re.MULTILINE)
 
 
 def pivot_steer_message(pivot_num: int, failures: int, last_error, tool_names,

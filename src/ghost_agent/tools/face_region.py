@@ -215,6 +215,10 @@ class FacePlan(NamedTuple):
     crop_box: Tuple[float, float, float, float]
     face: Face                    # the face found in ``scene``
     reduced_from: Optional[Tuple[int, int]] = None      # the photo's own size when ``scene`` is a reduced copy
+    #: the strip's two panels as pictures of their own (PNG), for a node that takes several
+    #: references: the head square, and the face it is redrawn from
+    head: bytes = b""
+    other: bytes = b""
 
 
 #: §4XC r2: the most bytes of one picture read for a face plan
@@ -271,8 +275,13 @@ def plan(first: Path, other: Path, sandbox_dir=None) -> Union[FacePlan, str]:
     strip.paste(right, (COMBINED_HEIGHT + COMBINED_GAP, 0))
     buf = io.BytesIO()
     strip.save(buf, format="JPEG", quality=90)
+    alone = []
+    for panel in (left, right):
+        one = io.BytesIO()
+        panel.save(one, format="PNG")
+        alone.append(one.getvalue())
     return FacePlan(scene, box, buf.getvalue(), (COMBINED_HEIGHT / width, 0.0, 1.0, COMBINED_GAP / width), face,
-                    full if full != scene.size else None)
+                    full if full != scene.size else None, alone[0], alone[1])
 
 
 def feather_mask(side: int, flush: Tuple[bool, bool, bool, bool]):
@@ -380,6 +389,33 @@ def take_head(plan_: FacePlan, render_png: bytes) -> Optional[bytes]:
         return None
     buf = io.BytesIO()
     rgb.crop((0, 0, width, rgb.height)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+#: a render of the head square ALONE is this close to square (the node renders a square shape
+#: at a legal size; anything else is not the head square it was asked for)
+WHOLE_SQUARE_TOLERANCE = 0.02
+
+
+def take_whole(plan_: FacePlan, render_png: bytes) -> Optional[bytes]:
+    """The same verdict as ``take_head`` for a node that was sent the head square and the
+    face as SEPARATE references: the whole render is the head square. Returned (PNG) only
+    when it is square and its outer band matches the original (``ALIGN_MIN``); None when the
+    render moved or rescaled the head, which a paste would put into the photo."""
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(render_png)) as im:
+            rgb = im.convert("RGB")
+    except Exception:  # noqa: BLE001 — unreadable: nothing to put back
+        return None
+    w, h = rgb.size
+    if min(w, h) < 16 or abs(w - h) > WHOLE_SQUARE_TOLERANCE * max(w, h):
+        return None
+    match = _band_match(_gray_square(rgb), _gray_square(plan_.scene.crop(plan_.box)))
+    if match is None or not match >= ALIGN_MIN:          # (a NaN is not a match)
+        return None
+    buf = io.BytesIO()
+    rgb.save(buf, format="PNG")
     return buf.getvalue()
 
 

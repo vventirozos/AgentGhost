@@ -630,9 +630,10 @@ _FACE_FAILED = _image_node.node_words(
     "they can ask again. ")
 
 
-def _face_no_picture(kept: str) -> str:
-    return ("There is NO finished picture to show. The raw render (the head area, enlarged, beside the other "
-            f"face) is kept as {kept}: it is not the result and must not be shown as one.")
+def _face_no_picture(kept: str, whole: bool = False) -> str:
+    return ("There is NO finished picture to show. The raw render (the head area, enlarged"
+            + ("" if whole else ", beside the other face")
+            + f") is kept as {kept}: it is not the result and must not be shown as one.")
 
 
 async def _save_render(sandbox_dir, name: str, data: bytes) -> None:
@@ -665,14 +666,15 @@ def _face_keep_on_cancel(sandbox_dir, plan, head, render_bytes) -> None:
         pass
 
 
-async def _face_take(plan, render_bytes):
-    """(head square or None, rank, ratio) for one render of a face-only strip.
+async def _face_take(plan, render_bytes, whole=False):
+    """(head square or None, rank, ratio) for one render of a face-only strip
+    (``whole``: of the head square alone, sent beside the face as a separate reference).
     Rank 0: the redrawn head does not line up, nothing can be put back. 1: it
     lines up but the face changed no more than its surroundings (it may be the
     old face). 2: the swap applied (or could not be measured: no measurement
     is no verdict). Ratio: how many times more the face changed than the rest."""
     from . import face_region
-    head = await asyncio.to_thread(face_region.take_head, plan, render_bytes)
+    head = await asyncio.to_thread(face_region.take_whole if whole else face_region.take_head, plan, render_bytes)
     if not head:
         return None, 0, 0.0
     moved = await asyncio.to_thread(face_region.face_change, plan, head)
@@ -695,6 +697,34 @@ FACE_SWAP_SENTENCE = (
     "picture, keeping the facial characteristics of the person in the right picture: the face shape, "
     "eyes, eyebrows, nose, mouth, any beard or mustache, skin and age.")
 FACE_SWAP_KEEP = " Keep everything else in the left picture exactly the same: "
+#: §5AH (2026-12-26): the same instruction for a node that takes the pictures as SEPARATE
+#: references (GHOST_IMAGE_NODE_REFERENCES > 1): there is no left or right picture, the model
+#: reads them as "image 1" and "image 2"
+FACE_SWAP_SENTENCE_SEPARATE = (FACE_SWAP_SENTENCE.replace("the left picture", "image 1")
+                               .replace("the right picture", "image 2"))
+FACE_SWAP_KEEP_SEPARATE = " Keep everything else in image 1 exactly the same: "
+FACE_SWAP_TAIL_SEPARATE = ". Keep the framing of image 1; image 2 only shows the face to use."
+
+
+def _pair_words() -> tuple:
+    """What a prompt calls the picture being changed and the one beside it, on this node."""
+    return (("image 1", "image 2") if _image_node.references() > 1 else
+            ("the left picture", "the right picture"))
+
+
+def _smaller_words() -> str:
+    """A whole-picture edit comes back smaller only where it is cut out of a joined strip."""
+    return "" if _image_node.references() > 1 else ", at a smaller size"
+
+
+def _picture_shape(data: bytes):
+    """(width, height) of a picture as it will be drawn, or None."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            return im.size
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def _face_only_plan(face_only, photos, sandbox_dir=None):
@@ -722,13 +752,14 @@ async def _face_only_plan(face_only, photos, sandbox_dir=None):
         return None, (f"ERROR: `face_only` cannot be used on this picture ({got}): nothing can tell which "
                       "person should get the new face. Nothing was rendered. To swap one of them, call again "
                       "WITHOUT `face_only`, with `keep_first` and the same pictures and names, and a prompt that names "
-                      "the person and says the swap (\"Replace the face of the man on the right in the left "
-                      "picture with the face of the person in the right picture; keep everything else the same\").")
+                      "the person and says the swap (\"Replace the face of the man on the right in "
+                      f"{_pair_words()[0]} with the face of the person in {_pair_words()[1]}; keep everything "
+                      "else the same\").")
     if isinstance(got, str):
         pretty_log("Image Generation", f"face-only edit not possible ({got}) — editing the whole picture",
                    icon=Icons.IMAGE_GEN)
-        return None, (f"NOTE: `face_only` was not possible ({got}); the whole first picture was edited instead, "
-                      "at a smaller size. ")
+        return None, (f"NOTE: `face_only` was not possible ({got}); the whole first picture was edited instead"
+                      + _smaller_words() + ". ")
     _l, _t, _r, _b = got.box
     pretty_log("Image Generation",
                f"face-only edit: head area {_r - _l}x{_b - _t} at ({_l},{_t}) of {got.scene.width}x{got.scene.height}",
@@ -936,6 +967,9 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
     _face_caveat = ""          # ...the swap may not have applied: replaces the result's closing instructions
     _panels = 0                # photos in the joined reference (the collage check needs > 1)
     _separate: list = []       # §4ZU: the same photos as separate references, when the node takes several
+    _sep_keep = False          # §5AH: ...for a `keep_first` edit: image 1 is edited, nothing is cut afterwards
+    _keep_ref_note_strip = ""  # ...and what the result says if the node refuses them and the strip is sent
+    _strip_cut = False         # ...and whether the strip's longer lead cut the prompt
     _strip_b64 = _strip_prompt = ""   # ...and the joined strip + its wording, if the node refuses them
     _tail = ""                 # ...and what follows the scene in the prompt for separate references
     _scene = False
@@ -1104,6 +1138,22 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 else:
                     data, _crop_box = await asyncio.to_thread(combine_keep_first, photos)
                 _strip_bytes = data
+                if 1 < len(photos) <= _image_node.references():
+                    # §5AH (operator 2026-12-26): a node that takes several references gets the
+                    # picture to edit as image 1 and the others as image 2 (3), not a strip whose
+                    # left panel is edited and cut out again. A face-only edit sends the head
+                    # square and the face. Measured on nova, first render of each: the swap applied
+                    # and the head lined up (band match 0.999); a whole-picture change kept the
+                    # scene in place. The strip above is what goes out if the node refuses them.
+                    if _face_plan is not None:
+                        _own = [_face_plan.head, _face_plan.other] if _face_plan.head and _face_plan.other else []
+                    else:
+                        _own = [await asyncio.to_thread(pad_photo, p, None) for p in photos]
+                    _shape = _picture_shape(_own[0]) if _own else None
+                    if _shape and all(len(b) <= MAX_REFERENCE_BYTES and _fits_alone(b) for b in _own):
+                        _separate, _sep_keep = _own, True
+                        raw_w, raw_h = _shape           # the result has the shape of the picture edited
+                        _size_by_tool = True
             elif len(photos) == 1 and aspect is None \
                     and not await asyncio.to_thread(photo_needs_flatten, photos[0]):
                 # §4XC r1: through the pinned walk from the outer root (the
@@ -1148,17 +1198,42 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             # wording made the change, 5 of 5. The panels are the method here
             # and the tool cuts the first one out afterwards.
             _others = "RIGHT picture" if _panels == 2 else "other pictures"
+            _swap = _truthy(face_only) and _panels == 2
             lead = (f"This image is {_panels} pictures side by side with a gap between them. Edit ONLY the "
                     f"LEFT picture. Keep the {_others} exactly as {'it is' if _panels == 2 else 'they are'}: "
                     f"{'it only shows' if _panels == 2 else 'they only show'} what to use. Keep the pictures "
                     "side by side in the same places. "
                     + (("Left to right: " + ", ".join(names) + ". ") if subj or _panels > 2 else "")
+                    # §5AH review: on a node that takes several references the model is told to write
+                    # "image 1" and "image 2"; when the strip goes out all the same (a picture the node
+                    # cannot read alone, more pictures than it takes, a refusal) the words are tied to
+                    # the panels (not for a face swap: its sentence is the tool's own, in the strip's words)
+                    + (("In the change below, image 1 is the left picture and "
+                        + ("image 2 is the right picture" if _panels == 2 else
+                           "images 2 and 3 are the others, left to right") + ". ")
+                       if _image_node.references() > 1 and not _swap else "")
                     + "The change to the left picture: ")
-            if _truthy(face_only) and _panels == 2:
+            if _swap:
                 # §4VQ-b: the swap sentence is the TOOL's — also on the whole-picture
                 # fallback (r1: the keep list alone was sent as "the change") (the model's own phrasing applied
                 # 2 of 8 on the node); the model's `prompt` is what to keep, named
                 lead += FACE_SWAP_SENTENCE + FACE_SWAP_KEEP
+            if _sep_keep:
+                # what the strip would be sent with, if the node refuses several references
+                _strip_prompt = (lead + prompt)[:MAX_PROMPT_CHARS]
+                _strip_cut = len(lead) + len(prompt) > MAX_PROMPT_CHARS
+                _shown = [f"image {i} shows {n}" for i, (n, p) in enumerate(zip(names, photos), 1)
+                          if i > 1 and p not in _uploads]
+                if _face_plan is not None:
+                    lead = "Edit image 1. "
+                else:
+                    lead = ("Edit image 1. " + ("Image 2 only shows" if _panels == 2 else "Images 2 and 3 only show")
+                            + " what to use" + ((": " + ", ".join(_shown)) if _shown else "")
+                            + ". Keep the framing, the background and everything in image 1 that the change "
+                            "does not name. The change to image 1: ")
+                if _swap:
+                    lead += FACE_SWAP_SENTENCE_SEPARATE + FACE_SWAP_KEEP_SEPARATE
+                    _tail = FACE_SWAP_TAIL_SEPARATE
         elif len(names) == 1:
             lead = (f"The reference photo shows {names[0]}. Keep {names[0]} looking exactly as in the "
                     "photo (same face, identity and appearance) and place them in this new scene: ")
@@ -1218,8 +1293,13 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             _articles_note += (" NOTE: " + "; ".join(f"'{s}' matched the article '{t}'" for s, t in _mismatch)
                                + " — if the user meant someone else, retry with the full name.")
         if _keep:
-            _keep_ref_note = ("REFERENCE: the model saw these pictures joined left to right: "
-                              + ", ".join(_plain(p.name) for p in photos) + ". " + _articles_note + "\n\n")
+            _keep_ref_note_strip = ("REFERENCE: the model saw these pictures joined left to right: "
+                                    + ", ".join(_plain(p.name) for p in photos) + ". " + _articles_note + "\n\n")
+            # (core/agent.py `_JOINED_EDIT_RE` reads either opening)
+            _keep_ref_note = (_keep_ref_note_strip if not _sep_keep else
+                              "REFERENCE: the model saw these pictures as separate references, the first one "
+                              "the picture it edited: " + ", ".join(_plain(p.name) for p in photos) + ". "
+                              + _articles_note + "\n\n")
         else:
             subject_note = (
                 f"REFERENCE PHOTO: {ref_name} — "
@@ -1305,6 +1385,15 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
             _separate = []
             payload["reference_images"] = [_strip_b64]
             payload["prompt"] = _strip_prompt
+            if _sep_keep:
+                # the strip of an edit takes its own shape, and the first picture is cut out of it
+                _sep_keep = False
+                payload.pop("width", None)
+                payload.pop("height", None)
+                _keep_ref_note = _keep_ref_note_strip
+                if _strip_cut and not _prompt_note:
+                    _prompt_note = (f"NOTE: the prompt was truncated to fit the node's {MAX_PROMPT_CHARS}-character "
+                                    "limit together with the subjects' lead; the tail was dropped. ")
             resp_data = await _render_leg(llm_client, payload, _kind)
 
         # A backend content-filter refusal can return HTTP 200 with an empty
@@ -1316,7 +1405,8 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
         image_bytes = _image_bytes_of(resp_data)
         _crop_note = ""
         _whole_name, _whole_bytes = "", b""
-        if _crop_box and image_bytes:
+        if _crop_box and image_bytes and (_face_plan is not None or not _sep_keep):
+            # (a `keep_first` edit from separate references IS the first picture: nothing to cut)
             _whole_render = image_bytes
             if _face_plan is not None:
                 # §4VQ: the head square goes back into the ORIGINAL picture — when it
@@ -1325,7 +1415,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                 from . import face_region
                 _cut, _rank, _ratio, _both_little, _pasted, _renders, _has_time = None, 0, 0.0, False, b"", 1, True
                 try:
-                    _cut, _rank, _ratio = await _face_take(_face_plan, image_bytes)
+                    _cut, _rank, _ratio = await _face_take(_face_plan, image_bytes, _sep_keep)
                     _left = _request_time_left()
                     _has_time = _left is None or _left >= _single_render_seconds("edit") + _look_seconds()
                     if _rank < 2 and FACE_RETRIES > 0 and not _has_time:
@@ -1351,7 +1441,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                             _bytes2 = b""
                         if _bytes2:
                             _renders = 2                        # counted only when the node gave a picture
-                            _cut2, _rank2, _ratio2 = await _face_take(_face_plan, _bytes2)
+                            _cut2, _rank2, _ratio2 = await _face_take(_face_plan, _bytes2, _sep_keep)
                             _both_little = _first_rank == 1 and _rank2 == 1     # said only when BOTH were measured so
                             # the better of the two: a swap that applied, else one that lines up, else
                             # the face that changed more
@@ -1374,10 +1464,10 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                                + ("second renders are switched off. " if FACE_RETRIES <= 0 else
                                   "the request had no time left for a second render. " if not _has_time else
                                   "the second render failed. "))
-                            + _face_no_picture(_kept) + " If the user asks again, the same call may work; if it "
-                            "keeps failing on this photo, the call without `face_only` edits the whole picture, "
-                            "at a smaller size — then the prompt must say the swap itself (\"Replace the face of "
-                            "the person in the left picture with the face of the person in the right picture\") "
+                            + _face_no_picture(_kept, _sep_keep) + " If the user asks again, the same call may work; if it "
+                            "keeps failing on this photo, the call without `face_only` edits the whole picture"
+                            + _smaller_words() + " — then the prompt must say the swap itself (\"Replace the face of "
+                            f"the person in {_pair_words()[0]} with the face of the person in {_pair_words()[1]}\") "
                             "and what stays, with `keep_first` set.")
                 _cut = _pasted
                 if _rank < 2:
@@ -1405,7 +1495,8 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                               + (f", reduced to {_face_plan.scene.width}x{_face_plan.scene.height} from "
                                  f"{_face_plan.reduced_from[0]}x{_face_plan.reduced_from[1]}" if _face_plan.reduced_from
                                  else ", at its own size")
-                              + f". The render of the head area beside the face it was given is {_whole_name}. "
+                              + (f". The render of the head area on its own is {_whole_name}. " if _sep_keep else
+                                 f". The render of the head area beside the face it was given is {_whole_name}. ")
                               if _face_plan is not None else
                               f"The result was cut back to the first picture; the whole render is {_whole_name}. ")
             else:
@@ -1584,6 +1675,7 @@ async def _tool_generate_image_impl(prompt: str = "", llm_client=None, sandbox_d
                "; built from the subjects' photos" if subject_note and subj else
                "; built from the joined reference pictures" if subject_note else
                "; the first picture with only its head area redrawn from the face in the other" if _face_plan is not None else
+               "; edited from the first picture, with the other pictures as separate references" if _sep_keep else
                "; edited from the first picture, using the others joined beside it" if _crop_box else
                (f"; edited from {_ref_name(ref_paths[0], sandbox_dir)} (a retry of this change edits "
                 f"{_ref_name(ref_paths[0], sandbox_dir)} again, never this result)")

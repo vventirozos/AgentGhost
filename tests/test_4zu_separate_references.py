@@ -127,14 +127,11 @@ async def test_the_result_still_names_the_joined_file_the_check_compares_with(tm
     assert strip.width > strip.height                                  # both photos are in it
 
 
-async def test_an_edit_of_the_first_picture_and_a_kept_scene_stay_on_the_joined_reference(tmp_path, monkeypatch):
+async def test_a_kept_scene_stays_on_the_joined_reference(tmp_path, monkeypatch):
+    # (an edit of the first picture, `keep_first`, went to separate references in §5AH:
+    # tests/test_5ah_separate_keep_first.py)
     monkeypatch.setenv("GHOST_IMAGE_NODE_REFERENCES", "3")
     _files(tmp_path)
-    llm = _llm()
-    await tool_generate_image(prompt="put the hat on", reference_images=["a.jpg", "b.jpg"], keep_first=True,
-                              llm_client=llm, sandbox_dir=tmp_path)
-    sent, refs = _refs(llm)
-    assert len(refs) == 1 and "Edit ONLY the LEFT picture" in sent["prompt"]
     (Path(tmp_path) / "gen_scene.png").write_bytes(_jpeg(600, 400, GREEN))
     llm = _llm()
     await tool_generate_image(prompt="add them", reference_images=["gen_scene.png", "a.jpg"],

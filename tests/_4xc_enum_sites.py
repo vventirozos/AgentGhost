@@ -656,6 +656,8 @@ SITES = {
         'renames the registry entry itself (a link is renamed, never its target)',
     ('tools/image_gen.py', '_fits_alone', '.open'):
         '§4ZU: PIL opens BYTES already in memory (io.BytesIO) to read a photo\'s size; no path',
+    ('tools/image_gen.py', '_picture_shape', '.open'):
+        '§5AH: PIL opens BYTES already in memory (io.BytesIO) to read a picture\'s size; no path',
     ('tools/introspect.py', '_overview_owner', '.open'):
         'host state under GHOST_HOME (the diary, opened only to see that it can be read) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', '_file_lines', '.read_text'):
@@ -840,6 +842,10 @@ SITES = {
         'PIL on in-memory bytes / BytesIO',
     ('tools/face_region.py', 'take_head', '.save'):
         'PIL on in-memory bytes / BytesIO',
+    ('tools/face_region.py', 'take_whole', '.open'):
+        '§5AH: PIL on in-memory bytes / BytesIO (the node\'s render)',
+    ('tools/face_region.py', 'take_whole', '.save'):
+        '§5AH: PIL on in-memory bytes / BytesIO',
     ('tools/file_versions.py', '_copy_one', 'os.open'):
         '§4XC r2: the version DESTINATION in the HOST store (GHOST_HOME/system, outside the sandbox; created O_EXCL|O_NOFOLLOW in a folder _safe_dir built link-free); the sandbox source is opened through open_regular_under',
     ('tools/file_versions.py', '_copy_one', 'os.unlink'):

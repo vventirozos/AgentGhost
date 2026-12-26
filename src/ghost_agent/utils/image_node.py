@@ -20,7 +20,8 @@ One more setting says what the node ACCEPTS, not what the texts say (§4ZU):
   GHOST_IMAGE_NODE_REFERENCES   how many reference pictures one request may carry (default 1)
 
 With 2 or 3 the image tool sends the photos of several subjects as separate references
-instead of one joined strip (`references`).
+instead of one joined strip (`references`), and an edit of one picture from another the same
+way (§5AH): the prompt then names them "image 1" and "image 2", not left and right.
 """
 import os
 import re
@@ -43,6 +44,18 @@ _OPAQUE = (
     ("; NOTE: the node returned an OPAQUE image although a transparent background was asked for — tell the user",
      "; NOTE: the image is OPAQUE — this node's model cannot make a transparent background, and another render "
      "will not either. Tell the user"),
+)
+
+
+#: §5AH: how a prompt names the pictures of a `keep_first` edit -> on a node that takes them
+#: as separate references (there is no left or right picture there)
+_SEPARATE = (
+    ('in the prompt call them "the left picture" and "the right picture"',
+     'in the prompt call them "image 1" (the picture being changed) and "image 2" (a third one is "image 3")'),
+    # nothing is cut out of a strip there, so the result is not smaller
+    (" The result is normally that picture alone, at a smaller size than a normal render (the tool says if it "
+     "could not cut it).", " The result is that picture alone."),
+    ("it edits the whole picture instead (smaller) and says so", "it edits the whole picture instead and says so"),
 )
 
 
@@ -108,5 +121,8 @@ def node_words(text: str) -> str:
         text = text.replace(DEFAULT_MODEL, model_name())
     if not transparent():
         for old, new in _OPAQUE:
+            text = text.replace(old, new)
+    if references() > 1:
+        for old, new in _SEPARATE:
             text = text.replace(old, new)
     return text
