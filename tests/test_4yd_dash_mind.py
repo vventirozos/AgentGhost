@@ -459,7 +459,7 @@ reading=true; r.push(onCloud(750,390)); console.log(JSON.stringify(r));"""], cap
     assert json.loads(out.stdout) == [12, 12, 3, -1, True, True, False, False, False]
     # a cube wins over the cloud behind it; panels and the conversation are not the cloud
     assert ("over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); if(over<0&&!e.target.closest?.("
-            "'#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY)) over=MIND;") in src
+            "'#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY-EY)) over=MIND;") in src
     assert "name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:TOOLS[id(n)][1]," in src
     assert "cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el," in src, "live 12-19: a card reads its cube's label; the Mind has none"
     assert "if(i<0){ if(plain) ui.toggle(); return; } ui.clickCube(i); });" in src, "a click on the cloud still changes the view"
@@ -550,7 +550,7 @@ def test_beside_a_reply_a_click_on_empty_space_shows_the_stage_and_text_keeps_it
     assert "addEventListener('pointerdown',e=>{ down={x:e.clientX,y:e.clientY,sel:picked()}; },true);" in src
     assert "const emptyOfLog=t=>t.id==='log'||!!t.classList?.contains('msg');" in src, "the scroller and a message's row: never a paragraph, a link, a chart"
     assert "const t=e.target, plain=plainClick(down,e.clientX,e.clientY,picked());" in src
-    assert "if(reading&&plain&&emptyOfLog(t)){ ui.toggle(); return; }" in src
+    assert "if(reading&&plain&&!(PHONE&&kb)&&emptyOfLog(t)){ ui.toggle(); return; }" in src
     assert "if(e.composedPath().some(n=>n.matches?.('#sessions,#alerts,#chat,.tile,dialog,.l,button,a,input,textarea,select,summary,[role=button]'))) return;" in src, "nothing that is clicked for itself changes the view"
     page = (DASH / "index.html").read_text()
     assert 'id="log"' in page and "#chat>*{pointer-events:auto}" in page, "the conversation's scroller is what a click on a gap lands on"

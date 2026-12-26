@@ -40,7 +40,7 @@ const scene = new THREE.Scene();
 const FOV = 27, CAM_Z = 21, VIEW_H = 2*CAM_Z*Math.tan(FOV*Math.PI/360);
 const camera = new THREE.PerspectiveCamera(FOV, 1, 1, 120);
 const world = new THREE.Group(); scene.add(world);
-const U = { uT:{value:0}, uBusy:{value:0}, uThink:{value:0}, uA:{value:new THREE.Color(INK)}, uB:{value:new THREE.Color('#c0052c')}, uFade:{value:1}, uHum:{value:0}, uHist:{value:null}, uVol:{value:0}, uOut:{value:0}, uPx:{value:1},
+const U = { uT:{value:0}, uBusy:{value:0}, uThink:{value:0}, uA:{value:new THREE.Color(INK)}, uB:{value:new THREE.Color('#c0052c')}, uFade:{value:1}, uDim:{value:1}, uHum:{value:0}, uHist:{value:null}, uVol:{value:0}, uOut:{value:0}, uPx:{value:1},
   uAnchor:{value:Array.from({length:N_CUBES},()=>new THREE.Vector3(0,0,1))}, uPull:{value:new Array(N_CUBES).fill(0)}, uHue:{value:Array.from({length:N_CUBES},()=>new THREE.Color())} };
 let seed = 7; const rnd = () => { seed = (seed*1664525+1013904223)>>>0; return seed/4294967296; };
 
@@ -95,7 +95,7 @@ const CUBE_V=`varying vec3 vL; varying vec3 vN; varying vec3 vLC; varying vec3 v
   void main(){ vL=position; vN=normal; vec4 w=modelMatrix*vec4(position,1.); vW=w.xyz; vWN=normalize(mat3(modelMatrix)*normal);
     vLC=(inverse(modelMatrix)*vec4(cameraPosition,1.)).xyz; gl_Position=projectionMatrix*viewMatrix*w; }`;
 const CUBE_F=`varying vec3 vL; varying vec3 vN; varying vec3 vLC; varying vec3 vWN; varying vec3 vW;
-  uniform sampler2D tI,tP; uniform vec3 uC; uniform float uOn,uPh,uBack,uHover;
+  uniform sampler2D tI,tP; uniform vec3 uC; uniform float uOn,uPh,uBack,uHover,uDim;
   void main(){ vec3 a=abs(vL); float hi=max(a.x,max(a.y,a.z)),lo=min(a.x,min(a.y,a.z)),mid=a.x+a.y+a.z-hi-lo;
     float line=smoothstep(.86,.93,mid), soft=smoothstep(.45,1.,mid);
     vec3 rd=normalize(vL-vLC); float q=length(cross(-vLC,rd)); float glow=exp(-q*q*1.9);       // how close the ray passes to the middle
@@ -111,16 +111,16 @@ const CUBE_F=`varying vec3 vL; varying vec3 vN; varying vec3 vLC; varying vec3 v
     lit+=mix(uC,vec3(1.),.45)*(icon*1.25+pat*.62*sweep);
     vec3 c=mix(idle,lit,uOn); float al=mix(top>.5?.78:.66,.74,uOn);
     if(uBack>.5){ c=mix(grey*.55+vec3(.06,.08,.1)*line,uC*(.10+.55*line+.25*glow),uOn); al=.85; }
-    gl_FragColor=vec4(c,al); }`;
+    gl_FragColor=vec4(c*mix(uDim*uDim,uDim,min(1.,uOn*2.)),al); }`;
 const iso=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1,0,0),.6155).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0),Math.PI/4));
 const labels=document.getElementById('labels'); const cubes=[];
 TOOLS.forEach(([name,hue,icon,pat],i)=>{ const right=i<6, row=right?i:11-i, up=1-row/2.5, lean=Math.asin(up*SPREAD), pos=new THREE.Vector3();
-  const u={tI:{value:iconTex(icon)},tP:{value:pats[pat]},uC:{value:new THREE.Color()},uOn:{value:0},uPh:{value:i},uHover:{value:0}};
+  const u={tI:{value:iconTex(icon)},tP:{value:pats[pat]},uC:{value:new THREE.Color()},uOn:{value:0},uPh:{value:i},uHover:{value:0},uDim:U.uDim};
   const g=new THREE.Group(); g.position.copy(pos);
   for(const back of [1,0]){ const m=new THREE.Mesh(geo,new THREE.ShaderMaterial({uniforms:{...u,uBack:{value:back}},vertexShader:CUBE_V,fragmentShader:CUBE_F,transparent:true,depthWrite:false,side:back?THREE.BackSide:THREE.FrontSide})); m.renderOrder=5-back; g.add(m); if(!back) m.userData.i=i, g.userData.hit=m; }
   world.add(g);
   // soft halo behind a lit cube
-  const halo=new THREE.Mesh(new THREE.PlaneGeometry(1,1),new THREE.ShaderMaterial({...additive,uniforms:u,vertexShader:'varying vec2 v; void main(){ v=uv*2.-1.; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }',fragmentShader:'varying vec2 v; uniform vec3 uC; uniform float uOn; void main(){ float r=dot(v,v); gl_FragColor=vec4(uC*uOn*.20*max(0.,exp(-r*3.8)-.022),1.); }'}));
+  const halo=new THREE.Mesh(new THREE.PlaneGeometry(1,1),new THREE.ShaderMaterial({...additive,uniforms:u,vertexShader:'varying vec2 v; void main(){ v=uv*2.-1.; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }',fragmentShader:'varying vec2 v; uniform vec3 uC; uniform float uOn,uDim; void main(){ float r=dot(v,v); gl_FragColor=vec4(uC*uOn*uDim*.20*max(0.,exp(-r*3.8)-.022),1.); }'}));
   halo.scale.setScalar(3.6); halo.position.copy(pos).setZ(-.6); halo.renderOrder=1; world.add(halo);
   const anchor=new THREE.Vector3((right?1:-1)*Math.cos(lean)*.80,Math.sin(lean)*.80,.66).normalize(); U.uAnchor.value[i].copy(anchor);
   const b={...U,uFrom:{value:new THREE.Vector3()},uDir:{value:anchor},uC:u.uC,uPow:{value:0},uGrow:{value:0},uRun:{value:rnd()*9}};
@@ -140,19 +140,38 @@ composer.addPass(new ShaderPass(new THREE.ShaderMaterial({uniforms:{tDiffuse:{va
     float m=max(c.r,max(c.g,c.b)); float k=m>.6?(.6+.4*(1.-exp(-(m-.6)/.4)))/m:1.; c*=k; c=mix(c,vec3(max(c.r,max(c.g,c.b))),smoothstep(1.,3.,m)*.6);   // roll off, keep the hue
     c=mix(c*12.92,1.055*pow(max(c,0.),vec3(1./2.4))-.055,step(.0031308,c));
     c+=(fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))))-.5)/255.; gl_FragColor=vec4(c,1.); }`})));
-let W=1,H=1,CY=0,unit=1,cap=2; function resize(){ W=innerWidth;H=innerHeight; const pr=Math.min(devicePixelRatio,cap); renderer.setPixelRatio(pr); renderer.setSize(W,H); composer.setPixelRatio(pr); composer.setSize(W,H); layout(); }
-let reading=false, read=0;
-const unitS=()=>Math.min((H-132)/6.5,W/11.2);      // the cloud has the middle to itself: larger than inside the ring
+// the same words as in index.html. A phone held sideways is not one: Safari keeps the notch out of its width, which leaves 667 to 760
+const UPRIGHT=matchMedia('(max-width:479px),(max-width:759px) and (min-height:480px)'); let reading=false, read=0; let W=1,H=1,CY=0,unit=1,cap=2; function resize(){ W=innerWidth; H=UPRIGHT.matches&&document.getElementById('labels').clientHeight||innerHeight; const pr=Math.min(devicePixelRatio,cap); renderer.setPixelRatio(pr); renderer.setSize(W,H); composer.setPixelRatio(pr); composer.setSize(W,H); measure(); layout(); }
+const unitS=()=>Math.max(8,Math.min((H-132)/6.5,W/11.2));      // the cloud has the middle to itself: larger than inside the ring
 // ---------- where the boxes stand, in pixels: half an ellipse on each side, bowed outward ----------
 let far=.64;      // how far the cloud steps back behind the text
 // the arcs keep to the cloud, not to the edges of the window; the boxes grow with the window, and the gap between two of them does not
-function arcs(u,cy){ const fit=(H-224)/5, px=Math.max(15,Math.min(48,fit*.215)), gap=Math.min(fit,px*3.28+52), top=4+H/2-gap*2.5, end=top+gap*5, pad=Math.max(px*1.42+14,Math.min(88,W*.064)), clear=Math.max(px*1.42+12,Math.min(86,W*.06)), lean=W<1000?.1:.22, mid=Math.min(W/2-pad,Math.max(Math.min(u*4.8,816),(280+clear)/(1-lean))), bow=Math.min(210,mid*lean), tip=mid-bow, flat=Math.sqrt(1-SPREAD*SPREAD);
+function arcs(u,cy){ const fit=(H-224)/5, px=Math.max(H<440&&W<=1000?Math.max(6.5,Math.min(9,fit/3.1)):15,Math.min(48,fit*.215)), gap=Math.min(fit,px*3.28+52), top=4+H/2-gap*2.5, end=top+gap*5, pad=Math.max(px*1.42+14,Math.min(88,W*.064)), clear=Math.max(px*1.42+12,Math.min(86,W*.06)), lean=W<1000?.1:.22, mid=Math.min(W/2-pad,Math.max(Math.min(u*4.8,816),(280+clear)/(1-lean))), bow=Math.min(210,mid*lean), tip=mid-bow, flat=Math.sqrt(1-SPREAD*SPREAD);
   HALF=px/u; const X=t=>tip+(Math.sqrt(1-t*t*SPREAD*SPREAD)-flat)/(1-flat)*bow, Y=t=>(top+end)/2-t*(end-top)/2;
   for(const c of cubes) c.pos.set((c.right?1:-1)*X(c.t)/u,(cy-Y(c.t))/u,0);
   const chat=W<760?W-24:Math.min(960,2*(tip-clear));      /* a phone has no room beside the chat */ document.documentElement.style.setProperty('--chat',Math.round(chat)+'px');
 }
-function layout(){ const u=unitS(), cy=(H-132)/2+6, z=H/u/(2*Math.tan(FOV*Math.PI/360));
-  camera.aspect=W/H; camera.setViewOffset(W,H,0,H/2-cy,W,H); camera.position.set(0,0,z); camera.updateProjectionMatrix(); camera.updateMatrixWorld(); arcs(u,cy); U.uPx.value=u*renderer.getPixelRatio(); U.bg.uAsp.value=camera.aspect; U.bg.uCy.value=1-2*cy/H; CY=cy; unit=u; }
+// ---------- a phone held upright: no room beside the chat ----------
+// The cloud with six boxes down each side, in both views. Beside a reply all of it stays where it is and steps back behind the text, as on a desktop.
+let PHONE=false, VT=0, EY=0, kb=0, kbE=0, foot=0; const chatEl=document.getElementById('chat'), composerEl=document.getElementById('composer'), captionEl=document.getElementById('caption'), noteEl=document.getElementById('note'), above=['queue','edit','chips'].map(i=>document.getElementById(i));      // what may stand between the line and the message box
+const TOP=52;
+function phone(){ const area=Math.max(60,foot-TOP-10);      // foot: where the line above the message box begins
+  const u=Math.max(14,Math.min(kb?W/5.1:(W-92)/4.9,area/4.7)), cy=TOP+area/2, px=Math.min(15,area/24), gap=Math.min(76,(area-px*3.4)/5);
+  HALF=px/u; for(const c of cubes){ const k=c.right?c.i:11-c.i, side=c.right?1:-1, bow=Math.pow(Math.abs(k-2.5)/2.5,2)*16, x=(W/2-px*1.42-8-bow)*side, y=cy+(k-2.5)*gap;      // k: 0 at the top of its side
+    c.pos.set(x/u,(cy-y)/u,0); c.anchor.set(side*.8,(cy-y)/u*.42,.6).normalize(); U.uAnchor.value[c.i].copy(c.anchor); }
+  view(u,cy); }
+// The keyboard of an iPhone does not resize the page: it covers it, slides it up (offsetTop), and makes innerHeight smaller meanwhile. What
+// is fixed to all four sides (#labels) keeps the page's true height; the visual viewport is the part one can see. All of it is laid out in that part.
+const frame=document.getElementById('labels');
+function measure(){ PHONE=UPRIGHT.matches; document.body.classList.toggle('phone',PHONE); if(!PHONE){ EY=kb=0; document.body.classList.remove('typing'); return; } const v=window.visualViewport, L=frame.clientHeight||innerHeight, seen=v&&v.scale<1.05?v.height:L; VT=v&&v.scale<1.05?Math.max(0,Math.min(L-seen,v.offsetTop)):0; const lost=Math.max(0,L-seen-VT); kb=L-seen>120||L<430?1:0;
+  const st=document.documentElement.style, put=(k,x)=>st.setProperty(k,Math.round(x)+'px'); put('--seen',seen); put('--kb',lost); put('--vtop',VT); put('--chat',W-24); put('--ctop',VT+TOP); document.body.classList.toggle('typing',!!kb);
+  // Safari counts positions from what is seen, Chromium from the page: only distances are the same in both. The chat ends where the seen part ends.
+  const end=chatEl.getBoundingClientRect().bottom, up=e=>end-e.getBoundingClientRect().top, first=above.find(e=>e.offsetHeight)||composerEl; EY=end-seen; const note=noteEl.offsetHeight?up(noteEl)-up(first):0; if(!reading) captionH=up(captionEl)-up(first)-note; foot=seen-up(first)-captionH; put('--foot',lost+up(first)+note); put('--room',seen-up(first)-note-TOP-14); }      // a note comes and goes: a card stays clear of it, the scene does not jump for it
+let captionH=40;
+const again=()=>{ const was=PHONE; measure(); if(PHONE||was){ moved=performance.now(); layout(); } }; window.visualViewport?.addEventListener('resize',again); window.visualViewport?.addEventListener('scroll',again); { const o=new ResizeObserver(again); for(const e of [composerEl,captionEl,noteEl,...above]) o.observe(e); }
+function layout(){ if(PHONE) return phone(); for(const c of cubes){ const l=Math.asin(c.t*SPREAD); c.anchor.set((c.right?1:-1)*Math.cos(l)*.80,Math.sin(l)*.80,.66).normalize(); U.uAnchor.value[c.i].copy(c.anchor); } arcs(unitS(),(H-132)/2+6); view(unitS(),(H-132)/2+6); }
+function view(u,cy){ const z=H/u/(2*Math.tan(FOV*Math.PI/360));
+  camera.aspect=W/H; camera.setViewOffset(W,H,0,H/2-cy,W,H); camera.position.set(0,0,z); camera.updateProjectionMatrix(); camera.updateMatrixWorld(); U.uPx.value=u*renderer.getPixelRatio(); U.bg.uAsp.value=camera.aspect; U.bg.uCy.value=1-2*cy/H; CY=cy; unit=u; }
 addEventListener('resize',()=>{ resize(); ui?.relayout(); }); let ui=null; resize();
 
 // ---------- state ----------
@@ -165,8 +184,9 @@ function stop(i,text,bad){ const c=cubes[i]; if(text) c.s.textContent=text; if(!
 const MIND=TOOLS.length, onCloud=(x,y)=>!reading&&Math.hypot(x-W/2,y-CY)<1.7*unit;
 const id=n=>n==='Mind'?MIND:TOOLS.findIndex(t=>t[0]===n);
 const ptr=new THREE.Vector2(0,0), ptrE=new THREE.Vector2(0,0), ray=new THREE.Raycaster(); let over=-1;
-const pick=()=>{ ray.setFromCamera(ptr,camera); const h=ray.intersectObjects(cubes.map(c=>c.g.userData.hit),false)[0]; return h?h.object.userData.i:-1; };
-addEventListener('pointermove',e=>{ ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); if(over<0&&!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY)) over=MIND; document.body.style.cursor=over>=0||(!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit)?'pointer':''; ui?.hover(over); });
+const near=()=>{ const x=(ptr.x+1)/2*W, y=(1-ptr.y)/2*H; let best=-1, d=34; if(kb) return -1; for(const c of cubes){ const e=Math.hypot(c.box.x+c.box.w/2-x,c.box.y+c.box.h/2-y); if(e<d){ d=e; best=c.i; } } return best; };      // a finger is wider than a box: the nearest one
+const pick=()=>{ if(PHONE) return near(); if(kbE>.5) return -1; ray.setFromCamera(ptr,camera); const h=ray.intersectObjects(cubes.map(c=>c.g.userData.hit),false)[0]; return h?h.object.userData.i:-1; };
+addEventListener('pointermove',e=>{ if(e.pointerType==='touch') return;      /* a finger does not hover */ ptr.set(e.clientX/W*2-1,1-(e.clientY-EY)/H*2); over=e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')?-1:pick(); if(over<0&&!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&onCloud(e.clientX,e.clientY-EY)) over=MIND; document.body.style.cursor=over>=0||(!e.target.closest?.('#sessions,#alerts,#chat,.tile,dialog')&&Math.hypot(e.clientX-W/2,e.clientY-CY)<1.7*unit)?'pointer':''; ui?.hover(over); });
 document.addEventListener('pointerleave',()=>{ over=-1; ui?.hover(-1); });
 // A click on the cloud shows the conversation. The way back is the same gesture where the cloud now lies under the text (operator 12-19:
 // "clicking on the cloud is going to the reply but the opposite doesn't happen"): beside a reply, a plain click on EMPTY space, the gaps of
@@ -176,8 +196,8 @@ let down=null; const picked=()=>String(getSelection?.()||'')!=='';
 addEventListener('pointerdown',e=>{ down={x:e.clientX,y:e.clientY,sel:picked()}; },true);
 const emptyOfLog=t=>t.id==='log'||!!t.classList?.contains('msg');      // the conversation's own gaps: its scroller and a message's row, never what is written in it
 addEventListener('click',e=>{ const t=e.target, plain=plainClick(down,e.clientX,e.clientY,picked());
-  if(reading&&plain&&emptyOfLog(t)){ ui.toggle(); return; }
-  if(e.composedPath().some(n=>n.matches?.('#sessions,#alerts,#chat,.tile,dialog,.l,button,a,input,textarea,select,summary,[role=button]'))) return;      /* the path as it was at the click: a button that draws itself anew has already dropped the icon that was hit */ ptr.set(e.clientX/W*2-1,1-e.clientY/H*2); const i=pick();
+  if(reading&&plain&&!(PHONE&&kb)&&emptyOfLog(t)){ ui.toggle(); return; }
+  if(e.composedPath().some(n=>n.matches?.('#sessions,#alerts,#chat,.tile,dialog,.l,button,a,input,textarea,select,summary,[role=button]'))) return;      /* the path as it was at the click: a button that draws itself anew has already dropped the icon that was hit */ ptr.set(e.clientX/W*2-1,1-(e.clientY-EY)/H*2); const i=pick();
   if(i<0){ if(plain) ui.toggle(); return; } ui.clickCube(i); });
 
 const ease=(a,b,rate,dt)=>a+(b-a)*(1-Math.exp(-rate*dt)), tmp=new THREE.Vector3(), q=new THREE.Quaternion(), eu=new THREE.Euler(), look=new THREE.Vector3(), FWD=new THREE.Vector3(0,0,1);
@@ -188,16 +208,16 @@ function step(dt){ clock+=dt;
   const any=cubes.some(c=>c.target); U.uBusy.value=ease(U.uBusy.value,Math.max(thinking,any?.8:0),1.3,dt); const B=U.uBusy.value; U.uThink.value=ease(U.uThink.value,thinking?(any?.4:1):0,thinking&&!any?1.1:1.6,dt); const K=U.uThink.value;
   U.uT.value+=dt*(1+.5*B+.6*K)*calm; cloud.step(dt,{busy:B,think:K,voice,hist:HIST,out:U.uOut.value>.5,vol:U.uVol.value,speaks:aloud,mouth:voiceWho==='agent'?voice:0,bright});
   ptrE.x=ease(ptrE.x,ptr.x,2.5,dt); ptrE.y=ease(ptrE.y,ptr.y,2.5,dt); world.rotation.set(-ptrE.y*.03*(1-.8*read),ptrE.x*.04*(1-.8*read),0); world.updateMatrixWorld();
-  { const to=reading?1:0, v=dt/(calm<1?.05:1.05); read=read<to?Math.min(to,read+v):Math.max(to,read-v); const s=read*read*(3-2*read); far=ease(far,B>.05?.50:.64,1.6,dt); U.uFade.value=1-far*s; }      // behind the text: dimmer at rest than at work
+  { const to=reading?1:0, v=dt/(calm<1?.05:1.05); read=read<to?Math.min(to,read+v):Math.max(to,read-v); const s=read*read*(3-2*read); far=ease(far,B>.05?.50:.64,1.6,dt); kbE=ease(kbE,PHONE?kb:H<200?1:0,9,dt); U.uFade.value=1-far*s; U.uDim.value=W<760?1-s*.55:1; }      // behind the text: dimmer at rest than at work
   for(const c of cubes){ 
     if(c.until&&clock>=c.until){ c.until=0; c.target=0; c.el.classList.remove('on'); }
     c.link=ease(c.link,c.target,c.target?7:2.6,dt); c.on=ease(c.on,c.target&&c.b.uGrow.value>.8?1:ui.marked(c.i)?.34:0,c.target?7:2.6,dt); c.hover=ease(c.hover,over===c.i?1:0,8,dt); c.shake*=Math.exp(-3*dt);
     c.u.uC.value.copy(c.color).lerp(FAIL,c.failE=ease(c.failE||0,c.fail&&(c.target||c.on>.05)?1:0,9,dt)); c.u.uOn.value=c.on; c.u.uHover.value=c.hover; c.u.uPh.value+=dt*(.3+c.on); if(c.on<.02&&!c.target) c.fail=0;
     const w=clock*calm, fl=0; tmp.copy(c.pos); tmp.x+=Math.sin(w*37)*.05*c.shake; tmp.multiplyScalar(1-.035*c.on); tmp.z+=.5*c.on; c.g.position.copy(tmp); c.halo.position.set(tmp.x,tmp.y,-.6);
-    c.g.scale.setScalar(HALF*(1+.22*c.on+.05*c.hover)); eu.set(0,Math.sin(w*.9+c.i)*.10*c.on,0); look.subVectors(camera.position,tmp).normalize(); c.g.quaternion.setFromUnitVectors(FWD,look).multiply(q.setFromEuler(eu)).multiply(iso);
+    const small=1-kbE; c.g.visible=c.halo.visible=small>.02; c.g.scale.setScalar(Math.max(1e-4,HALF*small*(1+(PHONE?.14:.22)*c.on+.05*c.hover))); c.halo.scale.setScalar(PHONE?HALF*9:3.6); eu.set(0,Math.sin(w*.9+c.i)*.10*c.on,0); look.subVectors(camera.position,tmp).normalize(); c.g.quaternion.setFromUnitVectors(FWD,look).multiply(q.setFromEuler(eu)).multiply(iso);
     const b=c.b; b.uFrom.value.copy(tmp).multiplyScalar(.95); b.uFrom.value.z+=.55;
     c.flow=ease(c.flow,c.until&&!c.fail?2.2:1,4,dt); b.uRun.value+=dt*c.flow*calm; b.uGrow.value=ease(b.uGrow.value,c.target?1.15:b.uGrow.value,2.6,dt); if(b.uBack.value>=0){ b.uBack.value+=dt/.62; if(b.uBack.value>=1&&!c.home_){ c.home_=true; cloud.arrive(c,1); cloud.touch(c.anchor,.5*calm); } if(b.uBack.value>1.35) b.uBack.value=-1; } if(c.link<.01&&!c.target) b.uGrow.value=0;
-    const cut=c.fail?Math.max(0,c.shake*1.6-.5)*(.6+.4*Math.sin(clock*55)):1; b.uPow.value=c.link*cut*(1-.42*read); const land=Math.min(1,b.uGrow.value*1.4)*c.link*(c.fail?Math.min(1,cut+.25):1);
+    const cut=c.fail?Math.max(0,c.shake*1.6-.5)*(.6+.4*Math.sin(clock*55)):1; b.uPow.value=c.link*cut*(1-.42*read)*small; const land=Math.min(1,b.uGrow.value*1.4)*c.link*(c.fail?Math.min(1,cut+.25):1);
     U.uPull.value[c.i]=ease(U.uPull.value[c.i],land,6,dt); if(U.uPull.value[c.i]<.002)U.uPull.value[c.i]=0; U.uHue.value[c.i].copy(c.u.uC.value); if(c.target&&!c.landed&&b.uGrow.value>.75){ c.landed=true; cloud.touch(c.anchor,-.45*calm); } const v=b.uPow.value>.004; c.beam.forEach(o=>o.visible=v);
     // label sits on the outer side of its cube
     tmp.copy(c.g.position).applyMatrix4(world.matrixWorld).project(camera); const x=(tmp.x*.5+.5)*W,y=(.5-tmp.y*.5)*H,px=U.uPx.value/renderer.getPixelRatio(), r=c.g.scale.x*px;
@@ -210,7 +230,7 @@ let voiceWho=null, voiceLevel=0, bright=.5, aloud=false, histT=0;
 const noLabel=document.createElement('div');      // the Mind has no name on the stage: what a card does to its cube's label lands here
 const coreBox=()=>{ const r=2.0*U.uPx.value/renderer.getPixelRatio(); return {x:W/2-r,y:CY-r,w:r*2,h:r*2}; };
 ui=initUI({ calm:calm<1, id, name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:TOOLS[id(n)][1], ink:()=>INK, W:()=>W, H:()=>H, cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el,
-  reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); }, core:coreBox, said:()=>cloud.speak(calm), start:(i,text)=>{ cubes[i].until=0; start(i,text||''); }, stop:(i,bad,text)=>stop(i,text||'',bad), text:(i,t)=>{ cubes[i].s.textContent=t; }, think:v=>thinking=v, voice:(w,l,b,a)=>{ voiceWho=w; voiceLevel=l; bright=b??bright; aloud=a; } });
+  reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); if(PHONE){ measure(); layout(); } }, core:coreBox, said:()=>cloud.speak(calm), start:(i,text)=>{ cubes[i].until=0; start(i,text||''); }, stop:(i,bad,text)=>stop(i,text||'',bad), text:(i,t)=>{ cubes[i].s.textContent=t; }, think:v=>thinking=v, voice:(w,l,b,a)=>{ voiceWho=w; voiceLevel=l; bright=b??bright; aloud=a; } });
 step(1/60); ui.boot();
 let last=0, slow=0, moved=performance.now(); window.__fps=0;
 for(const t of ['pointermove','pointerdown','keydown','wheel']) addEventListener(t,()=>{ moved=performance.now(); },{passive:true,capture:true});

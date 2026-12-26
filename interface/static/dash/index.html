@@ -1,5 +1,5 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ghost dashboard</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-visual">
 <style>
 html,body{margin:0;height:100%;background:#0d0c0f;overflow:hidden;color:#dbe5f1;font:14px/1.35 -apple-system,"SF Pro Text",Inter,system-ui,sans-serif}
 body>canvas{position:fixed;top:0;left:0;display:block}
@@ -103,6 +103,29 @@ dialog{width:min(440px,calc(100vw - 40px));box-sizing:border-box;padding:20px;co
 .made>.back{display:none;align-items:center;gap:14px;font:inherit;font-size:13.5px;color:#a9b9cc;background:#101b28d9;border:1px solid #2a3a4d;border-radius:10px;padding:8px 14px;cursor:pointer}.made>.back b{font-weight:500;color:#dbe5f1}.made>.back span{color:#8fc0ff}.made>.back:hover{background:#1a2736}
 .made.shut>:not(.back){display:none!important}.made.shut>.back{display:flex}.made.shut{min-height:0}
 #view{width:auto;max-width:94vw;max-height:94vh;padding:12px;overflow:hidden}#view::backdrop{background:#04060ad9}#view header{display:flex;align-items:center;gap:8px;margin:0 0 10px 4px}#view header b{flex:1;font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#view img{display:block;max-width:calc(94vw - 26px);max-height:calc(94vh - 74px);border-radius:8px}
+
+/* ---------- a phone held upright ---------- */
+@media(hover:none){.acts{opacity:1}#slist li:not(:hover):not(:focus-within) .del:not(.sure){opacity:.8}}
+@media(max-width:1000px) and (max-height:440px){#state:not(.off){display:none}#chat{top:52px}#composer{margin-bottom:8px}#files{box-sizing:border-box;max-height:calc(100dvh - 120px);overflow-y:auto}.l{opacity:0!important;pointer-events:none}}
+@media (max-width:479px),(max-width:759px) and (min-height:480px){
+html{-webkit-text-size-adjust:100%}body{position:fixed;inset:0;touch-action:manipulation;-webkit-tap-highlight-color:#0000;overscroll-behavior:none}
+body>canvas{top:var(--vtop,0px);touch-action:none}#log,.tile,#drawer,#notices,#ask{touch-action:pan-y}
+#sessions{top:calc(var(--vtop,0px) + 10px);left:12px}#sessions>button{height:36px;padding:0 13px;font-size:14px;border-radius:10px}#alerts{top:calc(var(--vtop,0px) + 10px);right:12px}#bell{width:38px;height:36px;border-radius:10px}
+#state:not(.off){font-size:0;gap:0}#state i{width:9px;height:9px}
+#drawer,#notices{position:fixed;left:12px;right:12px;top:calc(var(--vtop,0px) + 54px);width:auto;margin:0;max-height:calc(var(--seen,100dvh) - 72px)}#slist .open{min-height:48px}#slist .del{min-width:44px;min-height:44px}#sfind{font-size:16px;padding:10px 12px}
+#chat{top:var(--ctop,52px);bottom:var(--kb,0px);width:calc(100vw - 24px)}#log{padding:14px 4px 10px;overscroll-behavior:contain}.msg.user{max-width:calc(100% - 118px)}
+#caption{font-size:17px;-webkit-line-clamp:1;margin-bottom:8px;min-height:24px}
+#composer{flex-wrap:wrap;margin-bottom:12px;padding:8px;border-radius:18px;gap:2px}#ask{flex:1 0 100%;order:-1;font-size:16px;padding:6px 8px 8px;max-height:132px}.rec #bars{flex:1 0 100%;order:-1;height:36px}
+#composer button{width:42px;height:42px;border-radius:12px}#signal{width:42px;height:42px;padding-bottom:14px}#snd{margin-left:auto}#composer #go{border-radius:50%}
+#files{width:auto;right:0;box-sizing:border-box;max-height:calc(var(--seen,100dvh) - 170px);overflow-y:auto}#composer #files button{min-height:48px}#effort,dialog :is(input,textarea){font-size:16px}
+.acts button{width:36px;height:36px}.msg.user>.acts{top:3px}.fold{min-height:36px}
+.l{opacity:0!important;pointer-events:none}
+.tile,.tile.peek,.tile.mind{left:12px!important;right:12px;top:auto!important;bottom:calc(var(--foot,120px) + 10px);width:auto;max-height:min(calc(var(--seen,100dvh)*.46),var(--room,46vh));overflow-y:auto;z-index:3}.x{width:36px;height:36px;margin:-8px -8px -8px 0}#lines{display:none}#tiles{z-index:3}
+.say.two{display:block}.say table{display:block;overflow-x:auto;width:max-content;max-width:100%}
+#chips,#queue{box-sizing:border-box;max-height:calc(var(--seen,100dvh)*.26);overflow-y:auto;overscroll-behavior:contain}#composer,#edit{flex:none}.typing #composer{margin-bottom:8px}
+}
+@media(max-width:345px){#state.off{font-size:0}
+}
 </style>
 <link rel="preload" href="/static/dash/face.bin?v=1" as="fetch" crossorigin="anonymous"><script type="importmap">{"imports":{"three":"/static/vendor/three/three.module.js","three/addons/":"/static/vendor/three/jsm/"}}</script>
 <script src="/static/vendor/marked.min.js"></script><script src="/static/vendor/purify.min.js"></script></head>
@@ -118,5 +141,5 @@ dialog{width:min(440px,calc(100vw - 40px));box-sizing:border-box;padding:20px;co
 <dialog id="get" aria-labelledby="get-t"><form method="dialog"><h2 id="get-t">Download a file</h2><label>Name in the sandbox<input name="name" autocomplete="off" spellcheck="false" placeholder="report.pdf"></label><p role="alert"></p><footer><button type="button" data-close>Cancel</button><button class="main">Download</button></footer></form></dialog>
 <dialog id="memory" aria-labelledby="mem-t"><form method="dialog"><h2 id="mem-t">Correct a memory</h2><p>Finds the one stored memory that contains this text. Keep only the part that is wrong.</p><label>Wrong text<textarea name="match" rows="3"></textarea></label><label>Correct text<textarea name="to" rows="3"></textarea></label><p role="alert"></p><footer><button type="button" data-forget>Forget it</button><i></i><button type="button" data-close>Cancel</button><button class="main">Correct it</button></footer></form></dialog>
 <dialog id="view" aria-label="Picture"><header><b></b><button type="button" data-save>Download</button><button type="button" data-close>Close</button></header><img alt=""></dialog>
-<script type="module" src="/static/dash/boot.js?v=35"></script>
+<script type="module" src="/static/dash/boot.js?v=36"></script>
 <script>setTimeout(()=>{ if(!window.__ready&&!document.hidden) document.getElementById("nogl").hidden=false; },8000)</script></body></html>

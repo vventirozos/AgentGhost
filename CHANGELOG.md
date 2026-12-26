@@ -8,6 +8,13 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — The dashboard works on a phone
+
+- Opened on a phone held upright, the dashboard now has a layout of its own: the cloud, or the face, in the middle, six
+  boxes down each side, and replies written over it as on a desktop. Tap a box to see what that tool did.
+- With the keyboard open, the message box sits right above it and the rest fits into what is left of the screen.
+- The buttons under a message and the one that deletes a session can be seen on a touch screen. On a computer nothing changes. (§5AE)
+
 ## 2026-12-26 — The agent knows when its web pages change
 
 - Asked what changed in it, the agent now also sees updates of its web pages made since it last started, and says since
