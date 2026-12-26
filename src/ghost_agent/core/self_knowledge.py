@@ -21,6 +21,11 @@ tool's member block, a public surface by its private-action table):
 * **the changelog** — ``CHANGELOG.md`` at the repo root: dated entries in
   plain language, written at each deploy (NOT the project journal, which is
   the operator's working ledger). Copied into the snapshot.
+* **the web pages** (§5AD) — ``interface/static`` is served from the tree the
+  moment it changes, without a restart. Their hashes are kept in
+  ``current.json``; ``changes`` compares the live files with them and adds the
+  changelog entries written since the start, so an update of the pages alone
+  is known at once. The next boot gives it a row of its own.
 * **the manual** — built when the snapshot is made, from the feature pages
   (``docs/features/*.html``: title, subtitle, What it does / How it works /
   Where it runs / Limits) and the first docstring line of every module.
@@ -58,6 +63,8 @@ CHANGELOG_NAME = "CHANGELOG.md"
 #: the package inside the repo (and inside a snapshot)
 CODE_REL = Path("src") / "ghost_agent"
 FEATURES_REL = Path("docs") / "features"
+#: what the web server hands out straight from the tree: live as soon as it is written
+PAGES_REL = Path("interface") / "static"
 #: switch: GHOST_SELF_KNOWLEDGE=0 records no deploy and makes no snapshot
 ENV = "GHOST_SELF_KNOWLEDGE"
 #: the feature-page sections the manual keeps, in this order
@@ -164,6 +171,72 @@ def _feature_pages(root: Path) -> List[Path]:
     if not d.is_dir():
         return []
     return sorted(p for p in d.glob("*.html") if p.is_file() and not p.is_symlink())
+
+
+def hash_pages(root) -> Dict[str, str]:
+    """{path relative to interface/static (posix): sha256} for the web pages' files; hidden files and
+    symlinks are skipped. Empty when the tree has none; OSError when a part cannot be read (never a
+    folder of deleted files)."""
+    base = Path(root) / PAGES_REL
+    out: Dict[str, str] = {}
+    if not base.is_dir():
+        return out
+
+    def _stop(e):
+        raise e
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False, onerror=_stop):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".")
+                             and not os.path.islink(os.path.join(dirpath, d)))
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if not name.startswith(".") and not p.is_symlink() and p.is_file():
+                out[p.relative_to(base).as_posix()] = _sha(p.read_bytes())
+    return out
+
+
+def _strs(value) -> List[str]:
+    """The strings of a stored list; anything else a damaged record holds is not one."""
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def _stored_pages(cur: dict) -> Optional[Dict[str, str]]:
+    """The page hashes a record holds, or None (an older or damaged one: nothing to compare with)."""
+    had = cur.get("pages")
+    return had if isinstance(had, dict) else None
+
+
+def _server_version(root) -> str:
+    """The web server's own code (``interface/*.py``): unlike the pages it does wait for a restart."""
+    d = Path(root) / PAGES_REL.parent
+    return version_of({p.name: _sha(p.read_bytes()) for p in sorted(d.glob("*.py"))
+                       if p.is_file() and not p.is_symlink()})
+
+
+def _written_at(path: Path) -> float:
+    """When a file came to be as it is. The later of its two times: ``cp -p`` and ``rsync -a`` keep the old
+    modification time, the change time is the copy's own."""
+    st = path.stat()
+    return max(st.st_mtime, st.st_ctime)
+
+
+def _pages_at(root, changed: List[str], since, now: datetime.datetime) -> datetime.datetime:
+    """When the changed pages went live: the newest write among them (for a removed file, of the nearest folder
+    still there), after ``since`` (the start that still had the old ones) and never past ``now``."""
+    base, newest = Path(root) / PAGES_REL, None
+    for rel in changed:
+        p = base / rel
+        while p != base and not p.exists():
+            p = p.parent
+        try:
+            t = _written_at(p)
+        except OSError:
+            continue
+        newest = t if newest is None else max(newest, t)
+    at = datetime.datetime.fromtimestamp(newest, tz=now.tzinfo) if newest is not None else now
+    low = _parse_iso(since)
+    if low is not None and at <= low:
+        at = low.astimezone(now.tzinfo) + datetime.timedelta(seconds=1)      # after that start's own line
+    return min(at, now)
 
 
 def _content_of(version: str, changelog: bytes, pages: List[Tuple[str, bytes]]) -> str:
@@ -488,7 +561,9 @@ def record_deploy(system_dir, repo_root, now: Optional[datetime.datetime] = None
     """Read the tree once, refresh the snapshot, and append a deploy row when
     the code version differs from the LAST ROW's. Returns a summary for the
     boot log line: {version, parent, first, changed, restarted, added,
-    removed, modified, notes, snapshot}. Raises on a store it cannot write
+    removed, modified, pages, notes, snapshot}. Web pages changed since the last
+    start are named in that row (``pages``), or, when the code is the same, get
+    a row of their own dated by the files. Raises on a store it cannot write
     (the caller logs it)."""
     now = now or _now()
     root = Path(repo_root)
@@ -529,7 +604,39 @@ def record_deploy(system_dir, repo_root, now: Optional[datetime.datetime] = None
         known_files = prev_files if (prev_files and prev.get("version") == (last or prev.get("version"))) else {}
         summary = {"version": version, "parent": last, "first": False, "changed": False,
                    "restarted": False, "added": [], "removed": [], "modified": [],
-                   "notes": [], "snapshot": content}
+                   "notes": [], "pages": [], "snapshot": content}
+        prev_web = _stored_pages(prev)
+        web_changed: List[str] = []
+        unread = False
+        try:
+            web, server = hash_pages(root), _server_version(root)
+        except OSError as e:                  # a page never costs the record of the code: compare at the next start
+            logger.warning("self manifest: web pages not read: %s: %s", type(e).__name__, e)
+            web, server = prev_web, prev.get("server")
+            unread = True
+        web_version = version_of(web) if isinstance(web, dict) else None
+        # the entries there were when the pages were last compared
+        old_ids = _strs(prev.get("notes_then"))
+        if not isinstance(prev.get("notes_then"), list):
+            try:
+                old_ids = [e["id"] for e in parse_changelog(
+                    (store / SNAPSHOTS_DIRNAME / str(prev.get("content")) / CHANGELOG_NAME).read_text(
+                        encoding="utf-8", errors="replace"))]
+            except OSError:
+                old_ids = []
+        # a start cut short between its row and current.json wrote this change already: a row current.json does not count
+        in_last_row = (isinstance(prev.get("rows"), int) and len(rows) > prev["rows"]
+                       and rows[-1].get("pages_version") == web_version)
+        # when the pages were last compared: the last start, or an earlier one while they could not be read
+        compared = prev.get("compared_at") or prev.get("booted_at")
+        if prev_web is not None and isinstance(web, dict) and not in_last_row:
+            web_changed = sorted(sum(_diff(prev_web, web), []))
+        web_at = (_pages_at(root, web_changed, compared, now).isoformat(timespec="seconds")
+                  if web_changed else None)
+        attached = set()
+        for r in rows:
+            attached.update(_strs(r.get("notes")))
+            attached.update(_strs(r.get("baseline")))
         row = None
         if not rows:
             # no record: the first one ever, or deploys.jsonl was lost. The changelog's entries so far are a
@@ -550,7 +657,7 @@ def record_deploy(system_dir, repo_root, now: Optional[datetime.datetime] = None
                     # a note new since the last start arrives with this row only if the CODE changed too;
                     # on the same version it stays pending, as everywhere else (r5)
                     row["notes"] = ([i for i in ids if i not in _old_ids]
-                                    if prev.get("version") != version else [])
+                                    if prev.get("version") != version or web_changed else [])
                 row["restarted"] = True
                 summary["restarted"] = True
                 if prev.get("version") != version and known_files:
@@ -560,10 +667,6 @@ def record_deploy(system_dir, repo_root, now: Optional[datetime.datetime] = None
                 summary["first"] = True
             summary["parent"] = row["parent"]
         elif version != last:
-            attached = set()
-            for r in rows:
-                attached.update(r.get("notes") or [])
-                attached.update(r.get("baseline") or [])
             # always THIS start's time (r5: borrowing current.json's booted_at for "my own lost row" also fired
             # on a rollback after a crash past the append, and dated the rollback hours back)
             row = {"version": version, "at": now.isoformat(timespec="seconds"), "parent": last,
@@ -574,13 +677,26 @@ def record_deploy(system_dir, repo_root, now: Optional[datetime.datetime] = None
                 row["added"] = row["removed"] = row["modified"] = []
                 row["files_unknown"] = True       # the previous file list was lost
             summary["changed"] = True
+        elif web_changed:
+            # the notes written since the pages were last compared; one from before was waiting for something else
+            had = attached.union(old_ids)
+            row = {"version": version, "at": web_at, "parent": last, "files_total": len(files),
+                   "notes": [i for i in ids if i not in had],
+                   "added": [], "removed": [], "modified": []}
         if row is not None:
+            row["pages"], row["pages_version"] = web_changed, web_version
+            if web_at:
+                row["pages_at"] = web_at
+                row["server_changed"] = server != prev.get("server")
             _append_row(store / DEPLOYS_FILE, row)
             summary.update(added=row["added"], removed=row["removed"], modified=row["modified"],
-                           notes=row["notes"], files_unknown=bool(row.get("files_unknown")))
+                           notes=row["notes"], pages=web_changed, files_unknown=bool(row.get("files_unknown")))
         _write_json_atomic(store / CURRENT_FILE, {
             "version": version, "content": content, "boot": BOOT_ID, "pid": os.getpid(),
-            "booted_at": now.isoformat(timespec="seconds"), "files": files})
+            "booted_at": now.isoformat(timespec="seconds"), "files": files,
+            "root": str(root.resolve()), "pages": web, "server": server,
+            "rows": len(rows) + (row is not None),
+            **({"notes_then": old_ids, "compared_at": compared} if unread else {})})
         keep = [content]
         if prev.get("content") and prev.get("content") != content:
             keep.append(prev["content"])     # a reader mid-read keeps its tree
@@ -597,14 +713,18 @@ def describe_deploy(summary: dict) -> str:
         n = len(summary.get("added") or []) + len(summary.get("removed") or []) + len(summary.get("modified") or [])
         return (f"version {v} · deploy record restarted (the earlier rows were lost)"
                 + (f" · {n} file{'s' if n != 1 else ''} changed since {summary.get('parent')}" if summary.get("parent") else ""))
+    w = len(summary.get("pages") or [])
+    web = f" · {w} web page file{'s' if w != 1 else ''} changed" if w else ""
     if not summary.get("changed"):
-        return f"version {v} · code unchanged since the last recorded deploy"
+        k = len(summary.get("notes") or [])
+        return (f"version {v} · code unchanged since the last recorded deploy" + web
+                + (f" · {k} changelog note{'s' if k != 1 else ''}" if k else ""))
     n = len(summary.get("added") or []) + len(summary.get("removed") or []) + len(summary.get("modified") or [])
     notes = len(summary.get("notes") or [])
     if summary.get("files_unknown"):
         return (f"version {v} · files changed since {summary.get('parent') or '?'}: not known (the previous file "
-                "list is not on record) · " + (f"{notes} changelog note{'s' if notes != 1 else ''}" if notes else "no changelog note"))
-    return (f"version {v} · {n} file{'s' if n != 1 else ''} changed since {summary.get('parent') or '?'} · "
+                "list is not on record)" + web + " · " + (f"{notes} changelog note{'s' if notes != 1 else ''}" if notes else "no changelog note"))
+    return (f"version {v} · {n} file{'s' if n != 1 else ''} changed since {summary.get('parent') or '?'}{web} · "
             + (f"{notes} changelog note{'s' if notes != 1 else ''}" if notes else "no changelog note"))
 
 
@@ -996,37 +1116,85 @@ def manual_section(system_dir, section) -> str:
     raise Miss(f"My manual has no part called '{_clip(section)}'. Parts: " + ", ".join(names) + ".")
 
 
+def _named(files: List[str]) -> str:
+    """"3 files changed — a, b, c", at most CHANGES_FILES_SHOWN of them by name."""
+    more = len(files) - CHANGES_FILES_SHOWN
+    return (f"{len(files)} file{'s' if len(files) != 1 else ''} changed — " + ", ".join(files[:CHANGES_FILES_SHOWN])
+            + (f", +{more} more" if more > 0 else ""))
+
+
+def _pages_line(at, pages: List[str]) -> str:
+    return f"{_stamp(at)} web pages updated (live at once, no restart): {_named(pages)}"
+
+
+def _pages_only(row: dict) -> bool:
+    return bool(row.get("pages")) and not row.get("files_unknown") and not row.get("restarted") and not any(
+        row.get(k) for k in ("added", "removed", "modified"))
+
+
+def _with_pages(at, server_too=False) -> str:
+    return f"with the web pages updated {_stamp(at)}, live at once" + (
+        "; the web server's own code changed too and works from its next restart" if server_too else "")
+
+
+def _live(cur: dict, now: datetime.datetime) -> Tuple[str, List[str], Optional[str], bool]:
+    """What the tree holds that this start's record does not: (the changelog now, the web pages changed since,
+    when they changed, whether code, the agent's or the web server's, may wait for a restart). Nothing is written; a tree that cannot be read
+    gives nothing new."""
+    root, had = cur.get("root"), _stored_pages(cur)
+    if not root:
+        return "", [], None, False
+    try:
+        changelog = (Path(root) / CHANGELOG_NAME).read_text(encoding="utf-8", errors="replace")
+        web = sorted(sum(_diff(had, hash_pages(root)), [])) if had is not None else []
+        at = _pages_at(root, web, cur.get("compared_at") or cur.get("booted_at"), now).isoformat(timespec="seconds") if web else None
+        waits = version_of(hash_code(root)) != cur.get("version") or _server_version(root) != cur.get("server")
+        return changelog, web, at, waits
+    except OSError:                       # a file replaced while it was read: the record alone, as before §5AD
+        return "", [], None, False
+
+
 def _deploy_line(row: dict) -> str:
+    web = list(row.get("pages") or [])
     changed = list(row.get("modified") or []) + list(row.get("added") or []) + list(row.get("removed") or [])
     head = f"{_stamp(row.get('at'))} deploy {row.get('version')}"
+    also = f"; web pages, live since {_stamp(row.get('pages_at'))}: {_named(web)}" if web else ""
     if row.get("restarted"):
         head += " (my deploy record restarted here: the rows before it were lost)"
         if not row.get("parent"):
-            return head
+            return head + also
     elif row.get("baseline") is not None and not row.get("parent"):
         return head + ": the first deploy on record (my history before it is in the changelog only)"
     if row.get("files_unknown"):
-        return head + ": the files changed are not known (the previous file list is not on record)"
+        return head + ": the files changed are not known (the previous file list is not on record)" + also
     if not changed:
-        return head + ": no file changed"
+        return _pages_line(row.get("at"), web) if _pages_only(row) else head + ": no file changed"
     shown = []
     for k in ("modified", "added", "removed"):
         for f in row.get(k) or []:
             shown.append(f if k == "modified" else f"{f} ({k})")
-    more = len(shown) - CHANGES_FILES_SHOWN
-    return (head + f": {len(changed)} file{'s' if len(changed) != 1 else ''} changed — "
-            + ", ".join(shown[:CHANGES_FILES_SHOWN]) + (f", +{more} more" if more > 0 else ""))
+    return head + ": " + _named(shown) + also
 
 
 def changes_text(system_dir, query=None, limit=None, hours=None, now=None) -> str:
     """The changelog and the deploy record, newest first. Each changelog
     entry says which deploy it arrived with (or that it predates the
-    record); a deploy with no note lists the files it changed."""
+    record); a deploy with no note lists the files it changed. Entries written
+    since this start are read from the tree (§5AD) and say what is known: that
+    they came with an update of the web pages, that other changes may wait for
+    a restart too, or that they are not deployed yet."""
     cur, snap = current(system_dir)
     try:
         entries = parse_changelog((snap / CHANGELOG_NAME).read_text(encoding="utf-8", errors="replace"))
     except OSError:
         entries = []
+    live_log, web, web_at, code_waits = _live(cur, now or _now())
+    known = {e["id"] for e in entries}
+    fresh = [e for e in parse_changelog(live_log) if e["id"] not in known]
+    entries = fresh + entries
+    new_ids = {e["id"] for e in fresh}
+    if isinstance(cur.get("notes_then"), list):          # the last start could not read the pages
+        new_ids |= known - set(_strs(cur["notes_then"]))
     rows = read_deploys(system_dir)
     try:
         lim = int(limit) if limit is not None else CHANGES_DEFAULT_LIMIT
@@ -1075,12 +1243,20 @@ def changes_text(system_dir, query=None, limit=None, hours=None, now=None) -> st
         r = arrived.get(e["id"])
         when = order_at.get(id(r), r.get("at")) if r else e["date"]
         own = str(r.get("at")) if r else e["date"]
-        if r:
+        if r and _pages_only(r):
+            where = _with_pages(r.get("at"), r.get("server_changed"))
+        elif r:
             where = f"arrived with deploy {r.get('version')} on {_stamp(r.get('at'))}"
         elif e["id"] in baseline:
             # the date leads the line, but "before my deploy record began" alone read as "no date": live 12-08
             # the agent twice said the voice change had "no exact date" (it is the entry's own date)
             where = f"dated {e['date']}; written before my deploy record began, so no deploy time"
+        elif rows and web and e["id"] in new_ids and code_waits:
+            where = (f"written since my last start; the web pages updated {_stamp(web_at)} are live, "
+                     "other changes may wait for a restart")
+            when, own = _pending_key, _now_iso
+        elif rows and web and e["id"] in new_ids:
+            where, when, own = _with_pages(web_at), web_at, web_at
         else:
             where = "not deployed yet" if rows else "deploy record not started"
             when, own = _pending_key, _now_iso     # written after the last deploy: above every deploy
@@ -1094,7 +1270,10 @@ def changes_text(system_dir, query=None, limit=None, hours=None, now=None) -> st
         line = _deploy_line(r)
         items.append((order_at.get(id(r), str(r.get("at"))), 1, line,
                       line + " " + " ".join((r.get("modified") or []) + (r.get("added") or [])
-                                            + (r.get("removed") or [])), str(r.get("at"))))
+                                            + (r.get("removed") or []) + (r.get("pages") or [])), str(r.get("at"))))
+    if web:
+        line = _pages_line(web_at, web)
+        items.append((web_at, 1, line, line + " " + " ".join(web), web_at))
 
     tz = (now or _now()).tzinfo
 

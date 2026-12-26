@@ -238,12 +238,16 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/self_knowledge.py', '_code_files', 'os.walk'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/self_knowledge.py', '_live', '.read_text'):
+        "§5AD: reads the agent's own installation (interface/, CHANGELOG.md; the root is the one the boot recorded) — no sandbox path reaches it",
     ('core/self_knowledge.py', '_prune_snapshots', 'os.rename'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/self_knowledge.py', '_prune_snapshots', 'shutil.rmtree'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/self_knowledge.py', '_read_json', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/self_knowledge.py', '_server_version', '.read_bytes'):
+        "§5AD: reads the agent's own installation (interface/, CHANGELOG.md; the root is the one the boot recorded) — no sandbox path reaches it",
     ('core/self_knowledge.py', '_write_json_atomic', 'open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/self_knowledge.py', '_write_json_atomic', 'os.replace'):
@@ -252,6 +256,10 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/self_knowledge.py', 'changes_text', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/self_knowledge.py', 'hash_pages', '.read_bytes'):
+        "§5AD: reads the agent's own installation (interface/, CHANGELOG.md; the root is the one the boot recorded) — no sandbox path reaches it",
+    ('core/self_knowledge.py', 'hash_pages', 'os.walk'):
+        "§5AD: reads the agent's own installation (interface/, CHANGELOG.md; the root is the one the boot recorded) — no sandbox path reaches it",
     ('core/self_knowledge.py', 'read_code', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/self_knowledge.py', 'read_code_tree', '.read_bytes'):
@@ -1060,6 +1068,8 @@ SITES = {
         '§4XC r2 D listing: the repo docs / GHOST_HOME manual snapshots — not the sandbox',
     ('core/self_knowledge.py', '_prune_snapshots', '.iterdir (listing)'):
         '§4XC r2 D listing: the repo docs / GHOST_HOME manual snapshots — not the sandbox',
+    ('core/self_knowledge.py', '_server_version', '.glob (listing)'):
+        "§5AD: reads the agent's own installation (interface/, CHANGELOG.md; the root is the one the boot recorded) — no sandbox path reaches it",
     ('core/self_knowledge.py', 'build_manual', '.rglob (listing)'):
         '§4XC r2 D listing: the repo docs / GHOST_HOME manual snapshots — not the sandbox',
     ('core/self_knowledge.py', 'record_deploy', '.glob (listing)'):
@@ -1168,6 +1178,8 @@ SITES = {
         "§4XC E stat: the agent's model-profile files",
     ('core/self_knowledge.py', '_prune_snapshots', '.stat (stat)'):
         '§4XC E stat: the repo build/doc folders (manual snapshots) — agent data',
+    ('core/self_knowledge.py', '_written_at', '.stat (stat)'):
+        "§5AD: reads the agent's own installation (interface/, CHANGELOG.md; the root is the one the boot recorded) — no sandbox path reaches it",
     ('core/sessions.py', 'SessionStore._cached_messages', '.stat (stat)'):
         '§4XC E stat: GHOST_HOME session store',
     ('core/sessions.py', 'SessionStore._evict', '.stat (stat)'):

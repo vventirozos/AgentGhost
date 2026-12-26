@@ -1234,3 +1234,269 @@ def test_a_long_listing_stays_inside_the_cap(tmp_path):
 def test_a_query_with_a_package_path_says_it_was_not_applied(store):
     out = SK.read_code(store, "tools", query="strike")
     assert out.startswith("('strike' was not applied") and "holds 2 files" in out
+
+
+# ── §5AD: the web pages go live without a restart ────────────────────────
+# (live 12-26: "I still can only see yesterday", with the new page in use and its note in CHANGELOG.md)
+
+NOTE = "## 2026-12-08 — A new page\n- it has a face\n\n"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The tests' days are not today: a page is as old as its modification time says."""
+    monkeypatch.setattr(SK, "_written_at", lambda p: p.stat().st_mtime)
+
+
+def _with_pages(tmp_path):
+    repo, sysd = _repo(tmp_path), _sys(tmp_path)
+    web = repo / "interface" / "static" / "dash"
+    web.mkdir(parents=True)
+    for name in ("ui.js", "stage.js"):
+        _page(web / name, "old", T0 - dt.timedelta(days=1))
+    SK.record_deploy(sysd, repo, now=T0)
+    return repo, sysd, web
+
+
+def _page(path, text, at):
+    path.write_text(text)
+    os.utime(path, (at.timestamp(), at.timestamp()))
+
+
+def _h(n):
+    return T0 + dt.timedelta(hours=n)
+
+
+def _parts(sysd, n, **kw):
+    return SK.changes_text(sysd, now=_h(n), **kw).split("\n\n")
+
+
+def test_an_update_of_the_web_pages_is_known_without_a_restart(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    before = {p: p.read_bytes() for p in (sysd / "self").rglob("*") if p.is_file()}
+    _page(web / "ui.js", "new", _h(2))
+    _page(web / "face.bin", "face", _h(3))
+    (repo / "CHANGELOG.md").write_text(NOTE + CHANGELOG)
+    head, line, note, *rest = _parts(sysd, 5)
+    assert line == "2026-12-08 13:00 web pages updated (live at once, no restart): 2 files changed — dash/face.bin, dash/ui.js"
+    assert note == "2026-12-08 — A new page [with the web pages updated 2026-12-08 13:00, live at once]\n- it has a face"
+    assert "deploy" in rest[0] and len([p for p in rest if "A new page" in p]) == 0
+    assert "A new page" in _parts(sysd, 5, hours=3)[2] and "Nothing" in _parts(sysd, 5, hours=1)[0]
+    assert "web pages updated" in _parts(sysd, 5, query="face.bin")[1]
+    assert {p: p.read_bytes() for p in (sysd / "self").rglob("*") if p.is_file()} == before, "a question writes nothing"
+
+
+def test_the_next_start_keeps_the_time_the_pages_went_live(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    _page(web / "ui.js", "new", _h(2))
+    (repo / "CHANGELOG.md").write_text(NOTE + CHANGELOG)
+    asked = _parts(sysd, 5)
+    cur = sysd / "self" / SK.CURRENT_FILE
+    before = cur.read_text()
+    s = SK.record_deploy(sysd, repo, now=_h(6))
+    assert not s["changed"] and s["pages"] == ["dash/ui.js"]
+    assert SK.describe_deploy(s).endswith("the last recorded deploy · 1 web page file changed · 1 changelog note")
+    assert _parts(sysd, 7)[1:] == asked[1:], "the same answer after the restart"
+    # the same pages again: no second row, also when the start before was cut short after its row
+    assert SK.record_deploy(sysd, repo, now=_h(8))["pages"] == [] and len(SK.read_deploys(sysd)) == 2
+    cur.write_text(before)
+    assert SK.record_deploy(sysd, repo, now=_h(9))["pages"] == [] and len(SK.read_deploys(sysd)) == 2
+    # and going back to the old page is a change again
+    _page(web / "ui.js", "old", _h(10))
+    assert SK.record_deploy(sysd, repo, now=_h(11))["pages"] == ["dash/ui.js"] and len(SK.read_deploys(sysd)) == 3
+
+
+def test_code_that_waits_for_a_restart_is_never_called_live(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    (repo / "CHANGELOG.md").write_text(NOTE + CHANGELOG)
+    assert "A new page [not deployed yet]" in _parts(sysd, 1)[1], "words alone"
+    (repo / "src" / "ghost_agent" / "core" / "memory.py").write_text("X = 2\n")
+    _page(web / "ui.js", "new", _h(2))
+    out = _parts(sysd, 3)
+    assert out[1].startswith("2026-12-08 — A new page [written since my last start; the web pages updated 2026-12-08 12:00 "
+                             "are live, other changes may wait for a restart]") and "web pages updated" in out[2]
+    s = SK.record_deploy(sysd, repo, now=_h(4))
+    assert s["changed"] and s["pages"] == ["dash/ui.js"] and s["notes"] == ["2026-12-08 — A new page"]
+    assert "1 file changed since" in SK.describe_deploy(s) and "1 web page file changed" in SK.describe_deploy(s)
+    line, note = _parts(sysd, 5)[1:3]
+    assert line.endswith("1 file changed — core/memory.py; web pages, live since 2026-12-08 12:00: 1 file changed — dash/ui.js")
+    assert f"A new page [arrived with deploy {s['version']} on 2026-12-08 14:00]" in note
+
+
+@pytest.mark.parametrize("stamp, shown", [(-48, "10:00"), (99, "15:00")])
+def test_a_file_time_outside_this_run_is_not_believed(tmp_path, clock, stamp, shown):
+    """A copy can keep an old time; a clock can run ahead."""
+    _repo_, sysd, web = _with_pages(tmp_path)
+    _page(web / "ui.js", "new", _h(stamp))
+    assert _parts(sysd, 5)[1].startswith(f"2026-12-08 {shown} web pages updated")
+
+
+def test_a_removed_page_is_a_change_and_hidden_files_and_links_are_not(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    (web / ".DS_Store").write_text("x")
+    (web / "link.js").symlink_to(web / "ui.js")
+    assert "web pages" not in SK.changes_text(sysd, now=_h(1))
+    (web / "stage.js").unlink()
+    os.utime(web, (_h(2).timestamp(),) * 2)
+    assert _parts(sysd, 3)[1] == "2026-12-08 12:00 web pages updated (live at once, no restart): 1 file changed — dash/stage.js"
+
+
+def test_a_record_from_before_or_a_tree_that_is_gone_answers_as_before(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    cur = sysd / "self" / SK.CURRENT_FILE
+    plain = SK.changes_text(sysd, now=_h(1))
+    old = json.loads(cur.read_text())
+    _page(web / "ui.js", "new", _h(2))
+    for gone in ({"pages"}, {"root", "pages"}):
+        cur.write_text(json.dumps({k: v for k, v in old.items() if k not in gone}))
+        assert SK.changes_text(sysd, now=_h(1)) == plain
+    assert SK.record_deploy(sysd, repo, now=_h(3))["pages"] == [], "nothing to compare with: no guess"
+    cur.write_text(json.dumps(old))
+    repo.rename(tmp_path / "gone")
+    assert SK.changes_text(sysd, now=_h(1)) == plain
+
+
+def test_the_pages_hashed_are_the_ones_the_web_server_serves():
+    from interface import server
+    assert Path(server.static_dir).resolve() == (ROOT / SK.PAGES_REL).resolve()
+    assert "dash/index.html" in SK.hash_pages(ROOT)
+
+
+def test_a_row_that_names_no_file_is_not_an_update_of_the_pages():
+    row = {"version": "v2", "parent": "v1", "at": T0.isoformat(), "modified": [], "pages": []}
+    assert SK._deploy_line(row).endswith("deploy v2: no file changed")
+
+
+def test_a_query_finds_a_page_past_the_ten_named(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    for i in range(14):
+        _page(web / f"p{i:02d}.js", "x", _h(2))
+    for n in (3, 5):                                                     # before and after the restart
+        assert "14 files changed" in _parts(sysd, n, query="p13.js")[1] and "+4 more" in _parts(sysd, n)[1]
+        SK.record_deploy(sysd, repo, now=_h(4))
+
+
+def test_a_note_about_something_else_is_not_called_live(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    (repo / "interface" / "server.py").write_text("PORT = 1\n")
+    (repo / "CHANGELOG.md").write_text("## 2026-12-08 — A launcher\n- waits\n\n" + CHANGELOG)
+    SK.record_deploy(sysd, repo, now=_h(1))
+    _page(web / "ui.js", "new", _h(2))
+    assert "A launcher [not deployed yet]" in SK.changes_text(sysd, now=_h(3)), "it waited before the page changed"
+    code = repo / "src" / "ghost_agent" / "core" / "memory.py"
+    code.write_text("X = 9\n")
+    assert "A launcher [not deployed yet]" in SK.changes_text(sysd, now=_h(3))
+    code.write_text('"""Another memory."""\nX = 1\n')
+    (repo / "CHANGELOG.md").write_text(NOTE + "## 2026-12-08 — A launcher\n- waits\n\n" + CHANGELOG)
+    (repo / "interface" / "server.py").write_text("PORT = 2\n")
+    assert "A new page [written since my last start; " in SK.changes_text(sysd, now=_h(3)), "the web server's code waits too"
+    assert SK.record_deploy(sysd, repo, now=_h(4))["notes"] == ["2026-12-08 — A new page"]
+    assert ("A new page [with the web pages updated 2026-12-08 12:00, live at once; the web server's own code changed "
+            "too and works from its next restart]") in SK.changes_text(sysd, now=_h(4.5))
+    _page(web / "ui.js", "newer", _h(5))
+    (repo / "CHANGELOG.md").write_text("## 2026-12-08 — Newer page\n- n\n\n" + (repo / "CHANGELOG.md").read_text())
+    assert SK.record_deploy(sysd, repo, now=_h(6))["notes"] == ["2026-12-08 — Newer page"]
+    assert "Newer page [with the web pages updated 2026-12-08 15:00, live at once]" in SK.changes_text(sysd, now=_h(7))
+    assert "A launcher [not deployed yet]" in SK.changes_text(sysd, now=_h(7))
+
+
+def test_a_copy_that_keeps_an_old_file_time_is_dated_by_the_copy(tmp_path):
+    repo, sysd = _repo(tmp_path), _sys(tmp_path)
+    page = repo / "interface" / "static" / "ui.js"
+    page.parent.mkdir(parents=True)
+    page.write_text("old")
+    now = dt.datetime.now().astimezone()
+    SK.record_deploy(sysd, repo, now=now - dt.timedelta(hours=9))
+    _page(page, "new", now - dt.timedelta(days=30))
+    out = SK.changes_text(sysd, hours=2, now=now + dt.timedelta(minutes=1))
+    assert "web pages updated" in out.split("\n\n")[1]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+@pytest.mark.parametrize("what", ["file", "folder"])
+def test_a_page_that_cannot_be_read_costs_nothing_else(tmp_path, clock, what):
+    repo, sysd, web = _with_pages(tmp_path)
+    shut = web / "ui.js" if what == "file" else web
+    mode = shut.stat().st_mode
+    shut.chmod(0)
+    (repo / "CHANGELOG.md").write_text(NOTE + CHANGELOG)
+    try:
+        assert "web pages" not in SK.changes_text(sysd, now=_h(1)), "not read is not deleted"
+        s = SK.record_deploy(sysd, repo, now=_h(2))
+        assert SK.record_deploy(sysd, repo, now=_h(2.5))["pages"] == [], "twice in a row"
+        assert s["pages"] == [] and "The turn loop" in SK.read_code(sysd, "core/agent.py")
+    finally:
+        shut.chmod(mode)
+    _page(web / "ui.js", "new", _h(1.5))                                 # written before the starts that could not look
+    asked = _parts(sysd, 3)
+    assert asked[1].startswith("2026-12-08 11:30 web pages updated") and "live at once" in asked[2]
+    s = SK.record_deploy(sysd, repo, now=_h(4))
+    assert _parts(sysd, 5)[1:3] == asked[1:3]
+    assert s["pages"] == ["dash/ui.js"] and s["notes"] == ["2026-12-08 — A new page"], "the next start compares again"
+    assert "notes_then" not in json.loads((sysd / "self" / SK.CURRENT_FILE).read_text())
+
+
+def test_a_lost_record_does_not_make_old_history_live(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    (sysd / "self" / SK.DEPLOYS_FILE).unlink()
+    _page(web / "ui.js", "new", _h(2))
+    (repo / "CHANGELOG.md").write_text(NOTE + CHANGELOG)
+    out = SK.changes_text(sysd, now=_h(3))
+    assert out.count("live at once") == 1 and "Second thing [deploy record not started]" in out
+    assert SK.record_deploy(sysd, repo, now=_h(4))["notes"] == ["2026-12-08 — A new page"]
+    out = SK.changes_text(sysd, now=_h(5))
+    assert "were lost); web pages, live since 2026-12-08 12:00: 1 file changed — dash/ui.js" in out
+    assert "A new page [arrived with deploy" in out
+
+
+def test_a_removed_folder_keeps_its_time(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    for f in web.iterdir():
+        f.unlink()
+    web.rmdir()
+    os.utime(web.parent, (_h(2).timestamp(),) * 2)
+    assert _parts(sysd, 3)[1][:16] == _parts(sysd, 9)[1][:16] == "2026-12-08 12:00"
+
+
+def test_pages_put_back_after_a_lost_record_are_a_change(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    _page(web / "ui.js", "one", _h(1))
+    SK.record_deploy(sysd, repo, now=_h(2))
+    (sysd / "self" / SK.CURRENT_FILE).unlink()
+    _page(web / "ui.js", "two", _h(3))
+    SK.record_deploy(sysd, repo, now=_h(4))                              # nothing to compare with: no row
+    _page(web / "ui.js", "one", _h(5))
+    assert SK.record_deploy(sysd, repo, now=_h(6))["pages"] == ["dash/ui.js"]
+
+
+def test_a_page_put_back_and_on_again_after_a_cut_start_is_a_change(tmp_path, clock):
+    repo, sysd, web = _with_pages(tmp_path)
+    cur = sysd / "self" / SK.CURRENT_FILE
+    before = cur.read_text()
+    _page(web / "ui.js", "new", _h(1))
+    SK.record_deploy(sysd, repo, now=_h(2))
+    cur.write_text(before)                                               # that start wrote its row and no more
+    _page(web / "ui.js", "old", _h(3))
+    SK.record_deploy(sysd, repo, now=_h(4))
+    _page(web / "ui.js", "new", _h(5))
+    assert SK.record_deploy(sysd, repo, now=_h(6))["pages"] == ["dash/ui.js"]
+
+
+@pytest.mark.parametrize("damage", [{"pages": {"dash/ui.js": None}}, {"pages": {"dash/ui.js": "é"}}, {"pages": 5},
+                                    {"notes_then": [{}, 5]}, {"notes_then": 5}, {"rows": "x"}, {"compared_at": 5}])
+def test_a_damaged_record_never_stops_the_next_one(tmp_path, clock, damage):
+    repo, sysd, web = _with_pages(tmp_path)
+    cur = sysd / "self" / SK.CURRENT_FILE
+    cur.write_text(json.dumps({**json.loads(cur.read_text()), **damage}))
+    _page(web / "ui.js", "new", _h(1))
+    assert "deploy" in SK.changes_text(sysd, now=_h(2))
+    SK.record_deploy(sysd, repo, now=_h(3))
+    assert json.loads(cur.read_text())["pages"] == SK.hash_pages(repo)
+
+
+@pytest.mark.parametrize("bad", [{"notes": 5}, {"notes": [{}]}, {"baseline": True}])
+def test_a_damaged_row_never_stops_a_start(tmp_path, clock, bad):
+    repo, sysd, web = _with_pages(tmp_path)
+    with open(sysd / "self" / SK.DEPLOYS_FILE, "a") as fh:
+        fh.write(json.dumps({"version": SK.read_deploys(sysd)[0]["version"], "at": _h(1).isoformat(), **bad}) + "\n")
+    assert not SK.record_deploy(sysd, repo, now=_h(2))["changed"]

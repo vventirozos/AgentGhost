@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — The agent knows when its web pages change
+
+- Asked what changed in it, the agent now also sees updates of its web pages made since it last started, and says since
+  when they are live. Before, it only knew what was there at its last start. (§5AD)
+
 ## 2026-12-26 — The dashboard's cloud has a face when Ghost speaks
 
 - While a reply is read aloud on the dashboard, the cloud gathers into a face made of its own points; the mouth follows
