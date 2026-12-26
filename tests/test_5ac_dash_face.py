@@ -174,8 +174,8 @@ def _tone(hz=300, secs=60, rate=16000):      # long: on a busy machine a frame m
     return out.getvalue()
 
 
-@pytest.mark.parametrize("spoken, hz", [(True, 300), (True, 2500), (False, 300)], ids=["low", "high", "silent"])
-def test_a_reply_read_aloud_shows_the_face_on_the_real_page(browser, spoken, hz):
+@pytest.mark.parametrize("hz", [300, 2500], ids=["low", "high"])
+def test_a_reply_read_aloud_shows_the_face_on_the_real_page(browser, hz):
     """The whole way: the reply's sound, its loudness and tone, the scene, the cloud."""
     ctx = browser.new_context(viewport={"width": 800, "height": 480}, service_workers="block")
     pg, agent = ctx.new_page(), H.Agent()
@@ -194,28 +194,174 @@ def test_a_reply_read_aloud_shows_the_face_on_the_real_page(browser, spoken, hz)
     pg.on("console", lambda m: said.append(m.text) if "preload" in m.text else None)
     pg.route("**/api/tts", lambda r: r.fulfill(body=_tone(hz), content_type="audio/wav"))
     pg.add_init_script("window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 200);"
-                       f"localStorage.setItem('ghost_dash_sound', '{int(spoken)}');")
+                       f"localStorage.setItem('ghost_dash_sound', '1');")
     pg.goto("http://localhost/dash")
     pg.wait_for_function("window.__ready")
     if pg.locator(".l").count() != 12:
         pytest.skip("no WebGL here: " + pg.inner_text("#nogl"))
     _live_stream(pg)
     _ask(pg, "One")
-    if spoken:
-        pg.evaluate("t => window.__push(t)", "data: " + json.dumps({"choices": [{"delta": {"content": "Here is the first sentence of the reply. "}}]}) + "\n\ndata: [DONE]\n\n")
-        pg.evaluate("window.__end()")
-        # the scene's own clock: drawn in software it runs several times slower than the real one
-        pg.wait_for_function("(() => { const s = window.__pass(1); return s.shape === 'face' && s.morph > .5 && s.mouth[0] > .3 && (" + ("s.mouth[1] > .2" if hz < 1000 else "s.mouth[1] < .05 && s.mouth[2] > .3") + "); })()")
-        assert pg.evaluate("(window.__over = true, window.__pass(4).shape)") == "face", "a sound over the reading"
-        assert pg.evaluate("window.__cloud().mouth[0]") < .05, "the mouth is Ghost's, not of who speaks"
-        pg.evaluate("window.__over = false")
-        pg.click('#go')                                                  # stop speaking: the face falls apart at full speed, then the page rests
-        assert pg.evaluate("[window.__cloud().shape, window.__idle()]") == ["face", False]
-        assert pg.evaluate("[window.__pass(6).shape, window.__idle()]") == ["", True]
-    else:
-        _answer(pg, "Here is the first sentence of the reply.")
-        pg.wait_for_timeout(1500)
-        assert pg.evaluate("window.__pass(2).shape") == ""
+    pg.evaluate("t => window.__push(t)", "data: " + json.dumps({"choices": [{"delta": {"content": "Here is the first sentence of the reply. "}}]}) + "\n\ndata: [DONE]\n\n")
+    pg.evaluate("window.__end()")
+    # the scene's own clock: drawn in software it runs several times slower than the real one
+    pg.wait_for_function("(() => { const s = window.__pass(1); return s.shape === 'face' && s.morph > .5 && s.mouth[0] > .3 && (" + ("s.mouth[1] > .2" if hz < 1000 else "s.mouth[1] < .05 && s.mouth[2] > .3") + "); })()")
+    assert pg.evaluate("(window.__over = true, window.__pass(4).shape)") == "face", "a sound over the reading"
+    assert pg.evaluate("window.__cloud().mouth[0]") < .05, "the mouth is Ghost's, not of who speaks"
+    pg.evaluate("window.__over = false")
+    pg.click('#go')                                                  # stop speaking: the face falls apart at full speed, then the page rests
+    assert pg.evaluate("[window.__cloud().shape, window.__idle()]") == ["face", False]
+    assert pg.evaluate("[window.__pass(6).shape, window.__idle()]") == ["", True]
     assert not shader, shader[0][:600]
     assert len(faces) == 1 and not said, "asked for early, once"
     ctx.close()
+
+
+PASS = """
+window.__pass = secs => { for (let t = 0; t < secs; t += .05) step(.05); return { ...cloud.stats(), wave: U.uVol.value }; };
+window.__face = secs => { let on = 0; for (let t = 0; t < secs; t += .05) { step(.05); const s = cloud.stats(); if (s.shape === 'face' && s.morph > .9) on += .05; } return on; };
+window.__mouth = secs => { const open = []; for (let t = 0; t < secs; t += .05) { step(.05); open.push(cloud.stats().mouth[0]); } return [Math.min(...open), Math.max(...open)]; };
+"""
+
+
+@pytest.fixture
+def silent(browser):
+    """The real page with the speaker button off, on a computer or a phone, its reply still being written."""
+    made = []
+
+    def make(size=(1000, 600), sound=0, calm=False):
+        ctx = browser.new_context(viewport={"width": size[0], "height": size[1]}, service_workers="block", reduced_motion="reduce" if calm else "no-preference")
+        pg, agent, pg_bad = ctx.new_page(), H.Agent(), []
+        pg.set_default_timeout(25000)
+        pg.on("pageerror", lambda e: pg_bad.append(str(e)))
+        pg.route("**/*", agent.route)
+        pg.route("**/static/dash/stage.js*", lambda r: r.fulfill(body=(DASH / "stage.js").read_text() + PASS, content_type="text/javascript"))
+        pg.route("**/api/tts", lambda r: r.abort() if not sound else None)      # with sound: a voice that takes for ever to come
+        # few frames of its own: the tests step the scene's clock
+        pg.add_init_script("window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 200);"
+                           f"localStorage.setItem('ghost_dash_sound', '{sound}');")
+        pg.goto("http://localhost/dash")
+        pg.wait_for_function("window.__ready")
+        if not pg.evaluate("!!window.__pass"):
+            if pg.evaluate("!!document.createElement('canvas').getContext('webgl2')"):
+                pytest.fail("the scene did not start: " + pg.inner_text("#nogl"))
+            pytest.skip("no WebGL here")
+        made.append((ctx, pg_bad))
+        _live_stream(pg)
+        _ask(pg, "One")
+        assert pg.evaluate("__pass(3).shape") == "", "no face while Ghost only thinks"
+        return pg
+    yield make
+    for ctx, bad in made:
+        ctx.close()
+        assert not bad, bad[0][:600]
+
+
+def _write(pg, text):
+    pg.evaluate("t => window.__push(t)", "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n")
+    pg.wait_for_timeout(150)
+
+
+@pytest.mark.parametrize("size", [(1000, 600), (393, 695)], ids=["computer", "phone"])
+def test_the_face_is_there_without_a_voice_for_as_long_as_the_reply_is_written(silent, size):
+    pg = silent(size)
+    for n in range(6):
+        _write(pg, f"Sentence number {n} of the reply. ")
+        s = pg.evaluate("__pass(2)")
+        assert n == 0 or s["shape"] == "face" and s["morph"] == 1, n
+        assert s["wave"] < .01, "a wave of a sound that is not there"
+    pg.evaluate("window.__push('data: [DONE]\\n\\n'); window.__end()")
+    pg.wait_for_function("document.querySelector('#go').title === 'Send'")
+    assert pg.evaluate("__pass(8).shape") == ""
+
+
+def test_a_reply_of_one_word_shows_the_face_long_enough_to_be_seen(silent):
+    pg = silent()
+    _answer(pg, "Hello!")
+    assert pg.evaluate("__pass(2.5)")["morph"] == 1
+    low, high = pg.evaluate("__mouth(1)")
+    assert high > .08 and high - low > .05, "the lips move a little"
+    assert high < .5, "but nobody shouts"
+    assert pg.evaluate("__pass(1)")["shape"] == "face"
+    assert pg.evaluate("__pass(6)")["shape"] == ""
+
+
+def test_the_lips_rest_while_the_voice_is_on_its_way_and_with_less_motion(silent):
+    pg = silent(sound=1)
+    _write(pg, "Here is the first sentence of the reply. ")
+    assert pg.evaluate("__pass(3)")["shape"] == "face"
+    assert pg.evaluate("__mouth(1)")[1] < .02, "they would speak before the voice does"
+    pg = silent(calm=True)
+    _write(pg, "Here is the first sentence of the reply. ")
+    assert pg.evaluate("__mouth(3)")[1] < .02
+
+
+def test_the_face_goes_when_the_reply_is_stopped_or_left(silent):
+    pg = silent()
+    _write(pg, "Here is the first sentence of the reply. ")
+    assert pg.evaluate("__pass(2)")["shape"] == "face"
+    pg.click("#go")
+    pg.wait_for_function("document.querySelector('#go').title === 'Send'")
+    assert pg.evaluate("__pass(2.4)")["shape"] == ""
+
+
+def test_a_new_chat_does_not_take_the_face_of_the_last_reply_with_it(silent):
+    pg = silent()
+    _answer(pg, "Hello!")
+    assert pg.evaluate("__pass(2)")["shape"] == "face"
+    pg.click("#new")
+    assert pg.evaluate("__pass(2.4)")["shape"] == ""
+
+
+def _tool(pg, seq, tool, done):
+    pg.evaluate("t => window.__push(t)", H._frame(seq=seq, tools={tool: 1}, running=not done))
+    pg.wait_for_timeout(120)
+
+
+
+def test_after_quick_tools_the_face_still_has_its_time(silent):
+    pg = silent()
+    for n, tool in enumerate(("web_search", "file_system", "execute", "recall")):
+        _tool(pg, n, tool, False)
+        _tool(pg, n, tool, True)
+    _answer(pg, "Done.")
+    assert pg.evaluate("__face(16)") > 2.5
+
+
+def test_words_before_a_tool_do_not_use_up_the_face_of_the_answer(silent):
+    pg = silent()
+    _write(pg, "Let me check. ")
+    pg.evaluate("__pass(2)")
+    _tool(pg, 1, "execute", False)
+    pg.evaluate("__pass(3)")
+    assert pg.evaluate("__pass(4)")["shape"] != "face", "a tool is at work, nobody replies"
+    _tool(pg, 1, "execute", True)
+    pg.evaluate("__pass(4)")
+    _answer(pg, "Done.")
+    assert pg.evaluate("__face(16)") > 2.5
+
+
+def test_a_reply_that_ended_while_nobody_looked_is_not_acted_out_later(silent):
+    pg = silent()
+    _answer(pg, "Hello!")
+    pg.evaluate("document.dispatchEvent(new Event('visibilitychange', { bubbles: true }))")      # the page is in front again
+    assert pg.evaluate("__pass(3)")["shape"] == ""
+
+
+def test_the_lips_move_when_the_voice_failed(silent):
+    pg = silent(sound=1)
+    pg.unroute("**/api/tts")
+    pg.route("**/api/tts", lambda r: r.fulfill(status=500, body="no"))
+    _write(pg, "Here is the first sentence of the reply. And here is the second one. ")
+    pg.wait_for_function("document.querySelector('#note').textContent.includes('voice did not work')")
+    _write(pg, "more ")
+    pg.evaluate("__pass(2)")
+    assert pg.evaluate("__mouth(1)")[1] > .05
+
+
+def test_an_answer_that_is_taken_back_takes_the_face_along(silent):
+    pg = silent()
+    _write(pg, "Here is the first sentence of the reply. ")
+    assert pg.evaluate("__pass(2)")["shape"] == "face"
+    pg.evaluate("t => window.__push(t)", "data: " + json.dumps({"ghost": {"retract": True}, "choices": []}) + "\n\n")
+    pg.wait_for_timeout(150)
+    assert pg.evaluate("__pass(2.4)")["shape"] == ""

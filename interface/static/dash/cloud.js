@@ -224,5 +224,5 @@ export function createCloud(world, U, cubes, calm){
       pulses[q++]=p; }
     pulses.length=q; pulses.forEach((p,i)=>{ const e=p.e; pA[i*4]=EA[e];pA[i*4+1]=EB[e];pA[i*4+2]=ES[e];pA[i*4+3]=EK[e]; pB[i*3]=p.t; pB[i*3+1]=p.rev?-p.k:p.k; pB[i*3+2]=.16+.14*K; });
     pg.instanceCount=q; atA.needsUpdate=true; atB.needsUpdate=true; }
-  return { step, shaped:()=>shape>=0, touch, attach, arrive, speak, form, stats:()=>({threads:EA.length,signals:pulses.length,shape:SHAPES[shape]||'',morph,shut,mouth:[...mouth]}) };
+  return { step, shaped:()=>shape>=0, facing:()=>shape===FACE&&morph>.9, touch, attach, arrive, speak, form, stats:()=>({threads:EA.length,signals:pulses.length,shape:SHAPES[shape]||'',morph,shut,mouth:[...mouth]}) };
 }

@@ -34,13 +34,17 @@ export function initUI(stage){
   // someone is talking: the reply waits where it is, and carries on if it was nothing
   const hold_=v=>{ held=v; if(ctx) v?ctx.suspend():ctx.resume(); };
   const LOW=.1; let low=false;                                        // the voice is lowered while somebody may be talking over it
+  // the face is there for every reply, read aloud or not (operator 12-26): so many seconds more, from the text as it comes. They count from when the face stands: the icons of quick tools go first, and may take LATE_S
+  const FACE_S=3.5, GAP_S=2.5, LATE_S=15; let replies=0, late=0, novoice=false;      // novoice: the voice failed
+  const replying=T=>{ if(T.stopped) return; if(!replies) late=0; replies=Math.max(replies,replies?GAP_S:FACE_S); };
+  addEventListener('visibilitychange',()=>{ if(!document.hidden&&!turn) replies=0; });      // written while nobody looked
   let V=null;                                                         // {texts, clips, node, an, buf, fetching}
   const talking=()=>!!V&&(!!V.node||V.fetching||V.texts.length>0||V.clips.length>0);
-  function hush(){ const v=V; V=null; aloud=[]; read=false; if(v?.node){ v.node.onended=null; try{ v.node.stop(); }catch{} } buttons(); }
+  function hush(){ const v=V; V=null; aloud=[]; read=false; replies=0; if(v?.node){ v.node.onended=null; try{ v.node.stop(); }catch{} } buttons(); }
   function speak(chunks){ if(!chunks.length) return; V??={texts:[],clips:[],node:null,fetching:false,peak:.05}; V.texts.push(...chunks); fetchNext(V); buttons(); }
   async function fetchNext(v){ if(v.fetching||!v.texts.length) return; v.fetching=true; const t=v.texts.shift();
-    try{ const clip=await audio().decodeAudioData(await api.say(t)); if(V!==v) return; clip.text=t; v.clips.push(clip); play(v); }
-    catch(e){ if(V!==v) return; v.texts=[]; say('The voice did not work: '+e.message); }
+    try{ const clip=await audio().decodeAudioData(await api.say(t)); if(V!==v) return; clip.text=t; novoice=false; v.clips.push(clip); play(v); }
+    catch(e){ if(V!==v) return; v.texts=[]; novoice=true; say('The voice did not work: '+e.message); }
     v.fetching=false; fetchNext(v); buttons(); }
   function play(v){ if(v.node||rec||asking||V!==v||!v.clips.length) return; const c=audio(), n=c.createBufferSource(); n.buffer=v.clips.shift(); aloud=[...aloud.slice(-2),n.buffer.text]; if(!v.an){ v.an=c.createAnalyser(); v.an.fftSize=1024; v.buf=new Float32Array(1024); v.out=c.createGain(); v.out.gain.value=low?LOW:1; v.an.connect(v.out); v.out.connect(c.destination); } n.connect(v.an); v.node=n; n.onended=()=>{ v.node=null; play(v); buttons(); }; n.start(); read=true; }
   const loud=(o)=>{ o.an.getFloatTimeDomainData(o.buf); let s=0; for(const x of o.buf) s+=x*x; s=Math.sqrt(s/o.buf.length); o.peak=Math.max(.03,o.peak*.998,s); return s<.004?0:Math.pow(clamp(s/o.peak),.7); };
@@ -102,7 +106,7 @@ export function initUI(stage){
   const mute=()=>{ if(turn&&(talking()||turn.answering)){ turn.cut=true; turn.speech=''; } };
   function converse(){ if(C.on()){ C.close(true); return; } if(rec||asking) return; misses=0; told=false; audio(); if(stale&&C.asleep()) C.shut(); clearTimeout(retry); stale=false; C.open().then(buttons); buttons(); }
   snd.onclick=()=>{ sound=!sound; store.set(SOUND,sound?'1':'0'); setSound(); if(sound) audio(); else{ hush(); if(turn) turn.voiced=false; } };
-  const BAR=new Float32Array(160); let barT=0;
+  const BAR=new Float32Array(160); let barT=0, lipT=0;
   function drawBars(cv,color){ const r=Math.min(devicePixelRatio||1,2), w=cv.clientWidth, hh=cv.clientHeight; if(!w) return; if(cv.width!==Math.round(w*r)){ cv.width=Math.round(w*r); cv.height=Math.round(hh*r); } const x=cv.getContext('2d'); x.setTransform(r,0,0,r,0,0); x.clearRect(0,0,w,hh); x.fillStyle=color; const n=Math.min(160,Math.floor(w/5)); for(let i=0;i<n;i++){ const v=BAR[i], b=Math.max(2.5,v*hh*.92); x.globalAlpha=.35+.65*(1-i/n); x.beginPath(); x.roundRect(w-(i+1)*5,(hh-b)/2,3,b,1.5); x.fill(); } }
 
   // ----- chat -----
@@ -210,7 +214,7 @@ export function initUI(stage){
     const n=rows.length, ht=c.el.offsetHeight; c.sub.textContent=!n?'Not used since this page was opened':lit[c.i]?'Working':(old?'Used for an earlier message':n===1?'Used once for this reply':`Used in ${n} steps of this reply`);
     let under=''; c.list.replaceChildren(...rows.slice(-PEEK).flatMap(s=>{ const r=h('div',(s.failed||s.cut)&&cubesOf(s.tools).length===1?'bad':''), name=s.task&&s.task!==under?h('div','undertask',taskTitle(steps,s)||'Project task'):null; under=s.task; r.append(h('b','',stepHead(s)),...(s.text?[h('span','said',s.text)]:[]),...(s.tasks&&c.tool==='Projects'?[taskList(s.tasks,s.done)]:[]),...resultsOf(s,c.tool)); return name?[name,r]:[r]; })); if(n>PEEK) c.list.prepend(h('div','earlier',`${n-PEEK} earlier steps are in the list above the answer`)); if(c.el.offsetHeight!==ht) place(c); }
   const clearTiles=()=>{ for(const c of [...cards]) close(c); };
-  function onStep(T,f){ const s=landStep(T,f,Date.now()); if(!s) return; foldLine(T); mind(T); bottom(); sync(T); }
+  function onStep(T,f){ const s=landStep(T,f,Date.now()); if(!s) return; if(!s.done) replies=0;      /* words before a tool: the tool is what happens now */ foldLine(T); mind(T); bottom(); sync(T); }
   // the boxes follow the steps: lit while a step of theirs runs, its line under the name, then what came of it. Every frame may call this: it only acts on a change
   const lit=Array(12).fill(null), landed=new WeakSet();
   function sync(T){ if(document.hidden) return; for(let i=0;i<12;i++){ const tool=stage.name(i), mine=T.steps.filter(s=>cubesOf(s.tools).includes(tool)), run=T.ended?null:mine.findLast(s=>!s.done), last=mine[mine.length-1];
@@ -221,11 +225,11 @@ export function initUI(stage){
   document.addEventListener('visibilitychange',()=>{ if(document.hidden) return; const T=turn||all[all.length-1]; if(T) sync(T); if(turn?.dirty) flush(turn); });
   // ----- a turn -----
   const visible=T=>_stripInternalTags(T.acc,T.prefix), pace=T=>Math.min(400,60+T.acc.length/60);
-  function answer(T){ if(T.answering) return; T.answering=true; T.wait.hidden=true; T.lastThought=Math.max(0,Date.now()-T.idle); stage.think(0); sync(T); mind(T); show(true); }
+  function answer(T){ if(T.answering) return; T.answering=true; replying(T); T.wait.hidden=true; T.lastThought=Math.max(0,Date.now()-T.idle); stage.think(0); sync(T); mind(T); show(true); }
   function flush(T){ T.dirty=false; T.drawn=performance.now(); const t=visible(T); if(!t) return; answer(T); draw(T.body,t,!!T.ended); bottom(); }
   const handlers=T=>({ over:()=>T.ended>0, progress:f=>{ T.took?.(); T.cut=false; onStep(T,f); }, unparsed:()=>{ T.held=true; },
-    retract(){ if(!T.acc) return; T.acc=''; T.prefix=0; T.held=T.cut=false; T.speech=''; T.first=false; T.dirty=false; T.body.replaceChildren(); if(V) hush(); if(T.answering){ T.answering=false; T.wait.hidden=false; T.idle=Date.now()-(T.lastThought||0); T.lastThought=0; stage.think(1); show(talked()); mind(T); }      /* the wait before the answer that was taken back goes on */ },
-    text(t,isPrefix){ T.took?.(); T.acc+=t; if(isPrefix) T.prefix=T.acc.length; T.dirty=true; if(document.hidden&&performance.now()-T.drawn>pace(T)) flush(T); if(T.voiced&&!T.held&&!T.cut){ const s=_speechLive(T.speech+=t,T.first); T.speech=s.rest; T.first=s.firstSaid; speak(s.chunks); } },
+    retract(){ if(!T.acc) return; T.acc=''; T.prefix=0; T.held=T.cut=false; T.speech=''; T.first=false; T.dirty=false; T.body.replaceChildren(); if(V) hush(); if(T.answering){ T.answering=false; replies=0; T.wait.hidden=false; T.idle=Date.now()-(T.lastThought||0); T.lastThought=0; stage.think(1); show(talked()); mind(T); }      /* the wait before the answer that was taken back goes on */ },
+    text(t,isPrefix){ T.took?.(); T.acc+=t; if(T.answering) replying(T); if(isPrefix) T.prefix=T.acc.length; T.dirty=true; if(document.hidden&&performance.now()-T.drawn>pace(T)) flush(T); if(T.voiced&&!T.held&&!T.cut){ const s=_speechLive(T.speech+=t,T.first); T.speech=s.rest; T.first=s.firstSaid; speak(s.chunks); } },
     error(m){ T.failed=true; sysMsg(m); }, usage(u){ if(u&&typeof u==='object') T.usage=u; }, id:v=>{ T.req??=v; }, unlabelable:()=>{ T.nolabel=true; } });
   function begin(text,spoken,again){ freshPics(); audioReady(spoken); for(const e of log.querySelectorAll('.again')) e.remove(); caption.textContent=text; misses=0; show(talked()); turn={...botMsg(),text,steps:[],acc:'',prefix:0,speech:'',first:false,held:false,voiced:!again&&sound, cut:false,answering:false,dirty:false,drawn:0,failed:false,stopped:false,task:null,typed:[],posts:[],unread:[],stopping:null,reply:null,took:null,undo:null,ask:null,req:null,nolabel:false,sure:false,good:false,resumed:!!again,began:Date.now(),idle:Date.now(),lastThought:0,usage:null,ended:0,kept:false}; all=[...all.slice(-20),turn]; stage.think(1); mind(turn); buttons(); return turn; }
   const audioReady=spoken=>{ if(sound||spoken||C.on()) audio(); };
@@ -247,7 +251,7 @@ export function initUI(stage){
   function lastOnes(l){ let a=Math.max(0,l.length-SEND_LAST); while(a<l.length-1&&l[a].role!=='user') a++; return l.slice(a); }
   async function storedReply(T){ if(trimmed.has(T.text.trim())) return null; try{ const m=(await api.session(sid,8000))?.messages||[]; let j=m.length-1; if(j<1||m[j].role!=='assistant') return null; let k=j-1; while(k>=0&&m[k].role==='user'&&plain(m[k].content).trim()!==T.text.trim()) k--; if(k<0||m[k].role!=='user') return null;
       const count=l=>l.filter(x=>x.role==='user'&&plain(x.content).trim()===T.text.trim()).length; if(count(m)<count(history)) return null;   /* the same question asked before: that reply is the earlier one's */ const text=plain(m[j].content); return text?{text,prefix:Number(m[j].prefixLen)||0}:null; }catch{ return null; } }
-  function finish(T,clean,error){ if(!clean||T.stopped||T.failed) chat=false; T.ended=Date.now(); T.good=T.sure&&!T.failed&&!T.stopped&&_isCleanReply(T.acc); if(clean&&!T.failed) T.took?.(); T.undo?.(); if(T.dirty||T.acc) flush(T); const text=visible(T);
+  function finish(T,clean,error){ if(!clean||T.stopped||T.failed) chat=false; T.ended=Date.now(); T.good=T.sure&&!T.failed&&!T.stopped&&_isCleanReply(T.acc); if(clean&&!T.failed) T.took?.(); T.undo?.(); if(T.dirty||T.acc) flush(T); if(T.stopped) replies=0; const text=visible(T);
     if(T.voiced&&clean&&!T.failed&&!T.cut) speak(T.held?_heldSpeech(T.speech,T.acc,T.prefix,T.first):_speechChunks(T.speech,T.first));
     if(!text){ T.wait.remove(); if(T.stopped) T.body.append(h('p','','Stopped.')); else if(error) sysMsg(error); else if(!T.failed) T.body.append(h('p','','The agent finished without a written reply.')); if(!T.steps.length&&!T.body.childNodes.length) T.m.remove(); seen(T); }
     else{ T.wait.remove(); T.reply={role:'assistant',content:_historyContent(T.acc,T.prefix)}; history.push(T.reply); if(T.stopped) T.body.append(h('p','wait','Stopped here.')); else if(!clean&&error) sysMsg('The reply was cut off: '+error); if(clean&&T.task) api.ack(T.task); else seen(T); replyBar(T.m,T.reply,text,T.nolabel?null:T.req); }
@@ -407,7 +411,9 @@ export function initUI(stage){
   const status=T=>{ const s=T.steps[T.steps.length-1], t=ago(Date.now()-T.began); return `${s&&!s.done?s.detail||s.label||'Working':'Thinking'} · ${t}`; };
   function pump(){ if(!Q.length||busy()||talking()||editing) return; const q=Q.find(x=>x.state==='later'); if(q) sendQ(q); }
   setInterval(()=>{ if(!document.hidden) return; C.tick(1); pump(); if(turn?.dirty) flush(turn); },1000);      // a page in the background draws no frames
-  function step(dt){ C.tick(dt); if(V) play(V);      /* what came while a message was recorded */ let who=null, level=0, bright=null; if(shown!==busy()||heard!==ear()) buttons(); pump(); if(!drawer.hidden&&list&&drawnBusy!==busy()) drawSessions(); if(rec){ who='user'; level=loud(rec); } else if(C.capturing()){ who='user'; level=clamp(C.level()*9); } else if(V?.node){ who='agent'; level=loud(V); bright=tone(V); } stage.voice(who,level,bright,!!V?.node);      /* the last one: a reply is being read, also while somebody makes a sound over it */
+  function step(dt){ C.tick(dt); if(V) play(V);      /* what came while a message was recorded */ let who=null, level=0, bright=null; if(shown!==busy()||heard!==ear()) buttons(); pump(); if(!drawer.hidden&&list&&drawnBusy!==busy()) drawSessions(); if(rec){ who='user'; level=loud(rec); } else if(C.capturing()){ who='user'; level=clamp(C.level()*9); } else if(V?.node){ who='agent'; level=loud(V); bright=tone(V); } if(replies>0){ if((stage.facing?.()??true)||late>LATE_S) replies=Math.max(0,replies-dt); else late+=dt; }
+    // a reply is there: being read (also while somebody makes a sound over it) or being written. Without a voice the lips move a little by themselves, until the last second
+    const mute_=replies>1&&!talking()&&!((turn?turn.voiced:spoken?.voiced)&&!novoice)&&!stage.calm; lipT+=dt; stage.voice(who,level,mute_?.5+.4*Math.sin(lipT*1.9):bright,!!V?.node||replies>0,mute_?.2+.42*Math.abs(Math.sin(lipT*6.1)*Math.sin(lipT*2.3+1)):0);
     barT+=dt; while(barT>1/24){ barT-=1/24; BAR.copyWithin(1,0); BAR[0]=level; } if(rec) drawBars(bars,'#e8eef7'); const R=turn||spoken; if(R){ const on=talking()&&R.answering; if(R.cv.hidden===on) R.cv.hidden=!on; if(on) drawBars(R.cv,stage.ink()); }
     holdT-=dt; if(holdT<=0) hold=''; mic.style.setProperty('--lvl',C.on()?clamp(C.level()*9).toFixed(2):0); { const l=C.left(); if(l!=null) mic.style.setProperty('--left',l.toFixed(3)); } const line=rec?'Listening. Let go to send, Esc to discard.':C.capturing()?'Listening':hold||(turn&&!stage.reading()?status(turn):C.live()&&!turn&&!talking()?`Go ahead, I am listening${C.name()?` (${C.name()})`:''}. Click the microphone to end.`:!turn&&input.value.startsWith('/')?'/clear empties this conversation. Anything else is sent as a message.':''); if(note.textContent!==line) note.textContent=line; if(turn&&!turn.answering){ const w=status(turn); if(turn.wait.textContent!==w) turn.wait.textContent=w; }
     if(turn?.dirty&&!pressed&&performance.now()-turn.drawn>pace(turn)) flush(turn);

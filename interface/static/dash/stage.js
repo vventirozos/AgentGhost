@@ -3,8 +3,8 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { createCloud } from './cloud.js?v=5';
-import { initUI } from './ui.js?v=40';
+import { createCloud } from './cloud.js?v=6';
+import { initUI } from './ui.js?v=41';
 import { plainClick } from './live.js?v=19';
 
 const FAIL = new THREE.Color('#ff4150');
@@ -204,7 +204,7 @@ function step(dt){ clock+=dt;
   histT+=dt; while(histT>1/60){ histT-=1/60; HIST.copyWithin(1,0); HIST[0]+=(voiceLevel-HIST[0])*.45; } U.uHist.value.needsUpdate=true;
   voice=ease(voice,voiceLevel,voiceLevel>voice?16:8,dt); U.uHum.value+=dt*(6+5*voice)*calm;
   const any=cubes.some(c=>c.target); U.uBusy.value=ease(U.uBusy.value,Math.max(thinking,any?.8:0),1.3,dt); const B=U.uBusy.value; U.uThink.value=ease(U.uThink.value,thinking?(any?.4:1):0,thinking&&!any?1.1:1.6,dt); const K=U.uThink.value;
-  U.uT.value+=dt*(1+.5*B+.6*K)*calm; cloud.step(dt,{busy:B,think:K,voice,hist:HIST,out:U.uOut.value>.5,vol:U.uVol.value,speaks:aloud,mouth:voiceWho==='agent'?voice:0,bright});
+  U.uT.value+=dt*(1+.5*B+.6*K)*calm; cloud.step(dt,{busy:B,think:K,voice,hist:HIST,out:U.uOut.value>.5,vol:U.uVol.value,speaks:aloud,mouth:voiceWho==='agent'?voice:voiceWho?0:lips,bright});
   ptrE.x=ease(ptrE.x,ptr.x,2.5,dt); ptrE.y=ease(ptrE.y,ptr.y,2.5,dt); world.rotation.set(-ptrE.y*.03*(1-.8*read),ptrE.x*.04*(1-.8*read),0); world.updateMatrixWorld();
   { const to=reading?1:0, v=dt/(calm<1?.05:1.05); read=read<to?Math.min(to,read+v):Math.max(to,read-v); const s=read*read*(3-2*read); far=ease(far,B>.05?.50:.64,1.6,dt); low=ease(low,H<200?1:0,9,dt); U.uFade.value=1-far*s; U.uDim.value=W<760?1-s*.55:1; U.uWide.value=PHONE?1:0; }      // behind the text: dimmer at rest than at work
   for(const c of cubes){ 
@@ -224,11 +224,11 @@ function step(dt){ clock+=dt;
     c.box={x:x-r*1.42,y:y-r*1.64,w:r*2.84,h:r*3.28}; c.el.style.transform=`translate(${X.toFixed(1)}px,${Y.toFixed(1)}px) translate(-50%,0)`; }
 }
 // ---------- chat, tiles and voice ----------
-let voiceWho=null, voiceLevel=0, bright=.5, aloud=false, histT=0;
+let voiceWho=null, voiceLevel=0, bright=.5, aloud=false, lips=0, histT=0;
 const noLabel=document.createElement('div');      // the Mind has no name on the stage: what a card does to its cube's label lands here
 const coreBox=()=>{ const r=2.0*U.uPx.value/renderer.getPixelRatio(); return {x:W/2-r,y:CY-r,w:r*2,h:r*2}; };
 ui=initUI({ calm:calm<1, id, name:i=>i===MIND?'Mind':TOOLS[i][0], color:n=>n==='Mind'?INK:TOOLS[id(n)][1], ink:()=>INK, W:()=>W, H:()=>H, cube:i=>i===MIND?coreBox():cubes[i].box, label:i=>i===MIND?noLabel:cubes[i].el,
-  reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); if(PHONE){ measure(); layout(); } }, core:coreBox, said:()=>cloud.speak(calm), start:(i,text)=>{ cubes[i].until=0; start(i,text||''); }, stop:(i,bad,text)=>stop(i,text||'',bad), text:(i,t)=>{ cubes[i].s.textContent=t; }, think:v=>thinking=v, voice:(w,l,b,a)=>{ voiceWho=w; voiceLevel=l; bright=b??bright; aloud=a; } });
+  facing:cloud.facing, reading:()=>reading, read:v=>{ reading=v; document.body.classList.toggle('reading',v); if(PHONE){ measure(); layout(); } }, core:coreBox, said:()=>cloud.speak(calm), start:(i,text)=>{ cubes[i].until=0; start(i,text||''); }, stop:(i,bad,text)=>stop(i,text||'',bad), text:(i,t)=>{ cubes[i].s.textContent=t; }, think:v=>thinking=v, voice:(w,l,b,a,m=0)=>{ voiceWho=w; voiceLevel=l; bright=b??bright; aloud=a; lips=m; } });
 step(1/60); ui.boot();
 let last=0, slow=0, moved=performance.now(); window.__fps=0;
 for(const t of ['pointermove','pointerdown','keydown','wheel']) addEventListener(t,()=>{ moved=performance.now(); },{passive:true,capture:true});

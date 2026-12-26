@@ -8,6 +8,11 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-26 — The dashboard's face is there for every reply
+
+- The cloud now gathers into the face whenever Ghost replies, with the speaker button on or off, on a computer and on a
+  phone. Without a voice the lips move a little by themselves. Before, a silent reply showed no face. (§5AG)
+
 ## 2026-12-26 — On a phone the dashboard shows only the cloud
 
 - The tool boxes and their threads are gone from the phone view, which looked too busy with them. The cloud is larger.
