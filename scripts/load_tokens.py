@@ -7,7 +7,7 @@ Usage:
 
 Env:
     GHOST_URL       default http://127.0.0.1:8000
-    GHOST_API_KEY   sent as X-Ghost-Key
+    GHOST_API_KEY   the agent's key (else the key file); the turn is sent as a probe
     GHOST_MODEL     default "default"
     TARGET_TOKENS   default 100000
     STREAM          "1" to stream the response
@@ -19,6 +19,9 @@ import time
 from pathlib import Path
 
 import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import probe_headers  # noqa: E402
 
 try:
     import tiktoken
@@ -59,7 +62,6 @@ def build_payload(target: int, paths: list[str]) -> str:
 
 def main() -> int:
     url = os.environ.get("GHOST_URL", "http://127.0.0.1:8000").rstrip("/")
-    key = os.environ.get("GHOST_API_KEY", "")
     model = os.environ.get("GHOST_MODEL", "default")
     target = int(os.environ.get("TARGET_TOKENS", "100000"))
     stream = os.environ.get("STREAM", "0") == "1"
@@ -76,9 +78,7 @@ def main() -> int:
         ],
         "stream": stream,
     }
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["X-Ghost-Key"] = key
+    headers = probe_headers(extra={"Content-Type": "application/json"})
 
     endpoint = f"{url}/v1/chat/completions"
     t0 = time.time()

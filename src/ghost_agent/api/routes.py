@@ -6,7 +6,6 @@ import errno
 import functools
 import json
 import re
-import secrets
 import stat as _stat
 import sys
 import threading
@@ -553,66 +552,25 @@ def _sse_is_stream_prefix(chunk) -> bool:
     return False
 
 
-# User-Agent marker the agent's own functional suite sends on its
-# deliberate auth-rejection probes. Recognised ONLY from loopback (see
-# verify_api_key) — it lowers a log level, it never grants access and never
-# suppresses a line.
-_SELF_TEST_UA = "ghost-functional-test"
+from .bodies import BadBody, flag as _flag, parse_json as _parse_json, read_json_object, scrub_json as _scrub_json  # noqa: E402
+from .callers import PROBE as _PROBE, caller_kind as _caller_kind, log_safe as _log_safe  # noqa: E402
+from .callers import SELF_TEST_UA as _SELF_TEST_UA, key_ok as _key_ok, log_auth_rejected as _log_auth_rejected  # noqa: E402
 
 
 def get_agent(request: Request):
     return request.app.state.agent
 
 async def verify_api_key(request: Request, api_key: str = Security(api_key_header)):
+    """The key, checked on the route as well as in `callers.CallerGate` (one rule,
+    `callers.key_ok`): a route mounted on an app without the gate is still closed."""
     agent = get_agent(request)
-    configured = agent.context.args.api_key
-    if configured:
-        # Constant-time comparison to avoid a timing side-channel that
-        # could let an attacker recover the key byte-by-byte. Compare as
-        # BYTES: compare_digest raises TypeError on a non-ASCII str, which
-        # would surface as a 500 (and a logged traceback) instead of a clean
-        # 403 for an attacker-controlled header value.
-        _supplied = str(api_key or "").encode("utf-8", "ignore")
-        _expected = str(configured).encode("utf-8", "ignore")
-        if not api_key or not secrets.compare_digest(_supplied, _expected):
-            # Surface auth failures on the monitored stream (brute-force /
-            # misconfigured client). Never log the key bytes.
-            #
-            # The agent's OWN functional suite deliberately probes with a
-            # missing and a wrong key to prove auth works, so every run left
-            # WARNING lines that are indistinguishable from a real intruder —
-            # which is how a security signal gets learned-ignored. Those
-            # probes are re-levelled to INFO, never suppressed, and only when
-            # BOTH conditions hold:
-            #   * the request came from LOOPBACK, and
-            #   * it carries the self-test User-Agent marker.
-            #
-            # Deliberately NOT UA-only: a header is attacker-controlled, so
-            # keying on it alone would hand anyone a switch to mute their own
-            # probes. Requiring loopback means an attacker must already be on
-            # this host to lower the level — and the line is still emitted
-            # either way, so nothing can be made to disappear. The `ua` and
-            # `ip` fields are always logged so a real hit stays identifiable.
-            _ua = (request.headers.get("user-agent") or "")[:80]
-            try:
-                _ip = request.client.host if request.client else ""
-            except Exception:  # noqa: BLE001
-                _ip = ""
-            _loopback = _ip in ("127.0.0.1", "::1", "localhost")
-            _self_test = _loopback and _SELF_TEST_UA in _ua
-            # The self-test tag goes FIRST: the log truncates long messages,
-            # and a marker appended at the end was cut off — leaving the one
-            # field that says "this is self-inflicted" invisible, which is
-            # the whole point of the line.
-            pretty_log(
-                "Auth Rejected",
-                (f"[own functional suite] path={request.url.path} ip={_ip}"
-                 if _self_test else
-                 f"path={request.url.path} ip={_ip or '?'} ua={_ua or '?'}"),
-                icon=Icons.SHIELD,
-                level="INFO" if _self_test else "WARNING",
-            )
-            raise HTTPException(status_code=403, detail="Invalid API Key")
+    if not _key_ok(agent.context.args.api_key, api_key):
+        try:
+            _ip = request.client.host if request.client else ""
+        except Exception:  # noqa: BLE001
+            _ip = ""
+        _log_auth_rejected(request.url.path, _ip, request.headers.get("user-agent"))
+        raise HTTPException(status_code=403, detail="Invalid API Key")
     return api_key
 
 
@@ -694,8 +652,10 @@ async def youtube_canary_run(request: Request):
         started = bool(maybe_run(agent, force=True))
         return JSONResponse({"started": started, "youtube_route_before": health_view(agent.context),
                              "poll": "/api/health → youtube_route"})
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse({"started": False, "error": f"{type(e).__name__}: {e}"}, status_code=500)
+    except Exception:  # noqa: BLE001
+        _eid = _log_internal_error("youtube canary run")     # the error text stays in the log
+        return JSONResponse({"started": False, "error": f"the check could not start (error id {_eid})"},
+                            status_code=500)
 
 
 # §4SX D5: the Phase C operator route POST /api/operator/run-probe is REMOVED — `run` is advertised to the model,
@@ -711,11 +671,8 @@ async def operator_lab_secrets(lab_id: str, request: Request):
     import re as _re
     if not _re.fullmatch(r"lab_[0-9a-f]{8}", lab_id or ""):
         return JSONResponse({"error": "bad lab id"}, status_code=400)
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        body = None
-    vals = body.get("secret_values") if isinstance(body, dict) else None
+    body = await read_json_object(request)
+    vals = body.get("secret_values")
     if not isinstance(vals, dict) or not vals or not all(isinstance(k, str) and isinstance(v, str)
                                                         for k, v in vals.items()):
         return JSONResponse({"error": "body must be {\"secret_values\": {NAME: value, …}}"}, status_code=400)
@@ -1035,10 +992,7 @@ async def api_slot_outside_call(request: Request):
     is logged as a background line (📞 "outside call"), with the client's
     optional ``detail`` (≤300 chars): why it woke, how the call ended. A
     third state, "result", only logs (her decision is applied after "end")."""
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        body = {}
+    body = await read_json_object(request)
     state = str((body or {}).get("state") or "")
     label = str((body or {}).get("label") or "")[:40]
     detail = " ".join(str((body or {}).get("detail") or "").split())[:300]
@@ -1115,11 +1069,8 @@ async def api_delete(request: Request):
     # delete it, but returning 200/success for ANY name was misleading —
     # clients couldn't distinguish "deleted my model" from "no such
     # model." Validate against the configured model name.
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        body = {}
-    name = (body or {}).get("model") or (body or {}).get("name")
+    body = await read_json_object(request, optional=True)
+    name = body.get("model") or body.get("name")
     configured = request.app.state.args.model
     if name and name != configured:
         return JSONResponse(
@@ -1136,10 +1087,7 @@ async def api_generate(request: Request):
     # instead (the `_wrote` class the §4GJ enumeration catches — committed
     # here inside §4GJ's own round-3 fix, and caught by its own gate).
     from ..core.llm import _MAIN_FALLBACK_TIMEOUT_S as _main_budget
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as e:
-        return JSONResponse({"error": f"Invalid JSON: {e}"}, 400)
+    body = await read_json_object(request)
 
     prompt = body.get("prompt", "")
     model = body.get("model", "default")
@@ -1255,6 +1203,39 @@ async def api_generate(request: Request):
         }
 
 
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._:#-]{1,64}")
+
+
+def _client_request_id(request) -> "str | None":
+    """The client's ``X-Request-ID`` (None: not sent). It is logged, registered and
+    looked up by cancel, so it is a short token; anything else is refused."""
+    raw = (request.headers.get("X-Request-ID") or "").strip()
+    if not raw:
+        return None
+    if not _REQUEST_ID_RE.fullmatch(raw):
+        raise BadBody("X-Request-ID must be 1 to 64 letters, digits or . _ : # -")
+    return raw
+
+
+def _sessions(context, agent=None):
+    """The session store, with eviction wired to forget what is kept beside a session and
+    to leave alone a session a request is running in."""
+    from ..core.sessions import get_session_store
+    store = get_session_store(context)
+    if store is not None and getattr(store, "on_evict", None) is None:
+        try:
+            store.on_evict = lambda sid: _forget_conversation(context, sid)
+        except Exception:  # noqa: BLE001 — a store that takes no hook
+            pass
+    if store is not None and agent is not None and getattr(store, "is_busy", None) is None:
+        try:
+            from ..core.turns import get_turn_registry as _gtr_busy
+            store.is_busy = lambda sid: _gtr_busy(agent).in_session(sid)
+        except Exception:  # noqa: BLE001
+            pass
+    return store
+
+
 def _member_id_of(request) -> str:
     """§4QG: the `X-Ghost-Member` id of a MEMBER request, else "". An owner
     request carries no member id whatever it sends."""
@@ -1285,18 +1266,9 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     # produces an OpenAI-shaped error JSON with a 400 status, matching
     # the error contract the rest of the route already provides for
     # handler exceptions.
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as e:
-        return JSONResponse(
-            {
-                "error": {
-                    "message": f"Invalid JSON in request body: {e}",
-                    "type": type(e).__name__,
-                }
-            },
-            status_code=400,
-        )
+    # §5AO: the strict reader (no NaN, no half surrogate: a stored session that held
+    # one could not be read back). A non-object body keeps its own message below.
+    body = _parse_json(await request.body())
     if not isinstance(body, dict):
         return JSONResponse(
             {
@@ -1429,7 +1401,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             status_code=404,
         )
     model = requested_model or configured_model
-    stream = body.get("stream", False)
+    stream = _flag(body, "stream")
     try:                                           # §4OJ-c: every chat request through the API is quote-bound
         from ..core.quote_bound import ELIGIBLE_KEY   # (on THIS body — nothing the turn spawns inherits it)
         if isinstance(body, dict):
@@ -1438,7 +1410,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         pass
 
     # Extract Request ID if provided (for Slack Bot correlation)
-    request_id = request.headers.get("X-Request-ID")
+    request_id = _client_request_id(request)
     from ..utils.logging import (prompt_arm_context, parse_prompt_arm, probe_rule_context,
                                  probe_self_image_context, parse_probe_self_image)
     prompt_arm_context.set("")                    # §4MV: production never carries an arm
@@ -1474,6 +1446,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     # its own task context). The agent reads it via `requester_is_member()`;
     # the streamed final re-enters it inside its generator.
     requester_role_context.set(parse_requester_role(request.headers.get("X-Ghost-Requester")))
+    _caller = _caller_kind(request.headers)
     # §4QG: which member — keys the member's own files; honoured on a member
     # request only ("" otherwise, and for a member that did not say: fail closed)
     requester_member_context.set(_member_id_of(request))
@@ -1524,9 +1497,13 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         _session_id = None
     _sess_store = None
     _new_msgs = []
+    _sess_started = time.monotonic()      # a session cleared after this is not written back by this turn
+    _sess_base = None
     if _session_id:
-        from ..core.sessions import get_session_store, merge_history_detail
-        _sess_store = get_session_store(agent.context)
+        from ..core.sessions import merge_history_detail
+        # an id the store cannot keep (a client's own key, like the Slack one) is the
+        # conversation's key only: the store itself loads and stores nothing under it
+        _sess_store = _sessions(agent.context, agent)
         if _sess_store is not None:
             # ⚠ THE 504 IS THE PROMISE, NOT THE EXCEPTION (§4GJ round 4).
             # This was the one `_store_call` on the chat hot path with no
@@ -1542,7 +1519,23 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                 return JSONResponse(
                     {"error": {"message": str(e), "type": "StoreCallTimeout"}},
                     status_code=504)
+            if _caller == _PROBE and _existing is None:
+                # nothing stored yet under this id: it may be the owner's first, still
+                # running request, whose session a probe's write would make a probe's
+                from ..core.turns import get_turn_registry as _gtr_sess
+                if _gtr_sess(agent).in_session_not_probe(str(_session_id)):
+                    return JSONResponse(
+                        {"error": {"message": "this session is the owner's: a probe request may use "
+                                              "only a session a probe made (send a new session_id)",
+                                   "type": "NotAProbeSession"}}, status_code=403)
+            if _caller == _PROBE and _existing is not None and _existing.kind != "probe":
+                # §5AO: a probe got the owner's history as its prompt and wrote into it
+                return JSONResponse(
+                    {"error": {"message": "this session is the owner's: a probe request may use "
+                                          "only a session a probe made (send a new session_id)",
+                               "type": "NotAProbeSession"}}, status_code=403)
             _stored = _existing.messages if _existing is not None else []
+            _sess_base = len(_stored)
             # The ALIGNMENT reports what this turn adds — the caller no
             # longer guesses it from `_merged[len(_stored):]` (§4BU C2).
             # That slice is only correct when merged is stored PLUS
@@ -1590,7 +1583,9 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             # `append_turn` writes and fsyncs — on the loop it stalled every
             # other request for the duration of a disk sync (§4GJ round 3).
             await _store_call(_sess_store.append_turn, str(_session_id),
-                              _turn_msgs, str(assistant_text or ""), prefix_len)
+                              _turn_msgs, str(assistant_text or ""), prefix_len,
+                              kind=("probe" if _caller == _PROBE else ""),
+                              started_at=_sess_started, base_len=_sess_base)
         except Exception:  # noqa: BLE001 — a persist failure never breaks the reply
             _log_internal_error("session append")
 
@@ -1970,6 +1965,15 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     _mark_foreground(agent, +1)
     try:
         content, created_time, req_id = await agent.handle_chat(body, background_tasks, request_id=request_id)
+    except asyncio.CancelledError:
+        # §5AO: a hard stop (or the stop of a waiting request) cancels this task; the
+        # caller of a non-streamed chat then got no answer at all. A cancel that is not
+        # a caller's stop (the server going down) still travels.
+        from ..core.turns import get_turn_registry as _gtr_stop
+        if not _gtr_stop(agent).task_was_stopped(asyncio.current_task()):
+            raise
+        return JSONResponse({"error": {"message": "the request was stopped before it produced a reply",
+                                       "type": "TurnCancelled"}}, status_code=409)
     except Exception as e:
         # The detailed stack lives in the log. The wire response gets a
         # generic message + an opaque exception type so a malformed-body
@@ -2061,29 +2065,21 @@ def _scratchpad_snapshot(sp) -> dict:
 async def save_workspace(request: Request):
     """Packages the current chat history, scratchpad, and sandbox into a downloadable zip."""
     agent = get_agent(request)
+    _refuse_during_a_load(agent)
     # Empty / malformed body used to surface as a bare 500
     # `Internal Server Error` with no JSON envelope. Accept "no body"
     # as "save with empty chat history" and reject malformed bodies
     # with a structured 400.
-    raw = await request.body()
-    if not raw:
-        body = {}
-    else:
-        try:
-            body = json.loads(raw)
-        except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as e:
-            return JSONResponse(
-                {"error": {"message": f"Invalid JSON in request body: {e}",
-                           "type": type(e).__name__}},
-                status_code=400,
-            )
-        if not isinstance(body, dict):
-            return JSONResponse(
-                {"error": {"message": f"Request body must be a JSON object, got {type(body).__name__}",
-                           "type": "InvalidRequestShape"}},
-                status_code=400,
-            )
+    # §5AO: the one body reader (NaN, a lone surrogate, a body that is not an object: 400)
+    body = await read_json_object(request, optional=True)
     chat_history = body.get("chat_history", [])
+    if not isinstance(chat_history, list):
+        # a load refuses a session.json whose chat_history is not a list
+        return JSONResponse(
+            {"error": {"message": "chat_history must be a list",
+                       "type": "InvalidRequestShape"}},
+            status_code=400,
+        )
     session_data = {
         "chat_history": chat_history,
         # export_state(): lock-held, namespace-preserving snapshot — the
@@ -2105,7 +2101,8 @@ async def save_workspace(request: Request):
     class _WorkspaceTooLarge(Exception):
         pass
 
-    #: Members this build could not read, as {path, reason}. An unreadable
+    #: Members this build could not read or does not archive (symlinks,
+    #: special files), as {path, reason}. An unreadable
     #: file used to be a bare `continue` (§4GJ round 4): nothing logged,
     #: nothing on the wire, and a 200 carrying an archive the operator
     #: believes is their whole workspace. A restore from it then DELETES the
@@ -2179,6 +2176,58 @@ async def save_workspace(request: Request):
             zi.file_size = st.st_size          # so the zip64 decision is right
         return zi
 
+    def _note_unarchivable(rel_dir: Path, file_names, dir_fd) -> None:
+        """Record what the walk does not list in one folder: every symlink,
+        every special file (FIFO, socket, device), and every entry or
+        sub-folder it could not examine or open. None is archived, and a
+        load deletes what is not in the archive, so each is named."""
+        regular = set(file_names)
+        at_root = str(rel_dir) == "."
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError:
+            return
+        for name in names:
+            if name in regular or (at_root and name == "acquired_skills"):
+                continue
+            path = name if at_root else str(rel_dir / name)
+            try:
+                mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+            except OSError as exc:
+                # the walk drops what it cannot stat (a folder without the x bit)
+                omitted.append({"path": path, "reason": f"could not be examined: {_member_reason(exc)}",
+                                "partial": False})
+                continue
+            if _stat.S_ISREG(mode):
+                continue
+            if _stat.S_ISDIR(mode):
+                # the walk skips a folder it cannot open, with everything in it
+                try:
+                    sub_fd = os.open(name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                                     | getattr(os, "O_NOFOLLOW", 0),      # a directory open never waits
+                                     dir_fd=dir_fd)
+                except OSError as exc:
+                    omitted.append({"path": path + "/",
+                                    "reason": f"folder could not be read: {_member_reason(exc)}",
+                                    "partial": False})
+                    continue
+                try:
+                    os.listdir(sub_fd)
+                except OSError as exc:
+                    omitted.append({"path": path + "/",
+                                    "reason": f"folder could not be read: {_member_reason(exc)}",
+                                    "partial": False})
+                finally:
+                    os.close(sub_fd)
+                continue
+            what = ("symlink" if _stat.S_ISLNK(mode) else "FIFO" if _stat.S_ISFIFO(mode)
+                    else "socket" if _stat.S_ISSOCK(mode) else "special file")
+            omitted.append({
+                "path": path,
+                "reason": f"{what}: not archived",
+                "partial": False,
+            })
+
     def _build_zip() -> str:
         import tempfile
         fd, tmp_path = tempfile.mkstemp(suffix=".zip", prefix="ws_save_")
@@ -2207,9 +2256,15 @@ async def save_workspace(request: Request):
                 # the restore half refuses a member landing on a link.
                 from ..tools.file_system import (read_bytes_nofollow_fd,
                                                  walk_nofollow)
+                _save_room = _load_path_room(sandbox_dir)
                 for dirpath, file_names, _dir_fd in walk_nofollow(sandbox_dir):
-                    if "acquired_skills" in Path(dirpath).parts:
+                    _rel_dir = Path(dirpath).relative_to(sandbox_dir)
+                    # Left out by design, as the load keeps it: the TOP-LEVEL
+                    # `acquired_skills` only. A folder of that name deeper in
+                    # the tree is the owner's work and is archived.
+                    if _rel_dir.parts[:1] == ("acquired_skills",):
                         continue
+                    _note_unarchivable(_rel_dir, file_names, _dir_fd)
                     # The DIRECTORY itself is a member (§4GJ round 4). The
                     # file-only loop dropped every directory that held no
                     # files: `empty_dir`, and the interior nodes of a deep
@@ -2218,7 +2273,21 @@ async def save_workspace(request: Request):
                     # a build tree came back missing the empty directories
                     # its tooling expects (confirmed: `empty_dir`, `nested`
                     # and `nested/deep` were all absent).
-                    _rel_dir = Path(dirpath).relative_to(sandbox_dir)
+                    # §5AO r2: what the load would refuse (it refuses the WHOLE archive) is
+                    # left out here and named: a backup that cannot be restored was only
+                    # found out at restore time
+                    if str(_rel_dir) != "." and not _loadable_member(str(_rel_dir), _save_room):
+                        omitted.append({"path": f"{_rel_dir}/", "partial": False,
+                                        "reason": "nested deeper or named longer than a load takes"})
+                        continue
+                    _too_long = [n for n in file_names if not _loadable_member(
+                        n if str(_rel_dir) == "." else f"{_rel_dir}/{n}", _save_room)]
+                    for _n in _too_long:
+                        omitted.append({"path": _n if str(_rel_dir) == "." else f"{_rel_dir}/{_n}",
+                                        "partial": False,
+                                        "reason": "nested deeper or named longer than a load takes"})
+                    if _too_long:
+                        file_names = [n for n in file_names if n not in set(_too_long)]
                     if str(_rel_dir) != ".":
                         # ⚠ THE WHOLE DIRECTORY MEMBER IS INSIDE THE TRY
                         # (§4GK round 5). Only the `fstat` was guarded; the
@@ -2387,7 +2456,7 @@ async def save_workspace(request: Request):
     if omitted:
         _resp_headers["X-Ghost-Archive-Omitted"] = str(len(omitted))
         pretty_log("Workspace Save Partial",
-                   f"{len(omitted)} file(s) could not be read and are NOT in "
+                   f"{len(omitted)} entr(ies) could not be read or are not archived (links, special files) and are NOT in "
                    f"the archive (see omitted.json inside it): "
                    f"{', '.join(o['path'] for o in omitted[:5])}"
                    + (" …" if len(omitted) > 5 else ""),
@@ -2482,8 +2551,9 @@ def _restore_base(path: Path, root) -> Path:
     return Path(root) if root is not None else Path(path).parent
 
 
-def _restore_file_member(path: Path, data: bytes, zip_info, root=None) -> None:
-    """Write one archived file back with its own mode and mtime.
+def _restore_file_member(path: Path, data, zip_info, root=None) -> None:
+    """Write one archived file back with its own mode and mtime. ``data`` is the bytes, or a
+    callable returning an iterator of chunks (a large member is never held whole).
 
     `O_NOFOLLOW` is the enforcement behind the caller's symlink refusal, not
     a replacement for it: the caller still refuses a destination (or parent)
@@ -2500,9 +2570,10 @@ def _restore_file_member(path: Path, data: bytes, zip_info, root=None) -> None:
     try:
         if not _stat.S_ISREG(_block_if_regular(fd).st_mode):
             raise OSError(errno.EINVAL, "not a regular file")
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
+        for chunk in (data() if callable(data) else (data,)):
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(fd, view):]
         mode = _archived_mode(zip_info)
         if mode is not None:
             os.fchmod(fd, mode)
@@ -2707,9 +2778,8 @@ def _unfreeze_chain(path: Path, stop: Path) -> bool:
     """Unfreeze every existing directory from `stop` down to `path`.
 
     Used when a member cannot be written: the frozen directory may be the
-    parent, or any ancestor between it and the sandbox root (a member under
-    `acquired_skills/` reaches this with the whole chain skipped by the
-    wipe). Walks DOWN from `stop` so it can never chmod outside the sandbox,
+    parent, or any ancestor between it and the sandbox root that the wipe
+    could not clear. Walks DOWN from `stop` so it can never chmod outside the sandbox,
     and returns True if at least one directory was reachable — the caller
     retries once on that.
 
@@ -2870,6 +2940,17 @@ def _serialised_load(fn):
     return wrapper
 
 
+def _refuse_during_a_load(agent) -> None:
+    """A save or an upload while a load rewrites the sandbox: the save archived the
+    half-empty tree and said nothing; the upload was wiped or survived by timing."""
+    try:
+        lock = _LOAD_LOCKS.get(str(agent.context.sandbox_dir))
+    except Exception:  # noqa: BLE001
+        lock = None
+    if lock is not None and lock.locked():
+        raise HTTPException(status_code=409, detail="A workspace load is running: try again when it has ended.")
+
+
 def _turns_in_flight(agent) -> int:
     """How many requests run or wait for their turn. An unreadable registry counts as none: the
     load is the operator's own action and must not be blocked by a broken counter."""
@@ -2880,10 +2961,440 @@ def _turns_in_flight(agent) -> int:
         return 0
 
 
+#: A load reads the two compression methods a save writes. Both inflate under a byte bound here;
+#: bzip2 and lzma have no bounded decompress call, so a member using them is refused.
+_LOAD_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+#: Ceiling on the bytes a load inflates, counted as they are produced (the save side's cap).
+_MAX_LOAD_BYTES = 500 * 1024 * 1024
+#: session.json is parsed in memory. A save's request body is capped at 64 MB of JSON (body_limit)
+#: and is re-indented on the way into the archive, so twice that covers every archive a save wrote.
+_MAX_LOAD_SESSION_BYTES = 128 * 1024 * 1024
+#: Above a sandbox that holds a dependency tree (one node_modules passes 65,535 entries) and low
+#: enough that the worker thread ends in about a minute (measured: ~0.2 ms a member).
+_MAX_LOAD_MEMBERS = 200_000
+_LOAD_READ_CHUNK = 256 * 1024
+#: A member path no filesystem here can hold whole (PATH_MAX is 1024 on macOS) is refused, and
+#: so is one nested deeper than any real tree: creating a chain of thousands of folders took
+#: minutes under the load's locks and left a tree the next load could not clear.
+_MAX_LOAD_PATH_BYTES = 1024
+#: the wipe's own bound (`host_paths.MAX_TREE_DEPTH`): a load that restored a deeper tree left
+#: one no later load could clear
+_MAX_LOAD_PATH_DEPTH = 64
+_MAX_LOAD_NAME_BYTES = 255
+#: every member's folders are walked component by component (measured: ~0.08 ms a component), and
+#: the load holds its lock and the turn lock throughout: 200,000 members 100 deep took 28 minutes.
+#: Two million components is a few minutes at worst and ten times a large dependency tree.
+_MAX_LOAD_COMPONENTS = 2_000_000
+#: session.json is parsed in memory: 8 MB of `{},` cost 520 MB. The count of structural
+#: characters bounds the number of values whatever their size; a real conversation of the
+#: largest size a save takes holds far fewer.
+_MAX_LOAD_SESSION_VALUES = 4_000_000
+#: Top-level folders a load does not own: never wiped, and no member is extracted into them.
+#: `projects/` holds the project store's workspaces (released ones are read-only on purpose);
+#: `acquired_skills/` is not in a save at all.
+_LOAD_KEPT_TOP = ("acquired_skills", "projects")
+
+
+class _LoadRefused(Exception):
+    """The archive was refused before anything in the sandbox changed."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+class _BadMember(Exception):
+    """One member cannot be read; the text completes "Archive member X …"."""
+
+
+def _member_chunks(buf, zip_info, left: list):
+    """The ONE reader of archive content: yields a member's real bytes in bounded chunks.
+
+    ``buf`` is the whole archive, ``left`` a one-item list holding the bytes the load may still
+    inflate. Raises `_BadMember` for an encrypted member, a compression method a save never
+    writes, a stream that is cut short, holds more than the declared size or fails its CRC, and
+    `_LoadRefused` (413) when the running total passes the cap. Nothing is inflated past the
+    bound: the deflate calls carry ``max_length``.
+    """
+    import struct
+    import zlib
+    if zip_info.flag_bits & 0x1:
+        raise _BadMember("is encrypted")
+    if zip_info.compress_type not in _LOAD_METHODS:
+        raise _BadMember(f"uses compression method {zip_info.compress_type}; a workspace archive "
+                         f"holds only stored and deflated members")
+    off = zip_info.header_offset
+    head = bytes(buf[off:off + 30])
+    if len(head) != 30 or head[:4] != b"PK\x03\x04":
+        raise _BadMember("has no local header")
+    if struct.unpack("<H", head[6:8])[0] & 0x1:
+        raise _BadMember("is encrypted")
+    name_len, extra_len = struct.unpack("<HH", head[26:30])
+    start = off + 30 + name_len + extra_len
+    end = start + zip_info.compress_size
+    if end > len(buf):
+        raise _BadMember("is cut short")
+    declared = zip_info.file_size
+    state = {"n": 0, "crc": 0}
+
+    def _count(data) -> None:
+        state["n"] += len(data)
+        if state["n"] > declared:
+            raise _BadMember(f"holds more data than the {declared} bytes it declares")
+        left[0] -= len(data)
+        if left[0] < 0:
+            raise _LoadRefused(413, f"Archive inflates to more than the "
+                                    f"{_MAX_LOAD_BYTES // (1024 * 1024)} MB cap. Nothing was changed.")
+        state["crc"] = zlib.crc32(data, state["crc"])
+
+    if zip_info.compress_type == zipfile.ZIP_STORED:
+        if zip_info.compress_size != declared:
+            raise _BadMember("is stored with a size that differs from the one it declares")
+        for pos in range(start, end, _LOAD_READ_CHUNK):
+            data = bytes(buf[pos:min(pos + _LOAD_READ_CHUNK, end)])
+            _count(data)
+            yield data
+    else:
+        inflater = zlib.decompressobj(-15)
+        pos = start
+        try:
+            while not inflater.eof:
+                piece = buf[pos:min(pos + 65536, end)]
+                pos += len(piece)
+                data = inflater.decompress(piece, _LOAD_READ_CHUNK)
+                while True:
+                    if data:
+                        _count(data)
+                        yield data
+                    if inflater.eof or not inflater.unconsumed_tail:
+                        break
+                    data = inflater.decompress(inflater.unconsumed_tail, _LOAD_READ_CHUNK)
+                # with the input used up the inflater can still hold output (a full
+                # chunk came out last): it is asked again until nothing more comes
+                if not len(piece) and not data:
+                    break
+        except zlib.error:
+            raise _BadMember("is not a valid deflate stream") from None
+        if not inflater.eof:
+            raise _BadMember("is cut short")
+    if state["n"] != declared:
+        raise _BadMember(f"holds {state['n']} bytes and declares {declared}")
+    if state["crc"] & 0xFFFFFFFF != zip_info.CRC:
+        raise _BadMember("fails its checksum (CRC)")
+
+
+def _member_label(zip_info) -> str:
+    return repr(str(zip_info.filename)[:200])
+
+
+def _load_path_room(sandbox_dir):
+    """Bytes a member's path may take under THIS sandbox on this system, or None when it
+    cannot be told. Judged before the wipe: a longer member failed with ENAMETOOLONG after it."""
+    if sandbox_dir is None:
+        return None
+    try:
+        real = os.path.realpath(sandbox_dir)
+        try:
+            limit = int(os.pathconf(real, "PC_PATH_MAX"))      # 1024 on macOS, 4096 on Linux
+        except (OSError, ValueError, AttributeError):
+            limit = 1024
+        return limit - 1 - len(os.fsencode(real)) - 1
+    except (OSError, ValueError):
+        return None
+
+
+def _loadable_member(rel: str, room=None) -> bool:
+    """Would `_plan_workspace_load` take a member at this path under the sandbox? The one
+    statement of the path limits, used by the save (which leaves out and names what a load
+    would refuse) and by the plan. ``room``: `_load_path_room` of the sandbox."""
+    parts = (rel[:-1] if rel.endswith("/") else rel).split("/")
+    if room is not None and len(rel.encode("utf-8", "surrogatepass")) > room:
+        return False
+    return not (len(rel.encode("utf-8", "surrogatepass")) > _MAX_LOAD_PATH_BYTES
+                or len(parts) > _MAX_LOAD_PATH_DEPTH
+                or any(len(part.encode("utf-8", "surrogatepass")) > _MAX_LOAD_NAME_BYTES for part in parts))
+
+
+def _plan_workspace_load(zip_bytes: bytes, sandbox_dir=None) -> dict:
+    """Everything that can refuse a load, done before the sandbox is touched.
+
+    A workspace archive is what `save_workspace` writes: ``session.json`` at the top and the
+    sandbox tree under ``sandbox/`` (an empty sandbox saves ``session.json`` alone). An archive
+    with neither is refused. ``session.json`` must be an object whose ``chat_history`` is a list
+    and whose ``scratchpad`` is an object (either may be absent or null). Every file member under
+    ``sandbox/`` is read once through `_member_chunks`. Returns ``{session, members, ignored}``;
+    raises `_LoadRefused`.
+    """
+    import struct
+    unchanged = "Nothing was changed."
+    try:
+        zip_ref = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
+    except (zipfile.BadZipFile, NotImplementedError, ValueError, OverflowError,
+            struct.error, EOFError):
+        raise _LoadRefused(400, "Invalid zip file format") from None
+    with zip_ref:
+        infos = zip_ref.infolist()
+        if len(infos) > _MAX_LOAD_MEMBERS:
+            raise _LoadRefused(413, f"Archive holds {len(infos)} members; the cap is "
+                                    f"{_MAX_LOAD_MEMBERS}. {unchanged}")
+        declared = sum(max(0, zi.file_size) for zi in infos)
+        if declared > _MAX_LOAD_BYTES:
+            raise _LoadRefused(413, f"Archive inflates to {declared // (1024 * 1024)} MB; cap is "
+                                    f"{_MAX_LOAD_BYTES // (1024 * 1024)} MB. {unchanged}")
+        session_info = next((zi for zi in infos if zi.filename == "session.json"), None)
+        members = []
+        components = 0
+        _room = _load_path_room(sandbox_dir)
+        for zi in infos:
+            if zi.filename.startswith("sandbox/") and zi.filename[len("sandbox/"):]:
+                rel = zi.filename[len("sandbox/"):]
+                # A member's name is a path UNDER the sandbox, as a save writes it: no step
+                # up, no absolute part, nothing a filesystem cannot hold. Judged here, before
+                # the wipe: `../sandbox/projects/x` passed the kept-folder rule (its first
+                # part is `..`) and was written into a project folder.
+                parts = (rel[:-1] if rel.endswith("/") else rel).split("/")
+                if (len(rel.encode("utf-8", "surrogatepass")) > _MAX_LOAD_PATH_BYTES
+                        or len(parts) > _MAX_LOAD_PATH_DEPTH):
+                    raise _LoadRefused(400, f"Archive member {_member_label(zi)} is nested deeper "
+                                            f"than {_MAX_LOAD_PATH_DEPTH} levels or its path is "
+                                            f"longer than {_MAX_LOAD_PATH_BYTES} bytes. {unchanged}")
+                if ("\x00" in rel or any(
+                        part in ("", ".", "..")
+                        or len(part.encode("utf-8", "surrogatepass")) > _MAX_LOAD_NAME_BYTES
+                        for part in parts)):
+                    raise _LoadRefused(400, f"Archive member {_member_label(zi)} is not a path "
+                                            f"under the sandbox (a `..` or empty step, or a name "
+                                            f"longer than {_MAX_LOAD_NAME_BYTES} bytes). {unchanged}")
+                if not _loadable_member(rel, _room) and _loadable_member(rel):
+                    # judged before the wipe: the member failed with ENAMETOOLONG after it
+                    raise _LoadRefused(400, f"Archive member {_member_label(zi)} would have a path "
+                                            f"longer than this system takes under the sandbox. {unchanged}")
+                components += len(parts)
+                members.append((zi, rel))
+        if components > _MAX_LOAD_COMPONENTS:
+            raise _LoadRefused(413, f"Archive members are {components} path steps in all; the cap "
+                                    f"is {_MAX_LOAD_COMPONENTS}. {unchanged}")
+        if session_info is None and not members:
+            raise _LoadRefused(400, "Not a workspace archive: it holds neither session.json nor "
+                                    f"a sandbox/ folder. {unchanged}")
+        buf = memoryview(zip_bytes)
+        left = [_MAX_LOAD_BYTES]
+        session = None
+        current = infos[0]                 # the member being read, for the refusal's sentence
+        try:
+            if session_info is not None:
+                current = session_info
+                if session_info.file_size > _MAX_LOAD_SESSION_BYTES:
+                    raise _BadMember(f"is larger than "
+                                     f"{_MAX_LOAD_SESSION_BYTES // (1024 * 1024)} MB")
+                raw = b"".join(_member_chunks(buf, session_info, left))
+                if raw.count(b",") + raw.count(b"{") + raw.count(b"[") > _MAX_LOAD_SESSION_VALUES:
+                    raise _BadMember(f"holds more than {_MAX_LOAD_SESSION_VALUES} values")
+                try:
+                    # A save writes what the scratchpad holds, a NaN included: read as a save
+                    # wrote it, then made storable (`scrub_json`), so no save is refused by
+                    # its own load and no NaN reaches the answer.
+                    session = _scrub_json(json.loads(raw.decode("utf-8-sig")))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    raise _LoadRefused(400, f"session.json is not valid JSON. {unchanged}") from None
+                del raw
+                if not isinstance(session, dict):
+                    raise _LoadRefused(400, f"session.json must be a JSON object, got "
+                                            f"{type(session).__name__}. {unchanged}")
+                for key, kind, word in (("chat_history", list, "a list"),
+                                        ("scratchpad", dict, "an object")):
+                    if session.get(key) is not None and not isinstance(session[key], kind):
+                        raise _LoadRefused(400, f"session.json: {key} must be {word}. {unchanged}")
+            for zi, _rel in members:
+                if zi.is_dir():
+                    continue
+                current = zi
+                for _chunk in _member_chunks(buf, zi, left):
+                    pass
+        except _BadMember as bad:
+            raise _LoadRefused(400, f"Archive member {_member_label(current)} {bad}. "
+                                    f"{unchanged}") from None
+        ignored = len(infos) - len(members) - (1 if session_info is not None else 0)
+        # what the save could not archive (it wrote the list into the archive): the load
+        # deletes those entries like everything else, so its answer counts them
+        omitted_at_save = 0
+        _om = next((zi for zi in infos if zi.filename == "omitted.json"), None)
+        if _om is not None and 0 < _om.file_size <= 4 * 1024 * 1024:
+            try:
+                _rows = json.loads(b"".join(_member_chunks(buf, _om, [4 * 1024 * 1024])).decode("utf-8"))
+                omitted_at_save = len(_rows) if isinstance(_rows, list) else 0
+            except (_BadMember, _LoadRefused, ValueError, UnicodeDecodeError, RecursionError):
+                omitted_at_save = 0
+        return {"session": session, "members": members, "ignored": ignored,
+                "omitted_at_save": omitted_at_save}
+
+
+def _is_kept_top(sandbox_dir: Path, name: str) -> bool:
+    """True when the top-level ``name`` is a folder a load does not own — by name in any case
+    or unicode form (a filesystem may fold them onto one folder), or because it IS one of them
+    on disk."""
+    import unicodedata
+    if unicodedata.normalize("NFKC", name).casefold() in _LOAD_KEPT_TOP:
+        return True                  # also when the folder is not there yet
+    try:
+        st = os.lstat(sandbox_dir / name)
+    except (OSError, ValueError):
+        return False
+    for kept in _LOAD_KEPT_TOP:
+        try:
+            if os.path.samestat(st, os.lstat(sandbox_dir / kept)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _wipe_for_load(sandbox_dir: Path, report: dict) -> None:
+    """Remove every top-level entry a load owns. What stayed is named in ``not_cleared``; the
+    folders it does not own are named in ``kept``."""
+    from ..utils.host_paths import listdir_in_sandbox
+    for name in sorted(listdir_in_sandbox(sandbox_dir)):
+        item = sandbox_dir / name
+        if _is_kept_top(sandbox_dir, name):
+            report["kept"].append(name)
+            continue
+        try:
+            _wipe_item(sandbox_dir, item)
+        except (OSError, ValueError) as exc:
+            report["not_cleared"].append(f"{name} ({type(exc).__name__})")
+            continue
+        if item.exists() or item.is_symlink():
+            report["not_cleared"].append(name)
+        else:
+            report["wiped"] = True          # something of the old workspace is gone from here on
+
+
+def _extract_for_load(sandbox_dir: Path, zip_bytes: bytes, members: list, report: dict) -> None:
+    """Write the planned members back with their modes and mtimes. A member that cannot be
+    written is named in ``unrestored`` and the loop carries on: the old workspace is gone by
+    now, so one member's failure must not hide the rest."""
+    buf = memoryview(zip_bytes)
+    unrestored = report["unrestored"]
+    refused_link = "REFUSED: a symlink appeared at the destination during the restore"
+    dir_members = []
+    import unicodedata as _ud
+    try:
+        _root = sandbox_dir.resolve()
+    except OSError:
+        _root = sandbox_dir
+    written = set()             # destinations of this load, as a folding filesystem sees them
+    for zip_info, rel_path in members:
+        report["pending"] -= 1
+        try:
+            top = Path(os.path.normpath(rel_path)).parts[:1]
+            if top and _is_kept_top(sandbox_dir, top[0]):
+                report["skipped_members"] += 1
+                continue
+            extracted_path = (sandbox_dir / rel_path).resolve()
+            if not _is_within(sandbox_dir, extracted_path):
+                unrestored.append({"path": rel_path,
+                                   "reason": "REFUSED: escapes the sandbox (zip slip)"})
+                continue
+            # the kept-folder rule on the place the bytes would land, not on the spelling
+            # (`_is_within` above is the containment; this only names the top folder)
+            _landed = Path(os.path.relpath(extracted_path, _root)).parts[:1]
+            if _landed and _is_kept_top(sandbox_dir, _landed[0]):
+                report["skipped_members"] += 1
+                continue
+            if not zip_info.is_dir():
+                _key = _ud.normalize("NFC", str(extracted_path)).casefold()
+                if _key in written and os.path.lexists(extracted_path):
+                    # two members, one file here (names that differ only in case or unicode
+                    # form): the second used to replace the first and the load said success
+                    unrestored.append({"path": rel_path, "reason":
+                                       "REFUSED: this filesystem holds it as the same file as "
+                                       "an earlier member of the archive"})
+                    continue
+                written.add(_key)
+            if extracted_path == sandbox_dir:
+                # its mode and mtime are not the archive's to set
+                unrestored.append({"path": rel_path, "reason": "REFUSED: names the sandbox root"})
+                continue
+            if zip_info.is_dir():
+                why = _mkdir_unfreezing(extracted_path, sandbox_dir)
+                if why:
+                    unrestored.append({"path": rel_path, "reason": why})
+                    continue
+                dir_members.append((extracted_path, zip_info))     # stamped after its contents
+                continue
+            why = _mkdir_unfreezing(extracted_path.parent, sandbox_dir)
+            if why:
+                unrestored.append({"path": rel_path, "reason": why})
+                continue
+            # `_is_within` resolved the path; a link already at the destination would still
+            # redirect the bytes, so it is refused, and O_NOFOLLOW covers the window after this
+            if extracted_path.is_symlink() or extracted_path.parent.is_symlink():
+                unrestored.append({"path": rel_path,
+                                   "reason": "REFUSED: destination (or its parent) is a symlink"})
+                continue
+
+            def _payload(zi=zip_info):
+                return _member_chunks(buf, zi, [_MAX_LOAD_BYTES])
+
+            try:
+                _restore_file_member(extracted_path, _payload, zip_info, sandbox_dir)
+                report["restored"] += 1
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    unrestored.append({"path": rel_path, "reason": refused_link})
+                    continue
+                # a frozen ancestor (EACCES/EPERM) is repaired and the write tried once more
+                if (exc.errno not in (errno.EACCES, errno.EPERM)
+                        or not _unfreeze_chain(extracted_path.parent, sandbox_dir)):
+                    unrestored.append({"path": rel_path, "reason": _member_reason(exc)})
+                    continue
+            try:
+                _restore_file_member(extracted_path, _payload, zip_info, sandbox_dir)
+                report["restored"] += 1
+            except OSError as exc:
+                unrestored.append({"path": rel_path, "reason": refused_link
+                                   if exc.errno == errno.ELOOP else _member_reason(exc)})
+        except OSError as member_exc:
+            unrestored.append({"path": rel_path, "reason": _member_reason(member_exc)})
+        except (_BadMember, _LoadRefused) as bad:
+            unrestored.append({"path": rel_path, "reason": f"UNREADABLE: {bad}"})
+        except ValueError:
+            unrestored.append({"path": rel_path, "reason": "REFUSED: not a usable path"})
+    # Deepest first: a directory's mtime is final only once everything inside it is written.
+    for dir_path, dir_info in sorted(dir_members, key=lambda pair: len(pair[0].parts),
+                                     reverse=True):
+        _restore_dir_metadata(dir_path, dir_info, sandbox_dir)
+
+
+async def _in_thread_to_the_end(fn):
+    """Run ``fn`` in a worker thread and wait for it even when the request is cancelled: the
+    locks the caller holds must cover all of the thread's work."""
+    task = asyncio.ensure_future(asyncio.to_thread(fn))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.wait([task])
+            except asyncio.CancelledError:      # cancelled again: the thread is still writing
+                continue
+        raise
+
+
 @router.post("/api/workspace/load", dependencies=[Security(verify_api_key)])
 @_serialised_load
 async def load_workspace(request: Request, file: UploadFile = File(...)):
-    """Restores a workspace by cleaning the sandbox and unpacking the provided zip."""
+    """Restores a workspace: the archive is validated whole, then the sandbox is cleared and
+    the archive unpacked (both in a worker thread).
+
+    Answers ``status`` ``success`` (everything is back), ``partial`` (200: ``unrestored`` and
+    ``not_cleared`` say what is missing or left over) or ``failed`` (500: the restore stopped;
+    the same lists plus ``not_attempted``). A refused archive is a 4xx and changes nothing.
+    ``kept`` names the top-level folders a load does not own and ``skipped_members`` counts the
+    archive's members under them, which are never extracted.
+    """
     agent = get_agent(request)
     sandbox_dir = agent.context.sandbox_dir.resolve()
     # §4XY: a load wipes the sandbox, and it used to do so under a request that was working in it
@@ -2899,256 +3410,73 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
         return _load_refused(agent)
     if sem is not None:
         await sem.acquire()                # free, and nothing was awaited since that was asked: it does not wait
+    report = {"not_cleared": [], "unrestored": [], "kept": [], "skipped_members": 0,
+              "restored": 0, "pending": 0, "wiped": False}
+
+    def _work() -> dict:
+        plan = _plan_workspace_load(zip_bytes, sandbox_dir)
+        report["pending"] = len(plan["members"])
+        report["omitted_at_save"] = plan.get("omitted_at_save", 0)
+        _wipe_for_load(sandbox_dir, report)         # sets `wiped` when it removed something
+        if plan["members"]:
+            report["wiped"] = True                  # from here files are written
+        _extract_for_load(sandbox_dir, zip_bytes, plan["members"], report)
+        return plan
+
+    def _answer(status: str, chat_history: list, **more) -> dict:
+        notes = []
+        if report["skipped_members"]:
+            notes.append(f"{report['skipped_members']} archive member(s) under "
+                         f"{' and '.join(n + '/' for n in _LOAD_KEPT_TOP)} were not restored: a load "
+                         f"never writes into those folders (they are still in the archive).")
+        if report.get("omitted_at_save"):
+            notes.append(f"The save left {report['omitted_at_save']} entr(ies) out of this archive "
+                         f"(listed in its omitted.json); the load removed them with the old workspace.")
+        return {"status": status, "chat_history": chat_history,
+                "not_cleared": report["not_cleared"], "unrestored": report["unrestored"],
+                "kept": report["kept"], "skipped_members": report["skipped_members"],
+                "restored": report["restored"], "omitted_at_save": report.get("omitted_at_save", 0),
+                **({"note": " ".join(notes)} if notes else {}), **more}
+
     try:
-        # Uncompressed-output ceiling — the 100 MB _read_capped bound is on the
-        # COMPRESSED input; without this a ~100 MB zip-of-zeroes inflates to tens
-        # of GB and OOMs the process / fills the disk (decompression bomb).
-        _MAX_UNCOMPRESSED = 500 * 1024 * 1024
-
         try:
-            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zip_ref:
-                # VALIDATE FIRST, wipe second. Previously the sandbox was cleared
-                # before session.json was parsed, so a malformed session.json (or
-                # any mid-extraction error) destroyed the workspace with no
-                # rollback. Do all fallible parsing/size-checking up front.
-                total_uncompressed = sum(max(0, zi.file_size) for zi in zip_ref.infolist())
-                if total_uncompressed > _MAX_UNCOMPRESSED:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Archive inflates to {total_uncompressed // (1024*1024)} MB; "
-                               f"cap is {_MAX_UNCOMPRESSED // (1024*1024)} MB.",
-                    )
-                session_data = None
-                for zip_info in zip_ref.infolist():
-                    if zip_info.filename == "session.json":
-                        try:
-                            session_data = json.loads(zip_ref.read(zip_info.filename).decode("utf-8"))
-                        except (ValueError, UnicodeDecodeError):
-                            raise HTTPException(status_code=400, detail="session.json is not valid JSON")
-                        break
-
-                # 1. Clear sandbox safely (Preserve permanent skills) — only AFTER
-                # the archive validated above.
-                #: What the wipe could not remove. `ignore_errors=True` hid this:
-                #: a directory the restore itself froze at 0o555 (see
-                #: `_unfreeze_tree`) survived the wipe with its old contents and
-                #: was then presented as the restored workspace (§4GK round 6).
-                not_cleared = []
-                from ..utils.host_paths import listdir_in_sandbox   # §4XC r2 D: the root listed through an fd
-                for item in (sandbox_dir / n for n in sorted(listdir_in_sandbox(sandbox_dir))):
-                    if item.name == "acquired_skills":
-                        continue
-                    # ⚠ UNFREEZING IS NOT UNCONDITIONAL (§4GK round 7). Round 6
-                    # chmods a frozen tree writable so the wipe can clear a
-                    # directory the ARCHIVE froze — and `projects/` is frozen for
-                    # a different reason entirely: `set_workspace_readonly` makes a
-                    # RELEASED project 0o555/0o444, and the OS half of that
-                    # immutability was the last thing standing between a restore
-                    # and the human-attested deliverables inside it. Round 5's
-                    # `rmtree(ignore_errors=True)` could not delete through it;
-                    # round 6 could, silently, reporting `not_cleared: []` and
-                    # `{"status": "success"}` while the project rows pointed at a
-                    # deleted directory. A restore replaces the WORKSPACE, and a
-                    # released project is not part of what the archive owns.
-                    if item.name == "projects":
-                        not_cleared.append(
-                            f"{item.name} (released projects are never wiped by a "
-                            f"restore)")
-                        continue
-                    try:
-                        # §4XC r2: unfrozen, removed and unlinked through the pinned
-                        # walk from the sandbox root — `shutil.rmtree`/`unlink` by
-                        # path followed a parent swapped for a link mid-wipe
-                        # §4XC r2 D: OFF the event loop — a walk of a model-owned tree
-                        # must never be able to hold the whole API
-                        await asyncio.to_thread(_wipe_item, sandbox_dir, item)
-                    except (OSError, ValueError) as _exc:
-                        # ⚠ AND THE UNLINK BRANCH HAD NO HANDLER (§4GK round 7).
-                        # One `chmod 555 /workspace` from inside the container made
-                        # a PermissionError abort the whole loop, so nothing was
-                        # extracted and the client got an opaque 500 — the outcome
-                        # the "report, never raise" rule at the restore below
-                        # exists to eliminate, left open on its own wipe.
-                        not_cleared.append(f"{item.name} ({type(_exc).__name__})")
-                        continue
-                    if item.exists() or item.is_symlink():
-                        not_cleared.append(item.name)
-
-                # 2. Restore session state.
-                chat_history = []
-                if session_data is not None:
-                    chat_history = session_data.get("chat_history", [])
-                    scratchpad_data = session_data.get("scratchpad", {})
-                    if getattr(agent.context, 'scratchpad', None):
-                        agent.context.scratchpad.clear()
-                        if isinstance(scratchpad_data, dict):
-                            # Namespace-preserving restore (handles the legacy
-                            # flat shape too — those land in the GLOBAL scope,
-                            # not whatever namespace is currently active).
-                            agent.context.scratchpad.restore_state(scratchpad_data)
-
-                # 3. Extract files — WITH the modes and mtimes the archive
-                # carries (§4GK round 5). `write_bytes` + `mkdir` applied
-                # neither, so round 4's user-visible defect was only half
-                # fixed: through the agent, `run.sh` still came back 0o644 and
-                # every mtime was still the moment of the restore.
-                _dir_members = []
-                #: Members this restore could not write, as {path, reason}. A
-                #: PermissionError used to escape to the route's generic handler
-                #: — an opaque 500 handed to the operator AFTER the sandbox had
-                #: been wiped, with no way to tell which member failed (§4GK
-                #: round 6). The wipe and `_unfreeze_chain` between them make a
-                #: frozen directory recoverable; anything still unwritable after
-                #: that is reported by name instead of destroying the response.
-                unrestored = []
-                for zip_info in zip_ref.infolist():
-                    if not zip_info.filename.startswith("sandbox/"):
-                        continue
-                    rel_path = zip_info.filename[len("sandbox/"):]
-                    if not rel_path:
-                        continue
-                    # ⚠ AND THE MEMBER LOOP ITSELF COULD RAISE (§4GK round 7).
-                    # Not only the two calls that had handlers: `.resolve()` and
-                    # `.is_symlink()` are `os.lstat` underneath, and `lstat` on a
-                    # 300-byte component answers ENAMETOOLONG — which `pathlib`
-                    # re-raises rather than treating it as "not a link". Measured
-                    # against the real route: `OSError [Errno 63] File name too
-                    # long` out of the symlink CHECK, into the generic handler —
-                    # a 500 with the sandbox already wiped. Everything a single
-                    # member can do to this loop is THAT MEMBER's failure, and by
-                    # here the old workspace is gone, so the whole per-member body
-                    # reports and only the loop carries on.
-                    try:
-                        extracted_path = (sandbox_dir / rel_path).resolve()
-                        # Prevent zip-slip traversal (relative_to-based; rejects
-                        # sibling-dir prefix escapes).
-                        #
-                        # ⚠ AND A REFUSED MEMBER IS STILL A MISSING MEMBER (§4GK
-                        # round 7). Four `continue`s in this loop dropped a member
-                        # without recording it, so the route answered
-                        # `{"status": "success", "unrestored": []}` over an archive
-                        # whose files are NOT on disk — and every client believes
-                        # that shape: app.js prints "Workspace loaded successfully",
-                        # the handheld printed "workspace restored." A refusal is a
-                        # decision the operator has to be able to see, especially
-                        # this one: a zip-slip member is the loudest thing an
-                        # archive can contain and it was the quietest thing in the
-                        # response.
-                        if not _is_within(sandbox_dir, extracted_path):
-                            unrestored.append({
-                                "path": rel_path,
-                                "reason": "REFUSED: escapes the sandbox (zip slip)"})
-                            continue
-                        if zip_info.is_dir():
-                            _why = _mkdir_unfreezing(extracted_path, sandbox_dir)
-                            if _why:
-                                unrestored.append({"path": rel_path, "reason": _why})
-                                continue
-                            # mode/mtime after the whole archive lands — see
-                            # `_restore_dir_metadata`.
-                            _dir_members.append((extracted_path, zip_info))
-                        else:
-                            _why = _mkdir_unfreezing(extracted_path.parent, sandbox_dir)
-                            if _why:
-                                unrestored.append({"path": rel_path, "reason": _why})
-                                continue
-                            # A member whose target (or whose parent) is a symlink
-                            # would write THROUGH it, outside the mount — the
-                            # `_is_within` check above resolves the path but a link
-                            # planted between that check and this write, or a link
-                            # already at the destination, still redirects the bytes.
-                            # Refuse both rather than follow (§4GJ R3) — and SAY so:
-                            # the bytes are not on disk, whatever the reason.
-                            if extracted_path.is_symlink() or extracted_path.parent.is_symlink():
-                                unrestored.append({
-                                    "path": rel_path,
-                                    "reason": "REFUSED: destination (or its parent) is "
-                                              "a symlink"})
-                                continue
-                            _payload = zip_ref.read(zip_info.filename)
-                            try:
-                                _restore_file_member(extracted_path, _payload, zip_info, sandbox_dir)
-                            except OSError as exc:
-                                if exc.errno == errno.ELOOP:
-                                    # a link planted between the check above and the
-                                    # open: the same refusal, one race window later
-                                    unrestored.append({
-                                        "path": rel_path,
-                                        "reason": "REFUSED: a symlink appeared at the "
-                                                  "destination during the restore"})
-                                    continue
-                                if exc.errno not in (errno.EACCES, errno.EPERM):
-                                    # ⚠ AND THE OTHER ERRNOS STILL RAISED (§4GK round
-                                    # 7). Confirmed against the real route: EISDIR (a
-                                    # member whose name is an existing directory),
-                                    # ENAMETOOLONG (a >255-byte component, which a zip
-                                    # can carry and this filesystem cannot) and ENOSPC
-                                    # (end to end, on a full disk) each reached the
-                                    # generic handler — a 500 with an error id, AFTER
-                                    # the wipe, for a fault that concerns ONE member.
-                                    # By this line the old workspace is already gone,
-                                    # so there is no failure mode left that is better
-                                    # than reporting the member by name.
-                                    unrestored.append({"path": rel_path,
-                                                       "reason": _member_reason(exc)})
-                                    continue
-                                # ⚠ A FROZEN ANCESTOR IS NOT A BROKEN ARCHIVE (§4GK
-                                # round 6). This used to `raise` — into the route's
-                                # generic handler, i.e. an opaque 500 AFTER the
-                                # sandbox had been wiped, which is how one 0o555
-                                # directory made every later restore fail for ever.
-                                # Repair the chain and retry ONCE; a second failure
-                                # is REPORTED, never raised, because by here the old
-                                # workspace is already gone.
-                                if _unfreeze_chain(extracted_path.parent, sandbox_dir):
-                                    try:
-                                        _restore_file_member(extracted_path, _payload,
-                                                             zip_info, sandbox_dir)
-                                        continue
-                                    except OSError as retry_exc:
-                                        if retry_exc.errno == errno.ELOOP:
-                                            # the same refusal as above, one retry
-                                            # later — and equally worth saying
-                                            unrestored.append({
-                                                "path": rel_path,
-                                                "reason": "REFUSED: a symlink appeared "
-                                                          "at the destination during "
-                                                          "the restore"})
-                                            continue
-                                        exc = retry_exc
-                                unrestored.append({"path": rel_path,
-                                                   "reason": _member_reason(exc)})
-                    except OSError as _member_exc:
-                        unrestored.append({"path": rel_path,
-                                           "reason": _member_reason(_member_exc)})
-                # Deepest first: nothing here needs its parent writable, and a
-                # directory's mtime is only final once everything inside it is.
-                for _dir_path, _dir_info in sorted(
-                        _dir_members, key=lambda pair: len(pair[0].parts), reverse=True):
-                    _restore_dir_metadata(_dir_path, _dir_info, sandbox_dir)
-
-            if not_cleared or unrestored:
-                # Said out loud, on the wire, for the same reason the save side
-                # reports `omitted`: a restore that silently dropped members is
-                # how a permissions glitch turns into data loss the operator
-                # only discovers from the missing file (§4GJ round 4, §4GK
-                # round 6).
-                pretty_log("workspace/load",
-                           f"incomplete restore: {len(not_cleared)} entr(ies) "
-                           f"survived the wipe {not_cleared[:5]}, "
-                           f"{len(unrestored)} member(s) unwritable "
-                           f"{[u['path'] for u in unrestored[:5]]}",
-                           icon=Icons.WARN, level="WARNING")
-            return {"status": "success", "chat_history": chat_history,
-                    "not_cleared": not_cleared, "unrestored": unrestored}
-        except HTTPException:
-            raise
-        except zipfile.BadZipFile:
-            raise HTTPException(status_code=400, detail="Invalid zip file format")
+            plan = await _in_thread_to_the_end(_work)
+        except _LoadRefused as refused:
+            raise HTTPException(status_code=refused.status, detail=refused.detail)
         except Exception:
             # Don't leak internal exception text to the client.
             _eid = _log_internal_error("workspace/load")
-            raise HTTPException(status_code=500, detail=f"Workspace load failed (error id {_eid}).")
+            if not report["wiped"]:
+                raise HTTPException(status_code=500, detail=f"Workspace load failed (error id {_eid}). "
+                                                            f"Nothing was changed.")
+            return JSONResponse(status_code=500, content=_answer(
+                "failed", [], not_attempted=report["pending"],
+                error=f"The restore stopped part-way (error id {_eid}): the old workspace was "
+                      f"cleared and {report['restored']} file(s) were written back."))
+
+        session = plan["session"]
+        chat_history = (session or {}).get("chat_history") or []
+        scratchpad = getattr(agent.context, "scratchpad", None)
+        if session is not None and scratchpad:
+            try:
+                scratchpad.clear()
+                # namespace-preserving; the legacy flat shape lands in the GLOBAL scope
+                scratchpad.restore_state(session.get("scratchpad") or {})
+            except Exception:
+                _eid = _log_internal_error("workspace/load scratchpad")
+                report["unrestored"].append({
+                    "path": "session.json",
+                    "reason": f"the scratchpad could not be restored (error id {_eid})"})
+        incomplete = bool(report["not_cleared"] or report["unrestored"])
+        if incomplete or report["skipped_members"]:
+            pretty_log("workspace/load",
+                       f"{'incomplete restore' if incomplete else 'restore'}: "
+                       f"{len(report['not_cleared'])} entr(ies) survived the wipe "
+                       f"{report['not_cleared'][:5]}, {len(report['unrestored'])} member(s) not "
+                       f"restored {[u['path'] for u in report['unrestored'][:5]]}, "
+                       f"{report['skipped_members']} member(s) under {report['kept']} skipped",
+                       icon=Icons.WARN, level="WARNING" if incomplete else "INFO")
+        return _answer("partial" if incomplete else "success", chat_history)
     finally:
         if sem is not None:
             sem.release()
@@ -3162,14 +3490,13 @@ def _load_refused(agent) -> JSONResponse:
 
 
 @router.get("/api/sessions", dependencies=[Security(verify_api_key)])
-async def sessions_list(request: Request, limit: int = 50):
+async def sessions_list(request: Request, limit: int = 50, include_probe: bool = False):
     """Durable server-side conversations, most recently updated first.
 
     Summaries only (id / title / timestamps / message_count) — a session list
     must stay cheap. Fetch bodies with GET /api/sessions/{id}."""
     agent = get_agent(request)
-    from ..core.sessions import get_session_store
-    store = get_session_store(agent.context)
+    store = _sessions(agent.context, agent)
     if store is None:
         return JSONResponse({"enabled": False, "sessions": []})
     # §4GJ round 3: the session store is a STORE (files + fsync), reached via
@@ -3177,7 +3504,9 @@ async def sessions_list(request: Request, limit: int = 50):
     # enumeration could not see it. `list()` reads up to `limit` session
     # files; measured at 117 ms of blocked loop at the 200-session cap.
     try:
-        sessions = await _store_call(store.list, limit=limit)
+        # §5AO: a probe's sessions are its own: not in the owner's list, and all a probe sees
+        sessions = await _store_call(store.list, limit=limit, kinds=(
+            "probe" if _caller_kind(request.headers) == _PROBE else "all" if include_probe else "owner"))
     except StoreCallTimeout as e:
         return _store_timeout_response(e)
     return JSONResponse({"enabled": True, "sessions": sessions})
@@ -3190,17 +3519,14 @@ async def sessions_create(request: Request):
     (Clients may also just POST /api/chat with a fresh `session_id` — the
     session is created on first append.)"""
     agent = get_agent(request)
-    from ..core.sessions import get_session_store
-    store = get_session_store(agent.context)
+    store = _sessions(agent.context, agent)
     if store is None:
         raise HTTPException(status_code=503, detail="sessions are not enabled")
+    body = await read_json_object(request, optional=True)
+    title = body.get("title")
     try:
-        body = await request.json()
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        body = {}
-    title = (body or {}).get("title") if isinstance(body, dict) else ""
-    try:
-        sess = await _store_call(store.create, title=str(title or ""))
+        sess = await _store_call(store.create, title=str(title or ""),
+                                 kind=("probe" if _caller_kind(request.headers) == _PROBE else ""))
     except StoreCallTimeout as e:
         return _store_timeout_response(e)
     if sess is None:
@@ -3223,9 +3549,17 @@ async def sessions_get(request: Request, session_id: str):
         return _store_timeout_response(e)
     if sess is None:
         raise HTTPException(status_code=404, detail="session not found")
+    _refuse_probe_on_owner_session(request, sess)
     # `sess` is a VALUE returned BY the store, not the store: `to_dict()` is
     # an in-memory shape change with no IO, so it stays on the loop.
     return JSONResponse(sess.to_dict())
+
+
+def _refuse_probe_on_owner_session(request, sess) -> None:
+    """§5AO: one rule for every session route and for chat: a probe request reads,
+    writes and deletes only sessions a probe made."""
+    if sess is not None and _caller_kind(request.headers) == _PROBE and sess.kind != "probe":
+        raise HTTPException(status_code=403, detail="this session is the owner's: not open to a probe request")
 
 
 def _forget_conversation(context, session_id: str) -> None:
@@ -3243,6 +3577,8 @@ def _forget_conversation(context, session_id: str) -> None:
     forget_checklist(context, key)
     clear_state_of_work(getattr(context, "scratchpad", None), session_id)
     forget_last_work(session_id)
+    from ..tools.memory import forget_conversation_marks
+    forget_conversation_marks(session_id, key)      # §5AO: holds, handed-back marks, open previews
 
 
 @router.delete("/api/sessions/{session_id}", dependencies=[Security(verify_api_key)])
@@ -3250,20 +3586,29 @@ async def sessions_delete(request: Request, session_id: str):
     """404: nothing was stored (also on an agent without a session store); the notes under the id are gone all the
     same. Any other error: the conversation is still there (a 504's delete may still finish on its own)."""
     agent = get_agent(request)
-    from ..core.sessions import _ID_RE, get_session_store
+    from ..core.sessions import _ID_RE
     from ..core.turns import get_turn_registry
     if not _ID_RE.match(session_id):             # a Slack conversation key, or no session id at all
         raise HTTPException(status_code=404, detail="session not found")
     turns = get_turn_registry(agent)
     if turns.in_session(session_id):             # its end would store the request and its notes again
         raise HTTPException(status_code=409, detail="a request is still running in this session; stop it first")
-    store = get_session_store(agent.context)
+    store = _sessions(agent.context, agent)
     try:
+        if _caller_kind(request.headers) == _PROBE:
+            # a probe deletes a session a probe made, and nothing else: an id with no
+            # stored session may be the owner's conversation, whose notes live under it
+            _sess = await _store_call(store.get, session_id) if store is not None else None
+            _refuse_probe_on_owner_session(request, _sess)
+            if _sess is None:
+                raise HTTPException(status_code=404, detail="session not found")
         # the notes first: if this fails the messages are untouched, and a second try does both
         await _store_call(_forget_conversation, agent.context, session_id)
         _deleted = await _store_call(store.delete, session_id) if store is not None else False
     except StoreCallTimeout as e:
         return _store_timeout_response(e)
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001
         _log_internal_error("session delete")
         raise HTTPException(status_code=500, detail="the agent could not delete the session") from e
@@ -3283,8 +3628,15 @@ async def turns_list(request: Request):
     reg = get_turn_registry(agent)
     turns = reg.list()
     current = reg.current()
+    rows = [t.to_dict() for t in turns]
+    if _caller_kind(request.headers) == _PROBE:
+        # §5AO: a probe sees that a turn runs (its tests wait on it), not what the owner asked
+        for row, t in zip(rows, turns):
+            if t.kind != "probe":
+                row["preview"], row["session_id"] = "", ""
+                row["tools_now"] = []
     return JSONResponse({
-        "turns": [t.to_dict() for t in turns],
+        "turns": rows,
         "running": current.req_id if current is not None else None,
         "queued": sum(1 for t in turns if not t.running),
     })
@@ -3304,23 +3656,31 @@ async def turn_cancel(request: Request):
     proxy's buffered stream, leaving the agent working and the lock held.
     """
     agent = get_agent(request)
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            body = {}
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        body = {}
+    body = await read_json_object(request, optional=True)
     from ..core.turns import get_turn_registry
     _reg = get_turn_registry(agent)
     _rid = body.get("request_id") or None
+    if _rid is not None and not isinstance(_rid, str):
+        raise BadBody("request_id must be a string")
+    _hard = _flag(body, "hard")
+    _caller = _caller_kind(request.headers)
+    if _rid and _caller == _PROBE and _reg.get(_rid) is None and not is_probe_request_id(_rid):
+        # a probe turn is registered under `probe-<id>`; its client knows the id it sent
+        _rid = PROBE_REQUEST_PREFIX + _rid
     _turn = _reg.get(_rid) if _rid else _reg.current()
+    if _turn is not None and _caller == _PROBE and _turn.kind != "probe":
+        # §5AO: as the inbox does (`_inbox_sender`). A probe's stop ended the owner's
+        # request and was handed the owner's queued messages.
+        return JSONResponse({"cancelled": False,
+                             "error": "that request is not a probe's: a probe request stops probe turns only"},
+                            status_code=403)
     from ..core import queued_messages as qm
     _interrupted = []
     if _turn is not None and _turn.running and _turn.kind in qm.OPEN_KINDS:
         # §4SB: BEFORE cancel — a cooperative flag is never read by a running
         # tool batch, and interrupt_tools refuses a turn already cancelled
         _interrupted = _reg.interrupt_tools(_turn.req_id)
-    result = _reg.cancel(_rid, hard=bool(body.get("hard", False)))
+    result = _reg.cancel(_turn.req_id if _turn is not None else _rid, hard=_hard)
     if _turn is not None and result.get("cancelled") and qm.enabled():
         # r8: pressing Stop holds like typing "stop" — a yes registered
         # before it (handed back, or waiting on the turn lock) cannot
@@ -3357,12 +3717,7 @@ def _inbox_sender(request) -> str:
     the chat route reads. Unlike /api/turn/cancel the inbox checks WHO posts:
     a member's message never lands in a turn (§4KJ; member turns have no
     inbox, Slack is left as it is)."""
-    _h = request.headers
-    if parse_requester_role(_h.get("X-Ghost-Requester")) == "member":
-        return "member"                 # before probe, as the turn registers (agent.handle_chat)
-    if (_h.get("X-Ghost-Origin") or "").strip().lower() == ORIGIN_PROBE:
-        return "probe"
-    return "owner"
+    return _caller_kind(request.headers)      # §5AO: the one parser (a `probe-` request id is a probe too)
 
 
 @router.post("/api/turn/inbox", dependencies=[Security(verify_api_key)])
@@ -3376,12 +3731,7 @@ async def turn_inbox(request: Request):
     §4SB), ``status`` (``reply`` = the system's answer) or ``queue`` (send
     it as a normal message — ``reason`` says why)."""
     agent = get_agent(request)
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            body = {}
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        body = {}
+    body = await read_json_object(request, optional=True)
     from ..core import queued_messages as qm
     if not qm.enabled():
         return JSONResponse({"path": qm.PATH_QUEUE, "reason": "queued messages are off"})
@@ -3457,12 +3807,7 @@ async def turn_interrupt(request: Request):
     of this sender; 409 no tool is running, a stop was already sent, or the turn is
     being cancelled."""
     agent = get_agent(request)
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            body = {}
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        body = {}
+    body = await read_json_object(request, optional=True)
     from ..core import queued_messages as qm
     if not qm.enabled():
         return JSONResponse({"interrupted": [], "reason": "queued messages are off"}, status_code=404)
@@ -3492,12 +3837,7 @@ async def turn_inbox_leftovers(request: Request):
     """Messages the turn accepted but ended before reading — the client
     sends them as normal messages. Body: ``{"session_id": "..."}``."""
     agent = get_agent(request)
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            body = {}
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        body = {}
+    body = await read_json_object(request, optional=True)
     from ..core.turns import get_turn_registry
     sid = str(body.get("session_id") or "")
     kind = _inbox_sender(request)
@@ -3525,12 +3865,7 @@ async def feedback(request: Request):
     trajectory (still being written → the client may retry once).
     """
     agent = get_agent(request)
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            body = {}
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
-        body = {}
+    body = await read_json_object(request, optional=True)
     rid = str(body.get("request_id") or "").strip()
     signal = str(body.get("signal") or "").strip().lower()
     from ..core.feedback import apply_human_label, VALID_SIGNALS
@@ -3690,22 +4025,28 @@ async def notifications_pending(request: Request, consumer: str = "default",
     })
 
 
+_CONSUMER_RE = re.compile(r"[^\x00-\x1f\x7f-\x9f\u2028\u2029]{1,64}")
+
+
+def _consumer_name(raw) -> str:
+    """A notification consumer's name: one short line (it is a key in a stored file and is
+    logged). A client may be called "my phone"; a 2 MB name or one with a line break is not
+    a name."""
+    name = "default" if raw in (None, "") else raw
+    if not isinstance(name, str) or not _CONSUMER_RE.fullmatch(name):
+        raise BadBody("consumer must be a name of 1 to 64 characters on one line")
+    return name
+
+
 @router.post("/api/notifications/ack", dependencies=[Security(verify_api_key)])
 async def notifications_ack(request: Request):
     """Advance a consumer's delivery watermark (see /api/notifications/pending)."""
     agent = get_agent(request)
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise ValueError("body must be a JSON object")
-        consumer = str(body.get("consumer") or "default")
-        watermark = int(body.get("watermark"))
-    except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
-        return JSONResponse(
-            {"error": {"message": f"invalid ack body: {e}",
-                       "type": "InvalidRequestShape"}},
-            status_code=400,
-        )
+    body = await read_json_object(request)
+    consumer = _consumer_name(body.get("consumer"))
+    watermark = body.get("watermark")
+    if type(watermark) is not int:
+        raise BadBody("watermark must be a whole number")
     from ..core.autonomous_activity import (
         save_consumer_offset, get_activity_log)
     from pathlib import Path as _Path
@@ -3721,7 +4062,10 @@ async def notifications_ack(request: Request):
         watermark = max(0, watermark)
     consumers_path = (_Path(str(agent.context.memory_dir)).parent
                       / "notify_consumers.json")
-    save_consumer_offset(consumers_path, consumer, watermark)
+    if not save_consumer_offset(consumers_path, consumer, watermark):
+        # §5AO: answered ok with the old position kept
+        return JSONResponse({"ok": False, "error": "the position could not be saved; nothing changed"},
+                            status_code=503)
     return JSONResponse({"ok": True, "consumer": consumer,
                          "watermark": watermark})
 
@@ -3737,10 +4081,7 @@ async def memory_correct(request: Request):
     {"match": <exact text or unique substring>, "replacement": <new text>}.
     """
     agent = get_agent(request)
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as e:
-        return JSONResponse({"error": f"Invalid JSON: {e}"}, 400)
+    body = await read_json_object(request)
     match = str(body.get("match") or "")
     replacement = str(body.get("replacement") or "")
     memory = getattr(getattr(agent, "context", None), "memory_system", None)
@@ -3765,10 +4106,7 @@ async def memory_delete(request: Request):
     corruption). Body: {"match": <exact text or unique substring>}.
     """
     agent = get_agent(request)
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as e:
-        return JSONResponse({"error": f"Invalid JSON: {e}"}, 400)
+    body = await read_json_object(request)
     match = str(body.get("match") or "")
     memory = getattr(getattr(agent, "context", None), "memory_system", None)
     if memory is None or not hasattr(memory, "delete_fragment"):
@@ -3826,32 +4164,87 @@ def _free_upload_name(folder: Path, name: str) -> str:
 _UPLOAD_NAME_LOCK = asyncio.Lock()
 
 
+def _transfer_name_ok(name) -> bool:
+    """The ONE rule for a client-supplied file name or path on upload and download: a non-empty
+    string with no control character (NUL, newline…) and no lone surrogate, no ``..``, not
+    absolute, no ``.`` component and a last component that is a name (``.``, ``a/.`` and
+    ``a/`` name no file)."""
+    import unicodedata
+    if not isinstance(name, str) or not name or name.startswith("/"):
+        return False
+    if any(unicodedata.category(ch) in ("Cc", "Cs") for ch in name):
+        return False
+    # `..` as a path component (either separator), never as two dots inside a name
+    parts = name.replace("\\", "/").split("/")
+    return "." not in parts and ".." not in parts and bool(parts[-1])
+
+
+def _explicit_project_id(request) -> "str | None":
+    """``?project_id=`` in its stored form, None when the call names none. An id that is not a
+    plain project id (``../x``, ``/abs``) is a 400: it used to be dropped and the call went on
+    unscoped."""
+    _qp = getattr(request, "query_params", None)
+    raw = _qp.get("project_id") if _qp else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    from ..tools.file_system import _safe_project_id
+    pid = _safe_project_id(raw)
+    if not pid:
+        raise HTTPException(status_code=400, detail="Invalid project_id")
+    return pid
+
+
+def _project_exists(agent, pid: str) -> bool:
+    """Whether ``pid`` names a project: the store's row, or with no store its folder."""
+    ctx = getattr(agent, "context", None)
+    store = getattr(ctx, "project_store", None)
+    if store is None:
+        root = getattr(ctx, "sandbox_dir", None)
+        try:
+            folder = Path(root) / "projects" / pid
+            return root is not None and folder.is_dir() and not folder.is_symlink()
+        except OSError:
+            return False
+    try:
+        return bool(store.get_project(pid))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @router.post("/api/upload", dependencies=[Security(verify_api_key)])
 async def upload_file(request: Request, file: UploadFile = File(...)):
     agent = get_agent(request)
+    _refuse_during_a_load(agent)
+    _qp = getattr(request, "query_params", None)
+    # The name is judged first: nothing below (the project scope makes its folder) runs for a
+    # refused one.
+    if not _transfer_name_ok(file.filename):
+        raise HTTPException(status_code=400, detail="Invalid filename")
     # When the uploading conversation focuses a project, land the upload in
     # its scoped dir so it joins the working set the model sees and the
-    # (scoped) file_system can read it. ?project_id=<id> names it outright;
+    # (scoped) file_system can read it. ?project_id=<id> names it outright
+    # (400 when unsafe, 404 when no such project: no folder is made for it);
     # otherwise the conversation named by ?session_id= / X-Ghost-Session
     # (§4SX B0: the focus is per conversation — no process-global fallback).
     from ..tools.file_system import project_scoped_sandbox
-    _qp = getattr(request, "query_params", None)
-    _explicit_pid = (_qp.get("project_id") if _qp else None) or _session_focus_pid(agent, request)
-    sandbox_dir = project_scoped_sandbox(agent.context, explicit_project_id=_explicit_pid)[0]
-    # Reject path traversal AND the absent-filename case explicitly.
-    if not file.filename or ".." in file.filename or file.filename.startswith("/"):
-        raise HTTPException(status_code=400, detail="Invalid filename")
+    _explicit_pid = _explicit_project_id(request)
+    if _explicit_pid is not None and not _project_exists(agent, _explicit_pid):
+        raise HTTPException(status_code=404, detail="project not found")
+    if _explicit_pid is None:
+        _focus = _session_focus_pid(agent, request)
+        _explicit_pid = _focus if _focus and _project_exists(agent, _focus) else None
     _hdrs = getattr(request, "headers", None) or {}
     _member_upload = parse_requester_role(_hdrs.get("X-Ghost-Requester")) == "member"
     if _member_upload:
         # A member's attachment never overwrites the owner's files (R6, CRIT):
-        # a fresh name at the sandbox ROOT, registered as a member file.
+        # a fresh name at the sandbox ROOT, registered as a member file. No
+        # project scope is built for it.
         import uuid as _uuid
-        _root_dir = getattr(agent.context, "sandbox_dir", None)
-        sandbox_dir = Path(_root_dir) if _root_dir is not None else sandbox_dir
+        sandbox_dir = Path(agent.context.sandbox_dir)
         _safe = re.sub(r"[^\w.\-]", "_", Path(file.filename).name)[:120] or "upload"
         stored_name = f"mu_{_uuid.uuid4().hex[:8]}_{_safe}"
     else:
+        sandbox_dir = project_scoped_sandbox(agent.context, explicit_project_id=_explicit_pid)[0]
         stored_name = file.filename
         # §4XY: `?on_conflict=rename` (the dashboard) keeps a file that is already there and
         # stores this one beside it as `name-2.ext`; without it an upload replaces, as before
@@ -3907,8 +4300,9 @@ async def download_file(request: Request, filename: str):
     # (§4QH, operator 2026-10-21: a shared thread uses each other's renders;
     # the §4QG per-member rule was removed). The owner's files → 404.
     _hdrs = getattr(request, "headers", None) or {}
-    if parse_requester_role(_hdrs.get("X-Ghost-Requester")) == "member":
-        _mine = set()
+    _member = parse_requester_role(_hdrs.get("X-Ghost-Requester")) == "member"
+    _mine = set()
+    if _member:
         if callable(getattr(agent, "_member_files", None)):
             try:
                 _mine = agent._member_files()   # loads the persisted store after a restart (R8)
@@ -3917,10 +4311,14 @@ async def download_file(request: Request, filename: str):
         if (not isinstance(_mine, set) or "/" in filename or "\\" in filename
                 or filename not in _mine):           # exactly one member file's name (R8)
             raise HTTPException(status_code=404, detail="File not found")
-    # Reject traversal explicitly (parity with /api/upload) then containment-check.
-    if ".." in filename or filename.startswith("/"):
+    # The same name rule as /api/upload (no traversal, no control character), then containment.
+    if not _transfer_name_ok(filename):
         raise HTTPException(status_code=404, detail="File not found")
     file_path = (sandbox_dir / filename).resolve()
+    if _member and not _is_member_file(sandbox_dir, file_path, _mine):
+        # the rule holds for the file that would be SERVED: a member file's name that is a
+        # link to an owner's file resolves to the owner's file
+        raise HTTPException(status_code=404, detail="File not found")
     # Fallback: when a project is active, artefact tools (image_generation,
     # execute-saved plots) write into <sandbox>/projects/<id>/, but the model
     # often emits a BARE link (`/api/download/plot.png`). If the bare path
@@ -3932,25 +4330,44 @@ async def download_file(request: Request, filename: str):
             and parse_requester_role(_hdrs.get("X-Ghost-Requester")) != "member"):   # never an owner project for a member (R9)
         # An explicit ?project_id=, else the named conversation's focus
         # (§4SX B0: no process-global project outside a request).
-        _qp = getattr(request, "query_params", None)
-        pid = (_qp.get("project_id") if _qp else None) or _session_focus_pid(agent, request)
+        pid = _explicit_project_id(request) or _session_focus_pid(agent, request)
         if isinstance(pid, str) and pid.strip():
             cand = (sandbox_dir / "projects" / pid.strip().lower() / filename).resolve()
-            if _is_within(sandbox_dir, cand) and cand.exists():
+            if _is_within(sandbox_dir, cand) and _path_exists(cand):
                 file_path = cand
     # §4OE-5b: a reply streamed live carries the model's BARE link before the
     # reply-side repair (§4OE-5) ran on the record — resolve a bare basename to
     # the ONE file of that name in the sandbox (ambiguous or absent → 404).
-    if (not file_path.exists() and "/" not in filename and "\\" not in filename
+    if (not _path_exists(file_path) and "/" not in filename and "\\" not in filename
             and parse_requester_role(_hdrs.get("X-Ghost-Requester")) != "member"):
         _uniq = unique_sandbox_file(sandbox_dir, filename)
         if _uniq is not None:
             pretty_log("Link Repaired", f"download route: {filename} → {os.path.relpath(_uniq, sandbox_dir)}",
                        level="WARNING", icon=Icons.WARN)
             file_path = _uniq
-    if not _is_within(sandbox_dir, file_path) or not file_path.exists():
+    if not _is_within(sandbox_dir, file_path) or not _path_exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
     return _pinned_file_response(sandbox_dir, file_path)
+
+
+def _path_exists(path: Path) -> bool:
+    """`Path.exists()` that answers False for a name the filesystem cannot hold (ENAMETOOLONG
+    raises there)."""
+    try:
+        return path.exists()
+    except (OSError, ValueError):
+        return False
+
+
+def _is_member_file(sandbox_dir, file_path: Path, member_files: set) -> bool:
+    """The member-file rule on a RESOLVED path: a file directly in the sandbox root whose own
+    name is a member file's."""
+    try:
+        return (file_path.parent == Path(sandbox_dir).resolve()
+                and file_path.name in member_files
+                and os.lstat(file_path).st_nlink == 1)       # a second name for an owner's file is not a member's file
+    except OSError:
+        return False
 
 
 def _pinned_file_response(sandbox_dir, file_path: Path):
@@ -4129,7 +4546,7 @@ async def catch_all(request: Request, path: str):
         )
     except Exception as e:
         await _booking.aclose()
-        pretty_log("Proxy Failed", f"{request.method} /{path}: {type(e).__name__}: {e}",
+        pretty_log("Proxy Failed", f"{request.method} /{_log_safe(path)}: {type(e).__name__}: {_log_safe(e, 300)}",
                    icon=Icons.FAIL, level="ERROR")
         return JSONResponse({"error": f"Proxy Error: {e}"}, 502)
     except BaseException:

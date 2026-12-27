@@ -84,7 +84,8 @@ async def test_proxy_forwards_key_query_params_and_status():
     args, kwargs = fake.request.call_args
     assert args[0] == "GET"
     assert args[1].endswith("/api/notifications/pending")
-    assert kwargs["params"] == {"consumer": "web-ui", "limit": "25"}
+    # pairs, as sent: a dict kept only the last of a repeated parameter
+    assert kwargs["params"] == [("consumer", "web-ui"), ("limit", "25")]
     assert kwargs["headers"]["X-Ghost-Key"] == server.GHOST_API_KEY
 
 

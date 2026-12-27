@@ -50,6 +50,11 @@ def _outside_call(llm, body):
     async def _json():
         return body
     req.json = _json
+
+    async def _body():
+        import json as _j
+        return _j.dumps(await _json()).encode()
+    req.body = _body
     resp = asyncio.new_event_loop().run_until_complete(routes.api_slot_outside_call(req))
     return resp.status_code, json.loads(resp.body)
 

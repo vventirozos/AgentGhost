@@ -27,7 +27,9 @@ from fastapi import APIRouter, HTTPException, Request, Security
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
-from .routes import _mark_foreground, api_key_header, get_agent, verify_api_key
+from .routes import (_log_internal_error, _mark_foreground, api_key_header, get_agent,
+                     verify_api_key)
+from .bodies import StrictJSONRoute
 from .games import (
     GameDependencyError,
     GameStateError,
@@ -37,6 +39,8 @@ from .games import (
     extract_explanation,
     extract_move_text,
     get_adapter,
+    history_refusal,
+    is_plain_text,
 )
 from ..utils.logging import Icons, pretty_log
 
@@ -79,7 +83,7 @@ async def verify_game_access(
     return await verify_api_key(request, api_key)
 
 
-game_router = APIRouter(prefix="/api/game",
+game_router = APIRouter(prefix="/api/game", route_class=StrictJSONRoute,
                         dependencies=[Security(verify_game_access)])
 
 _MAX_MOVE_ATTEMPTS = 3
@@ -117,9 +121,18 @@ async def game_move(req: GameMoveRequest, request: Request):
     if adapter is None:
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown game {req.game!r}. Available: "
+            detail=f"Unknown game {str(req.game)[:40]!r}. Available: "
                    f"{available_games()}.")
     agent = get_agent(request)
+    # the history is replayed and quoted to the model: bounded before either
+    _history_why = history_refusal(req.history)
+    if _history_why:
+        raise HTTPException(status_code=400, detail=_history_why)
+    # every one of these is echoed in an answer: text that cannot be encoded is refused unechoed
+    for _field in ("game", "state", "fen", "user_move"):
+        _value = getattr(req, _field)
+        if _value is not None and not is_plain_text(_value):
+            raise HTTPException(status_code=400, detail=f"{_field} is not valid text")
 
     # `state` is canonical; `fen` is the chess back-compat alias; missing
     # state means "start a new game from the initial position".
@@ -172,7 +185,7 @@ async def game_move(req: GameMoveRequest, request: Request):
             sample = adapter.legal_examples(game_state)
             raise HTTPException(
                 status_code=422,
-                detail=f"Illegal move '{req.user_move}'. Examples of legal "
+                detail=f"Illegal move '{req.user_move[:40]}'. Examples of legal "
                        f"moves here: {sample}")
         user_move_norm = applied.notation
         history.append(user_move_norm)
@@ -212,10 +225,12 @@ async def game_move(req: GameMoveRequest, request: Request):
             reply_text = str(
                 (data.get("choices") or [{}])[0]
                 .get("message", {}).get("content") or "")
-        except Exception as e:
-            logger.warning("game_move LLM call failed: %s", e)
+        except Exception:
+            # the upstream error text (URLs, hosts) stays in the log
+            _eid = _log_internal_error("game_move LLM call")
             raise HTTPException(status_code=502,
-                                detail=f"LLM request failed: {e}")
+                                detail=f"The model request failed (error id {_eid}). "
+                                       f"Retry the request.")
         finally:
             _mark_foreground(agent, -1)
         move_text = extract_move_text(reply_text)

@@ -2006,14 +2006,36 @@ class ProjectStore:
                                     "ORDER BY last_used_at DESC").fetchall()
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def is_a_release(project) -> bool:
+        """RELEASED, or archived FROM released (resume brings it back RELEASED): the
+        one answer for every surface that must leave a release as it is."""
+        if not isinstance(project, dict):
+            return False
+        status = str(project.get("status") or "").upper()
+        if status == ProjectStatus.RELEASED.value:
+            return True
+        meta = project.get("metadata") if isinstance(project.get("metadata"), dict) else {}
+        return (status == ProjectStatus.ARCHIVED.value
+                and str(meta.get("archived_from") or "").upper() == ProjectStatus.RELEASED.value)
+
     def update_project(self, project_id: str, metadata_replace: bool = False,
-                       **fields) -> bool:
+                       caller_edit: bool = False, **fields) -> bool:
         """Update project fields. ``metadata`` is MERGED (shallow) into the
         existing metadata by default — the blob carries system state
         (design_ledger, config, steps_used/cap, research index, runtime
         counters) that a whole-dict replace silently destroyed (a budget
         raise is now the owner's ``manage_projects action=budget``, §4MQ). Pass
-        ``metadata_replace=True`` for a deliberate full replacement."""
+        ``metadata_replace=True`` for a deliberate full replacement.
+
+        ``caller_edit=True`` marks a generic edit made for a caller (the
+        tool's ``update``, the REST PATCH), as opposed to the lifecycle
+        actions and the system's own bookkeeping. The release rule
+        (`ProjectStatus.RELEASED`) is enforced on it here, raising
+        ValueError: it cannot set RELEASED (only the release action does),
+        and a RELEASED project takes no edit from it except an archive
+        (``status=ARCHIVED`` alone); un-releasing is the unrelease action,
+        changes fork a version."""
         project_id = _canon_id(project_id)
         if not fields:
             return False
@@ -2026,6 +2048,11 @@ class ProjectStore:
                        if "status" in fields else None)
         kind_norm = (ProjectKind(fields["kind"].upper()).value
                      if "kind" in fields else None)
+        if caller_edit and status_norm == ProjectStatus.RELEASED.value:
+            raise ValueError(
+                "status=RELEASED cannot be set by an update — use the release "
+                "action (manage_projects action=release: the project DONE, usage "
+                "directions and a passing release rehearsal)")
         # Single BEGIN IMMEDIATE txn: the prior-status read, the metadata
         # read+merge, and the UPDATE are atomic across processes (mirrors
         # _atomic_metadata_update), so a concurrent writer can't interleave
@@ -2044,6 +2071,32 @@ class ProjectStore:
                     conn.execute("ROLLBACK")
                     return False
                 prev_status = row["status"]
+                _prev_up = (prev_status or "").upper()
+                try:
+                    _prev_meta = json.loads(row["metadata_json"] or "{}")
+                except Exception:
+                    _prev_meta = {}
+                if not isinstance(_prev_meta, dict):
+                    _prev_meta = {}
+                # §5AO r1: a release that was archived is still a release (resume brings it
+                # back RELEASED): archive, edit, resume changed a released project in 3 calls
+                _archived_release = (_prev_up == ProjectStatus.ARCHIVED.value and str(
+                    _prev_meta.get("archived_from") or "").upper() == ProjectStatus.RELEASED.value)
+                if (caller_edit and _archived_release and set(fields) == {"status"}
+                        and status_norm == ProjectStatus.ARCHIVED.value):
+                    conn.execute("ROLLBACK")
+                    return True                     # archiving what is archived: nothing to do
+                if caller_edit and _archived_release:
+                    raise ValueError(
+                        f"project {project_id} is an archived RELEASE (immutable): resume it "
+                        f"first; to change it fork a version (action=create_version)")
+                if (caller_edit and _prev_up == ProjectStatus.RELEASED.value
+                        and not (set(fields) == {"status"}
+                                 and status_norm == ProjectStatus.ARCHIVED.value)):
+                    raise ValueError(
+                        f"project {project_id} is RELEASED (immutable): an update can only "
+                        f"archive it. To change it fork a version (action=create_version); "
+                        f"to make it editable again use the unrelease action")
                 sets = []
                 values: List[Any] = []
                 for key, val in fields.items():
@@ -2058,6 +2111,9 @@ class ProjectStore:
                             if not isinstance(merged, dict):
                                 merged = {}
                             merged.update(val or {})
+                        if (status_norm == ProjectStatus.ARCHIVED.value and _prev_up
+                                and _prev_up != ProjectStatus.ARCHIVED.value):
+                            merged["archived_from"] = _prev_up      # as below, when the edit carries metadata too
                         sets.append("metadata_json = ?")
                         values.append(json.dumps(merged))
                     elif key == "status":
@@ -2069,6 +2125,13 @@ class ProjectStore:
                     else:
                         sets.append(f"{key} = ?")
                         values.append(val)
+                if (status_norm == ProjectStatus.ARCHIVED.value and _prev_up
+                        and _prev_up != ProjectStatus.ARCHIVED.value and "metadata" not in fields):
+                    # every way into ARCHIVED remembers what it was archived FROM (a PATCH
+                    # status=ARCHIVED did not: resume then brought a release back ACTIVE)
+                    _prev_meta["archived_from"] = _prev_up
+                    sets.append("metadata_json = ?")
+                    values.append(json.dumps(_prev_meta))
                 sets.append("updated_at = ?")
                 values.append(_now())
                 values.append(project_id)

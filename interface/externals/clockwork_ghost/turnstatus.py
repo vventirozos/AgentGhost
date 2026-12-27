@@ -516,9 +516,9 @@ async def stream_log_lines(url, on_line, on_state=None, verify_tls=True,
 
     ssl_ctx = None
     if url.startswith("wss://") and not verify_tls:
-        # The interface serves a self-signed cert and the hop is inside the
-        # tailnet (WireGuard-authenticated), exactly like the voice endpoints
-        # this client already calls with verification off.
+        # Only when the caller turned verification off (the client passes
+        # GHOST_VOICE_VERIFY_TLS, on by default): the certificate and its
+        # host name are then not checked on this connection.
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.check_hostname = False
         ssl_ctx.verify_mode = ssl.CERT_NONE

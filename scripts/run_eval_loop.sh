@@ -13,6 +13,10 @@
 #   scripts/run_eval_loop.sh "Your prompt here"                 # custom prompt, resets
 #   scripts/run_eval_loop.sh --no-reset "Follow-up prompt"      # custom prompt, no reset (for multi-turn tests)
 #
+# The turn is test traffic: it carries the probe mark and the agent's key
+# ($GHOST_API_KEY or the key file), both from scripts/live_agent.py.
+# GHOST_URL names another agent (default http://127.0.0.1:8000).
+#
 # Exit codes: 0 on HTTP 200 response, non-zero on transport error.
 
 set -u  # catch typos in var names; don't use -e because kill/xargs can exit 1 harmlessly
@@ -22,6 +26,8 @@ SANDBOX=$HOME/Data/AI/Data/sandbox
 MEMDIR=$HOME/Data/AI/Data/system/memory
 DEFAULT_PROMPT='Start a new project called "Build a log parser for Nginx access logs" — kind CODING, goal "Parse 1GB of access logs and emit per-endpoint latency stats".'
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
+AGENT_URL="${GHOST_URL:-http://127.0.0.1:8000}"
 RESET=true
 if [ "${1:-}" = "--no-reset" ]; then
     RESET=false
@@ -100,7 +106,8 @@ HTTP_CODE=$(curl -s -o /tmp/ghost_eval_response.json -w "%{http_code}" \
     -m 2100 \
     --connect-timeout 10 \
     -H "Content-Type: application/json" \
-    -X POST http://127.0.0.1:8000/api/chat \
+    -H @<(python3 "$HERE/live_agent.py" headers) \
+    -X POST "${AGENT_URL%/}/api/chat" \
     -d "$REQ_BODY")
 
 echo "LOG_END $(date '+%H:%M:%S')" >> "$LOG"

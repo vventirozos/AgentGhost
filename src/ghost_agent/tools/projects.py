@@ -3129,6 +3129,7 @@ _SYSTEM_METADATA_KEYS = ("probe_created", "autopilot", "research_brief_shas",
                          "constraints_done_retired",                     # §4UL: re-armed on a reopen
                          "lab_waits", "lab_waits_rounds",                # §4SX D4 r2 #13: the labs-host holds
                          "first_ready_at", "first_ready_req", "planned_done_at", "live", "archived_from",
+                         "release",                                      # §5AO: the release dossier (set by the release action)
                          "staged_deploys")                               # §4UY P1: the change log's own state
 #: §4MQ: the budget and the unattended gates' state — written by the system or
 #: by the owner's `action=budget`, never by the model's `metadata=` (a
@@ -3602,6 +3603,13 @@ def _released_guard(store: ProjectStore, project_id) -> Optional[str]:
         if not project_id:
             return None
         proj = store.get_project(project_id)
+        if (proj and str(proj.get("status", "")).upper() != "RELEASED"
+                and ProjectStore.is_a_release(proj)):
+            # §5AO r2: archived FROM released: resume brings it back RELEASED, so it takes
+            # no change while archived either (task_add, config, update all went through)
+            return (f"project {project_id} is an archived RELEASE (immutable). Resume it first "
+                    f"(manage_projects action=resume project_id={project_id}); to change it, "
+                    f"fork a new version with action=create_version. {FORK_ONLY_IF_ASKED}")
         if proj and str(proj.get("status", "")).upper() == "RELEASED":
             return (
                 f"project {project_id} is RELEASED (human-attested, "
@@ -4883,6 +4891,10 @@ async def tool_manage_projects(
         # ledger/config READ forms (no payload) stay allowed.
         _is_read_form = (
             (act == "ledger" and not (ledger or "").strip())
+            # `update status=ARCHIVED` alone is the archive action (allowed on a release, and
+            # a no-op on an archived one), not an edit
+            or (act == "update" and str(status or "").upper() == "ARCHIVED"
+                and not (title or goal or kind or metadata is not None))
             or (act == "config" and not (config_key or "").strip())
             or (act == "describe_file" and not (description or "").strip()
                 and not (file_path or payload or "").strip())
@@ -5402,7 +5414,10 @@ async def tool_manage_projects(
                                                      **({"kind": kind} if kind else {}),
                                                      **({"metadata": metadata} if metadata is not None else {})).items()}
                     if _other:
-                        store.update_project(project_id, **_other)
+                        try:
+                            store.update_project(project_id, caller_edit=True, **_other)
+                        except ValueError as _ve:      # the store's release rule
+                            return _err(str(_ve))
                     return await tool_manage_projects_for_model(context, action="archive", project_id=project_id)
                 # §4UM: only the OWNER closes a project (status=DONE) — `update` is an owner action
                 # (`_who_may_act`, §4UY P1: every field of it, not only DONE)
@@ -5415,7 +5430,10 @@ async def tool_manage_projects(
                 return _err("no updatable fields provided")
             _closing = (str(fields.get("status") or "").upper() == "DONE"
                         and str((store.get_project(project_id) or {}).get("status") or "").upper() != "DONE")
-            ok = store.update_project(project_id, **fields)
+            try:
+                ok = store.update_project(project_id, caller_edit=True, **fields)   # the store's release rule
+            except ValueError as e:
+                return _err(str(e))
             if not ok:
                 return _err(f"update matched no rows for {project_id} — nothing was changed.")
             if _closing:

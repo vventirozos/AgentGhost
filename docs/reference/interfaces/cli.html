@@ -442,5 +442,13 @@
 <pre><code>  ● I checked the tests: all 12 pass.
     ⎿  Ran 2 commands</code></pre>
 <p>A step without a sentence prints <code>● summary</code> in the muted colour; a step with a failed call prints <code>✕</code> in red (the summary says “(1 failed)”). The lines are a two-column <code>rich</code> grid, so a long sentence wraps under its first word. When the first reply text arrives, <code>stop(gap=True)</code> prints a blank line under the steps (only if a step was printed) so the reply stands apart from them; nothing prints after that; a retract (the text was taken back and the work goes on) starts a fresh printer. On the busy prompt the lines go through <code>busy.lock</code> and nothing prints once the prompt has detached. An error or Ctrl-C prints the held steps above the error or stop line (<code>stop()</code> in <code>_settle</code>; §4UY S12: the last step was dropped). The CLI sends <code>X-Ghost-Progress: 1</code> only while steps are on. <code>/progress on|off</code> (bare: show the setting) and <code>GHOST_CLI_PROGRESS=0</code> switch it. Tests: <code>tests/test_4ut_progress.py</code>, <code>tests/test_4uy_progress.py</code>.</p>
+<h2 id="5ao-cli">Stop, cut-off replies and <code>--probe</code> <span class="tag">2026-12-27 &sect;5AO</span></h2>
+<ul>
+  <li><strong>Stop names the agent's turn.</strong> Ctrl-C cancels the turn under the id the agent reported in the stream; when no id was reported yet, under the id the CLI sent (with the <code>probe-</code> prefix under <code>--probe</code>). Before, a probe turn was never cancelled and the CLI said it had finished. A rating (<code>/good</code>, <code>/bad</code>) uses the same id.</li>
+  <li><strong>The stop's answer is read.</strong> "cancelled", "already finished" (404 only), "refused" (403) or "unknown" for anything else.</li>
+  <li><strong>A reply that was cut off says so.</strong> A stream that ends without its end marker prints a note; in one-shot mode the note goes to stderr and the exit code is 1.</li>
+  <li><strong>A workspace load in part</strong> is reported as in part, with the counts, and the agent's note is shown.</li>
+  <li><strong>Under <code>--probe</code></strong> the agent's rules for a probe apply: the owner's sessions are neither listed nor usable, the owner's turn cannot be stopped, and <code>/load</code>, a notification mark and a memory correction are refused. <code>--key</code> shows in the process list; prefer <code>GHOST_API_KEY</code> or the key file.</li>
+</ul>
 </body>
 </html>

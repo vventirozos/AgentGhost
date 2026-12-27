@@ -15,6 +15,7 @@ Pre-fix worlds (each pin fails there):
 """
 import ast
 import asyncio
+import json
 import re
 import threading
 import time
@@ -179,12 +180,12 @@ def test_the_enumeration_fires_on_a_HELPER_BOUND_store_too():
     file-backed, fsyncing store straight on the event loop. This fails in
     the pre-round-3 world, where `direct_store_calls` saw nothing here."""
     src = _routes_source()
-    needle = "        sessions = await _store_call(store.list, limit=limit)\n"
+    needle = "        sessions = await _store_call(store.list, limit=limit, kinds=(\n"
     assert src.count(needle) == 1, "re-point this pin: sessions_list changed"
-    broken = src.replace(needle, "        sessions = store.list(limit=limit)\n")
+    broken = src.replace(needle, "        sessions = store.list(limit=limit, kinds=(\n")
     bad = direct_store_calls(broken)
     assert [b[0] for b in bad] == ["sessions_list"], bad
-    assert "get_session_store" in bad[0][2], bad
+    assert "_sessions" in bad[0][2], bad          # §5AO: the store comes through `_sessions(context)`
 
 
 def test_every_exemption_still_names_a_real_call():
@@ -242,6 +243,7 @@ async def test_store_call_times_out_instead_of_waiting_forever(monkeypatch):
 def _req(json_body, agent):
     req = MagicMock()
     req.json = AsyncMock(return_value=json_body)
+    req.body = AsyncMock(return_value=json.dumps(json_body).encode())      # §5AO: the routes read the bytes
     req.app.state.agent = agent
     return req
 

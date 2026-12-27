@@ -30,7 +30,7 @@ BOT_PATH = REPO / "interface" / "externals" / "slack_bot" / "main.py"
 
 @pytest.mark.parametrize("raw,expect", [
     ("owner", "owner"), ("member", "member"), (" Owner ", "owner"), ("MEMBER", "member"),
-    ("", ""), (None, ""), ("admin", ""), ("owner;member", ""), (42, ""),
+    ("", ""), (None, ""), ("admin", "member"), ("owner;member", "member"), (42, "member"),     # §5AO: a mark that is not "owner" is a member
 ])
 def test_parse_requester_role(raw, expect):
     assert parse_requester_role(raw) == expect

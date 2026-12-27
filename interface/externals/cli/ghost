@@ -1083,6 +1083,67 @@ def _never_sent(exc: BaseException) -> bool:
                       (NewConnectionError, ConnectTimeoutError))
 
 
+#: The agent renames a probe request's id to this prefix + the id sent
+#: (utils/logging.PROBE_REQUEST_PREFIX) before the turn registers.
+PROBE_ID_PREFIX = "probe-"
+
+
+def frame_request_id(obj: Any) -> str:
+    """The turn's id as the agent reports it in a stream frame
+    (``chatcmpl-<id>``), bare; "" when the frame carries none."""
+    rid = obj.get("id") if isinstance(obj, dict) else None
+    if not isinstance(rid, str) or not rid.startswith("chatcmpl-"):
+        return ""
+    return rid[len("chatcmpl-"):]
+
+
+def stop_id(request_id: str, reported: str = "", probe: bool = False) -> str:
+    """The id a stop must name: the one the agent reported for this turn;
+    with no frame yet, the id sent — prefixed when the request was a probe."""
+    if reported:
+        return reported
+    rid = str(request_id or "")
+    if probe and rid and not rid.startswith(PROBE_ID_PREFIX):
+        return PROBE_ID_PREFIX + rid
+    return rid
+
+
+def is_probe_api(api: Any) -> bool:
+    """Does this client mark its requests as probes (--probe)?"""
+    try:
+        return api.http.headers.get("X-Ghost-Origin") == "probe"
+    except AttributeError:
+        return False
+
+
+def load_verdict(data, n_messages: int) -> tuple:
+    """(text, style) for a workspace load the agent answered 200: `partial` (or anything
+    listed as left over or not written back) is not "restored"."""
+    d = data if isinstance(data, dict) else {}
+    left, missing = d.get("not_cleared") or [], d.get("unrestored") or []
+    if d.get("status") == "partial" or left or missing:
+        return (f"⚠ workspace restored IN PART ({n_messages} chat messages): "
+                f"{len(missing)} file(s) not written back, {len(left)} old entr(ies) not removed", "err")
+    return (f"✓ workspace restored ({n_messages} chat messages)", "ok")
+
+
+def stop_outcome(status: Any, data: Any) -> str:
+    """What the agent's answer to a stop means: "cancelled", "finished" (404:
+    it has no such running turn), "refused" (403: the key), or "unknown"
+    (any other answer: the stop did not take, the turn may still run)."""
+    if status == 200 and isinstance(data, dict) and data.get("cancelled"):
+        return "cancelled"
+    if status == 404:
+        return "finished"
+    if status == 403:
+        return "refused"
+    return "unknown"
+
+
+#: Said when a reply's stream ends with neither [DONE] nor an error.
+CUT_OFF_NOTE = "the reply was cut off — the stream ended before the agent finished it"
+
+
 #: How the agent ENDS the reply of a turn stopped cooperatively — by anyone
 #: (core/agent.py, the TurnCancelled handler: "<partial>\n\n_(Turn cancelled:
 #: <reason>.)_", or the note + " No output was produced before the
@@ -1926,6 +1987,10 @@ class GhostCLI:
                         obj = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    if self._streamed.get("turn_id", ("", ""))[0] != request_id:
+                        _rid = frame_request_id(obj)
+                        if _rid:               # shared with the prompt thread
+                            self._streamed["turn_id"] = (request_id, _rid)
                     if (set(obj.get("ghost") or {}) - {"usage", "labelable", "progress"}
                             or (obj.get("choices") or [{}])[0].get("delta", {}).get("content")):
                         self._streamed["any"] = True   # the turn ran (r16)
@@ -2010,6 +2075,10 @@ class GhostCLI:
         # prompt's after-turn step alone (nothing else changes on this flag).
         # A clean reply with no text (tool- or image-only) is NOT a stop: only
         # a retract followed by no reply is (review r4).
+        if (not saw_done and not self._turn_interrupted
+                and not (busy is not None and busy.detached)):
+            # Neither [DONE] nor an error: the connection ended mid-reply.
+            note(f"⚠ {CUT_OFF_NOTE}; /turns to check", "notice")
         self._turn_stopped = bool(
             saw_done and not self._turn_interrupted
             and ((saw_retract and not printer.text.strip())
@@ -2056,7 +2125,8 @@ class GhostCLI:
             if self._sig is not None:
                 self._sig["raise"] = False  # answered: the wait is over (r14)
             status, data = answer
-            if status == 200 and isinstance(data, dict) and data.get("cancelled"):
+            outcome = stop_outcome(status, data)
+            if outcome == "cancelled":
                 if not done["said"]:
                     self.notice("⛔ aborted — agent turn cancelled", "mute")
                     done["said"] = True
@@ -2066,6 +2136,14 @@ class GhostCLI:
                     self._claim(back)
             elif done["said"]:
                 return
+            elif outcome == "refused":
+                self.notice("⛔ aborted locally — the agent refused the key "
+                            "(HTTP 403), so the turn was NOT cancelled and may "
+                            "still be running", "mute")
+            elif outcome == "unknown":
+                self.notice(f"⛔ aborted locally — the stop did not reach the "
+                            f"agent (HTTP {status}); the turn may still be "
+                            f"running; /turns to check, /cancel to retry", "mute")
             elif not started:
                 self.notice("⛔ the agent had no running turn to cancel — it may "
                             "not have registered it yet and may still run it; "
@@ -2076,7 +2154,10 @@ class GhostCLI:
 
         try:
             kw = {"timeout": timeout} if timeout else {}
-            answer = self.api.cancel_turn(request_id=request_id, **kw)
+            sent, reported = self._streamed.get("turn_id", ("", ""))
+            answer = self.api.cancel_turn(request_id=stop_id(
+                request_id, reported if sent == request_id else "",
+                is_probe_api(self.api)), **kw)
             answered()
         except requests.RequestException as e:
             if restore and _never_sent(e):
@@ -2872,7 +2953,11 @@ class GhostCLI:
             # Keep the request_id — it is the ONLY handle a 👍/👎 has on
             # this turn's trajectory (the agent stamps X-Request-ID as the
             # trajectory's req_id, which /api/feedback resolves against).
-            self.turns.append({"req_id": request_id, "prompt": line[:60],
+            # the id the agent ran the turn under, when it said (a probe's is prefixed)
+            _sent, _reported = self._streamed.get("turn_id", ("", ""))
+            self.turns.append({"req_id": stop_id(request_id, _reported if _sent == request_id else "",
+                                                 is_probe_api(self.api)),
+                               "prompt": line[:60],
                                "interrupted": self._turn_interrupted,
                                "unlabelable": getattr(self, "_turn_unlabelable", False),
                                "label": None})
@@ -3258,7 +3343,10 @@ class GhostCLI:
         records = data.get("records", [])
         watermark = data.get("watermark", 0)
         if data.get("baseline"):
-            self.api.notifications_ack(NOTIFY_CONSUMER, watermark)
+            _st, _ = self.api.notifications_ack(NOTIFY_CONSUMER, watermark)
+            if _st != 200:
+                return self.notice(f"the agent did not take the notification mark (HTTP {_st}); "
+                                   "nothing changed", "err")
             return self.notice("notification feed baselined — new agent "
                                "activity will show up here from now on", "mute")
         if not records:
@@ -3352,7 +3440,9 @@ class GhostCLI:
             if restored:
                 self.history = list(restored)
                 self._reset_turn_refs()   # restored turns carry no req_ids
-            self.notice(f"✓ workspace restored ({len(restored)} chat messages)", "ok")
+            self.notice(*load_verdict(data, len(restored)))
+            if isinstance(data, dict) and data.get("note"):
+                self.notice(str(data["note"])[:400], "mute")
         else:
             self.fail(status, data)
 
@@ -3644,6 +3734,7 @@ def one_shot(api: GhostAPI, prompt: str, session_id: str | None,
     # Kept in a name (it used to be inlined into the header dict) so the
     # Ctrl-C path below can cancel THIS turn server-side.
     request_id = uuid.uuid4().hex[:16]
+    reported_id = ""                   # the turn's id as the agent's frames give it
 
     def _finish() -> None:
         """Flush the still-open block. Reached from the normal path AND
@@ -3707,6 +3798,7 @@ def one_shot(api: GhostAPI, prompt: str, session_id: str | None,
                     obj = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                reported_id = reported_id or frame_request_id(obj)
                 if obj.get("error"):
                     print(f"ghost: {api.error_of(obj)}", file=sys.stderr)
                     got_error = True
@@ -3756,6 +3848,9 @@ def one_shot(api: GhostAPI, prompt: str, session_id: str | None,
             _finish()
             if not render:
                 sys.stdout.write("\n")
+            if not saw_done and not got_error:
+                print(f"ghost: {CUT_OFF_NOTE}", file=sys.stderr)
+                return 1
             return 1 if got_error else 0
     except KeyboardInterrupt:
         # Turns are globally SERIALIZED on the agent: an abandoned one-shot
@@ -3765,11 +3860,16 @@ def one_shot(api: GhostAPI, prompt: str, session_id: str | None,
         # own. Same cancel, same request id.
         _finish()
         try:
-            status, data = api.cancel_turn(request_id=request_id)
-            cancelled = (status == 200 and isinstance(data, dict)
-                         and data.get("cancelled"))
-            print("ghost: aborted — agent turn cancelled" if cancelled
-                  else "ghost: aborted (turn already finished)",
+            status, data = api.cancel_turn(request_id=stop_id(
+                request_id, reported_id, is_probe_api(api)))
+            print({"cancelled": "ghost: aborted — agent turn cancelled",
+                   "finished": "ghost: aborted (turn already finished)",
+                   "refused": "ghost: aborted locally — the agent refused the "
+                              "key (HTTP 403); the turn was NOT cancelled and "
+                              "may still hold the lock",
+                   "unknown": f"ghost: aborted locally — the stop did not "
+                              f"reach the agent (HTTP {status}); the turn may "
+                              f"still hold the lock"}[stop_outcome(status, data)],
                   file=sys.stderr)
         except (requests.RequestException, KeyboardInterrupt):
             print("ghost: aborted locally — could not reach the agent to "
@@ -3786,7 +3886,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Ghost Agent CLI — chat, sessions, files, projects, ops.")
     parser.add_argument("--url", default=DEFAULT_HOST, help="Agent URL")
-    parser.add_argument("--key", default=DEFAULT_KEY, help="API key (X-Ghost-Key)")
+    parser.add_argument("--key", default=DEFAULT_KEY,
+                        help="API key (X-Ghost-Key). A key given here is visible to "
+                             "every user of this machine in the process list (ps): "
+                             "prefer the GHOST_API_KEY environment variable or the "
+                             "key file, which are read when --key is absent")
     parser.add_argument("-p", "--prompt", metavar="TEXT",
                         help="one-shot: send TEXT ('-' reads stdin), print reply, exit")
     parser.add_argument("--session", metavar="ID",

@@ -67,6 +67,16 @@ enum VoiceWire {
         return stopped(code: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: d)
     }
 
+    /// The request that says a reply arrived here whole: without it the interface sends a "reply ready" push.
+    static func ackRequest(task: String, base: URL, key: String) -> URLRequest? {
+        guard !task.isEmpty, task.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return nil }
+        return request(base, "api/chat/ack/\(task)", key: key, json: [:], timeout: 10)
+    }
+    /// (not waited for: the reply is already here)
+    static func ack(task: String, base: URL, key: String) {
+        if let r = ackRequest(task: task, base: base, key: key) { Task { _ = try? await net.data(for: r) } }
+    }
+
     /// What the agent accepted for a request and never read: to be asked as a request of its own.
     static func leftovers(session: String, base: URL, key: String) async -> [String] {
         let d = try? await checked(request(base, "api/turn/inbox/leftovers", key: key, json: ["session_id": session], timeout: 15))
@@ -108,7 +118,8 @@ enum VoiceWire {
             let (bytes, resp) = try await net.bytes(for: r)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else { await event(.failed(code == 401 || code == 403 ? "The agent refused the key. Check it in Settings." : "The agent answered with error \(code).")); return }
-            if let t = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Task-ID"), !t.isEmpty { await event(.task(t)) }
+            let task = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Task-ID") ?? ""
+            if !task.isEmpty { await event(.task(task)) }
             var buf: [UInt8] = [], failed = false
             func line() async -> Bool {                              // true: the stream is over
                 defer { buf.removeAll(keepingCapacity: true) }
@@ -120,8 +131,9 @@ enum VoiceWire {
                 }
                 return false
             }
-            for try await b in bytes { if b != 10 { buf.append(b) } else if await line() { return } }
-            if await line() { return }
+            // only the agent's own end is a reply received: a stream that broke, or was stopped, is not acknowledged
+            for try await b in bytes { if b != 10 { buf.append(b) } else if await line() { ack(task: task, base: base, key: key); return } }
+            if await line() { ack(task: task, base: base, key: key); return }
             await event(failed ? .finished : .failed("The reply was cut off."))
         } catch is CancellationError { await event(.finished) }
         catch let e as URLError where e.code == .cancelled { await event(.finished) }

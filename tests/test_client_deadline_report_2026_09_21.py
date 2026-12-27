@@ -197,7 +197,9 @@ class _Req:
     def __init__(self, body, headers):
         self._body = body; self.headers = headers; self.method = "POST"; self.query_params = {}
     async def json(self): return self._body
-    async def body(self): return b""
+    async def body(self):
+        import json as _j
+        return _j.dumps(self._body).encode()
 
 
 @pytest.mark.parametrize("header, want", [("1800", 1800.0), ("abc", 0.0), ("", 0.0), (None, 0.0), ("-5", 0.0),

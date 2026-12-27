@@ -3857,6 +3857,21 @@ _REQ_START: dict = {}
 _REQ_START_MAX = 256
 
 
+def forget_conversation_marks(session_id: str, conversation_key: str = "") -> None:
+    """§5AO: a cleared or deleted conversation keeps no hold, no handed-back mark and no
+    open preview. They had outlived `/clear` until their own time limits."""
+    sid = str(session_id or "")
+    if not sid:
+        return
+    with _PLANS_LOCK:
+        _HOLDS.pop(sid, None)
+        for _k in [k for k in _HANDED_BACK if k[0] == sid]:
+            _HANDED_BACK.pop(_k, None)
+        if conversation_key:
+            for _t in [t for t, p in _FORGET_PLANS.items() if p.get("conv") == str(conversation_key)]:
+                _FORGET_PLANS.pop(_t, None)
+
+
 def note_queued_withdrawal(session_id: str, kind: str, text: str) -> bool:
     """A message the user sent to conversation ``session_id`` while a turn
     may be running or waiting, at the moment it is ACCEPTED (a confirm can run

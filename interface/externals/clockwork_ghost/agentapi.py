@@ -22,10 +22,13 @@ import asyncio
 import calendar
 import math
 import os
+import posixpath
 import re
 import tempfile
 import time
+import unicodedata
 import uuid
+from urllib.parse import quote, unquote, urlsplit
 
 SESSION_PATH = os.environ.get("GHOST_SESSION_STATE", "~/.ghost_session_id")
 # The agent's own guard (core/sessions.py `_ID_RE`): an id outside it is
@@ -40,6 +43,105 @@ def headers(key: str, request_id: str = "") -> dict:
     if request_id:
         h["X-Request-ID"] = request_id
     return h
+
+
+# ── links in a reply ────────────────────────────────────────────────────────
+# A reply is the model's text. Its `/api/download/…` target was pasted into an
+# agent URL and requested with the key: `/api/download/../sessions/<id>` asked
+# another route (httpx folds `..`). The same rule as the Slack bot's
+# `download_name`; tests/test_5ao_client_download_links.py runs both, and the
+# agent's own link rule, on one list of links.
+DOWNLOAD_PREFIX = "/api/download/"
+_DOWNLOAD_NAME_MAX = 512
+_DOWNLOAD_FORBIDDEN = frozenset("?#\\)\"'>")
+
+
+def download_name(target):
+    """The file name a `/api/download/<name>` link asks for, or None when the
+    client does not follow it: `/`-separated segments, none empty, `.` or
+    `..`, no `?`, `#`, backslash, whitespace, control character, or a
+    character that ends a link. A percent-encoded name is decoded once."""
+    if not isinstance(target, str) or not target.startswith(DOWNLOAD_PREFIX):
+        return None
+    name = target[len(DOWNLOAD_PREFIX):]
+    if not name or len(name) > _DOWNLOAD_NAME_MAX:
+        return None
+    for ch in name:
+        if ch in _DOWNLOAD_FORBIDDEN or ch.isspace() or unicodedata.category(ch)[0] == "C":
+            return None
+    if "%" in name:
+        # the agent keeps a link it finds URL-encoded (markdown needs a space written
+        # `%20`): decode ONCE, then judge the name that will be asked for
+        try:
+            name = unquote(name, errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
+    return name if _plain_name(name) else None
+
+
+def _plain_name(name) -> bool:
+    """A decoded name: `/`-separated segments, none empty, `.` or `..`; no backslash,
+    no control character, no whitespace but the plain space."""
+    if not isinstance(name, str) or not name or len(name) > _DOWNLOAD_NAME_MAX:
+        return False
+    for ch in name:
+        if ch == "\\" or unicodedata.category(ch)[0] == "C" or (ch.isspace() and ch != " "):
+            return False
+    return not any(seg in ("", ".", "..") or seg != seg.strip() for seg in name.split("/"))
+
+
+def _sent_path(url):
+    """(scheme, host:port, path) of `url` as the HTTP library sends it — with
+    `.`/`..` folded, whether written plainly or percent-encoded."""
+    parts = urlsplit(url)
+    path = posixpath.normpath(unquote(parts.path)) if parts.path else ""
+    if parts.path.endswith("/") and not path.endswith("/"):
+        path += "/"
+    return parts.scheme, parts.netloc, path, parts.query
+
+
+def download_url(base: str, target):
+    """The agent URL for a reply's download link, each segment percent-quoted
+    — or None (not a download name, or the address that would be requested
+    is not under `/api/download/`)."""
+    name = download_name(target)
+    if name is None or not isinstance(base, str):
+        return None
+    url = base + DOWNLOAD_PREFIX + "/".join(quote(seg, safe="") for seg in name.split("/"))
+    return url if is_download_url(url, base) else None
+
+
+def is_download_url(url, base: str) -> bool:
+    try:
+        scheme, host, path, query = _sent_path(url)
+        b_scheme, b_host, b_path, _ = _sent_path(base)
+    except Exception:  # noqa: BLE001
+        return False
+    want = b_path.rstrip("/") + DOWNLOAD_PREFIX
+    return ((scheme, host) == (b_scheme, b_host) and not query
+            and path.startswith(want) and len(path) > len(want))
+
+
+def web_link(link):
+    """`link` when it may be handed to the system browser (http or https with
+    a host), else None. A reply's link can name any scheme: `file:`, `smb:`…"""
+    if not isinstance(link, str):
+        return None
+    try:
+        parts = urlsplit(link.strip())
+    except ValueError:
+        return None
+    return link.strip() if parts.scheme.lower() in ("http", "https") and parts.netloc else None
+
+
+#: said when a stream ends with neither `[DONE]` nor an error frame
+CUT_OFF_NOTE = "the reply was cut off — the connection ended before the agent finished"
+
+
+def stream_cut_off(saw_done: bool, got_error: bool, stopped: bool) -> bool:
+    """Did the reply end without the agent saying so? An error frame is shown
+    as itself, and a stop the operator asked for is reported as "stopped."."""
+    return not (saw_done or got_error or stopped)
 
 
 # ── errors, in words ────────────────────────────────────────────────────────

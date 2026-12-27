@@ -282,6 +282,12 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/sessions.py', 'SessionStore._write', 'os.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/sessions.py', 'SessionStore._evict', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/sessions.py', 'SessionStore._evict', '.unlink'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/sessions.py', 'SessionStore._foreign', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/sessions.py', 'SessionStore.delete', '.unlink'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/sessions.py', 'SessionStore.get', '.read_text'):

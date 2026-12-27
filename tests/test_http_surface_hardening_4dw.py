@@ -442,12 +442,17 @@ def test_agent_rejects_a_body_over_the_upload_cap():
     assert r.status_code == 413
 
 
-def test_body_cap_leaves_bodyless_methods_alone():
-    """A GET must not be routed through the counting receive at all."""
-    from ghost_agent.api.body_limit import _CAPPED_METHODS
-    assert "GET" not in _CAPPED_METHODS
-    r = _agent_client().get("/health", headers={"X-Ghost-Key": "test-ghost-key"})
+def test_body_cap_covers_every_method_and_leaves_a_bodyless_get_alone():
+    """A GET without a body passes; a GET WITH an oversized body is capped
+    like any other method (the catch-all proxy forwards it). This test used
+    to pin GET as uncapped."""
+    from ghost_agent.api.body_limit import max_json_bytes
+    client = _agent_client()
+    r = client.get("/health", headers={"X-Ghost-Key": "test-ghost-key"})
     assert r.status_code != 413
+    r = client.request("GET", "/health", content=b"x" * (max_json_bytes() + 1),
+                       headers={"X-Ghost-Key": "test-ghost-key"})
+    assert r.status_code == 413
 
 
 def test_cap_for_path_is_path_aware():

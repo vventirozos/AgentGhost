@@ -18,6 +18,9 @@ from ghost_agent.core.turns import TurnRegistry
 from ghost_agent.memory.projects import ProjectStore
 from ghost_agent.tools import checklist as CL
 
+from types import SimpleNamespace as _NS
+_REQ = _NS(headers={})        # §5AO: the route reads the caller marks
+
 
 class Pad(dict):
     def set(self, k, v, namespace=None):
@@ -53,7 +56,7 @@ def _kept(c, sid):
 async def test_a_deleted_session_leaves_nothing_for_the_next_message_under_its_id(ctx):
     ctx.sessions.append_turn("mine", [{"role": "user", "content": "hi"}], "hello")
     assert _kept(ctx, "mine") == (True, True, True)
-    r = await R.sessions_delete(None, "mine")
+    r = await R.sessions_delete(_REQ, "mine")
     assert r.status_code == 200 and ctx.sessions.get("mine") is None
     assert _kept(ctx, "mine") == (False, False, False)
     assert _kept(ctx, "other") == (True, True, True)
@@ -61,14 +64,14 @@ async def test_a_deleted_session_leaves_nothing_for_the_next_message_under_its_i
 
 async def test_the_notes_go_even_when_no_message_was_stored(ctx):
     with pytest.raises(HTTPException) as e:
-        await R.sessions_delete(None, "mine")
+        await R.sessions_delete(_REQ, "mine")
     assert e.value.status_code == 404 and _kept(ctx, "mine") == (False, False, False)
 
 
 @pytest.mark.parametrize("sid", ["slack:dm:U1", " slack:dm:U1", " other"])
 async def test_an_id_that_is_no_session_forgets_nothing(ctx, sid):
     with pytest.raises(HTTPException) as e:
-        await R.sessions_delete(None, sid)
+        await R.sessions_delete(_REQ, sid)
     assert e.value.status_code == 404
     assert _kept(ctx, "slack:dm:U1") == _kept(ctx, "other") == (True, True, True)
 
@@ -91,7 +94,7 @@ def _scope(key):
 async def test_the_conversations_checklist_goes_and_a_projects_stays(ctx):
     mine, other, project = _list(ctx, "session:mine"), _list(ctx, "session:other"), _list(ctx, "project")
     with pytest.raises(HTTPException):
-        await R.sessions_delete(None, "mine")
+        await R.sessions_delete(_REQ, "mine")
     assert not CL.load(ctx, mine)["items"] and CL.load(ctx, other)["items"] and CL.load(ctx, project)["items"]
 
 
@@ -100,7 +103,7 @@ async def test_unread_messages_go_with_the_conversation(ctx):
         with ctx.turns._lock:
             ctx.turns._add_leftovers_locked(sid, "owner", [{"text": "and the ferry?", "ts": 1.0}], tag="")
     with pytest.raises(HTTPException):
-        await R.sessions_delete(None, "mine")
+        await R.sessions_delete(_REQ, "mine")
     assert ctx.turns.take_leftovers("mine", kind="owner") == []
     assert ctx.turns.take_leftovers("other", kind="owner") == ["and the ferry?"]
 
@@ -109,17 +112,17 @@ async def test_a_running_request_would_store_it_again_so_nothing_is_deleted(ctx)
     ctx.sessions.append_turn("mine", [{"role": "user", "content": "hi"}], "hello")
     turn = ctx.turns.register("r1", session_id="mine", kind="owner")          # still waiting counts too
     with pytest.raises(HTTPException) as e:
-        await R.sessions_delete(None, "mine")
+        await R.sessions_delete(_REQ, "mine")
     assert e.value.status_code == 409 and "still running" in e.value.detail
     assert ctx.sessions.get("mine") is not None and _kept(ctx, "mine") == (True, True, True)
     ctx.turns.unregister("r1", turn)
-    assert (await R.sessions_delete(None, "mine")).status_code == 200
+    assert (await R.sessions_delete(_REQ, "mine")).status_code == 200
 
 
 async def test_another_conversations_request_is_no_reason_to_refuse(ctx):
     ctx.sessions.append_turn("mine", [{"role": "user", "content": "hi"}], "hello")
     ctx.turns.register("r1", session_id="other", kind="owner")
-    assert (await R.sessions_delete(None, "mine")).status_code == 200
+    assert (await R.sessions_delete(_REQ, "mine")).status_code == 200
 
 
 async def test_a_file_that_cannot_be_removed_is_not_answered_as_gone(ctx, monkeypatch):
@@ -133,7 +136,7 @@ async def test_a_file_that_cannot_be_removed_is_not_answered_as_gone(ctx, monkey
         return real(self, *a, **k)
     monkeypatch.setattr(Path, "unlink", _refuse)
     with pytest.raises(HTTPException) as e:
-        await R.sessions_delete(None, "mine")
+        await R.sessions_delete(_REQ, "mine")
     assert e.value.status_code == 500 and ctx.sessions.get("mine") is not None
 
 
@@ -144,18 +147,18 @@ async def test_notes_that_cannot_be_forgotten_leave_the_messages(ctx, monkeypatc
         raise RuntimeError("database is locked")
     monkeypatch.setattr(ctx.project_store, "clear_focus", _locked)
     with pytest.raises(HTTPException) as e:
-        await R.sessions_delete(None, "mine")
+        await R.sessions_delete(_REQ, "mine")
     assert e.value.status_code == 500 and ctx.sessions.get("mine") is not None
 
 
 async def test_without_a_session_store_the_notes_still_go(ctx):
     ctx.session_store = None
     with pytest.raises(HTTPException) as e:
-        await R.sessions_delete(None, "mine")
+        await R.sessions_delete(_REQ, "mine")
     assert e.value.status_code == 404 and _kept(ctx, "mine") == (False, False, False)
 
 
 async def test_an_agent_without_those_stores_still_deletes(ctx):
     ctx.sessions.append_turn("mine", [{"role": "user", "content": "hi"}], "hello")
     ctx.scratchpad = ctx.project_store = None
-    assert (await R.sessions_delete(None, "mine")).status_code == 200
+    assert (await R.sessions_delete(_REQ, "mine")).status_code == 200

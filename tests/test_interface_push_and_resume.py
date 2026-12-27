@@ -147,6 +147,12 @@ class TestTaskStateAndAck:
             assert r.json() == {"exists": True, "done": False, "error": None,
                                 "truncated": False, "cancelled": False,
                                 "chunks": 2, "request_id": None}
+            # an ack says "the reply was shown": refused while the turn still runs (it silenced the
+            # push for a reply that then finished unread), accepted once it is done
+            r = client.post("/api/chat/ack/t-live", headers=AUTH)
+            assert (r.status_code, r.json()) == (409, {"error": "still running"})
+            assert not server.active_chat_tasks["t-live"].get("client_acked")
+            server.active_chat_tasks["t-live"]["done"] = True
             r = client.post("/api/chat/ack/t-live", headers=AUTH)
             assert r.json() == {"ok": True}
             assert server.active_chat_tasks["t-live"]["client_acked"] is True

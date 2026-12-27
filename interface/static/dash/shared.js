@@ -40,11 +40,19 @@ function _neutraliseRemoteImages(html) {
             return;
         }
         if (/^data:image\//i.test(src) || _ownApiUrl(src, '/api/download/')) return;
+        const label = `🖼 ${img.getAttribute('alt') || 'remote image'} (not loaded)`;
+        let scheme = '';
+        try { scheme = new URL(src, window.location.href).protocol; } catch (e) { scheme = ''; }
+        if (scheme !== 'http:' && scheme !== 'https:') {
+            // a `data:text/html` or other non-web source is no link to open: text only
+            img.replaceWith(document.createTextNode(label));
+            return;
+        }
         const a = document.createElement('a');
         a.setAttribute('href', src);
         a.setAttribute('rel', 'noopener noreferrer');
         a.setAttribute('target', '_blank');
-        a.textContent = `🖼 ${img.getAttribute('alt') || 'remote image'} (not loaded)`;
+        a.textContent = label;
         img.replaceWith(a);
     });
     return t.innerHTML;

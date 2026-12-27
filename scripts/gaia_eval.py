@@ -43,6 +43,7 @@ except ImportError:
     load_dataset = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from live_agent import agent_key, probe_headers  # noqa: E402
 # Prompt, extraction, and scoring all live in the dep-free scorer module (the
 # single source of truth, unit-tested in tests/test_gaia_scorer.py).
 from gaia_scorer import GAIA_SYSTEM_PROMPT, extract_final_answer, question_scorer
@@ -129,11 +130,10 @@ def main() -> int:
                         "exists within the benchmark).")
     args = p.parse_args()
 
-    api_key = os.environ.get("GHOST_API_KEY", "")
-    if not api_key:
-        print("WARNING: GHOST_API_KEY unset — auth-protected routes will reject",
+    if not agent_key():
+        print("WARNING: no agent key ($GHOST_API_KEY or the key file) — auth-protected routes will reject",
               file=sys.stderr)
-    headers = {"X-Ghost-Key": api_key}
+    headers = probe_headers()               # the upload and every task: test traffic
 
     if args.tasks_file:
         print(f"[gaia] loading LOCAL tasks from {args.tasks_file} (offline pilot)")

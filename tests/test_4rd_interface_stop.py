@@ -83,7 +83,9 @@ async def test_a_stream_that_ends_inside_the_grace_is_not_cut(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_refused_agent_cancel_cuts_the_relay_at_once(monkeypatch):
+async def test_a_refused_agent_cancel_leaves_the_relay_running(monkeypatch):
+    """Was `..._cuts_the_relay_at_once`: the turn the agent would not stop runs on, and with the relay cut its
+    reply could no longer be read through the task. The refusal is answered without the drain grace."""
     monkeypatch.setenv("GHOST_API_KEY", "x")
     from interface import server
 
@@ -94,14 +96,19 @@ async def test_a_refused_agent_cancel_cuts_the_relay_at_once(monkeypatch):
 
     async def post(*a, **k):
         return MagicMock(status_code=404, json=lambda: {"cancelled": False})
-    server.active_chat_tasks["4rd-refused"] = _task(request_id="abcd1234", background_task=bg)
+    monkeypatch.setattr(server, "STOP_DRAIN_GRACE_S", 30.0)
+    task = _task(request_id="abcd1234", background_task=bg)
+    server.active_chat_tasks["4rd-refused"] = task
     try:
         with patch.object(server, "_get_http_client", return_value=MagicMock(post=post)):
-            await asyncio.wait_for(server.chat_cancel_proxy("4rd-refused"), 1.0)
+            out = await asyncio.wait_for(server.chat_cancel_proxy("4rd-refused"), 1.0)
         await asyncio.sleep(0)
-        assert bg.cancelled()
+        assert not bg.done()
+        assert out["status"] == "not_cancelled" and out["agent"]["cancelled"] is False
+        assert task["done"] is False and task["cancelled"] is False
     finally:
         server.active_chat_tasks.pop("4rd-refused", None)
+        bg.cancel()
 
 
 @pytest.mark.asyncio

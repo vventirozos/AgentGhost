@@ -39,6 +39,8 @@ from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import probe_headers  # noqa: E402
 
 BASE = os.environ.get("GHOST_AGENT_URL", "http://127.0.0.1:8000")
 KEY_FILE = Path(os.path.expanduser(os.environ.get("GHOST_API_KEY_FILE", "~/Data/AI/.ghost_api_key")))
@@ -74,7 +76,7 @@ def _key() -> str:
 
 
 def _health() -> dict:
-    req = urllib.request.Request(BASE + "/api/health", headers={"X-Ghost-Key": _key()})
+    req = urllib.request.Request(BASE + "/api/health", headers=probe_headers(_key()))
     with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read())
 
@@ -101,8 +103,8 @@ def brought(dials):
 
 
 def chat(prompt: str, rid: str, arm: str, bring) -> str:
-    h = {"Content-Type": "application/json", "X-Ghost-Key": _key(), "User-Agent": "ghost-functional-test",
-         "X-Ghost-Origin": "probe", "X-Request-ID": rid}
+    h = probe_headers(_key(), {"Content-Type": "application/json", "User-Agent": "ghost-functional-test",
+                               "X-Request-ID": rid})
     if arm == "without":
         h["X-Ghost-Arm"] = "no_self_image"
     elif bring is not None:

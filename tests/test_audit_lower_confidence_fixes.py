@@ -65,8 +65,8 @@ async def test_verify_api_key_uses_constant_time_compare():
 
 
 def test_routes_uses_compare_digest():
-    from ghost_agent.api import routes
-    src = inspect.getsource(routes.verify_api_key)
+    from ghost_agent.api import callers       # §5AO: the one key check, shared by the gate and the route
+    src = inspect.getsource(callers.key_ok)
     assert "compare_digest" in src
     assert "api_key != " not in src  # the old non-constant-time compare is gone
 

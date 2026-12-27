@@ -18,11 +18,11 @@ ASGI layer, in front of parsing:
   * chunked / undeclared                    -> count bytes as they arrive
     and abort the moment the running total crosses the cap.
 
-Deliberately modelled on the interface's proven implementation rather than
-invented fresh, including the two non-obvious parts: `_BodyTooLarge` is a
-BaseException so it survives FastAPI's body-parsing `except Exception` and
-the handlers' own broad excepts, and DELETE is capped because the agent
-reads DELETE bodies (`/api/delete`).
+`BodyTooLarge` is a BaseException so it survives FastAPI's body-parsing
+`except Exception` and the handlers' own broad excepts. Every method is
+capped (the catch-all proxy forwards the body of any method it serves), and
+the larger caps go only to a POST on the exact path of a route that takes
+such a body.
 
 Deliberately NOT shared with the interface's copy: the two servers are
 separate processes with separate launchers, the interface runs as a plain
@@ -77,15 +77,17 @@ def max_workspace_json_bytes() -> int:
 # exactly the cap is rejected for its envelope.
 UPLOAD_CAP_SLACK_BYTES = 1024 * 1024
 
-# Paths that carry a FILE, not JSON.
+# Paths that carry a FILE, not JSON. Matched EXACTLY, as the router matches
+# them: any other spelling (`/api/upload/`, `//api/upload`) is served by the
+# catch-all proxy, which reads its body into memory, and gets the JSON cap.
 UPLOAD_PATHS = frozenset({"/api/upload", "/api/workspace/load"})
 
 # Paths whose JSON is legitimately larger than a chat turn.
 JSON_CAP_OVERRIDES = {"/api/workspace/save": max_workspace_json_bytes}
 
-# The methods that can carry a body here. DELETE is included because
-# `/api/delete` reads one.
-_CAPPED_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# The one method the routes above answer. Every other method on these paths
+# reaches the catch-all too.
+_BIG_CAP_METHOD = "POST"
 
 
 class BodyTooLarge(BaseException):
@@ -101,38 +103,28 @@ class BodyTooLarge(BaseException):
         self.cap = cap
 
 
-def _normalise(path) -> str:
-    """Collapse the spellings that name the same route.
-
-    `UPLOAD_PATHS` is an exact-match set, so `/api/upload/` and
-    `//api/upload` fell through to the 10 MB JSON cap and 413'd a
-    legitimate upload — measured, both spellings, against a live server.
-    Starlette would have redirected the first to the real route; the
-    middleware runs before the router and never got there.
-
-    Only the two spellings a client actually produces are collapsed
-    (duplicate separators and one trailing slash). Deliberately NOT a
-    `..`-resolving normaliser: this function hands out a LARGER cap for
-    upload paths, so a normaliser more permissive than the router's would
-    let a JSON route claim the 100 MB ceiling.
-    """
-    p = str(path or "")
-    while "//" in p:
-        p = p.replace("//", "/")
-    if len(p) > 1 and p.endswith("/"):
-        p = p[:-1]
-    return p
-
-
-def cap_for_path(path) -> int:
-    """The byte ceiling for one request path."""
-    path = _normalise(path)
-    if path in UPLOAD_PATHS:
-        return max_upload_bytes() + UPLOAD_CAP_SLACK_BYTES
-    override = JSON_CAP_OVERRIDES.get(path)
-    if override is not None:
-        return override()
+def cap_for_path(path, method: str = "POST") -> int:
+    """The byte ceiling for one request: the larger caps for a POST to exactly
+    an upload or workspace-save path, the JSON cap for everything else."""
+    path = str(path or "")
+    if str(method or "").upper() == _BIG_CAP_METHOD:
+        if path in UPLOAD_PATHS:
+            return max_upload_bytes() + UPLOAD_CAP_SLACK_BYTES
+        override = JSON_CAP_OVERRIDES.get(path)
+        if override is not None:
+            return override()
     return max_json_bytes()
+
+
+def _request_path(scope) -> str:
+    """The path as the client sent it. `scope["path"]` is percent-decoded, so
+    two spellings can decode to one; the raw one is compared when it is there,
+    and a raw spelling that differs from the route's never gets the larger
+    cap (the smaller cap on a real route is the safe direction)."""
+    raw = scope.get("raw_path")
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw).split(b"?", 1)[0].decode("latin-1")
+    return str(scope.get("path") or "")
 
 
 class BodySizeLimitMiddleware:
@@ -142,12 +134,12 @@ class BodySizeLimitMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if (scope.get("type") != "http"
-                or scope.get("method") not in _CAPPED_METHODS):
+        # Every method is capped: the catch-all proxy forwards a GET's body too.
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
-        cap = cap_for_path(scope.get("path"))
+        cap = cap_for_path(_request_path(scope), scope.get("method"))
 
         declared = None
         for name, value in scope.get("headers") or ():

@@ -61,6 +61,7 @@ from . import model_profile as _mp
 from . import arg_shapes as _arg_shapes
 from . import head_saves as _head_saves
 from . import engine as _engine
+from .llm import outside_call_live as _outside_call_live
 from ..sandbox.docker import RUN_OUTPUT_VIEW_CHARS   # §4ZZ: the verifier reads as much of a run as the model saw
 from .isolation import is_simulated_context   # §4TD: THE marker of a simulated context (was skill_memory.is_read_only)
 from ..utils.constraints import extract_constraints, render_constraint_block, request_forbids_running
@@ -19963,7 +19964,7 @@ class GhostAgent:
                                                  level=_olevel, payload=payload)):
                 # the slot holds this conversation now, not the outside state
                 # (an outside call still live keeps its mark, as the head restore does)
-                llm._outside_slot_dirty = getattr(llm, "_outside_call_live", False) is True
+                llm._outside_slot_dirty = _outside_call_live(llm)
                 self._slot_level = _olevel
                 return
             await self._outside_slot_restore(llm, hs, payload, _late)
@@ -21294,7 +21295,7 @@ class GhostAgent:
                                             or int(getattr(llm, "_main_streams_open", 0) or 0) > 0
                                             # review r2: an outside call queued behind it too — its
                                             # state would replace the head before the save
-                                            or getattr(llm, "_outside_call_live", False) is True):
+                                            or _outside_call_live(llm)):
                         call.cancel()
                         await asyncio.gather(call, return_exceptions=True)
                         setattr(self, f"{pre}_head_tried", None)
@@ -21397,7 +21398,7 @@ class GhostAgent:
             # review 2026-10-26: an outside call that started meanwhile (a
             # background caller's restore is not gated by /outside-call start)
             # replaces the head again — its mark stands
-            llm._outside_slot_dirty = getattr(llm, "_outside_call_live", False) is True
+            llm._outside_slot_dirty = _outside_call_live(llm)
             release_slot_session(llm)
             pretty_log("Head Disk", f"restored the head over an outside call's state in {dt:.1f}s",
                        icon=Icons.HEAD_RESTORE)

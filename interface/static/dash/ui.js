@@ -1,8 +1,8 @@
 // The dashboard's chat, tool tiles and voice. stage.js owns the 3D scene; live.js talks to the agent.
-import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=19';
+import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=20';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
-import { initExtras } from './extras.js?v=14';
+import { initExtras } from './extras.js?v=15';
 import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=10';
 import { openMic } from './mic.js?v=2';
 import { isStopWord } from '../bargein.js?v=1.5';
@@ -130,11 +130,13 @@ export function initUI(stage){
   function retaken(r,path){ if(seenRes.has(r)) return; seenRes.add(r); const p=pics.get(path); if(p){ oldPics.push(p); pics.delete(path); } }   // a new turn may write the same file name again (a screenshot, a plot): fetch it anew
   function file(path){ let p=pics.get(path); if(!p){ p=call(path,{cache:'no-store',headers:{'X-Ghost-Session':sid}}).then(r=>{ if(!r.ok) throw new Error(`HTTP ${r.status}`); return r.blob(); }).then(b=>URL.createObjectURL(b)); p.catch(()=>{ if(pics.get(path)===p) pics.delete(path); }); pics.set(path,p); } return p; }
   // charts (chart.js). A chart stays the same element while its reply is drawn again and again, so a hover, a chosen type and a loaded file survive.
+  // a file's size as the web server states it (X-Ghost-File-Size): a compressed answer, which is every browser's, has no Content-Length
+  const fileSize=r=>+(r.headers.get('x-ghost-file-size')||r.headers.get('content-length')||0);
   const CHART_FILE_MAX=5e6, figs=new WeakMap(), kept=(body,key,make)=>{ let m=figs.get(body); if(!m) figs.set(body,m=new Map()); if(!m.has(key)) m.set(key,make()); return m.get(key); };
   // the agent's `chart` tool wrote NAME.chart.json beside the picture it tells the reply to show: the page draws from the numbers, and shows the picture only when it cannot
   // A chart that did not load keeps its picture; it is asked for ONCE more, when the reply has ended (`charts`). A conversation the page has left gets nothing from a late answer.
   function fileChart(node,u){ const json=u.pathname.replace(/\.png$/i,'.json')+u.search, slot=h('div','cslot'), id=sid; slot.append(h('p','wait','Drawing the chart'));
-    call(json,{headers:{'X-Ghost-Session':id}}).then(r=>{ if(!r.ok||+r.headers.get('content-length')>CHART_FILE_MAX) throw new Error(`HTTP ${r.status}`); return r.text(); }).then(d=>{ const c=d.length<=CHART_FILE_MAX?normalise(JSON.parse(d)):null; if(!c) throw new Error('not a chart'); if(sid===id) slot.replaceChildren(chartEl(c)); })
+    call(json,{headers:{'X-Ghost-Session':id}}).then(r=>{ if(!r.ok||fileSize(r)>CHART_FILE_MAX) throw new Error(`HTTP ${r.status}`); return r.text(); }).then(d=>{ const c=d.length<=CHART_FILE_MAX?normalise(JSON.parse(d)):null; if(!c) throw new Error('not a chart'); if(sid===id) slot.replaceChildren(chartEl(c)); })
       .catch(()=>{ slot.dataset.failed='1'; if(sid!==id) return; if(node.tagName!=='IMG'){ slot.replaceChildren(node); return; } const img=h('img'); img.alt=node.alt; slot.replaceChildren(img); file(u.pathname+u.search).then(b=>{ img.src=b; img.onload=()=>bottom(); },()=>slot.replaceChildren(h('span','','The chart could not be loaded.'))); }).finally(()=>{ if(sid===id) bottom(); });
     return slot; }
   function charts(body,root,done){ const seen=new Map(), nth=k=>{ const n=seen.get(k)||0; seen.set(k,n+1); return `${k}#${n}`; };      // the same table or file twice in one reply: one chart each

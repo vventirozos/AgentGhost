@@ -14,15 +14,15 @@ Exit 0 iff every item is PASS.
 """
 
 import json, re, sys, time, datetime, urllib.request, pathlib
-KEY = pathlib.Path.home().joinpath("Data/AI/.ghost_api_key").read_text().strip()
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import probe_headers  # noqa: E402
 LOG = pathlib.Path.home().joinpath("Data/AI/Data/system/ghost-agent.log")
 BASE = "http://127.0.0.1:8000"
 N = datetime.datetime.now().strftime("%H%M%S")
 TODAY = datetime.date.today().isoformat()
-def chat(prompt, origin="probe", timeout=300, messages=None):
+def chat(prompt, timeout=300, messages=None):
     body = {"messages": messages or [{"role": "user", "content": prompt}], "stream": False}
-    h = {"Content-Type": "application/json", "X-Ghost-Key": KEY, "User-Agent": "ghost-functional-test"}
-    if origin == "probe": h["X-Ghost-Origin"] = "probe"
+    h = probe_headers(extra={"Content-Type": "application/json", "User-Agent": "ghost-functional-test"})
     req = urllib.request.Request(BASE + "/api/chat", data=json.dumps(body).encode(), headers=h, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.loads(r.read())

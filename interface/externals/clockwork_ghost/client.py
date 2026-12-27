@@ -1394,12 +1394,15 @@ class MainWindow(QWidget):
         # ChatLog emits a plain string (QLabel.linkActivated); the old
         # QTextBrowser emitted a QUrl. Accept either.
         link = url if isinstance(url, str) else url.toString()
-        if link.startswith("/api/download/"):
+        if link.startswith(agentapi.DOWNLOAD_PREFIX):
             asyncio.ensure_future(self._download_and_show_image(link))
-        else:
+        elif agentapi.web_link(link):
             from PyQt6.QtGui import QDesktopServices
             from PyQt6.QtCore import QUrl as _QUrl
-            QDesktopServices.openUrl(_QUrl(link))
+            QDesktopServices.openUrl(_QUrl(agentapi.web_link(link)))
+        else:
+            # a reply's link can name any scheme; only web addresses are opened
+            self._note("that link is not a web address — not opened", NOTE_WARN)
 
     def _check_tts_done(self):
         """Poll TTS queues; when both drain and faces are still in speak, go idle."""
@@ -1851,6 +1854,10 @@ class MainWindow(QWidget):
                     if err_msg is not None:
                         self.web_face.note_error(err_msg)
                         self.update_chat_signal.emit("error", err_msg)   # once, after the reply
+                    if agentapi.stream_cut_off(saw_done, got_error,
+                                               self._stop_took or self._stop_pending):
+                        # neither [DONE] nor an error: the text shown is not the whole reply
+                        self._note(agentapi.CUT_OFF_NOTE, NOTE_WARN)
 
             self._say(self.speech.flush())
             if self.current_response_text:
@@ -2181,7 +2188,11 @@ class MainWindow(QWidget):
         asyncio.ensure_future(self._download_and_show_image(image_path))
 
     async def _download_and_show_image(self, image_path):
-        url = f"{AGENT_BASE}{image_path}"
+        url = agentapi.download_url(AGENT_BASE, image_path)
+        if url is None:
+            # not a download name (`..`, a query, an encoded path): nothing is requested
+            self._note("that image link is not a file of the agent's — not fetched", NOTE_ERR)
+            return
         headers = {"X-Ghost-Key": GHOST_API_KEY}
         # §4SX B0: a bare name resolves under THIS session's focused project
         if getattr(self, "session_id", None):

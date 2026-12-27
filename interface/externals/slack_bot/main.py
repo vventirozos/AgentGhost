@@ -57,8 +57,10 @@ import logging.handlers
 import os
 import re
 import time
+import unicodedata
 import uuid
 from collections import OrderedDict
+from urllib.parse import quote as _url_quote, unquote as _url_unquote
 
 import httpx
 from slack_bolt.async_app import AsyncApp
@@ -139,12 +141,13 @@ except ValueError:
 if not 0 < SLACK_REQUEST_S < float("inf"):
     SLACK_REQUEST_S = 1800.0
 GHOST_API_BASE = re.sub(r"/api/chat/?$", "", GHOST_API_URL)
-# Never ship a default secret — the key must be EXPLICITLY configured. An
-# EMPTY value is allowed and means "the agent runs with auth disabled"
-# (prod uses --api-key ""): we then send NO X-Ghost-Key header at all. A
-# whitespace placeholder used to reach httpx verbatim and broke every call
-# with "Illegal header value b' '" (leading/trailing whitespace is illegal
-# in a header value), so the key is stripped.
+# Never ship a default secret — the variable must be SET, or the bot exits.
+# An EMPTY value is accepted and sends NO X-Ghost-Key header at all: that
+# only works against an agent started without a key (one that has a key
+# answers such a call 403). A whitespace placeholder used to reach httpx
+# verbatim and broke every call with "Illegal header value b' '"
+# (leading/trailing whitespace is illegal in a header value), so the key is
+# stripped.
 _raw_key = os.environ.get("GHOST_API_KEY")
 if _raw_key is None:
     raise SystemExit(
@@ -154,6 +157,106 @@ if _raw_key is None:
 GHOST_API_KEY = _raw_key.strip()
 # The one auth-header source of truth — every agent-API call uses this.
 AUTH_HEADERS = {"X-Ghost-Key": GHOST_API_KEY} if GHOST_API_KEY else {}
+
+# ── the agent's download links, as written in a reply ──────────────────────
+# The ONE place a link target from text the bot did not write becomes an
+# agent request. The reply is the model's: `![x](/api/download/../sessions/<id>)`
+# was requested with the owner's key (httpx folds `..`), and the conversation
+# it returned was uploaded to a member's thread.
+_DOWNLOAD_PREFIX = "/api/download/"
+_DOWNLOAD_NAME_MAX = 512
+# never part of a name: URL syntax, and where the agent's own link rule
+# (`_DOWNLOAD_LINK_RE` in core/agent.py) ends a name
+_DOWNLOAD_FORBIDDEN = frozenset("?#\\)\"'>")
+_REPLY_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((/api/download/[^)]*)\)")
+# what the bot uploads as a picture; SVG is markup, not pixels
+_IMAGE_CONTENT_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"})
+_httpx_url = httpx.URL
+
+
+def download_name(target) -> "str | None":
+    """The file name a `/api/download/<name>` link target asks for, or None
+    when the bot does not follow it. A name is one or more `/`-separated
+    segments (a project file is `projects/<id>/<file>`); none is empty, `.`
+    or `..`, and none holds `?`, `#`, a backslash, whitespace, a control
+    character, or a character that ends a link. A percent-encoded name is
+    decoded once and the decoded name is returned."""
+    if not isinstance(target, str) or not target.startswith(_DOWNLOAD_PREFIX):
+        return None
+    name = target[len(_DOWNLOAD_PREFIX):]
+    if not name or len(name) > _DOWNLOAD_NAME_MAX:
+        return None
+    for ch in name:
+        if ch in _DOWNLOAD_FORBIDDEN or ch.isspace() or unicodedata.category(ch)[0] == "C":
+            return None
+    if "%" in name:
+        # the agent keeps a link it finds URL-encoded (markdown needs a space written
+        # `%20`): decode ONCE, then judge the name that will be asked for
+        try:
+            name = _url_unquote(name, errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
+    return name if _plain_name(name) else None
+
+
+def _plain_name(name) -> bool:
+    """A decoded name: `/`-separated segments, none empty, `.` or `..`; no backslash,
+    no control character, no whitespace but the plain space."""
+    if not isinstance(name, str) or not name or len(name) > _DOWNLOAD_NAME_MAX:
+        return False
+    for ch in name:
+        if ch == "\\" or unicodedata.category(ch)[0] == "C" or (ch.isspace() and ch != " "):
+            return False
+    return not any(seg in ("", ".", "..") or seg != seg.strip() for seg in name.split("/"))
+
+
+def download_url(name, base=None) -> "str | None":
+    """The agent URL for a name `download_name` returned, each segment
+    percent-quoted — or None when the address httpx would actually request
+    is not under `/api/download/` (it normalises a path)."""
+    if not _plain_name(name):
+        return None
+    base = GHOST_API_BASE if base is None else base
+    url = base + _DOWNLOAD_PREFIX + "/".join(_url_quote(seg, safe="") for seg in name.split("/"))
+    return url if _is_download_url(url, base) else None
+
+
+def _is_download_url(url, base=None) -> bool:
+    """Does `url`, as httpx sends it, stay on the agent's download route?"""
+    base = GHOST_API_BASE if base is None else base
+    try:
+        sent, root = _httpx_url(url), _httpx_url(base)
+        path = sent.raw_path.decode("ascii")
+    except Exception:  # noqa: BLE001
+        return False
+    want = root.path.rstrip("/") + _DOWNLOAD_PREFIX
+    return ((sent.scheme, sent.host, sent.port) == (root.scheme, root.host, root.port)
+            and "?" not in path and path.startswith(want) and len(path) > len(want))
+
+
+def reply_image_links(text) -> tuple:
+    """(the reply without its `![..](/api/download/…)` images, [(name or
+    None, label)] in order). name None = a link the bot does not follow;
+    label is what the "could not be retrieved" note may show."""
+    links = []
+    for m in _REPLY_IMAGE_RE.finditer(text or ""):
+        target = m.group(1)
+        label = "".join(ch for ch in os.path.basename(target.rstrip("/"))
+                        if unicodedata.category(ch)[0] != "C")[:80].strip()
+        links.append((download_name(target), label or "image"))
+    return _REPLY_IMAGE_RE.sub("", text or "").strip(), links
+
+
+def is_image_response(resp) -> bool:
+    """Is this agent response a picture the bot may upload? Decided by the
+    Content-Type the agent sent, never by the link's name: a JSON body (any
+    other route's answer) is not an image whatever the link said."""
+    try:
+        ctype = str(resp.headers.get("content-type") or "")
+    except Exception:  # noqa: BLE001
+        return False
+    return ctype.split(";", 1)[0].strip().lower() in _IMAGE_CONTENT_TYPES
+
 
 # The agent's LIVE pretty-log stream (for the status tailer). The old default
 # pointed at the bot's own stderr in a path tree that doesn't exist.
@@ -1588,34 +1691,34 @@ async def _process_message(messages: list, say, thread_ts: str | None = None,
             agent_req_id = agent_req_id or request_id
 
             # Pull image links out of the reply; they upload natively below.
-            images = re.findall(r'!\[.*?\]\(/api/download/([^)]+)\)', ai_content)
-            clean_content = re.sub(
-                r'!\[.*?\]\(/api/download/[^)]+\)', '', ai_content).strip()
+            clean_content, image_links = reply_image_links(ai_content)
             formatted_content = format_for_slack(clean_content)
 
             uploaded = []  # (filename, bytes)
             _missing_images = []
-            for img_name in images:
-                # `img_name` comes from a regex over the agent reply ([^)]+ —
-                # may contain / or ..). The /api/download endpoint enforces
-                # its own containment; basename() keeps the Slack title sane.
-                safe_name = os.path.basename(img_name)
-                if not safe_name or safe_name in (".", ".."):
+            for img_name, label in image_links:
+                url = download_url(img_name) if img_name else None
+                if url is None:
+                    # not a download name: nothing is requested for it
+                    logger.error("image link not followed for %s: %r", request_id, label)
+                    _missing_images.append(label)
                     continue
+                safe_name = os.path.basename(img_name)
                 try:
                     dl = await client.get(
-                        f"{GHOST_API_BASE}/api/download/{img_name}",
+                        url,
                         headers={**AUTH_HEADERS,
                                  "X-Ghost-Requester": requester_role_header(requester, OWNER_ID),
                                  "X-Ghost-Member": member_id_header(requester, OWNER_ID),   # §4QG: only theirs
                                  # §4SX B0: a bare name resolves under this thread's focused project
                                  "X-Ghost-Session": _slack_session_id(thread_ts, requester)},
                     )
-                    if dl.status_code == 200:
+                    if dl.status_code == 200 and is_image_response(dl):
                         uploaded.append((safe_name, dl.content))
                     else:
-                        logger.error("image %s not retrieved for %s: HTTP %s",
-                                     img_name, request_id, dl.status_code)
+                        logger.error("image %s not retrieved for %s: HTTP %s%s",
+                                     img_name, request_id, dl.status_code,
+                                     ", not an image" if dl.status_code == 200 else "")
                         _missing_images.append(safe_name)
                 except Exception as e:  # noqa: BLE001
                     logger.error(f"Failed to download image {img_name}: {type(e).__name__}: {e}")

@@ -29,11 +29,15 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("GhostAgent")
 
 MAX_SESSIONS = 200          # oldest-updated evicted past this
+#: probes' sessions, counted apart from the owner's (see `_evict`)
+MAX_PROBE_SESSIONS = 20
+#: how long a created session with no message yet is kept like any other (see `_evict`)
+EMPTY_SESSION_GRACE_S = 600.0
 MAX_MESSAGES_PER_SESSION = 400
 MAX_TITLE_CHARS = 80
 # ⚠ `\Z`, not `$`: Python's `$` also matches immediately BEFORE a trailing
@@ -41,6 +45,15 @@ MAX_TITLE_CHARS = 80
 # `re.fullmatch` rejected it — the store wrote `web-x\n.json`, which the UI
 # could neither open nor delete (R2 lens C).
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+
+
+def _clean_kind(kind) -> str:
+    return "probe" if str(kind or "") == "probe" else ""
+
+
+def valid_session_id(session_id) -> bool:
+    """Is this an id the store keeps a session under?"""
+    return isinstance(session_id, str) and bool(_ID_RE.match(session_id))
 
 
 def _warn_unpersistable(session_id) -> None:
@@ -76,6 +89,9 @@ class Session:
     created_at: float = field(default_factory=_now)
     updated_at: float = field(default_factory=_now)
     messages: List[dict] = field(default_factory=list)
+    #: "" = the owner's; "probe" = made by a probe request (§5AO): kept out of the
+    #: owner's list and out of recall, and the only sessions a probe may use
+    kind: str = ""
 
     def summary(self) -> dict:
         """List-view shape — no message bodies (a session list must stay
@@ -86,6 +102,7 @@ class Session:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "message_count": len(self.messages),
+            **({"kind": self.kind} if self.kind else {}),
         }
 
     def to_dict(self) -> dict:
@@ -488,7 +505,14 @@ class SessionStore:
 
     def __init__(self, root):
         self.root = Path(root)
-        self._lock = threading.Lock()
+        # re-entrant: `append_turn` holds it across its read, change and write
+        self._lock = threading.RLock()
+        #: called with each id eviction removes, so the notes kept beside a session go too
+        self.on_evict: Optional[Callable[[str], Any]] = None
+        self.is_busy: Optional[Callable[[str], bool]] = None    # a request is running in that session
+        # id → monotonic time of its last delete: a turn that started before it does
+        # not store itself afterwards (bounded: one float per deleted id, pruned)
+        self._deleted_at: Dict[str, float] = {}
         # session_id -> (mtime, messages) for search; bounded below.
         self._search_cache: Dict[str, tuple] = {}
         self._list_memo: tuple = (0.0, [])
@@ -503,10 +527,14 @@ class SessionStore:
 
     # -- CRUD ---------------------------------------------------------------
 
-    def create(self, title: str = "") -> Optional[Session]:
+    def create(self, title: str = "", kind: str = "") -> Optional[Session]:
         sess = Session(id=uuid.uuid4().hex[:16],
-                       title=" ".join(str(title or "").split())[:MAX_TITLE_CHARS])
-        return sess if self._write(sess) else None
+                       title=" ".join(str(title or "").split())[:MAX_TITLE_CHARS],
+                       kind=_clean_kind(kind))
+        if not self._write(sess):
+            return None
+        self._evict(keep=sess.id)       # empty creates count toward the cap as they are made
+        return sess
 
     def get(self, session_id: str) -> Optional[Session]:
         path = self._path(session_id)
@@ -514,7 +542,12 @@ class SessionStore:
             return None
         try:
             d = json.loads(path.read_text())
+            if str(d.get("id") or session_id) != str(session_id):
+                # a file system that folds case answers `Trip` for `trip`: that file
+                # is another session's
+                return None
             return Session(
+                kind=_clean_kind(d.get("kind")),
                 id=str(d.get("id") or session_id),
                 title=str(d.get("title") or ""),
                 created_at=float(d.get("created_at") or 0.0),
@@ -571,22 +604,41 @@ class SessionStore:
         """False: there was none. A file that is there and cannot be removed RAISES (§4XX: it was answered like "there
         was none", and a client said "cleared" over a conversation the next message got back)."""
         path = self._path(session_id)
-        if path is None or not path.exists():
-            return False
+        with self._lock:
+            if path is not None:
+                self._deleted_at.pop(str(session_id), None)      # newest last: pruning takes the oldest
+                self._deleted_at[str(session_id)] = time.monotonic()
+                while len(self._deleted_at) > 4 * MAX_SESSIONS:
+                    self._deleted_at.pop(next(iter(self._deleted_at)))
+            if path is None or not path.exists() or self._foreign(path, session_id):
+                return False
+            try:
+                path.unlink()
+                return True
+            except FileNotFoundError:
+                return False
+
+    def _foreign(self, path: Path, session_id) -> bool:
+        """Is the file at this id's path another session's (ids that differ only in
+        letter case share a file on a case-folding volume)? An unreadable file is not."""
         try:
-            path.unlink()
-            return True
-        except FileNotFoundError:
+            return str(json.loads(path.read_text()).get("id") or session_id) != str(session_id)
+        except Exception:  # noqa: BLE001
             return False
 
-    def list(self, limit: int = 50) -> List[dict]:
-        """Session summaries, most recently updated first."""
+    def list(self, limit: int = 50, kinds: str = "owner") -> List[dict]:
+        """Session summaries, most recently updated first. ``kinds``: "owner" (the
+        default: no probe sessions), "probe" or "all"."""
         out = []
         try:
             for p in self.root.glob("*.json"):
                 try:
                     d = json.loads(p.read_text())
+                    _kind = _clean_kind(d.get("kind"))
+                    if kinds != "all" and (_kind == "probe") != (kinds == "probe"):
+                        continue
                     out.append({
+                        **({"kind": _kind} if _kind else {}),
                         "id": str(d.get("id") or p.stem),
                         "title": str(d.get("title") or ""),
                         "created_at": float(d.get("created_at") or 0.0),
@@ -691,13 +743,36 @@ class SessionStore:
     # -- turn append --------------------------------------------------------
 
     def append_turn(self, session_id: str, user_messages: List[dict],
-                    assistant_content: str, prefix_len: int = 0) -> bool:
+                    assistant_content: str, prefix_len: int = 0, *,
+                    kind: str = "", started_at: Optional[float] = None,
+                    base_len: Optional[int] = None) -> bool:
+        """Append one turn; see `_append_turn`. Read, change and write happen under the
+        store lock: two appends to one session used to keep only the later one."""
+        with self._lock:
+            ok = self._append_turn(session_id, user_messages, assistant_content, prefix_len,
+                                   kind=kind, started_at=started_at, base_len=base_len)
+        self._evict(keep=str(session_id))
+        return ok
+
+    def _append_turn(self, session_id: str, user_messages: List[dict],
+                     assistant_content: str, prefix_len: int = 0, *,
+                     kind: str = "", started_at: Optional[float] = None,
+                     base_len: Optional[int] = None) -> bool:
         """Append this turn's new user message(s) + the assistant reply.
 
         Called by the chat route AFTER the turn completes, so a failed turn
         never leaves a dangling user message with no reply. Creates the
         session if it doesn't exist yet (a client may pick its own id).
+
+        ``started_at`` (monotonic): when the turn loaded the session. A session deleted
+        after that is not written back by the turn's late append. ``base_len``: how many
+        stored messages the turn saw; a row another turn stored since is not stored twice.
+        ``kind``: only for a session this append creates.
         """
+        _deleted = self._deleted_at.get(str(session_id))
+        if started_at is not None and _deleted is not None and _deleted >= started_at:
+            logger.info("session %s was cleared while its request ran: the request is not stored", session_id)
+            return False
         sess = self.get(session_id)
         if sess is None:
             path = self._path(session_id)
@@ -707,8 +782,31 @@ class SessionStore:
                 # it was silent.
                 _warn_unpersistable(session_id)
                 return False
-            sess = Session(id=str(session_id))
+            if path.exists() and self._foreign(path, session_id):
+                logger.warning("session %s NOT stored: its file name is another session's "
+                               "(ids that differ only in letter case)", session_id)
+                return False
+            sess = Session(id=str(session_id), kind=_clean_kind(kind))
+        elif sess.kind and not _clean_kind(kind):
+            sess.kind = ""          # the owner wrote into it: it is the owner's from here on
         new_msgs = _clean_messages(user_messages)
+        if type(base_len) is int and 0 <= base_len < len(sess.messages):
+            # stored since this turn loaded the session (a second request in it)
+            # Each stored row removes ONE replayed copy, and never this turn's own
+            # message (the last user row): the same words sent twice are two messages.
+            _since: Dict[tuple, int] = {}
+            for m in sess.messages[base_len:]:
+                if m.get("role") == "user":
+                    _since[_msg_key(m)] = _since.get(_msg_key(m), 0) + 1
+            _own = max((i for i, m in enumerate(new_msgs) if m.get("role") == "user"), default=-1)
+            _kept = []
+            for i, m in enumerate(new_msgs):
+                k = _msg_key(m)
+                if m.get("role") == "user" and i != _own and _since.get(k, 0) > 0:
+                    _since[k] -= 1
+                    continue
+                _kept.append(m)
+            new_msgs = _kept
         # A turn's new content must END in the user message that prompted
         # the reply we are about to append. A fat client (the web UI)
         # replays the whole conversation and optimistically renders its
@@ -757,23 +855,85 @@ class SessionStore:
         if not sess.title:
             sess.title = derive_title(sess.messages)
         sess.updated_at = _now()
-        ok = self._write(sess)
-        self._evict()
-        return ok
+        return self._write(sess)
 
-    def _evict(self) -> None:
-        """Drop the least-recently-updated sessions past ``MAX_SESSIONS``.
+    def _evict(self, keep: str = "") -> None:
+        """Drop sessions past the caps. Two caps, counted apart: the owner's and members'
+        conversations (``MAX_SESSIONS``) and the probes' (``MAX_PROBE_SESSIONS``), so a test
+        run never costs the owner a conversation and a full owner store never costs a probe
+        its history. In each: the EMPTY ones first (a create with no message; 200 of them
+        used to push every real conversation out at the next append), then the least
+        recently updated. Never ``keep`` (the one just written), never one a request runs in.
 
-        Enumerates the files directly: ``list()`` clamps its limit at
-        ``MAX_SESSIONS``, so going through it can never SEE the overflow —
-        the slice past the cap was always empty and eviction was dead code
-        (found 2026-07-15). File mtime tracks ``updated_at``: every update
-        rewrites the file."""
+        Enumerates the files directly: ``list()`` clamps its limit at ``MAX_SESSIONS``.
+        File mtime tracks ``updated_at``: every update rewrites the file."""
         try:
-            paths = sorted(self.root.glob("*.json"),
-                           key=lambda p: p.stat().st_mtime, reverse=True)
-            for p in paths[MAX_SESSIONS:]:
-                self.delete(p.stem)
+            with self._lock:
+                groups = {False: [], True: []}        # is a probe's -> rows
+                counts = {False: 0, True: 0}
+                _now_s = time.time()
+                _facts = getattr(self, "_evict_facts", None)
+                if _facts is None:
+                    _facts = self._evict_facts = {}
+                _seen = set()
+                for p in self.root.glob("*.json"):
+                    try:
+                        _st = p.stat()
+                    except OSError:
+                        continue            # gone, or a dangling link: one bad entry must not switch eviction off
+                    _seen.add(p.name)
+                    # what a file says is read once per version of it (every append used to
+                    # parse every stored conversation, under the store lock)
+                    _sig = (_st.st_mtime_ns, _st.st_size)
+                    _hit = _facts.get(p.name)
+                    if _hit and _hit[0] == _sig:
+                        _n, _probe = _hit[1], _hit[2]
+                    else:
+                        try:
+                            _d = json.loads(p.read_text())
+                            _n = len(_d.get("messages") or [])
+                            _probe = _clean_kind(_d.get("kind")) == "probe"
+                        except Exception:  # noqa: BLE001 — unreadable: goes with the old ones
+                            _n, _probe = 1, False
+                        _facts[p.name] = (_sig, _n, _probe)
+                    # a session just created is empty because it is new, not abandoned: it is
+                    # not "empty first" until it has stood empty for a while
+                    if _n == 0 and _now_s - _st.st_mtime < EMPTY_SESSION_GRACE_S:
+                        _n = 1
+                    counts[_probe] += 1
+                    if p.stem == keep:
+                        continue
+                    try:
+                        _busy = self.is_busy
+                        if callable(_busy) and _busy(p.stem):  # pylint: disable=not-callable
+                            continue        # a request is running in it: its end would store it again
+                    except Exception:  # noqa: BLE001
+                        pass
+                    groups[_probe].append((_n > 0, not _probe, _st.st_mtime, p))
+                for _name in [k for k in _facts if k not in _seen]:
+                    _facts.pop(_name, None)
+                victims = []
+                for _probe, cap in ((False, MAX_SESSIONS), (True, MAX_PROBE_SESSIONS)):
+                    over = counts[_probe] - cap
+                    if over > 0:
+                        groups[_probe].sort(key=lambda r: r[:3])     # empty first, then the oldest
+                        victims += groups[_probe][:over]
+                if not victims:
+                    return
+                gone = []
+                for _has, _own, _mt, p in victims:
+                    try:
+                        p.unlink()
+                        gone.append(p.stem)
+                    except OSError:
+                        continue
+            for sid in gone:
+                try:
+                    _hook = self.on_evict
+                    if callable(_hook):
+                        _hook(sid)  # pylint: disable=not-callable
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("session eviction hook failed for %s: %s", sid, e)
         except Exception as e:  # noqa: BLE001
             logger.debug("session eviction skipped: %s", e)
 

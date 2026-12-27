@@ -3,16 +3,16 @@
 // Served by server.py's GET /sw.js, which fills the two placeholders below
 // from the assets it actually ships: BUILD is a stamp over the shipped
 // files' sizes/mtimes and the precache list, so any static change yields a
-// new cache name and the old one is swept on activate; PRECACHE is the app
-// shell — "/" plus every versioned module and stylesheet index.html and the
-// import chain reference, plus the sanitizer vendors and the icons.
+// new cache name and the old one is swept on activate; PRECACHE is the list
+// server.py renders: "/" plus every versioned module and stylesheet index.html
+// and the import chain reference, plus the sanitizer vendors and the icons.
+// Only its /static/ entries are stored (see `storable`).
 //
 // Routing (fetch): GET, same-origin only.
-//   "/"          network-first, falling back to the cached copy, then to a
-//                small offline page. The cached document carries the page's
-//                injected API key — the same secret the page cookie and the
-//                installed app's start_url already persist on this device;
-//                Cache Storage adds no NEW audience.
+//   "/"          network only; when the network fails, a small offline page.
+//                The document carries the API key in an inline script, so it
+//                is never stored: a stored copy outlived the cookie and was
+//                served with no check.
 //   "/static/*"  cache-first (assets are immutable per ?v=; the build stamp
 //                retires the whole cache when anything ships), filled on miss.
 //   everything else (/api/*, /ws, /manifest, /sw.js) is NOT intercepted.
@@ -32,7 +32,7 @@ const OFFLINE_HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"
     + 'code{font-family:JetBrains Mono,monospace;color:#b894ff}</style></head>'
     + '<body><div><p><strong>Ghost is unreachable.</strong></p>'
     + '<p>You are offline, or the tailnet is not up yet. Nothing was sent.</p>'
-    + '<p><a href="/" style="color:#b894ff">Try again</a></p></div></body></html>';
+    + '<p><a href="" style="color:#b894ff">Try again</a></p></div></body></html>';
 
 // Which handler owns a same-origin GET path. Pure; executed under node.
 function routeFor(pathname) {
@@ -42,6 +42,14 @@ function routeFor(pathname) {
     if (pathname.startsWith('/static/dash/')) return null;
     if (pathname.startsWith('/static/')) return 'static';
     return null;
+}
+
+// What may be written to Cache Storage: a /static/ asset this worker serves, asked for as a
+// file. Never the document "/" and never a navigation. Pure; executed under node.
+function storable(url, mode) {
+    let path;
+    try { path = new URL(String(url), self.location.origin).pathname; } catch (e) { return false; }
+    return mode !== 'navigate' && routeFor(path) === 'static';
 }
 
 function onlyDash(clients) {
@@ -81,7 +89,7 @@ self.addEventListener('install', (event) => {
     event.waitUntil((async () => {
         const cache = await caches.open(CACHE);
         // Tolerate a missing entry: one 404 must not veto the whole shell.
-        await Promise.allSettled(PRECACHE.map((u) =>
+        await Promise.allSettled(PRECACHE.filter((u) => storable(u)).map((u) =>
             // §4PR: `reload` — the default mode refilled the new cache from
             // the HTTP cache, where every ?v= asset is `immutable` for a
             // year, so an edit without a bump stayed stale under a new stamp
@@ -95,6 +103,13 @@ self.addEventListener('activate', (event) => {
         await Promise.all(names
             .filter((n) => n.startsWith('ghost-shell-') && n !== CACHE)
             .map((n) => caches.delete(n)));
+        // a document an earlier worker stored under this cache name
+        try {
+            const cache = await caches.open(CACHE);
+            for (const req of await cache.keys()) {
+                if (!storable(req.url)) await cache.delete(req);
+            }
+        } catch (e) { /* nothing to remove */ }
         await self.clients.claim();
     })());
 });
@@ -112,18 +127,8 @@ self.addEventListener('message', (event) => {
 
 async function shellResponse(request) {
     try {
-        const fresh = await fetch(request);
-        if (fresh && fresh.ok) {
-            // Keyed by the bare path so the ?key= and scrubbed variants share
-            // one entry; only a 200 is worth keeping (never a 401 page).
-            const cache = await caches.open(CACHE);
-            cache.put(new Request(_abs('/')), fresh.clone());
-        }
-        return fresh;
+        return await fetch(request);
     } catch (e) {
-        const cache = await caches.open(CACHE);
-        const hit = await cache.match(new Request(_abs('/')));
-        if (hit) return hit;
         return new Response(OFFLINE_HTML, {
             status: 503,
             headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
@@ -137,7 +142,7 @@ async function staticResponse(request) {
     if (hit) return hit;
     try {
         const fresh = await fetch(request);
-        if (fresh && fresh.status === 200) cache.put(request, fresh.clone());
+        if (fresh && fresh.status === 200 && storable(request.url, request.mode)) cache.put(request, fresh.clone());
         return fresh;
     } catch (e) {
         return new Response('', { status: 504, statusText: 'offline' });

@@ -991,6 +991,24 @@ def slot_kept(llm, now: Optional[float] = None) -> bool:
         return False
 
 
+#: an outside call that never said "end" stops counting after this long (§5AO: its
+#: caller crashed, and every background call on the head was put off until a restart)
+OUTSIDE_CALL_MAX_S = 900.0
+
+
+def outside_call_live(llm) -> bool:
+    """Is an outside call holding the main slot NOW? One reader for every site: a start
+    older than `OUTSIDE_CALL_MAX_S` with no end is closed here, as its end would."""
+    if getattr(llm, "_outside_call_live", False) is not True:
+        return False
+    started = getattr(llm, "_outside_call_started", None)
+    if isinstance(started, (int, float)) and time.monotonic() - started > OUTSIDE_CALL_MAX_S:
+        note_outside_call(llm, "end", "no end received")
+        logger.warning("an outside call never ended: closed after %.0f s", OUTSIDE_CALL_MAX_S)
+        return False
+    return True
+
+
 def note_outside_call(llm, state: str, label: str = "") -> None:
     """§4RQ: a client outside the agent (Eva's World mind) starts or ends a
     call on the main slot. Its state is worth nothing to the agent: until the
@@ -3996,7 +4014,7 @@ class LLMClient:
                 or not outside_slot_dirty(self)
                 or not opens_with_head(payload, getattr(self, "_head_ref", None))):
             return
-        if getattr(self, "_outside_call_live", False) is True:
+        if outside_call_live(self):
             raise BackgroundDeferred(f"background call deferred: {task_label or 'unlabelled'} "
                                      "(an outside call is on the main slot)")
         _tok = _BACKGROUND_DISPATCH.set(True)          # §4VY review r1

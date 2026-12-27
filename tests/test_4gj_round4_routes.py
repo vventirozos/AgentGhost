@@ -62,7 +62,10 @@ class _Req:
         return self._body
 
     async def body(self):
-        return self._raw
+        # §5AO: the routes read the bytes; a JSON body given as a value is sent as its bytes
+        if self._raw or self._body is None:
+            return self._raw
+        return json.dumps(self._body).encode()
 
     def stream(self):
         raise AssertionError("not used by these tests")

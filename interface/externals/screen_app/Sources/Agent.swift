@@ -51,7 +51,46 @@ enum Wire {
         return out
     }
 
-    static func request(url: URL, key: String, session: String, chat: [Exchange]) throws -> URLRequest {
+    /// A name of our own for a request: the agent runs the turn under it, and Stop names it.
+    static func newID() -> String { (0..<8).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined() }
+    /// The name the agent gives a request sent under `id`, until its first line says so itself (a test turn is renamed).
+    static func expected(_ id: String, origin: String? = ProcessInfo.processInfo.environment["GHOST_SCREEN_ORIGIN"]) -> String {
+        origin?.trimmingCharacters(in: .whitespaces).lowercased() == "probe" && !id.hasPrefix("probe-") ? "probe-" + id : id
+    }
+    /// The turn's name in a line of the reply stream, as the agent reports it.
+    static func turnID(_ line: String) -> String? {
+        guard line.hasPrefix("data:"), let o = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(5).utf8)) as? [String: Any],
+              let id = o["id"] as? String else { return nil }
+        let t = id.hasPrefix("chatcmpl-") ? String(id.dropFirst(9)) : id
+        return t.isEmpty ? nil : t
+    }
+    /// The request that stops a turn, on the agent itself (`chat` is the address questions go to).
+    static func cancelRequest(turn: String, chat: URL, key: String) -> URLRequest? {
+        guard !turn.isEmpty, var c = URLComponents(url: chat, resolvingAgainstBaseURL: false) else { return nil }
+        c.path = "/api/turn/cancel"; c.query = nil
+        guard let u = c.url else { return nil }
+        var r = URLRequest(url: u, timeoutInterval: 15)
+        r.httpMethod = "POST"
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.setValue(key, forHTTPHeaderField: "X-Ghost-Key")
+        if let o = ProcessInfo.processInfo.environment["GHOST_SCREEN_ORIGIN"] { r.setValue(o, forHTTPHeaderField: "X-Ghost-Origin") }
+        r.httpBody = try? JSONSerialization.data(withJSONObject: ["request_id": turn])
+        return r
+    }
+    /// Did the agent stop? 200 carries its verdict. 404 is a turn it does not run: finished, when the name was the
+    /// agent's own (`reported`); with a name it never confirmed, the request may only not have arrived yet.
+    static func stopped(code: Int, body: Data, reported: Bool) -> Bool {
+        if code == 404 { return reported }
+        guard code == 200 else { return false }
+        return ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["cancelled"] as? Bool ?? false
+    }
+    /// False when the agent was not stopped, or could not be asked.
+    static func cancel(turn: String, reported: Bool, chat: URL, key: String) async -> Bool {
+        guard let r = cancelRequest(turn: turn, chat: chat, key: key), let (d, resp) = try? await net.data(for: r) else { return false }
+        return stopped(code: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: d, reported: reported)
+    }
+
+    static func request(url: URL, key: String, session: String, chat: [Exchange], id: String = newID()) throws -> URLRequest {
         var r = URLRequest(url: url, timeoutInterval: 120)    // silence; the agent sends a keep-alive every 30 s
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -59,6 +98,7 @@ enum Wire {
         r.setValue("1", forHTTPHeaderField: "X-Ghost-Screen")
         r.setValue("steps", forHTTPHeaderField: "X-Ghost-Progress")
         r.setValue("900", forHTTPHeaderField: "X-Ghost-Client-Timeout")
+        r.setValue(id, forHTTPHeaderField: "X-Request-ID")
         if let o = ProcessInfo.processInfo.environment["GHOST_SCREEN_ORIGIN"] { r.setValue(o, forHTTPHeaderField: "X-Ghost-Origin") }
         r.httpBody = try JSONSerialization.data(withJSONObject: ["stream": true, "session_id": "screen:" + session, "messages": messages(chat)])
         return r
@@ -92,7 +132,8 @@ enum Wire {
     }()
     private static let net = URLSession(configuration: plain, delegate: NoRedirect(), delegateQueue: nil)
 
-    static func ask(_ r: URLRequest, on event: @escaping @MainActor (StreamEvent) -> Void) async {
+    /// `named` is told the turn's name once, from the first line that carries it.
+    static func ask(_ r: URLRequest, named: (@MainActor (String) -> Void)? = nil, on event: @escaping @MainActor (StreamEvent) -> Void) async {
         do {
             let (bytes, resp) = try await net.bytes(for: r)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -106,11 +147,13 @@ enum Wire {
                     : m ?? "The agent answered with error \(code)."))
                 return
             }
-            var buf: [UInt8] = []                                // (`bytes.lines` also splits at U+2028, inside a reply)
+            var buf: [UInt8] = [], told = named == nil           // (`bytes.lines` also splits at U+2028, inside a reply)
             for try await b in bytes {
                 if b != 10 { buf.append(b); continue }
                 defer { buf.removeAll(keepingCapacity: true) }
-                guard let e = parse(String(decoding: buf, as: UTF8.self)) else { continue }
+                let line = String(decoding: buf, as: UTF8.self)
+                if !told, let t = turnID(line) { told = true; await named?(t) }
+                guard let e = parse(line) else { continue }
                 await event(e)
                 if e == .finished { return }
                 if case .failed = e { return }

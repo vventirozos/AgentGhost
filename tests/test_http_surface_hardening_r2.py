@@ -590,15 +590,17 @@ def _agent_client():
     return TestClient(app, raise_server_exceptions=False)
 
 
-@pytest.mark.parametrize("spelling", ["/api/upload", "/api/upload/",
-                                      "//api/upload"])
-def test_upload_cap_survives_path_spelling(spelling):
-    """`UPLOAD_PATHS` is an exact-match set, so `/api/upload/` fell through
-    to the 10 MB JSON cap and 413'd a legitimate upload — measured against a
-    live server. Starlette would have redirected it to the real route; the
-    middleware runs first and never got there."""
+@pytest.mark.parametrize("spelling", ["/api/upload/", "//api/upload",
+                                      "/api//upload"])
+def test_upload_cap_goes_to_the_exact_route_path_only(spelling):
+    """The router sends `/api/upload/` and `//api/upload` to the catch-all
+    proxy, not to the upload route (nothing redirects them), and the proxy
+    reads its body into memory: they get the JSON cap. This test used to pin
+    the upload cap for those spellings."""
     from ghost_agent.api.body_limit import cap_for_path, max_json_bytes
-    assert cap_for_path(spelling) > max_json_bytes()
+    assert cap_for_path(spelling) == max_json_bytes()
+    assert cap_for_path("/api/upload") > max_json_bytes()
+    assert cap_for_path("/api/upload", "GET") == max_json_bytes()
 
 
 def test_normalisation_does_not_hand_a_json_route_the_upload_cap():

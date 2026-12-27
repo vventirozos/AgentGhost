@@ -668,6 +668,11 @@ def _outside_start(llm):
     async def _json():
         return {"state": "start", "label": "fly-sim"}
     req.json = _json
+
+    async def _body():
+        import json as _j
+        return _j.dumps(await _json()).encode()
+    req.body = _body
     resp = asyncio.new_event_loop().run_until_complete(routes.api_slot_outside_call(req))
     return resp.status_code
 

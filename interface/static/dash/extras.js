@@ -1,5 +1,5 @@
 // The dashboard beside the conversation: files, the buttons of a message, notifications, reasoning effort.
-import { api } from './live.js?v=19';
+import { api } from './live.js?v=20';
 import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
 import { applyEffortSelector, effortForPayload, pickEffort, effortBars } from '../effort.js?v=1.5';
@@ -72,6 +72,7 @@ export function initExtras(c) {
       c.adopt(Array.isArray(d.chat_history) ? d.chat_history : []);      // a conversation of its own: the open one stays as it is
       const lost = Array.isArray(d.unrestored) ? d.unrestored : [], old = Array.isArray(d.not_cleared) ? d.not_cleared : [], name = (x) => x && typeof x === 'object' ? x.path ?? JSON.stringify(x) : String(x);
       tell(lost.length || old.length ? `The workspace is incomplete: ${[lost.length && `${lost.length} not written`, old.length && `${old.length} old ones still there`].filter(Boolean).join(', ')}. First: ${[...lost, ...old].map(name).slice(0, 3).join(', ')}.` : 'The workspace is loaded. The conversation joins your sessions with your next message.');
+      if (typeof d.note === 'string' && d.note) tell(d.note.slice(0, 600));      // what the load skipped on purpose, or the save left out
     });
   };
 

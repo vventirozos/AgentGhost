@@ -41,6 +41,11 @@ async def _start(agent, body, *, disconnected=False, lines=None, monkeypatch=Non
         return disconnected
     req.json = _json
     req.is_disconnected = _disc
+
+    async def _body():
+        import json as _j
+        return _j.dumps(await _json()).encode()
+    req.body = _body
     resp = await routes.api_slot_outside_call(req)
     return resp.status_code, json.loads(resp.body)
 
@@ -351,6 +356,11 @@ async def test_the_gate_is_read_again_after_the_connection_check(cwarm, monkeypa
             llm._slot_session = "sess-b"
         return False
     req.json, req.is_disconnected = _json, _disc
+
+    async def _body():
+        import json as _j
+        return _j.dumps(await _json()).encode()
+    req.body = _body
     resp = await routes.api_slot_outside_call(req)
     assert resp.status_code == 409 and llm._outside_call_live is False
 

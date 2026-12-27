@@ -42,6 +42,9 @@ from typing import Any
 
 import httpx
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import owner_headers  # noqa: E402
+
 # Local imports (require PYTHONPATH=src)
 from ghost_agent.selfhood import SelfModel
 from ghost_agent.selfhood.schema import Experience
@@ -51,16 +54,9 @@ SELFHOOD_DIR = GHOST_HOME / "system" / "selfhood"
 
 
 def _api_headers() -> dict:
-    """`X-Ghost-Key` on every request. The agent has required the header
-    since the 2026-07-13 key rollout; this harness predates it and failed
-    every turn with 403 on 2026-09-20 (R2-3). Same source as
-    scripts/functional_live_test.py: the operator's key file, falling
-    back to GHOST_API_KEY."""
-    key_path = Path.home() / "Data" / "AI" / ".ghost_api_key"
-    key = os.environ.get("GHOST_API_KEY", "").strip()
-    if not key and key_path.exists():
-        key = key_path.read_text(encoding="utf-8").strip()
-    return {"X-Ghost-Key": key} if key else {}
+    """The key and NO probe mark: this harness checks what an owner's turn leaves behind
+    (one autobiographical record per turn), and the agent records nothing for a probe."""
+    return owner_headers()
 TRAJECTORIES_DIR = GHOST_HOME / "system" / "trajectories"
 AGENT_URL = "http://127.0.0.1:8000/api/chat"
 
@@ -289,7 +285,7 @@ async def section_d_narrative(report: TestReport):
             "max_tokens": 1024,
             "stream": False,
         }
-        async with httpx.AsyncClient(headers=_api_headers()) as c:
+        async with httpx.AsyncClient() as c:   # the model server: no agent key
             r = await c.post(
                 "http://127.0.0.1:8088/v1/chat/completions",
                 json=body, timeout=120.0,

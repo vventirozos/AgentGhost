@@ -260,9 +260,9 @@ async def test_api_generate_rejects_bad_json_with_400():
         headers={"Content-Type": "application/json"},
     )
     assert resp.status_code == 400
-    body = resp.json()
-    assert "error" in body
-    assert "Invalid JSON" in body["error"]
+    # §5AO: one reader for every body, so one answer; on the full app it is
+    # {"error": {"message", "type"}}, on a bare router FastAPI's {"detail"}
+    assert "invalid JSON" in resp.text
 
 
 async def test_api_chat_non_streaming_returns_json_error_on_exception():

@@ -485,6 +485,10 @@ class _Req:
             raise self._b
         return self._b
 
+    async def body(self):          # §5AO: the route reads the bytes
+        import json as _j
+        return b"{not json" if isinstance(self._b, Exception) else _j.dumps(self._b).encode()
+
 
 async def test_the_secrets_route_passes_values_through_and_answers_names(ctx, fake, monkeypatch):
     from ghost_agent.api import routes as RT
@@ -496,8 +500,12 @@ async def test_the_secrets_route_passes_values_through_and_answers_names(ctx, fa
     assert c.json == {"secret_values": {"API_KEY": "s3cr3t"}} and c.origin == "owner"
     await RT.operator_lab_secrets(LAB, _Req({"secret_values": {"A": "b"}}, origin="probe"))
     assert [c for c in fake.calls if c.method == "PUT"][-1].origin == "probe"
-    for bad in ({"secret_values": {}}, {"secret_values": {"A": 1}}, ValueError("x"), {"x": 1}):
+    for bad in ({"secret_values": {}}, {"secret_values": {"A": 1}}, {"x": 1}):
         assert (await RT.operator_lab_secrets(LAB, _Req(bad))).status_code == 400
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as _bad:              # §5AO: a body that is not JSON is the reader's 400
+        await RT.operator_lab_secrets(LAB, _Req(ValueError("x")))
+    assert _bad.value.status_code == 400
     assert (await RT.operator_lab_secrets("../x", _Req({"secret_values": {"A": "b"}}))).status_code == 400
 
 

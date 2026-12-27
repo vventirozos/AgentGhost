@@ -10,6 +10,7 @@ enforces legality and detects the ending, the LLM only chooses.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional
 
 from .base import AppliedMove, GameAdapter, GameStateError
@@ -17,6 +18,10 @@ from .base import AppliedMove, GameAdapter, GameStateError
 _LINES = [(0, 1, 2), (3, 4, 5), (6, 7, 8),   # rows
           (0, 3, 6), (1, 4, 7), (2, 5, 8),   # columns
           (0, 4, 8), (2, 4, 6)]              # diagonals
+
+
+_CELL_NUMBER_RE = re.compile(r"[1-9]")
+_CELL_COORD_RE = re.compile(r"[abc][123]")
 
 
 class _Board:
@@ -107,11 +112,13 @@ class TicTacToeAdapter(GameAdapter):
         }
 
     def _parse_cell(self, move_text: str) -> Optional[int]:
-        t = (move_text or "").strip().lower()
-        if t.isdigit() and 1 <= int(t) <= 9:
-            return int(t) - 1
-        if len(t) == 2 and t[0] in "abc" and t[1] in "123":
-            return (int(t[1]) - 1) * 3 + "abc".index(t[0])
+        # ASCII only: `str.isdigit()` is true for "²" and for any run of
+        # digits, and `int()` then raises on both.
+        t = (move_text if isinstance(move_text, str) else "").strip().lower()
+        if _CELL_NUMBER_RE.fullmatch(t):
+            return ord(t) - ord("1")
+        if _CELL_COORD_RE.fullmatch(t):
+            return (ord(t[1]) - ord("1")) * 3 + "abc".index(t[0])
         return None
 
     def apply_move(self, b: _Board, move_text: str) -> Optional[AppliedMove]:

@@ -63,6 +63,7 @@ _CARRIER = {
     "notifications.js": "workspace.js",
     "palette.js": "workspace.js",
     "progress.js": "app.js",        # §4UT: the step list (palette.js imports it too, same version)
+    "key.js": "app.js",             # review r1: the page's API key (dash/boot.js imports it too, same version)
     # §4PR: a CSS edit without a bump was caught only by literal pins
     "style.css": "index.html",
 }
@@ -81,6 +82,7 @@ _ANCESTORS = {
     "notifications.js": ["workspace.js", "app.js"],
     "palette.js": ["workspace.js", "app.js"],
     "progress.js": ["app.js"],
+    "key.js": ["app.js"],
     "style.css": [],
 }
 

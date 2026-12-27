@@ -331,11 +331,11 @@ def add_subscription(subscription: Dict[str, Any], page: Any = None) -> bool:
 
 
 def remove_subscription(endpoint: str) -> bool:
+    """True = removed; False = no such subscription. A store that cannot be read raises
+    SubscriptionsUnreadable and one that cannot be written raises OSError: "not there" and
+    "could not look" are different answers (both used to be False)."""
     with _lock:
-        try:
-            subs = _load_subs()
-        except SubscriptionsUnreadable:
-            return False
+        subs = _load_subs()
         if endpoint in subs:
             subs.pop(endpoint)
             _save_subs(subs)

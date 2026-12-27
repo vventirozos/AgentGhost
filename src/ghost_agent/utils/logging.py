@@ -214,12 +214,16 @@ REQUESTER_MEMBER = "member"
 
 
 def parse_requester_role(raw) -> str:
-    """Normalise a client's requester header: "owner" | "member" | "" (unknown)."""
+    """Normalise a client's requester header: "owner" | "member" | "" (not sent).
+    §5AO: a value that is not the word "owner" is a member. A client that marks its
+    request and misspells the mark ("members", "guest") was read as the owner."""
     try:
         v = str(raw or "").strip().lower()
     except Exception:  # noqa: BLE001
+        return REQUESTER_MEMBER
+    if not v:
         return ""
-    return v if v in (REQUESTER_OWNER, REQUESTER_MEMBER) else ""
+    return REQUESTER_OWNER if v == REQUESTER_OWNER else REQUESTER_MEMBER
 
 
 # WHERE the reply goes (§4KY): "public" when a client posts it somewhere other

@@ -1,9 +1,10 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.44';
+import * as matrixGraphFace from './matrix_graph.js?v=19.46';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
 import { StepList, progressMode } from './progress.js?v=1.3';   // §4UT: the agent's steps   // what the status line under the reply shows
 import { createBargeIn, isStopWord } from './bargein.js?v=1.5';   // talk over a spoken reply
+import { apiKey, ensureManifest, keyMissing, showKeyNeeded } from './key.js?v=1.0';   // the API key: read here only
 
 // --- Voice Globals ---
 let isTTSActive = false;
@@ -64,9 +65,15 @@ let ws;
 let monologueTimeout;
 let chatHistory = [];
 const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+// The API key (key.js): the one the server wrote into this document, else the one this browser stored on
+// an earlier visit with the key link. NO_KEY: the server sent the page without a key (a reload shows it
+// only the page cookie) and nothing is stored here: the page says so and calls no API.
+const GHOST_KEY = apiKey();
+const NO_KEY = keyMissing();
+if (NO_KEY) showKeyNeeded(); else ensureManifest();
 // The /ws log stream is auth-gated server-side. Browsers can't set custom
-// headers on a WebSocket, so pass the injected key as a query param.
-const wsUrl = `${wsProtocol}//${window.location.host}/ws?key=${encodeURIComponent(window.GHOST_API_KEY || '')}`;
+// headers on a WebSocket, so pass the key as a query param.
+const wsUrl = `${wsProtocol}//${window.location.host}/ws?key=${encodeURIComponent(GHOST_KEY)}`;
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
@@ -85,19 +92,28 @@ function _ownApiUrl(u, prefix = '/api/') {
 }
 
 // Wrap window.fetch so every request to our own /api/* automatically
-// includes the X-Ghost-Key header injected into the page by the server.
+// includes the X-Ghost-Key header. The key is `window.GHOST_API_KEY` as key.js
+// left it (see GHOST_KEY above): the server's, or the one this browser stored.
+// An EMPTY one is a page the server sent without a key, in a browser that has
+// none: it sends no API call at all, each is answered here with a 401 that
+// says why.
 (function installAuthFetch() {
-    const apiKey = window.GHOST_API_KEY;
-    if (!apiKey) return;
+    const pageKey = window.GHOST_API_KEY;
+    const noKey = pageKey === '';
+    if (!pageKey && !noKey) return;      // the bare static file, no server in front of it: as it was
     const origFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
         try {
             const url = typeof input === 'string' ? input : (input && input.url) || '';
             const isApi = _ownApiUrl(url) !== null;
+            if (isApi && noKey) {
+                return Promise.resolve(new Response(JSON.stringify({ error: 'This browser does not hold the Ghost key.' }),
+                    { status: 401, headers: { 'Content-Type': 'application/json' } }));
+            }
             if (isApi) {
                 init = init || {};
                 const headers = new Headers(init.headers || (typeof input !== 'string' ? input.headers : undefined) || {});
-                if (!headers.has('X-Ghost-Key')) headers.set('X-Ghost-Key', apiKey);
+                if (!headers.has('X-Ghost-Key')) headers.set('X-Ghost-Key', pageKey);
                 // §4SX B0: a bare download link resolves under THIS
                 // conversation's focused project — the server needs the session
                 if (_ownApiUrl(url, '/api/download/') && !headers.has('X-Ghost-Session')) {
@@ -729,6 +745,7 @@ function setConnectionState(state, label) {
 
 let _wsReconnectTimer = null;
 function connectWebSocket() {
+    if (NO_KEY) { setConnectionState('error', 'NO KEY'); return; }      // the stream takes the key: none to send
     // Coalesce overlapping triggers (the 3s onclose timer races the
     // visibilitychange/pageshow handlers). Without this, a second call
     // overwrote `ws` while the first socket stayed open and un-torn-down —
@@ -1375,11 +1392,19 @@ function _neutraliseRemoteImages(html) {
             return;
         }
         if (/^data:image\//i.test(src) || _ownApiUrl(src, '/api/download/')) return;
+        const label = `🖼 ${img.getAttribute('alt') || 'remote image'} (not loaded)`;
+        let scheme = '';
+        try { scheme = new URL(src, window.location.href).protocol; } catch (e) { scheme = ''; }
+        if (scheme !== 'http:' && scheme !== 'https:') {
+            // a `data:text/html` or other non-web source is no link to open: text only
+            img.replaceWith(document.createTextNode(label));
+            return;
+        }
         const a = document.createElement('a');
         a.setAttribute('href', src);
         a.setAttribute('rel', 'noopener noreferrer');
         a.setAttribute('target', '_blank');
-        a.textContent = `🖼 ${img.getAttribute('alt') || 'remote image'} (not loaded)`;
+        a.textContent = label;
         img.replaceWith(a);
     });
     return t.innerHTML;
@@ -4585,6 +4610,9 @@ async function sendMessage(isResume = false, queuedText = null) {
         // §4KP: the stream's own terminal frame arrived — a cancel or a relay
         // teardown ends the read with no error and no [DONE].
         let streamSawDone = false;
+        // The task was stopped (in another tab, or by a cancel this reader did not send): the server ends
+        // every reader's stream with a `ghost.stopped` frame. What was read is a stopped reply, not a whole one.
+        let streamStopped = false;
         // Reset per turn: the network-resume attempts below are bounded so a
         // down proxy cannot spin a silent retry loop forever.
         _netResumeTries = 0;
@@ -4626,6 +4654,10 @@ async function sendMessage(isResume = false, queuedText = null) {
                     // of it); what follows replaces it.
                     if (data.ghost && data.ghost.retract === true) {
                         _applyStreamRetract();
+                        continue;
+                    }
+                    if (data.ghost && data.ghost.stopped === true) {   // never reply text
+                        streamStopped = true;
                         continue;
                     }
                     // The turn's token totals (one frame before [DONE]): the
@@ -4735,6 +4767,9 @@ async function sendMessage(isResume = false, queuedText = null) {
             }
         }
 
+        // a stopped stream also ends with [DONE]: that is not the clean end the checks below mean
+        if (streamStopped) streamSawDone = false;
+
         // Flush a final synchronous render so the last tokens are shown
         // even if an rAF was still pending when the stream ended.
         _renderStreamingContent();
@@ -4755,8 +4790,10 @@ async function sendMessage(isResume = false, queuedText = null) {
         // dropped, so a plain push is correct in both cases. `reqId` is
         // client-only bookkeeping (stripped from wire payloads) that lets
         // the 👍/👎 label buttons survive a reload.
+        // (a stopped reply is stored the way the tab that pressed Stop stores it: the AbortError branch below)
         if (currentAccumulatedContent) {
-            chatHistory.push({ role: "assistant", content: _historyContent(currentAccumulatedContent, currentStreamPrefixLen),
+            chatHistory.push({ role: "assistant", content: _historyContent(currentAccumulatedContent, currentStreamPrefixLen)
+                                                           + (streamStopped ? "\n\n*[Aborted]*" : ""),
                                prefixLen: currentStreamPrefixLen || undefined,   // §4KO R4: client-only, for re-renders
                                reqId: currentReqId || undefined,
                                unlabelable: currentTurnUnlabelable || undefined });
@@ -4772,10 +4809,15 @@ async function sendMessage(isResume = false, queuedText = null) {
             // clean end with reply text (reasoning alone is not a reply)
             if (!_onlyReasoned && streamSawDone && !streamHadError && typeof _isCleanReply === 'function'
                     && _isCleanReply(chatHistory[chatHistory.length - 1].content)) _turnOutcome = 'done';
+            if (streamStopped) addRetryableSystemMessage('Stopped by user.');
             // Stamp only alongside a history entry that carries the id —
             // a "No response" bubble with live thumbs would take labels
             // that can never persist (no matching entry to latch onto).
             _stampReqId(currentAgentMessageDiv, currentReqId, currentTurnUnlabelable);
+        } else if (streamStopped) {
+            // stopped before any reply text: no assistant turn to record (as in the tab that pressed Stop)
+            currentAgentMessageDiv.remove();
+            addRetryableSystemMessage('Stopped by user.');
         } else if (streamHadError) {
             // An error frame already rendered a system message saying what
             // went wrong. Pushing a phantom assistant reply on top of it put
@@ -5366,6 +5408,8 @@ if (workspaceUploadInput) {
             } else {
                 addMessage('system', 'Workspace loaded successfully.');
             }
+            // §5AO: what the load skipped on purpose (project folders) or the save left out
+            if (typeof result.note === 'string' && result.note) addMessage('system', result.note.slice(0, 600));
             updateWorkspaceBtnState();
 
         } catch (error) {

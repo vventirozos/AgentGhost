@@ -67,7 +67,10 @@ class _Req:
         return self._body
 
     async def body(self):
-        return self._raw
+        # §5AO: the routes read the bytes; a JSON body given as a value is sent as its bytes
+        if self._raw or self._body is None:
+            return self._raw
+        return json.dumps(self._body).encode()
 
 
 class _Upload:
@@ -294,7 +297,7 @@ async def test_the_restore_still_refuses_to_write_through_a_symlink(tmp_path):
 
     with patch.object(_HP, "listdir_in_sandbox", plant_the_link):
         result = await _load(dst, zip_bytes)
-    assert result["status"] == "success"
+    assert result["status"] == "partial"
     assert planted and (dst / "payload.txt").is_symlink(), (
         "the link was never planted — this control is vacuous")
     assert outside.read_text() == "host secret", "the restore wrote through the link"

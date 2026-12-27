@@ -27,7 +27,8 @@ def _levels(monkeypatch):
     def _fake(title, msg, **kw):
         seen.append((kw.get("level"), f"{title}: {msg}"))
 
-    monkeypatch.setattr(routes, "pretty_log", _fake)
+    from ghost_agent.api import callers
+    monkeypatch.setattr(callers, "pretty_log", _fake)      # §5AO: the one key check writes the line
     return seen
 
 

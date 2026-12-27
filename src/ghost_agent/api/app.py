@@ -2,6 +2,8 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from .body_limit import BodySizeLimitMiddleware
+from .callers import CallerGate
+from .bodies import BadBody, bad_body_response
 from .routes import router, verify_api_key
 from .projects_routes import projects_router
 from .game_routes import game_router
@@ -38,7 +40,11 @@ def create_app():
     # `/api/upload` moved the live daemon's RSS from 509 MB to 960 MB
     # because Starlette parses the whole multipart body before any handler
     # runs.
+    app.add_exception_handler(BadBody, bad_body_response)      # §5AO: one 400 for a body this API does not take
     app.add_middleware(BodySizeLimitMiddleware)
+    # §5AO: the key and the caller rule, before the body is received. Inside CORS (a
+    # refusal still carries the CORS headers), outside the body cap.
+    app.add_middleware(CallerGate)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

@@ -139,7 +139,8 @@ class _Agent(http.server.BaseHTTPRequestHandler):
                 usage = {"id": f"chatcmpl-{rid}", "choices": [],
                          "usage": {"prompt_tokens": 9, "completion_tokens": 4}}
                 self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: 12\n\n: keepalive\n\n".encode())
-                self.wfile.write(b"data: [DONE]\n\n")
+                if not STATE.get("no_done"):
+                    self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             except OSError:
                 pass                       # the client hung up (a forced stop)
@@ -286,7 +287,12 @@ async def main(app):
 
     async def _fake_download(self, path):
         popped.append(path)
+    real_download = client.MainWindow._download_and_show_image
     client.MainWindow._download_and_show_image = _fake_download
+    # the system browser, recorded instead of opened
+    opened = []
+    from PyQt6.QtGui import QDesktopServices
+    QDesktopServices.openUrl = staticmethod(lambda url: opened.append(url.toString()))
 
     # The microphone: "recording" writes a small clip to the path it is given.
     recorded = []
@@ -564,7 +570,29 @@ async def main(app):
           w.session_id == "cw-probe-other"
           and texts(w, "user") == ["from the browser"], f"{w.session_id} {texts(w)}")
 
-    # ── 9. notifications ─────────────────────────────────────────────────
+    # ── 8b. a reply's links, and a reply that was cut off ────────────────
+    step('8b' + '. ' + "a reply's links, and a reply that was cut off")
+    STATE["gets"].clear()
+    await real_download(w, "/api/download/../sessions/cw-probe-stored")
+    await real_download(w, "/api/download/x.png?project_id=p")
+    await real_download(w, "/api/download/x.png")
+    check("only a download name is requested from the agent",
+          STATE["gets"] == ["/api/download/x.png"], str(STATE["gets"]))
+    w.handle_link_clicked("file:///etc/hostname")
+    w.handle_link_clicked("https://example.org/page")
+    check("only a web address goes to the system browser",
+          opened == ["https://example.org/page"], str(opened))
+    STATE["no_done"] = True
+    send(w, "a reply that never ends")
+    cut_ok = await until(lambda: not w._busy())
+    STATE["no_done"] = False
+    check("a stream that ends without [DONE] is said to be cut off",
+          cut_ok and any(agentapi.CUT_OFF_NOTE in t for t in texts(w)), str(texts(w)[-2:]))
+    send(w, "a whole reply")
+    await until(lambda: not w._busy())
+    check("…and a whole reply is not",
+          sum(agentapi.CUT_OFF_NOTE in t for t in texts(w)) == 1, str(texts(w)[-2:]))
+
     step('9' + '. ' + 'notifications')
     STATE["pending"] = [{"ts": time.time(), "phase": "scheduled_task",
                          "summary": "backup finished", "severity": "notify", "meta": {}}]

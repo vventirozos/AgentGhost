@@ -27,6 +27,38 @@ from typing import Any, Dict, List, NamedTuple, Optional
 _MOVE_LINE_RE = re.compile(r"MOVE:\s*(\S+)")
 
 
+#: Bounds on the client's ``history`` (checked by the route, 400 above them).
+#: 1,000 plies is past any real game: the longest chess game the 75-move rule
+#: allows is under 9,000 plies, tournament games stay under 600, and a replay of
+#: 1,000 takes a few milliseconds. 10 characters holds the longest SAN
+#: ("Qa1xb2=Q+#" shapes are 7-8) and every UCI move.
+MAX_HISTORY_MOVES = 1000
+MAX_HISTORY_MOVE_CHARS = 10
+
+
+def is_plain_text(value) -> bool:
+    """A string that can be sent back as UTF-8 (a lone surrogate cannot)."""
+    try:
+        value.encode("utf-8")
+        return isinstance(value, str)
+    except (UnicodeError, AttributeError):
+        return False
+
+
+def history_refusal(history) -> Optional[str]:
+    """Why ``history`` is over the bounds, or None."""
+    if not isinstance(history, list):
+        return "history must be a list of moves"
+    if len(history) > MAX_HISTORY_MOVES:
+        return f"history holds {len(history)} moves; the limit is {MAX_HISTORY_MOVES}"
+    for i, item in enumerate(history):
+        if (not isinstance(item, str) or not item or len(item) > MAX_HISTORY_MOVE_CHARS
+                or not is_plain_text(item)):
+            return (f"history[{i}] must be a move of 1 to {MAX_HISTORY_MOVE_CHARS} "
+                    f"characters")
+    return None
+
+
 class GameStateError(ValueError):
     """The client sent an unparseable/impossible state (→ HTTP 422)."""
 

@@ -185,12 +185,13 @@ async def test_a_restored_read_only_directory_is_actually_wiped_next_time(tmp_pa
     assert (live / "notes.txt").read_text() == "only this"
 
 
-async def test_a_frozen_directory_the_wipe_never_touches_is_repaired(tmp_path):
-    """`acquired_skills/` is SKIPPED by the wipe by design, so the wipe fix
-    alone cannot reach it — a frozen directory there would still 500 every
-    restore. The retry that repairs the chain is what covers it.
+async def test_a_frozen_directory_the_wipe_never_touches_is_left_alone(tmp_path):
+    """`acquired_skills/` is kept by the wipe by design, and a load does not
+    write into a folder it keeps: members under it are skipped and counted,
+    and the folder's modes stay as they were. (This test used to pin the
+    opposite — the members written after the chain was chmod-ed writable.)
 
-    World where it fails: any version that only unfreezes what it wipes.
+    World where it fails: a restore that extracts into a kept folder.
     """
     src = tmp_path / "src"
     src.mkdir()
@@ -220,10 +221,18 @@ async def test_a_frozen_directory_the_wipe_never_touches_is_repaired(tmp_path):
 
     result = await _load(live, archive_path.read_bytes())
 
-    assert result["status"] == "success", result
-    assert result["unrestored"] == [], result["unrestored"]
-    assert (live / "acquired_skills" / "keep" / "new.py").read_text() == "# new\n"
-    assert (live / "acquired_skills" / "frozen" / "sub").is_dir()
+    try:
+        assert result["status"] == "success", result
+        assert result["unrestored"] == [], result["unrestored"]
+        assert result["skipped_members"] == 2 and result["kept"] == ["acquired_skills"], result
+        assert not (live / "acquired_skills" / "keep" / "new.py").exists()
+        assert not (live / "acquired_skills" / "frozen" / "sub").exists()
+        for d in ("acquired_skills", "acquired_skills/keep", "acquired_skills/frozen"):
+            assert (live / d).stat().st_mode & 0o777 == 0o555, d
+        assert (live / "notes.txt").read_text() == "x"
+    finally:
+        for d in ("acquired_skills", "acquired_skills/keep", "acquired_skills/frozen"):
+            (live / d).chmod(0o755)
 
 
 async def test_an_unwritable_member_is_reported_not_a_500_after_the_wipe(tmp_path):
@@ -253,7 +262,7 @@ async def test_an_unwritable_member_is_reported_not_a_500_after_the_wipe(tmp_pat
     with patch.object(R.os, "open", refuse_b):
         result = await _load(live, archive)
 
-    assert result["status"] == "success"
+    assert result["status"] == "partial"
     assert [u["path"] for u in result["unrestored"]] == ["b.txt"], result
     assert "Permission denied" in result["unrestored"][0]["reason"]
     assert (live / "a.txt").read_text() == "A", (

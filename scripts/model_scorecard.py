@@ -49,6 +49,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import probe_headers  # noqa: E402
 ROOT = "scorecard_run"
 #: Markup that must never reach a reply: a think tag, a text-format call, a control token.
 LEAKS = re.compile(r"</?think>|</?tool_call>|<\|[a-z_0-9]+\|>|/no_think|<function=|content_invoke_tool", re.I)
@@ -96,7 +98,7 @@ class Env:
             self._key = keys[0] if keys else ""
             for k in keys:                              # the first one the agent takes
                 try:
-                    req = urllib.request.Request(self.url + "/api/health", headers={"X-Ghost-Key": k, "X-Ghost-Origin": "probe"})
+                    req = urllib.request.Request(self.url + "/api/health", headers=probe_headers(k))
                     urllib.request.urlopen(req, timeout=10).close()
                     self._key = k
                     break
@@ -119,7 +121,7 @@ class Env:
 
     # --- the agent -------------------------------------------------------------------
     def api(self, path, body=None, headers=None, timeout=1200.0):
-        h = {"X-Ghost-Key": self.key(), "X-Ghost-Origin": "probe", "Content-Type": "application/json"}
+        h = probe_headers(self.key(), {"Content-Type": "application/json"})
         h.update(headers or {})
         req = urllib.request.Request(self.url + path, data=None if body is None else json.dumps(body).encode(), headers=h)
         with urllib.request.urlopen(req, timeout=timeout) as r:

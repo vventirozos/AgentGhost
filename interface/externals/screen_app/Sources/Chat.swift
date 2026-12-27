@@ -169,7 +169,23 @@ final class Chat: ObservableObject {
     func clear() {
         stop(); exchanges = []; last = nil; session = UUID().uuidString; watcher.forget()
     }
-    func stop() { queued = nil; job?.cancel(); job = nil }
+    /// Stop closes the stream and tells the agent: a turn nobody reads would otherwise run on.
+    func stop() {
+        queued = nil; job?.cancel(); job = nil
+        guard let t = turn else { return }
+        turn = nil
+        Task { if !(await tellStop(t.name, t.reported)) { notice = Chat.notStopped } }
+    }
+    static let notStopped = "The agent could not be told to stop: it may work on."
+    /// The request under way as the agent knows it: our own name for it until the agent's first line names it.
+    private(set) var turn: (exchange: UUID, name: String, reported: Bool)?
+    var tellStop: (String, Bool) async -> Bool = { name, reported in
+        guard let u = Settings.endpoint(Settings.address) else { return false }
+        return await Wire.cancel(turn: name, reported: reported, chat: u, key: Settings.key)
+    }
+    func began(_ exchange: UUID, turn id: String) { turn = (exchange, Wire.expected(id), false) }
+    func named(_ exchange: UUID, _ name: String) { if turn?.exchange == exchange { turn = (exchange, name, true) } }
+    func ended(_ exchange: UUID) { if turn?.exchange == exchange { turn = nil } }
 
     func ask(_ text: String? = nil) {
         let q = (text ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -249,8 +265,10 @@ final class Chat: ObservableObject {
         }
         edit(id) { $0.status = "Reading the screen…" }
         do {
-            let r = try Wire.request(url: url, key: Settings.key, session: session, chat: exchanges)
-            await Wire.ask(r) { [weak self] ev in
+            let rid = Wire.newID()
+            let r = try Wire.request(url: url, key: Settings.key, session: session, chat: exchanges, id: rid)
+            began(id, turn: rid)
+            await Wire.ask(r, named: { [weak self] n in self?.named(id, n) }) { [weak self] ev in
                 if case .text(let t) = ev { self?.later(id, t); return }
                 self?.showText(id)
                 self?.edit(id) { e in
@@ -264,6 +282,7 @@ final class Chat: ObservableObject {
                 }
             }
         } catch { edit(id) { $0.error = error.localizedDescription } }
+        ended(id)
         showText(id)
         edit(id) {
             $0.done = true; $0.status = ""; if watcher.epoch != begun { $0.shots = [] }

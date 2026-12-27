@@ -62,7 +62,7 @@ Usage
 
 Env (all overridable by flags):
     GHOST_URL          default http://127.0.0.1:8000
-    GHOST_API_KEY      sent as both X-Ghost-Key and Bearer (auth-tolerant)
+    GHOST_API_KEY      the agent's key (else the key file); every turn is an owner turn (the agent learns from it)
     GHOST_MODEL        default "qwen3.8-27b"
     ANTHROPIC_API_KEY  required
     CLAUDE_MODEL       default "claude-opus-4-8"
@@ -90,6 +90,8 @@ from pydantic import BaseModel, Field
 _REPO_SRC = Path(__file__).resolve().parent.parent / "src"
 if _REPO_SRC.is_dir() and str(_REPO_SRC) not in sys.path:
     sys.path.insert(0, str(_REPO_SRC))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import owner_headers  # noqa: E402
 
 try:  # pragma: no cover - import path varies by environment
     from ghost_agent.distill.user_correction import (  # type: ignore
@@ -280,10 +282,10 @@ class Ghost:
     def __init__(self, url: str, api_key: str, model: str, timeout: float = 600.0):
         self.url = url.rstrip("/")
         self.model = model
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["X-Ghost-Key"] = api_key
-            headers["Authorization"] = f"Bearer {api_key}"
+        # the key (given, else $GHOST_API_KEY or the key file), no probe mark:
+        # the owner's turns on purpose: the trainer's correction relabels the turn before
+        # it, and the agent takes no correction from a probe
+        headers = owner_headers(api_key, {"Content-Type": "application/json"})
         self._client = httpx.Client(
             headers=headers, timeout=httpx.Timeout(timeout, connect=10.0)
         )
@@ -530,7 +532,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--curriculum", help="Path to a JSON curriculum file")
     ap.add_argument("--tasks", type=int, default=6, help="How many tasks to generate")
     ap.add_argument("--ghost-url", default=os.environ.get("GHOST_URL", "http://127.0.0.1:8000"))
-    ap.add_argument("--ghost-key", default=os.environ.get("GHOST_API_KEY", ""))
+    ap.add_argument("--ghost-key", default="",
+                    help="default: $GHOST_API_KEY or the key file (a key given here shows in `ps`)")
     ap.add_argument("--ghost-model", default=os.environ.get("GHOST_MODEL", "qwen3.8-27b"))
     ap.add_argument("--anthropic-key", default=os.environ.get("ANTHROPIC_API_KEY", ""))
     ap.add_argument("--claude-model", default=os.environ.get("CLAUDE_MODEL", "claude-opus-4-8"))

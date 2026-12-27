@@ -49,9 +49,9 @@ def test_context_compaction_silent_below_threshold(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_auth_reject_logs(monkeypatch):
-    from ghost_agent.api import routes
+    from ghost_agent.api import routes, callers
     from fastapi import HTTPException
-    calls = _capture(monkeypatch, routes)
+    calls = _capture(monkeypatch, callers)      # §5AO: the rejection line is written by the one key check
     req = MagicMock()
     req.app.state.agent.context.args.api_key = "the-secret"
     req.url.path = "/v1/chat/completions"

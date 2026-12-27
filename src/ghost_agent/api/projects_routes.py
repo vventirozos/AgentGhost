@@ -22,16 +22,18 @@ Endpoints:
 """
 
 import asyncio
+import functools
+import json
 import re
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 
 from .routes import verify_api_key, get_agent, _mark_foreground
-from ..core.planning import ProjectPlan, TaskStatus
+from ..core.planning import DependencyType, ProjectPlan, TaskStatus
 from ..core.project_advancer import (
     advance_once,
     default_code_generator,
@@ -64,44 +66,90 @@ async def _origin_dep(request: Request) -> None:
         pass
 
 
-projects_router = APIRouter(prefix="/api/projects",
+from .bodies import StrictJSONRoute  # noqa: E402
+
+projects_router = APIRouter(prefix="/api/projects", route_class=StrictJSONRoute,
                             dependencies=[Security(verify_api_key), Depends(_origin_dep)])
 
 
 # --------------------------------------------------------------------- models
 
+# Bounds on what a caller may store. The store has none of its own, and every
+# one of these texts is replayed into prompts: a title is one line of a
+# listing, a goal or a task description a paragraph or two of a briefing.
+MAX_TITLE_CHARS = 200
+MAX_GOAL_CHARS = 8000
+MAX_TASK_TEXT_CHARS = 8000          # description, result_summary, failure_reason
+MAX_LIST_ITEMS = 50                 # alternatives, postconditions
+MAX_LIST_ITEM_CHARS = 2000
+MAX_METADATA_JSON_CHARS = 64 * 1024  # serialized; the blob is read on every project load
+MAX_ENUM_CHARS = 32                 # kind / status names; the store checks the value
+
+_Title = Annotated[str, StringConstraints(min_length=1, max_length=MAX_TITLE_CHARS)]
+_Goal = Annotated[str, StringConstraints(max_length=MAX_GOAL_CHARS)]
+_EnumName = Annotated[str, StringConstraints(max_length=MAX_ENUM_CHARS)]
+_TaskText = Annotated[str, StringConstraints(max_length=MAX_TASK_TEXT_CHARS)]
+_TaskDescription = Annotated[str, StringConstraints(min_length=1, max_length=MAX_TASK_TEXT_CHARS)]
+_TextList = Annotated[
+    List[Annotated[str, StringConstraints(max_length=MAX_LIST_ITEM_CHARS)]],
+    Field(max_length=MAX_LIST_ITEMS)]
+
+
+def _bounded_metadata(value):
+    if value is None:
+        return value
+    try:
+        size = len(json.dumps(value))
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("metadata must be JSON data") from None
+    if size > MAX_METADATA_JSON_CHARS:
+        raise ValueError(f"metadata is {size} characters as JSON; the limit is "
+                         f"{MAX_METADATA_JSON_CHARS}")
+    return value
+
+
+def _dependency_type(value: str) -> str:
+    name = str(value).strip().upper()
+    if name not in DependencyType.__members__:
+        raise ValueError(f"dependency_type must be one of {sorted(DependencyType.__members__)}")
+    return name
+
+
+_Metadata = Annotated[Optional[Dict[str, Any]], AfterValidator(_bounded_metadata)]
+
+
 class ProjectCreate(BaseModel):
-    title: str = Field(..., min_length=1)
-    kind: str = "GENERAL"
-    goal: str = ""
-    metadata: Optional[Dict[str, Any]] = None
+    title: _Title
+    kind: _EnumName = "GENERAL"
+    goal: _Goal = ""
+    metadata: _Metadata = None
 
 
 class ProjectUpdate(BaseModel):
-    title: Optional[str] = None
-    goal: Optional[str] = None
-    kind: Optional[str] = None
-    status: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
+    title: Optional[_Title] = None
+    goal: Optional[_Goal] = None
+    kind: Optional[_EnumName] = None
+    status: Optional[_EnumName] = None
+    metadata: _Metadata = None
 
 
 class TaskCreate(BaseModel):
-    description: str = Field(..., min_length=1)
-    parent_id: Optional[str] = None
-    dependency_type: str = "ALL"
-    alternatives: Optional[List[str]] = None
-    postconditions: Optional[List[str]] = None
-    kind: str = ""                     # §4SU Phase 2: declared task kind (core/task_kind.py)
+    description: _TaskDescription
+    parent_id: Optional[Annotated[str, StringConstraints(max_length=64)]] = None
+    dependency_type: Annotated[str, AfterValidator(_dependency_type)] = "ALL"
+    alternatives: Optional[_TextList] = None
+    postconditions: Optional[_TextList] = None
+    kind: _EnumName = ""               # §4SU Phase 2: declared task kind (core/task_kind.py)
 
 
 class TaskUpdate(BaseModel):
-    description: Optional[str] = None
-    status: Optional[str] = None
-    result_summary: Optional[str] = None
-    failure_reason: Optional[str] = None
-    alternatives: Optional[List[str]] = None
-    postconditions: Optional[List[str]] = None
-    kind: Optional[str] = None         # §4SU Phase 2 ("" clears it)
+    description: Optional[_TaskDescription] = None
+    status: Optional[_EnumName] = None
+    result_summary: Optional[_TaskText] = None
+    failure_reason: Optional[_TaskText] = None
+    alternatives: Optional[_TextList] = None
+    postconditions: Optional[_TextList] = None
+    kind: Optional[_EnumName] = None   # §4SU Phase 2 ("" clears it)
 
 
 def _store(request: Request):
@@ -123,12 +171,8 @@ async def _session_key(request: Request, session_id: Optional[str], required: bo
     from ..core.request_scope import conversation_key_for_session
     sid = session_id
     if not sid:
-        try:
-            body = await request.json()
-            if isinstance(body, dict):
-                sid = body.get("session_id")
-        except Exception:  # noqa: BLE001 — no / non-JSON body
-            sid = None
+        from .bodies import read_json_object
+        sid = (await read_json_object(request, optional=True)).get("session_id")
     key = conversation_key_for_session(sid if isinstance(sid, str) else "")
     if required and not key:
         raise HTTPException(400, "session_id is required: the switch applies to that conversation only")
@@ -212,10 +256,27 @@ async def get_project(pid: str, request: Request):
     return proj
 
 
+def _owners_project_for_writing(store, pid: str, request: Request, *, release_ok: bool = False) -> dict:
+    """§5AO r2: the project a WRITE on this surface is about, or the refusal. One rule for
+    every write route: a probe changes only a project a probe created (it could rename,
+    close and re-plan the owner's), and a release takes no change to its plan (the task
+    routes added, edited and deleted tasks on a RELEASED project)."""
+    proj = store.get_project(pid)
+    if not proj:
+        raise HTTPException(404, "project not found")
+    if _request_origin(request) == "probe" and not (proj.get("metadata") or {}).get("probe_created"):
+        raise HTTPException(403, "a probe changes only a project it created")
+    if not release_ok and store.is_a_release(proj):
+        raise HTTPException(400, f"project {pid} is a RELEASE (immutable): to change it fork a version "
+                                 f"(manage_projects action=create_version)")
+    return proj
+
+
 @projects_router.patch("/{pid}")
 async def update_project(pid: str, body: ProjectUpdate, request: Request):
     store = _store(request)
     pid = _canon_id(pid)
+    _owners_project_for_writing(store, pid, request, release_ok=True)     # the store judges an edit of a release
     fields = {k: v for k, v in body.model_dump().items() if v is not None}
     if not fields:
         raise HTTPException(400, "no fields to update")
@@ -229,14 +290,20 @@ async def update_project(pid: str, body: ProjectUpdate, request: Request):
         origin = _request_origin(request)
         if origin == "probe" and not (proj.get("metadata") or {}).get("probe_created"):
             raise HTTPException(403, "a probe deletes or archives only a project it created")
-        archiving = True
+        # archiving what is archived tears nothing down a second time
+        archiving = str(proj.get("status") or "").upper() != "ARCHIVED"
     else:
         archiving = False
+    origin = _request_origin(request)
     td = None
     try:
         # Off-loop: a status=DONE transition fires the workspace cleanup
         # sweep (sync filesystem walk) inline from the store hook.
-        ok = await asyncio.to_thread(store.update_project, pid, **fields)
+        # `caller_edit`: the store's release rule applies (RELEASED is set
+        # only by the release action; a RELEASED project takes no edit but
+        # an archive) — the same call the tool's `update` makes.
+        ok = await asyncio.to_thread(functools.partial(
+            store.update_project, pid, caller_edit=True, **fields))
     except ValueError as e:
         raise HTTPException(400, str(e))
     if not ok:
@@ -306,9 +373,7 @@ async def switch_project(pid: str, request: Request, session_id: Optional[str] =
     store = _store(request)
     pid = _canon_id(pid)
     key = await _session_key(request, session_id, required=True)
-    proj = store.get_project(pid)
-    if not proj:
-        raise HTTPException(404, "project not found")
+    _owners_project_for_writing(store, pid, request, release_ok=True)     # a probe moves no conversation to the owner's project
     # §4SX B0: that conversation's focus row; its next request loads it (and
     # hydrates the project's scratchpad then). No other conversation changes.
     if not store.set_focus(key, pid):
@@ -322,9 +387,7 @@ async def resume_project(pid: str, request: Request, session_id: Optional[str] =
     store = _store(request)
     pid = _canon_id(pid)
     key = await _session_key(request, session_id, required=True)
-    proj = store.get_project(pid)
-    if not proj:
-        raise HTTPException(404, "project not found")
+    proj = _owners_project_for_writing(store, pid, request, release_ok=True)     # a probe un-archived the owner's project
     if str(proj.get("status", "")).upper() == "ARCHIVED":
         # review 11-05 P-m8: the tool's resume rule — restore the status it was archived FROM (a RELEASED project
         # keeps its attestation); the route only set focus, so the CLI's project_resume left it ARCHIVED
@@ -352,6 +415,7 @@ async def advance_project(pid: str, request: Request):
     pid = _canon_id(pid)
     if not store.get_project(pid):
         raise HTTPException(404, "project not found")
+    # (a probe's advance has its own rule, §4PG R3-1: it runs as a probe's, never as owner-requested)
     # §4SU Phase 0 (audit): the same rule as the tool's autoadvance (§4PG
     # R1-1) — never build beside a live unattended step in this workspace
     from ..core.project_advancer import unattended_step_live
@@ -452,8 +516,7 @@ async def list_tasks(pid: str, request: Request, status: Optional[str] = None):
 async def add_task(pid: str, body: TaskCreate, request: Request):
     store = _store(request)
     pid = _canon_id(pid)
-    if not store.get_project(pid):
-        raise HTTPException(404, "project not found")
+    _owners_project_for_writing(store, pid, request)
     try:
         tid = store.add_task(
             pid, description=body.description, parent_id=body.parent_id,
@@ -475,6 +538,7 @@ async def update_task(pid: str, tid: str, body: TaskUpdate, request: Request):
     existing = store.get_task(tid)
     if not existing or existing["project_id"] != pid:
         raise HTTPException(404, "task not found in this project")
+    _owners_project_for_writing(store, pid, request)
     fields = {k: v for k, v in body.model_dump().items() if v is not None}
     if not fields:
         raise HTTPException(400, "no fields to update")
@@ -569,6 +633,7 @@ async def delete_task(pid: str, tid: str, request: Request):
     existing = store.get_task(tid)
     if not existing or existing["project_id"] != pid:
         raise HTTPException(404, "task not found in this project")
+    _owners_project_for_writing(store, pid, request)
     store.delete_task(tid)
     # 204 No Content MUST have an empty body (RFC 9110). JSONResponse(204,
     # content=None) serialized a 4-byte `null`, which strict HTTP/2 clients

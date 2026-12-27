@@ -401,5 +401,14 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.ghost-slackbot.
     <li><strong>A restart is never silent.</strong> On SIGTERM (<code>launchctl kickstart -k</code>, a reboot) the bot posts "the Slack bot was restarted while this request was running … please send it again" in every in-flight request's thread before it stops (<code>notify_inflight_interrupted</code>). The notices are sent all at once, so slow posts still finish inside launchd's 20 s SIGTERM→SIGKILL window. A request leaves the in-flight list as soon as its text reply is posted, so a restart during an image upload does not claim the reply was lost. Tested on the real <code>main()</code> under SIGTERM: <code>tests/fixtures/slack_sigterm_sim.py</code>. Before this, a restart mid-request lost a 2,345-character answer with no word to the asker.</li>
     <li>Every warning names the exception type (49 poller warnings had been blank).</li>
   </ul>
+<h2 id="5ao-links">Image links in a reply <span class="tag">2026-12-27 &sect;5AO</span></h2>
+<p>A reply is the model's text. The bot used to paste the target of a <code>![..](/api/download/…)</code> link into an agent address and request it with the key, so a link such as <code>/api/download/../sessions/&lt;id&gt;</code> fetched another route's answer, the owner's conversation included, and posted it to the channel. Now one function, <code>download_name</code>, decides which link is followed:</p>
+<ul>
+  <li>The name is one or more folder steps (<code>projects/&lt;id&gt;/chart.png</code> is allowed); no step is empty, <code>.</code> or <code>..</code>; no backslash, control character, <code>?</code> or <code>#</code>.</li>
+  <li>A percent-encoded name (<code>sales%20chart.png</code>: the agent keeps a link it finds encoded) is decoded once and the decoded name is judged.</li>
+  <li>The address the bot then builds must still be under <code>/api/download/</code> on the agent's host as the HTTP library sends it.</li>
+  <li>The answer is uploaded only when its content type is PNG, JPEG, GIF, WebP or BMP.</li>
+</ul>
+<p>A link that is not followed shows in the existing "could not be retrieved" note, and nothing is requested. The handheld client applies the same rule (<code>agentapi.download_name</code>), and one test runs the agent's own link rule, the bot and the handheld on one list of links.</p>
 </body>
 </html>

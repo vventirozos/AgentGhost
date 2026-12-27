@@ -154,7 +154,7 @@ async def test_a_zip_carrying_a_file_and_a_directory_of_the_same_name(tmp_path):
 
     result = await _load(live, archive)
 
-    assert result["status"] == "success", result
+    assert result["status"] == "partial", result
     # the members that CAN land, do — one bad member is not the archive
     assert (live / "a").read_text() == "I am a file"
     assert (live / "fine.txt").read_text() == "unrelated member"
@@ -183,7 +183,9 @@ async def test_a_zip_carrying_a_file_and_a_directory_of_the_same_name(tmp_path):
     # the symlink CHECK (`lstat`), not by the write — which is why the
     # per-member body reports rather than only the two calls that had
     # handlers.
-    ("sandbox/" + "n" * 300, (), "ENAMETOOLONG"),
+    # §5AO r1: a 300-byte name is refused with the whole load BEFORE the wipe
+    # (tests/test_data_routes_workspace.py); 255 bytes is the longest a plan
+    # lets through, and where the filesystem takes it the member is restored
 ])
 async def test_a_member_the_filesystem_refuses_is_reported_not_raised(
         tmp_path, member, before, expect):
@@ -203,7 +205,7 @@ async def test_a_member_the_filesystem_refuses_is_reported_not_raised(
 
     result = await _load(live, archive)
 
-    assert result["status"] == "success", result
+    assert result["status"] == "partial", result
     assert (live / "ok.txt").read_text() == "fine", (
         "one refused member took the rest of the restore with it")
     assert [u["path"] for u in result["unrestored"]] == \
@@ -314,7 +316,7 @@ async def test_a_frozen_sandbox_ROOT_is_repaired_for_a_top_level_member(tmp_path
     try:
         result = await _load(live, await _save_bytes(src))
 
-        assert result["status"] == "success", result
+        assert result["status"] == "partial", result
         assert result["unrestored"] == [], result["unrestored"]
         assert (live / "new.txt").read_text() == "the new workspace", (
             "the sandbox root was frozen and the repair skipped it, so a "
@@ -419,7 +421,8 @@ async def test_a_refused_member_is_named_not_silently_dropped(tmp_path):
     live = tmp_path / "live"
     live.mkdir()
     archive = _zip_of([
-        ("sandbox/../escaped.txt", b"zip slip"),
+        # §5AO r1: a `..` member refuses the whole load before the wipe
+        # (tests/test_data_routes_workspace.py); the arm left here is the link
         ("sandbox/trap.txt", b"a link is sitting at the destination"),
         ("sandbox/fine.txt", b"fine"),
     ])
@@ -434,11 +437,10 @@ async def test_a_refused_member_is_named_not_silently_dropped(tmp_path):
     with patch.object(Path, "is_symlink", link_at_the_destination):
         result = await _load(live, archive)
 
-    assert result["status"] == "success", result
+    assert result["status"] == "partial", result
     assert (live / "fine.txt").read_text() == "fine"
     refused = {u["path"]: u["reason"] for u in result["unrestored"]}
-    assert set(refused) == {"../escaped.txt", "trap.txt"}, refused
-    assert "zip slip" in refused["../escaped.txt"]
+    assert set(refused) == {"trap.txt"}, refused
     assert "symlink" in refused["trap.txt"]
     assert not (tmp_path / "escaped.txt").exists()
     assert not (live / "trap.txt").exists(), "the refusal wrote anyway"
@@ -471,20 +473,17 @@ async def test_a_member_whose_destination_is_a_link_planted_mid_restore(tmp_path
     with patch.object(R.os, "open", loop_on_target):
         result = await _load(live, archive)
 
-    assert result["status"] == "success", result
+    assert result["status"] == "partial", result
     assert [u["path"] for u in result["unrestored"]] == ["target.txt"], result
     assert "symlink" in result["unrestored"][0]["reason"]
     assert not (live / "target.txt").exists()
 
 
 async def test_a_released_project_directory_is_reported_as_kept(tmp_path):
-    """`not_cleared` had no load-bearing pin: every assertion on it was
-    `== []`, so the list could have been emptied and nothing would notice.
-
-    `projects/` is the case where a NON-empty `not_cleared` is the correct
-    answer — a released project is human-attested output that a workspace
-    restore does not own, and the operator has to be told it is still there
-    (its contents are NOT what the archive describes).
+    """`projects/` is a folder a workspace restore does not own (a released
+    project is human-attested output): it is left as it was and named in
+    `kept`. It is not a failed wipe, so `not_cleared` stays empty — this test
+    used to pin it there, which made every load read as incomplete.
 
     World where it fails: a wipe that reports nothing — the response says
     the restore was clean while the live tree holds a directory the archive
@@ -502,9 +501,8 @@ async def test_a_released_project_directory_is_reported_as_kept(tmp_path):
     result = await _load(live, await _save_bytes(src))
 
     assert result["status"] == "success", result
-    assert result["not_cleared"], "a kept directory was not reported at all"
-    assert any(n.startswith("projects") for n in result["not_cleared"]), \
-        result["not_cleared"]
+    assert result["kept"] == ["projects"], "a kept directory was not reported at all"
+    assert result["not_cleared"] == [], result["not_cleared"]
     assert (live / "projects" / "released" / "report.md").read_text() == \
         "# attested\n"
     assert not (live / "scratch.txt").exists(), "the ordinary wipe stopped"

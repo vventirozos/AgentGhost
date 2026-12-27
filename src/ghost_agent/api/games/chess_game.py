@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from .base import AppliedMove, GameAdapter, GameDependencyError, GameStateError
+from .base import (AppliedMove, GameAdapter, GameDependencyError, GameStateError,
+                   history_refusal)
 
 
 class ChessAdapter(GameAdapter):
@@ -48,7 +49,9 @@ class ChessAdapter(GameAdapter):
         those rules real. Falls back to the FEN-only board for custom
         positions or an inconsistent history (never raises)."""
         import chess
-        if not history:
+        # Over the bounds the route enforces: a direct caller gets the
+        # FEN-only board, never an unbounded replay.
+        if not history or history_refusal(history):
             return board
         try:
             replay = chess.Board()

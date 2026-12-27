@@ -102,10 +102,11 @@ export function landStep(T, f, now) {
 export const thoughtMs = (T, now = 0) => T.steps.reduce((n, s) => n + (s.thought || 0), 0) + (T.lastThought || 0) + (now ? Math.max(0, now - T.idle) : 0);
 
 /** Reads one SSE body. `on` = {progress, retract, unparsed, text(chunk, isPrefix), error}. Resolves true when the
- *  stream said [DONE]; false when it just ended (a Stop, or a connection that was lost). */
+ *  stream said [DONE]; false when it just ended (a connection that was lost) or the server said the request was
+ *  stopped (a `ghost.stopped` frame, then [DONE]: what was read is not a whole reply). */
 export async function readStream(response, on) {
   const reader = response.body.getReader(), dec = new TextDecoder('utf-8');
-  let buf = '', done = false, failed = false;
+  let buf = '', done = false, failed = false, stopped = false;
   const line = (raw) => {
     const l = raw.trim(); if (!l.startsWith('data: ')) return;
     const d = l.slice(6).trim(); if (d === '[DONE]') { done = true; return; }
@@ -115,6 +116,7 @@ export async function readStream(response, on) {
     if (g.labelable === false) on.unlabelable?.();      // a system answer: no turn behind it to label
     if (g.reasoning_unparsed === true) on.unparsed();
     if (g.retract === true) return on.retract();
+    if (g.stopped === true) { stopped = true; return; }
     if (g.usage) { on.usage?.(g.usage); return; }
     if (g.progress) return on.progress(g.progress);
     const t = j.choices?.[0]?.delta?.content || j.message?.content;
@@ -132,7 +134,7 @@ export async function readStream(response, on) {
     const ls = buf.split('\n'); buf = ls.pop(); ls.forEach(line);
   }
   if (buf) line(buf);
-  return done;
+  return done && !stopped;
 }
 
 /** Every call carries the key the server put in the page; it goes to this origin only. */
@@ -143,7 +145,8 @@ export const api = {
   chat: async (messages, session_id, effort) => ok(await post('/api/chat', { messages, session_id, stream: true, step_results: true, ...(effort ? { reasoning_effort: effort } : {}) })),
   resume: async (task) => ok(await call(`/api/chat/resume/${encodeURIComponent(task)}?offset=0`)),
   state: async (task) => (await ok(await call(`/api/chat/task/${encodeURIComponent(task)}/state`))).json(),
-  stop: async (task) => (await ok(await post(`/api/chat/cancel/${encodeURIComponent(task)}`))).json(),
+  // 404: the web server no longer has the request, so it has finished ({finished: true})
+  stop: async (task) => { const r = await post(`/api/chat/cancel/${encodeURIComponent(task)}`); return r.status === 404 ? { finished: true } : (await ok(r)).json(); },
   ack: (task) => post(`/api/chat/ack/${encodeURIComponent(task)}`).catch(() => {}),
   session: async (id, ms) => { const r = await call(`/api/sessions/${encodeURIComponent(id)}`, ms ? { signal: AbortSignal.timeout(ms) } : {}); return r.status === 404 ? null : (await ok(r)).json(); },
   // a message for the request that is running; the agent answers what it did with it ({path: inject|status|cancel|queue})

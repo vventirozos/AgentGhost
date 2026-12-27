@@ -73,7 +73,7 @@
       <tr><td>GET /api/projects</td><td>List, optionally filtered by status.</td></tr>
       <tr><td>POST /api/projects</td><td>201 Create. Required: title; optional: kind (default GENERAL), goal, metadata.</td></tr>
       <tr><td>GET /api/projects/{pid}</td><td>Fetch.</td></tr>
-      <tr><td>PATCH /api/projects/{pid}</td><td>Update title, goal, kind, status, metadata. <code>metadata</code> is shallow-<b>merged</b> into the existing blob (2026-07-20 — see below).</td></tr>
+      <tr><td>PATCH /api/projects/{pid}</td><td>Update title, goal, kind, status, metadata. <code>metadata</code> is shallow-<b>merged</b> into the existing blob (2026-07-20 — see below). <code>status=RELEASED</code> is refused (400): only the release action sets it. A RELEASED project takes no PATCH except <code>{"status": "ARCHIVED"}</code> alone (400 otherwise); the rule is the store's (<code>update_project(caller_edit=True)</code>), shared with the tool's <code>update</code>. Bodies are bounded (422 naming the field): title 1–200, goal 8,000, task texts 8,000, lists 50 items of 2,000, metadata 64 KiB as JSON, <code>dependency_type</code> one of ALL/ANY/BEST.</td></tr>
       <tr><td>DELETE /api/projects/{pid}</td><td>Soft delete (status=ARCHIVED). <code>?hard=true</code> for cascade hard delete. Runs the project's teardown first (<a href="projects_tool.html#4sx-d2">projects_tool &sect;4SX D2</a>: runs, services, jobs, labs; a hard delete also purges the services' state dirs); a hard delete also unlinks the project from the knowledge graph. Answers 204 with an empty body. A hard delete that leaves something running answers <code>409 {error, live_left, teardown}</code> and deletes nothing; since 12-11 (&sect;4XL) the kept lab is then left serving with its data. A soft delete that left anything up answers 200 with the report.</td></tr>
       <tr><td>POST /api/projects/{pid}/switch?session_id=…</td><td>Set the focus of the conversation named by <code>session_id</code> (query or JSON body; required, else 400). No other conversation changes, and the shared context is not touched (&sect;4SX B0). Returns the project briefing.</td></tr>
       <tr><td>POST /api/projects/{pid}/resume?session_id=…</td><td>Same as switch, plus a <code>project_resumed</code> event.</td></tr>
@@ -126,6 +126,19 @@
   </ul>
   <p>Covered by <code>tests/test_projects_api.py</code>.</p>
 
+  <h2 id="5ao-release">A release stays a release <span class="tag">2026-12-27 &sect;5AO</span></h2>
+  <p>The release rule is the store's (<code>ProjectStore.update_project(caller_edit=True)</code>, used by <code>PATCH</code> and by the tool's <code>update</code>):</p>
+  <ul>
+    <li><code>status=RELEASED</code> is never set by an edit; only the release action sets it.</li>
+    <li>A RELEASED project takes one edit: <code>{"status": "ARCHIVED"}</code> alone.</li>
+    <li>An archived release takes no edit at all. Resume it first; it comes back RELEASED. (Archive, edit, resume used to change a released project in three calls.)</li>
+    <li>Every way into ARCHIVED records the status it came from in <code>metadata.archived_from</code>, so resume restores it. A <code>PATCH status=ARCHIVED</code> used not to, and a release came back ACTIVE.</li>
+    <li><code>release</code> is not metadata a caller writes (400), like <code>archived_from</code>.</li>
+    <li>"A release" is one question, <code>ProjectStore.is_a_release</code>: RELEASED, or archived from RELEASED. The task routes (add, edit, delete) answer 400 for a release; they used to change its plan. The tool's guard asks the same question, so <code>task_add</code>, <code>ledger</code>, <code>config</code> and <code>update status=ARCHIVED title=…</code> no longer change an archived release.</li>
+    <li>Archiving an archived release again is a 200 that changes nothing.</li>
+    <li><strong>A probe changes only a project a probe created.</strong> <code>PATCH</code>, the task routes, <code>resume</code> and <code>switch</code> answer 403 for a probe-marked request on any other project (the rule delete and archive already had). Reading stays open; <code>advance</code> keeps its own probe rule.</li>
+  </ul>
+  <p>Every field of the four request models has a length or size bound, and a body with <code>NaN</code> or a lone surrogate is a 400.</p>
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

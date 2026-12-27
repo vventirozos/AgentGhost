@@ -26,6 +26,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import probe_headers  # noqa: E402
 KEY_PATH = Path.home() / "Data" / "AI" / ".ghost_api_key"
 
 # ── ANSI ──────────────────────────────────────────────────────────────
@@ -53,17 +55,14 @@ class Runner:
         # how such a signal gets learned-ignored. The agent re-levels a
         # rejection to INFO only when this marker arrives FROM LOOPBACK, and
         # still logs the line either way (see api/routes.verify_api_key).
-        headers = {
+        headers = probe_headers(self.key, keyed=auth, extra={
             "Content-Type": "application/json",
             "User-Agent": "ghost-functional-test",
             # §4FB: a DIAGNOSTIC turn. Without this the three live-LLM
             # turns below enrol in experiment arms, feed the learners and
             # are recorded as real user turns — a test run that teaches
             # the agent it is being tested. Found 2026-09-20 (R2-2).
-            "X-Ghost-Origin": "probe",
-        }
-        if auth:
-            headers["X-Ghost-Key"] = self.key
+        })
         if body is not None:
             data = body if raw else json.dumps(body).encode()
             if raw:

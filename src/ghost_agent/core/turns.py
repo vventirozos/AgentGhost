@@ -110,6 +110,8 @@ class TurnRegistry:
     """Thread-safe registry of in-flight turns. Never raises into a caller."""
 
     def __init__(self):
+        import weakref
+        self._stopped_tasks = weakref.WeakSet()
         self._turns: Dict[str, ActiveTurn] = {}
         self._lock = threading.Lock()
         # session_id -> [(ts, text)]: queued messages a turn accepted but
@@ -213,6 +215,7 @@ class TurnRegistry:
         # killing it is strictly better than letting it start.
         do_hard = bool(hard) or not turn.running
         if do_hard and turn.task is not None and not turn.task.done():
+            self._stopped_tasks.add(turn.task)     # the route tells a stop from a shutdown by it
             turn.task.cancel()
         return {
             "cancelled": True,
@@ -223,6 +226,13 @@ class TurnRegistry:
             "undelivered": undelivered,
             "undelivered_items": undelivered_items,      # with accept times (routes pop it)
         }
+
+    def task_was_stopped(self, task) -> bool:
+        """Was this task cancelled by `cancel` (a caller's stop), not by the server?"""
+        try:
+            return task is not None and task in self._stopped_tasks
+        except TypeError:
+            return False
 
     def interrupt_tools(self, req_id: str) -> List[str]:
         """§4RZ step 5: stop the tool call(s) this running turn is waiting
@@ -355,6 +365,12 @@ class TurnRegistry:
         sid = str(session_id or "")
         with self._lock:
             return bool(sid) and any(t.session_id == sid for t in self._turns.values())
+
+    def in_session_not_probe(self, session_id: str) -> bool:
+        """A request that is not a probe's is running or waiting in this conversation."""
+        sid = str(session_id or "")
+        with self._lock:
+            return bool(sid) and any(t.session_id == sid and t.kind != "probe" for t in self._turns.values())
 
     def find_running(self, session_id: str, kind: str) -> Optional[ActiveTurn]:
         """The running turn of this conversation for this kind of sender — by

@@ -16,11 +16,15 @@ from .base import (
     GameAdapter,
     GameDependencyError,
     GameStateError,
+    MAX_HISTORY_MOVE_CHARS,
+    MAX_HISTORY_MOVES,
     extract_comment,
     extract_critique,
     extract_explanation,
     extract_labeled,
     extract_move_text,
+    history_refusal,
+    is_plain_text,
 )
 from .chess_game import ChessAdapter
 from .tictactoe import TicTacToeAdapter
@@ -48,6 +52,10 @@ __all__ = [
     "GameAdapter",
     "GameDependencyError",
     "GameStateError",
+    "MAX_HISTORY_MOVES",
+    "MAX_HISTORY_MOVE_CHARS",
+    "history_refusal",
+    "is_plain_text",
     "extract_comment",
     "extract_critique",
     "extract_explanation",

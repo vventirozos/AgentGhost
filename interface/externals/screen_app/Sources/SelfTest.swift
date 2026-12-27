@@ -250,6 +250,63 @@ enum SelfTest {
             check("a request that had just finished is as good as stopped; an unknown one is not", VoiceWire.stopped(code: 404, body: ans(#"{"error":"not_found_or_done"}"#)) && !VoiceWire.stopped(code: 404, body: ans(#"{"detail":"Not Found"}"#)))
             check("with no id at all nothing is sent", VoiceWire.cancelRequest(task: "", turn: "", base: b, key: "k") == nil)
         }
+        // Stop reaches the agent, and a spoken reply is acknowledged: against a made-up agent on a port of its own
+        if let fake = FakeAgent() {
+            let here = "http://127.0.0.1:\(fake.port)", chatURL = URL(string: here + "/api/chat")!
+            func settle(_ until: () -> Bool) async { for _ in 0..<40 where !until() { try? await Task.sleep(for: .milliseconds(50)) } }
+            let ra = try! Wire.request(url: chatURL, key: "k", session: "s", chat: [ex("one", 0, "", done: false)])
+            let rb = try! Wire.request(url: chatURL, key: "k", session: "s", chat: [ex("one", 0, "", done: false)])
+            let ia = ra.value(forHTTPHeaderField: "X-Request-ID") ?? "", ib = rb.value(forHTTPHeaderField: "X-Request-ID") ?? ""
+            check("a screen question goes under a name of its own", ia.count == 16 && ia.allSatisfy { $0.isHexDigit } && ia != ib)
+            check("a test turn is expected under the name the agent gives it", Wire.expected("ab12", origin: "probe") == "probe-ab12" && Wire.expected("ab12", origin: nil) == "ab12" && Wire.expected("probe-ab12", origin: "Probe") == "probe-ab12")
+            var names: [String] = [], words = ""
+            await Wire.ask(ra, named: { names.append($0) }) { e in if case .text(let t) = e { words += t } }
+            check("the agent's name for the turn is read from the stream, once", names == ["probe-ab12"] && words == "Hi there")
+            check("the made-up agent got the name with the question", fake.seen("POST /api/chat").first?.head.lowercased().contains("x-request-id: " + ia) == true)
+            let c2 = Chat(watcher: Watcher()), q = UUID()
+            c2.tellStop = { n, r in await Wire.cancel(turn: n, reported: r, chat: chatURL, key: "k") }
+            c2.stop(); try? await Task.sleep(for: .milliseconds(150))
+            check("Stop with no question under way asks nothing of the agent", fake.seen("POST /api/turn/cancel").isEmpty)
+            c2.began(q, turn: "ab12"); c2.named(UUID(), "other"); c2.named(q, "probe-ab12"); c2.stop()
+            await settle { !fake.seen("POST /api/turn/cancel").isEmpty }
+            let stops = fake.seen("POST /api/turn/cancel")
+            check("Stop tells the agent, by the name the agent gave", stops.count == 1 && stops[0].body.contains(#""request_id":"probe-ab12""#) && stops[0].head.lowercased().contains("x-ghost-key: k"))
+            try? await Task.sleep(for: .milliseconds(100))
+            check("an agent that stopped leaves no warning", c2.notice.isEmpty && c2.turn == nil)
+            c2.stop(); try? await Task.sleep(for: .milliseconds(150))
+            check("a second Stop asks nothing more", fake.seen("POST /api/turn/cancel").count == 1)
+            c2.began(q, turn: "refuses"); c2.named(q, "refuses"); c2.stop()
+            await settle { !c2.notice.isEmpty }
+            check("an agent that did not stop is said to work on", c2.notice == "The agent could not be told to stop: it may work on.")
+            c2.notice = ""; c2.began(q, turn: "gone"); c2.stop()                 // (never named by the agent)
+            await settle { !c2.notice.isEmpty }
+            check("an unknown turn under a name the agent never confirmed is not called stopped", c2.notice == Chat.notStopped)
+            c2.notice = ""; c2.began(q, turn: "x"); c2.named(q, "gone"); c2.stop()
+            await settle { fake.seen("POST /api/turn/cancel").count == 4 }; try? await Task.sleep(for: .milliseconds(100))
+            check("a turn the agent named and no longer runs had finished: no warning", fake.seen("POST /api/turn/cancel").count == 4 && c2.notice.isEmpty)
+            c2.began(q, turn: "y"); c2.ended(q); c2.stop(); try? await Task.sleep(for: .milliseconds(150))
+            check("after the reply ended Stop asks nothing", fake.seen("POST /api/turn/cancel").count == 4)
+            func ans(_ t: String) -> Data { Data(t.utf8) }
+            check("the agent's verdict on a stop", Wire.stopped(code: 200, body: ans(#"{"cancelled":true}"#), reported: false) && !Wire.stopped(code: 200, body: ans(#"{"cancelled":false}"#), reported: true)
+                  && !Wire.stopped(code: 403, body: ans("{}"), reported: true) && !Wire.stopped(code: 0, body: Data(), reported: true))
+
+            func spoken(_ world: String) async -> [VoiceWire.Event] {
+                var got: [VoiceWire.Event] = []
+                await VoiceWire.chat([["role": "user", "content": "hi"]], session: "s", base: URL(string: here + "/" + world)!, key: "k") { got.append($0) }
+                return got
+            }
+            let whole = await spoken("whole")
+            await settle { !fake.seen("POST /whole/api/chat/ack/").isEmpty }
+            let acks = fake.seen("POST /whole/api/chat/ack/")
+            check("a spoken reply received whole is acknowledged, once, by the interface's task id", whole.last == .finished && whole.contains(.text(" there"))
+                  && acks.count == 1 && acks[0].line.hasPrefix("POST /whole/api/chat/ack/task-7 ") && acks[0].head.lowercased().contains("x-ghost-key: k"))
+            let cut = await spoken("cut"); try? await Task.sleep(for: .milliseconds(300))
+            check("a reply that was cut off is not acknowledged", cut.last == .failed("The reply was cut off.") && fake.seen("POST /cut/api/chat/ack/").isEmpty)
+            let nameless = await spoken("nameless"); try? await Task.sleep(for: .milliseconds(300))
+            check("without a task id nothing is acknowledged", nameless.last == .finished && fake.seen("POST /nameless/api/chat/ack").isEmpty)
+            check("a task id that is not an id is not put in an address", VoiceWire.ackRequest(task: "../x", base: URL(string: here)!, key: "k") == nil && VoiceWire.ackRequest(task: "", base: URL(string: here)!, key: "k") == nil)
+            fake.stop()
+        } else { check("a made-up agent could be started on this Mac", false) }
         check("a stream line gives the id and the text", VoiceWire.parse(#"data: {"id":"chatcmpl-ab12","choices":[{"delta":{"content":"Hi"}}]}"#) == [.id("ab12"), .text("Hi")])
         check("progress, retract, the end and errors are told apart", VoiceWire.parse(#"data: {"ghost":{"progress":{"label":"Searching"}}}"#) == [.step("Searching")]
               && VoiceWire.parse(#"data: {"ghost":{"retract":true}}"#) == [.retract] && VoiceWire.parse("data: [DONE]") == [.finished]
@@ -456,4 +513,60 @@ enum SelfTest {
         print("rendered", Int(v.frame.width), "x", Int(v.frame.height))
     }
     private static func args(_ a: String) -> Bool { CommandLine.arguments.contains(a) }
+}
+
+/// A made-up agent and interface on this Mac, on a port the system picks: it keeps what was asked of it.
+/// `/api/chat` under any prefix answers a reply stream (`/cut/…` without its end, `/nameless/…` without a task id),
+/// `/api/turn/cancel` the agent's verdict by the turn's name, `…/api/chat/ack/<id>` an ok.
+final class FakeAgent: @unchecked Sendable {
+    struct Asked { let line: String, head: String, body: String }
+    let port: Int
+    private let fd: Int32, lock = NSLock()
+    private var asked: [Asked] = []
+
+    init?() {
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { return nil }
+        var a = sockaddr_in()
+        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET); a.sin_addr.s_addr = inet_addr("127.0.0.1"); a.sin_port = 0
+        var n = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { p in
+            bind(s, p, n) == 0 && listen(s, 8) == 0 && getsockname(s, p, &n) == 0 } }
+        guard bound else { close(s); return nil }
+        fd = s; port = Int(UInt16(bigEndian: a.sin_port))
+        Thread.detachNewThread { [self] in while true { let c = accept(s, nil, nil); if c < 0 { return }; serve(c) } }
+    }
+    func stop() { close(fd) }
+    /// The requests whose first line contains this.
+    func seen(_ part: String) -> [Asked] { lock.lock(); defer { lock.unlock() }; return asked.filter { $0.line.contains(part) } }
+
+    private func serve(_ c: Int32) {
+        defer { close(c) }
+        var on: Int32 = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var data = Data(), chunk = [UInt8](repeating: 0, count: 65536)
+        func more() -> Bool { let n = read(c, &chunk, chunk.count); if n > 0 { data.append(contentsOf: chunk[0..<n]) }; return n > 0 }
+        let gap = Data("\r\n\r\n".utf8)
+        while data.range(of: gap) == nil { if !more() { return } }
+        let cutAt = data.range(of: gap)!
+        let head = String(decoding: data[..<cutAt.lowerBound], as: UTF8.self)
+        let length = head.components(separatedBy: "\r\n").compactMap { l -> Int? in
+            let p = l.split(separator: ":", maxSplits: 1); return p.count == 2 && p[0].lowercased() == "content-length" ? Int(p[1].trimmingCharacters(in: .whitespaces)) : nil }.first ?? 0
+        while data.count - cutAt.upperBound < length { if !more() { break } }
+        let line = head.components(separatedBy: "\r\n").first ?? "", body = String(decoding: data[cutAt.upperBound...], as: UTF8.self)
+        lock.lock(); asked.append(Asked(line: line, head: head, body: body)); lock.unlock()
+        let path = line.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+        var status = "200 OK", type = "application/json", extra = "", out = #"{"ok":true}"#
+        if path.hasSuffix("/api/turn/cancel") {
+            if body.contains(#""gone""#) { status = "404 Not Found"; out = #"{"cancelled":false,"error":"no active turn"}"# }
+            else if body.contains(#""refuses""#) { out = #"{"cancelled":false,"error":"busy"}"# }
+            else { out = #"{"cancelled":true}"# }
+        } else if path.hasSuffix("/api/chat") {
+            type = "text/event-stream"
+            if !path.hasPrefix("/nameless/") { extra = "X-Task-ID: task-7\r\n" }
+            out = "data: {\"id\":\"chatcmpl-probe-ab12\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"id\":\"chatcmpl-probe-ab12\",\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n\n"
+                + (path.hasPrefix("/cut/") ? "" : "data: [DONE]\n\n")
+        }
+        let reply = Array("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\n\(extra)Content-Length: \(out.utf8.count)\r\nConnection: close\r\n\r\n\(out)".utf8)
+        _ = reply.withUnsafeBytes { write(c, $0.baseAddress, reply.count) }
+    }
 }

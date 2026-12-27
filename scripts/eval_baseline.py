@@ -23,6 +23,8 @@ from typing import Any, Dict
 # Allow `python scripts/eval_baseline.py` from the repo root.
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import probe_headers  # noqa: E402
 
 from ghost_agent.eval import (  # noqa: E402
     EvalSuite,
@@ -68,7 +70,7 @@ def _http_runner_factory(base_url: str, api_key: str, model: str, timeout: float
             "messages": [{"role": "user", "content": task.prompt}],
             "stream": False,
         }
-        headers = {"X-Ghost-Key": api_key} if api_key else {}
+        headers = probe_headers(api_key)
         async with httpx.AsyncClient(timeout=timeout) as client:
             r = await client.post(
                 f"{base_url.rstrip('/')}/api/chat",
@@ -119,8 +121,8 @@ async def main() -> int:
                             help="Runner to drive eval tasks. 'stub' echoes prompts (CI pipeline check); 'http' POSTs to a running Ghost at --base-url.")
         parser.add_argument("--base-url", default="http://127.0.0.1:8000",
                             help="Ghost API base URL (loopback only — the egress guard rejects external hosts).")
-        parser.add_argument("--api-key", default=os.getenv("GHOST_API_KEY", ""),
-                            help="X-Ghost-Key header value (falls back to $GHOST_API_KEY).")
+        parser.add_argument("--api-key", default="",
+                            help="The agent's key. Default: $GHOST_API_KEY or the key file (a key given here shows in `ps`).")
         parser.add_argument("--model", default=os.getenv("GHOST_MODEL", "qwen3.8-27b"))
         parser.add_argument("--timeout", type=float, default=300.0,
                             help="Per-task wall-clock in seconds. Applied both to the HTTP client and to EvalSuite.per_task_timeout_s. Default 300s — template tasks that trigger multi-turn tool use need more than the 60s default.")

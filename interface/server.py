@@ -13,6 +13,8 @@ from urllib.parse import urlsplit as _urlsplit
 import uuid
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.requests import ClientDisconnect as _ClientDisconnect
+from starlette.datastructures import Headers as _Headers
+from starlette.routing import Match as _Match
 from fastapi import (
     FastAPI, BackgroundTasks, WebSocket, Request, WebSocketDisconnect,
     UploadFile, File, HTTPException, Header, Depends,
@@ -28,6 +30,8 @@ import uvicorn
 import os
 import secrets
 import hashlib
+import hmac
+import math
 from datetime import datetime, timezone
 
 def _env_num(name: str, default, cast=float):
@@ -283,19 +287,51 @@ for _ln in ("uvicorn.access", "uvicorn.error", "uvicorn"):
         _lg.addFilter(_RedactSecretsInAccessLog())
 
 
+_KEY_GATE_DETAIL = "Missing or invalid X-Ghost-Key header."
+
+
+def _key_matches(supplied) -> bool:
+    """THE check of a supplied master key: constant-time, on bytes (a non-ASCII value cannot raise).
+    Raw header bytes are read as latin-1, the way Starlette hands a header to a route."""
+    if not supplied:
+        return False
+    if isinstance(supplied, (bytes, bytearray)):
+        supplied = bytes(supplied).decode("latin-1")
+    return secrets.compare_digest(str(supplied).encode("utf-8"), GHOST_API_KEY.encode("utf-8"))
+
+
+#: What the page cookie's value is derived from. A browser sends a cookie to EVERY port of its host, so the
+#: cookie set by :8080 also reaches the sandbox services on the same host: it must not be the master key.
+_PAGE_COOKIE_CONTEXT = b"ghost-ui-page-cookie-v1"
+
+
+def _page_cookie_token() -> str:
+    """The page cookie's value: an HMAC of a fixed label under the key.
+
+    What it opens, exactly: the two page documents (`/`, `/dash`) WITHOUT the key in them (see
+    `_keyed_page`: the shell, the face-form name and nothing else of the owner's), and
+    `GET /api/push/vapid` (the public VAPID key and an on/off flag). It is not the key: no other
+    route, the manifest and the websocket included, takes it, here or on the agent."""
+    return hmac.new(GHOST_API_KEY.encode("utf-8"), _PAGE_COOKIE_CONTEXT, hashlib.sha256).hexdigest()
+
+
+def _page_token_matches(supplied) -> bool:
+    if not supplied:
+        return False
+    return secrets.compare_digest(str(supplied).encode("utf-8"), _page_cookie_token().encode("utf-8"))
+
+
+def _header_or_page_cookie_ok(request) -> bool:
+    """The header, or the page cookie's derived token (never the raw key in a cookie)."""
+    return (_key_matches(request.headers.get("x-ghost-key"))
+            or _page_token_matches(request.cookies.get(_PAGE_COOKIE)))
+
+
 async def verify_interface_key(x_ghost_key: str | None = Header(default=None)) -> None:
-    """Auth dependency for state-mutating interface proxies. Mirrors the
-    main API's `verify_api_key` shape — clients send the same `X-Ghost-Key`
-    header. Without this, anyone who can reach the interface server has
-    full agent access (the proxies bake the upstream key into outgoing
-    requests, so they were effectively open relays)."""
-    # Constant-time compare (encode to bytes so a non-ASCII header can't
-    # raise) — the main API mandates this (api/routes.py + a regression test);
-    # the interface must not diverge to a timing-leaky `!=`.
-    if not x_ghost_key or not secrets.compare_digest(
-        x_ghost_key.encode("utf-8"), GHOST_API_KEY.encode("utf-8")
-    ):
-        raise HTTPException(status_code=401, detail="Missing or invalid X-Ghost-Key header.")
+    """Auth dependency for the interface's API routes: the same `X-Ghost-Key` header the agent's API takes.
+    `ApiKeyGateMiddleware` runs the same check before the body is read; this stays as the per-route rule."""
+    if not _key_matches(x_ghost_key):
+        raise HTTPException(status_code=401, detail=_KEY_GATE_DETAIL)
 
 
 async def verify_interface_key_or_page_cookie(request: Request,
@@ -309,14 +345,13 @@ async def verify_interface_key_or_page_cookie(request: Request,
     SameSite=Lax page cookie there widens nothing. Every state-changing
     route keeps the header-only rule (the cookie must never authorise a
     write: see the note above _PAGE_COOKIE).
+
+    Only the DERIVED token is taken here. A cookie from before it, which still holds the raw key, gets
+    401 on this route until one page load has replaced it (`_keyed_page` does): left so on purpose, the
+    raw key in a cookie is what the token exists to retire, and the worker retries on its next event.
     """
-    if x_ghost_key and secrets.compare_digest(
-            x_ghost_key.encode("utf-8"), GHOST_API_KEY.encode("utf-8")):
-        return
-    cookie = request.cookies.get(_PAGE_COOKIE)
-    if cookie and secrets.compare_digest(cookie.encode("utf-8"), GHOST_API_KEY.encode("utf-8")):
-        return
-    raise HTTPException(status_code=401, detail="Invalid or missing X-Ghost-Key")
+    if not _header_or_page_cookie_ok(request):
+        raise HTTPException(status_code=401, detail=_KEY_GATE_DETAIL)
 
 
 def _sse_error_frame(message: str, err_type: str) -> bytes:
@@ -477,10 +512,22 @@ async def _parse_json_body(request: Request):
     succeed. Size is enforced upstream by BodySizeLimitMiddleware, so this
     only has to classify, not cap."""
     try:
-        return await request.json()
-    except (ValueError, UnicodeDecodeError):
-        # json.JSONDecodeError subclasses ValueError.
+        body = await request.json()
+        # what is parsed here is sent on to the agent: it must encode again. A lone surrogate
+        # (a string cut inside an emoji) parsed, then failed in the HTTP client, and the answer
+        # was a 502 "agent failure" for a request the agent never saw. NaN and Infinity likewise.
+        json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return body
+    except (ValueError, UnicodeError, RecursionError):
+        # json.JSONDecodeError subclasses ValueError; RecursionError: a body nested too deep
+        # (a bare 500, or a 502 with interpreter text)
         raise _JSONBodyError(status_code=400, detail="Request body is not valid JSON")
+
+
+async def _form_error_handler(request: Request, exc):
+    """A missing or non-file part of an upload: this server's 400 shape, which the pages read,
+    not the framework's 422 list."""
+    return _err_json(400, "The request is missing a part or carries one of the wrong kind")
 
 # Parse arguments.
 # NB: in the production deployment this module is loaded BY UVICORN
@@ -585,6 +632,8 @@ async def _lifespan(_app: "FastAPI"):
 app = FastAPI(lifespan=_lifespan, docs_url=None, redoc_url=None,
               openapi_url=None)
 app.add_exception_handler(_JSONBodyError, _json_body_error_handler)
+from fastapi.exceptions import RequestValidationError as _RequestValidationError  # noqa: E402
+app.add_exception_handler(_RequestValidationError, _form_error_handler)
 
 # Shared module-level httpx client. Without this every chat request created
 # a fresh AsyncClient (no connection reuse), which exhausts ephemeral ports
@@ -631,6 +680,10 @@ class VersionedStaticFiles(StaticFiles):
             versioned = False
         response.headers["Cache-Control"] = (
             STATIC_IMMUTABLE_CACHE_CONTROL if versioned else STATIC_REVALIDATE_CACHE_CONTROL)
+        if str(response.headers.get("content-type", "")).startswith("text/html"):
+            # the static copy of a page is not to be framed either (the page routes say the same)
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
 
@@ -760,6 +813,166 @@ class BodySizeLimitMiddleware:
 # NB: middleware added LAST wraps the others, so adding the body limit
 # BEFORE CORS keeps CORS outermost — its headers still decorate 413s.
 app.add_middleware(BodySizeLimitMiddleware)
+
+
+#: (method, path) that the page cookie's token may open instead of the header (read-only, see
+#: `verify_interface_key_or_page_cookie`).
+_COOKIE_OR_KEY_ROUTES = frozenset({("GET", "/api/push/vapid")})
+
+
+def _path_needs_key(path: str) -> bool:
+    return path.startswith("/api/") or path == "/openapi.json"
+
+
+#: the agent's probe request-id prefix (`utils.logging.PROBE_REQUEST_PREFIX`; a test pins them equal)
+PROBE_REQUEST_PREFIX = "probe-"
+
+
+def _mark(headers, name: str) -> str:
+    """One caller mark, stripped. A request's headers find it in any case; a plain dict (a caller in
+    this file, a test) is asked for the name as written and in lower case."""
+    v = headers.get(name)
+    if v is None:
+        v = headers.get(name.lower())
+    return str(v or "").strip()
+
+
+def _is_probe(headers) -> bool:
+    """The probe mark, as the agent reads it (`api/callers.py`): `X-Ghost-Origin: probe`, or a request id
+    the client itself named `probe-…`."""
+    return (_mark(headers, "X-Ghost-Origin").lower() == "probe"
+            or _mark(headers, "X-Request-ID").startswith(PROBE_REQUEST_PREFIX))
+
+
+def _caller_kind(headers) -> str:
+    """Who a keyed request says it is: "member" | "probe" | "owner". The agent's rule (`caller_kind`):
+    an `X-Ghost-Requester` that is not the word `owner` is a member, and a member before a probe. The
+    marks only ever lower what the sender may do."""
+    who = _mark(headers, "X-Ghost-Requester").lower()
+    if who and who != "owner":
+        return "member"
+    return "probe" if _is_probe(headers) else "owner"
+
+
+# ── who may call what this server answers ITSELF ───────────────────────
+# A route that goes on to the agent carries the caller's marks there (`_agent_headers`) and the agent's
+# own table decides. The routes below never reach the agent, so the marks were read by nobody: a request
+# marked `member` read the owner's reply stream, acked it, and subscribed a device to the owner's pushes.
+_TO_THE_AGENT = "agent"          # forwarded with the marks: the agent's gate decides
+_OWNER_ONLY = "owner"            # the owner's own state: no member, no probe
+_PROBE_TOO = "probe"             # no member; a probe may (it reads nothing of the owner's)
+_PROBE_OWN_TASK = "own_task"     # no member; a probe only for a chat task a probe started
+
+#: (method, route path) → rule, for EVERY keyed route. A route with no row is refused to a member and to
+#: a probe; `tests/test_interface_review_r1_callers.py` walks the app and fails when a row is missing.
+# NB: spelled without the "/api/" prefix, like `_UPLOAD_PATHS`: each full route string appears once in
+# this file, in its decorator, where the auth regression tests look for it.
+_CALLER_RULES = {(_m, _p if _p.startswith("/") else "/api/" + _p): _rule for (_m, _p), _rule in {
+    ("GET", "ui/prefs"): _PROBE_TOO,              # the face form's name, which the page carries anyway
+    ("POST", "ui/prefs"): _OWNER_ONLY,
+    ("POST", "chat"): _TO_THE_AGENT,
+    ("GET", "chat/resume/{task_id}"): _PROBE_OWN_TASK,
+    ("POST", "chat/ack/{task_id}"): _PROBE_OWN_TASK,
+    ("GET", "chat/task/{task_id}/state"): _PROBE_OWN_TASK,
+    ("POST", "chat/cancel/{task_id}"): _PROBE_OWN_TASK,
+    ("GET", "push/vapid"): _PROBE_TOO,            # a public key
+    ("POST", "push/subscribe"): _OWNER_ONLY,
+    ("POST", "push/unsubscribe"): _OWNER_ONLY,
+    ("GET", "/openapi.json"): _PROBE_TOO,
+    ("POST", "stt"): _PROBE_TOO,                  # the voice nodes: nothing of the owner's is read
+    ("POST", "tts"): _PROBE_TOO,
+    ("GET", "interface/health"): _PROBE_TOO,
+    ("POST", "workspace/save"): _TO_THE_AGENT,
+    ("POST", "workspace/load"): _TO_THE_AGENT,
+    ("POST", "upload"): _TO_THE_AGENT,
+    ("GET", "download/{filename:path}"): _TO_THE_AGENT,
+    ("GET", "health"): _TO_THE_AGENT,
+    ("GET", "sessions"): _TO_THE_AGENT,
+    ("POST", "sessions"): _TO_THE_AGENT,
+    ("GET", "sessions/{session_id}"): _TO_THE_AGENT,
+    ("DELETE", "sessions/{session_id}"): _TO_THE_AGENT,
+    ("GET", "turns"): _TO_THE_AGENT,
+    ("POST", "turn/cancel"): _TO_THE_AGENT,
+    ("POST", "turn/inbox"): _TO_THE_AGENT,
+    ("POST", "turn/inbox/leftovers"): _TO_THE_AGENT,
+    ("POST", "turn/interrupt"): _TO_THE_AGENT,
+    ("GET", "notifications/pending"): _TO_THE_AGENT,
+    ("POST", "notifications/ack"): _TO_THE_AGENT,
+    ("POST", "memory/correct"): _TO_THE_AGENT,
+    ("POST", "memory/delete"): _TO_THE_AGENT,
+    ("POST", "feedback"): _TO_THE_AGENT,
+}.items()}
+
+
+def _caller_refusal(scope) -> "str | None":
+    """Why this keyed request's caller may not use the route it asks for; None when it may. Decided from
+    the request line and headers alone, like the key."""
+    kind = _caller_kind(_Headers(scope=scope))
+    if kind == "owner":
+        return None
+    method = str(scope.get("method") or "").upper()
+    for route in app.router.routes:
+        if not getattr(route, "methods", None):
+            continue
+        match, child = route.matches(scope)
+        if match is _Match.FULL:
+            break
+    else:
+        return None                              # no such route or method: the router's own 404 / 405
+    rule = _CALLER_RULES.get(("GET" if method == "HEAD" else method, route.path))
+    if rule == _TO_THE_AGENT:
+        return None
+    if kind == "member":
+        return "This route is not open to a request marked as a member's."
+    if rule == _PROBE_TOO:
+        return None
+    if rule == _PROBE_OWN_TASK:
+        task = active_chat_tasks.get(str((child.get("path_params") or {}).get("task_id") or ""))
+        if task is None or task.get("probe"):
+            return None                          # no such task is the route's own answer
+        return "This task is not a probe's: a request marked as a probe may not read or change it."
+    return "This route is not open to a request marked as a probe."
+
+
+class ApiKeyGateMiddleware:
+    """The key check for every `/api/*` path, BEFORE the body is received.
+
+    A route dependency runs after FastAPI has read and parsed the body, so a caller without the key had a
+    whole multipart upload spooled and parsed before the 401. Here nothing is read: the answer is made from
+    the request line and headers alone. The per-route dependencies stay."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not _path_needs_key(scope.get("path") or ""):
+            await self.app(scope, receive, send)
+            return
+        method = str(scope.get("method") or "").upper()
+        supplied, preflight = None, False
+        for name, value in scope.get("headers") or ():
+            if name == b"x-ghost-key" and supplied is None:
+                supplied = value
+            elif name == b"access-control-request-method":
+                preflight = True
+        allowed = (
+            (method == "OPTIONS" and preflight)          # a CORS preflight carries no credentials by design
+            or _key_matches(supplied)
+            or ((method, scope.get("path")) in _COOKIE_OR_KEY_ROUTES
+                and _header_or_page_cookie_ok(Request(scope))))
+        if not allowed:
+            await JSONResponse({"detail": _KEY_GATE_DETAIL}, status_code=401)(scope, receive, send)
+            return
+        if not (method == "OPTIONS" and preflight):
+            refused = _caller_refusal(scope)
+            if refused:
+                await _err_json(403, refused)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# Outside the body limit (a caller without the key gets 401, not a 413 about its body), inside CORS.
+app.add_middleware(ApiKeyGateMiddleware)
 
 # CORS for development.
 # `allow_origins=["*"]` + `allow_credentials=True` is forbidden by the CORS
@@ -939,6 +1152,9 @@ async def _log_streamer_once():
             raise
 
 # Name of the cookie that carries page auth once `?key=` has been used.
+# Its VALUE is a token derived from the key (`_page_cookie_token`), never the
+# key: a browser sends a cookie to every port of the host, the sandbox
+# services' ports included.
 #
 # ⚠ THIS EXISTS BECAUSE THE URL SCRUB TOOK THE KEY OUT OF THE URL.
 # Before §4DW the key lived in the address bar, so a reload, a
@@ -1074,36 +1290,50 @@ async def get_dash(request: Request, key: str | None = None):
 
 
 def _keyed_page(request: Request, key: str | None, page: str):
-    """A page that holds the API key. ``page`` is one of OUR file names, never request input."""
-    # The page itself must be gated, otherwise we'd be handing out the
-    # injected API key to anyone who can reach the server. `?key=...` is how
-    # the key ARRIVES (a browser cannot set a header on a top-level
-    # navigation); the cookie set below is how it PERSISTS, so the URL can be
-    # scrubbed without making the page a one-shot.
-    supplied = key or request.cookies.get(_PAGE_COOKIE)
-    if not supplied or not secrets.compare_digest(
-        supplied.encode("utf-8"), GHOST_API_KEY.encode("utf-8")
-    ):
+    """One of the two pages. ``page`` is one of OUR file names, never request input.
+
+    The document carries the API key ONLY for a request that itself proves the key: `?key=`, the
+    `X-Ghost-Key` header, or a cookie from before the derived token that still holds the raw key
+    (replaced below). The page then keeps the key in `localStorage` (static/key.js), which belongs to this
+    origin, port included.
+
+    A request that shows only the derived cookie token gets the same page with an EMPTY key and no
+    manifest link, and the page takes the key from its `localStorage`. The cookie cannot be the proof: a
+    browser sends it to every port of this host, so a sandbox service that received it could ask for `/`
+    and read the master key out of the document."""
+    # `?key=...` is how the key ARRIVES (a browser cannot set a header on a top-level navigation); the
+    # cookie set below is how the PAGE stays re-openable, so the URL can be scrubbed without making the
+    # page a one-shot.
+    cookie = request.cookies.get(_PAGE_COOKIE)
+    if key:
+        proved = _key_matches(key)          # a wrong ?key= is refused, whatever the cookie says
+        allowed = proved
+    else:
+        proved = _key_matches(request.headers.get("x-ghost-key")) or _key_matches(cookie)
+        allowed = proved or _page_token_matches(cookie)
+    if not allowed:
         return HTMLResponse(
             content="<h1>401 Unauthorized</h1><p>Append <code>?key=YOUR_KEY</code> to the URL.</p>",
             status_code=401,
         )
     html = (static_dir / page).read_text()
-    # Inject the key as a global the JS reads to attach X-Ghost-Key on every API call.
+    # The key as a global, which static/key.js (the ONE place the pages read it) stores in localStorage;
+    # empty for a cookie-only request, and key.js then reads localStorage.
     # The manifest link is injected too (not static markup): its URL must
     # carry the key — iOS installs the PWA from the manifest's start_url,
     # and an unkeyed start_url would land the installed app on the 401
     # page. Keeping it out of index.html keeps the key out of the
-    # unauthenticated /static mount.
+    # unauthenticated /static mount. A cookie-only request gets no link: key.js adds it.
     injected = (
-        f'<script>window.GHOST_API_KEY={json.dumps(GHOST_API_KEY)};</script>\n'
+        f'<script>window.GHOST_API_KEY={json.dumps(GHOST_API_KEY if proved else "")};</script>\n'
         # Order matters: the key is captured into `window.GHOST_API_KEY`
         # FIRST, then the URL is scrubbed. Scrubbing before the capture
         # would leave the page unauthenticated.
         + URL_KEY_SCRUB_SCRIPT
-        + f'<link rel="manifest" href="/manifest.webmanifest?key={quote(GHOST_API_KEY)}'
-          f'{"&page=dash" if page.startswith("dash/") else ""}">\n'
     )
+    if proved:
+        injected += (f'<link rel="manifest" href="/manifest.webmanifest?key={quote(GHOST_API_KEY)}'
+                     f'{"&page=dash" if page.startswith("dash/") else ""}">\n')
     # The last face picked (any browser, any device) rides in as a <meta>
     # so matrix_graph.js boots straight into it. Only when a pick has ever
     # been saved: an absent tag means "fall back to localStorage, then the
@@ -1118,14 +1348,14 @@ def _keyed_page(request: Request, key: str | None, page: str):
     # cache. Without this, an edit that bumps an asset cache-buster (e.g.
     # `style.css?v=2.7`) never takes effect until the user manually hard-
     # refreshes, because the cached HTML still references the old `?v=`.
-    # The document itself carries the injected API key, so we also mark it
+    # The document may carry the injected API key, so we also mark it
     # `private` to keep shared proxies from caching it.
     response = HTMLResponse(
         content=html,
         status_code=200,
         headers={
             "Cache-Control": "no-cache, must-revalidate, private",
-            # This document holds the master key in `window.GHOST_API_KEY`.
+            # This document may hold the master key in `window.GHOST_API_KEY`.
             # A Referer carrying `?key=` to a sandbox-hosted service is the
             # other half of the 2026-08-29 leak; `no-referrer` closes it for
             # every outbound navigation and subresource.
@@ -1139,7 +1369,7 @@ def _keyed_page(request: Request, key: str | None, page: str):
     # `clients.openWindow("/")` on a notification click all work again.
     response.set_cookie(
         _PAGE_COOKIE,
-        GHOST_API_KEY,
+        _page_cookie_token(),
         max_age=_PAGE_COOKIE_MAX_AGE,
         path="/",
         httponly=True,
@@ -1367,12 +1597,14 @@ def _enforce_active_task_cap() -> None:
 
     ⚠ Called at INSERT as well as from the 60s sweep. Enforcement used to be
     sweep-only, so the dict could reach any size within a sweep window
-    (measured: 3000 entries). Each entry holds an open `client.stream` on the
-    shared httpx client, whose pool is 100 connections with a 1800s pool
-    timeout — so the 101st chat parks for THIRTY MINUTES and every short
-    proxy call then PoolTimeouts behind it. `_total_buffered_bytes`'s
-    docstring even cites the cap as the reason its per-chunk O(N) sum stays
-    cheap, an invariant nothing upheld (R3 lens A)."""
+    (measured: 3000 entries). The cap bounds the DICT: its memory, and the
+    per-chunk O(N) sum in `_total_buffered_bytes`.
+
+    It does not protect the connection pool. Each LIVE entry holds an open
+    `client.stream` on the shared httpx client, whose pool is 100 connections;
+    the cap is 200. Past 100 live streams, every further call to the agent
+    (a chat, and each short proxy call) waits for a free connection for up to
+    the pool timeout (CHAT_TIMEOUT_S for a chat, the proxy's own for the rest)."""
     overflow = len(active_chat_tasks) - ACTIVE_TASK_HARD_CAP
     if overflow <= 0:
         return
@@ -1448,30 +1680,44 @@ def _push_ack_grace_s() -> float:
 # (same reason _BACKGROUND_TASKS exists).
 _push_probe_tasks: set = set()
 
-def _schedule_reply_push(task_id: str, user_text: str) -> None:
-    t = asyncio.create_task(_push_if_unacked(task_id, user_text))
+def _schedule_reply_push(task_id: str, user_text: str, task: "dict | None" = None) -> None:
+    t = asyncio.create_task(_push_if_unacked(task_id, user_text, task))
     _push_probe_tasks.add(t)
     t.add_done_callback(_push_probe_tasks.discard)
 
-async def _push_if_unacked(task_id: str, user_text: str) -> None:
+
+def _reply_push_body(task: dict, user_text: str) -> str:
+    """What the reply-ready push says: a failure and a reply cut at the buffer cap are named as such."""
+    preview = (user_text or "your request").strip()
+    if len(preview) > 120:
+        preview = preview[:117] + "…"
+    if task.get("error"):
+        return f"Failed: {str(task['error'])[:200]}"
+    if task.get("truncated"):
+        return f"Reply cut short (too long to keep in full) — {preview}"
+    return f"Reply ready — {preview}"
+
+
+async def _push_if_unacked(task_id: str, user_text: str, task: "dict | None" = None) -> None:
     """After the grace window, push unless the PAGE confirmed delivery.
     The ack (POST /api/chat/ack/{id}) can only come from live JS — a
     locked iPhone can't send it, which is exactly the case that needs
-    the push."""
+    the push.
+
+    ``task`` is the task itself, held from the moment its worker ended: a
+    finished task that is evicted inside the grace (buffer reclaim, the task
+    cap) is still unread, and looked up by id it was gone and nothing was sent."""
     try:
         await asyncio.sleep(_push_ack_grace_s())
-        task = active_chat_tasks.get(task_id)
-        if task is None or task.get("client_acked") or task.get("cancelled"):
+        if task is None:
+            task = active_chat_tasks.get(task_id)
+        if (task is None or task.get("client_acked") or task.get("cancelled")
+                or task.get("probe")):          # a probe turn is nobody's reply
             return
         if webpush_notify.subscription_count() == 0:
             return
-        preview = (user_text or "your request").strip()
-        if len(preview) > 120:
-            preview = preview[:117] + "…"
-        body = (f"Failed: {task['error'][:200]}" if task.get("error")
-                else f"Reply ready — {preview}")
         await webpush_notify.broadcast_async(
-            "Ghost", body, url=_PUSH_CLICK_URL,
+            "Ghost", _reply_push_body(task, user_text), url=_PUSH_CLICK_URL,
             tag=f"ghost-turn-{task_id[:8]}")
     except asyncio.CancelledError:
         raise
@@ -1514,7 +1760,7 @@ async def _notify_push_poller():
             r = await client.get(
                 "http://localhost:8000/api/notifications/pending",
                 params={"consumer": consumer, "limit": 20},
-                headers={"X-Ghost-Key": GHOST_API_KEY}, timeout=10.0)
+                headers=_agent_headers(None), timeout=10.0)
             if r.status_code != 200:
                 continue
             data = r.json()
@@ -1552,7 +1798,7 @@ async def _notify_push_poller():
                 resp = await client.post(
                     "http://localhost:8000/api/notifications/ack",
                     json={"consumer": consumer, "watermark": watermark},
-                    headers={"X-Ghost-Key": GHOST_API_KEY}, timeout=10.0)
+                    headers=_agent_headers(None), timeout=10.0)
                 if resp.status_code == 200:
                     last_acked = watermark
         except asyncio.CancelledError:
@@ -1579,6 +1825,44 @@ async def _wait_for_new_data(task, timeout: float | None = None) -> bool:
         return True
     except asyncio.TimeoutError:
         return False
+
+
+#: The end of a stream the user stopped: a frame with no text for the clients to mark the reply, then the
+#: ordinary terminal marker.
+_STOPPED_FRAME = b'data: {"ghost":{"stopped":true}}\n\n'
+_DONE_FRAME = b"data: [DONE]\n\n"
+
+
+_DONE_LINE_RE = re.compile(rb"data: ?\[DONE\][ \t\r]*")
+_DONE_LINE_MAX = 64
+
+
+class _DoneMarkerScan:
+    """Whether the agent's stream has said its end marker: an SSE line that is `data: [DONE]` or
+    `data:[DONE]`, wherever it sits in a chunk and however the chunks cut it. Reply text cannot be taken
+    for it: it travels inside a JSON string, which holds no raw newline, so it never starts a line.
+
+    Fed every chunk in order; `feed` returns the answer so far. A marker with no newline after it yet
+    counts (the agent may close right there), and stops counting if the same line goes on."""
+
+    __slots__ = ("_open", "_seen")
+
+    def __init__(self):
+        self._open = b""         # the line not yet ended; None once it is too long to be the marker
+        self._seen = False
+
+    def feed(self, chunk: bytes) -> bool:
+        parts = bytes(chunk or b"").split(b"\n")
+        last = len(parts) - 1
+        for i, part in enumerate(parts):
+            line = part if i else (None if self._open is None else self._open + part)
+            if line is not None and len(line) > _DONE_LINE_MAX:
+                line = None
+            if i == last:
+                self._open = line
+            elif line is not None and _DONE_LINE_RE.fullmatch(line):
+                self._seen = True
+        return self._seen or (self._open is not None and bool(_DONE_LINE_RE.fullmatch(self._open)))
 
 
 async def _relay_task_stream(task, offset: int = 0):
@@ -1609,7 +1893,13 @@ async def _relay_task_stream(task, offset: int = 0):
             # failure (agent down, 5xx) as an error frame — HTTP 200 with
             # an EMPTY stream rendered a bare "No response" with no
             # diagnostic.
-            if task.get("truncated"):
+            if task.get("cancelled"):
+                # A user's Stop: EVERY reader is told (another tab resuming this task got a clean end
+                # and kept the partial text as a complete reply).
+                yield _STOPPED_FRAME
+                if not task.get("saw_done"):
+                    yield _DONE_FRAME
+            elif task.get("truncated"):
                 yield _sse_error_frame(
                     "stream truncated: "
                     + task.get("truncated_reason", "per-task buffer cap exceeded"),
@@ -1617,6 +1907,10 @@ async def _relay_task_stream(task, offset: int = 0):
                 )
             elif task.get("error"):
                 yield _upstream_error_frame(task["error"])
+            elif task.get("upstream_ended") is False:
+                # the worker ended (cancelled at shutdown) before the agent's stream did
+                yield _sse_error_frame(
+                    "the interface stopped before the reply finished", "RelayInterrupted")
             break
         if not await _wait_for_new_data(task):
             yield b": ping\n\n"
@@ -1648,10 +1942,12 @@ _PROBE_FOLLOWERS = ("X-Ghost-Arm", "X-Ghost-Probe-Rule",
 
 def _probe_headers(headers) -> dict:
     """The incoming probe mark for the upstream turn: `X-Ghost-Origin: probe`
-    plus the experiment headers that only mean something on a probe. {} for
+    plus the experiment headers that only mean something on a probe. A client that
+    named its request `probe-…` (X-Request-ID) is a probe too: this server does not
+    pass the client's id on, so it says so with the origin mark. {} for
     every other request — an arm or rule header without the mark is not
     forwarded (the agent would ignore it, and it is not this page's to send)."""
-    if str(headers.get("X-Ghost-Origin") or "").strip().lower() != "probe":
+    if not _is_probe(headers):
         return {}
     out = {"X-Ghost-Origin": "probe"}
     for name in _PROBE_FOLLOWERS:
@@ -1663,8 +1959,51 @@ def _probe_headers(headers) -> dict:
     return out
 
 
-#: the agent's probe request-id prefix (`utils.logging.PROBE_REQUEST_PREFIX`; a test pins them equal)
-PROBE_REQUEST_PREFIX = "probe-"
+#: Who a request is from and where it shows, as the agent reads them (`routes.py`). Dropped here, a request
+#: marked `member` ran as the owner through this server.
+_CALLER_MARKS = ("X-Ghost-Requester", "X-Ghost-Member", "X-Ghost-Surface", "X-Ghost-Screen")
+_CALLER_MARK_MAX = 128
+
+
+def _mark_is_sendable(v: str) -> bool:
+    """A mark this server can pass on whole. ``v`` is the header as Starlette hands it over: the raw bytes
+    read as latin-1, one character per byte. Refused: the C0 controls (CR and LF among them) and DEL, and a
+    value over `_CALLER_MARK_MAX` bytes. Bytes 0x80-0xff are NOT refused: they are how UTF-8 spells every
+    non-ASCII letter (`Ελένα` is `ce 95 ce bb ce ad ce bd ce b1`, and 0x95 read as a "C1 control" got the
+    request a 400)."""
+    return len(v) <= _CALLER_MARK_MAX and not any(ord(c) < 0x20 or ord(c) == 0x7f for c in v)
+
+
+def _agent_headers(request, extra: "dict | None" = None) -> dict:
+    """THE headers of a request this server sends to the agent: the key, plus the caller's marks copied
+    from ``request`` (the probe mark with its followers, and `_CALLER_MARKS`). ``request`` is None only for
+    this server's own calls (the notification poller). ``extra`` cannot replace the key or a mark.
+
+    A mark with a control character or over `_CALLER_MARK_MAX` characters refuses the request (400):
+    dropping it would run the request as the owner."""
+    out = dict(extra or {})
+    out["X-Ghost-Key"] = GHOST_API_KEY
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return out
+    out.update(_probe_headers(headers))
+    for name in _CALLER_MARKS:
+        v = headers.get(name)
+        if not isinstance(v, str) or v == "":      # absent
+            continue
+        if not _mark_is_sendable(v):
+            raise _JSONBodyError(status_code=400, detail=f"Invalid {name} header.")
+        out[name] = v.encode("latin-1", "replace")      # as it arrived (see `_probe_headers`)
+    return out
+
+
+def _client_timeout(headers) -> "str | None":
+    """The caller's `X-Ghost-Client-Timeout` when it is a plain finite positive number of seconds."""
+    raw = str(headers.get("X-Ghost-Client-Timeout") or "").strip()
+    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,6})?", raw, flags=re.ASCII):
+        return None
+    v = float(raw)
+    return raw if math.isfinite(v) and v > 0 else None
 
 
 @app.post("/api/chat", dependencies=[Depends(verify_interface_key)])
@@ -1694,6 +2033,7 @@ async def chat_proxy(request: Request):
         if body.pop("step_results", None) is True:
             _progress["X-Ghost-Results"] = "1"
         _probe = _probe_headers(request.headers)
+        _sid = body.get("session_id")
 
         if is_streaming:
             task_id = str(uuid.uuid4())
@@ -1710,6 +2050,22 @@ async def chat_proxy(request: Request):
                 # (/api/turn/cancel) and the turn inbox name the turn the agent runs
                 request_id = PROBE_REQUEST_PREFIX + request_id
             stream_cap = _stream_cap_bytes()
+            # §4JP: the agent budgets its turn loop toward the client's
+            # deadline — it reserves the last minutes for a state report
+            # instead of being cut mid-tool at CHAT_TIMEOUT_S (req fd89fd6d:
+            # 30 min of work, a 60 s sleep started with 61 s left, and the
+            # stitched narration delivered as the reply).
+            # §4SD: "inf" on the STREAMED path — CHAT_TIMEOUT_S bounds the gap
+            # between bytes, not the request, so a build that keeps writing code
+            # runs until it stalls. The non-streamed path below receives nothing
+            # until the end, so it really does hang up at CHAT_TIMEOUT_S.
+            # A client that states its own deadline (the macOS app: 900) is taken at its word.
+            # Built HERE, before the task exists: a refused caller mark must answer 400.
+            _up_headers = _agent_headers(request, extra={
+                "X-Ghost-Client-Timeout": _client_timeout(request.headers) or "inf",
+                **_progress,                  # §4UT: the page shows the agent's steps
+                **_effort,
+                "X-Request-ID": request_id})
             _enforce_active_task_cap()   # BEFORE inserting, not 60s later
             active_chat_tasks[task_id] = {
                 "request_id": request_id,
@@ -1719,6 +2075,10 @@ async def chat_proxy(request: Request):
                 "truncated": False,
                 "done": False,
                 "error": None,
+                "probe": bool(_probe),          # no reply-ready push for a probe turn
+                "session_id": _sid if isinstance(_sid, str) else "",   # a stop word names the conversation
+                "upstream_ended": False,        # True once the agent's stream ran to its end
+                "saw_done": False,              # the agent's own `data: [DONE]` is in the buffer
                 "new_data_event": asyncio.Event(),
                 "background_task": None
             }
@@ -1733,23 +2093,8 @@ async def chat_proxy(request: Request):
                 t = active_chat_tasks.get(t_id)
                 if t is None:
                     return
+                _marker = _DoneMarkerScan()
                 try:
-                    # §4JP: the agent budgets its turn loop toward the client's
-                    # deadline — it reserves the last minutes for a state report
-                    # instead of being cut mid-tool at CHAT_TIMEOUT_S (req fd89fd6d:
-                    # 30 min of work, a 60 s sleep started with 61 s left, and the
-                    # stitched narration delivered as the reply).
-                    # §4SD: "inf" on the STREAMED path — CHAT_TIMEOUT_S bounds the gap
-                    # between bytes, not the request, so a build that keeps writing code
-                    # runs until it stalls. The non-streamed path below receives nothing
-                    # until the end, so it really does hang up at CHAT_TIMEOUT_S.
-                    _up_headers = {"X-Ghost-Key": GHOST_API_KEY,
-                                   "X-Ghost-Client-Timeout": "inf",
-                                   **_progress,                  # §4UT: the page shows the agent's steps
-                                   **_effort,
-                                   **_probe}
-                    if t.get("request_id"):
-                        _up_headers["X-Request-ID"] = t["request_id"]
                     async with client.stream("POST", "http://localhost:8000/api/chat", json=payload, headers=_up_headers, timeout=_chat_timeout()) as response:
                         try:
                             response.raise_for_status()
@@ -1811,7 +2156,10 @@ async def chat_proxy(request: Request):
                                 break
                             t["buffer"].append(chunk)
                             t["buffer_size"] += chunk_len
+                            t["saw_done"] = _marker.feed(chunk)
                             t["new_data_event"].set()
+                        else:
+                            t["upstream_ended"] = True
                     t["done"] = True
                 except asyncio.CancelledError:
                     t["done"] = True
@@ -1828,15 +2176,21 @@ async def chat_proxy(request: Request):
                     # frame — and the client, seeing no error, persisted its
                     # partial text into the durable session as a completed
                     # reply. Never store an empty diagnosis.
-                    t["error"] = str(e) or f"{type(e).__name__} contacting the agent"
+                    if t.get("saw_done"):
+                        t["upstream_ended"] = True      # its end marker is in the buffer
+                    else:
+                        # after the agent's end marker the reply is whole: a connection that
+                        # drops while closing is not a failed reply ("Failed" push, error frame)
+                        t["error"] = str(e) or f"{type(e).__name__} contacting the agent"
                     t["done"] = True
                 finally:
                     t["finished_at"] = time.time()
                     t["new_data_event"].set()
                     # Reply-ready push: fires after the grace window unless
                     # live page JS acked delivery (locked phones can't).
+                    # The task itself is handed over: an eviction inside the grace must not lose the push.
                     try:
-                        _schedule_reply_push(t_id, _last_user_text(payload))
+                        _schedule_reply_push(t_id, _last_user_text(payload), t)
                     except Exception:
                         pass
 
@@ -1880,10 +2234,9 @@ async def chat_proxy(request: Request):
             response = await client.post(
                 "http://localhost:8000/api/chat",
                 json=body,
-                headers={"X-Ghost-Key": GHOST_API_KEY,
-                         "X-Ghost-Client-Timeout": str(int(CHAT_TIMEOUT_S)),   # §4JP
-                         **_effort,                                             # §4RB
-                         **_probe},
+                headers=_agent_headers(request, extra={
+                    "X-Ghost-Client-Timeout": str(int(CHAT_TIMEOUT_S)),   # §4JP
+                    **_effort}),                                           # §4RB
                 timeout=_chat_timeout(),
             )
             # Propagate the upstream status — returning the body with an
@@ -1935,7 +2288,12 @@ async def chat_ack_proxy(task_id: str):
     web push."""
     task = active_chat_tasks.get(task_id)
     if not task:
-        return _err_json(404, "not_found_or_done")
+        return _err_json(404, "not found")
+    if not (task.get("done") or task.get("saw_done")):
+        # An ack says "the reply was shown". Of a turn that still runs it cannot be true, and kept it
+        # silenced the push for a reply that then finished unread. The agent's own end marker in the
+        # buffer IS the whole reply: a client that read it acks before the agent closes its stream.
+        return _err_json(409, "still running")
     task["client_acked"] = True
     return {"ok": True}
 
@@ -1958,6 +2316,13 @@ async def _authenticated_openapi():
     return JSONResponse(app.openapi())
 
 
+def _push_store_unavailable(exc: Exception) -> JSONResponse:
+    """503 for a subscriptions file this server cannot read or write (never "removed: false", never a bare 500)."""
+    logger.error("push subscriptions store unavailable: %s: %s", type(exc).__name__, exc)
+    return _err_json(503, "Push subscriptions file cannot be read or written on the server "
+                          f"({type(exc).__name__}); nothing was changed.")
+
+
 @app.post("/api/push/subscribe", dependencies=[Depends(verify_interface_key)])
 async def push_subscribe(request: Request):
     body = await _parse_json_body(request)
@@ -1974,7 +2339,11 @@ async def push_subscribe(request: Request):
         except ValueError:
             path = ""
         page = {"/": "classic", "/dash": "dash"}.get(path)
-    if not webpush_notify.add_subscription(sub, page=page):
+    try:
+        added = webpush_notify.add_subscription(sub, page=page)
+    except OSError as e:
+        return _push_store_unavailable(e)
+    if not added:
         # `add_subscription` returns False for BOTH a malformed payload and
         # a subscriptions file this process refuses to overwrite. Telling a
         # perfectly good device that its payload is bad sends the operator
@@ -1995,7 +2364,11 @@ async def push_unsubscribe(request: Request):
     endpoint = body.get("endpoint")
     if not isinstance(endpoint, str):
         return _err_json(400, "endpoint required")
-    return {"ok": True, "removed": webpush_notify.remove_subscription(endpoint)}
+    try:
+        removed = webpush_notify.remove_subscription(endpoint)
+    except (webpush_notify.SubscriptionsUnreadable, OSError) as e:
+        return _push_store_unavailable(e)
+    return {"ok": True, "removed": removed}      # False = no such subscription
 
 @app.get("/api/chat/task/{task_id}/state", dependencies=[Depends(verify_interface_key)])
 async def chat_task_state(task_id: str):
@@ -2029,22 +2402,38 @@ AGENT_CANCEL_TIMEOUT_S = 4.0
 STOP_DRAIN_GRACE_S = 5.0
 
 
-async def _cancel_agent_turn(request_id: str) -> dict:
-    """POST the agent's real turn cancel for ``request_id`` (bounded).
+async def _within(awaitable, seconds: float):
+    """Await with a TOTAL wall-clock bound (httpx's timeouts are per phase). Raises asyncio.TimeoutError.
+    Not `asyncio.wait_for`: on Python 3.10 it can swallow the caller's own cancellation."""
+    fut = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({fut}, timeout=seconds)
+    except asyncio.CancelledError:
+        fut.cancel()
+        raise
+    if not done:
+        fut.cancel()
+        raise asyncio.TimeoutError()
+    return fut.result()
+
+
+async def _cancel_agent_turn(request_id: str, request=None) -> dict:
+    """POST the agent's real turn cancel for ``request_id``, with the marks of the request that asked
+    for it. Bounded: AGENT_CANCEL_TIMEOUT_S in all, connecting included.
 
     Returns the agent's verdict (``{"cancelled": bool, ...}``); a transport
     failure is reported as ``cancelled: False`` with the reason, never
-    raised — the proxy-side teardown above it has already happened and the
-    client needs the honest answer, not a 500.
+    raised — the client needs the honest answer, not a 500.
     """
+    headers = _agent_headers(request)        # outside the try: a refused mark is the caller's 400
     client = _get_http_client()
     try:
-        resp = await client.post(
+        resp = await _within(client.post(
             "http://localhost:8000/api/turn/cancel",
             json={"request_id": request_id},
-            headers={"X-Ghost-Key": GHOST_API_KEY},
-            timeout=_proxy_timeout(AGENT_CANCEL_TIMEOUT_S),
-        )
+            headers=headers,
+            timeout=httpx.Timeout(AGENT_CANCEL_TIMEOUT_S),
+        ), AGENT_CANCEL_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001 — reported, not raised
         return {"cancelled": False,
                 "error": str(e) or f"{type(e).__name__} contacting the agent"}
@@ -2059,57 +2448,92 @@ async def _cancel_agent_turn(request_id: str) -> dict:
     return data
 
 
-@app.post("/api/chat/cancel/{task_id}", dependencies=[Depends(verify_interface_key)])
-async def chat_cancel_proxy(task_id: str):
-    """Stop a turn: tear down the proxy relay AND cancel the agent's turn.
+async def _finish_stopped_task(task: dict, verdict: "dict | None") -> None:
+    """THE end of a task whose turn was stopped: mark it, let the relay read the agent's own end of the
+    stream for the drain grace, then end the relay and wake the readers."""
+    # The user ENDED this turn — a "Reply ready" push after they hit Stop
+    # would be noise (the push probe checks this flag), and every reader's
+    # stream ends with the stopped frame.
+    task["cancelled"] = True
+    task["stop_verdict"] = verdict
+    bg = task.get("background_task")
+    # A cooperative cancel ends the stream on the agent's next chunk —
+    # give the relay a few seconds to read that end before cutting it.
+    if verdict and isinstance(bg, asyncio.Future) and not bg.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(bg), STOP_DRAIN_GRACE_S)
+        except asyncio.CancelledError:
+            if not bg.cancelled():          # r1: only the relay's own cancel (the janitor) is ours to absorb
+                raise
+        except Exception:  # noqa: BLE001 — a timeout or the worker's own error: cut it below
+            pass
+    if bg and not (isinstance(bg, asyncio.Future) and bg.done()):
+        bg.cancel()
+    task["done"] = True
+    # Stamp + wake HERE, not only in the worker's finally: a reader
+    # parked on new_data_event otherwise stayed parked until the
+    # cancelled worker got around to its finally — and a worker
+    # cancelled before its first step never runs that finally at all,
+    # which also left the task without a finished_at for the janitor.
+    task.setdefault("finished_at", time.time())
+    ev = task.get("new_data_event")
+    if ev is not None:
+        ev.set()
 
-    Before 2026-09-11 this only stopped the buffered relay — the agent
-    kept running the whole turn, holding the global turn lock — and the
-    client had to find its own turn on /api/turns by session id or prompt
-    prefix. The proxy minted the request id (see chat_proxy), so it can
-    name the turn itself; the agent's verdict rides back under ``agent``
-    so the client can report a refused cancel honestly. A task the proxy
-    never assigned an id to (legacy shape) keeps the old response.
+
+@app.post("/api/chat/cancel/{task_id}", dependencies=[Depends(verify_interface_key)])
+async def chat_cancel_proxy(task_id: str, request: Request = None):
+    """Stop a turn: cancel the agent's turn, and only then end the proxy relay.
+
+    The proxy minted the request id (see chat_proxy), so it names the turn
+    itself; the agent's verdict rides back under ``agent``. The answer is
+    200 either way (the bundled clients read ``agent.cancelled``):
+
+    * ``{"status": "cancelled", ...}`` — the agent accepted. The task is
+      marked cancelled and its relay ends (after the drain grace).
+    * ``{"status": "not_cancelled", ...}`` — the agent refused or could not be
+      reached. The turn runs on, so the task and its relay are LEFT RUNNING:
+      its reply can still be read and resumed.
+
+    A task the proxy never assigned an id to (legacy shape) has no agent turn
+    to name: its relay is cut and the answer is ``{"status": "cancelled"}``.
     """
     task = active_chat_tasks.get(task_id)
-    if task and not task["done"]:
-        # The user ENDED this turn — a "Reply ready" push 12s after they
-        # hit Stop would be noise. The push probe checks this flag.
-        task["cancelled"] = True
-        rid = task.get("request_id")
-        # §4RD: the AGENT first, then the relay. Tearing the relay down first
-        # hung up on the agent mid-reply: its drain was closed at a yield, so
-        # the turn's record, outcome and session text never ran, and the Stop
-        # read as a dropped client (req e2c7c7f4: 46 min, no ledger row).
-        # A cooperative cancel ends the stream on the agent's next chunk —
-        # give the relay a few seconds to read that end before cutting it.
-        verdict = await _cancel_agent_turn(rid) if rid else None
-        bg = task.get("background_task")
-        if (verdict and verdict.get("cancelled") and isinstance(bg, asyncio.Future)
-                and not bg.done()):
-            try:
-                await asyncio.wait_for(asyncio.shield(bg), STOP_DRAIN_GRACE_S)
-            except asyncio.CancelledError:
-                if not bg.cancelled():          # r1: only the relay's own cancel (a second Stop, the janitor) is ours to absorb
-                    raise
-            except Exception:  # noqa: BLE001 — a timeout or the worker's own error: cut it below
-                pass
-        if bg and not (isinstance(bg, asyncio.Future) and bg.done()):
-            bg.cancel()
-        task["done"] = True
-        # Stamp + wake HERE, not only in the worker's finally: a reader
-        # parked on new_data_event otherwise stayed parked until the
-        # cancelled worker got around to its finally — and a worker
-        # cancelled before its first step never runs that finally at all,
-        # which also left the task without a finished_at for the janitor.
-        task.setdefault("finished_at", time.time())
-        ev = task.get("new_data_event")
-        if ev is not None:
-            ev.set()
-        if rid:
+    if not task or task["done"]:
+        return _err_json(404, "not_found_or_done")
+    rid = task.get("request_id")
+    if task.get("cancelled"):
+        # A Stop was already accepted and its drain grace is running: asking the agent again gets
+        # "no such turn", and cutting the relay now would lose the end the first Stop is waiting for.
+        return {"status": "cancelled", "request_id": rid, "agent": task.get("stop_verdict")}
+    # §4RD: the AGENT first, then the relay. Tearing the relay down first
+    # hung up on the agent mid-reply: its drain was closed at a yield, so
+    # the turn's record, outcome and session text never ran, and the Stop
+    # read as a dropped client (req e2c7c7f4: 46 min, no ledger row).
+    verdict = None
+    if rid:
+        _agent_headers(request)          # a refused mark is THIS caller's 400, whoever asks the agent
+        # ONE question to the agent per Stop. A second Stop that arrives while the first still waits
+        # for the answer asked again, was told "no such turn" (the first had just been accepted) and
+        # reported a stopped turn as not stopped: it waits for the first one's verdict instead.
+        asking = task.get("stop_asking")
+        mine = asking is None
+        if mine:
+            asking = task["stop_asking"] = asyncio.ensure_future(_cancel_agent_turn(rid, request))
+        try:
+            verdict = await asyncio.shield(asking)       # shielded: one caller leaving does not lose it
+        finally:
+            if mine and task.get("stop_asking") is asking:
+                del task["stop_asking"]
+        if not (isinstance(verdict, dict) and verdict.get("cancelled") is True):
+            return {"status": "not_cancelled", "request_id": rid, "agent": verdict}
+        if task.get("cancelled"):                         # the other Stop is ending the task
             return {"status": "cancelled", "request_id": rid, "agent": verdict}
-        return {"status": "cancelled"}
-    return _err_json(404, "not_found_or_done")
+    await _finish_stopped_task(task, verdict)
+    if rid:
+        return {"status": "cancelled", "request_id": rid, "agent": verdict}
+    return {"status": "cancelled"}
+
 
 @app.post("/api/workspace/save", dependencies=[Depends(verify_interface_key)])
 async def workspace_save_proxy(request: Request):
@@ -2126,7 +2550,7 @@ async def workspace_save_proxy(request: Request):
         try:
             req = client.build_request(
                 "POST", "http://localhost:8000/api/workspace/save", json=body,
-                headers={"X-Ghost-Key": GHOST_API_KEY},
+                headers=_agent_headers(request),
                 timeout=_proxy_timeout(120.0),
             )
             resp = await client.send(req, stream=True)
@@ -2221,7 +2645,7 @@ async def _read_capped_upload(upload: UploadFile) -> bytes:
 
 
 @app.post("/api/workspace/load", dependencies=[Depends(verify_interface_key)])
-async def workspace_load_proxy(file: UploadFile = File(...)):
+async def workspace_load_proxy(file: UploadFile = File(...), request: Request = None):
     """Proxies workspace zip to unpack and load state."""
     try:
         body = await _read_capped_upload(file)
@@ -2229,7 +2653,7 @@ async def workspace_load_proxy(file: UploadFile = File(...)):
         response = await client.post(
             "http://localhost:8000/api/workspace/load",
             files={"file": (file.filename, body, file.content_type)},
-            headers={"X-Ghost-Key": GHOST_API_KEY},
+            headers=_agent_headers(request),
             timeout=_proxy_timeout(120.0),
         )
         response.raise_for_status()
@@ -2240,7 +2664,8 @@ async def workspace_load_proxy(file: UploadFile = File(...)):
         return _upstream_failure("Workspace load proxy error", e)
 
 @app.post("/api/upload", dependencies=[Depends(verify_interface_key)])
-async def upload_proxy(file: UploadFile = File(...), session_id: str = "", on_conflict: str = ""):
+async def upload_proxy(file: UploadFile = File(...), session_id: str = "", on_conflict: str = "",
+                       request: Request = None):
     """Proxies file upload to the Ghost Agent. §4SX B0: the session id is
     forwarded so the upload lands in THAT conversation's focused project."""
     try:
@@ -2251,7 +2676,7 @@ async def upload_proxy(file: UploadFile = File(...), session_id: str = "", on_co
             params={**({"session_id": session_id[:200]} if session_id else {}),
                     **({"on_conflict": "rename"} if on_conflict.strip().lower() == "rename" else {})} or None,
             files={"file": (file.filename, body, file.content_type)},
-            headers={"X-Ghost-Key": GHOST_API_KEY},
+            headers=_agent_headers(request),
             timeout=_proxy_timeout(120.0),
         )
         response.raise_for_status()
@@ -2261,16 +2686,26 @@ async def upload_proxy(file: UploadFile = File(...), session_id: str = "", on_co
     except Exception as e:
         return _upstream_failure("Upload proxy error", e)
 
+#: the file's size in bytes, as the agent stated it (the dashboard reads it before loading a chart file)
+_FILE_SIZE_HEADER = "x-ghost-file-size"
+
+
 @app.get("/api/download/{filename:path}", dependencies=[Depends(verify_interface_key)])
-async def download_proxy(filename: str, request: Request, session_id: str = ""):
+async def download_proxy(filename: str, request: Request, session_id: str = "", project_id: str = ""):
     """Proxies file download from the Ghost Agent. §4SX B0: the session (query
     or ``X-Ghost-Session``) is forwarded so a bare name resolves under THAT
-    conversation's focused project."""
-    _sid = (session_id or request.headers.get("X-Ghost-Session") or "")[:200]
+    conversation's focused project; an explicit ``project_id`` is forwarded too."""
+    # Validated like every session id here: a bad value is the caller's 400 (a non-ASCII or
+    # newline-bearing one failed inside httpx and came back as a 502).
+    _sid = session_id or request.headers.get("X-Ghost-Session") or ""
+    if _sid:
+        _sid = _safe_session_id(_sid)
+    if project_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", project_id):
+        raise HTTPException(status_code=400, detail="Invalid project id")
     # Reject path traversal upfront. The route matcher uses `:path` so it
     # would accept `..` segments. The downstream API also validates, but
-    # we should fail fast.
-    if ".." in filename or filename.startswith("/"):
+    # we should fail fast. A SEGMENT only: `notes..final.txt` is a file name.
+    if filename.startswith("/") or ".." in filename.replace("\\", "/").split("/"):
         raise HTTPException(status_code=400, detail="Invalid filename")
     try:
         client = _get_http_client()
@@ -2284,8 +2719,8 @@ async def download_proxy(filename: str, request: Request, session_id: str = ""):
             # subdirectory paths working.
             req = client.build_request(
                 "GET", f"http://localhost:8000/api/download/{quote(filename)}",
-                headers={"X-Ghost-Key": GHOST_API_KEY,
-                         **({"X-Ghost-Session": _sid} if _sid else {})},
+                params={"project_id": project_id} if project_id else None,
+                headers=_agent_headers(request, extra={"X-Ghost-Session": _sid} if _sid else None),
                 timeout=_proxy_timeout(120.0),
             )
             resp = await client.send(req, stream=True)
@@ -2296,6 +2731,13 @@ async def download_proxy(filename: str, request: Request, session_id: str = ""):
                 headers["content-type"] = resp.headers["content-type"]
             if "content-disposition" in resp.headers:
                 headers["content-disposition"] = resp.headers["content-disposition"]
+            # The length, when the bytes go out as they came in (httpx decodes an encoded body:
+            # its length would be the wrong one). The page reads it before loading a chart file.
+            if "content-length" in resp.headers and "content-encoding" not in resp.headers:
+                headers["content-length"] = resp.headers["content-length"]
+                # ...and again under a name of our own: the gzip layer drops Content-Length from every
+                # answer it compresses (which is every browser's), so the page's size check read nothing.
+                headers[_FILE_SIZE_HEADER] = resp.headers["content-length"]
             # Agent-authored files serve from the SAME origin as the app and
             # its injected key. The UI only ever inlines images and PDFs —
             # but a pasted /api/download/x.html URL would render agent HTML
@@ -2413,6 +2855,12 @@ async def tts_proxy(request: Request):
 # would silently widen the agent surface reachable from the LAN every
 # time the agent grows a route.
 
+def _query_pairs(request) -> list:
+    """The query as (name, value) pairs in the order sent, repeats included."""
+    qp = request.query_params
+    return list(qp.multi_items() if hasattr(qp, "multi_items") else qp.items())
+
+
 async def _proxy_agent_api(request: Request, method: str, upstream_path: str,
                            timeout_s: float = 30.0):
     """Forward a JSON request to the agent API, preserving query params and
@@ -2421,14 +2869,13 @@ async def _proxy_agent_api(request: Request, method: str, upstream_path: str,
     (rather than re-parsing) keeps upstream error semantics intact."""
     client = _get_http_client()
     body = await request.body() if method in ("POST", "DELETE") else None
-    headers = {"X-Ghost-Key": GHOST_API_KEY}
-    if body:
-        headers["Content-Type"] = request.headers.get(
-            "content-type", "application/json")
+    headers = _agent_headers(request, extra={
+        "Content-Type": request.headers.get("content-type", "application/json")} if body else None)
     try:
         resp = await client.request(
             method, f"http://localhost:8000{upstream_path}",
-            params=dict(request.query_params) or None,
+            # every pair as sent: a dict kept only the last of a repeated parameter
+            params=_query_pairs(request) or None,
             content=body if body else None,
             headers=headers,
             timeout=_proxy_timeout(timeout_s),
@@ -2441,6 +2888,12 @@ async def _proxy_agent_api(request: Request, method: str, upstream_path: str,
         # this right, for all 12 allowlist routes including /api/turn/cancel
         # and /api/feedback.
         return _upstream_failure(f"Agent proxy error ({upstream_path})", e)
+    if not resp.content:
+        # No body is an answer, not a failure (it was `502 {"error": ""}`). 204 and 304 may not carry
+        # a body at all; any other status goes out with an empty object.
+        if resp.status_code in (204, 304):
+            return Response(status_code=resp.status_code)
+        return JSONResponse({}, status_code=resp.status_code)
     try:
         payload = resp.json()
     except Exception:
@@ -2585,16 +3038,96 @@ async def turns_proxy(request: Request):
 
 @app.post("/api/turn/cancel", dependencies=[Depends(verify_interface_key)])
 async def turn_cancel_proxy(request: Request):
-    """The REAL turn cancel (releases the agent's turn lock) — the
-    interface's /api/chat/cancel only stops the proxy-side stream."""
-    return await _proxy_agent_api(request, "POST", "/api/turn/cancel")
+    """The agent's turn cancel by request id, passed through (the turn panel, and the page's fallback
+    after /api/chat/cancel was refused)."""
+    resp = await _proxy_agent_api(request, "POST", "/api/turn/cancel")
+    await _note_turn_cancelled(request, resp)
+    return resp
+
+
+async def _note_turn_cancelled(request: Request, resp) -> None:
+    """A cancel the agent ACCEPTED on this route stops a turn whose stream a chat task here may still
+    relay (the page falls back to this route when /api/chat/cancel was refused). That task ends as a
+    stopped one, in the background: the answer to this request does not wait for the drain grace."""
+    try:
+        verdict = json.loads(bytes(resp.body))
+        if not (isinstance(verdict, dict) and verdict.get("cancelled") is True):
+            return
+        asked = json.loads(await request.body() or b"{}")
+        rid = (asked.get("request_id") if isinstance(asked, dict) else None) or verdict.get("request_id")
+    except Exception:  # noqa: BLE001 — bookkeeping only; the agent's answer goes back as it is
+        return
+    if not rid or not isinstance(rid, str):
+        return
+    _mark_tasks_stopped(verdict, rids=[rid])
+
+
+#: How long after its stream ended a task can still be marked as stopped. A hard cancel tears the stream
+#: down first and answers the cancel a moment later: by then the task is "done", and left unmarked it was
+#: pushed as "Reply ready" and replayed to a later reader as a whole reply.
+STOP_LATE_MARK_S = 30.0
+
+
+def _may_be_marked_stopped(t: dict, now: float) -> bool:
+    if t.get("cancelled"):
+        return False
+    if not t.get("done"):
+        return True
+    # ended already (the agent ends a hard-stopped stream with its end marker too, so the marker does
+    # not tell a whole reply from a stopped one; the agent accepting the cancel does): only a reply nobody confirmed reading, and only just now. A reply that was read
+    # (acked), or that ended long ago, is a finished reply whatever is cancelled afterwards.
+    return (not t.get("client_acked")
+            and now - float(t.get("finished_at") or now) <= STOP_LATE_MARK_S)
+
+
+def _mark_tasks_stopped(verdict: dict, rids=(), session: str = "") -> list:
+    """Mark the chat task(s) of a turn the agent says it stopped, and end their relays in the background
+    (the caller's answer does not wait for the drain grace). By the request ids the agent or the caller
+    named; with none named, the newest task of ``session``. Returns the tasks marked."""
+    now = time.time()
+    rids = {r for r in rids if isinstance(r, str) and r}
+    tasks = list(active_chat_tasks.values())
+    if rids:
+        hit = [t for t in tasks if t.get("request_id") in rids and _may_be_marked_stopped(t, now)]
+    elif session and isinstance(session, str):
+        hit = [t for t in tasks if t.get("session_id") == session and not t.get("done")
+               and _may_be_marked_stopped(t, now)][-1:]
+    else:
+        hit = []
+    for t in hit:
+        t["cancelled"] = True                     # now: the push probe and the next reader see it at once
+        t["stop_verdict"] = verdict
+        job = asyncio.create_task(_finish_stopped_task(t, verdict))
+        _push_probe_tasks.add(job)            # held, and cancelled with the rest at shutdown
+        job.add_done_callback(_push_probe_tasks.discard)
+    return hit
+
+
+async def _note_inbox_stop(request: Request, resp) -> None:
+    """A stop WORD sent to the turn inbox: the agent answers `path: "cancel"` and has stopped the turn(s)
+    it names (`request_ids`). The page sends nothing else, so this is the only moment this server learns
+    of it: the chat task ends as a stopped one, exactly as after `/api/turn/cancel`."""
+    try:
+        answer = json.loads(bytes(resp.body))
+        if not (isinstance(answer, dict) and answer.get("path") == "cancel"):
+            return
+        named = answer.get("request_ids")
+        rids = [answer.get("request_id")] + (list(named) if isinstance(named, list) else [])
+        rids = [r for r in rids if isinstance(r, str) and r]
+        asked = json.loads(await request.body() or b"{}")
+        session = asked.get("session_id") if isinstance(asked, dict) else ""
+    except Exception:  # noqa: BLE001 — bookkeeping only; the agent's answer goes back as it is
+        return
+    _mark_tasks_stopped(answer, rids=rids, session=session if isinstance(session, str) else "")
 
 # §4RZ step 6a: a message sent while this conversation's turn runs. The
 # agent answers the path (inject / cancel / status / queue); the page acts
 # on it. Status codes and bodies pass through unchanged.
 @app.post("/api/turn/inbox", dependencies=[Depends(verify_interface_key)])
 async def turn_inbox_proxy(request: Request):
-    return await _proxy_agent_api(request, "POST", "/api/turn/inbox")
+    resp = await _proxy_agent_api(request, "POST", "/api/turn/inbox")
+    await _note_inbox_stop(request, resp)
+    return resp
 
 @app.post("/api/turn/inbox/leftovers", dependencies=[Depends(verify_interface_key)])
 async def turn_inbox_leftovers_proxy(request: Request):

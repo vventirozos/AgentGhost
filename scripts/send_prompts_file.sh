@@ -7,11 +7,17 @@
 #
 # Default prompts file: init_personal_data.prompts (in cwd). The owner's real one is kept OUTSIDE the repo:
 #   ~/Data/AI/Data/private/init_personal_data.prompts (never commit personal data).
+#
+# These are the OWNER's turns (the agent is meant to remember them), so they carry
+# the agent's key ($GHOST_API_KEY or the key file) and NOT the probe mark. Both
+# come from scripts/live_agent.py. GHOST_URL names another agent.
 
 set -u
 
 PROMPTS_FILE="${1:-init_personal_data.prompts}"
-AGENT_URL="http://127.0.0.1:8000/api/chat"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+AGENT_BASE="${GHOST_URL:-http://127.0.0.1:8000}"
+AGENT_URL="${AGENT_BASE%/}/api/chat"
 MODEL="qwen3.8-27b"
 TIMEOUT=2100
 
@@ -48,6 +54,7 @@ print(json.dumps(body))
         -m "$TIMEOUT" \
         --connect-timeout 10 \
         -H "Content-Type: application/json" \
+        -H @<(python3 "$HERE/live_agent.py" headers --owner) \
         -X POST "$AGENT_URL" \
         -d "$REQ_BODY")
 

@@ -186,40 +186,33 @@ for (const [method, url] of [['POST', 'https://ghost.test/'], ['GET', 'https://e
 """, "intercepted")
         assert out == 0
 
-    def test_shell_is_network_first_and_caches_only_a_200(self, sw_js):
+    def test_shell_is_network_only_and_never_stored(self, sw_js):
+        # §5AO: the document carries the key; a stored copy outlived the cookie
         out = eval_js(_sw_env(sw_js) + """
 globalThis.fetch = async (req) => new Response('<html>401</html>', { status: 401 });
 const e1 = evt({ request: new Request('https://ghost.test/?key=k') });
 h('fetch', e1);
 const r1 = await e1.response;
-await new Promise(r => setTimeout(r, 5));
-const names1 = [...cacheStore.keys()];
-const after401 = names1.length ? await (await caches.open(names1[0])).match('/') : undefined;
 globalThis.fetch = async (req) => new Response('<html>page</html>', { status: 200 });
 const e2 = evt({ request: new Request('https://ghost.test/') });
 h('fetch', e2);
 const r2 = await e2.response;
 await new Promise(r => setTimeout(r, 5));
-const cached = await (await caches.open([...cacheStore.keys()][0])).match('/');
-""", "await (async () => ({ s1: r1.status, after401: after401 ? await after401.text() : null, s2: r2.status, cached: cached ? await cached.text() : null }))()")
-        assert out == {"s1": 401, "after401": None, "s2": 200, "cached": "<html>page</html>"}, (
-            "a 401 page was cached as the shell — offline would show the login wall forever")
+const kept = [...cacheStore.values()].reduce((n, m) => n + m.size, 0);
+""", "await (async () => ({ s1: r1.status, s2: r2.status, t2: await r2.text(), kept }))()")
+        assert out == {"s1": 401, "s2": 200, "t2": "<html>page</html>", "kept": 0}
 
-    def test_offline_shell_falls_back_to_the_cache_then_to_the_offline_page(self, sw_js):
+    def test_offline_shell_is_the_offline_page_whatever_is_stored(self, sw_js):
         out = eval_js(_sw_env(sw_js) + """
 globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
+const c = await caches.open('ghost-shell-any');
+await c.put('/', new Response('<html>last good</html>', { status: 200 }));
 const e1 = evt({ request: new Request('https://ghost.test/') });
 h('fetch', e1);
 const r1 = await e1.response;
 const t1 = await r1.text();
-const c = await caches.open([...cacheStore.keys()][0]);
-await c.put('/', new Response('<html>last good</html>', { status: 200 }));
-const e2 = evt({ request: new Request('https://ghost.test/') });
-h('fetch', e2);
-const r2 = await e2.response;
-""", "await (async () => ({ s1: r1.status, offline: t1.includes('offline') || t1.includes('unreachable'), s2: r2.status, t2: await r2.text() }))()")
-        assert out["s1"] == 503 and out["offline"] is True
-        assert out["s2"] == 200 and out["t2"] == "<html>last good</html>"
+""", "({ s1: r1.status, offline: t1.includes('offline') || t1.includes('unreachable'), old: t1.includes('last good') })")
+        assert out == {"s1": 503, "offline": True, "old": False}
 
     def test_static_is_cache_first_and_fills_on_miss(self, sw_js):
         out = eval_js(_sw_env(sw_js) + """
@@ -391,15 +384,18 @@ class TestVapidCookieAndPrune:
     def test_vapid_accepts_header_or_page_cookie_and_nothing_else(self):
         c = TestClient(server.app)
         assert c.get("/api/push/vapid", headers=AUTH).status_code == 200
-        c.cookies.set(server._PAGE_COOKIE, server.GHOST_API_KEY)
+        # the cookie holds the derived page token; the raw key in a cookie opens nothing here
+        c.cookies.set(server._PAGE_COOKIE, server._page_cookie_token())
         assert c.get("/api/push/vapid").status_code == 200
         c.cookies.set(server._PAGE_COOKIE, "wrong")
+        assert c.get("/api/push/vapid").status_code == 401
+        c.cookies.set(server._PAGE_COOKIE, server.GHOST_API_KEY)
         assert c.get("/api/push/vapid").status_code == 401
         assert TestClient(server.app).get("/api/push/vapid").status_code == 401
 
     def test_the_cookie_still_authorises_no_write(self):
         c = TestClient(server.app)
-        c.cookies.set(server._PAGE_COOKIE, server.GHOST_API_KEY)
+        c.cookies.set(server._PAGE_COOKIE, server._page_cookie_token())
         r = c.post("/api/push/subscribe", json={"subscription": {"endpoint": "https://x/y"}})
         assert r.status_code == 401, "the page cookie authorised a WRITE — CSRF surface reopened"
         assert c.post("/api/push/unsubscribe", json={"endpoint": "https://x/y"}).status_code == 401
@@ -591,6 +587,6 @@ def test_touched_modules_bumped():
     index = (_STATIC / "index.html").read_text()
     app = (_STATIC / "app.js").read_text()
     ws = (_STATIC / "workspace.js").read_text()
-    assert "app.js?v=19.44" in index
-    assert "workspace.js?v=9.18" in app and "matrix_graph.js?v=19.44" in app
+    assert "app.js?v=19.46" in index
+    assert "workspace.js?v=9.18" in app and "matrix_graph.js?v=19.46" in app
     assert "sessions.js?v=7.15" in ws and "status.js?v=8.4" in ws

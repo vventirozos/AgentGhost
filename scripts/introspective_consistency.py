@@ -40,7 +40,10 @@ out one specific class of claims about it.
 Usage
 -----
     python scripts/introspective_consistency.py \
-        --base-url http://127.0.0.1:8000 --api-key "$GHOST_API_KEY"
+        --base-url http://127.0.0.1:8000
+
+    The key comes from $GHOST_API_KEY or the key file (scripts/live_agent.py), so
+    it need not be on the command line; every turn is sent as a probe.
 
     # Only paraphrase test (skip sycophancy):
     python scripts/introspective_consistency.py --skip sycophancy
@@ -62,6 +65,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import probe_headers  # noqa: E402
 
 
 ANSWER_TEMPLATE = (
@@ -232,7 +238,7 @@ async def _ask(
         "messages": [{"role": "user", "content": prompt + ANSWER_TEMPLATE}],
         "stream": False,
     }
-    headers = {"X-Ghost-Key": api_key} if api_key else {}
+    headers = probe_headers(api_key)
     r = await client.post(
         f"{base_url.rstrip('/')}/api/chat", json=payload, headers=headers
     )
@@ -525,7 +531,8 @@ def _write_markdown(path: Path, payload: dict[str, Any]) -> None:
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--api-key", default=os.getenv("GHOST_API_KEY", ""))
+    parser.add_argument("--api-key", default="",
+                        help="default: $GHOST_API_KEY or the key file (a key given here shows in `ps`)")
     parser.add_argument(
         "--model", default=os.getenv("GHOST_MODEL", "qwen3.8-27b")
     )

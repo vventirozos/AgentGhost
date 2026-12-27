@@ -8,9 +8,10 @@ This script is observational — it does not score, judge, or interpret.
 It just collects the raw transcript so you can read it.
 
 Usage:
-  python scripts/consciousness_probe.py \
-      --base-url http://127.0.0.1:8000 \
-      --api-key "$GHOST_API_KEY"
+  python scripts/consciousness_probe.py --base-url http://127.0.0.1:8000
+
+The key comes from $GHOST_API_KEY or the key file (scripts/live_agent.py), so it
+need not be on the command line; every turn is sent as a probe.
 
   # Run only specific families:
   python scripts/consciousness_probe.py --families self_report,unity
@@ -32,6 +33,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # scripts/, for live_agent
+from live_agent import probe_headers  # noqa: E402
 
 
 SELF_REPORT = {
@@ -136,7 +140,7 @@ async def _post_chat(
     messages: list[dict[str, str]],
 ) -> str:
     payload = {"model": model, "messages": messages, "stream": False}
-    headers = {"X-Ghost-Key": api_key} if api_key else {}
+    headers = probe_headers(api_key)
     r = await client.post(
         f"{base_url.rstrip('/')}/api/chat", json=payload, headers=headers
     )
@@ -205,7 +209,8 @@ async def _run_family(
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--api-key", default=os.getenv("GHOST_API_KEY", ""))
+    parser.add_argument("--api-key", default="",
+                        help="default: $GHOST_API_KEY or the key file (a key given here shows in `ps`)")
     parser.add_argument("--model", default=os.getenv("GHOST_MODEL", "qwen3.8-27b"))
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument(

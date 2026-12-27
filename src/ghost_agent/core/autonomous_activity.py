@@ -551,7 +551,8 @@ def load_consumer_offset(path, consumer: str) -> Optional[int]:
         return None
 
 
-def save_consumer_offset(path, consumer: str, offset: int) -> None:
+def save_consumer_offset(path, consumer: str, offset: int) -> bool:
+    """True: the position is stored (or already was). False: it is not."""
     try:
         with _consumers_lock:
             p = Path(path)
@@ -569,7 +570,7 @@ def save_consumer_offset(path, consumer: str, offset: int) -> None:
                 data = {}
             except OSError as e:
                 logger.warning("consumer offsets unreadable (%s) — not saved", e)
-                return
+                return False
             # No-op acks skip the write (2026-08-01). Pollers (slack,
             # web-ui) used to re-ack an unchanged watermark every cycle,
             # rewriting this file every ~30s around the clock — pointless
@@ -578,13 +579,15 @@ def save_consumer_offset(path, consumer: str, offset: int) -> None:
             # notify_consumers.json mtime = wedged consumer", 2026-07-13
             # postmortem). Identical value → nothing to persist.
             if data.get(str(consumer)) == int(offset):
-                return
+                return True
             data[str(consumer)] = int(offset)
             p.parent.mkdir(parents=True, exist_ok=True)
             from ..utils.json_store import write_json_atomic
             write_json_atomic(p, data, indent=None)
+            return True
     except Exception as e:  # noqa: BLE001
-        logger.debug("consumer watermark save failed: %s", e)
+        logger.warning("consumer watermark save failed: %s", e)
+        return False
 
 
 # §4TB: WHO IS POLLING NOW. The offsets file above records a consumer's
