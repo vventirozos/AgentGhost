@@ -1693,6 +1693,10 @@ def _reply_push_body(task: dict, user_text: str) -> str:
         preview = preview[:117] + "…"
     if task.get("error"):
         return f"Failed: {str(task['error'])[:200]}"
+    if task.get("agent_failed"):
+        # the agent's own error frame, then its end marker: a stream that ended well, a turn that did not.
+        # Before "cut short": a failed turn whose stream was also cut is first of all failed.
+        return f"Failed — {preview}"
     if task.get("truncated"):
         return f"Reply cut short (too long to keep in full) — {preview}"
     return f"Reply ready — {preview}"
@@ -1835,6 +1839,12 @@ _DONE_FRAME = b"data: [DONE]\n\n"
 
 _DONE_LINE_RE = re.compile(rb"data: ?\[DONE\][ \t\r]*")
 _DONE_LINE_MAX = 64
+#: The agent's own word that its turn failed, in its two spellings, each an SSE line. `event: error` is
+#: written by `routes.py` (the streaming path's `except`). A data line whose JSON opens with the key
+#: `error` is written by the model client and the final-generation stream (`llm.py`, `agent.py`
+#: `_stream_or_abort_frames`): a stall, a broken or failed model stream. The pages show both as an error.
+_ERROR_LINE_RE = re.compile(rb"event: ?error[ \t\r]*")
+_ERROR_DATA_RE = re.compile(rb'data: ?\{\s*"error"\s*:')
 
 
 class _DoneMarkerScan:
@@ -1843,26 +1853,33 @@ class _DoneMarkerScan:
     for it: it travels inside a JSON string, which holds no raw newline, so it never starts a line.
 
     Fed every chunk in order; `feed` returns the answer so far. A marker with no newline after it yet
-    counts (the agent may close right there), and stops counting if the same line goes on."""
+    counts (the agent may close right there), and stops counting if the same line goes on.
 
-    __slots__ = ("_open", "_seen")
+    `failed` is True once a whole line said the turn failed (`_ERROR_LINE_RE`, `_ERROR_DATA_RE`). The
+    agent's end marker still follows, so the stream itself ends well; the reply-ready push reads this to
+    say "Failed"."""
+
+    __slots__ = ("_open", "_seen", "failed")
 
     def __init__(self):
-        self._open = b""         # the line not yet ended; None once it is too long to be the marker
+        self._open = b""         # the head of the line not yet ended: one byte past the cap = too long to be a marker
         self._seen = False
+        self.failed = False
 
     def feed(self, chunk: bytes) -> bool:
         parts = bytes(chunk or b"").split(b"\n")
         last = len(parts) - 1
         for i, part in enumerate(parts):
-            line = part if i else (None if self._open is None else self._open + part)
-            if line is not None and len(line) > _DONE_LINE_MAX:
-                line = None
+            head = (part if i else self._open + part)[:_DONE_LINE_MAX + 1]
             if i == last:
-                self._open = line
-            elif line is not None and _DONE_LINE_RE.fullmatch(line):
+                self._open = head
+                continue
+            short = len(head) <= _DONE_LINE_MAX
+            if short and _DONE_LINE_RE.fullmatch(head):
                 self._seen = True
-        return self._seen or (self._open is not None and bool(_DONE_LINE_RE.fullmatch(self._open)))
+            elif (short and _ERROR_LINE_RE.fullmatch(head)) or _ERROR_DATA_RE.match(head):
+                self.failed = True
+        return self._seen or (len(self._open) <= _DONE_LINE_MAX and bool(_DONE_LINE_RE.fullmatch(self._open)))
 
 
 async def _relay_task_stream(task, offset: int = 0):
@@ -2079,6 +2096,7 @@ async def chat_proxy(request: Request):
                 "session_id": _sid if isinstance(_sid, str) else "",   # a stop word names the conversation
                 "upstream_ended": False,        # True once the agent's stream ran to its end
                 "saw_done": False,              # the agent's own `data: [DONE]` is in the buffer
+                "agent_failed": False,          # the agent's own `event: error` is in the buffer
                 "new_data_event": asyncio.Event(),
                 "background_task": None
             }
@@ -2157,6 +2175,7 @@ async def chat_proxy(request: Request):
                             t["buffer"].append(chunk)
                             t["buffer_size"] += chunk_len
                             t["saw_done"] = _marker.feed(chunk)
+                            t["agent_failed"] = _marker.failed
                             t["new_data_event"].set()
                         else:
                             t["upstream_ended"] = True

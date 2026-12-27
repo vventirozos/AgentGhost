@@ -1,5 +1,6 @@
 """
-Image node on nova: Qwen-Image-2.1 Turbo with the Heretic text encoder (4-bit, mflux / MLX)
+Image node on nova: Qwen-Image-2.1 Turbo with the Heretic or the Sakura text encoder, by the folder
+in IMAGE_NODE_MODEL (4-bit, mflux / MLX),
 behind the SAME HTTP contract as the image node on ghost (ImgGen/server.py there: Qwen-Image 2.1
 Turbo through sd-cli). With IMAGE_NODE_FAMILY=klein-9b the same server serves FLUX.2 klein 9B
 (4 steps) with an optional LoRA instead; what differs for it is marked "klein" below and in the
@@ -136,7 +137,20 @@ MAX_BODY_BYTES = int(MAX_REFERENCES * 16.5 * 1024 * 1024) + 7 * 1024 * 1024
 
 MLX_CACHE_LIMIT_GB = _env_float("IMAGE_NODE_MLX_CACHE_GB", 1.0)   # what --low-ram sets; the figures were measured with it
 BASE_MODEL = "qwen-image-2.1-turbo"
-MODEL_LABEL = ("FLUX.2 klein 9B" + (" + LoRA" if LORA_PATH else "")) if KLEIN else "Qwen-Image-2.1 Turbo Heretic"
+
+
+def _qwen_label(folder: str) -> str:
+    """What /health calls the Qwen model: the text encoder is named from the folder that is served
+    (IMAGE_NODE_MODEL), since the encoder is the only part that differs between the folders. A folder
+    that names neither encoder is shown by its own name instead of a guess."""
+    name = folder.lower()
+    for word, encoder in (("sakura", "Sakura"), ("heretic", "Heretic")):
+        if word in name:
+            return f"Qwen-Image-2.1 Turbo {encoder}"
+    return f"Qwen-Image-2.1 Turbo ({folder})"
+
+
+MODEL_LABEL = ("FLUX.2 klein 9B" + (" + LoRA" if LORA_PATH else "")) if KLEIN else _qwen_label(MODEL_DIR.name)
 # klein: the reference pictures are VAE-encoded in tiles of this many pixels (0 = untiled).
 # Untiled, one 1152x768 reference cost ~4.3 GiB for a second on klein 4B, the peak of every edit.
 VAE_ENCODE_TILE = int(_env_float("IMAGE_NODE_VAE_ENCODE_TILE", 512))

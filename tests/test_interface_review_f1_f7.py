@@ -802,6 +802,85 @@ async def test_a_reply_cut_at_the_buffer_cap_is_not_called_ready(agent, pushes, 
     assert "Reply ready" not in pushes[0]
 
 
+# what `api/routes.py` writes when a streamed turn raises: its error frame, the message as text, its end marker
+_AGENT_ERROR = (b'event: error\ndata: {"error": {"message": "internal server error (error_id=ab12)", "type": "InternalError"}}\n\n'
+                + _frame("internal server error (error_id=ab12)") + DONE)
+
+
+@pytest.mark.parametrize("chunks", [[_AGENT_ERROR], [_frame("half a reply"), _AGENT_ERROR],
+                                    [_AGENT_ERROR[:7], _AGENT_ERROR[7:13], _AGENT_ERROR[13:]],
+                                    [_AGENT_ERROR.replace(b"event: error", b"event:error")],
+                                    [_AGENT_ERROR.replace(b"\n", b"\r\n")],
+                                    # the model client's and the final generation's spelling: no event line
+                                    [b'data: {"error": "Upstream stalled (first token, 120s without data)."}\n\n' + DONE],
+                                    [_frame("half a reply"), b'data: {"error": "Stream broke mid-response: ' + b"x" * 200 + b'"}\n\n', DONE],
+                                    [b'data: {"er', b'ror": "stream raised ValueError: no"}\n', b"\n" + DONE],
+                                    [b'data:{ "error" : "spaced"}\n\n' + DONE]])
+async def test_a_turn_the_agent_failed_is_not_called_ready(agent, pushes, chunks):
+    """World where it fails: the agent ends a failed turn with its error frame and then `[DONE]`, a stream
+    that ended well, so the phone was told "Reply ready"."""
+    def answers(req):
+        async def gen():
+            for c in chunks:
+                yield c
+                await asyncio.sleep(0)
+        return httpx.Response(200, content=gen())
+    agent.on(answers)
+    _, task = await _finished_turn()
+    assert task["agent_failed"] is True
+    assert task["error"] is None and task["saw_done"] is True       # the relay adds no error frame of its own
+    await asyncio.sleep(0.4)
+    assert pushes == ["Failed — tell Elena about the trip"]
+
+
+@pytest.mark.parametrize("chunks", [
+    [_frame("the stream format is:\nevent: error\ndata: ...") + b"event: errors\n\n: event: error\n\n" + DONE],
+    [_frame("a"), b"event: error", b" codes are listed below\n\n" + DONE],            # the line goes on in the next chunk
+    [_frame('data: {"error": "x"}') + b'data: {"choices": [{"delta": {"content": "{\\"error\\": 1}"}}]}\n\n' + DONE],
+    [b'data: {"ghost": {"error": "inner"}}\n\n' + _frame("fine") + DONE],             # not the first key
+    [b"x" * 70 + b'data: {"error": "not at the line start"}\n\n' + DONE]])
+async def test_a_reply_that_writes_the_words_of_an_error_frame_is_ready(agent, pushes, chunks):
+    def answers(req):
+        async def gen():
+            for c in chunks:
+                yield c
+                await asyncio.sleep(0)
+        return httpx.Response(200, content=gen())
+    agent.on(answers)
+    _, task = await _finished_turn()
+    assert task["agent_failed"] is False and task["saw_done"] is True
+    await asyncio.sleep(0.4)
+    assert pushes == ["Reply ready — tell Elena about the trip"]
+
+
+@pytest.mark.parametrize("stream, failed", [
+    (b"event: error\r\n\r\n", True), (b"event: error \t\n\n", True), (b"event:error\n", True),
+    (b"event: error", False),                                   # no line end yet: it may go on
+    (b': note data: {"error": "x"}\n\n', False),                # a comment line that quotes one
+    (b'data: [{"error": "x"}]\n\n', False), (b'data: {"errors": 2}\n\n', False),
+    (b'data: {"error": "x"}\r\n\r\n', True)])
+def test_the_scanner_reads_a_failure_only_from_a_whole_line_that_says_it(stream, failed):
+    scan = server._DoneMarkerScan()
+    scan.feed(_frame("before") + stream)
+    assert scan.failed is failed
+    rest = b"" if stream.endswith(b"\n") else b" goes on\n\n"
+    assert scan.feed(rest + DONE) is True and scan.failed is failed
+
+
+def test_a_long_line_that_opens_like_the_end_marker_is_not_the_end():
+    scan = server._DoneMarkerScan()
+    assert scan.feed(b"data: [DONE]" + b" " * 52 + b"and more\n\n") is False
+    assert scan.feed(b"data: [DONE]" + b" " * 53) is False and scan.feed(b"\n") is False
+    assert scan.feed(b"data: [DONE]" + b" " * 40 + b"\n") is True
+
+
+def test_the_push_names_the_worst_thing_first():
+    body = server._reply_push_body
+    assert body({"error": "ReadTimeout contacting the agent", "agent_failed": True, "truncated": True}, "q") == "Failed: ReadTimeout contacting the agent"
+    assert body({"error": None, "agent_failed": True, "truncated": True}, "q") == "Failed — q"
+    assert body({"error": None, "agent_failed": False, "truncated": True}, "q").startswith("Reply cut short")
+
+
 async def test_an_ack_of_a_running_turn_is_refused_and_silences_nothing(agent, pushes):
     turn = _Turn(agent, _refuses)
     tid, task = await turn.start()

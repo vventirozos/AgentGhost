@@ -8,6 +8,13 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-27 — A failed request is no longer announced as "Reply ready"
+
+- When the agent fails a request with an internal error and nobody is looking at the page, the phone now gets
+  "Failed" with the question, instead of "Reply ready". The page itself already showed the error.
+- The picture node's status line names the text encoder it really serves (Sakura), not the one it was built with.
+- The agent itself did not change: web server and picture node only. (§5AQ)
+
 ## 2026-12-27 — The dashboard can ask as a member: a conversation that recalls and keeps nothing of yours
 
 - Beside "New chat" the dashboard has a small list: Owner or Member. A member conversation is not stored as a session,

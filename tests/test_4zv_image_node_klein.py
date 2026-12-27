@@ -46,7 +46,16 @@ def test_unset_family_is_qwen_with_its_own_figures(monkeypatch):
     assert m.DEFAULT_STEPS == 8
     assert m.MODEL_DIR.name == "qwen-image-2.1-turbo-heretic-q4"
     assert m.LORA_PATH == ""
-    assert "Qwen-Image-2.1" in m.MODEL_LABEL
+    assert m.MODEL_LABEL == "Qwen-Image-2.1 Turbo Heretic"
+
+
+@pytest.mark.parametrize("folder, label", [("/m/sakura-qwen21-q4", "Qwen-Image-2.1 Turbo Sakura"),
+                                           ("/m/Qwen-Image-2.1-Turbo-HERETIC-q4", "Qwen-Image-2.1 Turbo Heretic"),
+                                           ("/m/qwen-image-2.1-turbo-stock-q4", "Qwen-Image-2.1 Turbo (qwen-image-2.1-turbo-stock-q4)")])
+def test_health_names_the_encoder_of_the_folder_that_is_served(monkeypatch, folder, label):
+    """World where it fails: the service was pointed at the Sakura folder and /health went on saying Heretic."""
+    m = _load(monkeypatch, IMAGE_NODE_MODEL=folder)
+    assert m.MODEL_LABEL == label
 
 
 def test_klein_family_has_four_steps_and_its_own_folder(monkeypatch):

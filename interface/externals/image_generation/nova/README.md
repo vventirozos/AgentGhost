@@ -38,7 +38,9 @@ must stay on disk) with the Sakura text encoder
   peak 7.9 to 9.1 GiB, no swap growth. With the same prompts and seeds the Heretic, official and
   Sakura encoders gave nearly the same pictures on three neutral prompts. Not measured: restricted
   prompts.
-- `/health` still prints the label "Qwen-Image-2.1 Turbo Heretic" (fixed text in `server.py`).
+- `/health` names the encoder of the folder it serves: "Qwen-Image-2.1 Turbo Sakura" here,
+  "Qwen-Image-2.1 Turbo Heretic" for the Heretic folder, and the folder's own name in brackets for
+  a folder that names neither (`_qwen_label` in `server.py`).
 - Published as `Sakura-Qwen-Image-2.1-Turbo-Uncensored-mflux-4bit` on Hugging Face.
 - Back to Heretic: remove the `IMAGE_NODE_MODEL` key from the service file (copy without it:
   `com.local.image-node.plist.pre-sakura-20261224`), then `launchctl bootout` and `bootstrap`.
