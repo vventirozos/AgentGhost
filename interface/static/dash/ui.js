@@ -1,8 +1,8 @@
 // The dashboard's chat, tool tiles and voice. stage.js owns the 3D scene; live.js talks to the agent.
-import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=20';
+import { api, call, cubesOf, landStep, lastSaid, mindOf, newlySaid, readStream, runSecs, stepHead, taskTitle, thoughtMs } from './live.js?v=21';
 import { renderMarkdown, _ownApiUrl, _stripInternalTags, _historyContent, _speechLive, _speechChunks, _heldSpeech, _isCleanReply, _holdWordIn, composeUploadRequest } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
-import { initExtras } from './extras.js?v=15';
+import { initExtras } from './extras.js?v=16';
 import { createConversation, endsReading, endWord, isEcho, likeStop, talkedOver, TALK } from './converse.js?v=10';
 import { openMic } from './mic.js?v=2';
 import { isStopWord } from '../bargein.js?v=1.5';
@@ -10,7 +10,7 @@ import { chartEl, fromCsv, fromTableEl, normalise, tableChartEl, tableKey } from
 const clamp=x=>Math.max(0,Math.min(1,x)), nap=ms=>new Promise(r=>setTimeout(r,ms));
 // each browser tab keeps its own conversation; a new tab starts from the one used last
 const perTab={ get:k=>{ try{ return sessionStorage.getItem(k)??localStorage.getItem(k); }catch{ return null; } }, set:(k,v)=>{ try{ if(v==null){ if(localStorage.getItem(k)===sessionStorage.getItem(k)) localStorage.removeItem(k); sessionStorage.setItem(k,''); } else{ sessionStorage.setItem(k,v); localStorage.setItem(k,v); } }catch{} } };
-const SID='ghost_dash_session', FLIGHT='ghost_dash_inflight', SOUND='ghost_dash_sound';
+const SID='ghost_dash_session', GUEST='ghost_dash_members', FLIGHT='ghost_dash_inflight', SOUND='ghost_dash_sound';
 // the server refuses more than 500 messages in one request and the agent has the earlier ones stored
 const SEND_LAST=400;
 // the request this tab follows; `drop` also takes another tab's leftover of the same request or conversation out of the shared copy
@@ -20,13 +20,24 @@ const plain=c=>typeof c==='string'?c:Array.isArray(c)?c.map(p=>p?.type==='text'?
 const ago=ms=>{ const s=Math.round(ms/1000); return s<90?`${s} s`:`${Math.round(s/60)} min`; };
 
 export function initUI(stage){
-  const log=$('#log'), more=$('#more'), form=$('#composer'), input=$('#ask'), mic=$('#mic'), go=$('#go'), snd=$('#snd'), bars=$('#bars'), caption=$('#caption'), note=$('#note'), tiles=$('#tiles'), fresh=$('#new'), tab=$('#tab'), drawer=$('#drawer'), slist=$('#slist'), snote=$('#snote'), wipe=$('#wipe'), tray=$('#queue');
+  const log=$('#log'), more=$('#more'), form=$('#composer'), input=$('#ask'), mic=$('#mic'), go=$('#go'), snd=$('#snd'), bars=$('#bars'), caption=$('#caption'), note=$('#note'), tiles=$('#tiles'), fresh=$('#new'), who=$('#who'), tab=$('#tab'), drawer=$('#drawer'), slist=$('#slist'), snote=$('#snote'), wipe=$('#wipe'), tray=$('#queue');
   let X={attached:()=>false,busy:()=>false,moved(){}}, sending=false, editing=null; mic.append(icon(I.mic)); let sid=perTab.get(SID), history=[], trimmed=new Set(), cards=[], turn=null, sound=store.get(SOUND)==='1', rec=null, asking=false, hold='', holdT=0;
   if(!sid){ sid=uuid(); perTab.set(SID,sid); }
+  // ----- who is asking: the owner, or a member. A member conversation is one the agent recalls and keeps nothing of the owner's for
+  // (no stored session, no memory, search and pictures only). The mark belongs to ONE conversation id: every change starts a new
+  // conversation, so the owner's history never goes out as a member's and a member conversation never becomes a stored session -----
+  // An id on the list is a member's for good, in every tab: a member conversation that left unsent messages behind is opened again from
+  // the Sessions list, and must come back as a member's. The list is the last 200; an id that leaves it takes its unsent messages along.
+  const mine=new Set(), members=()=>{ try{ const l=JSON.parse(store.get(GUEST)); return Array.isArray(l)?l.filter(x=>typeof x==='string'):[]; }catch{ return []; } };
+  const guest=()=>mine.has(sid)||members().includes(sid);
+  const mode=()=>{ const g=guest(); who.value=g?'member':'owner'; who.title=g?'Member: Ghost recalls and keeps nothing of yours here, and has only search and pictures':'Owner: your own conversation. Pick Member for one that recalls and keeps nothing of yours'; document.body.classList.toggle('guest',g); };
+  const setGuest=()=>{ mine.add(sid); const l=members().filter(x=>x!==sid); l.push(sid); for(const old of l.splice(0,Math.max(0,l.length-200))) forgetQ(old); store.set(GUEST,JSON.stringify(l)); mode(); };
+  // a new conversation of the same kind: whatever empties the page (New chat, a deleted session, Clear all) keeps who is asking
+  const anew=()=>{ const g=guest(); leave(uuid()); if(g) setGuest(); };
   let all=[], pinned=true; log.addEventListener('scroll',()=>{ pinned=log.scrollHeight-log.scrollTop-log.clientHeight<60; }); const bottom=f=>{ if(f) pinned=true; if(pinned) log.scrollTop=log.scrollHeight; };
   const say=(t,secs=6)=>{ hold=t; holdT=secs; };                       // a line under the stage, for a few seconds
   const TITLE=document.title, ear=()=>C?.capturing()?2:C?.live()?1:0; let heard=0;      // what the page shows about the microphone: 2 hears someone, 1 listens
-  const buttons=()=>{ const text=!!input.value.trim(), files=X.attached(), b=sending||(!!turn||talking())&&!text&&!files; input.style.height=''; input.style.height=Math.min(168,input.scrollHeight)+'px'; input.placeholder=files?'Ask about it, or send it without a question':C?.capturing()?'Hearing you…':C?.live()?'Listening, just talk':turn?C?.asleep()?'Add something, or say “Hey Ghost”':'Add something while Ghost works':C?.asleep()?'Ask something, or say “Hey Ghost”':'Ask something'; go.replaceChildren(icon(b?I.stop:I.send)); go.title=!b?files&&!text?'Upload':'Send':sending||turn?'Stop':'Stop speaking'; go.setAttribute('aria-label',go.title); const talk=C?.on(); mic.disabled=!talk&&(sending||!!editing||X.busy()||clearing); mic.title=talk?'End the conversation':C?.asleep()?'Waiting for “Hey Ghost”. Click to talk now, hold to record one message':'Talk with Ghost. Hold to record one message'; mic.classList.toggle('wait',!!C?.asleep()); mic.setAttribute('aria-label',mic.title); if(!rec) mic.setAttribute('aria-pressed',!!talk); mic.classList.toggle('live',!!talk); mic.classList.toggle('count',C?.left()!=null); document.title=(C?.live()?'● Listening · ':'')+TITLE; heard=ear(); shown=busy(); fresh.disabled=shown; };
+  const buttons=()=>{ const text=!!input.value.trim(), files=X.attached(), b=sending||(!!turn||talking())&&!text&&!files; input.style.height=''; input.style.height=Math.min(168,input.scrollHeight)+'px'; input.placeholder=files?'Ask about it, or send it without a question':C?.capturing()?'Hearing you…':C?.live()?'Listening, just talk':turn?C?.asleep()?'Add something, or say “Hey Ghost”':'Add something while Ghost works':C?.asleep()?'Ask something, or say “Hey Ghost”':'Ask something'; go.replaceChildren(icon(b?I.stop:I.send)); go.title=!b?files&&!text?'Upload':'Send':sending||turn?'Stop':'Stop speaking'; go.setAttribute('aria-label',go.title); const talk=C?.on(); mic.disabled=!talk&&(sending||!!editing||X.busy()||clearing); mic.title=talk?'End the conversation':C?.asleep()?'Waiting for “Hey Ghost”. Click to talk now, hold to record one message':'Talk with Ghost. Hold to record one message'; mic.classList.toggle('wait',!!C?.asleep()); mic.setAttribute('aria-label',mic.title); if(!rec) mic.setAttribute('aria-pressed',!!talk); mic.classList.toggle('live',!!talk); mic.classList.toggle('count',C?.left()!=null); document.title=(C?.live()?'● Listening · ':'')+TITLE; heard=ear(); shown=busy(); fresh.disabled=who.disabled=shown; };
   const setSound=()=>{ snd.replaceChildren(icon(sound?I.on:I.off)); snd.title=sound?'Replies are spoken':'Replies are silent'; snd.setAttribute('aria-label',snd.title); snd.setAttribute('aria-pressed',sound); };
 
   // ----- the agent's voice: chunks of the reply, spoken in order; the wave follows the real sound -----
@@ -256,7 +267,7 @@ export function initUI(stage){
     retract(){ if(!T.acc) return; T.acc=''; T.prefix=0; T.held=T.cut=false; T.speech=''; T.first=false; T.dirty=false; T.body.replaceChildren(); if(V) hush(); if(T.answering){ T.answering=false; replies=0; T.wait.hidden=false; T.idle=Date.now()-(T.lastThought||0); T.lastThought=0; stage.think(1); show(talked()); mind(T); }      /* the wait before the answer that was taken back goes on */ },
     text(t,isPrefix){ T.took?.(); T.acc+=t; if(T.answering) replying(T); if(isPrefix) T.prefix=T.acc.length; T.dirty=true; if(document.hidden&&performance.now()-T.drawn>pace(T)) flush(T); if(T.voiced&&!T.held&&!T.cut){ const s=_speechLive(T.speech+=t,T.first); T.speech=s.rest; T.first=s.firstSaid; speak(s.chunks); } },
     error(m){ T.failed=true; sysMsg(m); }, usage(u){ if(u&&typeof u==='object') T.usage=u; }, id:v=>{ T.req??=v; }, unlabelable:()=>{ T.nolabel=true; } });
-  function begin(text,spoken,again){ freshPics(); audioReady(spoken); for(const e of log.querySelectorAll('.again')) e.remove(); caption.textContent=text; misses=0; show(talked()); turn={...botMsg(),text,steps:[],acc:'',prefix:0,speech:'',first:false,held:false,voiced:!again&&sound, cut:false,answering:false,dirty:false,drawn:0,failed:false,stopped:false,task:null,typed:[],posts:[],unread:[],stopping:null,reply:null,took:null,undo:null,ask:null,req:null,nolabel:false,sure:false,good:false,resumed:!!again,began:Date.now(),idle:Date.now(),lastThought:0,usage:null,ended:0,kept:false}; all=[...all.slice(-20),turn]; stage.think(1); mind(turn); buttons(); return turn; }
+  function begin(text,spoken,again){ freshPics(); audioReady(spoken); for(const e of log.querySelectorAll('.again')) e.remove(); caption.textContent=text; misses=0; show(talked()); turn={...botMsg(),text,steps:[],acc:'',prefix:0,speech:'',first:false,held:false,voiced:!again&&sound, cut:false,answering:false,dirty:false,drawn:0,failed:false,stopped:false,task:null,typed:[],posts:[],unread:[],stopping:null,reply:null,took:null,undo:null,ask:null,req:null,nolabel:guest(),sure:false,good:false,resumed:!!again,began:Date.now(),idle:Date.now(),lastThought:0,usage:null,ended:0,kept:false}; all=[...all.slice(-20),turn]; stage.think(1); mind(turn); buttons(); return turn; }
   const audioReady=spoken=>{ if(sound||spoken||C.on()) audio(); };
   // leaving the page aborts its requests; a page on its way out must not write that down as the end of the request
   let leaving=false; addEventListener('pagehide',()=>{ leaving=true; }); addEventListener('pageshow',e=>{ if(e.persisted) location.reload(); });
@@ -289,7 +300,7 @@ export function initUI(stage){
     const ask={role:'user',content:text}; userMsg(text,ask); const bubble=log.lastElementChild; history.push(ask); const T=begin(text,byVoice,false); T.ask=ask;
     // the web server takes a request before the agent has it: a waiting message is let go only at the agent's first sign of work
     if(q){ T.took=()=>{ T.took=T.undo=null; dropQ(q); }; T.undo=()=>{ T.took=T.undo=null; if(T.stopped){ setQ(q,'back','You stopped this one'); return; } history=history.filter(m=>m!==ask); bubble.remove(); setQ(q,'back','The request failed before Ghost started on it'); }; }
-    run(T,async()=>{ const r=await api.chat(lastOnes(history),sid,X.effort()); T.task=r.headers.get('X-Task-ID'); if(T.task&&!T.stopped&&!T.ended) flight.set({task:T.task,sid,text,at:T.began}); if(T.stopped&&T.task) T.stopping=cancel(T); return r; }); return true; }
+    run(T,async()=>{ const r=await api.chat(lastOnes(history),sid,X.effort(),guest()); T.task=r.headers.get('X-Task-ID'); if(T.task&&!T.stopped&&!T.ended) flight.set({task:T.task,sid,text,at:T.began}); if(T.stopped&&T.task) T.stopping=cancel(T); return r; }); return true; }
   async function cancel(T){ try{ const r=await api.stop(T.task); if(Array.isArray(r.agent?.undelivered)) T.unread.push(...r.agent.undelivered); if(r.agent&&r.agent.cancelled===false&&!T.ended&&T.m.isConnected) sysMsg('The agent did not confirm the stop. It may still be working.'); }catch(e){ if(T.m.isConnected) sysMsg('Stop did not reach the agent: '+e.message); } }
   async function halt(){ const T=turn; chat=cutIn=false; hush(); if(!T||T.stopped) return; T.stopped=true; say('Stopping',4); if(!T.task) return; T.stopping=cancel(T); await T.stopping; await nap(1500); if(!T.ended) finish(T,false,''); }
   // ----- messages typed while a request runs. Each one is in the list over the composer until the agent's own answer says
@@ -316,7 +327,7 @@ export function initUI(stage){
   const dropQ=q=>{ Q=Q.filter(x=>x!==q); saveQ(); drawQ(); };
   // out: on its way as its own request; it leaves the list for good only when that request exists
   const sendQ=q=>{ q.state='out'; saveQ(); drawQ(); if(!send(q.text,false,q)) setQ(q,'back','Not sent yet'); };
-  function enqueue(raw,typed=false){ const T=turn||settling, text=raw.replace(/\r/g,'').trim(), q={id:++qid,text,state:'sending',note:'',turn:T,typed}; Q.push(q); T.typed.push(text); if(!turn){ setQ(q,'later'); return; } setQ(q,'sending');
+  function enqueue(raw,typed=false){ const T=turn||settling, text=raw.replace(/\r/g,'').trim(), q={id:++qid,text,state:'sending',note:'',turn:T,typed}; Q.push(q); T.typed.push(text); if(!turn||guest()){ setQ(q,'later'); return; }      /* a member's request has no inbox: it goes out after this reply */ setQ(q,'sending');
     T.posts.push((async()=>{ let d=null; try{ d=await api.inbox(sid,text); }catch{}
       if(d?.path==='inject')setQ(q,'taken');
       else if(d?.path==='status'){ dropQ(q); const t=String(d.reply||'Still working.'); say(t,10); sysMsg(t); }
@@ -374,8 +385,10 @@ export function initUI(stage){
   // nothing of the last conversation stays; pictures too, two conversations can hold one name for different files
   // what stays unsent in a conversation this tab leaves belongs to whichever tab opens it next
   const dropOff=()=>{ if(!Q.length||loaded!==sid) return; saveQ(); const m=queues(), own=m[sid]; if(!own?.[tab_]) return; own.left=[...(own.left||[]),...own[tab_]]; delete own[tab_]; store.set(QUEUE,JSON.stringify(m)); };
-  function leave(id){ endEdit(); sync({steps:[],ended:1}); dropOff(); hush(); clearTiles(); sid=id; perTab.set(SID,id); history=[]; trimmed.clear(); all=[]; spoken=null; for(const p of [...pics.values(),...oldPics.splice(0)]) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); caption.textContent=''; mind(null); clearTiles(true); Q=[]; loaded=null; drawQ(); loadQ(); X.moved(); room++; chat=cutIn=false; C.close(true); }
-  fresh.onclick=()=>{ if(busy()) return; leave(uuid()); drawerTo(false); show(false); input.focus(); };
+  function leave(id){ endEdit(); sync({steps:[],ended:1}); dropOff(); hush(); clearTiles(); sid=id; perTab.set(SID,id); history=[]; trimmed.clear(); all=[]; spoken=null; for(const p of [...pics.values(),...oldPics.splice(0)]) p.then(URL.revokeObjectURL,()=>{}); pics.clear(); log.replaceChildren(); caption.textContent=''; mind(null); clearTiles(true); Q=[]; loaded=null; drawQ(); loadQ(); X.moved(); room++; chat=cutIn=false; C.close(true); mode(); }
+  fresh.onclick=()=>{ if(busy()) return; anew(); drawerTo(false); show(false); input.focus(); };
+  who.onchange=()=>{ const g=who.value==='member'; if(g===guest()) return; if(busy()||clearing){ mode(); say('Wait until the current request is finished, or stop it.'); return; }
+    leave(uuid()); if(g) setGuest(); drawerTo(false); show(false); say(g?'Member conversation: nothing of yours is recalled or kept. Search and pictures only.':'Owner conversation.',8); input.focus(); };
   function fill(messages){ const old=(messages||[]).filter(m=>m&&(m.role==='user'||m.role==='assistant')&&plain(m.content)); history=old.map(m=>({role:m.role,content:m.content})); trimmed.clear(); const same=t=>old.filter(m=>m.role==='assistant'&&plain(m.content)===t).length;      // two equal replies: the page cannot tell whose thumb is whose
     old.forEach((m,i)=>{ if(m.role==='user') userMsg(plain(m.content),history[i]); else{ const b=botMsg(), t=_stripInternalTags(plain(m.content),Number(m.prefixLen)||0); b.wait.remove(); draw(b.body,t); replyBar(b.m,history[i],t,null,same(plain(m.content))===1); } }); bottom(true); }
 
@@ -396,7 +409,7 @@ export function initUI(stage){
   async function removeSession(s){ if(clearing||(s.id===sid&&busy())) return; if(doomed!==s.id){ clearTimeout(doomT); doomed=s.id; doomT=setTimeout(()=>{ doomed=null; if(!drawer.hidden) drawSessions(); },4000); drawSessions(); return; }
     clearTimeout(doomT); doomed=null; clearing=true; buttons(); drawSessions();
     if(await working(s.id)){ clearing=false; buttons(); drawSessions(); snote.textContent='Ghost is working in that conversation, in another tab.'; return; }
-    try{ await api.forget(s.id); forgetQ(s.id); list=list?.filter(x=>x.id!==s.id)??null; if(s.id===sid){ Q=[]; flight.drop(l=>l.sid===s.id); const t=changed(); endEdit(true); leave(uuid()); if(t) putBack(t,'Your edit, not sent'); show(false); } clearing=false; buttons(); drawSessions(); }
+    try{ await api.forget(s.id); forgetQ(s.id); list=list?.filter(x=>x.id!==s.id)??null; if(s.id===sid){ Q=[]; flight.drop(l=>l.sid===s.id); const t=changed(); endEdit(true); anew(); if(t) putBack(t,'Your edit, not sent'); show(false); } clearing=false; buttons(); drawSessions(); }
     catch(e){ clearing=false; buttons(); drawSessions(); snote.textContent='That session could not be deleted: '+e.message; } }
   async function readSessions(){ const n=++asked; if(list) drawSessions(); else snote.textContent='Loading'; try{ const r=await api.sessions(); if(n!==asked) return; if(r.enabled===false){ list=null; wipe.hidden=true; slist.replaceChildren(); snote.textContent='Sessions are turned off on the agent.'; return; } list=[...(r.sessions||[])]; for(const [id,tabs] of Object.entries(queues())){ const first=Object.values(tabs).flat().find(q=>q?.text); if(first&&!list.some(s=>s.id===id)) list.push({id,title:first.text,updated_at:Date.now()/1000,message_count:0,unsent:true}); }
       for(const [id,title] of X.waiting()) if(!list.some(s=>s.id===id)) list.push({id,title,updated_at:Date.now()/1000,message_count:0,unsent:true}); list.sort((a,b)=>b.updated_at-a.updated_at); drawSessions(); }catch(e){ if(n===asked){ list=null; wipe.hidden=true; slist.replaceChildren(); snote.textContent='The sessions could not be loaded: '+e.message; } } }
@@ -408,7 +421,7 @@ export function initUI(stage){
   function unsure(){ clearTimeout(sure); sure=0; wipe.classList.remove('sure'); wipe.textContent='Clear all sessions'; }
   wipe.onclick=async()=>{ if(busy()||!list?.length) return; if(!sure){ wipe.classList.add('sure'); wipe.textContent=`Delete all ${list.length}? Click again`; sure=setTimeout(unsure,4000); return; }
     unsure(); clearing=true; buttons(); const gone=[...list]; let failed=0; drawSessions();
-    for(const s of gone){ if(await working(s.id)){ failed++; continue; } try{ await api.forget(s.id); forgetQ(s.id); if(s.id===sid){ Q=[]; flight.drop(l=>l.sid===s.id); } list=list?.filter(x=>x!==s)??null; drawSessions(); if(s.id===sid){ const t=changed(); endEdit(true); leave(uuid()); if(t) putBack(t,'Your edit, not sent'); show(false); } }catch{ failed++; } }
+    for(const s of gone){ if(await working(s.id)){ failed++; continue; } try{ await api.forget(s.id); forgetQ(s.id); if(s.id===sid){ Q=[]; flight.drop(l=>l.sid===s.id); } list=list?.filter(x=>x!==s)??null; drawSessions(); if(s.id===sid){ const t=changed(); endEdit(true); anew(); if(t) putBack(t,'Your edit, not sent'); show(false); } }catch{ failed++; } }
     clearing=false; buttons(); if(!drawer.hidden) await readSessions(); if(failed) snote.textContent=`${failed} of ${gone.length} could not be deleted.`; };
   drawer.addEventListener('pointerleave',e=>{ if(e.pointerType==='mouse'&&sure) unsure(); });
   tab.onclick=()=>drawerTo(drawer.hidden); addEventListener('pointerdown',e=>{ swallow=!drawer.hidden&&!e.target.closest?.('#sessions'); if(swallow) drawerTo(false); },true);
@@ -462,10 +475,10 @@ export function initUI(stage){
       const n=history.length, last=history[n-1]; let k=n-2; while(k>=0&&history[k].role==='user'&&plain(history[k].content)!==f.text) k--;   // messages read on the way stand between
       if(st.done&&!st.error&&last?.role==='assistant'&&k>=0&&history[k].role==='user'){ flight.drop(l=>l.task===f.task);
         for(const m of history.slice(k+1,n-1)){ const q=Q.find(q=>!q.turn&&q.state==='taken'&&q.text===plain(m.content).trim()); if(q) dropQ(q); } return; }
-      if(st.done&&!st.error&&!history.some(m=>m.role==='user'&&plain(m.content)===f.text)&&await api.session(mine,5000).then(x=>!x,()=>false)){ flight.drop(l=>l.task===f.task); return; }
+      if(!guest()&&st.done&&!st.error&&!history.some(m=>m.role==='user'&&plain(m.content)===f.text)&&await api.session(mine,5000).then(x=>!x,()=>false)){ flight.drop(l=>l.task===f.task); return; }
       if(turn||sid!==mine) return;
       if(!(last?.role==='user'&&plain(last.content)===f.text)){ const u={role:'user',content:f.text}; userMsg(f.text,u); history.push(u); }
       const T=begin(f.text,false,true); T.task=f.task; T.ask=history[history.length-1]; T.began=f.at||T.began; run(T,()=>api.resume(f.task)); }catch(e){ say('The running request could not be picked up: '+e.message,8); } }
-  X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,history:()=>history,adopt(messages){ leave(uuid()); fill(messages); show(true); }});
-  show(false); setSound(); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step,hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
+  X=initExtras({wake:()=>setWake(!wanted),form,input,say,sysMsg,changed:buttons,busy,sid:()=>sid,member:guest,history:()=>history,adopt(messages){ leave(uuid()); fill(messages); show(true); }});
+  show(false); setSound(); mode(); if(store.get(WAKES)==='1') setWake(true,false); buttons(); window.__dashUI=true; return {step,hover:i=>{ if(i!==over){ over=i; rest=0; } if(i!==quiet) quiet=-1; },toggle:flip,relayout:()=>{ if(stage.split?.()&&!stage.reading()&&log.childElementCount) show(true); relayout(); buttons(); },boot,lively:()=>!!turn||cards.length>0||talking()||!!rec||asking||C.capturing()};
 }

@@ -8,6 +8,15 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-27 — The dashboard can ask as a member: a conversation that recalls and keeps nothing of yours
+
+- Beside "New chat" the dashboard has a small list: Owner or Member. A member conversation is not stored as a session,
+  reads and writes nothing of the owner's memory or profile, and leaves mood, diary and projects alone.
+- It has a member's tools only: web search, dark web search, making and looking at pictures. No sandbox, code, files or
+  web pages; files cannot be attached; the reply arrives in one piece.
+- Every change of the list starts a new conversation. A reload empties a member conversation: only the page holds it.
+- The agent itself did not change: the page sends the member marks the Slack bot already sends. (§5AP)
+
 ## 2026-12-26 — No file names one computer's home folder any more
 
 - The web interface, the Slack bot, the handheld client and the maintenance scripts took several paths from a home folder

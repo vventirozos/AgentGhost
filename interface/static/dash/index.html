@@ -105,6 +105,9 @@ dialog{width:min(440px,calc(100vw - 40px));box-sizing:border-box;padding:20px;co
 /* the row at the top is quiet: plain words until the pointer, the keyboard or an open list is there. What needs attention keeps its light: new notifications, a lost connection */
 #sessions>button,#bell{color:#6f7e91;background:none;border-color:#0000;transition:color .2s,background .2s}#sessions>button{margin-right:2px}#sessions>button:hover:enabled,#tab[aria-expanded=true],#bell:hover,#bell[aria-expanded=true]{color:#dbe5f1;background:#ffffff0d}#sessions>button:focus-visible,#bell:focus-visible{color:#dbe5f1;outline:1px solid #8fa0b4}#bell:has(b){color:#dbe5f1}
 #state:not(.off){color:#5f6d7f}#state:not(.off):not(.work) i{width:6px;height:6px;opacity:.6}
+/* who is asking: the owner, or a member (a conversation that recalls and keeps nothing of the owner's). Member keeps its colour: it must be seen */
+#who{font:inherit;font-size:13px;color:#6f7e91;background:none;border:1px solid #0000;border-radius:8px;padding:6px 8px;cursor:pointer;appearance:none;-webkit-appearance:none;transition:color .2s,background .2s}#who:hover:enabled{color:#dbe5f1;background:#ffffff0d}#who:focus-visible{color:#dbe5f1;outline:1px solid #8fa0b4}#who:disabled{opacity:.45;cursor:default}#who option{color:#dbe5f1;background:#1a2736}
+.guest #who,.guest #who:hover:enabled{color:#e8b86b;border-color:#e8b86b66}
 @media(hover:none){#sessions>button,#bell{color:#7d8ca0}#sessions>button:hover:enabled:not([aria-expanded=true]),#bell:hover:not([aria-expanded=true]):not(:has(b)){color:#7d8ca0;background:none}}
 
 /* ---------- a phone, upright or on its side ---------- */
@@ -114,7 +117,7 @@ html{-webkit-text-size-adjust:100%;text-size-adjust:100%}      /* everywhere: Sa
 @media (max-width:479px),(max-width:759px) and (min-height:480px),(min-width:480px) and (max-width:1000px) and (max-height:479px) and (hover:none){
 body{position:fixed;inset:0;touch-action:manipulation;-webkit-tap-highlight-color:#0000;overscroll-behavior:none}
 body>canvas{top:var(--vtop,0px);touch-action:none}#log,.tile,#drawer,#notices,#ask{touch-action:pan-y}
-#sessions{top:calc(var(--vtop,0px) + 10px);left:12px}#sessions>button{height:36px;padding:0 13px;font-size:14px;border-radius:10px}#alerts{top:calc(var(--vtop,0px) + 10px);right:12px}#bell{width:38px;height:36px;border-radius:10px}
+#sessions{top:calc(var(--vtop,0px) + 10px);left:12px}#sessions>button{height:36px;padding:0 13px;font-size:14px;border-radius:10px}#who{height:36px;padding:0 7px;font-size:16px;border-radius:10px}#alerts{top:calc(var(--vtop,0px) + 10px);right:12px}#bell{width:38px;height:36px;border-radius:10px}
 #state:not(.off){font-size:0;gap:0}#state i{width:9px;height:9px}
 #drawer,#notices{position:fixed;left:12px;right:12px;top:calc(var(--vtop,0px) + 54px);width:auto;margin:0;max-height:calc(var(--seen,100dvh) - 72px)}#slist .open{min-height:48px}#slist .del{min-width:44px;min-height:44px}#sfind{font-size:16px;padding:10px 12px}
 #chat{top:var(--ctop,52px);bottom:var(--kb,0px);width:calc(100vw - 24px)}#log{padding:14px 4px 10px;overscroll-behavior:contain}.msg.user{max-width:calc(100% - 118px)}
@@ -129,10 +132,11 @@ body>canvas{top:var(--vtop,0px);touch-action:none}#log,.tile,#drawer,#notices,#a
 @media (min-width:480px) and (max-width:1000px) and (max-height:479px) and (hover:none){
 #chat{width:min(100vw - 24px,720px)}#composer{flex-wrap:nowrap;margin-bottom:8px;padding:5px 6px}#ask{flex:1;order:0;padding:4px 8px;margin:5px 0;max-height:72px}.rec #bars{flex:1;order:0}
 #drawer{right:auto;width:340px}#notices{left:auto;width:340px}#files{max-height:calc(var(--seen,100dvh) - 76px)}
-.typing :is(#tab,#new,#bell,#state){display:none}.typing :is(#drawer,#notices){top:calc(var(--vtop,0px) + 4px);max-height:calc(var(--seen,100dvh) - 8px)}      /* a list that is open stays: its search field is what is typed into */
+.typing :is(#tab,#new,#who,#bell,#state){display:none}.typing :is(#drawer,#notices){top:calc(var(--vtop,0px) + 4px);max-height:calc(var(--seen,100dvh) - 8px)}      /* a list that is open stays: its search field is what is typed into */
 .typing #composer{margin-bottom:4px}.typing #chat{justify-content:flex-end}
 }
-@media(max-width:345px){#state.off{font-size:0}
+@media(max-width:430px){#state.off{font-size:0}}
+@media(max-width:345px){#sessions>button{padding:0 6px}#who{padding:0 5px}
 }
 .split #chat{width:var(--chat)}.split #chat>:not(#log){width:100%;max-width:760px;margin-left:auto;margin-right:auto;box-sizing:border-box}.split #more{display:none}
 .split #log{overflow-x:hidden;mask:linear-gradient(#0000,#000 22px,#000 calc(100% - 26px),#0000);padding-bottom:26px;display:grid;grid-template-columns:minmax(0,900px) minmax(var(--gap),1fr) minmax(0,900px);grid-auto-rows:max-content;align-content:safe end;gap:30px 0}.split #log::before{display:none}
@@ -140,7 +144,7 @@ body>canvas{top:var(--vtop,0px);touch-action:none}#log,.tile,#drawer,#notices,#a
 </style>
 <link rel="preload" href="/static/dash/face.bin?v=1" as="fetch" crossorigin="anonymous"><script type="importmap">{"imports":{"three":"/static/vendor/three/three.module.js","three/addons/":"/static/vendor/three/jsm/"}}</script>
 <script src="/static/vendor/marked.min.js"></script><script src="/static/vendor/purify.min.js"></script></head>
-<body><div id="labels"></div><div id="tiles"></div><nav id="sessions"><button type="button" id="tab" aria-expanded="false" aria-controls="drawer">Sessions</button><button type="button" id="new">New chat</button><section id="drawer" aria-label="Sessions" hidden><input id="sfind" type="search" placeholder="Find a session" aria-label="Find a session by its title" autocomplete="off" hidden><p id="snote" role="status"></p><ul id="slist"></ul><button type="button" id="wipe" hidden>Clear all sessions</button></section></nav>
+<body><div id="labels"></div><div id="tiles"></div><nav id="sessions"><button type="button" id="tab" aria-expanded="false" aria-controls="drawer">Sessions</button><button type="button" id="new">New chat</button><select id="who" aria-label="Who is asking"><option value="owner">Owner</option><option value="member">Member</option></select><section id="drawer" aria-label="Sessions" hidden><input id="sfind" type="search" placeholder="Find a session" aria-label="Find a session by its title" autocomplete="off" hidden><p id="snote" role="status"></p><ul id="slist"></ul><button type="button" id="wipe" hidden>Clear all sessions</button></section></nav>
 <p id="nogl" role="status" hidden>The page did not start. <a href="/">Open the classic view</a>.</p>
 <aside id="chat" aria-label="Chat"><div id="log" role="log"></div><div id="caption" aria-hidden="true"></div><div id="note" role="status"></div>
 <div id="queue" role="log" aria-label="Messages waiting" hidden></div>
@@ -152,5 +156,5 @@ body>canvas{top:var(--vtop,0px);touch-action:none}#log,.tile,#drawer,#notices,#a
 <dialog id="get" aria-labelledby="get-t"><form method="dialog"><h2 id="get-t">Download a file</h2><label>Name in the sandbox<input name="name" autocomplete="off" spellcheck="false" placeholder="report.pdf"></label><p role="alert"></p><footer><button type="button" data-close>Cancel</button><button class="main">Download</button></footer></form></dialog>
 <dialog id="memory" aria-labelledby="mem-t"><form method="dialog"><h2 id="mem-t">Correct a memory</h2><p>Finds the one stored memory that contains this text. Keep only the part that is wrong.</p><label>Wrong text<textarea name="match" rows="3"></textarea></label><label>Correct text<textarea name="to" rows="3"></textarea></label><p role="alert"></p><footer><button type="button" data-forget>Forget it</button><i></i><button type="button" data-close>Cancel</button><button class="main">Correct it</button></footer></form></dialog>
 <dialog id="view" aria-label="Picture"><header><b></b><button type="button" data-save>Download</button><button type="button" data-close>Close</button></header><img alt=""></dialog>
-<script type="module" src="/static/dash/boot.js?v=42"></script>
+<script type="module" src="/static/dash/boot.js?v=43"></script>
 <script>setTimeout(()=>{ if(!window.__ready&&!document.hidden) document.getElementById("nogl").hidden=false; },8000)</script></body></html>

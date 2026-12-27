@@ -141,8 +141,11 @@ export async function readStream(response, on) {
 export const call = (url, init = {}) => fetch(url, { ...init, headers: { ...init.headers, 'X-Ghost-Key': globalThis.GHOST_API_KEY || '' } });
 const post = (url, body) => call(url, body === undefined ? { method: 'POST' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const ok = async (r) => { if (!r.ok) throw await _httpError(r); return r; };
+/** The marks of a request sent as a channel member, not as the owner: the agent then recalls and keeps nothing of the
+ *  owner's for it, and gives it only search and pictures. On the chat request only: the web server's own routes refuse a member. */
+export const MEMBER = { 'X-Ghost-Requester': 'member', 'X-Ghost-Member': 'dash' };
 export const api = {
-  chat: async (messages, session_id, effort) => ok(await post('/api/chat', { messages, session_id, stream: true, step_results: true, ...(effort ? { reasoning_effort: effort } : {}) })),
+  chat: async (messages, session_id, effort, member) => ok(await call('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(member ? MEMBER : {}) }, body: JSON.stringify({ messages, session_id, stream: true, step_results: true, ...(effort ? { reasoning_effort: effort } : {}) }) })),
   resume: async (task) => ok(await call(`/api/chat/resume/${encodeURIComponent(task)}?offset=0`)),
   state: async (task) => (await ok(await call(`/api/chat/task/${encodeURIComponent(task)}/state`))).json(),
   // 404: the web server no longer has the request, so it has finished ({finished: true})

@@ -1,5 +1,5 @@
 // The dashboard beside the conversation: files, the buttons of a message, notifications, reasoning effort.
-import { api } from './live.js?v=20';
+import { api } from './live.js?v=21';
 import { uploadNameFor, _b64urlToUint8 } from './shared.js?v=3';
 import { $, h, icon, I, store, uuid } from './dom.js?v=2';
 import { applyEffortSelector, effortForPayload, pickEffort, effortBars } from '../effort.js?v=1.5';
@@ -8,7 +8,7 @@ const size = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)}
 const json = (k) => { try { return JSON.parse(store.get(k)); } catch { return null; } };
 function hand(blob, name) { const a = h('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }
 
-/** `c` = what ui.js lends: form, input, say, sysMsg, changed (redraw the buttons), busy, sid, history, adopt(messages). */
+/** `c` = what ui.js lends: form, input, say, sysMsg, changed (redraw the buttons), busy, sid, history, adopt(messages), member (is this conversation sent as a member's). */
 export function initExtras(c) {
   const { say, sysMsg } = c;
   let working = '';                                   // a workspace is being saved or loaded
@@ -29,6 +29,8 @@ export function initExtras(c) {
   }
   function attach(list) {
     if (rising) { say('Wait until the upload is finished.'); return; }
+    // an upload goes to the owner's sandbox, and a member's request cannot read it there
+    if (c.member()) { say('Files cannot be sent in a member conversation. Switch to Owner to send one.', 8); return; }
     for (const file of list) {
       let name = uploadNameFor(file), n = 2; const dot = name.lastIndexOf('.'), base = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
       while (files().some((f) => f.name === name)) name = `${base}-${n++}${ext}`;
