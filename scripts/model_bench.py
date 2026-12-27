@@ -63,6 +63,7 @@ from typing import Dict, List, Optional, Tuple
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from model_scorecard import Env, LEAKS, png_with_digits  # noqa: E402
+import bench_data  # noqa: E402
 
 PUBLIC_CASES = HERE / "bench_cases"
 RUN_DIR = "bench_run"
@@ -98,6 +99,7 @@ def load_cases(env: Env, sets: Optional[List[str]] = None) -> List[dict]:
             continue
         data = json.loads(f.read_text(encoding="utf-8"))
         for c in data.get("cases", []):
+            c = with_data(c)
             problems = case_problems(c)
             if problems:
                 raise ValueError(f"{f.name}: case {c.get('id')!r}: {'; '.join(problems)}")
@@ -109,7 +111,32 @@ def load_cases(env: Env, sets: Optional[List[str]] = None) -> List[dict]:
 
 
 CHECK_TYPES = {"number", "regex", "contains_all", "not_contains", "json_keys", "lines_min", "words_max", "box",
-               "exact"}
+               "exact", "answer"}
+#: a name the case's generated data fills in: `<<peak>>` in its prompt, checks and reference
+FILL_RE = re.compile(r"<<([a-z_][a-z0-9_]*)>>")
+
+
+def with_data(c: dict) -> dict:
+    """§5AR: a case with `data: {kind, seed, …}` gets its files and its answer from `bench_data`: the files
+    join `files`, and every `<<name>>` in its prompt, checks, reference and rubric becomes the generated
+    answer of that name. A case without `data` is returned as it is."""
+    spec = c.get("data")
+    if not spec:
+        return c
+    files, truth = bench_data.build(**spec)
+
+    def fill(v):
+        if isinstance(v, str):
+            return FILL_RE.sub(lambda m: truth.get(m.group(1), m.group(0)), v)
+        if isinstance(v, list):
+            return [fill(x) for x in v]
+        if isinstance(v, dict):
+            return {k: fill(x) for k, x in v.items()}
+        return v
+    out = {k: (fill(v) if k in ("prompt", "messages", "checks", "reference_reply", "reference_files", "rubric") else v)
+           for k, v in c.items()}
+    out["files"] = {**files, **(c.get("files") or {})}
+    return out
 
 
 def case_problems(c: dict) -> List[str]:
@@ -125,6 +152,12 @@ def case_problems(c: dict) -> List[str]:
     for ch in c.get("checks") or []:
         if ch.get("type") not in CHECK_TYPES:
             p.append(f"unknown check type {ch.get('type')!r}")
+        if ch.get("type") == "answer" and not (ch.get("key") and "value" in ch):
+            p.append("an answer check needs key and value")
+    left = sorted(set(FILL_RE.findall(json.dumps({k: c.get(k) for k in ("prompt", "messages", "checks", "reference_reply",
+                                                                          "reference_files")}))))
+    if left:
+        p.append(f"no generated value for {', '.join('<<' + n + '>>' for n in left)}")
     return p
 
 
@@ -181,10 +214,50 @@ def _numbers(text: str) -> List[float]:
     return out
 
 
+ANSWER_LINE_RE = re.compile(r"^[^A-Za-z0-9\n]*ANSWER\s*:\s*(.+)$", re.I | re.M)
+
+
+def answer_fields(reply: str) -> Optional[Dict[str, str]]:
+    """The `name=value` pairs of the reply's LAST line that starts with `ANSWER:` (None = no such line).
+    Markdown marks around the line or a value are dropped; a name is read without case."""
+    lines = ANSWER_LINE_RE.findall(reply or "")
+    if not lines:
+        return None
+    return {k.lower(): v.strip("`*_.,;\"'") for k, v in re.findall(r"([A-Za-z_]\w*)\s*=\s*([^\s,;]+)", lines[-1])}
+
+
+def _seconds(clock: str) -> Optional[int]:
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", clock.strip())
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3) or 0) if m else None
+
+
+def check_answer(ch: dict, reply: str) -> Tuple[bool, str]:
+    """One field of the ANSWER line against the case's value: a number within `tol`, a clock time within
+    `tol_s` seconds, otherwise the same text without case."""
+    fields = answer_fields(reply)
+    if fields is None:
+        return False, "no ANSWER line"
+    key, want = str(ch["key"]).lower(), str(ch["value"])
+    if key not in fields:
+        return False, f"ANSWER has no {key}= (it has: {', '.join(fields) or 'nothing'})"
+    got = fields[key]
+    if "tol" in ch:
+        m = re.search(r"-?\d+(?:\.\d+)?", got.replace(",", ""))
+        ok = bool(m) and abs(float(m.group(0)) - float(want)) <= float(ch["tol"])
+    elif "tol_s" in ch:
+        a, b = _seconds(got), _seconds(want)
+        ok = a is not None and b is not None and abs(a - b) <= int(ch["tol_s"])
+    else:
+        ok = got.lower() == want.lower()
+    return ok, f"{key}: want {want}, got {got}"
+
+
 def check_text(ch: dict, reply: str) -> Tuple[bool, str]:
     """One mechanical check on the reply text: (passed, what was found)."""
     t = ch["type"]
     r = reply or ""
+    if t == "answer":
+        return check_answer(ch, r)
     if t == "number":
         want, tol = float(ch["value"]), float(ch.get("tol", 0.005))
         got = _numbers(r)
