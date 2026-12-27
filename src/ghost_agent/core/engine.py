@@ -16,8 +16,10 @@ these, measured 2026-12-21 (Muse Glimmer 1.5 + LoRA):
   written in parts went out without its text (24 of 25 replays; 0 of 25 freed);
 - a request that names a model Splash does not serve is a 404, so the model
   field is left out (Splash answers with the model it has loaded);
-- ``timings.prompt_n`` is the WHOLE prompt (llama: only what it read; the rest
-  is ``cache_n``), so what was read is ``prompt_n - cache_n``;
+- ``timings.prompt_n`` was the WHOLE prompt up to Splash 1.9.1 (llama: only
+  what it read; the rest is ``cache_n``), so what was read was ``prompt_n -
+  cache_n``. Since 1.9.2 it counts what was read, as llama's does. A reply says
+  which it is: ``usage.prompt_tokens`` is the whole prompt in both (§5AN);
 - no ``/props`` (model, window) and no ``/slots`` (save and restore): the model
   and window come from ``/v1/models`` and ``/status``, and the head saves are
   off — Splash keeps prompts itself, in memory and on disk, across restarts.
@@ -217,8 +219,15 @@ def open_schema(schema: Any, _depth: int = 0) -> Any:
 
 def prompt_read(response: Any) -> Optional[int]:
     """How many prompt tokens the server READ for a reply (not those it took
-    from its cache): llama's ``timings.prompt_n``; for a Splash reply (its
-    ``metrics`` block) ``prompt_n - cache_n``. None when the reply does not say."""
+    from its cache). llama: ``timings.prompt_n``. Splash (a reply with a
+    ``metrics`` block): up to 1.9.1 ``prompt_n`` is the whole prompt and the
+    read part is ``prompt_n - cache_n``; since 1.9.2 ``prompt_n`` is the read
+    part itself (§5AN). The reply tells them apart: ``usage.prompt_tokens`` is
+    the whole prompt in both, so a ``prompt_n`` that reaches it still holds
+    the cache. Without that count: ``metrics.prefill.tokens``, the read part
+    in both. None when the reply does not say, or says a cache and nothing
+    that tells which ``prompt_n`` it is (a guess taught the reading speed
+    16 times too high)."""
     if not isinstance(response, dict):
         return None
     t = response.get("timings")
@@ -227,11 +236,61 @@ def prompt_read(response: Any) -> Optional[int]:
     n = t.get("prompt_n")
     if not _count(n):
         return None
-    if isinstance(response.get("metrics"), dict):
-        c = t.get("cache_n")
-        if _count(c):
-            return max(0, int(n) - int(c))
-    return int(n)
+    m = response.get("metrics")
+    if not isinstance(m, dict):
+        return int(n)
+    cached = _cached(t)
+    whole = _usage_prompt(response)
+    if whole is not None:
+        # 1.9.1: prompt_n == whole.  1.9.2: prompt_n + cache_n == whole.
+        return max(0, int(n) - cached) if int(n) >= whole else int(n)
+    read = _prefill(m)
+    if read is not None:
+        return read
+    return int(n) if not cached else None
+
+
+def prompt_whole(response: Any) -> Optional[int]:
+    """How many tokens the WHOLE prompt of a reply was, read or cached: what a
+    chars-per-token ratio must divide by. A Splash reply: ``usage.prompt_tokens``
+    (the same in 1.9.1 and 1.9.2), else ``metrics.prefill.tokens`` plus
+    ``cache_n``, else ``prompt_n`` when nothing was cached. Any other reply:
+    ``timings.prompt_n`` as before. None when the reply does not say."""
+    if not isinstance(response, dict):
+        return None
+    t = response.get("timings")
+    n = t.get("prompt_n") if isinstance(t, dict) else None
+    m = response.get("metrics")
+    if not isinstance(m, dict):
+        return int(n) if _count(n) else None
+    whole = _usage_prompt(response)
+    if whole is not None:
+        return whole
+    cached = _cached(t) if isinstance(t, dict) else 0
+    read = _prefill(m)
+    if read is not None:
+        return read + cached
+    return int(n) if _count(n) and not cached else None
+
+
+def _cached(timings: Dict[str, Any]) -> int:
+    """``timings.cache_n`` when it is a positive count, else 0."""
+    c = timings.get("cache_n")
+    return int(c) if _count(c) and c > 0 else 0
+
+
+def _prefill(metrics: Dict[str, Any]) -> Optional[int]:
+    """Splash's ``metrics.prefill.tokens`` (tokens read) when it is a count."""
+    pre = metrics.get("prefill")
+    v = pre.get("tokens") if isinstance(pre, dict) else None
+    return int(v) if _count(v) and v >= 0 else None
+
+
+def _usage_prompt(response: Dict[str, Any]) -> Optional[int]:
+    """``usage.prompt_tokens`` of a reply when it is a positive count."""
+    u = response.get("usage")
+    v = u.get("prompt_tokens") if isinstance(u, dict) else None
+    return int(v) if _count(v) and v > 0 else None
 
 
 def _count(x: Any) -> bool:

@@ -2533,9 +2533,9 @@ class LLMClient:
         CJK/markup-dense page overruns the budget a Latin page fits.
         """
         try:
-            timings = (response or {}).get("timings") or {}
+            # §5AN: the WHOLE prompt. Splash 1.9.2's prompt_n leaves the cached part out.
             return self.node_throughput.observe_density(
-                prompt_chars, timings.get("prompt_n"))
+                prompt_chars, _engine.prompt_whole(response))
         except Exception:                                       # noqa: BLE001
             return False
 

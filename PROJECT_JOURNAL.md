@@ -64254,3 +64254,24 @@ uncensored build comes from a two-day-old community upload, quantized locally.
 - **Tried and wrong:** first the missing link, then the `?v=2` in the manifest's addresses, then metadata in the files or an answer iOS remembered for the old names. The log shows the phone fetching the page's icons and the fallback addresses with status 200 each time, and drawing the letter all the same. Clearing Safari's website data was suggested; whether it was tried is not known.
 - An installed icon is a copy made when the page was added: remove it and add it again after a change.
 - **Checked:** the interface's tests, and the addresses on the live server. The home screen itself exists only on a real iPhone.
+
+## §5AN — Splash 1.9.2 on eve; the read-token count is right on both versions (operator 12-27: "there is new splash released. should we upgrade ours ?" → "proceed.")
+
+- **Upgrade.** eve runs Splash 1.9.2 (`brew upgrade incoai/tap/splash`, 1.9.0 and 1.9.1 kept). The server took the 1M context and started in 21 s. The Studio is still on 1.9.1.
+- **Change in Splash that touched the agent.** `timings.prompt_n` was the whole prompt in 1.9.1 and is the tokens read in 1.9.2. `engine.prompt_read` took the cache off it, so on 1.9.2 it would have taken it off twice. It now tells the versions apart by the reply: `usage.prompt_tokens` is the whole prompt in both, so a `prompt_n` that reaches it still holds the cache. Without that count it takes `metrics.prefill.tokens`; with a cache and neither count it teaches nothing. New `engine.prompt_whole` gives the whole prompt for the characters-per-token ratio (`note_distill_density`). llama-server replies are counted as before.
+- **Checked on both servers.** The same second turn: 1.9.1 said `prompt_n` 178, `cache_n` 128; 1.9.2 said `prompt_n` 50, `cache_n` 128; both `usage.prompt_tokens` 178 and `metrics.prefill.tokens` 50. Both replies are fixtures in `tests/test_5an_splash_192_prompt_counts.py`.
+- **Review.** One reader who did not write it: no major finding; two cases where the code guessed were changed to teach nothing. Full suite and lint passed.
+- **Rollback was not what the launcher said.** Homebrew's `bin/splash` inside an old version's folder starts the linked version, so the 12-21 line `SPLASH=…/Cellar/splash/1.9.0/bin/splash` never rolled back. `~/Data/AI/bin/splash-1.9.1` starts 1.9.1 from its own files (checked: it reports 1.9.1). After a rollback delete the `splash-replies` cache files.
+- **Speed on eve, tokens a second, median of 3** (AtomicChat Q4_K_M, thinking off except "think"):
+
+  | | 1.9.1 | 1.9.2 bf16 | 1.9.2 auto |
+  | --- | ---: | ---: | ---: |
+  | prose | 60 | 64 | 61 |
+  | code, no sampling | 123 | 156 | 156 |
+  | code, sampled | 116 | 113 | 120 |
+  | thinking | 79 | 89 | 85 |
+  | copy with edits | 296 | 332 | 325 |
+  | reading 26k | 1,107 | 1,124 | 1,287 |
+
+  Writing runs spread by about ±15%, so only the code and copy gains and the reading gain of `auto` are clear.
+- **`--activations`.** 1.9.2 makes `auto` the default for Muse. On this file it rounds to 8 bits only while reading (log: "int8 in prefill chunks of more than 64 rows"), not while writing. The launcher names the setting explicitly; the flag exists in 1.9.1 too.

@@ -171,7 +171,9 @@ def test_prompt_read_is_llamas_prompt_n_and_splashs_prompt_n_less_its_cache():
     splash = {"timings": {"prompt_n": 157, "cache_n": 128, "prompt_ms": 58}, "metrics": {"prefill": {"tokens": 29}}}
     assert E.prompt_read(llama) == 29
     assert E.prompt_read(splash) == 29
-    assert E.prompt_read({"timings": {"prompt_n": 10, "cache_n": 20}, "metrics": {}}) == 0
+    # §5AN: a cache, and nothing that tells whether prompt_n holds it (1.9.1) or not (1.9.2)
+    assert E.prompt_read({"timings": {"prompt_n": 10, "cache_n": 20}, "metrics": {}}) is None
+    assert E.prompt_read({"timings": {"prompt_n": 157, "cache_n": 128}, "metrics": {}, "usage": {"prompt_tokens": 157}}) == 29
     assert E.prompt_read({"timings": {"prompt_n": 10}, "metrics": {}}) == 10        # no cache count: the whole
     assert E.prompt_read({"timings": {"prompt_n": 10, "cache_n": float("nan")}, "metrics": {}}) == 10
     for bad in (None, {}, {"timings": None}, {"timings": {"prompt_n": "9"}}, {"timings": {"prompt_n": True}},
