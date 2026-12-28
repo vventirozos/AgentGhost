@@ -433,6 +433,7 @@ class NarrativeSummariser:
         text = ""
         used_llm = False
         if self.critique_fn is not None:
+            from ..core.llm import BackgroundDeferred        # (here, not at the top: core imports this package)
             try:
                 text = (await self.critique_fn(rendered)) or ""
                 text = text.strip()
@@ -445,6 +446,8 @@ class NarrativeSummariser:
                         "narrative critique_fn returned empty content; "
                         "using template fallback"
                     )
+            except BackgroundDeferred:
+                raise                # §5AZ: never sent — the written diary is kept, not replaced by the template
             except Exception as e:
                 logger.warning("narrative critique_fn failed; using fallback: %s", e)
                 text = ""

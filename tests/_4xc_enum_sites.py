@@ -508,6 +508,12 @@ SITES = {
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', '_copy_tree', 'shutil.copy2'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
+    ('memory/snapshot.py', '_make_private', 'os.chmod (follows links)'):
+        'system snapshots of GHOST_HOME (§5AZ: the finished copy is closed to other accounts; links are left alone)',
+    ('memory/snapshot.py', '_make_private', 'os.walk'):
+        'system snapshots of GHOST_HOME (§5AZ: the finished copy is closed to other accounts; links are left alone)',
+    ('memory/snapshot.py', 'take_snapshot', 'os.chmod (follows links)'):
+        'system snapshots of GHOST_HOME (§5AZ: the finished copy is closed to other accounts; links are left alone)',
     ('memory/snapshot.py', '_retire', 'os.rename'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', '_rmtree', 'shutil.rmtree'):
@@ -1116,6 +1122,10 @@ SITES = {
         "§4XC r2 D listing: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
     ('memory/snapshot.py', 'latest_snapshot', '.iterdir (listing)'):
         "§4XC r2 D listing: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
+    ('memory/snapshot.py', 'newest_snapshot_age', '.iterdir (listing)'):
+        "§5AZ: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
+    ('memory/snapshot.py', 'newest_snapshot_age', '.stat (stat)'):
+        "§5AZ: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
     ('memory/snapshot.py', 'prune_snapshots', '.iterdir (listing)'):
         "§4XC r2 D listing: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
     ('memory/snapshot.py', 'verify_snapshot', '.rglob (listing)'):

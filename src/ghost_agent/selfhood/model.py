@@ -896,10 +896,13 @@ class SelfModel:
         consolidation was skipped — e.g. no experiences yet)."""
         if not self.enabled or self.autobio is None or self.narrative is None:
             return ""
+        from ..core.llm import BackgroundDeferred        # (here, not at the top: core imports this package)
         try:
             return await self.narrative.regenerate(
                 autobio=self.autobio, state=self.state,
             )
+        except BackgroundDeferred:
+            raise                    # §5AZ: the idle job retries soon
         except Exception as e:
             logger.warning("narrative consolidation failed: %s", e)
             return ""

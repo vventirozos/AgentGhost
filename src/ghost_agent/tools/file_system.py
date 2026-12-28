@@ -955,9 +955,9 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
                     continue
                 try:
                     cfd = _open_dir_nofollow(name, dir_fd=dfd)
-                except OSError:
-                    # swapped for a symlink (or a file) since the lstat
-                    skipped.append(f"{dirpath / name}: not a directory when opened")
+                except OSError as e:
+                    # swapped for a symlink (or a file) since the lstat, or unreadable
+                    skipped.append(f"{dirpath / name}: not a directory when opened ({e.__class__.__name__})")
                     continue
                 try:
                     # ⚠ NO `except OSError` HERE, AND THAT IS DELIBERATE
@@ -981,8 +981,8 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
             try:
                 fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                              | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
-            except OSError:
-                skipped.append(f"{dirpath / name}: not a regular file when opened")
+            except OSError as e:
+                skipped.append(f"{dirpath / name}: not a regular file when opened ({e.__class__.__name__})")
                 continue
             try:
                 fst = os.fstat(fd)

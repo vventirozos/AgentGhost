@@ -251,6 +251,7 @@ class WorkspaceNarrative:
             "tight and concrete.\n\n"
             f"{template}\n"
         )
+        from ..core.llm import BackgroundDeferred        # (here, not at the top: core imports this package)
         try:
             text = await self.critique_fn(prompt)
             if not (text or "").strip():
@@ -260,6 +261,8 @@ class WorkspaceNarrative:
                     "workspace narrative critique returned empty content; "
                     "persisting raw template"
                 )
+        except BackgroundDeferred:
+            raise                    # §5AZ: never sent — the written summary is kept, not replaced by the template
         except Exception as e:  # noqa: BLE001
             logger.warning("workspace narrative LLM critique failed: %s", e)
             text = ""

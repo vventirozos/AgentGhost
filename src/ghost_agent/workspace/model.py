@@ -665,10 +665,13 @@ class WorkspaceModel:
             self.write_changelog()
         except Exception as e:  # noqa: BLE001
             logger.debug("workspace changelog write skipped: %s", e)
+        from ..core.llm import BackgroundDeferred        # (here, not at the top: core imports this package)
         try:
             return await self.narrative.regenerate(
                 activity=self.activity, state=self.state,
             )
+        except BackgroundDeferred:
+            raise                    # §5AZ: the idle job retries soon
         except Exception as e:  # noqa: BLE001
             logger.warning("workspace narrative consolidation failed: %s", e)
             return ""
