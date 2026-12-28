@@ -73,7 +73,6 @@ def _fake_backfill_agent(cached=None):
         ctx._recent_trajectories_for_correction["fp"] = cached
     fake = SimpleNamespace(
         context=ctx,
-        _drop_pending_corrections_for=lambda tid: None,
         _record_withheld_verdict=lambda *a, **k: None,
     )
     fake._backfill_trajectory_outcome = (
@@ -228,6 +227,7 @@ async def test_a_tool_free_refute_inside_handle_chat_reaches_the_corpus(
     from unittest.mock import AsyncMock
     from tests.helpers import FakeBgTasks, make_context
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
+    monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "0")       # §5AV: with the wait the answer is written again
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
     ctx.verifier = SimpleNamespace(llm_client=object())   # attached; never called

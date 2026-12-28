@@ -330,7 +330,6 @@ def test_the_thumb_records_the_label_moves_the_mood_and_returns_the_hint(tmp_pat
     assert coll.latest_correction(t.id)["outcome"] == outcome
     assert sm.mood().label == label
     assert (body.get("hint") == FEEDBACK_HINT) is hinted and ("hint" in body) is hinted
-    agent._drop_pending_corrections_for.assert_called_once_with(t.id)
     # no lesson side effect: the file and everything under the memory dir as they were
     assert playbook.read_bytes() == before and [p.name for p in (tmp_path / "memory").iterdir()] == [playbook.name]
     assert not [c for c in agent.method_calls if "lesson" in c[0] or "flush" in c[0]]
@@ -415,14 +414,6 @@ async def test_site_verifier_ledger_identity(monkeypatch, sim, identified):
                                           req_id="r1", trajectory_id="t1")
     assert "trace" in seen
     assert (seen["trace"] is not None) is identified
-
-
-@pytest.mark.parametrize("sim,owned", [(True, False), (False, True)])
-def test_site_pending_corrections_queue(tmp_path, sim, owned):
-    """Guards: a simulated copy shares memory_dir and must neither load nor save the owner's corrections."""
-    agent = GhostAgent.__new__(GhostAgent)
-    agent.context = SimpleNamespace(memory_dir=str(tmp_path), owner_memory_isolated=False, simulated=sim)
-    assert (agent._pending_corrections_path() is not None) is owned
 
 
 def _exec_result():
@@ -604,7 +595,7 @@ def test_the_guards_read_the_flag_through_one_function():
     assert readers == [] and getattrs == []
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
              and n.func.id == "is_simulated_context"]
-    assert len(calls) == 9, "a guard was added or dropped: give it a site test above and change this count"
+    assert len(calls) == 8, "a guard was added or dropped: give it a site test above and change this count"
     assert not [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "is_read_only"]
 
 

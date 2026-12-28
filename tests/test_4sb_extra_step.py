@@ -301,11 +301,9 @@ async def test_a_refuted_answers_carry_never_fronts_an_error_exit(monkeypatch, t
     (as the extra step does), the reply then REFUTED and rewound, the repair
     round dies → the carried (refuted) answer must not front the error."""
     from ghost_agent.core.agent import _po_note_carry
-    from ghost_agent.core.verifier import VerifyVerdict
-    from tests.test_critic_async import _make_verifier, _verdict
+    from tests.live_verdicts import CAP, live_verifier
     agent, ctx, _ = _loop_agent(monkeypatch, tmp_path)
-    verifier, _ = _make_verifier([_verdict(VerifyVerdict.REFUTED, conf=0.97, issues=["the year is 2017"])])
-    ctx.verifier = verifier
+    ctx.verifier = live_verifier()
     agent.available_tools["web_search"] = AsyncMock(return_value="It launched in 2017.")
     n = {"i": 0}
 
@@ -315,11 +313,11 @@ async def test_a_refuted_answers_carry_never_fronts_an_error_exit(monkeypatch, t
             return _resp("", [_tc("c1", "web_search", {"query": "launch"})])
         if n["i"] == 2:
             _po_note_carry(ctx, "q-x", 0, "STALE CARRY: It launched in 2016.")
-            return _resp("It launched in 2016.")
+            return _resp("It launched in 2016, as the first page says.")
         req = httpx.Request("POST", "http://llama/v1/chat/completions")
         raise httpx.HTTPStatusError("500", request=req, response=httpx.Response(500, text="boom", request=req))
     ctx.llm_client.chat_completion = AsyncMock(side_effect=_complete)
-    body = {"session_id": "sx", "messages": [{"role": "user", "content": "when did it launch?"}]}
+    body = {"session_id": "sx", "messages": [{"role": "user", "content": f"when did it launch? {CAP}"}]}
     final, _, _ = await agent.handle_chat(body, FakeBgTasks(), request_id="q-x", requester_role="owner")
     assert n["i"] >= 3, "the repair round never ran (the verdict did not rewind)"
     assert "STALE CARRY" not in final

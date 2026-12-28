@@ -31,7 +31,7 @@ mechanical REFUTED.
 """
 import ast
 import inspect
-from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -40,6 +40,7 @@ from ghost_agent.core.agent import GhostAgent
 from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
 from ghost_agent.tools.outcome import ToolOutcome
 from tests.helpers import make_context
+from tests.live_verdicts import drawn, live_verifier, pixels
 
 # The §4FN finalize-fallback dump: a reply that is not an answer by SHAPE.
 DUMP_REPLY = ("Process finished successfully.\n\n### Final Output:\n```text\n"
@@ -55,62 +56,60 @@ EVIDENCE_ROW = {
 }
 
 
-def _agent_with_a_judge_that_confirms():
-    """A verifier whose judge always returns CONFIRMED at high confidence —
-    the state an escalation leaves behind when it overturns a cheap refute."""
-    calls = []
-
-    async def _confirm(*a, **k):
-        calls.append(1)
-        return VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.95,
-                            reasoning="the main model says the answer is supported",
-                            issues=[])
+def _agent_whose_picture_confirms(tmp_path):
+    """The only CONFIRMED the live agent can hold (§5AV: the LLM judge is
+    off): the pixels of the image the turn drew match the reply. The judge
+    versions of these two worlds are in tests/test_judge_only.py."""
     ctx = make_context()
-    ctx.verifier = SimpleNamespace(llm_client=object(), verify_claim=_confirm,
-                                   verify_code_output=_confirm)
-    return GhostAgent(ctx), calls
+    ctx.verifier = live_verifier(pixels(confidence=0.95))
+    agent = GhostAgent(ctx)
+    agent._scoped_sandbox_for = lambda *a, **k: tmp_path
+    return agent, ctx.verifier.verify_visual
 
 
-async def test_an_escalated_confirmed_cannot_stand_over_a_dump_shaped_reply():
-    """req f41e4c6c (2026-08-14): the cheap judge refuted, the escalation
-    overturned it to CONFIRMED, and the human later said FAILED. The reply
-    was the finalize fallback pasted as the answer."""
-    agent, judge_calls = _agent_with_a_judge_that_confirms()
+async def test_a_confirmed_cannot_stand_over_a_dump_shaped_reply(tmp_path):
+    """req f41e4c6c (2026-08-14): the reply was the finalize fallback pasted
+    as the answer, and a CONFIRMED stood over it; the human said FAILED."""
+    agent, look = _agent_whose_picture_confirms(tmp_path)
     v, _lt = await agent._compute_verifier_verdict(
-        tools_run_this_turn=[EVIDENCE_ROW], messages=[],
+        tools_run_this_turn=[EVIDENCE_ROW, drawn(tmp_path)], messages=[],
         final_ai_content=DUMP_REPLY, last_user_content="κάνε έρευνα σε παρακαλώ",
         lc="κάνε έρευνα σε παρακαλώ", req_id="r-dump", trajectory_id="t-dump")
-    assert judge_calls, "the judge should still run — this is not the no-claim exit"
+    look.assert_awaited_once()               # the CONFIRMED was there to be replaced
     assert v is not None and v.verdict == VerifyVerdict.REFUTED, v
     assert "reply-shape" in str(getattr(v, "override", "")), getattr(v, "override", "")
 
 
-async def test_the_same_judge_verdict_stands_on_an_answer_shaped_reply():
+async def test_the_same_confirmed_stands_on_an_answer_shaped_reply(tmp_path):
     """Control: the two worlds must disagree only on the SHAPE. With a real
-    answer the escalated CONFIRMED survives — the mechanical tier is silent,
-    not a blanket veto."""
-    agent, judge_calls = _agent_with_a_judge_that_confirms()
+    answer the CONFIRMED survives — the mechanical tier is silent, not a
+    blanket veto."""
+    agent, look = _agent_whose_picture_confirms(tmp_path)
     v, _lt = await agent._compute_verifier_verdict(
-        tools_run_this_turn=[EVIDENCE_ROW], messages=[],
+        tools_run_this_turn=[EVIDENCE_ROW, drawn(tmp_path)], messages=[],
         final_ai_content=GOOD_REPLY, last_user_content="who sent the request?",
         lc="who sent the request?", req_id="r-ok", trajectory_id="t-ok")
-    assert judge_calls
+    look.assert_awaited_once()
     assert v is not None and v.verdict == VerifyVerdict.CONFIRMED, v
 
 
-async def test_a_no_claim_reply_never_reaches_the_judge_at_all():
+async def test_a_no_claim_reply_is_refuted_as_no_claim(tmp_path):
     """req e57ad0cf (2026-09-13), closed by §4GH: the escalation cannot
     overturn what it is never asked about."""
-    agent, judge_calls = _agent_with_a_judge_that_confirms()
+    agent, _look = _agent_whose_picture_confirms(tmp_path)
+    agent._execute_web_artifact = AsyncMock(return_value=("index.html", "ReferenceError: x"))
     narration = ("I have good coverage. Let me now dig into the specifics — the exact "
                  "email domain and the country.\n\n"
                  "Let me read the most detailed sources in parallel to extract the sender.")
     v, _lt = await agent._compute_verifier_verdict(
-        tools_run_this_turn=[EVIDENCE_ROW], messages=[],
+        tools_run_this_turn=[EVIDENCE_ROW, {"name": "file_system", "content": "SUCCESS: Wrote 90 chars to 'index.html'."}],
+        messages=[],
         final_ai_content=narration, last_user_content="identify the agency",
         lc="identify the agency", req_id="r-narr", trajectory_id="t-narr")
-    assert judge_calls == []
     assert v is not None and v.verdict == VerifyVerdict.REFUTED
+    # nothing after it is asked: no page is loaded, no issue is added to it, and it starts no repair round
+    agent._execute_web_artifact.assert_not_awaited()
+    assert GhostAgent._verdict_is_no_claim(v)
 
 
 def test_the_merge_is_applied_after_the_judge_not_before():

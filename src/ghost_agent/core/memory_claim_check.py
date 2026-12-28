@@ -96,6 +96,10 @@ _OF_RE = re.compile(r"\bof\s*\Z", re.IGNORECASE)
 #: a stored "Markos's born ~2026-03-20 brother" names the possessor, not
 #: the person the date belongs to (round 4 C3)
 _POSSESSIVE_RE = re.compile(r"['’]s?\Z", re.IGNORECASE)
+#: §5AV v8: "12 years old and up", "8 years old or older" is a label on a toy, not anybody's age…
+_AGE_RANGE_AFTER_RE = re.compile(r"\s*(?:\+|(?:and|or)\s+(?:up|over|older|above|under|younger)\b)", re.IGNORECASE)
+#: …and the age seen in a picture is the age on the day it was taken
+_IN_PICTURE_RE = re.compile(r"\b(?:in|on)\s+(?:the|this|that|your)\s+(?:\w+\s+)?(?:picture|photo|photograph|image)\b", re.IGNORECASE)
 #: a bracketed name is an ANNOTATION of the phrase before it, never the
 #: subject of the phrase after it: "9 years old (Markos), 5 months old
 #: (Kosmas)" (round 4 C5)
@@ -303,7 +307,9 @@ def refute_age_claims(*, reply: str, profile: Any, now=None) -> List[str]:
             # a past or future age is not today's (round 4 C1): "Markos
             # was 4 years old when you moved", "Kosmas turns 7 months old
             # on October 9", "By March Kosmas is 12 months old"
-            if tense_marked(reply[line_lo:line_hi]):
+            if tense_marked(reply[line_lo:line_hi]) or _IN_PICTURE_RE.search(reply[line_lo:line_hi]):
+                continue
+            if _AGE_RANGE_AFTER_RE.match(reply, end):
                 continue
             if (line_lo, line_hi) not in occ_cache:
                 occ_cache[(line_lo, line_hi)] = _name_occurrences(

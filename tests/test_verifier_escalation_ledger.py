@@ -39,6 +39,13 @@ from ghost_agent.core.verifier import (
 
 
 @pytest.fixture(autouse=True)
+def _the_judge_is_on(monkeypatch):
+    """§5AV: this file exists for the LLM judge only, which is off in
+    production and in conftest; delete the file together with the judge."""
+    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "1")
+
+
+@pytest.fixture(autouse=True)
 def _legacy_escalation_flow(monkeypatch):
     """This suite's SUBJECT is the ledger writer and its wiring, and its
     stubs monkeypatch `_verify_claim_two_stage` — the leg the 2026-08-06

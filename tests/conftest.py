@@ -91,9 +91,10 @@ for _live_var, _live_default in (
         # §4OV: a judge-only refute is a measurement in production (operator); the consequence
         # chain stays pinned by the legacy tests — tests/test_4ov_refutes.py pins the default.
         ("GHOST_JUDGE_REFUTE_CONSEQUENCES", "1"),
-        # §4OW: the LLM judge is OFF in production (operator); its logic stays pinned by the
-        # legacy tests — tests/test_4ow_judge_off.py pins the default.
-        ("GHOST_VERIFIER_JUDGE", "1"),
+        # §4OW/§5AV: the LLM judge is OFF in production and here. A verdict in a test comes from
+        # an arm that runs live (tests/live_verdicts.py); the files that exist only for the judge
+        # switch it on themselves (tests/test_judge_only.py names them) and go with it.
+        ("GHOST_VERIFIER_JUDGE", "0"),
         # §4SL: both launchers export GHOST_STT_URL (whisper on nova); a suite run
         # from a shell carrying it would send every Gemma-path pin to the real
         # server. tests/test_4sl_whisper_stt.py sets the whisper backend itself.

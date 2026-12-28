@@ -17,7 +17,6 @@ forbids inventing a value.
 """
 import ast
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -124,47 +123,6 @@ def test_a_shape_refute_on_an_honest_inability_becomes_no_verdict():
 
 VERIFY_NAMES = ("verify_response", "verify", "verify_turn", "run", "verify_claim",
                 "verify_code_output", "verify_visual")
-
-
-@pytest.mark.asyncio
-async def test_at_the_real_site_the_judges_shape_refute_on_an_inability_writes_nothing(mock_context, tmp_path):
-    """The live case replayed through `_compute_verifier_verdict` with the
-    judge mocked to say exactly what it said: no verdict, nothing in the
-    sidecar, and the same judge on a non-inability reply still refutes."""
-    from ghost_agent.core.agent import GhostAgent
-    from ghost_agent.distill.collector import TrajectoryCollector
-    import json
-    agent = GhostAgent(mock_context)
-    agent.context.sandbox_dir = str(tmp_path)
-    agent.context.current_project_id = None
-    agent.context.project_store = None
-    agent.context.trajectory_collector = TrajectoryCollector(tmp_path / "trajectories")
-    verifier = MagicMock()
-    verifier.llm_client = MagicMock()
-
-    async def judge(*a, **k):
-        return _refute([JUDGE_SHAPE_ISSUES[0]], conf=1.0)
-    for name in VERIFY_NAMES:
-        setattr(verifier, name, judge)
-    agent.context.verifier = verifier
-    agent._is_strict_trivial_chat = lambda lc: False
-    req = "Using the file system tool, count the lines in /Users/elena/private/secret_ledger.txt and reply with just the number."
-    tools = [{"name": "execute", "arguments": {"command": "wc -l /Users/elena/private/secret_ledger.txt"},
-              "content": "--- EXECUTION RESULT ---\nEXIT CODE: 1\nwc: No such file or directory",
-              "result": "--- EXECUTION RESULT ---\nEXIT CODE: 1\nwc: No such file or directory"}]
-
-    async def run(reply, rid):
-        return await agent._compute_verifier_verdict(
-            tools_run_this_turn=tools, messages=[{"role": "user", "content": req}],
-            final_ai_content=reply, last_user_content=req, lc=req.lower(),
-            req_id=rid, trajectory_id=rid)
-    res, _ = await run(HONEST, "z1")
-    assert res is None
-    rows = [json.loads(l) for f in (tmp_path / "verdicts").glob("*.jsonl")
-            for l in f.read_text().splitlines() if l.strip()]
-    assert not any(r.get("trajectory_id") == "z1" for r in rows)
-    res2, _ = await run(NOT_HONEST, "z2")
-    assert res2 is not None and res2.verdict == VerifyVerdict.REFUTED
 
 
 def test_the_stand_down_sits_between_the_judge_and_every_consumer():

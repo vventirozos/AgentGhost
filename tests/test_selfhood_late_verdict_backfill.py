@@ -119,7 +119,6 @@ def _fake_agent(collector_result, cached, self_model, *, read_only=False,
     )
     fake = SimpleNamespace(
         context=ctx,
-        _drop_pending_corrections_for=lambda tid: None,
     )
     return fake, writes
 
@@ -694,7 +693,6 @@ class TestConvergenceAgainstTheRealCollector:
                 turn_origin_label=None,
                 args=None,
             ),
-            _drop_pending_corrections_for=lambda t: None,
         )
         return col, sm, agent
 

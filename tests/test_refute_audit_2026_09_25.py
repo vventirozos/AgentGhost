@@ -13,7 +13,6 @@ from ghost_agent.core.agent import GhostAgent
 from ghost_agent.core.reply_shape_check import refute_raw_tool_dump
 from ghost_agent.core.verifier import (VerifyResult, VerifyVerdict, _VERIFY_CLAIM_PROMPT,
                                        _VERIFY_CODE_PROMPT, _unchecked_refute)
-from tests.test_verifier_evidence_window import _agent_with_stub_verifier
 
 
 def _tc(cid, name, args):
@@ -31,33 +30,6 @@ def _turn(steps):
 
 
 # ── 1. the code lens judged the LAST command only (6 of its 11 false refutes) ──
-
-async def test_the_code_lens_sees_every_step_of_a_create_measure_clean_up_turn():
-    """req 883b0d16 / 292718a4: write → wc → rm, answered "3"; the lens saw
-    only `rm` (empty output) and refuted "never created or counted"."""
-    captured = {}
-    agent = _agent_with_stub_verifier(captured)
-    tools, msgs = _turn([
-        ("execute", {"command": "printf 'a\\nb\\nc\\n' > t.txt"}, "EXIT CODE: 0"),
-        ("execute", {"command": "wc -l < t.txt"}, "EXIT CODE: 0\n3"),
-        ("execute", {"command": "rm t.txt"}, "EXIT CODE: 0"),
-    ])
-    await agent._compute_verifier_verdict(tools_run_this_turn=tools, messages=msgs,
-                                          final_ai_content="3", last_user_content="count the lines",
-                                          lc="count the lines")
-    assert "wc -l" in captured["code"] and "rm t.txt" in captured["code"] and "printf" in captured["code"]
-    assert "3" in captured["output"].split("[step 2/3: execute]")[1]
-    assert captured["code"].index("printf") < captured["code"].index("wc -l") < captured["code"].index("rm t.txt")
-
-
-async def test_a_single_step_turn_keeps_its_exact_input():
-    captured = {}
-    agent = _agent_with_stub_verifier(captured)
-    tools, msgs = _turn([("execute", {"code": "print(6*7)"}, "42")])
-    await agent._compute_verifier_verdict(tools_run_this_turn=tools, messages=msgs,
-                                          final_ai_content="42", last_user_content="run it", lc="run it")
-    assert captured["code"] == "print(6*7)" and captured["output"] == "42"
-
 
 def test_the_transcript_keeps_unrelated_tools_out_and_weights_the_last_step():
     tools, msgs = _turn([
@@ -189,19 +161,6 @@ def test_the_newest_earlier_steps_are_kept_first():
     tools, msgs = _turn(steps)
     code, out = A._turn_execution_transcript(msgs, tools)
     assert "OUT38" in out and "OUT00" not in out and "elided: output budget" in out
-
-
-async def test_a_project_turn_keeps_the_multi_step_view(monkeypatch):
-    """Review R17 MAJOR: with a project ledger block the lens fell back to
-    the last step only."""
-    captured = {}
-    agent = _agent_with_stub_verifier(captured)
-    monkeypatch.setattr(A, "_project_ledger_evidence", lambda *a, **k: "[project_ledger] task t1: DONE")
-    tools, msgs = _turn([("execute", {"command": "echo alpha"}, "alpha"), ("execute", {"command": "rm x"}, "EXIT CODE: 0")])
-    await agent._compute_verifier_verdict(tools_run_this_turn=tools, messages=msgs, final_ai_content="alpha",
-                                          last_user_content="run", lc="run")
-    assert "[step 1/2: execute]\nalpha" in captured["output"] and "[project_ledger]" in captured["output"]
-    assert len(captured["output"]) <= 4000
 
 
 @pytest.mark.parametrize("req,raw", [("Why is it not working? Give me the raw output.", True),
@@ -352,18 +311,6 @@ def test_the_code_prompt_forbids_refuting_over_elided_parts():
 def test_a_negation_in_an_earlier_clause_does_not_cancel_a_raw_request(req):
     dump = "--- EXECUTION RESULT ---\nEXIT CODE: 1\nSTDOUT/STDERR:\n"
     assert refute_raw_tool_dump(dump, request=req) == []
-
-
-async def test_the_transcript_is_sized_to_leave_the_ledger_room(monkeypatch):
-    captured = {}
-    agent = _agent_with_stub_verifier(captured)
-    ledger = "[project_ledger] " + "task done; " * 80
-    monkeypatch.setattr(A, "_project_ledger_evidence", lambda *a, **k: ledger)
-    tools, msgs = _turn([("execute", {"command": "echo a"}, "a" * 3000), ("execute", {"command": "pytest"}, "b" * 3000 + "\nLAST_LINE")])
-    await agent._compute_verifier_verdict(tools_run_this_turn=tools, messages=msgs, final_ai_content="ok",
-                                          last_user_content="run", lc="run")
-    out = captured["output"]
-    assert "LAST_LINE" in out and out.endswith(ledger) and len(out) <= 4000
 
 
 async def test_the_raw_source_supplement_cannot_forge_a_section(monkeypatch, tmp_path):

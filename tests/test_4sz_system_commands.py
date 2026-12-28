@@ -93,20 +93,6 @@ async def test_a_save_that_fails_is_answered_by_the_system_not_the_model(tmp_pat
     assert agent.context.llm_client.chat_completion.await_count == 0 and len(_rules(tmp_path)) == 2
 
 
-@pytest.mark.asyncio
-async def test_a_staged_correction_is_delivered_with_the_line(tmp_path, monkeypatch):
-    agent = _agent(tmp_path, monkeypatch)
-
-    def _consume(messages, conv_fp=None):
-        agent._active_correction = "CORRECTION: the earlier answer was wrong.\n\n---\n\n"
-        return messages
-    monkeypatch.setattr(agent, "_consume_pending_corrections", _consume)
-    content, _, _ = await _ask(agent, "show my rules")
-    head, sep, tail = content.partition("\n\n---\n\n")
-    assert head.startswith("Your rules (2 of at most 10") and tail == "CORRECTION: the earlier answer was wrong."
-    assert agent._active_correction == ""                              # delivered once
-
-
 # ── the model still answers everything else ───────────────────────────
 
 @pytest.mark.asyncio

@@ -11,6 +11,7 @@ frame local it closes over must arrive via StreamState — a missed one is a
 mid-stream NameError that unit tests of a happy path may not hit.
 """
 import inspect
+import re
 import symtable
 
 import ghost_agent.core.agent as agent_mod
@@ -42,13 +43,13 @@ def test_method_has_no_uncaptured_free_variables():
 
 
 def test_stream_state_fields_match_the_methods_unpack():
-    """StreamState's field set is the capture contract; the method must unpack
+    """StreamState's field set is the capture contract; the method must read
     exactly those (a drift either leaves a field unused or reads an un-provided
     one)."""
     fields = {f.name for f in StreamState.__dataclass_fields__.values()}
     body = inspect.getsource(GhostAgent._stream_final_generation)
     for f in fields:
-        assert f"{f} = ss.{f}" in body, f"StreamState.{f} is not unpacked in the method"
+        assert re.search(rf"\bss\.{f}\b", body), f"StreamState.{f} is not read in the method"
 
 
 def test_handle_chat_delegates_the_streaming_branch():

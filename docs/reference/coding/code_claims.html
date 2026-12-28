@@ -215,6 +215,16 @@
     <li>The detector reads English and a little Greek; a claim phrased some other way is not caught (fail-open: a missed note, never a false one on a backed file).</li>
   </ul>
   <p>Pins: <code>tests/test_4ph_coding_turn_review.py</code> (detector positives/negatives, ledger shapes, both delivery paths pass the reply, the in-loop wiring, the streamed work_log backfill). Battery: <code>scripts/mutate_4ph.py</code>.</p>
+<h2 id="5av">What a passing command used, and what counts as a claim <span class="tag">2026-12-28 · §5AV</span></h2>
+<ul>
+  <li><strong>Runs.</strong> A one-line import, a path held in a variable and a module loaded by the script that ran all count as runs. A background job that ended with exit 0 counts; one still running is said to be running, not "never run". Lint, format and deploy commands test nothing.</li>
+  <li><strong>Way out.</strong> An answer that names the command which passed clears the alarm.</li>
+  <li><strong>Claims.</strong> A sentence about something other than this turn's code is no claim. In "I haven't tested the page, but all tests pass" the second half still is one, unless it speaks of what the reader will see.</li>
+  <li><strong>Screen note.</strong> It is not added when the reply reports the problem itself (<code>reports_the_problem</code>).</li>
+  <li><strong>Removed.</strong> The measurement note and the paragraph dedupe: the first was often wrong, the second also deleted repeated lines inside code.</li>
+  <li><strong>Links</strong> (<code>core.link_grounding</code>). A localhost address, a map or search link for something the turn read, and a page below one that was seen are kept. A link from memory to a host the turn never saw is still removed.</li>
+</ul>
+<p>False "never run" alarms on code that ran: 23 &rarr; 8 of 54; real ones caught: 16 of 16, as before.</p>
 </main>
 </body>
 </html>

@@ -89,7 +89,7 @@ def test_the_caveat_says_not_run_as_asked_and_records_no_failure(monkeypatch):
     monkeypatch.setattr(A, "_is_unverified_mutation", lambda t: True)
     note, failed = A._unverified_mutation_note({"name": "file_system"}, "edit app.py but don't run it", [])
     assert "Not run, as you asked" in note and failed is False
-    note, failed = A._unverified_mutation_note({"name": "file_system"}, "fix app.py", [])
+    note, failed = A._unverified_mutation_note({"name": "file_system"}, "fix app.py", [], "I fixed app.py and tested it.")
     assert "⚠ Unverified" in note and failed is True
 
 

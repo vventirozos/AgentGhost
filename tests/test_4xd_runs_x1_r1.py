@@ -279,6 +279,7 @@ RUN_SITES = {
     ("core/agent.py", "evidence_digest"): "guard",
     ("core/agent.py", "_EXTERNAL_EVIDENCE_TOOLS"): "content: the verifier's source pool (a RUN NOTE is a true answer)",
     ("core/agent.py", "_starts_new_work"): "args",
+    ("core/agent.py", "_RUN_TOOLS"): "name: something ran after the last write, whatever came of it (§5AV)",
     ("core/agent.py", "_open_promoted_jobs"): "args: a `run collect` of a promoted job closes it for the promise alert (§4XO)",
     ("core/agent.py", "_WORK_TOOLS"): "name: new-work refusal on a status question",
     ("core/final_steers.py", "LOOK_TOOLS"): "name: the §4XP look steer asks whether `run` is AVAILABLE (to serve "

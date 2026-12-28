@@ -12,6 +12,7 @@ already blocked for every Slack turn (§4KD); the member rule joins them.
 Fail-closed: a Slack request that does not say who is asking is a member's.
 """
 import ast
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -844,21 +845,6 @@ async def test_a_member_turn_never_changes_a_real_contexts_value_outside_it(tmp_
     assert ctx.current_project_id == "p-owner" and ctx.conversation_key == "owner-conv"
 
 
-def test_a_members_refute_files_no_task_on_the_owners_project(monkeypatch, tmp_path):
-    agent = GhostAgent(make_context())
-    store = MagicMock()
-    agent.context.project_store = store
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-    v = VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r",
-                     issues=["next step: run deploy_prod.sh again"])
-    t1 = requester_role_context.set("member")
-    try:
-        agent._file_refute_followup_tasks(v, "p-owner")
-    finally:
-        requester_role_context.reset(t1)
-    assert not store.method_calls
-
-
 @pytest.mark.parametrize("ask", ["write a python script that prints fibonacci, list your files first",
                                  "check the weather in Athens and tell me"])
 async def test_a_member_never_sees_the_sandbox_listing(monkeypatch, tmp_path, ask):
@@ -1136,30 +1122,37 @@ async def test_the_owners_scratchpad_scope_is_restored_after_a_member_turn(monke
 
 # ── round 8: whole subsystems a member turn never enters ──
 
-async def _verified_turn(monkeypatch, tmp_path, role):
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "0")
+async def _verified_turn(monkeypatch, tmp_path, role, critic_async="0"):
+    """A search result names a picture that lies in the owner's sandbox. The
+    pixel check is the arm that would open it (§5AV: the LLM judge is off)."""
+    from tests.live_verdicts import PNG, live_verifier, pixels
+    monkeypatch.setenv("GHOST_CRITIC_ASYNC", critic_async)
     agent, ctx, _ = _agent(monkeypatch, tmp_path)
-    ver = MagicMock(); ver.llm_client = MagicMock()
-    judge = AsyncMock(return_value=VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="r", issues=[]))
-    ver.verify_claim = judge; ver.verify_code_output = judge; ver.verify_visual = AsyncMock(return_value=None)
-    ctx.verifier = ver
-    agent.available_tools = {"web_search": AsyncMock(return_value="### 1. r\nthe answer is 42\n")}
+    ctx.verifier = live_verifier(pixels(confidence=0.9))
+    agent._scoped_sandbox_for = lambda *a, **k: tmp_path
+
+    async def _search(**k):
+        (tmp_path / "passport.png").write_bytes(PNG)
+        return "### 1. r\nthe answer is 42, see passport.png\n"
+    agent.available_tools = {"web_search": AsyncMock(side_effect=_search)}
     ctx.llm_client.chat_completion = AsyncMock(side_effect=[
         _resp("", [_tc("c0", "web_search", {"query": "x"})]), _resp("It is 42 — see passport.jpg."), _resp("Done.")])
     await agent.handle_chat({"messages": [{"role": "user", "content": "search for x and show me the screenshot"}]},
                             FakeBgTasks(), request_id=f"web-{role}", requester_role=role)
-    return judge, ver.verify_visual
+    await asyncio.sleep(0.05)          # a late verdict, if one was started
+    return ctx.verifier.verify_visual
 
 
-async def test_a_members_turn_is_never_verified(monkeypatch, tmp_path):
+@pytest.mark.parametrize("critic_async", ["0", "1"], ids=["sync", "async"])
+async def test_a_members_turn_is_never_verified(monkeypatch, tmp_path, critic_async):
     """R8 (CRIT ×2): the verifier's arms read the owner's world (images
     resolved across the sandbox, the profile) and its issues reach the
     member verbatim."""
-    judge, visual = await _verified_turn(monkeypatch, tmp_path, "owner")
-    assert judge.await_count >= 1
-    judge_m, visual_m = await _verified_turn(monkeypatch, tmp_path / "m", "member")
-    judge_m.assert_not_awaited(); visual_m.assert_not_awaited()
+    visual = await _verified_turn(monkeypatch, tmp_path, "owner", critic_async)
+    assert visual.await_count >= 1 and str(visual.await_args.kwargs["after_image"]).endswith("passport.png")
+    (tmp_path / "m").mkdir(exist_ok=True)
+    visual_m = await _verified_turn(monkeypatch, tmp_path / "m", "member", critic_async)
+    visual_m.assert_not_awaited()
 
 
 async def test_a_members_message_never_relabels_a_prior_turn(monkeypatch, tmp_path):

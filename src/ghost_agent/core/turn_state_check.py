@@ -78,7 +78,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from .evidence_gate import assess_turn_evidence
+from ..tools.browser_support import browser_effective_call
+from ..utils.tool_stop import is_user_interrupted
+from .evidence_gate import _empty_reason
 from .reply_language import reply_language_mismatch
 
 __all__ = ["refute_turn_state", "mechanical_constraints", "Constraint"]
@@ -160,7 +162,8 @@ _QUESTION_LEAD_RE = re.compile(
     r"^\s*(?:did|does|do|can|could|is|are|was|were|will|would|should|has|have|had)\s+"
     r"(?:they|he|she|it|you|we|i|the|that|this|anyone|someone)\b",
     re.IGNORECASE)
-_TWO_PART_NEXT_RE = re.compile(r"^\s*(?:then|after\s+that|also|next|and\s+then|afterwards|additionally|plus)\b", re.IGNORECASE)
+_TWO_PART_NEXT_RE = re.compile(r"^\s*(?:then|after\s+that|also|next|and\s+then|afterwards|additionally|plus"
+                               r"|and\s+(?:why|how|what|which|who|when|where|explain))\b", re.IGNORECASE)
 _TWO_PART_INLINE_RE = re.compile(r",\s*(?:and\s+)?(?:then\s+)?(?:paste|include|attach|list|show|give|add|append|explain|describe|quote)\b", re.IGNORECASE)
 _EXCLUSIVE_MASK_RE = re.compile(r"\b(?:nothing|anything)\s+(?:else|more)\b", re.IGNORECASE)
 _EXCLUSIVE_RE = re.compile(
@@ -261,6 +264,8 @@ def _phrase_set(raw: str) -> Optional[Tuple[str, ...]]:
         phrase = phrase[:-1].rstrip()
     if not phrase or _PLACEHOLDER_RE.search(phrase):
         return None
+    if not quoted and re.match(r"(?:what|why|how|who|when|where|which)\s+\w", phrase, re.IGNORECASE):
+        return None         # §5AV v6: "Say exactly: what did the error mean?" asks, it dictates nothing
     # "yes or no", "yes / no": a SET of allowed answers, not one literal
     alts = [a.strip().strip("\"'“”‘’`") for a in re.split(r"\s+or\s+|\s*/\s*", phrase, flags=re.IGNORECASE)]
     alts = [a for a in alts if a]
@@ -652,16 +657,14 @@ def _check_sentence_cap(body: str, cap: int) -> Optional[str]:
 # 0/0 does, I know it errors" answered correctly); then `recall` and
 # `knowledge_base` (review #15): a memory miss says nothing about a correct
 # general-knowledge answer, and absence never refutes ([[refute-only
-# memory check]]). A successful `execute` COUNTS AS EVIDENCE (search failed
-# → curl via execute → answer is a common live shape); only its failure is
-# not an absent source. Browser rows count only for the page-reading ops.
+# memory check]]). A successful call of ANY other tool counts as evidence
+# (search failed → curl via execute → answer is a common live shape); only its
+# failure is not an absent source.
 _WEB_TOOLS = frozenset({
     "web_search", "darkweb_search", "deep_research", "darkweb_research",
     "fact_check", "news_headlines", "browser",
 })
 _BROWSER_READ_OPS = frozenset({"navigate", "extract_text", "get_text", "read", "open", ""})
-_BROWSER_ACTION_OPS = frozenset({"interact", "click", "type", "scroll"})     # count as a read only when the page loaded
-_LOCAL_READ_TOOLS = frozenset({"file_system", "knowledge_base", "query_document"})   # (§4SX E: no `database`)
 _ASSERTIVE_MIN_WORDS = 30
 
 
@@ -687,100 +690,52 @@ def _tool_rows(tools_run: Optional[Iterable[Dict[str, Any]]]) -> List[Dict[str, 
             "arguments": t.get("arguments") or t.get("args") or getattr(t.get("content"), "call_args", None) or {},
             "content": content if isinstance(content, str) else ("" if content is None else str(content)),
             "_synthetic": bool(t.get("_synthetic")),
+            # a live row's own verdict (a stored row has none: its text decides)
+            "is_error": getattr(getattr(t.get("content"), "status", None), "value", None) in ("failed", "rejected"),
         })
     return rows
 
 
-_BROWSER_HARD_EMPTY_RE = re.compile(r"^STATUS:\s*ERROR|^HTTP_STATUS:\s*[45]\d\d", re.M)
-#: §4XO run 7: a successful HTTP fetch through `lab http` (`[lab_…/site:8080/] HTTP 200`) — the page answered.
-#: r1: the status is the LAST thing on the first line (a path may hold `]`, or echo "] HTTP 200" before a real 500);
-#: a deploy whose host probe fetched the app (`lab_…: deployed … probe OK`) answered too
-_LAB_HTTP_OK_RE = re.compile(r"^\[lab_[0-9a-f]{8}/[^\n]*\]\s+HTTP\s+[23]\d\d[ \t]*(?:\n|$)")
-_LAB_DEPLOY_PROBE_OK_RE = re.compile(r"^lab_[0-9a-f]{8}: deployed [^\n]*probe OK")
+_BROWSER_ERROR_RE = re.compile(r"^STATUS:\s*ERROR", re.M)
+#: §5AV V-2: the server answered. A 404 or a 503 is what "is my site up?" asks for, not an absent source
+_BROWSER_ANSWERED_RE = re.compile(r"^HTTP_STATUS:\s*\d{3}\b", re.M)
 
 
 def _check_empty_evidence(body: str, rows: List[Dict[str, Any]]) -> Optional[str]:
-    """Per-row accounting, so a page that LOADED counts as evidence even
-    when an earlier one 404'd (replay: a 404 then a 200 on the chess board,
-    a 429 then a 200 on Google Maps — both refuted by the first cut, one of
-    them human-approved)."""
-    consulted, substantive, empties = 0, 0, []
-    for r in rows:
-        name = str(r.get("name") or "").strip().lower()
-        if name not in _WEB_TOOLS or r.get("_synthetic"):
-            continue
-        content = str(r.get("content") or "")
-        if name == "browser":
-            try:  # §4RZ step 5: a stopped page load read nothing
-                from ..utils.tool_stop import is_user_interrupted
-                if is_user_interrupted(content):
-                    consulted += 1
-                    empties.append("browser: stopped by the user")
-                    continue
-            except Exception:  # noqa: BLE001
-                pass
-            args = r.get("arguments") if isinstance(r.get("arguments"), dict) else {}
-            from ..tools.browser_support import browser_effective_call
-            op = browser_effective_call(args)[0]      # r1: evaluate/fill ran as interact
-            if op in _BROWSER_ACTION_OPS:
-                # a click / interact whose page loaded is a read (review §4IY); one that errored is
-                # a failed action, not an absent source
-                if not _BROWSER_HARD_EMPTY_RE.search(content) and len(content.strip()) >= 40:
-                    consulted += 1; substantive += 1
-                continue
-            if op not in _BROWSER_READ_OPS:
-                continue
-            # The runtime gate's 40-character page floor is a STEER
-            # threshold; for a label it is not evidence of nothing. Replay:
-            # a 16-character page ("Start Soundscape") that the reply
-            # described exactly was refuted. A page counts as empty here
-            # only on a browser error or an HTTP 4xx/5xx — never on length.
-            consulted += 1
-            m = _BROWSER_HARD_EMPTY_RE.search(content)
-            if m:
-                empties.append("browser: " + m.group(0).replace("_", " ").lower())
-            else:
-                substantive += 1
-            continue
-        a = assess_turn_evidence([r])
-        consulted += a.consulted
-        substantive += a.substantive
-        empties.extend(a.empty)
-    if consulted == 0 or substantive > 0:
-        return None
-    # a substantive LOCAL read is evidence too: "the web search didn't turn up anything, so I
-    # answered from requirements.txt" (review §4IY)
-    for r in rows:
-        if str(r.get("name") or "").strip().lower() in _LOCAL_READ_TOOLS and not r.get("_synthetic"):
-            c = str(r.get("content") or "")
-            if len(c.strip()) >= 40 and not re.match(r"\s*(?:Error|SYSTEM ERROR|STATUS:\s*ERROR)", c):
-                return None
+    """Every web retrieval of the turn found nothing, NO other call of the turn
+    found anything either, and the reply asserts an answer without saying so.
 
-    class _A:                       # the shape the rest of the check reads
-        empty = empties
-    a = _A()
-    # a successful command this turn is evidence (search failed → curl → answer)
+    §5AV V-2: any row that succeeded ends the check, whatever the tool (a photo
+    looked at, a memory found, a run's log, a weather report, a page that loaded
+    after an earlier error) — the check used to know four local tools by name.
+    What "found nothing" means is `evidence_gate._empty_reason`, one rule."""
+    empties: List[str] = []
     for r in rows:
-        # §4XO run 7: so is a page fetched through the lab ("deploy it" → `lab http` 200 was booked "every
-        # retrieval came back empty (browser: status: error)" — the browser had been refused the tailnet URL)
-        if (str(r.get("name") or "").strip().lower() == "lab" and not r.get("_synthetic")
-                and (_LAB_HTTP_OK_RE.match(str(r.get("content") or "").lstrip())
-                     or _LAB_DEPLOY_PROBE_OK_RE.match(str(r.get("content") or "").lstrip()))):
-            return None
-        if str(r.get("name") or "").strip().lower() == "execute":
-            c = str(r.get("content") or "")
-            m = re.search(r"EXIT CODE:\s*(\d+)", c)
-            # no output floor: `curl -o /dev/null -w "%{http_code}"` prints
-            # three characters and IS the verification (replay 9fa6dc99)
-            if m and m.group(1) == "0":
+        if r.get("_synthetic"):
+            continue
+        name = str(r.get("name") or "").strip().lower()
+        content = r.get("content") or ""
+        args = r.get("arguments") if isinstance(r.get("arguments"), dict) else {}
+        if name == "browser" and not is_user_interrupted(content):
+            # never on length: a 16-character page ("Start Soundscape") that the
+            # reply described exactly was refuted by the gate's 40-character floor
+            if _BROWSER_ANSWERED_RE.search(content):
                 return None
-    if _ACK_RE.search(body):
+            if not (r.get("is_error") or _BROWSER_ERROR_RE.search(content)):
+                return None
+            # a click / screenshot that errored is a failed action, not an absent source
+            if browser_effective_call(args)[0] in _BROWSER_READ_OPS:
+                empties.append("browser: status: error")
+            continue
+        reason = _empty_reason(name, args, content, bool(r.get("is_error")))
+        if reason is None:
+            return None
+        if name in _WEB_TOOLS:
+            empties.append(reason)
+    if not empties or _ACK_RE.search(body) or len(_words(body)) < _ASSERTIVE_MIN_WORDS:
         return None
-    if len(_words(body)) < _ASSERTIVE_MIN_WORDS:
-        return None
-    reasons = "; ".join(a.empty[:3])
     return (f"every retrieval this turn came back empty or unrelated "
-            f"({reasons}) and the reply asserts an answer without saying so")
+            f"({'; '.join(empties[:3])}) and the reply asserts an answer without saying so")
 
 
 def _check_reply_language(request: str, body: str) -> Optional[str]:

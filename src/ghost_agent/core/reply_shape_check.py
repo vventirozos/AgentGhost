@@ -114,6 +114,7 @@ _NO_ANSWER_HEAD_RE = re.compile(
 #: language otherwise).
 _RAW_REQUEST_RE = re.compile(
     r"\b(?:raw|verbatim|exact|full|unmodified|complete)\s+(?:tool\s+)?(?:output|result|log|stdout)\b"
+    r"|\bpaste\s+(?:me\s+)?(?:the|its|that)\s+(?:\w+\s+)?(?:output|result|log|stdout)\b"      # §5AV v9
     r"|\bverbatim\b|\bword[- ]for[- ]word\b"
     r"|\bas[- ]is\b|\bdon'?t\s+(?:summari[sz]e|interpret)\b"
     r"|αυτολεξεί|κατά\s+λέξη",
@@ -169,15 +170,28 @@ def refute_no_answer_fallback(reply: str) -> List[str]:
             "evidence, not a finding"]
 
 
+_RUNNING_JOB_RE = re.compile(r"\brunning\b[^.\n]{0,30}\bjob\s+#?\d|\bjob\s+#?\d+\b[^.\n]{0,20}\brunning\b", re.IGNORECASE)
+
+
 def refute_narration_only(reply: str, *, n_real_tools: int,
-                          tool_names=(), request: str = "") -> List[str]:
+                          tool_names=(), request: str = "", tool_rows=()) -> List[str]:
     """One issue when ``reply`` is nothing but working narration after the
     turn ran tools (§4GH). Empty list otherwise — never a pass. ``request``
-    lets figures echoed from the user's message count as echoes (§4JI)."""
-    from .reply_smoothing import narration_only, strip_system_notes
+    lets figures echoed from the user's message count as echoes (§4JI).
+
+    §5AV v7: "I'll run it tonight" after a task was really created
+    (``tool_rows``), or "It is running as job 3", reports a fact."""
+    from .reply_smoothing import _SENT_SPLIT_RE, _is_work_beat, narration_only, strip_system_notes
     if int(n_real_tools or 0) < 1:
         return []
     if any(str(n).strip().lower() == "image_generation" for n in (tool_names or ())):
+        return []
+    for r in tool_rows or ():
+        out = r.get("content") if isinstance(r, dict) and r.get("name") == "manage_tasks" else None
+        if (getattr(getattr(out, "status", None), "value", None) == "ok"
+                and str((getattr(out, "call_args", None) or {}).get("action") or "").lower() in ("create", "watch")):
+            return []
+    if any(_RUNNING_JOB_RE.search(s) and not _is_work_beat(s) for s in _SENT_SPLIT_RE.split(str(reply or ""))):
         return []
     if not narration_only(strip_system_notes(reply or ""), request=request):
         return []

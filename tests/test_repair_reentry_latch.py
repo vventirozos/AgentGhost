@@ -77,7 +77,7 @@ def _agent(monkeypatch, *, write_first: bool):
                                                   "content": "print('hello world')"}))
     ctx.llm_client.chat_completion = AsyncMock(side_effect=[
         _resp("Working.", first),                                   # closes the task
-        _resp("Task 1 is done: app.py written."),                   # final → gate
+        _resp("Task 1 is done: app.py is written and works."),                   # final → gate
         _resp("Running it.", [_tc("c2", "execute", {"command": "python app.py"})]),
         _resp("Verified: app.py runs and prints hello world."),     # final
         _resp("(unreachable)"),

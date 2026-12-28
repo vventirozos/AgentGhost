@@ -562,9 +562,6 @@ def test_the_rejected_draft_is_carried_with_its_note():
     ctx = type("Ctx", (), {})()
     _po_note_carry(ctx, "r1", 0, d)
     assert _with_carry(ctx, "r1", "CRITICAL: down").startswith(SAID)
-    wired = [c for _, c in _agent_calls("_po_note_carry") if any(
-        isinstance(x, ast.Call) and ast.unparse(x.func) == "draft_with_note" for x in c.args)]
-    assert len(wired) == 1
 
 
 # ── review 2, the tool half ──────────────────────────────────────────────

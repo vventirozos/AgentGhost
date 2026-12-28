@@ -606,8 +606,7 @@ class TestHumanLabelWins:
 
 class TestWholeChainGuard:
     """_record_late_verdict must yield ENTIRELY to a human label — not just
-    the sidecar write (R1 review: the stream re-render, lesson retraction,
-    follow-up filing, and the next-turn banner all ran anyway)."""
+    the sidecar write (R1 review: the stream re-render ran anyway)."""
 
     def _fake_self(self, cached, locked=True):
         calls = []
@@ -620,8 +619,7 @@ class TestWholeChainGuard:
                 ("backfill", a)),
             _emit_late_outcome_correction=lambda *a, **k: calls.append(
                 ("emit", a)),
-            _file_refute_followup_tasks=lambda *a, **k: calls.append(
-                ("followups", a)),
+            _relabel_episode=lambda *a, **k: None, _shape_missed_twice=lambda *a, **k: False,
             _critic_async_enabled=lambda: False,
             _record_withheld_verdict=lambda tid, oc, reason="": None,   # §4FN measurement channel
         )
@@ -641,7 +639,7 @@ class TestWholeChainGuard:
                             extra={"req_id": "r1", "human_labeled": True})
         fake, calls = self._fake_self(cached)
         GhostAgent._record_late_verdict(fake, self._refuted(), "c" * 32)
-        assert calls == []   # no backfill, no re-render, no follow-ups
+        assert calls == []   # no backfill, no re-render
 
     def test_whole_chain_proceeds_without_the_stamp(self):
         # Over-removal guard (§4AN lesson): the gate must not block the
@@ -686,46 +684,6 @@ class TestWholeChainGuard:
         c.update_outcome(t2.id, "failed", reason="x", source="verifier_late")
         assert locked(t2.id) is False
 
-    def test_withheld_write_revokes_the_banner(self, tmp_path):
-        # R3 review: when the human label lands in the DEFERRAL window,
-        # the banner was enqueued after the route's revoke ran — the
-        # withheld-write callback must drop it (and never book calibration
-        # for a verdict the corpus refused).
-        from ghost_agent.core.agent import GhostAgent
-        c = _collector(tmp_path)
-        t = _write_traj(c, "r1")
-        cached = Trajectory(id=t.id, session_id="r1",
-                            outcome=Outcome.UNKNOWN.value,
-                            extra={"req_id": "r1"})
-        drops = []
-        update_calls = []
-
-        class _RefusingRec:
-            enabled = True
-            iter_trajectories = c.iter_trajectories
-
-            def update_outcome(self, *a, **k):
-                update_calls.append(a)
-                return "withheld"    # a human label stands on disk
-
-        fake = SimpleNamespace(
-            context=SimpleNamespace(
-                trajectory_collector=_RefusingRec(),
-                _recent_trajectories_for_correction={"fp": cached},
-            ),
-            _drop_pending_corrections_for=lambda tid: drops.append(tid),
-            _record_withheld_verdict=lambda tid, oc, reason="": None,   # §4FN measurement channel
-        )
-
-        async def go():
-            GhostAgent._backfill_trajectory_outcome(fake, t.id, "failed",
-                                                    "late refute")
-            await asyncio.sleep(0.05)
-
-        asyncio.run(go())
-        assert drops == [t.id]
-        assert cached.outcome == Outcome.UNKNOWN.value   # cache untouched
-
     def test_plain_write_failure_does_not_revoke_the_banner(self, tmp_path):
         # R4: a disk error (False) must NOT be conflated with "a human
         # label won" ("withheld") — revoking the banner on ENOSPC would
@@ -736,7 +694,6 @@ class TestWholeChainGuard:
         cached = Trajectory(id=t.id, session_id="r1",
                             outcome=Outcome.UNKNOWN.value,
                             extra={"req_id": "r1"})
-        drops = []
 
         class _BrokenRec:
             enabled = True
@@ -750,7 +707,6 @@ class TestWholeChainGuard:
                 trajectory_collector=_BrokenRec(),
                 _recent_trajectories_for_correction={"fp": cached},
             ),
-            _drop_pending_corrections_for=lambda tid: drops.append(tid),
             _record_withheld_verdict=lambda tid, oc, reason="": None,   # §4FN measurement channel
         )
 
@@ -760,7 +716,6 @@ class TestWholeChainGuard:
             await asyncio.sleep(0.05)
 
         asyncio.run(go())
-        assert drops == []                       # banner stands
         assert cached.outcome == Outcome.UNKNOWN.value
 
 
@@ -816,24 +771,6 @@ class TestFeedbackEndpoint:
             r = c.post("/api/feedback", headers=self.HDRS,
                        json={"request_id": "ghost", "signal": "positive"})
             assert r.status_code == 404
-
-    def test_a_human_label_revokes_the_queued_machine_correction(self, tmp_path):
-        # A human label revokes any queued machine correction banner for the
-        # turn, on EVERY ok including an idempotent repeat. (§4TD: the lesson
-        # outcome flush that ran beside it is removed with the lesson store.)
-        c_ = _collector(tmp_path)
-        t = _write_traj(c_, "r9")
-        app = self._make_app(c_)
-        agent = app.state.agent
-        with self._client(app) as c:
-            r = c.post("/api/feedback", headers=self.HDRS,
-                       json={"request_id": "r9", "signal": "negative"})
-            assert r.status_code == 200
-            agent._drop_pending_corrections_for.assert_called_with(t.id)
-            r2 = c.post("/api/feedback", headers=self.HDRS,
-                        json={"request_id": "r9", "signal": "negative"})
-            assert r2.status_code == 200 and r2.json().get("unchanged")
-            assert agent._drop_pending_corrections_for.call_count == 2
 
     def test_sidecar_write_failure_is_503(self, tmp_path, monkeypatch):
         c_ = _collector(tmp_path)

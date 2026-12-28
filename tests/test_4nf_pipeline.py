@@ -9,7 +9,6 @@ off, no planner snapshot without the planner."""
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -37,55 +36,6 @@ def test_the_owner_switch_is_gone(production, monkeypatch):
     deleted with its branch; setting the old env var changes nothing."""
     assert not hasattr(A, "_verifier_shows_owner")
     assert not hasattr(GhostAgent, "_notify_owner_correction")
-
-
-def _refuted():
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-    return VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.95,
-                        issues=["the date is wrong"], reasoning="r")
-
-
-def _uncertain_with_facts():
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-    r = VerifyResult(verdict=VerifyVerdict.UNCERTAIN, confidence=0.6, issues=[], reasoning="r")
-    r.unverified_facts = ["Acme Corp", "1987"]
-    return r
-
-
-def _late_agent(monkeypatch):
-    a = GhostAgent.__new__(GhostAgent)
-    a.context = SimpleNamespace(memory_system=None, trajectory_collector=None)
-    for name in ("_backfill_trajectory_outcome", "_emit_late_outcome_correction",
-                 "_relabel_episode", "_file_refute_followup_tasks"):
-        monkeypatch.setattr(a, name, lambda *x, **k: None, raising=False)
-    a._pending_corrections = []
-    a._save_pending_corrections = lambda: None
-    notices = []          # §4NM: the owner notice is gone; kept as an always-empty witness
-    monkeypatch.setattr(a, "_critic_async_enabled", lambda: True)
-    return a, notices
-
-
-def test_a_late_refute_queues_no_banner_and_sends_no_notice(production, monkeypatch):
-    """2 of the last 3 corrections shown to the owner were false; one was
-    shown twice in one reply. The verdict still lands in the corpus."""
-    a, notices = _late_agent(monkeypatch)
-    a._record_late_verdict(_refuted(), "traj-1", conv_fp="conv1")
-    assert a._pending_corrections == [] and notices == []
-
-
-def test_the_old_switch_does_not_bring_the_refute_back(production, monkeypatch):
-    monkeypatch.setenv("GHOST_VERIFIER_SHOW_OWNER", "1")
-    a, notices = _late_agent(monkeypatch)
-    a._record_late_verdict(_refuted(), "traj-1", conv_fp="conv1")
-    assert a._pending_corrections == [] and notices == []
-
-
-def test_no_source_caveat_is_queued(production, monkeypatch):
-    a, _ = _late_agent(monkeypatch)
-    monkeypatch.setattr(A, "_source_caveat_enabled", lambda: True)
-    monkeypatch.setenv("GHOST_VERIFIER_SHOW_OWNER", "1")          # deleted switch: no effect
-    assert a._queue_source_caveat(_uncertain_with_facts(), "conv1", "traj-1") is False
-    assert a._pending_corrections == []
 
 
 # ── the correction judge runs beside the turn ─────────────────────────
@@ -186,31 +136,3 @@ async def test_the_episode_record_does_not_hold_the_reply(monkeypatch, tmp_path)
 
 
 # ── fresh-reader round ────────────────────────────────────────────────
-
-def test_a_correction_queued_before_the_switch_is_not_shown(production, monkeypatch):
-    """Bound corrections live 24 h and survive a restart: the reader must be
-    silent too, not only the writers."""
-    a = GhostAgent.__new__(GhostAgent)
-    a.context = SimpleNamespace()
-    a._save_pending_corrections = lambda: None
-    import time as _t
-    a._pending_corrections = [{"note": "the date is wrong", "conv": "c1", "traj": "t", "ts": _t.monotonic(), "member": False},
-                              {"note": "member note", "conv": "c2", "traj": "t2", "ts": _t.monotonic(), "member": True}]
-    msgs = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "q2"}]
-    a._consume_pending_corrections(msgs, conv_fp="c1")
-    assert a._active_correction == ""
-    assert [c["note"] for c in a._pending_corrections] == ["member note"]      # a member's stays
-
-
-def test_a_members_correction_still_reaches_the_member(production, monkeypatch):
-    """§4LH: members are verified after the reply so a correction reaches
-    their next message — the operator's silence was about the owner."""
-    from ghost_agent.utils.logging import requester_role_context
-    a, notices = _late_agent(monkeypatch)
-    tok = requester_role_context.set("member")
-    try:
-        a._record_late_verdict(_refuted(), "traj-m", conv_fp="convm")
-    finally:
-        requester_role_context.reset(tok)
-    assert a._pending_corrections and a._pending_corrections[0]["member"] is True
-    assert notices == []                                   # the OWNER notice stays silent

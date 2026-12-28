@@ -80,10 +80,13 @@ def test_not_quote_bound_marker_counts():
         qb.quote_bound_context.reset(tok)
 
 
-def test_streamed_reply_keeps_the_old_reading():
+def test_streamed_reply_is_read_as_delivered():
+    """§5AV V-1: this pinned the defect ("the text is already on screen"): the
+    frame filter hides every marker before it reaches the screen."""
     tok = qb.quote_bound_context.set("append")
     try:
-        assert _kinds(WORD_REQ, MARKED) == ["word_cap"]
+        assert qb.check_reply_append(MARKED, TOOLS, [])[0].strip() == "Canberra"
+        assert _kinds(WORD_REQ, MARKED) == []
     finally:
         qb.quote_bound_context.reset(tok)
 
@@ -122,8 +125,8 @@ def test_own_words_still_count(inline):
 
 
 def test_marker_in_code_is_content(inline):
-    fenced = f'```\nCanberra [src: "{SRC}"]\n```'
-    assert _kinds(WORD_REQ, fenced) == ["word_cap"]
+    assert _kinds(WORD_REQ, f'```\nCanberra [src: {SRC}]\n```') == ["word_cap"]
+    assert _kinds(WORD_REQ, f'```\nCanberra [src: "{SRC}"]\n```') == []          # §5AV: delivered without it
 
 
 # ── the invariant, swept ─────────────────────────────────────────────────────

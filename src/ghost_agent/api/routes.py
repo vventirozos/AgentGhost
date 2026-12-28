@@ -1780,12 +1780,24 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         if _t is not None:
             await asyncio.shield(_t)
 
+    _kept_answer = ""                   # §5AV E-2: the finished answer of a turn cancelled while it was rewritten
+
+    def _stopped_text() -> str:
+        return f"{_kept_answer.rstrip()}\n\n{_STOPPED_ALONE}" if _kept_answer else _STOPPED_ALONE
+
     async def _persist_stopped() -> None:
-        """A hard stop: the question alone. One that was still waiting ends now; its store waits."""
+        """A hard stop: the question alone (and the answer that was being rewritten).
+        One that was still waiting ends now; its store waits."""
         if _my_write is None or _my_write.ran:
-            await _persist_whole(_STOPPED_ALONE)
+            await _persist_whole(_stopped_text())
         else:
-            _persist_in_background(_STOPPED_ALONE)
+            _persist_in_background(_stopped_text())
+
+    def _stopped_frames():
+        """What a hard stop shows: nothing, or the answer that was being rewritten."""
+        if _kept_answer:
+            yield f"data: {json.dumps({'choices': [{'delta': {'content': _stopped_text()}}]})}\n\n".encode()
+        yield b"data: [DONE]\n\n"           # a hard stop: end the stream properly
 
     def _turn_entry(task):
         from ..core.turns import get_turn_registry as _gtr_e
@@ -1801,9 +1813,11 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         """The turn. §5AU: a finished reply is stored from here, in the step that frees the
         turn lock, so the next request finds it whether or not this one's client reads.
         When only the checks after the answer broke, the answer is the reply, and says so."""
+        nonlocal _kept_answer
         try:
             _out = await _turn_or_its_answer()
-        except BaseException:
+        except BaseException as e:
+            _kept_answer = str(getattr(e, "ghost_kept", "") or "")
             if _my_write is not None:
                 _my_write.storing = True        # who ends the request stores its question next
             raise
@@ -1866,7 +1880,8 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             if not task.done():
                 await asyncio.wait({task}, timeout=FINISHING_TURN_WAIT_S if _finishing else CLOSED_TURN_WAIT_S)
             _note = f"_(Turn cancelled: {_stop_why}.)_" if _stop_why else STREAM_CUT_NOTE
-            _text = f"{shown.rstrip()}\n\n{_note}".lstrip()
+            # §5AV E-2: a finished answer, not the start of its rewrite
+            _text = f"{(_kept_answer or shown).rstrip()}\n\n{_note}".lstrip()
             if task.done() and not task.cancelled():
                 if task.exception() is not None:
                     _text = _failure_text((f"{shown.rstrip()}\n\n" if shown.strip() else "")
@@ -1876,6 +1891,8 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                     if isinstance(_reply, str):
                         _text = _reply                  # finished after all: whole, no mark
                     elif hasattr(_reply, "aclose"):
+                        _kept_u = str(getattr(_entry, "kept_answer", "") or "")
+                        _text = f"{_kept_u.rstrip()}\n\n{_note}" if _kept_u else _text
                         await _reply.aclose()           # an unstarted streamed final: its tail closes the turn
             await _persist_in_order(_text)
 
@@ -2006,7 +2023,8 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                         if _plain.cancelled():
                             _plain_taken = True
                             await _persist_stopped()
-                            yield b"data: [DONE]\n\n"     # a hard stop: end the stream properly
+                            for _sf in _stopped_frames():
+                                yield _sf
                             return
                         _plain_taken = True
                         (content, created_time, req_id), _plain_ctx = _plain.result()
@@ -2068,7 +2086,8 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                                 yield _rf
                             pretty_log("Reply Stream", f"{request_id} stopped — streamed text retracted",
                                        icon=Icons.WARN)
-                            yield b"data: [DONE]\n\n"
+                            for _sf in _stopped_frames():
+                                yield _sf
                             return
                         _taken = True
                         (content, created_time, req_id), _turn_ctx = _turn.result()
@@ -2092,6 +2111,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                     from ..core.agent import strip_raw_orphan_reasoning
                     from ..core.sessions import utf16_len
                     _stream_ended = False
+                    _final_entry = _turn_entry_by_id(req_id)        # §5AV: a hang-up unregisters it before the close below
                     _held_done = b""        # §5AU: sent once the reply is stored — a client that asks again on it finds it
                     try:
                         # §4SB r7: the tap's retract frames yield INSIDE the guarded
@@ -2126,6 +2146,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                     finally:
                         if not _stream_ended:
                             _entry = _turn_entry_by_id(req_id)      # read before the close unregisters it
+                            _cut_kept = str(getattr(_final_entry, "kept_answer", "") or "")
                             _cut_note = (f"_(Turn cancelled: {_entry.reason}.)_"
                                          if _entry is not None and _entry.cancelled else STREAM_CUT_NOTE)
                             # §4SB r6 (review MAJOR): the final's drain hands back the
@@ -2156,6 +2177,8 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                             try:
                                 _cut_pre = "".join(_pre)
                                 _cut = (_cut_pre + strip_raw_orphan_reasoning("".join(_acc))).rstrip()
+                                if _cut_kept and _cut_kept.strip() not in _cut:     # §5AV E-2: left while it was rewritten
+                                    _cut_pre, _cut = "", _cut_kept.rstrip()
                                 if not _held_done and not _cut.endswith(_cut_note):
                                     _cut = f"{_cut}\n\n{_cut_note}".lstrip()
                                 _persist_in_background(_cut, utf16_len(_cut_pre))
@@ -2262,11 +2285,14 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         # a caller's stop (the server going down) still travels.
         from ..core.turns import get_turn_registry as _gtr_stop
         if not _gtr_stop(agent).task_was_stopped(asyncio.current_task()):
-            _persist_in_background(STREAM_CUT_NOTE)     # §5AU: the question, and that it was cut
+            # §5AU: the question, and that it was cut (§5AV: with the answer that was being rewritten)
+            _persist_in_background(f"{_kept_answer.rstrip()}\n\n{STREAM_CUT_NOTE}".lstrip())
             raise
-        await _persist_stopped()
-        return JSONResponse({"error": {"message": "the request was stopped before it produced a reply",
-                                       "type": "TurnCancelled"}}, status_code=409)
+        if not _kept_answer:
+            await _persist_stopped()
+            return JSONResponse({"error": {"message": "the request was stopped before it produced a reply",
+                                           "type": "TurnCancelled"}}, status_code=409)
+        content, created_time, req_id = _stopped_text(), int(time.time()), request_id or ""
     except Exception as e:
         # The detailed stack lives in the log. The wire response gets a
         # generic message + an opaque exception type so a malformed-body
@@ -4358,20 +4384,6 @@ async def feedback(request: Request):
         str(body.get("source") or "")[:80],
     )
     if result.get("ok"):
-        # A human label revokes any queued machine correction banner for the
-        # turn — the verdict-then-label ordering is the common one, and the
-        # banner would otherwise apologize on the next reply for an answer
-        # the human just endorsed. On EVERY ok including idempotent repeats
-        # (R2): it is no-op-safe, and repeating it heals the case where the
-        # first attempt's post-write path failed after the label landed.
-        # (§4TD: the lesson-outcome credit that also ran here is removed
-        # with the lesson store.)
-        try:
-            drop = getattr(agent, "_drop_pending_corrections_for", None)
-            if callable(drop):
-                drop(result.get("trajectory_id"))
-        except Exception:  # noqa: BLE001 — the banner drop must not fail the label
-            pass
         if signal == "negative" and not result.get("unchanged"):
             # §4SZ: a thumbs-down no longer feeds a replay; what changes the
             # agent is a rule the owner states — the client shows this once

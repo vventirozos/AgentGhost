@@ -287,6 +287,16 @@ def delivered(t: dict) -> bool:
     return not _UNDELIVERED.search(str(t.get("final_response") or ""))
 
 
+def _form_missed_again(verdicts: List[dict]) -> bool:
+    """§5AV e7: a rewrite that still misses only the asked form is not a wrong answer (`_shape_missed_twice`)."""
+    from types import SimpleNamespace
+    from .agent import GhostAgent
+    refutes = [v for v in verdicts if v.get("verdict") == "REFUTED"]
+    issues = [str(i).strip() for i in (refutes[-1].get("issues") or [])] if len(refutes) > 1 else []
+    return (GhostAgent._delivery_shape_only(SimpleNamespace(issues=issues))
+            and not any(i.startswith("empty_evidence:") for i in issues))
+
+
 def detect(traj: dict, turn_row: Optional[dict], quote_rows: List[dict], verdicts: List[dict],
            history_context: str = "", tool_names: Iterable[str] = ()) -> Dict[str, Optional[bool]]:
     """Every detector over one owner turn. ``None`` = not measured on this
@@ -322,7 +332,8 @@ def detect(traj: dict, turn_row: Optional[dict], quote_rows: List[dict], verdict
         v.get("verdict") == "REFUTED"
         and (str(v.get("route") or "") in _MECH_ROUTES or v.get("override"))
         and str(v.get("override") or "") not in _MODEL_OVERRIDES
-        for v in verdicts)
+        for v in list(verdicts)[-1:]                 # §5AV e1: the LAST row is the shipped answer's
+        if not _form_missed_again(verdicts))
     # §4PM: real FAILED calls only — guard refusals and questions to the user
     # are not failures (39 of 53 knowledge_base "failures" were guards). A
     # live row carries each call's class from its outcome; history reads text.

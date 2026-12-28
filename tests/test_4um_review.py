@@ -4,7 +4,6 @@ the minors (the whole reply as summary, legacy auto-closed = ready, live marking
 ask, the notify promise on a ready project, a killed request's entries, the backfill, the owner's close)."""
 from __future__ import annotations
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -427,13 +426,19 @@ def test_the_backfill_is_idempotent_and_an_older_deploy_never_overwrites_a_newer
 def test_the_backfill_dry_run_changes_nothing_in_the_database(tmp_path, store):
     pid, _ = _built(store)
     db = tmp_path / "mem" / "projects.db"
-    before = hashlib.sha256(db.read_bytes()).hexdigest()
+
+    def rows():             # not the file's bytes: a connection closed in between moves the log into the file
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(db)) as c:
+            return list(c.iterdump())
+    before = rows()
     run = subprocess.run([sys.executable, str(ROOT / "scripts" / "backfill_project_change.py"),
                           "--memory-dir", str(tmp_path / "mem"), "--sandbox-root", str(tmp_path / "sb"),
                           "--project", pid, "--ask", "x", "--added", "a.js", "--ts", "2026-11-12 19:57"],
                          capture_output=True, text=True, timeout=60)
     assert run.returncode == 0 and "dry run" in run.stdout, run.stderr
-    assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+    assert before and rows() == before
 
 
 def test_a_defect_report_on_a_ready_project_is_recorded(store):

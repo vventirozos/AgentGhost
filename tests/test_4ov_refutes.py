@@ -111,7 +111,6 @@ def late_agent(monkeypatch):
     ag.context = SimpleNamespace(verifier=None, trajectory_collector=None)
     ag._human_label_locked = lambda tid: False
     ag._strong_verdict_for = lambda tid: None
-    ag._queue_source_caveat = lambda *a, **k: None
     ag._backfill_trajectory_outcome = MagicMock()
     ag._emit_late_outcome_correction = MagicMock()
     ag._relabel_episode = MagicMock()
@@ -130,7 +129,7 @@ def _refute(override=""):
 def test_a_judge_only_refute_changes_nothing_but_is_recorded(late_agent, monkeypatch):
     lines = []
     monkeypatch.setattr(A, "pretty_log", lambda t, m, **k: lines.append((m, k.get("level", "INFO"))))
-    late_agent._record_late_verdict(_refute(), "tid-1", conv_fp="c")
+    late_agent._record_late_verdict(_refute(), "tid-1")
     late_agent._backfill_trajectory_outcome.assert_not_called()
     late_agent._relabel_episode.assert_not_called()
     late_agent._record_withheld_verdict.assert_called_once()
@@ -140,7 +139,7 @@ def test_a_judge_only_refute_changes_nothing_but_is_recorded(late_agent, monkeyp
 
 def test_a_grounded_refute_keeps_its_consequences(late_agent, monkeypatch):
     monkeypatch.setattr(A, "pretty_log", lambda *a, **k: None)
-    late_agent._record_late_verdict(_refute("web-exec"), "tid-2", conv_fp="c")
+    late_agent._record_late_verdict(_refute("web-exec"), "tid-2")
     late_agent._backfill_trajectory_outcome.assert_called_once()
     assert late_agent._backfill_trajectory_outcome.call_args.args[:2] == ("tid-2", "failed")
 
@@ -148,7 +147,7 @@ def test_a_grounded_refute_keeps_its_consequences(late_agent, monkeypatch):
 def test_the_switch_restores_the_consequences(late_agent, monkeypatch):
     monkeypatch.setenv("GHOST_JUDGE_REFUTE_CONSEQUENCES", "1")
     monkeypatch.setattr(A, "pretty_log", lambda *a, **k: None)
-    late_agent._record_late_verdict(_refute(), "tid-3", conv_fp="c")
+    late_agent._record_late_verdict(_refute(), "tid-3")
     late_agent._backfill_trajectory_outcome.assert_called_once()
 
 
@@ -156,7 +155,7 @@ def test_a_confirm_is_untouched(late_agent, monkeypatch):
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
     monkeypatch.setattr(A, "pretty_log", lambda *a, **k: None)
     late_agent._record_late_verdict(VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.9,
-                                                 reasoning="ok", issues=[]), "tid-4", conv_fp="c")
+                                                 reasoning="ok", issues=[]), "tid-4")
     assert late_agent._backfill_trajectory_outcome.call_args.args[:2] == ("tid-4", "passed")
     late_agent._record_withheld_verdict.assert_not_called()
 
@@ -174,7 +173,7 @@ def test_a_low_confidence_refute_is_not_recorded_as_a_failure(late_agent, monkey
     monkeypatch.setattr(A, "pretty_log", lambda *a, **k: None)
     r = _refute()
     r.confidence = 0.5
-    late_agent._record_late_verdict(r, "tid-5", conv_fp="c")
+    late_agent._record_late_verdict(r, "tid-5")
     late_agent._record_withheld_verdict.assert_not_called()
     late_agent._backfill_trajectory_outcome.assert_not_called()
 

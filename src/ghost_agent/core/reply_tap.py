@@ -105,6 +105,7 @@ class ReplyTap:
         self.outcome = "not streamed"
         self.lead = ""              # §4MU: text the finalize will put at the reply's head
         self.quote_view = False     # §4OJ-c: show the reply with its quote markers hidden
+        self.quote_sources = None   # §5AV n11: a callable, the evidence a quote is looked up in
         self._qf = None             # the generation's MarkerFilter
         self._qf_len = 0
         self._qf_seen = ""
@@ -179,7 +180,7 @@ class ReplyTap:
         if self.quote_view:                  # §4OJ-c: markers never reach the screen (r5: one append-only
             if self._qf is None or len(text) < self._qf_len or not text.startswith(self._qf_seen):
                 from .quote_bound import MarkerFilter       # machine per generation, fed the NEW text only)
-                self._qf, self._qf_len, self._qf_seen = MarkerFilter(), 0, ""
+                self._qf, self._qf_len, self._qf_seen = MarkerFilter(self.quote_sources), 0, ""
             self._qf.feed(text[self._qf_len:])
             self._qf_len, self._qf_seen = len(text), text[:64]
             text = self._qf.text()
@@ -274,7 +275,7 @@ class ReplyTap:
         if not self.quote_view:
             return text
         from .quote_bound import MarkerFilter
-        f = MarkerFilter()
+        f = MarkerFilter(self.quote_sources)
         f.feed(text)
         f.finish()
         return f.text()

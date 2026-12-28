@@ -1,6 +1,4 @@
-"""Edit-churn brake + late-refute follow-up tasks (2026-07-25).
-
-Two halves of the same incident pair:
+"""Edit-churn brake (2026-07-25; the tasks a late refute once filed are removed, §5AV E-4).
 
 * req 646e9b7e made 16 successive blind edits to index.html before its
   first browser load (turn 23 of 40), burned the whole turn budget, and
@@ -8,12 +6,6 @@ Two halves of the same incident pair:
   mutations of ONE file with no intervening run/render, a steer now
   demands verification; execute/browser/manage_services success resets
   the counters; at most ``_EDIT_CHURN_MAX_STEERS`` steers per request.
-
-* the same request's LATE REFUTED named concrete leftovers ("line 1981
-  still passes count") and the knowledge went nowhere but a banner.
-  High-confidence late refutes now file the named issues as bounded,
-  deduped project tasks (``_file_refute_followup_tasks``) so the next
-  turn / autoadvance picks them up.
 """
 
 from __future__ import annotations
@@ -27,7 +19,6 @@ from ghost_agent.core.agent import (
     _EDIT_CHURN_MAX_STEERS,
     _EDIT_CHURN_STEER_AFTER,
 )
-from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
 
 
 # --------------------------------------------------------------------------
@@ -198,119 +189,3 @@ async def test_prose_files_are_never_churn(agent, path):
 # --------------------------------------------------------------------------
 # Late-refute follow-up tasks
 # --------------------------------------------------------------------------
-
-def _refute(issues, conf=0.95):
-    return VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=conf,
-                        reasoning="refuted", issues=issues)
-
-
-def _store(status="ACTIVE", existing=()):
-    store = MagicMock()
-    store.get_project.return_value = {"id": "p1", "status": status}
-    store.list_tasks.return_value = [
-        {"description": d, "status": "PENDING"} for d in existing]
-    return store
-
-
-ISSUE_A = "Line 1981 still passes count to the Moves Drilled modal"
-ISSUE_B = "The detail modal never renders the nested weight entry"
-ISSUE_C = "Calendar month view still renders only one week of days"
-
-
-def test_files_bounded_deduped_tasks_on_active_project(agent):
-    store = _store()
-    agent.context.project_store = store
-    with patch("ghost_agent.core.agent.pretty_log"):
-        agent._file_refute_followup_tasks(
-            _refute([ISSUE_A, ISSUE_B, ISSUE_C]), "p1")
-    # Bounded at _REFUTE_TASK_MAX (2) even with 3 issues.
-    assert store.add_task.call_count == 2
-    filed = [c.args[1] for c in store.add_task.call_args_list]
-    assert all(d.startswith("Verifier follow-up: ") for d in filed)
-    assert ISSUE_A in filed[0]
-
-
-def test_existing_task_is_not_duplicated(agent):
-    store = _store(existing=[f"Verifier follow-up: {ISSUE_A}"])
-    agent.context.project_store = store
-    with patch("ghost_agent.core.agent.pretty_log"):
-        agent._file_refute_followup_tasks(_refute([ISSUE_A, ISSUE_B]), "p1")
-    filed = [c.args[1] for c in store.add_task.call_args_list]
-    assert len(filed) == 1 and ISSUE_B in filed[0]
-
-
-def test_short_issues_and_missing_project_are_skipped(agent):
-    store = _store()
-    agent.context.project_store = store
-    with patch("ghost_agent.core.agent.pretty_log"):
-        agent._file_refute_followup_tasks(_refute(["too short"]), "p1")
-        agent._file_refute_followup_tasks(_refute([ISSUE_A]), None)
-    assert store.add_task.call_count == 0
-
-
-@pytest.mark.parametrize("status", ["RELEASED", "ARCHIVED"])
-def test_terminal_immutable_projects_never_reopened(agent, status):
-    store = _store(status=status)
-    agent.context.project_store = store
-    with patch("ghost_agent.core.agent.pretty_log"):
-        agent._file_refute_followup_tasks(_refute([ISSUE_A]), "p1")
-    assert store.add_task.call_count == 0
-
-
-def test_done_project_respects_reopen_cap(agent):
-    """Refute-driven reopens share the defect_reopens budget: when the
-    atomic gate says the cap is hit, nothing is filed."""
-    store = _store(status="DONE")
-
-    def _gate_denies(pid, fn):
-        # Simulate a metadata window already at the cap: the callback runs
-        # but must NOT record ok (recent list stays full).
-        import time as _t
-        fn({"defect_reopens": [_t.time(), _t.time()]})
-    store._atomic_metadata_update.side_effect = _gate_denies
-    agent.context.project_store = store
-    with patch("ghost_agent.core.agent.pretty_log"):
-        agent._file_refute_followup_tasks(_refute([ISSUE_A]), "p1")
-    assert store.add_task.call_count == 0
-
-
-def test_done_project_under_cap_reopens_and_files(agent):
-    store = _store(status="DONE")
-
-    def _gate_allows(pid, fn):
-        fn({"defect_reopens": []})
-    store._atomic_metadata_update.side_effect = _gate_allows
-    agent.context.project_store = store
-    with patch("ghost_agent.core.agent.pretty_log"):
-        agent._file_refute_followup_tasks(_refute([ISSUE_A]), "p1")
-    assert store.add_task.call_count == 1
-
-
-def test_kill_switch_disables_filing(agent, monkeypatch):
-    monkeypatch.setenv("GHOST_REFUTE_FOLLOWUP_TASKS", "0")
-    store = _store()
-    agent.context.project_store = store
-    agent._file_refute_followup_tasks(_refute([ISSUE_A]), "p1")
-    assert store.add_task.call_count == 0
-
-
-async def test_record_late_verdict_wires_filing_with_project_id(agent):
-    agent.context.project_store = _store()
-    agent._backfill_trajectory_outcome = MagicMock()
-    with patch("ghost_agent.core.agent.pretty_log"):
-        agent._record_late_verdict(
-            _refute([ISSUE_A]), trajectory_id="traj1", conv_fp="c",
-            last_tool={"name": "execute", "content": "x"},
-            project_id="p1")
-    assert agent.context.project_store.add_task.call_count == 1
-
-
-async def test_low_confidence_refute_files_nothing(agent):
-    agent.context.project_store = _store()
-    agent._backfill_trajectory_outcome = MagicMock()
-    with patch("ghost_agent.core.agent.pretty_log"):
-        agent._record_late_verdict(
-            _refute([ISSUE_A], conf=0.5), trajectory_id="traj1",
-            conv_fp="c", last_tool={"name": "execute", "content": "x"},
-            project_id="p1")
-    assert agent.context.project_store.add_task.call_count == 0

@@ -127,8 +127,8 @@ def test_a_right_quote_does_not_clear_a_wrong_figure_beside_it():
 def test_code_is_untouched_and_markers_with_brackets_or_unclosed_do_not_eat_text():
     code = "Run:\n```bash\ncp a.txt .\ndocker build -t app .\nout = buf[src: src + n]\n```\nDone ."
     assert QB.apply_quotes(code, EV)[0] == code                      # no marker: nothing changes, not even "Done ."
-    out, _ = QB.apply_quotes('Use `x[src: y]` and it shipped [src: "with asynchronous i/o"] .', EV)
-    assert out.startswith("Use `x[src: y]` and it shipped") and "[src" not in out.replace("`x[src: y]`", "")
+    out, _ = QB.apply_quotes('Use `[src: y]` and it shipped [src: "with asynchronous i/o"] .', EV)     # §5AV: the whole span only
+    assert out.startswith("Use `[src: y]` and it shipped") and "[src" not in out.replace("`[src: y]`", "")
     br = QB.evidence_sources(["version 18.0 [beta] shipped today"])
     assert QB.apply_quotes('It shipped [src: "version 18.0 [beta] shipped"].', br)[0] == "It shipped."
     out, st = QB.apply_quotes('Released Sept 25 [src: "released on September 25\n\nNext, see [the docs](https://x.org) for more.', EV)
@@ -253,7 +253,7 @@ def test_near_verbatim_quotes_pass_but_a_changed_figure_or_name_does_not():
 
 
 def test_leftover_markers_never_reach_a_client():
-    assert QB.strip_leftover_markers('Hi [src: "x y z"] there ([src: "a b c"]).\n`k[src: v]`') == "Hi there.\n`k[src: v]`"
+    assert QB.strip_leftover_markers('Hi [src: "x y z"] there ([src: "a b c"]).\n`[src: v]` `k[src: v]`') == "Hi there.\n`[src: v]` `k`"
     assert QB.strip_leftover_markers("plain") == "plain"
     import ast
     from ghost_agent.api import routes as R
@@ -309,7 +309,7 @@ def test_long_whitespace_and_unclosed_fences_are_cheap_and_safe():
     QB.strip_leftover_markers(" " * 40_000 + "[src: y]")
     assert time.monotonic() - t0 < 1.0 and out.endswith("x (unverified)")
     code = "Run:\n```python\nx = 1 [src: \"a b c\"]\n"
-    assert QB.apply_quotes(code, [""])[0] == code
+    assert QB.apply_quotes(code, [""])[0] == "Run:\n```python\nx = 1 \n"      # §5AV: a raw quote marker is never shown
 
 
 def test_failed_check_and_cancelled_partial_never_carry_raw_markers():
@@ -604,7 +604,7 @@ R5_FINAL = {
     1: "Use `cmd x` end of line and more.",                                 # r7: only fences protect
     2: "Run `ls` or ` x then `y` end of text.",
     3: "Fact\nNext line.",                                                  # abandoned at the newline
-    6: '```\nf([src: "x"])\n```\nafter',                                   # fenced code untouched
+    6: '```\nf()\n```\nafter',                                             # §5AV: nor in a fence
     7: "x(( y z [ ] [x] [link](http://a.b) [1, 2]",
     8: "It costs $5 and ships in 3 days.",
     9: 'Price "x" and more text\nnext',                                       # closed quote, no "]": ends there

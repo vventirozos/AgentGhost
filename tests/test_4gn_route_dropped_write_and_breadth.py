@@ -32,7 +32,6 @@ still certify the file, or where extra phrasings are dropped, merged without
 corroboration, or leak one circuit across queries.
 """
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -42,11 +41,12 @@ from ghost_agent.core import prompts as prompts_mod
 from ghost_agent.core.agent import (GhostAgent, _dropped_mutation_note,
                                     _dropped_write_admitted,
                                     _dropped_write_paths)
-from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
+from ghost_agent.core.verifier import VerifyVerdict
 from ghost_agent.tools import darkweb_search as D
 from ghost_agent.tools import registry as registry_mod
 from ghost_agent.tools.outcome import ToolOutcome
 from tests.helpers import make_context
+from tests.live_verdicts import live_verifier
 
 
 # ── 1. the OCR route, stated where the model actually looks ───────────────
@@ -152,13 +152,11 @@ def test_only_a_note_that_names_file_system_is_absence_grade():
     assert _dropped_write_admitted("I saved it to /workspace/out.md") is False
 
 
-def _agent_with_a_judge_that_confirms(sandbox):
-    async def _confirm(*a, **k):
-        return VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.95,
-                            reasoning="the judge is happy", issues=[])
+def _agent_with_a_sandbox(sandbox):
+    """No standing verdict: the LLM judge is off (§5AV), so what the file
+    check says IS the verdict, and None means it said nothing."""
     ctx = make_context()
-    ctx.verifier = SimpleNamespace(llm_client=object(), verify_claim=_confirm,
-                                   verify_code_output=_confirm)
+    ctx.verifier = live_verifier()
     agent = GhostAgent(ctx)
     agent._scoped_sandbox_for = lambda *a, **k: str(sandbox)
     return agent
@@ -176,7 +174,7 @@ async def test_a_claimed_file_is_refuted_when_the_turn_admits_it_ate_the_write(t
     """req da4c17ba: 24 minutes of work ending in a sentence that was false
     when it was written. The file is not there; the turn's own note says the
     write never ran; the verdict must not be CONFIRMED."""
-    agent = _agent_with_a_judge_that_confirms(tmp_path)
+    agent = _agent_with_a_sandbox(tmp_path)
     v = await _verdict(agent, "Done. The report is saved to /workspace/out.md." + NOTE)
     assert v is not None and v.verdict == VerifyVerdict.REFUTED, v
     assert "out.md" in (v.reasoning or ""), v.reasoning
@@ -186,17 +184,17 @@ async def test_the_same_claim_WITHOUT_the_note_is_still_not_refuted(tmp_path):
     """The false-refute class stays closed. A reply may mention a file that
     predates the turn — that is why prose claims ride the emptiness-only arm
     — and nothing here changes it. The two worlds differ ONLY by the note."""
-    agent = _agent_with_a_judge_that_confirms(tmp_path)
+    agent = _agent_with_a_sandbox(tmp_path)
     v = await _verdict(agent, "Done. The report is saved to /workspace/out.md.")
-    assert v is not None and v.verdict != VerifyVerdict.REFUTED, v
+    assert v is None, v
 
 
 async def test_a_claimed_file_that_REALLY_EXISTS_survives_the_note(tmp_path):
     """The note arms the absence check; it does not fabricate absence."""
     (tmp_path / "out.md").write_text("# the real report\nbody\n")
-    agent = _agent_with_a_judge_that_confirms(tmp_path)
+    agent = _agent_with_a_sandbox(tmp_path)
     v = await _verdict(agent, "Done. The report is saved to /workspace/out.md." + NOTE)
-    assert v is not None and v.verdict != VerifyVerdict.REFUTED, v
+    assert v is None, v
 
 
 # ── 3. breadth in one round ───────────────────────────────────────────────

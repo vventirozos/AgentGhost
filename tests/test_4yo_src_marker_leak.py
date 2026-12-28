@@ -69,9 +69,11 @@ def test_ordinary_brackets_are_left_alone(text):
         assert out == text, (name, out)
 
 
-def test_a_spaced_marker_in_code_is_code():
-    text = 'run `[ src: "keep" ]` as is'
-    assert Q.strip_leftover_markers(text) == text and Q.apply_quotes(text, [])[0] == text
+def test_a_spaced_marker_in_code_is_never_shown_raw():
+    """§5AV: a marker that holds a quote is hidden in code too; the bare form, alone in its span, names the form."""
+    text = 'run `x [ src: "keep" ]` and `[src: page]` as is'
+    want = "run `x` and `[src: page]` as is"
+    assert Q.strip_leftover_markers(text) == want and Q.apply_quotes(text, [])[0] == want
 
 
 def test_an_odd_run_of_backslashes_escapes_and_an_even_one_does_not():

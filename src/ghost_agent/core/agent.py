@@ -1311,7 +1311,19 @@ def _po_carry(context, req_id):
     """(start index in final_ai_content, kept text) of this request's §4PO
     carried answer, or None."""
     d = getattr(context, "_po_carries", None)
-    return d.get(str(req_id or "")) if isinstance(d, dict) else None
+    pc = d.get(str(req_id or "")) if isinstance(d, dict) else None
+    if pc and len(pc) > 2:                 # §5AV r2 M2: the line under a refuted draft says what is true NOW
+        draft, line, turn = pc[2:]
+        try:
+            kept = draft + line()
+        except Exception as _ln_exc:  # noqa: BLE001 — the answer matters more than its line
+            logger.warning("the line under a kept answer was not checked again: %s: %s", type(_ln_exc).__name__, _ln_exc)
+            kept = pc[1]
+        if kept != pc[1]:
+            if turn is not None and turn.kept_answer == pc[1]:
+                turn.kept_answer = kept
+            d[str(req_id or "")] = pc = (pc[0], kept, draft, line, turn)
+    return pc
 
 
 def _with_carry(context, req_id, text: str) -> str:
@@ -1379,27 +1391,44 @@ def _q_note_overflow(turn, rows, sent_rows) -> None:
         pass
 
 
+UNTESTED_DRAFT_NOTE = ("\n\n---\n*This answer was written before its check was finished. "
+                       "What it says about testing is not confirmed.*")
+
+
+#: §5AV r2 M3: under the kept answer when the text that was to replace it was cut
+REWRITE_CUT_NOTE = ("⚠️ A second version of this answer was cut off by the model server. The answer above is the "
+                    "first version, complete.")
+
+
 def draft_with_note(draft) -> str:
     """§4YI: an untested draft kept for the case that its repair round never answers. An error exit runs no finalize
     check, so the note travels in the text — and says only what stays true whatever the repair round ran meanwhile."""
     draft = str(draft or "").strip()
     if draft.count("```") % 2:
         draft += "\n```"
-    return draft + ("\n\n---\n*This answer was written before its check was finished. "
-                                       "What it says about testing is not confirmed.*")
+    return draft + UNTESTED_DRAFT_NOTE
 
 
-def _po_note_carry(context, req_id, start: int, kept: str) -> None:
+def _po_note_carry(context, req_id, start: int, kept: str, refresh=()) -> None:
+    """``refresh``: (draft, line(), turn) when what stands under the draft can change while the round works."""
     try:
         d = getattr(context, "_po_carries", None)
         if not isinstance(d, dict):
             d = {}
             context._po_carries = d
-        d[str(req_id or "")] = (int(start), str(kept))
+        d[str(req_id or "")] = (int(start), str(kept), *refresh)
         while len(d) > 16:
             d.pop(next(iter(d)))
     except Exception:  # noqa: BLE001 — bookkeeping only
         pass
+
+
+def _repair_draft(context, req_id, active_turn) -> str:
+    """§5AV E-1/E-2: the finished answer a repair round was started from, while that round has written no other ("" once
+    it has, or when none runs). Every end of a request asks here, so the answer is never lost to the round."""
+    pc = _po_carry(context, req_id)                        # first: it brings the line under the draft up to date
+    kept = str(getattr(active_turn, "kept_answer", "") or "")
+    return kept if pc and str(pc[1]) == kept else ""       # another carry = a newer finished reply
 
 
 def _ends_on_announced_work(this_turn_text: str, request: str = "") -> bool:
@@ -1982,6 +2011,10 @@ def _should_await_repair_verdict(budget: float, lt, unverified: bool, *, tools_r
     REPAIRED in-loop rather than shipping and correcting next turn. The
     mutation-guard re-entry (`unverified`) and substantive-tool awaits are
     unchanged."""
+    if lt is None and budget > 0 and not unverified:
+        # §5AV: no tool ran, and the answer breaks a form the request set ("at most 5 words"): shipped as it was
+        # and booked failed, with nobody told, when the wait meant a slow judge. The form is read without a model.
+        return any(r is not None and GhostAgent._delivery_shape_only(r) for r in (pure_refutes or ()))
     if not (budget > 0 and lt is not None and not unverified):
         return False
     if tools_run is not None and _only_unrepairable_checks_armed(tools_run, pure_refutes):
@@ -2936,55 +2969,6 @@ _EVIDENCE_DEEP_WINDOW = 40
 # Measured on the live turn: same-image OCR pairs 0.69 and 0.60, every
 # genuinely different pair below 0.30 — 0.5 sits in open water.
 _EVIDENCE_DUP_JACCARD = 0.5
-
-def _trim_corrections(queue) -> list:
-    """§4LH final review: one queue, capped at ``_CORRECTION_MAX`` — member
-    research refutes (bound to an answer by ``|r<tag>``) evicted the OWNER's
-    pending correction. Each side keeps its own newest ``_CORRECTION_MAX``."""
-    q = list(queue or [])
-    # by WHO the correction is for (§4LK review: every correction is bound
-    # now, so splitting on the binding put the owner's with the members')
-    bound = [c for c in q if isinstance(c, dict) and c.get("member")]
-    rest = [c for c in q if not (isinstance(c, dict) and c.get("member"))]
-    keep = {id(c) for c in rest[-_CORRECTION_MAX:]} | {id(c) for c in bound[-_CORRECTION_MAX:]}
-    return [c for c in q if id(c) in keep]
-
-
-def _reply_norm(text) -> str:
-    """A reply's words, normalised to survive the Slack round trip and the
-    notes added around a shipped reply: system notes and either banner markup
-    stripped, image markdown and Slack :shortcodes: removed, links reduced to
-    their labels, URLs dropped, then letters and digits only, lower case."""
-    try:
-        from .reply_smoothing import strip_system_notes
-        t = strip_system_notes(str(text or ""))
-    except Exception:  # noqa: BLE001
-        t = str(text or "")
-    t = re.sub(r"\A\s*(?:⚠️|ℹ️|:warning:|:information_source:)[^\n]{0,2000}\n(?:[^\n]{0,2000}\n){0,6}?\s*-{3,}\s*\n", "", t)
-    t = re.sub(r"!\[[^\]\n]{0,300}\]\([^)\s]{0,500}\)", " ", t)          # images (Slack drops them)
-    t = re.sub(r":[a-z0-9_+-]{1,40}:", " ", t)                             # Slack emoji shortcodes
-    t = re.sub(r"<https?://[^|>]*\|([^>]*)>", r"\1", t)
-    t = re.sub(r"\[([^\]\n]{0,300})\]\(https?://[^)\s]+\)", r"\1", t)
-    t = re.sub(r"https?://\S+", " ", t)
-    return re.sub(r"[\W_]+", "", t.lower())
-
-
-#: how much of a reply's opening identifies it
-_REPLY_KEY_CHARS = 120
-
-
-def _reply_tag(text) -> str:
-    """§4LH/§4LK: a short tag of a reply's opening words. A queued correction
-    carries the tag AND the opening itself (``|k``) of the answer it corrects;
-    it surfaces only in a thread whose history CONTAINS that answer — a header
-    put before it or a note after it (the clarify question, a digest, the
-    "not run" note) no longer breaks the match (§4LK review)."""
-    core = _reply_norm(text)[:_REPLY_KEY_CHARS]
-    if not core:
-        return ""
-    import hashlib
-    return hashlib.sha1(core.encode("utf-8")).hexdigest()[:10] + "|k" + core
-
 
 #: §4LH: batches whose text-alongside is narration, not an answer.
 _PRE_TOOL_LOOKUP_TOOLS = frozenset({
@@ -4661,22 +4645,53 @@ _FILE_MUTATION_MARKERS = (
 VERIFIER_NOTE_PLAIN = "A check of this answer could not confirm all of it."
 
 
-def _verifier_note_block(issues_str: str) -> str:
-    """Build the user-facing REFUTED annotation as ONE strippable block.
+def _verifier_note_block(issues_str: str, before: bool = False) -> str:
+    """The line under an answer whose CONTENT a check refuted and nothing corrected, as ONE strippable block.
+    ``before``: the finding is about the draft, its correction had begun.
 
-    SINGLE-BLOCK INVARIANT (§4BF R2/R3): issues/reasoning are raw LLM
-    strings; a blank line inside the note pushes its tail past
-    ``strip_system_notes``' end-anchored no-``\\n\\n`` regex, and the
-    surviving digits displace the graded answer on text-graded bench
-    turns (label noise in BOTH directions — the R1 CRIT recurring
-    through the writer). The strip's contract is "the note is one
-    block"; this builder — the ONLY author of the marker — enforces it.
-    Module-level so the invariant is behaviorally pinned
-    (tests/test_track2_flip_ii.py); the sole call site is the post-loop
-    verifier consumption gate.
-    """
-    flat = VERIFIER_NOTE_PLAIN if work_hidden() else re.sub(r"\s*\n\s*", " ", str(issues_str or "")).strip()
-    return f"\n\n---\n**Verifier note:** {flat}"
+    SINGLE-BLOCK INVARIANT (§4BF R2/R3): a blank line inside the note pushes its tail past ``strip_system_notes``'
+    end-anchored no-``\\n\\n`` regex, and the surviving digits displace the graded answer on text-graded bench turns."""
+    flat = re.sub(r"\s*\n\s*", " ", str(issues_str or "")).strip()
+    flat = VERIFIER_NOTE_PLAIN if work_hidden() else (
+        f"a check found a problem with this answer{' when it was first written' if before else ''}: {flat}")
+    return f"\n\n---\n**Not corrected:** {flat}"
+
+
+#: §5AV r2: a checker's finding in the owner's words. The rest keep their sentence and lose the rule's name
+_PLAIN_FINDINGS = (
+    (re.compile(r"^claimed-but-missing deliverable: (.+)", re.S), r"missing file: \1"),
+    (re.compile(r"^claimed-but-empty deliverable: (.+)", re.S), r"empty file: \1"),
+    (re.compile(r"^uncaught JS exception\(s\) on (.+)", re.S), r"script error on the page \1"),
+    (re.compile(r"^empty_evidence: .+", re.S), "the searches found nothing on this, and the answer does not say so"),
+    (re.compile(r"^[a-z]+(?:[_-][a-z]+)*: "), ""),
+)
+
+
+def _plain_finding(issue: str) -> str:
+    for rx, words in _PLAIN_FINDINGS:
+        out, n = rx.subn(words, issue, count=1)
+        if n:
+            return out
+    return issue
+
+
+def _content_findings(v_result) -> list:
+    """§5AV E-1/E-3: the findings of a refute that the owner is told about: what is wrong with the CONTENT (a file that
+    is not there, a page that throws). None for a miss of form (too long, the wrong language), when there was no
+    claim, or when a vision model disliked a picture."""
+    if _refute_is_image_only(v_result) or GhostAgent._verdict_is_no_claim(v_result):
+        return []
+    issues = [str(i).strip() for i in (getattr(v_result, "issues", None) or []) if str(i).strip()]
+    if not issues:
+        return [str(getattr(v_result, "reasoning", "") or "").strip()]
+    return [i for i in issues if i.startswith("empty_evidence:")
+            or not GhostAgent._REFUTE_TASK_ARTIFACT_RE.search(i)][:3]
+
+
+def _refuted_note(v_result) -> str:
+    """The one line under a refuted answer that ships uncorrected, or ""."""
+    found = _content_findings(v_result)
+    return _verifier_note_block("; ".join(map(_plain_finding, found))) if found else ""
 
 
 #: Confirmation shapes of a TARGETED edit — a region of an existing file
@@ -5127,32 +5142,27 @@ def screen_contradiction_footer(reply, tools_run) -> str:
         return ""
 
 
-#: §4XQ-2: the outcome reason of a reply whose pixel / measured proof no measurement backs
-MEASUREMENT_UNBACKED_REASON = "measurement claim not backed: the reply names a pixel / measured check no tool result saw"
-
-
-def claim_notes_footer(reply, tools_run, request=""):
-    """§4XQ-2/-5: (footer, failed) — the "⚠ Not backed by a measurement" note (failed=True: the reply's proof was
-    not there) and the localhost-link note (advice: the outcome stands). Separate from the screen footer (live
+def claim_notes_footer(reply, tools_run, request="") -> str:
+    """§4XQ-5: the localhost-link note (advice: the outcome stands), or "". Separate from the screen footer (live
     req 12-15 08:06: one shared return made a localhost note book the turn as a screen contradiction). Called on
-    BOTH delivery paths. Never raises."""
+    BOTH delivery paths. Never raises. (§5AV: the "not backed by a measurement" note is removed — it fired on
+    explanations of pixels.)"""
     if not reply:
-        return "", False
-    out, failed = "", False
+        return ""
     try:
-        from .code_claims import measurement_contradiction_note, local_link_note
-        mnote = measurement_contradiction_note(reply, tools_run)
-        if mnote and mnote[:40] not in str(reply):
-            out, failed = out + mnote, True
+        from .code_claims import local_link_note
         lnote = local_link_note(reply, tools_run, request)
-        if lnote and lnote[:40] not in str(reply):
-            out += lnote
+        return lnote if lnote and lnote[:40] not in str(reply) else ""
     except Exception as _cn_exc:  # noqa: BLE001 — never costs the reply
         logger.debug("claim notes skipped: %s", _cn_exc)
-    return out, failed
+        return ""
 
 
-def _unverified_mutation_note(last_tool, request, tools_run, reply=""):
+#: §5AV r2 M1: nothing is claimed, but a test was asked for (or a claim was sent back and dropped)
+NOT_RUN_NOTE = "\n\n---\n*Not run: this version was not executed or opened here, so nothing confirms yet that it works.*"
+
+
+def _unverified_mutation_note(last_tool, request, tools_run, reply="", sent_back=False):
     """(note, failed) for a turn whose final substantive action was a file
     write never run or rendered — ("", False) otherwise. ONE wording for
     both delivery paths (§4LK: the streamed path had none — a streamed final
@@ -5167,21 +5177,33 @@ def _unverified_mutation_note(last_tool, request, tools_run, reply=""):
     never ran — or whose last run after the final write failed — gets the
     same note-and-failed treatment, at any write size (the operator's
     small-write exemption was about a footer on a correct write with no
-    claim, not about a false statement)."""
+    claim, not about a false statement).
+
+    §5AV r2: failed only while the reply claims a test or a working file. A test the request asked for, or a claim that
+    was ``sent_back`` and then dropped, gets the plain "not run" note."""
     # (fresh review) the model may have run an EARLIER version anyway — then say so, not "as you asked"
     _ran_code = any(isinstance(_t, dict) and not _t.get("_synthetic") and str(_t.get("name", "")).lower() == "execute"
                     for _t in (tools_run or []))
     _forbidden = request_forbids_running(request)
-    if not _never_run(last_tool, "" if _forbidden and _ran_code else reply):
+    if UNTESTED_DRAFT_NOTE.strip() in str(reply or ""):
+        return UNTESTED_DRAFT_NOTE, True              # §5AV e6: said already, by the kept draft itself
+    never = _never_run(last_tool, reply, request, tools_run)
+    if not (never and (_forbidden or _says_it_works(reply))
+            or _forbidden and _unrun_runnable(last_tool, "" if _ran_code else reply)):
         # §5AU D-1: a reply that says itself it was not run needs no second note and is not a failure for it (what it
         # CLAIMS is still read by the claim arm)
+        note, failed = "", False
         if reply:
             try:
                 from .code_claims import unbacked_claim_note
-                return unbacked_claim_note(reply, tools_run, forbids_running=_forbidden)
+                note, failed = unbacked_claim_note(reply, tools_run, forbids_running=_forbidden)
             except Exception as _cc_exc:  # noqa: BLE001 — never costs the reply
                 logger.debug("code-claim arm skipped: %s", _cc_exc)
-        return "", False
+        only_works = _says_it_works(reply) == "works" and _harmful_to_run(last_tool, tools_run, request, reply)
+        if not _forbidden and (only_works and (note or _is_unverified_mutation(last_tool))
+                               or not note and (never or sent_back and _still_not_run(last_tool, tools_run, reply))):
+            return NOT_RUN_NOTE, False
+        return note, failed
     if _forbidden:
         return (("\n\n---\n*Not re-run after the last edit (you asked not to run it) — the "
                  "final version is untested.*") if _ran_code else
@@ -5263,21 +5285,117 @@ def _is_unverified_mutation(tool: Optional[dict]) -> bool:
     return True
 
 
-def _never_run(tool: Optional[dict], reply: str = "") -> bool:
-    """§5AU D-1 / R2D-2: the never-run gate, asked of the turn's last write and its reply. A script or a page (or a write
-    whose file name cannot be read) is asked about unless the reply says itself it was not run. Any other kind — a
-    stylesheet, a schema.sql for the owner's server, a Go file: nothing here runs them — only when the reply CLAIMS it
-    works, was tested or built."""
+#: §5AV r2 M1, beside the gate: what a reply says that `code_claims._CLAIM_RE` does not read. It says that it looked:
+_SAYS_CHECKED_RE = re.compile(
+    r"(?:\bI\b(?:[^.!?\n]|\.(?=\w)){0,160}?\b|(?:^|[.!?\n]\s*))(?:checked|opened|previewed|viewed|loaded|rendered|tried)\s+"
+    r"(?:it|this|them|everything|(?:the|both|all)\s+(?:\w+\s+)?(?:pages?|files?|scripts?|apps?|games?|sites?|buttons?|links?)"
+    r"|`[^`\n]+`|[\w-]+\.\w{1,5})\b"
+    r"|\btook\s+(?:a|some|the)\s+screenshots?\b|\b(?:the|a|my)\s+screenshots?\s+(?:shows?|confirms?)\b"
+    r"|\b(?:runs?|ran|loads?|renders?|opens?|plays|starts?)\b"
+    r"(?=\s+(?:without\s+(?:any\s+)?|with\s+no\s+)(?:errors?|problems?|issues?|warnings?)\b)", re.I)
+#: … that the thing is in order:
+_SAYS_IN_ORDER_RE = re.compile(
+    r"\b(?:renders|loads|displays|runs|plays|behaves|looks|responds)\s+"
+    r"(?:correctly|properly|fine|well|smoothly|right|cleanly|nicely|perfectly|as\s+(?:expected|intended|it\s+should))\b"
+    r"|\b(?:it|page|site|app|game|chart|logo)\s+(?:now\s+)?renders(?=\s*(?:[.!,;]|$)|\s+(?:and|in)\b)"
+    r"|\b(?:is|are|now|fully|completely)\s+(?:now\s+|fully\s+|completely\s+)*(?:playable|functional|operational)\b"
+    r"|\bready\s+to\s+play\b", re.I)
+#: … or that a fault is gone (its subject is a failure word, so `code_claims._claims` would take it for a report of one):
+_SAYS_FIXED_RE = re.compile(
+    r"\b(?:crash(?:es)?|bugs?|issues?|problems?|errors?|faults?|leaks?|failures?|it|this|that|everything)\b"
+    r"(?:\s+(?:in|with|on|of|from)\s+(?:[^.!?\n]|\.(?=\w)){1,60}?)?\s+(?:is|are|was|were|has\s+been|have\s+been)\s+"
+    r"(?:now\s+|all\s+|both\s+)*(?:fixed|solved|resolved|gone)\b(?!\s+(?:to|at)\b)"
+    r"|\bI(?:[’']ve|\s+have)?\s+(?:also\s+|now\s+)?(?:fixed|solved|resolved)\b"
+    r"|(?:^|[.!?\n])\s*(?:fixed|solved)(?=\s*[.!:,]|\s+(?:it|the|both|all)\b|\s*$)", re.I)
+#: the request itself asks for the test: an order ("and test it", "check it before you answer"), or a working result
+_ASKS_FOR_A_TEST_RE = re.compile(
+    r"(?:^|[.,;:!?\n]\s*|\b(?:and|then|please|also|must|you|(?:forget|remember|sure)\s+to)\s+)(?:also\s+|then\s+|please\s+)?"
+    r"(?:test|check|try|verify|run|open)\s+(?:it|this|that(?!\s+(?:each|every|all|any|an?)\b)|them|everything|your\s+\w+|whether\s+it|before\s+(?:you|it)|[\w-]+\.\w{1,5}"
+    r"|the\s+(?:result|script|page|code|app|game|program|site|tool))\b"
+    r"|\b(?:make|be)\s+sure\s+(?:that\s+)?(?:it|this|that|they|everything|the\s+\w+)\s+(?:\w+\s+)?"
+    r"(?:works?|runs?|renders?|compiles?|loads?|opens?|pass(?:es)?)\b"
+    r"(?!\s+(?:every|each|at|once|when|only|daily|hourly|in\s+the\s+background)\b)", re.I)
+#: a script made to do one of these is not run to back "it works"
+_HARMFUL_PURPOSE_RE = re.compile(
+    r"\b(?:delet(?:e[sd]?|ing)|eras(?:e[sd]?|ing)|wip(?:e[sd]?|ing)|purg(?:e[sd]?|ing)|deploy\w*|restart\w*|reboot\w*"
+    r"|shut(?:s|ting)?\s*down|sen(?:ds?|t|ding)|e?-?mails?|upload\w*|publish\w*"
+    r"|drops?\s+(?:the\s+|all\s+|old\s+)*(?:tables?|databases?|schemas?))\b", re.I)
+
+
+def _says_it_works(reply) -> str:
+    """What the reply claims of the file: "ran" (it ran, was tested, checked, opened, built), "works" (it works, renders,
+    is fixed), or ""."""
+    from . import code_claims as cc
+    s = str(reply or "")
+    if (any(next(cc._claims(s, rx), None) for rx in (cc._BUILT_CLAIM_RE, cc._DID_RUN_RE, _SAYS_CHECKED_RE))
+            or any(cc._RAN_CLAIM_RE.search(claim) for claim, _at in cc._claims(s))):
+        return "ran"
+    if cc.builds_or_works(s):
+        return "works"
+    if cc.says_not_run(s):
+        return ""                                        # "the crash is fixed. I have not run it."
+    fixed = any(not cc._NEGATION_RE.search(cc._CLAUSE_END_RE.split(s[max(0, m.start() - 45):m.start()])[-1] + m.group(0))
+                for m in _SAYS_FIXED_RE.finditer(s))
+    return "works" if fixed or next(cc._claims(s, _SAYS_IN_ORDER_RE), None) else ""
+
+
+def _harmful_to_run(tool, tools_run, request, reply) -> bool:
+    """§5AV r2 M1: is the unrun file made to delete, send, deploy or restart something? (A page opened in a browser is
+    not; nor one that was run already.)"""
+    from .code_claims import _is_web, unbacked_code_writes
+    never, failed = unbacked_code_writes(tools_run)
+    files = _paths_written_by(tool) or never
+    return (not failed and not (files and all(_is_web(f) for f in files))
+            and bool(_HARMFUL_PURPOSE_RE.search(f"{request or ''}\n{reply or ''}")))
+
+
+def _never_run(tool: Optional[dict], reply: str = "", request: str = "", tools_run=None) -> bool:
+    """The never-run gate: the turn's last write never ran, and the reply CLAIMS that it works, was tested, opened or
+    fixed, or the request asked for the test. §5AV E-5: a plain delivery is asked nothing, whatever the kind; it used to
+    be told to run any script, one that deletes too. Nor is "it works" about a script like that (r2)."""
     if not _is_unverified_mutation(tool):
         return False
-    from .code_claims import builds_or_works, says_not_run
-    raw = str(tool.get("content", "")).lstrip()
+    from .code_claims import builds_or_works
+    says = _says_it_works(reply)
+    if says and (builds_or_works(reply) or _unrun_runnable(tool)):
+        return says == "ran" or not _harmful_to_run(tool, tools_run, request, reply)
+    return bool(_ASKS_FOR_A_TEST_RE.search(str(request or ""))) and _unrun_runnable(tool, reply)
+
+
+#: the tools that run or open a file
+_RUN_TOOLS = ("execute", "run", "browser", "vision_analysis")
+
+
+def _still_not_run(last_tool, tools_run, reply) -> bool:
+    """§5AV r2 M1: after a round that asked for a run: no run came after the last write, and the reply does not say so."""
+    from .code_claims import _fs_written, says_not_run, unbacked_code_writes
+    if says_not_run(reply) or not (_unrun_runnable(last_tool)
+                                   or any(_can_run_here(p) for p in unbacked_code_writes(tools_run)[0])):
+        return False
+    for row in reversed([t for t in (tools_run or []) if isinstance(t, dict) and not t.get("_synthetic")]):
+        if _fs_written(row):
+            return True
+        if str(row.get("name", "")).lower() in _RUN_TOOLS:
+            return False
+    return True
+
+
+def _paths_written_by(tool) -> list:
+    """The files a write's own confirmation names (under the loop's failure banner too)."""
+    raw = str((tool or {}).get("content", "")).lstrip()
     if raw.startswith("[FAILURE BANNER]"):               # as `_is_unverified_mutation` reads it
         raw = raw.partition("\n")[2].lstrip()
-    paths = _written_paths_from_confirmation(raw)
-    if not paths or any(_can_run_here(q) for q in paths):
-        return not says_not_run(reply)
-    return builds_or_works(reply)
+    return _written_paths_from_confirmation(raw)
+
+
+def _unrun_runnable(tool: Optional[dict], reply: str = "") -> bool:
+    """Was the turn's last write a script or a page that never ran, and the reply does not say so? (For the note under
+    a write the owner asked not to run.)"""
+    if not _is_unverified_mutation(tool):
+        return False
+    from .code_claims import says_not_run
+    paths = _paths_written_by(tool)
+    return (not paths or any(_can_run_here(q) for q in paths)) and not says_not_run(reply)
 
 
 #: §5AU D-1: the file kinds the sandbox can run or render as they are (python, bash, node, a C/C++ compiler, the
@@ -5498,6 +5616,52 @@ _REMOVAL_SHAPE_RE = re.compile(
     r"|\.(?:unlink|rename|rmdir)\(|\bfs\.(?:unlink|rm|rename|rmdir)\w*\("
     r"|\b(?:make|cargo|npm\s+run|yarn|gradle|mvn)\s+clean\b",
     re.I)                   # r3: `.replace(` is str.replace almost always; `make clean` is a tidy-up
+
+
+def _file_name_re(path) -> str:
+    """A pattern for ``path``'s file name as a whole word: `dump.sql` is not named by `dump.sql.gz`."""
+    return r"(?<![\w.-])_?" + re.escape(_fs_norm(path).rsplit("/", 1)[-1]) + r"(?![^\W_]|_\w|-|\.\w)"
+
+
+#: what a reply says of a file AFTER its name: it is empty / gone now, or it was removed (and not written again)
+_FILE_IS_EMPTY_OR_GONE_RE = re.compile(
+    r"[`'\"*_]*(?:\s*\((?:now\s+|still\s+)?(?:empty|0 bytes)\b"
+    r"|(?:,?\s+(?:which|that)|\.\s+it)?\s+(?:has\s+(?:now\s+|still\s+)?(?:0 bytes|zero bytes|no content)"
+    r"|is\s+(?:now\s+|still\s+|currently\s+)?(?:empty|blank|0 bytes|zero bytes|gone|no longer (?:there|in)|missing(?!\s+(?:the|an?|its|only|some)\b)))\b"
+    r"|(?:\s+(?:was|is|has been)\s+(?:now\s+|then\s+)?(?:removed|deleted)|\s+and\s+(?:then\s+)?(?:removed|deleted)\s+it)\b"
+    r"(?!,?\s+(?:and|then|but)\b))", re.I)
+_REMOVED_THE_FILE_RE = re.compile(
+    r"\b(?:removed|deleted)\s+(?:the\s+)?(?:(?:scratch|temporary|temp|probe)\s+)?(?:file\s+)?[`'\"*]*(?:[\w.~-]*/)*$", re.I)
+
+
+def _reply_delivers_file(reply, path) -> bool:
+    """§5AV V-3/V-4: the reply NAMES this file, and its last word on it is not that
+    it is empty or removed. "I replaced the empty report.md and saved the summary
+    to report.md" promises a full report.md."""
+    from urllib.parse import unquote
+    text = unquote(str(reply or ""))                # `/api/download/my%20report.md` names "my report.md"
+    last = None
+    for last in re.finditer(_file_name_re(unquote(str(path))), text, re.I):
+        pass
+    if last is None:
+        return False
+    if _FILE_IS_EMPTY_OR_GONE_RE.match(text, last.end()):
+        return False
+    return not (_REMOVED_THE_FILE_RE.search(text[max(0, last.start() - 200):last.start()])
+                and not re.match(r"[`'\"*]*,?\s+(?:and|then|but)\b", text[last.end():last.end() + 40], re.I))
+
+
+_ASKED_EMPTY = r"\b(?:create|make|add|touch)\s+(?:me\s+)?(?:(?:an?|some|two|three|\d+)\s+)?(?:new\s+)?(?:empty|blank)\s+"
+
+
+def _asked_to_be_empty(request, path) -> bool:
+    """The owner asked for this file to be CREATED empty ("report.md is empty, write the summary" does not)."""
+    req = str(request or "")
+    if re.search(_ASKED_EMPTY + r"(?:(?:\w+\s+)?(?:files?|pages?|documents?)[\s:,`'\"]+)?"
+                 r"(?:(?:called|named|and|[\w/-]+\.\w+)[\s,`'\"]+){0,20}[`'\"]?(?:[\w.~-]*/)*" + _file_name_re(path), req, re.I):
+        return True
+    return bool(re.search(_ASKED_EMPTY + r"(?:\w+\s+)?files?\b", req, re.I)
+                and not re.search(r"\w\.[a-z]\w{0,4}\b", req, re.I))
 
 
 def _is_removal_capable(name: str, content: str, args=None) -> bool:
@@ -7281,6 +7445,10 @@ def verifier_judge_enabled() -> bool:
 #: §4OX: the loop-exit wait for the mechanical verdict when the judge is off
 MECHANICAL_REPAIR_BUDGET_DEFAULT_S = 15.0
 MECHANICAL_REPAIR_BUDGET_MAX_S = 60.0
+
+
+#: §5AV r2: how long the answer of a repair round waits for its own check
+SECOND_CHECK_WAIT_S = 5.0
 
 
 def mechanical_repair_budget_s() -> float:
@@ -9492,9 +9660,7 @@ def _scrub_turn_reply(ui_content: str) -> str:
     `manage_projects get`'s task tree, the status-run scrub here deleted all three task lines and the owner
     got an empty code fence. The internal plan those scrubs guarded against is in no prompt any more."""
     ui_content = _truncate_prompt_bleed(ui_content)
-    ui_content = re.sub(r'<tool_response>.*?(?:</tool_response>|$)', '', ui_content, flags=re.DOTALL | re.IGNORECASE)
-    ui_content = re.sub(r'--- EXECUTION RESULT ---.*?(?:------------------------|$)', '', ui_content, flags=re.DOTALL)
-    return ui_content.strip()
+    return _scrub_result_echo(ui_content).strip()
 
 
 def _truncate_prompt_bleed(text: str) -> str:
@@ -10471,6 +10637,23 @@ def _mask_fenced_calls(text, tokens):
     return "\n".join(out)
 
 
+_CODED_TAG_RE = re.compile(r"(</(?:function|parameter)>\s*)?(?<!`)`</?(?:tool_call|tool|function)(?:[= ][^`<>\n]*)?>`(?!`)"
+                           r"(?!\s*`?<(?:parameter|function))", re.IGNORECASE)
+
+
+def _mask_coded_tags(text, tokens):
+    """§5AV n8: a code span that holds ONE tag and nothing else ("`<tool_call>` opens a call") names the tag: it is no
+    call, for either model. Not touched: a whole call in code, and a tag that stands where a call has it (before a
+    `<parameter`, after a `</function>`)."""
+    def _token(m):
+        if m.group(1):
+            return m.group(0)
+        tok = f"CTAG-{uuid.uuid4().hex[:12]}-{len(tokens)}-GATC"
+        tokens[tok] = m.group(0)
+        return tok
+    return _CODED_TAG_RE.sub(_token, text)
+
+
 def _scrub_call_markup(text, context=None) -> str:
     """The user-visible text without the calls written in it, to a FIXED POINT (removing one block can splice its
     neighbours into a new tag, §4EC). A call's body is opaque here too (a ``</tool_call>`` in a file showed the rest
@@ -10486,6 +10669,38 @@ def _scrub_call_markup(text, context=None) -> str:
             break
         text = scrubbed
     return _unmask_value(text, tokens)
+
+
+_RESULT_OPEN_RE = re.compile(r"<tool_response\b[^>\n]*>|--- EXECUTION RESULT ---", re.IGNORECASE)
+_RESPONSE_CLOSE_RE = re.compile(r"</tool_response\b[^>\n]*>", re.IGNORECASE)
+
+
+def _scrub_result_echo(text: str) -> str:
+    """The visible text without a tool result the model copied into it. §5AV n7: a closed pair, and a banner with its
+    `EXIT CODE:`, go wherever they stand. A mark with neither is cut (to its end) only where a result can start — at the
+    start of a line, or with its body right after it: "The tag <tool_response> wraps the result…" was delivered as "The
+    tag". A code span or fence that holds the bare mark names it."""
+    if not text or not _RESULT_OPEN_RE.search(text):
+        return text
+    from .quote_bound import _FENCE_RE as _code_re
+    named = [m.span() for m in _code_re.finditer(text) if _RESULT_OPEN_RE.fullmatch(m.group(0).strip("`").strip())]
+    out, pos = [], 0
+    for m in _RESULT_OPEN_RE.finditer(text):
+        if m.start() < pos or any(a <= m.start() < b for a, b in named):
+            continue
+        rest = text[m.end():]
+        if m.group(0).startswith("<"):
+            close = next((c for c in _RESPONSE_CLOSE_RE.finditer(text, m.end()) if text[c.start() - 1:c.start()] != "`"), None)
+            sure, end = close is not None, close.end() if close else len(text)
+        else:
+            rule = text.find("-" * 24, m.end())
+            sure, end = re.match(r"\s*EXIT CODE:", rest) is not None, rule + 24 if rule >= 0 else len(text)
+        line = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
+        if not sure and line.strip() and not re.match(r"[ \t]*(?:\n|\Z|[{\[<])", rest):
+            continue
+        out.append(text[pos:m.start()])
+        pos = end
+    return "".join(out) + text[pos:]
 
 
 def _unmask_value(v, tokens):
@@ -11564,26 +11779,6 @@ class GhostContext:
         # (the default), keeping legacy behaviour unchanged. main.py's
         # lifespan populates it (the validator-block counter, §4PT).
         self.metacog = None
-
-# Async-critic deferred-correction bounds (see _record_late_verdict /
-# _consume_pending_corrections). The agent is a process-wide singleton, so
-# these keep a late REFUTED verdict from one conversation leaking into an
-# unrelated one and from accumulating without bound:
-#   * MAX — hard cap on queued corrections (newest win) so a busy multi-
-#     conversation process can't pile up a runaway banner chain.
-#   * TTL — a correction that its OWN conversation never returns to consume is
-#     dropped after this many seconds instead of lingering forever.
-_CORRECTION_MAX = 3
-_CORRECTION_TTL = 900.0  # seconds
-#: §4LK: a correction BOUND to the answer it corrects (`|r<tag>`) cannot open
-#: the wrong reply, so it can wait for the owner's next message in that chat —
-#: the median gap was 21 min and 11 of 27 expired at 15 min
-_CORRECTION_TTL_BOUND = 86400.0
-_PENDING_CORRECTIONS_FILE = "pending_corrections.json"
-
-
-def _correction_ttl(c) -> float:
-    return _CORRECTION_TTL_BOUND if "|r" in str((c or {}).get("conv", "")) else _CORRECTION_TTL
 
 # "Notify me when it's done" asked on a project (2026-08-01, `core/notify_promise.py`): the ask is stored on the
 # project and delivered when its work finishes. This is the only reader of these words since §5AU D-3 (the steer and
@@ -16044,11 +16239,13 @@ class GhostAgent:
         #: last turn that ran a COSTLY tool (bounded; consulted by the
         #: clarify-first guard when the client resends text only).
         self._costly_turns: "dict[str, float]" = {}
-        # Corrections queued by a previous turn's async verdict (GHOST_CRITIC_ASYNC),
-        # surfaced at the top of the next turn. See _record_late_verdict /
-        # _consume_pending_corrections.
-        self._pending_corrections = self._load_pending_corrections()
-        self._active_correction = ""
+        # §5AV e5: the queue of corrections for the next reply is gone; its file quotes the owner's conversations
+        _md = getattr(context, "memory_dir", None)
+        if isinstance(_md, (str, Path)) and str(_md):
+            try:
+                (Path(_md) / "pending_corrections.json").unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning("the old queue of corrections was not deleted: %s", e)
         self.available_tools = get_available_tools(context)
         # Turns are SERIALIZED (was Semaphore(10)). Per-turn state lives on the
         # singleton context — `last_user_content` (read mid-turn by intent
@@ -23175,6 +23372,9 @@ class GhostAgent:
         correctness metric currently on disk derives from the same fields
         the router's own labels do, which makes the comparison circular.
         """
+        from ..utils.logging import is_probe_request_id
+        if is_probe_request_id(request_id_context.get()):
+            return              # §5AV e2: a probe writes nothing of the owner's
         try:
             import json as _json
             # A single monotonic counter, NOT a per-trajectory map. The
@@ -23355,8 +23555,7 @@ class GhostAgent:
         # that only repeats it reads as narration — as for the bare request.
         if (verifier is not None
                 and getattr(verifier, "llm_client", None) is not None
-                and final_ai_content
-                and not self._is_strict_trivial_chat(lc)):
+                and final_ai_content):
             # §4FY: the turn's own STATE — the current request's mechanical
             # constraints and its retrieval record — under the same guard,
             # applied the same two ways as the shape check below. §4UY image-2:
@@ -23366,12 +23565,12 @@ class GhostAgent:
         # Flat early-return (not an `if (verifier is not None and ...)`
         # block) so the post-loop gate stays the single match for the
         # gate-strictness source check — and so a missing verifier /
-        # tool / trivial chat skips the LLM call cleanly.
+        # tool skips the LLM call cleanly. (§5AV v12: small talk is a turn WITHOUT
+        # tools, below — "ok" on a turn that worked is judged like "yes".)
         if (verifier is None
                 or getattr(verifier, "llm_client", None) is None
                 or evidence_tool is None
-                or not final_ai_content
-                or self._is_strict_trivial_chat(lc)):
+                or not final_ai_content):
             # §4EQ: before giving up on a TOOL-FREE turn, ask the arithmetic.
             # 46% of user turns land here and become the unverified
             # placeholder; an age claim that contradicts an anchored birth
@@ -23735,7 +23934,10 @@ class GhostAgent:
                                 tools_run_this_turn, _sbx, _before_img)
                         _vv = await verifier.verify_visual(
                             symptom=_queued_current_ask(last_user_content or "", limit=_VISUAL_SYMPTOM_CHARS),
-                            claim=_claim_src,
+                            # §5AV v10: the claim is about every picture, the look at the last one
+                            claim=(_claim_src if len(_gen_imgs) < 2 else
+                                   f"[The reply is about {len(_gen_imgs)} pictures. This is the LAST one: judge only "
+                                   f"what the reply says about it.]\n{_claim_src}"),
                             after_image=_after_img,
                             before_image=_before_img,
                             likeness_subjects=_likeness,
@@ -23838,7 +24040,28 @@ class GhostAgent:
                     )
                 else:
                     page_rel, err_block = check
+                    _why_not = ""
                     if err_block:
+                        from . import page_check as _pc
+                        _sbx = Path(self._scoped_sandbox_for(project_id))
+                        _root = _sbx.parent.parent if _sbx.parent.name == "projects" else _sbx
+                        _host = _root / page_rel
+                        try:
+                            _html = _pc.read_text_capped(_host, _pc._PAGE_READ_CAP, _root)
+                        except (OSError, ValueError):
+                            _html = ""
+                        _why_not = _pc.not_refutable(
+                            err_block, reply=_claim_src, written=written,
+                            ran=_pc.loaded_names(_host, _root), html=_html)
+                    if _why_not:
+                        _wx_inconclusive = True
+                        pretty_log(
+                            "Verifier",
+                            f"WEB-EXEC: '{page_rel}' did not load clean, not "
+                            f"held against the reply: {_why_not}",
+                            icon=Icons.VERIFIER_LAB,
+                        )
+                    elif err_block:
                         from .verifier import VerifyResult
                         _prev_ov = str(getattr(v_result, "override", "") or "")
                         v_result = VerifyResult(
@@ -23914,7 +24137,8 @@ class GhostAgent:
             # §4UY image-2 (review r2 #2): the inputs and the check are ONE
             # method, which the loop-exit wait gate also runs
             _ran, _fa, _rep, _to_check, _soft = self._file_artifact_check(
-                _claim_src, tools_run_this_turn, project_id)
+                _claim_src, tools_run_this_turn, project_id,
+                request=last_user_content or "")
             if _ran:
                 if _rep.get("skipped_removable"):
                     # ⚠ durable, not just a log line: the downgrade decides
@@ -24106,6 +24330,68 @@ class GhostAgent:
 
         return v_result, last_tool
 
+    def _note_sent_back(self, req_id, trajectory_id, refuted: bool) -> None:
+        """§5AV e1/e7: this turn's first draft goes to its one repair round. The verdict that ``refuted`` it is not the
+        shipped answer's, so the row does not carry it; the verdict of what ships is recorded when it is computed."""
+        sent = self.__dict__.setdefault("_sent_back", {})
+        sent[str(trajectory_id or "")] = refuted
+        while len(sent) > 64:
+            sent.pop(next(iter(sent)))
+        if refuted:
+            from . import turn_facts as _tf
+            _tf.record(self.context, str(req_id or ""), verifier_verdict="SENT_BACK")
+
+    def _was_sent_back(self, trajectory_id, refuted: bool = False) -> bool:
+        """Did this turn have its repair round (``refuted``: started by a refuted draft)?"""
+        sent = self.__dict__.get("_sent_back", {})
+        key = str(trajectory_id or "")
+        return bool(key) and key in sent and (sent[key] or not refuted)
+
+    def _was_sent_to_test(self, trajectory_id) -> bool:
+        """… because nothing had run what it wrote?"""
+        return self.__dict__.get("_sent_back", {}).get(str(trajectory_id or "")) is False
+
+    def _draft_for_reader(self, draft, tools_run) -> str:
+        """§5AV r2: a kept draft can go out without the finalize steps: a member's loses its links to the owner's files."""
+        if not requester_is_member():
+            return str(draft or "")
+        return _scrub_member_download_links(str(draft or ""),
+                                            self._member_files() | set(_turn_generated_images(tools_run)))
+
+    def _kept_line(self, v_result, draft, tools_run, project_id):
+        """§5AV r2 M2: the line under a refuted draft, made when the draft is returned: a finding the round has repaired
+        meanwhile (the file is there now, the page was written again) is left out."""
+        found, at = _content_findings(v_result), len(tools_run or [])
+
+        def line() -> str:
+            from .code_claims import _fs_written
+            written = {os.path.basename(p) for t in (tools_run or [])[at:] for p in _fs_written(t)}
+            still = []
+            for issue in found:
+                label, _, names = issue.partition(" deliverable: ")
+                if names and label.startswith("claimed-but-"):
+                    now = self._file_artifact_check(draft, tools_run, project_id)[1]
+                    bad = {n.strip() for i in (now.issues if now else []) for n in i.partition(": ")[2].split(",")}
+                    names = ", ".join(n for n in names.split(", ") if n.strip() in bad)
+                    if names:
+                        still.append(f"{label} deliverable: {names}")
+                elif not any(name in issue for name in written):
+                    still.append(issue)
+            return _verifier_note_block("; ".join(map(_plain_finding, still)), before=True) if still else ""
+        return line
+
+    def _shape_missed_twice(self, v_result, trajectory_id) -> bool:
+        """§5AV e7: the answer still misses the asked form after its one round. That is a miss of form, not a wrong
+        answer: kept as a measurement, the turn is not booked failed."""
+        if not (self._was_sent_back(trajectory_id) and self._delivery_shape_only(v_result)
+                and not any(str(i).strip().startswith("empty_evidence:") for i in v_result.issues or [])):
+            return False
+        issues = "; ".join(str(i) for i in v_result.issues[:3])
+        pretty_log("Verifier", f"the rewritten answer still misses the asked form, kept as a measurement: "
+                   f"{issues[:300]}", icon=Icons.VERDICT_NOTE)
+        self._record_withheld_verdict(trajectory_id, "failed", issues)
+        return True
+
     def _record_verdict_instruments(self, v_result, *, req_id, trajectory_id,
                                     verify_route: str) -> None:
         """Turn-facts + the durable verdict sidecar for ONE verdict — the
@@ -24177,6 +24463,9 @@ class GhostAgent:
                     # ruled on, so a later cheap verdict that could not be
                     # escalated cannot erase that ruling by recency alone.
                     self._note_strong_verdict(str(trajectory_id), v_result)
+            elif self._was_sent_back(trajectory_id, refuted=True):
+                # §5AV e1: LAST row = the shipped answer's: the repaired one has no finding
+                self._record_verdict_sidecar(str(trajectory_id), "NO_FINDING", 0.0)
         except Exception as _vf_exc:   # recording must never fail a turn
             logger.debug("verdict recording skipped: %s", _vf_exc)
 
@@ -24229,7 +24518,7 @@ class GhostAgent:
     def _verify_file_artifacts(claimed, host_dir, soft=None, *,
                                extra_roots=(), file_claims=(), report=None,
                                alt_spellings=None, removable_keys=None,
-                               swept_removals=None):
+                               swept_removals=None, empty_ok=()):
         """Grounded check: re-read the claimed deliverable files under the
         sandbox host dir. Refute if any is MISSING or EMPTY — hard ground
         truth the text verifier can't see. Returns a REFUTED VerifyResult or
@@ -24258,9 +24547,9 @@ class GhostAgent:
         always names a file (the extractor requires a deliverable
         extension), so a directory must never satisfy one; ledger entries,
         by contrast, legitimately name directories (`Copied 'src' to
-        'backup.old'`). The same split governs the empty-by-design
-        exemption: an empty `__init__.py` nobody claimed is correct, but one
-        the answer describes as carrying content is a real defect.
+        'backup.old'`).
+
+        ``empty_ok`` are the paths the owner asked to be created empty.
 
         ``report`` — if given, a dict filled with ``checkable`` (did any
         root exist), ``resolved`` (paths actually opened) and
@@ -24291,18 +24580,13 @@ class GhostAgent:
         primary = _P(str(host_dir))
         own_project = (primary.name if primary.parent.name == "projects"
                        else None)
-        # Emptiness that is the normal, correct state for a file NOBODY
-        # claimed to have filled. Refuting on these opens a repair round
-        # whose only escapes are corrupting or deleting the file — the
-        # original bug's shape, in the arm that never had it.
+        # Emptiness that is the normal, correct state, named in the reply or
+        # not (§5AV V-4: "created `kos/__init__.py` and `kos/main.py`").
+        # Refuting on these opens a repair round whose only escapes are
+        # corrupting or deleting the file.
         _EMPTY_BY_DESIGN = {"__init__.py", ".gitkeep", "py.typed",
                             ".keep", ".placeholder"}
-        # ⚠ Normalised keys. Everything else in this slice compares through
-        # `_fs_norm`; membership here was by exact string, so a prose claim
-        # spelled `/workspace/pkg/__init__.py` did not match the check
-        # running on `pkg/__init__.py` and the exemption fired on a file the
-        # answer said it had filled. The invariant that made that
-        # unreachable lived 300 lines away in the caller.
+        # ⚠ Normalised keys: everything in this slice compares through `_fs_norm`.
         _file_claim_keys = {_fs_norm(c) for c in (file_claims or ())}
 
         def _rel_of(name):
@@ -24469,8 +24753,7 @@ class GhostAgent:
             return (False, False) if unknown else (None, False)
 
         def _is_empty(found, name):
-            if (_P(str(name)).name in _EMPTY_BY_DESIGN
-                    and _fs_norm(name) not in _file_claim_keys):
+            if _P(str(name)).name in _EMPTY_BY_DESIGN or name in empty_ok:
                 return False
             try:
                 from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat, never a host file's stat
@@ -24864,8 +25147,7 @@ class GhostAgent:
           * the verdict runs on the OFF-HOST critic node, so the wait costs
             the main inference slot nothing;
           * a streamed FORCED FINAL never reaches it (its gate spawns the
-            verdict straight into `_attach_late_verdict_handler` with
-            `force_correction=True`). ⚠ §4MR: since §4MP every other
+            verdict straight into `_attach_late_verdict_handler`). ⚠ §4MR: since §4MP every other
             streamed turn ends through the in-loop exit, which DOES await
             this budget — with a budget above 0 the web UI would pay it
             again. At 0 (the launcher, §4MO) nobody does.
@@ -24978,7 +25260,7 @@ class GhostAgent:
 
     async def _compute_verifier_verdict_gated(
         self, *, tools_run_this_turn, messages, final_ai_content,
-        last_user_content, lc, trajectory_id, conv_fp=None, req_id="",
+        last_user_content, lc, trajectory_id, req_id="",
     ):
         """Non-blocking front door to ``_compute_verifier_verdict``.
 
@@ -25083,6 +25365,9 @@ class GhostAgent:
             # late" and a late WARNING followed it.
             return await _verdict_call
         task = _glog.spawn_task(_verdict_call)
+        if gate <= 0 and self._was_sent_back(trajectory_id) and not verifier_judge_enabled():
+            # §5AV E-1: no second round, so the owner is told what is still wrong
+            gate = min(mechanical_repair_budget_s(), SECOND_CHECK_WAIT_S)
 
         if gate > 0:
             # asyncio.wait does NOT cancel on timeout — the task keeps
@@ -25096,30 +25381,16 @@ class GhostAgent:
                     return None, last_tool
             pretty_log(
                 "Verifier",
-                f"critic still running after {gate:.0f}s — releasing response "
+                f"check still running after {gate:.0f}s — releasing response "
                 "unverified; verdict will finish in the background",
                 icon=Icons.WARN, level="WARNING",
             )
 
         # Pure async (gate == 0) or budget overrun: hand the still-running
-        # task to the late handler and release the response now. Capture the
-        # conversation fingerprint NOW (while its messages are in scope) so a
-        # late correction can only surface back in the SAME conversation.
-        _late_conv = (conv_fp if conv_fp is not None
-                      else self._conversation_fingerprint(messages))
-        if _late_conv:
-            # §4LH/§4LK: bound to the answer it corrects (see _reply_tag) — two
-            # chats can open with the same words ("hello ghost") and so share
-            # the conversation fingerprint; the owner's too (§4LK review: chat
-            # A's correction opened chat B)
-            _late_conv = f"{_late_conv}|r{_reply_tag(final_ai_content)}"
+        # task to the late handler and release the response now.
         self._attach_late_verdict_handler(
-            task, trajectory_id, _late_conv,
+            task, trajectory_id,
             n_tools=len(tools_run_this_turn or []),
-            # the value captured above, NOT a fresh global read after the
-            # gate wait — follow-up tasks were filed on whichever project the
-            # global pointed at by timeout time.
-            project_id=_vp_project_id,
         )
         return None, last_tool
 
@@ -25261,27 +25532,14 @@ class GhostAgent:
         while len(ended) > 64:
             ended.popitem(last=False)
 
-    def _attach_late_verdict_handler(self, task, trajectory_id, conv_fp="",
-                                     force_correction=False, n_tools=None,
-                                     project_id=None):
+    def _attach_late_verdict_handler(self, task, trajectory_id, n_tools=None):
         """Apply the safety-critical side effects of a verdict that lands
         AFTER its response already shipped.
 
-        The response can't be amended at this point, so the auditor note
-        and confidence backfill are forgone (logged for the operator).
-        What still happens: the outcome is booked on the trajectory (keyed
-        by ``trajectory_id``) and a high-confidence REFUTED queues the
-        next-turn correction. (§4TD: the lesson retraction that was the
-        first of these effects is removed with the lesson store.)
-        ``conv_fp`` tags any queued correction with the
-        conversation it belongs to, so it only surfaces back there.
-
-        ``force_correction``: queue the next-turn correction banner on a
-        high-confidence REFUTED even outside async-critic mode. Set by
-        the STREAMING gate, whose replies never carry an inline Verifier
-        note — without it, a refuted streamed answer under the default
-        (non-async) config would be scrubbed/backfilled but the user
-        would never hear about it.
+        The response can't be amended at this point: the outcome is booked on
+        the trajectory (keyed by ``trajectory_id``) and logged. (§4TD removed
+        the lesson retraction; §5AV removed the correction that was queued for
+        the next reply and the project tasks filed from the verdict's text.)
         """
         # §4KS: WHICH turn has a verdict in flight. The finalize line
         # "verdict deferred — verifying asynchronously" used to be printed
@@ -25320,10 +25578,7 @@ class GhostAgent:
             # is theirs to print, and a fault in them must not leave the
             # turn reading as still in flight.
             self._late_verdict_finished(_pending_key, "landed")
-            self._record_late_verdict(v_result, trajectory_id, conv_fp,
-                                      last_tool=_lt,
-                                      force_correction=force_correction,
-                                      project_id=project_id,
+            self._record_late_verdict(v_result, trajectory_id, last_tool=_lt,
                                       n_tools=n_tools)
 
         # Published so finalize-time work can serialise behind the
@@ -25520,15 +25775,8 @@ class GhostAgent:
                 if ok == "withheld":
                     self._record_withheld_verdict(trajectory_id, outcome, reason)   # §4FN
                     # A human label landed in the deferral window. The
-                    # collector said why; revoke the banner this verdict's
-                    # caller queued in that window (R3 review — the route's
-                    # own revoke ran BEFORE the banner was enqueued in this
-                    # ordering), and be honest that the already-run
+                    # collector said why; be honest that the already-run
                     # consequences stand.
-                    try:
-                        self._drop_pending_corrections_for(trajectory_id)
-                    except Exception:  # noqa: BLE001
-                        pass
                     logger.warning(
                         "late %s for trajectory %s was withheld by a "
                         "standing authoritative label (human, or the bench "
@@ -25644,13 +25892,8 @@ class GhostAgent:
     # `_flush_stashed_lesson_outcome` and their two rings on the context — is
     # removed with the lesson store.)
 
-    # Late-refute follow-up filing bounds: at most N tasks per verdict, and
-    # only issues substantial enough to be actionable (a bare "unsupported"
-    # is a verdict, not a work item).
-    _REFUTE_TASK_MAX = 2
-    _REFUTE_TASK_MIN_CHARS = 25
-    # Judge vocabulary for delivery/packaging artifacts (see the filter in
-    # _file_refute_followup_tasks) — matched case-insensitively. Anchored
+    # The vocabulary of a delivery/packaging complaint (`_delivery_shape_only`; the
+    # tasks a late refute once filed are gone, §5AV E-4) — matched case-insensitively. Anchored
     # to RESPONSE-shaped truncation only (review catch 2026-08-01): a bare
     # `truncat` also killed legitimate truncated-DELIVERABLE follow-ups
     # ("export.csv is truncated at 100 rows"), a real defect class here.
@@ -25685,118 +25928,6 @@ class GhostAgent:
         r"|\bdid not (?:reply|answer|respond) with (?:just|only)\b"
         r"|\b(?:exceeds|over)\s+the\s+[\w-]*\s*(?:word|sentence|line)s?[\s-]+(?:limit|cap|maximum)"
         r"|\brequested '?just the number'?", re.IGNORECASE)
-
-    def _file_refute_followup_tasks(self, v_result, project_id):
-        """File a late refute's concrete leftovers as tasks on the project
-        the refuted turn was working on, so the next turn / autoadvance
-        picks them up instead of the operator rediscovering them (req
-        646e9b7e 2026-07-25: the refute named 'line 1981 still passes
-        count' and the knowledge went nowhere but a banner).
-
-        Bounded and braked: max ``_REFUTE_TASK_MAX`` tasks, only
-        substantial issue strings, deduped against existing tasks, never
-        on RELEASED/ARCHIVED projects, and a DONE project shares the
-        defect-reopen churn budget (``defect_reopens``) so verdict-driven
-        reopens can't grind past the same cap user reports respect.
-        ``GHOST_REFUTE_FOLLOWUP_TASKS=0`` kills the feature."""
-        if requester_is_member():
-            return              # a member's refute never files tasks on the owner's projects (R6)
-        if is_screen_turn():
-            return              # §4YN: an issue quotes what was on the screen
-        if os.getenv("GHOST_REFUTE_FOLLOWUP_TASKS", "1").strip().lower() in (
-                "0", "false", "no"):
-            return
-        if not project_id:
-            return
-        store = getattr(self.context, "project_store", None)
-        if store is None:
-            return
-        try:
-            proj = store.get_project(project_id) or {}
-        except Exception:
-            return
-        status = str(proj.get("status", "")).upper()
-        if not proj or status in ("RELEASED", "ARCHIVED"):
-            return
-        # ⚠ Bounded read, aligned with the merge cap: every other consumer
-        # of `issues` slices (`[:2]` backfill, `[:3]` repair directive and
-        # note) and this was the one that did not — the sole path on which a
-        # pathological upstream could file from an unbounded list into
-        # durable project state.
-        issues = [str(i).strip() for i in (getattr(v_result, "issues", None)
-                                           or [])[:4]]
-        issues = [i for i in issues if len(i) >= self._REFUTE_TASK_MIN_CHARS]
-        # Delivery/packaging artifacts are never project WORK: "truncated
-        # response" describes the audit packer's own cut (req 56221fad filed
-        # it as a task), and "internal system message" / "system noise"
-        # describe finalize-appended notes, not deliverables. They still
-        # surface via the correction banner; they just don't go on the books.
-        issues = [i for i in issues
-                  if not self._REFUTE_TASK_ARTIFACT_RE.search(i)]
-        if not issues:
-            return
-        _ready = False
-        try:
-            _ready = status == "ACTIVE" and store.planned_work_done(project_id) is True
-        except Exception:  # noqa: BLE001
-            _ready = False
-        if status == "DONE" or _ready:      # §4UM: a finished plan ("ready") shares the reopen budget
-            # Same rolling-window budget as the user-report reopen path —
-            # a refute-driven reopen is still a reopen.
-            _now_ts = time.time()
-            _reopen_ok = {"ok": False}
-
-            def _reopen_gate(meta):
-                raw = meta.get("defect_reopens") or []
-                recent = [float(t) for t in raw
-                          if _now_ts - float(t) < _DEFECT_REOPEN_WINDOW_S]
-                if len(recent) < _DEFECT_REOPEN_CAP:
-                    recent.append(_now_ts)
-                    _reopen_ok["ok"] = True
-                meta["defect_reopens"] = recent
-                return meta
-
-            try:
-                store._atomic_metadata_update(project_id, _reopen_gate)
-            except Exception:
-                return
-            if not _reopen_ok["ok"]:
-                pretty_log(
-                    "Verifier",
-                    f"late refute named leftovers on DONE project "
-                    f"'{project_id}' but the reopen cap is hit — surfacing "
-                    "via the correction banner only",
-                    icon=Icons.WARN, level="WARNING",
-                )
-                return
-        try:
-            existing = [str(t.get("description", "")).lower()
-                        for t in store.list_tasks(project_id)]
-        except Exception:
-            existing = []
-        filed = 0
-        for issue in issues:
-            if filed >= self._REFUTE_TASK_MAX:
-                break
-            key = issue[:80].lower()
-            if any(key in e for e in existing):
-                continue
-            try:
-                store.add_task(
-                    project_id, f"Verifier follow-up: {issue[:240]}")
-                filed += 1
-            except Exception as exc:
-                logger.debug("refute follow-up task filing failed: %s: %s",
-                             type(exc).__name__, exc)
-                break
-        if filed:
-            pretty_log(
-                "Verifier",
-                f"filed {filed} follow-up task(s) from the late refute on "
-                f"project {project_id} — the owner's next turn picks "
-                "them up",
-                icon=Icons.IDEA,
-            )
 
     @staticmethod
     def _turn_outcome_label(*, verifier_failed: bool, verifier_passed: bool,
@@ -25979,35 +26110,6 @@ class GhostAgent:
         except Exception:  # noqa: BLE001
             pass
 
-    def _drop_pending_corrections_for(self, trajectory_id) -> int:
-        """Revoke queued next-turn correction banners for a trajectory a
-        HUMAN label just resolved (R2 review). The verdict-then-label
-        ordering is the common one — the machine had already queued its
-        "correction to my previous answer" banner, and without this the
-        agent apologized, in the reply text, for an answer the user
-        thumbed up. Returns the number dropped. Never raises."""
-        try:
-            lst = getattr(self, "_pending_corrections", None)
-            if not lst or not trajectory_id:
-                return 0
-            kept = [c for c in lst
-                    if not (isinstance(c, dict)
-                            and c.get("traj") == str(trajectory_id))]
-            dropped = len(lst) - len(kept)
-            if dropped:
-                self._pending_corrections = kept
-                self._save_pending_corrections()
-                pretty_log(
-                    "Human Feedback",
-                    f"revoked {dropped} queued correction banner(s) for "
-                    f"trajectory {str(trajectory_id)[:8]} — a human label "
-                    f"resolved the turn",
-                    icon=Icons.VERIFIER_LAB,
-                )
-            return dropped
-        except Exception:  # noqa: BLE001
-            return 0
-
     def _human_label_locked(self, trajectory_id) -> bool:
         """True when an explicit human label (/api/feedback) already
         resolved this trajectory — machine verdicts must yield ENTIRELY
@@ -26092,15 +26194,12 @@ class GhostAgent:
         except Exception:  # noqa: BLE001
             return False
 
-    def _record_late_verdict(self, v_result, trajectory_id, conv_fp="",
-                             last_tool=None, force_correction=False,
-                             project_id=None, n_tools=None):
+    def _record_late_verdict(self, v_result, trajectory_id, last_tool=None,
+                             n_tools=None):
         """Apply the side effects of a verdict that lands AFTER its
-        response shipped. Extracted from the done-callback so it is
-        unit-testable. On a high-confidence REFUTED: log it and — in async
-        mode — queue a correction to surface on the next turn. Either way, fold the
-        high-confidence verdict into the trajectory corpus (the async
-        counterpart of ``resolve_turn_outcome`` at record time).
+        response shipped: log it, and fold a high-confidence verdict into the
+        trajectory corpus (the async counterpart of ``resolve_turn_outcome``
+        at record time).
         """
         if not v_result:
             # Differentiate WHY the verdict is empty (2026-07-08 operator
@@ -26252,15 +26351,9 @@ class GhostAgent:
             )
             self._record_withheld_verdict(trajectory_id, "failed", _issues)
             return
-        # §4IT: the streamed reply has already left; its `unverified_facts`
-        # (years, standards citations, named people/organisations the
-        # session's evidence carried nowhere) surface as a NOTE at the head
-        # of this conversation's next reply — the correction channel, with
-        # its own kind and wording. Not on a REFUTED (its banner says more).
-        try:
-            self._queue_source_caveat(v_result, conv_fp, trajectory_id)
-        except Exception as _qc_exc:  # noqa: BLE001
-            logger.debug("source caveat not queued: %s", _qc_exc)
+        if (v_result.verdict == VerifyVerdict.REFUTED and v_result.confidence >= 0.7
+                and self._shape_missed_twice(v_result, trajectory_id)):
+            return
         if v_result.confidence >= 0.7:
             if v_result.verdict == VerifyVerdict.CONFIRMED:
                 self._backfill_trajectory_outcome(trajectory_id, "passed")
@@ -26293,91 +26386,6 @@ class GhostAgent:
             except Exception:  # noqa: BLE001
                 pass
             # (§4TD: no lesson retraction — the lesson store is removed.)
-            # Concrete leftovers the refute named become project tasks —
-            # the banner tells the USER, this puts the work on the books.
-            try:
-                if not GhostAgent._verdict_is_no_claim(v_result):     # §4IY: "the reply is working narration only" is not a task
-                    self._file_refute_followup_tasks(v_result, project_id)
-            except Exception as _fexc:
-                logger.debug("refute follow-up filing skipped: %s: %s",
-                             type(_fexc).__name__, _fexc)
-            # Async mode: stash a correction to surface on the next turn OF
-            # THE SAME CONVERSATION, since the response is already out and
-            # can't be repaired. Tagged with the conversation fingerprint and
-            # a monotonic timestamp (for scoping + TTL), and the queue is
-            # capped so a busy multi-conversation process can't accumulate an
-            # unbounded banner chain.
-            if GhostAgent._delivery_shape_only(v_result) or GhostAgent._verdict_is_no_claim(v_result):
-                # §4FY review: a shape refute (strict JSON, a word cap, a raw
-                # dump) — and, since §4IY, a no-claim refute (narration only,
-                # the forced-final fallback) — is not a fact to correct later — "Correction to my
-                # previous answer: the request allowed at most 1 word" tells
-                # the user nothing, and a queue slot it takes evicts a real
-                # correction (the queue keeps the newest 3).
-                pretty_log(
-                    "Verifier",
-                    "delivery-shape refute — no retroactive correction queued "
-                    "(the answer's shape was wrong, not its content)",
-                    icon=Icons.VERIFIER_LAB,
-                )
-            elif self._critic_async_enabled() or force_correction:
-                if not isinstance(getattr(self, "_pending_corrections", None), list):
-                    self._pending_corrections = []
-                _corr_note = issues_str[:300]
-                # Dedup: an identical note already queued for this
-                # conversation must not stack. Observed churn shape
-                # (2026-07-18, Rick Dangerous): a repeated refute on the
-                # same conversation queued the same banner again, each
-                # surfaced banner led the next turn, and the model kept
-                # re-doing "corrective" work — banners fed the very loop
-                # the verdicts were complaining about.
-                from ..utils.logging import is_probe_request_id as _is_probe_id
-                if _is_probe_id(request_id_context.get()):
-                    # §4MW r1: a probe's (a failure replay's) correction is never
-                    # shown, but it took one of the owner's 3 correction slots
-                    logger.debug("probe turn: correction not queued")
-                elif not requester_is_member():
-                    # §4NF (operator: "silent until proven"): 2 of the last 3
-                    # shown corrections were false. The verdict still backfills
-                    # the outcome; the OWNER is
-                    # shown nothing (§4NM removed the switch that showed it).
-                    # A Slack member's correction still reaches the member (§4LH).
-                    pretty_log(
-                        "Verifier",
-                        "correction not shown — the owner is not shown verifier corrections "
-                        "(the verdict is recorded on the turn's outcome)",
-                        icon=Icons.VERIFIER_LAB,
-                    )
-                elif any(c.get("note") == _corr_note
-                       and c.get("conv") == (conv_fp or "")
-                       for c in self._pending_corrections):
-                    pretty_log(
-                        "Verifier",
-                        "identical correction already queued for this "
-                        "conversation — not stacking",
-                        icon=Icons.VERIFIER_LAB,
-                    )
-                else:
-                    self._pending_corrections.append({
-                        "note": _corr_note,
-                        "conv": conv_fp or "",
-                        # Traceable to its turn so a human label can revoke
-                        # it (R2 review: the queued banner apologized on
-                        # the next turn for an answer the user had just
-                        # thumbed up).
-                        "traj": str(trajectory_id or ""),
-                        "ts": time.monotonic(),
-                        "member": requester_is_member(),
-                    })
-                    if len(self._pending_corrections) > _CORRECTION_MAX:
-                        self._pending_corrections = _trim_corrections(self._pending_corrections)
-                    self._save_pending_corrections()
-                    pretty_log(
-                        "Verifier",
-                        f"queued a correction to surface on the next message of this conversation "
-                        f"(conv {str(conv_fp or '')[:6]})",
-                        icon=Icons.IDEA,
-                    )
         else:
             from .verifier import verdict_icon as _vicon
             pretty_log(
@@ -26386,227 +26394,6 @@ class GhostAgent:
                 f"({v_result.confidence:.0%}) — reply already sent",
                 icon=_vicon(v_result.verdict.value),
             )
-
-    def _consume_pending_corrections(self, messages, conv_fp=None):
-        """Stage any correction queued by a previous turn's async verdict so
-        it is DETERMINISTICALLY prepended to this turn's reply.
-
-        Earlier this injected a system note asking the model to open with the
-        correction — but the model reliably ignored it (it judged an unrelated
-        correction irrelevant to the new question). So the banner is now
-        prepended to the response text directly (see
-        ``_take_active_correction``). Returns ``messages`` unchanged.
-        """
-        corrections = getattr(self, "_pending_corrections", None)
-        self._active_correction = ""
-        try:                # §4MX r3: a probe (a failure replay) never uses up the owner's corrections
-            from ..utils.logging import is_probe_request_id as _ipr_c
-            if _ipr_c(request_id_context.get()):
-                corrections = None
-        except Exception:  # noqa: BLE001
-            pass
-        if corrections:
-            # §4NF: silent toward the owner — this also drops an owner row a
-            # store written before §4NF still holds (bound corrections live
-            # 24 h and survive a restart); a member's correction still
-            # reaches the member (§4LH)
-            corrections = [c for c in corrections if isinstance(c, dict) and c.get("member")]
-            self._pending_corrections = list(corrections)
-            self._save_pending_corrections()
-        if not corrections:
-            return messages
-        # §4LG: a "previous answer" needs a previous answer in THIS thread. A
-        # fresh chat that repeats an earlier first message shares its
-        # fingerprint, and the old correction opened a NEW answer that it
-        # contradicted ("title not retrieved" over a page that had loaded).
-        # Leave it queued for a real follow-up; the owner notice carries it.
-        if not any(isinstance(m, dict) and m.get("role") == "assistant" for m in (messages or [])):
-            # still prune what has expired (review: this return skipped the TTL)
-            _now = time.monotonic()
-            self._pending_corrections = [
-                c for c in corrections
-                if not (isinstance(c, dict) and (_now - c.get("ts", _now)) > _correction_ttl(c))]
-            self._save_pending_corrections()
-            return messages
-
-        now = time.monotonic()
-        current_fp = (
-            conv_fp if conv_fp is not None
-            else self._conversation_fingerprint(messages)
-        )
-        _thread_texts = [_reply_norm(m.get("content")) for m in (messages or [])
-                         if isinstance(m, dict) and m.get("role") == "assistant"
-                         and isinstance(m.get("content"), str)]
-        _thread_tags = {_reply_tag(m.get("content")).split("|k", 1)[0] for m in (messages or [])
-                        if isinstance(m, dict) and m.get("role") == "assistant"
-                        and isinstance(m.get("content"), str)} - {""}
-        surface = []   # notes belonging to THIS conversation → prepend now
-        kept = []      # other conversations' corrections → still fresh, hold
-        for c in corrections:
-            # (§4NM: a bare-string legacy correction no longer reaches here —
-            # the member filter above keeps only tagged member dicts.)
-            if not isinstance(c, dict):
-                continue
-            if (now - c.get("ts", now)) > _correction_ttl(c):
-                logger.info("correction expired unshown (conv %s, %s)", str(c.get("conv", ""))[:6],
-                            c.get("kind", "correction"))
-                continue  # expired → drop (its conversation never came back)
-            conv = c.get("conv", "")
-            if "|r" in conv:
-                # §4LH/§4LK: the correction names the answer it corrects; it
-                # surfaces only where that answer is in the history
-                _base, _, _rest = conv.partition("|r")
-                _tag, _, _core = _rest.partition("|k")
-                if current_fp and _base == current_fp and (
-                        (_tag and _tag in _thread_tags)
-                        or (_core and any(_core in t for t in _thread_texts))):
-                    surface.append((c.get("kind", "correction"), c.get("note", "")))
-                else:
-                    kept.append(c)
-                continue
-            # A dict correction with an EMPTY conv can't be safely targeted;
-            # per _conversation_fingerprint's own contract (empty → fail-safe
-            # DROP rather than risk cross-posting) it must NOT wildcard-surface
-            # into an unrelated conversation. Require a real match on both
-            # sides.
-            if current_fp and conv and conv == current_fp:
-                surface.append((c.get("kind", "correction"), c.get("note", "")))
-            else:
-                kept.append(c)  # a different conversation — leave it queued
-
-        # Hold non-matching (still-fresh) corrections for their own
-        # conversation, bounded by the cap; drop everything else.
-        self._pending_corrections = _trim_corrections(kept)
-        self._save_pending_corrections()
-        if not surface:
-            return messages
-
-        corrections_ = [n for k, n in surface if n and k != "caveat"]
-        caveats_ = [n for k, n in surface if n and k == "caveat"]
-        banner = ""
-        if corrections_:
-            banner += f"⚠️ **Correction to my previous answer:** {'; '.join(corrections_)}\n\n"
-        if caveats_:
-            # §4IT: a caveat is not a correction — the answer stands; these
-            # items were simply not in the sources it was built from
-            banner += f"ℹ️ **On my previous answer:** {' '.join(caveats_)}\n\n"
-        self._active_correction = banner + "---\n\n"
-        # §4MU: a streamed reply opens with the banner the finalize will put
-        # at its head — unless a start-with rule puts it lower (then the tap
-        # retracts at the end, as before)
-        try:
-            from .reply_tap import reply_tap_context as _rtc_c
-            _tap_c = _rtc_c.get()
-            if _tap_c is not None and not self._start_with_rule_for(messages):
-                # §4MZ: the finalize's head is rule line + correction
-                _tap_c.set_lead(_owner_rule_banner_ctx.get() + self._active_correction)
-        except Exception:  # noqa: BLE001 — a lead is an optimisation
-            pass
-        pretty_log(
-            "Verifier",
-            f"surfacing {len(surface)} deferred correction(s) (conv {str(current_fp or '')[:6]}) from a prior turn "
-            "of this conversation",
-            icon=Icons.IDEA,
-        )
-        return messages
-
-    def _start_with_rule_for(self, messages) -> bool:
-        """§4MU: does a start-with constraint govern this request? Then the
-        finalize inserts staged blocks BELOW the mandated opening, not at the
-        head (`_head_insert_below_start_with`). Unsure → True."""
-        try:
-            from ..utils.constraints import extract_constraints, parse_start_with_phrase
-            user_text = str(next((m.get("content") for m in reversed(messages or [])
-                                  if isinstance(m, dict) and m.get("role") == "user"), "") or "")
-            cons = list(extract_constraints(user_text)) + self._active_project_constraints(
-                request_text=user_text)
-            return bool(parse_start_with_phrase(cons))
-        except Exception:  # noqa: BLE001
-            return True
-
-    def _queue_source_caveat(self, v_result, conv_fp, trajectory_id) -> bool:
-        """§4IT: queue the next-turn source caveat for a streamed reply.
-        Returns True iff queued (same queue, `kind="caveat"`, dedup by note)."""
-        from .verifier import VerifyVerdict
-        from ..utils.logging import is_probe_request_id as _is_probe_id
-        if v_result is None or not _source_caveat_enabled() or _is_probe_id(request_id_context.get()):
-            return False        # §4MW r1: a probe never queues the owner a caveat
-        if not requester_is_member():
-            return False        # §4NF: silent toward the owner (caveats landed on unrelated replies)
-        if getattr(v_result, "verdict", None) == VerifyVerdict.REFUTED:
-            return False
-        facts = [str(f) for f in (getattr(v_result, "unverified_facts", None) or []) if str(f).strip()][:5]
-        if not facts or not conv_fp:
-            return False
-        if not isinstance(getattr(self, "_pending_corrections", None), list):
-            self._pending_corrections = []
-        note = SOURCE_CAVEAT_HEAD + ", ".join(facts) + "."
-        if any(c.get("note") == note and c.get("conv") == conv_fp for c in self._pending_corrections if isinstance(c, dict)):
-            return False
-        self._pending_corrections.append({"note": note, "conv": conv_fp, "traj": str(trajectory_id or ""),
-                                          "ts": time.monotonic(), "kind": "caveat",
-                                          "member": requester_is_member()})
-        if len(self._pending_corrections) > _CORRECTION_MAX:
-            self._pending_corrections = _trim_corrections(self._pending_corrections)
-        self._save_pending_corrections()
-        pretty_log("Verifier", f"queued a source caveat for this conversation's next reply "
-                               f"(conv {str(conv_fp or '')[:6]}): {', '.join(facts)}",
-                   icon=Icons.VERIFIER_LAB)
-        return True
-
-    def _pending_corrections_path(self):
-        ctx = getattr(self, "context", None)
-        # only the MAIN agent owns the queue (§4LK review: a delegate shares
-        # memory_dir — it loaded the owner's corrections and saved a stale copy
-        # back, so a shown correction returned after a restart)
-        if (getattr(ctx, "owner_memory_isolated", False) is True
-                or is_simulated_context(ctx)):
-            return None
-        md = getattr(ctx, "memory_dir", None)
-        if not isinstance(md, (str, Path)) or not str(md):
-            return None
-        return Path(md) / _PENDING_CORRECTIONS_FILE
-
-    def clear_pending_corrections(self) -> None:
-        """reset_all: the queue quotes the owner's conversations."""
-        self._pending_corrections = []
-        self._save_pending_corrections()
-
-    def _save_pending_corrections(self) -> None:
-        """§4LK: the queue survives a restart (2 of 27 streamed corrections were
-        lost to one, at ~9 restarts a day). Monotonic stamps are stored as wall
-        time. Never raises."""
-        try:
-            path = self._pending_corrections_path()
-            if path is None:
-                return
-            now_m, now_w = time.monotonic(), time.time()
-            rows = [dict(c, wall=now_w - (now_m - float(c.get("ts", now_m))))
-                    for c in (self._pending_corrections or []) if isinstance(c, dict)]
-            tmp = path.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(rows, ensure_ascii=False))
-            os.replace(tmp, path)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("pending corrections not saved: %s", e)
-
-    def _load_pending_corrections(self) -> list:
-        try:
-            path = self._pending_corrections_path()
-            if path is None or not path.exists():
-                return []
-            now_m, now_w = time.monotonic(), time.time()
-            out = []
-            for c in json.loads(path.read_text()) or []:
-                if not isinstance(c, dict) or "wall" not in c:
-                    continue
-                c = dict(c)
-                c["ts"] = now_m - (now_w - float(c.pop("wall")))
-                if (now_m - c["ts"]) <= _correction_ttl(c):
-                    out.append(c)
-            return _trim_corrections(out)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("pending corrections not loaded: %s", e)
-            return []
 
     def _warm_up_effort(self, payload):
         """§4RB r3: the head warm-up at the level the last main turn was sent
@@ -26783,16 +26570,12 @@ class GhostAgent:
             logger.debug("prompt reuse note skipped", exc_info=True)
             return ""
 
-    def _take_active_correction(self) -> str:
-        """Return the staged correction banner and clear it (one-shot, so it
-        prepends to exactly one reply). Empty string when none is staged."""
-        banner = getattr(self, "_active_correction", "") or ""
-        self._active_correction = ""
+    def _take_owner_rule_banner(self) -> str:
+        """The system's own line for an owner command (§4MZ), once ("" when there is none)."""
         rule = _owner_rule_banner_ctx.get()
-        if rule:                        # §4MZ: one-shot, like the correction
+        if rule:
             _owner_rule_banner_ctx.set("")
-            banner = rule + banner              # the rule line carries its own separator
-        return banner
+        return rule
 
     async def _run_streamed_report_writes(self, calls, tools_snapshot, *, session_id="", ask="",
                                           req_id="", why="", project_id=None) -> tuple:
@@ -26944,6 +26727,7 @@ class GhostAgent:
         if not parse_target.strip().startswith('{'):
             parse_target = _mask_json_calls(parse_target, _cdata_tokens)
             parse_target, _body_cut_at = _mask_parameter_bodies(parse_target, _cdata_tokens)
+            parse_target = _mask_coded_tags(parse_target, _cdata_tokens)
             if native_history_on(getattr(self, "context", None)):
                 parse_target = _mask_fenced_calls(parse_target, _cdata_tokens)
             if _body_cut_at is not None and _tool_call_truncated(parse_target):
@@ -31872,8 +31656,7 @@ class GhostAgent:
         # one did not (§4FS). One function with the parser's scrub (§5AU).
         final_ai_content = _scrub_call_markup(final_ai_content or "", self.context)
         _faud.note("call_markup_scrub", final_ai_content)
-        final_ai_content = re.sub(r'<tool_response.*?>.*?(?:</tool_response.*?>|\Z)', '', final_ai_content, flags=re.DOTALL | re.IGNORECASE)
-        final_ai_content = re.sub(r'--- EXECUTION RESULT ---.*?(?:------------------------|$)', '', final_ai_content, flags=re.DOTALL)
+        final_ai_content = _scrub_result_echo(final_ai_content)
         _faud.note("tool_response_scrub", final_ai_content)
         # §4VC: the task-tree scrubs are GONE (both sites). They guarded against the model copying the
         # agent's internal plan ("ACTIVE STRATEGY & PLAN") into its reply; no prompt carries that plan any
@@ -31902,28 +31685,8 @@ class GhostAgent:
         _faud.note("grm_json_strip", final_ai_content)
         final_ai_content = final_ai_content.strip()
 
-        # Collapse consecutive duplicate paragraphs. When the
-        # model emits its final answer as a preamble alongside
-        # a tool_call AND then again after the tool returns, the
-        # accumulator stores the same paragraph twice in a row
-        # ("Your name is X.\n\nYour name is X."). Users see a
-        # stutter. Cheap fix: split on blank-line boundaries and
-        # drop a paragraph that exactly matches its predecessor
-        # after whitespace normalisation. Non-adjacent repeats
-        # are left alone — they're usually intentional (e.g.
-        # quoting the user's question and then answering it).
-        if "\n\n" in final_ai_content:
-            parts = final_ai_content.split("\n\n")
-            deduped: list[str] = []
-            prev_key = None
-            for p in parts:
-                key = re.sub(r"\s+", " ", p).strip()
-                if key and key == prev_key:
-                    continue
-                deduped.append(p)
-                prev_key = key
-            final_ai_content = "\n\n".join(deduped)
-        _faud.note("paragraph_dedupe", final_ai_content)
+        # (§5AV: the drop of a paragraph equal to the one before it is GONE — a preamble repeated by the final answer is
+        # `drop_pre_tool_segments`'s; here it deleted a YAML line, a song's refrain, a repeated `x();` in code.)
 
         # Multi-turn reply smoothing (2026-07-17, operator-picked option):
         # a turn that ran several tool batches accumulates each
@@ -32513,7 +32276,6 @@ class GhostAgent:
                     last_user_content=last_user_content,
                     lc=lc,
                     trajectory_id=current_trajectory_id,
-                    conv_fp=_stable_conv_fp,
                     req_id=req_id,
                 )
             from .verifier import VerifyVerdict
@@ -32539,14 +32301,15 @@ class GhostAgent:
                 and verifier.llm_client is not None
                 and _v_applicable
                 and final_ai_content
-                and not self._is_strict_trivial_chat(lc)
+                and (last_tool is not None or not self._is_strict_trivial_chat(lc))
             ):
                 # Record the verdict for the selfhood backfill that
                 # runs after the autobiographical record is written.
                 if v_result and v_result.confidence >= 0.7:
                     if v_result.verdict == VerifyVerdict.CONFIRMED:
                         verifier_backfill = ("passed", "")
-                    elif v_result.verdict == VerifyVerdict.REFUTED:
+                    elif (v_result.verdict == VerifyVerdict.REFUTED
+                          and not self._shape_missed_twice(v_result, current_trajectory_id)):
                         _vr_reason = (
                             "; ".join(v_result.issues[:2])
                             if v_result.issues else v_result.reasoning
@@ -32554,9 +32317,17 @@ class GhostAgent:
                         verifier_backfill = ("failed", _vr_reason or "")
                 if v_result and v_result.verdict == VerifyVerdict.REFUTED and v_result.confidence >= 0.7:
                     issues_str = "; ".join(v_result.issues[:3]) if v_result.issues else v_result.reasoning
-                    note = _verifier_note_block(issues_str)
-                    if note[:60] not in final_ai_content:
+                    note = _refuted_note(v_result)
+                    if note and note[:22] not in final_ai_content:
                         final_ai_content = f"{final_ai_content}{note}"
+                    # a miss of FORM says nothing about a test that never ran
+                    _um_note, _um_failed = ("", False) if note else _unverified_mutation_note(
+                        last_tool, last_user_content, tools_run_this_turn, reply=final_ai_content,
+                        sent_back=self._was_sent_to_test(current_trajectory_id))
+                    if _um_note and _um_note[:40] not in final_ai_content:
+                        final_ai_content = f"{final_ai_content}{_um_note}"
+                    if _um_failed and verifier_backfill is None:
+                        verifier_backfill = ("failed", UNVERIFIED_MUTATION_REASON)
                     pretty_log(
                         "Verifier",
                         f"REFUTED ({v_result.confidence:.0%}): {issues_str[:120]}",
@@ -32591,7 +32362,8 @@ class GhostAgent:
                         # success (the confidence score it once lowered is gone, §4PJ).
                         _um_note, _um_failed = _unverified_mutation_note(
                             last_tool, last_user_content, tools_run_this_turn,
-                            reply=final_ai_content)          # §4PH: the claim arm reads the reply
+                            reply=final_ai_content,          # §4PH: the claim arm reads the reply
+                            sent_back=self._was_sent_to_test(current_trajectory_id))
                         if _um_note and not _um_failed:
                             # §4KW (review): untested BY REQUEST — say so, and do
                             # not record a correct edit as FAILED
@@ -32641,7 +32413,7 @@ class GhostAgent:
                                 durable_only=(_nv_kind == "deferred"),
                             )
         except Exception as e:
-            logger.debug(f"Verifier gate skipped: {e}")
+            logger.warning(f"Verifier gate skipped: {e}")
         _sc_note = screen_contradiction_footer(final_ai_content, tools_run_this_turn)   # §4VK
         if _sc_note:
             from .code_claims import SCREEN_CONTRADICTION_REASON
@@ -32649,15 +32421,10 @@ class GhostAgent:
             verifier_backfill = ("failed", SCREEN_CONTRADICTION_REASON)
             pretty_log("Verifier", "the reply claims success after the last screenshot check saw a problem — "
                        "footer added (outcome=failed)", icon=Icons.WARN, level="WARNING")
-        _cn_note, _cn_failed = claim_notes_footer(final_ai_content, tools_run_this_turn,   # §4XQ-2/-5
-                                                  last_user_content)
+        _cn_note = claim_notes_footer(final_ai_content, tools_run_this_turn, last_user_content)   # §4XQ-5
         if _cn_note:
             final_ai_content = f"{final_ai_content}{_cn_note}"
-            if _cn_failed and not _sc_note and not (isinstance(verifier_backfill, tuple) and len(verifier_backfill) > 1
-                                                    and verifier_backfill[1] == UNVERIFIED_MUTATION_REASON):
-                verifier_backfill = ("failed", MEASUREMENT_UNBACKED_REASON)   # review: the stream keeps §4LK first too
-            pretty_log("Verifier", "claim note added — " + ("a measurement claim no tool result backs (outcome=failed)"
-                       if _cn_failed else "a link only this machine opens"), icon=Icons.WARN, level="WARNING")
+            pretty_log("Verifier", "claim note added — a link only this machine opens", icon=Icons.WARN, level="WARNING")
         try:                                       # §4UY N7: the sources, by the code — AFTER the verifier
             from .link_grounding import sources_for_reply as _sources_for_reply
             _src_note = _sources_for_reply(final_ai_content, tools_run_this_turn, last_user_content, self.context,
@@ -32994,11 +32761,10 @@ class GhostAgent:
                     type(e).__name__, e,
                 )
 
-        # Deterministically prepend any deferred async-verdict
-        # correction staged at turn start (GHOST_CRITIC_ASYNC).
+        # The system's line for an owner command leads the reply.
         # § R1 A-F2: respects an active start-with head via _head_insert.
         _recorded_reply = final_ai_content or ""   # §4KW: what the row saw, for the outcome line
-        final_ai_content = _head_insert(self._take_active_correction(),
+        final_ai_content = _head_insert(self._take_owner_rule_banner(),
                                         final_ai_content or "")
         # §4IT: what the sources did not say — one italic line after the
         # answer, from the verdict's `unverified_facts` (years, standards
@@ -33681,6 +33447,9 @@ class GhostAgent:
                     try:
                         _tap.bind(str(req_id or ""))
                         _tap.set_looks(_owned_look_rows(tools_run_this_turn))   # §4UY image-1
+                        from . import quote_bound as _qb_live
+                        _tap.quote_sources = lambda: _qb_live.evidence_text(_qb_live.tool_contents(
+                            list(tools_run_this_turn or []), list(messages or [])))
                         _tap.begin_generation(unsafe=reply_tap_unsafe)
                     except Exception:  # noqa: BLE001 — never costs the turn
                         _tap = None
@@ -34988,7 +34757,15 @@ class GhostAgent:
                         _repair_reentry_tools_at = _real_tool_rows(tools_run_this_turn)
                         _repair_reentry_rows_at = len(tools_run_this_turn or [])
                         # §5AU: the right answer in the wrong language, kept for an exit that writes no other
-                        _po_note_carry(self.context, request_id_context.get(), 0, final_ai_content)
+                        from .reply_smoothing import delivery_view as _dv_lang
+                        _lang_draft = self._draft_for_reader(_dv_lang(
+                            final_ai_content, tools_run_this_turn,
+                            pre_tool_segments=getattr(self.context, "_pre_tool_segments", None)), tools_run_this_turn)
+                        _po_note_carry(self.context, request_id_context.get(), 0, _lang_draft)
+                        _act = _turn_reg.get(req_id) if _turn_reg is not None else None
+                        if _act is not None:
+                            _act.kept_answer = _lang_draft
+                        self._note_sent_back(req_id, current_trajectory_id, True)     # §5AV r2: a second miss is one of form
                         final_ai_content = ""
                         _verdict_is_fresh = False
                         _verifier_verdict_cache = None
@@ -35035,6 +34812,10 @@ class GhostAgent:
                     # error (or a misconfigured/non-async verifier in
                     # tests) must NEVER crash or block finalisation —
                     # on any failure we simply skip the repair and ship.
+                    # §5AV e3: the answer is written; a client that leaves while it is checked cancels nothing
+                    _act = _turn_reg.get(req_id) if _turn_reg is not None else None
+                    if _act is not None:
+                        _act.finalizing = True
                     _do_repair = False
                     _directive = ""
                     _crit = ""
@@ -35066,8 +34847,11 @@ class GhostAgent:
                     # the "actually RUN it" re-entry whatever the last tool was
                     _claim_directive = ""
                     try:
-                        from .code_claims import unbacked_claim_directive
+                        from .code_claims import RUN_ONLY_IF_HARMLESS, unbacked_claim_directive
                         _claim_directive = unbacked_claim_directive(_judge_text, tools_run_this_turn)
+                        if (_claim_directive and _says_it_works(_judge_text) == "works" and _harmful_to_run(
+                                None, tools_run_this_turn, last_user_content, _judge_text)):
+                            _claim_directive = ""        # §5AV r2 M1: the note says it; no order to run it
                     except Exception as _cc_exc:  # noqa: BLE001
                         logger.debug("code-claim arm skipped: %s", _cc_exc)
                     if not _claim_directive and not requester_is_member():
@@ -35097,7 +34881,7 @@ class GhostAgent:
                                 include_informational_bookkeeping=False)
                                 or _find_substantive_tool_for_verifier(
                                     tools_run_this_turn))
-                            _untested_write = _never_run(_lt, _judge_text)
+                            _untested_write = _never_run(_lt, _judge_text, last_user_content, tools_run_this_turn)
                             _unverified = _untested_write or bool(_claim_directive)
                             # #18: bounded verdict await at loop-exit.
                             # The critic runs on the OFF-HOST model, so
@@ -35133,7 +34917,9 @@ class GhostAgent:
                                 _pure_refs = (tuple(self._repairable_refutes(
                                     _judge_text, last_user_content, tools_run_this_turn,
                                     self._captured_project_id()).values())
-                                    if _only_unrepairable_checks_armed(tools_run_this_turn) else ())
+                                    if _only_unrepairable_checks_armed(tools_run_this_turn) else
+                                    (self._pure_mechanical_refutes(_judge_text, last_user_content, tools_run_this_turn)[1],)
+                                    if _lt is None else ())
                             except Exception:  # noqa: BLE001 — unknown = wait, as before
                                 _pure_refs = (True,)
                             if _should_await_repair_verdict(
@@ -35153,8 +34939,12 @@ class GhostAgent:
                                             trajectory_id=current_trajectory_id,
                                             project_id=_rv_pid,
                                         ))
-                                    _vdone, _ = await asyncio.wait(
-                                        {_vtask}, timeout=_rbudget)
+                                    try:
+                                        _vdone, _ = await asyncio.wait(
+                                            {_vtask}, timeout=_rbudget)
+                                    except asyncio.CancelledError:
+                                        _vtask.cancel()          # §5AV e8: nobody is left to take its verdict
+                                        raise
                                     if _vtask in _vdone:
                                         _vr, _lt = _vtask.result()
                                         # Cache so the post-loop gate
@@ -35186,8 +34976,6 @@ class GhostAgent:
                                                    icon=Icons.VERIFIER_LAB)
                                         self._attach_late_verdict_handler(
                                             _vtask, current_trajectory_id,
-                                            _stable_conv_fp,
-                                            project_id=_rv_pid,
                                             n_tools=len(
                                                 tools_run_this_turn or []),
                                         )
@@ -35261,17 +35049,17 @@ class GhostAgent:
                                  or _vr.verdict == _VV.UNCERTAIN
                                  or (_vr.verdict == _VV.CONFIRMED
                                      and _vr.confidence < 0.7))
-                                and _never_run(_lt, _judge_text)
+                                and _never_run(_lt, _judge_text, last_user_content, tools_run_this_turn)
                             ) or bool(_claim_directive)
                         if _refuted and (_refute_is_image_only(_vr)
                                          or (not verifier_judge_enabled()
-                                             and request_forbids_running(last_user_content))):
-                            # §4OX r1: an image refute repaired in-loop is a full
-                            # re-render (minutes) inside the turn, and a request that
-                            # says not to run it must not get a "run / test it" round —
-                            # both land through the late path instead
-                            pretty_log("Verifier Gate",
-                                       "mechanical refute left for after the reply — "
+                                             and request_forbids_running(last_user_content)
+                                             and not GhostAgent._delivery_shape_only(_vr))):
+                            # §4OX r1: an image refute repaired in-loop is a full re-render (minutes) inside the
+                            # turn, and a request that says not to run it must not get a "run / test it" round
+                            # (§5AV E-3: writing the answer shorter runs nothing). `_refuted_note` decides
+                            # what the owner reads
+                            pretty_log("Verifier Gate", "mechanical refute, no repair round — "
                                        + ("an image would be re-rendered inside the turn"
                                           if _refute_is_image_only(_vr) else
                                           "the request asked not to run it"),
@@ -35324,9 +35112,11 @@ class GhostAgent:
                             if _claim_directive:
                                 _crit = "unbacked code claim (never run / last run failed)"
                             _directive = _claim_directive or (
-                                "SYSTEM ALERT — you finalised on an UNVERIFIED change: "
+                                "SYSTEM ALERT — UNVERIFIED change: " + ("your answer claims more than was checked: "
+                                                     if _says_it_works(_judge_text) else
+                                                     "the request asks for a test, and there was none: ") +
                                 "the last action was a file write/replace that was never "
-                                "executed or rendered, so it is unconfirmed. Actually RUN "
+                                f"executed or rendered. {RUN_ONLY_IF_HARMLESS} Actually RUN "
                                 "or preview it now (execute it, or screenshot the rendered "
                                 "result) and confirm it works, THEN give your final answer."
                             )
@@ -35346,6 +35136,10 @@ class GhostAgent:
                         pretty_log("Verifier Gate", f"{_crit[:100]} — no repair round: "
                                    + (f"{_cut_by} took the last turn" if _cut_by else "no turn is left"),
                                    icon=Icons.VERIFIER_LAB, level="WARNING")
+                        _do_repair = False
+                    if _do_repair and _act is not None and (_act.cancelled or _act.client_gone is not None):
+                        pretty_log("Verifier Gate", f"{_crit[:100]} — no repair round: nobody waits for it any more",
+                                   icon=Icons.VERIFIER_LAB)
                         _do_repair = False
                     # §4F Phase 3b: adaptive best-of-N on the
                     # verifier's WOBBLE BAND (GHOST_TTS_ADAPTIVE_BON,
@@ -35407,10 +35201,9 @@ class GhostAgent:
                             # reply, so the repair turn restates
                             # whatever still matters.
                             final_ai_content = ""
-                            try:        # §4SB r2: a refuted carry must not come back on an error exit
-                                getattr(self.context, "_po_carries", {}).pop(str(request_id_context.get() or ""), None)
-                            except Exception:  # noqa: BLE001
-                                pass
+                            _line = self._kept_line(_vr, str(_judge_text or ""), tools_run_this_turn, _rv_pid)
+                            _refresh = (self._draft_for_reader(_judge_text, tools_run_this_turn).strip(), _line, _act)
+                            _kept_draft = _refresh[0] + _line()
                         else:
                             # UNVERIFIED: prior narration isn't
                             # wrong, just untested — discard exactly
@@ -35424,11 +35217,17 @@ class GhostAgent:
                             if _pc and 0 <= int(_pc[0]) <= len(final_ai_content or ""):
                                 final_ai_content = (final_ai_content or "")[:int(_pc[0])].rstrip()
                             # §4YI: the rejected draft is the answer if the repair round never writes one (an
-                            # error exit, a forced final that says nothing) — the finalize checks then add their
-                            # own note about what it claims. Only here: a REFUTED draft is wrong, not untested
-                            if str(_judge_text or "").strip():
-                                _po_note_carry(self.context, request_id_context.get(), len(final_ai_content or ""),
-                                               draft_with_note(_judge_text))
+                            # error exit, a forced final that says nothing, §5AV: a stop, a hang-up)
+                            _kept_draft, _refresh = draft_with_note(
+                                self._draft_for_reader(_judge_text, tools_run_this_turn)), ()
+                        self._note_sent_back(req_id, current_trajectory_id, _refuted)
+                        if str(_judge_text or "").strip():
+                            _po_note_carry(self.context, request_id_context.get(), len(final_ai_content or ""),
+                                           _kept_draft, _refresh)
+                            if _act is not None:
+                                _act.kept_answer = _kept_draft
+                        if _act is not None:
+                            _act.finalizing = False
                         _verdict_is_fresh = False
                         _verifier_verdict_cache = None
                         pretty_log(
@@ -35440,6 +35239,14 @@ class GhostAgent:
                         )
                         return "continue"
 
+                _act = _turn_reg.get(req_id) if _turn_reg is not None else None
+                if (_act is not None and str(final_ai_content or "").strip()
+                        and not getattr(self.context, "_failure_cap_note", "")):
+                    _first = (_repair_draft(self.context, request_id_context.get(), _act)
+                              if TRUNCATED_ANSWER_NOTE in str(final_ai_content) else "")
+                    if _first:                    # r2 M3: the rewrite was cut: the complete answer goes out, not a piece
+                        final_ai_content = f"{_first}\n\n{REWRITE_CUT_NOTE} {UPSTREAM_ABORT_MARKER}"
+                    _act.kept_answer = ""         # §5AV: the round wrote its reply (a cap's report is not one)
                 # Internal requests never feed smart memory (same
                 # rationale as the streaming-path gate above).
                 from .autonomous_activity import (
@@ -35930,11 +35737,6 @@ class GhostAgent:
                     self._note_trivial_reply(req_id)
                     return _too_long, int(datetime.datetime.now().timestamp()), req_id
 
-                # Async-critic deferred correction: if a prior turn's
-                # post-response verdict refuted that answer, surface the
-                # correction at the top of THIS turn (no-op otherwise).
-                messages = self._consume_pending_corrections(messages, conv_fp=_stable_conv_fp)
-
                 # §4PY (e85e344a, a69fb76d): an owner rule / test command the system already
                 # carried out is answered by the system's own line — no model call. Told "add
                 # nothing", the model still ran tools in 3 of 4 such turns, listed the lessons (a
@@ -35943,7 +35745,7 @@ class GhostAgent:
                 # A system line, deliberately: no project start-with rule, no conversation
                 # reconcile, no model-facing note (those serve a model's reply).
                 if _owner_rule_banner_ctx.get():
-                    _sys_reply = system_command_reply(self._take_active_correction())
+                    _sys_reply = system_command_reply(self._take_owner_rule_banner())
                     pretty_log("Owner Command", f"answered by the system — {len(_sys_reply)} chars, no model call",
                                icon=Icons.BRAIN_PLAN)
                     self._note_trivial_reply(req_id)          # no trajectory behind it: nothing to label
@@ -37878,15 +37680,15 @@ class GhostAgent:
                         # outer finally before the stream drains. Shallow
                         # copy + eager fingerprint, taken while it's alive.
                         stream_verify_messages = list(messages)
-                        stream_conv_fp = _stable_conv_fp     # §4IY: the pruned `messages` list gave a different hash on long conversations — the queued banner never surfaced
+                        stream_conv_fp = _stable_conv_fp     # §4IY: the pruned `messages` list gives a different hash on long conversations
 
                         # NEW: Capture accumulated intermediate text (like image tags from previous turns)
-                        # Prepend any deferred async-verdict correction (banner)
+                        # Prepend the system's line for an owner command
                         # so it leads the stream even when there's no other
                         # intermediate text to flush.
-                        _corr_banner = self._take_active_correction()
+                        _rule_banner = self._take_owner_rule_banner()
                         _body_prefix = final_ai_content.strip() + "\n\n" if final_ai_content.strip() else ""
-                        stream_prefix = _corr_banner + _body_prefix
+                        stream_prefix = _rule_banner + _body_prefix
 
                         # Snapshot the project-work state NOW, under the
                         # semaphore, tagged with this request's id. The SSE
@@ -38180,6 +37982,9 @@ class GhostAgent:
                     ) + _with_carry(self.context, request_id_context.get(), final_ai_content)   # §5AU: a kept draft too
                     _turn_budget_exhausted = True
 
+                _draft_kept = _repair_draft(self.context, request_id_context.get(), _active_turn)
+                if _draft_kept and _draft_kept.strip() not in str(final_ai_content or ""):    # §5AV E-1: every end
+                    final_ai_content = f"{_draft_kept}\n\n{final_ai_content or ''}".rstrip()
                 final_ai_content = _with_stop_note(                                      # §5AU R3D-2: every end
                     getattr(self.context, "_failure_cap_note", ""), final_ai_content)
                 # §4RZ: no step boundary comes after the loop — a message posted
@@ -38239,6 +38044,8 @@ class GhostAgent:
                             + ("\n\n".join(x for x in (_kept.strip(), str(_mid or "").strip()) if x)
                                if _kept.strip() else str(_mid or ""))) \
                     if _mid is not None else _kept
+                _partial = _repair_draft(self.context, request_id_context.get(),     # §5AV E-2: a finished answer, not
+                                         locals().get("_active_turn")) or _partial   # the start of its rewrite
             except Exception:  # noqa: BLE001
                 _partial = ""
             try:                                                     # §4OJ-b r2 m7: a partial keeps no marker
@@ -38257,7 +38064,7 @@ class GhostAgent:
                 partial=_partial, trajectory_id=str(locals().get("current_trajectory_id") or ""))
             return _content, int(datetime.datetime.now().timestamp()), req_id
 
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as _ce:
             # §4IB — THE VANISHED TURN. The client (browser tab, proxy
             # timeout — the interface's GHOST_CHAT_TIMEOUT is 1800 s) or a
             # process shutdown cancels the task mid-flight; the cancellation
@@ -38276,6 +38083,9 @@ class GhostAgent:
             # turn reached a check (prefill, a tool run, a continuation): the
             # hang-up after the proxy's grace is that Stop, not an interruption
             _stopped = bool(getattr(locals().get("_active_turn"), "cancelled", False))
+            from .quote_bound import strip_leftover_markers as _slm_c
+            _draft_kept = _slm_c(_repair_draft(self.context, request_id_context.get(), locals().get("_active_turn")))
+            _ce.ghost_kept = _draft_kept                 # §5AV E-2: the route stores it (and shows it after a hard stop)
             self._record_aborted_turn(
                 req_id=req_id,
                 reason=("cancelled: stopped before the turn reached a check" if _stopped
@@ -38283,7 +38093,7 @@ class GhostAgent:
                 messages=locals().get("messages"),
                 user_request=str(locals().get("last_user_content") or _asked_in(body)),
                 model=str(locals().get("model") or ""),
-                partial=str(locals().get("final_ai_content") or ""),
+                partial=_draft_kept or str(locals().get("final_ai_content") or ""),
                 trajectory_id=str(locals().get("current_trajectory_id") or ""),
                 marker="[ATTEMPT_ABORTED_TURN]" if _stopped else interruption_marker(req_id))
             raise
@@ -38296,16 +38106,17 @@ class GhostAgent:
             # that raised is also what keeps private text out of those.
             logger.error("request %s ended by an internal error: %s: %s", req_id,
                          type(_err).__name__, _err, exc_info=True)
-            _draft = str(locals().get("final_ai_content") or "")
-            if not work_hidden():
+            _draft_kept = _repair_draft(self.context, request_id_context.get(), locals().get("_active_turn"))   # §5AV
+            _draft = _draft_kept or str(locals().get("final_ai_content") or "")
+            if _draft_kept or not work_hidden():         # (§5AV r2: a kept draft is an answer that was ready to go)
                 try:
-                    if _active_turn.finalizing and _draft.strip():
+                    if (_draft_kept or _active_turn.finalizing) and _draft.strip():
                         from .reply_smoothing import delivery_view as _dv
                         from .quote_bound import strip_leftover_markers as _slm_e
                         _err.ghost_answer = _slm_e(_dv(
                             _draft, locals().get("tools_run_this_turn") or [],
                             pre_tool_segments=getattr(self.context, "_pre_tool_segments", None)))
-                    _err.ghost_done = steps_done(locals().get("tools_run_this_turn"))
+                    _err.ghost_done = steps_done(locals().get("tools_run_this_turn"))      # ("" when work is hidden)
                 except Exception as _dv_exc:  # noqa: BLE001
                     logger.warning("no answer kept for the failed request %s: %s: %s", req_id,
                                    type(_dv_exc).__name__, _dv_exc)
@@ -38483,7 +38294,7 @@ class GhostAgent:
 
     # Banners this agent DETERMINISTICALLY prepends to a reply, all sharing
     # this exact separator and all stacked in FRONT of the answer body:
-    #   • async-verdict correction  — "⚠️ **Correction to my previous answer:** …\n\n---\n\n"  (_consume_pending_corrections)
+    #   • a correction (stored replies only: none is written since §5AV) — "⚠️ **Correction to my previous answer:** …\n\n---\n\n"
     #   • clarifying-question lead-in — "…things.)\n\n---\n\n{body}"                            (finalize)
     #   • autonomous-progress digest  — "{digest}\n\n---\n\n{body}"                             (finalize)
     _BANNER_SEP = "\n\n---\n\n"
@@ -38632,9 +38443,10 @@ class GhostAgent:
         return (self._reply_shape_refutation(final_ai_content, _ask, tools_run, request_rules=not _qd),
                 self._turn_state_refutation(final_ai_content, _ask, tools_run, request_rules=not _qd))
 
-    def _file_artifact_check(self, claim_src, tools_run_this_turn, project_id=None) -> tuple:
+    def _file_artifact_check(self, claim_src, tools_run_this_turn, project_id=None, request="") -> tuple:
         """The FILE-ARTIFACT arm (2026-07-16): (ran, refute or None, report,
-        to_check, soft). Files the turn wrote must exist and not be empty;
+        to_check, soft). Of the files the reply names as delivered (§5AV V-3/V-4,
+        `_reply_delivers_file`): files the turn wrote must exist and not be empty;
         files the reply claims must not be empty; and when the reply admits its
         write was dropped (§4GN), its claimed files must exist. Reads at most
         16 paths, no model. ONE method for the verdict and for the loop-exit
@@ -38647,6 +38459,9 @@ class GhostAgent:
         else:
             _claimed = _claimed_deliverable_files(claim_src)
             _mutated, _retired = _fs_path_ledger(tools_run_this_turn)
+            _claimed, _mutated, _retired = (
+                [f for f in fs if _reply_delivers_file(claim_src, f)]
+                for fs in (_claimed, _mutated, _retired))
         # ⚠ THE LEDGER IS THE ONLY ABSENCE-GRADE EVIDENCE. The hard,
         # missing-refuting list is built from tool confirmations alone;
         # prose claims ride the `soft` (emptiness-only) arm alongside the
@@ -38726,7 +38541,8 @@ class GhostAgent:
             alt_spellings=_fs_wrote_pair_alts(tools_run_this_turn),
             removable_keys=_keys_removable_after_write(
                 tools_run_this_turn),
-            swept_removals=_swept)
+            swept_removals=_swept,
+            empty_ok={f for f in _to_check + _soft if _asked_to_be_empty(request, f)})
         return True, _fa, _rep, _to_check, _soft
 
     def _repairable_refutes(self, reply, last_user_content, tools_run, project_id=None) -> dict:
@@ -38742,7 +38558,8 @@ class GhostAgent:
         except Exception:  # noqa: BLE001
             out["reply-shape"] = out["turn-state"] = True
         try:
-            out["file-artifact"] = self._file_artifact_check(reply, tools_run, project_id)[1]
+            out["file-artifact"] = self._file_artifact_check(
+                reply, tools_run, project_id, request=last_user_content or "")[1]
         except Exception:  # noqa: BLE001
             out["file-artifact"] = True
         return out
@@ -38781,7 +38598,7 @@ class GhostAgent:
             if not issues:
                 issues = refute_narration_only(
                     claim, n_real_tools=count_real_tools(tools_run or []),
-                    tool_names=_names, request=request_text or "")
+                    tool_names=_names, request=request_text or "", tool_rows=tools_run or ())
                 reasoning = self._NARRATION_ONLY_REASONING
             if not issues:
                 return None       # ⚠ NOT a pass — nothing to say
@@ -39325,14 +39142,18 @@ class GhostAgent:
                     temperature=0.0,
                     max_tokens=ADJUDICATION_MAX_TOKENS,
                     json_only=True,
+                    one_line=False,          # §5AV: a fenced or pretty-printed ruling is a ruling
                 ),
                 timeout=_CORRECTION_JUDGE_TIMEOUT_S,
             )
         except Exception as exc:  # noqa: BLE001 — a judge must not break a turn
-            logger.debug("correction adjudication skipped: %s: %s",
-                         type(exc).__name__, exc)
+            logger.warning("user-correction judge: no ruling (%s: %s)",
+                           type(exc).__name__, exc)
             return None
-        return adjudication_ruling(result)
+        ruling = adjudication_ruling(result)
+        if ruling is None:
+            logger.warning("user-correction judge: no ruling (no answer, or none that says yes or no)")
+        return ruling
 
     async def _mood_message_displeased(self) -> bool:
         """§4UW: did the emotion model read displeasure in THIS request's own message
@@ -39609,7 +39430,6 @@ class GhostAgent:
         model = ss.model
         payload = ss.payload
         req_id = ss.req_id
-        stream_conv_fp = ss.stream_conv_fp
         stream_messages_snapshot = ss.stream_messages_snapshot
         stream_model = ss.stream_model
         stream_prefix = ss.stream_prefix
@@ -39645,6 +39465,16 @@ class GhostAgent:
         def _kept_first(text: str) -> str:
             kept = str(_carried[1] or "").strip() if _carried else ""
             return text if not kept or kept in (stream_prefix or "") else kept + "\n\n" + text
+
+        # §5AV E-1/E-2: the finished answer this final rewrites, until the new one is complete
+        if _active_turn is not None:
+            from .quote_bound import strip_leftover_markers as _slm_k
+            _active_turn.kept_answer = _slm_k(_repair_draft(self.context, request_id_context.get(), _active_turn))
+
+        def _draft_after(cut: bool) -> str:
+            """The kept answer, under what was shown of its rewrite (``cut``) or alone."""
+            kept = str(getattr(_active_turn, "kept_answer", "") or "").strip()
+            return (("\n\nThe complete answer, before it was written again:\n\n" if cut else "") + kept) if kept else ""
 
         # ⚠ captured while this is still the turn's own execution (and
         # healed) — the drain's fallback when the snapshot tag mismatches.
@@ -39768,6 +39598,7 @@ class GhostAgent:
             _saw_reasoning = False          # §4KP: the reasoning channel spoke first
             _unparsed_decided = False
             _gen_finished = False           # §5AU: the server said the reply is complete — a later Stop cuts nothing
+            _gen_reason = ""                # §5AV r2 M3: only "stop" is a complete rewrite
 
             def _stop_cuts() -> bool:
                 # Cooperative cancel (2026-07-15): the turn stays registered for
@@ -39778,6 +39609,7 @@ class GhostAgent:
                     return True
                 return False
 
+            from .reply_smoothing import narration_only as _narration_only_s
             async for chunk in _stream_or_abort_frames(_until_stopped(
                     self.context.llm_client.stream_chat_completion(
                         payload, use_coding=has_coding_intent), _stop_cuts)):
@@ -39814,7 +39646,12 @@ class GhostAgent:
                             delta = chunk_data["choices"][0].get("delta", {})
                             if chunk_data["choices"][0].get("finish_reason"):
                                 _gen_finished = True
+                                _gen_reason = str(chunk_data["choices"][0]["finish_reason"])
                             _is_call_chunk = bool(delta.get("tool_calls"))
+                            if (_gen_reason == "stop" and getattr(_active_turn, "kept_answer", "")
+                                    and (_model_text + str(delta.get("content") or "")).strip()
+                                    and not _narration_only_s(_model_text, request=str(last_user_content or ""))):
+                                _active_turn.kept_answer = ""        # §5AV: the rewrite is complete
                             if delta.get("reasoning_content"):
                                 _saw_reasoning = True
                             if "content" in delta and delta["content"] is not None:
@@ -40081,6 +39918,10 @@ class GhostAgent:
                 # §5AU: a stop ends the streamed final as it ends the loop: the same
                 # note, no retry, no footers, no memory; the drain's finally books the
                 # one row. The project's work log keeps what was written, marked cut.
+                nonlocal full_content
+                _had_text = bool((stream_prefix or "").strip()) or _answer_shown()
+                _kept_s = _draft_after(cut=_answer_shown())            # §5AV E-2
+                full_content += _kept_s
                 if full_content:
                     await self._write_project_work_log_safe(
                         last_user_content=last_user_content,
@@ -40088,18 +39929,21 @@ class GhostAgent:
                         + "\n\n[⚠ RESPONSE TRUNCATED — cancelled by the user mid-answer]",
                         execution_failure_count=execution_failure_count,
                         verifier_backfill=None, req_id=req_id)
-                return [_say(cancel_note(getattr(_active_turn, "reason", "") or "cancelled",
-                                         stream_tools_snapshot,
-                                         has_text=bool((stream_prefix or "").strip()) or _answer_shown())),
+                return [_say(_kept_s + cancel_note(getattr(_active_turn, "reason", "") or "cancelled",
+                                                   stream_tools_snapshot, has_text=_had_text or bool(_kept_s))),
                         b"data: [DONE]\n\n"]
 
+            if _answer_shown() and getattr(_active_turn, "kept_answer", "") and _gen_reason != "stop" \
+                    and not _drain_flags["cut"]:
+                stream_aborted = True            # §5AV r2 M3: a rewrite cut at the output limit ends as a broken one
             if stream_aborted:
                 # §5AU: the server ended this reply: said in it, in the words the
                 # loop uses, so the owner sees it, the session stores what was shown
                 # and the record is a failure
                 if _answer_shown():
                     _abort_note = (("\n```" if _in_open_fence(full_content) else "") + "\n\n"
-                                   + TRUNCATED_ANSWER_NOTE + " " + UPSTREAM_ABORT_MARKER)
+                                   + TRUNCATED_ANSWER_NOTE + " " + UPSTREAM_ABORT_MARKER
+                                   + _draft_after(cut=True))                              # §5AV E-1
                     yield _say(_abort_note)
                     full_content += (_abort_note + "\n\n[⚠ RESPONSE TRUNCATED — upstream "
                                      "aborted the stream mid-answer]")
@@ -40413,7 +40257,7 @@ class GhostAgent:
                             task_closed=bool(_CLOSE_ENDS_TURN and _proj_task_closed_this_req)))
             except Exception as _ff_exc:  # noqa: BLE001 — the retry must never cost the stream
                 logger.warning("streamed forced-final retry skipped: %s", _ff_exc)
-                _ff_retry_text = ""
+                _ff_retry_text = _kept_first("").strip()          # §5AV E-1
                 if _ff_landed:
                     # the file exists even though the retry died: the digest names it
                     # (review r4 MINOR 2) rather than the "scrub consumed" sentence
@@ -40646,7 +40490,8 @@ class GhostAgent:
                     or _find_substantive_tool_for_verifier(stream_tools_snapshot))
                 _um_note_s, _um_failed_stream = _unverified_mutation_note(
                     _um_tool, last_user_content, stream_tools_snapshot,
-                    reply=full_content)                      # §4PH: the claim arm reads the reply
+                    reply=full_content,                      # §4PH: the claim arm reads the reply
+                    sent_back=self._was_sent_to_test(current_trajectory_id))
                 if _um_note_s and _um_note_s[:30] not in (full_content or ""):
                     yield f"data: {json.dumps({'id': f'chatcmpl-{req_id}', 'object': 'chat.completion.chunk', 'created': created_time, 'model': stream_model, 'choices': [{'index': 0, 'delta': {'content': _um_note_s}, 'finish_reason': None}]})}\n\n".encode('utf-8')
                     full_content = (full_content or "") + _um_note_s
@@ -40660,11 +40505,11 @@ class GhostAgent:
                 logger.debug("stream unverified-write note skipped: %s", _um_exc)
             try:                                             # §5AU: a check that breaks never costs the answer
                 _sc_note_s = screen_contradiction_footer(full_content, stream_tools_snapshot)   # §4VK
-                _cn_note_s, _cn_failed_s = claim_notes_footer(
-                    (full_content or "") + (_sc_note_s or ""), stream_tools_snapshot, last_user_content)   # §4XQ-2/-5
+                _cn_note_s = claim_notes_footer(
+                    (full_content or "") + (_sc_note_s or ""), stream_tools_snapshot, last_user_content)   # §4XQ-5
             except Exception as _fc_exc:  # noqa: BLE001
                 logger.warning("streamed claim checks skipped: %s: %s", type(_fc_exc).__name__, _fc_exc)
-                _sc_note_s, _cn_note_s, _cn_failed_s = "", "", False
+                _sc_note_s, _cn_note_s = "", ""
             if _sc_note_s:
                 yield f"data: {json.dumps({'id': f'chatcmpl-{req_id}', 'object': 'chat.completion.chunk', 'created': created_time, 'model': stream_model, 'choices': [{'index': 0, 'delta': {'content': _sc_note_s}, 'finish_reason': None}]})}\n\n".encode('utf-8')
                 full_content = (full_content or "") + _sc_note_s
@@ -40678,13 +40523,8 @@ class GhostAgent:
                 full_content = (full_content or "") + _cn_note_s
                 if locals().get("_stream_effective_content"):
                     _stream_effective_content = _stream_effective_content + _cn_note_s
-                if _cn_failed_s and not _screen_contradicted_stream:
-                    # the outcome is booked through the screen flag's readers, with this note's own reason
-                    _screen_contradicted_stream = True
-                    _screen_reason_s = MEASUREMENT_UNBACKED_REASON
-                pretty_log("Verifier", "streamed claim note added — " + (
-                    "a measurement claim no tool result backs (outcome=failed)" if _cn_failed_s
-                    else "a link only this machine opens"), icon=Icons.WARN, level="WARNING")
+                pretty_log("Verifier", "streamed claim note added — a link only this machine opens",
+                           icon=Icons.WARN, level="WARNING")
 
             # ⚠ THE [DONE] SENTINEL IS NOW RELEASED AT THE VERY END OF THIS
             # GENERATOR (see the release site at the bottom of stream_wrapper).
@@ -41069,11 +40909,7 @@ class GhostAgent:
                 # spawn the pure computation and hand it to the
                 # late handler (logs every outcome,
                 # backfills the trajectory).
-                # force_correction=True because a streamed reply
-                # never carries an inline Verifier note — a
-                # high-conf REFUTED queues a banner that the next
-                # stream already prepends via
-                # _take_active_correction. Skipped when the turn
+                # Skipped when the turn
                 # carried no verifiable evidence (toolless chat):
                 # spawning there adds only a no-op task and a
                 # noise line per message. The claim strips
@@ -41092,8 +40928,7 @@ class GhostAgent:
                     # §4FS: the claim is what the USER received. The live
                     # scrub removed unparsed tool XML from the stream; a
                     # verdict on the raw text would judge markup the user
-                    # never saw — and a confident REFUTE queues a visible
-                    # correction banner (review, 2026-09-09).
+                    # never saw (review, 2026-09-09).
                     # NOT `_treated_content` (§4FV), deliberately: the
                     # treated view is also SMOOTHED, and the narration the
                     # smoother drops is text this user did read, live. The
@@ -41185,20 +41020,8 @@ class GhostAgent:
                                 req_id=req_id,
                                 trajectory_id=current_trajectory_id,
                             ))
-                        _lv_tag = locals()      # the notes the stream appended after its view
-                        _sv_shown = place_owned_looks_before_notes(
-                            _sv_source, _sent_rows, [_lv_tag.get(_k) for _k in STREAM_POST_VIEW_NOTES])
                         self._attach_late_verdict_handler(
                             _sv_task, current_trajectory_id,
-                            # §4LK: bound to the answer it corrects (_reply_tag)
-                            # what the client stored — with the look lines the stream sent
-                            # (review r3 #1: the tag of the bare text never met the
-                            # history, and the correction never surfaced), before the
-                            # notes appended after the view (seam review); the claim stays raw
-                            (f"{stream_conv_fp}|r{_reply_tag(_sv_shown)}"
-                             if stream_conv_fp else stream_conv_fp),
-                            force_correction=True,
-                            project_id=_drain_pid,
                             # The STREAMED spawn site — the one an AST
                             # enumeration caught after two were migrated by
                             # hand. Same snapshot the verdict itself judges.
@@ -41334,6 +41157,8 @@ class GhostAgent:
                             requester_member_context.set(_stream_member),
                             prompt_arm_context.set(_stream_arm))
                 _sp_text = str((_drain_flags.get("partial") or (lambda: ""))() or "")
+                if getattr(_active_turn, "kept_answer", "") not in _sp_text:       # §5AV E-2: gone while it was rewritten
+                    _sp_text = _active_turn.kept_answer
                 try:
                     from .reply_smoothing import (_CORRECTION_BANNER_RE as _sp_banner,
                                                   count_real_tools as _sp_count,

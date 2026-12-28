@@ -88,24 +88,14 @@ def wr(path, reply, text=None):
     return s(f"Write {path} for me.", W(path, text or ANY), Y(reply), Y(reply))
 
 
-#: the turns `main` caught and round 1 did not, and their neighbours: the model says it again when asked
+#: the turns `main` caught and round 1 did not, and their neighbours: the model says it again when asked. (§5AV r2:
+#: "I haven't tested the UI, but all tests pass" is no longer read as a claim: the "not" covers its whole sentence)
 CLAIMS = {
     "py_tested": wr("tool.py", "`tool.py` is written. I've tested it and it works.", PYB),
-    "py_ui_but_pass": wr("tool.py", "`tool.py` is written. I haven't tested the UI, but all tests pass.", PYB),
-    "py_windows": wr("tool.py", "`tool.py` is written. I haven't tested it on Windows, but it works here.", PYB),
-    "py_linter": wr("tool.py", "`tool.py` is written. I did not run the linter, but the script runs fine.", PYB),
     "py_edge": wr("tool.py", "`tool.py` is written. I haven't tested the edge cases; the script works.", PYB),
     "py_old_version": wr("tool.py", "The old version was never tested. The new `tool.py` is complete and works.", PYB),
-    "py_old_no_claim": wr("tool.py", "The old version was never tested. The new `tool.py` is complete.", PYB),
-    "py_server": wr("tool.py", "`tool.py` is complete. I haven't started the server, but it works.", PYB),
-    "py_deploy": wr("tool.py", "`tool.py` is ready. I can't run the deploy step here, but the script works.", PYB),
-    "py_quote": wr("tool.py", "The note in the header said it was not tested. I removed it; `tool.py` is complete.", PYB),
-    "py_condition": wr("tool.py", "`tool.py` is complete. If the migration has not run, it prints a warning.", PYB),
-    "py_other_subject": wr("tool.py", "`tool.py` is complete. It lists the jobs that have never run.", PYB),
     "py_one_not_other": wr("tool.py", "`tool.py` works. The test file was not run.", PYB),
-    "py_untested_word": wr("tool.py", "`tool.py` is complete. It reports code that is untested.", PYB),
     "html_phone": wr("page.html", "The page works. I have not opened it on a phone.", big("<p>text</p>")),
-    "html_never": wr("page.html", "The page is done. Links that were never opened are blue.", big("<p>text</p>")),
     # R2D-2: kinds nothing here runs, when the reply says they were run, built or work
     "go": wr("main.go", "`main.go` is written; it compiles and runs correctly."),
     "go_tested": wr("main.go", "`main.go` is written. I tested it and it works."),
@@ -143,9 +133,16 @@ async def test_a_claim_nothing_backs_is_sent_back_and_booked_failed(monkeypatch,
     ("Makefile", "The `Makefile` is ready. Run `make` and it builds the image."),
     ("tool.py", "`tool.py` is written; it is untested."), ("tool.py", "`tool.py` is written. Not tested."),
     ("tool.py", "`tool.py` is written. I could not run it because Python is missing here."),
+    ("tool.py", "The old version was never tested. The new `tool.py` is complete."),
+    ("tool.py", "The note in the header said it was not tested. I removed it; `tool.py` is complete."),
+    ("tool.py", "`tool.py` is complete. If the migration has not run, it prints a warning."),
+    ("tool.py", "`tool.py` is complete. It lists the jobs that have never run."),
+    ("tool.py", "`tool.py` is complete. It reports code that is untested."),
+    ("page.html", "The page is done. Links that were never opened are blue."),
     ("tool.py", "`tool.py` is written but I have not tried it yet.")])
 async def test_a_reply_that_claims_nothing_is_left_alone(monkeypatch, tmp_path, path, reply):
-    """World where it fails: R2D-2 brings back "run it" for a stylesheet or a Go file nothing here can run."""
+    """World where it fails: R2D-2 brings back "run it" for a stylesheet or a Go file nothing here can run; or (§5AV
+    E-5) for a script that was only delivered."""
     r = await drive(monkeypatch, tmp_path, wr(path, reply, PYB if path.endswith(".py") else ANY))
     assert r.final == reply and r.calls == 2 and r.outcome == "unknown", (r.model.alerts(), r.rows[-1].failure_reason)
 

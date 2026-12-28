@@ -36,7 +36,7 @@ class TestLateVerdictHandlerPublishesTask:
             return "vr", "lt"
 
         task = asyncio.create_task(verdict())
-        agent._attach_late_verdict_handler(task, "traj-1", "conv-1")
+        agent._attach_late_verdict_handler(task, "traj-1")
         assert agent._deferred_verdict_task is task
 
         gate.set()
@@ -45,11 +45,11 @@ class TestLateVerdictHandlerPublishesTask:
         # done-callback clears the stagger handle and applies side effects.
         assert agent._deferred_verdict_task is None
         agent._record_late_verdict.assert_called_once_with(
-            "vr", "traj-1", "conv-1", last_tool="lt",
+            "vr", "traj-1", last_tool="lt",
             # §4EP threads the turn's tool COUNT to the skip message so it can
             # name the cause it observed; the handler forwards whatever the
             # spawn site captured (None = not captured).
-            force_correction=False, project_id=None, n_tools=None)
+            n_tools=None)
 
     async def test_cancelled_verdict_still_clears_handle(self):
         agent = GhostAgent.__new__(GhostAgent)
@@ -59,7 +59,7 @@ class TestLateVerdictHandlerPublishesTask:
             await asyncio.sleep(30)
 
         task = asyncio.create_task(verdict())
-        agent._attach_late_verdict_handler(task, "traj-1", "conv-1")
+        agent._attach_late_verdict_handler(task, "traj-1")
         task.cancel()
         await _drain_bg()
         assert agent._deferred_verdict_task is None

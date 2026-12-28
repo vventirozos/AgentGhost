@@ -30,7 +30,7 @@ def _agent(verifier=None):
 class TestLateVerdictEmptyDifferentiation:
     def _capture(self, agent, last_tool, n_tools=None):
         with patch("ghost_agent.core.agent.pretty_log") as log:
-            agent._record_late_verdict(None, "traj-1", "", last_tool=last_tool,
+            agent._record_late_verdict(None, "traj-1", last_tool=last_tool,
                                        n_tools=n_tools)
         assert log.call_count == 1
         call = log.call_args
@@ -65,12 +65,15 @@ class TestLateVerdictEmptyDifferentiation:
         assert "isolated or test run" in msg   # §4NV: was jargon "sim/ablation"
         assert level == "INFO"
 
-    def test_evidence_plus_verifier_but_no_verdict_warns(self):
-        # THIS is the case worth watching — a possibly-dead verifier path.
+    def test_evidence_plus_verifier_but_no_verdict_is_ordinary(self):
+        """§4OW: with the LLM judge off an empty late verdict means the
+        mechanical checks found nothing, the outcome of most turns: no line
+        at all. (Judge on: a WARNING, tests/test_judge_only.py.) World where
+        it fails: every clean turn prints "possibly dead verifier"."""
         agent = _agent(verifier=SimpleNamespace(llm_client=object()))
-        msg, level = self._capture(agent, last_tool={"name": "execute"})
-        assert "EMPTY despite verifiable evidence" in msg
-        assert level == "WARNING"
+        with patch("ghost_agent.core.agent.pretty_log") as log:
+            agent._record_late_verdict(None, "traj-1", last_tool={"name": "execute"}, n_tools=1)
+        assert log.call_count == 0
 
 
 class TestHostProcessDetector:

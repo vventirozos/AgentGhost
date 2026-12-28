@@ -23,7 +23,6 @@ a `..` path or a file's own forged header decides what the auditor believes,
 or where the prompt still demands a code fence for source the user already
 has on disk.
 """
-import json
 import os
 import pathlib
 from pathlib import Path
@@ -39,6 +38,8 @@ from ghost_agent.core.agent import (GhostAgent, _AUDIT_COMMAND_FLOOR,
                                     _AUDIT_SOURCE_MIN_SHARE,
                                     _audit_source_budget,
                                     _written_sources_for_audit)
+
+from tests.live_verdicts import drawn, live_verifier, pixels
 
 
 def _write_tool(path, chars=42):
@@ -341,135 +342,6 @@ class TestWhatTheAuditPackMustRefuseToRead:
         assert "elided" not in block.split("\n", 1)[0]
 
 
-class TestTheWiringIntoTheTurnGate:
-    """§4GN's lesson: a fix whose DROP SITE is unpinned survives every
-    mutation of the helper it calls."""
-
-    def _agent(self, captured, sandbox):
-        class StubVerifier:
-            llm_client = object()
-
-            async def verify_claim(self, claim, evidence, context="",
-                                   *, high_stakes=False, trace=None, **_kw):
-                captured["route"] = "claim"
-                return None
-
-            async def verify_code_output(self, code, output, intent, *,
-                                         response="", high_stakes=False,
-                                         trace=None):
-                captured["route"] = "code"
-                captured["code"] = code
-                return None
-
-        agent = GhostAgent.__new__(GhostAgent)
-        agent.context = SimpleNamespace(verifier=StubVerifier(),
-                                        args=SimpleNamespace(no_verifier=False))
-        agent._active_constraint_note = lambda limit=5, **_kw: ""
-        agent._scoped_sandbox_for = lambda pid: str(sandbox)
-        return agent
-
-    async def test_the_code_lens_receives_the_built_files_AND_the_command(
-            self, tmp_path):
-        captured = {}
-        (tmp_path / "logslow.py").write_text("import re\nMARKER = 'built'\n")
-        agent = self._agent(captured, tmp_path)
-        tools = [_write_tool("logslow.py"),
-                 {"name": "execute", "content": "ok", "tool_call_id": "t1"}]
-        messages = [{"role": "assistant", "tool_calls": [{
-            "id": "t1",
-            "function": {"name": "execute",
-                         "arguments": '{"command": "python3 logslow.py x.log"}'},
-        }]}]
-        await agent._compute_verifier_verdict(
-            tools_run_this_turn=tools, messages=messages,
-            final_ai_content="Built logslow.py; 10 passed.",
-            last_user_content="build me logslow.py and keep the answer short",
-            lc="build me logslow.py and keep the answer short")
-        assert captured["route"] == "code"
-        assert "MARKER = 'built'" in captured["code"], (
-            "the auditor is still being asked about source it cannot see")
-        assert "python3 logslow.py x.log" in captured["code"], (
-            "the written files pushed the command out of the pack")
-        assert captured["code"].index("MARKER") < captured["code"].index(
-            "command this turn ran")
-
-    async def test_the_whole_slot_still_fits_when_the_command_is_a_script(
-            self, tmp_path):
-        """An inline heredoc IS the code under audit. The gate must size the
-        block from what that command leaves — a fixed budget wired here
-        would push the script past the downstream 4000-char cut."""
-        captured = {}
-        # 5 kB of source beside a command at `_reconstruct_executed_code`'s
-        # own 4000-char ceiling — the worst case that can actually reach the
-        # lens. A pack that ignores what the command needs overflows the
-        # slot here by a kilobyte, and the overflow is a silent `[:N]`.
-        (tmp_path / "helper.py").write_text("Q" * 5000)
-        agent = self._agent(captured, tmp_path)
-        script = "import sys\n" + "#" * 3960 + "\nprint('done')"
-        tools = [_write_tool("helper.py"),
-                 {"name": "execute", "content": "done", "tool_call_id": "t1"}]
-        messages = [{"role": "assistant", "tool_calls": [{
-            "id": "t1",
-            "function": {"name": "execute",
-                         "arguments": json.dumps({"code": script})},
-        }]}]
-        await agent._compute_verifier_verdict(
-            tools_run_this_turn=tools, messages=messages,
-            final_ai_content="ran it", last_user_content="run this",
-            lc="run this")
-        assert captured["route"] == "code"
-        assert len(captured["code"]) <= _AUDIT_SLOT_CAP, (
-            "the pack ignored what the command needs — the downstream "
-            "code[:4000] would now cut the script it exists to audit")
-        assert "print('done')" in captured["code"]
-
-    async def test_a_turn_with_no_recoverable_command_keeps_its_old_route(
-            self, tmp_path):
-        """Augment, never replace: the file block must not become a second
-        way into the code lens. A routing change is its own experiment."""
-        captured = {}
-        (tmp_path / "out.md").write_text("# report\n")
-        agent = self._agent(captured, tmp_path)
-        tools = [_write_tool("out.md"),
-                 {"name": "execute", "content": "ok", "tool_call_id": "t1"}]
-        messages = [{"role": "assistant", "tool_calls": [{
-            "id": "t1",
-            "function": {"name": "execute", "arguments": "{}"},
-        }]}]
-        await agent._compute_verifier_verdict(
-            tools_run_this_turn=tools, messages=messages,
-            final_ai_content="Wrote the report.",
-            last_user_content="write the report",
-            lc="write the report")
-        assert captured["route"] == "claim"
-
-    async def test_a_broken_sandbox_binding_still_produces_a_verdict(
-            self, tmp_path):
-        """Evidence gathering must never fail a verdict — the turn gate is
-        the thing that catches false success claims."""
-        captured = {}
-        agent = self._agent(captured, tmp_path)
-
-        def _boom(_pid):
-            raise RuntimeError("no project binding")
-        agent._scoped_sandbox_for = _boom
-        tools = [_write_tool("x.py"),
-                 {"name": "execute", "content": "ok", "tool_call_id": "t1"}]
-        messages = [{"role": "assistant", "tool_calls": [{
-            "id": "t1",
-            "function": {"name": "execute",
-                         "arguments": '{"command": "python3 x.py"}'},
-        }]}]
-        await agent._compute_verifier_verdict(
-            tools_run_this_turn=tools, messages=messages,
-            final_ai_content="ran it", last_user_content="run x.py",
-            lc="run x.py")
-        assert captured["route"] == "code"
-        # the lens now lists every step (refute audit 2026-09-25); the
-        # command is still there, the verdict still produced
-        assert "python3 x.py" in captured["code"]
-
-
 class TestWhatStillCatchesAFabricatedFile:
     """Measured consequence of the fix, stated plainly: with the written
     files in the pack the code lens confirms this turn 12/12 — and with the
@@ -484,45 +356,30 @@ class TestWhatStillCatchesAFabricatedFile:
     (The check's own behaviour is pinned in
     tests/test_grounded_file_verify.py::test_missing_file_refutes.)"""
 
-    async def test_a_CONFIRMED_lens_does_not_survive_a_missing_deliverable(
+    async def test_a_CONFIRMED_does_not_survive_a_missing_deliverable(
             self, tmp_path):
-        """§4GZ — the interaction §4GW made load-bearing, and never pinned.
-
-        Before §4GW the code lens refuted "no source shown" about half the
-        time, so a turn claiming a file it never wrote had two chances of
-        being caught. It now confirms, which leaves the grounded re-read as
-        the ONLY guard. A pin where the lens stays silent (below) does not
-        exercise that: silence is easy to override. This one has the lens
-        CONFIRM at 0.95 and requires the missing file to win anyway."""
-        from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-
-        class ConfidentVerifier:
-            llm_client = object()
-
-            async def verify_claim(self, *a, **k):
-                return VerifyResult(verdict=VerifyVerdict.CONFIRMED,
-                                    confidence=0.95,
-                                    reasoning="the source looks right")
-
-            async def verify_code_output(self, *a, **k):
-                return VerifyResult(verdict=VerifyVerdict.CONFIRMED,
-                                    confidence=0.95,
-                                    reasoning="the source looks right")
-
+        """§4GZ — the grounded re-read is the ONLY guard once something has
+        CONFIRMED. A pin where nothing else speaks (below) does not exercise
+        that: silence is easy to override. Here the pixels of the chart the
+        turn drew CONFIRM at 0.95 (the one arm that can, §5AV) and the
+        missing file must win anyway."""
+        from ghost_agent.core.verifier import VerifyVerdict
+        verifier = live_verifier(pixels(confidence=0.95))
         agent = GhostAgent.__new__(GhostAgent)
-        agent.context = SimpleNamespace(verifier=ConfidentVerifier(),
+        agent.context = SimpleNamespace(verifier=verifier,
                                         args=SimpleNamespace(no_verifier=False))
         agent._active_constraint_note = lambda limit=5, **_kw: ""
         agent._scoped_sandbox_for = lambda pid: str(tmp_path)
         tools = [{"name": "file_system",
-                  "content": "SUCCESS: Wrote 900 chars to 'report.md'."}]
+                  "content": "SUCCESS: Wrote 900 chars to 'report.md'."}, drawn(tmp_path)]
         v, _last = await agent._compute_verifier_verdict(
             tools_run_this_turn=tools, messages=[],
             final_ai_content="Done — I wrote report.md with the findings.",
             last_user_content="build me the report", lc="build me the report")
+        verifier.verify_visual.assert_awaited_once()
         assert v is not None
         assert v.verdict == VerifyVerdict.REFUTED, (
-            "a confident CONFIRMED from the text judge outranked the disk")
+            "a confident CONFIRMED outranked the disk")
 
     async def test_a_claimed_file_that_does_not_exist_still_refutes(
             self, tmp_path):

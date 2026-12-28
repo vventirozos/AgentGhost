@@ -192,21 +192,6 @@ def test_credit_sees_both_surfaces_after_delivery_dedup():
     assert src.count("top_triggers=self._surfaced_lesson_triggers(") == 0
 
 
-def test_learning_health_renders_the_other_bucket(tmp_path, monkeypatch):
-    """R2-NEW-6: the counter existed but the renderer omitted it."""
-    import json as _json
-    monkeypatch.setenv("GHOST_HOME", str(tmp_path))
-    (tmp_path / "memory").mkdir()
-    led = tmp_path / "verifier"
-    led.mkdir()
-    (led / "escalations.jsonl").write_text("\n".join(
-        _json.dumps({"route": "claim", "kind": "refute", "outcome": o})
-        for o in ("overturned", "brand_new_outcome")))
-    from ghost_agent.core import learning_health as lh
-    text = lh.render_learning_health(tmp_path / "memory")
-    assert "OTHER (unknown outcome strings" in text
-
-
 # ── Round-3 regressions (2026-08-07).
 
 

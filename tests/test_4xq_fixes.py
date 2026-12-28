@@ -1,7 +1,7 @@
 """§4XQ (12-15 review of the Minecraft requests): the nine fixes.
 
 1 a temporary static-site lab deploys (into /app); a put outside /app is said to be unserved; create / keep say
-  what a conversation's lab can do · 2 a pixel / measured claim needs a measurement that saw it · 3 the checklist
+  what a conversation's lab can do · 2 the pixel-measurement note (removed, §5AV) · 3 the checklist
   records an item's own check run by hand, and a stale-only line shows once per request · 4 the browser says a
   url-less call and a screenshot load the page anew · 5 a reply whose only link is localhost gets a note · 6 the
   third problem-seeing look says to measure · 7 a file that ends early is offered the append road · 8 a hidden
@@ -185,84 +185,30 @@ async def test_1_keep_refusal_says_whose_lab_it_is(tmp_path, fake, scope, owner,
     assert "belongs to" not in r
 
 
-# ── 2. measurement claims ───────────────────────────────────────────────────────────────────────────────────
+# ── 2. the removed measurement note ───────────────────────────────────────────────────────────────────────────────────
 
 from ghost_agent.core import code_claims as CC  # noqa: E402
 
 
-@pytest.mark.parametrize("reply,claim", [
-    ("the flame pixels are measurable in the screenshot", "pixels are measurable"),
-    ("Gradient confirmed on a pixel-level check.", "pixel-level check"),
-    ("A pixel scan confirms the cow is there.", "pixel scan confirm"),
-    ("measured on the screenshot: 776 warm pixels", "measured on the screenshot"),
-    ("It renders and looks right.", ""),
-    ("I could not run a pixel-level check.", ""),
-    ("No pixels were measured on the screen.", ""),
-])
-def test_2_claims_measurement(reply, claim):
-    assert CC.claims_measurement(reply) == claim
+def test_2_the_measurement_note_is_gone():
+    """§5AV n9: it fired on explanations ("Pixels are counted as width times height" → "Treat that check as NOT
+    DONE", turn booked failed). World where it fails: a footer lands under such a reply again."""
+    from ghost_agent.core.agent import claim_notes_footer as F
+    for reply in ("the flame pixels are measurable in the screenshot",
+                  "A pixel-level check compares two screenshots point by point.",
+                  "A 4K frame has 8,294,400 pixels. Pixels are counted as width times height."):
+        assert F(reply, [{"name": "execute", "content": "flame pixels: 0"}]) == ""
 
 
-@pytest.mark.parametrize("content,bad", [
-    # no claim sentence given: a zero beside a non-zero count does not stand (review r2; see test_r2_*)
-    ("EXIT CODE: 0\norange flame pixels above hotbar: 0\nwarm-lit pixels near pillar: 776", ""),
-    ("found 0 red pixels", "zero"),
-    ("[2] FAIL evaluate readPixels: TypeError: App.game.scene is null", "failed"),
-    ("EXIT CODE: 1\npixels: 12", "failed"),
-    ("EXIT CODE: 0\ncow pixels: 10917", ""),
-    ("pixels: 0.5 ratio\npixels = 40", ""),
-    ("EXIT CODE: 0\n10 pixels, 0\nother", ""),
-])
-def test_2_last_pixel_measurement(content, bad):
-    m = CC.last_pixel_measurement([{"name": "execute", "content": content}])
-    assert m is not None and m["bad"] == bad, m
-
-
-def test_2_the_last_measurement_decides_and_vision_is_not_one():
-    tr = [{"name": "execute", "content": "flame pixels: 0"}, {"name": "execute", "content": "flame pixels: 51"}]
-    assert CC.last_pixel_measurement(tr)["bad"] == ""
-    tr = [{"name": "execute", "content": "flame pixels: 51"}, {"name": "execute", "content": "flame pixels: 0"}]
-    assert CC.last_pixel_measurement(tr)["bad"] == "zero"
-    assert CC.last_pixel_measurement([{"name": "vision_analysis", "content": "0 pixels"}]) is None
-    assert CC.last_pixel_measurement([{"name": "execute", "content": "x: 0", "_synthetic": True}]) is None
-    assert CC.last_pixel_measurement([{"name": "execute", "content": "no measurement here"}]) is None
-
-
-def test_2_the_note():
-    r = "the flame pixels are measurable in the screenshot"
-    n = CC.measurement_contradiction_note(r, [{"name": "execute", "content": "flame pixels above hotbar: 0"}])
-    assert "Not backed by a measurement" in n and "counted zero" in n and "flame pixels above hotbar: 0" in n
-    n = CC.measurement_contradiction_note(r, [])
-    assert "no tool measured pixels this turn" in n
-    n = CC.measurement_contradiction_note(r, [{"name": "execute", "content": "EXIT CODE: 2\npixels: 3"}])
-    assert "failed" in n
-    assert CC.measurement_contradiction_note(r, [{"name": "execute", "content": "flame pixels: 51"}]) == ""
-    assert CC.measurement_contradiction_note("It works.", []) == ""
-
-
-def test_2_and_5_ride_their_own_footer_on_both_delivery_paths():
+def test_5_rides_its_own_footer():
     """Live 12-15 08:06: riding `screen_contradiction_footer` made a localhost note book the turn as a screen
-    contradiction (outcome=failed). The notes have their own function and flag."""
+    contradiction (outcome=failed)."""
     from ghost_agent.core.agent import claim_notes_footer as F, screen_contradiction_footer as S
-    f, failed = F("the flame pixels are measurable", [{"name": "execute", "content": "flame pixels: 0"}])
-    assert "Not backed by a measurement" in f and failed is True
-    f, failed = F("Open it at http://localhost:8100/ now.", [{"name": "run", "content": "ok"}])
-    assert "opens only on the agent's own machine" in f and failed is False
-    assert S("Open it at http://localhost:8100/ now.", [{"name": "run", "content": "ok"}]) == ""
-    assert F("x" + f, [{"name": "run", "content": "ok"}]) == ("", False)
-    assert F("", []) == ("", False)
-    import ast
-    import inspect
-    import ghost_agent.core.agent as A
-    tree = ast.parse(inspect.getsource(A))
-    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "claim_notes_footer"]
-    assert len(calls) == 2                                              # the plain and the streamed path
-    # a measurement failure books the outcome: plain path sets verifier_backfill, stream sets the screen flag pair
-    ifs = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.If)
-           and ast.unparse(n.test) in ("_cn_failed and (not _sc_note) and (not (isinstance(verifier_backfill, tuple) and len(verifier_backfill) > 1 and (verifier_backfill[1] == UNVERIFIED_MUTATION_REASON)))", "_cn_failed_s and (not _screen_contradicted_stream)")]
-    assert len(ifs) == 2 and all("MEASUREMENT_UNBACKED_REASON" in t for t in ifs)
-    # and a local-link-only note books nothing
-    assert all("_cn_failed" in t.split(":")[0] for t in ifs)
+    row = [{"name": "run", "content": "[run web started — server in the workspace, port 8100, r1]"}]
+    f = F("Open it at http://localhost:8100/ now.", row)
+    assert "opens only on the agent's own machine" in f
+    assert S("Open it at http://localhost:8100/ now.", row) == ""
+    assert F("x" + f, row) == "" and F("", []) == ""
 
 
 # ── 3. checklist ────────────────────────────────────────────────────────────────────────────────────────────
@@ -394,6 +340,7 @@ def test_8_a_hidden_element_is_not_a_missing_one(err, want):
     ("no link at all", [{"name": "run"}], False),
 ])
 def test_5_local_link_note(reply, tools, noted):
+    tools = [{**t, "content": "[run web started — server in the workspace, port 8100, r1]"} for t in tools]
     n = CC.local_link_note(reply, tools)
     assert bool(n) is noted
     if noted:
@@ -475,32 +422,13 @@ def test_8_the_narrator_sees_more_of_the_arguments_and_is_told_to_describe_the_s
 
 # ── review r1 ───────────────────────────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("content,bad", [
-    ("red pixels: 1234, black pixels: 9, errors: 0", ""),                        # MAJOR: a later `: 0`
-    ("changed pixels vs baseline: 0", ""),                                       # a zero difference passes
-    ("diff pixels: 0", ""),
-    ("orange pixels above hotbar: 0", "zero"),
-    ("cow pixels: 10917\nTypeError: x is null (in the logger)", ""),             # an error off the pixel line
-    ("pixel probe: TypeError: App.game.scene is null", "failed"),
-])
-def test_r1_the_zero_is_the_labelled_count(content, bad):
-    m = CC.last_pixel_measurement([{"name": "execute", "content": content}])
-    assert m is not None and m["bad"] == bad, (content, m)
-
-
-def test_r1_only_a_tool_that_ran_something_measures():
-    assert CC.last_pixel_measurement([{"name": "file_system", "content": "const pixels = 0;"}]) is None
-    assert CC.last_pixel_measurement([{"name": "browser", "content": "flame pixels: 0"}])["bad"] == "zero"
-    assert CC.last_pixel_measurement([{"name": "lab", "content": "flame pixels: 0"}])["bad"] == "zero"
-
-
 @pytest.mark.parametrize("reply", [
     "The server listens on http://localhost:8080 inside the container.",
     "Run it, then `curl http://localhost:8100/` to see the page.",
     "```\napp.listen(3000) // http://localhost:3000\n```",
 ])
 def test_r1_a_local_link_that_is_not_offered_gets_no_note(reply):
-    assert CC.local_link_note(reply, [{"name": "run"}]) == ""
+    assert CC.local_link_note(reply, [{"name": "run", "content": "port 8100, port 8080, port 3000, port 8101, port 443"}]) == ""
 
 
 def test_r1_a_failed_execute_saying_exit_0_records_failed(kctx):
@@ -549,27 +477,8 @@ async def test_r1_the_temporary_deploy_honours_deployignore_and_reads_the_lab_on
 
 # ── review r2 ───────────────────────────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("content,about,bad", [
-    ("0 pixels differ", "", ""),
-    ("0 pixels changed vs baseline", "", ""),
-    ("red pixels: 1234, green pixels: 0", "the cow check", ""),             # another colour's zero
-    ("orange flame pixels above hotbar: 0\nwarm-lit pixels near pillar: 776", "the flame pixels are measurable", "zero"),
-    ("flame pixels: 532\n  12: const pixels = 0;", "", ""),                  # a printed source line
-    ("flame pixels: 0", "", "zero"),
-])
-def test_r2_which_zero_stands(content, about, bad):
-    m = CC.last_pixel_measurement([{"name": "execute", "content": content}], about)
-    assert m is not None and m["bad"] == bad, (content, m)
-
-
-def test_r2_the_claims_own_sentence_decides():
-    tr = [{"name": "execute", "content": "orange flame pixels above hotbar: 0\nwarm-lit pixels near pillar: 776"}]
-    assert CC.measurement_contradiction_note("Done. The flame pixels are measurable in the screenshot.", tr)
-    assert CC.measurement_contradiction_note("Done. The pillar pixels are measurable in the screenshot.", tr) == ""
-
-
 def test_r2_a_lookalike_host_is_not_local():
-    assert CC.local_link_note("go to https://localhost.example.com/", [{"name": "run"}]) == ""
+    assert CC.local_link_note("go to https://localhost.example.com/", [{"name": "run", "content": "port 8100, port 8080, port 3000, port 8101, port 443"}]) == ""
 
 
 async def test_r2_the_temporary_deploy_names_what_it_left_out(tmp_path, fake, scope):
@@ -588,7 +497,7 @@ async def test_r2_the_temporary_deploy_names_what_it_left_out(tmp_path, fake, sc
 
 def test_live_a_reply_that_already_says_it_gets_no_local_note():
     r = "In-sandbox link: http://127.0.0.1:8101/ — but for your phone you'll need to publish it on the tailnet."
-    assert CC.local_link_note(r, [{"name": "run"}]) == ""
+    assert CC.local_link_note(r, [{"name": "run", "content": "port 8100, port 8080, port 3000, port 8101, port 443"}]) == ""
 
 
 @pytest.mark.parametrize("owner,told", [("conversation:conv1", True), ("project:p1", False)])

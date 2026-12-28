@@ -774,7 +774,7 @@ async def _settle():
 async def test_attached_task_is_in_flight_until_it_lands():
     agent = _verdict_agent()
     fut = asyncio.get_running_loop().create_future()
-    agent._attach_late_verdict_handler(fut, "T1", "fp", n_tools=1)
+    agent._attach_late_verdict_handler(fut, "T1", n_tools=1)
     assert agent._no_verdict_reason("T1")[0] == "deferred"
     fut.set_result((None, None))
     await _settle()
@@ -787,10 +787,10 @@ async def test_no_task_for_this_turn_is_not_deferred():
     """The live lie: async mode, nothing attached for THIS turn."""
     agent = _verdict_agent()
     fut = asyncio.get_running_loop().create_future()
-    agent._attach_late_verdict_handler(fut, "OTHER", "fp", n_tools=1)
+    agent._attach_late_verdict_handler(fut, "OTHER", n_tools=1)
     kind, text = agent._no_verdict_reason("T1")
     assert kind == "empty"
-    assert "deferred" not in text and "nothing is running late" in text
+    assert "running" not in text and "found nothing to refute" in text
     fut.cancel()
 
 
@@ -800,8 +800,8 @@ async def test_a_cancelled_or_dead_task_did_not_land():
     agent = _verdict_agent()
     loop = asyncio.get_running_loop()
     cancelled, died = loop.create_future(), loop.create_future()
-    agent._attach_late_verdict_handler(cancelled, "TC", "fp", n_tools=1)
-    agent._attach_late_verdict_handler(died, "TD", "fp", n_tools=1)
+    agent._attach_late_verdict_handler(cancelled, "TC", n_tools=1)
+    agent._attach_late_verdict_handler(died, "TD", n_tools=1)
     cancelled.cancel()
     died.set_exception(RuntimeError("critic node gone"))
     await _settle()
@@ -817,7 +817,7 @@ async def test_a_fault_in_the_late_side_effects_does_not_leave_the_turn_in_fligh
     agent = _verdict_agent()
     agent._record_late_verdict = MagicMock(side_effect=RuntimeError("store locked"))
     fut = asyncio.get_running_loop().create_future()
-    agent._attach_late_verdict_handler(fut, "TF", "fp", n_tools=1)
+    agent._attach_late_verdict_handler(fut, "TF", n_tools=1)
     fut.set_result((None, None))
     await _settle()
     assert agent._late_verdict_running() == {}
@@ -829,8 +829,8 @@ async def test_two_tasks_on_one_turn_are_counted():
     agent = _verdict_agent()
     loop = asyncio.get_running_loop()
     first, second = loop.create_future(), loop.create_future()
-    agent._attach_late_verdict_handler(first, "T1", "fp", n_tools=1)
-    agent._attach_late_verdict_handler(second, "T1", "fp", n_tools=1)
+    agent._attach_late_verdict_handler(first, "T1", n_tools=1)
+    agent._attach_late_verdict_handler(second, "T1", n_tools=1)
     first.set_result((None, None))
     await _settle()
     assert agent._no_verdict_reason("T1")[0] == "deferred"
@@ -842,7 +842,7 @@ async def test_two_tasks_on_one_turn_are_counted():
 
 @pytest.mark.parametrize("kind,level", [
     ("member", "INFO"), ("deferred", "INFO"), ("landed", "INFO"),
-    ("lost", "WARNING"), ("empty", "WARNING"), ("skipped", "WARNING"),
+    ("lost", "WARNING"), ("empty", "INFO"), ("skipped", "WARNING"),   # judge off: "empty" is ordinary (§4OX)
     ("", "WARNING"), ("something new", "WARNING"),       # unknown kinds warn
 ])
 def test_no_verdict_level(kind, level):
@@ -869,7 +869,7 @@ async def test_a_running_task_is_deferred_whatever_the_mode():
     """The sync path also hands a slow verdict to the late handler."""
     agent = _verdict_agent(async_mode=False)
     fut = asyncio.get_running_loop().create_future()
-    agent._attach_late_verdict_handler(fut, "T1", "fp", n_tools=1)
+    agent._attach_late_verdict_handler(fut, "T1", n_tools=1)
     assert agent._no_verdict_reason("T1")[0] == "deferred"
     fut.cancel()
 
@@ -885,7 +885,7 @@ async def test_ended_verdicts_are_bounded():
     loop = asyncio.get_running_loop()
     for i in range(80):
         f = loop.create_future()
-        agent._attach_late_verdict_handler(f, f"T{i}", "fp", n_tools=0)
+        agent._attach_late_verdict_handler(f, f"T{i}", n_tools=0)
         f.set_result((None, None))
     await _settle()
     assert len(agent._late_verdict_ended()) == 64
@@ -1469,40 +1469,6 @@ async def test_deep_research_fetches_only_the_selected_sources(monkeypatch):
         r["href"] for r in select_research_sources(_LIVE))
 
 
-async def test_the_verifier_is_not_handed_a_guessed_request(monkeypatch):
-    """Q at the call site (R1 review): `_compute_verifier_verdict` judges a
-    go-ahead against the user's message — no earlier user message is added
-    as "the request being confirmed"."""
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-    agent = GhostAgent.__new__(GhostAgent)
-    agent.context = MagicMock()
-    agent.available_tools = {}
-    agent._is_strict_trivial_chat = lambda lc: False
-    agent._active_constraint_note = lambda **kw: ""
-    verifier = MagicMock()
-    verifier.llm_client = MagicMock()
-    verifier.verify_claim = AsyncMock(return_value=VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="ok"))
-    verifier.verify_code = AsyncMock(return_value=VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="ok"))
-    agent.context.verifier = verifier
-    agent._execute_web_artifact = AsyncMock(return_value=None)
-    tools = [{"role": "tool", "name": "browser",
-              "content": "--- BROWSER RESULT ---\nSTATUS: OK\nOP: navigate\n"
-                         "URL: http://127.0.0.1:8100/\nHTTP_STATUS: 200\n"
-                         "TITLE: Greece vs Turkey — War Simulation\n"}]
-    await agent._compute_verifier_verdict(
-        tools_run_this_turn=tools, messages=list(_CONV),
-        final_ai_content="The simulation is live and working.",
-        last_user_content="yes proceed", lc="yes proceed")
-    calls = verifier.verify_claim.await_args_list + verifier.verify_code.await_args_list
-    assert calls, "no verdict call was made — the pin is blind"
-    views = [str(c.kwargs.get("context") or c.kwargs.get("intent") or "")
-             for c in calls]
-    assert any("yes proceed" in v for v in views), views
-    assert not any("simulate such war" in v or "who would win" in v for v in views), views
-
-
 from tests.test_finalize_stream_pins import make_stream_agent, sse, _make_stream_state
 from ghost_agent.core.agent import StreamState
 
@@ -1657,7 +1623,7 @@ def _verifier_lines(logged):
 
 async def test_finalize_says_deferred_only_for_a_verdict_in_flight(tmp_path, monkeypatch):
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0.05")
+    monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "0.05")
 
     async def slow(*a, **kw):
         await asyncio.sleep(0.25)
@@ -1665,8 +1631,8 @@ async def test_finalize_says_deferred_only_for_a_verdict_in_flight(tmp_path, mon
 
     agent, logged = await _turn(_chat_context(tmp_path), verdict=slow)
     lines = _verifier_lines(logged)
-    assert any("verdict deferred" in l for l in lines), lines
-    assert not any("came back empty" in l for l in lines)
+    assert any("mechanical checks running after the reply" in l for l in lines), lines
+    assert not any("found nothing" in l for l in lines)
 
 
 async def test_finalize_does_not_say_deferred_when_nothing_is_running(tmp_path, monkeypatch):
@@ -1678,10 +1644,10 @@ async def test_finalize_does_not_say_deferred_when_nothing_is_running(tmp_path, 
 
     agent, logged = await _turn(_chat_context(tmp_path), verdict=empty)
     lines = _verifier_lines(logged)
-    assert any("came back empty" in l and "nothing is running late" in l for l in lines), lines
-    assert not any("verdict deferred" in l for l in lines)
-    empty_line = [l for l in lines if "came back empty" in l][0]
-    assert agent._logged_levels[empty_line] == "WARNING"     # nothing will land: say so loudly
+    assert any("mechanical checks found nothing to refute" in l for l in lines), lines
+    assert not any("running after" in l for l in lines)
+    empty_line = [l for l in lines if "found nothing to refute" in l][0]
+    assert agent._logged_levels[empty_line] == "INFO"        # a clean turn, not a dead verifier (§4OX)
 
 
 async def test_finalize_names_a_member_turn(tmp_path, monkeypatch):
@@ -1817,7 +1783,7 @@ async def test_a_member_turn_spawns_no_late_verdict(tmp_path, monkeypatch):
     empty) member verdict to the late handler: the finalize line said
     "nothing will land late" and a late WARNING followed it."""
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0")
+    monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "0")
     # the same turn by the owner DOES hand a task to the late handler —
     # otherwise the member assertions below would pass on any code
     owner, _ = await _turn(_chat_context(tmp_path), verdict=_empty_verdict)
@@ -1852,12 +1818,12 @@ async def _streamed_gate_lines(monkeypatch, role):
 
 async def test_the_stream_gate_does_not_defer_a_member_verdict(monkeypatch):
     owner, lines = await _streamed_gate_lines(monkeypatch, "owner")
-    assert any("verdict deferred" in l for l in lines), lines     # the pin is not blind
+    assert any("mechanical checks running after the stream" in l for l in lines), lines     # the pin is not blind
     assert owner._attach_late_verdict_handler.call_count == 1
 
     member, lines = await _streamed_gate_lines(monkeypatch, "member")
     assert any("member turn" in l for l in lines), lines
-    assert not any("verdict deferred" in l for l in lines)
+    assert not any("running after" in l for l in lines)
     assert member._attach_late_verdict_handler.call_count == 0
     assert member._compute_verifier_verdict.call_count == 0
 

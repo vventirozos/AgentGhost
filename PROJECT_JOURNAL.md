@@ -64470,3 +64470,56 @@ Round 3 fixes: 92 mutants, 92 killed. **Total: 753 mutants made on copies, 753 k
 - **Mutants, on copies.** Ending 114, calls 128, steer 148, context 126: 516 made; survivors were redundant lines, removed, or led to stronger tests.
 - **Rule slips, told to the operator.** A disk-wide search by file name probably walked the owner's data folder (no file opened); one whole-suite run started by an empty file list, stopped after 6 minutes; one `pkill` pattern that matched a neighbour's script (rerun).
 - **Verification.** New tests: `tests/test_5au_{ending,calls,steer,context,slow_call}.py`, `test_5au_r2_*` and `test_5au_r3_*` (four each), `test_5au_r4_{steer,context}.py`. Full suite once, on the merged tree: 54,157 passed, 11 failed, 1 error; lint, home paths and docs check clean. Three fail only outside the real checkout (`test_4sd_no_ceiling_budget` twice, the `test_ghost_cli` symlink). Two were real: the classic page did not know the new log icon, and its changed modules had no new version (19.47 now). The other six pinned code that moved or shared one request between two cases; the error was a verdict file written under a mock's path by a test whose turn now ends in a judged report. All were corrected and rerun with their neighbours (196 tests) and every web test file (1,354), not the whole suite again. `test_interface_review_f1_f7` long mark still depends on test order.
+
+## §5AV — The answer checker, reviewed (operator 12-28: "check the answer checker") — R0 scope, written first
+Findings only: nothing is changed until the operator decides. The LLM judge has been OFF since §4OW, so the review follows what RUNS.
+- **Slice verdict** — how a finished answer is judged by rules: `_compute_verifier_verdict` and its arms (reply shape, turn state, memory claim, web-exec, file-artifact, pixel check), `turn_state_check`, `reply_shape_check`, `memory_claim_check`, `page_check`, `evidence_gate`, `verify_visual`. Question: false alarms on good answers, misses on bad ones.
+- **Slice effect** — what a verdict does: the repair window (`mechanical_repair_budget_s`), the repair round, late corrections, notes, the streamed path against the non-streamed one, members and channels, the records (`_record_verdict_*`, outcome labels, failure replay seeds).
+- **Slice notes** — what is written into or cut from the owner's reply: `code_claims`, `link_grounding`, `quote_bound`, `receipt_marks`, `finish_audit`, `_finalize_and_return` steps around them.
+- **Slice dormant** — `verifier.py` judge paths, `claim_binding`, `objection`, `rubric_grader`, `eval/verify_bench`: what is reachable with the judge off, what live code still leans on, what could go, and what breaks if the judge is switched on.
+
+Findings (4 readers, nothing changed): 16 MAJOR, 29 MINOR.
+- **From the live log (me, before the readers)**
+34 alarms in the kept log (~1,500 turns): 30 repair rounds + 4 late (pixel check 4? + sentence_cap 1).
+  - L-1 "unbacked code claim (never run / last run failed)": 9 opened (4D 17:24, CA 17:35, 71, C8, 9C, 69, FD, 21, 4D 19:22), 9 of 9 the code HAD run ok before the alarm (heredoc / python -c import / own job / module imported by the script). Cost ~5-30 s and a repeated run each.
+  - L-2 word_cap / strict_json / line_cap / number_only on one-word or JSON answers: thinking shows the reply was "Canberra [src: ...]"; the counted words (7-19) match answer + hidden source marker. HYPOTHESIS: the shape check reads the raw text before the marker is stripped. Not proven for each.
+  - Log lines alone; whether today's code (§5AU) still does it = readers.
+- **Slice effect (done; evidence av_effect/) 5 MAJOR 8 MINOR**
+  - E-1 right answer in wrong shape thrown away when its repair round fails (~35398-35413) RAN
+  - E-2 stop during repair round loses finished answer, says "no output" (~38225) RAN; hang-up same
+  - E-3 refute "left for after the reply" is written into the reply + booked failed (~35255, ~32556); depends on an extra tool RAN; source-text test hides it
+  - E-4 late refutes (memory age, picture) filed as project tasks, private data, also from probes (~25680) RAN direct
+  - E-5 untested-write repair orders to RUN a side-effect script (cleanup.sh) else INCOMPLETE + failed (~35300, 5266) RAN
+  - minor: e1 repaired good answer stays REFUTED in records; e2 probe verdicts in owner's verdicts/; e3 hang-up in verdict wait cancels finished answer (finalizing set at 38192); e4 member sees model instruction (unread source); e5 correction queue almost dead -> remove; e6 two notes for one fact; e7 shape miss booked failed as wrong answer; e8 orphan verdict task on hang-up
+- **Slice verdict (done; evidence av_verdict/) 5 MAJOR 7 MINOR; corpus 88 ordinary (chosen on suspicion): 28 false; 21 bad: 13 caught**
+  - V-1 streamed drafts judged WITH hidden [src:] markers (quote_bound.py:807 mode!=inline): 5/5 refuted; non-streamed clean. L-2 CONFIRMED (streamed only). Pin test_4ye rests on wrong premise.
+  - V-2 empty_evidence (turn_state_check 702-783): other tools ignored; 4xx/5xx page = "empty" even when it is the answer; honest misses outside word list. -> stand down if any other row succeeded, status not empty
+  - V-3 FILE-ARTIFACT "missing" for files a command consumed (gzip, npm build) (agent 5499/5511) -> refute only if the reply names the file
+  - V-4 FILE-ARTIFACT refutes files meant to be empty
+  - V-5 WEB-EXEC: honest "still breaks" refuted; server.js/jinja/module page/CDN (agent 23805-23868)
+  - minor: v6 request-shape misreads; v7 narration "tonight"/waiting; v8 age "12 years old and up"; v9 paste output; v10 several images only last; v11 visual CONFIRMED covers whole turn; v12 misses ("ok" request unchecked, >8 files, heredoc page, 0-byte by shell)
+- **Slice notes (done; evidence av_notes/) 5 MAJOR 8 MINOR; ledger: 23/54 false on code that ran, 16/16 real caught; 69 ordinary replies: 28 texts changed, 9 booked failed (all wrong), 5 extra rounds**
+  - N-1 never-run alarm on code that ran (code_claims): one-line import; "error" word in good output; path in variable; background job only credited by `run collect`, no "still running" state; page passing after earlier failed check; expected bad-input exit. L-1 CONFIRMED. -> silent when a later exit-0 command mentions file or module
+  - N-2 the alert's way out (name the command) does not clear it
+  - N-3 claim words match sentences not about this turn's code
+  - N-4 screen footer contradicts replies that REPORT the problem (2530, 2586)
+  - N-5 link grounding cuts useful links (localhost callback, maps, API call, github path, docs): 8 of 14
+  - minor: n6 paragraph dedupe deletes repeats also in code (31917) -> remove; n7 two scrubs cut to end (31875-6); n8 explaining <tool_call> loses the answer (parser) 7/7 forms, stub; n9 measurement note false -> remove; n10 localhost note wrong about owner's programs; n11 stream/non-stream quote differs; n12 broken sentence; n13 marker text asked for
+- **Slice dormant (done; evidence av_dormant/) 1 MAJOR 6 MINOR**
+  - D-1 tool-free reply breaking an explicit limit ships, booked failed, nobody told (agent 1964); pinned test_verifier_rungate_informational:232, reason (slow judge) gone. Only after shape false alarms are fixed.
+  - judge = 12,704 lines, no run-time effect; trial removal ran same 10 turns the same; tests: 42 files no longer import, up to 235 fail in ~55 more. verify_bench (2,922) no runner. rubric_grader separate switch.
+  - minor: d2 conftest:96 runs verdict tests with judge ON: 85 fail with live setting (feed via fake verify_claim); d3 learning report frozen escalation row; d4 correction judge stop="\n" may silently give nothing (unknown on Muse); d5 pixel check sees 1,500 chars; d6 wrong docs/help; d7 confidence "90%" -> 0.5
+Rerun by me: e2e_mark (stream refuted), led2 (20/54 false, 16/16 caught). (copies identical to live src)
+
+- **Decision (operator: "proceed with your suggestions . usual verification protocol.").** Fix the findings and the cheap small ones; then the length limits on answers without a tool; then remove the switched-off judge, as its own commit.
+- **Fix rounds.** Four fixers in separate worktrees, independent readers per slice and round, fresh invented answers each time.
+  - **Verdict.** The checks read the delivered text; empty search, files and page errors refute only what the reply is wrong about; `not_refutable` excuses a script lost on the way (`net::`) and only its own errors.
+  - **Notes.** The never-run ledger follows what a passing command used (modules, paths in variables, jobs); claim words must be about this turn's code; links built from what was read stay. The measurement note and the paragraph dedupe are gone.
+  - **Effect.** `_repair_draft` keeps the finished answer at all 13 ends of a repair round; criticism stays out of the reply. The correction queue and the follow-up tasks are gone; `pending_corrections.json` is deleted at the first start.
+  - **Live setting in the tests.** `conftest` ran the verdict tests with the judge ON; 94 tests now feed the live checks (`tests/live_verdicts.py`).
+  - **Length limits.** `_should_await_repair_verdict` waits on a tool-free turn when the refute is only about form (`_delivery_shape_only`).
+- **Numbers, on answers the fixer had not seen.** Verdict: good wrongly refuted 16 → 5 of 43, bad caught 25 → 26 of 30. Notes: good left alone 42 → 49 of 56, bad caught 27 → 28 of 32. Effect: good flagged 13 → 4 of 42, bad 20 → 20 of 26. Merged tree: good flagged 9 → 1 of 47, bad caught 26 → 24 of 32.
+- **What the readers found inside the fixes.** Round 2: verdict 5 MAJOR, notes 12, effect 3, nearly all excuses that were too wide (the first notes fix caught 10 of 31 bad answers where `main` caught 27). Round 3: verdict 1, notes 1. Merged tree: 1 (a second miss of form hid a false "tested").
+- **Lessons.** (1) A fix for false alarms must be measured on bad answers too, in the same run. (2) My order "mentions in any form" gave the fixers rules that were too lenient; an order to excuse needs its limit. (3) A test default that differs from the live setting (judge on) hides both dead and broken paths. (4) Two notes on one reply: the first must not switch off the second.
+- **Known, not fixed.** Two rare wordings are no longer caught ("I did not test it on Windows, but it works on Linux"). Invented actions ("saved to hours.txt") pass, as before. "I haven't run it on your photos… works for any file type" is flagged, as before. "Written, not run" gets a second note. A deliberate bad-input run is flagged. "Yesterday you said: answer in one word. Forget that." still counts as a limit and costs one more call.
+- **Slip, told to the operator.** An empty file list started the whole suite twice in a copy; stopped after about 10 minutes.

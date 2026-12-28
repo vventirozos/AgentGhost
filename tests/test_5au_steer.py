@@ -369,7 +369,6 @@ def _bad_args(i):
 
 
 PAGE = "<html><head><title>Kos</title></head><body><h1>Ferries</h1></body></html>\n" * 40
-SH = "#!/bin/bash\necho one line of the installer\n" * 70
 
 #: name: (scenario, the order the model must get, words the owner must read if the model does not listen)
 CAUGHT = {
@@ -392,12 +391,6 @@ CAUGHT = {
                                       Y("`server.js` is written and its syntax check passes."),
                                       Y("`server.js` is written and its syntax check passes.")), "Actually RUN it",
                                     "Unverified claim"),
-    "large_script_never_run": (s("Write big.py.", W("big.py", LONG), Y("I wrote `big.py`."), Y("I wrote `big.py`.")),
-                               "Actually RUN", "Unverified"),
-    "large_shell_script_never_run": (s("Write install.sh.", W("install.sh", SH), Y("I wrote `install.sh`."),
-                                       Y("I wrote `install.sh`.")), "Actually RUN", "Unverified"),
-    "large_page_never_loaded": (s("Make a page about ferries.", W("index.html", PAGE), Y("The page is in `index.html`."),
-                                  Y("The page is in `index.html`.")), "Actually RUN", "Unverified"),
     "page_said_to_work_never_loaded": (s("Make a page.", W("index.html", PAGE[:80]), Y("The page works."),
                                          Y("The page works.")), "Actually RUN it", "Unverified claim"),
     "last_run_failed_then_success_claimed": (
@@ -656,9 +649,12 @@ def test_a_reply_that_does_not_say_so(reply):
     ("style.css", 0), ("schema.sql", 0), ("letter.tex", 0), ("View.swift", 0), ("notes.md", 0), ("nginx.conf", 0),
     ("data.json", 0), ("Main.java", 0), ("Dockerfile", 0), ("strings.xml", 0), ("diagram.puml", 0)])
 def test_the_kinds_the_never_run_check_asks_about(path, runs):
-    """World where it fails: a stylesheet is ordered to be run and booked failed — or a script is not asked about."""
+    """World where it fails: any kind is ordered to be run without a claim that it was (§5AV E-5); or a stylesheet gets
+    "not run, as you asked", and a script does not."""
     row = {"name": "file_system", "content": f"SUCCESS: Wrote 9000 chars to '{path}'."}
-    assert A._never_run(row, "It is written.") is bool(runs)
+    assert not A._never_run(row, "It is written.") and (not runs or A._never_run(row, "I tested it."))
+    note, failed = A._unverified_mutation_note(row, "Write it but do not run it.", [], "It is written.")
+    assert ("Not run, as you asked" in note) is bool(runs) and failed is False
 
 
 # ── D-5: how each notification still reaches the owner ───────────────────────

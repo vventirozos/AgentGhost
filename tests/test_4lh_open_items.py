@@ -10,7 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-from tests.test_critic_async import agent, _final, _make_verifier, _verdict  # noqa: F401 — fixture
+from tests.live_verdicts import CAP, READ_ASK, UNREAD_REPLY, drawn, live_verifier, pixels, record_verdicts
+from tests.test_critic_async import agent, _final  # noqa: F401 — fixture
 
 _V3 = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
 _V3_OTHER = "zqktlwiuavvvqqt4ybvgvi7tyo4hjl5xgfuvpdf6otjiycgwqbym2qad.onion"
@@ -303,26 +304,24 @@ async def test_a_members_web_research_is_verified_after_the_reply(agent, monkeyp
     """Fails where 0 of 25 member research turns were verified (by design,
     R8) — a web-only answer reads nothing of the owner's."""
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    verifier, vmock = _make_verifier([_verdict(VerifyVerdict.REFUTED, issues=["the year is 2017"])])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
+    verdicts = record_verdicts(monkeypatch)
     agent._active_constraint_note = MagicMock(return_value="OWNER PROJECT: secret plan || USER REQUEST: ")
     agent.available_tools["web_search"] = AsyncMock(return_value="It launched in 2017. https://x.org/a")
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=[
         {"choices": [{"message": {"content": "", "tool_calls": [
             {"id": "t1", "function": {"name": "web_search", "arguments": '{"query": "launch year"}'}}]}}]},
-        _final("It launched in 2016.")])
+        _final("It launched in 2016, as the first page says.")])
     with patch("ghost_agent.core.agent.pretty_log"):
-        out, _, _ = await agent.handle_chat({"messages": [{"role": "user", "content": "when did it launch?"}]},
+        out, _, _ = await agent.handle_chat({"messages": [{"role": "user", "content": f"when did it launch? {CAP}"}]},
                                             background_tasks=MagicMock(), requester_role="member")
     assert "2016" in out
     for _ in range(100):
         await asyncio.sleep(0.01)
-        if vmock.await_count:
+        if verdicts:
             break
-    assert vmock.await_count == 1
-    ctx_arg = " ".join(str(a) for a in vmock.await_args.args) + " ".join(
-        str(v) for v in vmock.await_args.kwargs.values())
-    assert "secret plan" not in ctx_arg                     # the owner's project stays out
+    assert [v.verdict for _t, v in verdicts] == [VerifyVerdict.REFUTED]
+    agent._active_constraint_note.assert_not_called()       # the owner's project is not even read
 
 
 # ── review fixes (§4LH round 2) ──────────────────────────────────────────────
@@ -332,8 +331,8 @@ async def test_a_members_verdict_never_looks_at_the_owners_images(agent, monkeyp
     from a web result into the OWNER's sandbox on a member's research turn."""
     import ghost_agent.core.agent as A
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    verifier, vmock = _make_verifier([_verdict(VerifyVerdict.CONFIRMED)])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
+    verdicts = record_verdicts(monkeypatch)
     spy = MagicMock(return_value=(None, None))
     monkeypatch.setattr(A, "_select_visual_evidence", spy)
     agent.available_tools["web_search"] = AsyncMock(return_value="logo: https://cdn.x/owner_private_logo.png")
@@ -346,9 +345,9 @@ async def test_a_members_verdict_never_looks_at_the_owners_images(agent, monkeyp
                                 background_tasks=MagicMock(), requester_role="member")
     for _ in range(100):
         await asyncio.sleep(0.01)
-        if vmock.await_count:
+        if verdicts:
             break
-    assert vmock.await_count == 1 and not spy.called
+    assert len(verdicts) == 1 and not spy.called
 
 
 def test_an_answer_written_beside_a_bookkeeping_call_is_kept():
@@ -501,45 +500,27 @@ def test_the_sidecar_lands_in_the_rows_day_and_frees_the_text(tmp_path):
     assert tc.full_result == ""
 
 
-def test_a_members_correction_surfaces_only_beside_the_answer_it_corrects(agent):
-    """Fails where two members' threads that open with the same words shared
-    one conversation tag, so A's correction could open B's reply."""
-    import time as _t
-    from ghost_agent.core.agent import _reply_tag
-    from ghost_agent.utils.logging import requester_role_context
-    tok = requester_role_context.set("member")
-    try:
-        first = [{"role": "user", "content": "hi"}]
-        fp = agent._conversation_fingerprint(first)
-        agent._pending_corrections = [{"member": True, "note": "the year is 2017", "ts": _t.monotonic(), "traj": "t",
-                                       "conv": f"{fp}|r{_reply_tag('It launched in 2016, per the site.')}"}]
-        other = first + [{"role": "assistant", "content": "Hello! How can I help?"}, {"role": "user", "content": "x"}]
-        agent._consume_pending_corrections(other, conv_fp=fp)
-        assert agent._take_active_correction() == "" and len(agent._pending_corrections) == 1
-        mine = first + [{"role": "assistant", "content": "It launched in *2016*, per the site."},
-                        {"role": "user", "content": "sure?"}]
-        agent._consume_pending_corrections(mine, conv_fp=fp)
-        assert "the year is 2017" in agent._take_active_correction()
-    finally:
-        requester_role_context.reset(tok)
-
-
 @pytest.mark.asyncio
-async def test_the_in_loop_verdict_is_reused_after_the_narration_drop(agent):
+async def test_the_in_loop_verdict_is_reused_after_the_narration_drop(agent, monkeypatch, tmp_path):
     """Fails where the judged text kept the narration finalize then dropped:
     the in-loop verdict was discarded and recomputed (~25 s)."""
     agent.available_tools["web_search"] = AsyncMock(return_value="The answer is 42 (source: x.org).")
-    verifier, vmock = _make_verifier([_verdict(VerifyVerdict.CONFIRMED), _verdict(VerifyVerdict.CONFIRMED)])
-    agent.context.verifier = verifier
+    # the turn draws a picture: a real verdict (its pixels), the only kind that is judged again
+    agent.context.verifier = live_verifier(pixels())
+    agent.available_tools["image_generation"] = AsyncMock(return_value=drawn(tmp_path)["content"])
+    agent._scoped_sandbox_for = lambda *a, **k: tmp_path
+    verdicts = record_verdicts(monkeypatch)
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=[
         {"choices": [{"message": {"content": "Let me search for it.", "tool_calls": [
-            {"id": "t1", "function": {"name": "web_search", "arguments": '{"query": "the answer"}'}}]}}]},
+            {"id": "t1", "function": {"name": "web_search", "arguments": '{"query": "the answer"}'}},
+            {"id": "t2", "function": {"name": "image_generation", "arguments": '{"prompt": "a 42"}'}}]}}]},
         _final("The answer is 42." + " The source states it plainly in its summary, and the figure matches"
                " the value reported in the original article, so there is no disagreement between the two." * 2)])
     with patch("ghost_agent.core.agent.pretty_log"):
         out, _, _ = await agent.handle_chat({"messages": [{"role": "user", "content": "what is the answer?"}]},
                                             background_tasks=MagicMock())
-    assert out.startswith("The answer is 42") and vmock.await_count == 1
+    await asyncio.sleep(0.02)                    # a recompute may run after the reply
+    assert out.startswith("The answer is 42") and [v is not None for _t, v in verdicts] == [True]
 
 
 @pytest.mark.asyncio
@@ -555,10 +536,9 @@ async def test_a_member_never_waits_on_a_verdict_in_sync_mode(agent, monkeypatch
 
     async def slow(*a, **k):
         await release.wait()
-        return _verdict(VerifyVerdict.CONFIRMED)
-    verifier, vmock = _make_verifier([])
-    vmock.side_effect = slow
-    agent.context.verifier = verifier
+        return None, None
+    monkeypatch.setattr(type(agent), "_compute_verifier_verdict", slow)
+    agent.context.verifier = live_verifier()
     agent.available_tools["web_search"] = AsyncMock(return_value="It launched in 2017.")
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=[
         {"choices": [{"message": {"content": "", "tool_calls": [
@@ -574,30 +554,6 @@ async def test_a_member_never_waits_on_a_verdict_in_sync_mode(agent, monkeypatch
             pytest.fail("the member's reply waited for the verdict")
         finally:
             release.set()
-
-
-@pytest.mark.asyncio
-async def test_a_members_late_correction_is_bound_to_its_answer(agent, monkeypatch):
-    """Fails where the late handler queued a member's correction under the
-    bare first-message tag, which another member's thread can share."""
-    from ghost_agent.core.agent import _reply_tag
-    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    verifier, vmock = _make_verifier([_verdict(VerifyVerdict.REFUTED, conf=0.97, issues=["the year is 2017"])])
-    agent.context.verifier = verifier
-    agent.available_tools["web_search"] = AsyncMock(return_value="It launched in 2017.")
-    agent.context.llm_client.chat_completion = AsyncMock(side_effect=[
-        {"choices": [{"message": {"content": "", "tool_calls": [
-            {"id": "t1", "function": {"name": "web_search", "arguments": '{"query": "launch"}'}}]}}]},
-        _final("It launched in 2016.")])
-    with patch("ghost_agent.core.agent.pretty_log"):
-        out, _, _ = await agent.handle_chat({"messages": [{"role": "user", "content": "when did it launch?"}]},
-                                            background_tasks=MagicMock(), requester_role="member")
-    for _ in range(200):
-        await asyncio.sleep(0.01)
-        if agent._pending_corrections:
-            break
-    convs = [c.get("conv", "") for c in agent._pending_corrections if isinstance(c, dict)]
-    assert convs and all(c.endswith("|r" + _reply_tag(out)) for c in convs)
 
 
 @pytest.mark.asyncio
@@ -618,10 +574,9 @@ async def test_a_member_never_waits_at_the_gate_after_a_failed_search(agent, mon
     async def slow(*a, **k):
         await release.wait()
         landed["v"] = True
-        return _verdict(VerifyVerdict.CONFIRMED)
-    verifier, vmock = _make_verifier([])
-    vmock.side_effect = slow
-    agent.context.verifier = verifier
+        return None, None
+    monkeypatch.setattr(type(agent), "_compute_verifier_verdict", slow)
+    agent.context.verifier = live_verifier()
     agent.available_tools["web_search"] = AsyncMock(
         return_value="Error: search failed — ZERO results from every engine over Tor.")
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=[

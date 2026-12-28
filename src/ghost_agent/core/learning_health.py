@@ -98,10 +98,6 @@ def collect_learning_health(memory_dir, args: Any = None) -> Dict[str, Any]:
     # -- GEPA prompt-optimization activation (§4F Phase 0) ----------------
     report["optim"] = _optim_activation(md.parent / "optim")
 
-    # -- verifier escalation rate (§4F false-positive watch metric) -------
-    report["verifier_escalation"] = _escalation_health(
-        md.parent / "verifier" / "escalations.jsonl")
-
     # -- tool-call framing leak: RECURRENCE watch ------------------------
     report["framing_leak"] = _framing_leak_health(md.parent / "trajectories")
 
@@ -150,6 +146,8 @@ def _optim_activation(optim_dir: Path) -> Dict[str, Any]:
     return out
 
 
+# §5AV: no longer a report row — the LLM judge that wrote this ledger is off, so
+# the row showed a frozen rate as a current watch. Goes with the judge.
 def _escalation_health(ledger_path: Path) -> Dict[str, Any]:
     """Verifier escalation outcomes from the durable ledger.
 
@@ -789,62 +787,6 @@ def render_learning_health(memory_dir, args: Any = None) -> str:
                 flag = ""
             lines.append(
                 f"  {name}: {state}; applied {applied} / fallback {fallback}{flag}")
-
-    esc = r.get("verifier_escalation") or {}
-    if esc.get("present"):
-        _span = ""
-        if esc.get("first_ts"):
-            _span = (f" — ledger span {str(esc['first_ts'])[:10]} → "
-                     f"{str(esc['last_ts'])[:10]}; pre-ledger history is "
-                     f"log-only and NOT counted here")
-        lines.append(f"\nVERIFIER ESCALATION (§4F false-positive watch){_span}:")
-        for arm in sorted(esc.get("arms") or {}):
-            s = esc["arms"][arm]
-            rate = s.get("overturn_rate")
-            rate_s = "n/a" if rate is None else f"{rate:.0%} overturned"
-            extra = ""
-            if s.get("withheld"):
-                extra += f", {s['withheld']} withheld"
-            if s.get("unavailable"):
-                extra += f", {s['unavailable']} unavailable (call spent)"
-            if s.get("downgraded"):
-                extra += (f", {s['downgraded']} downgraded "
-                          f"(gloss-tier, no call)")
-            # Every category renders or the arithmetic doesn't add up to
-            # `n` and the mechanical layer reads as "never fired"
-            # (round-2 review). ⚠ overturn_rate is conditioned on
-            # SURVIVING the mechanical layer since 2026-08-07, and
-            # strong-UNCERTAIN moved from `overturned` to
-            # `replaced_uncertain` — do not trend the rate across that
-            # date without re-baselining.
-            if s.get("mechanically_dismissed"):
-                extra += (f", {s['mechanically_dismissed']} mech-dismissed "
-                          f"(no call)")
-            if s.get("mechanically_upheld"):
-                extra += (f", {s['mechanically_upheld']} mech-upheld "
-                          f"(protected, no call)")
-            if s.get("truncation_guard"):
-                extra += f", {s['truncation_guard']} truncation-guarded"
-            if s.get("replaced_uncertain"):
-                extra += (f", {s['replaced_uncertain']} replaced-uncertain "
-                          f"(strong judge punted)")
-            if s.get("claim_binding"):
-                extra += (f", {s['claim_binding']} claim-binding "
-                          f"(validated quotes decided, no appeal)")
-            if s.get("other"):
-                # §4L R2 NEW-6: the counter existed but the renderer
-                # omitted it — vocabulary drift invisible again, one
-                # layer up.
-                extra += (f", {s['other']} OTHER (unknown outcome "
-                          f"strings — vocabulary drift, investigate)")
-            lines.append(f"  {arm}: {s['n']} escalations — {rate_s} "
-                         f"({s['overturned']}/{s['overturned'] + s['upheld']} "
-                         f"decided){extra}")
-    elif esc:
-        # An absent ledger is only news once the agent has been up a while;
-        # say WHICH silence it is rather than printing nothing.
-        lines.append(f"\nVERIFIER ESCALATION: {esc.get('reason', 'unknown')} "
-                     "— the file appears on the first escalation after a boot")
 
     lines.extend(render_framing_leak(r.get("framing_leak") or {}))
 

@@ -23,12 +23,9 @@ MUT = [
     ("P3 prefix-places-at-end", AG, r'''            elif final and not _crosses(tail, tail):''', r'''            elif not _crosses(tail, tail):'''),
     ("P23 no-blank-before-opener", AG, r'''                out.append((be.start(), rank, "\n\n" + line + ("" if be.group().count("\n") > 1 else "\n"), line))''', r'''                out.append((be.start(), rank, "\n\n" + line, line))'''),
     ("S1 record-looks-after-notes", AG, r'''                        _treated_content = place_owned_looks_before_notes(_treated_content, _sent_rows, _post_notes)''', r'''                        _treated_content = place_owned_looks(_treated_content, _sent_rows)'''),
-    ("S2 tag-looks-after-notes", AG, r'''                        _sv_shown = place_owned_looks_before_notes(
-                            _sv_source, _sent_rows, [_lv_tag.get(_k) for _k in STREAM_POST_VIEW_NOTES])''', r'''                        _sv_shown = place_owned_looks(_sv_source, _sent_rows)'''),
     ("S3 notes-not-peeled", AG, r'''            if body.endswith(note):
                 body, tail = body[:-len(note)], note + tail''', r'''            if False:
                 body, tail = body[:-len(note)], note + tail'''),
-    ("T1 tag-raw-stream-text", AG, r'''(f"{stream_conv_fp}|r{_reply_tag(_sv_shown)}"''', r'''(f"{stream_conv_fp}|r{_reply_tag(_sv_source)}"'''),
     ("C1 crlf-line-unseen", AG, r'''re.escape(line) + r"[ \t\r]*(?=\n|$)")''', r'''re.escape(line) + r"[ \t]*(?=\n|$)")'''),
     ("K1 reaper-a-service", "src/ghost_agent/main.py", r'''                               name="sandbox-job-reaper")   # a WRITER''', r'''                               name="sandbox-job-reaper", service=True)   # a WRITER'''),
     ("O5 tie-row-order", AG, r'''        out.sort(key=lambda r: (r[0], r[1]))   # stable: row order among equals''', r'''        out.sort(key=lambda r: r[0])'''),

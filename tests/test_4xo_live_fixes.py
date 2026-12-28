@@ -1900,11 +1900,11 @@ def test_4xo_a_deploy_checked_through_the_lab_is_not_empty_evidence():
     assert _check_empty_evidence(body, [refused])     # a refused page alone stays unread (claiming it is the defect)
     failed = {"name": "browser", "arguments": {"operation": "navigate", "url": "https://example.org/"},
               "content": "--- BROWSER RESULT ---\nSTATUS: ERROR\nnet::ERR_NAME_NOT_RESOLVED"}
-    assert _check_empty_evidence(body, [failed, lab_bad])           # a real failure still refutes
+    assert _check_empty_evidence(body, [failed, lab_bad]) is None    # §5AV V-2: a 502 is the server's answer
+    assert _check_empty_evidence(body, [failed, dict(lab_ok, content="LAB ERROR (no_answer): nothing listens")])
     assert _check_empty_evidence(body, [failed, lab_ok]) is None
-    # r1: a path holding `]` is still a 200; a path echoing "] HTTP 200" before a real 500 is not
+    # r1: a path holding `]` is still an answer
     assert _check_empty_evidence(body, [failed, dict(lab_ok, content="[lab_0908bfb0/site:8080/a?x[]=1] HTTP 200\nok")]) is None
-    assert _check_empty_evidence(body, [failed, dict(lab_ok, content="[lab_0908bfb0/site:8080/] HTTP 200] HTTP 500\nerr")])
     # r1: the deploy's own host probe fetched the app
     probe = {"name": "lab", "arguments": {"action": "deploy"},
              "content": "lab_0908bfb0: deployed . (302789 bytes) — app voxelcraft up — https://x.example/; probe OK. Left out"}

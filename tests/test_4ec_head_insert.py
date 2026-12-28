@@ -65,7 +65,7 @@ async def test_finalize_places_a_correction_after_a_fenced_head_through_the_pure
     from unittest.mock import MagicMock
     from tests.test_finalize_stream_pins import _fs, make_fin_agent
     a = make_fin_agent()
-    a._take_active_correction = MagicMock(return_value="⚠ CORRECTION: revised.\n\n---\n\n")
+    a._take_owner_rule_banner = MagicMock(return_value="⚠ CORRECTION: revised.\n\n---\n\n")
     reply = "BLUF: all clear.\n```\ncode\n\nmore\n```\n\nDetails follow."
     out, _, _ = await a._finalize_and_return(_fs(
         final_ai_content=reply, last_user_content='Begin your response with "BLUF:"'))

@@ -82,7 +82,7 @@ async def test_async_mode_repairs_unverified_mutation(agent, monkeypatch):
     result, calls = await _drive(
         agent, "create app.py that prints 1", [
             _tool_call(),
-            _final("I wrote app.py — you can run it now."),  # untested write
+            _final("I wrote app.py and it works — you can run it now."),  # untested write
             _final("I ran app.py; it executes cleanly."),    # repaired
         ])
 
@@ -128,7 +128,7 @@ async def test_async_mode_repair_budget_is_bounded(agent, monkeypatch):
     result, calls = await _drive(
         agent, "create app.py", [
             _tool_call(),
-            _final("Wrote it."),                       # → repair round 1
+            _final("Wrote it, it works."),                       # → repair round 1
             _tool_call(tid="t2"),                      # writes AGAIN
             _final("Rewrote it, still never ran it."),  # budget exhausted
         ])
@@ -185,7 +185,7 @@ async def test_sync_mode_unchanged_by_the_fix(agent, monkeypatch):
     result, calls = await _drive(
         agent, "create app.py that prints 1", [
             _tool_call(),
-            _final("I wrote app.py."),
+            _final("I wrote app.py. It works."),
             _final("I ran app.py; it works."),
         ])
 

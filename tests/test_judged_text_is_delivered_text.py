@@ -8,15 +8,16 @@ escalation, then 23.3 s again). Both readers now go through
 `reply_smoothing.delivery_view`, so the judged text IS the delivered text
 and the in-loop verdict is reused.
 """
+import asyncio
 import json
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 from ghost_agent.core.agent import GhostAgent
 from ghost_agent.core.reply_smoothing import delivery_view, smooth_gated, treat_reply
-from ghost_agent.core.verifier import VerifyResult, VerifyVerdict as VV
 from tests.helpers import FakeBgTasks, make_context
+from tests.live_verdicts import drawn, live_verifier, pixels, record_verdicts
 
 
 def _resp(content, tool_calls=None):
@@ -32,40 +33,38 @@ NARRATED = ("Let me check the second source as well.\n\n"
             "The Tzaneio hospital was founded in 1873 by Nikitas Tzannis, per both sources.")
 
 
-async def _run(monkeypatch, async_mode="0"):
+async def _run(monkeypatch, tmp_path, async_mode="0"):
+    """The turn draws a picture as well: its pixels give a real verdict, and only
+    a real verdict is judged again when finalize changed the text (§5AV)."""
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", async_mode)
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "5")   # async: the in-loop verdict is awaited
+    monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "5")   # async: the in-loop verdict is awaited
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
-    verifier = MagicMock()
-    verifier.llm_client = MagicMock()
-    judged = []
-
-    async def judge(*a, **k):
-        judged.append(k.get("claim") or (a[0] if a else ""))
-        return VerifyResult(verdict=VV.CONFIRMED, confidence=0.95, reasoning="r", issues=[])
-    verifier.verify_claim = judge
-    verifier.verify_code_output = judge
-    verifier.verify_visual = AsyncMock(return_value=None)
-    ctx.verifier = verifier
+    ctx.verifier = live_verifier(pixels())
+    judged = record_verdicts(monkeypatch)
     agent = GhostAgent(ctx)
     search = AsyncMock(return_value="### 1. Tzaneio\nFounded 1873 by Nikitas Tzannis.\n")
-    agent.available_tools = {"web_search": search}
+    picture = drawn(tmp_path)
+    agent._scoped_sandbox_for = lambda *a, **k: tmp_path
+    agent.available_tools = {"web_search": search, "image_generation": AsyncMock(return_value=picture["content"])}
     ctx.llm_client.chat_completion = AsyncMock(side_effect=[
         _resp("", [_tc("c0", "web_search", {"query": "Tzaneio founded"}),
-                   _tc("c1", "web_search", {"query": "Tzaneio founder"})]),
+                   _tc("c1", "web_search", {"query": "Tzaneio founder"}),
+                   _tc("c2", "image_generation", {"prompt": "the Tzaneio hospital"})]),
         _resp(NARRATED),
         _resp("(unreachable)"),
     ])
     out, _, _ = await agent.handle_chat(
         {"messages": [{"role": "user", "content": "Use web search: when was the Tzaneio hospital founded and by whom?"}]},
         FakeBgTasks())
-    return out, judged
+    await asyncio.sleep(0.02)               # a recompute may run after the reply
+    assert all(v is not None for _text, v in judged), judged
+    return out, [text for text, _verdict in judged]
 
 
 @pytest.mark.parametrize("async_mode", ["0", "1"])   # R4 pins review: production runs async
-async def test_one_verdict_and_it_was_about_the_delivered_text(monkeypatch, async_mode):
-    out, judged = await _run(monkeypatch, async_mode)
+async def test_one_verdict_and_it_was_about_the_delivered_text(monkeypatch, tmp_path, async_mode):
+    out, judged = await _run(monkeypatch, tmp_path, async_mode)
     assert "Let me check" not in out and "1873" in out            # narration trimmed at delivery
     assert len(judged) == 1, judged                                 # no recompute after the trim
     assert "Let me check" not in judged[0]                          # judged the delivered view
@@ -123,14 +122,14 @@ async def test_finalize_smooths_only_behind_the_real_tool_gate(monkeypatch):
 
 # --- §4TE: finalize reports its trims to the reply tap ---------------------------
 
-async def test_finalize_reports_the_smoothing_trim_to_the_tap(monkeypatch):
+async def test_finalize_reports_the_smoothing_trim_to_the_tap(monkeypatch, tmp_path):
     """The wiring, through the real finalize: without it the CLI prints every
     trimmed reply twice, and no unit test of the tap would notice."""
     from ghost_agent.core.reply_tap import ReplyTap, reply_tap_context
     tap = ReplyTap("r1", "m", 1)
     token = reply_tap_context.set(tap)
     try:
-        out, _ = await _run(monkeypatch)
+        out, _ = await _run(monkeypatch, tmp_path)
     finally:
         reply_tap_context.reset(token)
     assert "Let me check" not in out

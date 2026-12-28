@@ -8,11 +8,13 @@ page must be loaded headless and an uncaught exception must refute the
 answer regardless of how plausible the claim text is.
 """
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from ghost_agent.core.agent import GhostAgent, _web_artifacts_written
+from tests.live_verdicts import drawn, live_verifier, pixels
 
 
 # ── extracting written web files from turn records ───────────────────
@@ -213,21 +215,18 @@ async def test_missing_browser_tool_is_inconclusive(tmp_path, monkeypatch):
 
 
 # ── the override inside _compute_verifier_verdict ────────────────────
-async def test_exec_failure_overrides_text_confirmed(tmp_path, monkeypatch):
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
+async def test_exec_failure_overrides_a_confirmed(tmp_path, monkeypatch):
+    from ghost_agent.core.verifier import VerifyVerdict
 
     agent = GhostAgent.__new__(GhostAgent)
     agent.context = MagicMock()
     agent.available_tools = {}
     agent._is_strict_trivial_chat = lambda lc: False
 
-    verifier = MagicMock()
-    verifier.llm_client = MagicMock()
-    verifier.verify_claim = AsyncMock(return_value=VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=0.95,
-        reasoning="claim matches evidence",
-    ))
-    agent.context.verifier = verifier
+    # the pixels of an image the turn drew CONFIRM; the page throws
+    agent.context.verifier = live_verifier(pixels(confidence=0.95))
+    _scope_to(monkeypatch, tmp_path)
+    (tmp_path / "index.html").write_text("<html></html>")
 
     agent._execute_web_artifact = AsyncMock(return_value=(
         "index.html",
@@ -235,7 +234,8 @@ async def test_exec_failure_overrides_text_confirmed(tmp_path, monkeypatch):
     ))
 
     tools = [{"role": "tool", "name": "file_system",
-              "content": "SUCCESS: Wrote 1000 chars to 'index.html'."}]
+              "content": "SUCCESS: Wrote 1000 chars to 'index.html'."},
+             drawn(tmp_path)]
     v_result, last_tool = await agent._compute_verifier_verdict(
         tools_run_this_turn=tools,
         messages=[{"role": "user", "content": "build me a web game"}],
@@ -249,25 +249,22 @@ async def test_exec_failure_overrides_text_confirmed(tmp_path, monkeypatch):
     assert "Unexpected identifier" in v_result.reasoning
 
 
-async def test_clean_exec_keeps_text_verdict(tmp_path, monkeypatch):
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-
+async def test_clean_exec_keeps_the_standing_verdict(tmp_path, monkeypatch):
     agent = GhostAgent.__new__(GhostAgent)
     agent.context = MagicMock()
     agent.available_tools = {}
     agent._is_strict_trivial_chat = lambda lc: False
 
-    verifier = MagicMock()
-    verifier.llm_client = MagicMock()
-    confirmed = VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=0.9, reasoning="ok")
-    verifier.verify_claim = AsyncMock(return_value=confirmed)
-    agent.context.verifier = verifier
+    confirmed = pixels(confidence=0.9)
+    agent.context.verifier = live_verifier(confirmed)
+    _scope_to(monkeypatch, tmp_path)
+    (tmp_path / "index.html").write_text("<html></html>")
 
     agent._execute_web_artifact = AsyncMock(return_value=("index.html", ""))
 
     tools = [{"role": "tool", "name": "file_system",
-              "content": "SUCCESS: Wrote 1000 chars to 'index.html'."}]
+              "content": "SUCCESS: Wrote 1000 chars to 'index.html'."},
+             drawn(tmp_path)]
     v_result, _ = await agent._compute_verifier_verdict(
         tools_run_this_turn=tools,
         messages=[{"role": "user", "content": "build me a web game"}],
@@ -280,17 +277,19 @@ async def test_clean_exec_keeps_text_verdict(tmp_path, monkeypatch):
 
 
 # ── skipped/failed probe must cap a CONFIRMED (fail-safe, not fail-open) ──
-def _verdict_agent(verdict_result):
-    """Bare agent whose text verifier returns `verdict_result`."""
-    from unittest.mock import AsyncMock, MagicMock
+def _verdict_agent(verdict_result, sandbox=None):
+    """Bare agent whose PIXEL check returns `verdict_result` (the arm that
+    can hold a verdict before the page and file checks run, §5AV: the text
+    judge is off). The turn must have drawn an image: `_verdict_for` /
+    `_verdict_with` add one. `sandbox` binds the agent's scope directly;
+    without it the test scopes through `_scope_to`."""
     agent = GhostAgent.__new__(GhostAgent)
     agent.context = MagicMock()
     agent.available_tools = {}
     agent._is_strict_trivial_chat = lambda lc: False
-    verifier = MagicMock()
-    verifier.llm_client = MagicMock()
-    verifier.verify_claim = AsyncMock(return_value=verdict_result)
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier(verdict_result)
+    if sandbox is not None:
+        agent._scoped_sandbox_for = lambda pid=None: sandbox
     return agent
 
 
@@ -298,9 +297,10 @@ _WEB_WRITE_TOOLS = [{"role": "tool", "name": "file_system",
                      "content": "SUCCESS: Wrote 1000 chars to 'index.html'."}]
 
 
-async def _verdict_for(agent):
+async def _verdict_for(agent, tmp_path):
+    (tmp_path / "index.html").write_text("<html></html>")
     return await agent._compute_verifier_verdict(
-        tools_run_this_turn=_WEB_WRITE_TOOLS,
+        tools_run_this_turn=_WEB_WRITE_TOOLS + [drawn(tmp_path)],
         messages=[{"role": "user", "content": "build me a web game"}],
         final_ai_content="Done! The game is ready.",
         last_user_content="build me a web game",
@@ -308,52 +308,53 @@ async def _verdict_for(agent):
     )
 
 
-async def test_skipped_exec_caps_text_confirmed():
+async def test_skipped_exec_caps_confirmed(tmp_path):
     """Live failure (2026-06-20): WEB-EXEC logged 'skipped' and the verifier
     still said CONFIRMED 100% without ever executing the artifact. A skipped
     probe must cap a CONFIRMED below the 0.7 consumption threshold."""
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
     agent = _verdict_agent(VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=1.0, reasoning="looks right"))
+        verdict=VerifyVerdict.CONFIRMED, confidence=1.0, reasoning="looks right"), tmp_path)
     agent._execute_web_artifact = AsyncMock(return_value=None)  # probe skipped
-    v_result, _ = await _verdict_for(agent)
+    v_result, _ = await _verdict_for(agent, tmp_path)
     assert v_result.verdict == VerifyVerdict.CONFIRMED  # verdict kept
     assert v_result.confidence == GhostAgent._WEB_EXEC_SKIP_CONF_CAP
     assert v_result.confidence < 0.7
     assert "WEB-EXEC inconclusive" in v_result.reasoning
 
 
-async def test_probe_crash_caps_confirmed():
+async def test_probe_crash_caps_confirmed(tmp_path):
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
     agent = _verdict_agent(VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=0.95, reasoning="ok"))
+        verdict=VerifyVerdict.CONFIRMED, confidence=0.95, reasoning="ok"), tmp_path)
     agent._execute_web_artifact = AsyncMock(side_effect=RuntimeError("boom"))
-    v_result, _ = await _verdict_for(agent)
+    v_result, _ = await _verdict_for(agent, tmp_path)
     assert v_result.verdict == VerifyVerdict.CONFIRMED
     assert v_result.confidence == GhostAgent._WEB_EXEC_SKIP_CONF_CAP
 
 
-async def test_skipped_exec_leaves_refuted_untouched():
+async def test_skipped_exec_leaves_refuted_untouched(tmp_path):
     # Refuting is already the fail-safe direction — never weaken it.
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
     agent = _verdict_agent(VerifyResult(
-        verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="wrong"))
+        verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="wrong"), tmp_path)
     agent._execute_web_artifact = AsyncMock(return_value=None)
-    v_result, _ = await _verdict_for(agent)
+    v_result, _ = await _verdict_for(agent, tmp_path)
     assert v_result.verdict == VerifyVerdict.REFUTED
     assert v_result.confidence == 0.9
 
 
-async def test_no_web_writes_no_cap():
+async def test_no_web_writes_no_cap(tmp_path):
     # A turn that wrote no web artifacts never runs the probe → no cap.
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
     agent = _verdict_agent(VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=0.95, reasoning="ok"))
+        verdict=VerifyVerdict.CONFIRMED, confidence=0.95, reasoning="ok"), tmp_path)
     agent._execute_web_artifact = AsyncMock(return_value=None)
     tools = [{"role": "tool", "name": "file_system",
               "content": "SUCCESS: Wrote 90 chars to 'notes.md'."}]
+    (tmp_path / "notes.md").write_text("a note")
     v_result, _ = await agent._compute_verifier_verdict(
-        tools_run_this_turn=tools,
+        tools_run_this_turn=tools + [drawn(tmp_path)],
         messages=[{"role": "user", "content": "take a note"}],
         final_ai_content="Noted.",
         last_user_content="take a note",
@@ -591,14 +592,14 @@ def test_renamed_source_is_not_a_web_artifact():
 # neighbour (`test_no_web_writes_no_cap`) uses a fixture where the branch
 # is never entered in either direction. Both directions are needed — the
 # cap must arm when the page is gone, and must NOT arm for a scratch file.
-async def test_a_retired_entry_page_still_probes_and_arms_the_cap():
+async def test_a_retired_entry_page_still_probes_and_arms_the_cap(tmp_path):
     """The turn wrote its only page and then renamed it away. `written` is
     empty, so a plain `if written:` would skip the probe AND its
     inconclusive cap — certifying at full confidence a build with no entry
     page on disk. WEB-EXEC has no claim-prose leg to catch that."""
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
     agent = _verdict_agent(VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=1.0, reasoning="ok"))
+        verdict=VerifyVerdict.CONFIRMED, confidence=1.0, reasoning="ok"), tmp_path)
     agent._execute_web_artifact = AsyncMock(return_value=None)
     tools = [
         {"role": "tool", "name": "file_system",
@@ -606,8 +607,9 @@ async def test_a_retired_entry_page_still_probes_and_arms_the_cap():
         {"role": "tool", "name": "file_system",
          "content": "SUCCESS: Renamed/Moved 'index.html' to 'index.html.bak'."},
     ]
+    (tmp_path / "index.html.bak").write_text("<html></html>")
     v_result, _ = await agent._compute_verifier_verdict(
-        tools_run_this_turn=tools,
+        tools_run_this_turn=tools + [drawn(tmp_path)],
         messages=[{"role": "user", "content": "build me a page"}],
         final_ai_content="Done, the page is ready.",
         last_user_content="build me a page",
@@ -617,13 +619,13 @@ async def test_a_retired_entry_page_still_probes_and_arms_the_cap():
     assert v_result.confidence == GhostAgent._WEB_EXEC_SKIP_CONF_CAP
 
 
-async def test_a_retired_scratch_script_does_not_arm_the_cap():
+async def test_a_retired_scratch_script_does_not_arm_the_cap(tmp_path):
     """The mirror, and the reason the helper narrows to .html/.htm: a
     tidied-up scratch .js must not penalise a turn whose deliverable was
     never a web page."""
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
     agent = _verdict_agent(VerifyResult(
-        verdict=VerifyVerdict.CONFIRMED, confidence=1.0, reasoning="ok"))
+        verdict=VerifyVerdict.CONFIRMED, confidence=1.0, reasoning="ok"), tmp_path)
     agent._execute_web_artifact = AsyncMock(return_value=None)
     tools = [
         {"role": "tool", "name": "file_system",
@@ -633,8 +635,9 @@ async def test_a_retired_scratch_script_does_not_arm_the_cap():
         {"role": "tool", "name": "file_system",
          "content": "SUCCESS: Deleted 'tmp/scratch.js'."},
     ]
+    (tmp_path / "report.md").write_text("the report")
     v_result, _ = await agent._compute_verifier_verdict(
-        tools_run_this_turn=tools,
+        tools_run_this_turn=tools + [drawn(tmp_path)],
         messages=[{"role": "user", "content": "write up the report"}],
         final_ai_content="Report written.",
         last_user_content="write up the report",
@@ -661,8 +664,10 @@ def _scope_to(monkeypatch, host_dir):
 
 
 async def _verdict_with(agent, tools, reply="Done."):
+    """The turn also drew an image, whose pixel verdict is the agent's."""
+    shot = drawn(Path(str(agent._scoped_sandbox_for(None))))
     return await agent._compute_verifier_verdict(
-        tools_run_this_turn=tools,
+        tools_run_this_turn=[*tools, shot],
         messages=[{"role": "user", "content": "do the thing"}],
         final_ai_content=reply,
         last_user_content="do the thing",
@@ -690,7 +695,7 @@ async def test_a_second_spelling_does_not_evict_a_real_deliverable(
     # raw-string dedup each file occupies two of the eight slots and pushes
     # the corrupted index.html off the end.
     reply = ("Done. I saved a.js and wrote b.js, then created c.js "
-             "and generated d.js.")
+             "and generated d.js. The page is index.html.")
     agent = _verdict_agent(VerifyResult(
         verdict=VerifyVerdict.CONFIRMED, confidence=0.98, reasoning="ok"))
     agent._execute_web_artifact = AsyncMock(return_value=None)
@@ -737,7 +742,7 @@ async def test_a_file_artifact_refute_does_not_discard_an_execution_refute(
         agent,
         [_fs("SUCCESS: Wrote 10 chars to 'index.html'."),
          _fs("SUCCESS: Wrote 20 chars to 'notes.md'.")],   # never landed
-        reply="Done.")
+        reply="Done. The notes are in notes.md.")
     assert v_result.verdict == VerifyVerdict.REFUTED
     joined = "; ".join(v_result.issues or [])
     assert "uncaught JS exception" in joined      # execution evidence kept
@@ -760,7 +765,7 @@ async def test_prose_claims_cannot_starve_the_mutated_file_guard(
     for n in names:
         (tmp_path / n).write_text("present and fine")
     (tmp_path / "index.html").write_text("")          # corrupted this turn
-    reply = "Done. " + " ".join(f"I saved {n}." for n in names)
+    reply = "Done. " + " ".join(f"I saved {n}." for n in names) + " The page is index.html."
     agent = _verdict_agent(VerifyResult(
         verdict=VerifyVerdict.CONFIRMED, confidence=0.98, reasoning="ok"))
     agent._execute_web_artifact = AsyncMock(return_value=None)
@@ -789,7 +794,7 @@ async def test_the_merged_issue_survives_every_consumers_slice(
     v_result, _ = await _verdict_with(
         agent, [_fs("SUCCESS: Wrote 10 chars to 'index.html'."),
                 _fs("SUCCESS: Wrote 20 chars to 'notes.md'.")],
-        reply="Done.")
+        reply="Done. The notes are in notes.md.")
     # what the repair directive and the backfill reason actually read
     assert "notes.md" in "; ".join(v_result.issues[:2])
     assert "uncaught JS exception" in "; ".join(v_result.issues[:2])
@@ -812,7 +817,7 @@ async def test_merging_the_same_refute_twice_is_idempotent(
     reply = "Done."
     first, _ = await _verdict_with(agent, tools, reply=reply)
     n_issues, n_also = len(first.issues), (first.reasoning or "").count("ALSO:")
-    agent.context.verifier.verify_claim = AsyncMock(return_value=first)
+    agent.context.verifier.verify_visual = AsyncMock(return_value=first)
     second, _ = await _verdict_with(agent, tools, reply=reply)
     assert len(second.issues) == n_issues
     assert (second.reasoning or "").count("ALSO:") == n_also
@@ -823,26 +828,7 @@ def _refuting_agent(confidence, issues):
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
     return _verdict_agent(VerifyResult(
         verdict=VerifyVerdict.REFUTED, confidence=confidence,
-        reasoning="the text judge's own objection", issues=list(issues)))
-
-
-async def test_a_sub_threshold_refute_is_replaced_not_promoted(
-        tmp_path, monkeypatch):
-    """⚠ `max(conf)` on a 0.55 text refute stamps it 0.9 — pushing a verdict
-    no gate would have acted on across the repair, backfill and lesson-scrub
-    thresholds, carrying ITS issues while the grounded evidence is what gets
-    truncated away. Below the gate the grounded result must replace it."""
-    _scope_to(monkeypatch, tmp_path)
-    agent = _refuting_agent(0.55, ["a weak textual objection"])
-    agent._execute_web_artifact = AsyncMock(return_value=None)
-    (tmp_path / "ok.md").write_text("present")
-    v, _ = await _verdict_with(
-        agent, [_fs("SUCCESS: Wrote 7 chars to 'ok.md'."),
-                _fs("SUCCESS: Wrote 20 chars to 'notes.md'.")],
-        reply="Done.")
-    joined = "; ".join(v.issues or [])
-    assert "notes.md" in joined
-    assert "weak textual objection" not in joined
+        reasoning="the standing objection", issues=list(issues)))
 
 
 async def test_the_grounded_issue_lands_inside_the_backfill_slice(
@@ -858,7 +844,7 @@ async def test_the_grounded_issue_lands_inside_the_backfill_slice(
     v, _ = await _verdict_with(
         agent, [_fs("SUCCESS: Wrote 7 chars to 'ok.md'."),
                 _fs("SUCCESS: Wrote 20 chars to 'notes.md'.")],
-        reply="Done.")
+        reply="Done. The notes are in notes.md.")
     assert "notes.md" in "; ".join((v.issues or [])[:2])
 
 
@@ -873,7 +859,7 @@ async def test_merging_into_the_same_object_twice_changes_nothing(
     (tmp_path / "ok.md").write_text("present")
     tools = [_fs("SUCCESS: Wrote 7 chars to 'ok.md'."),
              _fs("SUCCESS: Wrote 20 chars to 'notes.md'.")]   # never landed
-    reply = "Done."
+    reply = "Done. The notes are in notes.md."
     first, _ = await _verdict_with(agent, tools, reply=reply)
     n_issues = len(first.issues or [])
     n_also = (first.reasoning or "").count("ALSO:")
@@ -896,7 +882,7 @@ async def test_both_grounded_issues_reach_the_repair_directive(
     v, _ = await _verdict_with(
         agent, [_fs("SUCCESS: Wrote 0 chars to 'hollow.md'."),
                 _fs("SUCCESS: Wrote 20 chars to 'notes.md'.")],
-        reply="Done.")
+        reply="Done: hollow.md and notes.md.")
     directive = "; ".join((v.issues or [])[:3])
     assert "notes.md" in directive and "hollow.md" in directive
 
@@ -951,7 +937,7 @@ async def test_a_ledger_written_file_still_refutes_on_absence(
     agent._execute_web_artifact = AsyncMock(return_value=None)
     v, _ = await _verdict_with(
         agent, [_fs("SUCCESS: Wrote 20 chars to 'report.md'.")],
-        reply="Done.")
+        reply="Done, report.md is ready.")
     assert v.verdict == VerifyVerdict.REFUTED
     assert "report.md" in "; ".join(v.issues or [])
 
@@ -983,7 +969,7 @@ async def test_the_verdict_scopes_to_the_project_captured_at_spawn(
     await agent._compute_verifier_verdict(
         tools_run_this_turn=[_fs("SUCCESS: Wrote 1 chars to 'a.md'.")],
         messages=[{"role": "user", "content": "x"}],
-        final_ai_content="Done.", last_user_content="x", lc="x",
+        final_ai_content="Done, see a.md.", last_user_content="x", lc="x",
         project_id="captured-at-spawn")
     assert seen.get("explicit_project_id") == "captured-at-spawn"
 
@@ -1012,7 +998,7 @@ async def test_a_captured_None_project_means_unscoped_not_reread(
     await agent._compute_verifier_verdict(
         tools_run_this_turn=[_fs("SUCCESS: Wrote 1 chars to 'a.md'.")],
         messages=[{"role": "user", "content": "x"}],
-        final_ai_content="Done.", last_user_content="x", lc="x",
+        final_ai_content="Done, see a.md.", last_user_content="x", lc="x",
         project_id=None)
     assert seen.get("stateful") is True
     assert "explicit_project_id" not in seen
@@ -1092,7 +1078,7 @@ async def test_the_gated_front_door_captures_and_threads_the_global(
     await agent._compute_verifier_verdict_gated(
         tools_run_this_turn=[_fs("SUCCESS: Wrote 1 chars to 'a.md'.")],
         messages=[{"role": "user", "content": "x"}],
-        final_ai_content="Done.", last_user_content="x", lc="x",
+        final_ai_content="Done, see a.md.", last_user_content="x", lc="x",
         trajectory_id="")
     assert seen.get("explicit_project_id") == "pid-at-spawn"
 
@@ -1126,7 +1112,7 @@ async def test_a_same_turn_close_is_healed_from_the_close_record(
     await agent._compute_verifier_verdict_gated(
         tools_run_this_turn=[_fs("SUCCESS: Wrote 1 chars to 'a.md'.")],
         messages=[{"role": "user", "content": "x"}],
-        final_ai_content="Done.", last_user_content="x", lc="x",
+        final_ai_content="Done, see a.md.", last_user_content="x", lc="x",
         trajectory_id="")
     assert seen.get("explicit_project_id") == "healed-pid"
 
@@ -1169,6 +1155,6 @@ async def test_the_removal_downgrade_leaves_a_durable_trace(
         [_fs("SUCCESS: Wrote 9 chars to 'probe.py'."),
          {"role": "tool", "name": "execute",
           "content": "--- COMMAND RESULT ---\nEXIT CODE: 0"}],
-        reply="Done.")
+        reply="Done, probe.py is ready.")
     assert v.verdict == VerifyVerdict.CONFIRMED
     assert getattr(v, "skipped_removable", None) == ["probe.py"]

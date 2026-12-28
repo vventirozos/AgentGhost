@@ -8,6 +8,15 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-28 — The answer checker, reviewed: good answers are left alone, and a finished answer is never lost
+
+- **Fewer false alarms.** Before an answer goes out, Ghost checks it against what was really done. Those checks often objected to good answers and made Ghost write them again. On 47 new good answers the wrong objections went from 9 to 1. Of 32 bad ones 24 are caught; it was 26.
+- **Finished answers are kept.** If you stop Ghost, close the page or something breaks while an answer is being corrected, you get the answer that was ready. Before, it could be lost.
+- **"Never run" on code that did run.** This warning now follows what a command really used, so it shows up far less on code that was tested. It still appears when Ghost says "tested" and nothing was run.
+- **Your limits count everywhere.** "Answer in at most five words" now also holds for simple questions: a longer answer is written once more. If the reply appears bit by bit, you may see the long one for a moment.
+- **Links.** Useful links that were cut before (your own machine, maps, pages below one Ghost had read) stay in the answer.
+- **No criticism inside the answer.** Late objections go to the record and no longer become project tasks. (§5AV)
+
 ## 2026-12-28 — The way a request runs, reviewed: your question is kept however it ends, steps run in order, and giving up comes with a report
 
 - **Requests that do not finish.** Your question stays in the conversation, however the request ends. If you stop it, close the page, or the model breaks off, the text you saw is kept with a note that says what happened. If you close the page when the answer is already written, the whole answer is kept. After an internal error the reply also lists what was done before it.

@@ -31,7 +31,8 @@ from ghost_agent.core.agent import (
     _is_interaction_intent,
     _has_interaction_evidence,
 )
-from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
+from ghost_agent.core.verifier import VerifyVerdict
+from tests.live_verdicts import drawn, live_verifier, pixels
 
 _AGENT_SRC = (Path(__file__).resolve().parents[1]
               / "src" / "ghost_agent" / "core" / "agent.py").read_text()
@@ -85,27 +86,16 @@ class TestInteractionEvidence:
 # ---------- the cap, end to end through _compute_verifier_verdict ----------
 
 
-def _agent_confirming_at(conf):
-    class StubVerifier:
-        llm_client = object()
-
-        async def verify_claim(self, claim, evidence, context="",
-                               *, high_stakes=False, trace=None, **_kw):
-            return VerifyResult(verdict=VerifyVerdict.CONFIRMED,
-                                confidence=conf, reasoning="looks right")
-
-        async def verify_code_output(self, code, output, intent, *,
-                                     response="", high_stakes=False,
-                                     trace=None):
-            return VerifyResult(verdict=VerifyVerdict.CONFIRMED,
-                                confidence=conf, reasoning="looks right")
-
+def _agent_confirming_at(conf, sandbox):
+    """The CONFIRMED comes from the pixels of an image the turn drew — the
+    only arm that can give one (§5AV: the LLM judge is off)."""
     agent = GhostAgent.__new__(GhostAgent)
     agent.context = SimpleNamespace(
-        verifier=StubVerifier(),
+        verifier=live_verifier(pixels(confidence=conf, reasoning="looks right")),
         args=SimpleNamespace(no_verifier=False),
     )
     agent._active_constraint_note = lambda limit=5, **_kw: ""
+    agent._scoped_sandbox_for = lambda pid=None: sandbox
     return agent
 
 
@@ -120,10 +110,10 @@ _SYMPTOM = "resize works , but moving a window doesn't work"
 
 
 class TestInteractionCap:
-    async def test_confirmed_capped_without_interaction_evidence(self):
-        agent = _agent_confirming_at(1.0)
+    async def test_confirmed_capped_without_interaction_evidence(self, tmp_path):
+        agent = _agent_confirming_at(1.0, tmp_path)
         v, _ = await agent._compute_verifier_verdict(
-            tools_run_this_turn=_NAV_ONLY,
+            tools_run_this_turn=_NAV_ONLY + [drawn(tmp_path)],
             messages=[],
             final_ai_content="Window dragging is fixed — the handlers no "
                              "longer overwrite each other.",
@@ -134,10 +124,10 @@ class TestInteractionCap:
         assert v.confidence == GhostAgent._WEB_EXEC_SKIP_CONF_CAP
         assert "INTERACTION untested" in v.reasoning
 
-    async def test_confirmed_untouched_with_successful_interaction(self):
-        agent = _agent_confirming_at(0.95)
+    async def test_confirmed_untouched_with_successful_interaction(self, tmp_path):
+        agent = _agent_confirming_at(0.95, tmp_path)
         v, _ = await agent._compute_verifier_verdict(
-            tools_run_this_turn=_WITH_CLICK,
+            tools_run_this_turn=_WITH_CLICK + [drawn(tmp_path)],
             messages=[],
             final_ai_content="Window dragging is fixed.",
             last_user_content=_SYMPTOM,
@@ -146,10 +136,10 @@ class TestInteractionCap:
         assert v.confidence == 0.95
         assert "INTERACTION untested" not in (v.reasoning or "")
 
-    async def test_non_interaction_request_untouched(self):
-        agent = _agent_confirming_at(0.95)
+    async def test_non_interaction_request_untouched(self, tmp_path):
+        agent = _agent_confirming_at(0.95, tmp_path)
         v, _ = await agent._compute_verifier_verdict(
-            tools_run_this_turn=_NAV_ONLY,
+            tools_run_this_turn=_NAV_ONLY + [drawn(tmp_path)],
             messages=[],
             final_ai_content="The headlines are summarized above.",
             last_user_content="whats the news",

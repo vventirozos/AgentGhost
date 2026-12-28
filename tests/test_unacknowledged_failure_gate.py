@@ -484,14 +484,14 @@ class TestFinalizeMirrors:
         assert '_bf_outcome = "failed"' in src
 
     def test_flag_is_computed_before_the_correction_prepend(self):
-        """ORDER IS LOAD-BEARING: `_take_active_correction()` prepends the
+        """ORDER IS LOAD-BEARING: `_take_owner_rule_banner()` prepends the
         verifier's own prose to `final_ai_content`, and that text is full
         of failure vocabulary. Computing the flag after it would let a
         deferred correction banner make a fabricated reply read as an
         acknowledgment."""
         src = self._finalize_src()
         assert src.index("_unacked_turn = _exec_terminal") < \
-            src.index("self._take_active_correction()")
+            src.index("self._take_owner_rule_banner()")
 
     def test_episode_label_applies_the_same_rule(self):
         """`_record_episode_safe`'s success label feeds the LLM that mints

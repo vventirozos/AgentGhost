@@ -207,8 +207,6 @@ MUT = [
     ("G1 probe-records-sources", SE, "    if is_probe_request_id(request_id_context.get()):\n        return 0 ", "    if False:\n        return 0 "),
     ("G2 probe-writes-project-research", SE, "        if is_probe_request_id(request_id_context.get()):\n            return None ", "        if False:\n            return None "),
     ("G3 probe-judged-as-a-correction", AG, "                    if requester_is_member() or _ipr(req_id):", "                    if requester_is_member():"),
-    ("G4 probe-uses-up-corrections", AG, "            if _ipr_c(request_id_context.get()):", "            if False:"),
-    ("G5 probe-queues-a-caveat", AG, " or _is_probe_id(request_id_context.get()):", ":"),
     ("G6 only-probes-book-a-browser-visit", "src/ghost_agent/tools/browser.py", "            and not _ipr(_ridc.get()) and not _blocked", "            and _ipr(_ridc.get()) and not _blocked"),
 ]
 PINS = ["tests/test_4sz_owner_rules.py", "tests/test_4sz_system_commands.py", "tests/test_4sz_idle_window.py",
@@ -218,8 +216,7 @@ PINS = ["tests/test_4sz_owner_rules.py", "tests/test_4sz_system_commands.py", "t
 def _tests():
     pat = (r"owner_rules\|_owner_rule_note\|_owner_rules_block\|is_system_command\|queued_messages\|"
            r"_biological_tick\|_idle_window_at\|rule_command\|api/feedback\|activity_liveness\|"
-           r"health_internals\|record_loaded_sources\|_record_project_findings\|_queue_source_caveat\|"
-           r"_consume_pending_corrections")
+           r"health_internals\|record_loaded_sources\|_record_project_findings")
     out = subprocess.run(["grep", "-l", pat] + sorted(glob.glob(os.path.join(ROOT, "tests", "test_*.py"))),
                          capture_output=True, text=True).stdout.split()
     return sorted({os.path.relpath(t, ROOT) for t in out} | set(PINS))

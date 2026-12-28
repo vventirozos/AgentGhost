@@ -30,6 +30,7 @@ from ghost_agent.core import turn_state_check as T
 from ghost_agent.core.turn_state_check import mechanical_constraints, refute_turn_state
 from ghost_agent.core.reply_smoothing import strip_system_notes
 from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
+from tests.live_verdicts import drawn
 
 CHESS = ("You are playing a live chess game as BLACK against Vasilis and coaching him.\n"
          "Position FEN: rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1\n"
@@ -47,16 +48,6 @@ LABEL_ASK = ("\n\n---\n*This was one of the shakier answers I've given this week
              "checked it. Was it right? A 👍/👎 here teaches me more than a hundred I score myself.*")
 
 
-
-@pytest.fixture
-def member_turn():
-    """§4NM: the verifier shows the OWNER nothing (the switch that showed it
-    was deleted); the correction queue, its scoping and its prepend are the
-    channel MEMBER's path (§4LH) — exercised here as a member's turn."""
-    from ghost_agent.utils.logging import requester_role_context
-    tok = requester_role_context.set("member")
-    yield
-    requester_role_context.reset(tok)
 
 def _kinds(req):
     return [c.kind for c in mechanical_constraints(req)]
@@ -447,11 +438,13 @@ EXEC_OK = "--- EXECUTION RESULT ---\nEXIT CODE: 0\nSTDOUT/STDERR:\n" + "Canberra
 
 
 def test_an_assertive_reply_over_blank_retrievals_is_refuted():
-    """A browser ERROR / 4xx / 5xx, or a search that returned nothing, and
-    an assertive reply that never says so."""
-    for bad in (BROWSER_404, BROWSER_429, BROWSER_ERR):
-        tools = [{"name": "browser", "content": bad, "arguments": {"operation": "navigate"}}]
-        assert _rules("start the service for webos", ASSERTIVE, tools) == ["empty_evidence"], bad
+    """A browser ERROR, or a search that returned nothing, and an assertive
+    reply that never says so. An HTTP status is an answer (§5AV V-2)."""
+    tools = [{"name": "browser", "content": BROWSER_ERR, "arguments": {"operation": "navigate"}}]
+    assert _rules("start the service for webos", ASSERTIVE, tools) == ["empty_evidence"]
+    for answered in (BROWSER_404, BROWSER_429):
+        tools = [{"name": "browser", "content": answered, "arguments": {"operation": "navigate"}}]
+        assert _rules("is it up?", ASSERTIVE, tools) == [], answered
     assert _rules("look", ASSERTIVE, [{"name": "web_search", "content": SEARCH_EMPTY}]) == ["empty_evidence"]
 
 
@@ -523,7 +516,7 @@ def test_the_web_tool_set_is_exactly_the_web_tools():
 
 def test_the_assertive_threshold_boundary_is_thirty_words():
     """Identity pin (review C9): 29 words pass, 30 fire."""
-    tools = [{"name": "browser", "content": BROWSER_404}]
+    tools = [{"name": "browser", "content": BROWSER_ERR}]
     assert T._ASSERTIVE_MIN_WORDS == 30
     assert _rules("look", " ".join(["fact"] * 29), tools) == []
     assert _rules("look", " ".join(["fact"] * 30), tools) == ["empty_evidence"]
@@ -543,8 +536,8 @@ def test_the_two_tool_row_shapes_tell_one_story():
     `{"name","result","error"}`; one verdict for one input — and the stored
     `error` string (a copy of the result on 24 substantive corpus rows) is
     not read (review #16)."""
-    live = [{"name": "browser", "content": BROWSER_404}]
-    stored = [{"name": "browser", "result": BROWSER_404, "error": "", "arguments": {}}]
+    live = [{"name": "browser", "content": BROWSER_ERR}]
+    stored = [{"name": "browser", "result": BROWSER_ERR, "error": "", "arguments": {}}]
     assert (_rules("x", ASSERTIVE, live) == _rules("x", ASSERTIVE, stored) == ["empty_evidence"])
     stored_full_with_error = [{"name": "web_search", "result": SEARCH_FULL, "error": SEARCH_FULL}]
     assert _rules("x", ASSERTIVE, stored_full_with_error) == []
@@ -698,14 +691,16 @@ async def test_three_rules_survive_the_issue_cap(agent_at_site):
 
 @pytest.mark.asyncio
 async def test_tool_turn_override_replaces_a_confirm_and_merges_into_a_refute(agent_at_site):
-    """Tool turns: the LLM judge still runs, and the mechanical refute is
-    applied as an OVERRIDE ahead of the ground-truth checks — it replaces a
-    CONFIRMED (4 corpus turns the judge confirmed with prose around the
-    JSON) and merges into a standing REFUTED keeping the grounded issue
-    first. The world it fails in: `_state` is computed and never applied."""
+    """Tool turns: the mechanical refute is applied as an OVERRIDE after the
+    pixel check and ahead of the ground-truth checks — it replaces a
+    CONFIRMED and merges into a standing REFUTED keeping the grounded issue
+    first. The standing verdict is the pixels' (the turn drew an image): the
+    LLM judge is off (§5AV). The world it fails in: `_state` is computed and
+    never applied."""
     agent, verifier, calls, sidecar = agent_at_site
     tools = [{"name": "execute", "arguments": {"command": "python3 x.py"},
-              "content": "EXIT CODE: 0\nout", "result": "EXIT CODE: 0\nout"}]
+              "content": "EXIT CODE: 0\nout", "result": "EXIT CODE: 0\nout"},
+             drawn(Path(agent.context.sandbox_dir))]
     res, _ = await _run(agent, PROSE_THEN_MOVE, "t1", tools=tools)
     assert calls["n"] == 1
     assert res.verdict == VerifyVerdict.REFUTED and res.override == "turn-state"
@@ -714,16 +709,17 @@ async def test_tool_turn_override_replaces_a_confirm_and_merges_into_a_refute(ag
 
     async def refute(*a, **k):
         return VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r",
-                            issues=["the page throws a SyntaxError on load", "x", "y"])
+                            issues=["the board has no white king", "x", "y"])
     for name in VERIFY_NAMES:
         setattr(verifier, name, refute)
     res_m, _ = await _run(agent, PROSE_THEN_MOVE, "t2", tools=tools)
-    assert res_m.issues[0] == "the page throws a SyntaxError on load"
+    assert res_m.issues[0] == "the board has no white king"
     assert any(i.startswith("strict_json: ") for i in res_m.issues)
-    assert res_m.override == "turn-state"
-    # a compliant reply: the judge's verdict stands untouched, no override
+    assert res_m.override == "visual+turn-state"
+    # a compliant reply: the pixels' verdict stands untouched, no turn-state override
     res_ok, _ = await _run(agent, MOVE, "t3", tools=tools)
-    assert res_ok.verdict == VerifyVerdict.REFUTED and not getattr(res_ok, "override", "")
+    assert res_ok.verdict == VerifyVerdict.REFUTED and res_ok.override == "visual"
+    assert res_ok.issues == ["the board has no white king", "x", "y"]
 
 
 @pytest.mark.asyncio
@@ -789,7 +785,7 @@ def _shape_issue_examples():
     out += [f"{r}: {m}" for r, m in refute_turn_state(request="in one sentence: x",
                                                        reply="Alpha runs. Beta waits. Gamma fails. Delta retries.")]
     out += [f"{r}: {m}" for r, m in refute_turn_state(
-        request="look it up", reply=ASSERTIVE, tools_run=[{"name": "browser", "content": BROWSER_404}])]
+        request="look it up", reply=ASSERTIVE, tools_run=[{"name": "browser", "content": BROWSER_ERR}])]
     return out
 
 
@@ -813,54 +809,6 @@ def test_every_rule_is_a_delivery_shape_complaint():
         verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r", issues=[grounded, issues[0]]))
     assert not GhostAgent._delivery_shape_only(VerifyResult(
         verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r", issues=[]))
-
-
-def test_a_state_issue_is_never_filed_as_a_project_task(mock_context, monkeypatch):
-    from ghost_agent.core.agent import GhostAgent
-    monkeypatch.delenv("GHOST_REFUTE_FOLLOWUP_TASKS", raising=False)
-    agent = GhostAgent(mock_context)
-    added = []
-
-    class Store:
-        def get_project(self, pid):
-            return {"id": pid, "status": "ACTIVE", "metadata": {}}
-
-        def add_task(self, pid, description, **kw):
-            added.append(description); return {"id": "t1"}
-
-        def list_tasks(self, pid):
-            return []
-    agent.context.project_store = Store()
-    issues = _shape_issue_examples()
-    assert all(len(i) >= agent._REFUTE_TASK_MIN_CHARS for i in issues)
-    agent._file_refute_followup_tasks(
-        VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r", issues=issues), "p1")
-    assert added == []
-    agent._file_refute_followup_tasks(
-        VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r",
-                     issues=["the CSV export omits the header row the request asked for"]), "p1")
-    assert len(added) == 1
-
-
-def test_a_shape_refute_queues_no_retroactive_correction(member_turn, mock_context):
-    """Review finding 4: a late shape refute used to queue "Correction to my
-    previous answer: word_cap: …" — useless to the user, and one of three
-    newest-win slots. A grounded refute still queues."""
-    from ghost_agent.core.agent import GhostAgent
-    agent = GhostAgent(mock_context)
-    agent._human_label_locked = lambda tid: False
-    agent._backfill_trajectory_outcome = lambda *a, **k: None
-    agent._emit_late_outcome_correction = lambda *a, **k: None
-    agent._file_refute_followup_tasks = lambda *a, **k: None
-    agent._pending_corrections = []
-    shape = VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r",
-                         issues=_shape_issue_examples()[:2])
-    agent._record_late_verdict(shape, "t-shape", conv_fp="c1", force_correction=True)
-    assert agent._pending_corrections == []
-    grounded = VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r",
-                            issues=["Thalassa's is not in the evidence"])
-    agent._record_late_verdict(grounded, "t-fact", conv_fp="c1", force_correction=True)
-    assert len(agent._pending_corrections) == 1 and "Thalassa" in agent._pending_corrections[0]["note"]
 
 
 def test_the_repair_directive_for_a_shape_refute_asks_for_the_same_answer_reshaped():

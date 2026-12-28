@@ -554,22 +554,6 @@ async def test_the_same_for_a_streamed_reply(monkeypatch, on):
     assert got and ("app.py" in got[0]) is (not on) and (S.STAND_IN in got[0]) is on
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_a_late_refute_files_no_task_about_it(on):
-    store = MagicMock()
-    store.get_project.return_value = {"id": "p1", "status": "ACTIVE", "metadata": {}}
-    store.list_tasks.return_value = []
-    me = A.GhostAgent.__new__(A.GhostAgent)
-    me.context = SimpleNamespace(project_store=store)
-    v = SimpleNamespace(issues=["the bank balance reads 12,431 EUR but the reply says 12,341 EUR in its table"], reasoning="", verdict=None)
-    t = screen_turn_context.set(on)
-    try:
-        me._file_refute_followup_tasks(v, "p1")
-    finally:
-        screen_turn_context.reset(t)
-    assert store.add_task.called is (not on)
-
-
 def test_a_write_in_a_project_is_not_labelled_with_the_question(monkeypatch, screen):
     import ghost_agent.memory.projects as MP
     import ghost_agent.tools.projects as TP

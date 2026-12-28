@@ -570,6 +570,7 @@ def _mask_markers(text: str):
 #: a lead-in that hands the sentence to what follows ("it said:", "refused —", "it returned")
 _LEAD_IN_RE = re.compile(r"(?:[:\u2014\u2013]|\s-|\b(?:said|says|reads|read|returned|returns|answered|printed|"
                          r"replied|reported|showed|shows))\s*$", re.I)
+_COLON_RE = re.compile(r"[:\u2014\u2013]\s*$")
 #: what may follow a marker that IS the content: the sentence ends, or the line does
 _CONTENT_END_RE = re.compile(r"^[ \t]*(?:$|\n|[.,;!?)]|\s[\u2014\u2013-]\s)")
 
@@ -607,9 +608,33 @@ def _shown_quote(q: str) -> str:
 def _quote_is_the_content(before: str, after: str) -> bool:
     """A marker the sentence cannot do without: a lead-in right before it (no claim text of its own between) and
     the sentence or line ending right after it. Removing it would leave "it refused —." with nothing said."""
-    if re.search(r"[:\u2014\u2013]\s*$", before or ""):
+    if _COLON_RE.search(before or ""):
         return True                                        # live 12-10: "exited 0 with: [src: …] and the check…"
     return bool(_LEAD_IN_RE.search(before or "")) and bool(_CONTENT_END_RE.match(after or ""))
+
+
+def _code_part(part: str, marks: list) -> str:
+    """§5AV: code of the reply (masked). A marker stays in it only without a quote mark, and in `inline code` only as
+    the whole span (`[src: page]` — the form is named); a raw `[src: "…"]` is never shown."""
+    fence = part.startswith("```")
+    whole = fence or _PH_RE.fullmatch(part[1:-1])
+
+    def _one(m):
+        raw = marks[int(m.group("n"))].group(0)
+        return m.group(0).replace(m.group("ph"), raw) if (whole or raw[5:6] not in " \t") and not _QUOTED_MARKER_RE.search(raw) else m.group("sp") * fence      # `buf[src:n]` is code
+    part = re.sub(r"(?P<sp>[ \t]*)(?P<ph>\x02(?P<n>\d+)\x03)", _one, part)
+    return re.sub(r"[ \t]*\[src:[ \t]*[\"“”][^\"“”\n]*(?:[\"“”][ \t]*\]?)?", "", part, flags=re.I)      # one never closed
+
+
+def _says_nothing_more(before: str, after: str) -> bool:
+    """§5AV n12: "The page says [src: …], and it lists…" — the sentence is only the lead-in and its verb, so without
+    the quote it is broken ("The page says, and…"). Not "it is free, the page says [src: …]": that one is whole."""
+    sentence = re.split(r"[.!?;\n](?:\s|$)", (before or "")[-400:])[-1]
+    return (bool(re.search(r"\w\s*$", sentence)) and not re.search(r"[,:\u2014\u2013(]", sentence)
+            and len(sentence.split()) <= 6 and _quote_is_the_content(before, after))
+
+
+_QUOTED_MARKER_RE = re.compile(r"[\"“”]|src:[ \t]*'", re.I)
 
 
 def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
@@ -635,8 +660,8 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
         parts = _FENCE_RE.split(masked)
         out_parts = []
         for i, part in enumerate(parts):
-            if i % 2 == 1:                                    # code: markers inside it stay verbatim
-                out_parts.append(_PH_RE.sub(lambda m: marks[int(m.group(1))].group(0), part))
+            if i % 2 == 1:
+                out_parts.append(_code_part(part, marks))
                 continue
             buf: List[str] = []
             pos = 0
@@ -646,7 +671,7 @@ def apply_quotes(reply: str, sources) -> Tuple[str, dict]:
                 if between.strip(" \t") or not pos:              # a new run
                     if hole and not marks_shown():
                         buf.append(HOLE_UNVERIFIED)
-                    hole = _leaves_hole(between, part[ph.end():])
+                    hole = _leaves_hole(between, part[ph.end():]) or _says_nothing_more(between, part[ph.end():])
                 buf.append(between)
                 stats["quotes"] += 1
                 q = marks[int(ph.group(1))].group(1)
@@ -732,12 +757,12 @@ _SPACED_HEAD_RE = re.compile(r"\[[ \t]{1,2}(?=src:[ \t]*[\"“”])", re.IGNOREC
 
 
 def _normalise_shapes(text: str) -> str:
-    """`[label](src: "q")` → `label [src: "q"]`; `(src: "q")` → `[src: "q"]`; `[ src:` → `[src:` — outside code spans."""
+    """`[label](src: "q")` → `label [src: "q"]`; `(src: "q")` → `[src: "q"]`; `[ src:` → `[src:` (in code too)."""
     if "src:" not in text.lower():
         return text
-    parts = _FENCE_RE.split(text)
+    parts = _FENCE_RE.split(_SPACED_HEAD_RE.sub("[", text))
     for i in range(0, len(parts), 2):
-        p = _SPACED_HEAD_RE.sub("[", parts[i])
+        p = parts[i]
         p = _LINK_SRC_RE.sub(lambda m: f"{m.group(1).strip()} [src: {m.group(2)}]", p)
         parts[i] = _PAREN_SRC_RE.sub(lambda m: f"[src: {m.group(1)}]", p)
     return "".join(parts)
@@ -757,7 +782,7 @@ def strip_leftover_markers(text):
     parts = _FENCE_RE.split(masked)
     for i in range(len(parts)):
         if i % 2 == 1:
-            parts[i] = _PH_RE.sub(lambda m: marks[int(m.group(1))].group(0), parts[i])
+            parts[i] = _code_part(parts[i], marks)
         else:
             parts[i] = _finish(_UNCLOSED_RE.sub(_OK, _PH_RE.sub(_OK, parts[i])), at_start=(i == 0))
     return "".join(parts)
@@ -788,12 +813,17 @@ def _view_lead_in(before: str) -> bool:
 
 def format_view(text):
     """§4YE: ``text`` as the format checks (word cap, strict JSON, exact phrase…)
-    should read it: without the markers `check_reply` is CERTAIN to remove.
+    should read it: as the owner will see it.
+
+    A STREAMED reply (``mode() == "append"``, §5AV V-1): exactly what the frame
+    filter and `check_reply_append` deliver (`strip_view`) — every marker is hidden,
+    none is ever written into the text.
+
+    A non-streamed one: without the markers `check_reply` is CERTAIN to remove.
     Returns ``text`` unchanged — the checks then count the markers, as before —
     whenever delivery may leave something where a marker stood:
 
-    * not a non-streamed quote-bound reply (``mode() != "inline"``): nothing
-      strips, or the text is already on screen;
+    * the reply is not quote-bound (``mode() == ""``): nothing strips;
     * the marks are shown (``GHOST_QUOTE_MARKS=1``): a failed quote leaves
       " (unverified)";
     * any marker stands after a lead-in ("Answer:", "it refused —", "it said"):
@@ -802,9 +832,14 @@ def format_view(text):
     * nothing but markers (the reply keeps its verdict);
     * too many markers, or too long a reply, to read cheaply. Never raises."""
     try:
-        if not isinstance(text, str) or "src:" not in text.lower() or len(text) > FORMAT_VIEW_MAX_CHARS:
+        if not isinstance(text, str) or "src:" not in text.lower():
             return text
-        if mode() != "inline" or marks_shown():
+        if not active() or marks_shown():
+            return text
+        if mode() == "append":
+            out = strip_view(text, final=True)
+            return out if re.search(r"\w", out) else text
+        if len(text) > FORMAT_VIEW_MAX_CHARS:
             return text
         norm = _normalise_shapes(text)
         if norm.lower().count("[src:") > FORMAT_VIEW_MAX_MARKERS or any(c in norm for c in "\x00\x01\x02\x03"):
@@ -865,9 +900,14 @@ class MarkerFilter:
     abandoned marker whose quote had closed gives back the text after that
     quote. Every marker is RECORDED (quote, where it stood in the output,
     abandoned?) so the closing line checks exactly what was hidden (r6 M3).
-    `strip_view(text, final=True)` is this machine run to the end."""
+    `strip_view(text, final=True)` is this machine run to the end.
 
-    def __init__(self) -> None:
+    §5AV n11: a marker right after a colon or a dash IS the content ("The page says: [src: …]"): a quote found in
+    ``sources`` (a callable: the evidence text, asked for once) is written there, as on the plain path."""
+
+    def __init__(self, sources=None) -> None:
+        self.sources = sources
+        self.coded = False             # §5AV n11: the marker opened an `inline code` span
         self.out: List[str] = []
         self.n_out = 0
         self.state = "text"            # text | maybe | marker
@@ -929,8 +969,17 @@ class MarkerFilter:
         return q
 
     def _drop(self, body: str, abandoned: bool) -> None:
+        if self.coded and not abandoned and body.endswith("]") and not _QUOTED_MARKER_RE.search(body):
+            self.state, self.buf = "coded", body               # code if a "`" follows; else a marker
+            return
         quote = self._quote_of(body)
         self.markers.append((quote, self.n_out, abandoned))
+        if (quote and self.sources and body.endswith("]") and "(" not in self.pending and not self.inline and not self.fence
+                and _COLON_RE.search("".join(self.out[-4:]))):
+            if callable(self.sources):
+                self.sources = self.sources()
+            if marker_ok(quote, "", self.sources)[0]:
+                self._emit((self.pending or " ") + _shown_quote(quote))
         had_paren = "(" in self.pending
         self.paren_lead = self.pending.split("(")[0] if had_paren else ""   # spaces before a kept "("
         self.pending, self.buf, self.state = "", "", "text"
@@ -985,8 +1034,11 @@ class MarkerFilter:
             self.line_has_text = False
         elif c not in " \t":
             self.line_has_text = True
-        if self.fence:                                         # r7: only a fence protects; a lone "`"
-            self._emit(c)                                      # (Don`t) must never show a raw marker
+        if self.fence:                                         # r7: a lone "`" (Don`t) must never show a raw
+            if c == "[":                                       # marker; §5AV: nor does a fence, with a quote in it
+                self.state, self.buf = "maybe", "["
+            else:
+                self._emit(c)
             return
         if self.after_paren is not None:
             if c in " \t":
@@ -1022,6 +1074,7 @@ class MarkerFilter:
                 low = "[" + rest
             if low == _SRC_HEAD:
                 self.state, self.quoted, self.last_close = "marker", None, -1
+                self.coded = self.inline and not self.pending and self.out[-1:] == ["`"]
                 self.head_raw = self.buf if self.buf[1] in " \t" else _SRC_HEAD   # r3: `[SRC:` is not spaced
                 self.buf = _SRC_HEAD
             elif not _SRC_HEAD.startswith(low):
@@ -1030,6 +1083,17 @@ class MarkerFilter:
                 self._emit("[")
                 for ch in held[1:]:
                     self._feed_char(ch)
+            return
+        if self.state == "coded":
+            body, self.coded, self.state = self.buf, False, "text"
+            if c != "`":
+                self._drop(body, abandoned=False)
+            else:                                              # `[src: page]` — the reply's own code, shown
+                self._flush_pending()
+                self._emit(self.head_raw + body[len(_SRC_HEAD):])
+                self.buf, self.quoted, self.last_close, self.head_raw = "", None, -1, _SRC_HEAD
+                self.depth, self.cand, self.esc, self.esc_end, self.esc_close = 0, -1, False, -1, -1
+            self._feed_char(c)
             return
         # marker
         if c == "\n":
@@ -1041,7 +1105,7 @@ class MarkerFilter:
             return
         if len(self.buf) > len(_SRC_HEAD) and self.buf.lower().endswith(_SRC_HEAD):
             self.buf = self.buf[:-len(_SRC_HEAD)]                  # a new marker starts: the old one ends
-            pend = self.pending
+            pend, self.coded = self.pending, False
             self._abandon()
             self.pending = pend if not self.pending else self.pending
             self.state, self.buf, self.quoted, self.last_close = "marker", _SRC_HEAD, None, -1
@@ -1052,6 +1116,13 @@ class MarkerFilter:
             if not body:
                 return
             self.quoted = body[0] in _QUOTE_OPEN
+            if not self.quoted and (self.fence or (self.inline and self.buf[len(_SRC_HEAD)] not in " \t")):     # `x[src:n]` — the reply's code
+                held, self.buf, self.state, self.quoted, self.head_raw = (
+                    self.head_raw + self.buf[len(_SRC_HEAD):], "", "text", None, _SRC_HEAD)
+                self._emit(held[0])
+                for ch in held[1:]:
+                    self._feed_char(ch)
+                return
             self.closers = ("'",) if body[0] == "'" else ('"', "”", "“")
             if self.head_raw != _SRC_HEAD and body[0] not in '"“”':
                 held = self.head_raw + self.buf[len(_SRC_HEAD):]   # r1: a spaced head needs a quote mark
@@ -1126,6 +1197,10 @@ class MarkerFilter:
 
     def finish(self) -> str:
         n = len(self.out)
+        self.coded = False
+        if self.state == "coded":
+            self.state = "text"
+            self._drop(self.buf, abandoned=False)
         if self.state == "marker" and self.cand >= 0:
             body, rest = self.buf[:self.cand], self.buf[self.cand:]
             self._drop(body, abandoned=False)
@@ -1239,11 +1314,12 @@ def check_reply_append(reply: str, tools_run, messages) -> Tuple[str, dict]:
     """The streamed form (for finished-string replies of a streamed request):
     the view of the reply plus the closing line — it extends what the tap
     already showed, so nothing is retracted."""
-    f = MarkerFilter()
+    sources = evidence_text(tool_contents(tools_run, messages))
+    f = MarkerFilter(lambda: sources)
     f.feed(reply)
     in_fence = f.fence_after_ticks()
     f.finish()
-    claims = f.failed_claims(evidence_text(tool_contents(tools_run, messages)))
+    claims = f.failed_claims(sources)
     line = closing_line(claims)
     return f.text() + ("\n```" if line and in_fence else "") + line, {"failed": len(claims), "markers": len(f.markers)}
 
@@ -1257,7 +1333,8 @@ async def filter_sse(gen, tools_run, messages, on_result=None):
     before is reasoning the client hides (r6 M2). Stream-prefix frames pass
     through; a retract restarts the filter. A stream cut before ``[DONE]``
     gets the held rest but no closing line."""
-    filt, closed = MarkerFilter(), False
+    new_filter = lambda: MarkerFilter(lambda: evidence_text(tool_contents(tools_run, messages)))  # noqa: E731
+    filt, closed = new_filter(), False
     held_finish: List[str] = []
 
     def _content_event(template: dict, text: str) -> str:
@@ -1296,7 +1373,7 @@ async def filter_sse(gen, tools_run, messages, on_result=None):
         if k < 0 or filt.fence:                                    # r7: a "</think>" inside code is code
             return filt.feed(text)
         out = filt.feed(text[:k + len("</think>")]) + filt.finish()
-        filt = MarkerFilter()                                       # the answer starts here
+        filt = new_filter()                                         # the answer starts here
         filt.n_out = 1                                              # not the reply's head: keep its spaces
         return out + filt.feed(text[k + len("</think>"):])
 
@@ -1331,7 +1408,7 @@ async def filter_sse(gen, tools_run, messages, on_result=None):
                     template[k] = obj[k]
             ghost = obj.get("ghost") or {}
             if ghost.get("retract"):
-                filt = MarkerFilter()
+                filt = new_filter()
                 out_events.append(ev)
                 continue
             chs = obj.get("choices")

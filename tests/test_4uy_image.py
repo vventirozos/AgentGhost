@@ -1031,50 +1031,6 @@ async def test_an_arm_that_raises_at_the_gate_reads_as_a_refute(tmp_path, monkey
 
 # ── round-3 review ───────────────────────────────────────────────────────────
 
-async def test_the_streamed_late_correction_is_tagged_with_what_the_client_saw():
-    """Review r3 #1 (tag.py): the forced-final stream bound its late correction
-    to the tag of the text WITHOUT the look line, while the client's history
-    holds the line — the correction never surfaced."""
-    from tests.test_4lk_stream_path import _drive2
-    body = (_link() + "\nHere is your cat.\n\nShe is sitting on a mat by the window, looking out at "
-            "the garden, in soft afternoon light.")
-    client, _kw, a = await _drive2([body[i:i + 7] for i in range(0, len(body), 7)], tools=[_row()],
-                                   request="draw a cat", verify=True)
-    assert LINE in client
-    conv = a._attach_late_verdict_handler.call_args.args[2]
-    tag = conv.split("|r", 1)[1]
-    assert tag == A._reply_tag(client), (tag, A._reply_tag(client))
-
-
-async def test_every_reply_tag_site_takes_the_shown_text():
-    """Review r3 #1: walks every `_reply_tag(...)` call — each tags the text the
-    client was shown: the finalized reply (placed before the verdict gate
-    reads it), the thread's own history, or the stream's view with the lines
-    the stream sent. A new site must be added here on purpose."""
-    tree = ast.parse(inspect.getsource(A))
-    args = sorted(ast.unparse(n.args[0]) for n in ast.walk(tree)
-                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_reply_tag" and n.args)
-    assert args == sorted(["final_ai_content", "m.get('content')",
-                           "_sv_shown"]), args
-    # the non-stream site reads final_ai_content AFTER finalize placed the lines:
-    # in the function that calls the gated verdict, the placement call comes first
-    placed, gated = [], []
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for c in ast.walk(fn):
-            if not isinstance(c, ast.Call):
-                continue
-            name = c.func.id if isinstance(c.func, ast.Name) else getattr(c.func, "attr", "")
-            if (name == "_place_owned_look_lines" and c.args
-                    and isinstance(c.args[0], ast.Name) and c.args[0].id == "final_ai_content"):
-                placed.append((fn.name, c.lineno))
-            elif name == "_compute_verifier_verdict_gated" and any(
-                    k.arg == "final_ai_content" for k in c.keywords):
-                gated.append((fn.name, c.lineno))
-    assert gated and all(any(pf == gf and pl < gl for pf, pl in placed) for gf, gl in gated), (placed, gated)
-
-
 async def test_a_crlf_reply_carries_the_line_once():
     """Review r3 #2 (crlf.py): a CRLF reply's carried line was not recognised —
     a re-run (retry, census re-read) or the stream's fallback added it again."""
@@ -1203,11 +1159,11 @@ _SOURCES = "\n\nSources:\n- https://en.wikipedia.org/wiki/Cat"
     "| pic |\n|---|\n| " + _link() + " |\n\nIt came out well, lamp light and all, as you asked.",
     "Here it is:\n\n" + _link() + "\n\nWant another one, maybe a sketch?",
 ])
-async def test_the_streamed_record_and_tag_equal_the_client_text_with_a_sources_list(body, monkeypatch):
+async def test_the_streamed_record_equals_the_client_text_with_a_sources_list(body, monkeypatch):
     """Seam review (test_seam_tag.py): the Sources list is appended after the
     stream's view; a reply-end look line re-placed on text WITH it went after
-    the list — the record and the late-correction tag then differed from what
-    the client got (reply, line, Sources). Both must equal the client text."""
+    the list — the record then differed from what
+    the client got (reply, line, Sources)."""
     import ghost_agent.core.link_grounding as LG
     from tests.test_4lk_stream_path import _drive2
     monkeypatch.setattr(LG, "sources_for_reply", lambda *a, **k: _SOURCES)
@@ -1215,7 +1171,6 @@ async def test_the_streamed_record_and_tag_equal_the_client_text_with_a_sources_
                                   request="draw a cat", verify=True)
     assert client.count(LINE) == 1 and client.index(LINE) < client.index("Sources:"), client
     assert kw.get("final_content") == client, (kw.get("final_content"), client)
-    assert a._attach_late_verdict_handler.call_args.args[2].split("|r", 1)[1] == A._reply_tag(client)
 
 
 async def test_looks_go_before_the_notes_appended_after_the_view():

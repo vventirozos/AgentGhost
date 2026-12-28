@@ -121,17 +121,14 @@ def test_escalation_audit_flips_with_nothing_to_show_is_an_empty_audit_not_an_er
     assert rc in (0, None) and "0 card(s) from 1 ledger row(s)" in out
 
 
-def test_learning_health_renders_the_binder_bucket(tmp_path, monkeypatch):
-    """Review §4IP R7 instruments: the bucket was pinned, the render line was
-    not — a counted bucket the report never prints is the same silence."""
+def test_learning_health_counts_the_binder_bucket(tmp_path):
+    """Review §4IP R7 instruments. The rendered row went in §5AV (the judge is off)."""
     from ghost_agent.core import learning_health as LH
     ledger = tmp_path / "escalations.jsonl"
     ledger.write_text(json.dumps({"route": "claim", "kind": "refute", "outcome": "claim_binding", "ts": "2026-09-18T10:00:00+00:00"}) + "\n")
     health = LH._escalation_health(ledger)
-    monkeypatch.setattr(LH, "collect_learning_health", lambda *a, **k: {"verifier_escalation": health})
-    out = LH.render_learning_health(tmp_path)
-    block = out[out.index("VERIFIER ESCALATION"):]
-    assert "1 claim-binding" in block and "OTHER" not in block
+    arm = health["arms"]["claim/refute"]
+    assert arm["claim_binding"] == 1 and not arm.get("other")
 
 
 def test_report_lists_capped_rows(tmp_path):

@@ -269,7 +269,7 @@ class TestHeadInsertRespectsStartWith:
     @pytest.mark.asyncio
     async def test_deferred_correction_lands_below_mandated_head(self):
         a = make_fin_agent()
-        a._take_active_correction = MagicMock(
+        a._take_owner_rule_banner = MagicMock(
             return_value="⚠ CORRECTION: earlier verdict revised.\n\n---\n\n")
         out, _, _ = await a._finalize_and_return(_fs(
             final_ai_content="BLUF: all clear.\n\nDetails follow here.",
@@ -280,7 +280,7 @@ class TestHeadInsertRespectsStartWith:
     @pytest.mark.asyncio
     async def test_without_constraint_correction_still_prepends(self):
         a = make_fin_agent()
-        a._take_active_correction = MagicMock(
+        a._take_owner_rule_banner = MagicMock(
             return_value="⚠ CORRECTION: earlier verdict revised.\n\n---\n\n")
         out, _, _ = await a._finalize_and_return(_fs(
             final_ai_content="Plain answer.",

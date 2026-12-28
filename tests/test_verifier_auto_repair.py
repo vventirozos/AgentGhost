@@ -5,9 +5,10 @@ turn finalised on an unverified mutation — the agent gets up to
 `_MAX_VERIFIER_REPAIRS` extra in-loop attempts to FIX the issue (the
 critique is injected and the turn loop re-runs via `continue`) instead
 of shipping a noted-but-wrong answer. These tests drive the real
-`handle_chat` with a mocked LLM + verifier and assert the re-entry,
-the bound, the single-verifier-pass cost on the clean path, and that
-error/abort answers are never repaired.
+`handle_chat` with a mocked LLM and the LIVE setting (the LLM judge off,
+§5AV: the refutes come from the request's own word limit, tests/live_verdicts.py)
+and assert the re-entry, the bound, the single-verdict cost on the clean
+path, and that error/abort answers are never repaired.
 """
 from __future__ import annotations
 
@@ -17,7 +18,8 @@ import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 
 from ghost_agent.core.agent import GhostAgent, GhostContext
-from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
+from ghost_agent.core.verifier import VerifyVerdict
+from tests.live_verdicts import CAP, CAP_ISSUE, drawn, live_verifier, pixels, record_verdicts
 
 
 # --------------------------------------------------------------------------
@@ -44,24 +46,6 @@ def agent():
     return GhostAgent(ctx)
 
 
-def _verdict(v, conf=0.95, issues=None, reasoning="reason"):
-    return VerifyResult(verdict=v, confidence=conf, reasoning=reasoning, issues=issues or [])
-
-
-def _make_verifier(verdicts):
-    """A verifier mock whose verify_* calls return `verdicts` in order.
-    The same counter backs verify_claim and verify_code_output so a test
-    can assert the TOTAL number of verifier passes regardless of which
-    shape the gate chose."""
-    v = MagicMock()
-    v.llm_client = MagicMock()  # truthy → gate active
-    shared = AsyncMock(side_effect=list(verdicts))
-    v.verify_claim = shared
-    v.verify_code_output = shared
-    v.verify_visual = AsyncMock(return_value=None)
-    return v, shared
-
-
 def _tool_call(name="execute", args='{"content": "print(40+2)"}', tid="t1"):
     return {"choices": [{"message": {"content": "working", "tool_calls": [
         {"id": tid, "function": {"name": name, "arguments": args}}]}}]}
@@ -71,15 +55,15 @@ def _final(text):
     return {"choices": [{"message": {"content": text, "tool_calls": []}}]}
 
 
-async def _settled(vmock, n):
+async def _settled(verdicts, n):
     """The verdict of the shipped answer runs as a late background task; give
     it the loop before counting (a bound, then whatever the count is)."""
     for _ in range(200):
-        if vmock.await_count >= n:
+        if len(verdicts) >= n:
             break
         await asyncio.sleep(0.005)
     await asyncio.sleep(0.01)
-    return vmock.await_count
+    return len(verdicts)
 
 
 async def _run(agent, user, llm_side_effects):
@@ -94,32 +78,26 @@ async def _run(agent, user, llm_side_effects):
 # Core: REFUTED → repair → CONFIRMED
 # --------------------------------------------------------------------------
 
-async def test_refuted_then_repaired_ships_corrected_answer(agent):
+async def test_refuted_then_repaired_ships_corrected_answer(agent, monkeypatch):
     agent.available_tools["execute"] = AsyncMock(return_value="OUTPUT: 7")
-    verifier, vmock = _make_verifier([
-        _verdict(VerifyVerdict.REFUTED, issues=["wrong number"]),  # turn-2 finalisation
-        _verdict(VerifyVerdict.CONFIRMED),                          # turn-3 (post-repair)
-    ])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
+    verdicts = record_verdicts(monkeypatch)
 
-    result = await _run(agent, "compute the answer and report it", [
+    result = await _run(agent, f"compute the answer and report it. {CAP}", [
         _tool_call(),
-        _final("The answer is 7."),         # refuted
-        _final("Corrected: the answer is 42."),  # repaired → confirmed
+        _final("The answer is 7, which the run above printed."),   # refuted: 9 words of 6
+        _final("Corrected: the answer is 42."),                    # repaired → nothing to refute
     ])
 
     assert "42" in result          # shipped the repaired answer
-    assert "The answer is 7." not in result  # not the refuted one
-    assert await _settled(vmock, 2) == 2  # one verdict per finalisation, no double-call
+    assert "The answer is 7" not in result  # not the refuted one
+    assert await _settled(verdicts, 2) == 2  # one verdict per finalisation, no double-call
+    assert [getattr(v, "verdict", None) for _t, v in verdicts] == [VerifyVerdict.REFUTED, None]
 
 
 async def test_repair_injects_critique_into_conversation(agent):
     agent.available_tools["execute"] = AsyncMock(return_value="OUTPUT: 7")
-    verifier, _ = _make_verifier([
-        _verdict(VerifyVerdict.REFUTED, issues=["off by a lot"]),
-        _verdict(VerifyVerdict.CONFIRMED),
-    ])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
 
     captured = {}
     orig = agent.context.llm_client
@@ -127,63 +105,64 @@ async def test_repair_injects_critique_into_conversation(agent):
     calls = []
     async def _spy(payload, *a, **k):
         calls.append([m.get("content", "") for m in payload.get("messages", [])])
-        seq = [_tool_call(), _final("7"), _final("Corrected: 42")]
+        seq = [_tool_call(), _final("It is 7, which the run above printed."), _final("Corrected: 42")]
         return seq[len(calls) - 1]
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=_spy)
-    body = {"messages": [{"role": "user", "content": "compute it"}], "model": "Qwen-Test"}
+    body = {"messages": [{"role": "user", "content": f"compute it. {CAP}"}], "model": "Qwen-Test"}
     with patch("ghost_agent.core.agent.pretty_log"):
         await agent.handle_chat(body, background_tasks=MagicMock())
 
     # The 3rd call's message history must contain the verifier critique.
     third = "\n".join(calls[-1])
-    assert "REFUTED" in third and "off by a lot" in third
+    assert "REFUTED" in third and CAP_ISSUE in third
 
 
 # --------------------------------------------------------------------------
-# Clean path: CONFIRMED → no repair, exactly one verifier pass
+# Clean path: nothing to refute → no repair, exactly one verdict
 # --------------------------------------------------------------------------
 
-async def test_confirmed_no_repair_single_verifier_pass(agent):
+async def test_clean_answer_no_repair_single_verdict(agent, monkeypatch):
+    """`_run` scripts two model calls: a repair round would ask for a third
+    and end in an error. World where it fails: a clean verdict is computed
+    twice, or a reply with nothing to refute is sent back for repair."""
     agent.available_tools["execute"] = AsyncMock(return_value="OUTPUT: 42")
-    verifier, vmock = _make_verifier([_verdict(VerifyVerdict.CONFIRMED)])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
+    verdicts = record_verdicts(monkeypatch)
 
-    result = await _run(agent, "compute the answer", [
+    result = await _run(agent, f"compute the answer. {CAP}", [
         _tool_call(),
         _final("The answer is 42."),
     ])
 
     assert "42" in result
     # Verdict computed once at finalisation and REUSED post-loop (cache):
-    # no double LLM verifier call on the clean success path.
-    assert vmock.await_count == 1
+    # no second verdict on the clean success path.
+    assert await _settled(verdicts, 1) == 1
+    assert agent.context.llm_client.chat_completion.await_count == 2
 
 
 # --------------------------------------------------------------------------
 # Bound: budget is respected (no infinite repair)
 # --------------------------------------------------------------------------
 
-async def test_repair_budget_is_bounded(agent):
+async def test_repair_budget_is_bounded(agent, monkeypatch):
     agent.available_tools["execute"] = AsyncMock(return_value="OUTPUT: 7")
-    # Verifier REFUTES every time. With _MAX_VERIFIER_REPAIRS == 1 there
+    # Every attempt breaks the limit. With _MAX_VERIFIER_REPAIRS == 1 there
     # must be exactly ONE repair, then the answer ships (with the note).
-    verifier, vmock = _make_verifier([
-        _verdict(VerifyVerdict.REFUTED, issues=["still wrong"]),
-        _verdict(VerifyVerdict.REFUTED, issues=["still wrong"]),
-        _verdict(VerifyVerdict.REFUTED, issues=["still wrong"]),
-    ])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
+    verdicts = record_verdicts(monkeypatch)
 
-    result = await _run(agent, "compute the answer", [
+    result = await _run(agent, f"compute the answer. {CAP}", [
         _tool_call(),
-        _final("Attempt one: 7."),
-        _final("Attempt two: 8."),
-        _final("Attempt three: 9."),   # should never be reached
+        _final("Attempt one: 7. The run above printed it."),
+        _final("Attempt two: 8. The run above printed it."),
+        _final("Attempt three: 9. The run above printed it."),   # should never be reached
     ])
 
     # Exactly one repair: the 2nd finalisation (turn 3) does not repair
     # (budget spent), so the post-loop gate verifies it → 2 verifier passes.
-    assert await _settled(vmock, 2) == 2
+    assert await _settled(verdicts, 2) == 2
+    assert all(v.verdict == VerifyVerdict.REFUTED for _t, v in verdicts)
     assert "Attempt two: 8." in result   # the single repaired answer ships
     assert "Attempt three" not in result
     assert agent._MAX_VERIFIER_REPAIRS == 1
@@ -203,7 +182,7 @@ async def test_unverified_mutation_triggers_repair_without_verifier(agent):
         calls.append([m.get("content", "") for m in payload.get("messages", [])])
         seq = [
             _tool_call(name="file_system", args='{"operation": "write", "path": "app.py", "content": "x=1"}'),
-            _final("I wrote app.py."),               # unverified mutation → repair
+            _final("I wrote app.py. It works."),               # unverified mutation → repair
             _final("I ran app.py; it executes cleanly."),  # repaired
         ]
         return seq[len(calls) - 1]
@@ -245,50 +224,56 @@ async def test_web_confirmed_without_exec_is_capped_and_repaired(
     )
     agent.available_tools["file_system"] = AsyncMock(
         return_value="SUCCESS: Wrote 5000 chars to 'index.html'.")  # ≥ UNVERIFIED_WRITE_MIN_CHARS: the repair round is the subject here
-    # Text verifier is confidently wrong BOTH times (finalisation + the
-    # post-loop recompute after the repair round reset the cache).
-    verifier, vmock = _make_verifier([
-        _verdict(VerifyVerdict.CONFIRMED, conf=0.95),
-        _verdict(VerifyVerdict.CONFIRMED, conf=0.95),
-    ])
-    agent.context.verifier = verifier
+    # The pixels of the logo the turn also drew are confidently right BOTH
+    # times (finalisation + the post-loop recompute after the repair round
+    # reset the cache): a CONFIRMED that says nothing about the page.
+    agent.available_tools["image_generation"] = AsyncMock(
+        side_effect=lambda **k: drawn(tmp_path)["content"])
+    agent.context.verifier = live_verifier()
+    agent.context.verifier.verify_visual = AsyncMock(side_effect=lambda **k: pixels(confidence=0.95))
+    verdicts = record_verdicts(monkeypatch)
 
     calls = []
     async def _spy(payload, *a, **k):
         calls.append([m.get("content", "") for m in payload.get("messages", [])])
         seq = [
+            _tool_call(name="image_generation", args='{"prompt": "a logo"}', tid="t0"),
             _tool_call(name="file_system",
                        args='{"operation": "write", "path": "index.html", "content": "<html>"}'),
-            _final("Done — the page is ready."),          # capped → repair
+            _final("Done — the page renders nicely."),          # capped → repair
             _final("I loaded the page; it renders cleanly."),
         ]
         return seq[len(calls) - 1]
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=_spy)
-    body = {"messages": [{"role": "user", "content": "build me a web page"}],
+    body = {"messages": [{"role": "user", "content": "build me a web page with a logo"}],
             "model": "Qwen-Test"}
     with patch("ghost_agent.core.agent.pretty_log"):
         result, _, _ = await agent.handle_chat(body, background_tasks=MagicMock())
 
     # The repair directive fired despite the CONFIRMED verdict.
-    assert len(calls) == 3
+    assert len(calls) == 4
     third = "\n".join(calls[-1])
     assert "UNVERIFIED change" in third
     assert "renders cleanly" in result
-    # Two verifier passes: the capped finalisation verdict + the post-loop
+    # Two verdicts: the capped finalisation verdict + the post-loop
     # recompute after the repair invalidated the cache.
-    assert await _settled(vmock, 2) == 2
+    assert await _settled(verdicts, 2) == 2
+    assert verdicts[0][1].verdict == VerifyVerdict.CONFIRMED and verdicts[0][1].confidence < 0.7
 
 
 # --------------------------------------------------------------------------
 # Safety: error/abort answers are never repaired
 # --------------------------------------------------------------------------
 
-async def test_no_repair_on_trivial_chat(agent):
+async def test_no_repair_on_trivial_chat(agent, monkeypatch):
     # A strict trivial greeting never reaches the full loop / verifier.
-    verifier, vmock = _make_verifier([_verdict(VerifyVerdict.REFUTED)])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
+    verdicts = record_verdicts(monkeypatch)
     result = await _run(agent, "hi", [_final("Hello!")])
-    assert vmock.await_count == 0  # gate never engaged
+    await asyncio.sleep(0.02)
+    assert "Hello!" in result
+    assert all(v is None for _t, v in verdicts)     # nothing is refuted…
+    assert agent.context.llm_client.chat_completion.await_count == 1    # …or repaired
 
 
 # --------------------------------------------------------------------------
@@ -302,19 +287,15 @@ async def test_refuted_repair_discards_stale_interim_narration(agent):
     and 6/6 in the next. A REFUTED repair now discards the WHOLE
     accumulated narration — the standalone corrected answer ships alone."""
     agent.available_tools["execute"] = AsyncMock(return_value="OUTPUT: 6 tasks total")
-    verifier, _ = _make_verifier([
-        _verdict(VerifyVerdict.REFUTED, issues=["claims 7 tasks, evidence lists 6"]),
-        _verdict(VerifyVerdict.CONFIRMED),
-    ])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
 
-    result = await _run(agent, "finish the tasks and report status", [
+    result = await _run(agent, f"finish the tasks and report status. {CAP}", [
         # Turn 1: tool call whose preamble narration carries the WRONG count.
         {"choices": [{"message": {
             "content": "All 7 tasks completed. Starting the service now.",
             "tool_calls": [{"id": "t1", "function": {
                 "name": "execute", "arguments": '{"content": "ls"}'}}]}}]},
-        _final("Summary: all 7 tasks are complete."),   # REFUTED
+        _final("Summary: all 7 tasks are complete, as asked."),   # REFUTED (8 words of 6)
         _final("All 6 tasks completed (6/6)."),          # repaired
     ])
 
@@ -340,7 +321,7 @@ async def test_unverified_repair_keeps_prior_narration(agent, monkeypatch):
             "tool_calls": [{"id": "t1", "function": {
                 "name": "file_system",
                 "arguments": '{"operation": "write", "path": "app.py", "content": "x"}'}}]}}]},
-        _final("Done — app.py written."),                   # unverified mutation
+        _final("Done — app.py is written and works."),                   # unverified mutation
         {"choices": [{"message": {
             "content": "Running it to verify.",
             "tool_calls": [{"id": "t2", "function": {

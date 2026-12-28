@@ -222,7 +222,7 @@ async def test_r1_async_verdict_missing_budget_means_no_trigger(
     monkeypatch.delenv("GHOST_EXPERIMENTS", raising=False)
     monkeypatch.delenv("GHOST_TTS_ADAPTIVE_BON", raising=False)
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "0.05")
+    monkeypatch.setenv("GHOST_MECHANICAL_REPAIR_BUDGET", "0.05")
     context, bench_root = _bench_chat_context(tmp_path, "gsm8k_text-0")
 
     async def slow_verdict(*a, **kw):
@@ -275,7 +275,7 @@ async def test_r1_repairing_final_never_runs_bon(tmp_path, monkeypatch):
                return_value=[]), \
          patch("ghost_agent.core.agent._find_substantive_tool_for_verifier",
                return_value={"name": "file_system"}), \
-         patch("ghost_agent.core.agent._is_unverified_mutation",
+         patch("ghost_agent.core.agent._never_run",
                return_value=True), \
          patch.object(GhostAgent, "_compute_verifier_verdict",
                       AsyncMock(return_value=(
@@ -287,34 +287,6 @@ async def test_r1_repairing_final_never_runs_bon(tmp_path, monkeypatch):
                                 request_id="bench-t2repair1")
 
     assert bon.await_count == 0
-
-
-def test_r1_live_repair_budget_outlasts_the_vote_budget(tmp_path, monkeypatch):
-    # R1 consumer C1 remedy, live half (§4NM: the 90 s bench-turn branch
-    # went with the bench subsystem): live turns get the LIVE budget and
-    # the env override still wins.
-    #
-    # The live default was 25s until 2026-08-22 and is 65s now (§4CK: the
-    # REFUTED p90 is 63.8s, so 25s caught 5 refutes in 23). Asserted against
-    # the real constant rather than a literal, so this pin keeps testing
-    # the RELATIONSHIP — live > vote budget, env-override wins — instead
-    # of freezing a number that is expected to be re-tuned.
-    from ghost_agent.core.agent import GhostAgent
-    monkeypatch.setenv("GHOST_CRITIC_ASYNC", "1")
-    monkeypatch.delenv("GHOST_CRITIC_REPAIR_BUDGET", raising=False)
-    context, _ = _bench_chat_context(tmp_path, "gsm8k_text-0")
-    context.turn_origin_label = None
-    agent = GhostAgent(context)
-    from ghost_agent.core.verifier import _VOTE_BUDGET_DEFAULT_S
-
-    _live = agent._critic_repair_await_budget()
-    assert _live == 65.0
-    # The pairing that makes the number mean something: the await must
-    # outlast the ceiling the verdict bounds itself by, or it expires while
-    # the verdict is still legitimately running and buys nothing.
-    assert _live > _VOTE_BUDGET_DEFAULT_S
-    monkeypatch.setenv("GHOST_CRITIC_REPAIR_BUDGET", "12")
-    assert agent._critic_repair_await_budget() == 12.0
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -331,13 +303,13 @@ def test_r2_multiline_verifier_note_is_flattened_to_one_block():
     from ghost_agent.core.reply_smoothing import strip_system_notes
     issues = "step 2 unchecked.\n\nAlso the total should be 42"
     flat = _re.sub(r"\s*\n\s*", " ", issues).strip()
-    final = f"…the answer is 7\n\n---\n**Verifier note:** {flat}"
+    final = f"…the answer is 7\n\n---\n**Not corrected:** {flat}"
     assert strip_system_notes(final) == "…the answer is 7"
     # And the UNFLATTENED shape really is the trap (documents why the
     # writer-side invariant exists — if reply_smoothing ever handles
     # multi-block notes natively, this assert flips and the flattening
     # can be retired).
-    raw = f"…the answer is 7\n\n---\n**Verifier note:** {issues}"
+    raw = f"…the answer is 7\n\n---\n**Not corrected:** {issues}"
     assert "42" in strip_system_notes(raw)
 
 
@@ -411,7 +383,7 @@ async def test_r4_note_call_site_ships_flattened_note_on_final(
         final, _, _ = await agent.handle_chat(body, _FakeBgTasks(),
                                               request_id="bench-t4note1")
 
-    assert "**Verifier note:**" in final
+    assert "**Not corrected:**" in final
     stripped = strip_system_notes(final)
     assert "Verifier note" not in stripped
     assert "42" not in stripped

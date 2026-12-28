@@ -117,6 +117,7 @@ ICON_CLASS = {
     "📟": "tool",   # LAB_EXEC
     "📌": "tool",     # VERDICT_NOTE — §4OK: a verdict is information, not an error
     "📦": "tool",
+    "🐢": "tool",     # TOOL_SLOW — a call still running after minutes (§5AU)
     "🏃": "tool",   # JOB_PROMOTE — long sandbox command detached as a job
     "🔧": "tool",
     "🛸": "tool",

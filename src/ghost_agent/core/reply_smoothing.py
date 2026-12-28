@@ -499,7 +499,8 @@ _TRAILING_NOTE_TAIL_RE = re.compile(
     # quoting first-person text survived the strip and fired the hedge
     # regex, putting uncertainty_pressure on a refuted (label-0) turn:
     # the same label-echo channel as the λ leak, one banner over.
-    r"\*\*Verifier note:\*\*|"
+    r"\*\*Verifier note:\*\*|\*\*Not corrected:\*\*|\*This answer was written before its check|"
+    r"\*Not (?:re-)?run\b|"
     r"\*\*Things I'm not certain about:\*\*|\*\*Assumptions I made:\*\*|"
     # §4FY: the project-promotion nudge ("💡 This looks like ongoing work
     # (…). Want me to promote it to a tracked project?") is appended by
@@ -516,7 +517,7 @@ _TRAILING_NOTE_TAIL_RE = re.compile(
     r"(?:(?!\n\n).)*$",
     re.DOTALL,
 )
-# The correction banner is PREPENDED (see _consume_pending_corrections) with
+# The correction banner is PREPENDED (stored replies only: none is written since §5AV) with
 # a fixed shape ending in a blank-line-separated rule.
 # Two heads since §4IT: the correction ("⚠️ **Correction to my previous
 # answer:**") and the caveat-only note ("ℹ️ **On my previous answer:**"); a
@@ -641,6 +642,13 @@ def drop_pre_tool_segments(text: str, segments) -> str:
     """
     if not text or not segments:
         return text
+    flat = lambda t: " ".join(str(t or "").split())  # noqa: E731
+    paras = text.split("\n\n")
+    for want in {flat(x) for x in segments} - {""}:       # §5AV n6: written beside the call, and again as the opening
+        k = next((n for n in range(1, len(paras)) if flat(" ".join(paras[:n])) == want), 0)
+        if k and any(flat(" ".join(paras[k:n])) == want for n in range(k + 1, len(paras) + 1)):
+            text = "\n\n".join(paras[k:])
+            break
     out = text
     # §4UO: a note beside a lookup written AFTER the turn's first work batch (file/execute/project) is a
     # verification step's narration — checking what was just built — not a research answer, so it takes the

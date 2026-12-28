@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ghost_agent.core.verifier import VerifyVerdict
 from ghost_agent.memory.profile import ProfileMemory
-from tests.test_critic_async import agent, _final, _make_verifier, _verdict  # noqa: F401 — fixture
+from tests.live_verdicts import live_verifier, record_verdicts
+from tests.test_critic_async import agent, _final  # noqa: F401 — fixture
 
 
 def _profile(tmp_path, key="address", value="Kaledonias 83 Kalopetres 10101, Athens, Greece"):
@@ -40,8 +40,8 @@ async def test_a_members_research_verdict_never_reads_the_owners_files(agent, mo
     spy = MagicMock(return_value=None)
     monkeypatch.setattr(A.GhostAgent, "_verify_file_artifacts", staticmethod(spy))
     agent.context.sandbox_dir = str(sbx)
-    verifier, vmock = _make_verifier([_verdict(VerifyVerdict.CONFIRMED)])
-    agent.context.verifier = verifier
+    agent.context.verifier = live_verifier()
+    verdicts = record_verdicts(monkeypatch)
     agent.available_tools["web_search"] = AsyncMock(return_value="It launched in 2017.")
     agent.context.llm_client.chat_completion = AsyncMock(side_effect=[
         {"choices": [{"message": {"content": "", "tool_calls": [
@@ -52,34 +52,9 @@ async def test_a_members_research_verdict_never_reads_the_owners_files(agent, mo
                                 background_tasks=MagicMock(), requester_role="member")
     for _ in range(200):
         await asyncio.sleep(0.01)
-        if vmock.await_count:
+        if verdicts:
             break
-    assert vmock.await_count == 1 and not spy.called
-
-
-def test_a_members_tag_survives_a_correction_banner_in_slack_markup():
-    from ghost_agent.core.agent import _reply_tag
-    answer = "It launched in 2016, per the site."
-    shipped = "⚠️ **Correction to my previous answer:** the year is 2017\n\n---\n\n" + answer
-    slack = "⚠️ *Correction to my previous answer:* the year is 2017\n\n---\n\n" + answer
-    assert _reply_tag(shipped) == _reply_tag(slack) == _reply_tag(answer)
-
-
-def test_a_channel_threads_correction_is_bound_to_its_answer(agent):
-    """Fails where two channel threads opening "hi" shared one tag."""
-    from ghost_agent.core.agent import _reply_tag
-    from ghost_agent.utils.logging import reply_surface_context
-    tok = reply_surface_context.set("public")
-    try:
-        first = [{"role": "user", "content": "hi"}]
-        fp = agent._conversation_fingerprint(first)
-        agent._pending_corrections = [{"member": True, "note": "the year is 2017", "ts": time.monotonic(), "traj": "t",
-                                       "conv": f"{fp}|r{_reply_tag('It launched in 2016.')}"}]
-        other = first + [{"role": "assistant", "content": "Hello!"}, {"role": "user", "content": "x"}]
-        agent._consume_pending_corrections(other, conv_fp=fp)
-        assert agent._take_active_correction() == ""
-    finally:
-        reply_surface_context.reset(tok)
+    assert len(verdicts) == 1 and not spy.called
 
 
 def test_fact_check_is_not_a_source_for_the_claim():
@@ -273,13 +248,6 @@ def test_a_template_fallback_does_not_freeze_the_narrative(tmp_path):
     working = WorkspaceNarrative(tmp_path, critique_fn=AsyncMock(return_value="I am editing app.py."))
     asyncio.run(working.regenerate(activity=activity, state=state))
     assert WorkspaceNarrative(tmp_path)._last_input_key != ""
-
-
-def test_a_fresh_chat_still_prunes_expired_corrections(agent):
-    from ghost_agent.core.agent import _CORRECTION_TTL
-    agent._pending_corrections = [{"member": True, "note": "old", "conv": "x", "ts": time.monotonic() - _CORRECTION_TTL - 5}]
-    agent._consume_pending_corrections([{"role": "user", "content": "hi"}], conv_fp="x")
-    assert agent._pending_corrections == []
 
 
 def test_a_timeout_strike_is_remembered_for_an_hour_only():

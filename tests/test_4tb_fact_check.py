@@ -545,8 +545,7 @@ async def test_a_page_title_cannot_put_another_address_among_the_sources():
     ("who.int%2Fofficial-report", "https://who.int/official-report"),
     ("who.int&#47;official-report", "https://who.int/official-report"),
     ("xn--80ak6aa92e.example/report", "https://xn--80ak6aa92e.example/report"),      # punycode
-    ("intranet/official-report", "http://intranet/official-report"),                 # a single-label host
-    ("203.0.113.7/official-report", "http://203.0.113.7/official-report"),           # an IP address
+    ("198.41.0.4/official-report", "http://198.41.0.4/official-report"),             # a public IP address
     ("who\u200b.int/official-report", "https://who.int/official-report"),            # a zero-width character in the host
     ("who\u00ad.int/official-report", "https://who.int/official-report"),            # a soft hyphen
     ("https://www.who.int/official-report", "https://www.who.int/official-report"),

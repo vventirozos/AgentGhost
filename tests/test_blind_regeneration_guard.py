@@ -9,7 +9,7 @@ misclassification); a verifier repair may regenerate; a second image in the
 same batch is always blind and refused.
 """
 import json
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -202,28 +202,24 @@ async def test_an_alias_batch_is_counted_by_its_canonical_name(monkeypatch):
 async def test_a_verifier_repair_regenerates_end_to_end(monkeypatch):
     """R6 pins review: only the function was pinned; dropping the flag at the
     TurnState construction or the dispatch call survived. A REFUTED image
-    turn's repair must be allowed to generate again."""
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
+    turn's repair must be allowed to generate again. The refute is the
+    request's word limit: one from the pixels is left for after the reply
+    (§4OX), and the LLM judge is off (§5AV)."""
+    from tests.live_verdicts import live_verifier
     monkeypatch.setenv("GHOST_CRITIC_ASYNC", "0")
     monkeypatch.setenv("GHOST_EVIDENCE_GATE", "0")
     ctx = make_context()
-    verifier = MagicMock(); verifier.llm_client = MagicMock()
-    verdicts = AsyncMock(side_effect=[
-        VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.95, reasoning="r", issues=["the image shows one cat, not two"]),
-        VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.95, reasoning="r", issues=[])])
-    verifier.verify_claim = verdicts; verifier.verify_code_output = verdicts
-    verifier.verify_visual = AsyncMock(return_value=None)
-    ctx.verifier = verifier
+    ctx.verifier = live_verifier()
     agent = GhostAgent(ctx)
     gen = AsyncMock(side_effect=[SUCCESS.format(name="gen_a1.png"), SUCCESS.format(name="gen_b2.png")])
     agent.available_tools = {"image_generation": gen}
     ctx.llm_client.chat_completion = AsyncMock(side_effect=[
         _resp("", [_tc("c0", "image_generation", {"prompt": "two cats"})]),
-        _resp("![generated image](/api/download/gen_a1.png)\n\nTwo cats."),
+        _resp("![generated image](/api/download/gen_a1.png)\n\nTwo cats, grey and white, on a red sofa."),
         _resp("", [_tc("c1", "image_generation", {"prompt": "two cats, clearly two"})]),
         _resp("![generated image](/api/download/gen_b2.png)\n\nTwo cats."),
         _resp("(unreachable)")])
-    await agent.handle_chat({"messages": [{"role": "user", "content": "create an image of two cats"}]}, FakeBgTasks())
+    await agent.handle_chat({"messages": [{"role": "user", "content": "create an image of two cats. Describe it in at most 4 words."}]}, FakeBgTasks())
     assert gen.await_count == 2
 
 

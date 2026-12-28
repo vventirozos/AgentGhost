@@ -253,10 +253,11 @@ def test_narration_is_deliberately_not_a_refute():
 @pytest.mark.asyncio
 async def test_verdict_computation_refutes_a_dump_before_asking_the_verifier(mock_context, tmp_path):
     """At the REAL site: a tool turn whose reply is a raw dump is REFUTED
-    mechanically and the LLM verifier is never asked; a normal reply falls
-    through to the verifier; an ablation with no verifier gets no verdict."""
+    mechanically and no model is asked; a normal reply gets no verdict (the
+    LLM judge is off, §4OW); an ablation with no verifier gets none either."""
     from ghost_agent.core.agent import GhostAgent
     from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
+    from tests.live_verdicts import drawn
     agent = GhostAgent(mock_context)
     # the ground-truth overrides now RUN on these turns (§4FN M3): give them
     # real, empty paths so nothing mock-derived is created on disk
@@ -295,23 +296,23 @@ async def test_verdict_computation_refutes_a_dump_before_asking_the_verifier(moc
     rows = [json.loads(l) for f in side for l in f.read_text().splitlines() if l.strip()]
     assert rows and rows[-1]["trajectory_id"] == "r1"
     assert str(rows[-1]["verdict"]).lower().startswith("refut") and "reply-shape" in str(rows[-1].get("override") or "")
-    # the control leg: a normal reply reaches the verifier (once) and its verdict stands
-    called["n"] = 0
+    assert called["n"] == 0
+    # the control leg: a normal reply gets no mechanical verdict, and nobody is asked for another
     res_ok, _ = await run("The file has 3 lines.", "r1b")
-    assert called["n"] == 1 and res_ok is not None and res_ok.verdict == VerifyVerdict.CONFIRMED
-    # a refute that already stands keeps its grounded issue in the first slot
+    assert called["n"] == 0 and res_ok is None
+    # a refute that already stands (the pixels of an image the turn drew) keeps its grounded issue in the first slot
     async def fake_refute(*a, **k):
         return VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r",
-                            issues=["the page throws a SyntaxError on load", "x", "y"])
+                            issues=["the chart has no bars", "x", "y"])
     for name in VERIFY_NAMES:
         setattr(verifier, name, fake_refute)
-    res_m, _ = await run(LIVE_DUMP, "r1c")
-    assert res_m.issues[0] == "the page throws a SyntaxError on load" and any("raw tool output" in i for i in res_m.issues)
+    res_m, _ = await run(LIVE_DUMP, "r1c", tools_run_this_turn=tools + [drawn(tmp_path)])
+    assert res_m.issues[0] == "the chart has no bars" and any("raw tool output" in i for i in res_m.issues)
     # the user asked for the raw output: not refuted by shape
     for name in VERIFY_NAMES:
         setattr(verifier, name, fake_verify)
     res_raw, _ = await run(LIVE_DUMP, "r1d", last_user_content="show me the raw output")
-    assert res_raw.verdict == VerifyVerdict.CONFIRMED
+    assert res_raw is None
     # ablation: no verifier attached → no verdict at all; a verifier with no client → none either
     agent.context.verifier = None
     res2, _ = await run(LIVE_DUMP, "r2")
@@ -452,37 +453,6 @@ def test_unlocked_late_verdict_is_not_written_to_the_withheld_channel(mock_conte
     agent._record_late_verdict(VerifyResult(verdict=VerifyVerdict.CONFIRMED, confidence=0.9,
                                             reasoning="r", issues=[]), "t-open")
     assert recorded == []
-
-
-
-def test_a_shape_issue_is_never_filed_as_a_project_task(mock_context, monkeypatch):
-    """§4FN review M4: a delivery-shape complaint is not project work and
-    must not consume a DONE project's reopen slot; a grounded issue still is."""
-    from ghost_agent.core.agent import GhostAgent
-    from ghost_agent.core.verifier import VerifyResult, VerifyVerdict
-    monkeypatch.delenv("GHOST_REFUTE_FOLLOWUP_TASKS", raising=False)
-    agent = GhostAgent(mock_context)
-    added = []
-
-    class Store:
-        def get_project(self, pid):
-            return {"id": pid, "status": "ACTIVE", "metadata": {}}
-
-        def add_task(self, pid, description, **kw):
-            added.append(description); return {"id": "t1"}
-
-        def list_tasks(self, pid):
-            return []
-    agent.context.project_store = Store()
-    shape_issue = rsc.refute_raw_tool_dump(LIVE_DUMP)[0]
-    assert len(shape_issue) >= agent._REFUTE_TASK_MIN_CHARS
-    agent._file_refute_followup_tasks(
-        VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r", issues=[shape_issue]), "p1")
-    assert added == []
-    agent._file_refute_followup_tasks(
-        VerifyResult(verdict=VerifyVerdict.REFUTED, confidence=0.9, reasoning="r",
-                     issues=["the CSV export omits the header row the request asked for"]), "p1")
-    assert len(added) == 1 and "CSV export" in added[0]
 
 
 

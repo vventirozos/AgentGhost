@@ -84,6 +84,7 @@ class ActiveTurn:
     screen: bool = False          # §4YN: a question about the owner's screen
     trajectory_id: str = ""       # §5AU: the row this turn will write (or the shutdown for it)
     finalizing: bool = False      # §5AU: the answer is written, only the last checks run
+    kept_answer: str = ""         # §5AV: the finished answer a repair round started from (`agent._repair_draft`)
     client_gone: Optional[object] = None    # §5AU: its task, once nobody reads it and it only finishes
 
     @property

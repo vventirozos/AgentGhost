@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ghost_agent.core.learning_health import (
+    _escalation_health,
     collect_learning_health, render_learning_health,
 )
 
@@ -108,7 +109,8 @@ def test_cognitive_wiring_section(tmp_path):
 
 
 class TestVerifierEscalationHealth:
-    """§4F false-positive watch metric surfaced from the durable ledger.
+    """§4F false-positive watch metric read from the durable ledger. No longer
+    a row of the learning report (§5AV: the judge that wrote it is off).
 
     Before this, the rate lived only in `VerifyResult.to_dict()` — which has
     no production caller — so reading it meant grepping the log, where a
@@ -126,19 +128,15 @@ class TestVerifierEscalationHealth:
     def test_absent_ledger_names_which_silence(self, tmp_path):
         md = tmp_path / "memory"
         _seed(md)
-        r = collect_learning_health(md)
-        esc = r["verifier_escalation"]
+        esc = _escalation_health(md.parent / "verifier" / "escalations.jsonl")
         assert esc["present"] is False
         assert esc["reason"] == "no ledger file"
-        out = render_learning_health(md)
-        assert "no ledger file" in out
-        assert "first escalation after a boot" in out
 
     def test_empty_ledger_is_distinct_from_absent(self, tmp_path):
         md = tmp_path / "memory"
         _seed(md)
         self._ledger(md, [])
-        assert collect_learning_health(md)["verifier_escalation"]["reason"] \
+        assert _escalation_health(md.parent / "verifier" / "escalations.jsonl")["reason"] \
             == "ledger empty"
 
     def test_rate_is_per_route_and_kind(self, tmp_path):
@@ -151,11 +149,10 @@ class TestVerifierEscalationHealth:
             [{"route": "claim", "kind": "refute", "outcome": "overturned"}] * 42
             + [{"route": "claim", "kind": "refute", "outcome": "upheld"}] * 8
             + [{"route": "code", "kind": "refute", "outcome": "upheld"}] * 7))
-        arms = collect_learning_health(md)["verifier_escalation"]["arms"]
+        arms = _escalation_health(md.parent / "verifier" / "escalations.jsonl")["arms"]
         assert arms["claim/refute"]["overturn_rate"] == 0.84
         assert arms["code/refute"]["overturn_rate"] == 0.0
-        out = render_learning_health(md)
-        assert "claim/refute: 50 escalations — 84% overturned" in out
+        assert arms["claim/refute"]["n"] == 50
 
     def test_unavailable_stays_in_the_denominator_of_n(self, tmp_path):
         """A strong-model error still spent a call. It must not vanish from
@@ -168,10 +165,10 @@ class TestVerifierEscalationHealth:
             {"route": "claim", "kind": "refute", "outcome": "upheld"},
             {"route": "claim", "kind": "refute", "outcome": "unavailable"},
         ])
-        arm = collect_learning_health(md)["verifier_escalation"]["arms"]["claim/refute"]
+        arm = _escalation_health(md.parent / "verifier" / "escalations.jsonl")["arms"]["claim/refute"]
         assert arm["n"] == 3
         assert arm["overturn_rate"] == 0.5
-        assert "unavailable (call spent)" in render_learning_health(md)
+        assert arm["unavailable"] == 1
 
     def test_withheld_confirmations_are_reported(self, tmp_path):
         md = tmp_path / "memory"
@@ -180,9 +177,8 @@ class TestVerifierEscalationHealth:
             {"route": "claim", "kind": "confirm", "outcome": "withheld"},
             {"route": "claim", "kind": "confirm", "outcome": "upheld"},
         ])
-        out = render_learning_health(md)
-        assert "claim/confirm" in out
-        assert "1 withheld" in out
+        arm = _escalation_health(md.parent / "verifier" / "escalations.jsonl")["arms"]["claim/confirm"]
+        assert arm["withheld"] == 1
 
     def test_malformed_rows_do_not_break_the_report(self, tmp_path):
         md = tmp_path / "memory"
@@ -192,10 +188,9 @@ class TestVerifierEscalationHealth:
         p.write_text('{"route": "claim", "kind": "refute", '
                      '"outcome": "overturned"}\nnot json at all\n{}\n',
                      encoding="utf-8")
-        arms = collect_learning_health(md)["verifier_escalation"]["arms"]
+        arms = _escalation_health(md.parent / "verifier" / "escalations.jsonl")["arms"]
         assert arms["claim/refute"]["overturned"] == 1
         assert "?/?" in arms  # the bare {} row is counted, not dropped
-        render_learning_health(md)
 
 
 # ── the lesson hit-rate's contaminated denominator ──────────────────────────

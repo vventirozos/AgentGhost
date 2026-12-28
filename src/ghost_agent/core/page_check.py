@@ -150,6 +150,84 @@ def _only_disk_module_refusal(block) -> bool:
     return bool(errs) and len(errs) < _BLOCK_LINE_CAP and all(_DISK_MODULE_RE.search(e) for e in errs)
 
 
+#: §5AV V-5: a server-side template (`{% … %}`, `<% … %>`, `<?php`). Never a bare `{{`: React and Vue pages hold it
+_TEMPLATE_RE = re.compile(r"\{%-?\s*\w[^{}\n]*%\}|<%[=\-\s]|<\?(?:php\b|=)", re.I)
+#: … not the ones a page only shows (`<pre>`, `<code>`) or fills in itself (`<script type="text/template">`)
+_SHOWN_TEMPLATE_RE = re.compile(r"<(pre|code|script(?=[^<>]*?\btype\s*=\s*[\"']?text/(?!javascript)))\b(?:(?!<\1\b).)*?</\1>",
+                                re.I | re.S)
+#: a script of another host
+_FAR_SCRIPT_RE = re.compile(r"<script\b[^<>]*?(?<![\w-])src\s*=\s*[\"']?((?:https?:)?//[^\s\"'<>]+)", re.I)
+#: the console's word that an address did not load; and a script from the server's root (`/socket.io/…`), lost under file://
+_LOST_ADDRESS_RE = re.compile(r"^\s*• \[error\] (\S+?)(?::\d+)* — Failed to load resource: net::", re.M)      # a 404 is the page's own wrong address
+_ROOT_SCRIPT_LOST_RE = re.compile(
+    r"^\s*• \[error\] file:///(?!workspace/)\S+?\.(?:m?js|cjs)(?:[?#]\S*?)?(?::\d+)* — .*ERR_FILE_NOT_FOUND", re.M)
+_NOT_DEFINED_RE = re.compile(r"(?<![\w$])([\w$]+) is not defined\b")
+_EXCEPTION_LINE_RE = re.compile(r"^\s*• (?!\[(?:error|warning)\])(?:\[exception\] )?(.+?)\s*$", re.M)
+#: libraries whose global is not their file's name
+_LIBRARY_GLOBALS = {"l": "leaflet", "$": "jquery", "_": "lodash"}
+#: the sentence that quotes the error says it is over, or tells what was done about it
+_ERROR_IS_OVER_RE = re.compile(
+    r"\b(?:fixed|fixes|resolved|solved|corrected|added|gone|no\s+longer|any\s?more|was|were|threw|reported|earlier|if"
+    r"|(?:not|never)\s+(?:throw|fail|break|crash|show)\w*)\b|n't\s+(?:throw|fail|break|crash|show)", re.I)
+_QUOTING_RE = re.compile(r"[`*\"“”]")
+
+
+def _exceptions(block) -> List[str]:
+    text = str(block or "")
+    return _EXCEPTION_LINE_RE.findall(text) if "UNCAUGHT JS EXCEPTIONS" in text else []
+
+
+def _reply_reports(reply, errors) -> bool:
+    """The reply quotes the error's own text in a sentence that does not say it is over."""
+    texts = [_QUOTING_RE.sub("", re.sub(r"^\w*Error: ", "", e)).strip().rstrip(".").casefold() for e in errors]
+    for sent in re.split(r"(?<=[.!?])\s+|\n", _QUOTING_RE.sub("", str(reply or ""))):
+        low = sent.casefold()
+        if any(" " in t and re.search(r"(?<![\w$])" + re.escape(t) + r"(?!\w)", low) for t in texts):
+            if not _ERROR_IS_OVER_RE.search(low):
+                return True
+    return False
+
+
+def _from_lost_script(name, html, block) -> bool:
+    """``name`` is the global of another host's script — by the script's FILE name, never its address — which the
+    console says did not load, and the page does not define it itself."""
+    n = re.escape(name)
+    if re.search(rf"\b(?:let|const|var|function|class)\s+{n}(?![\w$])|(?:(?<![\w$.-])|\bwindow\.){n}\s*=(?!=)", html):
+        return False
+    want = _LIBRARY_GLOBALS.get(name.casefold(), name.casefold())
+    lost = {re.split(r"[?#]", u)[0].partition("//")[2] for u in _LOST_ADDRESS_RE.findall(block)}
+    for src in _FAR_SCRIPT_RE.findall(html):
+        address = re.split(r"[?#]", src)[0].partition("//")[2]
+        if address not in lost:
+            continue
+        parts = [p for p in re.split(r"[^a-z0-9$]+", address.partition("/")[2].rsplit("/", 1)[-1].casefold()) if p]
+        if want in parts or want == "".join(parts[:2]):
+            return True
+    return False
+
+
+def not_refutable(block, *, reply="", written=(), ran=(), html="") -> str:
+    """§5AV V-5: why a page's FAILED load says nothing against this reply ("" when it does): modules opened from
+    disk, a script this page does not load, a template, a library that did not arrive, or a reply that reports the
+    error itself."""
+    if _only_disk_module_refusal(block):
+        return "it loads ES modules, which need a server"
+    files = [str(w).replace("\\", "/").rsplit("/", 1)[-1].casefold() for w in written]
+    if files and not any(f in ran or f in str(block).casefold() for f in files):     # (a page runs itself)
+        return "the page does not load the file this turn wrote"
+    html, errors = str(html or ""), _exceptions(block)
+    if _TEMPLATE_RE.search(html) and _TEMPLATE_RE.search(_SHOWN_TEMPLATE_RE.sub("", html)):
+        return "it is a template, which its server fills in"
+    names = [m.group(1) if m else "" for m in (_NOT_DEFINED_RE.search(e) for e in errors)]
+    # opened from disk, a script address from the server's root resolves nowhere
+    if (not errors or all(names)) and _ROOT_SCRIPT_LOST_RE.search(str(block)) or (
+            errors and all(n and _from_lost_script(n, html, str(block)) for n in names)):
+        return "a script from another place did not load"
+    if _reply_reports(reply, errors):
+        return "the reply reports this error"
+    return ""
+
+
 _LINE_RE = re.compile(r"^\[PAGE CHECK\] (✓|✗) .*? Ran: ([^\n]*?)\.$", re.M)
 
 

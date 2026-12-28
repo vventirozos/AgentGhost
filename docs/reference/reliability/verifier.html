@@ -1711,6 +1711,17 @@ the claim.</p>
   <li><strong>Measured (owner turns 09-25 → 10-08, read against their own evidence):</strong> 3 of 3 refutes false (two classes already fixed), 8 of 40 confirms false (dates, image provenance), 7 of 22 main-model overturns wrong. The overturn rebuttal contract (<code>GHOST_VERIFY_OVERTURN_QUOTE</code>) is set by the launcher since 2026-10-08 (operator decision; the code default stays off); it acts only when the judge runs.</li>
 </ul>
 
+<h2 id="5av">The checks reviewed: fewer false alarms, the finished answer is kept <span class="tag">2026-12-28 · §5AV</span></h2>
+<ul>
+  <li><strong>The checks read the delivered text.</strong> Streamed drafts were judged with the hidden source markers inside, so a one-word answer broke a one-word limit.</li>
+  <li><strong>Empty search.</strong> <code>turn_state_check</code> refutes "found nothing" evidence only when no other step of the turn succeeded and the page itself was empty.</li>
+  <li><strong>Files.</strong> FILE-ARTIFACT refutes a missing or empty file only when the reply is wrong about that file. A file a later command used up, or one meant to be empty, is no failure.</li>
+  <li><strong>Pages.</strong> <code>page_check.not_refutable</code> lets a page error pass when the reply reports it or when a script from another host could not be loaded (a <code>net::</code> error; a 404 is the page's own wrong address). A lost script excuses only its own errors.</li>
+  <li><strong>A limit the request sets holds without a tool.</strong> <code>_should_await_repair_verdict</code> waits on a tool-free turn when the refute is only about the form (word, line or sentence cap, exact text, JSON, number). The answer is written once more; a second miss is delivered and not booked as failed.</li>
+  <li><strong>The finished answer is kept.</strong> <code>_repair_draft</code> holds the draft while its repair round runs. A stop, a hang-up, an error or a round that breaks off delivers the draft; a cut rewrite replaces nothing. If the draft was wrong, a short note says so (<code>_refuted_note</code>).</li>
+  <li><strong>Criticism stays out of the reply.</strong> A late refute goes to the record. The correction queue and the follow-up tasks are gone, and the old <code>pending_corrections.json</code> is deleted at start. A probe leaves no verdict row.</li>
+</ul>
+<p>Measured on answers the authors had not seen (47 good, 32 bad): good ones flagged 9 &rarr; 1, bad ones caught 26 &rarr; 24. Pins: <code>tests/test_5av_*.py</code>.</p>
 </main>
 
 

@@ -35,6 +35,13 @@ from ghost_agent.core.verifier import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _the_judge_is_on(monkeypatch):
+    """§5AV: this file exists for the LLM judge only, which is off in
+    production and in conftest; delete the file together with the judge."""
+    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "1")
+
+
 def _res(verdict, conf=0.95, issues=None):
     return VerifyResult(verdict=verdict, confidence=conf,
                         reasoning="r", issues=list(issues or []))

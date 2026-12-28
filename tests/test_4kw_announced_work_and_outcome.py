@@ -218,7 +218,7 @@ def test_finalize_passes_the_recorded_reply_to_the_line():
     fn = next(n for n in _ast.walk(tree) if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))
               and any(c is calls[0] for c in _ast.walk(n)))
     src = _ast.unparse(fn)
-    assert src.index("_recorded_reply = final_ai_content") < src.index("_take_active_correction()")
+    assert src.index("_recorded_reply = final_ai_content") < src.index("_take_owner_rule_banner()")
 
 
 

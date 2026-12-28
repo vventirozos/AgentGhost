@@ -1,7 +1,6 @@
 """§5AU round 2, slice `context`: a page looked at again after a while is not a loop; a message too long for the window
 is refused before the turn takes anything, and cut (with a line for the model) where nobody would read the refusal."""
 import re
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -275,32 +274,16 @@ async def test_an_overflow_of_an_unattended_turn_is_answered_as_before(loop, pro
 
 @both
 async def test_a_refused_message_leaves_what_waits_for_the_next_one(loop, monkeypatch, profile):
-    """World where it fails: the correction that waited for the owner's next message is taken by the refused one and
-    never shown; or a promise to notify, a project note or a mood is taken from a message nobody read."""
+    """World where it fails: a promise to notify, a project note or a mood is taken from a message nobody read.
+    (§5AV: the correction that also waited here is removed.)"""
     r = loop(profile, SMALL)
-    taken, surfaced = [], []
-    plain = r.agent._consume_pending_corrections
-
-    def consume(messages, conv_fp=None):
-        taken.append(conv_fp)
-        out = plain(messages, conv_fp=conv_fp)
-        surfaced.append(r.agent._active_correction)
-        return out
-    monkeypatch.setattr(r.agent, "_consume_pending_corrections", consume)
+    taken = []
     monkeypatch.setattr(r.agent, "_mood_read_owner_words", lambda text: taken.append("mood"))
     history = [u("What is the ferry's name?"), a("It is called Aura.")]
-    await turn(r, history + [u("Thanks.")], "r0")
-    conv = taken[0]
-    for seen in (taken, surfaced, r.sent):
-        seen.clear()
-    r.agent._pending_corrections = [{"note": "The ferry is called Thetis, not Aura.", "traj": "t1", "member": True,
-                                     "conv": conv, "ts": time.monotonic()}]
-    big = "notify me when done. " + "word " * 90000
-    out = await turn(r, history + [u(big)], "r1")
+    out = await turn(r, history + [u("notify me when done. " + "word " * 90000)], "r1")
     assert "too long for the model" in out and taken == [] and r.sent == []
-    assert [c["note"] for c in r.agent._pending_corrections] == ["The ferry is called Thetis, not Aura."]
     await turn(r, history + [u("And when does it leave?")], "r2")
-    assert "Thetis" in surfaced[0] and r.agent._pending_corrections == []
+    assert taken == ["mood"]
 
 
 @both

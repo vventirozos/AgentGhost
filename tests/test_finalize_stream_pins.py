@@ -4,6 +4,8 @@ mutant named in its docstring. No source-text inspection anywhere — every
 assertion drives the code and checks an observable."""
 import asyncio
 import json
+import tempfile
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -30,6 +32,8 @@ def make_fin_agent():
     ctx.llm_client.chat_completion = AsyncMock()
     ctx.args.smart_memory = 0.0
     ctx.args.perfect_it = False
+    # a mechanical verdict is written beside this folder; left a MagicMock it lands in the repo root
+    ctx.trajectory_collector.root = Path(tempfile.mkdtemp(prefix="fin-agent-")) / "trajectories"
     agent = GhostAgent(ctx)
     return agent
 
@@ -200,11 +204,12 @@ async def test_F6_recovered_strikes_are_named_in_turn_outcome():
                for t in outcome_lines), outcome_lines
 
 
-async def test_F7_consecutive_duplicate_paragraph_is_collapsed():
-    """F7: 'Your name is X.\\n\\nYour name is X.' must dedupe to one."""
-    out, _, _ = await make_fin_agent()._finalize_and_return(
-        _fs(final_ai_content="Your name is X.\n\nYour name is X."))
-    assert out.count("Your name is X.") == 1
+async def test_F7_a_repeated_paragraph_is_delivered_as_written():
+    """§5AV n6: a refrain, or two equal lines of code, are the reply. World where it fails: the finalize drops a
+    paragraph that equals the one before it."""
+    reply = "Row, row to Kos\n\nRow, row to Kos\n\n```c\nx();\n\nx();\n```"
+    out, _, _ = await make_fin_agent()._finalize_and_return(_fs(final_ai_content=reply))
+    assert out == reply
 
 
 async def test_F8_narration_only_trim_is_reverted():

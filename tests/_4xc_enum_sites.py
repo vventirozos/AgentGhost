@@ -18,11 +18,11 @@ SITES = {
         'zip members opened dir_fd-relative (the bare-path branch is the top folder the walk pinned)',
     ('api/routes.py', 'save_workspace._stream_member', 'os.open'):
         'zip members opened dir_fd-relative (the bare-path branch is the top folder the walk pinned)',
+    ('core/agent.py', 'GhostAgent.__init__', '.unlink'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/agent.py', 'GhostAgent._conv_restore', '.touch'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/agent.py', 'GhostAgent._head_save_plan', '.mkdir'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/agent.py', 'GhostAgent._load_pending_corrections', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/agent.py', 'GhostAgent._member_file_store', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -35,10 +35,6 @@ SITES = {
     ('core/agent.py', 'GhostAgent._note_member_files', 'os.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/agent.py', 'GhostAgent._record_verdict_sidecar', '.mkdir'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/agent.py', 'GhostAgent._save_pending_corrections', '.write_text'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/agent.py', 'GhostAgent._save_pending_corrections', 'os.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/agent.py', '_sync_idle_anchors', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',

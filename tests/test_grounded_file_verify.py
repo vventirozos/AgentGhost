@@ -883,15 +883,14 @@ class TestDirectoriesAndEmptyByDesign:
         assert GhostAgent._verify_file_artifacts(
             [], str(d), soft=["data/.gitkeep"]) is None
 
-    def test_an_empty_file_the_PROSE_claims_content_for_still_refutes(self):
-        # The exemption is for files nobody claimed to have filled. If the
-        # answer says it wrote one, emptiness is a real defect.
+    def test_an_empty_init_the_reply_names_is_still_correct(self):
+        # §5AV V-4: "created pkg/__init__.py and pkg/main.py" was refuted.
         d = self._dir()
         (d / "pkg").mkdir()
         (d / "pkg" / "__init__.py").write_text("")
         r = GhostAgent._verify_file_artifacts(
             ["pkg/__init__.py"], str(d), file_claims={"pkg/__init__.py"})
-        assert r is not None and r.verdict == VerifyVerdict.REFUTED
+        assert r is None
 
     def test_an_empty_gitignore_is_not_exempt(self):
         # Unlike __init__.py / py.typed / .gitkeep, an empty .gitignore is a
@@ -1095,19 +1094,12 @@ class TestUnscopedTurnsAreGuardedToo:
         assert r is not None and r.verdict == VerifyVerdict.REFUTED
 
     def test_prose_membership_is_matched_on_the_NORMALISED_key(self):
-        # ⚠ Everything else in this slice compares through `_fs_norm`;
-        # membership here was by exact string, so a prose claim spelled
-        # `/workspace/pkg/__init__.py` did not match the check running on
-        # `pkg/__init__.py`, and the empty-by-design exemption fired on a
-        # file the answer said it had filled. The invariant that made that
-        # unreachable lived 300 lines away in the caller — one loop-order
-        # change from silently inverting.
+        # A prose claim names a FILE: a directory at that path must not satisfy
+        # it, however the claim is spelled (`/workspace/pkg/out.md`).
         d = Path(tempfile.mkdtemp())
-        (d / "pkg").mkdir()
-        (d / "pkg" / "__init__.py").write_text("")
+        (d / "pkg" / "out.md").mkdir(parents=True)
         r = GhostAgent._verify_file_artifacts(
-            ["pkg/__init__.py"], str(d),
-            file_claims={"/workspace/pkg/__init__.py"})
+            ["pkg/out.md"], str(d), file_claims={"/workspace/pkg/out.md"})
         assert r is not None and r.verdict == VerifyVerdict.REFUTED
 
     def test_a_directory_claim_stops_rather_than_redirecting(self):

@@ -381,19 +381,6 @@ def test_correction_severity_follows_the_new_valence(monkeypatch):
 
 # ── decider survivors from the whole-function battery ─────────────────── #
 
-def test_drop_pending_corrections_removes_only_that_trajectorys_banners(monkeypatch):
-    seen = _capture_kw(monkeypatch)
-    agent = GhostAgent.__new__(GhostAgent)
-    import types
-    agent.context = types.SimpleNamespace()
-    agent._pending_corrections = [{"traj": "t"}, {"traj": "u"}, {"traj": "t"}, "junk"]
-    assert agent._drop_pending_corrections_for("t") == 2
-    assert agent._pending_corrections == [{"traj": "u"}, "junk"]
-    assert any("revoked 2" in m for t, m, kw in seen if t == "Human Feedback"), seen
-    assert agent._drop_pending_corrections_for("zzz") == 0
-    assert agent._drop_pending_corrections_for("") == 0
-
-
 def test_late_verdict_targets_the_cached_row_with_that_id_not_the_first():
     from tests.test_selfhood_late_verdict_backfill import _fake_agent, _run_late
     first = _cached(tid="t-first"); second = _cached(tid="t-second")
@@ -459,18 +446,6 @@ def test_late_pass_with_no_cached_row_writes_nothing():
     fake, writes = _fake_agent(True, None, None)          # collector present, cache empty
     _run_late(fake, "t-missing", "passed")
     assert writes == []
-
-
-def test_drop_pending_needs_both_a_list_and_an_id():
-    import types
-    agent = GhostAgent.__new__(GhostAgent); agent.context = types.SimpleNamespace()
-    agent._pending_corrections = []
-    assert agent._drop_pending_corrections_for("t") == 0
-    agent._pending_corrections = None
-    assert agent._drop_pending_corrections_for("t") == 0
-    agent._pending_corrections = [{"traj": "t"}]
-    assert agent._drop_pending_corrections_for("") == 0
-    assert agent._pending_corrections == [{"traj": "t"}], "nothing dropped on an empty id"
 
 
 def test_human_label_locked_stops_at_the_first_id_match():

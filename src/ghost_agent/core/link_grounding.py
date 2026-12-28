@@ -669,8 +669,23 @@ def _extends_a_seen_page(url: str, hay: str) -> bool:
             and all(x in hay for x in rest if any(c.isdigit() for c in x)))
 
 
+_SEARCH_PATH_RE = re.compile(r"/(?:search|maps)(?:/[^?#]*)?\?", re.I)
+
+
+def _search_for_what_was_read(url: str, hay: str) -> bool:
+    """§5AV N-5: a search or map address whose query is made of words the conversation saw (a map link for the address
+    that was found)."""
+    from urllib.parse import parse_qsl
+    if not _SEARCH_PATH_RE.search(url):
+        return False
+    query = html.unescape(url).partition("?")[2].partition("#")[0]
+    words = set(re.findall(r"[^\W_]{3,}", " ".join(v for _, v in parse_qsl(query)).lower()))
+    return bool(words) and all(re.search(rf"\b{re.escape(w)}\b", hay) for w in words)
+
+
 def ground_links(reply: str, hay: str) -> Tuple[str, List[str]]:
-    """Return ``(reply, removed)``. ``hay`` is ``haystack_from(...)``."""
+    """Return ``(reply, removed)``. ``hay`` is ``haystack_from(...)``. §5AV N-5: an address that is no public page
+    (localhost, a tailnet or private host) is no source: it is a setting, or the agent's own app — kept."""
     if not reply:
         return reply, []
     removed: List[str] = []
@@ -679,7 +694,8 @@ def ground_links(reply: str, hay: str) -> Tuple[str, List[str]]:
         m = _ONION_RE.search(url)
         if m:
             return _onion_ok(m.group(1), hay)
-        return (not _has_path(url)) or _norm_url(url) in hay or _extends_a_seen_page(url, hay)
+        return (not _has_path(url) or not is_public_source_url(url) or _norm_url(url) in hay
+                or _extends_a_seen_page(url, hay) or _search_for_what_was_read(url, hay))
 
     def _md(m):
         label, url = m.group(2), m.group(3)

@@ -28,6 +28,14 @@ from ghost_agent.core.agent import (
     _find_substantive_tool_for_verifier,
 )
 from ghost_agent.core.verifier import _VERIFY_CLAIM_PROMPT
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _the_judge_is_on(monkeypatch):
+    """§5AV: this file exists for the LLM judge only, which is off in
+    production and in conftest; delete the file together with the judge."""
+    monkeypatch.setenv("GHOST_VERIFIER_JUDGE", "1")
 
 
 # ---------- _collect_verifier_evidence unit behaviour ----------

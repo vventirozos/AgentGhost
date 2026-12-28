@@ -2368,6 +2368,22 @@ _CLAIM_LIMIT = 6000
 _CLAIM_HEAD = 3600
 
 
+_CONFIDENCE_WORDS = {"high": 0.9, "medium": 0.5, "low": 0.2}
+
+
+def _confidence_number(value: Any) -> float:
+    """§5AV: a confidence the model wrote as text ("90%", "high") is still a
+    confidence; read as 0.5 it put a REFUTED picture below the 0.7 bar.
+    Raises like ``float`` on anything else."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _CONFIDENCE_WORDS:
+            return _CONFIDENCE_WORDS[text]
+        if text.endswith("%"):
+            return float(text[:-1]) / 100
+    return float(value)
+
+
 def pack_claim(text: str, limit: int = _CLAIM_LIMIT,
                head: int = _CLAIM_HEAD) -> str:
     """Fit *text* into *limit* chars keeping its head AND tail, with an
@@ -2555,8 +2571,12 @@ class Verifier:
                         json_only: bool = False,
                         force_main: bool = False,
                         route_out: Optional[dict] = None,
-                        critic_max_tokens: Optional[int] = None) -> dict:
+                        critic_max_tokens: Optional[int] = None,
+                        one_line: bool = True) -> dict:
         """Make a verification LLM call, preferring worker nodes for cost.
+
+        ``one_line=False`` (§5AV): a ``json_only`` answer may be fenced or
+        spread over lines; no stop at the first newline is sent.
 
         Default token budget is sized for thinking models (Qwen/DeepSeek-R1
         style) that emit a <think>...</think> prelude before the JSON — a
@@ -2623,7 +2643,7 @@ class Verifier:
                 # the stop — the cheap leg fails <0.5%, and stripping it
                 # there would need a second payload copy for a path that
                 # almost never runs.
-                if not force_main or _main_stage_stop_enabled():
+                if one_line and (not force_main or _main_stage_stop_enabled()):
                     payload["stop"] = ["\n"]
 
         # Dedicated critic pool takes precedence when configured
@@ -2668,7 +2688,7 @@ class Verifier:
                     "stream": False,
                     "chat_template_kwargs": _no_think_kwargs(),
                 }
-                if json_only:
+                if json_only and one_line:
                     critic_payload["stop"] = ["\n"]
             else:
                 critic_payload = dict(payload)
@@ -2985,7 +3005,7 @@ class Verifier:
         except ValueError:
             verdict = VerifyVerdict.UNCERTAIN
         try:
-            conf = float(data.get("confidence", 0.5))
+            conf = _confidence_number(data.get("confidence", 0.5))
         except (TypeError, ValueError):
             conf = 0.5
         # ⚠ NaN survives min/max: min(1.0, nan) is 1.0, so a model
@@ -5189,7 +5209,7 @@ class Verifier:
         check's critic leg). No pool, a failure or an unusable answer = skipped
         (None, never a penalty) — never a second look, never the main slot."""
         prompt = _VERIFY_LOOK_PROMPT.format(symptom=(symptom or "")[:1000], look=str(look)[:600],
-                                            claim=(claim or "")[:1500])
+                                            claim=pack_claim(claim))
         clients = getattr(self.llm_client, "critic_clients", None)
         if not self.llm_client or not isinstance(clients, (list, tuple)) or not clients:
             logger.info("Visual verifier: the picture's own look exists but no off-main pool can read it — "
@@ -5264,7 +5284,7 @@ class Verifier:
             prompt = _VERIFY_LIKENESS_PROMPT.format(
                 subjects=str(likeness_subjects)[:400],
                 symptom=(symptom or "")[:1000],
-                claim=claim[:1500],
+                claim=pack_claim(claim),
             )
             data = await self._call_llm_vision(prompt, [before_image, after_image], temperature=0.1)
             return self._build_verify_result(data)
@@ -5282,7 +5302,7 @@ class Verifier:
             )
         prompt = _VERIFY_VISUAL_PROMPT.format(
             symptom=(symptom or "")[:1000],
-            claim=claim[:1500],
+            claim=pack_claim(claim),
             images_desc=images_desc,
         )
         data = await self._call_llm_vision(prompt, images, temperature=0.1)

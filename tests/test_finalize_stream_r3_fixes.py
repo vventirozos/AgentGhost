@@ -154,7 +154,7 @@ class TestFenceDialects:
     @pytest.mark.asyncio
     async def test_tilde_fence_not_corrupted(self):
         a = make_fin_agent()
-        a._take_active_correction = MagicMock(
+        a._take_owner_rule_banner = MagicMock(
             return_value="NOTE_BLOCK_XYZ\n\n---\n\n")
         reply = ("BLUF: here is the README template.\n~~~markdown\n# Title\n\n"
                  "body text\n~~~\n\nDone.")
@@ -170,7 +170,7 @@ class TestFenceDialects:
     async def test_unclosed_fence_at_eos_prepends(self):
         # constraint yields to content integrity: plain prepend, fence intact.
         a = make_fin_agent()
-        a._take_active_correction = MagicMock(
+        a._take_owner_rule_banner = MagicMock(
             return_value="NOTE_BLOCK_XYZ\n\n---\n\n")
         reply = "BLUF: partial dump.\n```python\ndef f():\n\n    pass"
         out, _, _ = await a._finalize_and_return(_fs(

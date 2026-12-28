@@ -7861,13 +7861,6 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                 orphaned.pop("episode", None)
             except Exception as e:  # noqa: BLE001
                 __import__("logging").getLogger("GhostAgent").warning(f"reset_all episode wipe failed: {e}")
-        # §4LK: the queued corrections quote the owner's conversations
-        _ag = kwargs.get("owner_agent")
-        if _ag is not None and hasattr(_ag, "clear_pending_corrections"):
-            try:
-                _ag.clear_pending_corrections()
-            except Exception as e:  # noqa: BLE001
-                __import__("logging").getLogger("GhostAgent").warning(f"reset_all correction-queue wipe failed: {e}")
         note = ""
         if _leftovers:
             note += (" NOTE: NOT removed, still on disk: " + ", ".join(_leftovers[:10])

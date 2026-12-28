@@ -33,7 +33,6 @@ Unit 18 (core-agent):
 """
 
 import re
-import time
 import types
 
 import pytest
@@ -109,54 +108,6 @@ class TestWatchdogHardLock:
 # Deferred async-correction scoping — empty fp + stable-fp threading
 # ══════════════════════════════════════════════════════════════════════
 
-class TestPendingCorrectionScoping:
-    def _agent(self, corrections):
-        agent = GhostAgent.__new__(GhostAgent)
-        agent._pending_corrections = corrections
-        agent._active_correction = ""
-        return agent
-
-    def test_empty_conv_not_surfaced_into_unrelated_conversation(self):
-        # A correction whose recorded conv fingerprint is "" must NOT wildcard
-        # into whatever conversation happens to be next (fail-safe drop).
-        agent = self._agent([{"member": True, "note": "stale", "conv": "", "ts": time.monotonic()}])
-        msgs = [{"role": "user", "content": "an unrelated question"}, {"role": "assistant", "content": "earlier answer"}, {"role": "user", "content": "next"}]
-        agent._consume_pending_corrections(msgs, conv_fp="fpA")
-        assert agent._take_active_correction() == ""
-
-    def test_matching_conv_surfaces(self):
-        agent = self._agent([{"member": True, "note": "that was wrong", "conv": "fpA", "ts": time.monotonic()}])
-        msgs = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "earlier answer"}, {"role": "user", "content": "next"}]
-        agent._consume_pending_corrections(msgs, conv_fp="fpA")
-        assert "that was wrong" in agent._take_active_correction()
-
-    def test_stable_conv_fp_overrides_message_fingerprint(self):
-        # The passed-in stable fp (computed once from the un-pruned history) is
-        # what matches — NOT a fingerprint recomputed from these messages. This
-        # is the fix for corrections lost when pruning changed the opener.
-        corr = [{"member": True, "note": "correction", "conv": "fpA", "ts": time.monotonic()}]
-        msgs = [{"role": "user", "content": "totally different opener"}, {"role": "assistant", "content": "earlier answer"}, {"role": "user", "content": "next"}]
-        # message's own fingerprint is definitely not "fpA"
-        assert agent_mod.GhostAgent._conversation_fingerprint(
-            GhostAgent.__new__(GhostAgent), msgs) != "fpA"
-        # With the stable fp threaded in → surfaces.
-        a1 = self._agent([dict(corr[0])])
-        a1._consume_pending_corrections(msgs, conv_fp="fpA")
-        assert "correction" in a1._take_active_correction()
-        # Without it (recomputing from these messages) → does NOT match.
-        a2 = self._agent([dict(corr[0])])
-        a2._consume_pending_corrections(msgs, conv_fp=None)
-        assert a2._take_active_correction() == ""
-
-    def test_nonmatching_conv_held_in_queue(self):
-        agent = self._agent([{"member": True, "note": "other conv", "conv": "fpB", "ts": time.monotonic()}])
-        msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "earlier answer"}, {"role": "user", "content": "next"}]
-        agent._consume_pending_corrections(msgs, conv_fp="fpA")
-        assert agent._take_active_correction() == ""
-        # still queued for its own conversation
-        assert any(c.get("conv") == "fpB" for c in agent._pending_corrections)
-
-
 # ══════════════════════════════════════════════════════════════════════
 # Source pins — fixes that live deep in the streaming/loop hot path
 # ══════════════════════════════════════════════════════════════════════
@@ -196,4 +147,3 @@ class TestSourcePins:
 
     def test_hard_lock_checks_foreground_requests(self):
         assert "getattr(_lc, 'foreground_requests', 0) > 0" in self.src
-

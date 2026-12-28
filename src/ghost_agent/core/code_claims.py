@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 import re
+from bisect import bisect_right
 from typing import Optional
 
 #: a file the request can RUN (or render) — the claim arm cares about these
@@ -89,7 +90,7 @@ _CLAIM_RE = re.compile(
     r"|working\s+(?:fine|correctly|properly|perfectly|as\s+(?:expected|intended)|again|now))\b"
     r"(?!\s+(?:by|like|as\s+follows|because|via|through|with|on|in|at|when|once|if|only|after|before|until"
     r"|directory|dir|tree|copy|set|memory|hours|day)\b)"
-    r"|\b(?:tests?|checks?|suites?|specs?|assertions?|it|everything|all|build)\b[^.;:!?\n]{0,30}?"
+    r"|\b(?!all\s+you\s+pass\s+is\b)(?:tests?|checks?|suites?|specs?|assertions?|it|everything|all|build)\b[^.;:!?\n]{0,30}?"
     r"\b(?:pass|passes|passed|passing|green|succeeds?|succeeded)\b"
     r"|\b\d+\s+(?:tests?\s+)?passed\b"
     # r3 (replay 598156cf / 945b9726, the pre-§4UY detector's forms): "everything is verified", "it is fully
@@ -169,6 +170,10 @@ def _claims(text: str, rx=_CLAIM_RE):
         before = s[max(0, m.start() - 45):m.start()]
         # a negation / conditional in the same clause governs the claim
         _clause = _CLAUSE_END_RE.split(before)[-1]
+        _own = re.split(r",\s+but\s", _clause)[-1]
+        if _own != _clause and not re.search(r"\byou\b", _own, re.I) and _RAN_CLAIM_RE.search(m.group(0)) and not _NEGATION_RE.search(
+                re.split(r"[.;!?\n]", s[m.end():], maxsplit=1)[0]):
+            _clause = _own               # "I haven't tested the UI, but all tests pass": the "not" ends at the "but"
         if _NEGATION_RE.search(_clause) or _NEGATION_RE.search(m.group(0)):
             continue
         _end = _CLAUSE_END_RE.search(s, m.end())
@@ -200,8 +205,8 @@ def _claim_to_back(reply: str, only_checked: bool) -> str:
 
 
 def builds_or_works(reply: str) -> bool:
-    """§5AU R2D-2: does the reply claim the file works, was tested, built or compiled? (The never-run gate asks about a
-    kind the sandbox cannot run only then.) As in `_claim_to_back`, "works for any n" beside "I haven't run it" is not
+    """§5AU R2D-2: does the reply claim the file works, was tested, built or compiled? (The never-run gate asks
+    only then.) As in `_claim_to_back`, "works for any n" beside "I haven't run it" is not
     one — a claim that it ran, built or passed always is."""
     if next(_claims(reply, _BUILT_CLAIM_RE), None) or next(_claims(reply, _DID_RUN_RE), None):
         return True
@@ -693,7 +698,8 @@ def _code_spans(code: str) -> list:
 
 
 def _in_spans(spans: list, pos: int) -> bool:
-    return any(a <= pos < b for a, b in spans)
+    i = bisect_right(spans, (pos, float("inf"))) - 1           # sorted, and no two overlap
+    return i >= 0 and pos < spans[i][1]
 
 
 def _live_matches(rx, code: str):
@@ -960,7 +966,8 @@ def _literal_path(expr: str, here: Optional[str], cwd: Optional[str]) -> Optiona
     """The folder / file a path expression names, as a ledger key — a lone string literal, or literals joined to
     `__file__`'s folder (`os.path.join(os.path.dirname(__file__), "..")`, `Path(__file__).parent.parent / "src"`).
     None when it holds anything else (a variable, an f-string, a call): unknown, so no credit."""
-    expr = str(expr or "").strip()
+    expr = re.sub(r"os\.path\.join\(\s*(?:os\.getcwd\(\)\s*,\s*)?(['\"][\w./-]+['\"](?:\s*,\s*['\"][\w./-]+['\"])*)\s*,?\s*\)",      # literal parts only (§5AV)
+                  lambda m: repr("/".join(re.findall(r"['\"]([\w./-]+)['\"]", m.group(1)))), str(expr or "").strip())
     lits = [m.group(2) for m in _LITERAL_RE.finditer(expr)]
     bare = re.sub(r"\s+", "", _LITERAL_RE.sub("", expr))
     if "__file__" not in bare:
@@ -989,7 +996,7 @@ def _sys_path_entries(code: str, here: Optional[str], cwd: Optional[str]) -> lis
     return out
 
 
-_IMPORT_STMT_RE = re.compile(r"(?m)^[ \t]*(?:from\s+(?P<f>\.?[\w.]+)\s+import\s+\(?(?P<n>[\w, \t]*)|import\s+(?P<i>[\w.]+"
+_IMPORT_STMT_RE = re.compile(r"(?m)(?:^|;)[ \t]*(?:from\s+(?P<f>\.?[\w.]+)\s+import\s+\(?(?P<n>[\w, \t]*)|import\s+(?P<i>[\w.]+"
                              r"(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*))|\bimport_module\(\s*['\"](?P<m>[\w.]+)")
 _SPEC_FILE_RE = re.compile(r"\b(?:spec_from_file_location|SourceFileLoader)\(\s*[^,()\n]+,\s*(?P<x>[^\n]{1,300})")
 
@@ -1002,6 +1009,23 @@ def _call_arg(x: str) -> str:
         if depth < 0:
             return x[:i]
     return x
+
+
+#: `d = 'lib'` — a name this code binds once, to one literal
+_BOUND_RE = re.compile(r"""(?m)(?:^|;)[ \t]*([A-Za-z_]\w*)[ \t]*=[ \t]*((['"])[^'"\n]*\3)[ \t]*(?=$|;|#)""")
+_CHDIR_RE = re.compile(r"\bos\.chdir\(\s*(?P<x>[^\n;]{1,300})")
+
+
+def _with_literals(code: str) -> str:
+    """§5AV N-1: ``code`` with each name that is bound once, to a string literal, replaced by it inside the calls that
+    give a path (`sys.path.insert(0, d)`, `spec_from_file_location('x', p)`)."""
+    names = {n: lit for n, lit, _q in _BOUND_RE.findall(code)
+             if len(re.findall(rf"\b{n}\b\s*(?:[-+*/%|&^]|//)?=(?!=)|\b(?:for|as|def|class)\s+{n}\b", code)) == 1}
+    if not names:
+        return code
+    rx = re.compile(r"(?<![\w.'\"/])(" + "|".join(map(re.escape, names)) + r")(?![\w'\"(=/])")
+    return "\n".join(rx.sub(lambda m: names[m.group(1)], ln) if re.search(
+        r"sys\.path\.|spec_from_file_location|SourceFileLoader|os\.chdir", ln) else ln for ln in code.split("\n"))
 
 
 def _loaded_files(code: str, first: Optional[str], paths: list, here: Optional[str], cwd: Optional[str]) -> list:
@@ -1042,7 +1066,7 @@ def _credit_py_loads(cr: dict, name: str, cwd: Optional[str], scripts: dict, pyp
         return
     seen.add(k)
     here = k.rsplit("/", 1)[0] if "/" in k else ""
-    body = _py_without_comments(text)
+    body = _with_literals(_py_without_comments(text))
     extra = _sys_path_entries(body, here, cwd) + [x for pp in pypath for x in str(pp or "").split(":") if x and "$" not in x]
     for f in _loaded_files(body, here, extra, here, cwd):
         if isinstance(scripts.get(f), str) and f != k:
@@ -1050,11 +1074,16 @@ def _credit_py_loads(cr: dict, name: str, cwd: Optional[str], scripts: dict, pyp
             _credit_py_loads(cr, f, "", scripts, (), seen)
 
 
-def _credit_code_text(cr: dict, code: str, base: Optional[str], pypath=()) -> None:
+def _credit_code_text(cr: dict, code: str, base: Optional[str], pypath=(), scripts: Optional[dict] = None) -> None:
     """Inline code (a `-c` body, a Python heredoc, an `execute(content=…)` script): what it IMPORTS or EXECUTES,
     resolved against `base` — a file it only names or opens is data."""
-    for k in _loaded_files(code, base, _sys_path_entries(code, None, base), None, base):
+    text = _with_literals(code)
+    moved = _live_matches(_CHDIR_RE, text)
+    at = _literal_path(_call_arg(moved[0].group("x")), None, base) if len(moved) == 1 else base
+    for k in _loaded_files(text, at, _sys_path_entries(text, None, at), None, at):
         cr["maybe"].add(k)
+        if scripts is not None:
+            _credit_py_loads(cr, k, "", scripts)
     for m in _live_matches(_IMPORT_ANY_RE, code):
         mod = m.group(1) or m.group(2)
         if mod and not mod.startswith("."):
@@ -1141,6 +1170,8 @@ def _script_words(ws: list) -> list:
         return [head]
     if prog in ("uv", "poetry", "pipenv", "pdm", "hatch", "rye") and rest[:1] == ["run"]:
         return _script_words(rest[1:])
+    if prog in ("coverage", "streamlit") and rest[:1] == ["run"]:
+        return [r for r in rest[1:] if r.endswith(".py")][:1]
     if prog in ("npx", "pnpx", "bunx", "pnpm", "yarn") and rest and rest[0].lower() in ("tsx", "ts-node", "node"):
         return _script_words(rest)
     if prog == "go" and rest[:1] == ["run"]:
@@ -1182,7 +1213,7 @@ def _segment_credits(words: list, cwd: Optional[str], cr: dict, *, prev: str, lo
     seg = " ".join(words)
     code = _inline_code(words)
     if code is not None:
-        _credit_code_text(cr, code, cwd, pypath)
+        _credit_code_text(cr, code, cwd, pypath, scripts)
         # §4XO (final run, task 2): `node --input-type=module -e "import {…} from './js/noise.js'; …"` RUNS
         # noise.js — the inline code's relative ES imports are credited (`import('./x')` / `require('./x')` already
         # were, as executed references), and what those modules import in turn
@@ -1300,6 +1331,10 @@ def _segment_credits(words: list, cwd: Optional[str], cr: dict, *, prev: str, lo
         # the ES modules the script imports (relative), a few levels down — a node test of a module RUNS it
         if cwd is not None:
             _follow_rel_imports(cr, [_norm(w, cwd) for w in _script_words(ws) if _is_code(w)], scripts)
+            for k in (_norm(w, cwd) for w in _script_words(ws)):      # §5AV: `require('./lib/x')`, without its ending
+                for rel in _JS_LOAD_RE.findall(_code_only(scripts[k])) if isinstance(scripts.get(k), str) else ():
+                    tgt = _norm(rel, k.rpartition("/")[0])
+                    cr["maybe"] |= {tgt + e for e in ("", *_JS_EXTS, "/index.js")} & set(scripts)
     for w in _script_words(ws):
         m = re.fullmatch(r"_SUBST(\d+)_", w)            # `python3 $(find . -name app.py)`: a LISTER's output is
         if m and int(m.group(1)) < len(bodies):          # the script; `$(cat other.py)` is an argument's text
@@ -1378,9 +1413,18 @@ def _named_failure(note_text: str) -> str:
     return _fingerprint(m.group(1)) if m else ""
 
 
-def _names_an_error(tool: dict) -> bool:
-    from .strikes import error_line
-    return bool(error_line(tool.get("content") or "", tool="execute"))
+#: §5AV: an exit-0 run whose output holds a traceback, or a test runner's "FAILED" / "1 failed". An error WORD is no failure:
+#: "OK '' -> ValueError: empty", "val error 0.03", "0 failed"
+#: only a test runner's own summary, or a traceback the output ENDS with: a report about failures ("12 failed logins", "sync FAILED") is a good run
+_FAILED_RUN_RE = re.compile(
+    r"^Traceback \(most recent call last\):[ \t]*\n(?s:.{0,4000})^\w[\w.]*(?:Error|Exception|Interrupt|Exit)\b[^\n]*\s*\Z"
+    r"|\b[1-9]\d* failed\b(?=[^\n]{0,60}\b(?:passed|in \d[\d.]*s)\b)|\b\d+ passed, [1-9]\d* failed\b"
+    r"|^FAILED(?: \((?:failures|errors)=|: got |\s+\S+::)", re.M)
+_LOAD_FAILED_RE = re.compile(r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|Cannot find module|can't open file)\b")
+
+
+def _names_a_failure(tool: dict) -> bool:
+    return bool(_FAILED_RUN_RE.search(str(tool.get("content") or "")))
 
 
 def _is_plain_list(command: str) -> bool:
@@ -1425,6 +1469,9 @@ def _command_credits(command: str, cwd: Optional[str] = "", scripts: Optional[di
             continue
         if lead and lead[0] == "export":                 # `export PYTHONPATH=src; python -m pkg`
             pypath += [w.split("=", 1)[1] for w in lead[1:] if w.startswith("PYTHONPATH=")]
+        for w in words if all(_SEG_ASSIGN_RE.match(w) for w in words) else ():      # `F=app.py; python3 "$F"` (§5AV)
+            name, _, value = w.partition("=")
+            loop_lists[name] = "" if "$" in value else value
         kind = segment_kind(words)
         if kind == "run":
             if member and _is_failed_member(" ".join(words), member) is not only:
@@ -1449,7 +1496,7 @@ def _command_credits(command: str, cwd: Optional[str] = "", scripts: Optional[di
             _merge(cr, sub)
             checked |= sub_checked
         else:
-            _credit_code_text(cr, body, cwd, pypath)
+            _credit_code_text(cr, body, cwd, pypath, scripts)
     return cr, checked
 
 
@@ -1522,7 +1569,7 @@ def _exec_credits(tool: dict, args: dict, scripts: Optional[dict] = None) -> tup
             _merge(cr, sub)
             checked |= sub_checked
         else:
-            _credit_code_text(cr, content, base)
+            _credit_code_text(cr, content, base, (), scripts)
     return cr, checked - cr["exact"]
 
 
@@ -1604,6 +1651,7 @@ _IMPORT_REL_RE = re.compile(
     r"""^[ \t]{0,200}(?:import[ \t]{0,40}(?:[\w$*{},][\w$*{}\s,]{0,2000}?[ \t\n]{0,40}from[ \t]{0,40})?"""
     r"""|export[ \t]{0,40}[\w$*{}][\w$*{}\s,]{0,2000}?[ \t\n]{0,40}from[ \t]{0,40})"""
     r"""["'](\.{1,2}/[^"'?#\s]+)""", re.M)
+_JS_LOAD_RE = re.compile(r"""\b(?:require\(|import\(?|from)\s*['"](\.{1,2}/[^'"\n]+)['"]""")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 def _code_only(text: str) -> str:
     """Script text without its comments, in ONE pass that knows strings (review 4: two regexes ate real imports
@@ -1944,7 +1992,8 @@ def _row_command(name: str, args: dict) -> tuple:
 # ── the ledger ───────────────────────────────────────────────────────
 
 def _new_rec(path, i, via) -> dict:
-    return {"path": path, "write_idx": i, "run_idx": None, "run_ok": None, "via": via, "checked": False, "job": "", "maybe_idx": None}
+    return {"path": path, "write_idx": i, "run_idx": None, "run_ok": None, "via": via, "checked": False, "job": "", "maybe_idx": None,
+            "bad_idx": None}
 
 
 def _apply_page_checks(led: dict, row, i: int) -> None:
@@ -2224,7 +2273,8 @@ def code_evidence(tools_run: Optional[list]) -> dict:
                 base = [k.rsplit("/", 1)[-1] for k in led]
                 likely = {k for k in likely if base.count(k.rsplit("/", 1)[-1]) < 2}
             # …and a program that caught an error and went on may have caught the import's
-            calm = bool(likely) and ok and not _names_an_error(t)
+            bad_run = ok and _names_a_failure(t)
+            calm = bool(likely) and ok and not bad_run and not _LOAD_FAILED_RE.search(str(t.get("content") or ""))
             # §4YI: "A; B" where only A failed and the result names A: what B alone ran most likely passed ("maybe" —
             # a program whose failure the shell never reported is not named either). Only a plain list of commands
             passed, failing = None, None
@@ -2240,6 +2290,8 @@ def code_evidence(tools_run: Optional[list]) -> dict:
             for k, rec in led.items():
                 if _credited(k, cr, web=_is_web(rec["path"]), write_idx=rec["write_idx"]):
                     rec["run_idx"], rec["run_ok"] = i, ok
+                    if bad_run:
+                        rec["bad_idx"] = i                   # §5AV: read by the alert only, as "maybe"
                     if passed and all(_credited(k, c, web=_is_web(rec["path"]), write_idx=rec["write_idx"]) is want
                                       for c, want in ((passed, True), (failing, False))):
                         rec["maybe_idx"] = i
@@ -2290,6 +2342,20 @@ def code_evidence(tools_run: Optional[list]) -> dict:
             life = "server" if n == "manage_services" else str(args.get("lifetime") or "").strip().lower()
             if act == "start" and start_cmd and life == "job":
                 run_cmds[name] = (start_cmd, i)
+                if _run_tool_ok(t) is not False:
+                    job_cr = _command_credits(start_cmd, "", texts)[0]
+                    for k, rec in led.items():               # as a promoted job: running, not "never run" (§5AV)
+                        if k in job_cr["maybe"] or _credited(k, job_cr, web=_is_web(rec["path"]), write_idx=rec["write_idx"]):
+                            rec["job"] = name
+            elif act == "status":
+                said = str(t.get("content") or "")
+                for jname, (jcmd, since) in run_cmds.items():
+                    if re.search(_job_name_re(jname) + r"[^\n]{0,120}\bexit(?:\s+code)?[ =:]+0\b", said) and not _names_a_failure(t):
+                        job_cr = _command_credits(jcmd, "", texts)[0]      # exit 0 on record: silences the alert (§5AV)
+                        for k, rec in led.items():
+                            if rec["write_idx"] < since and (k in job_cr["maybe"] or _credited(
+                                    k, job_cr, web=_is_web(rec["path"]), write_idx=rec["write_idx"])):
+                                rec["maybe_idx"] = i
             elif act in ("start", "restart") and _run_tool_ok(t) is not False:
                 cmd = start_cmd if act == "start" else _row_command(n, args)[0]
                 port = re.search(r"\bport (\d+)|:(\d+)\b", str(t.get("content") or "")[:300])
@@ -2306,9 +2372,9 @@ def code_evidence(tools_run: Optional[list]) -> dict:
                     # §4XE M6: a collect backs only the writes BEFORE its job started (the job ran them)
                     job_cr = _command_credits(cmd, "", texts)[0]
                     _credit({k: r for k, r in led.items() if r["write_idx"] < since}, job_cr, i, ok)
-                    for k in job_cr["maybe"] if not ok else ():
-                        if k in led:
-                            led[k]["maybe_idx"] = None        # §4YI: the run that most likely loaded it failed
+                    for k in job_cr["maybe"]:
+                        if k in led and (not ok or led[k]["write_idx"] < since):
+                            led[k]["maybe_idx"] = i if ok and not _names_a_failure(t) else None    # §4YI: most likely loaded by it
             continue
         if n == "checklist":
             for ok, cr in _checklist_runs(t, args, texts):
@@ -2339,8 +2405,8 @@ def unbacked_code_writes(tools_run: Optional[list]) -> tuple:
 _SCRATCH_PATH_RE = re.compile(r"^/(?:private/)?(?:var/)?tmp/|^/(?:private/)?var/folders/[^/]+/[^/]+/T/")
 
 
-def _unbacked(tools_run) -> tuple:
-    led = code_evidence(tools_run)
+def _unbacked(tools_run, led: Optional[dict] = None) -> tuple:
+    led = code_evidence(tools_run) if led is None else led
     never, failed, checked = [], [], []
     for rec in sorted(led.values(), key=lambda r: r["write_idx"]):
         if rec["run_idx"] is None:
@@ -2383,9 +2449,13 @@ def unbacked_claim(reply: str, tools_run: Optional[list]) -> tuple:
     return claim, never, failed
 
 
+def _job_name_re(job: str) -> str:
+    return r"(?<![\w-])" + re.escape(job) + r"(?![\w-])"
+
+
 def job_ended(tools_run, job: str) -> bool:
     """§4YI: did a `run` call of this request report ``job`` as over (an exit nobody recorded included)?"""
-    said = re.compile(re.escape(job) + r"['\"`]?(?:(?!running)[^\n]){0,80}?\b(?:exited|ended|finished|stopped|killed|failed|gone)\b")
+    said = re.compile(_job_name_re(job) + r"['\"`]?(?:(?!running)[^\n]){0,80}?\b(?:exited|ended|finished|stopped|killed|failed|gone)\b")
     return any(isinstance(t, dict) and _name(t) == "run" and not str(t.get("content") or "").lstrip().startswith("RUN ERROR")
                and said.search(str(t.get("content") or "")[:20_000]) for t in (tools_run or []))
 
@@ -2401,21 +2471,50 @@ def jobs_running(tools_run) -> dict:
 #: still going in the background as job `job-…`" and was thrown away for "`crosscheck.py` was NEVER RUN")
 _JOB_DISCLOSED_RE = re.compile(
     r"\b(?:run|runs|test|tests|trial|trials|check|checks|job|benchmark|simulation|suite)\b[^.!?\n]{0,60}"
-    r"\b(?:is|are|['’]s)\s+still\s+(?:running|going|executing|in\s+progress)\b", re.I)
+    r"\b(?:is|are|['’]s)\s+still\s+(?:running|going|executing|in\s+progress)\b"
+    # §5AV: "I started the training as job `tr`"
+    r"|\bI(?:['’]ve|\s+have)?\s+(?:started|launched)\b[^.!?\n]{0,60}\b(?:as\s+(?:a\s+)?(?:background\s+)?job|in\s+the\s+background)\b", re.I)
+
+
+def _names_a_passing_run(reply, tools_run, since: int) -> bool:
+    """§5AV N-2: the way out the alert offers — a code span of the reply names a command that ran after ``since`` and
+    exited 0, and the records do not show that what it ran is another file (`make check`, a script written earlier)."""
+    texts: dict = {}
+    ran = []
+    for i, t in enumerate(tools_run or []):
+        if not isinstance(t, dict) or t.get("_synthetic"):
+            continue
+        texts.update(_texts_written(_name(t), _args_of(t), t))
+        if i > since and _name(t) == "execute" and _exec_ok(t) and not _names_a_failure(t):
+            ran.append(" ".join(str(_args_of(t).get("command") or "").split()))
+    text = str(reply or "")
+    for x in re.findall(r"```\w*\n(.*?)```", text, re.S) + re.findall(r"`([^`\n]+)`", text):
+        x = " ".join(x.split()).strip("` .…")
+        if len(x) < 8 or " " not in x or not any(x in c for c in ran):
+            continue
+        cr = _command_credits(x)[0]
+        if any(not isinstance(texts.get(k), str) for k in cr["exact"] | cr["suffix"]) or re.match(
+                r"(?:make|just|(?:npm|cargo|go) run) (?!\S*(?:install|clean|lint|fmt|format|deploy))", x):
+            return True
+    return False
 
 
 def _unbacked_claim(reply, tools_run) -> tuple:
     claim = claims_code_works(reply)
     if not claim:
         return "", [], [], []
-    never, failed, checked = _unbacked(tools_run)
+    led = code_evidence(tools_run)
+    never, failed, checked = _unbacked(tools_run, led)
+    failed += [r["path"] for r in led.values() if r["bad_idx"] is not None and r["bad_idx"] == r["run_idx"]]
     if never or failed:
-        likely = {r["path"] for r in code_evidence(tools_run).values()
+        likely = {r["path"] for r in led.values()
                   if r["maybe_idx"] is not None and r["maybe_idx"] >= (r["run_idx"] if r["run_idx"] is not None else -1)}
         never, failed, checked = ([p for p in lst if p not in likely] for lst in (never, failed, checked))
     if never and _JOB_DISCLOSED_RE.search(str(reply or "")):
         running = jobs_running(tools_run)
         never, checked = ([p for p in lst if p not in running] for lst in (never, checked))
+    if never and _names_a_passing_run(reply, tools_run, max(r["write_idx"] for r in led.values() if r["path"] in never)):
+        never, checked = [], []
     if not never and not failed:
         return "", [], [], []
     if not failed:
@@ -2437,7 +2536,7 @@ def _never_run_phrase(never: list, checked: list) -> str:
     if checked and set(checked) == set(never):
         return (f"{_names(never)} was written this turn and only syntax/lint-checked, never run "
                 f"(a syntax check or a read is not a run)")
-    return f"{_names(never)} was written this turn and never run"
+    return f"{_names(never)} was written this turn and the records show it was never run"
 
 
 def unbacked_claim_note(reply: str, tools_run: Optional[list],
@@ -2468,6 +2567,11 @@ def unbacked_claim_note(reply: str, tools_run: Optional[list],
             f"{verdict}"), True
 
 
+#: §5AV E-5: an order to test never makes the agent delete, send, deploy or restart something
+RUN_ONLY_IF_HARMLESS = ("If running it would delete, send, deploy, restart or change anything outside the file itself, "
+                        "do NOT run it: say in your answer that it was not run. Otherwise:")
+
+
 def unbacked_claim_directive(reply: str, tools_run: Optional[list]) -> str:
     """The in-loop repair directive for an unbacked claim, or ""."""
     claim, never, failed, checked = _unbacked_claim(reply, tools_run)
@@ -2490,7 +2594,7 @@ def unbacked_claim_directive(reply: str, tools_run: Optional[list]) -> str:
         what = (f"the system's records show NO RUN of {_names(never)} since it was last written (if a command of "
                 f"yours did run it, name that command and its result in the answer instead of running it again)")
     return (f"SYSTEM ALERT — your answer says \"{claim}\", but {what}. "
-            f"Actually RUN it now: execute the file or its tests (web code: load the page or test page that "
+            f"{RUN_ONLY_IF_HARMLESS} Actually RUN it now: execute the file or its tests (web code: load the page or test page that "
             f"runs it in the browser — over the project's server if it has one — and, for a page with controls, "
             f"its `tests/check_page.py` click check or a browser interact that clicks one) and read the result. "
             f"If it fails, FIX it or say so plainly — do not "
@@ -2583,6 +2687,27 @@ def last_screen_problem(tools_run) -> Optional[dict]:
     return last
 
 
+#: a word that says something is wrong on the screen
+_DEFECT_RE = re.compile(r"\b(?:overlap\w*|cover(?:s|ed|ing)?|hid(?:es?|den)|cuts?\s+off|cropped|clipped|runs?\s+(?:over|off)|behind"
+                        r"|falls?\s+through|black|blank|empty|missing|gone|stuck|frozen|torn|garbled|distorted|stretched|flicker\w*|wrong"
+                        r"|invisible|unreadable|broken|breaks?|fails?|failed|defects?|problems?|issues?|bugs?|errors?|glitch\w*)\b", re.I)
+_FIX_CLAIM_RE = re.compile(r"\bfixed\b|\bno\s+(?:more|longer)\b|\bsolved\b|\bresolved\b", re.I)
+_EVIDENCE_STOP = frozenset("the and with for that this there are was were has have its not but from over into page screen "
+                           "window image screenshot shows visible".split())
+
+
+def reports_the_problem(reply: str, evidence: str) -> bool:
+    """§5AV N-4: does ONE sentence of the reply state what the screenshot check saw: two of the check's own words, and
+    either a defect word or a negation, not both ("the menu covers part of the map", "the map is not visible"; not
+    "the menu does not overlap the map")? A reply that says it is fixed reports nothing: the check came after."""
+    s = str(reply or "")
+    if _FIX_CLAIM_RE.search(s):
+        return False
+    seen = {w for w in re.findall(r"[^\W\d_]{3,}", str(evidence or "").lower())} - _EVIDENCE_STOP
+    return any(bool(_DEFECT_RE.search(x)) is not bool(_NEGATION_RE.search(x)) and not claims_screen_success(x)
+               and len(seen & set(re.findall(r"[^\W\d_]{3,}", x.lower()))) >= 2 for x in _SENTENCE_END_RE.split(s))
+
+
 def screen_contradiction_note(reply: str, tools_run: Optional[list]) -> str:
     """§4VK: the footer for a reply that claims success after a screenshot check this turn saw a problem
     no later check of that picture cleared, or "". 16faf8b4: vision said "a solid black rectangle with no
@@ -2592,134 +2717,18 @@ def screen_contradiction_note(reply: str, tools_run: Optional[list]) -> str:
     if not prob:
         return ""
     claim = claims_screen_success(reply)
-    if not claim:
+    if not claim or reports_the_problem(reply, prob["evidence"]):
         return ""
     return (f"\n\n---\n**⚠ Contradicted by the screen:** this reply says \"{claim}\", but the last "
             f"screenshot check of `{os.path.basename(prob['target'])}` this turn saw: "
             f"\"{prob['evidence'] or 'a problem'}\". Treat it as NOT WORKING until a check shows it.")
 
 
-# ── §4XQ-2: a measurement claim needs a measurement that saw it ─────────────────────────────────────────────
-#: reqs 07657b05 ("the flame pixels are measurable in the screenshot" after a scan printed "orange flame pixels
-#: above hotbar: 0") and a7d401b9 ("confirmed on a pixel-level check" after the only pixel probe failed): the
-#: reply names a pixel / measured check as its proof
-_MEASURE_CLAIM_RE = re.compile(
-    r"\bpixel[- ]level\s+(?:check|test|scan|read(?:-?back)?|probe)"
-    r"|\bpixels?\s+(?:are|were|is|was)\s+(?:measurable|measured|counted|confirmed|detected)"
-    r"|\bpixel\s+(?:check|scan|count|probe|read-?back)s?\s+(?:confirm|show|prove|found)"
-    r"|\b(?:measured|counted)\s+(?:on|in)\s+(?:the\s+)?(?:screenshot|screen|frame|canvas)", re.I)
-_PIXEL_WORD_RE = re.compile(r"\bpixels?\b|readPixels", re.I)
-#: a count of zero in a measurement line: "flame pixels above hotbar: 0", "0 orange pixels"
-#: review r1 MAJOR: the zero must be the count the pixel word labels — no `:`/`=`/`,`/`;` between them ("red
-#: pixels: 1234, errors: 0" is not a zero count) — and a zero DIFFERENCE is a pass ("changed pixels vs baseline: 0")
-_ZERO_COUNT_RE = re.compile(r"(?<!changed )(?<!differing )(?<!mismatched )(?<!diff )\bpixels?\b"
-                            r"(?![^\n:=,;]{0,60}?\b(?:diff|differ|vs|baseline|mismatch))[^\n:=,;]{0,60}[:=][ \t]*0(?![\d.,])"
-                            r"|(?<![\d.,:])(?<!: )0[ \t]+(?:[A-Za-z-]+[ \t]+){0,3}pixels?\b"
-                            r"(?![^\n]{0,60}?\b(?:diff|differ|changed|vs|baseline|mismatch))", re.I)
-#: review r2: a non-zero count of pixels in the same result ("warm-lit pixels near pillar: 776")
-_NONZERO_COUNT_RE = re.compile(r"\bpixels?\b[^\n:=,;]{0,60}[:=][ \t]*[1-9]|(?<![\d.,])[1-9][\d,]*[ \t]+"
-                               r"(?:[A-Za-z-]+[ \t]+){0,3}pixels?\b", re.I)
-#: review r2: a line of code printed by a run (`grep`, `cat`) is source, not a count
-_FIRST_LINE_RE = re.compile(r"[^\n]*\S[^\n]*")
-
-
-def _exit_code(text: str):
-    """The run's own exit code — through the ONE anchored reader (§r41: no unanchored `EXIT CODE` search)."""
-    from ..tools.tool_failure import exec_exit_code
-    return exec_exit_code(text)
-
-
-_CODE_LINE_RE = re.compile(r"\b(?:const|let|var|int|float)\s+\w+\s*=|;\s*$|^\s*\d+[:-]\s")
-_CLAIM_STOP = frozenset({"pixel", "pixels", "the", "a", "an", "are", "is", "was", "were", "on", "in", "of", "and",
-                         "measurable", "measured", "counted", "confirmed", "check", "level", "screenshot", "screen"})
-#: review r1 m6: only a tool that RAN something measures (a file read of `const pixels = 0;` is source, not a count)
-_MEASURING_TOOLS = frozenset({"execute", "browser", "lab"})
-_MEASURE_FAIL_RE = re.compile(r"\b(?:TypeError|ReferenceError|SyntaxError)\b|\bis null\b"
-                              r"|\bis not defined\b|Cannot read propert", re.I)
-
-
-def claims_measurement(text: str) -> str:
-    """The first measurement claim in `text` ("confirmed on a pixel-level check", "pixels are measurable"), not
-    negated in its clause, or ""."""
-    s = str(text or "")
-    for m in _MEASURE_CLAIM_RE.finditer(s):
-        before = s[max(0, m.start() - 45):m.start()]
-        if _NEGATION_RE.search(_CLAUSE_END_RE.split(before)[-1] + " " + m.group(0)):
-            continue
-        return " ".join(m.group(0).split())[:80]
-    return ""
-
-
-def _zero_line(c: str, about: str):
-    """The match of a zero count in `c` that stands: not on a line of code, and — when the result also holds a
-    non-zero pixel count — on a line that shares a word with `about` (the claim's sentence: "flame")."""
-    words = {w for w in re.findall(r"[a-z]{3,}", str(about or "").lower()) if w not in _CLAIM_STOP}
-    lines = [ln for ln in c.splitlines() if not _CODE_LINE_RE.search(ln)]
-    nonzero = any(_NONZERO_COUNT_RE.search(ln) for ln in lines)
-    for ln in lines:
-        z = _ZERO_COUNT_RE.search(ln)
-        if not z:
-            continue
-        if not nonzero or words & set(re.findall(r"[a-z]{3,}", ln.lower())):
-            return ln
-    return None
-
-
-def last_pixel_measurement(tools_run, about: str = "") -> Optional[dict]:
-    """The request's LAST tool result that measured pixels (names pixels; not a vision look — those are the
-    screen check's), as {"tool", "bad", "line"}: bad is "zero" (a count of 0), "failed" (an error or a non-zero
-    exit) or "" (a measurement that found something). None when no tool measured pixels."""
-    last = None
-    for t in (tools_run or []):
-        if not isinstance(t, dict) or t.get("_synthetic") or _name(t) not in _MEASURING_TOOLS:
-            continue
-        c = str(t.get("content") or "")
-        if not _PIXEL_WORD_RE.search(c):
-            continue
-        z = _zero_line(c, about)
-        # review r1 m6: an error counts only on a line that names pixels, or as the run's own non-zero exit
-        f = None if z else next((m for ln in c.splitlines() if _PIXEL_WORD_RE.search(ln)
-                                 for m in [_MEASURE_FAIL_RE.search(ln)] if m), None) \
-            or (None if z or _exit_code(c) in (None, 0) else _FIRST_LINE_RE.search(c))
-        hit = z or f
-        line = ""
-        if z:
-            line = " ".join(z.split())[:200]
-        elif hit:
-            st = c.rfind("\n", 0, hit.start()) + 1
-            en = c.find("\n", hit.end())
-            line = " ".join(c[st:en if en != -1 else len(c)].split())[:200]
-        last = {"tool": _name(t), "bad": "zero" if z else "failed" if f else "", "line": line}
-    return last
-
-
-def measurement_contradiction_note(reply: str, tools_run: Optional[list]) -> str:
-    """§4XQ-2: the footer for a reply that names a pixel / measured check as proof when the request's last pixel
-    measurement counted zero or failed — or when no tool measured pixels at all; "" otherwise."""
-    claim = claims_measurement(reply)
-    if not claim:
-        return ""
-    s = str(reply or "")
-    at = s.find(claim)
-    st = max((x.end() for x in _SENTENCE_END_RE.finditer(s, 0, max(at, 0))), default=0)
-    en = _SENTENCE_END_RE.search(s, max(at, 0) + len(claim))
-    m = last_pixel_measurement(tools_run, s[st:en.start() if en else len(s)])
-    if m and not m["bad"]:
-        return ""
-    if m is None:
-        seen = "no tool measured pixels this turn"
-    elif m["bad"] == "zero":
-        seen = f"the last pixel measurement counted zero: \"{m['line']}\""
-    else:
-        seen = f"the last pixel measurement failed: \"{m['line']}\""
-    return (f"\n\n---\n**⚠ Not backed by a measurement:** this reply says \"{claim}\", but {seen}. "
-            "Treat that check as NOT DONE.")
-
-
 # ── §4XQ-5: a link only the agent's own machine can open ───────────────────────────────────────────────────
 #: req c43fa313: the only link was http://localhost:8100/ ("press Play and walk") — the owner, on another device,
 #: asked "have you deployed it?"
 _LOCAL_LINK_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?![\w.-])(?::\d+)?[^\s)\]>*`]*", re.I)
+_LINK_PORT_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::(\d+))?", re.I)
 _ANY_LINK_RE = re.compile(r"https?://[^\s)\]>*`]+", re.I)
 _SERVING_TOOLS = frozenset({"run", "lab", "browser"})
 
@@ -2732,9 +2741,24 @@ _SENDS_TO_LINK_RE = re.compile(r"\b(?:press|click|open (?:it|this|that|the)|play
                                r"go to|visit|point your browser|have a look|take a look|enjoy)\b", re.I)
 
 
+def _served_ports(tools_run) -> set:
+    """§5AV n10: the ports of this machine something of this request serves or opened: a `run` / `lab` row's port, the
+    address a `browser` call was given."""
+    ports = set()
+    for t in (tools_run or []):
+        if not isinstance(t, dict) or _name(t) not in _SERVING_TOOLS:
+            continue
+        said = str(_args_of(t)) + ("" if _name(t) == "browser" else "\n" + str(t.get("content") or "")[:2000])
+        ports |= {p or "80" for p in _LINK_PORT_RE.findall(said)}
+        if _name(t) != "browser":
+            ports |= {a or b for a, b in re.findall(r"\bport[ =:'\"]{1,4}(\d{2,5})\b|[: ](\d{4,5})\b", said)}
+    return ports
+
+
 def local_link_note(reply: str, tools_run: Optional[list], request: str = "") -> str:
-    """§4XQ-5: the footer for a reply whose ONLY links are localhost ones, in a request that served something
-    (a `run`, `lab` or `browser` call) — "" otherwise. A download path (/api/download/…) is not a link here."""
+    """§4XQ-5: the footer for a reply whose ONLY links are localhost ones, in a request that served or opened that port
+    (`_served_ports`; §5AV n10: "open http://localhost:3000" after installing Grafana is the owner's own machine) — ""
+    otherwise. A download path (/api/download/…) is not a link here."""
     s = str(reply or "")
     # review r1 m5: a link in a code span, or one the sentence says something listens / binds on, is not offered
     prose = re.sub(r"```.*?```|`[^`\n]*`", " ", s, flags=re.S)
@@ -2749,7 +2773,9 @@ def local_link_note(reply: str, tools_run: Optional[list], request: str = "") ->
         return ""
     if any(not _LOCAL_LINK_RE.match(u) for u in _ANY_LINK_RE.findall(prose)):
         return ""
-    if not any(isinstance(t, dict) and _name(t) in _SERVING_TOOLS for t in (tools_run or [])):
+    ports = _served_ports(tools_run)
+    local = [u for u in local if (_LINK_PORT_RE.match(u).group(1) or "80") in ports]
+    if not local:
         return ""
     if not (_WANTS_LINK_RE.search(str(request or "")) or _SENDS_TO_LINK_RE.search(prose)):
         return ""

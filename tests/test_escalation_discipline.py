@@ -1737,13 +1737,10 @@ def test_mechanical_counters_render_in_the_md_report():
     assert "replaced-uncertain: 2" in md
 
 
-def test_learning_health_renders_mechanical_categories(tmp_path,
-                                                       monkeypatch):
-    """F4 pin: the health render must explain every ledger outcome or
-    the mechanical layer reads as inert."""
+def test_learning_health_counts_mechanical_categories(tmp_path):
+    """F4 pin: every ledger outcome has its own bucket. The report row that
+    printed them went in §5AV (the judge that wrote the ledger is off)."""
     import json as _json
-    monkeypatch.setenv("GHOST_HOME", str(tmp_path))
-    (tmp_path / "memory").mkdir(parents=True)
     led = tmp_path / "verifier"          # ledger lives beside memory/
     led.mkdir(parents=True)
     rows = [
@@ -1755,11 +1752,9 @@ def test_learning_health_renders_mechanical_categories(tmp_path,
     (led / "escalations.jsonl").write_text(
         "\n".join(_json.dumps(r) for r in rows))
     from ghost_agent.core import learning_health as lh
-    text = lh.render_learning_health(tmp_path / "memory")
-    assert "mech-dismissed" in text
-    assert "mech-upheld" in text
-    assert "truncation-guarded" in text
-    assert "replaced-uncertain" in text
+    arm = lh._escalation_health(led / "escalations.jsonl")["arms"]["claim/refute"]
+    assert (arm["mechanically_dismissed"], arm["mechanically_upheld"], arm["truncation_guard"],
+            arm["replaced_uncertain"]) == (2, 1, 1, 1)
 
 
 # ── Round-4 regressions (2026-08-07): the claimward agent test, and

@@ -1692,42 +1692,6 @@ async def test_the_tool_output_summary_is_told_the_added_messages(monkeypatch, t
     assert "TAILMARK" not in shield[0]                       # s2-r3: additions bounded (2,000)
 
 
-async def test_the_verifier_reads_the_added_messages(mock_context, tmp_path):
-    """step 2: the judge's request view is the request plus what the user
-    added — judged against the first message alone it refutes a reply that
-    followed the addition."""
-    from ghost_agent.core.agent import GhostAgent
-    agent = GhostAgent(mock_context)
-    agent.context.sandbox_dir = str(tmp_path)
-    agent.context.current_project_id = None
-    agent.context.project_store = None
-    seen = []
-
-    async def judge(*a, **k):
-        seen.append(str(k) + str(a))
-        return None
-    verifier = MagicMock()
-    verifier.llm_client = MagicMock()
-    for name in ("verify_response", "verify", "verify_turn", "run", "verify_claim",
-                 "verify_code_output", "verify_visual"):
-        setattr(verifier, name, judge)
-    agent.context.verifier = verifier
-    agent._is_strict_trivial_chat = lambda lc: False
-    req = "find the population of Lyon " + "with care " * 600          # longer than the judge's cut
-    tools = [{"name": "web_search", "arguments": {"query": "lyon population"},
-              "content": "### 1. Lyon has 522,000 inhabitants", "result": "### 1. Lyon has 522,000 inhabitants"}]
-    tok = qm.begin_request()
-    try:
-        qm.note_delivered("and of Marseille too")
-        await agent._compute_verifier_verdict(
-            tools_run_this_turn=tools, messages=[{"role": "user", "content": req}],
-            final_ai_content="Lyon has 522,000 inhabitants.", last_user_content=req, lc=req.lower(),
-            req_id="v1", trajectory_id="v1")
-    finally:
-        qm.end_request(tok)
-    assert seen and any("and of Marseille too" in s for s in seen)       # inside the 4,000 cut
-
-
 def test_the_diagnostic_reminder_names_the_added_messages():
     from ghost_agent.core.agent import _live_request_reminder
     assert _live_request_reminder("") == ""
@@ -2215,7 +2179,7 @@ async def test_the_placement_below_an_honoured_opening_stays_after_a_delivery():
     try:
         qm.note_delivered("also add the source link please")
         a = make_fin_agent()
-        a._take_active_correction = _MM(return_value="⚠ CORRECTION: earlier verdict revised.\n\n---\n\n")
+        a._take_owner_rule_banner = _MM(return_value="⚠ CORRECTION: earlier verdict revised.\n\n---\n\n")
         out, _, _ = await a._finalize_and_return(_fs(
             final_ai_content="BLUF: all clear.\n\nDetails follow here.",
             last_user_content='Begin your response with "BLUF:"'))
@@ -2363,7 +2327,7 @@ async def test_the_placement_follows_the_phrase_the_hoist_used():
         qm.note_delivered("also mention the deploy")
         a = make_fin_agent()
         a._active_project_constraints = lambda **k: ["Start with: SUMMARY"]
-        a._take_active_correction = _MM(return_value="CORRECTION: earlier verdict revised.\n\n---\n\n")
+        a._take_owner_rule_banner = _MM(return_value="CORRECTION: earlier verdict revised.\n\n---\n\n")
         out, _, _ = await a._finalize_and_return(_fs(
             final_ai_content=reply, last_user_content="Explain the build.\nStart with: HELLO THERE"))
     finally:
@@ -2378,7 +2342,7 @@ async def test_a_reply_that_does_not_open_with_the_phrase_gets_a_plain_prepend()
     try:
         qm.note_delivered("skip the BLUF, just answer")
         a = make_fin_agent()
-        a._take_active_correction = _MM(return_value="CORRECTION: earlier verdict revised.\n\n---\n\n")
+        a._take_owner_rule_banner = _MM(return_value="CORRECTION: earlier verdict revised.\n\n---\n\n")
         out, _, _ = await a._finalize_and_return(_fs(
             final_ai_content="All clear.\n\nDetails follow here.",
             last_user_content='Begin your response with "BLUF:"'))

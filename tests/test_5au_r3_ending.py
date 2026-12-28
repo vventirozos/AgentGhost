@@ -371,7 +371,7 @@ async def test_the_note_under_an_answer_quotes_the_evidence_to_the_owner_only(wh
     r = E.req(headers=READERS[who], stream=False)
     await r.task
     said = shown(r)[0]
-    assert "**Verifier note:**" in said and (CANARY in said) is (who == "owner"), said
+    assert "**Not corrected:**" in said and (CANARY in said) is (who == "owner"), said
     assert (A.VERIFIER_NOTE_PLAIN in said) is (who != "owner")
     assert strip_system_notes(said).strip() == "The slot lags."
 

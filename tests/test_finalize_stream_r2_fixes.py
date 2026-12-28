@@ -146,7 +146,7 @@ class TestHeadInsertFenceAware:
     @pytest.mark.asyncio
     async def test_block_never_lands_inside_a_code_fence(self):
         a = make_fin_agent()
-        a._take_active_correction = MagicMock(
+        a._take_owner_rule_banner = MagicMock(
             return_value="NOTE_BLOCK_XYZ\n\n---\n\n")
         reply = ("BLUF: patch below fixes it.\n```python\ndef f():\n\n"
                  "    return 1\n```\n\nDone.")

@@ -107,11 +107,25 @@ async def test_an_image_turn_opens_the_visual_gate_without_a_visual_word(tmp_pat
     assert res is not None and res.verdict == VV.CONFIRMED and not getattr(res, "unseen_image_capped", False)
 
 
-async def test_an_image_turn_with_no_pixel_verdict_is_capped(tmp_path):
-    res, vv = await _verdict(tmp_path, image=True, visual=None)
-    vv.assert_awaited_once()
-    assert res is not None and res.verdict == VV.UNCERTAIN and res.confidence <= 0.6
-    assert res.unseen_image_capped is True
+@pytest.mark.parametrize("visual", [
+    None, RuntimeError("vision node down"),
+    VerifyResult(verdict=VV.UNCERTAIN, confidence=0.5, reasoning="hmm", issues=[]),
+    VerifyResult(verdict=VV.REFUTED, confidence=0.5, reasoning="maybe", issues=["x"]),
+], ids=["no answer", "vision down", "uncertain", "weak refute"])
+async def test_an_image_nobody_could_judge_gets_no_verdict(tmp_path, visual):
+    """§5AV, judge off: the pixels are the only thing that can speak for an
+    image. World where it fails: an undecided or failed look becomes the
+    turn's verdict. (With the judge on its CONFIRMED was capped instead:
+    tests/test_judge_only.py.)"""
+    res, vv = await _verdict(tmp_path, image=True, visual=visual)
+    assert vv.await_count >= 1
+    assert res is None
+
+
+async def test_a_text_turn_never_looks_and_gets_no_verdict(tmp_path):
+    res, vv = await _verdict(tmp_path, image=False, visual=None)
+    vv.assert_not_awaited()
+    assert res is None
 
 
 async def test_a_visual_refute_still_overrides(tmp_path):
@@ -120,86 +134,14 @@ async def test_a_visual_refute_still_overrides(tmp_path):
     assert res.verdict == VV.REFUTED
 
 
-async def test_a_text_turn_is_untouched(tmp_path):
-    res, vv = await _verdict(tmp_path, image=False, visual=None)
-    vv.assert_not_awaited()
-    assert res is not None and res.verdict == VV.CONFIRMED and res.confidence == 0.95
-
-
 def test_generated_images_helper_reads_the_success_line():
     assert _turn_generated_images([{"name": "image_generation", "content": SUCCESS.format(name="gen_z.png")}]) == ["gen_z.png"]
 
 
 
 
-async def _refuting_verdict(tmp_path, issue, tool_body, extra_rows=None):
-    """Replay through `_compute_verifier_verdict` with the judge saying
-    exactly what the live judge said."""
-    ctx = make_context()
-    agent = GhostAgent(ctx)
-    agent.context.sandbox_dir = str(tmp_path)
-    agent.context.current_project_id = None
-    agent.context.project_store = None
-    agent.context.trajectory_collector = None
-    verifier = MagicMock()
-    verifier.llm_client = MagicMock()
-
-    async def judge(*a, **k):
-        return VerifyResult(verdict=VV.REFUTED, confidence=0.9, reasoning="r", issues=[issue])
-    for name in ("verify_response", "verify", "verify_turn", "run", "verify_claim", "verify_code_output"):
-        setattr(verifier, name, judge)
-    verifier.verify_visual = AsyncMock(return_value=None)
-    agent.context.verifier = verifier
-    agent._is_strict_trivial_chat = lambda lc: False
-    req = "create schematics for the thing as an html file"
-    (tmp_path / "engine_schematic.html").write_text(SIX_CARDS_DOC, encoding="utf-8")
-    # the production write receipt never echoes content (tools/file_system.py); the
-    # guard must read the written file back off disk to reach the live case
-    tools = [{"name": "file_system", "arguments": {"operation": "write", "path": "engine_schematic.html"},
-              "content": tool_body, "result": tool_body}]
-    tools = tools + list(extra_rows or [])
-    reply = "Here's your schematic — six spec cards and three views, in engine_schematic.html."
-    res, _ = await agent._compute_verifier_verdict(
-        tools_run_this_turn=tools, messages=[{"role": "user", "content": req}],
-        final_ai_content=reply, last_user_content=req, lc=req.lower(), req_id="s1", trajectory_id="s1")
-    return res
-
-
 RECEIPT = ("SUCCESS: Wrote 1200 chars to 'engine_schematic.html'. Script-side path (from sandbox cwd): "
            "'engine_schematic.html'.")                     # the production receipt text (tools/file_system.py)
-
-
-async def test_the_removed_stand_downs_leave_the_live_refutes_refuted(tmp_path):
-    """Both live issues reach the verdict unchanged: no lexical rule decides
-    whether a judge's issue is a contradiction any more."""
-    res = await _refuting_verdict(tmp_path, LIVE_INABILITY, RECEIPT, extra_rows=[VISION_FAILED_ROW])
-    assert res is not None and res.verdict == VV.REFUTED
-    res2 = await _refuting_verdict(tmp_path, LIVE_FABRICATION, RECEIPT)
-    assert res2 is not None and res2.verdict == VV.REFUTED
-    from ghost_agent.core.agent import GhostAgent
-    assert not hasattr(GhostAgent, "_stand_down_instrument_failure_refute")
-    assert not hasattr(GhostAgent, "_stand_down_refute_on_present_term")
-
-
-async def test_an_indecisive_pixel_verdict_does_not_count_as_seen(tmp_path):
-    """R4 review: an UNCERTAIN (or a REFUTED below 0.7) from the vision node
-    counted as "seen", and the text judge's CONFIRMED stood uncapped."""
-    for vv in (VerifyResult(verdict=VV.UNCERTAIN, confidence=0.9, reasoning="hmm", issues=[]),
-               VerifyResult(verdict=VV.REFUTED, confidence=0.5, reasoning="maybe", issues=["x"])):
-        res, _ = await _verdict(tmp_path, image=True, visual=vv)
-        assert res is not None and res.verdict == VV.UNCERTAIN and res.unseen_image_capped is True
-
-
-async def test_the_cap_is_stamped_for_the_override_report(tmp_path):
-    res, _ = await _verdict(tmp_path, image=True, visual=None)
-    assert "image-unseen" in str(getattr(res, "override", "") or getattr(res, "override_chain", "") or res.__dict__)
-
-
-
-async def test_a_vision_failure_still_caps_the_image_turn(tmp_path):
-    """R6: the cap sat inside the try; an exception before it skipped it."""
-    res, _ = await _verdict(tmp_path, image=True, visual=RuntimeError("vision node down"))
-    assert res is not None and res.verdict == VV.UNCERTAIN and res.unseen_image_capped is True
 
 
 async def test_the_generated_image_is_the_one_judged(tmp_path):

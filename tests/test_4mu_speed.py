@@ -118,35 +118,6 @@ def test_a_lead_is_resent_after_a_retract_and_never_twice():
     assert tap.sent == banner + ANSWER and tap.sent.count("Correction") == 1
 
 
-def test_the_agent_leads_the_stream_only_without_a_start_with_rule():
-    from ghost_agent.core.agent import GhostAgent
-    agent = GhostAgent.__new__(GhostAgent)
-    plain = [{"role": "user", "content": "what's new in postgres 19?"}]
-    agent._active_project_constraints = lambda **k: []
-    assert agent._start_with_rule_for(plain) is False
-    # the SAME constraint sources the finalize reads (`_head_insert_below_start_with`)
-    agent._active_project_constraints = lambda **k: ["Start your reply with: Verdict"]
-    assert agent._start_with_rule_for(plain) is True
-
-    def boom(**k):
-        raise RuntimeError("x")
-    agent._active_project_constraints = boom
-    assert agent._start_with_rule_for(plain) is True                # unsure → no lead
-
-
-def test_consuming_a_correction_sets_the_streams_lead():
-    import ast
-    import inspect
-    import textwrap
-    from ghost_agent.core import agent as A
-    fn = next(n for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(A.GhostAgent))))
-              if isinstance(n, ast.FunctionDef) and n.name == "_consume_pending_corrections")
-    src = ast.unparse(fn)
-    i = src.index("self._active_correction = banner + '---\\n\\n'")
-    assert "_tap_c.set_lead(_owner_rule_banner_ctx.get() + self._active_correction)" in src[i:i + 700]   # §4MZ: rule line + correction
-    assert "not self._start_with_rule_for(messages)" in src[i:i + 700]
-
-
 # ── what waits is visible ──────────────────────────────────────────────
 
 def test_a_wait_on_the_turn_lock_is_logged_before_it_happens():
