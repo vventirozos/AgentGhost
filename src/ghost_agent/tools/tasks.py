@@ -515,7 +515,7 @@ def _tell_owner(job_id: str, name: str, text: str) -> None:
         logger.warning("scheduled task %s (%s): %s", job_id, name, text)
         return
     try:
-        tell(job_id, name, text)
+        tell(job_id, name, text)  # pylint: disable=not-callable  # main.py fills it in
     except Exception as e:  # noqa: BLE001
         logger.warning("scheduled task %s: the owner could not be told (%s): %s", job_id, e, text)
 
