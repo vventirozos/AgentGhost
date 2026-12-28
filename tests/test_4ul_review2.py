@@ -610,11 +610,16 @@ async def test_a_model_server_abort_is_not_a_free_retry(turns_on, monkeypatch, s
     async def go(agent, kw):
         return "[ATTEMPT_ABORTED_UPSTREAM] the model server returned 503"
     _turn(monkeypatch, store, go, [])
+    from ghost_agent.core import project_advancer as PA
+    res = await _unattended_step(store, pid)
+    assert res.task_id == tid and "model server failed" in res.summary
+    again = await _unattended_step(store, pid)
+    assert again.task_id is None and "tries again" in again.summary      # §5AZ: it waits, never spins…
+    monkeypatch.setattr(PA, "SERVER_RETRY_S", 0.0)
     for _ in range(3):
         res = await _unattended_step(store, pid)
-    assert res.classification == "blocked" and "model server failed" in res.summary
     md = store.get_project(pid)["metadata"]
-    assert int(md.get("no_progress_streak") or 0) >= 3 or md.get("autopilot_rest")   # rests, never spins
+    assert res.task_id == tid and not md.get("no_progress_streak") and not md.get("autopilot_rest")   # …nor rests
     assert _steps_today(store, pid) == 0                            # nothing ran: no day spent
 
     pid2, tid2 = _project(store, "Build b → b.py")                 # the owner's request did take the slot

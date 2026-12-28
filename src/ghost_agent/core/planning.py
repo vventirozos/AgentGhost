@@ -170,8 +170,10 @@ class TaskTree:
     def update_status(self, task_id: str, status: TaskStatus, result: str = "",
                       failure_reason: str = "", actual_tool: str = "",
                       human_approved: bool = False, postconditions_waived: bool = False,
-                      wait=None):
-        """``postconditions_waived`` (§4SU Phase 1): the close's checker
+                      wait=None, siblings_go_on: bool = False):
+        """``siblings_go_on`` (§5AZ): with FAILED — the code gave up on one step (attempts used up, a turn that
+        closed nothing); the parent's other steps still get their turn, and the parent settles when they are done.
+        ``postconditions_waived`` (§4SU Phase 1): the close's checker
         (core.task_close) already judged the postconditions and the waiver
         was recorded — the textual demotion below is not re-applied.
         ``wait`` (§4SU Phase 3): (wait_on, wait_code, wait_why) for a
@@ -229,6 +231,9 @@ class TaskTree:
                 # its other children were never handed out
                 self._check_parent_unblock(node.parent_id)
                 self._check_parent_completion(node.parent_id)
+                self._settle_failed_parents(node)
+            elif status == TaskStatus.FAILED and siblings_go_on:
+                self._settle_failed_parents(node, node.id)
             elif status in [TaskStatus.FAILED, TaskStatus.BLOCKED]:
                 self._check_parent_failure(node.parent_id)
             elif status in (TaskStatus.PENDING, TaskStatus.READY):
@@ -556,6 +561,43 @@ class TaskTree:
                     parent.failure_reason = "All BEST-dependency children failed"
                 self._check_parent_unblock(parent.parent_id)   # r7: a roll-up close lifts the block above too
                 self._check_parent_completion(parent.parent_id, visited)
+
+    def _can_still_run(self, node_id: str, seen: set) -> bool:
+        """Open, and not waiting (through ``depends_on``) on work that failed or is blocked."""
+        node = self.nodes.get(node_id)
+        if node is None or node_id in seen:
+            return True
+        if node.status in (TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.BLOCKED):
+            return node.status == TaskStatus.DONE
+        return all(self._can_still_run(d, seen | {node_id}) for d in self.open_dependencies(node_id))
+
+    def _settle_failed_parents(self, node: "TaskNode", failed_id: str = "") -> None:
+        """§5AZ: up from ``node``: an open ALL parent with a failed child and no other child that can still run is
+        FAILED, naming the failed step — FAILED, not BLOCKED, so later work of the plan is not held (§4UL M1). While
+        another child can run it stays as it is. ``failed_id``: the child that failed just now — a parent that is
+        not such a case (ANY, BEST, alternatives to try, a wait of its own) goes the usual way."""
+        seen: set = set()
+        while node.parent_id in self.nodes and node.parent_id not in seen:
+            seen.add(node.parent_id)
+            parent = self.nodes[node.parent_id]
+            if parent.status == TaskStatus.DONE and not failed_id:
+                node = parent                   # closed by the roll-up just now: the one above it may settle
+                continue
+            kids = [self.nodes[c] for c in parent.children if c in self.nodes]
+            bad = [k for k in kids if k.status == TaskStatus.FAILED]
+            if (parent.dependency_type != DependencyType.ALL or any(a in self.nodes for a in parent.alternatives)
+                    or parent.status not in (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.IN_PROGRESS)):
+                if failed_id:
+                    self._check_parent_failure(parent.id)
+                return
+            if bad and not any(k.status != TaskStatus.DONE and self._can_still_run(k.id, set()) for k in kids):
+                parent.status = TaskStatus.FAILED
+                parent.failure_reason = ("a step of it failed: " + "; ".join(
+                    " ".join(str(k.description or "").split())[:80] for k in bad))[:500]
+                failed_id = parent.id
+            elif failed_id:
+                return                          # its other steps go on
+            node = parent
 
     def _check_parent_unblock(self, parent_id: str, visited: set = None):
         """The reverse of the failure cascade: a BLOCKED parent whose children
@@ -1127,7 +1169,7 @@ class ProjectPlan:
     def update_status(self, task_id: str, status: TaskStatus,
                       result: str = "", failure_reason: str = "",
                       actual_tool: str = "", human_approved: bool = False,
-                      postconditions_waived: bool = False, wait=None):
+                      postconditions_waived: bool = False, wait=None, siblings_go_on: bool = False):
         """Cascade through the in-memory tree, then persist every node
         whose state changed as a side effect.
 
@@ -1152,7 +1194,7 @@ class ProjectPlan:
                                 actual_tool=actual_tool,
                                 human_approved=human_approved,
                                 postconditions_waived=postconditions_waived,
-                                wait=wait)
+                                wait=wait, siblings_go_on=siblings_go_on)
         self._persist_changes(before, _snapshot)
 
     @staticmethod

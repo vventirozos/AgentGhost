@@ -503,11 +503,12 @@ def _writer_label() -> str:
         return ""
 
 
-def _may_reopen(prev: str) -> bool:
+def _may_reopen(prev: str, by_rollup: bool = False) -> bool:
     """§5AZ: may this write take a project out of ``prev`` because open work appeared in it? PAUSED and DONE are the
     owner's word: unattended work adds its task and leaves them. FAILED, NEEDS_USER and BLOCKED are the roll-up's
-    own reading of the tasks, so new open work changes them whoever adds it."""
-    return prev not in _OWNER_SET or _writer_label() not in _UNATTENDED_LABELS
+    own reading of the tasks, so new open work changes them whoever adds it; so is a DONE from before §4UM
+    (``by_rollup``, `closed_by_rollup`)."""
+    return by_rollup or prev not in _OWNER_SET or _writer_label() not in _UNATTENDED_LABELS
 
 
 def _sweep_request_id() -> str:
@@ -2879,7 +2880,8 @@ class ProjectStore:
                 # DONE on 2026-07-11. ARCHIVED and RELEASED stay excluded:
                 # deliberate end-states, resurrect explicitly.
                 if (prev in ("DONE", "FAILED", "PAUSED", "NEEDS_USER",
-                             "BLOCKED") and _may_reopen(prev)):
+                             "BLOCKED")
+                        and _may_reopen(prev, prev == "DONE" and self.closed_by_rollup(project_id))):
                     cur = conn.execute(
                         "UPDATE projects SET updated_at = ?, status = 'ACTIVE' "
                         "WHERE id = ? AND status = ?",
@@ -3095,7 +3097,8 @@ class ProjectStore:
                 # status enum omits ACTIVE, so the revived task was
                 # permanently unreachable. ARCHIVED/RELEASED stay excluded
                 # (deliberate end-states), same as add_task.
-                if prev in ("DONE", "FAILED", "PAUSED", "NEEDS_USER", "BLOCKED") and _may_reopen(prev):
+                if prev in ("DONE", "FAILED", "PAUSED", "NEEDS_USER", "BLOCKED") and _may_reopen(
+                        prev, prev == "DONE" and self.closed_by_rollup(row["project_id"])):
                     rcur = conn.execute(
                         "UPDATE projects SET status = 'ACTIVE', updated_at = ? "
                         "WHERE id = ? AND status = ?",

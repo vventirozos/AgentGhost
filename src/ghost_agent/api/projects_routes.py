@@ -423,7 +423,8 @@ async def advance_project(pid: str, request: Request):
     # an unattended step that starts after it sees it, one that started before it is seen here.
     from ..core.project_advancer import (_owner_batch_enter, _owner_batch_heartbeat, _owner_batch_leave,
                                          unattended_step_live)
-    _mine = await asyncio.to_thread(_owner_batch_enter, store, pid)
+    # (no await: a client that hangs up while a thread sets the marker left it set, with nobody to take it away)
+    _mine = _owner_batch_enter(store, pid)
     if _mine is None:
         raise HTTPException(409, "another run of yours is advancing this project now — wait for it to finish; "
                                  "nothing was started")
