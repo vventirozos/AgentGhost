@@ -807,7 +807,8 @@ from ..utils.host_paths import MAX_TREE_DEPTH as _COPY_MAX_DEPTH  # noqa: E402
 
 
 def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
-                      dirs_exist_ok: bool = False, src_root=None, dest_root=None) -> list:
+                      dirs_exist_ok: bool = False, src_root=None, dest_root=None,
+                      max_file_bytes: "int | None" = None) -> list:
     """Copy a tree the sandbox controls without ever following a symlink.
     Returns the list of skipped entries (each a short reason string).
 
@@ -830,7 +831,8 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
 
     ``root`` bounds which symlinks are RECREATED: a link resolving outside
     it is dropped, so the copy carries no escape hatch either. ``ignore``
-    has `shutil.copytree`'s signature ``(dirpath, names) -> set``.
+    has `shutil.copytree`'s signature ``(dirpath, names) -> set``. A file over
+    ``max_file_bytes`` is skipped with a reason.
 
     Residual, accepted: the TOP-level ``src`` is opened without
     ``O_NOFOLLOW`` because the caller resolved it through `_get_safe_path`,
@@ -868,7 +870,13 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
     def _copy_dir(dirpath: Path, dfd: int, dst: Path, dpfd: int, dname: str, depth: int = 0) -> None:
         """Copy the directory open at ``dfd`` into ``dname`` under the
         destination parent open at ``dpfd`` (``dst`` is its display path)."""
-        names = sorted(os.listdir(dfd))
+        try:
+            names = sorted(os.listdir(dfd))
+        except OSError as e:             # §5AZ r2: a folder that cannot be listed is one entry, not the whole copy
+            if dst == dest or e.errno in _FD_EXHAUSTED_ERRNOS:
+                raise
+            skipped.append(f"{dirpath}: could not be listed ({e.__class__.__name__})")
+            return
         ignored = set(ignore(str(dirpath), list(names))) if ignore is not None else set()
         # ⚠ THE DESTINATION-SIDE GUARD MUST COVER THE DIRECTORY TOO (§4GK
         # round 5). Round 4 wrapped only the regular-file write, so
@@ -977,6 +985,9 @@ def copytree_nofollow(src: Path, dest: Path, root: Path, *, ignore=None,
             if not _stat.S_ISREG(st.st_mode):
                 skipped.append(f"{dirpath / name}: not a regular file "
                                "(FIFO, socket or device node)")
+                continue
+            if max_file_bytes is not None and st.st_size > max_file_bytes:
+                skipped.append(f"{dirpath / name}: {st.st_size >> 20} MB, over the {max_file_bytes >> 20} MB limit")
                 continue
             try:
                 fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)

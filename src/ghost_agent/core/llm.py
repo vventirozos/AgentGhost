@@ -248,6 +248,11 @@ class BackgroundDeferred(RuntimeError):
     The caller gets this instead and its job retries in a later window."""
 
 
+class SummaryNotWritten(RuntimeError):
+    """§5AZ r2: the model did not write the diary or the workspace summary (any failure, an empty answer
+    included) and an earlier text stands: it is kept, and the idle job tries again soon."""
+
+
 class LaneDeferred(BackgroundDeferred):
     """§4OT r4: a deferred verdict's main call gave up waiting behind ANOTHER
     verdict (the one-at-a-time lane), not behind a live request."""
