@@ -358,6 +358,11 @@ def job_visible_to_caller(j) -> bool:
         return True
     if _owner_turn or str((j.meta or {}).get("started_by") or "") == _caller:
         return True
+    # §5BA: the turns of one project task (`sub-ptask-<task>-<hex>`) are one worker: the task waits for the job its last
+    # turn started, and its next turn was refused the result
+    from ..core.project_turns import TASK_TURN_RID_PREFIX
+    if _caller.startswith(TASK_TURN_RID_PREFIX):
+        return str((j.meta or {}).get("started_by") or "").startswith(_caller.rsplit("-", 1)[0] + "-")
     # r1: a job's own WAKE turn (`job-<sid>`, `job-job-<sid>`,
     # `sub-job-<sid>` …) owns that job — it was refused its full result
     _sid = str((j.meta or {}).get("sandbox_job_id") or "")

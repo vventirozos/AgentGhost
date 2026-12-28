@@ -2148,7 +2148,8 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
     from .coding_loop import run_leaf_turn
     from .planning import ProjectPlan, TaskStatus
     from .project_advancer import (AdvanceResult, MODEL_SERVER_FAILED_PREFIX, OUT_OF_TIME_PREFIX, _HELD_MARK,
-                                   JOB_WAIT_PREFIX, _increment_budget, _task_job_running, _work_log_step)
+                                   JOB_WAIT_PREFIX, _increment_budget, _job_live, _jobs_of, _task_job_running,
+                                   _work_log_step)
     from .project_safety import record_runtime
     t0 = started_at or time.time()
     tid = nxt.id
@@ -2578,7 +2579,9 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         if status == "IN_PROGRESS" and await asyncio.to_thread(_task_job_running, context, tid):
             # §5AZ: "the build runs in the background, I go on when it ends" is a task that waits, not one that failed
             _release("waiting for its background job")
-            _work_log_step(store, project_id, nxt, outcome="reopened", note="its background job still runs")
+            _work_log_step(store, project_id, nxt, outcome="reopened",
+                           note="it waits for its background job "
+                                + ", ".join(str(e.get("id")) for e in _jobs_of(context, tid) if _job_live(e)))
             _event("job_wait")
             return AdvanceResult(True, tid, classification, f"{JOB_WAIT_PREFIX}: {head or '(no reply)'}")
         if status == "IN_PROGRESS":

@@ -1943,6 +1943,8 @@ async def lifespan(app):
         )
         from .core.erase_all import tell_owner
         tell_owner(context)
+        from .core.erased_copies import start_purging
+        start_purging(context)                  # §5BA: a kept copy older than 7 days is deleted
     except Exception as e:
         pretty_log("Activity Ledger Failed", f"{type(e).__name__}: {e}",
                    level="WARNING", icon=Icons.WARN)
@@ -3047,8 +3049,8 @@ def main():
     from .core import erase_all as _erase_all
     _erased = _erase_all.run_if_requested(base_dir, streams=(1, 2))
     if _erased:
-        print("🧹 Erase request from the last run " + ("carried out" if _erased["ok"] else "was not valid: nothing erased"),
-              flush=True)
+        _what = "Undo of an erase" if _erased.get("undo") else "Erase request from the last run"
+        print(f"🧹 {_what} " + ("carried out" if _erased["ok"] else "not carried out: nothing erased"), flush=True)
 
     # §4WU: this boot's code version → the deploy record + the snapshot of the
     # running code that `introspect` manual/code/changes read (a daemon thread:

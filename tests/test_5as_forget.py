@@ -633,7 +633,7 @@ def test_what_failed_is_tried_again_at_the_next_start_and_only_that(tmp_path, mo
     start erases everything again (and with it what the owner did since)."""
     home = _home(tmp_path)
     real = _stick(monkeypatch, {"ladder.jsonl"})
-    EA.request(home, False)
+    EA.request(home, False, for_good=True)
     rep = EA.run_if_requested(home)
     assert rep["failed"] == ["system/eval/ladder.jsonl"] and rep["final"] is False
     assert not (home / "system/sessions").exists()
@@ -659,7 +659,7 @@ def test_the_starts_are_bounded_and_the_owner_is_told_every_path(tmp_path, monke
     for n in names:
         (home / "system/sessions" / n).write_text("x")
     _stick(monkeypatch, set(names))
-    EA.request(home, False)
+    EA.request(home, False, for_good=True)
     reps = []
     while True:
         rep = EA.run_if_requested(home)
@@ -760,7 +760,7 @@ def test_a_later_start_takes_nothing_the_owner_made_since(tmp_path, monkeypatch)
     (p1 / "released.txt").write_text("old work of Elena")
     os.chmod(p1, 0o500)                                  # a released project: write-protected
     _no_docker(monkeypatch, state)
-    EA.request(home, True)
+    EA.request(home, True, for_good=True)
     try:
         rep = EA.run_if_requested(home)
         assert {"sandbox/projects/p1/released.txt", "sandbox/projects/p1", "sandbox/projects"} <= set(rep["failed"])
@@ -792,7 +792,7 @@ def test_a_later_start_does_not_walk_through_a_folder_that_became_a_link(tmp_pat
     (sub / "f.txt").write_text("x")
     os.chmod(sub, 0o500)
     _no_docker(monkeypatch, state)
-    EA.request(home, True)
+    EA.request(home, True, for_good=True)
     EA.run_if_requested(home)
     asked = json.loads((home / "system" / EA.REQUEST_NAME).read_text())
     assert "sandbox/projects/p1/sub/f.txt" in asked["retry"]
@@ -844,7 +844,7 @@ def test_a_listed_file_that_changed_since_stays_and_is_said(tmp_path, monkeypatc
     it new things, and the next start deletes the file with all of that."""
     home = _home(tmp_path)
     _stick(monkeypatch, {"user_profile.json", "v.json"})
-    EA.request(home, False)
+    EA.request(home, False, for_good=True)
     rep = EA.run_if_requested(home)
     assert set(rep["failed"]) == {"system/memory/user_profile.json", "system/verdicts/v.json"}
     monkeypatch.undo()
@@ -899,7 +899,7 @@ def test_the_time_of_the_first_start_is_kept_for_every_later_one(tmp_path, monke
     between the first and the second."""
     home = _home(tmp_path)
     _stick(monkeypatch, {"ladder.jsonl", "v.json"})
-    EA.request(home, False)
+    EA.request(home, False, for_good=True)
     EA.run_if_requested(home)
     first = json.loads((home / "system" / EA.REQUEST_NAME).read_text())["tried_at"]
     monkeypatch.undo()
@@ -944,7 +944,7 @@ def test_such_a_step_that_fails_ends_the_erase_at_the_first_start(tmp_path, monk
     monkeypatch.setattr(Path, "iterdir", refused)
     monkeypatch.setattr(EA.os, "truncate", readonly)
     (home / "system" / EA.LOG_NAME).write_text("x")
-    EA.request(home, True)
+    EA.request(home, True, for_good=name.endswith(".log"))       # §5BA: with a copy the log is moved, not emptied
     rep = EA.run_if_requested(home)
     assert name in rep["failed"] and rep["final"] is True
     assert not (home / "system" / EA.REQUEST_NAME).exists()
@@ -1087,7 +1087,7 @@ def test_a_link_that_was_removed_is_not_on_the_list_for_the_next_start(tmp_path,
     (disk / "a.jsonl").write_text("kept on the other disk")
     (home / "system/linked_store").symlink_to(disk)
     _stick(monkeypatch, {"ladder.jsonl"})
-    EA.request(home, False)
+    EA.request(home, False, for_good=True)
     rep = EA.run_if_requested(home)
     assert "system/linked_store" + EA._LINK_NOTE in rep["failed"]
     assert json.loads((home / "system" / EA.REQUEST_NAME).read_text())["retry"] == ["system/eval/ladder.jsonl"]
@@ -1171,7 +1171,7 @@ def test_a_request_for_the_next_start_that_cannot_be_written_takes_the_old_one_o
             raise OSError("no space left on device")
         return real(path, data, *a, **k)
     _stick(monkeypatch, {"ladder.jsonl"})
-    EA.request(home, False)
+    EA.request(home, False, for_good=True)
     monkeypatch.setattr(json_store, "write_json_atomic", full_disk)
     rep = EA.run_if_requested(home)
     assert rep["failed"] == ["system/eval/ladder.jsonl"]

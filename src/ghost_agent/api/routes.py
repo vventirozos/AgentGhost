@@ -1615,6 +1615,10 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             _over_before = _stores_finished(agent).get(str(_session_id), 0)     # §5AU: before the read — what it may miss
             try:
                 _existing = await _store_call(_sess_store.get, str(_session_id))
+                if callable(getattr(_sess_store, "without_deleted", None)):
+                    # §5BA: a page still shows a conversation that was deleted, and sends it back
+                    _own = await _store_call(_sess_store.without_deleted, str(_session_id), messages)
+                    messages = _own if isinstance(_own, list) else messages
             except StoreCallTimeout as e:
                 return JSONResponse(
                     {"error": {"message": str(e), "type": "StoreCallTimeout"}},
@@ -2589,11 +2593,17 @@ async def save_workspace(request: Request):
                 from ..tools.file_system import (read_bytes_nofollow_fd,
                                                  walk_nofollow)
                 _save_room = _load_path_room(sandbox_dir)
+                _too_big = _past_the_save_limit(sandbox_dir, _MAX_WORKSPACE_SAVE_BYTES)
                 for dirpath, file_names, _dir_fd in walk_nofollow(sandbox_dir):
                     _rel_dir = Path(dirpath).relative_to(sandbox_dir)
                     # Left out by design, as the load keeps it: the TOP-LEVEL
                     # `acquired_skills` only. A folder of that name deeper in
                     # the tree is the owner's work and is archived.
+                    if _rel_dir.parts and _rel_dir.parts[0].startswith(_NOT_ERASED_YET):
+                        if len(_rel_dir.parts) == 1:        # erased data that waits beside its copy (§5BA)
+                            omitted.append({"path": f"{_rel_dir}/", "partial": False,
+                                            "reason": "erased data that waits to be moved into its kept copy"})
+                        continue
                     if _rel_dir.parts[:1] == ("acquired_skills",):
                         continue
                     _note_unarchivable(_rel_dir, file_names, _dir_fd)
@@ -2647,6 +2657,12 @@ async def save_workspace(request: Request):
                     for file_name in file_names:
                         file_path = Path(dirpath) / file_name
                         arcname = f"sandbox/{file_path.relative_to(sandbox_dir)}"
+                        if str(file_path) in _too_big:
+                            omitted.append({
+                                "path": str(file_path.relative_to(sandbox_dir)), "partial": False,
+                                "reason": f"left out for its size ({_too_big[str(file_path)] / (1024 * 1024):,.0f} MB): a save "
+                                          f"holds {_MAX_WORKSPACE_SAVE_BYTES // (1024 * 1024)} MB in all"})
+                            continue
                         try:
                             # `follow_symlinks=False`: the listing already
                             # excluded links, and this must not become the
@@ -2802,7 +2818,9 @@ async def save_workspace(request: Request):
         background=BackgroundTask(_cleanup),
     )
 
-_MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB hard ceiling on inbound uploads
+#: what a handler may hold in memory of one upload (a workspace archive); `/api/upload` streams to disk
+#: and has its own limit (`body_limit.max_upload_bytes`, §5BA)
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 # Ceiling on a workspace SAVE archive (uncompressed input bytes). Mirrors the
 # load-side 500 MB inflate cap so save and load are symmetric.
 _MAX_WORKSPACE_SAVE_BYTES = 500 * 1024 * 1024
@@ -3238,6 +3256,40 @@ async def _read_capped(upload: UploadFile) -> bytes:
     return b"".join(chunks)
 
 
+async def _upload_source(upload: UploadFile):
+    """§5BA: what to write for an upload: the file the server received it into, checked against the limit and
+    never read whole. An object without such a file is read under the small in-memory cap."""
+    size, src = getattr(upload, "size", None), getattr(upload, "file", None)
+    if type(size) is not int or not callable(getattr(src, "seek", None)):
+        return await _read_capped(upload)
+    from .body_limit import max_upload_bytes, too_large
+    if size > max_upload_bytes():
+        raise HTTPException(status_code=413, detail=too_large("The file", size, max_upload_bytes()))
+    await upload.seek(0)
+    return src
+
+
+def _past_the_save_limit(sandbox_dir: Path, cap: int) -> dict:
+    """§5BA: ``{path: size}`` of the largest files, as many as must stay out for the rest to fit a workspace save. One
+    file can be 1 GB since then, and that one made every save fail."""
+    from ..tools.file_system import walk_nofollow
+    sizes = []
+    for folder, names, dir_fd in walk_nofollow(sandbox_dir):
+        if os.path.relpath(folder, sandbox_dir).split(os.sep)[0].startswith(("acquired_skills", _NOT_ERASED_YET)):
+            continue
+        for name in names:
+            try:
+                sizes.append((os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_size, str(Path(folder) / name)))
+            except OSError:
+                continue
+    total, out = sum(size for size, _ in sizes), {}
+    for size, path in sorted(sizes, reverse=True):
+        if total <= cap:
+            break
+        out[path], total = size, total - size
+    return out
+
+
 def _wipe_item(sandbox_dir: Path, item: Path) -> None:
     """§4XC r2: one top-level entry of the sandbox removed for a workspace LOAD —
     unfrozen, removed and unlinked through the pinned walk from the sandbox root
@@ -3325,6 +3377,10 @@ _MAX_LOAD_SESSION_VALUES = 4_000_000
 #: `projects/` holds the project store's workspaces (released ones are read-only on purpose);
 #: `acquired_skills/` is not in a save at all.
 _LOAD_KEPT_TOP = ("acquired_skills", "projects")
+#: …and `core/erased_copies.PARKED`: what an erase could not move yet (a test pins them equal). It is in no save, and
+#: a load neither removes it nor writes into it.
+_NOT_ERASED_YET = ".not_erased_yet-"
+_MAX_OMITTED_LIST_BYTES = 16 * 1024 * 1024
 
 
 class _LoadRefused(Exception):
@@ -3550,16 +3606,64 @@ def _plan_workspace_load(zip_bytes: bytes, sandbox_dir=None) -> dict:
         ignored = len(infos) - len(members) - (1 if session_info is not None else 0)
         # what the save could not archive (it wrote the list into the archive): the load
         # deletes those entries like everything else, so its answer counts them
-        omitted_at_save = 0
+        omitted_at_save, not_in_zip = 0, []
         _om = next((zi for zi in infos if zi.filename == "omitted.json"), None)
-        if _om is not None and 0 < _om.file_size <= 4 * 1024 * 1024:
+        if _om is not None and _om.file_size > 0:
+            # §5BA: it names what the load must leave alone, so one that cannot be read refuses the load
             try:
-                _rows = json.loads(b"".join(_member_chunks(buf, _om, [4 * 1024 * 1024])).decode("utf-8"))
-                omitted_at_save = len(_rows) if isinstance(_rows, list) else 0
-            except (_BadMember, _LoadRefused, ValueError, UnicodeDecodeError, RecursionError):
-                omitted_at_save = 0
+                if _om.file_size > _MAX_OMITTED_LIST_BYTES:
+                    raise _BadMember("is too large")
+                _raw = b"".join(_member_chunks(buf, _om, [_MAX_OMITTED_LIST_BYTES]))
+                if _raw.count(b",") + _raw.count(b"{") + _raw.count(b"[") > _MAX_LOAD_SESSION_VALUES:
+                    raise _BadMember(f"holds more than {_MAX_LOAD_SESSION_VALUES} values")
+                _rows = json.loads(_raw.decode("utf-8"))
+            except _BadMember as bad:
+                raise _LoadRefused(400, f"Archive member {_member_label(_om)} {bad}: what the save left out is not "
+                                        f"known. {unchanged}") from None
+            except (ValueError, RecursionError):
+                raise _LoadRefused(400, "omitted.json is not valid JSON, so what the save left out is not known. "
+                                        f"{unchanged}") from None
+            _rows = _rows if isinstance(_rows, list) else []
+            omitted_at_save = len(_rows)
+            not_in_zip = sorted({r["path"] for r in _rows if isinstance(r, dict) and _plain_relative(r.get("path"))})
+            if components + sum(p.count("/") + 1 for p in not_in_zip) > _MAX_LOAD_COMPONENTS:
+                raise _LoadRefused(413, f"omitted.json names more than {_MAX_LOAD_COMPONENTS} path steps. {unchanged}")
         return {"session": session, "members": members, "ignored": ignored,
-                "omitted_at_save": omitted_at_save}
+                "omitted_at_save": omitted_at_save, "not_in_zip": not_in_zip}
+
+
+def _plain_relative(path) -> bool:
+    """A name `omitted.json` may give: a path under the sandbox, as a save writes it. The list comes with an uploaded
+    file: anything else in it is passed over."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False
+    return not any(part in ("", ".", "..") for part in (path[:-1] if path.endswith("/") else path).split("/"))
+
+
+def _fold(path) -> str:
+    import unicodedata
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+def _left_out_and_here(sandbox_dir: Path, names: list) -> list:
+    """§5BA: of what the save left out (``names``, untrusted), the files and folders that are in the workspace now:
+    ``[(path, is_folder, (device, inode))]``. Looked up through the pinned walk, no link followed; a link itself is no file to keep."""
+    from ..utils.host_paths import lstat_under
+    out = {}
+    for name in names:
+        parts = name.rstrip("/").split("/")
+        folder = name.endswith("/") or len(parts) > _MAX_LOAD_PATH_DEPTH      # too deep for a zip: its folder stays
+        rel = "/".join(parts[:_MAX_LOAD_PATH_DEPTH])
+        if _is_kept_top(sandbox_dir, parts[0]):
+            continue                            # kept whole anyway
+        try:
+            st = lstat_under(sandbox_dir, sandbox_dir / rel)
+            mode = st.st_mode
+        except (OSError, ValueError):
+            continue
+        if _stat.S_ISREG(mode) or (_stat.S_ISDIR(mode) and folder):
+            out[rel] = (_stat.S_ISDIR(mode), (st.st_dev, st.st_ino))
+    return [(rel, *what) for rel, what in sorted(out.items())]
 
 
 def _is_kept_top(sandbox_dir: Path, name: str) -> bool:
@@ -3567,7 +3671,8 @@ def _is_kept_top(sandbox_dir: Path, name: str) -> bool:
     or unicode form (a filesystem may fold them onto one folder), or because it IS one of them
     on disk."""
     import unicodedata
-    if unicodedata.normalize("NFKC", name).casefold() in _LOAD_KEPT_TOP:
+    plain = unicodedata.normalize("NFKC", name).casefold()
+    if plain in _LOAD_KEPT_TOP or plain.startswith(_NOT_ERASED_YET):
         return True                  # also when the folder is not there yet
     try:
         st = os.lstat(sandbox_dir / name)
@@ -3582,14 +3687,42 @@ def _is_kept_top(sandbox_dir: Path, name: str) -> bool:
     return False
 
 
-def _wipe_for_load(sandbox_dir: Path, report: dict) -> None:
+def _wipe_for_load(sandbox_dir: Path, report: dict, not_in_zip=()) -> None:
     """Remove every top-level entry a load owns. What stayed is named in ``not_cleared``; the
-    folders it does not own are named in ``kept``."""
-    from ..utils.host_paths import listdir_in_sandbox
-    for name in sorted(listdir_in_sandbox(sandbox_dir)):
+    folders it does not own are named in ``kept``. ``not_in_zip``: what the save left out of this archive. Those files
+    exist nowhere else, so they stay (``kept_files``), and only what lies beside them goes."""
+    here = _left_out_and_here(sandbox_dir, list(not_in_zip))
+    report["kept_files"] = [rel + "/" * folder for rel, folder, _id in here]
+    # by name as a folding filesystem sees it, and for what stays also by identity: the list may spell it another way
+    stay = {(_fold(rel), ident) for rel, _folder, ident in here}
+    on_the_way = {_fold("/".join(rel.split("/")[:n])) for rel, _f, _id in here for n in range(1, rel.count("/") + 1)}
+    _wipe_folder(sandbox_dir, "", stay, on_the_way, report)
+
+
+def _wipe_folder(sandbox_dir: Path, folder: str, stay: set, on_the_way: set, report: dict) -> None:
+    from ..utils.host_paths import listdir_in_sandbox, lstat_under
+    try:
+        names = sorted(listdir_in_sandbox(sandbox_dir, sandbox_dir / folder if folder else None))
+    except (OSError, ValueError):
+        if not folder:
+            raise
+        report["not_cleared"].append(folder)
+        return
+    for child in names:
+        name = f"{folder}/{child}" if folder else child
         item = sandbox_dir / name
-        if _is_kept_top(sandbox_dir, name):
+        if not folder and _is_kept_top(sandbox_dir, name):
             report["kept"].append(name)
+            continue
+        st = None
+        if stay:
+            with _contextlib.suppress(OSError, ValueError):
+                st = lstat_under(sandbox_dir, item)
+        if st is not None and (_fold(name), (st.st_dev, st.st_ino)) in stay:
+            continue
+        if st is not None and _stat.S_ISDIR(st.st_mode) and _fold(name) in on_the_way:
+            _add_owner_access(item, sandbox_dir)
+            _wipe_folder(sandbox_dir, name, stay, on_the_way, report)
             continue
         try:
             _wipe_item(sandbox_dir, item)
@@ -3615,6 +3748,7 @@ def _extract_for_load(sandbox_dir: Path, zip_bytes: bytes, members: list, report
         _root = sandbox_dir.resolve()
     except OSError:
         _root = sandbox_dir
+    here = {_fold(_root / rel.rstrip("/")) for rel in report.get("kept_files", ())}
     written = set()             # destinations of this load, as a folding filesystem sees them
     for zip_info, rel_path in members:
         report["pending"] -= 1
@@ -3633,6 +3767,12 @@ def _extract_for_load(sandbox_dir: Path, zip_bytes: bytes, members: list, report
             _landed = Path(os.path.relpath(extracted_path, _root)).parts[:1]
             if _landed and _is_kept_top(sandbox_dir, _landed[0]):
                 report["skipped_members"] += 1
+                continue
+            if here and os.path.lexists(extracted_path) and any(
+                    _fold(p) in here for p in (extracted_path, *extracted_path.parents)):
+                if not zip_info.is_dir():
+                    unrestored.append({"path": rel_path, "reason": "the workspace's own file stays: the archive's "
+                                                                   "omitted.json says that the save left it out"})
                 continue
             if not zip_info.is_dir():
                 _key = _ud.normalize("NFC", str(extracted_path)).casefold()
@@ -3755,7 +3895,7 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
         plan = _plan_workspace_load(zip_bytes, sandbox_dir)
         report["pending"] = len(plan["members"])
         report["omitted_at_save"] = plan.get("omitted_at_save", 0)
-        _wipe_for_load(sandbox_dir, report)         # sets `wiped` when it removed something
+        _wipe_for_load(sandbox_dir, report, plan["not_in_zip"])         # sets `wiped` when it removed something
         if plan["members"]:
             report["wiped"] = True                  # from here files are written
         _extract_for_load(sandbox_dir, zip_bytes, plan["members"], report)
@@ -3768,8 +3908,11 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
                          f"{' and '.join(n + '/' for n in _LOAD_KEPT_TOP)} were not restored: a load "
                          f"never writes into those folders (they are still in the archive).")
         if report.get("omitted_at_save"):
-            notes.append(f"The save left {report['omitted_at_save']} entr(ies) out of this archive "
-                         f"(listed in its omitted.json); the load removed them with the old workspace.")
+            here, n = report.get("kept_files") or [], report["omitted_at_save"]
+            notes.append(f"The save left {n} entr(ies) out of this archive (listed in its omitted.json)."
+                         + (f" {len(here)} of them stayed in the workspace as they were: {', '.join(here[:5])}"
+                            f"{' …' if len(here) > 5 else ''}." if here else "")
+                         + (" What is not in the workspace now could not be brought back." if len(here) < n else ""))
         _pad = report.get("scratchpad")
         if _pad and (_pad["cleared"] or _pad["kept"] or _pad["skipped_projects"] or _pad["project_notes_restored"]):
             notes.append(f"Scratchpad: {_pad['cleared']} note(s) outside the kept projects were removed and "
@@ -3784,7 +3927,7 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
         return {"status": status, "chat_history": chat_history,
                 **({"scratchpad": _pad} if _pad else {}),
                 "not_cleared": report["not_cleared"], "unrestored": report["unrestored"],
-                "kept": report["kept"], "skipped_members": report["skipped_members"],
+                "kept": report["kept"], "kept_files": report.get("kept_files", []), "skipped_members": report["skipped_members"],
                 "restored": report["restored"], "omitted_at_save": report.get("omitted_at_save", 0),
                 **({"note": " ".join(notes)} if notes else {}), **more}
 
@@ -4933,8 +5076,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         if _wall:
             raise HTTPException(status_code=403, detail=_wall)
 
-    # Read with size cap before writing — same DoS guard as workspace/load.
-    body = await _read_capped(file)
+    body = await _upload_source(file)
 
     # §4XY r2: a renamed upload is named AFTER the read (the long step) and written under the same lock: two
     # uploads of one name each got `name-2` and one was lost. The name is one nothing holds, so it is no link.
@@ -4958,7 +5100,9 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             from ..tools.file_versions import note_own_write
             await asyncio.to_thread(note_own_write, file_path, Path(agent.context.sandbox_dir),
                                     f"upload:{_uploader}")                     # §5AT r2 F1
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            if getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+                raise HTTPException(status_code=507, detail="The disk is full: the file was not stored.") from exc
             raise HTTPException(status_code=400, detail="Invalid filename")
     if not _member_upload and not _probe_upload:
         from ..utils.provenance import note_owner_upload      # §5BA: what is in it is the owner's own

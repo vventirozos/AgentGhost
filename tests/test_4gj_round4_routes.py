@@ -557,6 +557,7 @@ async def test_the_byte_ceiling_still_stops_a_runaway_archive(tmp_path, monkeypa
     copy, not only on the whole-file read it replaced, and the route still
     answers the honest 413."""
     monkeypatch.setattr(R, "_MAX_WORKSPACE_SAVE_BYTES", 2 * 1024 * 1024)
+    monkeypatch.setattr(R, "_past_the_save_limit", lambda box, cap: {})     # §5BA: it was small when looked at
     monkeypatch.setattr(R, "_ZIP_INLINE_MEMBER_BYTES", 64 * 1024)
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()

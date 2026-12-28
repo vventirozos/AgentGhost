@@ -5320,7 +5320,7 @@ if (workspaceSaveBtn) {
             // restore wiped the sandbox and wrote back the readable subset.
             const omittedCount = parseInt(response.headers.get('X-Ghost-Archive-Omitted'), 10);
             if (omittedCount > 0) {
-                addMessage('system', `Workspace saved, but ${omittedCount} file(s) could NOT be read and are MISSING from the archive — see omitted.json inside the zip before restoring from it.`);
+                addMessage('system', `Workspace saved, but ${omittedCount} file(s) are MISSING from the archive (too large, or could not be read) — see omitted.json inside the zip before restoring from it.`);
             } else {
                 addMessage('system', 'Workspace saved successfully.');
             }

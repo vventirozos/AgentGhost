@@ -1567,6 +1567,9 @@ def _promotion_banner(job: dict, ran_s: int, run_name: str = "", task_turn: bool
         head = (f"▎ Still running at {ran_s}s — promoted to background job "
                 f"{jid}. Do NOT re-run this command — it was NOT killed and "
                 f"is still working.")
+        if job.get("quiet"):
+            head += ("\n▎ It has written nothing for minutes and is using the processor: a long calculation, or a loop "
+                     "that never ends. If it should have finished by now, stop it and make it print its progress.")
     if run_name:
         # §4SX D5: the promoted job is a `job` run named after its id
         how = (f"▎ Poll it with run(action='status', name='{run_name}'); read its full "

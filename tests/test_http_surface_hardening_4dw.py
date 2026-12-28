@@ -434,9 +434,10 @@ def test_agent_upload_path_gets_the_larger_cap():
     assert r.status_code != 413
 
 
-def test_agent_rejects_a_body_over_the_upload_cap():
+def test_agent_rejects_a_body_over_the_upload_cap(monkeypatch):
+    monkeypatch.setenv("GHOST_AGENT_MAX_UPLOAD_BYTES", str(8 * 1024 * 1024))     # §5BA: the default is 1 GB
     r = _agent_client().post(
-        "/api/upload", content=b"z" * (102 * 1024 * 1024),
+        "/api/upload", content=b"z" * (10 * 1024 * 1024),
         headers={"X-Ghost-Key": "test-ghost-key",
                  "Content-Type": "multipart/form-data; boundary=x"})
     assert r.status_code == 413

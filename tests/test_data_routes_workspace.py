@@ -116,9 +116,12 @@ def sandbox(tmp_path):
     (sb / "run.sh").write_text("#!/bin/sh\n")
     (sb / "run.sh").chmod(0o755)
     yield sb
-    for p in sorted(sb.rglob("*"), reverse=True):
-        if p.is_dir() and not p.is_symlink():
-            p.chmod(0o755)
+    import shutil                                   # (a file whose path is too long to name stays after a load now)
+    for top, dirs, _files, fd in os.fwalk(sb, topdown=True):
+        for d in dirs:
+            if not os.path.islink(os.path.join(top, d)):
+                os.chmod(d, 0o755, dir_fd=fd)
+    shutil.rmtree(sb)
 
 
 # ── hand-built archives a zipper would not write ─────────────────────────────

@@ -89,7 +89,9 @@ def _home(tmp_path) -> Path:
 
 
 def _files(home) -> set:
-    return {p.relative_to(home).as_posix() for p in home.rglob("*") if not p.is_dir() or p.is_symlink()}
+    """§5BA: the kept copy of an erase is not counted: tests/test_5ba_use.py looks at it."""
+    return {rel for rel in (p.relative_to(home).as_posix() for p in home.rglob("*") if not p.is_dir() or p.is_symlink())
+            if not rel.startswith("erased_copies/")}
 
 
 STAY = {f"system/{EA.REPORT_NAME}", "system/ghost-agent.log", "system/activity_digest.json", "system/notify_consumers.json"}
@@ -200,7 +202,7 @@ def test_what_could_not_be_removed_is_named_and_the_rest_still_goes(tmp_path, mo
             raise PermissionError("busy")
         return real(self, *a, **k)
     monkeypatch.setattr(Path, "unlink", stuck)
-    EA.request(home, False)
+    EA.request(home, False, for_good=True)
     rep = EA.run_if_requested(home)
     assert rep["failed"] == ["system/edits/ladder.jsonl"]            # the folder around it is not a second failure
     assert "NOT removed (1): system/edits/ladder.jsonl" in EA.summary(rep)
@@ -259,7 +261,7 @@ def test_a_stuck_workspace_file_is_named_and_a_container_still_there_too(tmp_pat
     def alive(box):
         raise OSError("the container is still there")
     monkeypatch.setattr(EA, "_discard_container", alive)
-    EA.request(home, True)
+    EA.request(home, True, for_good=True)
     try:
         rep = EA.run_if_requested(home)
     finally:
@@ -553,7 +555,7 @@ def test_a_damaged_project_database_is_named_and_kept(tmp_path):
     (home / "system/memory/projects.db").write_text(SECRET * 99)
     EA.request(home, False)
     rep = EA.run_if_requested(home)
-    assert rep["failed"] == ["the requests noted in system/memory/projects.db"]
+    assert rep["failed"] == [EA.HISTORY_STEP]             # §5BA: not copied, so not touched either
     assert (home / "system/memory/projects.db").exists()
 
 
@@ -572,7 +574,7 @@ def test_what_cannot_be_opened_does_not_stop_the_start(tmp_path, monkeypatch, re
     monkeypatch.setattr(Path, "iterdir", refused)
     if rel.endswith(".log"):
         monkeypatch.setattr(EA.os, "truncate", readonly)
-    EA.request(home, True)
+    EA.request(home, True, for_good=rel.endswith(".log"))         # §5BA: with a copy the log is moved, not emptied
     rep = EA.run_if_requested(home)
     assert rel in rep["failed"] and not (home / "system/sessions").exists()
     # §5AS r2 (F2-M1): a whole folder or the live log is NOT gone through a second time (by then it holds what the
@@ -609,7 +611,7 @@ def test_the_workspace_is_removed_through_open_folders(tmp_path, monkeypatch):
             profile.symlink_to(outside)
         return real(p, *a, **k)
     monkeypatch.setattr(EA.shutil, "rmtree", swapped)
-    EA.request(home, False)
+    EA.request(home, False, for_good=True)
     rep = EA.run_if_requested(home)
     assert (outside / "Default/History").read_text() == "mine" and "sandbox/.browser_profile" in rep["failed"]
 

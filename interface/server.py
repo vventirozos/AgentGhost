@@ -29,6 +29,8 @@ import httpx
 import uvicorn
 import os
 import secrets
+import shutil
+import tempfile
 import hashlib
 import hmac
 import math
@@ -139,7 +141,38 @@ URL_KEY_SCRUB_SCRIPT = (
     'catch(e){}</script>\n'
 )
 
-MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
+# A file for the sandbox: received to disk and sent on from there, never held in memory (§5BA). The agent
+# (`api/body_limit.UPLOAD_LIMIT_BYTES`) states the same number; a test holds the two together.
+MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
+# A body a handler holds in memory (a recording to transcribe, a workspace archive).
+MAX_HELD_UPLOAD_BYTES = 100 * 1024 * 1024
+# What an upload leaves free on the disk.
+DISK_RESERVE_BYTES = 1024 * 1024 * 1024
+# The agent answers an upload once it has written it to its disk.
+UPLOAD_TIMEOUT_S = 600.0
+
+
+def _too_large(size, cap: int) -> str:
+    return "The file is too large" + (f" ({size / (1024 * 1024):,.0f} MB)" if size else "") + (
+        f": the limit is {cap / (1024 * 1024):,.0f} MB.")
+
+
+#: sizes of the uploads this server is receiving or sending on now
+_uploads_in_flight: list = []
+
+
+def _no_room(size: int):
+    """Why the disk cannot take an upload, or None. The agent checks its own two copies when it gets it."""
+    size += sum(_uploads_in_flight)
+    try:
+        free = shutil.disk_usage(tempfile.gettempdir()).free
+    except OSError:
+        return None
+    if free >= size + DISK_RESERVE_BYTES:
+        return None
+    return (f"Not enough free disk space for this upload: {free / (1024 * 1024):,.0f} MB are free, it needs "
+            f"{(size + DISK_RESERVE_BYTES) / (1024 * 1024):,.0f} MB.")
+
 
 # JSON bodies (chat, tts, workspace/save) are far smaller than file uploads,
 # so they get their own, much lower ceiling. Without it, `request.json()`
@@ -706,6 +739,7 @@ app.mount("/static", VersionedStaticFiles(directory=static_dir), name="static")
 # own, larger-than-chat-but-BOUNDED JSON ceiling instead (R4 lens A).
 _UPLOAD_PATHS = {"/api/" + _suffix for _suffix in
                  ("upload", "workspace/load", "stt")}
+_STREAMED_UPLOAD_PATH = "/api/" + "upload"
 
 # A workspace save carries the whole conversation, so it legitimately needs
 # more than a chat turn — but bounded, and parsed as JSON.
@@ -756,8 +790,10 @@ class BodySizeLimitMiddleware:
             return
 
         _path = scope.get("path")
+        limit = None                # of a file, for the text a person reads
         if _path in _UPLOAD_PATHS:
-            cap = MAX_UPLOAD_BYTES + _UPLOAD_CAP_SLACK_BYTES
+            limit = MAX_UPLOAD_BYTES if _path == _STREAMED_UPLOAD_PATH else MAX_HELD_UPLOAD_BYTES
+            cap = limit + _UPLOAD_CAP_SLACK_BYTES
         elif _path in _JSON_CAP_OVERRIDES:
             cap = _JSON_CAP_OVERRIDES[_path]()
         else:
@@ -773,10 +809,18 @@ class BodySizeLimitMiddleware:
                 break
         if declared is not None and declared > cap:
             await JSONResponse(
-                {"error": f"Request body too large ({declared} > {cap} byte cap)"},
+                {"error": _too_large(declared, limit) if limit else
+                 f"Request body too large ({declared} > {cap} byte cap)"},
                 status_code=413,
             )(scope, receive, send)
             return
+        takes = declared if declared is not None else cap
+        full = _no_room(takes) if limit else None
+        if full:
+            await JSONResponse({"error": full}, status_code=507)(scope, receive, send)
+            return
+        if limit:
+            _uploads_in_flight.append(takes)
 
         received = 0
         response_started = False
@@ -805,9 +849,12 @@ class BodySizeLimitMiddleware:
             if response_started:
                 raise
             await JSONResponse(
-                {"error": f"Request body too large (> {exc.cap} byte cap)"},
+                {"error": _too_large(0, limit) if limit else f"Request body too large (> {exc.cap} byte cap)"},
                 status_code=413,
             )(scope, receive, send)
+        finally:
+            if limit:
+                _uploads_in_flight.remove(takes)
 
 
 # NB: middleware added LAST wraps the others, so adding the body limit
@@ -2623,7 +2670,7 @@ async def workspace_save_proxy(request: Request):
 
 async def _read_capped_upload(upload: UploadFile) -> bytes:
     """Read an UploadFile body in chunks and refuse anything bigger than
-    MAX_UPLOAD_BYTES. BodySizeLimitMiddleware rejects oversized requests
+    MAX_HELD_UPLOAD_BYTES. BodySizeLimitMiddleware rejects oversized requests
     before parsing; this is the handler-level backstop (and the per-FILE
     cap — the middleware only sees the whole multipart body).
 
@@ -2637,7 +2684,7 @@ async def _read_capped_upload(upload: UploadFile) -> bytes:
     """
     total = 0
     chunks: list[bytes] = []
-    max_iters = (MAX_UPLOAD_BYTES // 65536) + 32
+    max_iters = (MAX_HELD_UPLOAD_BYTES // 65536) + 32
     for _ in range(max_iters):
         chunk = await upload.read(65536)
         if not chunk:
@@ -2648,10 +2695,10 @@ async def _read_capped_upload(upload: UploadFile) -> bytes:
                 detail=f"Upload returned non-bytes chunk ({type(chunk).__name__})",
             )
         total += len(chunk)
-        if total > MAX_UPLOAD_BYTES:
+        if total > MAX_HELD_UPLOAD_BYTES:
             raise HTTPException(
                 status_code=413,
-                detail=f"Upload exceeds {MAX_UPLOAD_BYTES // (1024*1024)} MB cap",
+                detail=f"Upload exceeds {MAX_HELD_UPLOAD_BYTES // (1024*1024)} MB cap",
             )
         chunks.append(bytes(chunk))
     else:
@@ -2682,13 +2729,25 @@ async def workspace_load_proxy(file: UploadFile = File(...), request: Request = 
     except Exception as e:
         return _upstream_failure("Workspace load proxy error", e)
 
+async def _upload_source(upload: UploadFile):
+    """What to send on for an upload: the file it was received into, read piece by piece while it is sent (§5BA).
+    An object without such a file is read under the in-memory cap."""
+    size, src = getattr(upload, "size", None), getattr(upload, "file", None)
+    if type(size) is not int or not callable(getattr(src, "seek", None)):
+        return await _read_capped_upload(upload)
+    if size > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=_too_large(size, MAX_UPLOAD_BYTES))
+    await upload.seek(0)
+    return src
+
+
 @app.post("/api/upload", dependencies=[Depends(verify_interface_key)])
 async def upload_proxy(file: UploadFile = File(...), session_id: str = "", on_conflict: str = "",
                        request: Request = None):
     """Proxies file upload to the Ghost Agent. §4SX B0: the session id is
     forwarded so the upload lands in THAT conversation's focused project."""
     try:
-        body = await _read_capped_upload(file)
+        body = await _upload_source(file)
         client = _get_http_client()
         response = await client.post(
             "http://localhost:8000/api/upload",
@@ -2696,7 +2755,7 @@ async def upload_proxy(file: UploadFile = File(...), session_id: str = "", on_co
                     **({"on_conflict": "rename"} if on_conflict.strip().lower() == "rename" else {})} or None,
             files={"file": (file.filename, body, file.content_type)},
             headers=_agent_headers(request),
-            timeout=_proxy_timeout(120.0),
+            timeout=_proxy_timeout(UPLOAD_TIMEOUT_S),
         )
         response.raise_for_status()
         return response.json()

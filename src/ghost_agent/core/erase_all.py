@@ -11,7 +11,11 @@ any store is opened, under the single-writer lock. A crash or a power cut in bet
 
 Why a KEEP list and not a list of stores: a store added next month is erased without anyone remembering this file. Only
 what is named below stays. In the data folder's TOP level it is the other way round (only known names are touched): the
-owner may keep things of their own there."""
+owner may keep things of their own there.
+
+§5BA: before anything is deleted it is MOVED into `erased_copies/` (core/erased_copies.py) and kept 7 days, so an erase
+the owner did not mean can be undone; ``for_good`` skips that. Nothing that is not in that copy is deleted, except on
+``for_good``: what could not be moved stays, is said, and is tried again (`_Eraser.aside` is the one gate)."""
 from __future__ import annotations
 
 import asyncio
@@ -109,17 +113,34 @@ def quotes_the_owner(quote, message) -> bool:
     return any(i + len(q) in edges and words[i:i + len(q)] == q for i in edges)
 
 
-def request(home: Path, include_files: bool) -> None:
+def request(home: Path, include_files: bool, for_good: bool = False) -> None:
     from ..utils.json_store import write_json_atomic
+    from . import erased_copies as EC
+    if for_good or not EC.unfinished(home):     # the later word counts; an undo that has begun is finished first
+        EC.drop_request(home)
+    now = time.time()
     write_json_atomic(home / "system" / REQUEST_NAME,
-                      {"home": str(home.resolve()), "include_files": bool(include_files), "at": time.time()})
+                      {"home": str(home.resolve()), "include_files": bool(include_files), "at": now,
+                       "for_good": bool(for_good), "copy": EC.new_id(home, now)})
 
 
 # ── the erasing, at boot ───────────────────────────────────────────────
 
 class _Eraser:
-    def __init__(self, home: Path, include_files: bool):
+    def __init__(self, home: Path, include_files: bool, streams=()):
         self.home, self.files, self.gone, self.failed = home, include_files, 0, []
+        self.aside = None                       # §5BA: with a copy for an undo, only what is in it may be deleted
+        self.streams = set()                    # files this process prints to: they stay, and are emptied
+        for fd in streams:
+            with contextlib.suppress(OSError):
+                self.streams.add(self._ident(os.fstat(fd)))
+
+    @staticmethod
+    def _ident(st) -> tuple:
+        return st.st_dev, st.st_ino
+
+    def is_stream(self, st) -> bool:
+        return stat.S_ISREG(st.st_mode) and self._ident(st) in self.streams
 
     def _rel(self, p: Path) -> str:
         return p.relative_to(self.home).as_posix()
@@ -134,7 +155,12 @@ class _Eraser:
         if self.kept(rel):
             return
         try:
-            mode = os.lstat(p).st_mode
+            st = os.lstat(p)
+            mode = st.st_mode
+            if self.is_stream(st):
+                return
+            if self.aside is not None and not self._may_go(p, rel, mode):
+                return
             if not stat.S_ISDIR(mode):
                 linked = stat.S_ISLNK(mode) and p.exists()
                 p.unlink()
@@ -150,10 +176,23 @@ class _Eraser:
         except FileNotFoundError:
             pass
         except OSError as exc:
+            if self.aside is not None and exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return                          # what is left in it is named by the copy (`not_erased`)
             # a folder that is not empty because something inside it failed was already named
             if not any(f.startswith(rel + "/") for f in self.failed):
                 self.failed.append(rel)
                 logger.warning("erase: %s not removed (%s)", rel, exc)
+
+    def _may_go(self, p: Path, rel: str, mode: int) -> bool:
+        """With a copy: folders (removed only when empty) and what is never kept. Anything else is not in the copy."""
+        from .erased_copies import NOT_KEPT, PARKED
+        if p.name.startswith(PARKED):
+            return False
+        if stat.S_ISDIR(mode) or any((rel + "/").startswith(k + "/") for k in NOT_KEPT):
+            return True
+        if rel not in self.aside.stuck:
+            self.aside.stuck.append(rel)
+        return False
 
     def inside(self, folder: Path) -> None:
         for child in sorted(folder.iterdir()):
@@ -465,12 +504,13 @@ def _strip_project_maps(home: Path, until: Optional[float] = None) -> None:
         raise OSError("; ".join(stuck))
 
 
-def _remove_change_logs(home: Path, failed: Optional[list] = None) -> None:
+def _remove_change_logs(home: Path, failed: Optional[list] = None, keep=None) -> None:
     """The agent's own PROJECT_CHANGES.md in each project folder quotes every request; the next change writes it anew.
     Its earlier versions go too. A file of that name without the agent's header is the owner's and stays. In the
     workspace through the pinned walk: a program in the container may still run.
     ``failed`` (§5AS r2): a file that could not be removed is named there by its own path, so a later start
-    tries that file and no other (a second pass over every project would take what was written since)."""
+    tries that file and no other (a second pass over every project would take what was written since).
+    ``keep``: called with an earlier version before it goes (the log itself is written anew from the database)."""
     from ..memory.projects import CHANGES_FILE_HEADER, ProjectStore
     from ..utils.host_paths import read_capped, unlink_under
     box, kept, name, stuck = home / "sandbox", home / "system" / "file_versions", ProjectStore.CHANGELOG_NAME, []
@@ -485,6 +525,8 @@ def _remove_change_logs(home: Path, failed: Optional[list] = None) -> None:
             if ours and root == box:
                 _rewrite_protected(box, log, None)      # r3: a RELEASED project's log is write-protected
             elif ours:
+                if keep and not keep(log):
+                    raise OSError("it could not be copied first")
                 unlink_under(root, log)
         except (OSError, ValueError) as exc:
             if ours and failed is not None:     # known to be the agent's own file: by its path
@@ -555,10 +597,12 @@ CHANGE_LOGS_STEP = "some PROJECT_CHANGES.md files, which quote past requests"
 #: §5AT r2 (R2-S7): the file maps, under their own name — and tried again (it reads each map anew and leaves one
 #: written since the erase alone), so it is NOT in NOT_AGAIN
 MAPS_STEP = "some PROJECT_MAP.md files, which quote past requests"
+#: §5BA: all of the above, when the database could not be copied first
+HISTORY_STEP = "the history of what you asked for in your projects"
 NOT_AGAIN = ("system", "system/memory", "sandbox", f"system/{LOG_NAME}", CHANGE_LOGS_STEP)
 
 
-def _finish(system: Path, report: dict, again: Optional[dict] = None) -> dict:
+def _finish(system: Path, report: dict, again: Optional[dict] = None, marker: str = REQUEST_NAME) -> dict:
     """The report is on disk before the request is taken off: a start that ends in between loses neither.
     ``again``: the request for the next start (what failed, and how many starts have tried) — written in
     place of the old one, which is otherwise removed."""
@@ -575,7 +619,7 @@ def _finish(system: Path, report: dict, again: Optional[dict] = None) -> dict:
             # §5AS r2 (F2-m6): the old request would stay, and it asks for EVERYTHING: erased again at every start
             logger.error("erase: what is left could not be noted for the next start, so it is not tried again (%s)", exc)
     try:
-        (system / REQUEST_NAME).unlink(missing_ok=True)
+        (system / marker).unlink(missing_ok=True)
     except OSError as exc:
         logger.error("erase: the request could not be taken off (%s)", exc)
     return report
@@ -593,9 +637,20 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
     §5AS (F7): what could not be removed is TRIED AGAIN at the next start, and only that: the request stays on
     disk with the failed paths (a second full erase would take what the owner did since). After ``MAX_STARTS``
     starts it stops, and the report names every path that is still there."""
+    from . import erased_copies as EC
     home = Path(home)
     system = home / "system"
     marker = system / REQUEST_NAME
+    try:
+        settled = EC.settle(home)
+    except Exception:  # noqa: BLE001 — it would end every start
+        logger.exception("erase: what waits for its copy was not looked at")
+        settled = []
+    undone = EC.run_restore(home, streams)
+    if undone is not None and (undone.get("halfway") or undone.get("not_begun") or not marker.exists()):
+        return undone
+    if settled and not marker.exists():
+        return _say_settled(system, settled)
     try:
         req = json.loads(marker.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -618,8 +673,20 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
         since = float(req.get("tried_at")) if retry is not None else None
     except (TypeError, ValueError):
         since = 0.0
-    er = _Eraser(home, files)
+    er = _Eraser(home, files, streams)
     box = home / "sandbox"
+    aside = None                                # §5BA: where this erase puts what it takes; None: deleted at once
+    if req.get("for_good") is not True:
+        cid = str(req.get("copy") or "")
+        try:
+            aside = er.aside = EC.Aside(er, EC.open_copy(
+                home, cid if EC.valid_id(cid) else EC.new_id(home, time.time()), kind="erase", files=files,
+                expires=time.time() + EC.KEEP_S))
+        except OSError as exc:                  # nothing is deleted that is not in the copy: so nothing at all
+            logger.warning("erase: the folder for the copy could not be made (%s)", exc)
+            final = starts >= MAX_STARTS
+            return _finish(system, {"ok": False, "no_copy": str(exc), "gone": gone_before, "failed": [], "files": files,
+                                    "starts": starts, "final": final}, None if final else dict(req, starts=starts))
     spared = {system / n for n in (*OFFSET_FILES, LOG_NAME)} | {system / "memory"}
 
     def sweep_system():
@@ -632,6 +699,10 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
             er.remove(child)
 
     def sweep_box():
+        if aside is not None:
+            return                              # what is still there is not in the copy
+        for p in ([q for q, base in EC.parked(home) if base == "sandbox"] if not files else []):
+            er.workspace(p)
         for p in er.listing(box) if files else [box / n for n in SANDBOX_RECORDS]:
             er.workspace(p)
 
@@ -642,10 +713,25 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
         er.attempt("the sandbox container", _discard_container, box)
         if len(er.failed) == n:
             quiet.append(True)
+        if aside is not None and retry is None:                   # before the protection is lifted: the kept copy keeps it
+            if quiet and box.is_dir() and not os.access(box, os.R_OK | os.W_OK | os.X_OK):
+                er.attempt("sandbox", os.chmod, box, 0o700)
+            for p in er.listing(box):
+                aside.entry(p, bool(quiet))
+        if quiet:
             # a later start lifts the protection of each listed path only (`_Eraser.again`), not of the whole
             # workspace: a project released since stays protected
-            if retry is None and box.is_dir():
+            if retry is None and aside is None and box.is_dir():
                 er.attempt("the write protection in the workspace", _unlock, box)
+
+    def history():
+        """The project database keeps the work and loses the history, which must be in the copy first."""
+        if aside is not None and not aside.database(system / "memory" / "projects.db"):
+            er.failed.append(HISTORY_STEP + " (could not be copied first: NOT removed)" * (starts >= MAX_STARTS))
+            return
+        steps["the requests noted in system/memory/projects.db"]()
+        steps[MAPS_STEP]()
+        steps[CHANGE_LOGS_STEP]()
 
     # every step that is not the removal of one path, by the name it is reported under
     steps = {
@@ -659,13 +745,26 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
         "the requests noted in system/memory/projects.db": lambda: er.attempt(
             "the requests noted in system/memory/projects.db", _strip_projects, system / "memory" / "projects.db",
             since),
-        CHANGE_LOGS_STEP: lambda: er.attempt(CHANGE_LOGS_STEP, _remove_change_logs, home, er.failed),
+        CHANGE_LOGS_STEP: lambda: er.attempt(CHANGE_LOGS_STEP, _remove_change_logs, home, er.failed,
+                                             aside.copy if aside is not None else None),
         MAPS_STEP: lambda: er.attempt(MAPS_STEP, _strip_project_maps, home, since),
+        HISTORY_STEP: history,
     }
     if retry is None:
+        if aside is not None:
+            for name in OFFSET_FILES:
+                aside.copy(system / name)
+            aside.log(system / LOG_NAME)
+            for p in [q for q in er.listing(system) if q not in spared] + er.listing(system / "memory") + [
+                    home / name for name in TOP_LEVEL]:
+                aside.take(p)
+            if not files:
+                for name in SANDBOX_RECORDS:
+                    aside.entry(box / name, False)
         steps["the reading positions"]()
-        steps[f"system/{LOG_NAME}"]()
-        _empty_streams(streams)
+        if aside is None:                       # (with a copy it was moved, and the new one is empty)
+            steps[f"system/{LOG_NAME}"]()
+        _empty_streams([fd for fd in streams if aside is None or not _is_file(fd) or aside.stream(fd)])
         sweep_system()
         sweep_memory()
         for name in TOP_LEVEL:
@@ -673,16 +772,15 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
         if files:
             container()
         else:
-            steps["the requests noted in system/memory/projects.db"]()
-            steps[MAPS_STEP]()
-            steps[CHANGE_LOGS_STEP]()
+            history()
         sweep_box()
     else:
+        er.aside = None                         # the listed names only: what never has a copy, or has one by now
         # §5AS r2 (F2-M1): the owner has worked since the first start. Every step first (only with the container
         # gone may a flag in the workspace be lifted), then the paths, the deepest first: a folder goes only when
         # the listed files in it went and nothing else is in it.
         again_steps = ("the sandbox container", "the write protection in the workspace", "the reading positions",
-                       "the requests noted in system/memory/projects.db", MAPS_STEP)
+                       "the requests noted in system/memory/projects.db", MAPS_STEP, HISTORY_STEP)
         ran, paths = set(), []
         for name in retry:
             if name in NOT_AGAIN:
@@ -696,26 +794,91 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
             else:
                 paths.append(name)
         for name in sorted(paths, key=lambda n: -len(Path(n).parts)):
+            old = home / name
+            if (aside is not None and name.startswith("system/") and old.is_file() and not old.is_symlink()
+                    and not any((name + "/").startswith(k + "/") for k in EC.NOT_KEPT) and not aside.copy(old)):
+                er.failed.append(name)
+                continue
             er.again(Path(name).as_posix(), since, bool(quiet) or not name.startswith("sandbox/"))
+        stuck = [str(x) for x in req.get("stuck") or [] if _safe_rel(x)] if isinstance(req.get("stuck"), list) else []
+        if stuck and aside is not None:
+            if any(x.startswith("sandbox/") for x in stuck) and not quiet:
+                n = len(er.failed)
+                er.attempt("the sandbox container", _discard_container, box)
+                quiet += [True] * (len(er.failed) == n)
+                del er.failed[n:]
+            for name in stuck:
+                aside.again(name, since, bool(quiet) or not name.startswith("sandbox/"))
     er.gone += gone_before
     failed = list(dict.fromkeys(er.failed))
     left = [f for f in failed if not f.endswith(FINAL_NOTES) and f not in NOT_AGAIN]
-    final = not left or starts >= MAX_STARTS
+    stuck = aside.stuck if aside is not None else []
+    final = not (left or stuck) or starts >= MAX_STARTS
     report = {"ok": True, "gone": er.gone, "failed": failed, "files": files, "starts": starts, "final": final}
+    try:
+        report.update(EC.after_erase(home, aside) if retry is None or aside is not None else {})
+    except Exception:  # noqa: BLE001 — it would end every start, and the erase itself is done
+        logger.exception("erase: the kept copy was not finished")
+    if settled:
+        report["settled"] = settled
     again = None if final else {"home": req["home"], "include_files": files, "at": req.get("at"),
-                                "retry": left, "starts": starts, "gone": er.gone,
+                                "retry": left, "starts": starts, "gone": er.gone, "stuck": stuck, "for_good": req.get("for_good") is True,
+                                "copy": aside.folder.name if aside is not None else "",
                                 "tried_at": time.time() if retry is None else since}
     return _finish(system, report, again)
 
 
+def _is_file(fd: int) -> bool:
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        return False
+
+
+def _say_settled(system: Path, settled: list) -> dict:
+    """What an earlier erase could not move went into its copy at this start. A report the owner has not read yet stays."""
+    try:
+        old = json.loads((system / REPORT_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = {}
+    if isinstance(old, dict) and isinstance(old.get("not_yet"), list) and not old.get("told"):
+        report = dict(old, not_yet=[x for x in old["not_yet"] if x not in settled], settled=settled)
+    else:
+        report = {"ok": True, "only_settled": True, "settled": settled, "gone": len(settled), "failed": [], "files": False}
+    from ..utils.json_store import write_json_atomic
+    try:
+        write_json_atomic(system / REPORT_NAME, report)
+    except OSError as exc:
+        logger.warning("erase: the report was not written down (%s)", exc)
+    return report
+
+
+def _settled_text(report: dict) -> str:
+    done = report.get("settled") or []
+    return (f" What I could not erase before is now out of the way too ({len(done)}): {', '.join(done[:20])}"
+            f"{' …' if len(done) > 20 else ''}. It lies in the kept copy and is deleted with it.") if done else ""
+
+
 def summary(report: dict) -> str:
+    from . import erased_copies as EC
+    if report.get("undo"):
+        return EC.summary(report)
+    if report.get("only_settled"):
+        return _settled_text(report).strip()
+    if report.get("no_copy"):
+        return (f"NOTHING was erased: everything is still there. The folder for the copy that makes an undo possible could not be "
+                f"made ({report['no_copy']}). " + ("I try again at my next start." if report.get("final") is False else
+                                                  "I stop trying. Ask again when that is solved, or ask me to delete everything "
+                                                  "for good, which needs no copy."))
     if not report["ok"]:
         return ("Nothing was erased: the erase request found at start-up was damaged or made for another data folder. "
                 "Ask again if you still want it.")
-    out = (f"Everything on record was erased ({report['gone']} files): conversations, memories, profile, diary, tasks, "
+    part = report.get("not_yet") or report.get("in_use")
+    out = (f"{'Not everything' if part else 'Everything'} on record was erased ({report['gone']} files): conversations, memories, profile, diary, tasks, "
            "skills, backups and logs. " + ("Your projects and files too." if report["files"]
                                           else "Your projects and files were kept, without the "
                                           "history of what you asked for in them."))
+    out += EC.not_erased(report) + _settled_text(report) + EC.how_to_undo(report)
     if report["failed"]:
         # §5AS (F7): every one of them (it named four of N, and the report was deleted once that was said)
         n, starts = len(report["failed"]), int(report.get("starts") or 1)

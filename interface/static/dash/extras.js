@@ -65,7 +65,7 @@ export function initExtras(c) {
   async function long(text, job) { working = text; say(text, 600); c.changed(); try { await job(); } finally { working = ''; c.changed(); } }
   const tell = (t) => { sysMsg(t); say(t, 8); };
   const save = () => long('Saving the workspace', async () => {
-    try { const r = await api.save(c.history()); hand(r.blob, r.name); tell(r.missing ? `The workspace was saved, but ${r.missing} ${r.missing === 1 ? 'file' : 'files'} could not be read and ${r.missing === 1 ? 'is' : 'are'} missing. omitted.json in the zip lists them.` : 'The workspace was saved.'); } catch (e) { tell('The workspace could not be saved: ' + e.message); }
+    try { const r = await api.save(c.history()); hand(r.blob, r.name); tell(r.missing ? `The workspace was saved, but ${r.missing} ${r.missing === 1 ? 'file' : 'files'} ${r.missing === 1 ? 'is' : 'are'} missing: too large, or not readable. omitted.json in the zip lists them.` : 'The workspace was saved.'); } catch (e) { tell('The workspace could not be saved: ' + e.message); }
   });
   zip.onchange = () => {
     const f = zip.files[0]; zip.value = ''; if (!f) return; if (c.busy()) { say('Wait until the current request is finished, or stop it.'); return; }

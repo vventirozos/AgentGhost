@@ -323,11 +323,19 @@ STDOUT/STDERR:
   the wedge. When <code>/proc</code> cannot be read the signal abstains (no
   evidence, never false evidence) and log growth alone decides — degrading to
   the pre-2026-08-11 behaviour rather than promoting blindly.</p>
-  <p><strong>CPU time is deliberately not a signal.</strong> A spin-loop is
-  exactly the wedge that must die at the budget, and it burns CPU by
-  definition. The accepted cost is stated plainly rather than implied away: a
-  long, silent, purely-computational run that neither prints nor touches a
-  file is killed — the same outcome it got before this feature existed. The
+  <p><strong>CPU time is not progress, but it earns one place (&sect;5BA).</strong>
+  A spin-loop burns CPU too, so it cannot count as progress. But a long
+  calculation piped into <code>tail</code> writes nothing until its end and was
+  killed at 600&nbsp;s with all its work. A command that is quiet at the budget
+  is now watched for 3&nbsp;seconds (<code>_computing</code>); when its own
+  processes use at least half a core it goes on as a job marked
+  <code>quiet</code>, with the ordinary lifetime cap. A stop pressed during
+  that look ends it like any other. A project task on autopilot waits for such a job as for any other, and its next
+  turn may read the result: the turns of one task count as one worker (<code>job_visible_to_caller</code>). Only one such job runs at
+  a time; the next one is killed at the budget as before. The result tells the
+  model that this is a long calculation or a loop that never ends. So an endless
+  loop now costs one core and one of the three job places for at most 45
+  minutes, instead of ending at 10. The
   accepted false POSITIVE is the mirror image: a retry storm, or a process
   polling a held lock, does I/O — so it promotes, and the lifetime cap is what
   bounds it.</p>
