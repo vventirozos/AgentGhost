@@ -533,10 +533,11 @@ def test_a_profile_of_normal_size_is_rendered_as_before(tmp_path):
     assert 9000 < len(got) <= PROMPT_PROFILE_CHARS and got == _as_before(pm)
 
 
-def test_an_oversized_section_is_shown_in_part_and_the_rest_whole(tmp_path):
+@pytest.mark.parametrize("prefs", [20, 160])                           # 160: more than an equal share
+def test_an_oversized_section_is_shown_in_part_and_the_rest_whole(tmp_path, prefs):
     """Fails in the world of the 94 KB profile in every prompt; and where the cut takes the owner's preferences or a
     small section, or says nothing about what is missing."""
-    pm = _profile(tmp_path, 1000)
+    pm = _profile(tmp_path, 1000, {"preferences": {f"p{i}": "tea, no sugar " * 3 for i in range(prefs)}})
     got, full = pm.get_context_string(), pm.get_context_string(full=True)
     assert len(full) > 90_000 and 8_000 < len(got) <= PROMPT_PROFILE_CHARS
     want = pm.load()
@@ -573,12 +574,11 @@ def test_the_short_form_keeps_its_bytes(tmp_path):
 
 def test_one_huge_value_and_one_huge_list_are_bounded_too(tmp_path):
     """Fails where only the number of fields is counted: the text sat in one field."""
-    for val in ("word " * 20000, [f"item number {i}" for i in range(5000)]):
+    for val, sign in (("word " * 20000, "… (cut)"), ([f"item number {i}" for i in range(5000)], "… (list goes on)")):
         pm = _profile(tmp_path, 3, {"archive": {"log": val}})
         got = pm.get_context_string()
-        assert len(got) <= PROMPT_PROFILE_CHARS and "- log: " in got and "of `archive` are ON FILE" in got or \
-            "`archive`" in got and len(got) <= PROMPT_PROFILE_CHARS
-        assert "harbour note number 2" in got
+        assert 8_000 < len(got) <= PROMPT_PROFILE_CHARS and "- log: " in got and sign in got
+        assert "of `archive` are ON FILE" in got and "harbour note number 2" in got
 
 
 # ── 5: a merge that was undone and done again ────────────────────────────────
