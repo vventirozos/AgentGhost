@@ -20,6 +20,7 @@ contextvar set there never reaches the parent turn.
 from __future__ import annotations
 
 import os
+import queue
 import re
 import threading
 from collections import OrderedDict
@@ -1107,138 +1108,232 @@ def _owner_files_path():
     return _ledger_path().parent / OWNER_FILES_REL
 
 
+_OWNER_CACHE: dict = {"key": None, "data": {}}
+
+
 def _owner_files() -> dict:
+    """{"files": {hash: None}, "documents": {name: None}}, the oldest first; read again only when the file changed."""
     import json
+    p = _owner_files_path()
     try:
-        data = json.loads(_owner_files_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    data = data if isinstance(data, dict) else {}
-    return {k: data[k] if isinstance(data.get(k), dict) else {} for k in ("files", "documents")}
+        st = os.stat(p)
+        key = (str(p), st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return {"files": {}, "documents": {}}
+    if _OWNER_CACHE["key"] != key:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        _OWNER_CACHE.update(data={k: dict.fromkeys(data.get(k) or ()) for k in ("files", "documents")}, key=key)
+    return _OWNER_CACHE["data"]
+
+
+#: how many uploads (members of archives included) and documents are remembered; 50,000 hashes are 1.8 MB of JSON
+_OWNER_FILES_KEPT = 50_000
 
 
 def _change_owner_files(kind: str, keys, present: bool) -> None:
-    import time as _t
+    """One write of the record for one upload (or none: everything in it is known)."""
     from .json_store import write_json_atomic
     with _OF_LOCK:
-        data = _owner_files()
-        keys = [k for k in keys if (k in data[kind]) != present]
+        data = {k: dict(v) for k, v in _owner_files().items()}
+        keys = [k for k in dict.fromkeys(keys) if (k in data[kind]) != present]
         if not keys:
             return
         if present:
-            data[kind].update((k, round(_t.time(), 1)) for k in keys)
-            while len(data[kind]) > OUTSIDE_FILES_MAX:
-                data[kind].pop(next(iter(data[kind])))
+            data[kind].update(dict.fromkeys(keys))
+            for k in list(data[kind])[:max(0, len(data[kind]) - _OWNER_FILES_KEPT)]:
+                del data[kind][k]
         else:
             for k in keys:
                 data[kind].pop(k, None)
         p = _owner_files_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(p, data, indent=0)
+        write_json_atomic(p, {k: list(v) for k, v in data.items()}, indent=None)
 
 
-#: an uploaded archive is read up to here: members, and unpacked bytes (nothing is written)
-_ARCHIVE_MEMBERS = 1000
-_ARCHIVE_BYTES = 128 << 20
+#: an uploaded archive is read up to here: members, and unpacked bytes (streamed, nothing is written or kept)
+_ARCHIVE_MEMBERS = 10_000
+_ARCHIVE_BYTES = 4 << 30
+#: the list of files of a zip, and the headers before one member of a tar: the parts a reader holds in memory
+_ARCHIVE_INDEX_BYTES = 4 << 20
+_CHUNK = 1 << 20
 
 
 class _Bounded:
-    """A read-only stream that ends with an error after ``_ARCHIVE_BYTES``: what it inflates is counted, not declared."""
+    """A read-only stream that ends with an error after ``_ARCHIVE_BYTES`` (what it gives is counted, not what is
+    declared), or after ``step`` bytes when that is set (a tar's headers)."""
 
     def __init__(self, f):
-        self.f, self.left = f, _ARCHIVE_BYTES
+        self.f, self.left, self.step = f, _ARCHIVE_BYTES, None
 
     def read(self, n=-1):
-        got = self.f.read(min(n if n >= 0 else 1 << 20, 1 << 20))
+        got = self.f.read(min(n if n >= 0 else _CHUNK, _CHUNK))
         self.left -= len(got)
-        if self.left < 0:
+        if self.step is not None:
+            self.step -= len(got)
+        if self.left < 0 or (self.step or 0) < 0:
             raise ValueError("the archive unpacks to too much")
         return got
 
 
-def _archive_hashes(data: bytes) -> list:
-    """The sha256 of each file in an uploaded zip or tar (plain, gzip, bzip2): unpacked by any tool, they are the
-    owner's too. Past a bound the archive has none (a zip) or the files read so far (a tar). Never raises."""
+def _hash_stream(f) -> str:
+    """128 bits of the sha256 of what ``f`` gives, read in chunks."""
+    import hashlib
+    h = hashlib.sha256()
+    while True:
+        b = f.read(_CHUNK)
+        if not b:
+            return h.hexdigest()[:32]
+        h.update(b)
+
+
+def _archive_hashes(raw) -> list:
+    """The hash of each file in an uploaded zip or tar (plain, gzip, bzip2; ``raw``: the open file): unpacked by any
+    tool, they are the owner's too. Past a bound an archive has none (a zip) or the files read so far (a tar). Never
+    raises."""
     import bz2
     import gzip
-    import hashlib
-    import io
     import tarfile
     import zipfile
     out: list = []
-
-    def _hash(f) -> str:
-        h = hashlib.sha256()
-        while True:
-            b = f.read(1 << 20)
-            if not b:
-                return h.hexdigest()
-            h.update(b)
     try:
-        if data[:4] == b"PK\x03\x04":
-            if data.count(b"PK\x01\x02") > _ARCHIVE_MEMBERS:      # counted before the directory is parsed
+        raw.seek(0)
+        head = raw.read(512)
+        raw.seek(0)
+        if head[:4] == b"PK\x03\x04":
+            end = zipfile._EndRecData(raw)                       # the directory's size, before it is loaded
+            if not end or end[5] > _ARCHIVE_INDEX_BYTES:
                 return []
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
+            with zipfile.ZipFile(raw) as z:
                 infos = [i for i in z.infolist() if not i.is_dir()]
-                if sum(i.file_size for i in infos) > _ARCHIVE_BYTES or any(
+                if len(infos) > _ARCHIVE_MEMBERS or sum(i.file_size for i in infos) > _ARCHIVE_BYTES or any(
                         i.flag_bits & 1 or i.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                         for i in infos):
                     return []
-                left = _ARCHIVE_BYTES
+                given = _Bounded(None)
                 for i in infos:
-                    with z.open(i) as f:
-                        bounded = _Bounded(f)
-                        bounded.left = left
-                        out.append(_hash(bounded))
-                        left = bounded.left
+                    with z.open(i) as given.f:
+                        out.append(_hash_stream(given))
             return out
-        raw = io.BytesIO(data)
-        f = (gzip.GzipFile(fileobj=raw) if data[:2] == b"\x1f\x8b" else bz2.BZ2File(raw) if data[:3] == b"BZh"
-             else raw if data[257:262] == b"ustar" else None)
+        f = (gzip.GzipFile(fileobj=raw) if head[:2] == b"\x1f\x8b" else bz2.BZ2File(raw) if head[:3] == b"BZh"
+             else raw if head[257:262] == b"ustar" else None)
         if f is None:
             return []
-        with tarfile.open(fileobj=_Bounded(f), mode="r|") as t:
+        packed, given = _Bounded(f), _Bounded(None)              # a sparse member gives more than the file holds
+        packed.step = _ARCHIVE_INDEX_BYTES
+        with tarfile.open(fileobj=packed, mode="r|") as t:
             for n, m in enumerate(t):
                 if n >= _ARCHIVE_MEMBERS:
                     break
                 if m.isreg():
-                    out.append(_hash(t.extractfile(m)))
+                    packed.step, given.f = None, t.extractfile(m)
+                    out.append(_hash_stream(given))
+                t.members = []                                   # a stream's reader keeps every header otherwise
+                packed.step = _ARCHIVE_INDEX_BYTES
     except Exception:  # noqa: BLE001 — damaged, encrypted or too large: what was read stands
         pass
     return out
 
 
+def _forget_ledger_row(path) -> None:
+    if path is not None and _norm_abs(path) in _ledger_rows():
+        _update_ledger(lambda rows: rows.pop(_norm_abs(path), None))
+
+
 def note_owner_file(data: bytes, path=None) -> None:
-    """The owner uploaded these bytes (stored at ``path``: whatever was downloaded there before is gone). Never
-    raises."""
-    import hashlib
+    """The owner put these bytes (a picture) in the chat (stored at ``path``: whatever was downloaded there before is
+    gone). Never raises."""
+    import io
     try:
-        _change_owner_files("files", [hashlib.sha256(data).hexdigest()] + _archive_hashes(data), True)
-        if path is not None and _norm_abs(path) in _ledger_rows():
-            _update_ledger(lambda rows: rows.pop(_norm_abs(path), None))
+        _change_owner_files("files", [_hash_stream(io.BytesIO(data))], True)
+        _forget_ledger_row(path)
     except Exception:  # noqa: BLE001 — not recorded: the file counts as of unknown origin
         pass
 
 
-def is_owner_file(path, root) -> bool:
-    """Do these bytes, now, equal a file the owner uploaded — and is the file not recorded as from outside?"""
-    import hashlib
+#: uploads whose content is still being read (`note_owner_upload`), and the one thread that reads them
+_READING: set = set()
+_READ_QUEUE: "queue.Queue" = queue.Queue()
+_READER: list = []
+#: how long a save, or an ingest, waits for them
+UPLOADS_WAIT_S = 60.0
+
+
+def _read_uploads() -> None:
+    while True:
+        f, done = _READ_QUEUE.get()
+        try:
+            with f:
+                _change_owner_files("files", [_hash_stream(f)] + _archive_hashes(f), True)
+        except Exception:  # noqa: BLE001 — not recorded: the file counts as of unknown origin
+            pass
+        finally:
+            _READING.discard(done)
+            done.set_result(None)
+
+
+def note_owner_upload(root, path) -> None:
+    """The owner uploaded the file at ``path``. Only opens it: its content, and an archive's members, are read by a
+    thread of their own, which neither the upload's answer nor the end of the process waits for. The open file is what
+    was uploaded, whatever happens to the name meanwhile. Never raises."""
+    from concurrent.futures import Future
+    from .host_paths import open_regular_in_sandbox
+    try:
+        f = os.fdopen(open_regular_in_sandbox(root, path), "rb")
+        _forget_ledger_row(path)
+        done: Future = Future()
+        with _LOCK:
+            _READING.add(done)
+            if not _READER or not _READER[0].is_alive():
+                _READER[:] = [threading.Thread(target=_read_uploads, name="owner-uploads", daemon=True)]
+                _READER[0].start()
+        _READ_QUEUE.put((f, done))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def uploads_read(for_save: bool = False) -> None:
+    """Wait (at most ``UPLOADS_WAIT_S``) until the uploads that are being read now are recorded. ``for_save``: only
+    when this request read a file that may be one of them."""
+    import asyncio
+    if for_save:
+        with _LOCK:
+            origins = [o for r in _lineage(_rid()) for o in _ORIGIN.get(r, {}).values()]
+        if not any(isinstance(o, frozenset) and _settled(o) == "foreign" for o in origins):
+            return
+    waiting = [asyncio.wrap_future(d) for d in list(_READING)]
+    if waiting:
+        await asyncio.wait(waiting, timeout=UPLOADS_WAIT_S)
+
+
+def _content_hash(path, root) -> str:
+    """The hash of the file's bytes now; "" when it is recorded as from outside, too large, or cannot be read."""
     try:
         if _norm_abs(path) in _ledger_rows():
-            return False
-        from .host_paths import read_capped, sandbox_boundary, stat_agent_path
+            return ""
+        from .host_paths import open_regular_in_sandbox, stat_agent_path
         st = stat_agent_path(path, root)
+        if st.st_size > _OWNER_FILE_MAX:
+            return ""
         key = (str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
         if key not in _HASHES:
-            data = read_capped(path, _OWNER_FILE_MAX + 1, root=sandbox_boundary(root))
-            if len(data) > _OWNER_FILE_MAX:
-                return False
+            with os.fdopen(open_regular_in_sandbox(root, path), "rb") as f:
+                got = _hash_stream(f)
             if len(_HASHES) >= _CAP:
                 _HASHES.clear()
-            _HASHES[key] = hashlib.sha256(data).hexdigest()
-        return _HASHES[key] in _owner_files()["files"]
+            _HASHES[key] = got
+        return _HASHES[key]
     except Exception:  # noqa: BLE001 — cannot tell: not the owner's
-        return False
+        return ""
+
+
+def is_owner_file(path, root) -> bool:
+    """Do these bytes, now, equal a file the owner uploaded — and is the file not recorded as from outside?"""
+    got = _content_hash(path, root)
+    return bool(got) and got in _owner_files()["files"]
 
 
 def note_document_origin(name, owner: bool) -> None:
@@ -1269,10 +1364,22 @@ def _found_files(name) -> list:
     return [(os.path.join(r, rel), r) for r in _scope_roots() if os.path.lexists(os.path.join(r, rel))] if rel else []
 
 
-def _names_owner_file(name) -> bool:
-    """Every file ``name`` can mean is the owner's, and there is one."""
-    found = _found_files(name)
-    return bool(found) and all(is_owner_file(p, r) for p, r in found)
+def _files_origin(names):
+    """"own" when every file the names can mean is the owner's and each names one, else "foreign". While an upload is
+    still being read: the hashes that are not known yet, looked up again when a save asks (`_settled`)."""
+    found = [_found_files(n) for n in names]
+    got = {_content_hash(p, r) for files in found for p, r in files}
+    if not all(found) or not got or "" in got:
+        return "foreign"
+    reading = bool(_READING)                    # asked before the record is read: it can end in between
+    unknown = frozenset(got - set(_owner_files()["files"]))
+    return "own" if not unknown else unknown if reading else "foreign"
+
+
+def _settled(origin) -> str:
+    if isinstance(origin, frozenset):
+        return "own" if origin <= set(_owner_files()["files"]) else "foreign"
+    return origin
 
 
 def _read_nothing(tool_name: str, args) -> bool:
@@ -1283,7 +1390,7 @@ def _read_nothing(tool_name: str, args) -> bool:
     return bool(named) and bool(_scope_roots()) and all(_rel_name(n) and not _found_files(n) for n in named)
 
 
-def _origin_of(tool_name: str, args) -> str:
+def _origin_of(tool_name: str, args):
     name = str(tool_name or "").strip().lower()
     a = args if isinstance(args, dict) else {}
     act = str(a.get("action") or a.get("operation") or "").strip().lower()
@@ -1294,23 +1401,27 @@ def _origin_of(tool_name: str, args) -> str:
                                             "ingest"):
         doc = next((str(a[k]).strip() for k in ("filename", "source", "path", "target") if a.get(k)), "")
         docs = _owner_files()["documents"]
-        own = bool(doc) and (doc in docs or _rel_name(doc) in docs
-                             or act not in ("query", "transcript", "outline") and _names_owner_file(doc))
+        own = bool(doc) and (doc in docs or _rel_name(doc) in docs)
+        if not own and act not in ("query", "transcript", "outline"):
+            return _files_origin([doc])
     elif name == "file_system" and act not in _FS_FETCH:
         paths = _paths(a)
-        own = bool(paths) and all(_names_owner_file(p) for p in paths)
+        return _files_origin(paths) if paths else "foreign"
     elif name == "vision_analysis":
-        own = _names_owner_file(a.get("target"))
+        return _files_origin([a.get("target")])
     elif name == "execute" and not execute_reads_outside(a):
-        own = any(_names_owner_file(t) for t in list(dict.fromkeys(_path_tokens(execute_code_text(a))))[:50])
+        got = [_files_origin([t]) for t in list(dict.fromkeys(_path_tokens(execute_code_text(a))))[:50]]
+        return "own" if "own" in got else next((o for o in got if o != "foreign"), "foreign")
     return "own" if own else "foreign"
 
 
-def _note_origin(rid: str, source: str, origin: str) -> None:
-    """Under `_LOCK`. A source stays foreign once one of its results was."""
+def _note_origin(rid: str, source: str, origin) -> None:
+    """Under `_LOCK`. A source stays foreign once one of its results was, and open until each of its files is known."""
     row = _ORIGIN.setdefault(rid, {})
-    if row.get(source) != "foreign":
-        row[source] = origin
+    held = row.get(source)
+    if held != "foreign":
+        both = [o for o in (held, origin) if isinstance(o, frozenset)]
+        row[source] = frozenset().union(*both) if both and origin != "foreign" else origin
     _ORIGIN.move_to_end(rid)
     while len(_ORIGIN) > _CAP:
         _ORIGIN.popitem(last=False)
@@ -1325,8 +1436,10 @@ def owner_asked_over_own_files(req_id: Optional[str] = None) -> bool:
     if not owner_acts(req_id) or not _owner_words(user_message(req_id)).strip() or question_only_request(req_id):
         return False
     with _LOCK:
-        kinds = {_ORIGIN.get(r, {}).get(s, "foreign") for r in _lineage(rid) for s in _SEEN.get(r, ())}
-        own = any(o == "own" for r in _lineage(rid) for o in _ORIGIN.get(r, {}).values())
+        rows = {r: dict(_ORIGIN.get(r, {})) for r in _lineage(rid)}
+        kinds = {rows[r].get(s, "foreign") for r in rows for s in _SEEN.get(r, ())}
+    kinds = {_settled(o) for o in kinds}
+    own = any(_settled(o) == "own" for row in rows.values() for o in row.values())
     return own and kinds <= {"own", "recall"}
 
 
@@ -1405,7 +1518,7 @@ def note_tool_result(tool_name: str, args=None, ok: bool = True, req_id=None,
     origin = _origin_of(tool_name, args)
     if not is_untrusted_source(tool_name, args, extra_tools):
         # …and a plain read of the owner's own file is no outside content, but it is where a value can come from
-        if origin == "own" and ok:
+        if origin not in ("foreign", "recall") and ok:
             with _LOCK:
                 _note_origin(rid, str(tool_name), origin)
         return

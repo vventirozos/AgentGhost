@@ -345,7 +345,9 @@ def _file(box, name, data, owner=True):
     p = box / name
     p.write_bytes(data)
     if owner:
-        P.note_owner_file(data, p)
+        P.note_owner_upload(box, p)
+        for d in list(P._READING):
+            d.result(20)
     return p
 
 
@@ -564,19 +566,137 @@ def test_what_an_uploaded_archive_holds_is_the_owners(box, kind):
 
 
 @pytest.mark.parametrize("kind", ["zip", "w:gz"])
-def test_an_archive_bomb_costs_little(kind):
-    """Fails where an archive is unpacked to whatever size it has."""
+def test_an_archive_is_read_as_a_stream_and_only_so_far(kind, monkeypatch):
+    """Fails where a member is held in memory, or where an archive is unpacked to whatever size it has."""
+    import io
     import tracemalloc
-    data = _archive(kind, {f"{i}.bin": bytes(P._ARCHIVE_BYTES // 2) for i in range(4)})
-    many = _archive(kind, {f"{i}": b"%d" % i for i in range(P._ARCHIVE_MEMBERS + 500)})
+    data = _archive(kind, {f"{i}.bin": bytes([i]) * (48 << 20) for i in range(4)})
     tracemalloc.start()
-    t = time.time()
-    assert len(P._archive_hashes(data)) <= 2 and len(P._archive_hashes(many)) <= P._ARCHIVE_MEMBERS
+    assert len(P._archive_hashes(io.BytesIO(data))) == 4
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
-    assert time.time() - t < 15 and peak < 32 << 20
-    assert kind != "zip" or P._archive_hashes(data) == P._archive_hashes(many) == []       # not even opened
-    assert P._archive_hashes(b"PK\x03\x04 broken") == []
+    assert peak < 16 << 20
+    monkeypatch.setattr(P, "_ARCHIVE_BYTES", 100 << 20)
+    assert len(P._archive_hashes(io.BytesIO(data))) == (0 if kind == "zip" else 2)
+    many = _archive(kind, {f"{i}": b"%d" % i for i in range(60)})
+    monkeypatch.setattr(P, "_ARCHIVE_MEMBERS", 50)
+    assert len(P._archive_hashes(io.BytesIO(many))) == (0 if kind == "zip" else 50)
+    assert P._archive_hashes(io.BytesIO(b"PK\x03\x04 broken")) == []
+
+
+def test_what_a_reader_must_hold_of_an_archive_is_bounded(monkeypatch):
+    """Fails where the list of files of a zip, or one header of a tar, is loaded whatever its size; and where a sparse
+    member that says it is huge is read for ever."""
+    import io
+    import tarfile
+    monkeypatch.setattr(P, "_ARCHIVE_INDEX_BYTES", 64 << 10)
+    many = _archive("zip", {f"{i:0200d}": b"x" for i in range(400)})
+    assert P._archive_hashes(io.BytesIO(many)) == []
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode="w", format=tarfile.PAX_FORMAT) as t:
+        for n, comment in (("a", ""), ("b", "x" * (1 << 20))):
+            ti = tarfile.TarInfo(n)
+            ti.size = 1
+            ti.pax_headers = {"comment": comment} if comment else {}
+            t.addfile(ti, io.BytesIO(b"a"))
+    assert len(P._archive_hashes(io.BytesIO(b.getvalue()))) == 1
+    ti = tarfile.TarInfo("sparse")
+    ti.pax_headers = {"GNU.sparse.major": "0", "GNU.sparse.minor": "1", "GNU.sparse.name": "s",
+                      "GNU.sparse.size": str(1 << 50), "GNU.sparse.map": f"0,0,{1 << 50},0"}
+    monkeypatch.setattr(P, "_ARCHIVE_BYTES", 64 << 20)
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode="w", format=tarfile.PAX_FORMAT) as t:
+        t.addfile(ti)
+    assert P._archive_hashes(io.BytesIO(b.getvalue())) == []
+
+
+def test_the_record_of_uploads_stays_small_and_is_written_once(monkeypatch):
+    """Fails where each member of an archive is a write, where a known upload is written again, and where the record
+    grows without end."""
+    from ghost_agent.utils import json_store
+    writes, real = [], json_store.write_json_atomic
+    monkeypatch.setattr(json_store, "write_json_atomic", lambda *a, **k: (writes.append(1), real(*a, **k))[1])
+    keys = [hashlib.sha256(b"%d" % i).hexdigest()[:32] for i in range(P._OWNER_FILES_KEPT + 100)]
+    P._change_owner_files("documents", ["letter.pdf"], True)
+    for _ in range(2):
+        P._change_owner_files("files", keys[:1000], True)
+    assert len(writes) == 2
+    P._change_owner_files("files", keys[1000:], True)
+    got = P._owner_files()
+    assert len(got["files"]) == P._OWNER_FILES_KEPT and keys[0] not in got["files"] and keys[-1] in got["files"]
+    assert "letter.pdf" in got["documents"] and P._owner_files_path().stat().st_size < 2_000_000
+
+
+@pytest.fixture
+def slow_reader(monkeypatch):
+    """Uploads whose content is read only when the test says so."""
+    import threading
+    go, real = threading.Event(), P._archive_hashes
+    monkeypatch.setattr(P, "_archive_hashes", lambda f: (go.wait(20), real(f))[1])
+    yield go
+    go.set()
+    asyncio.run(P.uploads_read())
+
+
+def test_a_save_waits_for_an_upload_that_is_still_being_read(box, tmp_path, slow_reader):
+    """Fails where the first message after a large upload is refused, because the archive is not read yet; and where
+    the upload itself waits for that reading."""
+    import threading
+    (box / "pics.zip").write_bytes(_archive("zip", {"scan.jpg": b"\xff\xd8 lab"}))
+    t = time.time()
+    P.note_owner_upload(box, box / "pics.zip")
+    assert time.time() - t < 1
+    (box / "pics.zip").unlink()                                        # unpacked and removed: the open file counts
+    _file(box, "scan.jpg", b"\xff\xd8 lab", owner=False)
+    P.note_user_message(ASK)
+    P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "scan.jpg"})
+    threading.Timer(0.5, slow_reader.set).start()
+    out, held = _save(tmp_path)
+    assert held == "Dr Example", out
+
+
+def test_the_wait_ends_and_a_file_that_is_not_in_the_upload_stays_refused(box, tmp_path, slow_reader, monkeypatch):
+    """Fails where a save waits for ever, where "still being read" counts as the owner's, and where a save that has
+    nothing to do with the upload waits for it."""
+    (box / "pics.zip").write_bytes(_archive("zip", {"scan.jpg": b"\xff\xd8 lab"}))
+    P.note_owner_upload(box, box / "pics.zip")
+    _file(box, "other.jpg", b"\xff\xd8 other", owner=False)
+    P.note_user_message("My city is Kos. " + ASK)
+    t = time.time()
+    pm = ProfileMemory(tmp_path)
+    asyncio.run(M.tool_update_profile(category="root", key="city", value="Kos", profile_memory=pm))
+    assert pm.load()["root"]["city"] == "Kos" and time.time() - t < 1
+    monkeypatch.setattr(P, "UPLOADS_WAIT_S", 0.3)
+    P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "other.jpg"})
+    assert _save(tmp_path)[1] is None
+    slow_reader.set()
+    asyncio.run(P.uploads_read())
+    assert _save(tmp_path)[1] is None
+
+
+def test_a_document_from_an_archive_that_is_still_being_read(box, tmp_path, vm, slow_reader):
+    """Fails where a PDF unpacked right after the upload enters the library as of unknown origin, for good."""
+    import threading
+    pdf = _pdf(2)
+    (box / "docs.zip").write_bytes(_archive("zip", {"letter.pdf": pdf}))
+    P.note_owner_upload(box, box / "docs.zip")
+    _file(box, "letter.pdf", pdf, owner=False)
+    threading.Timer(0.5, slow_reader.set).start()
+    assert "SUCCESS" in _ingest(box, "letter.pdf", vm)
+    assert "letter.pdf" in P._owner_files()["documents"]
+
+
+def test_the_reading_does_not_hold_the_process(tmp_path):
+    """Fails where a stop of the agent waits for a large archive."""
+    import subprocess
+    import sys
+    code = ("import sys, time; from ghost_agent.utils import provenance as P; from pathlib import Path\n"
+            "P._archive_hashes = lambda f: time.sleep(60)\n"
+            "b = Path(sys.argv[1]); (b / 'a.zip').write_bytes(b'x'); P.note_owner_upload(b, b / 'a.zip')\n"
+            "time.sleep(0.2); assert P._READING")
+    t = time.time()
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, timeout=40)
+    assert r.returncode == 0 and time.time() - t < 20, r.stderr
 
 
 # the real turn loop: the model's calls go through the dispatcher to the real tools
@@ -771,6 +891,7 @@ def test_the_upload_route_records_the_owners_file_and_not_a_members(tmp_path):
         assert r.status_code == 200, r.text
         sent[who] = tmp_path / "box" / r.json()["filename"]
     assert R is not None
+    asyncio.run(P.uploads_read())
     assert P.is_owner_file(sent["owner"], tmp_path / "box") and not P.is_owner_file(sent["member"], tmp_path / "box")
 
 
@@ -917,3 +1038,38 @@ def test_two_profile_values_are_never_a_pair(tmp_path):
     pm.update("hobbies", "winter", "new york")
     ctx = SimpleNamespace(memory_system=None, profile_memory=pm, graph_memory=g, llm_client=None)
     assert [_cleanup(ctx) for _ in range(2)] == [0, 0]
+
+
+@pytest.mark.parametrize("ending", ["whole", "breaks", "client gone", "no id, breaks"])
+def test_the_stored_conversation_names_the_save_however_the_stream_ends(ending, box, tmp_path):
+    """Fails where a reply that broke off before its end left no word, anywhere, of what was saved from the file."""
+    from tests.test_5au_ending import DONE, LONG, OWNER, REPORT_TURNS, Env, call, frames, httpx, shown, sse, text, until
+
+    async def go():
+        last = (frames(sse({"content": "Saved the "}), exc=httpx.ReadError("x")) if "breaks" in ending
+                else text(LONG, 0.02) if ending == "client gone" else text("Saved the dentist."))
+        env = Env(tmp_path, [last]).forced_final()
+        await asyncio.to_thread(_file, tmp_path / "sandbox", "letter.jpg", b"\xff\xd8 letter")
+        (tmp_path / "pm").mkdir()
+        pm = env.ctx.profile_memory = ProfileMemory(tmp_path / "pm")
+
+        async def look(**k):
+            return "Dentist: Dr Example"
+
+        async def save(**k):
+            return await M.tool_update_profile(profile_memory=pm, **{"category": "root", **k})
+        env.agent.available_tools.update(vision_analysis=look, update_profile=save)
+        env.llm.script[0] = call("vision_analysis", {"action": "describe_picture", "target": "letter.jpg"}, "c0")
+        env.llm.script[1] = call("update_profile", {"key": "dentist", "value": "Dr Example"}, "c1")
+        headers = {**OWNER, "X-Ghost-Stream": "final"} if ending.startswith("no id") else None
+        r = env.req(ASK, rid="" if headers else "r1", headers=headers)
+        if ending == "client gone":
+            await until(lambda: "Sentence" in shown(r)[0])
+            r.gone.set()
+        await r.task
+        await env.settled()
+        assert "Dr Example" in str(pm.load())
+        return env.store()
+    stored = asyncio.run(go())
+    assert stored[0] == ("user", ASK)
+    assert stored[-1][0] == "assistant" and stored[-1][1].count("Saved from your file to your profile: ") == 1, stored

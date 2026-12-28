@@ -702,7 +702,8 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
     # The dispatcher guards insert_fact before reaching here.
     if not text:
         return "SYSTEM ERROR: The 'text' parameter is MANDATORY. You must specify it."
-    from ..utils.provenance import refuse_unless_user_said      # §4MB
+    from ..utils.provenance import refuse_unless_user_said, uploads_read      # §4MB
+    await uploads_read(for_save=True)                                           # §5BA: whose the file is may not be known yet
     # §4WM r1 (F9): no exemption after a recall — it let a recall-only request rewrite fields
     _ref = refuse_unless_user_said("the memory", text)
     if _ref is not None:
@@ -1984,7 +1985,11 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
                 return _already_in_kb(_twin)
         run.names.add(filename)             # from here on the document is this run's to roll back
         from ..utils import provenance as _prov      # §5BA: a document made from the owner's own upload
-        _prov.note_document_origin(filename, await asyncio.to_thread(_prov.is_owner_file, file_path, sandbox_dir))
+        _own = await asyncio.to_thread(_prov.is_owner_file, file_path, sandbox_dir)
+        if not _own:                                 # it may be in an archive that is still being read
+            await _prov.uploads_read()
+            _own = await asyncio.to_thread(_prov.is_owner_file, file_path, sandbox_dir)
+        _prov.note_document_origin(filename, _own)
 
         # Hard caps for ingest. Without these a 1 GB PDF or text file in
         # the sandbox would OOM the host while the model thinks it's just
@@ -7052,7 +7057,8 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
         if _twin is not None:
             return (f"NOOP: Profile already has this address, under {_twin[0]}.{_twin[1]}. No change applied — "
                     f"`{key}` was not added as a second field.")
-    from ..utils.provenance import refuse_unless_user_said      # §4MB
+    from ..utils.provenance import refuse_unless_user_said, uploads_read      # §4MB
+    await uploads_read(for_save=True)                                           # §5BA: whose the file is may not be known yet
     # §4WM r1 (F9): the recall exemption is REMOVED. What failed: after a recall alone, a value
     # held by ANOTHER field could be written to any field — `root.name` became the husband's
     # name, the hidden address was overwritten, the hidden description landed in `root.bio`.

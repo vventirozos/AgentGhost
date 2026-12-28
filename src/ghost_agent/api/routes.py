@@ -1734,6 +1734,11 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                         r"(?:\s*Files written so far: [^\n]*\.)?",
                         str(assistant_text or "").strip()):
             assistant_text, prefix_len = "", 0
+        # §5BA: what was saved from the owner's file is named, also in a reply that broke off before its end
+        from ..utils.provenance import saved_from_file_line
+        _saved = saved_from_file_line(request_id)
+        if _saved and _saved.strip() not in str(assistant_text or ""):
+            assistant_text = str(assistant_text).rstrip() + _saved if str(assistant_text or "").strip() else _saved.strip()
         # queued messages the turn READ belong before its reply: [u1, q1, a]
         # (the route pops a client's value; only the agent writes this list)
         _turn_msgs = list(_new_msgs) + list(body.get("_queued_delivered") or [])
@@ -1833,6 +1838,8 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         return _out
 
     async def _turn_or_its_answer():
+        nonlocal request_id
+        request_id = request_id or str(uuid.uuid4())[:8]        # the agent's own format: the store asks by it
         try:
             return await agent.handle_chat(body, background_tasks, request_id=request_id)
         except Exception as e:  # noqa: BLE001 — re-raised unless the answer exists
@@ -4954,8 +4961,8 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         except (OSError, ValueError):
             raise HTTPException(status_code=400, detail="Invalid filename")
     if not _member_upload and not _probe_upload:
-        from ..utils.provenance import note_owner_file        # §5BA: what is in it is the owner's own
-        await asyncio.to_thread(note_owner_file, body, file_path)
+        from ..utils.provenance import note_owner_upload      # §5BA: what is in it is the owner's own
+        await asyncio.to_thread(note_owner_upload, Path(agent.context.sandbox_dir), file_path)
         await asyncio.to_thread(_record_upload_change, agent, file_path, _replaced, _kept)
     if _member_upload:
         try:
