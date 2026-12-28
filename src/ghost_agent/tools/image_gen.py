@@ -1875,4 +1875,12 @@ async def tool_generate_image(*args, **kwargs):
     # §4PB: each render LEG books its own time inside the impl (`_render_leg`);
     # the whole-call wall booked a 3-render ladder as one ~8-min "edit" and the
     # next 2-minute edit was refused by the deadline check.
+    # §5AT M4: a probe writes nothing of the owner's (the one rule of every file writer) — a picture is saved in
+    # the folder of the call
+    if kwargs.get("sandbox_dir") is not None:
+        from .file_system import probe_write_refusal
+        _wall = probe_write_refusal(kwargs.get("sandbox_dir"))
+        if _wall:
+            from .outcome import ToolOutcome
+            return ToolOutcome.rejected(_wall, world_changed=False, reason_code="not_owner_write")
     return await _tool_generate_image_impl(*args, **kwargs)

@@ -790,6 +790,18 @@ def _tar_archive(args: list):
     return None
 
 
+def _flag_value(args: list, *flags) -> str:
+    """The word after the first of ``flags`` in ``args`` ("" when absent or last). §5AT r2 F8: `-` is the
+    standard output, never a file (`wget -O - … | tar tz` read as a write of a file named `-`, which the
+    RELEASED wall refused) — "" for it; and `--flag=VALUE` is read as `--flag VALUE`."""
+    for i, a in enumerate(args):
+        if a in flags and i + 1 < len(args):
+            return "" if str(args[i + 1]) == "-" else str(args[i + 1])
+        if any(f.startswith("--") and a.startswith(f + "=") for f in flags):
+            return "" if a.split("=", 1)[1] == "-" else a.split("=", 1)[1]
+    return ""
+
+
 def _written_paths(head: str, args: list, raw: str) -> list:
     """The paths one simple command WRITES or removes (`.` = its directory).
     Sources of a copy are read, not written (fourth review); `find -exec
@@ -812,6 +824,14 @@ def _written_paths(head: str, args: list, raw: str) -> list:
         out += plain[1:]
     elif head in ("sed", "perl") and any(a.startswith("-i") or a.startswith("--in-place") for a in args):
         out += plain[1:]
+    elif head == "perl" and any(re.fullmatch(r"-[pnlae0]+i(?:\.\w+)?", a) for a in args):     # §5AT m7: `perl -pi -e`
+        out += plain[1:]
+    elif head == "sort" and _flag_value(args, "-o", "--output"):                           # §5AT m7: `sort -o FILE`
+        out.append(_flag_value(args, "-o", "--output"))
+    elif head == "curl" and _flag_value(args, "-o", "--output", "-sSLo"):                  # §5AT m7: `curl -o FILE` (r2: + the literal `-sSLo`)
+        out.append(_flag_value(args, "-o", "--output", "-sSLo"))
+    elif head == "wget" and _flag_value(args, "-O", "--output-document"):                  # §5AT m7: `wget -O FILE`
+        out.append(_flag_value(args, "-O", "--output-document"))
     elif head == "dd":
         out += [a[3:] for a in args if a.startswith("of=")]
     elif head == "unzip":

@@ -2117,6 +2117,13 @@ async def save_workspace(request: Request):
         # that only carry `_data`.
         "scratchpad": _scratchpad_snapshot(getattr(agent.context, 'scratchpad', None))
     }
+    # §5AT: the notes the pad keeps out of view (a free-chat note behind a project's note of the same key)
+    try:
+        _hidden = agent.context.scratchpad.export_hidden()
+        if isinstance(_hidden, list) and _hidden:
+            session_data["scratchpad_hidden"] = _hidden
+    except Exception:  # noqa: BLE001 — a pad without hidden notes
+        pass
     sandbox_dir = agent.context.sandbox_dir
 
     # The zip is built in a WORKER THREAD to a SPOOL FILE, not inline in the
@@ -3431,6 +3438,12 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
     if _turns_in_flight(agent):
         return _load_refused(agent)
     zip_bytes = await _read_capped(file)
+    # §5AT (sweep m4): a load wiped `.jobs` and `.services` under a running job or a live service and answered
+    # "success" — the job went on writing into a registry that was gone. Refused, like a load under a running
+    # request. (Asked BEFORE the turn check below, which must stay the last thing before the lock is taken.)
+    _live = await asyncio.to_thread(_sandbox_live_work, agent)
+    if _live:
+        return _load_refused_live_work(_live)
     # the read took time, so it is asked again; then the turn lock is held until the files are back: a request
     # that arrives during the load waits for its end instead of starting in a half-emptied sandbox (§4XY r2)
     sem = getattr(agent, "agent_semaphore", None)
@@ -3461,7 +3474,19 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
         if report.get("omitted_at_save"):
             notes.append(f"The save left {report['omitted_at_save']} entr(ies) out of this archive "
                          f"(listed in its omitted.json); the load removed them with the old workspace.")
+        _pad = report.get("scratchpad")
+        if _pad and (_pad["cleared"] or _pad["kept"] or _pad["skipped_projects"] or _pad["project_notes_restored"]):
+            notes.append(f"Scratchpad: {_pad['cleared']} note(s) outside the kept projects were removed and "
+                         f"{_pad['restored']} free-chat note(s) restored from the archive; {_pad['kept']} note(s) "
+                         f"of {len(_pad['kept_projects'])} project(s) were kept as they are.")
+            if _pad["project_notes_restored"]:
+                notes.append(f"{_pad['project_notes_restored']} project note(s) of the archive were restored, "
+                             f"for projects that had none.")
+            if _pad["skipped_projects"]:
+                notes.append("The archive's notes for these projects were NOT loaded: " + "; ".join(
+                    f"{x['project']} ({x['notes']} note(s): {x['reason']})" for x in _pad["skipped_projects"]) + ".")
         return {"status": status, "chat_history": chat_history,
+                **({"scratchpad": _pad} if _pad else {}),
                 "not_cleared": report["not_cleared"], "unrestored": report["unrestored"],
                 "kept": report["kept"], "skipped_members": report["skipped_members"],
                 "restored": report["restored"], "omitted_at_save": report.get("omitted_at_save", 0),
@@ -3488,15 +3513,16 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
         scratchpad = getattr(agent.context, "scratchpad", None)
         if session is not None and scratchpad:
             try:
-                scratchpad.clear()
-                # namespace-preserving; the legacy flat shape lands in the GLOBAL scope
-                _sp_given = session.get("scratchpad") or {}
-                _sp_done = scratchpad.restore_state(_sp_given)
-                if isinstance(_sp_done, int) and _sp_done < len(_sp_given):     # §5AS r2 (S2-m5)
+                # §5AT (sweep m3): the load keeps `projects/`, and it erased the notes of every project with
+                # one `clear()`, without a word. Now only what the load replaces goes, and the answer says it.
+                # r2: in a worker thread — it reads the project store and commits to the pad's file.
+                _pad = await asyncio.to_thread(_restore_scratchpad_for_load, agent.context, scratchpad, session)
+                report["scratchpad"] = _pad
+                if _pad["restored"] < _pad["given"]:                             # §5AS r2 (S2-m5)
                     report["unrestored"].append({
                         "path": "session.json",
-                        "reason": f"{len(_sp_given) - _sp_done} of {len(_sp_given)} scratchpad note(s) were not "
-                                  f"restored (the scratchpad is full)"})
+                        "reason": f"{_pad['given'] - _pad['restored']} of {_pad['given']} scratchpad note(s) "
+                                  f"were not restored (the scratchpad is full)"})
             except Exception:
                 _eid = _log_internal_error("workspace/load scratchpad")
                 report["unrestored"].append({
@@ -3515,6 +3541,139 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
     finally:
         if sem is not None:
             sem.release()
+
+
+def _restore_scratchpad_for_load(context, scratchpad, session: dict) -> dict:
+    """§5AT (sweep m3; r2: R2-N2, m6) — what a workspace load does to the scratchpad. Blocking (the pad's file,
+    the project store): the route runs it in a worker thread.
+
+      * it REPLACES the free-chat notes and the runtime's keys with the archive's free-chat ones;
+      * it KEEPS the notes of every project that exists, as they are (the load never writes into `projects/`,
+        so those projects are the same after it);
+      * the archive's notes OF A PROJECT are restored only for a project that exists and has NO notes anywhere
+        — none in the pad, none stored. They become its stored notes. For every other project they are skipped,
+        and the answer names it. (Round 1 loaded them into the pad for any project not in the pad at that
+        moment: the project's next snapshot then replaced its newer stored notes with the archive's — main
+        only ever cleared them at the next request.)
+
+    A project counts as gone, or as having no notes, only when the store SAYS so."""
+    from ..memory.scratchpad import Scratchpad, is_project_note
+    done = {"cleared": 0, "kept": 0, "kept_projects": [], "restored": 0, "given": 0,
+            "project_notes_restored": 0, "skipped_projects": []}
+    given = session.get("scratchpad") or {}
+    if not isinstance(scratchpad, Scratchpad):
+        scratchpad.clear()                      # a pad without scopes: all of it is the load's
+        done["given"] = len(given)
+        _n = scratchpad.restore_state(given)    # namespace-preserving; the legacy flat shape lands in the GLOBAL scope
+        done["restored"] = _n if isinstance(_n, int) else len(given)
+        return done
+    store = getattr(context, "project_store", None)
+
+    def _exists(ns: str):
+        """True / False, or None when the store cannot say."""
+        try:
+            return store.get_project(ns) is not None if store is not None else False
+        except Exception:  # noqa: BLE001
+            return None
+    held = {}                                   # scope -> the keys it holds now, shown or hidden
+    for n in scratchpad.all_notes():
+        if is_project_note(n["key"], n["namespace"]):
+            held.setdefault(str(n["namespace"]), set()).add(n["key"])
+    for ns in scratchpad.loaded_namespaces():
+        held.setdefault(ns, set())
+    keep = sorted(ns for ns in held if _exists(ns) is not False)
+    done["kept_projects"] = keep
+    done["kept"] = sum(len(held[ns]) for ns in keep)
+    free, per_project = {}, {}
+    for k, v in given.items():
+        ns = v.get("namespace") if isinstance(v, dict) and "value" in v and "namespace" in v else None
+        if not ns:
+            free[k] = v                         # free chat's, and the legacy flat shape
+        elif isinstance(ns, str) and is_project_note(k, ns):
+            per_project.setdefault(ns, {})[k] = v.get("value")
+        # else: a request's or a background job's scope of the process that saved — nobody's now
+    hidden_free = []
+    for e in session.get("scratchpad_hidden") if isinstance(session.get("scratchpad_hidden"), list) else []:
+        if not isinstance(e, dict) or not isinstance(e.get("key"), str) or "value" not in e:
+            continue
+        ns = e.get("namespace")
+        if not ns:
+            hidden_free.append(e)
+        elif isinstance(ns, str) and is_project_note(e["key"], ns):
+            per_project.setdefault(ns, {}).setdefault(e["key"], e["value"])
+    done["given"] = len(free)
+    with scratchpad.transaction():              # a stop leaves the free-chat notes of before, or the archive's
+        done["cleared"] = len(scratchpad.clear_except(keep))
+        done["restored"] = scratchpad.restore_state(free)
+        scratchpad.restore_hidden(hidden_free)  # behind a kept project's note of the same key, else shown
+        # the project the pad is on: its own notes are the ones shown, not the free-chat ones just restored
+        scratchpad.surface(scratchpad.active_namespace)
+    for ns, notes in sorted(per_project.items()):
+        why = ""
+        exists = _exists(ns)
+        if exists is False:
+            why = "no such project now"
+        elif exists is None:
+            why = "the project store could not be read"
+        elif held.get(ns):
+            why = "the project has notes of its own"
+        else:
+            try:
+                from ..tools.projects import _stored_notes
+                if _stored_notes(store, ns):
+                    why = "the project has notes of its own"
+                else:
+                    # the pad may hold it, empty: its next request reads the stored notes. Released FIRST — a
+                    # pad that still says "emptied" would store that over them
+                    scratchpad.release_namespace(ns)
+                    store.log_event(ns, None, "scratchpad_snapshot", {"keys": dict(notes)})
+                    done["project_notes_restored"] += len(notes)
+            except Exception:  # noqa: BLE001
+                logger.warning("workspace/load: the archive's notes of project %s were not stored", ns,
+                               exc_info=True)
+                why = "the project store could not be read or written"
+        if why:
+            done["skipped_projects"].append({"project": ns, "notes": len(notes), "reason": why})
+    return done
+
+
+def _sandbox_live_work(agent) -> str:
+    """§5AT (sweep m4): "2 running job(s), 1 live service(s)" when the sandbox has work a load would cut off,
+    else "". A context without a real sandbox has none.
+
+    r2 (R2-N3) — the load's OWN rule: a job or a service that is ALIVE in a container that is RUNNING. Round 1
+    used the shutdown's rule (`sandbox_has_live_work`), which is about keeping a container up and so counts
+    every service row it cannot read as live: with the container stopped — nothing can be running in it —
+    any old row, even one recorded dead, refused every load. In a running container each row is read now
+    (`ServiceSupervisor.live_count`): a dead one does not count, one whose reading fails does (it may be up)."""
+    mgr = getattr(getattr(agent, "context", None), "sandbox_manager", None)
+    if mgr is None or not isinstance(getattr(mgr, "host_workspace", None), (str, Path)):
+        return ""
+    jobs = svcs = 0
+    try:
+        from ..sandbox.services import get_service_supervisor
+        ssup = get_service_supervisor(mgr)
+        if ssup is None or not ssup._container_running_now():
+            return ""                           # no container, or a stopped one: nothing runs in it
+        svcs = int(ssup.live_count(skip_recorded_dead=True))    # read now, bounded in time
+    except Exception:  # noqa: BLE001 — like `_turns_in_flight`: a broken counter does not block the operator
+        logger.warning("workspace/load: the services could not be read", exc_info=True)
+    try:
+        from ..sandbox.jobs import get_job_supervisor
+        jsup = get_job_supervisor(mgr)
+        _j = jsup.list_entries() if jsup else []
+        jobs = len([e for e in (_j if isinstance(_j, list) else [])
+                    if isinstance(e, dict) and str(e.get("state") or "") == "running"])
+    except Exception:  # noqa: BLE001
+        logger.warning("workspace/load: the jobs could not be read", exc_info=True)
+    return f"{jobs} running job(s), {svcs} live service(s)" if (jobs or svcs) else ""
+
+
+def _load_refused_live_work(why: str) -> JSONResponse:
+    return JSONResponse(status_code=409, content={
+        "error": f"The sandbox has work in progress ({why}). A workspace load removes its files and the records "
+                 f"that track it (.jobs, .services): stop the jobs and the services, or wait for them to end, "
+                 f"then load again. Nothing was changed."})
 
 
 def _load_refused(agent) -> JSONResponse:
@@ -4345,6 +4504,70 @@ def _project_exists(agent, pid: str) -> bool:
         return False
 
 
+#: §5AT r2 F1/F9: an upload has no request id. Uploads of ONE file by ONE caller inside this window are one
+#: change: one kept version (what the file held before the first of them) and one change-log entry.
+_UPLOAD_WINDOW_S = 600.0
+
+
+def _keep_before_upload(agent, file_path: Path, caller: str = "owner"):
+    """§5AT W-M3: ``(replaced, kept version ids)`` — the file an upload is about to replace, kept in the
+    version store. Never raises. r2 F1: the version rule is `file_versions`' own (one version per file and
+    request); the upload route has no request, so its scope is the CALLER for `_UPLOAD_WINDOW_S` — fifty
+    uploads of one name spent the file's version slots and the content from before the first was gone."""
+    try:
+        if not os.path.lexists(file_path):
+            return False, []
+        from ..tools.file_versions import keep_previous
+        kept, skipped = keep_previous([file_path], Path(agent.context.sandbox_dir),
+                                      scope=f"upload:{caller}", window_s=_UPLOAD_WINDOW_S)
+        if skipped:
+            pretty_log("Upload", f"{file_path.name}: replaced, earlier version NOT kept ({'; '.join(skipped[:2])})",
+                       level="WARNING", icon=Icons.WARN)
+        return True, list(kept)
+    except Exception:  # noqa: BLE001
+        logger.warning("upload: earlier version not kept", exc_info=True)
+        return True, []
+
+
+def _record_upload_change(agent, file_path: Path, replaced: bool, kept) -> None:
+    """§5AT W-M3: the owner's upload into ``projects/<id>/`` is a change of that project — one change-log
+    entry naming the file (added, or changed with the kept version). It left no record at all: no change, no
+    event. The entry's text is fixed words and the file's name, never a request's text. Never raises."""
+    try:
+        store = getattr(agent.context, "project_store", None)
+        root = getattr(agent.context, "sandbox_dir", None)
+        if store is None or root is None or not callable(getattr(store, "add_change", None)):
+            return
+        rel = file_path.relative_to(Path(root).resolve())
+        if len(rel.parts) < 3 or rel.parts[0] != "projects":
+            return
+        pid, name = rel.parts[1], Path(*rel.parts[2:]).as_posix()
+        proj = store.get_project(pid)
+        # r2 F9: nor for an ARCHIVED project (put away: an upload there is no work on it)
+        if not isinstance(proj, dict) or str(proj.get("status") or "").upper() in ("RELEASED", "ARCHIVED"):
+            return
+        # r2 F9: the same file uploaded again inside the window is the SAME change (fifty uploads of one
+        # name wrote fifty entries) — the newest entry already names it. Uploads of different files are
+        # one entry each (merging them needs a store call that edits an entry; there is none).
+        try:
+            last = (store.list_changes(pid, limit=1, kind="change") or [None])[0]
+            if (isinstance(last, dict) and (last.get("meta") or {}).get("upload")
+                    and name in (list(last.get("added") or []) + list(last.get("changed") or []))
+                    and 0 <= time.time() - float(last.get("ts") or 0) < _UPLOAD_WINDOW_S):
+                return
+        except Exception:  # noqa: BLE001 — an unreadable log: record the upload
+            pass
+        store.add_change(pid, ask="(file upload)", added=[] if replaced else [name],
+                         changed=[name] if replaced else [],
+                         summary=(f"Uploaded {name}" + (f", replacing the file that was there (kept as "
+                                                         f"{kept[0]})" if replaced and kept
+                                                         else ", replacing the file that was there" if replaced
+                                                         else "")),
+                         meta={"upload": True})
+    except Exception:  # noqa: BLE001
+        logger.warning("upload: project change not recorded", exc_info=True)
+
+
 @router.post("/api/upload", dependencies=[Security(verify_api_key)])
 async def upload_file(request: Request, file: UploadFile = File(...)):
     agent = get_agent(request)
@@ -4397,6 +4620,16 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Invalid filename")
     if not _is_within(sandbox_dir, file_path):
         raise HTTPException(status_code=400, detail="Invalid filename")
+    # §5AT W-M3: a probe writes nothing of the owner's — the one rule of every file writer
+    # (`file_system.probe_write_refusal`): a probe's upload into an owner's project is refused
+    # before the body is read (it replaced the owner's file). The root stays open to it.
+    _probe_upload = _caller_kind(_hdrs) == _PROBE
+    if _probe_upload:
+        from ..tools.file_system import probe_write_refusal
+        _wall = probe_write_refusal(sandbox_dir, file_path, getattr(agent.context, "project_store", None),
+                                    probe=True)
+        if _wall:
+            raise HTTPException(status_code=403, detail=_wall)
 
     # Read with size cap before writing — same DoS guard as workspace/load.
     body = await _read_capped(file)
@@ -4414,10 +4647,19 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         # onto the host. The write is atomic and walked from the OUTER root with
         # O_NOFOLLOW at every folder; a link at the name is replaced, never followed.
         from ..utils.host_paths import write_into_sandbox
+        # §5AT W-M3: an upload over a file that is there keeps the earlier version first, as every
+        # other overwrite does (`file_versions`; never a reason to refuse the upload)
+        _uploader = "probe" if _probe_upload else (f"member:{_member_id_of(request)}" if _member_upload else "owner")
+        _replaced, _kept = await asyncio.to_thread(_keep_before_upload, agent, file_path, _uploader)
         try:
             await asyncio.to_thread(write_into_sandbox, sandbox_dir, file_path, body)
+            from ..tools.file_versions import note_own_write
+            await asyncio.to_thread(note_own_write, file_path, Path(agent.context.sandbox_dir),
+                                    f"upload:{_uploader}")                     # §5AT r2 F1
         except (OSError, ValueError):
             raise HTTPException(status_code=400, detail="Invalid filename")
+    if not _member_upload and not _probe_upload:
+        await asyncio.to_thread(_record_upload_change, agent, file_path, _replaced, _kept)
     if _member_upload:
         try:
             agent._note_member_files({stored_name}, member=_member_id_of(request))   # §4QG: the uploader's own
@@ -4481,7 +4723,9 @@ async def download_file(request: Request, filename: str):
             file_path = _uniq
     if not _is_within(sandbox_dir, file_path) or not _path_exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
-    return _pinned_file_response(sandbox_dir, file_path)
+    # §5AT r2 F10: built in a thread — the snapshot read (up to 16 MB, re-read with a short sleep while the
+    # file moves) ran on the event loop and stalled every other request
+    return await asyncio.to_thread(_pinned_file_response, sandbox_dir, file_path)
 
 
 def _path_exists(path: Path) -> bool:
@@ -4502,6 +4746,33 @@ def _is_member_file(sandbox_dir, file_path: Path, member_files: set) -> bool:
                 and os.lstat(file_path).st_nlink == 1)       # a second name for an owner's file is not a member's file
     except OSError:
         return False
+
+
+#: a download up to this size is read whole before the first byte is sent (§5AT)
+_DOWNLOAD_SNAPSHOT_MAX = 16 * 1024 * 1024
+
+
+def _stable_read(fd: int, tries: int = 4):
+    """The whole content of ``fd`` as it stood at ONE moment: read, and read again while the file's size or
+    mtime moved during the read (an in-place rewrite truncates first). None when it never held still or
+    outgrew the snapshot limit — the caller streams it."""
+    for _ in range(tries):
+        st0 = os.fstat(fd)
+        if st0.st_size > _DOWNLOAD_SNAPSHOT_MAX:
+            return None
+        os.lseek(fd, 0, os.SEEK_SET)
+        buf = bytearray()
+        while len(buf) <= _DOWNLOAD_SNAPSHOT_MAX:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            buf += b
+        st1 = os.fstat(fd)
+        if ((st0.st_size, st0.st_mtime_ns) == (st1.st_size, st1.st_mtime_ns) and len(buf) == st1.st_size):
+            return bytes(buf)
+        time.sleep(0.02)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return None
 
 
 def _pinned_file_response(sandbox_dir, file_path: Path):
@@ -4533,8 +4804,32 @@ def _pinned_file_response(sandbox_dir, file_path: Path):
     except OSError:
         _close()
         raise HTTPException(status_code=404, detail="File not found")
+    # §5AT (sweep m8): a file an edit rewrites in place while it is being sent came out SHORT of
+    # the content-length already sent (a broken transfer). A file that fits in memory is read
+    # whole first, and read again when its stamp moved during the read: the length sent is the
+    # length of the bytes sent. A bigger file is streamed as before.
+    body = None
+    if size <= _DOWNLOAD_SNAPSHOT_MAX:
+        try:
+            body = _stable_read(fd)
+        except OSError:
+            _close()
+            raise HTTPException(status_code=404, detail="File not found")
+        if body is not None:
+            size = len(body)
+            _close()
+        else:
+            try:
+                size = os.fstat(fd).st_size
+            except OSError:
+                _close()
+                raise HTTPException(status_code=404, detail="File not found")
 
     def _chunks():
+        if body is not None:
+            for i in range(0, len(body), 1 << 16):
+                yield body[i:i + (1 << 16)]
+            return
         left = size                          # never more than the content-length sent
         try:
             while left > 0:

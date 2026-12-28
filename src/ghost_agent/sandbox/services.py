@@ -2672,15 +2672,19 @@ class ServiceSupervisor:
         self._note_states({k: (reg[k], st) for k, (_i, st) in v.items()})
         return {k: st for k, (_i, st) in v.items()}
 
-    def live_count(self, budget_s: float = _LIVE_COUNT_BUDGET_S) -> int:
+    def live_count(self, budget_s: float = _LIVE_COUNT_BUDGET_S, skip_recorded_dead: bool = False) -> int:
         """Rows that are alive or unknown — the services a container stop
         would kill (§4XD: shutdown keeps the container for THESE only).
 
         §4XD r2: never resumes or creates the container (not running → every
         row unknown → counted), and HARD-bounded: the readings run on a
         worker thread and the count returns at ``budget_s`` whatever a probe
-        is doing; rows not read by then count as live."""
-        rows = [e for e in self._load().values()]
+        is doing; rows not read by then count as live.
+
+        ``skip_recorded_dead`` (§5AT, the workspace load): a row the reaper recorded dead is read again like
+        any other (r3: a wrong record hid a live service) and does not count when it cannot be read now."""
+        rows = list(self._load().values())
+        doubt = [not (skip_recorded_dead and e.get("dead_since")) for e in rows]      # what "unknown" counts as
         if not rows:
             return 0
         read: list = []
@@ -2693,7 +2697,8 @@ class ServiceSupervisor:
         t.start()
         t.join(max(0.0, float(budget_s)))
         got = list(read)
-        return sum(1 for st in got if st is not False) + (len(rows) - len(got))
+        got += [None] * (len(rows) - len(got))
+        return sum(1 for st, d in zip(got, doubt) if st or (st is None and d))
 
     def _container_running_now(self) -> bool:
         """Is the container object there AND running — read without

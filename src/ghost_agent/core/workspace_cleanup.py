@@ -1,50 +1,41 @@
-"""Mark-and-sweep cleanup of a finished project's workspace.
+"""Cleanup of a project's workspace: the DONE sweep and the recurring tidy.
 
-When a project reaches DONE, the files it leaves behind in
-``<sandbox>/projects/<id>/`` split into two kinds: *deliverables* the
-user actually wanted, and *scratch* — screenshots, helper scripts, temp
-files, ``__pycache__`` — that only mattered while the work was in
-flight. This module keeps the deliverables and deletes the scratch.
+§5AT (2026-12-28) — the contract, inverted. Both cleaners take out of
+``<sandbox>/projects/<id>/`` ONLY what ``_removable`` lists:
 
-The contract: **when deliverables are registered, registered ``file``
-artifacts are kept and everything else is deleted.** Anything the agent
-wants to survive cleanup should be registered as a deliverable (see
-``ProjectStore.register_file_artifact`` and the ``deliverables=[...]``
-argument of the ``manage_projects`` ``task_update`` action); the research
-subsystem already registers its briefs.
+  * known debris — a short, literal list of generated things
+    (``_is_known_debris``: cache folders, bytecode, the agent's runner files,
+    hidden temp files);
+  * screenshots the AGENT took (recorded by the browser tool,
+    ``turn_scratch.is_agent_screenshot``) that no source file mentions, no
+    task names and nobody registered.
 
-But registration depends on the agent remembering to do it, and it doesn't
-always — a one-turn single-file build wrote ``index.html``, marked its task
-DONE without ``deliverables=[...]``, and the old "nothing registered ⇒
-everything is scratch" rule wiped the project's only file (observed live).
-So an **empty keep-set is treated as missing registration, not as
-permission to delete the workspace**: the sweep recovers the deliverables by
-keeping (and registering) every non-debris file and deletes only categorical
-debris — bytecode caches, browser scaffolding, swap/backup/dot files (see
-``_is_debris``). A workspace holding nothing but debris still nets an empty
-keep-set, so a lone ``__pycache__`` is still swept.
+Everything else STAYS — registered or not, whatever its suffix or name. What
+is taken is MOVED to the host trash for 30 days (``_move_out``), never
+unlinked, and a file that cannot be moved is left where it is.
 
-A **partial keep-set is just as untrustworthy** (chess incident,
-2026-07-02): the agent registered one of the four files it built, the
-old rule took that sparse set at face value, and the sweep deleted the
-game's ``index.html`` and two of its three JS modules at the moment of
-completion. Registration is evidence of what IS a deliverable, never
-proof of what ISN'T. So when the keep-set is non-empty, the sweep still
-recovers (keeps + registers) every unregistered **source/document** file
-(``_is_source_like`` — code, markup, docs, config, data-as-text), and
-deletes only debris and unregistered media/binary scratch (screenshots
-being the classic case). Losing a stray kept file is cheap; losing the
-build is not. Rendered documents (``.pdf``, office files, e-books) are
-recovered too, and so is any file the project's goal or a task's
-description/result names (§4SS — a final ``report.pdf`` was swept 40 s
-after the task that wrote it closed without ``deliverables=[...]``).
+Until §5AT it was the other way round: the DONE sweep kept an allow-list of
+"source" suffixes and moved the rest away (``index.php``, ``go.mod``,
+``.env``, ``key.pem``, ``backup.tar.gz``, fonts …), and the tidy UNLINKED
+every picture nobody had registered — an uploaded passport scan among them —
+plus ``temp_*.xlsx``, ``*.bak``, unknown dotfiles and logs. An allow-list of
+what survives is wrong on every file type nobody thought of; a list of what
+goes is wrong only by leaving a stray file behind.
+
+Registration still matters for the RECORD, not for survival: when a project
+reaches DONE with files nobody registered, the sweep registers the
+source/document-shaped ones (``_recover_deliverables``,
+``_recover_unregistered_sources``) so the deliverables list is truthful
+(the index.html, chess and report.pdf incidents). ``_is_debris`` and the
+suffix sets below serve only that registration and the change log's skip
+list; they decide nothing about what is removed.
 
 The sweep is conservative about *where* it operates so a cleanup bug can
 never escape the project's own scratch space:
 
   * It only ever walks ``<sandbox_root>/projects/<project_id>/``.
   * It does not follow symlinks out of that tree.
-  * If it cannot read the keep-set it deletes **nothing** (fail-safe).
+  * If it cannot read the keep-set it removes **nothing** (fail-safe).
   * It never raises into the completion path — a cleanup failure must
     not strand a project mid-transition.
 
@@ -80,7 +71,34 @@ def _project_dir(store, project_id: str) -> Optional[Path]:
     pid = str(project_id or "").strip().lower()
     if not root or not pid:
         return None
-    return Path(root) / "projects" / pid
+    # §5AT S-M1: a link at projects/<id> is not the project's folder — a cleaner asked for project A must
+    # never work in the folder of the project the link points at
+    path = Path(root) / "projects" / pid
+    if os.path.islink(path):
+        logger.warning("project %s: projects/%s is a link, not the project's folder: nothing cleaned", pid, pid)
+        return None
+    return path
+
+
+def _cleanable_root(store, project_id: str) -> tuple:
+    """``(resolved project folder, "")`` or ``(None, "skipped: <why>")`` — the
+    one answer of both cleaners to "is there a folder I may work in"."""
+    proj_dir = _project_dir(store, project_id)
+    if proj_dir is None:
+        sroot = getattr(store, "sandbox_root", None)
+        pid = str(project_id or "").strip().lower()
+        if sroot and pid and os.path.islink(Path(sroot) / "projects" / pid):
+            return None, "skipped: the project folder is a link"      # R2-W7: it said "no sandbox_root"
+        return None, "skipped: no sandbox_root"
+    try:
+        root = proj_dir.resolve()
+    except OSError:
+        return None, "skipped: unresolvable dir"
+    if _escapes_projects_root(store, project_id, root):
+        return None, "skipped: path escape"
+    if not root.is_dir():
+        return None, "skipped: no project dir"
+    return root, ""
 
 
 def _escapes_projects_root(store, project_id: str, root: Path) -> bool:
@@ -365,57 +383,27 @@ def _named_by_project(store, project_id: str, root: Path) -> Set[str]:
                 rel = fpath.relative_to(root).as_posix()
             except (OSError, ValueError):
                 continue
-            # §4SU Phase 0: a .log the project NAMES ("wrote results/train.log")
-            # is its output, not scratch
-            if _is_debris(rel) and not rel.lower().endswith(".log"):
-                continue
-            low = _nfc(rel.lower())
-            name = low.rsplit("/", 1)[-1]
-            dot = name.rfind(".")
-            if dot <= 0:
-                continue                  # "data", "out": ordinary words, not names
-            if name[dot:] in _MEDIA_SUFFIXES:
-                if low in paths:
-                    found.add(rel)
-            elif name in names:
+            if _words_name(rel, names, paths):
                 found.add(rel)
     return found
 
 
-def _tidy_is_debris(rel: str) -> bool:
-    """Debris rules for the ACTIVE-project tidy.
-
-    Identical to `_is_debris` EXCEPT that a scratch NAME PREFIX alone does not
-    condemn a source file. Everything else — scratch dirs, scaffolding names,
-    non-kept dotfiles, scratch suffixes — still outranks source-ness.
-
-    ⚠ THE SCOPE TOOK TWO CORRECTIONS. Inverting the precedence inside
-    `_is_debris` broke the DONE sweep (sweeping a finished project's
-    `temp_probe.py` is deliberate and pinned). Then a blanket
-    `if _is_source_like: continue` in the tidy kept `.browser_runner.py` —
-    browser scaffolding the tidy exists to remove, which is source-shaped only
-    because it ends in `.py`. The exemption belongs to ONE rule, not to the
-    classifier and not to the caller.
-    """
-    if not _is_debris(rel):
+def _words_name(rel: str, names, paths) -> bool:
+    """The rule of `_named_by_project` for ONE project-relative path
+    (``names, paths`` = `_named_tokens` of the project's words) — also asked
+    by the turn's check-file move, which knows its paths and walks nothing."""
+    # §4SU Phase 0: a .log the project NAMES ("wrote results/train.log")
+    # is its output, not scratch
+    if _is_debris(rel) and not rel.lower().endswith(".log"):
         return False
-    if not _is_source_like(rel):
-        return True
-    parts = rel.split("/")
-    name = parts[-1].lower()
-    if any(p in _SCRATCH_DIRS for p in parts[:-1]):
-        return True
-    if name in _SCRATCH_NAMES:
-        return True
-    if name.startswith(".") and not _is_kept_dotfile(name):
-        return True
+    low = _nfc(rel.lower())
+    name = low.rsplit("/", 1)[-1]
     dot = name.rfind(".")
-    if dot > 0 and name[dot:] in _SCRATCH_SUFFIXES:
-        return True
-    # Only the scratch-name prefix fired, and the file is source: on a project
-    # still being WORKED ON, a name is a guess about intent and source-ness is
-    # a fact. `debug_utils.py` may well be imported by the build.
-    return False
+    if dot <= 0:
+        return False                      # "data", "out": ordinary words, not names
+    if name[dot:] in _MEDIA_SUFFIXES:
+        return low in paths
+    return name in names
 
 
 def _is_source_like(rel: str) -> bool:
@@ -448,9 +436,21 @@ def _recover_deliverables(store, project_id: str, root: Path,
     """Keep-set for a project that registered NOTHING: every non-debris,
     non-symlink file under the workspace. Registers what it finds (best-effort,
     skipped on dry_run) so the record becomes truthful and the files survive
-    any future sweep. Symlinks are never recovered — a symlink is scratch and
-    could point outside the tree, so it is left for the normal pass to delete."""
+    any future sweep. Symlinks are never recovered — a link could point
+    outside the tree, so it is nobody's deliverable.
+
+    §5AT: a screenshot the AGENT took is not recovered either — with nothing
+    registered it was promoted to a deliverable here, so the one rule of what
+    a cleaner removes (`_removable`) gave a different answer on a project
+    that registered nothing. `_removable` still keeps it when a source file
+    shows it or a task names it."""
     keep: Set[str] = set()
+    try:
+        from ..tools.turn_scratch import agent_screenshot_times, is_agent_screenshot
+        from ..utils.host_paths import lstat_under
+        shots = agent_screenshot_times()
+    except Exception:  # noqa: BLE001 — no record: every picture is recovered, as before
+        shots = {}
     for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
@@ -459,7 +459,10 @@ def _recover_deliverables(store, project_id: str, root: Path,
                 if fpath.is_symlink():
                     continue
                 rel = fpath.relative_to(root).as_posix()
-            except ValueError:
+                if shots and is_agent_screenshot(fpath, lstat_under(_outer(root), fpath).st_mtime, shots) \
+                        and not rel.lower().endswith(_CHART_FILES):
+                    continue
+            except (OSError, ValueError):
                 continue
             if not _is_debris(rel):
                 keep.add(rel)
@@ -477,8 +480,8 @@ def _recover_deliverables(store, project_id: str, root: Path,
         pretty_log(
             "Cleanup",
             f"project {project_id}: no deliverables were registered — recovered "
-            f"{len(keep)} file(s) from the workspace and kept them (only debris "
-            f"deleted). The build path should register deliverables explicitly.",
+            f"{len(keep)} file(s) from the workspace and registered them. "
+            f"The build path should register deliverables explicitly.",
             icon=Icons.WARN, level="WARNING",
         )
     return keep
@@ -536,7 +539,7 @@ def _recover_unregistered_sources(store, project_id: str, root: Path,
         pretty_log(
             "Cleanup",
             f"project {project_id}: keep-set was PARTIAL — recovered "
-            f"{len(found)} unregistered source file(s) and kept them "
+            f"{len(found)} unregistered source file(s) "
             f"(registered as deliverables). Close tasks with "
             f"deliverables=[...] so recovery isn't needed.",
             icon=Icons.WARN, level="WARNING",
@@ -704,39 +707,32 @@ def _mark_removal(store, project_id, deleted=None, *, dry_run=False) -> None:
 
 def sweep_project_workspace(store, project_id: str, *,
                             dry_run: bool = False) -> Dict[str, Any]:
-    """Sweep a finished project's workspace: keep registered ``file``
-    artifacts plus recovered deliverables (see the module note — every
-    non-debris file when nothing was registered; every unregistered source
-    file when registration was partial), delete the rest, then prune the
-    directories left empty.
+    """Sweep a finished project's workspace: register the deliverables
+    nobody registered (see the module note), then take out ONLY what
+    ``_removable`` lists (`_move_out`: debris is deleted, a screenshot goes
+    to the host trash) and prune the folders that emptied. Everything else is kept.
 
-    Returns a summary dict — ``{project_id, status, deleted, kept,
-    dirs_removed, freed_bytes, kept_referenced}`` (plus ``recovered`` when a
-    recovery pass kept unregistered files) — and never raises. ``status`` is
-    ``"ok"`` on a real sweep, or ``"skipped: <reason>"`` when there is
+    Returns a summary dict — ``{project_id, status, deleted, moved,
+    not_moved, trash, kept, dirs_removed, freed_bytes, kept_referenced}``
+    (``deleted`` = what left the folder: moved files and removed links; plus
+    ``recovered`` when a recovery pass registered files) — and never raises. ``status`` is
+    ``"ok"`` on a real sweep, ``"trash refused: …"`` when the trash took none
+    of the files it was asked to take, or ``"skipped: <reason>"`` when there is
     nothing safe to do (no sandbox root, escaped/missing dir, unreadable
     keep-set). With
-    ``dry_run=True`` it reports what it *would* delete without touching disk.
+    ``dry_run=True`` it reports what it *would* remove without touching disk.
     """
     summary: Dict[str, Any] = {
         "project_id": project_id, "status": "ok",
         "deleted": [], "kept": [], "dirs_removed": [], "freed_bytes": 0,
+        "moved": [], "not_moved": [], "trash": "",
     }
 
-    proj_dir = _project_dir(store, project_id)
-    if proj_dir is None:
-        summary["status"] = "skipped: no sandbox_root"
-        return summary
-    try:
-        root = proj_dir.resolve()
-    except OSError:
-        summary["status"] = "skipped: unresolvable dir"
-        return summary
-    if _escapes_projects_root(store, project_id, root):
-        summary["status"] = "skipped: path escape"
-        return summary
-    if not root.is_dir():
-        summary["status"] = "skipped: no project dir"
+    if not dry_run:
+        _purge_quietly(store)               # R2-W6: every real pass, not only one that moved something
+    root, _why = _cleanable_root(store, project_id)
+    if root is None:
+        summary["status"] = _why
         return summary
 
     keep = _keep_set(store, project_id)
@@ -773,138 +769,378 @@ def sweep_project_workspace(store, project_id: str, *,
         keep = keep | named
         summary["kept_named"] = sorted(named)
 
-    deleted: List[str] = []
+    # §5AT: what goes is ONE short list (`_removable`), the same the idle tidy
+    # uses, without its age gate. Everything else in the folder stays,
+    # registered or not, whatever its suffix.
+    to_remove, referenced = _removable(store, project_id, root, keep)
+    out = _move_out(store, project_id, root, to_remove, dry_run=dry_run)
+    _gone_low = _lower_keys(out["deleted"])
     kept: List[str] = []
-    freed = 0
-
-    # Pass 0 — referenced-media protection (2026-07-20): an unregistered
-    # media file that a kept source file points at (sprite sheet, texture,
-    # favicon) is an asset of the build, not a stray screenshot — deleting
-    # it breaks the deliverable the sweep just protected. Same scan the
-    # recurring tidy runs; symlinks stay deletable (a symlink is scratch).
-    media_candidates: List[str] = []
-    _keep_low = _lower_keys(keep)
     for dirpath, _dirnames, filenames in _walk(root, topdown=True):
         base = Path(dirpath)
         for fname in filenames:
-            fpath = base / fname
             try:
-                if fpath.is_symlink():
-                    continue
-                rel = fpath.relative_to(root).as_posix()
-            except (OSError, ValueError):
-                continue
-            if rel.lower() in _keep_low or _is_debris(rel):
-                continue
-            name = rel.split("/")[-1].lower()
-            dot = name.rfind(".")
-            if dot > 0 and name[dot:] in _MEDIA_SUFFIXES and not name.endswith(_CHART_PICTURE):
-                media_candidates.append(rel)
-    referenced = _referenced_media(root, media_candidates)
-
-    import time as _time
-    _trash_stamp = _time.strftime("%Y%m%d")
-    _moved: List[str] = []
-    # Pass 1 — delete unregistered files. topdown so we never descend into a
-    # dir we're about to drop; followlinks=False so a symlink can't lead the
-    # walk out of the project tree.
-    _keep_low = _lower_keys(keep)
-    _ref_low = _lower_keys(referenced)
-    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
-        base = Path(dirpath)
-        for fname in filenames:
-            fpath = base / fname
-            try:
-                rel = fpath.relative_to(root).as_posix()
+                rel = (base / fname).relative_to(root).as_posix()
             except ValueError:
-                continue  # defensive: outside the tree, never touch it
-            if _in_git_tree(rel):
-                continue  # version-control state survives even the DONE sweep
-            if rel.lower() in _keep_low or rel.lower() in _ref_low:
+                continue
+            if not _in_git_tree(rel) and rel.lower() not in _gone_low:
                 kept.append(rel)
-                continue
-            if rel.lower().endswith(_CHART_FILES) and not fpath.is_symlink():
-                kept.append(rel)          # §4XZ: a saved reply still shows this chart after the project closes
-                continue
-            try:
-                # A symlink is scratch too: remove the link, never its target,
-                # and never charge its target's size to freed bytes.
-                _is_link, size = _lsize(root, fpath)      # §4XC r2: pinned, never fpath.stat()
-            except (OSError, ValueError):
-                continue                                   # gone, or its parent is no longer a real folder
-            if dry_run:
-                deleted.append(rel)
-                freed += size
-                continue
-            try:
-                # §4SU Phase 0 (audit): MOVED to the host trash, never
-                # unlinked — the sweep's suffix rules still lose real
-                # deliverables (.zip, fonts, audio, weights); a symlink is
-                # scratch and is only unlinked
-                _note_swept(fpath)          # §4UM round 2: the sweep's removal is not the owner's change
-                if not _is_link and _to_project_trash(store, project_id, root, fpath, rel, _trash_stamp):
-                    _moved.append(rel)
-                else:
-                    _rm_file(root, fpath)                 # §4XC r2: pinned, a link is removed, never followed
-                deleted.append(rel)
-                freed += size
-            except (OSError, ValueError) as e:
-                logger.debug("workspace cleanup: could not unlink %s: %s", fpath, e)
+    summary.update(deleted=out["deleted"], moved=out["moved"], not_moved=out["not_moved"],
+                   kept=kept, dirs_removed=out["dirs_removed"], freed_bytes=out["freed"],
+                   trash=out["trash"], kept_referenced=sorted(referenced))
+    _record_removal(store, project_id, summary, out, "workspace_sweep", "Cleanup", dry_run=dry_run)
+    return summary
 
-    # Pass 2 — prune directories left empty (bottom-up), keeping the project
-    # dir itself so a fresh resume still has a workspace.
-    dirs_removed: List[str] = []
-    if not dry_run:
-        for dirpath, _dirnames, _filenames in _walk(root, topdown=False):
-            d = Path(dirpath)
-            if d == root:
+
+def _purge_quietly(store) -> None:
+    try:
+        purge_project_trash(store)
+    except Exception:  # noqa: BLE001
+        logger.debug("project trash purge skipped", exc_info=True)
+
+
+#: folders whose content is somebody else's code or a cache: a mention in
+#: there says nothing about this project's own files (R2-W2), and the check
+#: of a turn's files never reads them (R2-W1)
+_DEPENDENCY_DIRS = frozenset({"node_modules", ".venv", "venv", "site-packages", ".tox", ".git"})
+
+
+def _not_ours(dirname: str) -> bool:
+    return dirname in _DEPENDENCY_DIRS or dirname in _KNOWN_DEBRIS_DIRS
+
+
+#: R2-W1: what ONE check of a turn's files may cost, all its files together
+MENTION_MAX_ENTRIES = 5000          # directory entries listed
+MENTION_MAX_FILES = 300             # source files opened
+MENTION_FILE_HEAD_BYTES = 256 * 1024    # read of each (its head: a README, a page, a module)
+MENTION_MAX_BYTES = 16 * 1024 * 1024    # read in all
+
+
+def new_mention_budget() -> Dict[str, int]:
+    return {"entries": MENTION_MAX_ENTRIES, "files": MENTION_MAX_FILES, "bytes": MENTION_MAX_BYTES}
+
+
+def mentioned_in_sources(folder: Path, needles: Dict[str, str], budget: Dict[str, int], *,
+                         recursive: bool, skip=()) -> tuple:
+    """R2-W1: which keys of ``needles`` ({key: text}) a source-like file under
+    ``folder`` mentions — ONE bounded pass for all of them. Dependency and
+    cache folders are not entered; of each file only the head is read;
+    ``budget`` (`new_mention_budget`, shared by the caller's passes) is spent
+    as it goes. Returns ``(found, complete)``; ``complete`` False = the budget
+    ran out or a file could not be read while a needle was still unmatched, so
+    a key that is not in ``found`` has no answer (R3-W1: what WAS found stays
+    found). ``skip`` = file paths that are not evidence (the check files themselves)."""
+    from ..utils.host_paths import stat_agent_path
+    found: Set[str] = set()
+    complete = True
+    if not needles:
+        return found, complete
+    skip = {str(p) for p in skip}
+    for dirpath, dirnames, filenames in _walk(folder, topdown=True):
+        if recursive:
+            dirnames[:] = [d for d in dirnames if not _not_ours(d)]
+        else:
+            dirnames[:] = []
+        budget["entries"] -= len(filenames) + len(dirnames)
+        if budget["entries"] < 0:
+            return found, False
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if not _is_source_like(fname) or str(fpath) in skip:
                 continue
             try:
-                drel = d.relative_to(root).as_posix()
+                size = min(stat_agent_path(fpath).st_size, MENTION_FILE_HEAD_BYTES)
+                budget["files"] -= 1
+                budget["bytes"] -= size
+                if budget["files"] < 0 or budget["bytes"] < 0:
+                    return found, False
+                found |= _scan_for_basenames(fpath, needles, found, max_bytes=MENTION_FILE_HEAD_BYTES)
+            except (OSError, ValueError):
+                try:
+                    if _lsize(folder, fpath)[0]:
+                        continue                  # a link is not a file of this folder (§5AT m6)
+                except (OSError, ValueError):
+                    pass
+                complete = False                  # the other files can still answer
+                continue
+            if len(found) == len(needles):
+                return found, True
+    return found, complete
+
+
+#: §5AT: the ONLY things an automatic cleaner takes out of a project folder.
+#: A short, literal list of generated things — nothing here is a guess about
+#: what a name or a suffix "probably" is. (`.git` is never touched at all.)
+_KNOWN_DEBRIS_DIRS = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".ipynb_checkpoints", ".browser_profile", ".cache",
+})
+#: the agent's own runner files and the two desktop droppings
+_KNOWN_DEBRIS_NAMES = frozenset({
+    ".browser_runner.py", ".jupyter_runner.py", ".ds_store", "thumbs.db",
+})
+_KNOWN_DEBRIS_SUFFIXES = (".pyc", ".pyo")
+#: a HIDDEN temp file (`.FINDINGS.md.tmp`, `.notes.txt.swp`): what an atomic
+#: write or an editor leaves behind. A visible `export.tmp` is not on the list.
+_HIDDEN_TEMP_SUFFIXES = (".tmp", ".swp", ".swo")
+
+
+def _is_known_debris(rel: str) -> bool:
+    """§5AT: True only for the literal list above — a cache folder's content,
+    a runner file, bytecode, a hidden temp file. `_is_debris` (name prefixes,
+    `.log`, `.bak`, every unknown dotfile) no longer decides what is removed:
+    it took `temp_budget.xlsx`, `contract.pdf.bak`, `.secrets` and a job's
+    `run.log`. It only says what is not worth REGISTERING as a deliverable."""
+    parts = str(rel).split("/")
+    if any(p in _KNOWN_DEBRIS_DIRS for p in parts[:-1]):
+        return True
+    name = parts[-1].lower()
+    if name in _KNOWN_DEBRIS_NAMES or name.endswith(_KNOWN_DEBRIS_SUFFIXES):
+        return True
+    return name.startswith(".") and name.endswith(_HIDDEN_TEMP_SUFFIXES)
+
+
+def _removable(store, project_id: str, root: Path, keep: Set[str], *,
+               age_cutoff: Optional[float] = None) -> tuple:
+    """§5AT: THE rule of what an automatic cleaner may take out of a project
+    folder — used by the DONE sweep and by the tidy (idle, `cleanup`,
+    `release`), so no caller has a list of its own. Returns
+    ``(paths to remove, referenced screenshots kept)``.
+
+    Removable:
+      * known debris (`_is_known_debris`);
+      * a screenshot the AGENT took (`turn_scratch.is_agent_screenshot`: the
+        browser tool noted the path when it wrote it, and the file on disk is
+        still that write) that no source file mentions and no task names.
+
+    Never removable: anything in ``keep`` (registered files, every path a
+    change entry names), the `.git` tree, a chart file, and every file the
+    agent did not make as a screenshot — so an uploaded picture, a generated
+    image, a spreadsheet, a log, a dotfile all stay, whatever they are called.
+    ``age_cutoff``: only entries last written at or before it (the tidy's
+    grace period); a link on the debris list has no age."""
+    import stat as _st
+    from ..utils.host_paths import lstat_under
+    try:
+        from ..tools.turn_scratch import agent_screenshot_times, is_agent_screenshot
+        shots = agent_screenshot_times()
+    except Exception:  # noqa: BLE001 — no record ⇒ no screenshot is taken away
+        logger.warning("workspace cleanup: the agent's screenshot record is unreadable; "
+                       "screenshots are kept", exc_info=True)
+        shots = {}
+    keep_low = _lower_keys(keep)
+    debris: List[str] = []
+    shot_cands: List[str] = []
+    outer = _outer(root)
+    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
+        base = Path(dirpath)
+        for fname in filenames:
+            fpath = base / fname
+            try:
+                rel = fpath.relative_to(root).as_posix()
             except ValueError:
                 continue
-            if _in_git_tree(drel):
-                continue  # git keeps legitimately-empty dirs (refs/tags, …)
+            if _in_git_tree(rel) or rel.lower() in keep_low:
+                continue
+            known = _is_known_debris(rel)
+            if not known and not shots:
+                continue
             try:
-                # §4XC r2: rmdir relative to the pinned parent's fd — ENOTEMPTY
-                # when it is not empty, ENOTDIR/ELOOP when a link sits there
-                if _rmdir_if_empty(root, d):
-                    dirs_removed.append(drel)
+                st = lstat_under(outer, fpath)             # §4XC r2: pinned, never fpath.stat()
             except (OSError, ValueError):
-                pass
+                continue
+            link = _st.S_ISLNK(st.st_mode)
+            if known:
+                if link or age_cutoff is None or st.st_mtime <= age_cutoff:
+                    debris.append(rel)
+                continue
+            if link or not _st.S_ISREG(st.st_mode) or rel.lower().endswith(_CHART_FILES):
+                continue
+            if (is_agent_screenshot(fpath, st.st_mtime, shots)
+                    and (age_cutoff is None or st.st_mtime <= age_cutoff)):
+                shot_cands.append(rel)
+    referenced = _referenced_media(root, shot_cands)
+    ref_low = _lower_keys(referenced)
+    # §4SS: a picture a task names ("→ results/plot.png") is that task's output
+    named_low = (_lower_keys(_named_by_project(store, project_id, root))
+                 if shot_cands else set())
+    return (debris + [s for s in shot_cands
+                      if s.lower() not in ref_low and s.lower() not in named_low],
+            referenced)
 
-    summary.update(deleted=deleted, kept=kept,
-                   dirs_removed=dirs_removed, freed_bytes=freed,
-                   kept_referenced=sorted(referenced))
-    if deleted or dirs_removed:
-        verb = "would remove" if dry_run else "removed"
+
+def _move_out(store, project_id: str, root: Path, rels, *, dry_run: bool = False) -> Dict[str, Any]:
+    """§5AT: take ``rels`` out of the project folder — THE removal step of
+    every automatic cleaner.
+
+    R2-W3 (decision): what is on the literal debris list (`_is_known_debris`:
+    caches, bytecode, runner files, the browser profile, hidden temp files)
+    can be made again, so it is UNLINKED, as before §5AT — copying it to the
+    trash kept a browser profile with its cookies for 30 days and a model
+    cache twice. A link is unlinked too (the link, never its target). The one
+    judged item — a screenshot — is MOVED to the host trash (30 days); when it
+    cannot be moved it STAYS where it is (`not_moved`). Then the folders this
+    emptied are pruned — those only, never a folder that was empty before.
+    ``unlinked`` = everything removed for good, ``moved`` = what is in the trash."""
+    import time as _time
+    out: Dict[str, Any] = {"deleted": [], "moved": [], "unlinked": [], "not_moved": [],
+                           "dirs_removed": [], "freed": 0, "trash": ""}
+    stamp = _time.strftime("%Y%m%d")
+    for rel in rels:
+        fpath = root / rel
+        try:
+            is_link, size = _lsize(root, fpath)           # §4XC r2: pinned, never fpath.stat()
+        except (OSError, ValueError):
+            continue                                       # gone, or its parent is no longer a real folder
+        if dry_run:
+            out["deleted"].append(rel)
+            out["freed"] += size
+            continue
+        try:
+            _note_swept(fpath)              # §4UM round 2: a cleaner's removal is not the owner's change
+            if is_link or _is_known_debris(rel):
+                _rm_file(root, fpath)       # §4XC r2: pinned — a link is removed, never followed
+                out["unlinked"].append(rel)
+            elif _to_project_trash(store, project_id, root, fpath, rel, stamp):
+                out["moved"].append(rel)
+            else:
+                out["not_moved"].append(rel)
+                continue
+            out["deleted"].append(rel)
+            out["freed"] += size
+        except (OSError, ValueError) as e:
+            logger.debug("workspace cleanup: could not remove %s: %s", fpath, e)
+    if out["moved"]:
+        # R2-W5: as the owner finds it under the agent's data folder (the briefing shows this field)
+        out["trash"] = "/".join(("system", PROJECT_TRASH_DIRNAME, stamp,
+                                 re.sub(r"[^0-9A-Za-z_-]", "_", str(project_id))))
+    if out["not_moved"]:
         pretty_log(
             "Cleanup",
-            f"project {project_id}: {verb} {len(deleted)} scratch file(s), "
-            f"kept {len(kept)} deliverable(s), freed {freed:,} bytes",
-            icon=Icons.CUT,
-        )
-    if summary.get("status") == "ok" and (summary.get("deleted")
-                                          or summary.get("dirs_removed")):
-        _mark_removal(store, project_id, summary.get("deleted"),
-                      dry_run=dry_run)
-    if not dry_run and summary.get("status") == "ok" and deleted:
-        # §4SU Phase 0 (audit): the DONE sweep leaves a durable record (the
-        # b45ec99f PDF loss needed log forensics) — where each file went
-        try:
-            _tr = project_trash_dir(store)
-            _gone = [r for r in deleted if r not in set(_moved)]
-            store.log_event(project_id, None, "workspace_sweep", {
-                "moved": _moved[:200], "deleted": _gone[:200], "count": len(deleted),
-                "freed_bytes": freed,
-                "trash": str(_tr / _trash_stamp / re.sub(r"[^0-9A-Za-z_-]", "_", str(project_id))) if _tr else ""})
-        except Exception:  # noqa: BLE001
-            logger.warning("workspace sweep: event not recorded", exc_info=True)
-        try:
-            purge_project_trash(store)
-        except Exception:  # noqa: BLE001
-            logger.debug("project trash purge skipped", exc_info=True)
-    return summary
+            f"project {project_id}: {len(out['not_moved'])} file(s) could not be moved to the trash and "
+            f"were LEFT IN PLACE ({', '.join(out['not_moved'][:3])})",
+            icon=Icons.WARN, level="WARNING")
+    if not dry_run:
+        tried: Set[str] = set()
+        for rel in out["deleted"]:
+            parts = rel.split("/")[:-1]
+            while parts:
+                drel = "/".join(parts)
+                if drel in tried or _in_git_tree(drel):
+                    break
+                tried.add(drel)
+                try:
+                    # §4XC r2: rmdir relative to the pinned parent's fd — ENOTEMPTY
+                    # when it is not empty, ENOTDIR/ELOOP when a link sits there
+                    _rmdir_if_empty(root, root / drel)
+                except (OSError, ValueError):
+                    break
+                out["dirs_removed"].append(drel)
+                parts.pop()
+    return out
+
+
+def tidy_note(moved: int, trash_folders, freed_bytes: int = 0, not_moved: int = 0, removed: int = 0) -> str:
+    """§5AT: the one short line that tells the owner what a cleanup pass did
+    with their project folders: how many screenshots it MOVED and the trash
+    folder they are in (as found under the agent's data folder), how many
+    cache/temp files and links it deleted (``removed``), and what it could not move."""
+    parts = []
+    if moved:
+        where = ", ".join(f"{t}/" for t in (trash_folders or ()))
+        parts.append(f"moved {int(moved)} screenshot(s) to the trash {where} "
+                     f"(kept {PROJECT_TRASH_KEEP_DAYS} days)")
+    if removed:
+        parts.append(f"deleted {int(removed)} cache or temp file(s)")
+    line = " and ".join(parts) if parts else "moved nothing"
+    if parts and freed_bytes >= 1024:
+        line += f", {int(freed_bytes) / 1024:,.0f} KB"
+    if not_moved:
+        line += f"; {int(not_moved)} could not be moved and were left in place"
+    return line
+
+
+def cleanup_activity_line(summary: Dict[str, Any]) -> str:
+    """R2-W5: the activity-record line of ONE cleaner's summary ('' when it did
+    nothing worth a record) — the DONE sweep writes the same record the idle tidy does."""
+    moved, deleted = summary.get("moved") or [], summary.get("deleted") or []
+    stuck = summary.get("not_moved") or []
+    if not deleted and not stuck:
+        return ""
+    return tidy_note(len(moved), [str(summary["trash"]).rsplit("/", 1)[0]] if summary.get("trash") else [],
+                     int(summary.get("freed_bytes") or 0), len(stuck), len(deleted) - len(moved))
+
+
+def record_finished_cleanup(activity_log, project_id: str, summary: Dict[str, Any]) -> None:
+    """The DONE sweep's activity record (`main._on_project_done`). Never raises: closing a project must not
+    fail over it. A probe that finishes its own project writes nothing in the owner's record (R3-W6)."""
+    try:
+        from ..utils.logging import request_kind
+        line = cleanup_activity_line(summary)
+        if line and activity_log is not None and request_kind() != "probe":
+            activity_log.record("workspace_tidy", f"project {project_id} finished: {line}")
+    except Exception:  # noqa: BLE001
+        logger.warning("project %s: the clean-up's activity record was not written", project_id, exc_info=True)
+
+
+def _record_removal(store, project_id: str, summary: Dict[str, Any], out: Dict[str, Any],
+                    event_type: str, label: str, *, dry_run: bool = False) -> None:
+    """§5AT: what every cleaner leaves behind after `_move_out` — the log
+    line, the removal mark, the file map without the moved files, and ONE
+    project event whose first two fields are the count and the trash folder
+    (the briefing's RECENT EVENTS shows the first two fields of an event, so
+    the owner can ask "what did the cleanup move?" and get the folder)."""
+    deleted = out["deleted"]
+    stuck = out["not_moved"]
+    if stuck and not out["moved"]:            # (a dry run asks no trash: nothing is ever stuck)
+        # R2-W5: every file the trash was asked to take is still in the folder — that is not "ok"
+        summary["status"] = f"trash refused: {len(stuck)} file(s) left in place"
+    if not deleted and not out["dirs_removed"] and not stuck:
+        return
+    if deleted:
+        pretty_log(
+            label,
+            f"project {project_id}: " + (
+                f"would remove {len(deleted)} file(s)" if dry_run else
+                " and ".join(
+                    ([f"moved {len(out['moved'])} screenshot(s) to the trash {out['trash']}"] if out["moved"] else [])
+                    + ([f"deleted {len(out['unlinked'])} cache or temp file(s)"] if out["unlinked"] else [])))
+            + f" ({out['freed']:,} bytes)",
+            icon=Icons.CUT)
+    if deleted:
+        _mark_removal(store, project_id, deleted, dry_run=dry_run)
+    if dry_run or not (deleted or stuck):
+        return
+    try:
+        # the briefing shows the FIRST TWO fields, each cut at 40 characters: the count and the trash's day
+        # folder as the owner finds it (R2-W5: it lacked `system/`; the files are in `<that>/<project id>/`,
+        # the full folder is `trash_folder`) — or, when the trash took nothing, the count and how many stayed
+        store.log_event(project_id, None, event_type, {
+            "moved_to_trash": len(out["moved"]),
+            **({"left_in_place": len(stuck)} if stuck and not out["moved"] else {}),
+            "trash": out["trash"].rsplit("/", 1)[0], "trash_folder": out["trash"],
+            "keep_days": PROJECT_TRASH_KEEP_DAYS,
+            "moved": out["moved"][:200], "unlinked": out["unlinked"][:50],
+            **({"not_moved": stuck[:50]} if stuck else {}),
+            "freed_bytes": out["freed"]})
+    except Exception:  # noqa: BLE001
+        logger.warning("%s: event not recorded", event_type, exc_info=True)
+    if not deleted:
+        return
+    try:
+        # m2: the file map went on listing a file the cleaner had moved away
+        # (a deliverable's row is in the keep-set, so it is never among these)
+        # the store's one rule for "a clean-up removed these" (case, really gone, never a deliverable's row;
+        # it re-renders the map itself); the older method for a store that predates it
+        _fr = getattr(store, "forget_removed_files", None)
+        if callable(_fr):
+            _fr(project_id, deleted)
+        else:
+            _fm = getattr(store, "forget_manifest_files", None)
+            if callable(_fm) and _fm(project_id, deleted):
+                store.render_project_map(project_id)
+    except Exception:  # noqa: BLE001
+        logger.debug("file map not updated after a cleanup of %s", project_id, exc_info=True)
 
 
 #: §4SU Phase 0: where the DONE sweep moves files — the HOST system dir
@@ -990,8 +1226,8 @@ def _note_swept(fpath) -> None:
 
 def _to_project_trash(store, project_id: str, root: Path, fpath: Path, rel: str, stamp: str) -> bool:
     """Move one regular workspace file to the host project trash; False when
-    it could not be moved (the caller then deletes it — through a pinned
-    parent, so a refusal here never turns into a path-based delete).
+    it could not be moved — the caller then LEAVES IT IN PLACE (§5AT m5: it
+    used to delete it, so an unwritable trash meant a permanent delete).
 
     §4XC r2: the source is OPENED through the pinned walk from the outer root
     (a link or a parent swapped for one is refused, a FIFO cannot wedge it),
@@ -1003,6 +1239,7 @@ def _to_project_trash(store, project_id: str, root: Path, fpath: Path, rel: str,
     from ..utils.host_paths import open_regular_under, unlink_under
     fd = None
     dest = None
+    made = False
     try:
         if trash.is_symlink():
             return False
@@ -1013,15 +1250,29 @@ def _to_project_trash(store, project_id: str, root: Path, fpath: Path, rel: str,
         while os.path.lexists(str(dest)):
             n += 1
             dest = dest.with_name(f"{Path(rel).stem}.{n}{Path(rel).suffix}")
-        with os.fdopen(fd, "rb") as src, open(str(dest), "xb") as out:
+        with os.fdopen(fd, "rb") as src:
             fd = None
-            shutil.copyfileobj(src, out, 1024 * 1024)
+            with open(str(dest), "xb") as out:
+                made = True                    # this call created `dest` (never an earlier day's copy)
+                shutil.copyfileobj(src, out, 1024 * 1024)
         unlink_under(_outer(root), fpath)
         return True
     except (OSError, ValueError, shutil.Error) as e:
         if fd is not None:
             os.close(fd)
-        logger.warning("workspace sweep: could not move %s to the trash (deleted instead): %s", rel, e)
+        if made:
+            try:                               # the file stays in the folder: no half copy of it in the trash
+                os.unlink(str(dest))
+            except OSError:
+                pass
+        d = dest.parent if dest is not None else None
+        while d is not None and d != trash and trash in d.parents:
+            try:                               # R2-W7: nor the empty folders made for it
+                os.rmdir(str(d))
+            except OSError:
+                break
+            d = d.parent
+        logger.warning("workspace cleanup: could not move %s to the trash (left in place): %s", rel, e)
         return False
 
 
@@ -1059,22 +1310,17 @@ def purge_project_trash(store, now: Optional[float] = None) -> int:
 # through screenshot.png at 08:13). The tidy pass below is the recurring
 # counterpart: safe to run on ANY project in ANY status, repeatedly.
 #
-# It is deliberately MUCH narrower than the DONE sweep. It deletes only:
-#   * categorical debris (`_is_debris` — caches, browser scaffolding,
-#     swap/backup files) older than the age gate — the tidy runs on ACTIVE
-#     projects, so even debris-shaped files get their grace period (a fresh
-#     `.hidden_scratch` may be an in-flight tool's state), and
-#   * unregistered MEDIA files (screenshot-shaped: .png/.jpg/…)
-#     that are (a) older than the age gate, (b) not in the keep-set,
-#     (c) not referenced by any of the project's source files — a sprite
-#     sheet an index.html points at is an asset, not a screenshot.
-# Source/document files are NEVER deleted here regardless of
-# registration — on a non-terminal project, today's unregistered helper
-# script may be tomorrow's deliverable; the DONE sweep is the place where
-# unregistered scratch scripts get judged. The `.git/` subtree is never
-# touched at all (`_in_git_tree`).
+# §5AT: it removes exactly what the DONE sweep removes (`_removable`), with
+# an age gate — the tidy runs on ACTIVE projects, so even a cache or a temp
+# file gets its grace period — and a screenshot is MOVED to the 30-day
+# trash like the sweep's (round 2: the debris list itself is deleted, it can
+# be made again). Its list used to be wider than the sweep's in one way that
+# mattered: every unregistered picture older than a day was unlinked,
+# uploaded ones included. The `.git/` subtree is never touched at all
+# (`_in_git_tree`).
 
-#: media suffixes the tidy treats as screenshot-shaped scratch candidates.
+#: picture suffixes: a NESTED picture counts as named by a task only when the
+#: task gives its path (`_named_by_project`).
 #: §4XZ: a chart the `chart` tool drew for a reply (tools/chart.py). A saved conversation shows it for as long as the
 #: conversation exists, so it is never a stray screenshot.
 _CHART_PICTURE = ".chart.png"
@@ -1084,8 +1330,8 @@ _MEDIA_SUFFIXES = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff",
 }
 
-#: how old (hours) an unregistered media file must be before the idle
-#: tidy will delete it. In-flight verification screenshots stay put.
+#: how old (hours) a removable entry must be before the idle tidy moves it.
+#: In-flight verification screenshots stay put.
 TIDY_MIN_AGE_HOURS = 24.0
 
 #: Bound on how much source text the referenced-media check will read per
@@ -1107,7 +1353,7 @@ _REFERENCE_SCAN_CHUNK_BYTES = 1 * 1024 * 1024
 
 
 def _scan_for_basenames(fpath: Path, basenames: Dict[str, str],
-                        already: Set[str]) -> Set[str]:
+                        already: Set[str], max_bytes: int = 0) -> Set[str]:
     """Which of ``basenames`` appear anywhere in ``fpath``.
 
     Streamed in bounded chunks so a large bundle is answered COMPLETELY
@@ -1133,13 +1379,15 @@ def _scan_for_basenames(fpath: Path, basenames: Dict[str, str],
     from ..tools.file_system import read_text_nofollow
     from ..utils.host_paths import stat_agent_path   # §4XC E: pinned lstat
     size = stat_agent_path(fpath).st_size
+    if max_bytes:
+        size = min(size, int(max_bytes))        # R2-W1: the bounded check reads a head only
     pos = 0
     while pos < size and wanted:
         # Step back by the overlap in BYTES and re-read that seam, rather than
         # carrying decoded characters across a boundary that split a codepoint.
         _start = pos if pos == 0 else max(0, pos - overlap)
         chunk = read_text_nofollow(fpath, errors="replace",
-                                   max_bytes=_REFERENCE_SCAN_CHUNK_BYTES
+                                   max_bytes=min(_REFERENCE_SCAN_CHUNK_BYTES, size - pos)
                                    + (pos - _start),
                                    offset=_start)
         if not chunk:
@@ -1177,6 +1425,8 @@ def _referenced_media(root: Path, media_rels: List[str]) -> Set[str]:
     #: evidence, so an unmatched candidate is kept when any exist.
     partial: List[str] = []          # kept for the report shape; no longer filled
     for dirpath, _dirnames, filenames in _walk(root, topdown=True):
+        # R2-W2: a package's README that shows `screenshot.png` is not this project naming its picture
+        _dirnames[:] = [d for d in _dirnames if not _not_ours(d)]
         base = Path(dirpath)
         for fname in filenames:
             fpath = base / fname
@@ -1211,6 +1461,18 @@ def _referenced_media(root: Path, media_rels: List[str]) -> Set[str]:
                     hit.update(_hits_here)
                 continue
             except (OSError, ValueError):
+                # §5AT m6: a LINK that is named like a source file (`hosts.txt`
+                # → /etc/hosts) is refused by the no-follow read — and that
+                # refusal made the scan "incomplete" on every pass, so one link
+                # switched the screenshot tidy off for good. A link is not a
+                # file of this project: what it points at is either inside the
+                # tree (and scanned as itself) or not the project's. Anything
+                # else that cannot be read still makes the answer inconclusive.
+                try:
+                    if _lsize(root, fpath)[0]:
+                        continue
+                except (OSError, ValueError):
+                    pass
                 unscanned.append(rel)
                 continue
             # (The CASE-INSENSITIVE match of §4AT-D — an `index.html` writing
@@ -1245,173 +1507,39 @@ def _referenced_media(root: Path, media_rels: List[str]) -> Set[str]:
 def tidy_project_workspace(store, project_id: str, *,
                            min_age_hours: float = TIDY_MIN_AGE_HOURS,
                            dry_run: bool = False) -> Dict[str, Any]:
-    """Recurring, status-agnostic debris tidy for one project workspace.
+    """Recurring, status-agnostic tidy for one project workspace.
 
-    Deletes categorical debris and unregistered, unreferenced media files —
-    both only when older than ``min_age_hours`` (see module note above);
-    never touches source/document files, the ``.git/`` subtree, or anything
-    in the keep-set.
-    Logs one ``workspace_tidy`` project event when something was removed.
-    Returns the same summary shape as ``sweep_project_workspace``;
-    never raises."""
+    Takes away exactly what ``_removable`` lists — known debris and the
+    agent's own unreferenced screenshots — and only when older than
+    ``min_age_hours``. A screenshot is MOVED to the 30-day host trash, debris
+    is deleted (``_move_out``). Logs one ``workspace_tidy`` project event
+    naming the trash folder and the count. Returns the same summary shape as
+    ``sweep_project_workspace``; never raises."""
     import time as _time
 
     summary: Dict[str, Any] = {
         "project_id": project_id, "status": "ok",
         "deleted": [], "kept": [], "dirs_removed": [], "freed_bytes": 0,
+        "moved": [], "not_moved": [], "trash": "",
     }
-    proj_dir = _project_dir(store, project_id)
-    if proj_dir is None:
-        summary["status"] = "skipped: no sandbox_root"
-        return summary
-    try:
-        root = proj_dir.resolve()
-    except OSError:
-        summary["status"] = "skipped: unresolvable dir"
-        return summary
-    if _escapes_projects_root(store, project_id, root):
-        summary["status"] = "skipped: path escape"
-        return summary
-    if not root.is_dir():
-        summary["status"] = "skipped: no project dir"
+    if not dry_run:
+        _purge_quietly(store)               # R2-W6: every real pass, not only one that moved something
+    root, _why = _cleanable_root(store, project_id)
+    if root is None:
+        summary["status"] = _why
         return summary
     keep = _keep_set(store, project_id)
     if keep is None:
         # fail-safe, same contract as the sweep: unreadable keep-set ⇒
-        # delete nothing.
+        # remove nothing.
         summary["status"] = "skipped: artifact read failed"
         return summary
 
     age_cutoff = _time.time() - max(0.0, float(min_age_hours)) * 3600.0
-
-    # Collect candidates first so the referenced-media scan runs once.
-    debris: List[str] = []
-    media_candidates: List[str] = []
-    _keep_low = _lower_keys(keep)
-    for dirpath, _dirnames, filenames in _walk(root, topdown=True):
-        base = Path(dirpath)
-        for fname in filenames:
-            fpath = base / fname
-            try:
-                rel = fpath.relative_to(root).as_posix()
-            except ValueError:
-                continue
-            if rel.lower() in _keep_low:
-                continue
-            if _in_git_tree(rel):
-                continue  # version-control state is never the tidy's to delete
-            # ⚠ ON AN ACTIVE PROJECT, A NAME NEVER OUTRANKS BEING SOURCE
-            # (2026-08-11, §4AT-D). This checked `_is_debris` FIRST, so
-            # `debug_utils.py`, `temp_loader.py`, `scratch_notes.py` and
-            # `tmp_fix.py` were deleted out from under a build that imports
-            # them — while this module's contract says "Source/document files
-            # are NEVER deleted here regardless of registration".
-            #
-            # ⚠⚠ SCOPED TO THE TIDY ONLY, and the scope is the whole point.
-            # The first version of this fix inverted the precedence inside
-            # `_is_debris` itself, which also changed the DONE SWEEP — where
-            # sweeping `temp_probe.py` is deliberate and pinned by
-            # `test_partial_keepset_debris_named_sources_still_swept`. That
-            # test went red and was RIGHT: a finished project's scratch should
-            # go. The harm is deleting source from a project still being
-            # WORKED ON. Same word, two lifecycles, opposite correct answers.
-            if _tidy_is_debris(rel):
-                # Same grace period media gets: an ACTIVE project's fresh
-                # debris (a tool's live dotfile state, a log being written)
-                # must not vanish under the build; symlinks stay deletable.
-                try:
-                    from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
-                    if fpath.is_symlink() or _sap(fpath).st_mtime <= age_cutoff:
-                        debris.append(rel)
-                except OSError:
-                    pass
-                continue
-            if _is_source_like(rel):
-                continue  # never the tidy's business
-            name = rel.split("/")[-1].lower()
-            dot = name.rfind(".")
-            if dot > 0 and name[dot:] in _MEDIA_SUFFIXES and not name.endswith(_CHART_PICTURE):
-                try:
-                    from ..utils.host_paths import stat_agent_path as _sap   # §4XC E: pinned lstat
-                    if fpath.is_symlink() or _sap(fpath).st_mtime <= age_cutoff:
-                        media_candidates.append(rel)
-                except OSError:
-                    continue
-
-    referenced = _referenced_media(root, media_candidates)
-    _ref_low_tidy = _lower_keys(referenced)
-    # §4SS: same rule as the DONE sweep — a media file a task names
-    # ("→ results/plot.png") is the task's deliverable, not a screenshot
-    _named_low = (_lower_keys(_named_by_project(store, project_id, root))
-                  if media_candidates else set())
-    to_delete = debris + [m for m in media_candidates
-                          if m.lower() not in _ref_low_tidy
-                          and m.lower() not in _named_low]
-
-    deleted: List[str] = []
-    freed = 0
-    for rel in to_delete:
-        fpath = root / rel
-        try:
-            _is_link, size = _lsize(root, fpath)          # §4XC r2: pinned, never fpath.stat()
-        except (OSError, ValueError):
-            continue                                       # gone, or its parent is no longer a real folder
-        if dry_run:
-            deleted.append(rel)
-            freed += size
-            continue
-        try:
-            _note_swept(fpath)              # §4UM round 2: the tidy's removal is not the owner's change
-            _rm_file(root, fpath)           # §4XC r2: pinned unlink — a parent swapped for a link is refused
-            deleted.append(rel)
-            freed += size
-        except (OSError, ValueError) as e:
-            logger.debug("workspace tidy: could not unlink %s: %s", fpath, e)
-
-    # Prune dirs left empty (never the project root), mirroring the sweep.
-    dirs_removed: List[str] = []
-    if not dry_run and deleted:
-        for dirpath, _dirnames, _filenames in _walk(root, topdown=False):
-            d = Path(dirpath)
-            if d == root:
-                continue
-            try:
-                drel = d.relative_to(root).as_posix()
-            except ValueError:
-                continue
-            if _in_git_tree(drel):
-                continue  # git keeps legitimately-empty dirs (refs/tags, …)
-            try:
-                # §4XC r2: rmdir relative to the pinned parent's fd — ENOTEMPTY
-                # when it is not empty, ENOTDIR/ELOOP when a link sits there
-                if _rmdir_if_empty(root, d):
-                    dirs_removed.append(drel)
-            except (OSError, ValueError):
-                pass
-
-    summary.update(deleted=deleted, dirs_removed=dirs_removed,
-                   freed_bytes=freed,
+    to_remove, referenced = _removable(store, project_id, root, keep, age_cutoff=age_cutoff)
+    out = _move_out(store, project_id, root, to_remove, dry_run=dry_run)
+    summary.update(deleted=out["deleted"], moved=out["moved"], not_moved=out["not_moved"],
+                   dirs_removed=out["dirs_removed"], freed_bytes=out["freed"], trash=out["trash"],
                    kept_referenced=sorted(referenced))
-    if deleted:
-        verb = "would remove" if dry_run else "removed"
-        pretty_log(
-            "Workspace Tidy",
-            f"project {project_id}: {verb} {len(deleted)} debris file(s) "
-            f"({freed:,} bytes)"
-            + (f", kept {len(referenced)} referenced asset(s)" if referenced else ""),
-            icon=Icons.CUT,
-        )
-        if not dry_run:
-            try:
-                store.log_event(project_id, None, "workspace_tidy", {
-                    "deleted": deleted[:20],
-                    "deleted_count": len(deleted),
-                    "freed_bytes": freed,
-                })
-            except Exception:
-                logger.debug("workspace_tidy event skipped", exc_info=True)
-    if summary.get("status") == "ok" and (summary.get("deleted")
-                                          or summary.get("dirs_removed")):
-        _mark_removal(store, project_id, summary.get("deleted"),
-                      dry_run=dry_run)
+    _record_removal(store, project_id, summary, out, "workspace_tidy", "Workspace Tidy", dry_run=dry_run)
     return summary

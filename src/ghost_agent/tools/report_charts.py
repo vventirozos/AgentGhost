@@ -41,7 +41,10 @@ _LINE_POINTS = 1600            # per series, after min/max thinning
 _SCATTER_POINTS = 12_000
 
 _NUM_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\Z")
-_THOUSANDS_RE = re.compile(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?\Z")
+#: §5AT (delta m7): a grouped number does not START with a zero. "0,125" (a decimal comma with three decimals, in a
+#: tab, pipe or JSON file) was read as 125 — a thousand times the value, drawn without a word. It is now "not a
+#: number", and the column is refused with the cell shown, like "0,12" always was.
+_THOUSANDS_RE = re.compile(r"[-+]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?\Z")
 _DT_RE = re.compile(r"(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d)(?::(\d\d)(?:[.,](\d{1,9}))?)?)?"
                     r"[ \t]*([AaPp][Mm]\b)?[ \t]*(Z|[A-Z]{2,5}|[+-]\d\d:?\d\d)?\Z")
 _CLOCK_RE = re.compile(r"(\d{1,2}):(\d\d)(?::(\d\d)(?:[.,](\d{1,9}))?)?[ \t]*([AaPp][Mm])?\Z")
@@ -337,7 +340,9 @@ def _numbers(cells: list, col: str, name: str) -> list:
             bad.append(c)
         out.append(v)
     if bad:
-        raise ChartError(f"column '{col}' of {name} is not all numbers: {len(bad)} cell(s) like {str(bad[0])[:40]!r}. "
+        _comma = (" The comma looks like a decimal sign: write the numbers with a point (0.125)."
+                  if _DECIMAL_COMMA_RE.match(str(bad[0]).strip()) else "")
+        raise ChartError(f"column '{col}' of {name} is not all numbers: {len(bad)} cell(s) like {str(bad[0])[:40]!r}.{_comma} "
                          "Pick the column that holds the values, or clean it first.")
     if all(v is None for v in out):
         raise ChartError(f"column '{col}' of {name} is empty.")

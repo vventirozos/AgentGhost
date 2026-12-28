@@ -342,9 +342,11 @@ def test_both_turn_endings_and_the_idle_tick_run_the_cleanup():
                     names = {n.id for n in ast.walk(nxt.value.args[1]) if isinstance(n, ast.Name)}
                     streamed_full = streamed_full or "full_content" in names
     for c in ast.walk(tree):
-        if (isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_sweep" and len(c.args) == 2
-                and isinstance(c.args[1], ast.Call)
-                and getattr(c.args[1].func, "attr", "") == "_turn_scratch_system_dir"):
+        # §5AT r2: the sweep runs off the event loop — `asyncio.to_thread(_sweep, <sandbox>, <system dir>)`
+        if (isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "to_thread" and len(c.args) == 3
+                and getattr(c.args[0], "id", "") == "_sweep"
+                and isinstance(c.args[2], ast.Call)
+                and getattr(c.args[2].func, "attr", "") == "_turn_scratch_system_dir"):
             sweep += 1
     assert finish == 2 and sweep == 1 and streamed_full
 

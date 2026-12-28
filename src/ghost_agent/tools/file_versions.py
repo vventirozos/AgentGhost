@@ -14,9 +14,13 @@ the host. Every destination is resolved and checked to stay inside the store, fi
 O_EXCL|O_NOFOLLOW, and a source that is a symlink is kept AS a symlink — a source link is never followed (to
 the host or anywhere). The model lists and restores versions through `file_system` (`versions`, `restore`).
 
-What is versioned: what a TOOL overwrites or deletes — `file_system` write/replace/download/delete and the
-paths a shell command names (`rm`, `>`, `sed -i`, `cp` onto, …). A program writing a file itself (python
-`open(…, 'w')`) is not.
+What is versioned: what a TOOL overwrites or deletes — `file_system` write/edit/replace/download/delete/restore
+(§5AT M3: `edit` and `replace` kept nothing), an upload over a file that is there and a report written over
+one (§5AT), and the paths a shell command names (`rm`, `>`, `sed -i`, `cp` onto, …). A program writing a file
+itself (python `open(…, 'w')`) is not.
+
+WHOSE (§5AT M1): a store entry `<name>@<stamp>` is a version of the file named exactly `<name>` — the text
+before its LAST `@<stamp>` whose stamp has this store's own shape (`split_version`). Never a prefix test.
 
 Bounds: a file larger than ``MAX_FILE_BYTES`` is not copied; one call keeps at most ``MAX_FILES_PER_CALL``
 files / ``MAX_BYTES_PER_CALL`` bytes and STOPS walking when that budget is spent ("kept N of M"); a walk skips
@@ -24,13 +28,34 @@ generated folders (``SKIP_DIRS``: dist, build, target, .next, node_modules, venv
 newest ``KEEP_PER_FILE`` versions; versions older than ``MAX_AGE_S`` (14 days, operator decision) expire, and
 the whole store is held under ``MAX_STORE_BYTES`` oldest-first. Never raises: a version that cannot be kept is
 reported, never a reason to block the write.
+
+WHICH content (§5AT r2 F1) — the invariant, for every keeper because it lives here (``keep_previous`` and
+``_prune``): **after any sequence of overwrites inside one request, `restore` brings back what the file held
+when that request first changed it.**
+  * ONE version per (file, request): the first keep a request makes of a file is the content from before the
+    request; a later keep by the same request adds nothing WHILE THE FILE STILL HOLDS WHAT THAT REQUEST LEFT
+    (seven edits, six re-rendered reports each spent one of the five slots and the owner's original was the
+    one pruned). "What it left" is the file's stamp, noted when the tool call ends (``own_writes``) or right
+    after the write (``note_own_write``). A stamp that differs is somebody else's content — an upload, another
+    request, a program, another file renamed onto the name — and is kept as main kept it. A writer that
+    forgets to note its write costs one version more, never a lost one.
+    The request is its id AND its start (`sched-<task>` is the same id on every run); a caller with no
+    request (the upload route) names its own ``scope`` and a ``window_s``.
+  * a version younger than ``MIN_AGE_BEFORE_PRUNE_S`` is never pruned for the count; only the per-file byte
+    cap (``MAX_BYTES_PER_FILE``) drops one, oldest first, and the result then says NOT kept.
+  * ``discard_kept``: a write that failed and left the file whole takes its version back (it added nothing).
+What it does not promise: a file the request itself CREATED and then overwrote has its first written content
+kept (there was nothing before); a program that writes the file WHILE a command of the same request runs is
+taken for that command. The memory of who left what is this process's; nothing of it is on disk.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
+import re
 import stat
 import time
 from pathlib import Path
@@ -40,6 +65,10 @@ logger = logging.getLogger("GhostAgent")
 
 STORE_REL = Path("system") / "file_versions"
 KEEP_PER_FILE = 5
+#: §5AT r2 F1: a version younger than this is never pruned to make room (the count rule waits for it)
+MIN_AGE_BEFORE_PRUNE_S = 3600.0
+#: §5AT r2 F1: all the versions of ONE file together; over it the oldest go, young or not, and it is said
+MAX_BYTES_PER_FILE = 25 * 1024 * 1024
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_FILES_PER_CALL = 200
 MAX_BYTES_PER_CALL = 50 * 1024 * 1024
@@ -54,6 +83,33 @@ SKIP_DIRS = frozenset({"node_modules", "dist", "build", "target", ".next", ".nux
                        ".venv", "venv", "env", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox",
                        ".cache", ".gradle", "coverage", ".parcel-cache", ".turbo"})
 _last_sweep = 0.0
+#: §5AT M1: the store's own stamp shape (`_stamp`). A store entry is a version of the file whose name is
+#: EXACTLY what stands before its LAST `@<stamp>` — never a prefix test: `icon@2x@<stamp>` is a version of
+#: `icon@2x` and of nothing else (`name + "@"` made it one of `icon` too: pruned, listed and restored as icon's).
+_STAMP_RE = re.compile(r"\d{8}T\d{6}\.\d{6}Z")
+
+
+def split_version(entry: str) -> Optional[Tuple[str, str]]:
+    """``(file name, stamp)`` of a store entry (or a version id), None when it is not one."""
+    name, sep, stamp = str(entry or "").rpartition("@")
+    if not sep or not name or not _STAMP_RE.fullmatch(stamp):
+        return None
+    return name, stamp
+
+
+def _is_version_of(entry: str, name: str) -> bool:
+    sv = split_version(entry)
+    return sv is not None and sv[0] == name
+
+
+def _expired(entry: str, now: Optional[float] = None) -> bool:
+    """§5AT m1: a version past MAX_AGE_S is gone for every reader, swept from the disk or not yet (the sweep
+    ran only when something was overwritten)."""
+    sv = split_version(entry)
+    if sv is None:
+        return False
+    t = _stamp_time(entry, 0.0)
+    return bool(t) and (time.time() if now is None else now) - t > MAX_AGE_S
 
 
 def store_root() -> Path:
@@ -203,29 +259,192 @@ def _copy_one(src: Path, dest: Path, *, src_root=None) -> int:
         os.close(fi)
 
 
-def _prune(folder: Path, name: str) -> None:
+def _prune(folder: Path, name: str) -> List[str]:
+    """Hold the versions of ``name`` to the newest ``KEEP_PER_FILE`` — but (§5AT r2 F1) never drop one younger
+    than ``MIN_AGE_BEFORE_PRUNE_S`` for the count: it is some request's "before" and the keeps after it may be
+    minutes old. Only ``MAX_BYTES_PER_FILE`` drops a young one (oldest first, never the newest); those are
+    RETURNED (their stamps) so the result can say NOT kept."""
+    forced: List[str] = []
     store = store_root()
     try:
         real = _real_store(store) if store.exists() else None
         if real is None or folder.is_symlink() or not _inside(os.path.realpath(folder), real):
-            return
+            return forced
         # §4XC r2: listed and unlinked relative to ONE fd on the folder, opened through the pinned walk from
         # GHOST_HOME (a folder swapped for a link after the check is refused, never listed or emptied)
         from ..utils.host_paths import _open_dirs_from, rel_parts_under
         fd = _open_dirs_from(Path(real), rel_parts_under(Path(real), Path(os.path.realpath(folder))))
     except (OSError, ValueError):
-        return
+        return forced
     try:
-        olds = sorted(n for n in os.listdir(fd) if n.startswith(name + "@"))
-        for n in olds[:-KEEP_PER_FILE]:
+        now = time.time()
+        olds = sorted(n for n in os.listdir(fd) if _is_version_of(n, name))        # §5AT M1: exact name
+
+        def _young(n: str) -> bool:
+            return now - _stamp_time(n, 0.0) < MIN_AGE_BEFORE_PRUNE_S
+
+        def _rm(n: str) -> bool:
             try:
                 os.unlink(n, dir_fd=fd)                 # unlink never follows a link
+                return True
             except OSError:
-                pass
+                return False
+        left = []
+        over = len(olds) - KEEP_PER_FILE
+        for i, n in enumerate(olds):
+            if i < over and not _young(n) and _rm(n):
+                continue
+            left.append(n)
+        sizes = {}
+        for n in left:
+            try:
+                sizes[n] = os.stat(n, dir_fd=fd, follow_symlinks=False).st_size
+            except OSError:
+                sizes[n] = 0
+        total = sum(sizes.values())
+        for n in left[:-1]:                             # never the newest: what is being overwritten now
+            if total <= MAX_BYTES_PER_FILE:
+                break
+            if _rm(n):
+                total -= sizes[n]
+                if _young(n):
+                    forced.append(n.rsplit("@", 1)[1])
     except OSError:
         pass
     finally:
         os.close(fd)
+    return forced
+
+
+#: §5AT r2 F1: (store key, workspace-relative file) -> [the scope that kept it last, when that scope FIRST kept
+#: it (monotonic), the file's real path, the stamp of what that scope left there (None = no file), when a keep
+#: last named the file (monotonic; r3)]. ONE entry
+#: per file: another scope's keep takes it over. This process only; bounded (oldest entries go first).
+_FIRST_KEEP_MAX = 20000
+_first_keep: "dict" = {}
+
+
+def _file_sig(path, st=None) -> Optional[tuple]:
+    try:
+        st = os.lstat(path) if st is None else st
+        return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except (OSError, ValueError):
+        return None
+
+
+def _scope_now(scope: Optional[str]) -> str:
+    """The scope of a keep: the caller's own, else the request being served ("" = none: nothing collapses)."""
+    if scope is not None:
+        return str(scope or "")
+    try:
+        from ..utils.logging import request_id_context
+        from ..utils.logging import _req_started
+        r = str(request_id_context.get() or "")
+        if r in ("", "SYSTEM"):
+            return ""
+        t = _req_started(r)                            # a scheduled task's id is the same on every run
+        return r if t is None else f"{r}|{t}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _already_kept(key, who: str, window_s: Optional[float]) -> bool:
+    ent = _first_keep.get(key)
+    if ent is None or ent[0] != who:
+        return False
+    if window_s is not None and time.monotonic() - ent[1] >= float(window_s):
+        return False
+    if ent[3] is None or ent[3] != _file_sig(ent[2]):
+        return False
+    ent[4] = time.monotonic()                      # this call is about to overwrite it: `own_writes` may note it
+    return True
+
+
+def _mark_kept(key, who: str, path: str, sig) -> None:
+    if len(_first_keep) >= _FIRST_KEEP_MAX and key not in _first_keep:
+        for old in list(_first_keep)[: _FIRST_KEEP_MAX // 4]:
+            _first_keep.pop(old, None)
+    now = time.monotonic()
+    _first_keep[key] = [who, now, path, sig, now]
+
+
+@contextlib.contextmanager
+def own_writes():
+    """§5AT r2 F1: round one TOOL CALL — what the call leaves in a file this request has kept is the request's
+    own (its stamp is noted when the call ends), so its next overwrite keeps nothing. Only files a keep named
+    DURING this call are noted (r3): a file the request wrote earlier and this call did not name may hold
+    anybody's content by now (a script renamed the owner's export onto it, a service saved to it, another
+    request made it anew) — noting it lost that content with no version. A missed note costs one more version.
+    """
+    who = _scope_now(None)
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        if who:
+            for e in list(_first_keep.values()):
+                if e[0] == who and e[4] >= t0:
+                    e[3] = _file_sig(e[2])
+
+
+def writes_missing(path, root) -> None:
+    """§5AT r3: this call is about to write ``path``, where no file stands (this request, or its command, removed it):
+    what the call leaves there is the request's own (`own_writes`). Only for a call that writes ``path``
+    itself: a command that merely runs meanwhile says nothing about who made a file. Never raises."""
+    try:
+        rel = _relative(Path(path), Path(root))
+        ent = _first_keep.get((_store(Path(root)).name, rel.as_posix())) if rel is not None else None
+        if ent is not None and _file_sig(ent[2]) is None:            # `own_writes` asks whose entry it is
+            ent[4] = time.monotonic()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("file_versions: the write of a removed %s not noted: %s", path, e)
+
+
+def note_own_write(path, root, scope: str) -> None:
+    """§5AT r2 F1: ``scope`` has just written ``path`` (the upload route; `own_writes` does it for a tool call).
+    An entry of another scope is dropped: what that request left there is gone. ``scope`` "" = somebody else
+    wrote it. Never raises."""
+    try:
+        rel = _relative(Path(path), Path(root))
+        if rel is None:
+            return
+        key = (_store(Path(root)).name, rel.as_posix())
+        ent = _first_keep.get(key)
+        if ent is not None:
+            if scope and ent[0] == scope:
+                ent[3] = _file_sig(ent[2])
+            else:
+                _first_keep.pop(key, None)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("file_versions: own write of %s not noted: %s", path, e)
+
+
+def discard_kept(kept: Iterable[str], root, *, scope: Optional[str] = None) -> int:
+    """§5AT r2 F1: take back the versions a keep just made (``kept`` = its ids) — the write they were kept for
+    failed and the file is whole, so the request has not changed the file: nothing is added, and a later
+    write by the same request keeps again. Returns how many were removed. Never raises."""
+    n = 0
+    try:
+        store = _store(Path(root))
+        real = _real_store(store)
+        if real is None:
+            return 0
+        who = _scope_now(scope)
+        from ..utils.host_paths import unlink_under
+        for vid in list(kept or ()):
+            sv = split_version(str(vid))
+            if sv is None:
+                continue
+            if (_first_keep.get((store.name, sv[0])) or [None])[0] == who:
+                _first_keep.pop((store.name, sv[0]), None)
+            try:
+                unlink_under(Path(real), Path(real) / str(vid))
+                n += 1
+            except (OSError, ValueError):
+                pass
+    except Exception as e:  # noqa: BLE001
+        logger.warning("file_versions: a version of a failed write was not taken back: %s", e)
+    return n
 
 
 def sweep(now: Optional[float] = None, force: bool = False) -> int:
@@ -328,11 +547,17 @@ def _walk_pinned(p: Path, root):
             yield (os.path.join(str(p), sub) if sub else str(p)), dirs, names, dfd
 
 
-def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
+def keep_previous(paths: Iterable, root, *, scope: Optional[str] = None,
+                  window_s: Optional[float] = None) -> Tuple[List[str], List[str]]:
     """Version each existing file in ``paths`` (a directory: its files, generated folders skipped) under the
     store. An item may be ``(path, match)``: a walk then keeps only the entries ``match(rel, is_dir)`` accepts
     (a matched folder: all of it) — a narrowed `find … -name '*.py' -delete` (§4UY r2 m4). Returns (kept, skipped): kept = version ids ("<rel>@<stamp>"); skipped = "<file>: why" lines, the
-    last one "kept N of M …" when the budget stopped the walk."""
+    last one "kept N of M …" when the budget stopped the walk.
+
+    §5AT r2 F1 (the module docstring's invariant): a file this request — or ``scope`` within ``window_s`` —
+    has already kept a version of, and that still holds what that request left there, is NOT kept again: its
+    kept version is the content from before the request, and that is what `restore` must find. Such a file is
+    in neither list (nothing new to say)."""
     kept: List[str] = []
     skipped: List[str] = []
     try:
@@ -349,7 +574,17 @@ def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
     budget_files, budget_bytes = MAX_FILES_PER_CALL, MAX_BYTES_PER_CALL
     seen = 0
     spent = False
+    generated: List[str] = []                         # §5AT m2: generated folders the walk did not enter
     stamp = _stamp()
+    who = _scope_now(scope)
+
+    def _generated(folder) -> None:
+        try:
+            rel = _rel_of(Path(folder), root)
+            if rel is not None and len(generated) < 50:
+                generated.append(rel.as_posix() + "/")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _one(p: Path) -> None:
         nonlocal budget_files, budget_bytes, seen, spent
@@ -363,6 +598,9 @@ def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
         is_link = stat.S_ISLNK(st.st_mode)
         if not is_link and (not stat.S_ISREG(st.st_mode) or st.st_size == 0):
             return                                    # an empty file loses nothing; a FIFO is never read
+        mark = (store.name, rel.as_posix())
+        if who and _already_kept(mark, who, window_s):
+            return                                    # §5AT r2 F1: this request's "before" is already kept
         seen += 1
         size = 0 if is_link else st.st_size
         if size > MAX_FILE_BYTES:
@@ -390,7 +628,14 @@ def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
         budget_files -= 1
         budget_bytes -= size
         kept.append(f"{rel.as_posix()}@{stamp}")
-        _prune(folder, rel.name)
+        if who:
+            _mark_kept(mark, who, os.path.join(os.path.realpath(root), str(rel)),
+                       _file_sig(None, st))               # the stamp from BEFORE the copy
+        forced = _prune(folder, rel.name)
+        if forced:
+            skipped.append(f"{rel.as_posix()}: {len(forced)} earlier version(s) dropped ({', '.join(forced[:2])}"
+                           f"{' …' if len(forced) > 2 else ''}) — one file's versions are held under "
+                           f"{MAX_BYTES_PER_FILE // (1024 * 1024)} MB")
 
     for raw in paths or ():
         if spent:
@@ -404,6 +649,7 @@ def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
                 p = root / p
             if p.is_dir() and not p.is_symlink():
                 if p.name in SKIP_DIRS:
+                    _generated(p)
                     continue                          # `rm -rf node_modules build`: rebuilt, never written
                 taken: List[str] = []                 # folders the filter matched: everything under them goes
                 for d, dirs, names, _dfd in _walk_pinned(p, root):
@@ -413,6 +659,9 @@ def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
                         except OSError:
                             return False
                     links = sorted(x for x in dirs if _is_link(x) and x not in names)
+                    for x in sorted(dirs):
+                        if x in SKIP_DIRS and not _is_link(x):
+                            _generated(os.path.join(d, x))
                     dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and x not in _SKIP_PARTS
                                      and not _is_link(x))
                     drel = os.path.relpath(d, p)
@@ -432,6 +681,10 @@ def keep_previous(paths: Iterable, root) -> Tuple[List[str], List[str]]:
                 _one(p)
         except Exception as e:  # noqa: BLE001 — a version is never a reason to fail the write
             logger.debug("file_versions: %s not kept: %s", raw, e)
+    if generated:
+        # §5AT m2: said, not silent — a report under out/ or an env/ file went with the folder and no copy
+        skipped.append("nothing under " + ", ".join(generated[:4]) + (" …" if len(generated) > 4 else "")
+                       + " (generated folders are not versioned)")
     if spent:
         skipped.append(f"kept {len(kept)} of at least {seen} files — the walk stopped at this call's version "
                        f"budget ({MAX_FILES_PER_CALL} files / {MAX_BYTES_PER_CALL // (1024 * 1024)} MB)")
@@ -470,22 +723,67 @@ def _version_folder(path, root) -> Tuple[Optional[Path], Optional[Path]]:
 
 
 def list_versions(path, root) -> List[str]:
-    """The kept versions of ``path`` (workspace-relative ids "<rel>@<stamp>"), oldest first."""
+    """The kept versions of ``path`` (workspace-relative ids "<rel>@<stamp>"), oldest first. §5AT M1: only the
+    entries named exactly ``<its name>@<stamp>``; m1: never one past MAX_AGE_S (and a listing sweeps, so the
+    expiry does not wait for the next overwrite)."""
+    try:
+        sweep()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("file_versions sweep: %s", e)
     try:
         rel, folder = _version_folder(path, root)
         if folder is None:
             return []
         return sorted(f"{(rel.parent / p.name).as_posix()}" for p in folder.iterdir()
-                      if p.name.startswith(rel.name + "@"))
+                      if _is_version_of(p.name, rel.name) and not _expired(p.name))
     except OSError:
         return []
+
+
+def other_spellings(path, root) -> List[str]:
+    """§5AT m4: the names in ``path``'s version folder that are the same name in another spelling (case,
+    Unicode form) and have versions — for the "no kept versions" message. The store keeps a version under
+    the spelling the tool was given; a lookup matches that spelling exactly (never a fold: on a
+    case-sensitive disk `Readme.md` and `README.md` are two files)."""
+    try:
+        from ..utils.host_paths import fold_name
+        rel, folder = _version_folder(path, root)
+        if folder is None:
+            return []
+        want = fold_name(rel.name)
+        names = {sv[0] for sv in (split_version(p.name) for p in folder.iterdir() if not _expired(p.name)) if sv}
+        return sorted((rel.parent / n).as_posix() for n in names if n != rel.name and fold_name(n) == want)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def drop_versions(path, root) -> int:
+    """§5AT m1: remove every kept version of ``path`` — a file the owner asked to FORGET is not brought back by
+    `restore`. Returns how many were removed. Never raises."""
+    n = 0
+    try:
+        rel, folder = _version_folder(path, root)
+        real = _real_store(_store(Path(root)))
+        if folder is None or real is None:
+            return 0
+        from ..utils.host_paths import unlink_under
+        for p in list(folder.iterdir()):
+            if _is_version_of(p.name, rel.name):
+                try:
+                    unlink_under(Path(real), Path(os.path.realpath(folder)) / p.name)
+                    n += 1
+                except (OSError, ValueError):
+                    pass
+    except Exception as e:  # noqa: BLE001
+        logger.warning("file_versions: versions of %s not dropped: %s", path, e)
+    return n
 
 
 def version_path(version_id: str, root) -> Optional[Path]:
     """The store path of a version id of the workspace ``root``, verified inside the store (None otherwise)."""
     store = _store(root)
     v = str(version_id or "").strip().lstrip("/")
-    if "@" not in v:
+    if split_version(v) is None or _expired(v):
         return None
     p = store / v
     try:
@@ -542,7 +840,12 @@ def restore_version(path, root, version: str = "") -> Tuple[bool, str]:
     root = Path(root)
     vs = list_versions(path, root)
     if not vs:
-        return False, f"no kept versions of '{path}'"
+        _rel = _relative(Path(path) if Path(path).is_absolute() else root / path, root)
+        _shown = _rel.as_posix() if _rel is not None else Path(str(path)).name     # never a host path
+        _other = other_spellings(path, root)
+        return False, (f"no kept versions of '{_shown}'"
+                       + (f" — versions are kept under another spelling of that name: {', '.join(_other[:3])} "
+                          f"(restore with that path)" if _other else ""))
     want = str(version or "").strip()
     pick = vs[-1] if not want else next((v for v in reversed(vs) if v == want or v.endswith("@" + want)
                                          or v.rsplit("@", 1)[1].startswith(want)), None)
@@ -561,6 +864,11 @@ def restore_version(path, root, version: str = "") -> Tuple[bool, str]:
     except (OSError, ValueError):
         _exists = False
     kept, _sk = keep_previous([target], root) if _exists else ([], [])
+    # §5AT M2: a current file that could NOT be kept (over the size limit, an unsafe store) is replaced like
+    # any other overwrite — and the result says so, as every other overwrite's does (it said nothing)
+    _lost = (f" (the content it replaced was NOT kept: {'; '.join(_sk[:3])})" if _sk and not kept else
+             " (the content it replaced was this request's own change and was not kept)" if _exists and not kept
+             and _file_sig(target) and os.lstat(target).st_size else "")
     try:
         # §4XC r2: the workspace side — folders made, the version written and renamed — goes through the
         # pinned walk from the workspace's real root (by-path mkdir/os.replace followed a swapped folder)
@@ -569,4 +877,4 @@ def restore_version(path, root, version: str = "") -> Tuple[bool, str]:
     except (OSError, ValueError) as e:
         return False, f"restore failed: {type(e).__name__}: {e}"
     return True, (f"restored '{rel.as_posix()}' from version {pick.rsplit('@', 1)[1]}"
-                  + (f" (the content it replaced is kept as {kept[0]})" if kept else ""))
+                  + (f" (the content it replaced is kept as {kept[0]})" if kept else "") + _lost)

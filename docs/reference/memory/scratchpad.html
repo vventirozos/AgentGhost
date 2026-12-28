@@ -112,7 +112,18 @@
   <h2>Audit fixes (2026-07-26)</h2>
   <p><strong>LRU eviction is sentinel-aware:</strong> a busy project writing <code>max_entries</code>+ keys could durably evict <code>__current_project__</code> or another conversation's pending swarm <code>output_key</code> — dunder-named keys are now skipped (evict-anything only when nothing else remains; since &sect;5AS an owner note is never evicted, see <a href="#5as">below</a>). <strong>Session export/restore:</strong> new <code>export_state()</code> / <code>restore_state()</code> — the API route read <code>_data</code> without the lock (RuntimeError under concurrent mutation) and dropped namespace tags, so restore re-tagged every key into whatever namespace was active; legacy flat exports restore into the GLOBAL scope. The dream self-play report now passes <code>namespace=None</code> explicitly (it inherited the active project's namespace and got wiped by that project's <code>clear_namespace</code>). Tests: <code>::TestScratchpadHardening</code>.</p>
 
-  <h2 id="5as">A full scratchpad refuses a new note; it no longer drops an old one <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <h2 id="5at">Each project keeps its own notes, and none is lost at a restart <span class="tag">2026-12-28 &sect;5AT</span></h2>
+<ul>
+  <li><strong>One scope, one note.</strong> A key written in a project is that project's note, whatever free chat holds. The free-chat note of the same key is hidden while the project is open, stays stored, and shows again outside. The answer to <code>set</code> says so. A read in a project still finds a note only free chat has.</li>
+  <li><strong>The pad is the truth for the open project.</strong> The stored snapshot of a project fills in only when the pad does not hold its notes, so a restart no longer loads older notes over newer ones. Which projects the pad holds, and which were emptied on purpose, is kept in the <code>scratchpad_state</code> row.</li>
+  <li><strong>One operation, one SQLite transaction.</strong> A crash between two rows no longer leaves half a change.</li>
+  <li><strong>After a rollback.</strong> SQL triggers mark the file when other code changes it. At the next start stored snapshots are merged under the rows that are there. A note deleted under the old code can come back; that is the accepted error.</li>
+  <li><strong>Workspace load</strong> leaves the notes of archived projects alone and names the projects it skipped. A stopped container does not block it.</li>
+  <li><strong>Forget</strong> deletes no scratchpad note. It names the matching ones, also those out of view, with where each lives and how to delete it.</li>
+</ul>
+<p>Known limit: a project's hidden note whose snapshot could never be stored is dropped, with a WARNING, after a rollback and a new deploy. Pins: <code>tests/test_5at_notes.py</code>, <code>tests/test_5at_r2_notes.py</code>.</p>
+
+<h2 id="5as">A full scratchpad refuses a new note; it no longer drops an old one <span class="tag">2026-12-28 &sect;5AS</span></h2>
   <p><strong>What failed.</strong> The pad holds 50 entries and evicted the least recently used one when a 51st arrived. The runtime's own keys (checkpoints, project bindings, swarm results) share the pad with the owner's notes, so a busy turn could push out a note the owner had asked the agent to keep, with no word.</p>
   <ul>
     <li><strong>Two budgets.</strong> Owner notes fill <code>max_entries</code> (50). The pad holds <code>RUNTIME_RESERVE</code> (10) more for runtime keys: names that start with <code>__</code>, <code>_swarm_task_id::</code>, <code>_checkpoint_t</code>, <code>proj::</code>, <code>_session_</code> or <code>_promotion_</code>, and everything in the <code>bg</code> and <code>req:*</code> scopes (<code>is_runtime_key</code>).</li>

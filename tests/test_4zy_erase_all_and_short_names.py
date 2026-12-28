@@ -54,7 +54,7 @@ system/idle_cooldowns.json system/last_config.json system/llm_recordings/2026-12
 system/project_trash/20261224/f.txt system/scheduled_tasks.json system/search_canary.json.bak
 system/selfhood/autobiographical.jsonl system/selfhood/sentiment.jsonl system/sessions/a.json
 system/trajectories/2026-12-24/s.jsonl system/trajectories/corrections.jsonl system/trajectory_results/d/s.jsonl
-system/turn_scratch_pending.json system/verdicts/d.jsonl system/workspace/activity.jsonl system/workspace/CHANGELOG.md
+system/verdicts/d.jsonl system/workspace/activity.jsonl system/workspace/CHANGELOG.md
 system/a_store_added_next_year/rows.db system/memory/a_new_store.db
 system/memory/7d6aa421/data_level0.bin system/memory/acquired_skills/skills_registry.json system/memory/chroma.sqlite3
 system/memory/document_text/d.txt system/memory/embedder.json system/memory/episodes_forgotten.jsonl
@@ -66,6 +66,7 @@ quarantine/q/file.bin sandbox/.browser_profile/Default/History sandbox/acquired_
 WORK = """outside_files.json outside_files.json.lock system/member_files.json system/file_versions/k/f.py@1
 system/sandbox_job_launches.json system/sandbox_job_nonces.json system/projects_digest.json system/memory/projects.db
 system/memory/runs.db-wal system/memory/runs.db-shm system/memory/runs.db system/memory/lab_inventory.db
+system/agent_screenshots.json system/turn_scratch_pending.json
 sandbox/report.pdf sandbox/projects/p1/index.html sandbox/.jobs/registry.json""".split()
 SETTINGS = """system/model_profiles/m.json system/self/current.json system/self/snapshots/a/src/x.py
 system/tokenizer/t.json system/tokenizers-gguf/t.json system/earn_keep/pruned.json system/eval/bench/run.jsonl
@@ -440,19 +441,27 @@ def test_two_names_of_one_protected_file_in_the_workspace_both_go(tmp_path):
     assert EA.run_if_requested(home)["failed"] == [] and not list((home / "sandbox").iterdir())
 
 
-def test_a_change_log_that_stays_is_said(tmp_path):
+def test_a_change_log_that_stays_is_said(tmp_path, monkeypatch):
     from ghost_agent.memory.projects import CHANGES_FILE_HEADER, ProjectStore
     home = _home(tmp_path)
     for name in ("p1", "p2"):
         (home / "sandbox/projects" / name).mkdir(exist_ok=True)
         (home / "sandbox/projects" / name / "PROJECT_CHANGES.md").write_text(CHANGES_FILE_HEADER + SECRET)
-    ProjectStore._chmod_tree(home / "sandbox/projects/p1", True, home / "sandbox")
+    # §5AT r3: a write-protected (RELEASED) project's log is removed now; what stays is one the disk refuses
+    ProjectStore._chmod_tree(home / "sandbox/projects/p2", True, home / "sandbox")
+    real = EA._rewrite_protected
+
+    def refuse(box, path, data):
+        if path.parent.name == "p1":
+            raise PermissionError(1, "Operation not permitted")
+        return real(box, path, data)
+    monkeypatch.setattr(EA, "_rewrite_protected", refuse)
     EA.request(home, False)
     try:
         # §5AS r2: by its own path, so a later start tries this file and no other
         assert EA.run_if_requested(home)["failed"] == ["sandbox/projects/p1/PROJECT_CHANGES.md"]
     finally:
-        ProjectStore._chmod_tree(home / "sandbox/projects/p1", False, home / "sandbox")
+        ProjectStore._chmod_tree(home / "sandbox/projects/p2", False, home / "sandbox")
     assert not (home / "sandbox/projects/p2/PROJECT_CHANGES.md").exists()
 
 

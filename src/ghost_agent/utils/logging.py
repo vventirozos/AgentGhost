@@ -304,12 +304,69 @@ def requester_member_id() -> str:
         return ""
 
 
+#: §5AT r2 F4: the PROBE turn this work was started under ("" = none). A turn a probe starts — a sub-agent
+#: or coding leaf (`sub-…`), a task turn — runs `handle_chat` again under its own id, and the id's prefix
+#: then read as background / job: the turn wrote into the owner's project. The root is inherited through
+#: the context and counts only WHILE that probe turn is running (`_live_probe_turns`): a timer or loop that
+#: was first started inside a probe's context keeps the variable for good, and must not stay a probe.
+#: Read by the walls only (`file_system.probe_write_refusal`, `tools.projects._probe_turn_now`), where it can
+#: only REFUSE more: `request_kind` itself still classes the nested turn by its id (a `sub-` turn under a
+#: probe must not gain what a probe may do and a background turn may not, e.g. the quarantine).
+#: Work left for LATER: a probe (nested or not) adds no scheduled task (`tools.tasks._schedule_refusal`), and a
+#: job it started is never woken (`main._resume_after_job`: the host's launch record names the probe root).
+probe_root_context = contextvars.ContextVar("probe_root", default="")
+_live_probe_turns: "dict[str, int]" = {}
+
+
+def enter_probe_turn(req_id):
+    """`handle_chat`, right after it set the request id: a probe turn registers itself as running and becomes
+    the probe root of everything it starts. Returns the handle for `leave_probe_turn` (None: not a probe)."""
+    try:
+        rid = str(req_id or "")
+        if not is_probe_request_id(rid):
+            if not under_live_probe():
+                return None
+            rid = str(probe_root_context.get())          # a turn the probe started: the root lives until it ends
+        _live_probe_turns[rid] = _live_probe_turns.get(rid, 0) + 1
+        return rid, probe_root_context.set(rid)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def leave_probe_turn(handle) -> None:
+    if not handle:
+        return
+    rid, tok = handle
+    try:
+        n = _live_probe_turns.get(rid, 0) - 1
+        if n > 0:
+            _live_probe_turns[rid] = n
+        else:
+            _live_probe_turns.pop(rid, None)
+    finally:
+        try:
+            probe_root_context.reset(tok)
+        except Exception:  # noqa: BLE001 — cross-context reset; never break the caller's finally
+            pass
+
+
+def under_live_probe() -> bool:
+    """True while this work runs inside a probe turn that is still running (see `probe_root_context`)."""
+    try:
+        r = str(probe_root_context.get() or "")
+        return bool(r) and r in _live_probe_turns
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def request_kind(rid=None) -> str:
     """THE classification of the current request (§4LZ A-F5: seven checks
     written separately disagreed — `job-` was background for projects and
     the owner for macros; self-play's random id read as the owner).
 
-    'probe'      a probe- id or X-Ghost-Origin: probe
+    'probe'      a probe- id or X-Ghost-Origin: probe  (a turn a probe turn STARTED has its own id and is
+                 classed by it here; the walls that keep a probe off the owner's things also ask
+                 `under_live_probe()` — §5AT r2 F4)
     'member'     a Slack member's turn
     'background' sched- (scheduled task), sub- (sub-agent), sim- (self-play)
     'job'        job- (the wake-up of a job the OWNER started)

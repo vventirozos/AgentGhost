@@ -5279,6 +5279,11 @@ def _execute_item(it, memory_system, profile_memory, graph_memory, project_store
             return f"ℹ️ {it['label']} no longer exists"
         try:
             if unlink_under(boundary, path):
+                # §5AT (fs m1): a forgotten file's kept versions go with it — `file_system restore` brought
+                # the "forgotten" file back from the version store
+                from .file_versions import drop_versions
+                from ..utils.host_paths import outer_root
+                drop_versions(path, outer_root(root))
                 return f"✅ Deleted {it['label']}"
         except (OSError, ValueError):
             return f"⚠️ Refused {it['label']} (link or outside the sandbox)"
@@ -6500,12 +6505,18 @@ async def tool_scratchpad(action: str = None, scratchpad: Scratchpad = None, key
                     f"Error: '{key}' is one of the owner's notes — a background request cannot "
                     f"overwrite it. Use another key.", world_changed=False, reason_code="not_owner_write")
             return scratchpad.set(key, value, namespace=_bg_ns)
-        return scratchpad.set(key, value)
+        out = scratchpad.set(key, value)
+        if (isinstance(scratchpad, Scratchpad) and scratchpad.active_namespace and not out.startswith("Error")
+                and key in scratchpad.parked_in_namespace(None)):
+            out += f" (this project's note; free chat has its own '{key}', unchanged)"      # §5AT r3 (R3-N1)
+        return out
     elif action == "get":
         if not key:
             return "SYSTEM ERROR: 'key' is required for scratchpad get."
         # §5AS (G9): a probe may READ what the owner may read, and its read changes nothing — a plain
         # `get` renews the note's lifetime and writes `accessed_at`, so test traffic kept a note alive
+        if isinstance(scratchpad, Scratchpad) and scratchpad.is_foreign(key):
+            return f"Error: '{key}' not found."     # §5AT r2 (m5): another project's note, waiting to be stored
         val = scratchpad.get(key, renew=False) if kind == "probe" else scratchpad.get(key)
         # Distinguish "stored a falsy value (0/''/False)" from "missing" —
         # `if val` reported a legit 0/""/[] as not-found.
@@ -6519,7 +6530,20 @@ async def tool_scratchpad(action: str = None, scratchpad: Scratchpad = None, key
             return "SYSTEM ERROR: 'key' is required for scratchpad delete."
         if _bg_ns and scratchpad.namespace_of(key) != _bg_ns:
             return "Error: a background request can only delete its own notes."
-        return (f"Deleted '{key}'." if scratchpad.delete(key) else f"Error: '{key}' not found.")
+        if (isinstance(scratchpad, Scratchpad) and scratchpad.is_foreign(key)
+                and key not in scratchpad.parked_in_namespace(scratchpad.active_namespace)):
+            return f"Error: '{key}' not found."     # §5AT r2 (m5): another project's note, waiting to be stored
+        if not scratchpad.delete(key):
+            return f"Error: '{key}' not found."
+        # §5AT r2 (m3): one key can be a note of the project and a note of free chat; the delete removed the
+        # project's, and the answer said "Deleted" while the key went on reading — the other note, never named
+        if isinstance(scratchpad, Scratchpad) and not scratchpad.is_foreign(key):
+            _other = scratchpad.get(key, renew=False)
+            if _other is not None:
+                _whose = "this project's" if scratchpad.namespace_of(key) else "the free-chat"
+                return (f"Deleted '{key}'. Another note of that key is shown now — {_whose} note: "
+                        f"{key} = {scratchpad._echo(_other)}. Delete '{key}' again to remove that one too.")
+        return f"Deleted '{key}'."
     elif action == "clear":
         # ONLY the active scope, never the system's keys (§4LX: the tool's
         # clear wiped every project's notes, the project binding, swarm
@@ -6527,9 +6551,15 @@ async def tool_scratchpad(action: str = None, scratchpad: Scratchpad = None, key
         ns = _bg_ns or getattr(scratchpad, "active_namespace", None)
         protect = {k for k in scratchpad.keys() if _scratch_reserved(k)}
         gone = scratchpad.clear_namespace(ns, protect=protect)
+        # §5AT r3: inside a project `list` goes on showing free chat's notes, the ones this clear uncovered too
+        scratchpad.list_all()                           # (a listing drops what is past its lifetime)
+        still = ([k for k in scratchpad.keys_in_namespace(None) if not _scratch_reserved(k)]
+                 if isinstance(scratchpad, Scratchpad) and not _bg_ns else [])
         return (f"Cleared {len(gone)} note(s) from "
                 + (f"scope '{ns}'" if ns else "the general scope")
-                + ". Other projects' notes and system keys were kept.")
+                + ". Other projects' notes and system keys were kept."
+                + (f" The free-chat notes were kept too and are still shown here: {', '.join(still[:10])}"
+                   f"{f' and {len(still) - 10} more' if len(still) > 10 else ''}." if still else ""))
     return "Error: Unknown action (set, get, list, delete, clear)"
 
 def owner_mirror_predicates(profile_memory) -> set:
@@ -7468,7 +7498,7 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
 
     elif action == "forget":
         _said = {k: kwargs.get(k) for k in ("self_model", "journal", "session_store", "scratchpad",
-                                            "experience_memory")}      # §4YV; §5AS G8
+                                            "experience_memory", "project_store")}      # §4YV; §5AS G8
         # §4UK: with `confirm` (a token from a LIST or a kept-items line) it deletes exactly those items;
         # without, the sweep deletes its default list at once (items='list' only lists).
         if kwargs.get("confirm"):

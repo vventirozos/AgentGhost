@@ -571,12 +571,38 @@ def _iter_scratchpad_items(scratchpad, project_id: Optional[str] = None,
         return []
 
 
+def _whole_pad(sp):
+    """The pad, when it is the real one — it records which projects' notes it holds whole
+    (`Scratchpad.is_loaded`) and keeps notes out of view; None for a mock or another implementation, which gets
+    the historical behaviour."""
+    from ..memory.scratchpad import Scratchpad
+    return sp if isinstance(sp, Scratchpad) else None
+
+
+def _stored_notes(store, project_id: str) -> dict:
+    """The project's latest stored scratchpad snapshot, ``{key: value}`` ({} when it has none). RAISES when the
+    store cannot be read: "could not be read" is never "has none"."""
+    events = store.list_events(project_id, limit=1, event_type="scratchpad_snapshot")
+    keys = ((events[0].get("payload") or {}).get("keys") or {}) if events else {}
+    return dict(keys) if isinstance(keys, dict) else {}
+
+
 def _snapshot_scratchpad(context, project_id: Optional[str]) -> bool:
     """Capture in-flight scratchpad keys into the project's event log.
 
     Returns False only when there WAS project state to save and saving it
     failed — callers use that to avoid clearing keys they can no longer
     restore.
+
+    §5AT r2 — what is stored, for the real pad:
+      * the project's notes in the pad are WHOLE (`is_loaded`): exactly those notes;
+      * they are not (written while the stored snapshot could not be read — m1): the stored snapshot with the
+        pad's notes over it, key by key. Never the pad's few notes alone over the stored ones;
+      * the pad holds none: NOTHING is stored — an empty pad says nothing about the project (R2-N1: "the pad
+        held this project and holds no note of it" was read as "the owner emptied it", and after a stop
+        between two writes, or a rollback, an empty snapshot went over the real one). The one exception is
+        the delete itself: the pad recorded, in the transaction of that delete, that the owner / the model
+        removed the last note of a whole project (`was_emptied`).
     """
     if not project_id:
         return True
@@ -585,24 +611,41 @@ def _snapshot_scratchpad(context, project_id: Optional[str]) -> bool:
         sp, project_id, _protected_scratchpad_keys(context, sp))
     # §5AS r3 (T3-M2): the notes the last hydrate could not load (the pad was full) are still the project's —
     # they stay in its snapshot until a hydrate loads them. A snapshot never shrinks because a load was refused.
+    # §5AT: they, and the project's notes that another scope's write of the same key put out of view, are held
+    # by the pad itself (`Scratchpad.parked_in_namespace`, saved with it) — the list used to live in memory
+    # only, so a restart lost it, and a note rewritten and then deleted came back from it (delta m1).
     if sp is not None:
-        _kept = (_unloaded_notes(sp).get(project_id) or {}).get("keys") or {}
+        _spared = _protected_scratchpad_keys(context, sp)
         _have = {k for k, _v in items}
-        items = list(items) + [(k, v) for k, v in _kept.items() if k not in _have]
+        items = list(items) + [(k, v) for k, v in _hidden_notes(sp, project_id).items()
+                               if k not in _have and k not in _spared
+                               and not str(k).startswith(_PROJECT_KEY_PREFIX)]
     store = _resolve_store(context)
+    pad = _whole_pad(sp)
+    if pad is not None and items and not pad.is_loaded(project_id):
+        if store is None:
+            return False
+        try:
+            items = list({**_stored_notes(store, project_id), **dict(items)}.items())
+        except Exception:  # noqa: BLE001
+            logger.warning("project %s: its stored scratchpad notes cannot be read — the notes written since "
+                           "stay in the pad, nothing is stored over the others", project_id, exc_info=True)
+            return False
     if not items:
+        if store is None or (pad is not None and not pad.was_emptied(project_id)):
+            return True
         # §4SX B0 review r1: an emptied project must not keep its older
         # snapshot as the latest, or the next hydrate brings back keys the
         # owner deleted. Record the emptiness — only when the latest snapshot
         # still holds keys (no event per idle alternation).
-        if store is None:
-            return True
         try:
-            last = store.list_events(project_id, limit=1, event_type="scratchpad_snapshot")
-            if last and ((last[0].get("payload") or {}).get("keys") or {}):
+            if _stored_notes(store, project_id):
                 store.log_event(project_id, None, "scratchpad_snapshot", {"keys": {}})
         except Exception:  # noqa: BLE001
-            logger.debug("empty scratchpad snapshot skipped", exc_info=True)
+            # §5AT (D-M2): not "saved" — the stored snapshot still holds the notes the owner deleted, and a
+            # caller that believed this would bring them back at the next load
+            logger.warning("project %s: its emptied scratchpad could not be recorded", project_id, exc_info=True)
+            return False
         return True
     if store is None:
         return False
@@ -611,11 +654,70 @@ def _snapshot_scratchpad(context, project_id: Optional[str]) -> bool:
                         {"keys": dict(items)})
         return True
     except Exception:
-        logger.debug("scratchpad snapshot failed", exc_info=True)
+        logger.warning("project %s: scratchpad snapshot failed", project_id, exc_info=True)
         return False
 
 
-def _clear_other_project_scopes(context, sp, project_id: Optional[str]):
+def _hidden_notes(sp, project_id: str) -> dict:
+    """The project's notes the pad holds out of view (`Scratchpad.parked_in_namespace`)."""
+    pad = _whole_pad(sp)
+    return pad.parked_in_namespace(project_id) if pad is not None else {}
+
+
+def _may_leave_the_pad(context, sp, namespace: str) -> bool:
+    """§5AT (D-M1, D-M2) — THE rule for removing a project's notes from the pad: only after a snapshot of them
+    was stored. One place, used by every clear of another project's scope (a switch, a leave, a request of
+    another conversation, the first request after a restart).
+
+    True: the scope is the runtime's own, or its project no longer exists (nothing to keep them for), or the
+    snapshot was stored now. False: the snapshot could not be stored, or whether the project exists could not
+    be read — the notes stay in the pad, tagged (the next request tries again; meanwhile the model-facing
+    views leave them out, `Scratchpad.is_foreign`)."""
+    from ..memory.scratchpad import is_runtime_key
+    if is_runtime_key("", namespace):
+        return True
+    store = _resolve_store(context)
+    if store is None:
+        return True                 # no project store: no project, and nowhere a snapshot could go
+    try:
+        exists = store.get_project(namespace) is not None
+    except Exception:  # noqa: BLE001
+        logger.warning("project %s: could not be read — its scratchpad notes are kept in the pad", namespace,
+                       exc_info=True)
+        return False
+    if not exists:
+        return True
+    if _snapshot_scratchpad(context, namespace):
+        return True
+    logger.warning(f"Project '{namespace}' scope left WITHOUT a scratchpad snapshot — "
+                   "its notes are kept in the pad rather than dropped")
+    return False
+
+
+def _pad_scopes(sp) -> Optional[List[str]]:
+    """The scope tags in use in the pad, or None for a pad that keeps none (a mock, an older implementation)."""
+    namespaces = getattr(sp, "namespaces", None)
+    if not callable(namespaces) or not callable(getattr(sp, "clear_namespace", None)):
+        return None
+    try:
+        return list(namespaces())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _other_projects_in_pad(pad, project_id: Optional[str]) -> List[str]:
+    """The projects, other than ``project_id``, of which the real pad still holds something: a note shown or
+    hidden, or the in-memory record that it holds their (now empty) notes whole."""
+    from ..memory.scratchpad import is_project_note
+    out = []
+    for ns in ([n["namespace"] for n in pad.all_notes() if is_project_note(n["key"], n["namespace"])]
+               + sorted(pad.loaded_namespaces())):
+        if ns and ns != (project_id or None) and ns not in out:
+            out.append(ns)
+    return out
+
+
+def _clear_other_project_scopes(context, sp, project_id: Optional[str], projects_only: bool = False):
     """Drop the scratchpad keys owned by OTHER projects, and nothing else.
 
     Previously this deleted every key that wasn't `proj::`-prefixed or a
@@ -630,24 +732,36 @@ def _clear_other_project_scopes(context, sp, project_id: Optional[str]):
         written by detached workers),
       * `proj::` keys and in-flight background-job keys
         (`_protected_scratchpad_keys`), even when a stale scope tag says
-        otherwise.
+        otherwise,
+      * §5AT: a project whose notes could not be stored first
+        (`_may_leave_the_pad`): they stay.
+
+    ``projects_only`` (§5AT r2, m5 — the retry at a request that does not change the scope): the runtime's
+    scopes are left alone, as they always were at such a request.
     """
+    from ..memory.scratchpad import is_runtime_key
     protected = _protected_scratchpad_keys(context, sp)
     target = project_id or None
-    namespaces = getattr(sp, "namespaces", None)
     clear_ns = getattr(sp, "clear_namespace", None)
-    if callable(namespaces) and callable(clear_ns):
-        try:
-            names = [n for n in list(namespaces()) if n and n != target]
-        except Exception:
-            names = None
-        if names is not None:
-            for ns in names:
-                try:
-                    clear_ns(ns, protect=protected)
-                except Exception:
-                    pass
-            return
+    names = _pad_scopes(sp)
+    if names is not None:
+        names = [n for n in names if n and n != target]
+        pad = _whole_pad(sp)
+        if pad is not None:
+            # the projects that hold only hidden notes, or none at all (emptied by the owner), are in the pad too
+            names += [n for n in _other_projects_in_pad(pad, target) if n not in names]
+        for ns in names:
+            if projects_only and is_runtime_key("", ns):
+                continue
+            if not _may_leave_the_pad(context, sp, ns):
+                continue
+            try:
+                # the real pad: rows shown and hidden and its claim to hold the project's truth, in ONE
+                # transaction (R2-N1: they were two writes, and a stop between them left the claim standing)
+                (pad.release_namespace if pad is not None else clear_ns)(ns, protect=protected)
+            except Exception:
+                continue
+        return
     # Scratchpad without scope support: keep the historical behaviour but
     # never touch a protected key — an unowned background-job result must
     # survive here too (that is the data-loss bug).
@@ -669,40 +783,70 @@ def _clear_other_project_scopes(context, sp, project_id: Optional[str]):
             pass
 
 
-def _hydrate_scratchpad(context, project_id: Optional[str]):
-    """Restore the most recent scratchpad_snapshot for a project into
-    the live scratchpad.
+def _hydrate_scratchpad(context, project_id: Optional[str], projects_only: bool = False):
+    """Move the pad to ``project_id`` (None: free chat).
 
-    We clear the OTHER projects' scoped keys first so a switch doesn't leak
-    state from the previous project, then restore the target's saved keys
-    into the target's scope. Project-namespaced `proj::…` keys and
-    background-job keys are preserved.
+    §5AT — the invariant: a project's notes are the ones the pad holds under its tag (shown or hidden) while
+    the pad holds them WHOLE (`Scratchpad.is_loaded`), its stored snapshot with the pad's notes over it while
+    the pad holds some that are not whole, and its stored snapshot otherwise; a project's notes leave the pad
+    only when a snapshot of exactly that was stored; a write in one scope never removes a note of another.
+    (Before: the pad and the stored snapshot could disagree, and the snapshot won — after a restart an older
+    snapshot was loaded over newer notes, D-M1; a failed snapshot write deleted the notes, D-M2.)
+
+    So: the OTHER projects' notes leave the pad, each after its snapshot (`_clear_other_project_scopes`), and
+    the target's stored snapshot is loaded only when the pad does not already hold the target's notes whole.
+    Project-namespaced `proj::…` keys and background-job keys are preserved.
     """
     sp = getattr(context, "scratchpad", None)
     if sp is None:
         return
-    _clear_other_project_scopes(context, sp, project_id)
+    _clear_other_project_scopes(context, sp, project_id, projects_only=projects_only)
     # From here on, this turn's writes belong to the incoming project.
     _set_scratchpad_scope(sp, project_id)
-    if not project_id:
+    _show_scope(context, sp, project_id)
+
+
+def _show_scope(context, sp, project_id: Optional[str]) -> None:
+    """The pad is on ``project_id`` (None: free chat): bring into view what belongs there."""
+    if project_id:
+        _load_project_notes(context, sp, project_id)
+        return
+    pad = _whole_pad(sp)
+    if pad is not None:
+        pad.surface(None)
+
+
+def _load_project_notes(context, sp, project_id: str) -> None:
+    """Load the project's stored snapshot into the pad — unless the pad already holds the project's notes
+    whole. Safe to call at every request of the real pad: a whole project costs one set lookup.
+
+    §5AT r2 (m1): notes the pad already holds for the project (written while the snapshot could not be read,
+    or by older code) are NEWER than the snapshot, key by key: the snapshot fills in the other keys."""
+    pad = _whole_pad(sp)
+    if pad is not None and pad.is_loaded(project_id):
+        pad.surface(project_id)                 # room made since: the notes that did not fit are shown
+        _note_unloaded(context, sp, project_id, _not_shown(sp, project_id))
         return
     store = _resolve_store(context)
     if store is None:
         return
     try:
-        events = store.list_events(project_id, limit=1,
-                                   event_type="scratchpad_snapshot")
+        keys = _stored_notes(store, project_id)
     except Exception:
-        events = []
-    if not events:
+        # not whole: the load is tried again at the next request of this project
+        logger.warning("project %s: its scratchpad snapshot could not be read", project_id, exc_info=True)
+        if pad is not None:
+            pad.surface(project_id)             # what the pad does hold for it, and free chat's, is shown
         return
-    keys = (events[0].get("payload") or {}).get("keys") or {}
     # A legacy snapshot (taken before job keys were excluded) can carry a
     # stale copy of a background-job key — restoring it would overwrite the
     # live result the worker wrote in the meantime.
     live_jobs = _background_job_keys(context, sp)
     _refused = []
-    for k, v in keys.items():
+    if pad is not None:
+        _refused = pad.take_stored(project_id, keys, skip=live_jobs)
+        pad.surface(project_id)
+    for k, v in keys.items() if pad is None else ():
         if k in live_jobs:
             continue
         try:
@@ -710,16 +854,24 @@ def _hydrate_scratchpad(context, project_id: Optional[str]):
                 _refused.append(k)
         except Exception:
             pass
-    _note_unloaded(context, sp, project_id, {k: keys[k] for k in _refused})
+    _note_unloaded(context, sp, project_id, _not_shown(sp, project_id) if pad is not None
+                   else {k: keys[k] for k in _refused})
     if _refused:        # §5AS r2 (S2-m5): a refused set (the pad is full of notes) was ignored
         logger.warning("project %s: %d of %d scratchpad note(s) were NOT restored (the scratchpad is full): %s",
                        project_id, len(_refused), len(keys), ", ".join(map(str, _refused[:6])))
 
 
+def _not_shown(sp, project_id: str) -> dict:
+    """The project's hidden notes that nothing stands in for: no entry of that key is shown at all (the pad
+    was full). A project note hidden behind a job's result of the same key is not "unloaded"."""
+    shown = set(_scratchpad_keys(sp))
+    return {k: v for k, v in _hidden_notes(sp, project_id).items() if k not in shown}
+
+
 def _unloaded_notes(sp) -> dict:
-    """``{project_id: {"keys": {key: value}, "told": frozenset}}`` — the notes of a project's stored snapshot
-    that the last hydrate could NOT put in the scratchpad (§5AS r3, T3-M2). Kept on the scratchpad object: it
-    is the pad that lacks them."""
+    """``{project_id: {"keys": {key: value}, "told": frozenset}}`` — what the owner was TOLD about the notes of
+    a project that could not be put in the scratchpad (§5AS r3, T3-M2). The notes themselves are held by the
+    pad (§5AT: `Scratchpad.parked_in_namespace`); this is only the record of the telling, so it is said once."""
     held = getattr(sp, "_unloaded_project_notes", None)
     if not isinstance(held, dict):
         held = {}
@@ -731,7 +883,7 @@ def _unloaded_notes(sp) -> dict:
 
 
 def _note_unloaded(context, sp, project_id: str, refused: dict) -> None:
-    """Remember the notes a hydrate could not load, and tell the owner ONCE which they are. §5AS r3 (T3-M2):
+    """Tell the owner ONCE which notes a load could not put in the pad. §5AS r3 (T3-M2):
     the refusal was only logged, and the project's next snapshot recorded the partial pad — the notes that did
     not fit were gone from the project for good."""
     held = _unloaded_notes(sp)
@@ -743,9 +895,12 @@ def _note_unloaded(context, sp, project_id: str, refused: dict) -> None:
     names = frozenset(map(str, refused))
     if not names <= told:
         _shown = ", ".join(sorted(names)[:12]) + (f" and {len(names) - 12} more" if len(names) > 12 else "")
+        # §5AT (delta m2): the advice was "…then switch to the project again", and a switch to the project the
+        # conversation is already in loaded nothing. The pad now shows them itself as soon as there is room
+        # (`Scratchpad.surface`, at every request of the project), so the advice is only: make room.
         msg = (f"The scratchpad is full: {len(names)} note(s) of project {project_id} could not be loaded "
-               f"({_shown}). They are kept with the project and load when there is room: delete notes you no "
-               f"longer need, then switch to the project again.")
+               f"({_shown}). They are kept with the project and are loaded as soon as there is room: delete "
+               f"notes you no longer need.")
         try:
             from ..core.autonomous_activity import SEVERITY_NOTIFY, get_activity_log
             log = get_activity_log(context)
@@ -781,7 +936,9 @@ def _set_current(context, project_id: Optional[str]):
     conversation's focus changes. Every other request is request-only.
     """
     prev = getattr(context, "current_project_id", None)
-    if prev and prev != project_id:
+    if prev and prev != project_id and _pad_scopes(getattr(context, "scratchpad", None)) is None:
+        # a pad without scopes: everything in it is cleared below, so it is stored here first. A pad with
+        # scopes stores each project's notes where it clears them (§5AT: `_may_leave_the_pad`, the one rule).
         _snapshot_scratchpad(context, prev)
     context.current_project_id = project_id
     # Keep the workspace model's active-project pointer in lock-step so any
@@ -816,6 +973,10 @@ def _set_current(context, project_id: Optional[str]):
     _set_scratchpad_scope(sp, project_id)
     if project_id and project_id != prev:
         _hydrate_scratchpad(context, project_id)
+    elif project_id and _whole_pad(sp) is not None:
+        # §5AT (delta m2): a switch to the project the conversation is in — the notes that had not fit are
+        # shown if room was made, and the record of what is still out is brought up to date
+        _load_project_notes(context, sp, project_id)
     elif project_id is None:
         # Leaving project mode: clear the hydrated keys so free chat
         # starts fresh.
@@ -1024,23 +1185,24 @@ def begin_request_focus(context) -> Optional[str]:
     live = getattr(sp, "active_namespace", None) if sp is not None else None
     if not isinstance(live, str):
         live = None
-    if sp is not None and (live or None) != (pid or None):
-        saved = _snapshot_scratchpad(context, live) if live else True
-        if pid or saved:
-            _hydrate_scratchpad(context, pid)
-        else:
-            # the snapshot that makes the clear reversible did not land:
-            # keep the keys (leaking is recoverable, deleting is not) and
-            # only move the write scope
-            _set_scratchpad_scope(sp, None)
-            logger.warning(f"Project '{live}' scope left WITHOUT a scratchpad snapshot — "
-                           "its keys are kept in memory rather than dropped")
-        if live or pid:
+    pad = _whole_pad(sp)
+    moved = sp is not None and (live or None) != (pid or None)
+    # §5AT r2 (m5): another project's notes are still in the pad (their snapshot could not be stored, or the
+    # process restarted while the pad was on that project) — every request tries again, free chat's too
+    waiting = pad is not None and not moved and bool(_other_projects_in_pad(pad, pid))
+    if moved or waiting:
+        # §5AT (D-M2): ONE rule, inside the hydrate, for every scope that leaves the pad — its notes go only
+        # after their snapshot was stored (`_may_leave_the_pad`). The check here covered the leave to free chat
+        # only: a failed snapshot on a project→project change deleted the outgoing project's notes.
+        _hydrate_scratchpad(context, pid, projects_only=not moved)
+        if moved and (live or pid):
             pretty_log("Project Scope",
                        f"conversation focus: {pid or 'none'} (scratchpad scope was {live or 'none'})",
                        icon=Icons.BRAIN_PLAN)
     else:
         _set_scratchpad_scope(sp, pid)
+        if pad is not None:
+            _show_scope(context, sp, pid)       # nothing to read when the pad holds the project's notes whole
     return pid
 
 
@@ -1158,8 +1320,8 @@ def _workspace_note(project_id: str) -> str:
         "them by BARE name (e.g. 'chart.py', 'notes.md', 'sub/app.js'). Do "
         "NOT prefix paths with '/workspace/', 'sandbox/', 'projects/"
         f"{project_id}/' or '{project_id}/' — that double-nests the path and 404s (browser file "
-        "URLs especially). Scratch files are cleaned up automatically when "
-        "the project completes."
+        "URLs especially). Nothing here is removed for you except caches and "
+        "unused screenshots you took: delete your own scratch files."
     )
 
 
@@ -1876,6 +2038,9 @@ def _link_concepts_in_graph(context, project_id: str):
         from ..core.project_concepts import link_project_concepts
         proj = store.get_project(project_id)
         if proj:
+            if getattr(store, "sandbox_root", None):    # §5AT r2 (R2-S2): a moved data folder — the folder here
+                _here = store.project_folder(project_id, recorded=proj.get("workspace_dir"))
+                proj = dict(proj, workspace_dir=str(_here or proj.get("workspace_dir") or ""))
             link_project_concepts(gm, proj)
     except Exception:
         logger.debug("graph concept link skipped", exc_info=True)
@@ -1895,14 +2060,31 @@ _CONFIRMED_ACTIONS = {
 }
 
 
-def _probe_turn_now() -> bool:
+def _probe_turn_now(nested: bool = True) -> bool:
+    """A probe request — and (§5AT r2 F4, ``nested``) a turn that a still-running probe turn started
+    (`utils.logging.under_live_probe`): the project it creates is the probe's own, and it may act on no
+    owner's project."""
     try:
         from ..utils.logging import (request_id_context, is_probe_request_id,
                                      request_origin_context, ORIGIN_PROBE)
+        from ..utils.logging import under_live_probe
         return (is_probe_request_id(str(request_id_context.get() or ""))
-                or str(request_origin_context.get() or "") == ORIGIN_PROBE)
+                or str(request_origin_context.get() or "") == ORIGIN_PROBE
+                or (nested and under_live_probe()))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _mark_probe_project(store, pid) -> None:
+    """§5AT M4: a project a PROBE request makes — by `clone` or `promote_from_context`, as by `create` (§4LP)
+    — is marked `probe_created`: the files wall (`file_system.probe_write_refusal`) and `_who_may_act` let a
+    probe write and clean up only such a project (a probe could not write into its own clone). Never raises."""
+    if not _probe_turn_now():
+        return
+    try:
+        store.update_project(pid, metadata={"probe_created": True})       # merges (§4LZ C2)
+    except Exception:  # noqa: BLE001
+        logger.warning("probe project %s not marked probe_created", pid, exc_info=True)
 
 
 #: §4MM: the owner's words REFUSING a project ("don't create a project, just do
@@ -3087,37 +3269,24 @@ def _gate_target(context, store, act: str, kwargs: Dict[str, Any]) -> Optional[D
 
 
 
-_RULE_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
-#: words that carry no rule of their own (a rule's meaning is in its other words)
-_RULE_FILLER = frozenset("a an the and or of on in to is are be it its by for with from at as goes go each other "
-                         "this that".split())
-
-
-def _rule_words(text) -> set:
-    out = set()
-    for w in _RULE_WORD_RE.findall(str(text or "")):
-        w = w.casefold()
-        if w in _RULE_FILLER:
-            continue
-        out.add(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
-    return out
+def _rule_text(text) -> str:
+    """A rule as it is compared: case folded, runs of whitespace as one space, no punctuation at its end."""
+    return " ".join(str(text or "").casefold().split()).rstrip(" .,;:!?…")
 
 
 def _rule_already_kept(clause: str, kept: List[str]) -> bool:
-    """§4XO (both voxel creates): an extracted clause that ONE rule already kept says nothing new —
-    "never floating or overlapping each other" beside the model's "Trees scattered on grass with minimum spacing,
-    never floating or overlapping each other" was a second copy replayed into every task turn.
-    Repeat run (req b8be3b8f): the model REWORDS — "Trees never floating and never overlapping each other." beside the
-    extracted "Trees: never floating or overlapping each other". Compared on meaning words (filler dropped, plural
-    folded): all of them for a clause of at most 3, else at most one in five missing."""
-    words = _rule_words(clause)
-    if not words:
-        return True
-    for k in kept or ():
-        missing = len(words - _rule_words(k))
-        if missing == 0 or (len(words) > 3 and missing * 5 <= len(words)):
-            return True
-    return False
+    """Is this extracted clause, word for word, a rule that is already kept?
+
+    §5AT r2 (decided): EXACT match after folding case, whitespace and the punctuation at the end — nothing else.
+    History: §4XO dropped a clause whose words stood in a kept rule ("never floating or overlapping each other"
+    beside the model's longer sentence with the same words) with "at most one meaning word in five missing";
+    that dropped the owner's "never commit to the release branch" beside "…the main branch" (D-M4). Round 1 made
+    it "every meaning word, same numbers, same negations", which still dropped 21 of 46 differing pairs (the
+    same words in another order; an unconditional rule beside a conditioned one). A word rule that fails review
+    twice is cut to the exact case: a rule stored twice costs a line, a rule dropped is the owner's instruction
+    lost."""
+    text = _rule_text(clause)
+    return not text or any(_rule_text(k) == text for k in kept or ())
 
 
 def _who_may_act(context, store, act: str, kwargs: Dict[str, Any]):
@@ -4297,7 +4466,12 @@ def _deliverables_check(store: ProjectStore, project_id: str) -> tuple:
     if _delivs:
         _ws_dir = Path(str((store.get_project(project_id) or {}).get(
             "workspace_dir") or ""))
-        if not _ws_dir or not _ws_dir.is_dir():
+        if getattr(store, "sandbox_root", None):        # §5AT r2 (R2-S2): a moved data folder — the folder here
+            _ws_dir = store.project_folder(project_id, recorded=str(_ws_dir)) or _ws_dir
+        # §5AT S-M1: a link at projects/<id> is not the project's folder (another project's files
+        # answered "present" for this one's deliverables)
+        if not _ws_dir or not _ws_dir.is_dir() or (
+                getattr(store, "sandbox_root", None) and store.project_folder(project_id) is None):
             ok = False
             checks.append(
                 f"{len(_delivs)} deliverable(s) recorded but the project "
@@ -5021,6 +5195,14 @@ async def tool_manage_projects(
                 # create; only ACTIVE / PAUSED / NEEDS_USER are reused.
                 if (existing["title"] or "").strip().lower() != normalized:
                     continue
+                # §5AT r2: a PROBE's create never lands on an owner's project of the same title — the
+                # reuse below wrote the probe's constraints and retry counters into the owner's row and
+                # focused it. The probe gets its own project (marked `probe_created` below); only a
+                # project a probe made is reused by a probe.
+                # r3: and the other way round — the owner's create never lands on a test project (the newest
+                # of the title came first, so the owner's work went into the probe's project).
+                if bool(_probe_turn_now()) != bool((existing.get("metadata") or {}).get("probe_created")):
+                    continue
                 # A same-title RELEASED project must NOT be reused (2026-07-25):
                 # the old path bound the conversation to it, wrote retry
                 # metadata straight through the store (bypassing the
@@ -5610,6 +5792,9 @@ async def tool_manage_projects(
                           f"{_trash_days()} days, then purged — the operator can restore it from there)"),
                 "removed": ("its workspace folder could NOT be moved to the project trash and was removed "
                             "(not recoverable)"),
+                # §5AT m7: said as it is — "removed" was reported when the removal had failed too
+                "kept": ("its workspace folder could NOT be moved to the project trash NOR removed — "
+                         f"it is still on disk at projects/{rid} (the operator has to remove it)"),
             }.get(_folder, "it had no workspace folder")
             return _ok({"deleted": True, "project_id": rid, "hard": True,
                         "teardown": _teardown_summary(_td),
@@ -6963,12 +7148,11 @@ async def tool_manage_projects(
             })
 
         if act == "cleanup":
-            # Explicit, user-triggered tidy (2026-07-18): same narrow
-            # deletion set as the recurring idle pass (debris +
-            # unregistered, UNREFERENCED media; never source files,
-            # never the keep-set) but with NO age gate — the user asked
-            # NOW. The DONE transition still runs the full sweep; this
-            # is for "clean up the project" mid-flight or post-DONE.
+            # Explicit, user-triggered tidy (2026-07-18): the same list as
+            # the recurring idle pass and the DONE sweep (§5AT: known debris
+            # deleted + the agent's own unreferenced screenshots MOVED to the
+            # 30-day trash; nothing else) but with NO age gate — the user
+            # asked NOW.
             if not project_id:
                 return _err("no active project (pass project_id or switch first)")
             # Destructive → validate the model-supplied id against the store
@@ -6985,14 +7169,21 @@ async def tool_manage_projects(
                     f"cleaned. Use action=list to see the real ids."
                 )
             from ..core.workspace_cleanup import tidy_project_workspace
-            ts = tidy_project_workspace(store, rid, min_age_hours=0.0)
+            # §5AT r2: off the event loop — it walks the folder and copies files
+            ts = await asyncio.to_thread(tidy_project_workspace, store, rid, min_age_hours=0.0)
+            # §5AT: the result says where the screenshots went (MOVED, not deleted), what was deleted and what stayed
             return _ok({
                 "status": ts.get("status"),
-                "deleted": ts.get("deleted"),
+                "moved_to_trash": ts.get("moved"),
+                "trash": (f"{ts['trash']}/ (kept {_trash_days()} days)" if ts.get("trash") else ""),
+                "deleted_cache_and_temp_files": [r for r in (ts.get("deleted") or [])
+                                                 if r not in set(ts.get("moved") or [])],
+                **({"not_moved_left_in_place": ts["not_moved"]} if ts.get("not_moved") else {}),
                 "freed_bytes": ts.get("freed_bytes"),
                 "kept_referenced_assets": ts.get("kept_referenced"),
-                "note": ("Deliverables, source files and referenced media "
-                         "are never touched by cleanup."),
+                "note": ("cleanup deletes only caches, bytecode and the agent's runner/temp files, and moves "
+                         "to the trash the screenshots the agent took that nothing references. Every other "
+                         "file stays where it is: to remove one of those, delete it by name."),
             })
 
         if act == "ledger":
@@ -7151,7 +7342,8 @@ async def tool_manage_projects(
                 # (1) tidy so the rehearsal validates the KEPT file set.
                 from ..core.workspace_cleanup import tidy_project_workspace
                 try:
-                    tidy_project_workspace(store, project_id, min_age_hours=0.0)
+                    # §5AT r2: off the event loop
+                    await asyncio.to_thread(tidy_project_workspace, store, project_id, min_age_hours=0.0)
                 except Exception as e:
                     logger.debug("release tidy skipped: %s", e)
                 # (2) rehearse. §4SX D3 (design r1 H5): a project with a kept app is gated on that app being UP on
@@ -7353,10 +7545,33 @@ async def tool_manage_projects(
             dst_ws = Path(str((store.get_project(new_pid) or {})
                               .get("workspace_dir") or ""))
             copied = 0
-            if src_ws.is_dir() and str(dst_ws):
-                _ignore = shutil.ignore_patterns(
+            # §5AT S-M1: the parent's folder is projects/<its id> itself — a link there (to another
+            # project's folder) copied THAT project's files into the fork
+            _src_ok = (store.project_folder(project_id) is not None
+                       if getattr(store, "sandbox_root", None) else not src_ws.is_symlink())
+            if _src_ok and getattr(store, "sandbox_root", None):
+                # §5AT r2 (R2-S2): a row that spells the folder of a moved data folder — the folder here
+                src_ws = store.project_folder(project_id, recorded=str(src_ws)) or src_ws
+            if _src_ok and src_ws.is_dir() and str(dst_ws):
+                _base_ignore = shutil.ignore_patterns(
                     "RELEASE.md", ".services", "__pycache__", "*.pyc",
                     "node_modules")
+                # §5AT m13: the parent's own change log and file map (and what was kept of a foreign
+                # one) are the PARENT's record, at the top of its folder only — the fork's log starts
+                # empty and its map is rendered from its own rows below. Copied, the fork's
+                # PROJECT_CHANGES.md showed the parent's numbered changes as its own until its first change.
+                from ..memory.projects import (CHANGES_FOREIGN_NAME as _CFN, MAP_FOREIGN_NAME as _MFN,
+                                               ProjectStore as _PS)
+                _own_top = {_PS.CHANGELOG_NAME, "PROJECT_MAP.md", _CFN, _MFN}
+                # §5AT r2 (R2-S3): both sides RESOLVED — the copy names its folders by their real path, so
+                # under a link on the way (`/var` for `/private/var`) the spelled path never matched
+                _src_top = os.path.realpath(str(src_ws))
+
+                def _ignore(_dir, _names):
+                    out = set(_base_ignore(_dir, _names))
+                    if os.path.realpath(str(_dir)) == _src_top:
+                        out |= _own_top & set(_names)
+                    return out
                 # §4GJ round 3: NOT `shutil.copytree` — `src_ws` is
                 # `<sandbox>/projects/<id>`, a tree the model writes, and the
                 # default copytree follows a planted link (a link to a host
@@ -7369,8 +7584,23 @@ async def tool_manage_projects(
                 # symlink, a FIFO or a whole EACCES subtree was dropped and
                 # the tool answered a clean "Copied N files". Only the dream
                 # and isolation callers logged it.
-                _skipped = copytree_nofollow(src_ws, dst_ws, src_ws, ignore=_ignore,
-                                             dirs_exist_ok=True)
+                try:
+                    _skipped = copytree_nofollow(src_ws, dst_ws, src_ws, ignore=_ignore,
+                                                 dirs_exist_ok=True)
+                except Exception as _ce:  # noqa: BLE001
+                    # §5AT m13: a copy that stopped half way left a fork with SOME of the files, and the
+                    # next call handed it back as "a development fork already exists". The half fork is
+                    # archived (never deleted: its files stay) and the failure said.
+                    try:
+                        store.update_project(new_pid, status="ARCHIVED")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    pretty_log("Project Fork", f"copy into the fork {new_pid} failed: {_ce}",
+                               level="WARNING", icon=Icons.WARN)
+                    return _err(f"create_version failed: the files of {base_title} could not be copied "
+                                f"into the new version ({type(_ce).__name__}: {_ce}). The incomplete "
+                                f"version {new_pid} was archived (its files are kept); nothing else "
+                                "changed. Call create_version again to retry.")
                 if _skipped:
                     pretty_log("Project Fork",
                                f"{len(_skipped)} entr(ies) were NOT copied into the "
@@ -7650,12 +7880,18 @@ async def tool_manage_projects(
                     "research_brief_shas": dict(smeta.get("research_brief_shas") or {}),
                     "cloned_from": project_id,
                 })
+            _mark_probe_project(store, new_pid)        # §5AT M4: a probe's clone is the probe's own
             import shutil
             src_ws = Path(str(src.get("workspace_dir") or ""))
             dst_ws = Path(str((store.get_project(new_pid) or {})
                               .get("workspace_dir") or ""))
             copied = 0
-            if src_ws.is_dir() and str(dst_ws):
+            # §5AT S-M1: as create_version — a link at projects/<id> is not the source's folder
+            _src_ok = (store.project_folder(project_id) is not None
+                       if getattr(store, "sandbox_root", None) else not src_ws.is_symlink())
+            if _src_ok and getattr(store, "sandbox_root", None):
+                src_ws = store.project_folder(project_id, recorded=str(src_ws)) or src_ws      # §5AT r2 (R2-S2)
+            if _src_ok and src_ws.is_dir() and str(dst_ws):
                 # §4GJ round 3: the fork path's twin — same model-writable
                 # source, same symlink-safe copy (`the-sibling-one-revision-behind`).
                 from .file_system import copytree_nofollow
@@ -8014,6 +8250,7 @@ async def tool_manage_projects(
                 title=title, kind=_infer_kind(title, goal, kind), goal=goal,
                 metadata={"promoted_from_context": True},
             )
+            _mark_probe_project(store, pid)            # §5AT M4: a probe's promotion is the probe's own
             _link_project_in_graph(context, pid, title)
             _link_concepts_in_graph(context, pid)
             plan = ProjectPlan(store, pid)

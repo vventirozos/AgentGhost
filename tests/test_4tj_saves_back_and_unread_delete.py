@@ -695,20 +695,19 @@ async def test_an_append_does_not_open_a_restart_write_over_the_owners_file(req,
     body = "<!doctype html>\n<html>\n<head><title>Owner</title></head>\n<body>" + "owner\n" * 2000 + "</body></html>\n"
     p = _old(tmp_path / "o.html", body)
     await _append_part("o.html", tmp_path, "<!-- x -->\n")
-    before = p.read_text()
+    # §5AT r2 F1: the append kept the file as the request found it; the request's own line is no version of it
     out = await FS.tool_file_system(operation="write", path="o.html", sandbox_dir=tmp_path,
                                     content="<!doctype html>\n<html>\n<head><title>Mine</title></head>\n" + "mine\n" * 2000)
-    assert _refused(out) and _kept(p, tmp_path, before)
+    assert _refused(out) and _kept(p, tmp_path, body)
 
 
 async def test_an_append_does_not_open_a_promoted_replace(req, tmp_path):
     body = "import os\n\n\ndef owner():\n    return 1\n"
     p = _old(tmp_path / "m.py", body)
     await _append_part("m.py", tmp_path)
-    before = p.read_text()
     module = "import sys\n\n\ndef mine():\n    return 2\n\n\ndef other():\n    return 3\n"
     out = await FS.tool_file_system(operation="replace", path="m.py", content=module, sandbox_dir=tmp_path)
-    assert "had not read whole" in str(out) and _kept(p, tmp_path, before)
+    assert "had not read whole" in str(out) and _kept(p, tmp_path, body)
 
 
 class _NoNet:
@@ -723,11 +722,12 @@ async def test_an_append_does_not_open_a_download_over_it(req, tmp_path, monkeyp
     p = _old(tmp_path / "d.txt")
     await _append_part("d.txt", tmp_path)
     before = p.read_text()
+    from ghost_agent.tools.file_versions import list_versions
+    had = list_versions(p, tmp_path)               # §5AT r2 F1: the append's own
     out = await FS.tool_download_file("http://example.org/x", tmp_path, "socks5://127.0.0.1:9", filename="d.txt")
     # §4UY seam review: a failed fetch replaces nothing — the appended file is untouched, no version is made
     # (a version is kept iff the bytes land; tests/test_4uy_code_versions.py::test_seam_*)
-    from ghost_agent.tools.file_versions import list_versions
-    assert str(out).startswith("Error") and p.read_text() == before and not list_versions(p, tmp_path)
+    assert str(out).startswith("Error") and p.read_text() == before and list_versions(p, tmp_path) == had
 
 
 async def test_reading_the_file_after_the_append_opens_the_gate(req, tmp_path):

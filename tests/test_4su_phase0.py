@@ -276,14 +276,24 @@ def test_the_sweep_moves_to_the_host_trash_and_logs_an_event(tmp_path):
     (ws / "index.html").write_text("<script src='app.js'></script>")
     (ws / "dist").mkdir()
     (ws / "dist/site.zip").write_bytes(b"PK\x03\x04zip")
+    (ws / "dist/.site.zip.tmp").write_bytes(b"half a zip")
+    (ws / "dist/check.png").write_bytes(b"a screenshot")
+    from ghost_agent.tools import turn_scratch as TS
+    TS.note_agent_screenshot(ws / "dist/check.png", t=os.stat(ws / "dist/check.png").st_mtime)
     store.register_file_artifact(tid, "index.html")
     out = WC.sweep_project_workspace(store, pid)
-    assert "dist/site.zip" in out["deleted"] and not (ws / "dist/site.zip").exists()
-    moved = list((tmp_path / "project_trash").rglob("site.zip"))
-    assert len(moved) == 1 and moved[0].read_bytes() == b"PK\x03\x04zip"
+    # §5AT: this test swept `dist/site.zip` itself (an unregistered file of the "wrong" suffix: the defect).
+    # The zip STAYS. §5AT r2: the hidden temp file beside it is deleted (it can be made again); what MOVES
+    # to the host trash, with an event, is the agent's own screenshot.
+    assert (ws / "dist/site.zip").exists() and "dist/site.zip" not in out["deleted"]
+    assert "dist/.site.zip.tmp" in out["deleted"] and not (ws / "dist/.site.zip.tmp").exists()
+    assert list((tmp_path / "project_trash").rglob(".site.zip.tmp")) == []
+    moved = list((tmp_path / "project_trash").rglob("check.png"))
+    assert len(moved) == 1 and moved[0].read_bytes() == b"a screenshot"
     assert str(tmp_path / "s") not in str(moved[0])                # never inside the sandbox
     ev = store.list_events(pid, event_type="workspace_sweep")
-    assert ev and "dist/site.zip" in ev[0]["payload"]["moved"]
+    assert ev and ev[0]["payload"]["moved"] == ["dist/check.png"]
+    assert ev[0]["payload"]["unlinked"] == ["dist/.site.zip.tmp"]
 
 
 def test_old_trash_days_are_purged(tmp_path):
@@ -312,7 +322,8 @@ def test_a_log_the_project_names_is_kept(tmp_path):
     (ws / "train.py").write_text("print(1)\n")
     store.register_file_artifact(tid, "train.py")
     WC.sweep_project_workspace(store, pid)
-    assert (ws / "results/train.log").exists() and not (ws / "results/debug.log").exists()
+    # §5AT: `debug.log` used to be swept (no task named it). A log is not on the removal list: both stay.
+    assert (ws / "results/train.log").exists() and (ws / "results/debug.log").exists()
 
 
 # ─────────────── review r1 ───────────────
@@ -366,14 +377,19 @@ def test_the_sweep_event_tells_moved_from_deleted(tmp_path, monkeypatch):
     tid = store.add_task(pid, "Build")
     ws = Path(store.ensure_workspace(pid))
     (ws / "index.html").write_text("x")
-    (ws / "a.zip").write_bytes(b"z")
-    (ws / "b.zip").write_bytes(b"z")
+    from ghost_agent.tools import turn_scratch as TS
+    for n in ("a.png", "b.png"):                      # §5AT r2: only a screenshot goes to the trash
+        (ws / n).write_bytes(b"z")
+        TS.note_agent_screenshot(ws / n, t=os.stat(ws / n).st_mtime)
     store.register_file_artifact(tid, "index.html")
     real = WC._to_project_trash
-    monkeypatch.setattr(WC, "_to_project_trash", lambda s, p, r, f, rel, st: rel != "b.zip" and real(s, p, r, f, rel, st))
-    WC.sweep_project_workspace(store, pid)
+    monkeypatch.setattr(WC, "_to_project_trash", lambda s, p, r, f, rel, st: rel != "b.png" and real(s, p, r, f, rel, st))
+    out = WC.sweep_project_workspace(store, pid)
     ev = store.list_events(pid, event_type="workspace_sweep")[0]["payload"]
-    assert ev["moved"] == ["a.zip"] and ev["deleted"] == ["b.zip"]
+    # §5AT m5: this asserted `ev["deleted"] == ["b.zip"]` — a file the trash refused was deleted for good.
+    # It stays in the folder now, and the event counts only what moved.
+    assert ev["moved"] == ["a.png"] and ev["moved_to_trash"] == 1 and ev["not_moved"] == ["b.png"]
+    assert out["not_moved"] == ["b.png"] and (ws / "b.png").exists() and out["status"] == "ok"
 
 
 # ─────────────── r2 battery survivors ───────────────
@@ -421,7 +437,7 @@ def test_the_sweep_purges_old_trash(tmp_path):
     ws = Path(store.ensure_workspace(pid))
     (ws / "index.html").write_text("x")
     store.register_file_artifact(tid, "index.html")
-    (ws / "a.zip").write_bytes(b"z")
+    (ws / ".a.tmp").write_bytes(b"z")              # §5AT: something the sweep moves (a.zip is no longer swept)
     WC.sweep_project_workspace(store, pid)
     assert not old.exists()
 

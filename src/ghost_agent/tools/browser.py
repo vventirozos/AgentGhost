@@ -892,6 +892,11 @@ async def tool_browser(
             host_out = _get_safe_path(sandbox_dir, target)
         except ValueError as ve:
             return _reject(str(ve))
+        # §5AT r2 F5: the picture is a file in the workspace — under the one rule of every file writer
+        from .file_system import probe_write_refusal
+        _wall = probe_write_refusal(sandbox_dir, host_out)
+        if _wall:
+            return _reject(_wall)
         _ow = _overwrite_refusal(host_out, sandbox_dir)
         if _ow:
             return _reject(_ow)

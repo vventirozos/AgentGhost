@@ -628,7 +628,7 @@ def _schedule_refusal(action, scheduler, task_name, cron_expression, interval_se
       * a name already scheduled is not silently REPLACED (the id is the
         name's hash — "SUCCESS" overwrote the old prompt)."""
     from ..utils.logging import (request_id_context, is_probe_request_id, request_origin_context,
-                                 ORIGIN_PROBE)
+                                 ORIGIN_PROBE, under_live_probe)
     from ..core.autonomous_activity import is_internal_request
     rid = str(request_id_context.get() or "")
     from .outcome import ToolOutcome          # §4UR-w: these two are who-may-act walls
@@ -636,7 +636,8 @@ def _schedule_refusal(action, scheduler, task_name, cron_expression, interval_se
         return ToolOutcome.rejected(
             f"Error: a scheduled or background run cannot {action.replace('_', ' ')} tasks — only the "
             f"user can, in a conversation.", world_changed=False, reason_code="who_may_act")
-    if is_probe_request_id(rid) or str(request_origin_context.get() or "") == ORIGIN_PROBE:
+    if (is_probe_request_id(rid) or str(request_origin_context.get() or "") == ORIGIN_PROBE
+            or under_live_probe()):                                                    # §5AT r2 F4
         return ToolOutcome.rejected("Error: a probe request does not create or stop scheduled tasks.",
                                     world_changed=False, reason_code="who_may_act")
     # a task is a STANDING instruction replayed as the owner's own message

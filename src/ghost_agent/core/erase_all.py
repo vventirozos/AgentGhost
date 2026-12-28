@@ -50,6 +50,7 @@ KEEP_ALWAYS_PREFIXES = ("system/tokenizer",)         # tokenizer/, tokenizers-*/
 KEEP_WITH_FILES = frozenset({
     "outside_files.json", "outside_files.json.lock", "system/member_files.json", "system/file_versions",
     "system/sandbox_job_launches.json", "system/sandbox_job_nonces.json", "system/projects_digest.json",
+    "system/agent_screenshots.json", "system/turn_scratch_pending.json",   # §5AT r2: which files are the agent's check files
     *(f"system/memory/{db}{tail}" for db in ("projects.db", "runs.db", "lab_inventory.db")
       for tail in ("", "-wal", "-shm")),
 })
@@ -355,11 +356,112 @@ def _strip_projects(db: Path, until: Optional[float] = None) -> None:
                 if until is not None:
                     sql, args = f"{sql} AND {when} <= ?", (*args, float(until))
                 conn.execute(sql, args)
+        if "projects" in have:
+            _strip_added_rows(conn, until)
         conn.execute("VACUUM")                  # the freed pages still hold the text
         if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
             raise sqlite3.OperationalError("another program has it open: a copy of the text stays in the -wal file")
     finally:
         conn.close()
+
+
+#: §5AT S-M2: a file-map row the change log wrote for an added file: "added in change #N: <text>". Until §5AT the
+#: text was the owner's request whenever the reply was streamed; since, the change's summary. Both are what
+#: `_strip_projects` empties in the change log itself, so the row keeps its number and loses the text.
+_ADDED_ROW = re.compile(r"(added in change #\d+): .*\Z", re.S)
+_ADDED_MAP_LINE = re.compile(r"^(- `[^`\n]*` \[added\] — added in change #\d+): .*$", re.M)
+
+
+def _strip_added_rows(conn, until: Optional[float] = None) -> None:
+    """The file map of each project (``projects.metadata_json`` → ``file_manifest``): the rows of role "added"
+    lose the text after their change number. ``until``: only rows written up to then."""
+    for pid, raw in conn.execute("SELECT id, metadata_json FROM projects").fetchall():
+        try:
+            meta = json.loads(raw or "{}")
+            rows = meta.get("file_manifest") if isinstance(meta, dict) else None
+        except ValueError:
+            continue
+        if not isinstance(rows, dict):
+            continue
+        changed = False
+        for row in rows.values():
+            if not isinstance(row, dict) or row.get("role") != "added":
+                continue
+            if until is not None and float(row.get("ts") or 0) > float(until):
+                continue
+            new = _ADDED_ROW.sub(r"\1", str(row.get("desc") or ""))
+            if new != row.get("desc"):
+                row["desc"], changed = new, True
+        if changed:
+            conn.execute("UPDATE projects SET metadata_json = ? WHERE id = ?", (json.dumps(meta), pid))
+
+
+def _rewrite_protected(box: Path, path: Path, data: Optional[bytes]) -> None:
+    """§5AT r2 (R2-S7): replace the file ``path`` of the workspace (``data`` None: remove it, r3) when it, or its folder, is write-protected (a
+    RELEASED project: mode bits and, on macOS, the immutable flag — `ProjectStore._chmod_tree`). The protection
+    is lifted for this one write and put back, on the folder and on the new file. Everything through the pinned
+    folder (its descriptor), never by path: a program may still run in the container."""
+    from ..memory.projects import _set_flags_at
+    from ..utils.host_paths import pinned_parent, write_bytes_atomic_under
+    with pinned_parent(box, path) as (dfd, name):
+        st, parent = os.stat(name, dir_fd=dfd, follow_symlinks=False), os.fstat(dfd)
+        undo = []
+        try:
+            if getattr(parent, "st_flags", 0):
+                _set_flags_at(dfd, ".", 0)
+                undo.append(lambda: _set_flags_at(dfd, ".", parent.st_flags))
+            if parent.st_mode & 0o300 != 0o300:
+                os.fchmod(dfd, stat.S_IMODE(parent.st_mode) | 0o700)
+                undo.append(lambda: os.fchmod(dfd, stat.S_IMODE(parent.st_mode)))
+            if getattr(st, "st_flags", 0):
+                _set_flags_at(dfd, name, 0)
+                undo.append(lambda: _set_flags_at(dfd, name, st.st_flags))      # the new file, or the old one
+            if data is None:
+                os.unlink(name, dir_fd=dfd)
+            else:
+                write_bytes_atomic_under(box, path, data)       # keeps the file's permission bits
+        finally:
+            for step in reversed(undo):
+                try:
+                    step()
+                except FileNotFoundError:
+                    if data is not None:
+                        logger.warning("erase: %s is gone, its write protection was not put back", path)
+                except OSError as exc:
+                    logger.warning("erase: the write protection of %s was not put back (%s)", path, exc)
+
+
+def _strip_project_maps(home: Path, until: Optional[float] = None) -> None:
+    """The agent's own PROJECT_MAP.md in each project folder shows the same rows: the same text goes from its
+    lines (a file of that name without the agent's first line is the owner's and is not read further).
+    §5AT r2 (R2-S7): a step of its own (``MAPS_STEP``), tried again at a later start when a map could not be
+    written; ``until`` (a later start): only a map not written since — what a change added since stays."""
+    from ..memory.projects import MAP_FILE_HEADER
+    from ..utils.host_paths import lstat_under, read_capped, walk_in_sandbox
+    home = Path(os.path.realpath(home))         # r3: a data folder behind a link was listed as empty
+    box, stuck = home / "sandbox", []
+    names: Optional[list] = None
+    for _top, dirs, _files in walk_in_sandbox(box, box / "projects"):       # listed pinned: no link followed
+        names = sorted(dirs)
+        break
+    if names is None and os.path.lexists(box / "projects"):
+        stuck.append("sandbox/projects: could not be listed")       # said, never a silent "nothing to do"
+    for folder in (box / "projects" / n for n in names or ()):
+        path = folder / "PROJECT_MAP.md"
+        try:
+            try:
+                if until is not None and lstat_under(box, path).st_mtime > float(until):
+                    continue
+                text = read_capped(path, 4 * 1024 * 1024, root=box).decode("utf-8", "replace")
+            except (OSError, ValueError):
+                continue                        # none, or not a regular file (a link, a folder): not the agent's map
+            new = _ADDED_MAP_LINE.sub(r"\1", text) if text.startswith(MAP_FILE_HEADER) else text
+            if new != text:
+                _rewrite_protected(box, path, new.encode("utf-8"))
+        except (OSError, ValueError) as exc:
+            stuck.append(f"{path.relative_to(home)}: {exc}")
+    if stuck:
+        raise OSError("; ".join(stuck))
 
 
 def _remove_change_logs(home: Path, failed: Optional[list] = None) -> None:
@@ -379,7 +481,9 @@ def _remove_change_logs(home: Path, failed: Optional[list] = None) -> None:
         ours = False
         try:
             ours = os.path.lexists(log) and read_capped(log, 4096, root=root).startswith(CHANGES_FILE_HEADER.encode())
-            if ours:
+            if ours and root == box:
+                _rewrite_protected(box, log, None)      # r3: a RELEASED project's log is write-protected
+            elif ours:
                 unlink_under(root, log)
         except (OSError, ValueError) as exc:
             if ours and failed is not None:     # known to be the agent's own file: by its path
@@ -447,6 +551,9 @@ def _unreadable(path: str) -> bool:
 
 #: steps that work on whatever is there NOW (a whole folder, the live log): never run a second time
 CHANGE_LOGS_STEP = "some PROJECT_CHANGES.md files, which quote past requests"
+#: §5AT r2 (R2-S7): the file maps, under their own name — and tried again (it reads each map anew and leaves one
+#: written since the erase alone), so it is NOT in NOT_AGAIN
+MAPS_STEP = "some PROJECT_MAP.md files, which quote past requests"
 NOT_AGAIN = ("system", "system/memory", "sandbox", f"system/{LOG_NAME}", CHANGE_LOGS_STEP)
 
 
@@ -552,6 +659,7 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
             "the requests noted in system/memory/projects.db", _strip_projects, system / "memory" / "projects.db",
             since),
         CHANGE_LOGS_STEP: lambda: er.attempt(CHANGE_LOGS_STEP, _remove_change_logs, home, er.failed),
+        MAPS_STEP: lambda: er.attempt(MAPS_STEP, _strip_project_maps, home, since),
     }
     if retry is None:
         steps["the reading positions"]()
@@ -565,6 +673,7 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
             container()
         else:
             steps["the requests noted in system/memory/projects.db"]()
+            steps[MAPS_STEP]()
             steps[CHANGE_LOGS_STEP]()
         sweep_box()
     else:
@@ -572,7 +681,7 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
         # gone may a flag in the workspace be lifted), then the paths, the deepest first: a folder goes only when
         # the listed files in it went and nothing else is in it.
         again_steps = ("the sandbox container", "the write protection in the workspace", "the reading positions",
-                       "the requests noted in system/memory/projects.db")
+                       "the requests noted in system/memory/projects.db", MAPS_STEP)
         ran, paths = set(), []
         for name in retry:
             if name in NOT_AGAIN:

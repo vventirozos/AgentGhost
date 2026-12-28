@@ -215,6 +215,7 @@ RETURN_PATHS = [
     "streaming_source_swapped",
     "read_changed_underneath",
     "not_a_regular_file",
+    "write_failed",              # §5AT M3: the in-place write failed — FAILED, with what the file holds now
     # §4UY C6/C21: "unread_rewrite" is gone — the auto-promote over an unread file now WRITES (a note + the
     # previous version kept), so it is the "auto_promote_write" family
 ]
@@ -413,6 +414,22 @@ async def _drive(label, sandbox):
             return await tool_replace_text("pipe.txt", "a", "b", sandbox)
         finally:
             _os.unlink(fifo)
+    if label == "write_failed":
+        import errno as _errno2
+        import ghost_agent.tools.file_system as _fsm
+        (sandbox / "w.txt").write_text("alpha\nbeta\n")
+        real_writer = _fsm._write_edit_nofollow
+
+        def _no_space(real, data, expect, **kw):
+            raise OSError(_errno2.ENOSPC, "No space left on device")
+        _fsm._write_edit_nofollow = _no_space
+        try:
+            res = await tool_replace_text("w.txt", "beta", "BETA", sandbox)
+        finally:
+            _fsm._write_edit_nofollow = real_writer
+        assert getattr(res, "reason_code", "") == "edit_write_failed" and "unchanged on disk" in str(res), res
+        assert (sandbox / "w.txt").read_text() == "alpha\nbeta\n"
+        return res
     raise AssertionError(f"unmapped path {label}")
 
 
@@ -436,9 +453,9 @@ def test_the_return_path_table_is_not_a_sample():
     returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
     # 37 = 36 ledger paths + the `return` inside the nested `_inode_check`
     # helper (§4KC r3), which `ast.walk` also visits.
-    assert len(returns) == 40, (                 # §4UY C6: the unread-rewrite refusal's return is gone
+    assert len(returns) == 41, (                 # §5AT M3: + the failed in-place write ("write_failed")
         f"`_replace_text_impl` now has {len(returns)} return statements, not "
-        f"40. A new return is a new ledger path: give it a RETURN_PATHS label "
+        f"41. A new return is a new ledger path: give it a RETURN_PATHS label "
         f"and a `_drive` case, then update this number.")
 
 

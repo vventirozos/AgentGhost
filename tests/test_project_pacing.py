@@ -317,19 +317,21 @@ def test_incident_wording_is_a_plan_only_example(store):
 
 
 @pytest.mark.asyncio
-async def test_4xo_create_keeps_no_extracted_copy_of_a_rule_the_model_passed(context):
-    """§4XO (both voxel creates): the extracted "never floating or overlapping each other" was stored beside the
-    model's whole rule that contains it, and replayed into every task turn. Deliverables guessed under
+async def test_4xo_create_keeps_the_owners_own_words_beside_the_models_rule(context):
+    """§5AT r2 (decided): the extracted "never floating or overlapping each other" IS stored beside the model's
+    longer rule (§4XO dropped it with a word rule that also dropped rules that differ); a rule the model passed
+    word for word is stored once. Deliverables guessed under
     projects/<name>/ are stored relative to the project folder."""
     store = context.project_store
     context.last_user_content = ("Create a new project: a voxel game.\nTrees scattered on grass; never floating or "
                                  "overlapping each other.\nNever ship a minified bundle.")
     out = json.loads(await tool_manage_projects(
         context, action="create", title="Voxel", goal="a voxel game",
-        constraints=["Trees scattered on grass with minimum spacing, never floating or overlapping each other"],
+        constraints=["Trees scattered on grass with minimum spacing, never floating or overlapping each other",
+                     "never ship a minified bundle"],
         subtasks=[{"description": "UI", "kind": "build", "deliverable": "projects/voxel-game/js/ui.js"}]))
     pid = out["created"]
     rules = (store.get_project(pid).get("metadata") or {}).get("constraints") or []
-    assert not any(r.strip().lower().startswith("never floating") for r in rules), rules
-    assert any("minified" in r for r in rules), rules                     # a new rule is still captured
+    assert sum(r.strip().lower().startswith("never floating") for r in rules) == 1, rules
+    assert sum("minified" in r for r in rules) == 1, rules                # repeated by the model: once
     assert store.list_tasks(pid)[0]["description"].endswith("→ js/ui.js")

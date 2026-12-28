@@ -4,6 +4,13 @@ Covers the sweep itself (`core.workspace_cleanup`), the store-level
 `on_project_done` trigger firing only on the transition to DONE, the
 deduped deliverable registration, and the safety guards (fail-safe on an
 unreadable keep-set, no symlink escape, project dir preserved).
+
+§5AT: the sweep is INVERTED — it moves to the trash only known debris and the
+screenshots the AGENT took (`_shot` below = the browser tool's note) and
+keeps everything else. The tests that pinned "an unregistered file of the
+wrong shape is swept" (`temp_probe.py`, `run.log`, `.hidden.js`,
+`scratch.tmp`, any unregistered picture, any link) pinned the defect and are
+changed here; tests/test_5at_sweep.py holds the new rule's own tests.
 """
 
 import os
@@ -38,6 +45,14 @@ def _write(base, rel, content="x"):
     return p
 
 
+def _shot(base, rel, content="x"):
+    """§5AT: a screenshot the agent's browser took (the only kind of picture a cleaner may take away)."""
+    from ghost_agent.tools.turn_scratch import note_agent_screenshot
+    p = _write(base, rel, content)
+    note_agent_screenshot(p, t=os.stat(p).st_mtime)
+    return p
+
+
 # ----------------------------------------------------------------- sweep core
 
 def test_sweep_keeps_registered_recovers_sources_deletes_media(store):
@@ -51,7 +66,7 @@ def test_sweep_keeps_registered_recovers_sources_deletes_media(store):
     tid = plan.add_task("t")
 
     _write(pdir, "report.pdf", "deliverable")
-    _write(pdir, "screenshot.png", "junk")
+    _shot(pdir, "screenshot.png", "junk")
     _write(pdir, "helper.py", "source — recovered, not scratch")
     _write(pdir, "sub/notes.txt", "source — recovered, not scratch")
 
@@ -87,7 +102,7 @@ def test_partial_keepset_chess_scenario_build_survives(store):
     _write(pdir, "chess/js/chess-engine.js", "engine")
     _write(pdir, "chess/js/game-state.js", "state")
     _write(pdir, "chess/js/main.js", "loop")
-    _write(pdir, "chess/board_rendered.png", "screenshot")
+    _shot(pdir, "chess/board_rendered.png", "screenshot")
     _write(pdir, "chess/__pycache__/x.pyc", "bytecode")
     store.register_file_artifact(tid, "chess/js/game-state.js")
 
@@ -122,9 +137,13 @@ def test_partial_keepset_recovery_registers_for_next_sweep(store):
     assert (pdir / "forgotten.js").exists()
 
 
-def test_partial_keepset_debris_named_sources_still_swept(store):
-    """The debris classifier outranks the source classifier: temp_-prefixed
-    scripts, .log files, and dotfiles are deleted even under partial keep."""
+def test_partial_keepset_scratch_named_files_are_kept_and_not_registered(store):
+    """§5AT (was `test_partial_keepset_debris_named_sources_still_swept`, which
+    pinned the defect): a name prefix, a `.log` suffix or an unknown dotfile
+    is a guess — the sweep took `temp_budget.xlsx`, a job's `run.log` and
+    `.secrets` on it. They STAY; they are still not registered as deliverables.
+
+    World where it fails: the sweep removes by `_is_debris` again."""
     pid = store.create_project("P")
     pdir = _proj_dir(store, pid)
     tid = ProjectPlan(store, pid).add_task("t")
@@ -137,25 +156,32 @@ def test_partial_keepset_debris_named_sources_still_swept(store):
     res = sweep_project_workspace(store, pid)
 
     assert (pdir / "real.py").exists()
-    assert not (pdir / "temp_probe.py").exists()
-    assert not (pdir / "run.log").exists()
-    assert not (pdir / ".hidden.js").exists()
+    assert (pdir / "temp_probe.py").exists()
+    assert (pdir / "run.log").exists()
+    assert (pdir / ".hidden.js").exists()
+    assert res["deleted"] == []
     assert "recovered" not in res
 
 
-def test_partial_keepset_registered_media_kept_unregistered_deleted(store):
-    """Media stays protected only by registration under a partial keep-set —
-    the empty-keep-set recovery (which keeps ambiguous media) is unchanged."""
+def test_partial_keepset_only_the_agents_own_screenshot_goes(store):
+    """§5AT (was `…registered_media_kept_unregistered_deleted`, which pinned
+    the defect "an unregistered picture is scratch"): of three pictures only
+    the one the agent's browser took goes; the registered one and the one
+    nobody registered (an upload, a generated image) stay.
+
+    World where it fails: the sweep removes pictures by suffix again."""
     pid = store.create_project("P")
     pdir = _proj_dir(store, pid)
     tid = ProjectPlan(store, pid).add_task("t")
     _write(pdir, "logo.png", "deliverable")
-    _write(pdir, "shot1.png", "scratch")
+    _shot(pdir, "shot1.png", "scratch")
+    _write(pdir, "elena_scan.png", "a picture the owner put there")
     store.register_file_artifact(tid, "logo.png")
 
     sweep_project_workspace(store, pid)
 
     assert (pdir / "logo.png").exists()
+    assert (pdir / "elena_scan.png").exists()
     assert not (pdir / "shot1.png").exists()
 
 
@@ -165,7 +191,7 @@ def test_partial_keepset_dry_run_reports_without_touching(store):
     tid = ProjectPlan(store, pid).add_task("t")
     _write(pdir, "kept.md", "registered")
     _write(pdir, "forgotten.js", "would recover")
-    _write(pdir, "shot.png", "would delete")
+    _shot(pdir, "shot.png", "would delete")
     store.register_file_artifact(tid, "kept.md")
 
     res = sweep_project_workspace(store, pid, dry_run=True)
@@ -183,13 +209,13 @@ def test_sweep_keeps_nested_deliverable_and_its_dir(store):
     pdir = _proj_dir(store, pid)
     tid = ProjectPlan(store, pid).add_task("t")
     _write(pdir, "src/solver.py", "keep")
-    _write(pdir, "src/scratch.tmp", "drop")
+    _write(pdir, "src/.solver.py.tmp", "drop")       # §5AT: a HIDDEN temp file (was scratch.tmp: a visible one stays)
     store.register_file_artifact(tid, "src/solver.py")
 
     sweep_project_workspace(store, pid)
 
     assert (pdir / "src" / "solver.py").exists()
-    assert not (pdir / "src" / "scratch.tmp").exists()
+    assert not (pdir / "src" / ".solver.py.tmp").exists()
     assert (pdir / "src").exists()  # not empty -> not pruned
 
 
@@ -239,7 +265,9 @@ def test_sweep_empty_keepset_recovers_files_not_deletes_them(store):
 def test_sweep_debris_only_workspace_is_emptied(store):
     """The recovery must not leave debris behind: a workspace that is ALL
     debris yields an empty recovered keep-set, and the normal pass then
-    deletes it (keeps the dir)."""
+    moves the KNOWN debris away (keeps the dir). §5AT: `debug_trace.tmp` is
+    not on that list (a visible file with a scratch-looking name) — it is not
+    registered, and it stays."""
     pid = store.create_project("P")
     pdir = _proj_dir(store, pid)
     _write(pdir, "__pycache__/m.pyc", "bytecode")
@@ -249,7 +277,7 @@ def test_sweep_debris_only_workspace_is_emptied(store):
 
     assert res["status"] == "ok"
     assert not (pdir / "__pycache__").exists()
-    assert not (pdir / "debug_trace.tmp").exists()
+    assert (pdir / "debug_trace.tmp").exists()
     assert pdir.exists()
     assert res.get("recovered") == []
 
@@ -259,13 +287,13 @@ def test_dry_run_reports_without_deleting(store):
     pdir = _proj_dir(store, pid)
     tid = ProjectPlan(store, pid).add_task("t")
     _write(pdir, "keep.txt", "deliverable")
-    _write(pdir, "junk.tmp", "scratch")
-    store.register_file_artifact(tid, "keep.txt")  # non-empty keep-set: allowlist path
+    _write(pdir, ".junk.tmp", "scratch")           # §5AT: hidden temp (a visible junk.tmp is not removable)
+    store.register_file_artifact(tid, "keep.txt")  # non-empty keep-set
 
     res = sweep_project_workspace(store, pid, dry_run=True)
 
-    assert res["deleted"] == ["junk.tmp"]
-    assert (pdir / "junk.tmp").exists()  # untouched
+    assert res["deleted"] == [".junk.tmp"]
+    assert (pdir / ".junk.tmp").exists()  # untouched
     assert (pdir / "keep.txt").exists()
 
 
@@ -276,12 +304,12 @@ def test_dry_run_recovery_reports_without_registering(store):
     pdir = _proj_dir(store, pid)
     ProjectPlan(store, pid).add_task("t")
     _write(pdir, "index.html", "<html></html>")
-    _write(pdir, "old.tmp", "scratch")
+    _write(pdir, ".old.tmp", "scratch")            # §5AT: hidden temp
 
     res = sweep_project_workspace(store, pid, dry_run=True)
 
-    assert res["deleted"] == ["old.tmp"]
-    assert (pdir / "index.html").exists() and (pdir / "old.tmp").exists()
+    assert res["deleted"] == [".old.tmp"]
+    assert (pdir / "index.html").exists() and (pdir / ".old.tmp").exists()
     assert "index.html" in res["recovered"]
     # nothing persisted
     assert store.list_artifacts(project_id=pid) == []
@@ -340,10 +368,12 @@ def test_sweep_does_not_follow_symlink_out_of_tree(store, tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unsupported on this platform")
 
-    sweep_project_workspace(store, pid)
+    res = sweep_project_workspace(store, pid)
 
-    # the link (scratch) is removed, but its target outside the tree is intact
-    assert not link.exists()
+    # §5AT (this asserted "the link (scratch) is removed"): a link is not on the removal list — a
+    # finished project's venv and node_modules are made of links. It stays; nothing is read through it.
+    assert link.is_symlink()
+    assert res["deleted"] == []
     assert target.exists()
     assert target.read_text() == "must survive"
 
@@ -386,7 +416,7 @@ def test_sweep_absolute_path_deliverable_is_protected(store):
     pdir = _proj_dir(store, pid)
     tid = ProjectPlan(store, pid).add_task("t")
     _write(pdir, "demo.png", "the registered render")
-    _write(pdir, "stray_shot.png", "scratch")
+    _shot(pdir, "stray_shot.png", "scratch")
     # store the raw absolute-sandbox form, bypassing write-side normalization
     store.add_artifact(tid, "file", f"/workspace/projects/{pid}/demo.png")
 
@@ -406,8 +436,8 @@ def test_sweep_keeps_media_referenced_by_kept_source(store):
     pdir = _proj_dir(store, pid)
     tid = ProjectPlan(store, pid).add_task("t")
     _write(pdir, "index.html", '<img src="sprites.png">')
-    _write(pdir, "sprites.png", "asset the build points at")
-    _write(pdir, "shot.png", "stray screenshot")
+    _shot(pdir, "sprites.png", "asset the build points at")
+    _shot(pdir, "shot.png", "stray screenshot")
     store.register_file_artifact(tid, "index.html")
 
     res = sweep_project_workspace(store, pid)
@@ -550,7 +580,7 @@ async def test_tool_deliverables_survive_sweep_on_last_task(store, tmp_path):
 
     pdir = store.sandbox_root / "projects" / pid
     _write(pdir, "report.pdf", "the deliverable")
-    _write(pdir, "scratch.png", "junk")
+    _shot(pdir, "scratch.png", "junk")
 
     await tool_manage_projects(
         ctx, action="task_update", task_id=tid, status="DONE",
@@ -570,11 +600,13 @@ def test_end_to_end_completion_sweeps_workspace(store):
     plan = ProjectPlan(store, pid)
     tid = plan.add_task("build")
     _write(pdir, "final.txt", "keep me")
-    _write(pdir, "scratch.log", "junk")
+    _write(pdir, "scratch.log", "a log nobody registered")
+    _write(pdir, "__pycache__/m.pyc", "bytecode")
     store.register_file_artifact(tid, "final.txt")
 
     plan.update_status(tid, TaskStatus.DONE, result="done")
 
     assert store.project_state(pid) == "ready"           # §4UM: a finished plan stays open; the sweep ran
     assert (pdir / "final.txt").exists()
-    assert not (pdir / "scratch.log").exists()
+    assert not (pdir / "__pycache__").exists()
+    assert (pdir / "scratch.log").exists()               # §5AT: a log is not on the removal list (was: swept)

@@ -902,7 +902,8 @@ async def _resume_after_job(context, entry) -> bool:
         # r1: checked BEFORE the cap, which wrote an owner-visible record
         try:
             from .utils.logging import is_probe_request_id
-            if is_probe_request_id(str((entry or {}).get("started_by") or "")):
+            if (is_probe_request_id(str((entry or {}).get("started_by") or ""))
+                    or is_probe_request_id(str((entry or {}).get("probe_root") or ""))):   # §5AT r2 F4
                 _RESUMED_JOBS.add(jid)
                 return False
         except Exception:  # noqa: BLE001
@@ -1600,7 +1601,9 @@ async def lifespan(app):
             except Exception:
                 logging.getLogger("GhostAgent").debug(
                     "project-done notify promise skipped", exc_info=True)
-            sweep_project_workspace(_store, pid)
+            _swept = sweep_project_workspace(_store, pid)
+            from .core.workspace_cleanup import record_finished_cleanup
+            record_finished_cleanup(getattr(_context, "activity_log", None), pid, _swept)
 
         context.project_store.on_project_done = _on_project_done
         # Boot reaper (2026-07-20 H3): the advancer claims a leaf by writing

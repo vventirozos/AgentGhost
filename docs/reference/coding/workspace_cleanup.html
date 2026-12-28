@@ -64,7 +64,18 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>core / workspace_cleanup.py</h1>
-  <p class="subtitle">Mark-and-sweep of a finished project's scratch space. When a project's planned work finishes (or the owner closes it DONE), registered deliverables and the system's own files are kept and everything else under its workspace is moved to the host project trash (kept 30 days, &sect;4SU) &mdash; see the dated sections below.</p>
+  <p class="subtitle">Mark-and-sweep of a finished project's scratch space. When a project's planned work finishes (or the owner closes it DONE), only known generated debris and the agent's own unused screenshots are taken out of its workspace; every other file stays (&sect;5AT, below).</p>
+
+  <h2 id="5at">What a cleaner may remove <span class="tag">2026-12-28 &sect;5AT &mdash; replaces every keep/delete rule further down this page</span></h2>
+  <p>The rule is inverted. Until &sect;5AT the sweep kept a list of "source" suffixes and removed the rest, and the idle tidy deleted every picture nobody had registered, an uploaded scan among them. A list of what survives is wrong on every file type nobody thought of. Now one function, <code>_removable</code>, says what may go, and the DONE sweep, the idle tidy, <code>cleanup</code> and <code>release</code> all use it:</p>
+  <ul>
+    <li><strong>Known debris</strong> (<code>_is_known_debris</code>): a short literal list of cache folders, bytecode, the agent's runner files and hidden temp files. It is deleted outright.</li>
+    <li><strong>Screenshots the agent took</strong> that no source file mentions, no task names and nobody registered. The browser tool records each one in <code>system/agent_screenshots.json</code>, and the file on disk must still be that write. They are moved to <code>system/project_trash</code> for 30 days, not deleted; one that cannot be moved stays where it is.</li>
+    <li><strong>Everything else stays</strong>, registered or not, whatever its name: uploads, generated pictures, spreadsheets, logs, dotfiles, <code>temp_*</code> and <code>*.bak</code>.</li>
+  </ul>
+  <p>Whether a source mentions a picture is asked in one bounded pass (<code>mentioned_in_sources</code> answers <code>(found, complete)</code>). An incomplete answer keeps the screenshot. The cleaners run off the event loop. Registration now matters only for the deliverables record: the recoveries described below still register files, but they no longer decide what survives.</p>
+  <p>Known limits: two cleaners on one project at the same moment can put a screenshot in the trash twice; nothing is lost. Generated pictures and chart files are never cleaned (operator decision).</p>
+  <p>Pins: <code>tests/test_5at_sweep.py</code>, <code>test_5at_r2_sweep.py</code>, <code>test_5at_r3_sweep.py</code>.</p>
 
   <h2>Why</h2>
   <p>While a project is in flight the agent litters its workspace

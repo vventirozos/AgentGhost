@@ -87,6 +87,12 @@ async def tool_chart(sandbox_dir: Path = None, sandbox_manager: Any = None, **kw
             break
     if sandbox_dir is None:
         return _refusal("there is no workspace to read the data file from")
+    # §5AT M4: a probe writes nothing of the owner's (the one rule of every file writer)
+    from .file_system import probe_write_refusal
+    _wall = probe_write_refusal(sandbox_dir)
+    if _wall:
+        from .outcome import ToolOutcome
+        return ToolOutcome.rejected(_wall, world_changed=False, reason_code="not_owner_write")
     reader = _layout._Builder(Path(sandbox_dir), None)       # the one way a tool reads a workspace file by name
     try:
         c = await asyncio.to_thread(build_chart, spec, lambda p: reader._read(p, MAX_DATA_BYTES))

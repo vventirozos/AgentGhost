@@ -1207,14 +1207,15 @@ def test_4xo_a_deliverable_is_relative_to_the_projects_own_folder():
     assert declared_deliverable(with_deliverable("UI", "projects/README.md")) == "projects/README.md"
 
 
-def test_4xo_an_extracted_rule_inside_a_kept_rule_is_not_stored_again():
-    """§4XO both voxel creates: "never floating or overlapping each other" and "the selected block on the targeted
-    face (never inside the player)" stored beside the model's whole rules that contain them."""
+def test_4xo_only_a_rule_kept_word_for_word_is_not_stored_again():
+    """§5AT r2 (decided): only a rule repeated word for word is dropped. §4XO dropped these two clauses beside the
+    model's whole rules that contain them; the word rule that did it lost the owner's real rules, twice."""
     from ghost_agent.tools.projects import _rule_already_kept
     kept = ["Trees scattered on grass with minimum spacing, never floating or overlapping each other",
             "Right click places the selected block on the targeted face, never inside the player"]
-    assert _rule_already_kept("never floating or overlapping each other", kept)
-    assert _rule_already_kept("the selected block on the targeted face (never inside the player)", kept)
+    assert not _rule_already_kept("never floating or overlapping each other", kept)
+    assert not _rule_already_kept("the selected block on the targeted face (never inside the player)", kept)
+    assert _rule_already_kept(kept[1].upper() + ".", kept)
     assert not _rule_already_kept("never use more than 4 chunks", kept)
     assert not _rule_already_kept("never floating", ["Trees never overlap"])   # words split over rules: not one rule
 
@@ -1232,13 +1233,17 @@ def test_4xo_a_bullet_rule_keeps_its_section_heading():
     assert E("Do this.\n- Keep it small; never add ads") == ["never add ads"]  # a sentence is no heading
 
 
-def test_4xo_a_reworded_rule_is_not_stored_twice():
-    """§4XO repeat run (req b8be3b8f): the model reworded the rules; the extracted copies were stored beside them."""
+def test_4xo_a_reworded_rule_is_stored_beside_the_models():
+    """§4XO repeat run (req b8be3b8f): the model reworded the rules. §5AT r2 (decided): the owner's own words are
+    then kept too — a rule stored twice costs a line, a wrong "copy" loses the owner's instruction."""
     from ghost_agent.tools.projects import _rule_already_kept as K
     kept = ["Trees never floating and never overlapping each other.",
             "Placed block goes on the targeted face and never inside the player."]
-    assert K("Trees: never floating or overlapping each other", kept)
-    assert K("Blocks: the selected block on the targeted face (never inside the player)", kept)   # 1 of 7 missing
+    assert not K("Trees: never floating or overlapping each other", kept)
+    # §5AT (D-M4): this line asserted the DEFECT ("1 of 7 missing" = a copy). One missing word is a different rule
+    # ("main branch" / "release branch"); a rule stored twice is the cheaper mistake.
+    assert not K("Blocks: the selected block on the targeted face (never inside the player)", kept)
+    assert not K("Blocks: the placed block on the targeted face (never inside the player)", kept)
     assert not K("Blocks: the selected block on the hotbar (never inside the player)", kept)    # 2 of 7 missing
     assert not K("never use react", ["never use jquery"])                    # a short clause needs every word
     assert not K("Trees: never use more than 4 leaves", kept)

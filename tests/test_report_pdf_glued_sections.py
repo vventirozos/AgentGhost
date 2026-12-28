@@ -272,8 +272,11 @@ def test_a_null_in_the_list_is_nothing(tmp_path):
 
 
 def test_one_section_with_a_mark_is_a_section(tmp_path):
-    assert "SUCCESS" in make(tmp_path, '{"title": "Findings", "level": 1}')
-    assert "Findings" in pages(tmp_path)[1]
+    # §5AT (delta m6): the section had no body, and a report of one bare heading was "SUCCESS" — that is refused
+    # now (tests/test_5at_notes.py). What this test is about is unchanged: the object is read as a SECTION.
+    assert "SUCCESS" in make(tmp_path, '{"title": "Findings", "level": 1, "body": "Load rose."}')
+    assert "Findings" in pages(tmp_path)[1] and "Load rose." in pages(tmp_path)[1]
+    assert make(tmp_path / "bare", '{"title": "Findings", "level": 1}').reason_code == "report_empty"
 
 
 def test_a_title_beside_a_heading_is_the_reports_title(tmp_path):

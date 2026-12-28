@@ -316,6 +316,10 @@ SITES = {
         'the HOST project trash (beside memory_dir); the source is opened pinned, unlinked pinned',
     ('core/workspace_cleanup.py', '_to_project_trash', 'open'):
         'the HOST project trash (beside memory_dir); the source is opened pinned, unlinked pinned',
+    ('core/workspace_cleanup.py', '_to_project_trash', 'os.unlink'):
+        "§5AT: removes the copy THIS call just created (open 'xb') in the host trash when the move failed — a host folder the agent owns, never a sandbox path",
+    ('core/workspace_cleanup.py', '_to_project_trash', 'os.rmdir'):
+        "§5AT r2: removes the EMPTY folders this call made in the host trash when the move failed (rmdir, below the trash only) — never a sandbox path",
     ('core/workspace_cleanup.py', 'purge_project_trash', 'shutil.rmtree'):
         'the HOST project trash (beside memory_dir), symlinked day folders skipped',
     ('distill/collector.py', 'TrajectoryCollector._line_sources', '.open'):
@@ -512,6 +516,12 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/projects.py', 'ProjectStore.__init__', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/projects.py', '_disk_ignores_case', 'os.path.exists (stat)'):
+        "§5AT r2 (R2-S2): asks the disk whether the sandbox ROOT (the agent's own folder, never a name below it) answers under its other-case spelling — a look only; the answer decides how two spellings are compared, never which folder is used",
+    ('memory/projects.py', '_disk_ignores_case', 'os.path.isdir (stat)'):
+        "§5AT r2 (R2-S2): asks the disk whether the sandbox ROOT (the agent's own folder, never a name below it) answers under its other-case spelling — a look only; the answer decides how two spellings are compared, never which folder is used",
+    ('memory/projects.py', '_names_the_folder', 'os.path.exists (stat)'):
+        "§5AT r2 (R2-S2): a look only — is the row's recorded workspace_dir another spelling of projects/<id>? The answer can only REFUSE the folder; the folder used is always the spelled projects/<id> (a link there was refused before, and every write walks it pinned)",
     ('memory/projects.py', 'ProjectStore._trash_workspace', '.mkdir'):
         "§4XC r2: makes the HOST project-trash day folder (the agent's system dir, outside the sandbox bind mount; a link at the trash root is refused first)",
     ('memory/projects.py', 'ProjectStore._trash_workspace', 'os.open'):
@@ -976,8 +986,14 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('tools/turn_scratch.py', '_load', '.read_text'):
         'the turn-scratch ledger and its trash under GHOST_HOME',
+    ('tools/turn_scratch.py', '_load_shots', '.read_bytes'):
+        "§5AT: the agent's screenshot record under GHOST_HOME/system (host state) — no sandbox path reaches it",
     ('tools/turn_scratch.py', '_move_to_trash', '.mkdir'):
         'the turn-scratch ledger and its trash under GHOST_HOME',
+    ('tools/turn_scratch.py', '_load_shots', 'os.replace'):
+        "§5AT r2: sets an unreadable screenshot record aside under a new name, beside it under GHOST_HOME",
+    ('tools/turn_scratch.py', '_save', 'os.unlink'):
+        "§5AT r2: removes this write's own temp file under GHOST_HOME when the write failed",
     ('tools/turn_scratch.py', '_save', '.mkdir'):
         'the turn-scratch ledger and its trash under GHOST_HOME',
     ('tools/turn_scratch.py', '_save', '.write_text'):
@@ -1154,6 +1170,10 @@ SITES = {
         '§4XC r2 D listing: /proc listing (process ids) — not a filesystem path of the sandbox',
     ('tools/file_versions.py', 'list_versions', '.iterdir (listing)'):
         '§4XC r2 D listing: the version STORE under GHOST_HOME (outside the sandbox); folder checked not-a-link by _version_folder',
+    ('tools/file_versions.py', 'drop_versions', '.iterdir (listing)'):
+        '§5AT listing: the version STORE under GHOST_HOME (outside the sandbox); folder checked not-a-link by _version_folder; each removal goes through unlink_under',
+    ('tools/file_versions.py', 'other_spellings', '.iterdir (listing)'):
+        '§5AT listing: the version STORE under GHOST_HOME (outside the sandbox); folder checked not-a-link by _version_folder; names only, nothing opened',
     ('tools/labs.py', '_prune_transcripts', '.glob (listing)'):
         '§4XC r2 D listing: memory_dir lab_transcripts (GHOST_HOME) — agent data, not the sandbox',
     ('tools/quarantine.py', 'list_records', '.glob (listing)'):
@@ -1280,6 +1300,8 @@ SITES = {
         '§4XC E stat: runs INSIDE the sandbox container (the browser runner): its own profile dir in its own view, not a host path',
     ('tools/browser_runner.py', 'op_close', 'os.path.isdir (stat)'):
         '§4XC E stat: runs INSIDE the sandbox container (the browser runner): its own profile dir in its own view, not a host path',
+    ('tools/file_system.py', '_disk_folds_case', 'os.stat (stat)'):
+        '§5AT r2 F3: only st_dev of the folder of an already resolved path, to ask which disk it is on (no content, nothing shown)',
     ('tools/file_system.py', '_find_node', 'os.path.isfile (stat)'):
         '§4XC E stat: a node binary on the host PATH (configuration)',
     ('tools/health_internals.py', '_snapshot_time', '.stat (stat)'):

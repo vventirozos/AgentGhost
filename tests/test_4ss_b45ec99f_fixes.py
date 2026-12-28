@@ -207,6 +207,17 @@ def _w(base, rel, content="x"):
     return p
 
 
+def _shot(base, rel, content="x", mtime=None):
+    """§5AT: a picture the agent's browser took. The cleaners take away ONLY such pictures (they took every
+    unregistered picture, an uploaded one included), so the fixtures below say which pictures are the agent's."""
+    from ghost_agent.tools.turn_scratch import note_agent_screenshot
+    p = _w(base, rel, content)
+    if mtime is not None:
+        os.utime(p, (mtime, mtime))
+    note_agent_screenshot(p, t=os.stat(p).st_mtime)
+    return p
+
+
 @pytest.fixture
 def store(tmp_path):
     return ProjectStore(tmp_path / "mem", sandbox_root=tmp_path / "sb")
@@ -224,7 +235,7 @@ def test_the_live_final_pdf_survives_the_done_sweep(store):
     _w(ws, "results/compile_report.py", "code")
     _w(ws, "report.pdf", "%PDF-1.4 report")
     _w(ws, "report_pdf.pdf", "%PDF-1.4 report")
-    _w(ws, "shot.png", "a screenshot")
+    _shot(ws, "shot.png", "a screenshot")
     store.register_file_artifact(t_syn, "research/synthesis.md")
     store.update_task(t_pdf, result_summary=(
         "Fixed results/compile_report.py; it now runs clean: `Wrote report.pdf (81019 bytes)` "
@@ -233,7 +244,7 @@ def test_the_live_final_pdf_survives_the_done_sweep(store):
     res = sweep_project_workspace(store, pid)
 
     assert (ws / "report.pdf").exists() and (ws / "report_pdf.pdf").exists()
-    assert not (ws / "shot.png").exists()            # media scratch still goes
+    assert not (ws / "shot.png").exists()            # the agent's own screenshot still goes
     assert "report.pdf" not in res["deleted"]
     # the suffix rule recovered the PDFs; naming saved nothing else here
     assert "report.pdf" in res["recovered"] and "kept_named" not in res
@@ -272,8 +283,8 @@ def test_a_media_file_a_task_names_survives_the_sweep(store):
     ws = _ws(store, pid)
     tid = ProjectPlan(store, pid).add_task("Render the poster → results/poster.png")
     _w(ws, "notes.md", "registered")
-    _w(ws, "results/poster.png", "img")
-    _w(ws, "results/debug_shot.png", "img")
+    _shot(ws, "results/poster.png", "img")
+    _shot(ws, "results/debug_shot.png", "img")
     store.register_file_artifact(tid, "notes.md")
     res = sweep_project_workspace(store, pid)
     assert (ws / "results/poster.png").exists()
@@ -322,7 +333,7 @@ def test_nested_media_needs_its_path_not_just_its_name(store):
     store.update_task(tid, result_summary="checked screenshot.png; final art in assets/hero.png")
     _w(ws, "kept.md", "r")
     for rel in ("a/screenshot.png", "b/screenshot.png", "assets/hero.png", "screenshot.png"):
-        _w(ws, rel, "img")
+        _shot(ws, rel, "img")
     store.register_file_artifact(tid, "kept.md")
     sweep_project_workspace(store, pid)
     assert not (ws / "a/screenshot.png").exists() and not (ws / "b/screenshot.png").exists()
@@ -366,15 +377,19 @@ def test_a_file_only_the_goal_names_survives(store):
 
 
 def test_a_named_debris_file_is_still_debris(store):
-    # naming never rescues categorical debris (pinned rule of the sweep)
+    # naming never rescues KNOWN debris (pinned rule of the sweep). §5AT: this test used `temp_probe.py`
+    # and asserted it was swept — a name prefix is no longer a reason to remove anything, so that file
+    # stays, and the pinned rule is shown on a file that IS on the removal list.
     pid = store.create_project("P", goal="g")
     ws = _ws(store, pid)
-    tid = ProjectPlan(store, pid).add_task("Run temp_probe.py, log to run.log")
+    tid = ProjectPlan(store, pid).add_task("Run temp_probe.py through .browser_runner.py, log to run.log")
     _w(ws, "kept.md", "r")
     _w(ws, "temp_probe.py", "x")
+    _w(ws, ".browser_runner.py", "x")
     store.register_file_artifact(tid, "kept.md")
     sweep_project_workspace(store, pid)
-    assert not (ws / "temp_probe.py").exists()
+    assert not (ws / ".browser_runner.py").exists()
+    assert (ws / "temp_probe.py").exists()
 
 
 def test_a_symlink_named_by_a_task_is_not_kept(store, tmp_path):
@@ -385,8 +400,11 @@ def test_a_symlink_named_by_a_task_is_not_kept(store, tmp_path):
     outside = _w(tmp_path, "outside.png", "secret")
     (ws / "link.png").symlink_to(outside)
     store.register_file_artifact(tid, "kept.md")
-    sweep_project_workspace(store, pid)
-    assert not (ws / "link.png").exists() and outside.exists()
+    res = sweep_project_workspace(store, pid)
+    # §5AT: this asserted the link was REMOVED (every link was scratch). A link is not on the removal list
+    # now; what the test is about still holds: naming it does not make it a kept deliverable.
+    assert "link.png" not in (res.get("kept_named") or []) and outside.exists()
+    assert (ws / "link.png").is_symlink() and res["deleted"] == []
 
 
 def test_the_tidy_keeps_an_old_media_file_a_task_names(store):
@@ -395,8 +413,7 @@ def test_the_tidy_keeps_an_old_media_file_a_task_names(store):
     ProjectPlan(store, pid).add_task("Draw the title art → assets/title.png")
     old = time.time() - 48 * 3600
     for rel in ("assets/title.png", "screenshot.png"):
-        p = _w(ws, rel, "img")
-        os.utime(p, (old, old))
+        _shot(ws, rel, "img", mtime=old)
     tidy_project_workspace(store, pid)
     assert (ws / "assets/title.png").exists()
     assert not (ws / "screenshot.png").exists()
@@ -408,7 +425,7 @@ def test_unreadable_tasks_fall_back_to_the_other_protections(store):
     tid = ProjectPlan(store, pid).add_task("t")
     _w(ws, "kept.md", "r")
     _w(ws, "final.pdf", "doc")
-    _w(ws, "shot.png", "img")
+    _shot(ws, "shot.png", "img")
     store.register_file_artifact(tid, "kept.md")
 
     def boom(*_a, **_k):
@@ -429,7 +446,7 @@ def test_a_swept_file_is_reported_as_removed_not_as_never_created(tmp_path):
     out, dropped = _drop_missing_download_links(text, tmp_path, swept=swept)
     assert dropped == ["projects/6d1dd19e8b5a/report.pdf"]
     assert "not created" not in out
-    assert "[file removed: report.pdf — the project's cleanup deleted it after it was created]" in out
+    assert "[file removed: report.pdf — the project's cleanup moved it to the trash after it was created]" in out
 
 
 @pytest.mark.parametrize("swept", [
@@ -478,13 +495,13 @@ def test_the_real_sweep_marks_what_the_notice_reads(store, tmp_path):
     ws = _ws(store, pid)
     tid = ProjectPlan(store, pid).add_task("t")
     _w(ws, "kept.md", "r")
-    _w(ws, "shot.png", "img")
+    _shot(ws, "shot.png", "img")
     store.register_file_artifact(tid, "kept.md")
     sweep_project_workspace(store, pid)
     swept = _fresh_removal_marks(SimpleNamespace(project_store=store))
     out, _ = _drop_missing_download_links(
         f"![s](/api/download/projects/{pid}/shot.png)", store.sandbox_root, swept=swept)
-    assert "cleanup deleted it" in out
+    assert "cleanup moved it to the trash" in out
 
 
 def _agent_tree():
@@ -676,15 +693,15 @@ def test_a_big_sweep_still_says_removed_for_its_last_file(store):
     tid = ProjectPlan(store, pid).add_task("t")
     _w(ws, "kept.md", "r")
     for i in range(80):
-        _w(ws, f"a_shots/s{i:02d}.png", "img")
-    _w(ws, "z_out/chart.png", "img")
+        _shot(ws, f"a_shots/s{i:02d}.png", "img")
+    _shot(ws, "z_out/chart.png", "img")
     store.register_file_artifact(tid, "kept.md")
     res = sweep_project_workspace(store, pid)
     assert len(res["deleted"]) == 81
     swept = _fresh_removal_marks(SimpleNamespace(project_store=store))
     out, _ = _drop_missing_download_links(
         f"[c](/api/download/projects/{pid}/z_out/chart.png)", store.sandbox_root, swept=swept)
-    assert "cleanup deleted it" in out
+    assert "cleanup moved it to the trash" in out
 
 
 def test_a_deep_media_deliverable_named_by_its_path_survives(store):
@@ -702,7 +719,7 @@ def test_the_tidy_keeps_a_chart_picture_of_a_reply(store):
     ws = _ws(store, pid)
     old = time.time() - 48 * 3600
     for rel in ("chart_energy_3fa9c1.chart.png", "chart_energy_3fa9c1.chart.json", "screenshot.png"):
-        os.utime(_w(ws, rel, "x"), (old, old))
+        _shot(ws, rel, "x", mtime=old)       # §5AT: even recorded as a screenshot, a chart file is never taken
     tidy_project_workspace(store, pid)
     assert (ws / "chart_energy_3fa9c1.chart.png").exists() and (ws / "chart_energy_3fa9c1.chart.json").exists()
     assert not (ws / "screenshot.png").exists()
@@ -714,7 +731,7 @@ def test_the_done_sweep_keeps_the_chart_of_a_reply(store):
     ws = _ws(store, pid)
     tid = ProjectPlan(store, pid).add_task("Wrote app.py")
     for rel in ("app.py", "chart_energy_3fa9c1.chart.png", "chart_energy_3fa9c1.chart.json", "shot.png"):
-        _w(ws, rel, "x")
+        _shot(ws, rel, "x")                  # §5AT: even recorded as a screenshot, a chart file is never taken
     store.register_file_artifact(tid, "app.py")
     sweep_project_workspace(store, pid)
     assert (ws / "chart_energy_3fa9c1.chart.png").exists() and (ws / "chart_energy_3fa9c1.chart.json").exists()

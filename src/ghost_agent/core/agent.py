@@ -12558,8 +12558,9 @@ def _drop_missing_download_links(text, sandbox_root, swept=None) -> tuple:
             # §4SS: req b45ec99f's reply said "[no such file: report.pdf — it
             # was not created] (81 KB)" — the file WAS created; the DONE
             # sweep removed it 40 s later. Say what really happened.
+            # (§5AT: a cleanup MOVES to the 30-day trash; it never deletes.)
             return (f"[file removed: {os.path.basename(name)} — the project's "
-                    f"cleanup deleted it after it was created]{tail}")
+                    f"cleanup moved it to the trash after it was created]{tail}")
         return f"[no such file: {os.path.basename(name)} — it was not created]{tail}"
     try:
         out = _DOWNLOAD_LINK_RE.sub(_sub, text)
@@ -17220,12 +17221,17 @@ class GhostAgent:
             _sb = getattr(self.context, "sandbox_dir", None)
             if isinstance(_sb, (str, Path)):
                 from ..tools.turn_scratch import sweep_due as _sweep
-                _gone = _sweep(_sb, self._turn_scratch_system_dir())
+                # §5AT r2: off the event loop — it reads project files to see whether a due file is in use
+                _gone = await asyncio.to_thread(
+                    _sweep, _sb, self._turn_scratch_system_dir(),
+                    store=getattr(self.context, "project_store", None))   # §5AT m1
                 if _gone:
-                    self._safe_pretty_log(
-                        "Workspace Cleanup",
-                        f"moved {len(_gone)} file(s) the agent made only to check its work "
-                        f"to system/scratch_trash/: {', '.join(_gone[:6])}", icon=Icons.CLEANUP)
+                    from ..tools.turn_scratch import TRASH_KEEP_DAYS as _tkd
+                    _gone_line = (f"moved {len(_gone)} file(s) the agent made only to check its work "
+                                  f"to system/scratch_trash/ (kept {_tkd} days): {', '.join(_gone[:6])}")
+                    self._safe_pretty_log("Workspace Cleanup", _gone_line, icon=Icons.CLEANUP)
+                    # §5AT r2: the same record the idle tidy writes — the owner can learn what left a folder
+                    self._record_autonomous_activity("workspace_tidy", _gone_line)
         except Exception:      # noqa: BLE001 — never break the tick
             pass
 
@@ -17531,10 +17537,10 @@ class GhostAgent:
         # scaffolding AFTER it (live case: six unswept screenshots on
         # the DONE game project by the next morning), which the
         # operator was deleting by hand. This phase walks every project
-        # workspace and removes categorical debris + unregistered,
-        # unreferenced media older than TIDY_MIN_AGE_HOURS. Narrow by
-        # design: never touches source files or the keep-set — see
-        # workspace_cleanup.tidy_project_workspace.
+        # workspace and takes out the known debris (deleted) and the
+        # agent's own unreferenced screenshots (MOVED to the 30-day trash;
+        # §5AT: they were unlinked) older than TIDY_MIN_AGE_HOURS — nothing
+        # else, whatever its name or type: see workspace_cleanup._removable.
         if self._bio_scaled(900) < idle_secs <= self._bio_scaled(3600):
             since_last_tidy = (datetime.datetime.now()
                                - self._last_workspace_tidy_at).total_seconds()
@@ -17546,7 +17552,10 @@ class GhostAgent:
                     try:
                         from .workspace_cleanup import tidy_project_workspace
                         _tidy_deleted = 0
+                        _tidy_moved = 0                 # §5AT r2: screenshots, in the trash; the rest is deleted
                         _tidy_freed = 0
+                        _tidy_trash = set()
+                        _tidy_stuck = 0
                         _tidy_projects = await asyncio.to_thread(_tidy_store.list_projects)
                         _tidy_skipped = 0
                         for _tp in _tidy_projects:
@@ -17557,19 +17566,24 @@ class GhostAgent:
                             if _tst.startswith("skipped") and _tst != "skipped: no project dir":
                                 _tidy_skipped += 1
                             _tidy_deleted += len(_ts.get("deleted") or [])
+                            _tidy_moved += len(_ts.get("moved") or [])
                             _tidy_freed += int(_ts.get("freed_bytes") or 0)
+                            _tidy_stuck += len(_ts.get("not_moved") or [])
+                            if _ts.get("trash"):
+                                _tidy_trash.add(str(_ts["trash"]).rsplit("/", 1)[0])
+                        # §5AT: the owner can learn what was moved and where — the idle line and the
+                        # activity record both name the trash folder and the count
+                        from .workspace_cleanup import tidy_note
+                        _tidy_line = tidy_note(_tidy_moved, sorted(_tidy_trash), _tidy_freed, _tidy_stuck,
+                                               _tidy_deleted - _tidy_moved)
                         _idle_notes["tidy"] = (
-                            f"removed {_tidy_deleted} file(s), {_tidy_freed / 1024:,.0f} KB freed"
-                            if _tidy_deleted else
+                            _tidy_line if (_tidy_deleted or _tidy_stuck) else
                             f"nothing to remove in {len(_tidy_projects) - _tidy_skipped} "
                             "project workspace(s)") + (
                             f" ({_tidy_skipped} not checked)" if _tidy_skipped else "")
-                        if _tidy_deleted:
+                        if _tidy_deleted or _tidy_stuck:
                             self._record_autonomous_activity(
-                                "workspace_tidy",
-                                f"removed {_tidy_deleted} debris file(s) "
-                                f"({_tidy_freed:,} bytes) across project "
-                                "workspaces")
+                                "workspace_tidy", _tidy_line + " across project workspaces")
                     except Exception as e:
                         logger.warning(f"Workspace tidy phase failed: {e}")
                         _idle_notes["tidy"] = "FAILED (see the warning above)"
@@ -35298,7 +35312,7 @@ class GhostAgent:
             key = conversation_fingerprint(body.get("messages") if isinstance(body, dict) else None)
         from ..tools.projects import _probe_turn_now
         from ..utils.logging import is_probe_request_id as _is_probe_id
-        if _is_probe_id(req_id) or _probe_turn_now():
+        if _is_probe_id(req_id) or _probe_turn_now(nested=False):     # (nested: this turn's scope is as before)
             # a probe keeps a key (its preview → confirm turns pair up) but
             # never reads or writes a focus row
             return RequestScope(conversation_key=key, origin=ORIGIN_PROBE, context=self.context)
@@ -35311,6 +35325,10 @@ class GhostAgent:
                           requester_role: str = "", requester_member: str = "", scope=None):
         req_id = request_id or str(uuid.uuid4())[:8]
         token = request_id_context.set(req_id)
+        # §5AT r2 F4: a probe turn is the probe ROOT of every turn it starts (a `sub-…` leaf's id read as
+        # background and wrote into the owner's project) — `utils.logging.request_kind`
+        from ..utils.logging import enter_probe_turn as _enter_probe, leave_probe_turn as _leave_probe
+        _probe_root_handle = _enter_probe(req_id)
         # §4MX r2: the conversation's user turns, counted on the REQUEST as
         # the client sent it — the working list later also carries mid-turn
         # user-role steers ("SYSTEM ALERT …"), which made a steered one-shot
@@ -38011,6 +38029,7 @@ class GhostAgent:
             pretty_log("Request Finished",
                        special_marker=("STREAMING" if _stream_owns_unregister else "END"))
             request_id_context.reset(token)
+            _leave_probe(_probe_root_handle)                                # §5AT r2 F4
             try:
                 request_origin_context.reset(_origin_token)
             except Exception:  # noqa: BLE001 — cross-context reset; never break the finally
@@ -41792,7 +41811,8 @@ class GhostAgent:
             # §4RZ step 4: a file a mid-turn message names is the user's too
             user_text = _request_with_added(user_text, _rid)
             out = _ts.finish_turn(str(req_id or ""), reply_text, user_text, root,
-                                  self._turn_scratch_system_dir())
+                                  self._turn_scratch_system_dir(),
+                                  store=getattr(self.context, "project_store", None))   # §5AT m1
             if out["queued"]:
                 pretty_log("Workspace Cleanup",
                            f"{len(out['queued'])} file(s) this turn made only to check its work move to "

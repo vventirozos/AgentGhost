@@ -8,6 +8,15 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-28 — Project files and notes reviewed: clean-up keeps your files, edits can be undone, projects stay apart
+
+- **Clean-up.** Finishing or tidying a project now removes only caches and similar generated files, and the agent's own screenshots that nothing uses (those go to a trash for 30 days). Before, it deleted uploaded and generated pictures nobody had registered, and files with unusual names or types.
+- **Undo.** Editing a file, uploading over one or writing a report over one now keeps the earlier version for 14 days, as overwrites and deletes already did. Several changes in one request keep one version: the file as it was before the request. A failed edit puts the file back.
+- **Projects stay apart.** A project's folder can no longer be a link into another project, and deleting one cannot touch another's files. The change log keeps an entry it could not write and tries again, with the right files.
+- **Tests stay out.** A test request, and anything it starts, can no longer write, move or delete files in your projects, and your own "create" never opens a test's project.
+- **Project notes.** Notes written in a project belong to that project, and a restart or a crash no longer replaces them with older ones. When free chat has a note of the same name, the answer says so.
+- **Erase everything** also clears the text of your requests from the project records. (§5AT)
+
 ## 2026-12-28 — Memory reviewed end to end: forget reaches everything, stores cannot be lost quietly, the address opens only when asked
 
 - **Forget.** A forget now tests every stored fact for the name, not only the 20 nearest, so "done" means done. It also reaches the old diary entries and the graded past turns (more than five matches are shown and kept until you say so), and removes earlier values of a graph fact. A conversation summary that only mentions the word is listed and kept; for a family member it is removed. A name no longer takes other words with it ("Tony" does not remove "tonight"), and a word inside a school or company name does not count as a family member.

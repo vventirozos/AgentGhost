@@ -408,6 +408,7 @@ async def test_a_file_read_whole_gets_no_note_but_still_a_version(req, tmp_path)
 
 
 def test_the_store_keeps_the_newest_versions_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(FV, "MIN_AGE_BEFORE_PRUNE_S", 0.0)        # §5AT r2 F1: a version under an hour old stays
     p = tmp_path / "a.txt"
     for n in range(FV.KEEP_PER_FILE + 3):
         p.write_text(f"v{n}\n")

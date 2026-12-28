@@ -62,10 +62,8 @@ def _off_context(n):
 #: stale entry (the call no longer exists) fails its own test, so this list
 #: cannot rot into a silencer.
 ENUM_EXEMPTIONS = {
-    ("load_workspace", "clear"):
-        "scratchpad.clear() is an in-memory dict reset, no IO",
-    ("load_workspace", "restore_state"):
-        "scratchpad.restore_state() rebuilds an in-memory dict from the body",
+    ("save_workspace", "export_hidden"):
+        "§5AT: a list copy of an in-memory dict under the pad's lock, no IO",
     ("chat_proxy", "stream_openai"):
         "an async generator consumed with `async for` — the streaming "
         "inference path itself, not a blocking call to wrap",

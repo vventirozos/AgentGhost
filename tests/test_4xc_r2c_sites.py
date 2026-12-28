@@ -82,17 +82,25 @@ def test_P3_the_project_map_is_never_written_through_a_swapped_workspace(tmp_pat
     ws = Path(store.get_project(pid)["workspace_dir"])
     host = _host_twin(tmp_path, ws.name)
     import ghost_agent.memory.projects as MP
-    real = MP._contained_workspace
+    real = MP.project_folder                            # §5AT: the one answer to "the folder of project X"
 
-    def checked_then_swap(st, w):                       # the workspace's last check, then the swap
-        out = real(st, w)
-        _swap_for_link(sb / "projects", host)
+    answers = []
+
+    def checked_then_swap(st, p, **kw):                 # the workspace's last check, then the swap
+        out = real(st, p, **kw)
+        answers.append(out)
+        if len(answers) == 1:
+            _swap_for_link(sb / "projects", host)
         return out
-    monkeypatch.setattr(MP, "_contained_workspace", checked_then_swap)
+    monkeypatch.setattr(MP, "project_folder", checked_then_swap)
     try:
         store.render_project_map(pid)
     except Exception:  # noqa: BLE001 — a refusal may surface; the host is what is judged
         pass
+    # §5AT r2: judged OUTSIDE the try (inside the hook it sat under this test's own `except Exception` and
+    # could never fail): the render asked for the folder, got it, and the swap happened after that answer
+    assert answers and answers[0] is not None, "the render never reached the folder check: nothing was swapped"
+    assert (sb / "projects").is_symlink()
     assert not (host / ws.name / "PROJECT_MAP.md").exists(), "PROJECT_MAP.md written into a HOST folder"
 
 

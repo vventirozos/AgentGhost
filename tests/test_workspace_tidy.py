@@ -5,8 +5,10 @@ post-completion debugging keep producing screenshots and scaffolding
 AFTER it (live case: the game project rolled DONE at 21:41 and had six
 unswept screenshots by the next morning), which the operator deleted by
 hand. `tidy_project_workspace` is the recurring counterpart: safe on any
-status, deletes only categorical debris + unregistered, unreferenced,
-age-gated media; never touches source files or the keep-set.
+status. §5AT: it MOVES to the 30-day trash only known debris and the
+screenshots the AGENT took (`_took` below = the browser tool's note) that
+nothing references; a picture the agent did not take is never a candidate
+(tests/test_5at_sweep.py pins that side).
 """
 
 import sys
@@ -48,6 +50,13 @@ def _age(path, hours):
     os.utime(path, (old, old))
 
 
+def _took(*paths):
+    """§5AT: the agent's browser took these pictures (noted at the time the file was last written)."""
+    from ghost_agent.tools.turn_scratch import note_agent_screenshot
+    for p in paths:
+        note_agent_screenshot(p, t=os.stat(p).st_mtime)
+
+
 def test_tidy_deletes_old_unregistered_screenshots_keeps_source(store, pid):
     ws = _ws(store, pid)
     (ws / "index.html").write_text("<html>game</html>")
@@ -56,6 +65,7 @@ def test_tidy_deletes_old_unregistered_screenshots_keeps_source(store, pid):
     (ws / "game_screenshot.png").write_bytes(b"p" * 100)
     _age(ws / "debug_start.png", 30)
     _age(ws / "game_screenshot.png", 30)
+    _took(ws / "debug_start.png", ws / "game_screenshot.png")
 
     s = tidy_project_workspace(store, pid)
     assert sorted(s["deleted"]) == ["debug_start.png", "game_screenshot.png"]
@@ -76,6 +86,7 @@ def test_tidy_age_gate_protects_fresh_screenshots(store, pid):
 def test_tidy_explicit_call_with_zero_age_gate(store, pid):
     ws = _ws(store, pid)
     (ws / "fresh.png").write_bytes(b"p")
+    _took(ws / "fresh.png")
     s = tidy_project_workspace(store, pid, min_age_hours=0.0)
     assert s["deleted"] == ["fresh.png"]
 
@@ -93,6 +104,7 @@ def test_tidy_keeps_registered_and_referenced_media(store, pid):
     (ws / "shot.png").write_bytes(b"p" * 10)
     for f in ("logo.png", "sprites.png", "shot.png"):
         _age(ws / f, 48)
+        _took(ws / f)
 
     s = tidy_project_workspace(store, pid)
     assert s["deleted"] == ["shot.png"]
@@ -187,6 +199,7 @@ def test_tidy_dry_run_touches_nothing(store, pid):
     ws = _ws(store, pid)
     (ws / "shot.png").write_bytes(b"p")
     _age(ws / "shot.png", 48)
+    _took(ws / "shot.png")
     s = tidy_project_workspace(store, pid, dry_run=True)
     assert s["deleted"] == ["shot.png"]
     assert (ws / "shot.png").exists()
@@ -198,10 +211,11 @@ def test_tidy_logs_one_event_with_counts(store, pid):
     (ws / "b.png").write_bytes(b"p")
     for f in ("a.png", "b.png"):
         _age(ws / f, 48)
+        _took(ws / f)
     tidy_project_workspace(store, pid)
     ev = store.list_events(pid, limit=5, event_type="workspace_tidy")
     assert len(ev) == 1
-    assert ev[0]["payload"]["deleted_count"] == 2
+    assert ev[0]["payload"]["moved_to_trash"] == 2
 
 
 def test_tidy_works_on_done_projects(store, pid):
@@ -209,6 +223,7 @@ def test_tidy_works_on_done_projects(store, pid):
     store.update_project(pid, status="DONE")
     (ws / "post_done_shot.png").write_bytes(b"p")
     _age(ws / "post_done_shot.png", 48)
+    _took(ws / "post_done_shot.png")
     s = tidy_project_workspace(store, pid)
     assert s["deleted"] == ["post_done_shot.png"]
 
@@ -234,6 +249,7 @@ async def test_cleanup_action_runs_tidy_without_age_gate(store, pid, tmp_path):
     from ghost_agent.memory.scratchpad import Scratchpad
     ws = _ws(store, pid)
     (ws / "fresh_shot.png").write_bytes(b"p" * 7)
+    _took(ws / "fresh_shot.png")
     context = SimpleNamespace(
         project_store=store,
         scratchpad=Scratchpad(persist_path=tmp_path / "sp.db"),
@@ -241,7 +257,7 @@ async def test_cleanup_action_runs_tidy_without_age_gate(store, pid, tmp_path):
         current_project_id=pid, llm_client=None,
     )
     out = json.loads(await tool_manage_projects(context, action="cleanup"))
-    assert out["deleted"] == ["fresh_shot.png"]
+    assert out["moved_to_trash"] == ["fresh_shot.png"]
     assert not (ws / "fresh_shot.png").exists()
 
 

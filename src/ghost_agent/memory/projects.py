@@ -300,28 +300,122 @@ def _ws_write(store, ws_path, name: str, data: bytes) -> Path:
     return target
 
 
-def _contained_workspace(store, ws):
-    """Resolve a project workspace and refuse one that escapes the sandbox.
+#: §5AT S-M1/m5: what a project id may look like where it names a FOLDER — one plain path component (the store
+#: makes 12 hex characters; older rows may be other plain tokens). "", ".", "..", "a/b" never name a folder.
+_FOLDER_ID_RE = re.compile(r"[0-9a-z][0-9a-z_-]{0,63}\Z")
 
-    Returns the resolved Path, or None when it leaves `sandbox_root` (which
-    a symlinked project directory does). `delete_project` already resolves
-    and contains its workspace 1300 lines below; these writers did not.
-    """
-    from pathlib import Path as _P
-    try:
-        resolved = _P(ws).resolve()
-    except (OSError, ValueError):
-        return None
+
+def _folder_state(store, project_id: str):
+    """§5AT S-M1: ``(path, state)`` of the folder of project ``project_id`` — THE one place that answers it.
+
+    The folder of project X is ``<sandbox_root>/projects/<X>``, spelled, never resolved: an entry of that
+    name that is a LINK is not X's folder (a program in the sandbox can make ``projects/<A>`` a link to
+    ``<B>``; every reader and writer that resolved it then worked in B's folder under A's name: A's map and
+    change log written over B's, and a delete of A moved B's files to the trash). States: "dir" (a real
+    folder), "absent" (nothing there yet), "link" (a link sits at that name), "refused" (no sandbox root,
+    an id that is not one plain name, a `projects` folder that is itself a link, or a non-folder there).
+    ``path`` is None only for "refused". No logging here: the briefing asks on every turn."""
+    import stat as _st
+    pid = _canon_id(project_id)
     root = getattr(store, "sandbox_root", None)
-    if not root:
-        return resolved          # unscoped store (tests) — nothing to contain
+    if not root or not _FOLDER_ID_RE.match(pid):
+        return None, "refused"
+    path = Path(root) / "projects" / pid
     try:
-        root_r = _P(root).resolve()
+        from ..utils.host_paths import lstat_under
+        st = lstat_under(Path(root).resolve(), path)
+    except FileNotFoundError:
+        return path, "absent"
     except (OSError, ValueError):
+        return None, "refused"               # `projects` (or the root) is not a plain folder chain
+    if _st.S_ISLNK(st.st_mode):
+        return path, "link"
+    if not _st.S_ISDIR(st.st_mode):
+        return None, "refused"
+    return path, "dir"
+
+
+_CASE_BLIND: Dict[str, bool] = {}
+_MOVED_SAID: set = set()
+
+
+def _disk_ignores_case(root) -> bool:
+    """Does the disk under ``root`` (a folder that exists) read `Data` and `data` as one name? Asked of the
+    disk itself: the same folder answers under the other spelling. False when it cannot be told."""
+    r = os.path.realpath(str(root))
+    hit = _CASE_BLIND.get(r)
+    if hit is None:
+        alt = r.swapcase()
+        try:
+            if alt == r or not os.path.isdir(r):
+                return False
+            hit = os.path.exists(alt) and os.path.samefile(r, alt)
+        except OSError:
+            return False
+        _CASE_BLIND[r] = hit
+    return hit
+
+
+def _names_the_folder(rec: str, path: Path, root) -> bool:
+    """§5AT r2 (R2-S2): is the recorded ``rec`` another SPELLING of ``path``? Both there: the disk says
+    (`os.path.samefile`). Else by text: links and `.`/`..` resolved, and case folded where the disk does."""
+    try:
+        if os.path.exists(rec) and os.path.exists(path):
+            return os.path.samefile(rec, path)
+        a, b = os.path.realpath(rec), os.path.realpath(path)
+    except (OSError, ValueError):
+        return False
+    return a == b or (_disk_ignores_case(root) and a.casefold() == b.casefold())
+
+
+def _recorded_before_a_move(rec: str, pid: str, root) -> bool:
+    """§5AT r2 (R2-S2): ``rec`` is `…/projects/<this id>` of ANOTHER data folder (another home, another
+    GHOST_HOME): the data folder was moved or copied and the rows still spell the old place. A path of
+    that shape INSIDE this sandbox is not that: it is some other folder of this sandbox."""
+    parts = Path(rec).parts
+    if len(parts) < 3 or parts[-1] != pid or parts[-2] != "projects":
+        return False
+    try:
+        a, r = os.path.realpath(rec), os.path.realpath(str(root))
+    except (OSError, ValueError):
+        return False
+    if _disk_ignores_case(root):
+        a, r = a.casefold(), r.casefold()
+    return not (a + os.sep).startswith(r + os.sep)
+
+
+def project_folder(store, project_id: str, *, recorded: Optional[str] = None) -> Optional[Path]:
+    """§5AT S-M1: the folder of project ``project_id`` (it may not exist yet), or None when there is none to
+    use: see `_folder_state`. Every host-side user of a project's folder asks this function; the pinned
+    helpers (`_ws_write`, `walk_in_sandbox`, …) then walk the SPELLED path, so a link put there after the
+    answer is refused by the walk itself.
+
+    ``recorded`` (the row's ``workspace_dir``, when the caller has the row) never CHOOSES the folder — the
+    answer is always ``<sandbox_root>/projects/<id>`` — it can only refuse it (§5AT r2, R2-S2):
+    another spelling of that folder (case in a parent on a disk that ignores case, a trailing slash, a
+    link on the way, `/var` for `/private/var`, a relative path) is that folder; `…/projects/<id>` of
+    another data folder means the data folder moved (said once per old place); only a record that names a
+    different folder (`<sandbox>/myapp`, another id) gives None."""
+    path, state = _folder_state(store, project_id)
+    if state not in ("dir", "absent"):
+        if state == "link":
+            logger.warning("project %s: projects/%s is a link, not the project's folder — not used",
+                           project_id, _canon_id(project_id))
         return None
-    if resolved != root_r and root_r not in resolved.parents:
-        return None
-    return resolved
+    rec = str(recorded or "").strip()
+    if not rec or Path(rec) == path:
+        return path
+    root = getattr(store, "sandbox_root", None)
+    if _names_the_folder(rec, path, root):
+        return path
+    if _recorded_before_a_move(rec, _canon_id(project_id), root):
+        said = (str(Path(rec).parent), str(path.parent))
+        if said not in _MOVED_SAID:
+            _MOVED_SAID.add(said)
+            logger.warning("projects recorded under %s are used from %s (the data folder was moved or copied; "
+                           "nothing at the old place is read or written)", said[0], said[1])
+        return path
+    return None
 
 
 #: files a released app WRITES at runtime (its database and sqlite's side
@@ -508,7 +602,14 @@ _REQUEST_ASK: Dict[str, str] = {}
 CHANGES_FOREIGN_NAME = "PROJECT_CHANGES.own.md"
 #: §4XC r2: the most of a written-over change log kept beside it in one go
 CHANGES_KEEP_MAX_BYTES = 8 * 1024 * 1024
-_CHANGE_SKIP_NAMES = {"PROJECT_CHANGES.md", "PROJECT_MAP.md", CHANGES_FOREIGN_NAME}
+#: §5AT m1: the first characters of the agent's own PROJECT_MAP.md, and where a file of that name that is
+#: NOT the agent's is kept before the map is written (appended, never lost)
+MAP_FILE_HEADER = "# PROJECT MAP — "
+MAP_FOREIGN_NAME = "PROJECT_MAP.own.md"
+#: §5AT r2 (R2-S6): the kept file's size limit, and the line `_keep_foreign_map` writes between two kept texts
+MAP_KEEP_MAX_BYTES = 1024 * 1024
+_MAP_KEPT_SEP = re.compile(r"\n\n<!-- kept \d{4}-\d\d-\d\d \d\d:\d\d from PROJECT_MAP.md -->\n")
+_CHANGE_SKIP_NAMES = {"PROJECT_CHANGES.md", "PROJECT_MAP.md", CHANGES_FOREIGN_NAME, MAP_FOREIGN_NAME}
 #: §4UM review M2: the agent-owned change log file's first line. §4UY P10: a file of that name without it is kept
 #: (moved to CHANGES_FOREIGN_NAME) and the log is written again — before, one overwrite stopped the file for good
 #: (a project's own CHANGELOG.md is ordinary content: its edits ARE changes)
@@ -544,8 +645,16 @@ _SYSTEM_BY_REQ_MAX = 200
 #: request's (a concurrent task turn's) write is not this request's change
 _RECENT_NOTES: Dict[str, Tuple[str, float]] = {}
 _PERSIST_LOCK = threading.Lock()
-#: §4UM round 2 m4: an entry whose write raised is kept and retried at the next flush, this many times at most
+#: §4UM round 2 m4: an entry whose write raised is kept and retried. §5AT r2 (R2-S4): it is NEVER dropped — the
+#: first this many failures are retried at the very next flush, later ones once per DEFERRED_SWEEP_MAX_AGE_S
+#: (and at every start: the entry stays in ``pending_changes.json``)
 FLUSH_MAX_ATTEMPTS = 3
+
+
+def _retry_due(e: Dict[str, Any], cutoff: float) -> bool:
+    """A pending entry whose write failed before: is it tried again at this flush?"""
+    return (int(e.get("attempts") or 0) < FLUSH_MAX_ATTEMPTS
+            or float(e.get("tried_at") or 0.0) < cutoff)
 
 
 def _abs_key(path) -> str:
@@ -615,9 +724,8 @@ def _skip_change_path(rel: str) -> bool:
 
 def _project_root(store, project_id: str) -> Optional[Path]:
     try:
-        ws = store._default_workspace(_canon_id(project_id))
-        root = _contained_workspace(store, ws) if ws else None
-        return root if root is not None and root.is_dir() else None
+        path, state = _folder_state(store, project_id)       # §5AT S-M1: never another project's folder
+        return path if state == "dir" else None
     except Exception:  # noqa: BLE001
         return None
 
@@ -701,8 +809,10 @@ def _pending_entry(store, project_id: str, key: str, ask: str = "", source: str 
         e = bucket[k] = {"store": store, "pid": project_id, "rid": key, "ask": str(ask or "")[:400],
                          "first": time.time(), "last": time.time(), "files": {}, "pushes": [],
                          "reopened_from": "", "source": source}
-    elif ask and not e["ask"]:
-        e["ask"] = str(ask)[:400]
+    else:
+        e.pop("found", None)                    # the request goes on: what a failed flush found is not all of it
+        if ask and not e["ask"]:
+            e["ask"] = str(ask)[:400]
     return e
 
 
@@ -1238,16 +1348,40 @@ def _covered(rel: str, f: Dict[str, Any], pushes: List[Dict[str, Any]]) -> bool:
     return False
 
 
+#: §5AT S-M2: the role of a file-map row the change log wrote itself (`_manifest_added`)
+ADDED_ROLE = "added"
+
+
+def _added_desc(num, why: str = "") -> str:
+    return f"added in change #{num}" + (f": {why}" if why else "")
+
+
+def _manifest_summary(store, project_id: str, num, summary: str) -> int:
+    """§5AT S-M2: the rows `_manifest_added` wrote for change ``num`` with no summary get it now (only rows
+    still exactly as written: role ADDED_ROLE, the bare text). Returns how many."""
+    bare, n = _added_desc(num), 0
+    try:
+        for rel, row in store.get_file_manifest(project_id).items():
+            if (row or {}).get("role") == ADDED_ROLE and (row or {}).get("desc") == bare:
+                n += bool(store.describe_file(project_id, rel, _added_desc(num, summary), role=ADDED_ROLE))
+    except Exception:  # noqa: BLE001
+        logger.debug("file map rows of change #%s not completed for %s", num, project_id, exc_info=True)
+    return n
+
+
 def _manifest_added(store, project_id: str, entry: Dict[str, Any]) -> None:
     """§4UY P11: a file a change ADDED enters the file manifest (it never did: the briefing's file map did not
-    know the app had a new part) — described by the change, unless the manifest already describes it."""
+    know the app had a new part) — described by the change, unless the manifest already describes it.
+    §5AT S-M2: by the change's SUMMARY (the agent's words) or by its number alone — never by the owner's
+    request text (a streamed reply has no summary yet at the flush, so the row quoted the request, and the
+    file map is in every briefing, in PROJECT_MAP.md and in whatever is deployed with the folder).
+    `set_change_summary` completes the bare row when the reply is whole."""
     try:
         mf = store.get_file_manifest(project_id)
-        why = str(entry.get("summary") or entry.get("ask") or "").strip()
+        why = str(entry.get("summary") or "").strip()
         for rel in entry.get("added") or []:
             if rel not in mf:
-                store.describe_file(project_id, rel, f"added in change #{entry.get('num')}"
-                                    + (f": {why}" if why else ""), role="added")
+                store.describe_file(project_id, rel, _added_desc(entry.get("num"), why), role=ADDED_ROLE)
     except Exception:  # noqa: BLE001
         logger.debug("added files not entered in the manifest for %s", project_id, exc_info=True)
 
@@ -1256,16 +1390,10 @@ def _manifest_removed(store, project_id: str, entry: Dict[str, Any]) -> None:
     """§4WF: a file a change REMOVED leaves the file manifest — when it is really gone from the folder (unknown
     is not gone: `files_not_on_disk` answers nothing without a folder to look at)."""
     try:
-        removed = {str(r).lower() for r in entry.get("removed") or []}
-        if not removed:
-            return
         # review 2: matched whatever the case (the folder had Readme.md, the row said README.md); a
-        # deliverable's row stays, as `present_file_manifest` keeps it (its description survives a rewrite)
-        keep = set(store.list_deliverables(project_id))
-        rows = [p for p in store.get_file_manifest(project_id) if p.lower() in removed and p not in keep]
-        gone = store.files_not_on_disk(project_id, rows) if rows else set()
-        if gone and store.forget_manifest_files(project_id, gone):
-            store.render_project_map(project_id)        # review 2: the map on disk went on naming them
+        # deliverable's row stays, as `present_file_manifest` keeps it (its description survives a rewrite);
+        # the map on disk is rendered again. §5AT: one rule with the sweeps (`forget_removed_files`).
+        store.forget_removed_files(project_id, entry.get("removed") or [])
     except Exception:  # noqa: BLE001
         logger.debug("removed files not taken out of the manifest for %s", project_id, exc_info=True)
 
@@ -1279,22 +1407,36 @@ def _write_pending(e: Dict[str, Any], reply: str = "") -> int:
     # §4UM round 2: only a request that ran a writing tool on the project has its folder diffed — a read, a
     # search or a screenshot is never a change. A DONE project reopens only at a write tool's noted path
     # (`note_project_write`), never from the diff alone.
-    files = _diffed_files(e) if e.get("wrote") and not e.get("files_done") else {}
+    # §5AT r3 (R3-S1): what the FIRST try found is the entry. A retry never compares the folder again: by then it
+    # holds what other requests did, and their files went into this request's entry.
+    found = e.get("found") if not e.get("files_done") else None
+    if isinstance(found, dict):
+        files = {r: dict(f) for r, f in (found.get("files") or {}).items()}
+    else:
+        found = None
+        files = _diffed_files(e) if e.get("wrote") and not e.get("files_done") else {}
     pushes = [] if e.get("pushes_done") else list(e["pushes"])
     # round 3 M2: a writing request on a folder that could not be compared is an entry even with no file named
     unlisted = bool(e.get("wrote") and e.get("write_evidence") and not e.get("files_done")
                     and e.get("snap") == "too_large" and not files and not e.get("recovered"))
-    if (e.get("wrote") and not files and not unlisted and e.get("snap") == "too_large" and not e.get("files_done")
+    if found is not None:
+        unlisted = bool(found.get("unlisted"))
+    elif (e.get("wrote") and not files and not unlisted and e.get("snap") == "too_large" and not e.get("files_done")
             and not e.get("recovered")):
         # round 5: a command with no visible write (a generator, `make`) on a folder too large to compare may
         # have changed files — said once, at INFO; no entry (a pinned `pytest` / `ls` must not make one)
         logger.info("change log: project %s is too large to compare; a command ran that may have changed files — "
                     "no change entry", pid)
-    if (files or unlisted) and not _planned_in_request(store, pid, rid, e["first"]):
+    if found is not None:
+        pass                                    # judged at the first try (a project released since: the change came first)
+    elif (files or unlisted) and not _planned_in_request(store, pid, rid, e["first"]):
         if str(proj.get("status") or "").upper() == "RELEASED":
             files, unlisted = {}, False         # immutable: never a change entry (changes go to create_version)
     else:
         files, unlisted = {}, False
+    if found is None and not e.get("files_done"):
+        e["found"] = {"files": {r: dict(f) for r, f in files.items()}, "unlisted": unlisted,
+                      "too_large": e.get("snap") == "too_large"}
     if files or unlisted:
         added = sorted(r for r, f in files.items() if f["kind"] == "added")
         changed = sorted(r for r, f in files.items() if f["kind"] == "changed")
@@ -1316,12 +1458,23 @@ def _write_pending(e: Dict[str, Any], reply: str = "") -> int:
             meta.update(source="task", task_id=e.get("task_id") or "")
         if e.get("recovered"):
             meta["recovered"] = True
-        if e.get("snap") == "too_large":
+        if e.get("snap") == "too_large" or (found or {}).get("too_large"):
             meta["folder_too_large"] = True
-        entry = store.add_change(pid, ts=last_t, req_id=rid, ask=e["ask"], added=added, changed=changed,
-                                 removed=removed, summary=_reply_summary(reply), deployed=deployed,
-                                 deployed_at=(max(p["t"] for p in pushes) if deployed and pushes else None),
-                                 url=url if deployed else "", render=not pushes, meta=meta or None)
+        # §5AT m2: a file dated in the future (an unpacked archive, a clock that ran ahead) dated the entry
+        # in the future too, and no later whole deploy ever counted as "after" it — an entry is never later
+        # than the moment it is written
+        last_t = min(last_t, time.time())
+        # §5AT r2 (R2-S5): a retry of a write that failed AFTER its row was committed (the file could not be
+        # rendered) adds no second row: the file is rendered again, nothing else. "Committed by the failed try"
+        # = the request has more rows than before this entry was first tried (a request that flushed twice has
+        # a row already: its second, failed entry is not that row and must still be written)
+        _rows = _change_rows(store, pid, rid)
+        _dup = bool(rid) and _rows > int(e.setdefault("rows_before", _rows))
+        entry = (store.render_changelog(pid) and None) if _dup else store.add_change(
+            pid, ts=last_t, req_id=rid, ask=e["ask"], added=added, changed=changed,
+            removed=removed, summary=_reply_summary(reply), deployed=deployed,
+            deployed_at=(max(p["t"] for p in pushes) if deployed and pushes else None),
+            url=url if deployed else "", render=not pushes, meta=meta or None)
         e["files_done"] = True                  # a retry after a failed deploy write adds no second entry
         if entry:
             n += 1
@@ -1367,24 +1520,33 @@ def flush_change_log(request_id: str, reply: str = "") -> int:
             _sys_mine = _SYSTEM_BY_REQ.get(rid) if rid else None
             for k in list(_PENDING_CHANGES):
                 b = _PENDING_CHANGES[k]
-                if b and all(e["last"] < cutoff and e["first"] < cutoff for e in b.values()):
-                    stale += list(_PENDING_CHANGES.pop(k).values())
+                # §5AT m3: an entry whose write FAILED is tried again at the next flush, whoever's it is (it
+                # was put back under its own request, which never flushes again: it waited for the age cutoff,
+                # an hour, or for a restart). r2 (R2-S4): each failed entry by its own `_retry_due`.
+                fresh = [ek for ek, e in b.items() if not e.get("attempts")]
+                due = [ek for ek, e in b.items() if e.get("attempts") and _retry_due(e, cutoff)]
+                if fresh and all(b[ek]["last"] < cutoff and b[ek]["first"] < cutoff for ek in fresh):
+                    due += fresh
+                stale += [b.pop(ek) for ek in due]
+                if not b:
+                    _PENDING_CHANGES.pop(k, None)
         stores = {}
         for e, rep in [(x, reply) for x in mine] + [(x, "") for x in stale]:
             stores[id(e["store"])] = e["store"]
             try:
                 n += _write_pending(e, rep)
             except Exception:  # noqa: BLE001
-                # §4UM round 2 m4: kept pending (and on disk) — the next flush retries it, a few times at most
+                # §4UM round 2 m4: kept pending (and on disk) — a later flush retries it. §5AT r2 (R2-S4):
+                # never dropped (three quick flushes with a busy store lost the entry for good)
                 e["attempts"] = int(e.get("attempts") or 0) + 1
-                if e["attempts"] < FLUSH_MAX_ATTEMPTS:
-                    logger.warning("change log entry not written for %s (kept, retried at the next flush)",
-                                   e.get("pid"), exc_info=True)
-                    with _DEFERRED_LOCK:
-                        _PENDING_CHANGES.setdefault(str(e["rid"]), {})[f"{id(e['store'])}:{e['pid']}"] = e
-                else:
-                    logger.warning("change log entry for %s dropped after %d failed writes", e.get("pid"),
-                                   e["attempts"], exc_info=True)
+                e["tried_at"] = time.time()
+                logger.warning("change log entry not written for %s (kept; failed %d time%s, retried %s)",
+                               e.get("pid"), e["attempts"], "" if e["attempts"] == 1 else "s",
+                               "at the next flush" if e["attempts"] < FLUSH_MAX_ATTEMPTS
+                               else f"every {int(DEFERRED_SWEEP_MAX_AGE_S // 3600)} hours and at the next start",
+                               exc_info=e["attempts"] <= FLUSH_MAX_ATTEMPTS)
+                with _DEFERRED_LOCK:
+                    _PENDING_CHANGES.setdefault(str(e["rid"]), {})[f"{id(e['store'])}:{e['pid']}"] = e
         for st in stores.values():
             _persist(st)
         if rid:
@@ -1407,17 +1569,29 @@ def set_change_summary(request_id: str, reply: str) -> int:
     for store in list(_KNOWN_STORES):
         try:
             with store._lock, store._connect() as conn:
-                rows = conn.execute("SELECT id, project_id FROM project_changes WHERE req_id = ? AND kind = 'change' "
-                                    "AND summary = ''", (rid,)).fetchall()
+                rows = conn.execute("SELECT id, project_id, num FROM project_changes WHERE req_id = ? "
+                                    "AND kind = 'change' AND summary = ''", (rid,)).fetchall()
                 for r in rows:
                     conn.execute("UPDATE project_changes SET summary = ? WHERE id = ?", (summary, r["id"]))
                 conn.commit()
+            for r in rows:
+                _manifest_summary(store, r["project_id"], r["num"], summary)
             for pid in {r["project_id"] for r in rows}:
                 store.render_changelog(pid)
             n += len(rows)
         except Exception:  # noqa: BLE001
             logger.debug("change summary not set for %s", rid, exc_info=True)
     return n
+
+
+def _change_rows(store, project_id: str, rid: str) -> int:
+    """How many change entries the log holds for (project, request). Raises when the store cannot be read (the
+    entry then stays pending: "none" would write a committed one again)."""
+    if not rid:
+        return 0
+    with store._lock, store._connect() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM project_changes WHERE project_id = ? AND req_id = ? "
+                                "AND kind = 'change'", (project_id, rid)).fetchone()[0])
 
 
 def _already_logged(store, project_id: str, rid: str) -> set:
@@ -1439,6 +1613,11 @@ def recover_pending_changes(store) -> int:
     row was written (a row that fails stays pending: retried at a later flush); a corrupt file is moved aside
     to ``pending_changes.json.bad`` with one warning."""
     n = 0
+    try:                                        # §5AT S-M2, and r2 (R2-S1): folders no project lists are SAID
+        store.finish_deleted_folders()
+        store._forget_old_tombstones()
+    except Exception:  # noqa: BLE001
+        logger.debug("deleted projects not looked at", exc_info=True)
     try:
         path = Path(store.memory_dir) / PENDING_FILE
         if not path.exists():
@@ -1458,7 +1637,9 @@ def recover_pending_changes(store) -> int:
             _logged = _already_logged(store, str(r["pid"]), str(r.get("rid") or ""))
             e = dict(r, store=store, recovered=True)
             # round 3: what the flush already wrote (a kill between its two writes) is not written again; the rest is
-            if "change" in _logged or not r.get("files"):
+            # (an entry whose write was TRIED before the stop knows how many rows were there: `_write_pending` judges)
+            if ("change" in _logged and r.get("rows_before") is None) or not (
+                    r.get("files") or (r.get("found") or {}).get("files") or (r.get("found") or {}).get("unlisted")):
                 e["files_done"] = True
             if "deploy" in _logged or not r.get("pushes"):
                 e["pushes_done"] = True
@@ -1569,9 +1750,8 @@ def folder_layout(store, project_id: str, max_files: int = 60) -> List[str]:
     """§4UM: the project's files as they are on disk now (project-relative, sorted; dotfiles, caches and
     dependency folders left out) — the briefing's layout, never a stale record. Last entry "(+N more)"."""
     try:
-        ws = store._default_workspace(_canon_id(project_id))
-        root = _contained_workspace(store, ws) if ws else None
-        if root is None or not root.is_dir():
+        ws, _state = _folder_state(store, project_id)        # §5AT S-M1: never another project's folder
+        if _state != "dir":
             return []
         out: List[str] = []
         extra = 0
@@ -1797,6 +1977,17 @@ class ProjectStore:
                 ok = "wait_on" in {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
         except sqlite3.Error:
             ok = False
+        if not ok:
+            # §5AT m15: a column that could not be added at start (the database was busy) was never tried
+            # again, and `add_task` writes `kind` whatever the table has — every new task failed until a
+            # restart. Tried again here, before each write that needs the columns.
+            try:
+                with self._lock, self._connect() as conn:
+                    self._migrate(conn)
+                    conn.commit()
+                    ok = "wait_on" in {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            except sqlite3.Error:
+                ok = False
         if ok:
             self._wait_cols_ok = True
         return ok
@@ -2315,9 +2506,12 @@ class ProjectStore:
         # Resolve the workspace path BEFORE deleting the row.
         _note_trash(self, project_id, "none")     # §4UY P20 r3: what happened to its folder (`deleted_folder`)
         proj = self.get_project(project_id)
-        ws_str = (proj or {}).get("workspace_dir")
-        if not ws_str and self.sandbox_root:
-            ws_str = str(self.sandbox_root / "projects" / project_id)
+        # §5AT m5: only a project's own id reaches a folder. "" made `projects/` itself the folder and
+        # "../notes" the owner's `notes/` (both went to the trash); an id with no row is acted on only when
+        # the store deleted that very project before (its tombstone) — the repair of a delete that was
+        # killed between the row and the folder (m6).
+        if not proj and not (_FOLDER_ID_RE.match(project_id) and self._was_deleted(project_id)):
+            return False
 
         with self._lock, self._connect() as conn:
             # Tombstone BEFORE the row goes: the FK cascade wipes tasks,
@@ -2349,17 +2543,106 @@ class ProjectStore:
             except Exception as e:  # noqa: BLE001
                 logger.warning("Could not remove kept probe transcripts for %s: %s", project_id, e)
 
-        # Remove the on-disk workspace, but ONLY if it's safely contained in
-        # the sandbox root (never the root itself, never an outside path).
-        if ws_str and self.sandbox_root:
+        self._forget_old_tombstones()
+        self._remove_project_folder(project_id, (proj or {}).get("workspace_dir"))
+        return deleted
+
+    def _was_deleted(self, project_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            return conn.execute("SELECT 1 FROM deleted_projects WHERE id = ? LIMIT 1",
+                                (_canon_id(project_id),)).fetchone() is not None
+
+    #: §5AT S-M2: a deleted project's title and goal (the owner's words) stay in its tombstone only as long as
+    #: its folder stays in the trash; `find_deleted_similar` reads the last day of them
+    TOMBSTONE_TEXT_KEEP_DAYS = 30
+
+    def _forget_old_tombstones(self) -> int:
+        """§5AT S-M2: tombstones older than TOMBSTONE_TEXT_KEEP_DAYS lose their title and goal (the row —
+        the fact that the id was deleted — stays). Returns how many were emptied. Never raises."""
+        try:
+            cutoff = _now() - self.TOMBSTONE_TEXT_KEEP_DAYS * 86400.0
+            with self._lock, self._connect() as conn:
+                cur = conn.execute("UPDATE deleted_projects SET title = '', goal = '' "
+                                   "WHERE deleted_at < ? AND (title != '' OR goal != '')", (cutoff,))
+                conn.commit()
+                return int(cur.rowcount or 0)
+        except sqlite3.Error:
+            logger.warning("old deleted-project records not emptied", exc_info=True)
+            return 0
+
+    def finish_deleted_folders(self) -> List[str]:
+        """§5AT r2 (R2-S1): folders that sit at ``projects/<id>`` for an id the store deleted and no project
+        lists (a delete killed between its two steps; a folder the operator put back from the trash; files a
+        job wrote after the delete). NOTHING is moved and nothing is removed here — a start is unattended,
+        and round 1's move took a restored folder back to the trash at every start. One WARNING per folder
+        names it and its size; what happens to it is the operator's choice. Returns the ids. Never raises."""
+        found: List[str] = []
+        try:
+            if not self.sandbox_root:
+                return found
+            with self._lock, self._connect() as conn:
+                ids = [r[0] for r in conn.execute(
+                    "SELECT DISTINCT d.id FROM deleted_projects d "
+                    "WHERE NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = d.id)").fetchall()]
+            for pid in ids:
+                if not _FOLDER_ID_RE.match(str(pid)):
+                    continue
+                path, state = _folder_state(self, pid)
+                if state not in ("dir", "link"):
+                    continue
+                found.append(pid)
+                logger.warning("projects/%s (%s) is not listed by any project; move it to the trash or delete "
+                               "it yourself — it is left as it is: %s", pid,
+                               "a link" if state == "link" else self._folder_size_text(path), path)
+        except Exception:  # noqa: BLE001
+            logger.warning("folders of deleted projects not looked at", exc_info=True)
+        return found
+
+    #: how many entries `_folder_size_text` counts before it says "more than" (a start must not walk a disk)
+    ORPHAN_COUNT_MAX = 20000
+
+    def _folder_size_text(self, path: Path) -> str:
+        """"N files, X MB" of a folder in the sandbox, listed pinned (no link followed), capped."""
+        files = size = 0
+        more = False
+        try:
+            from ..utils.host_paths import walk_in_sandbox
+            for _top, _dirs, names, dfd in walk_in_sandbox(self.sandbox_root, path, with_fd=True):
+                for nm in names:
+                    if files >= self.ORPHAN_COUNT_MAX:
+                        more = True
+                        break
+                    files += 1
+                    try:
+                        size += os.stat(nm, dir_fd=dfd, follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+                if more:
+                    break
+        except Exception:  # noqa: BLE001
+            return "size not read"
+        return "%s%d file%s, %.1f MB" % ("more than " if more else "", files, "" if files == 1 else "s",
+                                         size / 1048576.0)
+
+    def _remove_project_folder(self, project_id: str, recorded: Optional[str]) -> None:
+        """The folder half of a hard delete (§5AT S-M1): only ``projects/<id>`` itself, as `_folder_state`
+        answers it. A LINK at that name is taken away as a link (what it points at is another project's
+        folder, or anything else in the sandbox: never moved, never emptied). Notes what happened for
+        `deleted_folder`: "trash", "removed", "kept" (could be neither moved nor removed: still on disk),
+        "none"."""
+        if self.sandbox_root:
             try:
-                ws_p = Path(ws_str).resolve()
                 root = Path(self.sandbox_root).resolve()
-                contained = ws_p != root and (
-                    ws_p.is_relative_to(root) if hasattr(ws_p, "is_relative_to")
-                    else str(ws_p).startswith(str(root) + "/")
-                )
-                if contained and ws_p.exists():
+                ws_p, _state = _folder_state(self, project_id)
+                rec = str(recorded or "").strip()
+                if _state == "dir" and rec and self.project_folder(project_id, recorded=rec) is None:
+                    _state = "refused"          # the row names another place: nothing of it is touched
+                if _state == "link":
+                    from ..utils.host_paths import unlink_under
+                    unlink_under(root, ws_p)
+                    logger.warning("deleted project %s: projects/%s was a link — the link is removed, what it "
+                                   "points at is untouched", project_id, project_id)
+                if _state == "dir":
                     # Restore writability first — a RELEASED workspace is
                     # chmod'd read-only and rmtree(ignore_errors) would
                     # silently leave the tree behind. Path-direct: the DB
@@ -2379,7 +2662,9 @@ class ProjectStore:
                             rmtree_under(root, ws_p)
                         except (OSError, ValueError) as e:
                             logger.warning("deleted project %s: its folder could not be removed: %s", project_id, e)
-                        _note_trash(self, project_id, "removed")
+                        # §5AT m7: "removed" was noted even when the removal failed too — said as it is
+                        _note_trash(self, project_id,
+                                    "removed" if _folder_state(self, project_id)[1] == "absent" else "kept")
                     # ⚠ the whole tree just went — stamp the removal mark
                     # (deleted=None = "everything") so a verdict in flight
                     # for this project reports could-not-check instead of
@@ -2394,7 +2679,6 @@ class ProjectStore:
                         pass
             except Exception as e:
                 logger.warning("Could not remove workspace for %s: %s", project_id, e)
-        return deleted
 
     def find_deleted_similar(self, title: str,
                              within_secs: float = 86400.0) -> Optional[Dict[str, Any]]:
@@ -2453,6 +2737,14 @@ class ProjectStore:
         if not path_str:
             return None
         path = Path(path_str)
+        if self.sandbox_root:
+            # §5AT S-M1: a link at projects/<id> (or a row that names another place) is not this project's
+            # folder — every caller treats None as "no workspace available". r2 (R2-S2): the folder is the
+            # one `project_folder` answers, not the row's spelling (a moved data folder: the old place)
+            path = self.project_folder(project_id, recorded=path_str)
+            if path is None:
+                logger.warning("project %s has no usable folder (a link, or not projects/<id>)", project_id)
+                return None
         try:
             _ws_mkdir(self, path)                   # §4XC r2: never through a planted link
         except Exception as e:
@@ -2979,6 +3271,21 @@ class ProjectStore:
         self.retire_constraints(project_id, reason="planned work finished")
         self._fire_project_done(project_id)
 
+    def project_folder(self, project_id: str, *, recorded: Optional[str] = None) -> Optional[Path]:
+        """§5AT S-M1: this project's folder, ``<sandbox_root>/projects/<id>``, or None when a link sits at
+        that name or the id / the recorded place is anything else (module `project_folder`)."""
+        return project_folder(self, project_id, recorded=recorded)
+
+    def _folder_for_write(self, project_id: str, recorded: str) -> Optional[Path]:
+        """Where the store writes its own files of a project. With a sandbox root: `project_folder`. A
+        store without one (tests) has nothing to compare with: the recorded folder, unless it is a link."""
+        if getattr(self, "sandbox_root", None):
+            return self.project_folder(project_id, recorded=recorded)
+        p = Path(str(recorded or ""))
+        if not str(recorded or "").strip() or p.is_symlink():
+            return None
+        return p
+
     def deleted_folder(self, project_id: str) -> str:
         """§4UY P20 review 3: what the last hard delete of ``project_id`` did with its folder — "trash" (moved to
         the host's project trash), "removed" (could not be moved: removed instead), "none" (no folder)."""
@@ -3112,6 +3419,9 @@ class ProjectStore:
 
         with self._lock, self._connect() as conn:
             num = None
+            # §5AT m8: the number is read and written under the WRITE lock — two store objects (two
+            # processes) read the same MAX and wrote the same number twice
+            conn.execute("BEGIN IMMEDIATE")
             if kind == "change":
                 row = conn.execute("SELECT MAX(num) AS m FROM project_changes "
                                    "WHERE project_id = ? AND kind = 'change'", (project_id,)).fetchone()
@@ -3288,7 +3598,7 @@ class ProjectStore:
             ws = (proj.get("workspace_dir") or "").strip() or self._default_workspace(_canon_id(project_id))
             if not ws:
                 return None
-            ws_path = _contained_workspace(self, ws)
+            ws_path = self._folder_for_write(project_id, ws)      # §5AT S-M1
             if ws_path is None or not ws_path.is_dir():
                 return None
             target = ws_path / self.CHANGELOG_NAME
@@ -3664,11 +3974,8 @@ class ProjectStore:
         """
         if not self.sandbox_root:
             return set()
-        try:
-            root = Path(self._default_workspace(project_id) or "")
-        except Exception:  # noqa: BLE001
-            return set()
-        if not root or not root.exists():
+        root, _state = _folder_state(self, project_id)       # §5AT S-M1: a link is not this project's folder
+        if _state != "dir":
             # The whole workspace is gone (deleted project, moved sandbox).
             # That is not evidence about individual files, and flagging all
             # of them would bury a real single-file loss in noise.
@@ -3681,11 +3988,8 @@ class ProjectStore:
         if root is None:
             if not self.sandbox_root:
                 return set()
-            try:
-                root = Path(self._default_workspace(project_id) or "")
-            except Exception:  # noqa: BLE001
-                return set()
-            if not root or not root.exists():
+            root, _state = _folder_state(self, project_id)   # §5AT S-M1
+            if _state != "dir":
                 return set()
         gone = set()
         for rel in paths:
@@ -3951,19 +4255,40 @@ class ProjectStore:
         desc = " ".join((description or "").split())[: self.MANIFEST_DESC_MAX]
         if rel is None or not desc:
             return False
+        try:                        # §5AT m12: a deliverable's row is never the one the cap pushes out
+            _keep = set(self.list_deliverables(project_id))
+        except Exception:  # noqa: BLE001
+            _keep = set()
+        _on_disk = self._names_on_disk(project_id, rel)
 
         def _mutate(meta):
+            nonlocal rel
             mf = meta.get("file_manifest")
             mf = dict(mf) if isinstance(mf, dict) else {}
+            # §5AT m10: one file, one row. A row that differs from ``rel`` only by CASE is the same file
+            # unless the folder really holds both names (a case-sensitive disk): the row takes the spelling
+            # the folder has (`describe_file("readme.md")` beside the row README.md made a second row for
+            # the one file, and each reader showed one or the other).
+            twins = [k for k in mf if k != rel and k.lower() == rel.lower()]
+            if twins and _on_disk is not None:
+                if rel in _on_disk:
+                    for k in twins:
+                        if k not in _on_disk:
+                            mf.pop(k, None)
+                elif len(twins) == 1:
+                    rel = twins[0]
+            elif twins and len(twins) == 1 and rel not in mf:
+                rel = twins[0]                  # no folder to look at: the row that exists keeps its name
             mf[rel] = {
                 "desc": desc,
                 "role": " ".join((role or "").split())[: self.MANIFEST_ROLE_MAX],
                 "ts": _now(),
             }
             if len(mf) > self.MANIFEST_MAX_FILES:
-                # Evict oldest-updated entries beyond the cap.
+                # Evict oldest-updated entries beyond the cap (never a deliverable's, never this one).
                 victims = sorted(
-                    mf.items(), key=lambda kv: kv[1].get("ts") or 0.0,
+                    ((k, v) for k, v in mf.items() if k not in _keep and k != rel),
+                    key=lambda kv: (kv[1] or {}).get("ts") or 0.0,
                 )[: len(mf) - self.MANIFEST_MAX_FILES]
                 for k, _ in victims:
                     mf.pop(k, None)
@@ -3978,6 +4303,97 @@ class ProjectStore:
         except Exception as e:
             logger.debug("PROJECT_MAP render skipped: %s", e)
         return True
+
+    def _keep_foreign_map(self, project_id: str, ws_path: Path) -> bool:
+        """True when PROJECT_MAP.md may be written: there is none, it is the agent's own, or its text was
+        just appended to MAP_FOREIGN_NAME. False (nothing written) when it could not be kept or is a link."""
+        import stat as _stat
+        st = _ws_lstat(self, ws_path, "PROJECT_MAP.md")
+        if st is None:
+            return True
+        if _stat.S_ISLNK(st.st_mode):
+            return True                         # `_ws_write` replaces the link itself, never its target
+        try:
+            head = (_ws_read(self, ws_path, "PROJECT_MAP.md", 4096) or b"").decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return False
+        if head.startswith(MAP_FILE_HEADER) or not head.strip():
+            return True
+        kst = _ws_lstat(self, ws_path, MAP_FOREIGN_NAME)
+        if kst is not None and _stat.S_ISLNK(kst.st_mode):
+            logger.warning("%s: %s is a link — PROJECT_MAP.md is not written", project_id, MAP_FOREIGN_NAME)
+            return False
+        try:
+            from ..utils.host_paths import append_bytes_under
+            body = (_ws_read(self, ws_path, "PROJECT_MAP.md", CHANGES_KEEP_MAX_BYTES) or b"").decode(
+                "utf-8", "replace")
+            # §5AT r2 (R2-S6): a program of the project that writes its own PROJECT_MAP.md at every run made
+            # the kept file one copy longer at every render. Each distinct text is kept once; and the kept
+            # file has a size limit: at the limit the map is NOT written (the project's own file stays as it
+            # is — nothing of the owner's is dropped to make room)
+            sep = (f"\n\n<!-- kept {time.strftime('%Y-%m-%d %H:%M')} from PROJECT_MAP.md -->\n"
+                   if kst is not None and kst.st_size else "")
+            if sep:
+                had = (_ws_read(self, ws_path, MAP_FOREIGN_NAME, MAP_KEEP_MAX_BYTES + 1) or b"").decode(
+                    "utf-8", "replace")
+                if body in _MAP_KEPT_SEP.split(had):
+                    return True
+                if kst.st_size + len((sep + body).encode("utf-8")) > MAP_KEEP_MAX_BYTES:
+                    _full = getattr(self, "_map_keep_full", None) or set()
+                    if project_id not in _full:
+                        self._map_keep_full = _full | {project_id}
+                        logger.warning("%s: %s is full (%d bytes) — PROJECT_MAP.md of the project is left as it "
+                                       "is and the agent's map is not written", project_id, MAP_FOREIGN_NAME,
+                                       kst.st_size)
+                    return False
+            append_bytes_under(_ws_boundary(self, ws_path), ws_path / MAP_FOREIGN_NAME,
+                               (sep + body).encode("utf-8"))
+        except (OSError, ValueError):
+            logger.warning("%s: PROJECT_MAP.md is not the agent's and could not be kept — left as it is",
+                           project_id)
+            return False
+        logger.warning("%s: PROJECT_MAP.md was not the agent's — its text kept in %s, the map written",
+                       project_id, MAP_FOREIGN_NAME)
+        return True
+
+    def _names_on_disk(self, project_id: str, rel: str) -> Optional[set]:
+        """The project-relative paths in ``rel``'s folder that spell like ``rel`` whatever the case, as the
+        folder lists them (pinned, no link followed). None when there is no folder to look at."""
+        try:
+            root, state = _folder_state(self, project_id)
+            if state != "dir" or not rel:
+                return None
+            from ..utils.host_paths import walk_in_sandbox
+            parent = Path(rel).parent
+            for _dp, _dirs, files in walk_in_sandbox(self.sandbox_root, root / parent):
+                pre = "" if str(parent) in (".", "") else parent.as_posix() + "/"
+                return {pre + f for f in files if f.lower() == Path(rel).name.lower()}
+            return set()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def forget_removed_files(self, project_id: str, rel_paths) -> int:
+        """§5AT (sweep m2): files a clean-up took out of the project folder stop being listed — their file-map
+        rows go (`present_file_manifest`, the map and the briefing went on naming a swept file: only a
+        removal the CHANGE LOG saw was hidden). Same guards as a logged removal: matched whatever the case,
+        only a file that is really gone from the folder, never a deliverable's row (that claim is shown as
+        "not on disk" where deliverables are listed). Re-renders PROJECT_MAP.md. Returns how many rows went.
+        For the sweeps in `core.workspace_cleanup` / `tools.turn_scratch`, called with what they moved."""
+        try:
+            project_id = _canon_id(project_id)
+            removed = {str(self._normalize_rel_path(project_id, r) or r).lower() for r in rel_paths or [] if r}
+            if not removed:
+                return 0
+            keep = set(self.list_deliverables(project_id))
+            rows = [p for p in self.get_file_manifest(project_id) if p.lower() in removed and p not in keep]
+            gone = self.files_not_on_disk(project_id, rows) if rows else set()
+            n = self.forget_manifest_files(project_id, gone) if gone else 0
+            if n:
+                self.render_project_map(project_id)
+            return n
+        except Exception:  # noqa: BLE001
+            logger.warning("swept files not taken out of the file map for %s", project_id, exc_info=True)
+            return 0
 
     def render_project_map(self, project_id: str) -> Optional[str]:
         """Write ``PROJECT_MAP.md`` into the project workspace: goal head +
@@ -3997,7 +4413,7 @@ class ProjectStore:
         # vice versa — show both, deliverables first in registration order.
         ordered = deliverables + [p for p in sorted(mf) if p not in deliverables]
         lines = [
-            f"# PROJECT MAP — {proj.get('title') or project_id}",
+            f"{MAP_FILE_HEADER}{proj.get('title') or project_id}",
             "",
             f"Goal: {(proj.get('goal') or '').strip()[:300]}",
             "",
@@ -4021,8 +4437,13 @@ class ProjectStore:
             # on the host; `mkdir(parents=True, exist_ok=True)` follows it
             # happily and the write lands outside. Demonstrated 2026-08-30:
             # PROJECT_MAP.md written into the agent's own source tree.
-            ws_path = _contained_workspace(self, ws)
+            ws_path = self._folder_for_write(project_id, ws)      # §5AT S-M1
             if ws_path is None:
+                return None
+            # §5AT m1: a PROJECT_MAP.md that is not the agent's (no "# PROJECT MAP — " first line: the
+            # owner's or the project's own file of that name) was written over with no copy — its text is
+            # kept beside it first, as the change log does (§4UY P10)
+            if not self._keep_foreign_map(project_id, ws_path):
                 return None
             # §4XC r2: folders made, tmp written and renamed through the pinned
             # walk from the outer root (a unique O_EXCL|O_NOFOLLOW tmp: §4DX's
@@ -4130,6 +4551,12 @@ class ProjectStore:
         # no workspace path made the process's own folder immutable,
         # recursively. Only an ABSOLUTE path inside the sandbox is touched.
         ws = Path(str((proj or {}).get("workspace_dir") or "").strip())
+        if self.sandbox_root and str(ws) != ".":
+            # §5AT S-M1: a link at projects/<id> — the flags would land on another project. r2 (R2-S2): the
+            # folder `project_folder` answers, not the row's spelling
+            ws = self.project_folder(project_id, recorded=str(ws))
+            if ws is None:
+                return 0
         if not ws.is_absolute() or not ws.is_dir() or not _inside_sandbox(self, ws):
             return 0
         return self._chmod_tree(ws, readonly, self.sandbox_root)
@@ -4344,7 +4771,7 @@ class ProjectStore:
             # on the host; `mkdir(parents=True, exist_ok=True)` follows it
             # happily and the write lands outside. Demonstrated 2026-08-30:
             # PROJECT_MAP.md written into the agent's own source tree.
-            ws_path = _contained_workspace(self, ws)
+            ws_path = self._folder_for_write(project_id, ws)      # §5AT S-M1
             if ws_path is None:
                 return None
             # §4XC r2: through the pinned walk from the outer root (see PROJECT_MAP)

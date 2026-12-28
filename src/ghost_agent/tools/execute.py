@@ -3272,6 +3272,19 @@ if has_error:
         
     # Async Directory Creation
     if is_new_code:
+        if not is_ephemeral and isinstance(host_path, Path):
+            # §5AT M4: a probe writes nothing of the owner's — the file `execute(filename=, content=)` saves is
+            # under the one rule of every file writer (what the command itself writes is not: see the report)
+            from .file_system import probe_write_refusal
+            _wall = probe_write_refusal(sandbox_dir, host_path)
+            if _wall:
+                from .outcome import ToolOutcome as _TOw
+                return _TOw.rejected(_wall, world_changed=False, reason_code="not_owner_write")
+            # §5AT r2 F6: nor a script saved into a DELETED project's folder (it made the folder again)
+            from .file_system import _unknown_project_block
+            _gone = _unknown_project_block(None, sandbox_dir, host_path)
+            if _gone is not None:
+                return _gone
         if not is_ephemeral and isinstance(host_path, Path) and host_path.is_file():   # §4UY C6/C21
             try:
                 from .file_system import keep_before_replace
@@ -3999,7 +4012,9 @@ async def _tool_execute_noting(*args, **kwargs):
         _run["t0"] = time.time()
         _cv = _RUN_STATE.set(_run)
         try:
-            res = await _tool_execute_impl(*args, **kwargs)
+            from .file_versions import own_writes
+            with own_writes():                                    # §5AT r2 F1: what the command left is this request's
+                res = await _tool_execute_impl(*args, **kwargs)
         finally:
             _RUN_STATE.reset(_cv)
     finally:

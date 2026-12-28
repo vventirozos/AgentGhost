@@ -260,6 +260,9 @@ def _sections_from_files(sandbox_dir: Path, files: Any) -> tuple[list[dict], lis
             missing.append(p)
             continue
         if not text.strip():
+            # §5AT (delta m6): an empty source file was skipped without a word — the report was "SUCCESS" with
+            # the part the file should have filled missing
+            missing.append(f"{p} (empty)")
             continue
         _acc_chars += len(text)
         split = _split_markdown_into_sections(text)
@@ -442,6 +445,23 @@ def _sanitize_filename(raw: Optional[str]) -> Optional[str]:
     return s
 
 
+def _keep_replaced(sandbox_dir, out_path: Path, shown: str) -> str:
+    """§5AT (delta m4): the file a report is about to replace, kept in the version store; the note for the
+    result ("" when nothing was there). Never raises."""
+    try:
+        import os
+        from .file_versions import keep_previous, versions_note, writes_missing
+        from ..utils.host_paths import outer_root
+        if not os.path.lexists(out_path):
+            writes_missing(out_path, outer_root(sandbox_dir))
+            return ""
+        kept, skipped = keep_previous([out_path], outer_root(sandbox_dir))
+        note = versions_note(kept, skipped)
+        return f"\n\n(Note: a file named {shown} was already there and this report replaced it. {note})" if note else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _requested_folder(raw: Any, sandbox_dir: Path) -> Optional[str]:
     """§4ZE: the folder part of a requested name, as "reports/2026/" ("" = none asked for). It used to be dropped
     without a word, so "zcheck/report.pdf" landed in the main folder. None = a folder this tool does not write to:
@@ -452,6 +472,15 @@ def _requested_folder(raw: Any, sandbox_dir: Path) -> Optional[str]:
         parts = parts[1:]
     elif s.startswith("/") and parts:
         return None
+    # §5AT (delta m5): `Projects/<ID>/x.pdf` is the projects folder on a disk that folds case — read in the one
+    # spelling everything below tests (it wrote into the project and skipped the project's hooks, and from
+    # inside a project it passed the "another project's folder" test)
+    # r2 F12: ONLY `Projects/<the id of a project folder that exists>/` — every leading `Projects/` was folded
+    # (`Projects/2026/q3.pdf`, a folder of the owner's own, became `projects/2026/`)
+    from ..utils.host_paths import fold_name, outer_root
+    if (len(parts) > 1 and fold_name(parts[0]) == "projects" and re.fullmatch(r"[0-9a-fA-F]{12}", parts[1])
+            and (outer_root(sandbox_dir) / "projects" / parts[1].lower()).is_dir()):
+        parts[0], parts[1] = "projects", parts[1].lower()
     scope = Path(sandbox_dir)
     if scope.parent.name == "projects" and parts[:2] == ["projects", scope.name]:
         parts = parts[2:]
@@ -811,6 +840,16 @@ async def tool_generate_pdf(
             "tool will read and section them for you." + _miss + _exist_hint
         )
 
+    # §5AT (delta m6): sections=[{}] or [{"heading": "Findings", "body": ""}] made a one-page PDF of a title and
+    # answered SUCCESS. A report with no text, no chart and no picture in any section is not a report.
+    if not summary and not any(str(s.get("body") or "").strip() or s.get("charts") or s.get("images") for s in secs):
+        from .outcome import ToolOutcome
+        return ToolOutcome.rejected(
+            "SYSTEM ERROR: the report is EMPTY — no section has any text, chart or picture"
+            + (f" (source files that gave nothing: {file_missing})" if file_missing else "")
+            + ". No PDF was made. Call report_pdf again with the text in each section's 'body' (markdown), or with "
+            "source_files that hold it.", world_changed=False, reason_code="report_empty")
+
     total_chars = len(summary) + sum(len(s.get("body", "")) for s in secs)
     if total_chars > _MAX_BODY_CHARS:
         return (
@@ -853,6 +892,12 @@ async def tool_generate_pdf(
                     f"folder as {final_name}. Tell the user.)")
     folder = folder or ""
     out_path = sandbox_dir / folder / final_name
+    # §5AT M4: a probe writes nothing of the owner's (the one rule of every file writer)
+    from .file_system import probe_write_refusal
+    _wall = probe_write_refusal(sandbox_dir, out_path)
+    if _wall:
+        from .outcome import ToolOutcome
+        return ToolOutcome.rejected(_wall, world_changed=False, reason_code="not_owner_write")
 
     # The /api/download/<path> route resolves against the sandbox ROOT, but
     # when a project is active sandbox_dir is scoped to <root>/projects/<id>.
@@ -909,7 +954,12 @@ async def tool_generate_pdf(
         if _in_project:
             from .file_system import note_project_write_hook, prepare_project_write_hook
             prepare_project_write_hook(sandbox_dir, out_path)
-        await asyncio.to_thread(write_into_sandbox, sandbox_dir, out_path, _pdf_bytes)
+        # §5AT (delta m4): a report written over a file of that name keeps the earlier one first, as every
+        # other overwrite does — `filename="contract.pdf"` replaced the owner's own PDF and kept nothing
+        from .file_versions import own_writes
+        with own_writes():                                    # §5AT r2 F1
+            _folder_note += await asyncio.to_thread(_keep_replaced, sandbox_dir, out_path, f"{folder}{final_name}")
+            await asyncio.to_thread(write_into_sandbox, sandbox_dir, out_path, _pdf_bytes)
         if _in_project:
             _folder_note += note_project_write_hook(sandbox_dir, out_path) or ""
     except ImportError as e:

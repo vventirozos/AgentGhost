@@ -86,9 +86,11 @@ async def test_cleanup_valid_id_still_tidies(context):
     ws = Path(store.sandbox_root) / "projects" / pid
     ws.mkdir(parents=True, exist_ok=True)
     (ws / "shot.png").write_bytes(b"p" * 8)
+    from ghost_agent.tools.turn_scratch import note_agent_screenshot
+    note_agent_screenshot(ws / "shot.png")          # §5AT: a screenshot the agent took (others are never cleaned)
     res = _parse(await tool_manage_projects(context, action="cleanup",
                                             project_id=pid))
-    assert res["deleted"] == ["shot.png"]
+    assert res["moved_to_trash"] == ["shot.png"]
     assert not (ws / "shot.png").exists()
 
 

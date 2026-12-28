@@ -68,6 +68,8 @@ def test_C1_cleanup_never_deletes_through_a_folder_swapped_after_the_listing(tmp
     (proj / "shots").mkdir(parents=True)
     (proj / "shots" / "a.png").write_bytes(b"x")
     os.utime(proj / "shots" / "a.png", (1, 1))
+    from ghost_agent.tools.turn_scratch import note_agent_screenshot
+    note_agent_screenshot(proj / "shots" / "a.png", t=1)     # §5AT: only the agent's own screenshot is removable
     host = _host(tmp_path)
     (host / "a.png").write_bytes(b"HOST")
     swapped = []

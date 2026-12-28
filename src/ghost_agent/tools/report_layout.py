@@ -31,6 +31,12 @@ MAX_PDF_BYTES = 120 * 1024 * 1024
 MAX_PAGES = 200
 _PICTURE_SIDE = 2200
 _RENDER_TIMEOUT_S = 180
+#: §5AT (delta m9): the job folders this module makes in the sandbox root, and the age past which one is a
+#: leftover. The `finally` below removes a job folder, but not when the process is killed during the print: the
+#: folder (the whole report as HTML, with its pictures) then stayed in the workspace for good. An hour is twenty
+#: times the longest print, so a folder that old belongs to no running job.
+_JOB_DIR_RE = re.compile(r"\.ghost_(?:report|chart)_[0-9a-f]{12}\Z")
+_STALE_JOB_S = 3600
 _CHART_TIMEOUT_S = 60
 #: a report this long gets a table of contents unless the caller says otherwise
 _TOC_HEADINGS, _TOC_CHARS = 6, 6000
@@ -469,6 +475,30 @@ def _filled(r: Report) -> str:
     return out
 
 
+def remove_stale_jobs(root: Path, now: Optional[float] = None) -> int:
+    """Remove the job folders of prints that never finished (see `_STALE_JOB_S`); how many went. Only a real
+    folder with this module's own name shape, older than the bound; never raises."""
+    import os
+    import time
+    from ..utils.host_paths import listdir_in_sandbox, rmtree_under
+    now = time.time() if now is None else now
+    gone = 0
+    try:
+        names = listdir_in_sandbox(root)
+    except (OSError, ValueError):
+        return 0
+    for name in names:
+        if not _JOB_DIR_RE.match(name):
+            continue
+        try:
+            # (`rmtree_under` removes a real folder only: a file or a link of that name is left)
+            if now - os.lstat(root / name).st_mtime > _STALE_JOB_S and rmtree_under(root, root / name):
+                gone += 1
+        except (OSError, ValueError):
+            continue
+    return gone
+
+
 def runner_source() -> str:
     return (Path(__file__).resolve().parent / "report_runner.py").read_text(encoding="utf-8")
 
@@ -483,6 +513,7 @@ def draw_png_in_sandbox(chart: dict, manager: Any) -> bytes:
     if not isinstance(root, (str, Path)) or not callable(getattr(manager, "execute", None)):
         raise SandboxRenderError("no sandbox")
     root = Path(root)
+    remove_stale_jobs(root)
     name = f".ghost_chart_{secrets.token_hex(6)}"
     job = root / name
     try:
@@ -516,6 +547,7 @@ def render_in_sandbox(r: Report, manager: Any) -> Tuple[bytes, List[dict]]:
     if not isinstance(root, (str, Path)) or not callable(getattr(manager, "execute", None)):
         raise SandboxRenderError("no sandbox")
     root = Path(root)
+    remove_stale_jobs(root)
     name = f".ghost_report_{secrets.token_hex(6)}"
     job = root / name
     try:

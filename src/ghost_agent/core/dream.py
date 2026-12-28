@@ -584,6 +584,8 @@ class Dreamer:
             ws = (proj.get("workspace_dir") or "").strip()
             if not pid or not ws:
                 continue
+            if _sb:                 # §5AT r2 (R2-S2): a moved data folder — the folder here, not the row's old place
+                ws = str(store.project_folder(pid, recorded=ws) or ws)
             found_here = 0
             try:
                 manifest = store.get_file_manifest(pid)

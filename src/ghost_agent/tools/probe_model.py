@@ -212,6 +212,12 @@ async def tool_probe_model(context, prompts: Any = None, chain: bool = False,
         except OSError as e:
             return ToolOutcome.rejected(f"REJECTED: the workspace is not usable ({e}). Nothing ran.",
                                         reason_code="no_workspace")
+        # §5AT r2 F5: the transcript is a file in the workspace — under the one rule of every file writer
+        from .file_system import probe_write_refusal
+        _wall = probe_write_refusal(sandbox_dir, target, getattr(context, "project_store", None))
+        if _wall:
+            return ToolOutcome.rejected(f"{_wall} Nothing ran.", world_changed=False,
+                                        reason_code="not_owner_write")
         from .file_system import _released_write_block
         _rb = _released_write_block(getattr(context, "project_store", None), sandbox_dir, target)
         if _rb:

@@ -460,7 +460,7 @@ async def test_a_write_that_failed_after_truncating_is_measured_by_bytes(ws, hom
     orig = "VALUE = 1\nVALUE = 3\n"                       # 20 bytes
     f.write_text(orig)
 
-    def _truncate_then_boom(real, data, expect):
+    def _truncate_then_boom(real, data, expect, **_kw):          # §5AT M3: + keep_root=
         with open(real, "wb") as fh:
             fh.write(data[:keep])
         raise OSError(errno.ENOSPC, "No space left on device")
@@ -647,7 +647,7 @@ async def _drive(label, ws, monkeypatch):
         os.link(f, ws / "twin.py")
         return await _edit(ws, "a.py", old, new)
     if label == "edit_write_failed":
-        def _boom(real, data, expect):
+        def _boom(real, data, expect, **_kw):                    # §5AT M3: + keep_root=
             raise OSError(errno.EIO, "write boom")
         monkeypatch.setattr(fs, "_write_edit_nofollow", _boom)
         return await _edit(ws, "a.py", old, new)

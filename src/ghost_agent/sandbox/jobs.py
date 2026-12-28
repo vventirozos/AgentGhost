@@ -194,6 +194,16 @@ def _current_request_id() -> str:
         return ""
 
 
+def _current_probe_root() -> str:
+    """§5AT r2 F4: the running probe turn this command was started under ("" = none) — a `sub-leaf-…` turn a
+    probe started has its own id, and its job woke later as an ordinary background turn."""
+    try:
+        from ..utils.logging import probe_root_context, under_live_probe
+        return str(probe_root_context.get() or "") if under_live_probe() else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def is_promoted_result(text) -> bool:
     """True when an execute result describes a command that was DETACHED and
     is still running — neither a success nor a failure, and never evidence
@@ -630,7 +640,7 @@ class SandboxJobSupervisor:
     def _record_launch(self, jid: str, started_by: str, command: str) -> None:
         with self._lock:
             data = self._load_launches()
-            data[jid] = {"started_by": str(started_by or ""),
+            data[jid] = {"started_by": str(started_by or ""), "probe_root": _current_probe_root(),
                          "command": str(command or "")[:_MAX_COMMAND_CHARS],
                          "at": time.time(), "woken": False}
             self._save_launches(data)
@@ -1971,6 +1981,7 @@ class SandboxJobSupervisor:
             if not isinstance(rec, dict) or rec.get("woken"):
                 continue
             r["started_by"] = rec.get("started_by") or ""
+            r["probe_root"] = rec.get("probe_root") or ""        # §5AT r2 F4: "" in a record of older code
             r["command"] = rec.get("command") or ""
             out.append(r)
         return out

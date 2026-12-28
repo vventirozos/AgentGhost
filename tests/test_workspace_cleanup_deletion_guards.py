@@ -45,11 +45,16 @@ def test_scratch_named_SOURCE_survives_the_tidy_on_an_ACTIVE_project():
     What changed is the TIDY's order: on a project still being worked on,
     source-ness is checked BEFORE the name, so a build's `debug_utils.py` is
     not deleted out from under it. Same word, two lifecycles, opposite
-    correct answers."""
+    correct answers.
+
+    §5AT: the tidy and the sweep now share ONE removal list
+    (`_is_known_debris`), so `_tidy_is_debris` is gone and the question is
+    asked of that list. `core.py.swp` became `.core.py.swp`: only a HIDDEN
+    temp file is on the list (an editor's swap file is hidden)."""
     # scratch-named SOURCE survives the tidy…
     for rel in ("debug_utils.py", "temp_loader.py", "scratch_notes.py",
                 "tmp_fix.py", "debug_panel.js"):
-        assert WC._tidy_is_debris(rel) is False, rel
+        assert WC._is_known_debris(rel) is False, rel
     # …while the global classifier stays untouched, so the DONE sweep still
     # collects it from a FINISHED project.
     assert WC._is_debris("temp_probe.py") is True
@@ -58,8 +63,8 @@ def test_scratch_named_SOURCE_survives_the_tidy_on_an_ACTIVE_project():
     # "source-like ⇒ skip" kept `.browser_runner.py` — browser scaffolding
     # the tidy exists to remove, source-shaped only because it ends in `.py`.
     # That regression was caught by `test_tidy_removes_old_debris`.
-    for rel in (".browser_runner.py", "__pycache__/m.pyc", "core.py.swp"):
-        assert WC._tidy_is_debris(rel) is True, rel
+    for rel in (".browser_runner.py", "__pycache__/m.pyc", ".core.py.swp"):
+        assert WC._is_known_debris(rel) is True, rel
     # (`node_modules/` is deliberately NOT in _SCRATCH_DIRS — my first fixture
     # assumed it was, and the test told me otherwise.)
 

@@ -1783,7 +1783,7 @@ def test_s2m5_a_project_switch_says_which_notes_did_not_come_back(tmp_path, capl
     monkey = pytest.MonkeyPatch()
     monkey.setattr(P, "_resolve_store", lambda c: store)
     monkey.setattr(P, "_background_job_keys", lambda c, s: set())
-    monkey.setattr(P, "_clear_other_project_scopes", lambda c, s, p: None)
+    monkey.setattr(P, "_clear_other_project_scopes", lambda c, s, p, **k: None)
     try:
         with caplog.at_level("WARNING", logger="GhostAgent"):
             P._hydrate_scratchpad(ctx, "proj-1")

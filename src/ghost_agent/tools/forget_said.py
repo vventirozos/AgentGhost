@@ -150,7 +150,7 @@ EXPERIENCE_FORGOTTEN_NOTE = "forgotten"
 
 
 async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None, session_store=None, scratchpad=None,
-                      experience_memory=None, session_id: str = "", profile_memory=None,
+                      experience_memory=None, project_store=None, session_id: str = "", profile_memory=None,
                       sure: bool = False) -> List[str]:
     """Remove the matching words from the diary, the tone log, the waiting queue, the old diary entries (§5AS F6)
     and the graded past turns (§5AS G8); report lines for the owner. ``sure``: also what a first forget only showed."""
@@ -261,12 +261,37 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
             out.append(f"ℹ️ Graded past turns: {len(kept)} name {target!r} — kept: {why}.{_how()}")
 
     def _notes():
-        from ..memory.scratchpad import is_internal_key
+        from ..memory.scratchpad import Scratchpad, is_internal_key, is_runtime_key
+        pad = scratchpad if isinstance(scratchpad, Scratchpad) else None
         keys = [k for k, v in scratchpad.export_state().items()          # (a `get` would renew its lifetime)
-                if not is_internal_key(k) and m.says(f"{k} {v.get('value')}")]
+                if not is_internal_key(k) and m.says(f"{k} {v.get('value')}") and not (pad and pad.is_foreign(k))]
         if keys:
             out.append(f"ℹ️ Scratchpad: {len(keys)} note(s) of mine name it — kept: {', '.join(map(repr, keys[:5]))}. "
                        "The scratchpad tool deletes them.")
+        if pad is None:
+            return
+        # §5AT r3 (R3-N3): the notes that are not in view here — behind another scope's note of the same key, not
+        # fitting in a full pad, or stored with a project the pad is not on — named with the place they live in:
+        # the scratchpad tool deletes a note only there
+        notes = pad.all_notes()
+        away = [(n["key"], n["value"], n["namespace"]) for n in notes if n["hidden"] or pad.is_foreign(n["key"])]
+        titles = {}
+        try:
+            for p in project_store.list_projects() if project_store is not None else ():
+                titles[p["id"]] = p["title"]
+                if not pad.is_loaded(p["id"]):
+                    from .projects import _stored_notes
+                    held = {n["key"] for n in notes if n["namespace"] == p["id"]}
+                    away += [(k, v, p["id"]) for k, v in _stored_notes(project_store, p["id"]).items() if k not in held]
+        finally:                                    # a store that cannot be read: what the pad holds is still named
+            away = [f"{k!r} ({f'project {titles.get(ns, ns)!r}' if ns else 'free chat'})" for k, v, ns in away
+                    if not is_runtime_key(k, ns) and m.says(f"{k} {v}")]
+            if away:
+                more = f" and {len(away) - 10} more" if len(away) > 10 else ""
+                out.append(f"ℹ️ Scratchpad: {len(away)} note(s) that are not in view here name it — kept: "
+                           f"{', '.join(away[:10])}{more}. To delete one, go where it lives (manage_projects "
+                           "action='exit' for free chat, action='switch' for a project), then delete it by its key "
+                           "with the scratchpad tool.")
 
     def _talks():
         if not any(len(w) > 3 for w in m.words):

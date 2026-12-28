@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import errno as _errno
 import functools
 import io
@@ -1338,6 +1339,16 @@ def _get_safe_path_inner(sandbox_dir: Path, filename: str, *, allow_root: bool =
                         else None)
             if _foreign is not None and _foreign.is_dir():
                 anchor = _outer_root
+            elif (_outer_root is not None and re.fullmatch(r"[0-9a-fA-F]{12}", _slug)
+                  and _project_id_state(None, _slug.lower())):
+                # §5AT m3, cut back in r2 (F6/F7): a folder that does not exist is ANOTHER PROJECT only when
+                # the store has — or had (its tombstone) — a row with that id. Healing such a path deleted /
+                # edited / read the ACTIVE project's file of that name while the reply named the typed path;
+                # it stays what was typed (a deleted project's is refused: `_unknown_project_block`).
+                # Anything else 12 characters long — a date stamp, a guess, or no store to ask — is healed
+                # into the active project as before (r1 took every 12-hex name for an id and, with no store
+                # to refuse it, made an orphan `projects/<name>/`).
+                anchor = _outer_root
             else:
                 clean_name = clean_name[_m.end():]
 
@@ -1466,6 +1477,23 @@ def _project_row_gone(context, pid: str) -> bool:
         return get(pid) is None
     except Exception:  # noqa: BLE001
         return False
+
+
+def _project_id_state(project_store, pid: str) -> str:
+    """§5AT r2 F6/F7 — what the project store says of the id ``pid``: "live" (it has a row), "gone" (it had
+    one: the tombstone of a deleted project), "" (never a project — or no real store to ask, or the store
+    failed: unknown is never a reason to refuse or to re-route a path)."""
+    store = _scope_store(project_store)
+    get = getattr(store, "get_project", None)
+    if not callable(get) or type(store).__module__.startswith("unittest.mock"):
+        return ""
+    try:
+        if get(pid) is not None:
+            return "live"
+        was = getattr(store, "_was_deleted", None)
+        return "gone" if callable(was) and was(pid) is True else ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _deleted_project_block(sandbox_dir, project_store):
@@ -2361,9 +2389,10 @@ async def tool_replace_text(filename: str, old_text: str, new_text: str,
     telem: Dict[str, Any] = {"strategies": [], "blocks_total": 0,
                              "blocks_applied": 0, "file_len": 0}
     try:
-        result = await _replace_text_impl(
-            filename, old_text, new_text, sandbox_dir,
-            telem=telem, project_store=project_store)
+        async with _PathWriteLock(sandbox_dir, filename):           # §5AT m6: one writer per file
+            result = await _replace_text_impl(
+                filename, old_text, new_text, sandbox_dir,
+                telem=telem, project_store=project_store)
     except BaseException as exc:                            # noqa: BLE001
         # An exception is an outcome too, and the one most worth counting.
         # Recorded, then re-raised unchanged — this wrapper must not swallow
@@ -2516,6 +2545,177 @@ _EDIT_MAX_BYTES = 50 * 1024 * 1024
 class _FileChangedUnderneath(Exception):
     """The target's identity or contents moved between the read and the
     write — raised BEFORE anything is truncated."""
+
+
+class _ReplaceWriteFailed(Exception):
+    """§5AT M3: a `replace` whose in-place write failed — the message says what the file holds now."""
+
+    def __init__(self, message: str, changed: bool):
+        super().__init__(message)
+        self.changed = changed
+
+
+#: §5AT m6: ONE writer at a time per file for the read-modify-write operations (edit, replace, append). Two
+#: edits of one file in one process each read the file, each passed the stamp check, and one truncated under
+#: the other (a torn file, 7 runs in 25); two appends each rewrote "old + mine" and one part was lost with
+#: SUCCESS. Inside this process only (the sandbox's own programs are another matter: the stamp check stays).
+_PATH_LOCK_WAIT_S = 30.0
+#: §5AT r2 F3: a task STARTED BY the holder (a gather inside the locked operation) cannot be handed the lock by
+#: its parent, which is waiting for it — it gives up after this long instead of the full wait, and says so
+_PATH_LOCK_CHILD_WAIT_S = 1.0
+_path_locks: "dict[str, list]" = {}          # key -> [threading.Lock, owner, depth, waiters]
+_path_locks_guard = None
+#: the keys this task — and, by inheritance, the tasks it starts — holds
+_path_locks_held = contextvars.ContextVar("path_locks_held", default=frozenset())
+_disk_folds: "dict[int, bool]" = {}          # st_dev -> the disk reads `a.txt` and `A.TXT` as one name
+
+
+def _disk_folds_case(path: str) -> bool:
+    """§5AT r2 F3: ASK THE DISK whether the device holding ``path`` folds case (never assumed from the
+    platform): the nearest existing name on that device with a cased letter — the file, else a folder above
+    it — is looked up in its other case; the same inode answers yes. Remembered per device. (A hard link
+    spelled in the other case on a case-sensitive disk reads as yes: two files then share one lock, which
+    only makes their writes take turns.)"""
+    try:
+        dev = os.stat(os.path.dirname(path) or os.sep).st_dev
+    except OSError:
+        return False
+    if dev in _disk_folds:
+        return _disk_folds[dev]
+    cur, ans = path, None
+    while True:
+        parent, name = os.path.dirname(cur), os.path.basename(cur)
+        if not name or parent == cur:
+            break
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            st = None
+        if st is not None:
+            if st.st_dev != dev:
+                break
+            if name.swapcase() != name:
+                try:
+                    st2 = os.lstat(os.path.join(parent, name.swapcase()))
+                    ans = (st2.st_dev, st2.st_ino) == (st.st_dev, st.st_ino)
+                except OSError:
+                    ans = False
+                break
+        cur = parent
+    if ans is not None:
+        _disk_folds[dev] = ans
+    return bool(ans)
+
+
+def _path_lock_key(real: str) -> str:
+    """The lock's name for a file: its real path, folded (`host_paths.fold_name`: case and Unicode form) when
+    the disk folds — `notes.md` and `NOTES.MD` were two locks on one file."""
+    if _disk_folds_case(real):
+        from ..utils.host_paths import fold_name
+        return fold_name(real)
+    return real
+
+
+class _PathWriteLock:
+    """`async with _PathWriteLock(sandbox_dir, filename):` — a plain thread lock taken by polling (it works
+    across event loops and threads, which an asyncio.Lock does not), re-entrant for the task that holds it.
+    After `_PATH_LOCK_WAIT_S` the operation goes on WITHOUT the lock (a wedged writer must not wedge every
+    later edit of the file; each write still checks the file's stamp).
+
+    §5AT r2 — what it covers and what it does not: `edit`, `replace` and `write append=true` (the
+    read-modify-write operations). `write`, `move`, `delete`, `restore` do NOT take it (not extended in this
+    round). The in-place write under it runs to the end of its thread even when its request is cancelled
+    (`_thread_to_the_end`), so the lock is never released while that thread still writes."""
+
+    def __init__(self, sandbox_dir, filename):
+        try:
+            self.key = _path_lock_key(os.path.realpath(str(_get_safe_path(Path(sandbox_dir), str(filename)))))
+        except Exception:  # noqa: BLE001 — an unusable path is refused by the operation itself
+            self.key = ""
+        self.held = False
+        self._tok = None
+
+    @staticmethod
+    def _me():
+        import threading
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        return (threading.get_ident(), id(task) if task is not None else 0)
+
+    def _note_held(self) -> None:
+        self.held = True
+        try:
+            self._tok = _path_locks_held.set(_path_locks_held.get() | {self.key})
+        except Exception:  # noqa: BLE001
+            self._tok = None
+
+    async def __aenter__(self):
+        global _path_locks_guard
+        if not self.key:
+            return self
+        import threading
+        if _path_locks_guard is None:
+            _path_locks_guard = threading.Lock()
+        me = self._me()
+        with _path_locks_guard:
+            ent = _path_locks.setdefault(self.key, [threading.Lock(), None, 0, 0])
+            if ent[1] == me:                         # the holder calling itself (edit → append, …)
+                ent[2] += 1
+                self._note_held()
+                return self
+            ent[3] += 1
+        # a task the holder started (it inherited the holder's context): the holder waits for it and cannot
+        # let go, so the full wait would be 30 s of nothing
+        child = self.key in _path_locks_held.get()
+        wait_s = _PATH_LOCK_CHILD_WAIT_S if child else _PATH_LOCK_WAIT_S
+        deadline = time.monotonic() + wait_s
+        got = False
+        try:
+            while True:
+                if ent[0].acquire(blocking=False):
+                    got = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.005)
+        finally:
+            with _path_locks_guard:
+                ent[3] -= 1
+                if got:
+                    ent[1], ent[2] = me, 1
+                elif ent[3] <= 0 and ent[1] is None and not ent[0].locked():
+                    _path_locks.pop(self.key, None)
+        if got:
+            self._note_held()
+        else:
+            pretty_log("File Lock", f"{self.key}: "
+                       + ("the operation that started this one holds the file — " if child
+                          else f"another write held this file for {wait_s:.0f}s — ")
+                       + "going on without the lock", icon=Icons.WARN, level="WARNING")
+        return self
+
+    async def __aexit__(self, *exc):
+        if not self.held:
+            return False
+        if self._tok is not None:
+            try:
+                _path_locks_held.reset(self._tok)
+            except Exception:  # noqa: BLE001 — left in another context: the set is this task's own copy
+                pass
+            self._tok = None
+        with _path_locks_guard:
+            ent = _path_locks.get(self.key)
+            if ent is not None and ent[1] == self._me():
+                ent[2] -= 1
+                if ent[2] <= 0:
+                    ent[1], ent[2] = None, 0
+                    ent[0].release()
+                    if ent[3] <= 0:
+                        _path_locks.pop(self.key, None)
+        self.held = False
+        return False
 
 
 def _first_line_at(file_content: str, text: str) -> int:
@@ -2969,7 +3169,7 @@ def _commit_replace(tmp, dst) -> None:
         raise
 
 
-def _write_edit_nofollow(real: Path, data: bytes, expect: os.stat_result) -> None:
+def _write_edit_nofollow(real: Path, data: bytes, expect: os.stat_result, *, keep_root=None):
     """Write ``data`` over ``real`` through an O_NOFOLLOW fd whose identity
     AND contents-stamp match the read (`st_dev`/`st_ino`/`st_size`/
     `st_mtime_ns`). Raises `_FileChangedUnderneath` BEFORE truncating when
@@ -2979,10 +3179,20 @@ def _write_edit_nofollow(real: Path, data: bytes, expect: os.stat_result) -> Non
 
     Deliberately NOT tmp+rename: that would succeed on a read-only file
     (only the directory needs to be writable), and a 0444 bit is a
-    statement this tool should respect. A failure after the truncate can
-    leave a shorter file; the caller measures that by reading back.
+    statement this tool should respect. (It also keeps the inode: a second
+    hard link, the file's mode and owner, and the file a running program
+    holds open all stay the edited file.)
+
+    §5AT M3 — what the in-place write cost, and what now covers it:
+      * the earlier version is KEPT first (``keep_root`` = the workspace's outer root; `file_versions`), as
+        every other overwrite does — `edit` / `replace` kept nothing, so `replace_all` to "" was final;
+      * a write that fails after the truncate (ENOSPC, EIO) PUTS THE ORIGINAL BACK through the same fd (the
+        bytes were read from it before the truncate; the truncate freed at least their space). It left a
+        0-byte file. Only when that fails too is the file short — the error then carries the kept version
+        (``_ghost_kept``) and ``_ghost_rolled_back`` False.
+    Returns ``(kept, skipped)`` of the version keep (two empty lists without ``keep_root``).
     """
-    flags = (os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
              | getattr(os, "O_NONBLOCK", 0))
     try:
         fd = _retry_transient(os.open, str(real), flags)
@@ -2993,6 +3203,7 @@ def _write_edit_nofollow(real: Path, data: bytes, expect: os.stat_result) -> Non
         if _oe.errno in (_errno.ELOOP, getattr(_errno, "EMLINK", -1)):
             raise _FileChangedUnderneath() from _oe
         raise
+    kept, skipped = [], []
     try:
         st = os.fstat(fd)
         # `st_ctime_ns` is in the stamp because `st_mtime_ns` alone is
@@ -3002,18 +3213,177 @@ def _write_edit_nofollow(real: Path, data: bytes, expect: os.stat_result) -> Non
         if ((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
                 != (expect.st_dev, expect.st_ino, expect.st_size,
                     expect.st_mtime_ns, expect.st_ctime_ns)):
+            _not_own_content(real, keep_root)
             raise _FileChangedUnderneath()
         _block_if_regular(fd, st)                               # §4SD
+        # the original, through the fd that will be truncated (what a failed write puts back)
+        _orig = bytearray()
+        while True:
+            _b = _retry_transient(os.read, fd, 1 << 20)
+            if not _b:
+                break
+            _orig += _b
+        if keep_root is not None:
+            kept, skipped = _keep_edit_version(real, keep_root)
+        # §5AT r2 F11: the stamp is checked again RIGHT BEFORE the truncate — the read of the original and
+        # the version copy stand between the first check and here (a program in the sandbox that wrote
+        # meanwhile lost its write to this edit). The read moved only atime, which is not in the stamp.
+        st2 = os.fstat(fd)
+        if ((st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                or len(_orig) != st.st_size):
+            _discard_edit_version(kept, keep_root)               # nothing was written: nothing is added
+            _not_own_content(real, keep_root)
+            raise _FileChangedUnderneath()
         # each step retried on its own (§4SD): a failed ftruncate/write did
         # nothing, while re-running the whole function after the truncate
         # would fail the stamp check above against its own truncate
+        try:
+            _retry_transient(os.ftruncate, fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            view = memoryview(data)
+            while view:
+                n = _retry_transient(os.write, fd, view)
+                view = view[n:]
+        except OSError as _we:
+            _we._ghost_rolled_back = _put_back(fd, bytes(_orig))
+            if _we._ghost_rolled_back:
+                # §5AT r2 F1: a failed edit whose original is back changed nothing — its version is taken
+                # back (each failed edit spent one of the file's version slots)
+                _discard_edit_version(kept, keep_root)
+                kept = []
+            _we._ghost_kept = list(kept)
+            raise
+    finally:
+        os.close(fd)
+    return kept, skipped
+
+
+#: r3: how long a cancelled write is waited for. A disk that does not answer must not hold the turn (and
+#: `/stop`) for good; past it the cancel goes on and the thread is left behind, as before round 2.
+CANCELLED_WRITE_WAIT_S = 30.0
+
+
+async def _thread_to_the_end(fn, *args, **kwargs):
+    """§5AT r2 F2: `asyncio.to_thread`, except that a CANCELLED awaiter waits for the thread to finish before
+    the cancellation goes on (a thread cannot be stopped: it kept writing the file after its caller — and
+    the caller's `_PathWriteLock` — had gone), at most ``CANCELLED_WRITE_WAIT_S``. The cancel is delivered
+    right after it."""
+    fut = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        # its exception is retrieved whenever it ends: no "exception was never retrieved" at exit
+        fut.add_done_callback(lambda f: f.cancelled() or f.exception())
+        until = time.monotonic() + CANCELLED_WRITE_WAIT_S
+        while not fut.done() and time.monotonic() < until:
+            try:
+                await asyncio.wait({fut}, timeout=max(0.0, until - time.monotonic()))
+            except asyncio.CancelledError:
+                continue
+        if not fut.done():
+            import logging as _lg
+            _lg.getLogger("GhostAgent").warning(
+                "a cancelled file write is still running after %.0f s; the turn no longer waits for it",
+                CANCELLED_WRITE_WAIT_S)
+        raise
+
+
+class _InPlaceWriter:
+    """§5AT M3: the ``writer`` `edit` and `replace` hand to `_write_replace_guarded` — the in-place write
+    (`_write_edit_nofollow`) with the version keep, off the event loop. Awaiting it returns the keep's
+    ``(kept, skipped)``. ``replace_of=(filename, size before)``: a failed write is raised as
+    `_ReplaceWriteFailed`, its text saying what the file holds now (`replace` answered only
+    "Error: [Errno 28] …"; `edit` measures and words its own)."""
+
+    def __init__(self, real: Path, expect: os.stat_result, sandbox_dir, *, replace_of=None):
+        self.real, self.expect, self.sandbox_dir, self.replace_of = real, expect, sandbox_dir, replace_of
+
+    async def __call__(self, payload: bytes):
+        try:
+            # §5AT r2 F2: awaited TO THE END of the thread — a cancelled edit left its thread between the
+            # truncate and the write with the file's lock already released (the next append read 0 bytes)
+            return await _thread_to_the_end(_write_edit_nofollow, self.real, payload, self.expect,
+                                            keep_root=_outer_root(self.sandbox_dir))
+        except OSError as _we:
+            if self.replace_of is None:
+                raise
+            filename, before = self.replace_of
+            try:
+                now_len = len(await asyncio.to_thread(read_bytes_nofollow, self.real))
+            except OSError:
+                now_len = None
+            back = bool(getattr(_we, "_ghost_rolled_back", False)) or now_len == before
+            raise _ReplaceWriteFailed(
+                f"the write to '{filename}' failed after the replace was computed ({_we}); "
+                + _failed_write_state(filename, _we, back, now_len, before), changed=not back) from _we
+
+
+def _put_back(fd: int, orig: bytes) -> bool:
+    """§5AT M3: after a failed in-place write — the original bytes again, through the same fd. True when the
+    file holds exactly them."""
+    try:
         _retry_transient(os.ftruncate, fd, 0)
-        view = memoryview(data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(orig)
         while view:
             n = _retry_transient(os.write, fd, view)
             view = view[n:]
-    finally:
-        os.close(fd)
+        return os.fstat(fd).st_size == len(orig)
+    except OSError:
+        return False
+
+
+def _keep_edit_version(real: Path, keep_root):
+    """§5AT M3: the version an `edit` / `replace` keeps before it writes (`file_versions.keep_previous`).
+    Never raises: a version is never a reason to fail the write."""
+    try:
+        from .file_versions import keep_previous
+        return keep_previous([real], keep_root)
+    except Exception:  # noqa: BLE001
+        return [], [f"{Path(str(real)).name}: the version could not be kept"]
+
+
+def _discard_edit_version(kept, keep_root) -> None:
+    """§5AT r2 F1: the version of an edit that wrote nothing is taken back (`file_versions.discard_kept`)."""
+    try:
+        if kept and keep_root is not None:
+            from .file_versions import discard_kept
+            discard_kept(kept, keep_root)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _not_own_content(real, keep_root) -> None:
+    """§5AT r2 F1: somebody else wrote this file while an edit ran — what it holds is not this request's, so the
+    request's next overwrite keeps it (`file_versions.note_own_write`)."""
+    if keep_root is not None:
+        from .file_versions import note_own_write
+        note_own_write(real, keep_root, "")
+
+
+def _edit_versions_note(kept_skipped) -> str:
+    """What a successful edit says about its version: nothing when it was kept (as a write of a file the
+    request has read says nothing), the "NOT kept" line when it could not be."""
+    try:
+        skipped = (kept_skipped or ([], []))[1]
+        if not skipped:
+            return ""
+        from .file_versions import versions_note
+        return "\n" + versions_note([], skipped)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _failed_write_state(filename: str, err, intact: bool, now_len, before_len: int) -> str:
+    """§5AT M3: the sentence a failed edit/replace write ends with — the file as it is NOW (measured by the
+    caller), and where the earlier version is when the file is not whole."""
+    if intact:
+        return f"'{filename}' is unchanged on disk."
+    kept = list(getattr(err, "_ghost_kept", None) or [])
+    return (f"'{filename}' may be TRUNCATED or PARTIALLY written "
+            f"({now_len if now_len is not None else 'unknown'} bytes now, {before_len} before)"
+            + (f" — its earlier version is kept as {kept[0]}: file_system(operation='restore', "
+               f"path='{filename}') brings it back." if kept else " — re-read it before retrying."))
 
 
 async def tool_edit_text(filename: str, old_string: Any, new_string: Any,
@@ -3028,10 +3398,11 @@ async def tool_edit_text(filename: str, old_string: Any, new_string: Any,
                              "blocks_applied": 0, "file_len": 0}
     _search_len = len(old_string) if isinstance(old_string, str) else 0
     try:
-        result = await _edit_text_impl(
-            filename, old_string, new_string, sandbox_dir,
-            replace_all=replace_all, telem=telem,
-            project_store=project_store)
+        async with _PathWriteLock(sandbox_dir, filename):           # §5AT m6: one writer per file
+            result = await _edit_text_impl(
+                filename, old_string, new_string, sandbox_dir,
+                replace_all=replace_all, telem=telem,
+                project_store=project_store)
     except BaseException as exc:                            # noqa: BLE001
         record_edit(path=str(filename), op="edit", applied=False,
                     reason=f"exception:{type(exc).__name__}",
@@ -3326,8 +3697,7 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
                f"(line{'s' if _count != 1 else ''} {_at_lines}{_more_lines}) "
                f"in '{filename}'. (This call's old_string {_old_tag(old)}.)")
 
-    async def _writer(payload: bytes) -> None:
-        await asyncio.to_thread(_write_edit_nofollow, real, payload, _st0)
+    _writer = _InPlaceWriter(real, _st0, sandbox_dir)                              # §5AT M3
 
     try:
         # `_FileChangedUnderneath` is handled INSIDE the guard (one site for
@@ -3349,11 +3719,8 @@ async def _edit_text_impl(filename: str, old_string: Any, new_string: Any,
         return ToolOutcome.failed(
             f"Error: the write to '{filename}' failed after the edit was "
             f"computed ({_we}); "
-            + (f"'{filename}' is unchanged on disk."
-               if _intact else
-               f"'{filename}' may be TRUNCATED or PARTIALLY written "
-               f"({len(_now) if _now is not None else 'unknown'} bytes now, "
-               f"{len(_orig_bytes)} before) — re-read it before retrying."),
+            + _failed_write_state(filename, _we, _intact, len(_now) if _now is not None else None,
+                                  len(_orig_bytes)),
             world_changed=not _intact, reason_code="edit_write_failed")
     if not getattr(result, "is_rejection", False):
         telem["blocks_applied"] = _count
@@ -3661,8 +4028,7 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                 reason_code="file_changed_underneath")
         _st = _st_checked
 
-        async def _writer(payload: bytes) -> None:
-            await asyncio.to_thread(_write_edit_nofollow, _real, payload, _st)
+        _writer = _InPlaceWriter(_real, _st, sandbox_dir, replace_of=(filename, _pre_size))   # §5AT M3
 
         if _pre_size > 50 * 1024 * 1024:
             return (f"Error: '{filename}' is {_pre_size // (1024*1024)} MB; the "
@@ -3735,6 +4101,7 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                             raise OSError(_errno.EINVAL, "not a regular file")
                         if (_sst.st_dev, _sst.st_ino) != (_st.st_dev, _st.st_ino):
                             os.close(_sfd)
+                            _not_own_content(_real, _outer_root(sandbox_dir))
                             raise _FileChangedUnderneath()
                         try:
                             _block_if_regular(_sfd, _sst)       # §4SD: a buffered EAGAIN read = EOF
@@ -3827,6 +4194,9 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                                      follow_symlinks=False)
                         except (OSError, NotImplementedError):
                             pass
+                        # §5AT M3: the earlier version first, as every other overwrite
+                        _svnote = _edit_versions_note(await asyncio.to_thread(
+                            _keep_edit_version, _real, _outer_root(sandbox_dir)))
                         await asyncio.to_thread(_commit_replace_at, _pdfd, _tmp, _leaf)   # §4SD
                         _committed = True
                     finally:
@@ -3844,7 +4214,8 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
                     telem["file_len"] = len(_chg_old) and sum(
                         len(x) for x in _chg_old) or file_size
                     telem["blocks_applied"] = replaced
-                    return f"SUCCESS: Streaming replace applied to '{filename}' ({replaced} line(s) modified)."
+                    return (f"SUCCESS: Streaming replace applied to '{filename}' ({replaced} line(s) modified)."
+                            + _svnote)
                 # Fall through to heuristic match below
             except _FileChangedUnderneath:
                 # r4: the source fd's inode differed from the guarded one —
@@ -4290,6 +4661,8 @@ async def _replace_text_impl(filename: str, old_text: str, new_text: str,
         )
         
     except ValueError as ve: return str(ve)
+    except _ReplaceWriteFailed as wf:
+        return ToolOutcome.failed(f"Error: {wf}", world_changed=wf.changed, reason_code="edit_write_failed")
     except Exception as e: return f"Error: {e}"
 
 #: Occurrence line numbers are capped in the rejection message: the model
@@ -5586,9 +5959,10 @@ async def _write_replace_guarded(path: Path, prev_content: str, new_content: str
     # bytes. `replace` keeps the plain path write (its own review item).
     # §4XC r1: ``writer`` is required — the by-path `path.write_bytes` that
     # stood in its absence (no caller used it) followed a swapped parent
+    _vnote = ""
     if True:
         try:
-            await writer(_payload_bytes)
+            _vnote = _edit_versions_note(await writer(_payload_bytes))       # §5AT M3: "NOT kept", when so
         except _FileChangedUnderneath:
             pretty_log("Replace Rejected",
                        f"{filename}: target changed between the read and the "
@@ -5616,7 +5990,7 @@ async def _write_replace_guarded(path: Path, prev_content: str, new_content: str
     # §4SH r3: a file still open for parts gets the deferred verdict, as its write and
     # append parts do ("Fix this BEFORE any other step" told the model to close it early)
     _syn = await _syntax_feedback(path, filename, in_progress=_open)
-    _text = (success_msg
+    _text = (success_msg + _vnote
              + _orphaned_symbol_warning(prev_content, new_content, new_content)
              + (_PARTS_PENDING_NOTE if (_open and _syn) else _syn))
     if _end:
@@ -6488,7 +6862,12 @@ def keep_before_replace(path: Path, filename: str, sandbox_dir, *, delete: bool 
     (`unread_rewrite_refusal` / `_delete_loses` — kept as the READER of that fact), the result says so and
     where the old version is. Returns the note ("" when there is nothing to say)."""
     try:
-        if not isinstance(path, Path) or not os.path.lexists(path):
+        if not isinstance(path, Path):
+            return ""
+        if not os.path.lexists(path):
+            if not delete:
+                from .file_versions import writes_missing
+                writes_missing(path, _outer_root(sandbox_dir))
             return ""
         import itertools
         from ..utils.host_paths import rglob_in_sandbox   # §4XC r2 D: listed pinned from the sandbox root
@@ -6499,9 +6878,17 @@ def keep_before_replace(path: Path, filename: str, sandbox_dir, *, delete: bool 
         from .file_versions import keep_previous, versions_note
         # §4UY r1: the store is OUTSIDE the sandbox (GHOST_HOME); ids are relative to the workspace root
         kept, skipped = keep_previous([path], _outer_root(sandbox_dir))
+        if unseen and not kept and not skipped and not path.is_dir():
+            # §5AT r2 F1: nothing new was kept (an append or edit of this request kept the file already) — the
+            # note still says where the content the request had not read is
+            from .file_versions import list_versions
+            kept = list_versions(path, _outer_root(sandbox_dir))[-1:]
     except Exception:  # noqa: BLE001 — a version is never a reason to fail the write
         return ""
     if not unseen:
+        if delete and kept:
+            # §5AT m1: a delete says where the file went, read or not (it said only "Deleted")
+            return "\n" + versions_note(kept, skipped)
         return ("\n" + versions_note([], skipped)) if skipped else ""
     what = "deleted" if delete else "replaced"
     return (f"\nNOTE: '{filename}' held content this request had not read whole and it was {what}. "
@@ -6596,6 +6983,12 @@ def _append_instead_hint(file_content: str, old: str, new: str) -> str:
 
 
 async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_parts: bool = False):
+    """§5AT m6: one writer per file — two appends each rewrote "old + its own part" and one part was lost."""
+    async with _PathWriteLock(sandbox_dir, filename):
+        return await _append_file_impl(filename, content, sandbox_dir, more_parts=more_parts)
+
+
+async def _append_file_impl(filename: str, content: Any, sandbox_dir: Path, more_parts: bool = False):
     """§4NU: `write` with append=true — add `content` to the END of an
     existing file, so a file larger than one reply's output (~16k tokens,
     7140be61) is written in parts. Same guards as `write` (the operation is
@@ -6658,6 +7051,9 @@ async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_
                 return (f"Error: '{filename}' grew past the append limit while it was being "
                         f"appended to — nothing was appended.")
             _new = _part
+            # §5AT m8: a file whose every line ends CRLF gets its part in CRLF (it got bare LF lines)
+            if b"\r\n" in _old and b"\r" not in _new and _old.count(b"\n") == _old.count(b"\r\n"):
+                _new = _new.replace(b"\n", b"\r\n")
             if len(_c.strip()) >= APPEND_DUP_MIN_CHARS and _old.rstrip().endswith(_new.rstrip()):
                 _state["dup"] = True
                 return len(_old)
@@ -6668,8 +7064,13 @@ async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_
             if _old and not _old.endswith(b"\n") and not _new.startswith((b"\n", b"\r\n")):
                 _new = (b"\r\n" if b"\r\n" in _old[-4096:] else b"\n") + _new
                 _state["nl"] = True
+            # §5AT r2 F1: an append changes the file too — without this the request's NEXT overwrite kept the
+            # appended text as its "before" (one version per file and request: `file_versions`)
+            if "kept" not in _state:
+                _state["kept"] = _keep_edit_version(path, _outer_root(sandbox_dir))
             _refused = _pinned_write(_root, path, _old + _new)   # §4XC r1: tmp+rename on the pinned parent
             if _refused:
+                _discard_edit_version(_state["kept"][0], _outer_root(sandbox_dir))
                 return _refused
             return len(_old) + len(_new)
         def _append_and_note():
@@ -6694,7 +7095,8 @@ async def tool_append_file(filename: str, content: Any, sandbox_dir: Path, more_
                                              last_rows=sum(1 for ln in str(_c).splitlines() if ln.strip()) or None)
         _nl = " A line break was added before it (the file did not end with one)." if _state.get("nl") else ""
         _text = (f"SUCCESS: Appended {len(_c)} chars to '{filename}'. Script-side path "
-                 f"(from sandbox cwd): '{rel_str}'. The file is now {total:,} bytes.{_nl}")
+                 f"(from sandbox cwd): '{rel_str}'. The file is now {total:,} bytes.{_nl}"
+                 + _edit_versions_note(_state.get("kept")))
         _handler = ""
         if not more_parts and str(filename).lower().endswith((".html", ".htm")):
             try:                                                     # §4OI (iii): the finished page, checked whole
@@ -8168,8 +8570,12 @@ async def tool_file_versions(operation: str, filename: str, sandbox_dir: Path, v
     if operation == "versions":
         vs = await asyncio.to_thread(list_versions, path, root)
         if not vs:
+            from .file_versions import other_spellings
+            _other = await asyncio.to_thread(other_spellings, path, root)
             return ToolOutcome.ok(f"No kept versions of '{filename}'. (Only what a tool overwrote or deleted "
-                                  "is kept — not a file a program wrote itself — for 14 days.)",
+                                  "is kept — not a file a program wrote itself — for 14 days.)"
+                                  + (f" Versions are kept under another spelling of that name: "
+                                     f"{', '.join(_other[:3])}." if _other else ""),
                                   world_changed=False)
         return ToolOutcome.ok(f"Kept versions of '{filename}' (oldest first; restore one with "
                               f"file_system(operation='restore', path='{filename}', version='<stamp>')):\n"
@@ -8520,6 +8926,133 @@ def _released_write_block(project_store, sandbox_dir, target, *, removes: bool =
     return None
 
 
+def _projects_ids_of(sandbox_dir, target) -> list:
+    """The ``projects/<name>`` folders a write to ``target`` (a tool's spelling, resolved as the tool resolves
+    it; or an absolute host Path, taken as it is; or None) from ``sandbox_dir`` lands in — the scope's own and
+    the target's, by the RESOLVED path under the outer root (a link into another project counts as that
+    project). ``""`` in the list = the ``projects`` folder itself."""
+    out = []
+    try:
+        sd = Path(str(sandbox_dir))
+        root = _outer_root(sd).resolve()
+        cands = [sd.resolve()]
+        if isinstance(target, Path) and target.is_absolute():
+            cands.append(target.resolve())
+        elif target is not None and str(target).strip():
+            try:
+                cands.append(_get_safe_path(sd, str(target)).resolve())
+            except Exception:                               # noqa: BLE001 — a refused spelling: judged as written
+                cands.append(Path(os.path.normpath(f"{sd.resolve()}/{target}")))
+        for c in cands:
+            try:
+                parts = c.relative_to(root).parts
+            except ValueError:
+                continue
+            if parts and _fold(parts[0]) == "projects":
+                pid = _fold(parts[1]) if len(parts) > 1 else ""
+                if pid not in out:
+                    out.append(pid)
+    except Exception:                                       # noqa: BLE001
+        pass
+    return out
+
+
+#: §5AT r2 F6: the project store the running `file_system` call was handed — the path resolver
+#: (`_get_safe_path`, which takes no store) asks it whether a `projects/<id>` with no folder is a project
+_call_store_ctx = contextvars.ContextVar("file_system_call_store", default=None)
+
+
+def _scope_store(project_store=None):
+    """The project store of a check: the one handed in, else the running `file_system` call's, else the
+    current request's."""
+    if project_store is not None:
+        return project_store
+    try:
+        _cs = _call_store_ctx.get()
+        if _cs is not None:
+            return _cs
+    except Exception:                                       # noqa: BLE001
+        pass
+    try:
+        from ..core.request_scope import current_scope
+        sc = current_scope()
+        return getattr(getattr(sc, "context", None), "project_store", None) if sc is not None else None
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def probe_write_refusal(sandbox_dir, target=None, project_store=None, *, probe: Optional[bool] = None,
+                        owner_store: str = ""):
+    """§5AT M4 / W-M3 — THE rule "a probe writes nothing of the owner's", for every file writer a probe
+    request reaches (`file_system`'s write operations, `execute(filename=, content=)`, `report_pdf`, `chart`,
+    `image_generation`, `/api/upload`): the refusal sentence when this is a probe request and the write would
+    land in ``projects/<id>/`` of a project that no probe created (`metadata.probe_created` — the same
+    exemption as `_who_may_act` and the projects routes), else None.
+
+    What a probe may still write: anything OUTSIDE ``projects/`` (the sandbox root, where the suite and the
+    operator's live probes exercise the tools), and the folder of a project a probe created. An unknown
+    project, or no store to ask, is the owner's (the wall fails closed).
+    ``probe``: the caller's own answer (the upload route reads the request's headers); None = this request's
+    kind (`utils.logging.request_kind`), and — §5AT r2 F4 — a turn that a still-running probe turn started
+    (`under_live_probe`: its own id, `sub-leaf-…`, read as background and the write went through).
+    ``owner_store`` (§5AT r2 F5): the write is to a store of the owner's that is no workspace path at all
+    (named in words: "the quarantine") — a probe is refused whatever the path.
+    r2 F5 added the writers r1 missed: `probe_model save_to`, `browser` screenshot ``out_path``,
+    `quarantine_delete`."""
+    try:
+        if probe is None:
+            from ..utils.logging import request_kind, under_live_probe
+            probe = request_kind() == "probe" or under_live_probe()
+        if not probe:
+            return None
+        if owner_store:
+            return (f"NOT done: this is a probe (test) request and {owner_store} is the owner's — a probe "
+                    f"writes nothing of the owner's, so nothing was changed. Say what you would change and "
+                    f"leave it to the user.")
+        pids = _projects_ids_of(sandbox_dir, target)
+        if not pids:
+            return None
+        store = _scope_store(project_store)
+        for pid in pids:
+            proj = None
+            if pid and store is not None:
+                try:
+                    proj = store.get_project(pid)
+                except Exception:                           # noqa: BLE001
+                    proj = None
+            if not (isinstance(proj, dict) and (proj.get("metadata") or {}).get("probe_created")):
+                what = f"the owner's project {pid}" if pid else "the owner's projects folder"
+                return (f"NOT done: this is a probe (test) request and the file is in {what} — a probe writes "
+                        f"nothing of the owner's, so nothing was changed. A probe writes outside projects/ (the "
+                        f"sandbox root) or in a project a probe created. Say what you would change and leave it "
+                        f"to the user.")
+    except Exception:                                       # noqa: BLE001 — never a reason to crash a tool
+        return None
+    return None
+
+
+def _unknown_project_block(project_store, sandbox_dir, target):
+    """§5AT m5, cut back in r2 (F6/F7): a write (or `restore`) whose target is ``projects/<id>/…`` of a
+    DELETED project — no folder, and the store holds the id's tombstone — is refused: it recreated the
+    deleted project's folder (an orphan no record owns). Nothing else is refused here: a folder that exists
+    is always usable, a project with a row gets its folder, and a 12-character name the store never knew
+    (`projects/202612280930/`) is a plain folder, as before."""
+    try:
+        root = _outer_root(Path(str(sandbox_dir))).resolve()
+        for pid in _projects_ids_of(sandbox_dir, target):
+            if not re.fullmatch(r"[0-9a-f]{12}", pid) or (root / "projects" / pid).is_dir():
+                continue
+            if _project_id_state(project_store, pid) == "gone":
+                return ToolOutcome.rejected(
+                    f"SYSTEM BLOCK: project {pid} was deleted — nothing was written and no folder was made "
+                    f"for it. Inside a project its own files are addressed relative to it "
+                    f"(path='notes.md'); manage_projects action=list shows the projects.",
+                    world_changed=False, reason_code="project_deleted")
+    except Exception:                                       # noqa: BLE001
+        return None
+    return None
+
+
 #: files whose whole point is to exist empty (§4LL review: a write with
 #: content="" was refused as a lost payload)
 _EMPTY_OK_NAMES = frozenset({"__init__.py", ".gitkeep", ".keep", ".nojekyll", "py.typed"})
@@ -8781,6 +9314,7 @@ async def tool_file_system(operation: str = None, sandbox_dir: Path = None, path
         _scope_bad = scoped_dir_refusal(sandbox_dir)
         if _scope_bad:
             return ToolOutcome.rejected(_scope_bad, world_changed=False, reason_code="unsafe_path")
+    _call_store_ctx.set(kwargs.get("project_store"))          # §5AT r2 F6: for the path resolver (this task only)
     _op0 = str(operation or "").strip().lower()
     if _op0 == "download":
         prepare_project_write_hook(sandbox_dir, _download_target(path, kwargs))
@@ -8788,9 +9322,21 @@ async def tool_file_system(operation: str = None, sandbox_dir: Path = None, path
         # §4UM review M3/M4: the project's folder snapshot BEFORE the change (its source, its destination)
         prepare_project_write_hook(sandbox_dir, path or kwargs.get("filename") or kwargs.get("file"),
                                    destination)
-    res = await _tool_file_system_impl(operation=operation, sandbox_dir=sandbox_dir, path=path, content=content,
-                                       replace_with=replace_with, destination=destination, pattern=pattern,
-                                       max_context=max_context, read_budget=read_budget, **kwargs)
+    # §5AT m8: a path component over 255 bytes is a name no disk here can hold — refused in words (the write
+    # raised OSError "File name too long" out of the tool). `edit` / `replace` answer it themselves, with
+    # their ledger row.
+    for _nm in (() if _op0 in ("edit", "replace") else
+                (path, destination, kwargs.get("filename"), kwargs.get("file"), kwargs.get("new_name"))):
+        if isinstance(_nm, str) and not re.match(r"https?://", _nm, re.I) and any(
+                len(c.encode("utf-8", "surrogateescape")) > 255 for c in _nm.replace("\\", "/").split("/")):
+            return ToolOutcome.rejected(
+                "Error: a file or folder name in that path is longer than 255 bytes — no disk here can hold "
+                "it; nothing was done. Use a shorter name.", world_changed=False, reason_code="name_too_long")
+    from .file_versions import own_writes
+    with own_writes():                # §5AT r2 F1
+        res = await _tool_file_system_impl(operation=operation, sandbox_dir=sandbox_dir, path=path, content=content,
+                                           replace_with=replace_with, destination=destination, pattern=pattern,
+                                           max_context=max_context, read_budget=read_budget, **kwargs)
     try:
         _op = str(operation or "").strip().lower()
         if _op in _PROJECT_WRITE_OPS:
@@ -8880,6 +9426,9 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
             return await _q.quarantine_list()
         if operation == "quarantine_inspect":
             return await _q.quarantine_inspect(str(_qid))
+        _qwall = probe_write_refusal(sandbox_dir, owner_store="the quarantine")     # §5AT r2 F5
+        if _qwall:
+            return ToolOutcome.rejected(_qwall, world_changed=False, reason_code="not_owner_write")
         return await _q.quarantine_delete(str(_qid))
     # Release immutability: block mutations into a RELEASED project's
     # workspace at the WRITE PATH (see _released_write_block).
@@ -8907,9 +9456,20 @@ async def _tool_file_system_impl(operation: str = None, sandbox_dir: Path = None
         _dsts = (destination, kwargs.get("destination"), kwargs.get("dest"), kwargs.get("new_name"),
                  kwargs.get("target"), kwargs.get("new_path"))
         _dsts += ((replace_with, content, kwargs.get("data"), kwargs.get("text")) if _moving else ())
+        # §5AT M4: a probe writes nothing of the owner's — the scope itself (a download or a write with no path
+        # lands in it), then every target below
+        _probe_wall = probe_write_refusal(sandbox_dir, None, kwargs.get("project_store"))
+        if _probe_wall:
+            return ToolOutcome.rejected(_probe_wall, world_changed=False, reason_code="not_owner_write")
         for _target, _rm in ([(t, _removes_src) for t in _srcs] + [(t, False) for t in _dsts]):
             if not isinstance(_target, str):
                 continue
+            _probe_wall = probe_write_refusal(sandbox_dir, _target, kwargs.get("project_store"))
+            if _probe_wall:
+                return ToolOutcome.rejected(_probe_wall, world_changed=False, reason_code="not_owner_write")
+            _ub = _unknown_project_block(kwargs.get("project_store"), sandbox_dir, _target)
+            if _ub:
+                return _ub
             _hb = _host_path_block(sandbox_dir, _target)           # §4LL: every write target
             if _hb:
                 return _hb

@@ -48,7 +48,9 @@ def _flaky(monkeypatch, name, *, fails, err=errno.EAGAIN, when=lambda *a: True):
 
 
 def _opens_for_write(path):
-    return lambda p, flags, *a: str(p) == str(path) and flags & os.O_WRONLY
+    # §5AT M3: the in-place writer opens O_RDWR (it reads the original through the fd it will truncate, to
+    # put it back when the write fails) — it was O_WRONLY
+    return lambda p, flags, *a: str(p) == str(path) and flags & (os.O_WRONLY | os.O_RDWR)
 
 
 async def test_edit_open_eagain_is_retried_and_lands(ws, monkeypatch):
