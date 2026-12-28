@@ -51,7 +51,8 @@ def test_recall_searches_past_conversations_and_dates_them(production):
     out = asyncio.run(tool_recall(query="systems health check", memory_system=ms, session_store=store))
     assert "PAST CONVERSATIONS" in out and "may be outdated" in out
     day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
-    assert f"[last active {day} · health]" in out and "session:s1" in out
+    # §5AS (R8): the date is the CONVERSATION's, and says so (it read as the day the line was said)
+    assert f"[conversation last active {day}, the line itself is undated · health]" in out and "session:s1" in out
 
 
 def test_a_session_hit_carries_its_date():

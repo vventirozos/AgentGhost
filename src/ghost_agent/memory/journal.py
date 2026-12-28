@@ -271,6 +271,7 @@ class MemoryJournal:
         self._forgets: list = []         # §4YV: (when, edit) of this process's forgets
         if not self.file_path.exists():
             self._save([])
+        self.purge_old_corrupt_sidecars()       # §5AS (G12)
         try:
             self.recover_inflight()
         except Exception as exc:
@@ -322,6 +323,34 @@ class MemoryJournal:
                 label, exc or "undecodable", type(p_exc).__name__, p_exc,
             )
         return []
+
+    #: §5AS (G12): how long a `*.corrupt-<time>.json` sidecar is kept. It holds the raw bytes of a queue file that
+    #: did not parse — the owner's messages among them — and nothing ever removed one: a forget cannot edit bytes
+    #: that do not parse. The same 30 days the forgotten-episodes archive keeps.
+    CORRUPT_RETENTION_DAYS = 30
+    _CORRUPT_NAME = re.compile(r"^memory_journal(?:\.\w+)?\.corrupt-(\d+)\.json$")
+
+    def purge_old_corrupt_sidecars(self, now: float = None) -> list:
+        """Delete the corrupt-queue sidecars older than `CORRUPT_RETENTION_DAYS` (by the time in their name).
+        Called at boot and by every forget (`edit_pending`). Returns the names removed; never raises."""
+        removed = []
+        cutoff = (time.time() if now is None else float(now)) - self.CORRUPT_RETENTION_DAYS * 86400
+        try:
+            for f in sorted(self.file_path.parent.iterdir()):
+                m = self._CORRUPT_NAME.match(f.name)
+                if not m or float(m.group(1)) >= cutoff or f.is_symlink() or not f.is_file():
+                    continue
+                try:
+                    f.unlink()
+                    removed.append(f.name)
+                except OSError as exc:
+                    logger.warning("corrupt queue sidecar %s could not be removed: %s", f.name, exc)
+        except OSError:
+            return removed
+        if removed:
+            logger.warning("removed %d corrupt queue sidecar(s) older than %d days: %s", len(removed),
+                           self.CORRUPT_RETENTION_DAYS, ", ".join(removed[:5]))
+        return removed
 
     def _quarantine_corrupt(self) -> list:
         """Corruption: PRESERVE the raw bytes in a timestamped sidecar
@@ -687,6 +716,7 @@ class MemoryJournal:
         kept: `after_forgets` applies it to each item before it is read, and to what comes back. Returns how many
         changed."""
         import time as _t
+        self.purge_old_corrupt_sidecars()       # §5AS (G12)
         with self._lock:
             hot, over, staged = self.load(), self._read_overflow(), self._read_inflight()
             seen = set()                # a re-queued item also stands in the staging file: one message, not two

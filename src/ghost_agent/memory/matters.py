@@ -32,6 +32,30 @@ ASK_AGAIN_H = 18.0
 def matter_id(first_fact: str) -> str:
     return hashlib.md5(str(first_fact).encode("utf-8")).hexdigest()[:12]
 
+
+def follow_first_note(memory_system, old_text: str, new_text: str) -> int:
+    """§5AS (F4): the FIRST note of a matter was reworded (POST /api/memory/correct). A matter's id is made from
+    its first note and every note carries it; the corrected row kept the old id while its own text now makes
+    another, so no note "is" the first any more and `open_matters` stopped showing the matter. Every row of the
+    matter takes the id of the new wording. Returns the rows retagged (0: ``old_text`` was not a first note).
+    Raises what the store raises: the caller says the matter is not shown."""
+    old, new = matter_id(old_text), matter_id(new_text)
+    if old == new:
+        return 0
+    lock = memory_system._get_lock() if hasattr(memory_system, "_get_lock") else None
+    if lock is not None:
+        lock.acquire()
+    try:
+        got = memory_system.collection.get(where={"matter": old}, include=["metadatas"])
+        ids = [i for i in (got.get("ids") or []) if isinstance(i, str)]
+        if ids:
+            memory_system.collection.update(ids=ids, metadatas=[{"matter": new} for _ in ids])
+        return len(ids)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
 PROMPT = """You keep a short list of what is GOING ON in the user's life, so that a friend would know what to ask about later.
 You get ONE new fact the user stated and the OPEN list. Answer two questions.
 

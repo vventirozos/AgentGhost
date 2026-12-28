@@ -583,6 +583,12 @@ def _snapshot_scratchpad(context, project_id: Optional[str]) -> bool:
     sp = getattr(context, "scratchpad", None)
     items = _iter_scratchpad_items(
         sp, project_id, _protected_scratchpad_keys(context, sp))
+    # §5AS r3 (T3-M2): the notes the last hydrate could not load (the pad was full) are still the project's —
+    # they stay in its snapshot until a hydrate loads them. A snapshot never shrinks because a load was refused.
+    if sp is not None:
+        _kept = (_unloaded_notes(sp).get(project_id) or {}).get("keys") or {}
+        _have = {k for k, _v in items}
+        items = list(items) + [(k, v) for k, v in _kept.items() if k not in _have]
     store = _resolve_store(context)
     if not items:
         # §4SX B0 review r1: an emptied project must not keep its older
@@ -695,13 +701,59 @@ def _hydrate_scratchpad(context, project_id: Optional[str]):
     # stale copy of a background-job key — restoring it would overwrite the
     # live result the worker wrote in the meantime.
     live_jobs = _background_job_keys(context, sp)
+    _refused = []
     for k, v in keys.items():
         if k in live_jobs:
             continue
         try:
-            _sp_set(sp, k, v, namespace=project_id)
+            if str(_sp_set(sp, k, v, namespace=project_id)).startswith("Error"):
+                _refused.append(k)
         except Exception:
             pass
+    _note_unloaded(context, sp, project_id, {k: keys[k] for k in _refused})
+    if _refused:        # §5AS r2 (S2-m5): a refused set (the pad is full of notes) was ignored
+        logger.warning("project %s: %d of %d scratchpad note(s) were NOT restored (the scratchpad is full): %s",
+                       project_id, len(_refused), len(keys), ", ".join(map(str, _refused[:6])))
+
+
+def _unloaded_notes(sp) -> dict:
+    """``{project_id: {"keys": {key: value}, "told": frozenset}}`` — the notes of a project's stored snapshot
+    that the last hydrate could NOT put in the scratchpad (§5AS r3, T3-M2). Kept on the scratchpad object: it
+    is the pad that lacks them."""
+    held = getattr(sp, "_unloaded_project_notes", None)
+    if not isinstance(held, dict):
+        held = {}
+        try:
+            sp._unloaded_project_notes = held
+        except Exception:  # noqa: BLE001
+            pass
+    return held
+
+
+def _note_unloaded(context, sp, project_id: str, refused: dict) -> None:
+    """Remember the notes a hydrate could not load, and tell the owner ONCE which they are. §5AS r3 (T3-M2):
+    the refusal was only logged, and the project's next snapshot recorded the partial pad — the notes that did
+    not fit were gone from the project for good."""
+    held = _unloaded_notes(sp)
+    if not refused:
+        held.pop(project_id, None)
+        return
+    was = held.get(project_id) or {}
+    told = was.get("told") if isinstance(was.get("told"), frozenset) else frozenset()
+    names = frozenset(map(str, refused))
+    if not names <= told:
+        _shown = ", ".join(sorted(names)[:12]) + (f" and {len(names) - 12} more" if len(names) > 12 else "")
+        msg = (f"The scratchpad is full: {len(names)} note(s) of project {project_id} could not be loaded "
+               f"({_shown}). They are kept with the project and load when there is room: delete notes you no "
+               f"longer need, then switch to the project again.")
+        try:
+            from ..core.autonomous_activity import SEVERITY_NOTIFY, get_activity_log
+            log = get_activity_log(context)
+            if log is not None and log.record("scratchpad", msg, severity=SEVERITY_NOTIFY):
+                told = told | names
+        except Exception:  # noqa: BLE001 — told at the next hydrate then
+            logger.warning("the owner was not told of the project notes that could not be loaded", exc_info=True)
+    held[project_id] = {"keys": dict(refused), "told": told}
 
 
 def _focus_writer(context):

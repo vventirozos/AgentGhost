@@ -83,7 +83,10 @@ def test_correct_fragment_persists_under_id_collision():
     # Seed the fragment being corrected...
     col.rows[old_id] = (old_text, {"type": "auto", "timestamp": "t0"})
     # ...and force a hash collision: a squatter already occupies new_id.
-    col.rows[new_id] = ("unrelated squatter fragment", {"type": "manual"})
+    # §5AS (V6): a squatter of the SAME type — this test used a `manual`
+    # squatter under an `auto` correction and pinned the row being retyped,
+    # which is now refused (see the next test).
+    col.rows[new_id] = ("unrelated squatter fragment", {"type": "auto"})
 
     vm = _vm_with(col)
     ok, detail = vm.correct_fragment(old_text, replacement)
@@ -92,6 +95,25 @@ def test_correct_fragment_persists_under_id_collision():
     assert old_id not in col.rows                      # old fragment removed
     assert col.rows[new_id][0] == replacement          # correction persisted
     assert col.rows[new_id][1]["type"] == "auto"       # original metadata kept
+
+
+def test_correct_fragment_refuses_a_row_of_another_type():
+    """§5AS (V6). World where it fails: the corrected text's id is held by a
+    row of another type and the correction retypes it (a `manual` or
+    `identity` row becomes `auto`, prunable)."""
+    col = _FaithfulChromaFake()
+    old_text = "User wants a single-file chess game against the assistant."
+    replacement = "User wants a turn-based chess game against the assistant."
+    old_id = hashlib.md5(old_text.encode()).hexdigest()
+    new_id = hashlib.md5(replacement.encode()).hexdigest()
+    col.rows[old_id] = (old_text, {"type": "auto", "timestamp": "t0"})
+    col.rows[new_id] = (replacement, {"type": "manual"})
+
+    ok, detail = _vm_with(col).correct_fragment(old_text, replacement)
+
+    assert ok is False and "type 'manual'" in str(detail)
+    assert col.rows[old_id][0] == old_text             # nothing changed
+    assert col.rows[new_id] == (replacement, {"type": "manual"})
 
 
 def test_correct_fragment_normal_path_still_works():

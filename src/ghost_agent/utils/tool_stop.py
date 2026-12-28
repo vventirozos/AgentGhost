@@ -205,6 +205,48 @@ def requested() -> bool:
     return bool(s is not None and s.requested())
 
 
+# §5AS r2 (K2-m10): a client that WENT AWAY is not a stop. Both cancel the turn's task, and
+# the batch then sets this very stop for its calls (`_gather_stoppable`), so a tool cannot
+# tell them apart by the stop. The route that sees the stream close notes the request id
+# here before it cancels the turn; a tool that can finish its work without a reader (a
+# long transcription) asks `client_gone` when it is cancelled.
+_CLIENT_GONE: "collections.OrderedDict" = collections.OrderedDict()
+_CLIENT_GONE_MAX = 256
+#: the cancel reaches the tool within moments of the note; a note older than this is about
+#: an earlier turn (a client may reuse its request id)
+CLIENT_GONE_FRESH_S = 30.0
+
+
+def note_client_gone(request_id) -> None:
+    rid = str(request_id or "")
+    if not rid:
+        return
+    _CLIENT_GONE[rid] = time.monotonic()
+    _CLIENT_GONE.move_to_end(rid)
+    while len(_CLIENT_GONE) > _CLIENT_GONE_MAX:
+        _CLIENT_GONE.popitem(last=False)
+
+
+def forget_client_gone(request_id) -> None:
+    """§5AS r3 (T3-K2): a turn STARTS under ``request_id``: a note an earlier turn of that id
+    left is not about this one (it made a stop within `CLIENT_GONE_FRESH_S` of a reused id
+    read as a lost client, and the stopped ingest ran on)."""
+    _CLIENT_GONE.pop(str(request_id or ""), None)
+
+
+def client_gone(request_id=None) -> bool:
+    """True when the current request's (or ``request_id``'s) turn was cancelled because its
+    client went away, not because anybody asked for a stop."""
+    if request_id is None:
+        try:
+            from .logging import request_id_context
+            request_id = request_id_context.get()
+        except Exception:  # noqa: BLE001
+            return False
+    at = _CLIENT_GONE.get(str(request_id or ""))
+    return at is not None and time.monotonic() - at <= CLIENT_GONE_FRESH_S
+
+
 def note_killed(tool: str = "") -> None:
     """A killer confirmed it stopped THIS call's work (``tool`` names it in
     logs only)."""

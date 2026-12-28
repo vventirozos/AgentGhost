@@ -257,6 +257,10 @@ def _ts_key(value) -> float:
         return float("-inf")
 
 
+class OutlineReadError(RuntimeError):
+    """§5AS (V8): a document's chunks could not all be read, so no outline was derived (never a partial one)."""
+
+
 class MemoryWriteRefused(RuntimeError):
     """A write into long-lived memory did not land, and the store KNOWS it.
 
@@ -303,6 +307,35 @@ def without_retired_rows(where):
         if isinstance(cond, dict) and set(cond) == {"$nin"} and isinstance(cond["$nin"], (list, tuple)):
             return {"type": {"$nin": list(cond["$nin"]) + [t for t in retired if t not in cond["$nin"]]}}
     return {"$and": [where, {"type": {"$nin": retired}}]}
+
+
+class _WatchedCollection:
+    """§5AS r3 (T3-B1): the chroma collection as the store hands it out. Everything passes through; a `delete`
+    is counted — the rows held before and after it, under the store's lock — and told to the store watch
+    (`store_watch.removed_on_purpose`). ONE place for every delete of a vector row, whoever makes it (the
+    store's own methods, the forget tool, `reset_all`, the episode store's twin deletes, the skill and
+    temporary-document sweeps): the watch's record follows the rows a delete really removed, and nothing else
+    can make an empty store look emptied on purpose."""
+
+    def __init__(self, real, owner):
+        self._real = real
+        self._owner = owner
+
+    def __getattr__(self, name):          # only what this object does not have itself
+        if name in ("_real", "_owner"):
+            raise AttributeError(name)
+        return getattr(self._real, name)
+
+    def delete(self, *args, **kwargs):
+        from . import store_watch
+        real, owner = self._real, self._owner
+        with owner._get_lock():
+            before = store_watch.counted(real.count)
+            try:
+                return real.delete(*args, **kwargs)
+            finally:
+                store_watch.removed_on_purpose(getattr(owner, "chroma_dir", None), "vector",
+                                               before, store_watch.counted(real.count))
 
 
 class VectorMemory:
@@ -419,10 +452,10 @@ class VectorMemory:
             # Switch back to 'agent_memory' to match standard naming
             collection_name = "agent_memory"
             
-            self.collection = self.client.get_or_create_collection(
+            self.collection = _WatchedCollection(self.client.get_or_create_collection(
                 name=collection_name,
                 embedding_function=self.embedding_fn
-            )
+            ), self)
             
             pretty_log("Memory System", f"Initialized [{collection_name}] ({self.collection.count()} items)", icon=Icons.MEM_INDEX)
 
@@ -506,10 +539,10 @@ class VectorMemory:
                         self.client.delete_collection(name=collection_name)
                     except Exception:
                         pass
-                    self.collection = self.client.get_or_create_collection(
+                    self.collection = _WatchedCollection(self.client.get_or_create_collection(
                         name=collection_name,
                         embedding_function=self.embedding_fn,
-                    )
+                    ), self)
                     pretty_log("Memory System", f"Reset [{collection_name}] after provider mismatch", icon=Icons.MEM_INDEX)
                 except Exception as reset_exc:
                     logger.error(f"Collection reset failed after provider mismatch: {reset_exc}")
@@ -1011,9 +1044,12 @@ class VectorMemory:
         paths: set = set()       # the distinct breadcrumb PATHS
         chunks = 0
         offset = 0
-        while True:
-            try:
-                with self._get_lock():
+        # §5AS (V8): ONE lock hold for the whole read. It was taken per page, so an ingest
+        # or a delete of the same document between two pages moved the offsets under the
+        # reader (chunks read twice or never).
+        with self._get_lock():
+            while True:
+                try:
                     res = self.collection.get(
                         # type="document" too, NOT source alone: the ingest
                         # also writes ONE `document_summary` row under the
@@ -1026,29 +1062,34 @@ class VectorMemory:
                         include=["documents"],
                         limit=int(page), offset=offset,
                     )
-            except Exception as e:  # noqa: BLE001
-                logger.debug("derive_document_outline(%s) page failed: %s", filename, e)
-                break
-            docs = (res or {}).get("documents") or []
-            if not docs:
-                break
-            for text in docs:
-                chunks += 1
-                head = str(text or "").split("\n", 1)[0]
-                # "[file.pdf] A › B › C" — the crumb is what follows the
-                # bracketed source, and a chunk with no crumb contributes
-                # nothing (a section the PDF's own TOC never named).
-                if "]" in head:
-                    head = head.split("]", 1)[1]
-                crumb = head.strip()
-                if not crumb:
-                    continue
-                parts = tuple(p.strip() for p in crumb.split("\u203a") if p.strip())
-                if parts:
-                    paths.add(parts)
-            if len(docs) < page:
-                break
-            offset += len(docs)
+                except Exception as e:  # noqa: BLE001
+                    # §5AS (V8): a failed page ended the read at DEBUG and the outline of the pages
+                    # before it was returned as the document's — and cached for good by the caller.
+                    # A partial outline is not an outline: say why and return nothing to cache.
+                    logger.warning("derive_document_outline(%s): the page at chunk %d could not be read (%s) — "
+                                   "no outline was built", filename, offset, e)
+                    raise OutlineReadError(
+                        f"the chunks of '{filename}' could not be read past chunk {offset}: {e}") from e
+                docs = (res or {}).get("documents") or []
+                if not docs:
+                    break
+                for text in docs:
+                    chunks += 1
+                    head = str(text or "").split("\n", 1)[0]
+                    # "[file.pdf] A › B › C" — the crumb is what follows the
+                    # bracketed source, and a chunk with no crumb contributes
+                    # nothing (a section the PDF's own TOC never named).
+                    if "]" in head:
+                        head = head.split("]", 1)[1]
+                    crumb = head.strip()
+                    if not crumb:
+                        continue
+                    parts = tuple(p.strip() for p in crumb.split("\u203a") if p.strip())
+                    if parts:
+                        paths.add(parts)
+                if len(docs) < page:
+                    break
+                offset += len(docs)
         if not chunks:
             return {}
         # Paths → a flat outline in TREE order. A path carries its whole
@@ -1081,6 +1122,8 @@ class VectorMemory:
     ADD_REFRESHED = "refreshed"
     ADD_REFUSED_TYPE = "refused: text is owned by another type"
     ADD_TOO_SHORT = "refused: text too short to embed"
+    #: §5AS (V7): the text is already a row, and the update of its metadata raised
+    ADD_REFRESH_FAILED = "refused: the stored row could not be refreshed"
     #: The two that mean "the text is now stored as the caller asked".
     ADD_LANDED = (ADD_STORED, ADD_REFRESHED)
     #: …and the two that mean it is not. A consumer acts on THIS list rather
@@ -1088,7 +1131,7 @@ class VectorMemory:
     #: MagicMock in their tests, and a stub's answer is not a refusal — it is
     #: a test asserting the delegation. Saying which answers are refusals
     #: keeps the vocabulary the store's own.
-    ADD_REFUSALS = (ADD_REFUSED_TYPE, ADD_TOO_SHORT)
+    ADD_REFUSALS = (ADD_REFUSED_TYPE, ADD_TOO_SHORT, ADD_REFRESH_FAILED)
 
     def add(self, text: str, meta: dict = None):
         """Store one fragment, and SAY which of the four things happened.
@@ -1158,8 +1201,9 @@ class VectorMemory:
                 # §4TD). (ingest_document already used upsert for this reason.)
                 #
                 # ⚠ AND THE REFRESH MERGES — it does not replace (§4GJ round
-                # 5 corrects the comment that stood here). Measured on the
-                # pinned chromadb 1.5.5: a row carrying
+                # 5 corrects the comment that stood here). Measured on
+                # chromadb 1.5.5 and again on 1.5.9 (§5AS V10: nothing pins the
+                # version — requirements.txt says >=1.5.0): a row carrying
                 # `source_trajectory_id="T1"` still carried it after an
                 # `update()` whose metadata dict omitted the key, and
                 # `upsert()` merges too. So a same-type refresh can overwrite
@@ -1208,7 +1252,13 @@ class VectorMemory:
                 try:
                     self.collection.update(ids=[mem_id], metadatas=[metadata])
                 except Exception as e:
-                    logger.debug(f"Twin metadata refresh failed (non-critical): {e}")
+                    # §5AS (V7): this answered "refreshed" at DEBUG. The refresh is what
+                    # clears a `superseded` mark and restamps a restated fact, so a failed
+                    # one left the owner's current statement hidden while every caller
+                    # reported it stored.
+                    logger.warning("Memory add: the row exists but its metadata refresh FAILED (%s) — "
+                                   "reported as not stored. Text: %.60s", e, text)
+                    return self.ADD_REFRESH_FAILED
                 return self.ADD_REFRESHED
 
             self.collection.add(documents=[text], metadatas=[metadata], ids=[mem_id])
@@ -1343,8 +1393,12 @@ class VectorMemory:
                 if v not in (None, "") and str(v).strip()]
         try:
             got = self.collection.get(where={"type": "identity"}, include=["documents"])
-        except Exception:  # noqa: BLE001
-            return 0, 0
+        except Exception as e:  # noqa: BLE001
+            # §5AS (V7): this answered (0, 0) — "in sync, nothing to do" — and the caller, which
+            # counts a mirror as lagging only when the sync RAISES, reported the profile write as
+            # mirrored while the vector row was never written.
+            raise MemoryWriteRefused(
+                f"{prefix.strip()}: the identity rows could not be read ({type(e).__name__}: {e})") from e
         docs = list(zip(got.get("ids") or [], got.get("documents") or []))
         have = {str(d)[len(prefix):].strip() for _, d in docs if str(d).startswith(prefix)}
         added = 0
@@ -1406,8 +1460,9 @@ class VectorMemory:
         """
         try:
             if not _batch:
-                # Authoritative dedup under the lock — closes the TOCTOU
-                # window between the tool's outer check and the ingest.
+                # A first, cheap dedup. NOT the authoritative one (§5AS V10: this
+                # comment said it closed the race; the lock is released right after
+                # it) — that is the check inside the write's own lock hold below.
                 with self._get_lock():
                     if filename in self.get_library():
                         return True, f"Skipped: '{filename}' is already ingested."
@@ -1436,6 +1491,11 @@ class VectorMemory:
 
             batch_size = 25
             with self._get_lock():
+                # §5AS (V10): the dedup above let go of the lock before this block took it
+                # again, so two ingests of one file both passed it and both wrote. Asked
+                # again HERE, in the hold that writes the chunks and lists the file.
+                if not _batch and filename in self.get_library():
+                    return True, f"Skipped: '{filename}' is already ingested."
                 self.mark_ingest_started(filename)
                 for i in range(0, len(enriched_chunks), batch_size):
                     self.collection.upsert(
@@ -1559,36 +1619,6 @@ class VectorMemory:
         uniq = [i for i in dict.fromkeys(ids or []) if i]
         if uniq:
             self._bump_retrieval_stats(uniq)
-
-    def bump_helpful(self, ids: list):
-        """Usefulness credit (``helpful_count``). Its producer, the post-turn
-        hydration judge (MemoryBus), was removed in §4NM: nothing in src/
-        calls this now, and the counts already stored keep ranking as below
-        (retrieval review 2026-10-31).
-
-        `bump_retrievals` credits SURFACING (the item entered the prompt);
-        this credits USE (the reply actually drew on it) — the signal that
-        breaks the popularity feedback loop where surfaced items only get
-        more surfaced. helpful_count stretches the spaced-repetition
-        half-life twice as hard as a plain retrieval (see the ranking
-        code's effective_half_life)."""
-        uniq = [i for i in dict.fromkeys(ids or []) if i]
-        if not uniq:
-            return
-        try:
-            with self._get_lock():
-                existing = self.collection.get(ids=uniq, include=["metadatas"])
-                if not existing or not existing['ids']:
-                    return
-                new_metadatas = []
-                for meta in existing['metadatas']:
-                    updated = dict(meta)
-                    updated["helpful_count"] = int(updated.get("helpful_count", 0)) + 1
-                    updated["last_accessed"] = get_utc_timestamp()
-                    new_metadatas.append(updated)
-                self.collection.update(ids=existing['ids'], metadatas=new_metadatas)
-        except Exception as e:
-            logger.debug(f"Helpful stats bump failed (non-critical): {e}")
 
     def search_items(self, query: str, inject_identity: bool = True,
                      min_relevance_dist: Optional[float] = None, exclude_types=()) -> list:
@@ -2612,7 +2642,9 @@ class VectorMemory:
         md5(text)), then as a case-insensitive substring over all non-
         document fragments. Refuses ambiguous matches rather than guessing.
         The replacement keeps the original metadata (type/timestamp), so an
-        ``auto`` memory stays ``auto``. Returns (ok, detail_dict_or_error).
+        ``auto`` memory stays ``auto`` — except a ``superseded`` mark: the
+        corrected text is current. Refused when the corrected text is already
+        a row of ANOTHER type (§5AS V6). Returns (ok, detail_dict_or_error).
         """
         if not (match or "").strip():
             return False, "match must be non-empty"
@@ -2656,8 +2688,25 @@ class VectorMemory:
                     old_id, old_doc, old_meta = hits[0]
                     old_meta = dict(old_meta or {})
                 new_id = hashlib.md5(replacement.encode("utf-8")).hexdigest()
+                # §5AS (V6): the corrected text is CURRENT — the old row's `superseded`
+                # mark went onto it with the rest of the metadata, so correcting a
+                # superseded note left the correction hidden like the note it replaced.
+                new_meta = {k: v for k, v in (old_meta or {"type": "auto"}).items() if k != "superseded"}
                 if new_id != old_id:
-                    self.collection.delete(ids=[old_id])
+                    # §5AS (V6): ids are md5(text). When the corrected text is ALREADY a row,
+                    # the upsert below merged the old row's metadata onto it: an `identity`
+                    # row became `type=auto` (prunable, out of the identity tier). A row of
+                    # another type is not written over — the same rule as `add`.
+                    _there = self.collection.get(ids=[new_id], include=["metadatas"])
+                    if _there and _there.get("ids"):
+                        _tm = dict((_there.get("metadatas") or [{}])[0] or {})
+                        _tt, _ot = str(_tm.get("type") or ""), str(new_meta.get("type") or "")
+                        if _tt != _ot:
+                            return False, (f"the corrected text is already stored as a row of type "
+                                           f"'{_tt or 'unknown'}' (this one is '{_ot or 'unknown'}') — "
+                                           f"nothing was changed. Delete the wrong fragment instead.")
+                        if _tm.get("superseded"):
+                            new_meta["superseded"] = ""     # chroma merges: a key is cleared, not dropped
                     # `upsert`, not `add`: Chroma derives the doc id from the
                     # text and SILENTLY IGNORES an `add()` whose id already
                     # exists. If the corrected text hashes to an id already
@@ -2666,8 +2715,11 @@ class VectorMemory:
                     # LOST. upsert always lands (same guarantee
                     # ingest_document relies on).
                     self.collection.upsert(documents=[replacement],
-                                           metadatas=[old_meta or {"type": "auto"}],
+                                           metadatas=[new_meta],
                                            ids=[new_id])
+                    # the old row goes AFTER the new one landed (it went first: a failed
+                    # upsert lost the fragment it was correcting)
+                    self.collection.delete(ids=[old_id])
             pretty_log("Memory Correct",
                        f"'{(old_doc or '')[:60]}…' → '{replacement[:60]}…'",
                        icon=Icons.MEM_SAVE)
@@ -2689,8 +2741,9 @@ class VectorMemory:
         /api/memory/delete), ``match`` is tried as the EXACT stored text
         first (ids are md5(text)), then as a case-insensitive substring
         over non-document fragments; refuses ambiguous matches rather than
-        guessing — unlike ``delete_by_query``, which trusts a semantic
-        top-1 and can land on a neighbor. Returns (ok, detail_or_error).
+        guessing. (`delete_by_query`, which trusted a semantic top-1 over
+        every non-document row — identity and episode rows included — had no
+        caller and was removed in §5AS.) Returns (ok, detail_or_error).
         """
         if not (match or "").strip():
             return False, "match must be non-empty"
@@ -2726,28 +2779,4 @@ class VectorMemory:
             return True, {"deleted_id": old_id, "deleted_text": old_doc}
         except Exception as e:
             logger.warning("delete_fragment failed: %s", e, exc_info=True)
-            return False, f"Error: {e}"
-
-    def delete_by_query(self, query: str):
-        try:
-            with self._get_lock():
-                results = self.collection.query(
-                    query_texts=[query],
-                    n_results=1,
-                    where={"type": {"$ne": "document"}}
-                )
-                if not results['ids'] or not results['ids'][0]:
-                    return False, "Memory not found."
-
-                dist = results['distances'][0][0]
-                doc_text = results['documents'][0][0]
-                mem_id = results['ids'][0][0]
-
-                if dist > 0.5:
-                    return False, f"Best match was '{doc_text}' but score ({dist:.2f}) was too low."
-
-                self.collection.delete(ids=[mem_id])
-            pretty_log("Memory Wipe", doc_text, icon=Icons.MEM_WIPE)
-            return True, f"Successfully forgot: [[{doc_text}]]"
-        except Exception as e:
             return False, f"Error: {e}"

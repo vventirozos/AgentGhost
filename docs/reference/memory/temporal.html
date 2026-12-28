@@ -162,6 +162,15 @@
     </tbody>
   </table></div>
 
+  <h2 id="5as">"age" as a word, and the local day <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <ul>
+    <li><strong>Today is the local date.</strong> <code>_today()</code> used the UTC date, so between midnight local time and midnight UTC an age was anchored one day off.</li>
+    <li><strong>The cue "age N"</strong> counts only as a lower-case word that does not follow <em>at, by, from, until, till, before, after, since, over, under, past, of</em> or <em>to</em>. "Ice Age 2" and "retire at age 60" are left as written; before, both got a "born ~&hellip;" anchor.</li>
+    <li><strong>A denied age is not anchored</strong>: "is not 9 years old yet".</li>
+    <li>A bare number is still never read as an age (see "Conservative matching" above). The profile's own age fields are a separate rule: see <a href="profile.html#5as">profile</a>.</li>
+  </ul>
+  <p>Pins: <code>tests/test_5as_profile.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

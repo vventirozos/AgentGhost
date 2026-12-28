@@ -441,6 +441,7 @@ def test_the_same_video_is_skipped_by_id_before_any_network(tmp_path):
     """Dedup is keyed on the VIDEO, whichever tier ingested it — the old
     constant filename made the SECOND video ever a silent no-op."""
     m = FakeMemory(library=[f"yt-{VID}.captions.en"])
+    m.outline[f"yt-{VID}.captions.en"] = {"video_id": VID}    # §5AS (K6): what the real ingest stores
     runner = ScriptedRunner([])
     res = yi.ingest_youtube(f"https://youtu.be/{VID}", sandbox_dir=tmp_path, memory_system=m,
                             tor_proxy=TOR, run=runner)
@@ -780,6 +781,7 @@ async def test_transcribe_dispatch_threads_tor_proxy_and_language(monkeypatch):
         return "ok"
     monkeypatch.setattr(mem, "tool_gain_knowledge", fake_gain)
     await mem.tool_knowledge_base(action="transcribe", filename=URL, tor_proxy=TOR, language="en")
+    seen.pop("_run", None)                    # §5AS (K1): the call's stop handle rides along
     assert seen == {"tor_proxy": TOR, "language": "en"}
 
 
@@ -815,7 +817,7 @@ async def test_transcript_action_pages_the_ordered_text_and_says_how_to_continue
     past = await mem.tool_knowledge_base(action="transcript", filename="talk.mp3", offset=10 ** 6, memory_system=m)
     assert "past the end" in past
     # the natural follow-up after "Skipped": the URL itself finds the video's document
-    m.library.append(f"yt-{VID}.captions.en"); m.text[f"yt-{VID}.captions.en"] = {"passages": [[0, 5, "zoo"]]}
+    m.library.append(f"yt-{VID}.captions.en"); m.text[f"yt-{VID}.captions.en"] = {"video_id": VID, "passages": [[0, 5, "zoo"]]}
     by_url = await mem.tool_knowledge_base(action="transcript", filename=f"https://youtu.be/{VID}", memory_system=m)
     assert by_url.startswith(f"TRANSCRIPT of 'yt-{VID}.captions.en'")
     # a bare prefix that names several documents is refused, not guessed
@@ -842,7 +844,8 @@ def test_a_sandbox_recording_gets_structure_text_and_a_content_summary():
     row = m.rows[0][0]
     assert "Opening words: opening words of the talk" in row and "gaps: 3:10–3:20" in row
     msg = mem._audio_success_message("talk.mp3", st, passages, gaps)
-    assert msg.startswith("SUCCESS:") and "3:10 of 3:20 transcribed" in msg
+    # §5AS (K10): a recording with a failed window is PARTIAL, and its head says so
+    assert msg.startswith("SUCCESS (partial):") and "3:10 of 3:20 transcribed" in msg
     assert "NOT transcribed: 3:10–3:20 (node timeout)" in msg
     assert "1 window cut short at the token budget" in msg and "1 window failed" in msg
     assert "[0:00–1:40] opening words of the talk" in msg and "action='transcript'" in msg

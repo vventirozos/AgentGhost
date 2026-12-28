@@ -27,6 +27,7 @@ from ..utils.json_store import open_append  # torn-tail-safe JSONL appends (§4M
 import json
 import logging
 import math
+import os
 import datetime
 import re
 import threading
@@ -460,6 +461,8 @@ class AutobiographicalMemory:
                     f.write(summary_exp.to_jsonl())
                     f.write("\n")
                 f.writelines(tail)
+                f.flush()
+                os.fsync(f.fileno())           # §5AS (G12): on disk before it takes the diary's name
             tmp.replace(self.path)
             # The on-disk file changed → drop the IDF/search cache so the next
             # search rebuilds against the compacted contents.
@@ -528,9 +531,7 @@ class AutobiographicalMemory:
                         # Re-render the summary with the new count.
                         d["summary"] = _rollup_summary(marker, d["template_count"])
                         lines[i] = json.dumps(d, ensure_ascii=False)
-                        tmp = self.path.with_suffix(".jsonl.tmp")
-                        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                        tmp.replace(self.path)
+                        self._replace_rows(lines)
                         return True
                     break
             except Exception as e:
@@ -841,9 +842,7 @@ class AutobiographicalMemory:
                     if patched != summary:
                         d["summary"] = patched
                     lines[i] = json.dumps(d, ensure_ascii=False)
-                    tmp = self.path.with_suffix(".jsonl.tmp")
-                    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                    tmp.replace(self.path)
+                    self._replace_rows(lines)
                     return True
                 return False
         except Exception as e:
@@ -860,11 +859,17 @@ class AutobiographicalMemory:
         with self._lock:
             lines, words = _file_lines(self.path), []
             n = replies = 0
+            unreadable = []
             for i, line in enumerate(lines):
                 try:
                     d = json.loads(line)
                     exp = Experience.from_dict(d)
-                except Exception:  # noqa: BLE001 — an unreadable row is left as it is, like in every reader
+                except Exception:  # noqa: BLE001
+                    # §5AS (G12): a row that does not parse (a torn write) cannot be checked for the words being
+                    # forgotten, and no reader can use it — it was left as it was, the owner's words in it
+                    # included. A forget takes it out and says so.
+                    if line.strip():
+                        unreadable.append(i)
                     continue
                 if (exp.outcome == "boot" or str(exp.summary).startswith(("[Consolidated]", FORGOTTEN_SUMMARY))
                         or _template_marker_for(exp.user_first_words)):
@@ -880,12 +885,34 @@ class AutobiographicalMemory:
                 else:
                     continue
                 lines[i] = json.dumps(d, ensure_ascii=False)
-            if n or replies:
-                tmp = self.path.with_suffix(".jsonl.tmp")
-                tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                tmp.replace(self.path)
+            if unreadable:
+                logger.warning("diary forget: %d unreadable row(s) removed — a row that does not parse cannot be "
+                               "checked for the forgotten words", len(unreadable))
+                _gone = set(unreadable)
+                lines = [ln for i, ln in enumerate(lines) if i not in _gone]
+            if n or replies or unreadable:
+                self._replace_rows(lines)
                 self._search_cache = {}
             return n, replies, words
+
+    def _replace_rows(self, lines) -> None:
+        """Write the diary's rows over the file: a temp file of this call's own, flushed to DISK, then renamed.
+        §5AS (G12): the rewrites (`forget_rows`, `update_outcome`, the template roll-up) renamed a file the system
+        had not written out yet — a power cut after the rename left an empty or short diary under the real name —
+        and shared one temp name."""
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     def cluster_counts(self) -> Dict[str, int]:
         """How many experiences fall into each derived cluster. Lets the

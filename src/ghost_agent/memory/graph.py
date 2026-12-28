@@ -1,4 +1,5 @@
 from ..utils.json_store import open_append  # torn-tail-safe JSONL appends (§4MF)
+import contextlib
 import sqlite3
 import threading
 import difflib
@@ -10,7 +11,22 @@ from typing import List, Dict, Iterable, Optional, Tuple
 
 import networkx as nx
 
+from .store_watch import reports_removed as _reports_removed
+
 logger = logging.getLogger("GhostAgent")
+
+
+@contextlib.contextmanager
+def _db(path, **kw):
+    """One connection for one ``with`` block: committed (rolled back on an error) exactly as `with
+    sqlite3.connect()` did, and then CLOSED, which that form never does (§5AS G11: every graph call left its
+    handle open until the collector ran — a ResourceWarning per call on Python 3.13)."""
+    conn = sqlite3.connect(path, **kw)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 @lru_cache(maxsize=512)
@@ -26,6 +42,10 @@ def _entity_pattern(target: str) -> "re.Pattern":
     """
     return re.compile(r"(?<![^\W_])" + re.escape(target) + r"s?(?![^\W_])")
 
+
+
+def _quote_ident(name) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
 
 
 def _fold(text) -> str:
@@ -74,6 +94,18 @@ def is_moving_target_world_fact(predicate, obj) -> bool:
     if _VERSION_OBJECT_RE.match(o) and _RELEASEISH_PREDICATE_RE.search(p):
         return True
     return bool(_MONEY_OBJECT_RE.search(o))
+
+
+class ForgetEdge(tuple):
+    """A (subject, predicate, object) edge of `preview_forget_entity`. §5AS r2 (S2-m7): ``superseded`` is True for
+    a row that is no longer current — the preview listed "elena MARRIED_TO markos" beside the current facts with
+    nothing to tell them apart. Equal to, and unpacked like, the plain 3-tuple."""
+    superseded = False
+
+    def __new__(cls, edge, superseded: bool = False):
+        self = super().__new__(cls, tuple(edge))
+        self.superseded = bool(superseded)
+        return self
 
 
 class GraphMemory:
@@ -175,7 +207,7 @@ class GraphMemory:
 
     def _init_db(self):
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 conn.execute('''
                     CREATE TABLE IF NOT EXISTS triplets (
                         subject TEXT,
@@ -202,6 +234,55 @@ class GraphMemory:
                 conn.execute('CREATE INDEX IF NOT EXISTS idx_subj ON triplets(subject)')
                 conn.execute('CREATE INDEX IF NOT EXISTS idx_obj ON triplets(object)')
                 conn.commit()
+                self._ensure_unique_triplets(conn)
+
+    @staticmethod
+    def _has_unique_triplets(conn) -> bool:
+        for row in conn.execute("PRAGMA index_list(triplets)").fetchall():
+            if not row[2]:                                   # (seq, name, unique, …)
+                continue
+            cols = [r[2] for r in conn.execute(f"PRAGMA index_info({_quote_ident(row[1])})").fetchall()]
+            if cols == ["subject", "predicate", "object"]:
+                return True
+        return False
+
+    def _ensure_unique_triplets(self, conn) -> None:
+        """§5AS (G10): a `triplets` table made before the UNIQUE(subject, predicate, object) rule (CREATE TABLE
+        IF NOT EXISTS never adds it) refused every write — `ON CONFLICT(subject, predicate, object)` needs the
+        rule — and `add_triplets` answered 0 with one WARNING per edge. The rule is added as an index; rows that
+        are the same edge twice are folded into one first (weights summed, the live one kept), archived before."""
+        try:
+            if self._has_unique_triplets(conn):
+                return
+            dup = conn.execute(
+                """SELECT rowid, subject, predicate, object, COALESCE(weight, 1), timestamp, valid_until FROM triplets
+                   WHERE (subject, predicate, object) IN (SELECT subject, predicate, object FROM triplets
+                          GROUP BY subject, predicate, object HAVING COUNT(*) > 1)
+                   ORDER BY subject, predicate, object, (valid_until IS NOT NULL), rowid DESC""").fetchall()
+            keep: dict = {}
+            drop = []
+            for r in dup:
+                k = (r[1], r[2], r[3])
+                if k in keep:
+                    keep[k][1] += int(r[4] or 1)
+                    drop.append(r)
+                else:
+                    keep[k] = [r[0], int(r[4] or 1)]
+            if drop:
+                if not self._archive_rows("duplicate edge folded (unique rule added)", [d[1:6] for d in drop]):
+                    logger.error("graph: the table has no UNIQUE(subject, predicate, object) rule and its "
+                                 "duplicate rows could not be archived — left as it is; edge writes will fail")
+                    return
+                conn.executemany("DELETE FROM triplets WHERE rowid = ?", [(d[0],) for d in drop])
+                conn.executemany("UPDATE triplets SET weight = ? WHERE rowid = ?",
+                                 [(w, rid) for rid, w in keep.values()])
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_triplet_unique "
+                         "ON triplets(subject, predicate, object)")
+            conn.commit()
+            logger.warning("graph: an old triplets table without the UNIQUE(subject, predicate, object) rule — "
+                           "added it (%d duplicate row(s) folded); edge writes were failing until now", len(drop))
+        except Exception as e:  # noqa: BLE001 — boot goes on; every write will say why it failed
+            logger.error("graph: could not add the UNIQUE(subject, predicate, object) rule: %s", e)
 
     def initialize_graph(self, include_expired: bool = False):
         """Hydrate the in-memory NetworkX graph from the SQLite triplets table.
@@ -211,7 +292,7 @@ class GraphMemory:
         with self._lock:
             self.nx_graph = nx.MultiDiGraph()
             self._invalidate_node_cache()
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 if include_expired:
                     query = 'SELECT subject, predicate, object, weight FROM triplets'
                 else:
@@ -300,7 +381,7 @@ class GraphMemory:
         stated = float(as_of) if as_of else now
         _ledger_rows = []      # written AFTER the commit (review r1): a row never describes a write that failed
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 for t in triplets:
                     # Shape guard BEFORE any attribute access: LLM extractors
                     # do emit list/tuple-shaped or `relation`-keyed triplets
@@ -385,11 +466,17 @@ class GraphMemory:
                                 self._remove_edge(sn, pn, old_obj)
                                 _ledger_rows.append(("expired", sn, pn, old_obj, f"superseded by {on}", now))
 
+                        # §5AS (G5): an EXPIRED edge stated again is true from THIS
+                        # statement on — it kept the date of its first life, so an
+                        # older statement of another value (a re-queued item) read
+                        # as newer than it and replaced it
                         cursor = conn.execute(
                             '''INSERT INTO triplets (subject, predicate, object, weight, timestamp, valid_from)
                                VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP, ?)
                                ON CONFLICT(subject, predicate, object)
-                               DO UPDATE SET weight = weight + 1, timestamp = CURRENT_TIMESTAMP, valid_until = NULL''',
+                               DO UPDATE SET weight = weight + 1, timestamp = CURRENT_TIMESTAMP, valid_until = NULL,
+                                   valid_from = CASE WHEN valid_until IS NOT NULL THEN excluded.valid_from
+                                                     ELSE valid_from END''',
                             (sn, pn, on, stated)
                         )
                         if cursor.rowcount > 0:
@@ -468,7 +555,7 @@ class GraphMemory:
             # edge came back as current (best-effort: a row may be gone)
             _valid = {}
             try:
-                with sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True) as _rc:
+                with _db(f"file:{self.db_path}?mode=ro", uri=True) as _rc:
                     for row in rows:
                         _v = _rc.execute("SELECT valid_from, valid_until FROM triplets WHERE subject=? "
                                          "AND predicate=? AND object=?", (row[0], row[1], row[2])).fetchone()
@@ -496,44 +583,110 @@ class GraphMemory:
                          reason, e)
             return False
 
-    #: relation tokens of the owner's family
-    _FAMILY_TOKENS = {"MARRIED", "SPOUSE", "WIFE", "HUSBAND", "PARTNER", "CHILD", "CHILDREN", "SON", "DAUGHTER",
-                      "PARENT", "MOTHER", "FATHER", "SIBLING", "BROTHER", "SISTER", "FAMILY", "PET"}
+    #: relation tokens of the owner's family. §5AS (G3): ONE set, plurals included — `_DURABLE_TOKENS` is built
+    #: from it. The two lists had drifted: `relationships.sons = ["Kosmas"]` mirrors as `user HAS_SONS kosmas`,
+    #: SONS was a durable token but not a family one, so "forget Kosmas" kept his edges and episodes.
+    _FAMILY_TOKENS = frozenset({
+        "MARRIED", "SPOUSE", "WIFE", "HUSBAND", "PARTNER", "PARTNERS", "CHILD", "CHILDREN", "KID", "KIDS",
+        "SON", "SONS", "DAUGHTER", "DAUGHTERS", "PARENT", "PARENTS", "MOTHER", "FATHER",
+        "SIBLING", "SIBLINGS", "BROTHER", "BROTHERS", "SISTER", "SISTERS", "FAMILY", "PET", "PETS"})
 
-    def is_owner_family(self, name: str) -> bool:
-        """Is ``name`` a node the owner (``user``) is linked to by a family
-        relation (either direction, current edges)?"""
-        n = _fold(name).strip()
-        if not n:
+    #: §5AS r2 (S2-M1): the relation words whose field holds a PERSON'S NAME — a pet's or "family" field holds a
+    #: description as often as a name, so those are family by the whole value only
+    _FAMILY_PERSON_TOKENS = _FAMILY_TOKENS - {"PET", "PETS", "FAMILY"}
+
+    #: the profile categories whose keys name the owner's own relations: the two that hold family
+    #: (`relationships` is in the profile's skeleton) and the categories that mean the owner themself
+    _FAMILY_CATEGORIES = ("RELATIONSHIPS", "FAMILY")
+
+    @classmethod
+    def _person_field_categories(cls) -> frozenset:
+        from .profile import _OWNER_CATEGORIES
+        return frozenset(cls._FAMILY_CATEGORIES) | {str(c).upper() for c in _OWNER_CATEGORIES}
+
+    @classmethod
+    def _is_person_name_field(cls, predicate, value) -> bool:
+        """Does `user <predicate> <value>` store a family member's NAME? The predicate is one relation word and
+        nothing else (`HAS_WIFE`, `MARRIED_TO`, `HAS_SONS`, `HAS_WIFE_NAME` — not `HAS_KIDS_SCHOOL`,
+        `HAS_FAMILY_DOCTOR`, `HAS_WORK_PARTNER`, `HAS_PARTNER_COMPANIES`), and the value is a short name: at most
+        three words, no digit, no comma."""
+        toks = [t for t in str(predicate or "").upper().split("_") if t]
+        if toks[:1] in (["HAS"], ["IS"]):
+            toks = toks[1:]
+        # §5AS r3 (T3-m3): the profile mirror writes `HAS_<CATEGORY>_<KEY>` outside the root category
+        # (`profile.mirror_name`): `relationships.wife` is `HAS_RELATIONSHIPS_WIFE`. ONE leading category token
+        # is dropped — only a category where the key's relation is the OWNER'S own (`HAS_WORK_PARTNER` is the
+        # category `work`: a business partner)
+        if len(toks) >= 2 and toks[0] in cls._person_field_categories():
+            toks = toks[1:]
+        if len(toks) == 2 and toks[1] in ("NAME", "TO", "OF"):
+            toks = toks[:1]
+        if len(toks) != 1 or toks[0] not in cls._FAMILY_PERSON_TOKENS:
             return False
+        v = " ".join(_fold(value).split())
+        return bool(v) and len(v.split()) <= 3 and not re.search(r"[\d,;]", v)
+
+    def owner_family_nodes(self, name: str) -> set:
+        """The nodes (as stored) the owner (``user``) is linked to by a family relation (either direction,
+        current edges) and that ``name`` names. Case and accents folded.
+
+        ``name`` names the node when it IS the whole stored value — or, §5AS (G3), its FIRST word (the first
+        name: the wife stored as "elena papadopoulou" is family for "elena") when the field holds a person's
+        name (`_is_person_name_field`). §5AS r2 (S2-M1): the first rule was "any whole word of any value under
+        any predicate with a family word in it", so a common word made a place, a colour or a company "family"
+        and `forget` then removed the owner's own facts and every episode naming it: `HAS_KIDS_SCHOOL
+        "montessori kos"` + forget "kos", `HAS_PET "a black cat named pixel"` + "black", `HAS_SISTER "elena
+        papadopoulou"` + "papadopoulou" (a surname names the whole family, not her)."""
+        n = " ".join(_fold(name).split())
+        if not n:
+            return set()
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 rows = conn.execute(
                     """SELECT subject, predicate, object FROM triplets WHERE valid_until IS NULL AND
                        (lower(subject)='user' OR lower(object)='user')""").fetchall()
-        return any(set(str(p or "").upper().split("_")) & self._FAMILY_TOKENS
-                   for s_, p, o_ in rows
-                   if _fold(o_ if str(s_).strip().lower() == "user" else s_).strip() == n)
+        out = set()
+        for s_, p, o_ in rows:
+            if not set(str(p or "").upper().split("_")) & self._FAMILY_TOKENS:
+                continue
+            other = o_ if str(s_).strip().lower() == "user" else s_
+            v = " ".join(_fold(other).split())
+            if v == n or (v.split()[:1] == [n] and self._is_person_name_field(p, other)):
+                out.add(str(other))
+        return out
 
+    def is_owner_family(self, name: str) -> bool:
+        """Is ``name`` a node the owner (``user``) is linked to by a family
+        relation (either direction, current edges)? See `owner_family_nodes`."""
+        return bool(self.owner_family_nodes(name))
+
+    @_reports_removed("graph", "count_edges")   # §5AS r3 (T3-B1): the store watch follows the delete
     def delete_edge(self, subject: str, predicate: str, obj: str, mirror: bool = False) -> int:
-        """Delete ONE current edge (archived first, like every graph delete).
+        """Delete ONE edge (archived first, like every graph delete).
         Used when `update_profile` deletes the field that minted it
         (profile-writes review: `user HAS_<KEY> <value>` outlived the
-        field). Returns the number of rows removed."""
+        field) and by `forget` for each edge it listed. §5AS (G6): the row
+        goes whether it is current or SUPERSEDED — `forget` lists the
+        superseded rows that name its target (`preview_forget_entity`), and
+        a delete that read current rows only answered "already gone" and
+        left them on disk. Returns the number of rows removed."""
         s_, p_, o_ = str(subject).lower().strip(), str(predicate).strip(), str(obj).lower().strip()
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 rows = conn.execute(
-                    """SELECT rowid, subject, predicate, object, COALESCE(weight, 1), timestamp FROM triplets
-                       WHERE valid_until IS NULL AND predicate=? AND (subject=? OR lower(subject)=?)
+                    """SELECT rowid, subject, predicate, object, COALESCE(weight, 1), timestamp, valid_until
+                       FROM triplets
+                       WHERE predicate=? AND (subject=? OR lower(subject)=?)
                        AND (object=? OR lower(object)=?)""",
                     (p_, str(subject).strip(), s_, str(obj).strip(), o_)).fetchall()
-                if not rows or not self._archive_rows("delete_edge", [r[1:] for r in rows]):
+                if not rows or not self._archive_rows("delete_edge", [r[1:6] for r in rows]):
                     return 0
                 conn.executemany("DELETE FROM triplets WHERE rowid = ?", [(r[0],) for r in rows])
                 conn.commit()
                 rows = [r[1:] for r in rows]
             for r in rows:
+                if r[5] is not None:          # superseded: not in the in-memory graph, no "removed" ledger row
+                    continue
                 self._remove_edge(r[0], r[1], r[2])
                 if not mirror:
                     self._ledger_record("removed", r[0], r[1], r[2], how="delete_edge")
@@ -560,21 +713,42 @@ class GraphMemory:
         return len(rest) <= 3 and any(ch.isdigit() for ch in "".join(rest))
 
     @staticmethod
-    def _entity_candidates(conn, e: str) -> list:
+    def _entity_candidates(conn, e: str, expired: bool = False) -> list:
         """Live rows that MAY name ``e`` (rowid, s, p, o, weight, ts).
         sqlite's LIKE/lower() fold ASCII only, so every live row is read and
-        the folded `_node_is` decides."""
+        the folded `_node_is` decides. ``expired``: the SUPERSEDED rows
+        instead (§5AS G6, for `forget`)."""
         cols = "rowid, subject, predicate, object, COALESCE(weight, 1), timestamp"
         # every live row: an ASCII entity ("rene lacoste") must still find a
         # stored "rené lacoste" (r8 review) — 6 ms on the live 1k-edge graph
-        return conn.execute(f"SELECT {cols} FROM triplets WHERE valid_until IS NULL").fetchall()
+        return conn.execute(f"SELECT {cols} FROM triplets WHERE valid_until IS "
+                            + ("NOT NULL" if expired else "NULL")).fetchall()
+
+    def _forget_split(self, conn, e: str) -> tuple:
+        """`forget`'s one rule, for the preview and the delete: ``(doomed, kept)`` rows (rowid, s, p, o, weight,
+        ts). A row is hit when a node IS ``e`` (`_node_is`) — or, for a member of the owner's family, when it is
+        the family member's own node ("elena papadopoulou" for "elena", §5AS G3). A current owner fact is kept
+        unless ``e`` is family. §5AS (G6): a SUPERSEDED row that names ``e`` is always doomed — it is nobody's
+        current fact, it was on disk after "forget" (`get_expired_triplets` returned it), and no read path showed
+        it to be listed or kept."""
+        fam = {" ".join(_fold(n).split()) for n in self.owner_family_nodes(e)}
+        family = bool(fam)
+
+        def _hit(r) -> bool:
+            return (self._node_is(r[1], e) or self._node_is(r[3], e)
+                    or (family and (" ".join(_fold(r[1]).split()) in fam or " ".join(_fold(r[3]).split()) in fam)))
+        hits = [r for r in self._entity_candidates(conn, e) if _hit(r)]
+        kept = [r for r in hits if self._is_owner_life_fact(r[1], r[2], r[3]) and not family]
+        doomed = [r for r in hits if r not in kept]
+        doomed += [r for r in self._entity_candidates(conn, e, expired=True) if _hit(r)]
+        return doomed, kept
 
     def edges_named(self, name: str) -> list:
         """§4ZY: live (subject, predicate, object) edges with an end that IS ``name``, whole (case and accents folded):
         for names of one or two characters, where `_node_is`'s "starts with" would take half the graph."""
         n = _fold(name).strip()
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 rows = self._entity_candidates(conn, n)
         return [r[1:4] for r in rows if n and n in (_fold(r[1]).strip(), _fold(r[3]).strip())]
 
@@ -586,7 +760,7 @@ class GraphMemory:
         if not words:
             return []
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 rows = conn.execute("SELECT subject, predicate, object FROM triplets WHERE valid_until IS NULL "
                                     "AND lower(subject) = 'user'").fetchall()
         return [r for r in rows if set(words) <= set(_fold(r[1]).split("_"))]
@@ -777,7 +951,7 @@ class GraphMemory:
                 _kinds.get(self._greek_kind_key(w, _kinds), set()) if extended else set())
         implied -= stop
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 # NEWEST first, and the date is shown (§4KZ: by weight, a
                 # stale "located at paralia" outranked the current home and
                 # the model could not tell which was newer)
@@ -811,7 +985,7 @@ class GraphMemory:
         here (`user HAS_CONDITION …`, `TAKES …`) the way it protects the
         profile's names and birth dates."""
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 return [tuple(r) for r in conn.execute(
                     "SELECT subject, predicate, object FROM triplets WHERE valid_until IS NULL "
                     "AND (lower(subject) = 'user' OR lower(object) = 'user')").fetchall()]
@@ -826,7 +1000,7 @@ class GraphMemory:
         if len(v) < 2:
             return []
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 rows = conn.execute("SELECT subject, predicate, object FROM triplets WHERE valid_until IS NULL "
                                     "AND (lower(subject) = 'user' OR lower(object) = 'user')").fetchall()
         return [r for r in rows
@@ -854,7 +1028,7 @@ class GraphMemory:
         want = {str(v).lower().strip() for v in (values if isinstance(values, list) else [values])
                 if v not in (None, "") and str(v).strip()}
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 live = [r[0] for r in conn.execute(
                     "SELECT object FROM triplets WHERE valid_until IS NULL AND lower(subject) = 'user' "
                     "AND predicate = ?", (pred,)).fetchall()]
@@ -882,7 +1056,7 @@ class GraphMemory:
             # KB review 10-30 r2: only once the qualified edges are written — a
             # failed insert must not take the fact's last copy with it
             with self._lock:
-                with sqlite3.connect(self.db_path) as conn:
+                with _db(self.db_path) as conn:
                     _now = {str(r[0]).lower().strip() for r in conn.execute(
                         "SELECT object FROM triplets WHERE valid_until IS NULL AND lower(subject) = 'user' "
                         "AND predicate = ?", (pred,)).fetchall()}
@@ -893,7 +1067,7 @@ class GraphMemory:
 
     def count_edges(self) -> int:
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 return conn.execute("SELECT COUNT(*) FROM triplets WHERE valid_until IS NULL").fetchone()[0] or 0
 
     def preview_forget_entity(self, entity: str) -> tuple:
@@ -902,13 +1076,12 @@ class GraphMemory:
         e = str(entity or "").strip().lower()
         if len(e) < 3:
             return [], []
-        family = self.is_owner_family(e)
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                rows = [r[1:4] for r in self._entity_candidates(conn, e)]
-        hits = [r for r in rows if self._node_is(r[0], e) or self._node_is(r[2], e)]
-        kept = [r for r in hits if self._is_owner_life_fact(*r) and not family]
-        return [r for r in hits if r not in kept], kept
+            with _db(self.db_path) as conn:
+                doomed, kept = self._forget_split(conn, e)
+                _live = {r[0] for r in self._entity_candidates(conn, e)}
+        return ([ForgetEdge(r[1:4], superseded=r[0] not in _live) for r in doomed],
+                [ForgetEdge(r[1:4]) for r in kept])
 
     @classmethod
     def _is_owner_life_fact(cls, subject, predicate, obj) -> bool:
@@ -920,6 +1093,7 @@ class GraphMemory:
             return False
         return cls._is_owner_fact(subject, predicate, obj)
 
+    @_reports_removed("graph", "count_edges")   # §5AS r3 (T3-B1): the store watch follows the delete
     def forget_entity(self, entity: str) -> tuple:
         """`forget`'s graph leg (third review): delete the edges where a node
         IS ``entity`` (archived, as every graph delete). An OWNER fact (see
@@ -930,19 +1104,18 @@ class GraphMemory:
         if len(e) < 3:
             return 0, []
         self._drop_rejected_merge_pairs(e)          # §4WN r4: the name is kept there too
-        family = self.is_owner_family(e)
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
-                rows = self._entity_candidates(conn, e)
-                hits = [r for r in rows if self._node_is(r[1], e) or self._node_is(r[3], e)]
-                kept = [r for r in hits if self._is_owner_life_fact(r[1], r[2], r[3]) and not family]
-                doomed = [r for r in hits if r not in kept]
+            with _db(self.db_path) as conn:
+                doomed, kept = self._forget_split(conn, e)
+                _live = {r[0] for r in self._entity_candidates(conn, e)}
                 if doomed:
                     if not self._archive_rows("forget_entity", [(r[1], r[2], r[3], r[4], r[5]) for r in doomed]):
                         return 0, [(r[1], r[2], r[3]) for r in kept]
                     conn.executemany("DELETE FROM triplets WHERE rowid = ?", [(r[0],) for r in doomed])
                     conn.commit()
             for r in doomed:
+                if r[0] not in _live:         # superseded (§5AS G6): not in the in-memory graph, no ledger row
+                    continue
                 self._remove_edge(r[1], r[2], r[3])
                 self._ledger_record("removed", r[1], r[2], r[3], how=f"forget {e}")
         if doomed:
@@ -961,6 +1134,7 @@ class GraphMemory:
         disagreed on "Café"/"Cafe", so a twin's title edge was deleted."""
         return " ".join(re.sub(r"[-_]+", " ", _fold(title)).split())
 
+    @_reports_removed("graph", "count_edges")   # §5AS r3 (T3-B1): the store watch follows the delete
     def forget_project(self, project_id: str, title: str = "",
                        forget_title: bool = True) -> int:
         """A hard-deleted project's graph leg: delete every edge (current AND
@@ -993,7 +1167,7 @@ class GraphMemory:
         node_k = title_k if len(title_k.split()) >= 2 else ""
         cols = "rowid, subject, predicate, object, COALESCE(weight, 1), timestamp"
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 rows = conn.execute(f"SELECT {cols} FROM triplets").fetchall()
                 names = lambda r: id_re.search(_fold(r[1])) or id_re.search(_fold(r[3]))
                 own = [r for r in rows if names(r)]
@@ -1032,7 +1206,13 @@ class GraphMemory:
         self._invalidate_node_cache()
         return len(doomed)
 
+    #: §5AS (G6): how many rows the last `delete_by_target` only HID (soft-expired: 50 or more matched, or the
+    #: archive could not be written) instead of deleting — the caller says so; they are still in the file
+    last_soft_expired = 0
+
+    @_reports_removed("graph", "count_edges")   # §5AS r3 (T3-B1): the store watch follows the delete
     def delete_by_target(self, target: str) -> int:
+        self.last_soft_expired = 0
         if not target or len(target.strip()) < 3:
             return 0
         t_norm = target.lower().strip()
@@ -1040,7 +1220,7 @@ class GraphMemory:
         import time as _time
         now = _time.time()
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 # LIKE is only a cheap prefilter — the authoritative test is
                 # `_entity_matches`, which requires a whole-token hit. The old
                 # code deleted on the raw LIKE, so `forget("tin")` hard-deleted
@@ -1068,9 +1248,10 @@ class GraphMemory:
                         t_norm, len(doomed), live_rows,
                     )
                     conn.executemany(
-                        'UPDATE triplets SET valid_until = ? WHERE rowid = ?',
+                        'UPDATE triplets SET valid_until = COALESCE(valid_until, ?) WHERE rowid = ?',
                         [(now, row[0]) for row in doomed],
                     )
+                    self.last_soft_expired = len(doomed)
                 elif self._archive_rows(
                         "delete_by_target",
                         # §4M R2 NIT-2: full 5-tuples like prune/wipe — a
@@ -1090,9 +1271,10 @@ class GraphMemory:
                         "graph forget '%s': archive failed — soft-expiring "
                         "%d row(s) instead of deleting", t_norm, len(doomed))
                     conn.executemany(
-                        'UPDATE triplets SET valid_until = ? WHERE rowid = ?',
+                        'UPDATE triplets SET valid_until = COALESCE(valid_until, ?) WHERE rowid = ?',
                         [(now, row[0]) for row in doomed],
                     )
+                    self.last_soft_expired = len(doomed)
                 deleted = len(doomed)
                 conn.commit()
             for row in doomed:
@@ -1143,7 +1325,7 @@ class GraphMemory:
         t = target.lower().strip()
         like = f"%{t}%"
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 rows = conn.execute(
                     '''SELECT subject, object, predicate FROM triplets
                        WHERE (subject LIKE ? OR object LIKE ?)
@@ -1192,9 +1374,10 @@ class GraphMemory:
                             return out
             return out
 
+    @_reports_removed("graph", "count_edges")   # §5AS r3 (T3-B1): the store watch follows the delete
     def wipe_all(self):
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 # Explicit operator intent ("reset all") — archive is
                 # best-effort here: proceed with the wipe either way, but
                 # a failure to preserve is logged loudly by the helper.
@@ -1213,6 +1396,7 @@ class GraphMemory:
             self.nx_graph = nx.MultiDiGraph()
             self._invalidate_node_cache()
 
+    @_reports_removed("graph", "count_edges")   # §5AS r3 (T3-B1): the store watch follows the delete
     def prune_stale_edges(self, max_age_days: int = 45, keep_min_weight: int = 1, keep_predicates=()) -> int:
         """Forget low-signal stale edges — the graph's decay story.
 
@@ -1229,7 +1413,7 @@ class GraphMemory:
         removed = 0
         try:
             with self._lock:
-                with sqlite3.connect(self.db_path) as conn:
+                with _db(self.db_path) as conn:
                     cutoff_expr = f"datetime('now', '-{int(max_age_days)} days')"
                     rows = conn.execute(
                         f"""SELECT subject, predicate, object,
@@ -1277,10 +1461,9 @@ class GraphMemory:
     #: relation WORDS that describe a life (whole tokens of the predicate —
     #: third review: `.*SON.*` matched PERSON/REASON/SEASON, `.*NAME.*`
     #: HAS_NAME_SUGGESTIONS)
-    _DURABLE_TOKENS = {"MARRIED", "SPOUSE", "WIFE", "HUSBAND", "PARTNER", "CHILD", "CHILDREN", "SON", "SONS",
-                       "DAUGHTER", "DAUGHTERS", "PARENT", "PARENTS", "MOTHER", "FATHER", "SIBLING", "BROTHER",
-                       "SISTER", "FAMILY", "BIRTH", "BIRTHDATE", "BIRTHDAY", "BORN", "OWNS", "OWNED", "OWN",
-                       "RESIDES", "LIVES", "HOME", "ADDRESS", "EMPLOYED", "EMPLOYER", "PET", "PETS",
+    _DURABLE_TOKENS = _FAMILY_TOKENS | {       # §5AS (G3): the family words are `_FAMILY_TOKENS`, not a copy
+                       "BIRTH", "BIRTHDATE", "BIRTHDAY", "BORN", "OWNS", "OWNED", "OWN",
+                       "RESIDES", "LIVES", "HOME", "ADDRESS", "EMPLOYED", "EMPLOYER",
                        # health and profession (re-review: decay had pruned the owner's
                        # a health condition and medication)
                        "CONDITION", "CONDITIONS", "MEDICATION", "MEDICATIONS", "DIAGNOSIS", "DIAGNOSED",
@@ -1314,7 +1497,7 @@ class GraphMemory:
 
     def get_recent_triplets(self, limit: int = 100) -> List[Dict[str, str]]:
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 conn.row_factory = sqlite3.Row
                 # Only CURRENT facts (valid_until IS NULL) — otherwise a
                 # superseded/expired triplet ("bob WORKS_AT google", later
@@ -1331,18 +1514,25 @@ class GraphMemory:
     #: name pairs next to the db), newest last, at most this many kept
     _MERGE_REJECTED_FILENAME = "graph_merge_rejected.json"
     _MERGE_REJECTED_MAX = 500
+    #: §5AS r2 (S2-m2): the fuzzy pairs the worker CONFIRMED and that were merged, as [old, new] — their own
+    #: list. Round 1 kept them in the rejected list: when the old spelling came back the pair was never proposed
+    #: again and the two nodes stayed split for good.
+    _MERGE_CONFIRMED_FILENAME = "graph_merge_confirmed.json"
 
     def _drop_rejected_merge_pairs(self, entity) -> None:
         """§4WN r4: forget a name from the rejected-pair list (``None``: the
         whole list) — it held node names that `forget_entity` and `wipe_all`
         never reached. Best-effort."""
         import json as _json
-        path = Path(self.db_path).parent / self._MERGE_REJECTED_FILENAME
-        try:
-            with self._lock:    # r6: the dream's record holds it across its read+write
-                self._drop_rejected_pairs_locked(path, entity, _json)
-        except Exception as ex:  # noqa: BLE001
-            logger.debug("rejected merge pairs not cleaned: %s", ex)
+        for _name in (self._MERGE_REJECTED_FILENAME, self._MERGE_CONFIRMED_FILENAME):
+            path = Path(self.db_path).parent / _name
+            if _name != self._MERGE_REJECTED_FILENAME and not path.exists():
+                continue
+            try:
+                with self._lock:    # r6: the dream's record holds it across its read+write
+                    self._drop_rejected_pairs_locked(path, entity, _json)
+            except Exception as ex:  # noqa: BLE001
+                logger.debug("merge pairs (%s) not cleaned: %s", _name, ex)
 
     def _drop_rejected_pairs_locked(self, path, entity, _json) -> None:
         if not path.exists():
@@ -1378,27 +1568,52 @@ class GraphMemory:
 
     def _names_a_node(self, name: str) -> bool:
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 return conn.execute(
                     "SELECT 1 FROM triplets WHERE lower(subject) = ? OR lower(object) = ? LIMIT 1",
                     (name.strip().lower(), name.strip().lower())).fetchone() is not None
         except Exception:  # noqa: BLE001
             return True
 
-    def record_rejected_merge_pairs(self, pairs) -> int:
+    def load_confirmed_merge_pairs(self) -> dict:
+        """``{sorted name pair: (old, new)}`` of the confirmed fuzzy merges ({} when the file is missing or
+        unreadable — a lost list only asks again)."""
+        import json as _json
+        path = Path(self.db_path).parent / self._MERGE_CONFIRMED_FILENAME
+        try:
+            data = _json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return {}
+        out = {}
+        for p in data if isinstance(data, list) else []:
+            if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p):
+                out[tuple(sorted(p))] = (p[0], p[1])
+        return out
+
+    def record_decided_merge_pairs(self, pairs) -> int:
+        """§5AS (G4): the fuzzy pairs the worker answered YES to and that were merged, as (old, new) — kept, so
+        a pair is asked about ONCE: when the old spelling comes back (the next write that uses it),
+        `propose_merge_candidates` hands the pair out as a "safe" merge in the decided direction, without
+        asking. §5AS r2 (S2-m2): in their OWN file — in the rejected list a confirmed pair was never merged
+        again. A name that is gone after the merge is recorded all the same."""
+        return self.record_rejected_merge_pairs(pairs, _gone_ok=True, _filename=self._MERGE_CONFIRMED_FILENAME)
+
+    def record_rejected_merge_pairs(self, pairs, _gone_ok: bool = False, _filename: str = None) -> int:
         """Add ``pairs`` (iterables of two names) to the rejected list; keeps
-        the newest `_MERGE_REJECTED_MAX`. Returns how many were new."""
+        the newest `_MERGE_REJECTED_MAX`. Returns how many were new.
+        (``_filename``: the confirmed list instead, whose pairs keep their (old, new) order.)"""
         import json as _json
         import os as _os
-        path = Path(self.db_path).parent / self._MERGE_REJECTED_FILENAME
+        _ordered = bool(_filename)
+        path = Path(self.db_path).parent / (_filename or self._MERGE_REJECTED_FILENAME)
         with self._lock:
             try:
                 data = _json.loads(path.read_text(encoding="utf-8"))
-                cur = [tuple(sorted(p)) for p in data
+                cur = [tuple(p) if _ordered else tuple(sorted(p)) for p in data
                        if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p)]
             except Exception:  # noqa: BLE001
                 cur = []
-            have = set(cur)
+            have = {tuple(sorted(p)) for p in cur}
             new = 0
             for p in pairs or []:
                 try:
@@ -1412,10 +1627,10 @@ class GraphMemory:
                     continue
                 # r7: a name forgotten while the worker was asked (a call of up
                 # to a minute) is not written back
-                if not (self._names_a_node(a) and self._names_a_node(b)):
+                if not _gone_ok and not (self._names_a_node(a) and self._names_a_node(b)):
                     continue
                 have.add(key)
-                cur.append(key)
+                cur.append((a, b) if _ordered else key)
                 new += 1
             if not new:
                 return 0
@@ -1464,6 +1679,7 @@ class GraphMemory:
         # came back every dream (the same first 12) and held the slots later
         # pairs needed.
         rejected = self.load_rejected_merge_pairs()
+        confirmed = self.load_confirmed_merge_pairs()     # §5AS r2 (S2-m2)
 
         out: List[Dict[str, str]] = []
         seen: set = set()
@@ -1476,6 +1692,10 @@ class GraphMemory:
             # §4WN (A3): a generic subject is never a merge end (the merge is
             # refused anyway — proposing it only takes a slot)
             if a in self._EXPIRY_GENERIC_SUBJECTS or b in self._EXPIRY_GENERIC_SUBJECTS:
+                return
+            if kind == "fuzzy" and key in confirmed:
+                # decided once: merged again the same way, without asking
+                out.append({"old_node": confirmed[key][0], "new_node": confirmed[key][1], "kind": "safe"})
                 return
             if kind == "fuzzy" and key in rejected:
                 return
@@ -1500,6 +1720,17 @@ class GraphMemory:
             # one thing; "1.10" / "1.1.0" have different numbers anyway
             return _da != _db
 
+        def _first_words_differ(a: str, b: str) -> bool:
+            # §5AS (G4): "markos papadakis" / "marios papadakis" is 0.94 alike
+            # and went to the worker, which sees the two names and nothing
+            # else; a yes folded one person's edges into the other's for good.
+            # A name of two or more words whose FIRST word differs is never a
+            # fuzzy candidate (the price: "dockers compose" / "docker compose"
+            # is not proposed either). One-word names and names that differ
+            # later ("new york" / "new yorks") are unchanged.
+            _wa, _wb = re.split(r"[\s_]+", a.strip()), re.split(r"[\s_]+", b.strip())
+            return len(_wa) >= 2 and len(_wb) >= 2 and _wa[0] != _wb[0]
+
         by_norm: Dict[str, List[str]] = {}
         for n in nodes:
             by_norm.setdefault(_norm(n), []).append(n)
@@ -1521,15 +1752,18 @@ class GraphMemory:
                     continue  # tier-1 pair (or already merged direction)
                 if _digit_distinct(a, b):
                     continue  # §4MI: two versions are two things
+                if _first_words_differ(a, b):
+                    continue  # §5AS (G4): two people of one family name
                 if difflib.SequenceMatcher(None, a, b).ratio() >= fuzzy_cutoff:
                     _add(a, b, "fuzzy")
 
         return out[:max_candidates]
 
+    @_reports_removed("graph", "count_edges")   # §5AS r3 (T3-B1): the store watch follows the delete
     def execute_graph_compression(self, merges: List[Dict[str, str]]) -> int:
         ops = 0
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 cursor = conn.cursor()
                 for m in merges:
                     old_node = m.get("old_node", "").lower().strip()
@@ -1685,7 +1919,7 @@ class GraphMemory:
     def get_expired_triplets(self, subject: str = None, limit: int = 50) -> List[Dict]:
         """Return expired (superseded) triplets, optionally filtered by subject."""
         with self._lock:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db(self.db_path) as conn:
                 conn.row_factory = sqlite3.Row
                 if subject:
                     cursor = conn.execute(

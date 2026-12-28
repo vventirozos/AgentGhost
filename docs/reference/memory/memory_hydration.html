@@ -172,5 +172,13 @@ k = 10  (MemoryBus._RRF_K on the hydration path; 60 is only the classmethod defa
   <li><strong>Public channel:</strong> an owner turn in a public channel is not written to the autobiography (episodes already refused it).</li>
 </ul>
 
+<h2 id="5as">Hydration when the profile cannot be read <span class="tag">2026-12-28 &sect;5AS</span></h2>
+<ul>
+  <li>Hydration decides what may be shown by asking the profile which values are hidden (the street, descriptions). When the profile file is unreadable it cannot ask, so it now fails closed: rows and graph edges that mirror a profile field, and anything that looks like a street, are withheld, and the block carries one line with the count ("the owner's profile could not be read this time: N stored owner fact(s) &hellip; are withheld; this is not evidence that nothing is stored"). Before, they were shown unchecked.</li>
+  <li>A fact-history line that holds a hidden value is dropped from the block.</li>
+  <li>A mirror whose field key has spaces or hyphens is recognised (<code>mirror_key</code>) and judged by the stale-edge rule like any other.</li>
+</ul>
+<p><code>recall</code> follows the same rules: see <a href="memory_tools.html#5as-recall">memory tools</a>. Pins: <code>tests/test_5as_recall.py</code>.</p>
+
 </body>
 </html>

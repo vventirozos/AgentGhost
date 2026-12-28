@@ -497,6 +497,17 @@
   <h2 id="4fd">§4FD additions (2026-09-07)</h2>
   <p><em>(History: the LESSONS block was removed with the lesson store, §4TD.)</em> <code>introspect action='learning'</code> — the LESSONS block gained an <code>origin:</code> line (user / auto / bench / legacy counts, plus a ⚠ when any probe-origin lesson exists; see <a href="../index.html">skills</a>). <code>introspect action='experiments'</code> (removed §4NN) — every <code>failure_rate</code> block gained the informational <code>failure_rate[ppi]</code> line (PPI was removed on 2026-10-11, §4NM). The post-mortem watchdog line read <code>… (b behav, c config, d code; h human-labelled, k contrasted) …</code> until the engine's removal the same day.</p>
 
+  <h2 id="5as">One gate for the owner's values in diary lines <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <p><strong>What failed.</strong> <code>recall</code> hides the fields the profile keeps out of prompts (the street, descriptions) unless the question asks for them. <code>introspect</code> printed diary lines as they were, so "how was your week?" could show the address from an old turn.</p>
+  <ul>
+    <li><strong>One gate</strong> (<code>_owner_value_gate</code>) for the summary, the overview, the recent list and the diary recall. A row that holds a hidden value is left out and counted in the footer. A value the profile no longer holds is marked as past.</li>
+    <li><strong>Profile unreadable.</strong> Rows that look like a street are hidden, the agent's own answers ("&rarr; my answer") are omitted, and the footer says why.</li>
+    <li><strong>A failed read is a failure.</strong> When the diary recall cannot be read the result says so; it used to say "Nothing in my past matches".</li>
+    <li><strong>Matters</strong> (the owner's life news) are shown only to a request of the owner or the system; a scheduled task, a sub-agent, a job's wake-up or a test run does not get the section. Before, the agent's own background work marked every matter as shown, and the owner's next "how are you" got none.</li>
+    <li>The gate is built once per call, in a thread, so a slow profile read does not hold the event loop.</li>
+  </ul>
+  <p>Pins: <code>tests/test_5as_recall.py</code>, <code>tests/test_5as_forget.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
   <h2 id="member">Not for a channel member <span class="tag">2026-09-24 &sect;4KJ</span></h2>

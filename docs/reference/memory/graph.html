@@ -259,5 +259,17 @@
 </ul>
 <p>Pins: <code>tests/test_4wm_stores.py</code>, <code>tests/test_4wm_extraction.py</code>, <code>tests/test_4wp_recall_scorecard.py</code>.</p>
 
+<h2 id="5as">Family names, earlier values, merges <span class="tag">2026-12-28 &sect;5AS</span></h2>
+<ul>
+  <li><strong>Who counts as the owner's family.</strong> <code>owner_family_nodes</code> decides whether a forget target is a family member (a family member's facts are removed, another person's are listed). It used to take any word of any family field, so with <code>HAS_KIDS_SCHOOL = "montessori kos"</code> stored, forgetting "kos" treated the island as a relative. Now a name counts when it is the whole stored value of a family field, or the first word of a field that holds a person's name (one relation word, an optional <code>HAS_</code>/<code>IS_</code>, an optional profile category, an optional <code>NAME</code>/<code>TO</code>/<code>OF</code>; a value of at most three words with no digit or comma). A surname alone is not family. Pet and family collection fields match by their whole value only. The relation words are one set, plurals included (<code>_FAMILY_TOKENS</code>: SONS, DAUGHTERS, KIDS, PARENTS, SIBLINGS&hellip;), and the decay exemption is built from the same set.</li>
+  <li><strong>A forget removes the earlier values too.</strong> <code>delete_edge</code> and <code>forget_entity</code> also remove expired (superseded) rows that name the target. Before, forgetting a person left "the wife before Elena" in the history, where recall could still print it. The forget preview marks such a row "(an earlier value, no longer current)".</li>
+  <li><strong>Hidden is said as hidden.</strong> When <code>delete_by_target</code> downgrades a large forget to an expiry (50 rows or more, or a failed archive write), the forget report now says "Graph: N edges &hellip; were HIDDEN, not deleted" instead of reporting a deletion.</li>
+  <li><strong>Old tables get the uniqueness rule.</strong> A table created before <code>UNIQUE(subject, predicate, object)</code> existed gets the index <code>idx_triplet_unique</code> at open. Duplicate rows are folded first: weights summed, the live row kept, every folded row archived.</li>
+  <li><strong>A revived edge is dated from its return.</strong> When a fact that had expired is stated again, the row takes the new <code>valid_from</code>; it used to keep the date of its first life, so "since when" answered with the old date.</li>
+  <li><strong>Merges.</strong> Two names of several words whose first word differs ("markos papadakis" / "marios papadakis") are never proposed as a fuzzy merge. A pair the worker confirmed is recorded in <code>graph_merge_confirmed.json</code> and merged without asking again when it reappears; rejected pairs stay in <code>graph_merge_rejected.json</code> as before. The read-only fa&ccedil;ade blocks the recording call.</li>
+  <li><strong>Deletes are counted.</strong> Every deleting method reports the row count before and after to the store watch (see <a href="profile.html#5as-stores">profile</a>), and every SQLite connection the store opens is closed after use.</li>
+</ul>
+<p>Pins: <code>tests/test_5as_stores.py</code>, <code>tests/test_5as_forget.py</code>, <code>tests/test_5as_r3.py</code>.</p>
+
 </body>
 </html>

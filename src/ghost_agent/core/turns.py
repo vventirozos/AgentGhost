@@ -146,6 +146,13 @@ class TurnRegistry:
                 key = f"{base}#{n}"
                 turn.req_id = key
             self._turns[key] = turn
+        try:
+            # §5AS r3 (T3-K2): a "client went away" note of an EARLIER turn of this id is not
+            # about this turn (`utils.tool_stop.client_gone`)
+            from ..utils.tool_stop import forget_client_gone
+            forget_client_gone(key)
+        except Exception:  # noqa: BLE001 — a note is never worth a turn
+            pass
         return turn
 
     def unregister(self, req_id: str, turn: Optional["ActiveTurn"] = None) -> None:

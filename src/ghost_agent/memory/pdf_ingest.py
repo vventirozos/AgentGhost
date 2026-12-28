@@ -57,8 +57,10 @@ CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 150
 BATCH_CHUNKS = 256                 # chunks flushed to the store per batch
 
-# Page text that is pure boilerplate (running headers/footers, bare page
-# numbers) adds noise to every embedding. Cheap, conservative cleanup.
+# A digits-only line is a CANDIDATE page number, nothing more: §5AS (K2) it is removed only
+# when it is the first or last line of its page AND it is that page's number (see
+# `_clean_page_text`). Deleting every digits-only line removed the integers of every table
+# (PyMuPDF gives one table cell per line) and an invoice number on a line of its own.
 _PAGE_NUMBER_RE = re.compile(r"^\s*\d+\s*$")
 _WS_RE = re.compile(r"[ \t]{2,}")
 
@@ -220,16 +222,61 @@ def split_page_by_sections(text: str, start_crumb: str, here: List[Tuple[str, st
     return pieces
 
 
-def _clean_page_text(text: str) -> str:
+class IngestCancelled(RuntimeError):
+    """§5AS (K1): the tool call that started this ingest was stopped. Raised between units of
+    work (pages, windows, batches) so the ingest's own rollback runs: a stopped ingest leaves
+    NO document. One class for the PDF, audio and YouTube routes."""
+
+    def __init__(self, msg: str = "the ingest was stopped; nothing was kept"):
+        super().__init__(msg)
+
+
+def cancelled(cancel) -> bool:
+    """True when ``cancel`` (a ``threading.Event`` or None) is set."""
+    try:
+        return bool(cancel is not None and cancel.is_set())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _clean_page_text(text: str, page_no: Optional[int] = None, seq: Optional[dict] = None,
+                     pages: Optional[int] = None) -> str:
+    """Blank lines and runs of spaces out; a PAGE NUMBER out.
+
+    §5AS (K2): a digits-only line is a page number only when it is the FIRST or the LAST
+    non-empty line of the page and either equals ``page_no`` (the page's 1-based position in
+    the file) or continues the sequence of the earlier pages' candidates at the same edge
+    (printed numbering that starts elsewhere: 17, 18, 19 …; the first of such a run is kept,
+    which costs one stray number, never a value). ``seq`` carries those candidates between
+    pages (``{"top": (page_no, value), "bottom": (page_no, value)}``). Every other
+    digits-only line is CONTENT (a table cell, an invoice number) and stays. With no
+    ``page_no`` nothing is taken for a page number.
+
+    r2 (K2-m8): the sequence is followed only from the page DIRECTLY before (a candidate
+    seen on page 3 said nothing about page 40, yet any digit line there that was 37 larger
+    was dropped); and a document of ONE page (``pages == 1``) has no page number to remove
+    (a one-page invoice that ends "Quantity / 1" lost the 1). What cannot be told apart
+    from the text alone still goes: a digits-only last line that is the page's own number,
+    or that rises by one on consecutive pages, IS what printed numbering looks like."""
     if not text:
         return ""
-    lines = []
-    for ln in text.splitlines():
-        s = ln.strip()
-        if not s or _PAGE_NUMBER_RE.match(s):
+    lines = [_WS_RE.sub(" ", s) for s in (ln.strip() for ln in text.splitlines()) if s]
+    if page_no is None or not lines or pages == 1:
+        return "\n".join(lines)
+    drop = set()
+    edges = (("top", 0),) if len(lines) == 1 else (("top", 0), ("bottom", len(lines) - 1))
+    for edge, i in edges:
+        if not _PAGE_NUMBER_RE.match(lines[i]) or len(lines[i]) > 6:
             continue
-        lines.append(_WS_RE.sub(" ", s))
-    return "\n".join(lines)
+        value = int(lines[i])
+        prev = (seq or {}).get(edge)
+        if value == int(page_no) or (prev and int(page_no) - prev[0] == 1 and value - prev[1] == 1):
+            drop.add(i)
+        if seq is not None:
+            seq[edge] = (int(page_no), value)
+    if len(lines) == 1 and seq is not None and "top" in seq and seq["top"][0] == int(page_no):
+        seq["bottom"] = seq["top"]          # a page that is only its number: both edges saw it
+    return "\n".join(ln for i, ln in enumerate(lines) if i not in drop)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -245,6 +292,7 @@ def iter_pdf_chunks(
     max_pages: int = MAX_PDF_PAGES,
     max_chars: int = MAX_TEXT_CHARS,
     stats: Optional[IngestStats] = None,
+    cancel=None,
 ) -> Iterator[str]:
     """Yield breadcrumb-prefixed chunks from a PDF, one section at a time.
 
@@ -281,6 +329,7 @@ def iter_pdf_chunks(
             logger.debug("PDF TOC unavailable (%s); ingesting without breadcrumbs", e)
             sections = [("", [])] * page_count
         _used: set = set()
+        _page_seq: dict = {}               # §5AS (K2): page-number candidates, edge by edge
 
         buf: List[str] = []
         buf_crumb = ""
@@ -306,6 +355,8 @@ def iter_pdf_chunks(
                     yield f"{header}\n{piece}"
 
         for page_i in range(page_count):
+            if cancelled(cancel):          # §5AS (K1): stopped — the caller rolls back
+                raise IngestCancelled()
             if st.chars >= max_chars:
                 st.truncated = True
                 break
@@ -315,7 +366,7 @@ def iter_pdf_chunks(
                 st.skipped_pages += 1
                 st.errors.append(f"page {page_i + 1}: {pe}")
                 continue
-            text = _clean_page_text(text)
+            text = _clean_page_text(text, page_i + 1, _page_seq, page_count)
             if not text:
                 # r2: a blank page is not a scan — only a page with an image
                 try:
@@ -412,9 +463,12 @@ def _ingest_pdf_batches(file_path, filename, memory_system, *, progress=None, **
     batch: List[str] = []
     flushed = 0
 
+    cancel = kwargs.get("cancel")
     for chunk in iter_pdf_chunks(file_path, filename, stats=stats, **kwargs):
         batch.append(chunk)
         if len(batch) >= BATCH_CHUNKS:
+            if cancelled(cancel):
+                raise IngestCancelled()
             ok, msg = ingest_batch(memory_system, filename, batch)
             if not ok:
                 raise RuntimeError(f"embedding failed at chunk {flushed}: {msg}")
@@ -426,6 +480,8 @@ def _ingest_pdf_batches(file_path, filename, memory_system, *, progress=None, **
                 except Exception:  # noqa: BLE001 — progress must never break ingest
                     pass
 
+    if cancelled(cancel):                  # §5AS (K1): before the last write and the "complete" mark
+        raise IngestCancelled()
     if batch:
         ok, msg = ingest_batch(memory_system, filename, batch)
         if not ok:

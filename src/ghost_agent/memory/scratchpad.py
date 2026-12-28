@@ -47,6 +47,32 @@ def is_internal_key(key) -> bool:
     return bool(_INTERNAL_KEY_RE.match(str(key or "")))
 
 
+#: §5AS (G2): the keys the RUNTIME writes (project binding, job results, turn checkpoints, the runtime's counters).
+#: One list: the scratchpad tool refuses to change them (`tools/memory._scratch_reserved`) and the capacity rule
+#: below never lets one of them push out a note of the owner.
+RUNTIME_KEY_PREFIXES = ("__", "_swarm_task_id::", "_checkpoint_t", "proj::", "_session_", "_promotion_")
+#: the scopes only the runtime writes into: a background request's notes (`tools/memory.SCRATCH_BACKGROUND_NS`) and a
+#: request's turn checkpoints (`core/agent.request_checkpoint_namespace`)
+RUNTIME_NAMESPACE = "bg"
+RUNTIME_NAMESPACE_PREFIXES = ("req:",)
+#: §5AS r2 (S2-m4): room for the runtime's own keys ABOVE `max_entries`. Without it, on a pad full of the owner's
+#: notes every runtime write pushed out the one runtime key before it: two sessions' `_state_of_work`, a turn
+#: checkpoint and a job result took turns deleting each other.
+RUNTIME_RESERVE = 10
+
+
+def is_runtime_key(key, namespace=None) -> bool:
+    """Is this entry the runtime's own (by its key or by the scope it was written into), not a note of the owner?"""
+    k, ns = str(key or ""), str(namespace or "")
+    return (k.startswith(RUNTIME_KEY_PREFIXES) or is_internal_key(k)
+            or ns == RUNTIME_NAMESPACE or ns.startswith(RUNTIME_NAMESPACE_PREFIXES))
+
+
+def _is_sentinel(key) -> bool:
+    k = str(key or "")
+    return k.startswith("__") and k.endswith("__")
+
+
 class Scratchpad:
     """In-memory LRU scratchpad with optional SQLite persistence.
 
@@ -168,9 +194,16 @@ class Scratchpad:
                     except (TypeError, ValueError):
                         self._timestamps[key] = time.time()
                     self._scopes[key] = namespace or None
-                # Trim to max
-                while len(self._data) > self.max_entries:
-                    evicted, _ = self._data.popitem(last=False)
+                # Trim to max: the runtime's own keys only, oldest first (§5AS G2: the
+                # blind oldest-first trim dropped the owner's notes from memory)
+                while len(self._data) > self.max_entries + RUNTIME_RESERVE:     # r2: the same bound as `set`
+                    evicted = self._eviction_victim()
+                    if evicted is None:
+                        logger.warning("scratchpad: %d entries on disk, over the %d kept — all of them the "
+                                       "owner's notes, none dropped", len(self._data),
+                                       self.max_entries + RUNTIME_RESERVE)
+                        break
+                    self._data.pop(evicted, None)
                     self._timestamps.pop(evicted, None)
                     self._scopes.pop(evicted, None)
         except Exception as e:
@@ -235,6 +268,30 @@ class Scratchpad:
         except Exception:
             pass
 
+    def _eviction_victim(self, spare=None):
+        """§5AS (G2): the entry to drop when the scratchpad is over capacity: the OLDEST of the runtime's own keys
+        (`is_runtime_key`), never a `__sentinel__`, never ``spare`` (the key being written), never a note of the
+        owner. None when only the owner's notes and sentinels are left."""
+        for k in self._data:  # oldest-first (OrderedDict)
+            if k != spare and not _is_sentinel(k) and is_runtime_key(k, self._scopes.get(k)):
+                return k
+        return None
+
+    def _expired(self, key, now: float) -> bool:
+        ts = self._timestamps.get(key)
+        return ts is not None and (now - ts) > self.ttl
+
+    def _drop_expired(self) -> list:
+        """Remove every entry past its lifetime (memory and disk); the keys removed. Caller holds the lock."""
+        now = time.time()
+        gone = [k for k in list(self._data) if self._expired(k, now)]
+        for k in gone:
+            del self._data[k]
+            self._timestamps.pop(k, None)
+            self._scopes.pop(k, None)
+            self._persist_delete(k)
+        return gone
+
     def _echo(self, value: Any) -> str:
         """Bounded rendering of a stored value for the `set()` ack."""
         text = str(value)
@@ -255,30 +312,54 @@ class Scratchpad:
         ns = self.active_namespace if namespace is _UNSET else namespace
         ns = str(ns) if ns else None
         with self._lock:
-            if key in self._data:
+            _had = key in self._data
+            if _had:
                 self._data.move_to_end(key)
             self._data[key] = value
             self._timestamps[key] = time.time()
             self._scopes[key] = ns
 
-            # Evict oldest if over capacity — but never a dunder sentinel
-            # (e.g. __current_project__): LRU was namespace- and
-            # sentinel-blind, so a busy project writing max_entries+ keys
-            # could durably evict the resume sentinel or another
-            # conversation's pending swarm output_key — the same loss class
-            # the namespace redesign fixed for clears.
-            if len(self._data) > self.max_entries:
-                evicted_key = None
-                for _k in self._data:  # oldest-first (OrderedDict)
-                    if not (_k.startswith("__") and _k.endswith("__")):
-                        evicted_key = _k
-                        break
-                if evicted_key is None:
-                    evicted_key = next(iter(self._data))
-                self._data.pop(evicted_key, None)
-                self._timestamps.pop(evicted_key, None)
-                self._scopes.pop(evicted_key, None)
-                self._persist_delete(evicted_key)
+            # Over capacity (§5AS G2). The old rule dropped the OLDEST entry of
+            # any kind, on disk too, without a word: 50 runtime keys
+            # (`_state_of_work:<session>`, job outputs) pushed the owner's note
+            # out. Now: entries past their lifetime go first, then the oldest
+            # of the runtime's own keys; a note of the owner is never dropped
+            # to make room. When only the owner's notes are left, a NEW note is
+            # refused (the caller shows the error); a runtime key is still
+            # written — the runtime needs it — and the overflow is logged.
+            # Only a NEW key grows the pad: changing a note that is already
+            # there is never refused (a file loaded over capacity stays so).
+            # §5AS r2 (S2-m4): two bounds. The owner's NOTES fill `max_entries`; the pad as a whole holds
+            # `RUNTIME_RESERVE` more, so the runtime's keys always have that much room of their own (with one
+            # bound, a pad full of notes left room for ONE runtime key and each new one deleted the last).
+            _runtime = is_runtime_key(key, ns)
+            _total_cap = self.max_entries + RUNTIME_RESERVE
+
+            def _notes() -> int:
+                return sum(1 for k in self._data if not is_runtime_key(k, self._scopes.get(k)))
+            if not _had and (len(self._data) > _total_cap or (not _runtime and _notes() > self.max_entries)):
+                self._drop_expired()
+            if not _had and not _runtime and _notes() > self.max_entries:
+                del self._data[key]
+                self._timestamps.pop(key, None)
+                self._scopes.pop(key, None)
+                logger.warning("scratchpad full (%d notes): the new note '%s' was NOT stored — no older "
+                               "note is dropped to make room", self.max_entries, key)
+                return (f"Error: the scratchpad is full ({self.max_entries} notes) — '{key}' was NOT stored. "
+                        f"Nothing was removed to make room: delete a note you no longer need "
+                        f"(action='delete'), then set it again.")
+            if not _had and len(self._data) > _total_cap:
+                evicted_key = self._eviction_victim(spare=key)
+                if evicted_key is not None:
+                    self._data.pop(evicted_key, None)
+                    self._timestamps.pop(evicted_key, None)
+                    self._scopes.pop(evicted_key, None)
+                    self._persist_delete(evicted_key)
+                    logger.info("scratchpad full (%d): dropped the oldest runtime key '%s' for '%s'",
+                                _total_cap, evicted_key, key)
+                else:
+                    logger.warning("scratchpad over capacity (%d > %d): the runtime key '%s' was kept beside "
+                                   "the owner's notes", len(self._data), _total_cap, key)
 
             _saved = self._persist_entry(key, value, ns) if self.persist_path else True
         if not _saved:
@@ -287,12 +368,16 @@ class Scratchpad:
                     f"saved to disk and will be lost at the next restart.")
         return f"Stored: {key} = {self._echo(value)}"
 
-    def get(self, key: str) -> Optional[Any]:
+    def get(self, key: str, renew: bool = True) -> Optional[Any]:
+        """``renew=False`` (§5AS G9: a probe's read): the value as it stands, and NOTHING is written — no
+        new lifetime, no `accessed_at`, no change of order, and an expired note is not deleted by it."""
         with self._lock:
             if key in self._data:
                 # TTL check (was missing — `_load_from_db` purged at init
                 # but live entries past their TTL stayed in cache forever).
                 ts = self._timestamps.get(key)
+                if not renew:
+                    return None if ts is not None and (time.time() - ts) > self.ttl else self._data[key]
                 if ts is not None and (time.time() - ts) > self.ttl:
                     del self._data[key]
                     self._timestamps.pop(key, None)
@@ -327,10 +412,11 @@ class Scratchpad:
         n = 0
         for k, v in (data or {}).items():
             if isinstance(v, dict) and "value" in v and "namespace" in v:
-                self.set(k, v.get("value"), namespace=v.get("namespace"))
+                out = self.set(k, v.get("value"), namespace=v.get("namespace"))
             else:
-                self.set(k, v, namespace=None)
-            n += 1
+                out = self.set(k, v, namespace=None)
+            # §5AS r2 (S2-m5): a refused `set` (the pad is full of notes) was counted as restored
+            n += 0 if str(out).startswith("Error") else 1
         return n
 
     def list_all(self, namespace: Any = _UNSET, exclude=(), hide_namespaces=(),
@@ -342,6 +428,9 @@ class Scratchpad:
         bookkeeping keys (§4NW: the model read ``__current_project__`` as its
         current project — a pointer to a deleted one)."""
         with self._lock:
+            # §5AS (G7): the listing obeyed no lifetime — it showed a note that
+            # `get` then answered "not found" for (and deleted)
+            self._drop_expired()
             if namespace is _UNSET:
                 items = list(self._data.items())
             else:

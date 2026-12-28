@@ -174,7 +174,7 @@ def _exp_age(ts_iso) -> str:
         return ""
 
 
-def _format_experience(exp, *, count: int = 1) -> str:
+def _format_experience(exp, *, count: int = 1, answer: bool = True) -> str:
     """One rendered experience. The trailing "without a verdict either way"
     is dropped (the missing ``[outcome]`` tag already says it); ``count``
     > 1 marks a collapsed repeat; the answer gist, when the row has one,
@@ -190,10 +190,100 @@ def _format_experience(exp, *, count: int = 1) -> str:
     age = _exp_age(getattr(exp, "timestamp", ""))
     if age:
         line += f" ({age})"
-    gist = (getattr(exp, "answer_gist", "") or "").strip()
+    gist = (getattr(exp, "answer_gist", "") or "").strip() if answer else ""
     if gist:
         line += f"\n      → my answer: {gist}"
     return line
+
+
+#: §5AS r2 (R2-m5): the gate of ONE tool call, built once (`_with_owner_gate`): ``(profile_memory, gate)``
+_GATE_MEMO = __import__("contextvars").ContextVar("introspect_owner_gate", default=None)
+
+
+async def _with_owner_gate(profile_memory, fn):
+    """§5AS r2 (R2-m5): run ``fn`` (a render; it may return an awaitable) with `_owner_value_gate` built ONCE for
+    this call, in a thread. What failed: every diary section built the owner index again, on the event loop: three
+    times in an overview, 0.7 s with a large profile."""
+    import inspect
+    gate = await asyncio.to_thread(_build_owner_value_gate, profile_memory)
+    token = _GATE_MEMO.set((profile_memory, gate))
+    try:
+        out = fn()
+        return (await out) if inspect.isawaitable(out) else out
+    finally:
+        _GATE_MEMO.reset(token)
+
+
+def _owner_value_gate(profile_memory):
+    """`_build_owner_value_gate`, or the one this tool call already built for the same profile."""
+    memo = _GATE_MEMO.get()
+    if memo is not None and memo[0] is profile_memory:
+        return memo[1]
+    return _build_owner_value_gate(profile_memory)
+
+
+def _build_owner_value_gate(profile_memory):
+    """§5AS (R4): THE gate for every diary line this tool shows (summary, overview, recent, recall):
+    ``(hidden(text) -> bool, past(text) -> str, unreadable)``.
+
+    * ``hidden``: the text holds a value the profile shows only on request — the overview's rule
+      (`_holds_hidden_value`) plus the index's (a street the address field held BEFORE, a stated street address);
+    * ``past``: the words to put beside a line that states a value the profile has since removed or replaced;
+    * ``unreadable``: the profile exists and could not be read. Then nothing can be compared: a line that could
+      hold a street is hidden (the rule recall uses), and the caller says so.
+
+    What failed: `recall` and `recent` printed diary rows with no gate at all — an answer that quoted the street
+    address, and the employer the owner had deleted, as if current."""
+    if profile_memory is None:
+        return (lambda t: False), (lambda t: ""), False
+    from ..core.agent import _holds_hidden_value
+    from ..memory import recall_rules as _rr
+    idx, unreadable = None, False
+    try:
+        idx = _rr.owner_index(profile_memory)
+    except Exception as e:  # noqa: BLE001
+        unreadable = True
+        logger.warning("introspect: the profile could not be read (%s: %s); diary lines that could hold a street "
+                       "address are left out", type(e).__name__, e)
+
+    def hidden(text) -> bool:
+        if unreadable:
+            return _rr.street_like(text)
+        return bool(_holds_hidden_value(profile_memory, text) or (idx is not None and idx.hidden_hits(text)))
+
+    def past(text) -> str:
+        return idx.past_note(text) if idx is not None else ""
+    return hidden, past, unreadable
+
+
+def _experience_text(exp) -> str:
+    return " ".join(str(getattr(exp, a, "") or "") for a in ("summary", "user_first_words", "answer_gist"))
+
+
+def _shown_experiences(pairs, profile_memory, *, indent: str = ""):
+    """The diary lines for ``(experience, count)`` pairs, through `_owner_value_gate`: ``(lines, footer)``.
+    A row that holds an on-request value is left out and COUNTED in the footer ("" when none was)."""
+    hidden, past, unreadable = _owner_value_gate(profile_memory)
+    lines, held = [], 0
+    for exp, n in pairs:
+        text = _experience_text(exp)
+        if hidden(text):
+            held += 1
+            continue
+        # r2 (R2-m2): with the profile unreadable only the REQUEST is shown. What failed: the answer ("Danae is
+        # frail, walks with a cane…") is where an on-request description sits, and nothing could check it.
+        line = _format_experience(exp, count=n, answer=not unreadable) + past(text)
+        lines.append(indent + line.replace("\n      ", "\n      " + indent) if indent else line)
+    footer = ""
+    if held and unreadable:
+        footer = (f"{indent}  ({held} more row(s) left out: the owner's profile could not be read, and they could "
+                  "hold the street address. My answers are left out too: they cannot be checked against it.)")
+    elif held:
+        footer = f"{indent}  ({held} more row(s) left out: they hold a value the profile shows only on request.)"
+    elif unreadable:
+        footer = (f"{indent}  (The owner's profile could not be read: these rows were not checked against it, and "
+                  "my answers are left out.)")
+    return lines, footer
 
 
 def _collapse_repeats(items, *, keep_newest: bool):
@@ -483,14 +573,15 @@ def _render_summary(self_model, context=None, public: Optional[bool] = None) -> 
         logger.debug("introspect recent() failed: %s", e)
         recent = []
     if recent:
-        parts.append("\nRecent things I remember doing " + WORK_LOG_NOTE + ":")
-        for exp, n in recent:
-            parts.append(_format_experience(exp, count=n))
+        _lines, _footer = _shown_experiences(recent, getattr(context, "profile_memory", None))
+        if _lines or _footer:
+            parts.append("\nRecent things I remember doing " + WORK_LOG_NOTE + ":")
+            parts.extend(_lines + ([_footer] if _footer else []))
 
     return "\n".join(parts).rstrip()
 
 
-def _render_recent(self_model, limit: int, *, hours=None) -> str:
+def _render_recent(self_model, limit: int, *, hours=None, profile_memory=None) -> str:
     if self_model.autobio is None:
         return "No autobiographical log on file."
     try:
@@ -503,22 +594,30 @@ def _render_recent(self_model, limit: int, *, hours=None) -> str:
             return f"I have no experiences on file from the last {hours:g}h."
         return "I have no experiences on file yet."
     window = f" from the last {hours:g}h" if hours is not None else ""
-    lines = [f"My {len(recent)} most recent experiences{window} "
+    shown, footer = _shown_experiences(recent, profile_memory)          # §5AS (R4)
+    lines = [f"My {len(shown)} most recent experiences{window} "
              "(session boots excluded, repeats collapsed) " + WORK_LOG_NOTE + ":"]
-    for exp, n in recent:
-        lines.append(_format_experience(exp, count=n))
-    return "\n".join(lines)
+    return "\n".join(lines + shown + ([footer] if footer else []))
 
 
-def _render_recall(self_model, query: str, limit: int) -> str:
-    matches = self_model.recall_relevant(
-        query, limit=limit * _COLLAPSE_OVERSCAN) or []
+def _render_recall(self_model, query: str, limit: int, profile_memory=None) -> str:
+    # §5AS (R4): a failed read says it failed. `SelfModel.recall_relevant` answers [] for an error, which read here
+    # as "Nothing in my past matches".
+    autobio = getattr(self_model, "autobio", None)
+    if not getattr(self_model, "enabled", False) or autobio is None:
+        return "No autobiographical log on file."
+    try:
+        matches = autobio.search_my_past(query, limit=limit * _COLLAPSE_OVERSCAN) or []
+    except Exception as e:  # noqa: BLE001
+        logger.warning("introspect recall failed: %s: %s", type(e).__name__, e)
+        return _TO_failed(f"Could not search the autobiographical log: {type(e).__name__}: {e}. This is a read "
+                          "failure, not evidence that nothing matches.")
     if not matches:
         return f"Nothing in my past matches '{query}'."
-    lines = [f"What I remember about '{query}' " + WORK_LOG_NOTE + ":"]
-    for exp, n in _collapse_repeats(matches, keep_newest=False)[:limit]:
-        lines.append(_format_experience(exp, count=n))
-    return "\n".join(lines)
+    shown, footer = _shown_experiences(_collapse_repeats(matches, keep_newest=False)[:limit], profile_memory)
+    if not shown:
+        return f"Nothing in my past that I can show matches '{query}'.\n{footer}"
+    return "\n".join([f"What I remember about '{query}' " + WORK_LOG_NOTE + ":"] + shown + ([footer] if footer else []))
 
 
 # Bytes of ledger TAIL scanned for the activity report. The ledger never
@@ -826,9 +925,8 @@ def _overview_selfhood(self_model, context=None, public: Optional[bool] = None) 
                 lines.extend(_earlier_in_that_talk(self_model, recent[0][0], getattr(context, "profile_memory", None)))
             except Exception as e:  # noqa: BLE001 — an odd diary row costs these lines, never the section
                 logger.debug("earlier messages not listed: %s: %s", type(e).__name__, e)
-            for exp, n in recent:
-                lines.append("  " + _format_experience(exp, count=n)
-                             .replace("\n      ", "\n        "))
+            _lines, _footer = _shown_experiences(recent, getattr(context, "profile_memory", None), indent="  ")
+            lines.extend(_lines + ([_footer] if _footer else []))             # §5AS (R4): the same gate
         return "\n".join(lines)
     except Exception as e:  # noqa: BLE001
         return f"How I am: unavailable ({type(e).__name__}: {e})"
@@ -846,9 +944,9 @@ def _earlier_in_that_talk(self_model, oldest, profile_memory=None) -> list:
     its conversation, and for a probe."""
     if _is_probe():
         return []
-    from ..core.agent import _holds_hidden_value
     from ..selfhood.autobiographical import _template_marker_for
     from ..selfhood.mood import parse_iso_utc
+    _hidden = _owner_value_gate(profile_memory)[0]           # §5AS (R1/R4): the one gate, closed on an unreadable profile
     at = parse_iso_utc(oldest.timestamp)
     if at is None:
         return []
@@ -863,7 +961,7 @@ def _earlier_in_that_talk(self_model, oldest, profile_memory=None) -> list:
             break
         at = t
         words = " ".join(str(e.user_first_words or "").split())
-        if words and not _holds_hidden_value(profile_memory, words) and not _only_about_me(e) and not _template_marker_for(e.user_first_words):
+        if words and not _hidden(words) and not _only_about_me(e) and not _template_marker_for(e.user_first_words):
             said.append(f'    - earlier in that conversation the owner said: "{words}"')
     return said[::-1]
 
@@ -874,11 +972,16 @@ def _overview_matters(context) -> str:
     ms = getattr(context, "memory_system", None)
     if ms is None or _is_probe():
         return ""
+    # §5AS (P12): …nor for a scheduled task, a sub-agent, a job's wake-up or a test run. Only a probe was kept
+    # out, so an overview read by the agent's own background work marked every matter "shown" and the owner's
+    # next "how are you" was told it had already had its chance to ask.
+    from ..utils.logging import request_kind
+    if request_kind() not in ("owner", "system"):
+        return ""
     try:
-        from ..core.agent import _holds_hidden_value
         from ..memory.matters import render
         pm = getattr(context, "profile_memory", None)
-        return render(ms, hidden=(lambda t: _holds_hidden_value(pm, t)) if pm is not None else None)
+        return render(ms, hidden=_owner_value_gate(pm)[0] if pm is not None else None)     # §5AS (R1/R4)
     except Exception:  # noqa: BLE001 — a section of the overview never breaks it
         return ""
 
@@ -2041,7 +2144,9 @@ async def tool_introspect(
     # other non-selfhood views.
     if raw_action == "overview":
         try:
-            return await _render_overview(self_model, context, public=public)
+            # r2 (R2-m5): one gate for the whole overview (a public one shows no diary line: none is built)
+            return await _with_owner_gate(None if public else getattr(context, "profile_memory", None),
+                                          lambda: _render_overview(self_model, context, public=public))
         except Exception as e:  # noqa: BLE001 — never break the turn
             logger.warning("introspect overview failed: %s: %s",
                            type(e).__name__, e)
@@ -2109,20 +2214,21 @@ async def tool_introspect(
                     _h = None
                 elif _h is not None:
                     _h = min(_h, _MAX_ACTIVITY_HOURS)
-            return _render_recent(
-                self_model, _clamp_limit(limit, _DEFAULT_RECENT), hours=_h,
-            )
+            _pm = getattr(context, "profile_memory", None)
+            return await _with_owner_gate(_pm, lambda: _render_recent(
+                self_model, _clamp_limit(limit, _DEFAULT_RECENT), hours=_h, profile_memory=_pm))
 
         if raw_action == "recall":
             q = (query or "").strip()
             if not q:
                 return "SYSTEM ERROR: 'query' is required for recall."
-            return _render_recall(
-                self_model, q, _clamp_limit(limit, _DEFAULT_RECALL),
-            )
+            _pm = getattr(context, "profile_memory", None)
+            return await _with_owner_gate(_pm, lambda: _render_recall(
+                self_model, q, _clamp_limit(limit, _DEFAULT_RECALL), profile_memory=_pm))
 
         # Default: summary.
-        return _render_summary(self_model, context, public=public)
+        return await _with_owner_gate(None if public else getattr(context, "profile_memory", None),
+                                      lambda: _render_summary(self_model, context, public=public))
     except Exception as e:  # noqa: BLE001 — never break the turn
         logger.warning("introspect tool failed: %s: %s", type(e).__name__, e)
         return _TO_failed(f"Introspection failed: {type(e).__name__}: {e}")   # declared (§4LZ B8)

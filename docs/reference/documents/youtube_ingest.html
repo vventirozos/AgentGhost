@@ -146,6 +146,14 @@
   </ul>
   <p>Limits: the embedded player does not serve videos whose owner disabled embedding, and an age-restricted video stays refused. The agent venv still holds its old yt-dlp 2026.10.21 as the fallback; nothing upgrades it. A YouTube change that refuses the embedded player too is the canary's <code>walled</code> again.</p>
   <p>Pins: <code>tests/test_4xz_ytdlp_venv.py</code>: the interpreter choice, the clients, the audio format against yt-dlp's own selector, the planted module and config file run for real, the captions-only wording through <code>_rotate</code>, the canary count, and the script's whole update, its failures and <code>--rollback</code> run against stub tools. Twelve mutants of the new code, twelve caught.</p>
+<h2 id="5as">A transcript is known by its video id; downloads are removed with it; a stop leaves nothing <span class="tag">2026-12-28 &sect;5AS</span></h2>
+<ul>
+  <li><strong>Recognised by the stored <code>video_id</code>,</strong> never by a name of the form <code>yt-&lt;id&gt;.*</code>. A file of the owner's that happens to carry such a name is not made temporary, and a video is not stored over it: the ingest stops with an error that says which file holds the name.</li>
+  <li><strong>The downloaded audio goes with the transcript.</strong> Each audio file the ingest downloads is recorded in <code>system/memory/youtube_downloads.json</code>. When the temporary transcript expires, the file is deleted too, if it is still the size that was downloaded. Only files the ingest itself fetched are on the record. A download whose transcript never landed is removed after the retention time. <code>reset_all</code> clears the record.</li>
+  <li><strong>A stopped ingest stores nothing.</strong> Before, stopping a long transcription stored the windows done so far as a complete document, and the retry answered "already in KB". Now the stop rolls the document back on every route; a transcription that ends early by itself (the duration cap, windows that failed) is still stored, and its result starts with "SUCCESS (partial)". The download is still killed when the client disconnects; an ingest that has reached the transcription finishes in the background (<a href="../memory/memory_tools.html#5as-kb">memory tools</a>).</li>
+</ul>
+<p>Pins: <code>tests/test_5as_kb.py</code>, <code>tests/test_5as_r3.py</code>.</p>
+
 </main>
 </body>
 </html>

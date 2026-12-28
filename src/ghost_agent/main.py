@@ -1731,8 +1731,7 @@ async def lifespan(app):
                                  ("profile", "profile_memory"), ("vector", "memory_system")):
                 if getattr(context, _attr, None) is None:
                     _counts[_name] = -1
-            for _line in store_watch.note(context.memory_dir, _counts):
-                pretty_log("Memory Store Empty", _line, level="ERROR", icon=Icons.FAIL)
+            store_watch.report(store_watch.note(context.memory_dir, _counts))
         except Exception as _swx:  # noqa: BLE001
             logger.warning("store size check skipped: %s", _swx)
     else:

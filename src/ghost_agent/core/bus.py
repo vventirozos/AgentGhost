@@ -41,6 +41,10 @@ logger = logging.getLogger("GhostAgent")
 #: (they get a COPY of the context, so they write into the same dict).
 _HYDRATION: "contextvars.ContextVar" = contextvars.ContextVar("memory_bus_hydration", default=None)
 
+#: §5AS (R1): the line the graph block carries when the profile could not be read and facts were withheld
+PROFILE_UNREAD_LINE = ("(the owner's profile could not be read this time: {n} stored owner fact(s) that cannot be "
+                       "checked against it are withheld; this is not evidence that nothing is stored)")
+
 
 class MemoryBus:
     # Soft cap on the recent-fact dedup ledger. RRF / hydration is unaffected
@@ -430,7 +434,7 @@ class MemoryBus:
             # §4LB: on-demand fields (the street address, descriptions) never ride
             # an every-turn prompt, and an address quoted in the owner's words of
             # another field is scrubbed the way every outbound text is
-            excl, scrub, on_demand = set(), None, None
+            excl, scrub, on_demand, _hidx = set(), None, None, None
             prof = self.profile
             if prof is not None:
                 try:
@@ -453,9 +457,15 @@ class MemoryBus:
             # injected beside its own "removed" line. r3: checked before the scrub
             if prof is not None and lines:
                 from ..memory.recall_rules import history_current_only, owner_index
-                lines = history_current_only(lines, await asyncio.to_thread(owner_index, prof))
+                _hidx = await asyncio.to_thread(owner_index, prof)
+                lines = history_current_only(lines, _hidx)
             if prof is not None and callable(scrub):
                 lines = [scrub(ln) or ln for ln in lines]
+            # §5AS (R10): the hidden pass recall runs on these lines. The scrubber knows the CURRENT address only:
+            # a line naming the street the field held before ('replacing "Kaledonias 83…"') was injected, while
+            # recall withheld it. A prompt never opens a hidden value, so such a line is dropped.
+            if prof is not None and lines and _hidx is not None:
+                lines = [ln for ln in lines if not _hidx.hidden_hits(ln)]
         except Exception as e:  # noqa: BLE001
             logger.warning(f"MemoryBus history fetch failed: {type(e).__name__}: {e}")
             return []
@@ -555,8 +565,13 @@ class MemoryBus:
           carries one — an old address edge, a street stated in another
           edge's text — is dropped here whatever wrote it.
 
-        The profile is read once per hydration. Unreadable: the facts are
-        served as they are and the failure is reported (WARNING, `p=!`)."""
+        The profile is read once per hydration. §5AS (R1) — unreadable: it
+        fails CLOSED. What failed: the facts were served as they were, so a
+        corrupt profile file hydrated a deleted `HAS_EMPLOYER` edge and a
+        legacy `LIVES_AT` street edge. Now a line that cannot be checked
+        without the profile (a mirror edge, a text that could hold a street:
+        `unverifiable_without_profile`, the rule recall uses) is withheld,
+        the block says how many, and the failure is reported (WARNING, `p=!`)."""
         prof = getattr(self, "profile", None)
         if prof is None or not lines:
             return lines
@@ -565,7 +580,11 @@ class MemoryBus:
             idx = owner_index(prof)
         except Exception as e:  # noqa: BLE001
             self._hydration_tier_failed("profile", e)
-            return lines
+            from ..memory.recall_rules import unverifiable_without_profile
+            kept = [ln for ln in lines if not unverifiable_without_profile(ln)]
+            if len(kept) < len(lines):
+                kept.append(PROFILE_UNREAD_LINE.format(n=len(lines) - len(kept)))
+            return kept
         if idx is None:
             return lines
         # §4WM r1 (F6): a hidden rule that RAISED used to read "nothing is

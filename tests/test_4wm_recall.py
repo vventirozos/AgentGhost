@@ -998,9 +998,10 @@ def test_r1_a_past_conversation_line_follows_the_hidden_rule(tmp_path):
 def test_r1_a_graph_edge_holding_the_street_follows_the_hidden_rule(tmp_path):
     pm = _profile(tmp_path)
     g = GraphMemory(tmp_path)
-    g.add_triplets([{"subject": "courier", "predicate": "DELIVERS_TO", "object": ADDRESS}], raw=True)
+    g.add_triplets([{"subject": "home courier", "predicate": "DELIVERS_TO", "object": ADDRESS}], raw=True)
     assert "kaledonias" not in _recall("courier deliveries", profile_memory=pm, graph_memory=g).lower()
-    out = _recall("what is my home address for the courier?", profile_memory=pm, graph_memory=g)
+    # §5AS (R3): the exact form (with "for the courier" after it the query no longer opens the address)
+    out = _recall("what is my home address?", profile_memory=pm, graph_memory=g)
     assert any("DELIVERS_TO" in ln and ln.endswith("never put it in a web search") for ln in out.splitlines())
 
 
@@ -1233,7 +1234,9 @@ def test_a_city_alone_does_not_name_the_street_address():
     """Battery H2: the nouns left must include one that names the place itself (address, home, street…)."""
     assert not RR.address_named("my city")
     assert not RR.address_named("the user's city on file")
-    assert RR.address_named("my home city")
+    # §5AS (R3): "my home city" asks for a city — it opened the street (this line asserted that it did)
+    assert not RR.address_named("my home city")
+    assert RR.address_named("my home address")
 
 
 def test_a_description_question_must_be_about_the_person_and_nothing_else():

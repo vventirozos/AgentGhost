@@ -241,6 +241,16 @@ auth rejected  path=/api/game/move ip=127.0.0.1 ua=curl/8.0-intruder    &lt;- WA
     <li><strong>The "no synchronous store call" enumeration was blind</strong> because its receiver set was a hand-written list of seven names, and the session store is obtained through a helper call rather than an attribute. It now derives the receiver set — a local counts as context-derived when it is bound off the context <em>or</em> off a call that receives it — and found seven real sites, including the chat hot path and a session listing measured at 117 ms of loop block. Five exemptions carry their reason in the code. That is the <em>migrate the whole reader set</em> lesson: a list of names is the defect, not the fix.</li>
     <li><strong>The workspace ZIP</strong> no longer archives through a planted link, and restore refuses a member landing on one — see <a href="../coding/file_system.html#4gj-r3">the symlink class</a>.</li>
   </ul>
+  <h2 id="5as">Memory correct and delete over HTTP <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <ul>
+    <li><strong>A probe deletes only test rows.</strong> <code>POST /api/memory/delete</code> from a probe is accepted only when <code>match</code> contains <code>__functest_</code> (<code>PROBE_ROW_MARK</code> in <code>api/callers.py</code>); anything else is 403 and nothing changes. The owner's call is unchanged. <code>POST /api/memory/correct</code> stays the owner's alone.</li>
+    <li><strong>The search copy of a profile field is not edited here.</strong> Correct and delete refuse a row that mirrors a profile field (409, "change the field itself"): the next resync would rewrite it, and the profile would still hold the old value.</li>
+    <li><strong>Profile unreadable:</strong> both routes refuse, because the check above cannot run.</li>
+    <li><strong>A store error is an answer:</strong> 409 with the store's text.</li>
+    <li><strong>Correcting the first note of a matter</strong> moves the matter's other rows to the new id; the answer carries <code>matter_rows</code>, or a <code>warning</code> when that failed.</li>
+  </ul>
+  <p>Pins: <code>tests/test_5as_forget.py</code>, <code>tests/test_5as_stores.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
   <h3 id="4gi-r3">Review round: the proxy booking is released even when the client is gone before the body <span class="tag">2026-09-13</span></h3>
   <p>The catch-all's booking was released by the body generator's <code>finally</code>; if the client disconnected before Starlette started the body, the generator never ran, <code>foreground_tasks</code> stayed at 1 and the idle scheduler parked as "user active" forever. <code>_BookedStreamingResponse</code> wraps the whole send in a <code>finally</code> that calls the (idempotent) release. Pins: <code>tests/test_4gi_review_round2.py</code>.</p>

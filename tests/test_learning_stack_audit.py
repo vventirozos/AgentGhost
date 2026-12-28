@@ -411,7 +411,10 @@ def test_profile_canonicalize_is_shared_and_graph_edge_uses_it():
     from ghost_agent.memory.profile import ProfileMemory
 
     assert ProfileMemory.canonicalize("misc", "vehicle") == ("assets", "car")
-    assert ProfileMemory.canonicalize("x", "wife") == ("relationships", "wife")
+    # §5AS (P3): the map applies under the owner's own categories only. This line pinned the defect
+    # (`canonicalize("x", "wife")` → the owner's wife): a category that names someone else keeps its key.
+    assert ProfileMemory.canonicalize("root", "wife") == ("relationships", "wife")
+    assert ProfileMemory.canonicalize("brother_markos", "wife") == ("brother_markos", "wife")
     # Idempotent + passthrough for unmapped keys.
     assert ProfileMemory.canonicalize("assets", "car") == ("assets", "car")
     assert ProfileMemory.canonicalize("work", "employer") == ("work", "employer")

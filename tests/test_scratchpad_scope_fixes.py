@@ -316,11 +316,20 @@ class TestScopePrimitive:
         assert sp.namespaces() == []
 
     def test_eviction_drops_scope_tags(self):
+        # §5AS (G2): eviction takes the runtime's own keys only — the old
+        # version of this test pinned an owner's note ("a") being dropped.
+        # §5AS r2 (S2-m4): …once the runtime's reserve above the cap is used up
+        from ghost_agent.memory.scratchpad import RUNTIME_RESERVE
         sp = Scratchpad(max_entries=2)
-        sp.set("a", 1, namespace="proj-a")
+        sp.set("_checkpoint_t1", 1, namespace="req:r1")
         sp.set("b", 2, namespace="proj-b")
         sp.set("c", 3, namespace="proj-c")
-        assert sp.get("a") is None
+        for i in range(RUNTIME_RESERVE):
+            sp.set(f"_session_k{i}", i, namespace=None)
+        assert sp.get("_checkpoint_t1") is None
+        assert sorted(sp.namespaces()) == ["proj-b", "proj-c"]
+        # a note refused for lack of room leaves no scope tag behind either
+        assert str(sp.set("d", 4, namespace="proj-d")).startswith("Error:")
         assert sorted(sp.namespaces()) == ["proj-b", "proj-c"]
 
     def test_scope_survives_restart(self, tmp_path):

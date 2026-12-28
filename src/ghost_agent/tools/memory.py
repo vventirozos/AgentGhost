@@ -49,8 +49,26 @@ def _owner_write_block():
                 "NOT written: facts about the owner come from the owner's own conversations — a diagnostic "
                 "probe or a background job does not write them.", reason_code="owner_write_not_owner_turn")
     except Exception:  # noqa: BLE001
-        return None
-    return None
+        pass                                            # §5AS r2: the screen rule below still runs
+    return _screen_write_block()
+
+
+def _screen_write_block():
+    """§5AS (P7): a question about the owner's SCREEN writes nothing into the owner's memory. What a window shows
+    is not something the owner said (§4YN keeps such a turn out of the journal and the archive for that reason),
+    but `update_profile` and `remember` still wrote it: the outside-content wall only knows tools that returned
+    content, and the pictures of a screen turn arrive with the question. Every owner-fact writer passes through
+    `_owner_write_block`, so the rule holds for all of them. An unreadable flag refuses (it is a write)."""
+    try:
+        from ..utils.logging import is_screen_turn
+        if not is_screen_turn():
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    return ToolOutcome.rejected(
+        "NOT written: this question came with pictures of the owner's screen, and what a window shows is not "
+        "something the owner said. Nothing was saved. Tell the owner that a fact is saved when they state it in "
+        "an ordinary message.", world_changed=False, reason_code="owner_write_not_owner_turn")   # a who-may-act wall (tools/outcome.py)
 
 
 #: Trailing path separators to strip from a model-supplied target. A literal
@@ -155,6 +173,77 @@ _FORGET_PROTECTED_TYPES = [
 ]
 
 
+#: §5AS (V2): the summary of a conversation the context pruner archives (core/agent.py). It is stored with
+#: ``type: episode`` (or ``episode_outside``) but is NOT the twin of a row in the episode store: it has no
+#: ``episode_id``, so neither a delete by episode id nor the reconciler reaches it, and the forget sweeps skipped
+#: it with the protected types. What such a row IS is decided here and nowhere else.
+ARCHIVE_PREFIX = "EPISODIC ARCHIVE (Past Conversation Summary):"
+ARCHIVE_ROW_TYPES = ("episode", "episode_outside")
+ARCHIVE_MARK = "conversation"
+
+
+def conversation_archive_row(summary: str, outside: bool, timestamp: str) -> tuple:
+    """``(text, metadata)`` of a conversation summary as the pruner stores it. New rows carry ``archive``;
+    the rows written before it are recognised by their text (`is_conversation_archive`)."""
+    return (f"{ARCHIVE_PREFIX}\n{summary}",
+            {"type": ARCHIVE_ROW_TYPES[1] if outside else ARCHIVE_ROW_TYPES[0], "timestamp": timestamp,
+             "archive": ARCHIVE_MARK})
+
+
+def is_conversation_archive(text, meta) -> bool:
+    meta = meta if isinstance(meta, dict) else {}
+    if meta.get("archive") == ARCHIVE_MARK:
+        return True
+    return (str(meta.get("type") or "") in ARCHIVE_ROW_TYPES and not meta.get("episode_id")
+            and str(text or "").startswith(ARCHIVE_PREFIX))
+
+
+#: rows per page of a forget's full scan (peak memory is one page of facts; documents are never scanned)
+_FORGET_SCAN_PAGE = 500
+
+
+def _scan_rows(collection, where: dict, page: int = None):
+    """Yield ``(id, text, metadata)`` of EVERY row matching ``where``, a page at a time. The caller holds the
+    store lock and deletes only after the scan (a delete moves the offsets). Raises what the store raises."""
+    size = max(1, int(page or _FORGET_SCAN_PAGE))
+    offset = 0
+    while True:
+        got = collection.get(where=where, include=["documents", "metadatas"], limit=size, offset=offset)
+        ids = (got or {}).get("ids") or []
+        docs = (got or {}).get("documents") or []
+        metas = (got or {}).get("metadatas") or []
+        n = 0
+        for i, rid in enumerate(ids):
+            n += 1
+            m = metas[i] if i < len(metas) else None
+            yield rid, str((docs[i] if i < len(docs) else "") or ""), (m if isinstance(m, dict) else {})
+        if n < size:
+            return
+        offset += n
+
+
+def _forget_doc_key(name, fold_sandbox: bool = True) -> str:
+    """§5AS (K7, K4): the ONE spelling a document name is compared by in a forget — the target and the
+    stored name both pass through it. Case, a leading `./` or `/`, a `sandbox/` prefix, a trailing
+    separator and `a/../` do not make another document; a leading dot does (`.notes.md`).
+    r3 (T3-K1): ``fold_sandbox=False`` keeps the `sandbox/` prefix — the EXACT spelling, by which two
+    stored names of one key are told apart when the folder cannot (`_forget_doc_split`)."""
+    import posixpath
+    import unicodedata
+    # r2 (K2-m5): …and neither does the Unicode form: the folder may list a name decomposed
+    # (NFD) that the owner types composed, and the forget then found no document
+    out = unicodedata.normalize("NFC", str(name or "")).strip().replace(os.sep, "/").lower()
+    if not out.strip("/"):
+        return ""
+    scheme, sep, rest = out.partition("://")
+    if sep:                                     # a page: the address as written, without the trailing slash
+        return scheme + sep + rest.rstrip("/")
+    out = posixpath.normpath(out).lstrip("/")
+    if fold_sandbox and out.startswith("sandbox/"):
+        out = out[len("sandbox/"):]
+    return "" if out == "." else out
+
+
 def _profile_mirror_texts(profile_memory) -> set:
     """The vector texts that are MIRRORS of a current profile field — the
     qualified ``User <mirror_name> is <v>`` and the pre-fix ``User <key> is
@@ -163,8 +252,14 @@ def _profile_mirror_texts(profile_memory) -> set:
     left the field itself in the profile. The profile field is the item; its
     mirrors follow it (`forget_execute` re-syncs them). An identity row that
     mirrors nothing stays forgettable."""
+    return set(profile_mirror_fields(profile_memory))
+
+
+def profile_mirror_fields(profile_memory) -> dict:
+    """``{mirror text: "category.key"}`` — the one list of what a profile field's vector copy reads
+    (`_profile_mirror_texts` is its keys; §5AS F4: the HTTP correct/delete routes name the field)."""
     from ..memory.profile import mirror_name
-    out = set()
+    out = {}
     try:
         data = profile_memory.load() if profile_memory is not None else {}
     except Exception:  # noqa: BLE001
@@ -176,8 +271,8 @@ def _profile_mirror_texts(profile_memory) -> set:
             for x in (v if isinstance(v, list) else [v]):
                 if x in (None, "") or isinstance(x, (dict, list)):
                     continue
-                out.add(f"User {mirror_name(cat, k)} is {str(x).strip()}")
-                out.add(f"User {str(k).strip().lower()} is {str(x).strip()}")
+                out.setdefault(f"User {mirror_name(cat, k)} is {str(x).strip()}", f"{cat}.{k}")
+                out.setdefault(f"User {str(k).strip().lower()} is {str(x).strip()}", f"{cat}.{k}")
     return out
 #: Fresh review (§4KW): the largest vector distance at which an ENTITY forget
 #: removes a fact that does not literally name it. Unrelated owner facts were
@@ -584,6 +679,16 @@ def _bus_canonical_failed(report, kind: str = "") -> bool:
         and str(k).lower() in legs
         for k, v in report.items())
 
+def _stored_row_state(meta) -> str:
+    """§5AS (V9): what a stored row is to a READER — "live" (served), "superseded" (an older value: recall
+    hides or labels it) or "retired" (a type no read path serves, `vector.RETIRED_ROW_TYPES`)."""
+    from ..memory.vector import RETIRED_ROW_TYPES
+    meta = meta if isinstance(meta, dict) else {}
+    if str(meta.get("type") or "").strip().lower() in RETIRED_ROW_TYPES:
+        return "retired"
+    return "superseded" if meta.get("superseded") else "live"
+
+
 async def tool_remember(text: str = None, memory_system=None, graph_memory=None, llm_client=None, model_name="default", memory_bus=None):
     """Insert a new fact. When a `memory_bus` is supplied the commit is
     dispatched through `publish_fact("insert_fact", ...)` so the tool stays
@@ -626,18 +731,31 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
     vec_for_check = memory_system
     if vec_for_check is None and memory_bus is not None:
         vec_for_check = getattr(memory_bus, "vector", None)
+    # §5AS (V9): "already stored" is true only of a row a reader is served. The check answered it for
+    # ANY row with this text: a fact marked superseded (the owner said A, then B, now A again) stayed
+    # hidden behind a reply that said it was stored, and a retired row counted as stored. A superseded
+    # row goes on to the store's `add`, under the row's OWN type (a write under another type is refused
+    # there), which clears the mark; a retired row goes on too and the store's refusal is the answer.
+    _write_type = "manual"
     if vec_for_check is not None:
         try:
             import hashlib as _h
             mem_id = _h.md5(str(text).encode("utf-8")).hexdigest()
             collection = getattr(vec_for_check, "collection", None)
             if collection is not None and hasattr(collection, "get"):
-                existing = collection.get(ids=[mem_id])
+                # off the event loop: a store read under the store's lock stalled every other request
+                existing = await asyncio.to_thread(lambda: collection.get(ids=[mem_id], include=["metadatas"]))
                 # Strict shape check — a MagicMock would otherwise satisfy
                 # truthiness and short-circuit every test path.
                 ids = existing.get("ids") if isinstance(existing, dict) else None
                 if isinstance(ids, list) and len(ids) > 0 and any(isinstance(i, str) for i in ids):
-                    return f"NOOP: Memory '{text[:60]}...' is already stored (id={mem_id[:8]}). No duplicate embedding written."
+                    _metas = existing.get("metadatas")
+                    _meta = _metas[0] if isinstance(_metas, list) and _metas and isinstance(_metas[0], dict) else {}
+                    _state = _stored_row_state(_meta)
+                    if _state == "live":
+                        return f"NOOP: Memory '{text[:60]}...' is already stored (id={mem_id[:8]}). No duplicate embedding written."
+                    if _state == "superseded" and str(_meta.get("type") or ""):
+                        _write_type = str(_meta.get("type"))
         except Exception:
             pass
 
@@ -656,7 +774,7 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
             # not something the turn awaits, so it can't self-deadlock).
             _report = await memory_bus.publish_fact("insert_fact", {
                 "text": text,
-                "metadata": {"timestamp": get_utc_timestamp(), "type": "manual"},
+                "metadata": {"timestamp": get_utc_timestamp(), "type": _write_type},
                 "triplets": [],
             })
             _fails = _bus_write_failures(_report)
@@ -712,7 +830,7 @@ async def tool_remember(text: str = None, memory_system=None, graph_memory=None,
     # --- LEGACY DIRECT PATH ---
     if not memory_system: return "Error: Memory system not active."
     try:
-        meta = {"timestamp": get_utc_timestamp(), "type": "manual"}
+        meta = {"timestamp": get_utc_timestamp(), "type": _write_type}
         _added = await asyncio.to_thread(memory_system.add, text, meta)
         # §4WM (F20): the store's own refusal is an error here, not "stored"
         if isinstance(_added, str) and (_added == getattr(memory_system, "ADD_TOO_SHORT", "\0")
@@ -814,7 +932,11 @@ def _audio_success_message(filename: str, stats, passages, gaps) -> str:
         gap_note += (f" STOPPED EARLY: {stopped}. What was transcribed is kept; to redo the whole "
                      f"recording later: knowledge_base(action='forget', target='{filename}') then "
                      f"transcribe again.")
-    head = "SUCCESS (partial)" if stopped else "SUCCESS"
+    # §5AS (K10): a recording cut at the duration cap, a failed or cut window, any gap:
+    # PARTIAL, as a stopped run always was (the head is what `_declare_ingest` books)
+    head = "SUCCESS (partial)" if (stopped or gaps or getattr(stats, "truncated", False)
+                                   or getattr(stats, "skipped_windows", 0)
+                                   or getattr(stats, "truncated_windows", 0)) else "SUCCESS"
     transcript = "\n".join(f"[{_fmt(s)}–{_fmt(e)}] {t}" for s, e, t in passages)
     preview = neutralise_kb_text(transcript[:_AUDIO_PREVIEW_CHARS])      # §4PI (R2-m6)
     more = ""
@@ -844,9 +966,18 @@ TEST_DOC_DAYS = 1.0
 
 
 def _library_names(memory_system):
-    """The library's names as a set, or None when it cannot be read (then nothing is marked)."""
+    """The library's names as a set, or None when it cannot be read (then nothing is marked).
+    §5AS r2 (K2-m3): an EXPIRED temporary document is not one of them — the ingest that follows
+    removes it and starts from nothing, so the document it stores is new (counted as "there
+    before", a test request's re-ingest of its own expired document stayed for good)."""
     try:
-        return set(memory_system.get_library() or []) if memory_system is not None else None
+        if memory_system is None:
+            return None
+        names = set(memory_system.get_library() or [])
+        if names:
+            from ..memory import temp_documents as _TD
+            names -= _TD.expired_names(memory_system, names)
+        return names
     except Exception:  # noqa: BLE001
         return None
 
@@ -944,8 +1075,551 @@ def _norm_doc_name(name):
     return s or name
 
 
+# ── §5AS (K4): ONE name per file ──────────────────────────────────────────────────────
+#
+# The library check ran on the argument as typed and the document was stored under it, so
+# one file became one document PER SPELLING (notes.txt, Notes.txt, /notes.txt,
+# sandbox/notes.txt, sub/../notes.txt: five entries, five sets of rows). A sandbox file is
+# now stored under its CANONICAL name: the path of the real file under the sandbox root,
+# spelled as the folder listing spells it (`_canonical_doc_name`). Libraries written before
+# this may hold other spellings; they are not rewritten, but an ingest recognises them
+# (`_library_twin`) and a lookup finds them (`_match_library_name`), so no spelling adds a
+# second document any more.
+
+def _doc_spelling(name) -> str:
+    """A sandbox document name with the spellings that name the same path folded away:
+    `./`, a leading `/`, `a/../b`, doubled slashes. Case is kept. URLs are returned as they are."""
+    s = str(name or "").strip()
+    if not s or "://" in s:
+        return s
+    import posixpath
+    s = posixpath.normpath(s.replace("\\", "/")).lstrip("/")
+    while s.startswith("./"):
+        s = s[2:]
+    return "" if s == "." else s
+
+
+def _doc_key(name) -> str:
+    """The LOOKUP form of a document name: `_doc_spelling`, minus the `sandbox/` prefix the
+    ingest has always dropped, case and Unicode forms folded (`host_paths.fold_name`). Two
+    library names with one key are told apart by the ingest (`_library_twin` asks the
+    folder); a lookup that finds two reports both."""
+    s = _doc_spelling(name)
+    if "://" in s:
+        return s.lower()
+    # §5AS r2 (K2-m4): `/workspace/x` is the sandbox root's `x` at ingest (`_get_safe_path`
+    # drops it), so it is here too — a document ingested as "/workspace/notes.md" was
+    # "not in the knowledge base" when asked for by that same name
+    if s.lower().startswith("workspace/"):
+        s = s[10:]
+    if s.lower().startswith("sandbox/"):
+        s = s[8:]
+    from ..utils.host_paths import fold_name
+    return fold_name(s)
+
+
+def _canonical_doc_name(sandbox_dir, file_path):
+    """The one name a sandbox file is stored under: its real path below the sandbox root
+    (links and `..` resolved), each part spelled as its folder lists it (so `Notes.txt` and
+    `notes.txt` are one name where the filesystem holds one file, and two where it holds
+    two). None when it cannot be worked out (the caller keeps the name it has)."""
+    try:
+        from ..utils.host_paths import fold_name, listdir_in_sandbox, sandbox_boundary
+        real = Path(str(file_path)).resolve()
+        root = Path(str(sandbox_dir)).resolve()
+        try:
+            rel = real.relative_to(root)
+        except ValueError:                      # a path `_get_safe_path` anchored at the OUTER root
+            root = sandbox_boundary(sandbox_dir)
+            rel = real.relative_to(root)
+        parts, cur = [], root
+        for comp in rel.parts:
+            try:
+                names = listdir_in_sandbox(sandbox_dir, cur)
+            except Exception:  # noqa: BLE001 — unlistable: keep the spelling given
+                names = None
+            if names is not None and comp not in names:
+                folded = [n for n in names if fold_name(n) == fold_name(comp)]
+                if len(folded) == 1:
+                    comp = folded[0]
+            parts.append(comp)
+            cur = cur / comp
+        return "/".join(parts) or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _doc_file_named(name, sandbox_dir):
+    """(the real file a stored spelling names, the forms tried): found as the ingest finds it —
+    the spelling, then without `sandbox/`. The file is None when neither form exists."""
+    spelled = _doc_spelling(name)
+    forms = [spelled] + ([spelled[8:]] if spelled.lower().startswith("sandbox/") else [])
+    if sandbox_dir is not None and "://" not in spelled:
+        for form in forms:
+            try:
+                _p = _get_safe_path(sandbox_dir, form)
+                if _p.exists():
+                    return _p, forms
+            except Exception:  # noqa: BLE001
+                continue
+    return None, forms
+
+
+def _forget_doc_split(target, library, sandbox_dir):
+    """§5AS r3 (T3-K1): the stored names a forget of ``target`` means → (together, apart, asked).
+
+    Every stored name with the target's `_forget_doc_key` is a candidate. One such name is
+    the document. Several are EITHER spellings of one file (an old library: `notes.txt` and
+    `sandbox/notes.txt`, no folder `sandbox/`) and go together, OR real files of their own
+    (`x.txt` and, in a real folder, `sandbox/x.txt`): the FOLDER says which, the question
+    `_library_twin` asks at ingest. `together` is what the target names, `apart` the other
+    documents (kept, and listed). ``asked`` is True when the folder holds the file the
+    target names; when it does not (the file is gone, no sandbox) a single candidate is
+    the document, and of several only the name spelled exactly as the target goes. Read
+    BEFORE the forget deletes any file."""
+    tkey = _forget_doc_key(target)
+    same = sorted(s for s in (str(x) for x in library or ()) if _forget_doc_key(s) == tkey)
+    if not same or "://" in tkey:
+        return same, [], False
+
+    def _file(n):
+        p, _forms = _doc_file_named(n, sandbox_dir)
+        return _canonical_doc_name(sandbox_dir, p) if p is not None else None
+
+    want = _file(str(target).strip())
+    asked = want is not None                 # (a stored name whose file is gone is not that file)
+    if asked:
+        together = [s for s in same if _file(s) == want]
+    elif len(same) < 2:
+        together = list(same)
+    else:
+        exact = _forget_doc_key(target, fold_sandbox=False)
+        together = [s for s in same if _forget_doc_key(s, fold_sandbox=False) == exact]
+    return together, [s for s in same if s not in together], asked
+
+
+def _library_twin(name: str, file_path, library, sandbox_dir):
+    """The library name that already holds THIS file, or None: the canonical name itself,
+    or an older spelling of it (same path once `./`, `/`, `sandbox/`, `..` are folded; a
+    spelling that differs in case counts only when the folder says it is the same file)."""
+    library = [str(x) for x in library or ()]
+    if name in library:
+        return name
+    want = _doc_key(name)
+    for other in library:
+        if "://" in other or _doc_key(other) != want:
+            continue
+        # §5AS r2 (K2-m6): the FOLDER decides, for every spelling. `sandbox/x.txt` was taken
+        # for `x.txt` by its spelling alone, so a real file in a real folder `sandbox/` and
+        # the file `x.txt` beside that folder were one document. The file a stored spelling
+        # names is found as the ingest finds it (the spelling, then without `sandbox/`).
+        named, forms = _doc_file_named(other, sandbox_dir)
+        if named is None:
+            if forms[-1] == name:               # its file is gone: the spelling is all there is
+                return other
+            continue
+        if _canonical_doc_name(sandbox_dir, named) == name:
+            return other
+    return None
+
+
+def _first_line(raw) -> str:
+    """The argument as ONE line: CR dropped, the first non-empty line, outer blanks off."""
+    s = str(raw).replace('\r', '').strip()
+    if '\n' in s:
+        _lines = [line.strip() for line in s.split('\n') if line.strip()]
+        s = _lines[0] if _lines else ""
+    return s
+
+
+def _healed_name(name: str) -> str:
+    """The CLEANED form of a file name a model wrote as prose: a quoted file name pulled
+    out of a sentence, a leading label ("Downloaded", "File:", …) and a trailing
+    "(1234 bytes)" dropped. §5AS (K3): this is a FALLBACK, tried only when no file has the
+    name as given, and the result then says which file was ingested instead. Applied first
+    (as it was until §5AS) it ingested plan.md for "Content plan.md", notes.txt for
+    "notes (old).txt", and turned "document.txt" into ".txt"."""
+    raw_name = str(name)
+    if " " in raw_name and len(raw_name.split()) > 3:
+        match = re.search(r"['\"`]+([\w\-\.]+\.[a-zA-Z]{2,4})['\"`]+", raw_name, re.IGNORECASE)
+        if match:
+            raw_name = match.group(1)
+        else:
+            match_loose = re.search(r"['\"`]+([\w\-\._]+)['\"`]+", raw_name, re.IGNORECASE)
+            if match_loose and "." in match_loose.group(1):
+                raw_name = match_loose.group(1)
+    raw_name = re.sub(r'^(Downloaded|File|Path|Document|Source|Text|Content|Of|The text of)\b\s*:?\s*', '', raw_name, flags=re.IGNORECASE)
+    raw_name = raw_name.strip("'\"` ")
+    raw_name = re.sub(r'\s*\([\d\s\w,]+\).*$', '', raw_name, flags=re.IGNORECASE)
+    return str(raw_name).strip()
+
+
+import threading as _threading
+
+#: §5AS r2 (K2-M1): the DOCUMENTS being ingested right now, by `_doc_key` (so `talk.mp3`,
+#: `sandbox/talk.mp3`, `Talk.mp3` and `/workspace/talk.mp3` are one claim), each with the
+#: run that holds it. Taken BEFORE anything is written, held until the run's cleanup is over.
+_INGEST_DOC_CLAIMS: dict = {}
+#: …and the run that last took each key. A rollback that comes late (a worker that hung
+#: past `ingest_stop_wait_s`) removes a document only while this still names its own run:
+#: once another run has taken the key, the document under that name is not ours.
+_INGEST_LAST_OWNER: dict = {}
+#: r3 (T3-K4): …or this, once a run that was NOT stopped gave the key back: the document
+#: under the name is a finished one, and no late rollback may take it. A run that was
+#: stopped and rolled back leaves no mark at all: nothing of it is there to protect.
+#: Written only while a late rollback of that key is still to come (`_INGEST_LATE`: the
+#: stopped runs whose worker has not ended), and dropped when the last of them has run.
+_INGEST_KEPT = object()
+_INGEST_LATE: set = set()
+_INGEST_CLAIM_LOCK = _threading.Lock()
+
+
+def ingest_stop_wait_s() -> float:
+    """How long a stopped ingest waits for its worker before it gives the name back
+    (§5AS r2, K2-m11): one transcription window's timeout plus a margin."""
+    try:
+        from ..memory.audio_ingest import WINDOW_TIMEOUT_S
+        default = float(WINDOW_TIMEOUT_S) + 60.0
+    except Exception:  # noqa: BLE001
+        default = 960.0
+    from ..utils.helpers import env_positive
+    return env_positive("GHOST_INGEST_STOP_WAIT_S", default)
+
+
+class _IngestRun:
+    """§5AS (K1): what one ingest call needs to be STOPPED cleanly.
+
+    A stop cancels the tool's task, and a cancelled task cannot reach the worker thread
+    that is doing the work (`asyncio.to_thread`): the thread ran on, the remaining audio
+    windows failed against the closed file and were booked as gaps, and the loop ended
+    "normally" — a three-window document of a ten-window talk, marked complete, and a
+    retry said "already in KB". A PDF or text ingest finished in the background without
+    its summary and outline.
+
+    One rule for every route: a stopped ingest leaves NO document.
+      • ``cancel`` is the flag the workers read between units of work; they raise
+        `IngestCancelled`, which runs each route's own rollback.
+      • `claim` takes the DOCUMENT (its `_doc_key`) for this run; ``names`` are the
+        document names this call may have written — added only under that claim and after
+        the "already in the library" check made under it, so never a document that was
+        there before or that another run wrote (r2, K2-M1).
+      • `abort` sets the flag and, in a thread of its own, waits for the workers to end and
+        then removes every name (a worker that had already finished, a route with no
+        rollback of its own); callbacks given to `after` run when that is over (the
+        ingest claims are released then, so a retry cannot overlap the cleanup).
+      • r2 (K2-m11): the wait is BOUNDED (`ingest_stop_wait_s`). A worker that has not
+        ended by then no longer holds the name: the names get the store's in-progress
+        mark (its crash rollback removes them at the next start), the claims are
+        released, and the rollback runs when the worker does end — if the document is
+        still this run's (`_INGEST_LAST_OWNER`). `when_ended` callbacks (closing the
+        file a worker reads) run only once the workers HAVE ended."""
+
+    def __init__(self):
+        self.cancel = _threading.Event()
+        self.names: set = set()
+        self.note = ""                       # "which file was ingested instead" (K3)
+        self._cv = _threading.Condition()
+        self._active = 0
+        self._after: list = []
+        self._at_end: list = []
+        self._claims: set = set()
+        self._aborting = False
+        self._done = False
+        self._late = None                    # (memory_system,) once the wait was given up
+
+    # -- the document claim --------------------------------------------------------
+    def claim(self, key) -> bool:
+        """Take the document ``key`` for this run. False when another run holds it."""
+        key = str(key or "")
+        if not key:
+            return True
+        with _INGEST_CLAIM_LOCK:
+            holder = _INGEST_DOC_CLAIMS.get(key)
+            if holder is not None and holder is not self:
+                return False
+            _INGEST_DOC_CLAIMS[key] = self
+            _INGEST_LAST_OWNER[key] = self
+            self._claims.add(key)
+        return True
+
+    def _owns(self, name) -> bool:
+        """May this run's LATE rollback remove ``name``? Not while another run has the
+        document, nor once another run took it and kept what it wrote. r3 (T3-K4): no mark
+        at all means the run that took it since was stopped and rolled back, so what is
+        under the name now is this run's late writing — it was left, a document nobody
+        reported, because "no mark" read as "not ours"."""
+        with _INGEST_CLAIM_LOCK:             # (a run that HOLDS the document has its mark on it too)
+            owner = _INGEST_LAST_OWNER.get(_doc_key(name))
+        return owner is None or owner is self
+
+    def _release_claims(self, forget_owner: bool) -> None:
+        with _INGEST_CLAIM_LOCK:
+            # a run that wrote and was not stopped leaves a finished document behind
+            kept = bool(self.names) and not self._aborting
+            for key in self._claims:
+                if _INGEST_DOC_CLAIMS.get(key) is self:
+                    del _INGEST_DOC_CLAIMS[key]
+                if forget_owner and _INGEST_LAST_OWNER.get(key) is self:
+                    if kept and any(key in r._claims for r in _INGEST_LATE):
+                        _INGEST_LAST_OWNER[key] = _INGEST_KEPT
+                    else:
+                        del _INGEST_LAST_OWNER[key]
+
+    def release(self) -> None:
+        """The call is over: give the documents back — now, or, when a stop is being
+        cleaned up, once that is over (or given up)."""
+        self.after(lambda: self._release_claims(self._late is None))
+
+    # -- the workers -----------------------------------------------------------------
+    async def run(self, fn, *args, **kwargs):
+        """`asyncio.to_thread(fn, …)` whose thread this run waits for after a stop. EVERY
+        step of an ingest that writes to the store goes through here (rows, catalogue
+        line, outline, summary row): a step started plainly would land after the rollback."""
+        def _tracked():
+            from ..memory.pdf_ingest import IngestCancelled
+            with self._cv:
+                if self.cancel.is_set():
+                    raise IngestCancelled()          # stopped before the thread began
+                self._active += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                at_end = []
+                with self._cv:
+                    self._active -= 1
+                    self._cv.notify_all()
+                    last = self._active == 0
+                    late = self._late if last else None
+                    if late is not None:
+                        self._late = None
+                    elif last and (self._done or not self._aborting):
+                        at_end, self._at_end = self._at_end, []    # (a cleanup in progress runs them itself)
+                if late is not None:                 # the wait was given up: this is the end
+                    self._finish_late(late[0])
+                for _fn in at_end:
+                    _quiet(_fn)
+        return await asyncio.to_thread(_tracked)
+
+    def after(self, fn) -> None:
+        """Run ``fn`` now, or, when a stop is being cleaned up, once that is over."""
+        with self._cv:
+            if self._aborting and not self._done:
+                self._after.append(fn)
+                return
+        _quiet(fn)
+
+    def when_ended(self, fn) -> None:
+        """Run ``fn`` once no worker of this run is running any more (never at the give-up:
+        a file closed under a running ffmpeg is the K1 defect)."""
+        with self._cv:
+            if self._active > 0 or (self._aborting and not self._done):
+                self._at_end.append(fn)
+                return
+        _quiet(fn)
+
+    def abort(self, memory_system) -> None:
+        with self._cv:
+            if self._aborting:
+                return
+            self._aborting = True
+            self.cancel.set()
+        try:
+            _start_cleanup_thread(self._cleanup, memory_system)
+        except Exception as e:  # noqa: BLE001 — no thread to wait in: give the names back now
+            logger.warning("stopped ingest: the cleanup thread could not start (%s: %s)", type(e).__name__, e)
+            self._give_up(memory_system, wait_for_workers=False)
+
+    def _cleanup(self, memory_system) -> None:
+        self._give_up(memory_system, wait_for_workers=True)
+
+    def _give_up(self, memory_system, wait_for_workers: bool) -> None:
+        """Wait (bounded) for the workers, roll back, release. Whatever raises in here,
+        the claims are released and the `after` callbacks run."""
+        ended = False
+        try:
+            import time as _time
+            deadline = _time.monotonic() + (ingest_stop_wait_s() if wait_for_workers else 0.0)
+            with self._cv:
+                while self._active > 0:
+                    left = deadline - _time.monotonic()
+                    if left <= 0:
+                        break
+                    self._cv.wait(timeout=min(5.0, left))
+                ended = self._active == 0
+                if not ended:
+                    self._late = (memory_system,)    # the last worker's exit rolls back
+                    with _INGEST_CLAIM_LOCK:
+                        _INGEST_LATE.add(self)
+            if ended:
+                self._rollback(memory_system)
+            else:
+                # the crash rollback's own mark, set while the claim is still held: if the
+                # worker never ends, the next start removes what it wrote
+                # (`VectorMemory._rollback_interrupted_ingests`), and an ingest of the name
+                # before that starts from nothing (`_stopped_leftover`)
+                for name in sorted(self.names):
+                    _mark_stopped_ingest(memory_system, name)
+                    logger.warning("ingest of %s was stopped but its worker has not ended; the name is "
+                                   "released and the document is removed when the worker ends or at the "
+                                   "next start", name)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("stopped ingest cleanup failed: %s: %s", type(e).__name__, e)
+        finally:
+            with self._cv:
+                self._done = True
+                pending, self._after = self._after, []
+                at_end = []
+                if self._active == 0:
+                    at_end, self._at_end = self._at_end, []
+            for fn in pending + at_end:
+                _quiet(fn)
+
+    def _rollback(self, memory_system, only_owned: bool = False) -> None:
+        for name in sorted(self.names):
+            if only_owned and not self._owns(name):
+                logger.warning("stopped ingest of %s ended late: another ingest has taken the name since, "
+                               "so the document is left as it is", name)
+                continue
+            try:
+                _rollback_partial(memory_system, name)
+                logger.warning("ingest of %s was stopped: nothing of it is kept", name)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("stopped ingest of %s could not be rolled back: %s", name, e)
+
+    def _finish_late(self, memory_system) -> None:
+        """The worker of a given-up stop has ended (runs in that worker's thread)."""
+        try:
+            self._rollback(memory_system, only_owned=True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("late rollback of a stopped ingest failed: %s: %s", type(e).__name__, e)
+        finally:
+            with self._cv:
+                at_end, self._at_end = self._at_end, []
+            for fn in at_end:
+                _quiet(fn)
+            self._release_claims(True)       # (the claims went at the give-up; this drops the owner marks)
+            with _INGEST_CLAIM_LOCK:
+                _INGEST_LATE.discard(self)
+                for key in self._claims:     # a "kept" mark nobody will ask about any more
+                    if _INGEST_LAST_OWNER.get(key) is _INGEST_KEPT and not any(
+                            key in r._claims for r in _INGEST_LATE):
+                        del _INGEST_LAST_OWNER[key]
+
+
+def _start_cleanup_thread(fn, memory_system) -> None:
+    _threading.Thread(target=fn, args=(memory_system,), daemon=True, name="ghost-ingest-stop").start()
+
+
+def _mark_stopped_ingest(memory_system, name: str) -> None:
+    """Put the store's in-progress mark on ``name`` (a stopped ingest whose worker hangs).
+    The store lock is tried for a few seconds only: a worker that hangs INSIDE a write holds
+    it, and has set this mark itself before its first row."""
+    mark = getattr(memory_system, "mark_ingest_started", None)
+    if not callable(mark):
+        return
+    lock = None
+    try:
+        getter = getattr(memory_system, "_get_lock", None)
+        lock = getter() if callable(getter) else None
+        if lock is not None and not lock.acquire(timeout=5.0):
+            logger.warning("stopped ingest of %s: the store is busy, no in-progress mark was added", name)
+            return
+        try:
+            mark(name)
+        finally:
+            if lock is not None:
+                lock.release()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("stopped ingest of %s could not be marked for rollback: %s", name, e)
+
+
+def _stopped_leftover(memory_system, name: str) -> bool:
+    """True when the library's ``name`` is what a STOPPED ingest left: it carries this
+    process's in-progress mark. Asked only by a run that holds the document's claim, so no
+    ingest of it is running (or its worker hung past the wait and gave the name back)."""
+    try:
+        read = getattr(memory_system, "_read_ingest_marker", None)
+        data = read() if callable(read) else None
+        return isinstance(data, dict) and name in data and int(data[name]) == os.getpid()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _quiet(fn) -> None:
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("ingest cleanup step failed: %s: %s", type(e).__name__, e)
+
+
+def _nfc(name) -> str:
+    import unicodedata
+    return unicodedata.normalize("NFC", str(name or ""))
+
+
+def _ingest_finished_unread(task) -> None:
+    """Done-callback of an ingest whose caller went away (K2-m10): its result is logged,
+    and its exception consumed."""
+    try:
+        if task.cancelled():
+            logger.warning("background ingest: cancelled")
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("background ingest failed: %s: %s", type(exc).__name__, exc)
+        else:
+            logger.info("background ingest finished: %s", str(task.result())[:160])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ingest_stopped_unread(task) -> None:
+    """Done-callback of an ingest that was STOPPED (r3, T3-K6): the caller has gone on with
+    its cancellation and never reads this task, so an error of the stop's own cleanup is
+    logged here instead of surfacing as "Task exception was never retrieved"."""
+    try:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("stopped ingest: its cleanup failed: %s: %s", type(exc).__name__, exc)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ingest_in_flight(name):
+    return ToolOutcome.rejected(
+        f"Error: '{name}' is already being ingested — wait for that call to finish "
+        f"(nothing was changed).", world_changed=False, reason_code="kb_ingest_in_flight")
+
+
+def _already_in_kb(name: str) -> str:
+    return (f"Skipped: '{name}' is already in KB. If the file has CHANGED since, "
+            f"forget the STORED copy first (knowledge_base action='forget' target='{name}'; "
+            f"with items='list' it only lists; then forget with that token and only the number of the "
+            f"ingested-document item — NOT 'all', which would also delete the file itself) and ingest it again.")
+
+
 async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, memory_system=None,
-                              tor_proxy: str = None, language: str = None):
+                              tor_proxy: str = None, language: str = None, _run=None):
+    """Ingest a file, a web page or a YouTube link. §5AS (K1): a call that is cancelled
+    (the owner's stop, a cancelled turn) ends with no document — see `_IngestRun`."""
+    run = _run if _run is not None else _IngestRun()
+    try:
+        res = await _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, language, run)
+    except asyncio.CancelledError:
+        run.abort(memory_system)
+        raise
+    finally:
+        if _run is None:                         # (a caller that passed its run releases it itself)
+            run.release()
+    if (run.note and isinstance(res, str) and not isinstance(res, ToolOutcome)
+            and res.lstrip().startswith(("SUCCESS", "Skipped"))):
+        res += run.note                          # K3: say which file it was
+    return res
+
+
+async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, language, run):
     if not filename:
         return "SYSTEM ERROR: The 'filename' parameter is MANDATORY. You must specify it."
     filename = _norm_doc_name(filename)
@@ -977,47 +1651,25 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
     import pymupdf
     import re
 
-    # ULTRA-AGGRESSIVE SELF-HEALING: 
-    # 1. Clean whitespace and carriage returns
-    # 2. Extract only the first non-empty line
-    # 3. Strip LLM artifacts like "Downloaded " or " (123 bytes)"
-    raw_name = str(filename).replace('\r', '').strip()
-    if '\n' in raw_name:
-        raw_name = [line.strip() for line in raw_name.split('\n') if line.strip()][0]
-    
-    # Strip common prefixes and quotes
-    # AWS/GHOST CLEANING PROTOCOL
-    # Detect if the 'filename' is actually a sentence like "The text of 'Romeo...'"
-    if " " in raw_name and len(raw_name.split()) > 3:
-         # Try to extract a potential filename from quotes (e.g. 'romeo_source.txt')
-         # We look for a pattern that ends in a common extension or is just a single word in quotes
-         match = re.search(r"['\"`]+([\w\-\.]+\.[a-zA-Z]{2,4})['\"`]+", raw_name, re.IGNORECASE)
-         if match:
-             raw_name = match.group(1)
-         else:
-             # Fallback: Look for any single word in quotes that looks like a file
-             match_loose = re.search(r"['\"`]+([\w\-\._]+)['\"`]+", raw_name, re.IGNORECASE)
-             if match_loose and "." in match_loose.group(1):
-                 raw_name = match_loose.group(1)
-
-    raw_name = re.sub(r'^(Downloaded|File|Path|Document|Source|Text|Content|Of|The text of)\b\s*:?\s*', '', raw_name, flags=re.IGNORECASE)
-    raw_name = raw_name.strip("'\"` ")
-    
-    # Strip parenthetical info (e.g., "file.pdf (1234 bytes)")
-    raw_name = re.sub(r'\s*\([\d\s\w,]+\).*$', '', raw_name, flags=re.IGNORECASE)
-    
     # ⚠ COERCE ONCE, AT ENTRY. `filename` is read with `.lower()` /
     # `.startswith()` at ten sites below; arguments arrive via json.loads, so
     # a list or int crashes the first of them with AttributeError, which the
-    # loop renders as "did you forget a required argument?". Fixing the ten
-    # READERS would be the wrong shape — one coercion at the source covers
-    # every present and future reader.
-    filename = str(raw_name).strip()
-
-    # --- QWEN HALLUCINATION GUARD ---
-    # If the filename starts with '#', 'Title:', or has no extension and spaces, reject it.
-    if filename.startswith("#") or filename.lower().startswith("title:") or (" " in filename and "." not in filename):
-        return f"Error: You passed the document CONTENT or TITLE ('{filename[:30]}...'). You MUST pass the FILENAME (e.g. 'romeo_source.txt')."
+    # loop renders as "did you forget a required argument?". One coercion at
+    # the source covers every present and future reader.
+    #
+    # §5AS (K3): the name AS GIVEN is tried first. `_quoted` is it without
+    # wrapping quotes; `_healed` is the cleaned form (`_healed_name`), a
+    # fallback for a name that names no file.
+    _given = _first_line(filename)
+    _quoted = _given.strip("'\"` ")
+    _healed = _healed_name(_given)
+    from ..memory.youtube_ingest import ingest_youtube, is_youtube_url
+    _link_forms = [c for c in dict.fromkeys((_given, _quoted, _healed)) if c]
+    _yt = next((c for c in _link_forms if is_youtube_url(c)), None)
+    _web = next((c for c in _link_forms if c.lower().startswith(("http://", "https://"))), None)
+    filename = _yt or _web or _quoted or _given
+    if not filename:
+        return "SYSTEM ERROR: The 'filename' parameter is MANDATORY. You must specify it."
 
     # ── YOUTUBE: fetched over Tor, captions or audio, in-process (§4KE) ──
     # Before this branch a YouTube URL fell through to the generic web fetch,
@@ -1025,39 +1677,56 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
     # SUCCESS. Checked BEFORE the length and scheme rules: a schemeless
     # `youtu.be/<id>` and a 300-char watch URL with tracking params are both
     # links, not filenames.
-    from ..memory.youtube_ingest import ingest_youtube, is_youtube_url
     if is_youtube_url(filename):
         def _yt_progress(msg: str) -> None:
             pretty_log("YouTube", msg, icon=Icons.MEM_INGEST)
         try:
             _dest = Path(sandbox_dir) if sandbox_dir else Path(tempfile.gettempdir())
-            _had = set()
+            _had = None                        # unknown: nothing is taken for new (K6)
             try:
                 _had = set(await asyncio.to_thread(memory_system.get_library) or []) if memory_system else set()
             except Exception:  # noqa: BLE001
                 pass
-            res = await asyncio.to_thread(
+            def _yt_wrote(_name):
+                # §5AS r2 (K2-M1): the same claim as a file ingest of that name (the audio
+                # tier's `yt-<id>.m4a` IS a sandbox file); checked again under it
+                if not run.claim(_doc_key(_name)):
+                    raise RuntimeError(f"'{_name}' is already being ingested by another call; nothing was "
+                                       f"stored — wait for that call to finish")
+                if _name in (memory_system.get_library() or []):
+                    raise RuntimeError(f"a document named '{_name}' has just been added by another call; "
+                                       f"nothing was stored over it")
+                run.names.add(_name)
+            from ..memory.youtube_ingest import youtube_video_id as _yt_id
+            if not run.claim("yt:" + str(_yt_id(filename) or filename)):
+                return _ingest_in_flight(filename)
+            res = await run.run(
                 ingest_youtube, filename, sandbox_dir=_dest, memory_system=memory_system,
                 tor_proxy=tor_proxy, language=language, progress=_yt_progress,
+                cancel=run.cancel, wrote=_yt_wrote,
             )
         except Exception as e:  # noqa: BLE001
             return f"Ingest Error: the YouTube route failed: {e}"
-        return str(res.message) + await asyncio.to_thread(_video_retention_note, memory_system, res, _had)
+        return str(res.message) + await run.run(_video_retention_note, memory_system, res, _had)
 
-    # OS limit usually 255, we use 240 to be safe. (The old `> 2000` branch
-    # below this was dead — `> 240` always returns first — and had a typo.)
-    if len(filename) > 240:
+    # OS limit usually 255, we use 240 to be safe. (A sentence that quotes a short file
+    # name is long as given and short once cleaned: it goes on to the candidates below.)
+    if len(filename) > 240 and (_web or len(_healed) > 240 or not _healed):
         return f"Error: Filename is too long ({len(filename)} chars). Max length is 240 characters. Did you accidentally pass the content?"
 
     pretty_log("Ingesting Data", filename, icon=Icons.MEM_INGEST)
     if not memory_system: return "Error: Memory system is disabled."
 
+    from ..memory import temp_documents as _TD
     current_library = memory_system.get_library()
-    if filename in current_library:
-        return (f"Skipped: '{filename}' is already in KB. If the file has CHANGED since, "
-                f"forget the STORED copy first (knowledge_base action='forget' target='{filename}'; "
-                f"with items='list' it only lists; then forget with that token and only the number of the "
-                f"ingested-document item — NOT 'all', which would also delete the file itself) and ingest it again.")
+    if filename in current_library and not _stopped_leftover(memory_system, filename):
+        # (a name that carries the in-progress mark is decided further down, under the claim)
+        # §5AS (K11): an expired temporary document is not "already there": it goes and
+        # this ingest starts from nothing
+        if await asyncio.to_thread(_TD.remove_expired, memory_system, filename, None, sandbox_dir) is True:
+            current_library = memory_system.get_library()
+        else:
+            return _already_in_kb(filename)
 
     is_web = filename.lower().startswith("http://") or filename.lower().startswith("https://")
 
@@ -1069,6 +1738,15 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
 
     full_text = ""
     if is_web:
+        # §5AS r2 (K2-M1): the page is claimed before anything is written, and the library
+        # is read again under the claim (another call may have finished it meanwhile)
+        if not run.claim(_doc_key(filename)):
+            return _ingest_in_flight(filename)
+        if filename in (memory_system.get_library() or []):
+            if not _stopped_leftover(memory_system, filename):
+                return _already_in_kb(filename)
+            await asyncio.to_thread(_rollback_partial, memory_system, filename)     # (see the file route)
+        run.names.add(filename)
         pretty_log("Fetching URL", filename, icon=Icons.TOOL_DOWN)
         try:
             full_text = await helper_fetch_url_content(filename)
@@ -1102,20 +1780,52 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
         # healing still works. Order matters: `sandbox/../../etc/passwd`
         # becomes `../../etc/passwd` and is then REFUSED, rather than healed
         # into an escape.
-        clean_name = str(filename).lstrip("/")
-        if clean_name.startswith("sandbox/"):
-            clean_name = clean_name[8:]
-        try:
-            file_path = _get_safe_path(sandbox_dir, clean_name)
-        except ValueError as _ve:
-            # Bare, NOT f"Error: {_ve}". The ~10 `file_system` sites return
-            # `str(ve)` and classify REJECTED; prefixing "Error:" made this
-            # match the FAILURE regex first, so one event had two statuses
-            # depending on which tool raised it.
-            return str(_ve)
-        
+        #
+        # §5AS (K3): EXACT FIRST. The candidates, in order: the name as given,
+        # the same without a `sandbox/` prefix, then (only when neither is a
+        # file) the name without wrapping quotes and the cleaned form. The
+        # first that IS a file is ingested; when that is not the name as
+        # given, the result says so.
+        file_path = None
+        _picked = -1
+        _cands = []
+        for _c in (_given, _quoted, _healed):
+            _c = str(_c).lstrip("/")
+            for _v in (_c, _c[8:] if _c.startswith("sandbox/") else ""):
+                if _v and len(_v) <= 240 and _v not in _cands:
+                    _cands.append(_v)
+        _first_path = None
+        for _i, _c in enumerate(_cands):
+            try:
+                _p = _get_safe_path(sandbox_dir, _c)
+            except ValueError as _ve:
+                # Bare, NOT f"Error: {_ve}". The ~10 `file_system` sites return
+                # `str(ve)` and classify REJECTED; prefixing "Error:" made this
+                # match the FAILURE regex first, so one event had two statuses
+                # depending on which tool raised it.
+                return str(_ve)
+            if _first_path is None:
+                _first_path = _p
+            if _p.exists():
+                file_path, _picked, filename = _p, _i, _c
+                break
+        _plain = set()                      # the name as given (with or without quotes / `sandbox/`)
+        for _c in (_given.lstrip("/"), _quoted.lstrip("/")):
+            _plain.update((_c, _c[8:] if _c.startswith("sandbox/") else _c))
+        _healed_pick = _picked >= 0 and _cands[_picked] not in _plain
+        if file_path is None:
+            file_path = _first_path
+            # the search below looks for the cleaned name, unless cleaning left
+            # no name at all ("document.txt" → ".txt", which matched every .txt)
+            filename = _healed if (_healed and not _healed.startswith(".")) else _quoted
+            # --- QWEN HALLUCINATION GUARD ---
+            # A '#', 'Title:' or spaced, extension-less argument that names no
+            # file is content or a title, not a file name.
+            if filename.startswith("#") or filename.lower().startswith("title:") or (" " in filename and "." not in filename):
+                return f"Error: You passed the document CONTENT or TITLE ('{filename[:30]}...'). You MUST pass the FILENAME (e.g. 'romeo_source.txt')."
+
         # --- ROBUST FILE RESOLUTION ---
-        if not file_path.exists():
+        if _picked < 0:
             # Try a case-insensitive match or search for the filename in the sandbox
             try:
                 def _resolve_file():
@@ -1200,19 +1910,8 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                     # pin forbids.
                     filename = str(file_path.relative_to(
                         Path(sandbox_dir).resolve()))
+                    _healed_pick = True
                     pretty_log("KB Auto-Resolve", filename, icon=Icons.OK)
-                    # Re-check the library under the RESOLVED name: the
-                    # pre-check above ran on the raw argument, so
-                    # ingest_document('postgresql-manual') sailed past it,
-                    # resolved to 'postgresql-manual.pdf', and re-extracted
-                    # + re-embedded an already-ingested 3k-page manual
-                    # (hours of CPU; content-hashed ids mean no duplication,
-                    # just pure wasted work).
-                    if filename in current_library:
-                        return (f"Skipped: '{filename}' is already in KB. If the file has CHANGED since, "
-                f"forget the STORED copy first (knowledge_base action='forget' target='{filename}'; "
-                f"with items='list' it only lists; then forget with that token and only the number of the "
-                f"ingested-document item — NOT 'all', which would also delete the file itself) and ingest it again.")
                 else:
                     # ⚠ SAY WHAT THIS ACTION DOES NOT DO. "Check list_files"
                     # was the wrong advice for the common case: the model
@@ -1224,6 +1923,7 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                     # sandbox's egress is cleartext from the host IP, and the
                     # agent's rule is Tor-only. The download tool now retries
                     # a refused site with a plain profile over Tor itself.
+                    filename = _quoted or filename      # the name as given, not a cleaned form
                     return (
                         f"Error: File '{filename}' not found in the sandbox. This action "
                         "never downloads — it reads a file that is ALREADY there. If the "
@@ -1236,9 +1936,45 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                         "transcribes it. If it should already exist, list_files "
                         "shows the exact name."
                     )
-            except:
-                return f"Error: File '{filename}' not found."
-                
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                return f"Error: File '{_quoted or filename}' not found."
+
+        # §5AS (K4): ONE name per file — the canonical one — for the library
+        # check, the stored `source` and every message from here on.
+        _canon = await asyncio.to_thread(_canonical_doc_name, sandbox_dir, file_path)
+        if isinstance(_canon, str) and _canon:
+            filename = _canon
+        if _healed_pick:
+            run.note = (f"\nNote: no file is named '{_quoted}'; the file '{filename}' was ingested instead "
+                        f"and the document is stored under that name. If that is not the file meant, forget "
+                        f"this document and pass the exact name.")
+        elif _nfc(_doc_spelling(_quoted)) != _nfc(filename):     # (r2, K2-m5: not for NFC vs NFD)
+            run.note = (f"\nNote: '{_quoted}' is the file '{filename}'; the document is stored under that name.")
+        # §5AS r2 (K2-M1): the DOCUMENT is claimed here, by its canonical key, before
+        # anything is written. The dispatcher's claim is on the name as typed, so
+        # `talk.mp3` and `sandbox/talk.mp3` (or `Talk.mp3`, `/workspace/talk.mp3`) both
+        # passed it: the recording was transcribed twice, and the rollback of the one that
+        # was stopped deleted the document the other had finished. The library is read
+        # AGAIN under the claim: whoever held it before may have finished the document.
+        if not run.claim(_doc_key(filename)):
+            return _ingest_in_flight(filename)
+        current_library = await asyncio.to_thread(memory_system.get_library)
+        _twin = await asyncio.to_thread(_library_twin, filename, file_path, current_library, sandbox_dir)
+        if _twin and await asyncio.to_thread(_stopped_leftover, memory_system, _twin):
+            # what a stopped ingest left behind (its worker hung past the wait, K2-m11):
+            # not a document — it goes, and this ingest starts from nothing
+            await asyncio.to_thread(_rollback_partial, memory_system, _twin)
+            logger.warning("ingest of %s: the leftover of a stopped ingest was removed first", _twin)
+            _twin = None
+        if _twin:
+            # (the pre-check above ran on the argument as typed; this one is on
+            # the file. An expired temporary document is removed and re-read.)
+            if await asyncio.to_thread(_TD.remove_expired, memory_system, _twin, None, sandbox_dir) is not True:
+                return _already_in_kb(_twin)
+        run.names.add(filename)             # from here on the document is this run's to roll back
+
         # Hard caps for ingest. Without these a 1 GB PDF or text file in
         # the sandbox would OOM the host while the model thinks it's just
         # ingesting a document. (PDF page/char ceilings now live in
@@ -1305,9 +2041,9 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                 return (f"Error: '{filename}' is larger than {MAX_INGEST_FILE_BYTES // (1024*1024)} MB; "
                         f"ingest refuses it. Split it into chunks first.")
             try:
-                stats = await asyncio.to_thread(
+                stats = await run.run(
                     ingest_pdf_streaming, _pdf_bytes, filename, memory_system,
-                    progress=_progress,
+                    progress=_progress, cancel=run.cancel,
                 )
             except Exception as e:
                 return f"Ingest Error: {e}"
@@ -1320,7 +2056,7 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
             # "how many chapters". Stored before the summary below so a
             # failure in the nice-to-have never costs the structure.
             try:
-                await asyncio.to_thread(
+                await run.run(
                     memory_system.set_document_outline, filename,
                     {"filename": filename, "source": "toc",
                      "entries": [list(e) for e in (stats.outline or [])],
@@ -1340,7 +2076,7 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                     f"Query it with knowledge_base(action='query', "
                     f"filename='{filename}', question='...')."
                 )
-                await asyncio.to_thread(
+                await run.run(
                     memory_system.add, summary,
                     {"type": "document_summary", "source": filename,
                      "timestamp": get_utc_timestamp()},
@@ -1353,6 +2089,9 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                 note += " (TRUNCATED at the text cap)"
             if stats.skipped_pages:
                 note += f" ({stats.skipped_pages} unreadable pages skipped)"
+            # §5AS (K10): a document that lost pages or was cut at the cap is PARTIAL, and
+            # its head says so (the head is what `_declare_ingest` books)
+            _partial_pdf = bool(stats.truncated or stats.skipped_pages)
             _empty = list(getattr(stats, "empty_pages", []) or [])
             _total = int(stats.pages_total or (stats.pages + len(_empty)) or 1)
             if _empty:
@@ -1363,6 +2102,13 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                     return (f"SUCCESS (PARTIAL): Ingested only the text pages of '{filename}' — {stats.pages} "
                             f"pages, {stats.chunks} chunks. {_what}. Say so when answering from it.")
                 note += f" ({_what})"
+            if _partial_pdf:
+                return (
+                    f"SUCCESS (PARTIAL): Ingested only part of '{filename}' — {stats.pages} pages, "
+                    f"{stats.sections} sections, {stats.chunks} chunks{note}. The rest is NOT stored: say so "
+                    f"when answering from it. Ask questions with knowledge_base(action='query', "
+                    f"filename='{filename}', question='...')."
+                )
             return (
                 f"SUCCESS: Ingested '{filename}' — {stats.pages} pages, "
                 f"{stats.sections} sections, {stats.chunks} chunks{note}. "
@@ -1405,19 +2151,39 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
             # the dozens of window cuts re-opened it, and a folder swapped for a link
             # sent a host recording to the speech node and into durable memory.
             from ..utils.host_paths import open_pinned_file
+            # §5AS r2 (K2-m11): opened by a TRACKED worker that leaves the handle where a
+            # stop finds it — a call cancelled during the open lost the result of
+            # `to_thread`, and the descriptor with it
+            _opened: list = []
+
+            def _open_pinned():
+                _opened.append(open_pinned_file(sandbox_dir, file_path))
+                return _opened[0]
             try:
-                _pinned = await asyncio.to_thread(open_pinned_file, sandbox_dir, file_path)
+                _pinned = await run.run(_open_pinned)
+            except asyncio.CancelledError:
+                run.abort(memory_system)
+                run.when_ended(lambda: [_h.close() for _h in _opened])
+                raise
             except (OSError, ValueError) as e:
                 return f"Error: Security Error: could not open '{filename}' inside the sandbox ({e}). Refused."
+            # §5AS (K1): the worker gets the stop flag, and on a stop the pinned fd is
+            # closed only AFTER the worker has ended (closing it under a running ffmpeg
+            # made every later window fail "on the file", and a closed fd's number can be
+            # given to another file while a child still reads /dev/fd/<n>)
             try:
-                stats = await asyncio.to_thread(
+                stats = await run.run(
                     ingest_audio_streaming, _pinned, filename, memory_system,
-                    progress=_audio_progress,
+                    progress=_audio_progress, cancel=run.cancel,
                 )
+            except asyncio.CancelledError:
+                run.abort(memory_system)
+                run.when_ended(_pinned.close)   # (never at the give-up of a hung worker)
+                raise
             except Exception as e:
-                return f"Ingest Error: {e}"
-            finally:
                 _pinned.close()
+                return f"Ingest Error: {e}"
+            _pinned.close()
 
             if not stats.chunks:
                 return (
@@ -1431,7 +2197,7 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
             # order. Each store is best-effort and independent.
             _passages = list(getattr(stats, "transcript", []) or [])
             _gaps = list(getattr(stats, "gaps", []) or [])
-            await asyncio.to_thread(
+            await run.run(
                 _persist_audio_structure, memory_system, filename, stats, _passages, _gaps,
                 get_utc_timestamp())
             return _audio_success_message(filename, stats, _passages, _gaps)
@@ -1500,17 +2266,25 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
         # ingest_document RETURNS (ok, msg) — it swallows internal Chroma/embedding
         # failures and returns (False, err) rather than raising, so a failed ingest
         # must be caught HERE or the tool falsely reports SUCCESS with nothing stored.
-        _ingest_res = await asyncio.to_thread(memory_system.ingest_document, filename, chunks)
+        _ingest_res = await run.run(memory_system.ingest_document, filename, chunks)
+        if (isinstance(_ingest_res, tuple) and len(_ingest_res) > 1 and _ingest_res[0]
+                and str(_ingest_res[1]).startswith("Skipped")):
+            # §5AS r2 (K2-M1): the store found the document already there (written by a
+            # road that does not take the claim): it is not this run's, and never rolled back
+            run.names.discard(filename)
+            return _already_in_kb(filename)
         if isinstance(_ingest_res, tuple) and _ingest_res and not _ingest_res[0]:
             await asyncio.to_thread(_rollback_partial, memory_system, filename)      # §4MD M13
             return (f"Embedding Error: {_ingest_res[1] if len(_ingest_res) > 1 else 'ingest failed'} — "
                     f"nothing was kept; a retry ingests it from scratch.")
         preview = full_text[:300].replace("\n", " ") + "..."
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         await asyncio.to_thread(_rollback_partial, memory_system, filename)          # §4MD M13
         return f"Embedding Error: {e} — nothing was kept; a retry ingests it from scratch."
 
-    try: await asyncio.to_thread(memory_system._update_library_index, filename, "add")
+    try: await run.run(memory_system._update_library_index, filename, "add")
     except asyncio.CancelledError: raise
     except Exception as e:
         # §4PF (K13): an unindexed document is invisible to query/list_docs and
@@ -1533,7 +2307,7 @@ async def tool_gain_knowledge(filename: str = None, sandbox_dir: Path = None, me
                 f"This document contains {len(chunks)} sections across {len(full_text)} characters. "
                 f"Content preview: {sample[:500]}..."
             )
-            await asyncio.to_thread(
+            await run.run(
                 memory_system.add, doc_summary,
                 {"type": "document_summary", "source": filename, "timestamp": get_utc_timestamp()}
             )
@@ -1617,27 +2391,166 @@ def _match_word(dist: float) -> str:
     return "weak"
 
 
+#: a file TYPE at the end of a name (".txt", ".md", ".v2", ".mp3"): a letter, then up to
+#: four letters or digits. "report_v1.2" and "postgresql-16.4-A4" end in a version, not a type.
+_REAL_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,4}")
+
+
+def _has_real_ext(name) -> bool:
+    return bool(_REAL_EXT_RE.fullmatch(Path(str(name or "")).suffix))
+
+
 def _match_library_name(filename, library):
-    """``(match, ambiguity_error)`` for a document name the model typed.
-    An exact (case-insensitive) name wins; otherwise the documents whose
-    name minus extension equals it — ONE is used, SEVERAL are an error that
-    lists them (§4LT: "q3" silently picked q3.md when the answer was in
-    q3.txt). Shared by query, outline and transcript."""
-    want = str(filename or "").lower()
+    """``(match, ambiguity_error)`` for a document name the model typed. In order:
+      1. the exact name (case-insensitive);
+      2. the same FILE spelled another way (`./x`, `/x`, `sandbox/x`, `a/../x`: §5AS K4);
+      3. the file's name without its folder ("manual.pdf" for "/workspace/manual.pdf", §4YW);
+      4. ONLY for a name typed WITHOUT a file type: the documents whose name minus the type
+         is that name ("manual" for "manual.pdf") — the one change of name the ingest
+         itself makes (it resolves "manual" to the file manual.pdf and stores that).
+    Several candidates are an error that lists them (§4LT: "q3" silently picked q3.md when
+    the answer was in q3.txt). §5AS (K9): a name typed WITH a type never falls to another
+    type: "notes.md" was answered from notes.txt with only the header to show it, and the
+    ingest never stores a type other than the file's own. Never a URL's last part.
+    Shared by query, outline and transcript."""
+    library = [str(f) for f in library or ()]
+    want = str(filename or "").strip().lower()
     exact = [f for f in library if f.lower() == want]
     if exact:
         return exact[0], None
-    stem = want.rsplit(".", 1)[0]
-    by_stem = [f for f in library if f.lower().rsplit(".", 1)[0] == stem]
-    if not by_stem and want:
-        # §4YW: a file's name without its folder ("manual.pdf" for "/workspace/manual.pdf"): the miss said "ingest it
-        # first", and the model tried to. A name with its extension first, then without; never a URL's last part.
-        files = [(f, f.lower().rsplit("/", 1)[-1]) for f in library if "://" not in f]
-        by_stem = ([f for f, n in files if n == want] or [f for f, n in files if n.rsplit(".", 1)[0] == stem])
-    if len(by_stem) > 1:
-        return None, (f"Error: '{filename}' matches several documents: {by_stem}. "
+    if want:
+        # §5AS r2 (K2-M2): the name as the per-turn note SHOWED it (a long name cut, a
+        # control or double-quote character not shown) is that document's name too — the
+        # model can only type what it was shown. Compared as shown, with or without the "…".
+        from ..core.prompts import document_name_shown as _shown
+        _typed = (want[:-1] if want.endswith("…") else want).strip()
+        as_shown = [f for f in library if _shown(f)[0].strip().lower() == _typed and not _shown(f)[1]]
+        if len(as_shown) == 1:
+            return as_shown[0], None
+        if len(as_shown) > 1:
+            return None, (f"Error: '{filename}' is how several documents are shown: {as_shown}. "
+                          f"Pass one exact name (knowledge_base(action='list_docs') lists them).")
+    if not want or "://" in want:
+        return None, None
+    files = [(f, f.lower().rsplit("/", 1)[-1]) for f in library if "://" not in f]
+    key = _doc_key(want)
+    found = [f for f, _n in files if _doc_key(f) == key] or [f for f, n in files if n == want]
+    if not found and not _has_real_ext(want):
+        found = ([f for f, _n in files if f.lower().rsplit(".", 1)[0] == want]
+                 or [f for f, n in files if n.rsplit(".", 1)[0] == want])
+    if len(found) > 1:
+        return None, (f"Error: '{filename}' matches several documents: {found}. "
                       f"Pass one exact name.")
-    return (by_stem[0] if by_stem else None), None
+    return (found[0] if found else None), None
+
+
+def _unknown_document_error(filename, library, tail: str = "") -> str:
+    """§5AS (K9): the named document is not in the library — said so, with the NEAREST
+    names (by spelling), never answered from another document."""
+    import difflib
+    library = [str(f) for f in library or ()]
+    lowered = {}
+    for f in library:
+        lowered.setdefault(f.lower(), f)
+    want = str(filename or "").strip().lower()
+    near = [lowered[k] for k in difflib.get_close_matches(want, list(lowered), n=5, cutoff=0.5)]
+    if not near:                                  # the same name with another type, another folder
+        stem = want.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        near = [f for f in library if stem and f.lower().rsplit("/", 1)[-1].rsplit(".", 1)[0] == stem][:5]
+    if not library:
+        what = " The knowledge base holds no documents."
+    elif near:
+        what = (f" Nearest names: {near}. None of them was used: pass the exact name of the one you mean"
+                + (f" ({len(library)} documents on file; knowledge_base(action='list_docs') lists them)."
+                   if len(library) > len(near) else "."))
+    else:
+        what = (f" No document has a similar name ({len(library)} on file: "
+                f"knowledge_base(action='list_docs') lists them).")
+    return f"Error: '{filename}' is not in the knowledge base.{what}{tail}"
+
+
+def _expired_refusal(memory_system, filename, sandbox_dir=None) -> str:
+    """§5AS (K11): "" for a live document; for a temporary document past its date, the
+    refusal every reading surface gives (query, transcript, outline, keep) — the document
+    is removed on the spot when the store can be written."""
+    try:
+        from ..memory import temp_documents as _TD
+        exp = _TD.expired(memory_system, filename)
+        if exp is None:
+            return ""
+        removed = _TD.remove_expired(memory_system, filename, None, sandbox_dir)
+        return (f"Error: '{filename}' was a temporary document and expired on {_TD.expiry_note(exp)}"
+                + ("; it has been removed" if removed else "; it is no longer available")
+                + ". Nothing was read from it. To use it again, ingest it again (a video: transcribe its "
+                  "link again).")
+    except Exception as e:  # noqa: BLE001 — the check never costs a read
+        logger.warning("expiry check of %s failed: %s", filename, e)
+        return ""
+
+
+def documents_on_file(memory_system, include_expired: bool = False):
+    """``(names, readable)``: the documents a turn may be told about or answered from.
+
+    §5AS (R12): ``readable`` is False when the catalogue exists and cannot be read — the
+    forgiving `get_library` answers [] for that, which every caller took for "no documents"
+    and said nothing. This asks the store's RAISING reader (`_load_library`, the one the
+    reconciler and the sweep use) when it has one. §5AS (K11): expired temporary documents
+    are left out — they are not on file any more (``include_expired`` keeps them: a reader
+    that is asked for one by name refuses it with its date, `_expired_refusal`)."""
+    if memory_system is None:
+        return [], True
+    names = None
+    load = getattr(memory_system, "_load_library", None)
+    if callable(load):
+        try:
+            got = load()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("library index could not be read: %s: %s", type(e).__name__, e)
+            return [], False
+        if isinstance(got, list):
+            names = [str(x) for x in got]
+    if names is None:
+        try:
+            got = memory_system.get_library()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("library index could not be read: %s: %s", type(e).__name__, e)
+            return [], False
+        names = [str(x) for x in got] if isinstance(got, (list, tuple, set)) else []
+    if names and not include_expired:
+        try:
+            from ..memory import temp_documents as _TD
+            gone = _TD.expired_names(memory_system, names)
+            if gone:
+                names = [n for n in names if n not in gone]
+        except Exception:  # noqa: BLE001
+            pass
+    return names, True
+
+
+def _library_for_lookup(memory_system):
+    """``(library, error)`` for an action that looks ONE document up by name (query, outline,
+    transcript, keep). §5AS r2 (K2-m7): a catalogue that cannot be read is an error of its
+    own — read as empty, these actions answered "'manual.pdf' is not in the knowledge base.
+    The knowledge base holds no documents", which is false."""
+    names, readable = documents_on_file(memory_system, include_expired=True)
+    if not readable:
+        return [], ToolOutcome.failed(
+            "Error: the list of documents could not be read (a storage fault, not an empty library and not "
+            "a missing document). Nothing was read or changed; do not tell the user the document is not "
+            "there.", reason_code="kb_library_unreadable")
+    return names, None
+
+
+def _same_document(name, library):
+    """The ONE library name that is ``name`` or another spelling of it (`_doc_key`: `./`,
+    `sandbox/`, case, the Unicode form), else None. For actions that act on exactly the
+    named document (keep): never a stem or a nearest name."""
+    library = [str(f) for f in library or ()]
+    if name in library:
+        return name
+    key = _doc_key(name)
+    same = [f for f in library if key and _doc_key(f) == key]
+    return same[0] if len(same) == 1 else None
 
 
 async def tool_query_document(filename: str = None, question: str = None,
@@ -1662,18 +2575,22 @@ async def tool_query_document(filename: str = None, question: str = None,
     if not memory_system:
         return "Error: Memory system is disabled."
 
-    library = await asyncio.to_thread(memory_system.get_library)
-    library = library or []
+    library, _unreadable = await asyncio.to_thread(_library_for_lookup, memory_system)
+    if _unreadable is not None:
+        return _unreadable
     if filename not in library:
         # Forgiving match: the model often passes a stem or a near-miss.
         match, _amb = _match_library_name(filename, library)
         if _amb:
             return _amb
         if not match:
-            return (f"Error: '{filename}' is not in the knowledge base. "
-                    f"Available documents: {library or '(none)'}. "
-                    f"Ingest it first with action='ingest_document'.")
+            return _unknown_document_error(
+                filename, library, " If it is a file that was never ingested, ingest it first with "
+                                   "action='ingest_document'.")
         filename = match
+    _gone = await asyncio.to_thread(_expired_refusal, memory_system, filename)
+    if _gone:
+        return _gone
 
     pretty_log("KB Query", f"{filename} ← {question[:60]}", icon=Icons.MEM_READ)
     try:
@@ -1793,15 +2710,18 @@ async def tool_document_transcript(filename: str = None, offset=0, max_chars=TRA
     except (TypeError, ValueError):
         max_chars = TRANSCRIPT_PAGE_CHARS
 
-    library = await asyncio.to_thread(memory_system.get_library)
-    library = library or []
+    library, _unreadable = await asyncio.to_thread(_library_for_lookup, memory_system)
+    if _unreadable is not None:
+        return _unreadable
     if filename not in library:
         from ..memory.youtube_ingest import existing_document_for, youtube_video_id
         vid = youtube_video_id(filename)
-        match = existing_document_for(vid, library) if vid else None
+        match = existing_document_for(vid, library, memory_system) if vid else None
         stem = ""
         if not match:
-            stem = str(filename).lower().rsplit(".", 1)[0]
+            # §5AS (K9): the bare-prefix match below is for a name typed WITHOUT a type
+            # ("yt-<id>"); "notes.md" must not open notes.txt through its prefix "notes"
+            stem = "" if (vid or _has_real_ext(filename)) else str(filename).lower()
             match, _amb = _match_library_name(filename, library)
             if _amb:
                 return _amb
@@ -1814,9 +2734,11 @@ async def tool_document_transcript(filename: str = None, offset=0, max_chars=TRA
                 return (f"Error: '{filename}' matches several documents: {starts}. "
                         f"Pass one exact name.")
         if not match:
-            return (f"Error: '{filename}' is not in the knowledge base. "
-                    f"Available documents: {library or '(none)'}.")
+            return _unknown_document_error(filename, library)
         filename = match
+    _gone = await asyncio.to_thread(_expired_refusal, memory_system, filename)
+    if _gone:
+        return _gone
 
     rec = await asyncio.to_thread(memory_system.get_document_text, filename)
     passages = (rec or {}).get("passages") or []
@@ -2023,17 +2945,21 @@ async def tool_document_outline(filename: str = None, memory_system=None,
     if not memory_system:
         return "Error: Memory system is disabled."
 
-    library = await asyncio.to_thread(memory_system.get_library)
-    library = library or []
+    library, _unreadable = await asyncio.to_thread(_library_for_lookup, memory_system)
+    if _unreadable is not None:
+        return _unreadable
     if filename not in library:
         match, _amb = _match_library_name(filename, library)
         if _amb:
             return _amb
         if not match:
-            return (f"Error: '{filename}' is not in the knowledge base. "
-                    f"Available documents: {library or '(none)'}. "
-                    f"Ingest it first with action='ingest_document'.")
+            return _unknown_document_error(
+                filename, library, " If it is a file that was never ingested, ingest it first with "
+                                   "action='ingest_document'.")
         filename = match
+    _gone = await asyncio.to_thread(_expired_refusal, memory_system, filename)
+    if _gone:
+        return _gone
 
     try:
         record = await asyncio.to_thread(
@@ -2154,6 +3080,15 @@ _OWN_LOOKS_RE = re.compile(
     re.IGNORECASE)
 
 
+def _shares_an_address_word(query) -> bool:
+    """§5AS (R3): the query holds a word that used to open the home address on its own — "address", or a kind word
+    that covers it (home, live). For the note recall gives in place of the address; it opens nothing."""
+    from ..memory.graph import GraphMemory
+    from ..memory.recall_rules import words_without_other_address
+    return any(w in ("address", "addresses") or "address" in GraphMemory._CATEGORY_WORDS.get(w, ())
+               for w in words_without_other_address(query))
+
+
 def _on_demand_lines(profile_memory, query: str) -> list:
     """The owner's ON-DEMAND profile fields (the address, a description) that
     the question names — by a word of the field's key, a kind word that
@@ -2173,12 +3108,26 @@ def _on_demand_lines(profile_memory, query: str) -> list:
     # three times — the bare word "address" named it. An "address" of another
     # kind (email, IP, "of the museum") is not a word of the question here.
     from ..memory.recall_rules import words_without_other_address as _wwoa, has_describing_word as _has_describing_word
+    from ..memory import recall_rules as _rr
     words = {w for w in re.findall(r"\w+", _fold(query)) if len(w) >= 3}
     if words & {"address", "addresses"} and not _wwoa(query) & {"address", "addresses"}:
         words -= {"address", "addresses"}
     implied = set(words)
+    # §5AS (R3): the home address opens by `address_named` alone, the one predicate of every site. What failed here:
+    # any word of the key, or a KIND word that covers it (home, live → address), opened it — "what is my home wifi
+    # password?", "how do I get home from the airport?" and "the weather where I live" printed the street. And a
+    # kind word that stands for the address names no OTHER on-request field either (`implied_other`).
+    implied_other = set(words)
     for w in words:
-        implied |= GraphMemory._CATEGORY_WORDS.get(w, set())
+        _kind = GraphMemory._CATEGORY_WORDS.get(w, set())
+        implied |= _kind
+        if "address" not in _kind:
+            implied_other |= _kind
+    _root = next((v for c, v in data.items() if str(c).strip().lower() == "root" and isinstance(v, dict)), {})
+    _names = {n for k, v in _root.items() if str(k).strip().lower() in ("name", "first_name", "full_name")
+              for n in map(_rr.first_name_of, v if isinstance(v, list) else [v]) if n}
+    _asks_address = _rr.address_named(query, _names)
+    _addr_key = getattr(type(profile_memory), "_ADDRESS_KEY", None)
     # r3: a person's fields are keyed by their NAME ("elena_description"),
     # the question by their role ("my wife") — the role's name field names them
     for _cat, _sub in data.items():
@@ -2211,12 +3160,20 @@ def _on_demand_lines(profile_memory, query: str) -> list:
                 if not ((_named and _has_describing_word(query))
                         or (cat == "root" and _OWN_LOOKS_RE.search(str(query)))):
                     continue
-            elif not toks & implied:
-                continue
+            elif _rr.address_kind_key(k, _addr_key):
+                if not (_asks_address or _rr.address_named(query, _names, k)):
+                    continue
+            else:
+                # r2 (R2-M1): an address of ANOTHER kind (`work_address`) opens on its own qualifier ("my work
+                # address"), never on the bare word. What failed: with the home address closed, "what is my
+                # mailing address?" printed `root.work_address` alone, as the answer.
+                _own = toks - {"address", "addresses"} if toks & {"address", "addresses"} else toks
+                if not _own & implied_other:
+                    continue
             vals = v if isinstance(v, list) else [v]
-            shown = "; ".join(str(x.get("value", x) if isinstance(x, dict) else x) for x in vals if x)
+            shown = _rr.cut_values([x.get("value", x) if isinstance(x, dict) else x for x in vals if x])   # §5AS (R6)
             if shown:
-                out.append(f"- {cat}.{k}: {_neutralise_recall_text(shown[:400])}")
+                out.append(f"- {cat}.{k}: {_neutralise_recall_text(shown)}")
     return out
 
 
@@ -2608,6 +3565,10 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     # model's third-person form — it OPENS with user/owner or has "user's".
     # r5 above stands: a "user" further in ("postgres user home directory") is not one.
     _owner_q = _about_owner or _rr.third_person_owner_query(str(query))
+    # §5AS (R7): a noun phrase that opens with the owner ("my dog's name", "Elena dog name") reaches the VISIBLE
+    # profile fields it names, as the question form does (the profile lines below) — and nothing else: the
+    # on-request lookup, the row search and the "not stored" text keep their own rules.
+    _owner_np = _rr.owner_noun_phrase(str(query), _owner_names)
     # §4WM (C1): the on-request fields FIRST — the rows below need to know
     # which hidden values were asked for. The first-person path is unchanged;
     # beside it, a query that NAMES a hidden field gets it whatever its
@@ -2615,7 +3576,6 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     # live"): 8 of 9 such forms returned nothing, and the profile's own note
     # tells the model to `recall` them.
     _od: list = []
-    _named_by_key: set = set()          # §4YW: address fields only their own name opened
     if profile_memory is not None:
         try:
             if _about_owner:
@@ -2623,19 +3583,28 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             if _idx is not None:
                 for _f in _idx.hidden_named(str(query)):
                     if not any(x.startswith(f"- {_f.ident}:") for x in _od):
-                        _od.append(f"- {_f.ident}: " + _neutralise_recall_text("; ".join(_f.hidden_values)[:400]))
-                        if _f.kind == "address" and not _rr.address_named(str(query), _owner_names):
-                            _named_by_key.add(_f.ident)
+                        _od.append(f"- {_f.ident}: " + _neutralise_recall_text(_rr.cut_values(_f.hidden_values)))
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
             _recall_tier_failed(_notes, "on-request profile", e)
     _opened = {ln[2:].split(":", 1)[0] for ln in _od}
-    _addr_open = _rr.address_named(str(query), _owner_names) or (
-        _idx is not None and any(f.kind == "address" and f.ident in _opened
-                                 # §4YW: a field opened by its key shows that field, not the notes with an address
-                                 and f.ident not in _named_by_key for f in _idx.fields))
+    # §5AS (R3): the one predicate. (§4YW stands: a field opened by its key — "user location", "root.address" —
+    # shows that field, not the notes that hold an address.) What failed: this was also true whenever the
+    # first-person lookup had opened an address field, which it did on any shared word ("home", "live").
+    _addr_open = _idx.address_asked(str(query)) if _idx is not None else _rr.address_named(str(query), _owner_names)
     _remember_recall_opened(_opened, _addr_open)
+    # A query that shares a word with the address and does not ask for it used to print it. It no longer does, and
+    # says so (no value shown), with the form that opens it.
+    # r2 (R2-M1): also for the third-person form ("user home location"), and then the "not stored" text is not given
+    # (it said "say that it is not stored" over an address on file).
+    _addr_note = bool(_owner_q and not _addr_open and _idx is not None
+                      and _shares_an_address_word(str(query))
+                      and any(f.kind == "address" and f.hidden and f.ident not in _opened for f in _idx.fields))
+    if _addr_note:
+        _notes.append("NOTE: the owner's home address is on file and is NOT shown: this query shares a word with it "
+                      "but does not ask for it. If the address itself is needed, recall it by its exact form "
+                      "(`user address`).")
 
     def _hidden_gate(text, loose: bool = False):
         """§4WM (C4): None = the text holds no hidden value; True = one that
@@ -2653,7 +3622,10 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             hits = _idx.hidden_hits(text)
         else:
             hits = {"@address"} if _rr.street_address_cue(text) else None
-            if _profile_failed and loose and _rr.street_like(text):
+            # §5AS (R1): fail CLOSED on every text, not the loose ones only. What failed: a profile fact's mirror
+            # row or edge was shown as current (the stale check needs the profile), and a `LIVES_AT` edge showed
+            # the street. Held back: the mirrors and anything that could hold a street.
+            if _profile_failed and _rr.unverifiable_without_profile(text):
                 if not _past_cut[0]:
                     _held_back[0] += 1
                 return False
@@ -2808,21 +3780,31 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     # row search failed, or the query is the model's third-person form, which
     # never searched the rows) — the profile is the authority, the rows are copies.
     _profile_lines: list = []
-    if _idx is not None and _owner_q:
+    if _idx is not None and (_owner_q or _owner_np):
         _room = _RECALL_OWNER_FACT_MAX - len(owner_fact_chunks)
         _shown_vals = {v for _, v in owner_pairs}
+        _not_shown: list = []
         for _f in _idx.visible_named(str(query), _OWNER_ROW_STOP):
-            if _room <= 0:
-                break
             _vals = [v for v in _f.visible_values if _rr._norm_value(v) not in _shown_vals]
             _vg = _hidden_gate("; ".join(_vals)) if _vals else None
             if not _vals or _vg is False:
                 continue
-            _profile_lines.append(f"- {_f.ident}: " + _neutralise_recall_text("; ".join(_vals)[:400])
+            # §5AS (R6): the profile's own list is the truth. What failed: with mirror rows, a list field was cut
+            # at six values and nothing said so (the rows used up the room); without them the whole list came.
+            # A field the rows showed IN PART is always completed; a field with no room left is NAMED.
+            _partly = len(_vals) < len(_f.visible_values)
+            if _room <= 0 and not _partly:
+                _not_shown.append(_f.ident)
+                continue
+            _profile_lines.append(f"- {_f.ident}" + (" (the rest of this list)" if _partly else "") + ": "
+                                  + _neutralise_recall_text(_rr.cut_values(_vals))
                                   + (f" (as of {_f.as_of})" if _f.as_of else "")
                                   + (" — on request: never put it in a web search" if _vg else ""))   # §4WM r1 (F17)
-            owner_pairs.update((_f.name, _rr._norm_value(v)) for v in _vals)
+            owner_pairs.update((_rr.mirror_key(_f.name), _rr._norm_value(v)) for v in _vals)
             _room -= 1
+        if _not_shown:
+            _profile_lines.append(f"- (+{len(_not_shown)} more stored field(s) the question may name, not shown: "
+                                  + ", ".join(_not_shown[:12]) + (", …" if len(_not_shown) > 12 else "") + ")")
         owner_fact_chunks.extend(_profile_lines)
     # §4WM (C12): one fact, one line — a profile row already in the owner's
     # section is not listed again among the other rows…
@@ -2964,22 +3946,46 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
             _active = str(_asc.get() or "")
             # §4NG review: the ACTIVE conversation is stored too and is always the
             # newest — it must not fill these slots as "past" (as in the bus, §4MJ)
-            _hits = await asyncio.to_thread(session_store.search_messages, str(query), 5,
-                                            exclude_session_id=_active)
+            # §5AS (R8): the search that RAISES when it fails — `search_messages` answers [] for a failure, so
+            # the note below never fired and a broken search read as "nothing was said"
+            # (looked up on the CLASS: a stand-in store answers any attribute)
+            _search = (session_store.search_messages_strict
+                       if callable(getattr(type(session_store), "search_messages_strict", None))
+                       else session_store.search_messages)
+            _hits = await asyncio.to_thread(_search, str(query), 5, exclude_session_id=_active)
             _lines = []
+            _dt = __import__("datetime").datetime
             for h in _hits or []:
                 _hg = _hidden_gate(str(h.get("text") or ""), loose=True)   # §4WM (C4): any text, the same rule
                 if _hg is False:
                     continue
-                _ts = float(h.get("updated_at") or 0)
-                _when = __import__("datetime").datetime.fromtimestamp(_ts).strftime("%Y-%m-%d") if _ts else "undated"
-                # messages carry no time of their own: the date is the session's last activity
-                _lines.append(f"- [last active {_when} · {str(h.get('title') or 'untitled')[:60]}] {h.get('role')}: "
+                # §5AS (R8): the date the line was SAID when the store has it; a stored message carries no time of
+                # its own today, and the conversation's last activity was shown as if it were the line's date
+                _said, _ts = float(h.get("said_at") or 0), float(h.get("updated_at") or 0)
+                if _said:
+                    _when = "said " + _dt.fromtimestamp(_said).strftime("%Y-%m-%d")
+                elif _ts:
+                    _when = ("conversation last active " + _dt.fromtimestamp(_ts).strftime("%Y-%m-%d")
+                             + ", the line itself is undated")
+                else:
+                    _when = "undated"
+                # r2 (R2-M4): the title is the first words of the conversation's FIRST message: the same gate as
+                # the line. What failed: a harmless line was printed under "…my home address, Kaledonias 83".
+                _title = str(h.get("title") or "untitled")
+                _hb = _held_back[0]
+                _tg = _hidden_gate(_title, loose=True)
+                if _tg is False:
+                    _held_back[0] = _hb          # the line itself is shown: not a row held back
+                    _title = "title not shown (it could hold an on-request value)"
+                _hg = _hg or bool(_tg)
+                _lines.append(f"- [{_when} · {_title[:60]}] {h.get('role')}: "
                               f"{_neutralise_recall_text(str(h.get('text') or '')[:400])} "
                               f"(ref session:{h.get('session_id')})"
                               # §4WM r1 (F17): a line that shows a hidden value carries the marker
                               # (it had none — "user home address" printed the street here unmarked)
-                              + (" — on request: never put it in a web search" if _hg else ""))
+                              + (" — on request: never put it in a web search" if _hg else "")
+                              # §5AS (R8): a value the profile has since dropped is said beside the line
+                              + (_idx.past_note(str(h.get("text") or "")) if _idx is not None else ""))
             if _lines:
                 _session_section = ("### PAST CONVERSATIONS (what was said THEN — may be outdated):\n"
                                     + "\n".join(_lines))
@@ -3070,7 +4076,8 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         if not _ungradable:
             valid_rows = [r for r in valid_rows if r["score"] < RECALL_MEDIUM_D]
         # (a failed on-request rule hides fields: that is not "no such field")
-        if not (valid_rows or _session_section or _history_section or getattr(_idx, "rule_failures", None)):
+        if not (valid_rows or _session_section or _history_section or getattr(_idx, "rule_failures", None)
+                or _addr_note):
             _not_stored = (("No profile field matches this" if _about_owner
                             else "If this asks about the owner: no profile field matches it")
                            + (f" (nothing is stored for: {', '.join(_unnamed)})." if _unnamed else ".")
@@ -3272,16 +4279,22 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                     "only if it plainly is, and say what it does not tell you):\n" + "\n".join(_latest))
     # §4WM r1 (F6): rows held back because the profile could not be read are said
     if _held_back[0]:
-        _notes.append(f"NOTE: the profile could not be read, so {_held_back[0]} stored row(s) that could hold the "
-                      "owner's street address were held back.")
+        _notes.append(f"NOTE: the profile could not be read, so {_held_back[0]} stored row(s) that cannot be checked "
+                      "against it (profile facts, and rows that could hold the owner's street address) were held "
+                      "back.")
     # §4WM (C8): a tier that failed is said, not read as "nothing stored"
     if _notes:
         out += "\n\n" + "\n".join(_notes)
     # §4WM (C9): ten document questions sent to recall all came back "Found N
     # memories" and none named knowledge_base (the hint lived in the zero-
     # result text only). With a non-empty library every result ends with it.
-    _lib = _library_names(memory_system)
-    if _lib:
+    # §5AS (R12): a library that cannot be read is SAID (it read as "no documents" and the
+    # line was simply absent); expired temporary documents are not counted (K11)
+    _lib, _lib_ok = await asyncio.to_thread(documents_on_file, memory_system)
+    if not _lib_ok:
+        out += ("\n\nDOCUMENTS: the list of ingested documents could not be read (a storage fault, not an "
+                "empty library). Recall does not search documents; do not tell the user there are none.")
+    elif _lib:
         out += (f"\n\nDOCUMENTS: recall does not search the {len(_lib)} ingested document(s) — for what a "
                 "document says, use knowledge_base(action='query', filename=…).")
     return out
@@ -3609,8 +4622,10 @@ class _PlanProfile(_Passthrough):
 class _PlanGraph(_Passthrough):
     def forget_entity(self, entity):
         doomed, kept = self._real.preview_forget_entity(entity)
-        for s_, p_, o_ in doomed:
-            self._plan.add("graph_edge", {"s": s_, "p": p_, "o": o_}, f"graph {s_} {p_} {o_}")
+        for _e in doomed:
+            s_, p_, o_ = _e
+            self._plan.add("graph_edge", {"s": s_, "p": p_, "o": o_}, f"graph {s_} {p_} {o_}"
+                           + (" (an earlier value, no longer current)" if getattr(_e, "superseded", False) else ""))
         for s_, p_, o_ in kept:
             self._plan.add("graph_edge", {"s": s_, "p": p_, "o": o_}, f"graph {s_} {p_} {o_} (a fact about you)",
                            default=False)
@@ -3652,9 +4667,24 @@ class _PlanCollection(_Passthrough):
             pass
         return res
 
+    def get(self, *a, **k):
+        res = self._real.get(*a, **k)
+        try:                                      # §5AS: the full scan's rows are labelled by their text too
+            for i, d in zip(res.get("ids") or [], res.get("documents") or []):
+                if d is not None:
+                    self._docs[i] = d
+        except Exception:  # noqa: BLE001
+            pass
+        return res
+
     def delete(self, ids=None, where=None, **k):
         for i in ids or []:
-            self._plan.add("fact", {"id": i}, f"fact {str(self._docs.get(i, i))[:90]!r}")
+            d = str(self._docs.get(i, i))
+            if d.startswith(ARCHIVE_PREFIX):
+                self._plan.add("fact", {"id": i},
+                               f"conversation summary {' '.join(d[len(ARCHIVE_PREFIX):].split())[:80]!r}")
+                continue
+            self._plan.add("fact", {"id": i}, f"fact {d[:90]!r}")
 
 
 class _PlanVector(_Passthrough):
@@ -3783,11 +4813,15 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
         # §4UK review CRIT: `forget_execute` spent `token` — the kept items get a plan (and numbers) of their own
         _kept_items = ([it for it in plan.items if not it["default"]]
                        if str(run_now).strip().lower() in ("all", "*", "yes", "") else [])
-        if _kept_items and len(str(target).strip()) < 3 and graph_memory is not None:
-            # §4ZY: the graph copy of the field that just went is gone with it — not "kept"
-            _live = {tuple(e) for e in await asyncio.to_thread(graph_memory.edges_named, str(target))}
-            _kept_items = [it for it in _kept_items if it["kind"] != "graph_edge"
-                           or (it["ref"]["s"], it["ref"]["p"], it["ref"]["o"]) in _live]
+        if _kept_items:
+            # §5AS (F5): "KEPT" is what is LIVE after the removals, for every kind of item and every
+            # target. The list was the plan's, made before anything went (checked against the graph
+            # only for a one- or two-letter name, §4ZY): the graph copy of a profile field, the search
+            # copy of an episode and a file removed with its document were said to be kept, and the
+            # call offered to remove them did nothing.
+            _kept_items = await asyncio.to_thread(
+                lambda: [it for it in _kept_items
+                         if _still_live(it, memory_system, profile_memory, graph_memory, episodic_memory)])
         if _kept_items:
             _ktok = _store_plan({"target": str(target), "items": _kept_items, "rid": rid, "ts": _t.time(),
                                  "kind": "forget"})
@@ -3795,6 +4829,9 @@ async def forget_preview(target, sandbox_dir=None, memory_system=None, profile_m
             out += [f"Also found and KEPT{_why_kept}. To remove some of these too, call "
                     f"knowledge_base(action='forget', confirm='{_ktok}', items='<their numbers>'):"]
             out += [f"{n}. {it['label']}" for n, it in enumerate(_kept_items, 1)]
+        # §5AS (F5): the search's own "Graph: … were kept: a; b" line was written before anything went too
+        warn = await asyncio.to_thread(_graph_notes_now, warn, plan.items, memory_system, profile_memory,
+                                       graph_memory, episodic_memory)
         if warn:
             out += ["Notes from the search:"] + warn
         # §4WM: what the run left on disk without saying so (document passages,
@@ -4280,6 +5317,69 @@ def _execute_item(it, memory_system, profile_memory, graph_memory, project_store
     return f"⚠️ unknown item kind {k}"
 
 
+def _still_live(it, memory_system, profile_memory, graph_memory, episodic_memory) -> bool:
+    """§5AS (F5): is this listed item still in its store NOW? One reader per kind `_execute_item` can
+    remove. What cannot be read counts as live: it stays on the list (an item offered that is already
+    gone answers "was already gone"; one left off the list while it is there is a false "nothing kept")."""
+    import hashlib
+    k, r = it.get("kind"), it.get("ref") or {}
+    try:
+        if k == "graph_edge":
+            edge = (r["s"], r["p"], r["o"])
+            return any(tuple(e) == edge for e in graph_memory.edges_named(str(r["s"])))
+        if k in ("fact", "fragment"):
+            _id = r.get("id") or hashlib.md5(str(r.get("text") or "").encode("utf-8")).hexdigest()
+            got = memory_system.collection.get(ids=[_id], include=[])
+            ids = got.get("ids") if isinstance(got, dict) else None
+            return bool(ids) if isinstance(ids, list) else True
+        if k in ("profile_field", "profile_item", "profile_previous"):
+            from ..memory.profile import unwrap
+            sub = (profile_memory.load_raw() or {}).get(r["category"])
+            if getattr(profile_memory, "_degraded", False) is True:
+                return True
+            if not isinstance(sub, dict) or r["key"] not in sub:
+                return False
+            held = sub[r["key"]]
+            if k == "profile_previous":
+                return isinstance(held, dict) and "previous" in held
+            if k == "profile_item":
+                v = unwrap(held)
+                return str(r.get("item")) in [str(x) for x in (v if isinstance(v, list) else [v])]
+            return True
+        if k == "document":
+            return r["name"] in set(memory_system.get_library())
+        if k == "file":
+            return os.path.lexists(str(r["path"]))
+        if k == "episode":
+            return episodic_memory.get_episode(r["id"]) is not None
+    except Exception as exc:  # noqa: BLE001 — not read: listed
+        logger.debug("forget: kept item %s not re-read (%s)", k, exc)
+    return True
+
+
+_GRAPH_KEPT_SEP = " were kept: "
+
+
+def _graph_notes_now(notes, items, memory_system, profile_memory, graph_memory, episodic_memory) -> list:
+    """§5AS (F5): the sweep's "ℹ️ Graph: … were kept: <edges>" lines, as they are true AFTER the run: the
+    graph facts of the list that are still live (the copy of a removed profile field is not), or no line."""
+    if not any(str(n).startswith("ℹ️ Graph: ") and _GRAPH_KEPT_SEP in str(n) for n in notes):
+        return list(notes)
+    live = [" ".join((it["ref"]["s"], it["ref"]["p"], it["ref"]["o"])) for it in items
+            if it.get("kind") == "graph_edge"
+            and _still_live(it, memory_system, profile_memory, graph_memory, episodic_memory)]
+    out, said = [], False
+    for n in notes:
+        if str(n).startswith("ℹ️ Graph: ") and _GRAPH_KEPT_SEP in str(n):
+            if live and not said:
+                out.append(str(n).split(_GRAPH_KEPT_SEP, 1)[0] + _GRAPH_KEPT_SEP + "; ".join(live[:5])
+                           + (" …" if len(live) > 5 else "") + ".")
+                said = True
+            continue
+        out.append(n)
+    return out
+
+
 def _forget_short(target: str, profile_memory, graph_memory) -> str:
     """§4ZY: a target of one or two characters ("G", "Jo", "李明"). As a part of a text it stands in nearly everything,
     so it matches only a WHOLE stored value: a profile field, an item of a profile list, a value kept as `previous`, a
@@ -4384,8 +5484,20 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
     while clean_target.startswith("./"):
         clean_target = clean_target[2:]
     clean_target = clean_target.lstrip("/")
+    # §5AS r3 (T3-K1): the path as written, for the case that a real folder `sandbox/` holds the
+    # file named — then THAT file is the target, not the one beside the folder (disk half below)
+    _literal_target = clean_target
     if clean_target.startswith("sandbox/"):
         clean_target = clean_target[8:]
+    # …and which stored document(s) the name means, asked of the folder NOW: the disk half
+    # deletes the file the answer is read from
+    try:
+        _together, _doc_apart, _doc_asked = await asyncio.to_thread(
+            lambda: _forget_doc_split(_raw_target, memory_system.get_library(), sandbox_dir))
+    except Exception as _e_split:  # noqa: BLE001 — unknown: no document goes by its name
+        logger.warning("forget %r: the documents of that name could not be told apart (%s: %s); "
+                       "none is removed by name", _raw_target, type(_e_split).__name__, _e_split)
+        _doc_apart, _doc_asked = None, False
 
     # --- ENTITY-AWARE EXPANSION ---
     # Pull the target's direct graph neighbours so the wipe also reaches
@@ -4464,6 +5576,9 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
             target_is_filename = target_names_a_file
 
             exact_hits: list[Path] = []
+            _literal_hits: list[Path] = []      # r3 (T3-K1): the path with its `sandbox/` kept
+            _literal_rel = (_literal_target.lower()
+                            if target_names_a_path and _literal_target != clean_target else None)
             stem_hits: list[Path] = []
             substr_hits: list[Path] = []
             from ..utils.host_paths import walk_in_sandbox   # §4XC r2 D: listed pinned (no host names)
@@ -4477,8 +5592,11 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
                         # Path-qualified: only that exact path is a hit, and
                         # nothing weaker is offered — the caller was precise.
                         try:
-                            if str(_abs.relative_to(sandbox_root)).lower() == target_relpath:
+                            _rel_lc = str(_abs.relative_to(sandbox_root)).lower()
+                            if _rel_lc == target_relpath:
                                 exact_hits.append(_abs)
+                            elif _rel_lc == _literal_rel:
+                                _literal_hits.append(_abs)
                         except ValueError:
                             pass
                         continue
@@ -4497,6 +5615,10 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
             # and, because a path-qualified miss short-circuits, it emitted
             # no candidate report either: the caller was told the file does
             # not exist. `file_system` does the same healing.
+            if _literal_hits:
+                # a real file in a real folder `sandbox/`: the path named it, and the file of
+                # the same name beside that folder is another file
+                exact_hits = _literal_hits
             if target_relpath and not exact_hits:
                 _root_parts = [q.lower() for q in sandbox_root.parts]
                 _t_parts = target_relpath.split("/")
@@ -4689,24 +5811,23 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
         # matching its stem too wiped `notes.pdf` and `notes.txt` for
         # `forget('notes.md')`, each of which is an entire ingested document
         # plus its library row.
+        # §5AS (K7, K4): ONE spelling rule for a document name, on BOTH sides of the comparison
+        # (`_forget_doc_key`). The target lost its trailing slash, `./` and `sandbox/` above while the
+        # stored name was compared as written: a page stored as "https://example.org/guide/" could
+        # not be forgotten by its name.
+        # r3 (T3-K1): …but one KEY is not always one document. `x.txt` and a real file
+        # `sandbox/x.txt` share it, and a forget of either removed both documents. Which stored
+        # names the target means was asked of the folder before the disk half (`_forget_doc_split`);
+        # the others of the key are other documents: kept, and listed.
+        _tkey = _forget_doc_key(_raw_target)
+        _whole = sorted(s for s in all_sources if _forget_doc_key(s) == _tkey)
+        _apart = set(_whole) if _doc_apart is None else set(_doc_apart) & all_sources
         if target_names_a_path:
             # A source may itself carry a path. Prefer the whole-string
             # match; if the named path is not in the library, basename
             # matches are candidates to REPORT, not documents to delete —
             # the caller was precise and the library disagrees.
-            _tl = clean_target.lower()
-
-            def _norm_source(src: str) -> str:
-                out = src.lower()
-                while out.startswith("./"):
-                    out = out[2:]
-                return out.lstrip("/")
-
-            # `removeprefix`-style, NOT `lstrip("./")` — the character-set
-            # bug this function documents 40 lines above. It collapsed
-            # `notes.md`, `.notes.md`, `..notes.md` and `./notes.md` onto one
-            # key, so one call wiped four distinct documents.
-            doc_exact = [s for s in all_sources if _norm_source(s) == _tl]
+            doc_exact = _whole
         elif target_names_a_file:
             doc_exact = [s for s in all_sources
                          if Path(s).name.lower() == target_name]
@@ -4714,21 +5835,34 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
             doc_exact = [s for s in all_sources
                          if Path(s).name.lower() == target_name
                          or Path(s).stem.lower() == target_stem]
-        doc_exact = sorted(doc_exact)
+        # (§5AS r2, K2-m5: …and the same name in the other Unicode form, which `_forget_doc_key` folds)
+        doc_exact = sorted(set(doc_exact) | set(_whole))
+        # r3 (T3-K1): a bare name that two REAL files of one key carry names neither (the gate
+        # below); otherwise the other documents of the key are taken out here
+        _two_real = bool(_doc_asked and not target_names_a_path and _apart & set(doc_exact))
+        if not _two_real:
+            doc_exact = [s for s in doc_exact if s not in _apart]
         doc_partial = [s for s in all_sources
                        if s not in doc_exact
-                       and len(target_stem) >= 3
-                       and (target_stem in Path(s).name.lower()
-                            or (target_names_a_path
-                                and Path(s).name.lower() == target_name))]
+                       and (s in _apart
+                            or (len(target_stem) >= 3
+                                and (target_stem in Path(s).name.lower()
+                                     or (target_names_a_path
+                                         and Path(s).name.lower() == target_name))))]
         # The ambiguity gate, on this half too. It was disk-only, so one
         # report printed "kept 3 file(s) … Nothing on disk is deleted for a
         # partial name match" above three "✅ Vector: Wiped document" lines
         # naming the SAME three files — and the irreversible half was again
         # the one ignoring the rule. Sources sharing a basename across
         # different directories are different documents.
+        # §5AS (K4): "different directories" by the ONE spelling rule — `notes.txt` and
+        # `sandbox/notes.txt` are one file stored under two spellings, not two documents (the disk
+        # half sees one file and deletes it). And a name at the top is listed as `./name` when the
+        # gate holds it back: re-issued bare it is ambiguous again, for ever.
+        _ambiguous_docs: set = set()
         if not target_names_a_path and len(doc_exact) > 1:
-            if len({str(Path(_s).parent) for _s in doc_exact}) > 1:
+            if _two_real or len({_forget_doc_key(_s).rpartition("/")[0] for _s in doc_exact}) > 1:
+                _ambiguous_docs = set(doc_exact)
                 doc_partial = sorted(set(doc_partial) | set(doc_exact))
                 doc_exact = []
         for match in doc_exact:
@@ -4743,7 +5877,8 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
             # caller to re-issue with one of the names shown leaves the rest
             # unreachable — the same defect the disk report was fixed for,
             # repeated here because this report was written from it.
-            _shown_docs = sorted(doc_partial)[:10]
+            _shown_docs = [("./" + _d if _d in _ambiguous_docs and "/" not in _forget_doc_key(_d, fold_sandbox=_d not in _apart) else _d)
+                           for _d in sorted(doc_partial)[:10]]
             _more_docs = (f" (+{len(doc_partial) - len(_shown_docs)} more; "
                           f"narrow the target to see them)"
                           if len(doc_partial) > len(_shown_docs) else "")
@@ -4788,14 +5923,18 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
                 word_cands = []
                 literal_hits = []
                 _mirrors = _profile_mirror_texts(profile_memory)
+                _nearest = set()          # every row the nearest-neighbour query judged
                 if cand.get('ids'):
                     for i, dist in enumerate(cand['distances'][0]):
                         doc_text = cand['documents'][0][i]
                         mem_id = cand['ids'][0][i]
                         meta = cand['metadatas'][0][i] or {}
                         m_type = meta.get('type', 'auto')
+                        _nearest.add(mem_id)
                         if m_type in _FORGET_PROTECTED_TYPES:
                             continue  # belt-and-braces vs the where scope
+                        if is_conversation_archive(doc_text, meta):
+                            continue  # §5AS: the archive leg below judges these, by one rule
                         if m_type == "identity" and str(doc_text).strip() in _mirrors:
                             continue  # KB review 10-30: a profile field's mirror — the field is the item
                         # Fresh review (§4KW): 0.8/0.6 deleted UNRELATED owner
@@ -4847,6 +5986,54 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
                 from ..memory.request_text import content_words
                 _distinct = {w for w in content_words(sweep_target_lc)
                              if w not in _FORGET_HUB_WORDS and len(w) >= 2}
+                # §5AS (V1/F1): the nearest 20 are not "every fact that names it" — 28 facts about one
+                # person, 8 survived a forget that answered "done", and recall (pool 30) showed them.
+                # EVERY forgettable row is tested for the literal mention, with the same whole-word
+                # matcher; the nearest-neighbour query above stays for what does not name it. Only for a
+                # target that names an entity: hub and attribute words ("user", "address") stand in
+                # hundreds of rows and are a choice between the nearest ones, as before.
+                archive_hits = []
+                if _distinct and not _distinct <= _FORGET_ATTRIBUTE_WORDS:
+                    try:
+                        for mem_id, doc_text, meta in _scan_rows(
+                                memory_system.collection, {"type": {"$nin": _FORGET_PROTECTED_TYPES}}):
+                            if mem_id in _nearest or is_conversation_archive(doc_text, meta):
+                                continue
+                            if meta.get("type") == "identity" and doc_text.strip() in _mirrors:
+                                continue
+                            if _value_mentions_target(doc_text, sweep_target_lc):
+                                literal_hits.append((mem_id, doc_text))
+                        # §5AS (V2): the conversation summaries the pruner archived — typed `episode` with
+                        # no row in the episode store, so nothing else can remove them
+                        for mem_id, doc_text, meta in _scan_rows(
+                                memory_system.collection, {"type": {"$in": list(ARCHIVE_ROW_TYPES)}}):
+                            if is_conversation_archive(doc_text, meta) and _value_mentions_target(
+                                    doc_text, sweep_target_lc):
+                                archive_hits.append((mem_id, doc_text))
+                    except Exception as _se:  # noqa: BLE001 — said, never passed over
+                        logger.warning("forget: the full scan for %r failed (%s: %s)", sweep_target_lc,
+                                       type(_se).__name__, _se)
+                        hits.append("⚠️ Sweep: NOT every stored fact could be checked for '" + sweep_target_lc
+                                    + "' (the store could not be read through) — only the nearest ones "
+                                    "were. Run the forget again.")
+                # §5AS r2 (F2-M3): a summary is the record of a whole conversation, so a MENTION is no reason
+                # to delete it ("forget ferry" took the summary of a talk about Elena's trip) — the episode
+                # rule (leg 4b): removed for a person of the owner's family, otherwise listed and kept
+                if _family_person and not _quals:
+                    for mem_id, doc_text in archive_hits:
+                        memory_system.collection.delete(ids=[mem_id])
+                        deleted_local += 1
+                        hits.append("✅ Sweep: Forgot the conversation summary: '"
+                                    + " ".join(doc_text[len(ARCHIVE_PREFIX):].split())[:40] + "...'")
+                elif archive_hits:
+                    _pl = _FORGET_PLAN.get()
+                    if _pl is not None:
+                        for mem_id, doc_text in archive_hits:
+                            _pl.add("fact", {"id": mem_id}, "conversation summary "
+                                    + repr(" ".join(doc_text[len(ARCHIVE_PREFIX):].split())[:80]), default=False)
+                    hits.append(f"ℹ️ Sweep: {len(archive_hits)} conversation summar"
+                                f"{'y mentions' if len(archive_hits) == 1 else 'ies mention'} '{sweep_target_lc}' "
+                                "— kept (a summary is a record of a whole conversation, not a fact about it).")
                 if literal_hits and (not _distinct or (
                         len(literal_hits) > 1 and _distinct <= _FORGET_ATTRIBUTE_WORDS)):
                     word_cands = [(i, t, 1.0) for i, t in literal_hits] + word_cands
@@ -4985,6 +6172,11 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
                                       + (" …" if len(_kept) > 5 else "") + ".")
                 else:
                     deleted_edges = await asyncio.to_thread(graph_memory.delete_by_target, _entity)
+                    _soft = getattr(graph_memory, "last_soft_expired", 0)
+                    if isinstance(_soft, int) and _soft > 0:        # §5AS (G6): hidden is not deleted — say so
+                        report.append(f"⚠️ Graph: {_soft} edges naming '{clean_target}' were HIDDEN, not deleted "
+                                      f"(too many matched to delete at once, or the archive could not be "
+                                      f"written) — they are still in the graph file.")
             if deleted_edges > 0:
                 report.append(f"✅ Graph: Severed {deleted_edges} topological edges related to '{clean_target}'.")
         except Exception as e: report.append(f"⚠️ Graph Error: {e}")
@@ -5019,6 +6211,7 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
         # Vector: delete facts that literally name the related entity.
         try:
             _mirrors_x = _profile_mirror_texts(profile_memory)
+            _scan_failed: list = []
 
             def _literal_sweep(_t=extra):
                 with memory_system._get_lock() if hasattr(memory_system, "_get_lock") else _NullCM():
@@ -5028,13 +6221,28 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
                         query_texts=[_t], n_results=20,
                         where={"type": {"$nin": _FORGET_PROTECTED_TYPES}})
                     n = 0
+                    # §5AS (V1): the same rule as the primary sweep — every row is tested, not the
+                    # nearest 20 (the query's rows first, then the rest of the store)
+                    rows = []
                     if cand.get('ids'):
                         for i in range(len(cand['ids'][0])):
-                            doc_text = cand['documents'][0][i]
-                            mem_id = cand['ids'][0][i]
-                            meta = (cand.get('metadatas') or [[]])[0][i] or {}
+                            rows.append((cand['ids'][0][i], cand['documents'][0][i],
+                                         (cand.get('metadatas') or [[]])[0][i] or {}))
+                    _have = {r[0] for r in rows}
+                    try:
+                        rows += [r for r in _scan_rows(memory_system.collection,
+                                                       {"type": {"$nin": _FORGET_PROTECTED_TYPES}})
+                                 if r[0] not in _have]
+                    except Exception as _se:  # noqa: BLE001
+                        logger.warning("forget: the full scan for %r failed (%s: %s)", _t,
+                                       type(_se).__name__, _se)
+                        _scan_failed.append(str(_t))
+                    if rows:
+                        for mem_id, doc_text, meta in rows:
                             if meta.get('type') in _FORGET_PROTECTED_TYPES:
                                 continue
+                            if is_conversation_archive(doc_text, meta):
+                                continue      # a summary of a whole conversation, on a name the owner did not say
                             if meta.get('type') == "identity" and str(doc_text).strip() in _mirrors_x:
                                 continue      # KB review 10-30: a profile field's mirror
                             # §4R R2: `synthesis` is forgettable when the user
@@ -5058,6 +6266,9 @@ async def tool_unified_forget(target: str = None, sandbox_dir: Path = None, memo
             n_vec = await asyncio.to_thread(_literal_sweep)
             if n_vec:
                 report.append(f"✅ Vector: Wiped {n_vec} fact(s) mentioning related entity '{extra}'.")
+            if _scan_failed:
+                report.append(f"⚠️ Vector: NOT every stored fact could be checked for the related entity "
+                              f"'{extra}' — only the nearest ones were. Run the forget again.")
         except Exception as e:
             report.append(f"⚠️ Vector (expansion) Error: {e}")
 
@@ -5167,10 +6378,37 @@ async def _forget_traces(report, clean_target, memory_system, profile_memory) ->
 #: §4PF (K12): document names being ingested by the tool right now
 _TOOL_INGEST_IN_FLIGHT: set = set()
 _TOOL_INGEST_LOCK = _threading.Lock()
-_SCRATCH_RESERVED_PREFIXES = ("__", "_swarm_task_id::", "_checkpoint_t", "proj::",
-                              "_session_", "_promotion_")   # §4PE: the runtime's counters
+# §4PE: the runtime's counters; §5AS (G2): ONE list, in the store — its capacity rule reads the same one
+from ..memory.scratchpad import RUNTIME_KEY_PREFIXES as _SCRATCH_RESERVED_PREFIXES
 #: the scope background requests write into — never shown in an owner prompt
-SCRATCH_BACKGROUND_NS = "bg"
+from ..memory.scratchpad import RUNTIME_NAMESPACE as SCRATCH_BACKGROUND_NS  # "bg" (§5AS G2: one name)
+
+
+def _reset_document_records(memory_system) -> list:
+    """§5AS (K5): the per-document records `VectorMemory.delete_document_by_name` drops for ONE document,
+    dropped for ALL of them — beside the catalogue, the outlines and the keep/temp records, which
+    `reset_all` empties itself: the ordered-text sidecars. Returns what could NOT be removed (named in the
+    reply). The caller holds the store lock. The in-progress ingest marks stay: at this point they are
+    this process's own running ingests, and a crash before one ends must still roll it back.
+    `tests/test_5as_forget.py` compares the two paths file by file, so a record added to the one and
+    not to the other fails there."""
+    stuck = []
+    outlines = getattr(memory_system, "outlines_file", None)
+    if isinstance(outlines, Path):
+        folder = outlines.parent / "document_text"
+        try:
+            names = sorted(folder.iterdir()) if folder.is_dir() else []
+        except OSError as e:
+            names = []
+            stuck.append(f"{folder.name}/ ({type(e).__name__})")
+        for f in names:
+            try:
+                if f.is_file() or f.is_symlink():
+                    f.unlink()
+            except OSError as e:
+                logger.warning("reset_all: %s not removed (%s)", f.name, e)
+                stuck.append(f"{folder.name}/{f.name}")
+    return stuck
 
 
 def _scratch_reserved(key) -> bool:
@@ -5266,7 +6504,9 @@ async def tool_scratchpad(action: str = None, scratchpad: Scratchpad = None, key
     elif action == "get":
         if not key:
             return "SYSTEM ERROR: 'key' is required for scratchpad get."
-        val = scratchpad.get(key)
+        # §5AS (G9): a probe may READ what the owner may read, and its read changes nothing — a plain
+        # `get` renews the note's lifetime and writes `accessed_at`, so test traffic kept a note alive
+        val = scratchpad.get(key, renew=False) if kind == "probe" else scratchpad.get(key)
         # Distinguish "stored a falsy value (0/''/False)" from "missing" —
         # `if val` reported a legit 0/""/[] as not-found.
         if val is None:
@@ -5813,8 +7053,13 @@ async def tool_update_profile(category: str = None, key: str = None, value: str 
                     return f"NOOP: Profile already has {category}.{key} = {value}. No change applied."
                 # a single-value field being REPLACED: the model is told what
                 # it overwrote (third review — "(was: …)" never reached it)
-                from ..memory.profile import _SINGLETON_KEYS as _SK
-                if existing is not None and not isinstance(existing, list) and key_lc in _SK:
+                # §5AS (P4 = F2): single-valued is decided by the FIELD (`is_single_valued`: birthdate, city,
+                # blood_type, wife_name … not only location and employer). What failed: a corrected birth
+                # date was kept beside the old one, both shown as current, and the reply was a bare
+                # "SUCCESS: Profile updated." Any other key keeps both values (a list).
+                from ..memory.profile import is_single_valued as _single
+                if (existing is not None and not isinstance(existing, list) and str(existing).strip()
+                        and _single(key_lc, cat_lc)):
                     _was_note = f" (was: {str(existing)[:200]!r})"
         except Exception:
             pass
@@ -5917,7 +7162,8 @@ def _video_retention_note(memory_system, res, had_before) -> str:
     """§4PP: a video transcript is TEMPORARY unless the owner's own message
     asks to keep it (operator 2026-10-16: summarised videos must not stay in
     the knowledge base). A document already kept permanently stays so.
-    Returns the line appended to the tool result ("" when nothing applies)."""
+    Returns the line appended to the tool result ("" when nothing applies).
+    ``had_before``: the library's names before this call (None = unknown)."""
     try:
         from ..memory import temp_documents as TD
         from ..memory.youtube_ingest import existing_document_for
@@ -5931,7 +7177,8 @@ def _video_retention_note(memory_system, res, had_before) -> str:
             return ""                                   # r1 m3: a failed ingest renews nothing
         vid = getattr(res, "video_id", "") or ""
         name = getattr(res, "filename", "") or (
-            existing_document_for(vid, memory_system.get_library() or []) if vid and memory_system else "")
+            existing_document_for(vid, memory_system.get_library() or [], memory_system)
+            if vid and memory_system else "")
         if not name or memory_system is None or name not in (memory_system.get_library() or []):
             return ""
         from ..utils.provenance import user_message
@@ -5943,7 +7190,16 @@ def _video_retention_note(memory_system, res, had_before) -> str:
         if entry.get("kept_at"):
             return ""                                   # the owner kept it
         # (an older transcript with no entry is temporary too — the sweep
-        # marks those the same way; `had_before` only words the note)
+        # marks those the same way)
+        # §5AS (K6): temporary only when the STORE says this document is that video's
+        # transcript (the `video_id` the ingest wrote, the sweep's own test) — never by its
+        # name. A document the owner ingested from a file called `yt-<id>.…` carries none,
+        # and a later request for the link must not put an expiry on it.
+        # A document this very call created (not in ``had_before``) is the ingest's own
+        # product and needs no second proof (its outline is written best-effort).
+        _fresh = isinstance(had_before, (set, frozenset, list, tuple)) and name not in had_before
+        if not _fresh and (not vid or TD.stored_video_id(memory_system, name) != str(vid)):
+            return ""
         exp = TD.mark(memory_system, name, reason="video transcript")
         if exp is None:
             return ""
@@ -6159,20 +7415,60 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                     f"Error: '{_claim}' is already being ingested — wait for that call to finish "
                     f"(nothing was changed).", world_changed=False, reason_code="kb_ingest_in_flight")
             _TOOL_INGEST_IN_FLIGHT.add(_claim)
-        try:
-            _had_docs = await asyncio.to_thread(_library_names, memory_system)
-            _ingested = await tool_gain_knowledge(
-                filename, sandbox_dir, memory_system,
-                tor_proxy=kwargs.get("tor_proxy"), language=kwargs.get("language"))
-            if isinstance(_ingested, str):
-                _ingested += await asyncio.to_thread(_test_ingest_retention, memory_system, _had_docs, _ingested)
-            return _declare_ingest(_ingested)
-        finally:
+        def _release():
             with _TOOL_INGEST_LOCK:
                 _TOOL_INGEST_IN_FLIGHT.discard(_claim)
+        _run = _IngestRun()
+
+        async def _ingest_call():
+            try:
+                _had_docs = await asyncio.to_thread(_library_names, memory_system)
+                _ingested = await tool_gain_knowledge(
+                    filename, sandbox_dir, memory_system,
+                    tor_proxy=kwargs.get("tor_proxy"), language=kwargs.get("language"), _run=_run)
+                if isinstance(_ingested, str) and not isinstance(_ingested, ToolOutcome):
+                    _ingested += await asyncio.to_thread(_test_ingest_retention, memory_system, _had_docs,
+                                                         _ingested)
+                return _declare_ingest(_ingested)
+            except asyncio.CancelledError:
+                # §5AS (K1): stopped at ANY point of the call, the answer was never read:
+                # the document this call wrote goes (see `_IngestRun`)
+                _run.abort(memory_system)
+                raise
+            finally:
+                # …and the claims (the typed name's and the document's) are held until that
+                # cleanup is over, so a retry cannot start while the stopped worker is
+                # still writing
+                _run.release()
+                _run.after(_release)
+
+        # §5AS r2 (K2-m10): the ingest runs as a task of its own, so that what cancels THIS
+        # call decides its fate. A STOP (the owner's stop of the turn or of the tool call)
+        # is passed on: the ingest is aborted and rolled back. A client that merely went
+        # away (the stream closed, `tool_stop.client_gone`) is not a stop: the ingest
+        # finishes in the background, as a whole document, as it did before §5AS.
+        _work = asyncio.ensure_future(_ingest_call())
+        try:
+            return await asyncio.shield(_work)
+        except asyncio.CancelledError:
+            if _work.done():
+                raise
+            try:
+                from ..utils.tool_stop import client_gone as _client_gone
+                _left = bool(_client_gone())
+            except Exception:  # noqa: BLE001 — unknown: a stop
+                _left = False
+            if _left:
+                logger.warning("ingest of %s: the client went away; the ingest finishes in the background", _claim)
+                _work.add_done_callback(_ingest_finished_unread)
+            else:
+                _work.add_done_callback(_ingest_stopped_unread)
+                _work.cancel()
+            raise
 
     elif action == "forget":
-        _said = {k: kwargs.get(k) for k in ("self_model", "journal", "session_store", "scratchpad")}      # §4YV
+        _said = {k: kwargs.get(k) for k in ("self_model", "journal", "session_store", "scratchpad",
+                                            "experience_memory")}      # §4YV; §5AS G8
         # §4UK: with `confirm` (a token from a LIST or a kept-items line) it deletes exactly those items;
         # without, the sweep deletes its default list at once (items='list' only lists).
         if kwargs.get("confirm"):
@@ -6186,7 +7482,11 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
             "<the topic to erase>")
         if err:
             return err
-        subject = _norm_doc_name(subject)
+        # §5AS (K4): NOT `_norm_doc_name` — it takes a leading `./` off, and the forget's own replies print
+        # `./name` for a file or document at the top that shares its name with one deeper down ("forget it
+        # by the exact name shown here"). Without the `./` that name is the ambiguous one again, for ever.
+        # The sweep reads the shape from the raw target and compares by `_forget_doc_key` itself.
+        subject = str(subject).strip()
         _sel0 = kwargs.get("items") or "all"
         # §4UK: no confirmation — the sweep runs and deletes the default list (or `items`) at once
         return await forget_preview(subject, sandbox_dir, memory_system, kwargs.get("profile_memory"),
@@ -6234,8 +7534,21 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
         # record (free); a document with none says so and names the call
         # that builds it, rather than silently reporting nothing.
         if not memory_system: return "Error: Memory system is disabled."
-        library = await asyncio.to_thread(memory_system.get_library)
-        library = library or []
+        # §5AS (R12): an unreadable catalogue is said, never "No docs."; (K11) an expired
+        # temporary document is not listed (and is removed here when the store allows)
+        library, _lib_ok = await asyncio.to_thread(documents_on_file, memory_system)
+        if not _lib_ok:
+            return ToolOutcome.failed(
+                "Error: the list of documents could not be read (a storage fault, not an empty library). "
+                "Nothing was changed; do not tell the user there are no documents.",
+                reason_code="kb_library_unreadable")
+        try:
+            from ..memory import temp_documents as _TDx
+            _all = await asyncio.to_thread(memory_system.get_library) or []
+            for _old in [d for d in _all if isinstance(_all, list) and d not in library]:
+                await asyncio.to_thread(_TDx.remove_expired, memory_system, _old, None, sandbox_dir)
+        except Exception:  # noqa: BLE001
+            pass
         if not library:
             return "No docs."
         lines = [f"LIBRARY CONTENTS ({len(library)} files):"]
@@ -6277,11 +7590,29 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
             return _blk
         from ..memory import temp_documents as _TD
         _name = str(kwargs.get("filename") or kwargs.get("target") or "").strip()
-        _lib = await asyncio.to_thread(memory_system.get_library) or []
-        if _name not in _lib:
+        _lib, _unreadable = await asyncio.to_thread(_library_for_lookup, memory_system)     # r2 (K2-m7)
+        if _unreadable is not None:
+            return _unreadable
+        # r2 (K2-m5): the same document under another spelling of its name (the folder may
+        # hold "Ελένη.txt" in another Unicode form than the one typed) is that document
+        _stored = _same_document(_name, _lib)
+        if _stored is None:
             return ToolOutcome.rejected(f"Error: '{_name}' is not in the knowledge base. Documents: "
                                         + (", ".join(_lib[:20]) or "none") + ".", reason_code="keep_unknown_doc")
+        _name = _stored
         from ..utils.logging import request_kind as _rk_keep
+        # §5AS (K11): past its date a temporary document is not there to keep — except
+        # (r2, K2-m9) for the OWNER, in his own turn, while it has not been removed yet:
+        # "keep it" said a day late deleted the transcript he had just asked to keep.
+        _exp = await asyncio.to_thread(_TD.expired, memory_system, _name)
+        if _exp is not None and _rk_keep() == "owner":
+            if not await asyncio.to_thread(_TD.keep, memory_system, _name):
+                return ToolOutcome.failed(f"Error: '{_name}' could not be marked as kept.", reason_code="keep_failed")
+            return (f"SUCCESS: '{_name}' is kept in the knowledge base — it will not be removed. (It had "
+                    f"expired on {_TD.expiry_note(_exp)} and was due for removal; it stays.)")
+        _gone = await asyncio.to_thread(_expired_refusal, memory_system, _name, sandbox_dir)
+        if _gone:
+            return ToolOutcome.rejected(_gone, reason_code="keep_expired_doc")
         # §4PP r2 M2: no word list here — two rounds of one flipped both ways
         # ("yes please" to "shall I keep it?", "add it to my notes" refused;
         # "keep it in English" kept). The OWNER's turn is the gate; the
@@ -6299,9 +7630,12 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
 
     elif action == "reset_all":
         if not memory_system: return "Error: Memory system is disabled."
-        # (profile-writes review) one model call wiped the vector store and
-        # the graph. Only when THIS turn's request asks for it in words —
-        # never inferred from "clean up", "forget that", a lesson or a plan.
+        # (profile-writes review) one model call wipes the vector store and
+        # the graph. §5AS (K12): NOTHING here reads the request's words — the
+        # "only when this turn's request asks for it in words" wall was removed
+        # on purpose (§4UK / §4YB). The gates are `_member_block` (not a
+        # member) and `_confirm_allowed` (the owner's own turn); whether the
+        # owner asked for a wipe is the model's reading of his message.
         _blk = _member_block()
         if _blk is not None:
             return _blk
@@ -6346,6 +7680,7 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
             deleted = 0
             failed_batches = 0
             orphaned: dict = {}
+            leftovers: list = []
             with _lock:
                 # ids AND metadatas in ONE scan. `include=["metadatas"]`
                 # returns both (chroma always sends ids), so the orphan
@@ -6470,10 +7805,14 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                         _TD.clear(memory_system, held=True)     # inside the wipe's own lock span
                     except Exception:  # noqa: BLE001
                         pass
-            return deleted, failed_batches, orphaned, incomplete
+                    # §5AS (K5): …and everything else `delete_document_by_name` removes per document.
+                    # The ordered text of a recording (`document_text/<sha1>.json`: the whole
+                    # transcript) outlived the wipe, and nothing ever reaped it.
+                    leftovers.extend(_reset_document_records(memory_system))
+            return deleted, failed_batches, orphaned, incomplete, leftovers
 
         try:
-            deleted, failed_batches, orphaned, report_note_incomplete = (
+            deleted, failed_batches, orphaned, report_note_incomplete, _leftovers = (
                 await asyncio.to_thread(_wipe))
         except Exception as e:
             return f"Error: failed to enumerate vector store: {e}"
@@ -6500,6 +7839,9 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
             except Exception as e:  # noqa: BLE001
                 __import__("logging").getLogger("GhostAgent").warning(f"reset_all correction-queue wipe failed: {e}")
         note = ""
+        if _leftovers:
+            note += (" NOTE: NOT removed, still on disk: " + ", ".join(_leftovers[:10])
+                     + (f" (+{len(_leftovers) - 10} more)" if len(_leftovers) > 10 else "") + ".")
         if report_note_incomplete:
             note += (" NOTE: the store returned fewer metadata rows than ids,"
                     " so the list of orphaned records below is incomplete.")
@@ -6515,6 +7857,10 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
                 f"PARTIAL: Wiped {deleted} entries; {failed_batches} "
                 f"batch(es) failed and were left in place.{note}",
                 world_changed=True, reason_code="wipe_partial")
+        if _leftovers:
+            # §5AS (K5): not "Success" over a transcript that is still on disk
+            return ToolOutcome.partial(f"PARTIAL: Wiped {deleted} entries, but not everything went.{note}",
+                                       world_changed=True, reason_code="wipe_partial")
         return f"Success: Wiped clean ({deleted} entries removed).{note}"
 
     elif action == "erase_all":

@@ -41,6 +41,28 @@ _SINGLETON_KEYS = {
     "employer", "company", "job", "occupation", "nationality",
 }
 
+# §5AS (P4 = F2): more keys a second write CORRECTS, because a person has ONE of them by nature. What failed:
+# `birthdate` 1980 then 1981 were both kept and both shown as current (only `birthday` was a singleton), and so
+# were two cities, two blood types. Round 1 also made every `<who>_name`, every birth key, `phone_number` and
+# `doctor` single: a second son, a work phone and a cardiologist then REPLACED the first (review r2) — removed.
+# Unlike `_SINGLETON_KEYS`, these replace only a stored SINGLE value: a list someone put there is kept.
+_ONE_BY_NATURE_KEYS = frozenset({"city", "hometown", "marital_status", "blood_type", "job_title", "weight",
+                                 "height", "salary"})
+_ONE_OF_A_KIND_PEOPLE = ("wife", "husband", "spouse", "partner", "mother", "father")
+_ONE_BY_NATURE_KEYS |= frozenset(f"{who}_{what}" for who in _ONE_OF_A_KIND_PEOPLE for what in ("name", "birthdate"))
+#: the owner's own birth date: one, when it stands under `root` (`relationships.birthdate` names nobody)
+_OWN_BIRTH_KEYS = frozenset({"birthdate", "birth_date", "birthday", "date_of_birth", "dob"})
+
+
+def is_single_valued(key, category="") -> bool:
+    """§5AS (P4): does ``category.key`` hold one value, so that a second write replaces the first? The keys of
+    `_SINGLETON_KEYS`, the keys of `_ONE_BY_NATURE_KEYS` (`city`, `blood_type`, `wife_name`, `mother_birthdate`)
+    and the owner's own birth date under `root`. Any other key (`son_name`, `phone_number`, `doctor`,
+    `son_birthdate`, `hobbies`) keeps every value it is given."""
+    k = re.sub(r"[\s-]+", "_", str(key or "").strip().lower())
+    return (k in _SINGLETON_KEYS or k in _ONE_BY_NATURE_KEYS
+            or (k in _OWN_BIRTH_KEYS and str(category or "").strip().lower() == "root"))
+
 # Upper bound on how many values a MERGING (multi-valued) key may hold.
 # Nothing capped these before: every merged key grew without limit and is
 # rendered inline by get_context_string() into every system prompt, so an
@@ -291,6 +313,19 @@ AGE_KEYS = frozenset({"age", "user_age", "my_age", "current_age", "years_old", "
 _OWNER_CATEGORIES = frozenset({"root", "identity", "personal", "user", "owner", "me", "profile", "about"})
 
 
+#: §5AS (P9): a value that is nothing but an age: "47", "~47", "9 years", "4 months old"
+_AGE_VALUE_RE = re.compile(r"~?\s*(\d{1,3})(?:\s*(years?|yrs?|months?|mos?|weeks?|wks?|days?))?(?:\s+old)?\.?", re.IGNORECASE)
+
+
+def age_key_prefix(key) -> Optional[str]:
+    """§5AS (P9): whose age a key holds: "" for the field's own subject (`age`, `user_age`), "son" for
+    `son_age`, None when the key is no age key."""
+    k = re.sub(r"[\s-]+", "_", str(key or "").strip().lower())
+    if k in AGE_KEYS:
+        return ""
+    return k[:-4] if k.endswith("_age") and len(k) > 4 else None
+
+
 def stated_age(value) -> Optional[int]:
     """§4VS-5: the age in years a profile VALUE states ("47", "47 years old",
     "born ~1979-05"), or None when it states none or more than one number."""
@@ -344,6 +379,14 @@ def _number_revision(a: str, b: str) -> bool:
     ma = " ".join(_DIGITS_RE.sub("#", a).lower().split())
     mb = " ".join(_DIGITS_RE.sub("#", b).lower().split())
     return ma == mb and len(re.findall(r"[^\W\d_]{3,}", ma)) >= 2
+
+
+#: §5AS (R1): the ``{{PROFILE}}`` block when the profile file could not be read
+PROFILE_UNREADABLE = ("(THE OWNER'S PROFILE COULD NOT BE READ this time: the file is unreadable or missing. This is a "
+                      "read failure, not an empty profile: nothing about the owner is shown here, stored facts that "
+                      "cannot be checked against it are withheld from memory lookups, and a fact must not be "
+                      "reported as \"not stored\". If the owner asks about themselves, say the profile could not "
+                      "be read.)")
 
 
 class ProfileMemory:
@@ -637,24 +680,50 @@ class ProfileMemory:
         # words stand beside the number: "BMW 320" and "BMW 520" stay two cars.
         return _number_revision(a, b)
 
+    #: §5AS (P3): a category that names ONE PERSON other than the owner: a SINGULAR relation word, "my" / "our"
+    #: before it or not, a name (one or two words) after it or not (`wife`, `my_mother`, `brother_markos`,
+    #: `friend_nikos`, `partner`). What failed: the synonym map ignored the category, so
+    #: update_profile(category="brother_markos", key="wife", value="Danae") replaced the owner's own wife. Only
+    #: such a category keeps its key as given; every other one maps as before the review: `people`, `contacts`,
+    #: `personal_info`, `vehicles`, `health`, `pet`, a made-up one (round 1 mapped under a fixed list of categories
+    #: only, and `vehicles.car` became a second home for the car: review r2), and every plural or collective —
+    #: `kids`, `children`, `siblings`, `parents`, `family`, `family_members`, `team`, `clients` name no one person
+    #: (round 2 took the plurals of the relation words too, and `kids.son` became a second home for the son:
+    #: review r3).
+    _ONE_PERSON = (r"(?:friend|buddy|mate|husband|wife|spouse|partner|girlfriend|boyfriend|fiancee?|boss|manager|"
+                   r"colleague|co-?worker|neighbou?r|son|daughter|kid|child|baby|mother|father|mom|mum|dad|parent|"
+                   r"brother|sister|sibling|cousin|uncle|aunt|grand(?:mother|father|ma|pa|parent)|nephew|niece|"
+                   r"roommate|flatmate|landlord|doctor|teacher|client|(?:mother|father|brother|sister)-in-law)")
+    #: ("ex" alone, or in front of the relation word: `ex`, `ex_wife`, `ex_wife_irini`; `ex_employer` is no person.
+    #: The word after the relation is not checked to be a name: `partner_info` is read as the partner's too.)
+    _PERSON_CATEGORY = re.compile(r"(?:(?:my|our)[\s_-]+)?(?:ex|(?:ex[\s_-]+)?" + _ONE_PERSON
+                                  + r"(?:[\s_-]+[^\W\d_]+){0,2})", re.IGNORECASE)
+
+    @classmethod
+    def _names_a_person(cls, cat: str) -> bool:
+        return bool(cls._PERSON_CATEGORY.fullmatch(cat))
+
     @classmethod
     def canonicalize(cls, category: str, key: str):
         """(category, key) → the canonical (category, key) this store will
-        actually file the value under. Idempotent; safe on unmapped keys."""
+        actually file the value under. Idempotent; safe on unmapped keys.
+        The synonym map is skipped under a category that names another person (§5AS)."""
         cat = str(category or "").strip().lower()
         k = str(key or "").strip().lower()
-        if k in cls._CANONICAL_FIELD_MAP:
+        if k in cls._CANONICAL_FIELD_MAP and not cls._names_a_person(cat):
             return cls._CANONICAL_FIELD_MAP[k]
         return cat, k
 
     @staticmethod
-    def birth_age(fields):
+    def birth_age(fields, prefix: str = ""):
         """§4VS-5: ``(key, age in whole years, the stored text)`` for the birth
         date among one category's ``fields``, or None when it holds none or the
-        date gives no age."""
+        date gives no age. ``prefix`` (§5AS): whose — "son" reads `son_birthdate`."""
         if not isinstance(fields, dict):
             return None
-        for key in (k for b in BIRTH_KEYS for k in fields if re.sub(r"[\s-]+", "_", str(k).strip().lower()) == b):
+        _pre = f"{prefix}_" if prefix else ""
+        for key in (k for b in BIRTH_KEYS for k in fields
+                    if re.sub(r"[\s-]+", "_", str(k).strip().lower()) == _pre + b):
             item = fields.get(key)
             if item is None:
                 continue
@@ -761,7 +830,12 @@ class ProfileMemory:
             if self._degraded or self._other_writer():
                 return _DEGRADED_MSG
             cat, k = str(category).lower(), str(key).lower()
-            cur = (data.get(cat) or {}).get(k)
+            sub = data.get(cat)
+            cur = sub.get(k) if isinstance(sub, dict) else None
+            if cur is None:
+                # §5AS (P12): a field that does not exist holds no item. What failed: remove_item("root",
+                # "nokey", "None") compared the text "None" with the missing value's str() and raised KeyError.
+                return f"No item {item_text!r} in {cat}.{k}"
             items = cur if isinstance(cur, list) else [cur]
             keep = [i for i in items if str(unwrap(i)) != str(item_text)]
             if len(keep) == len(items):
@@ -818,6 +892,11 @@ class ProfileMemory:
         request and the owner's sentence behind this write, for the ledger;
         an in-turn writer may omit it (the live request is read instead).
 
+        §5AS (P4): a second, different value REPLACES the first (the old one is
+        kept as `previous` and named in the result, "(was: …)") only when the
+        field is single-valued (`is_single_valued`). Every other field keeps
+        both values as a list.
+
         ``as_of`` defaults to now — the caller is telling us this fact NOW.
         It is explicit so the backfill script can attribute a recovered
         date, and so tests can write a value as of a past day. Operates on
@@ -826,6 +905,9 @@ class ProfileMemory:
         """
         from ..utils.helpers import get_utc_timestamp
         with self._lock:
+            # §5AS (P9): an age is anchored to WHEN IT WAS SAID. What failed: update(…, as_of=<a past day>)
+            # anchored "9 years old" from today. No date given: today on the owner's clock.
+            _said_at = as_of
             as_of = as_of or get_utc_timestamp()
             data = self.load_raw()
             if self._degraded or self._other_writer():
@@ -854,7 +936,7 @@ class ProfileMemory:
             # delete()'s job, asked for explicitly.
             if _is_empty_value(value):
                 return f"Error: refusing to store an empty value for {cat}.{k} — nothing was changed."
-            v = _anchor(str(value).strip())
+            v = _anchor(str(value).strip(), said_at=_said_at)
 
             original_cat, original_key = cat, k
             cat, target_key = self.canonicalize(cat, k)
@@ -873,12 +955,14 @@ class ProfileMemory:
             # derived from it on every render), so an age that AGREES is not stored a second
             # time, and one that DISAGREES is not stored beside it: the profile would then say
             # "46 years old" and "~47 years old" in every prompt. The owner decides which is right.
-            if target_key in AGE_KEYS:
+            _age_of = age_key_prefix(target_key)
+            if _age_of is not None:
                 # the owner's own categories share the birth date kept under root
                 _fields = data.get(cat)
-                if self.birth_age(_fields) is None and cat in _OWNER_CATEGORIES:
+                if not _age_of and self.birth_age(_fields) is None and cat in _OWNER_CATEGORIES:
                     _fields = data.get("root")
-                _held = self.birth_age(_fields)
+                # §5AS (P9): `son_age` is read against `son_birthdate` of the same category
+                _held = self.birth_age(_fields, _age_of)
                 _said = stated_age(str(value))
                 if _held and _said is not None:
                     if self._ages_agree(_said, _held):
@@ -888,8 +972,18 @@ class ProfileMemory:
                             f"makes the age {_held[1]}, and this value says {_said}. Tell the owner the two "
                             f"disagree and ask which is right; if the birth date is wrong, update "
                             f"{_held[0]} with the date they give.")
+                # §5AS (P9): no birth date is held, so the age itself becomes the anchor. What failed:
+                # `age: 47` and `son_age: 9` were stored as constants and read back as current for ever.
+                _am = _AGE_VALUE_RE.fullmatch(v)
+                if _am and not _has_anchor(v):
+                    v = _anchor(f"{_am.group(1)} {_am.group(2) or 'years'} old", said_at=_said_at)
 
             # Ensure category exists as a dictionary
+            if cat in data and not isinstance(data[cat], dict) and not _is_empty_value(data[cat]):
+                # §5AS (P12): a category that holds a value of its own (a hand-edited file: "pets": ["Bruno"])
+                # was replaced by an empty object, and the value was lost without a word.
+                return (f"Error: {cat} holds a value of its own, not fields — nothing was changed. "
+                        f"Write the field under another category.")
             if cat not in data or not isinstance(data[cat], dict):
                 data[cat] = {}
 
@@ -900,7 +994,10 @@ class ProfileMemory:
             # always REPLACE; for everything else the merge behavior
             # below applies. (Module-level table — see _SINGLETON_KEYS.)
             _evicted = []
-            if target_key in _SINGLETON_KEYS:
+            # §5AS: …and for the keys that are one by nature (`is_single_valued`), unless the field already
+            # holds a LIST: that list is kept and the value is merged into it below.
+            if target_key in _SINGLETON_KEYS or (
+                    is_single_valued(target_key, cat) and not isinstance(data[cat].get(target_key), list)):
                 _prev = data[cat].get(target_key)
                 data[cat][target_key] = _wrap(v, as_of)
                 # a REPLACED value is kept beside the new one, not lost: a
@@ -1096,7 +1193,7 @@ class ProfileMemory:
                 res = AddOnlyResult("refused: no field named", refused=[(i, "no field named") for i in items])
                 self._log_refusals(category, key, res.refused)
                 return res
-            new = list(dict.fromkeys(_anchor(i) for i in items))     # the form update() would store
+            new = list(dict.fromkeys(_anchor(i, said_at=as_of) for i in items))     # the form update() would store (§5AS: as of when it was said)
             cap = _SINK_MAX_VALUES if (cat, k) in _SINK_KEYS else _MAX_VALUES_PER_KEY
             sub = data.get(cat)
             held = sub.get(k) if isinstance(sub, dict) else None
@@ -1477,6 +1574,9 @@ class ProfileMemory:
     def is_on_demand(self, category: str, key: str, fields: set = None, value=None) -> bool:
         f = fields if fields is not None else self.on_demand_fields()
         k = str(key).strip().lower()         # a hand-written "home " is the key `home` (§4WL r2)
+        # §5AS (R5): the CURRENT value. A stamped item ({"v", "as_of", "previous"}) was read as its whole text, so
+        # `root.location: Athens` left the prompt because the value BEFORE it was a street.
+        value = unwrap(value)
         return (f"{str(category).lower()}.{k}" in f or k.endswith(self.ON_DEMAND_SUFFIXES)
                 or bool(self._ADDRESS_KEY.search(k))
                 or (value is not None and (self._looks_like_street_address(value)
@@ -1510,6 +1610,18 @@ class ProfileMemory:
         and as terms they rewrote unrelated queries ("brown hair dye")."""
         from .egress import address_patterns, locality
         vals = self.address_values()
+        # §5AS (R1): a profile that could NOT be read has no address values: that is not "nothing to mask". The
+        # patterns of the last good read are kept; with none (unreadable since the start) it is said once.
+        if self._degraded:
+            last = getattr(self, "_last_scrubber", None)
+            if last is not None:
+                return last
+            if not getattr(self, "_no_scrubber_noted", False):
+                self._no_scrubber_noted = True
+                pretty_log("Profile Read Failed", "no home-address patterns: outbound calls are NOT masked until the "
+                           "profile reads again (while the file is there and unreadable, searches and page loads "
+                           "are refused: `egress_unmaskable`)", icon=Icons.USER_ID, level="WARNING")
+            return [], "nearby"
         area = ""
         for v in vals:
             loc = locality(v)
@@ -1519,7 +1631,22 @@ class ProfileMemory:
         if not area:
             root = (self.load() or {}).get("root") or {}
             area = str(root.get("location") or "").split(",")[0].strip() or "nearby"
-        return address_patterns(vals), area
+        self._last_scrubber = (address_patterns(vals), area)
+        return self._last_scrubber
+
+    def egress_unmaskable(self) -> bool:
+        """§5AS r2: True when the profile FILE IS THERE, could not be read, and no earlier read in this process left
+        address patterns (`egress_scrubber` has nothing to mask with). What failed: after a restart over a corrupt
+        profile the scrubber returned no patterns and a search carried the street address out, unmasked. Not for a
+        missing file (nothing to restore the patterns from; the store is write-protected and says so) and not for a
+        profile that reads: those send as before."""
+        self.load()                              # the state NOW: a file repaired since reads again
+        if not self._degraded or getattr(self, "_last_scrubber", None) is not None:
+            return False
+        try:
+            return self.file_path.exists()
+        except OSError:
+            return True
 
     def get_context_string(self, full: bool = False, only=None) -> str:
         """``full``: every field (the profile tools). Otherwise the on-demand
@@ -1548,6 +1675,9 @@ class ProfileMemory:
         """
         # RAW: the stamps are what the staleness marker is rendered from.
         data = self.load_raw()
+        # §5AS (R1): an unreadable profile rendered the default ("## Root: - name: User") with no word of failure
+        if self._degraded:
+            return PROFILE_UNREADABLE
         lines = []
         hidden = []
         _od = set() if full else self.on_demand_fields()
@@ -1622,7 +1752,9 @@ class ProfileMemory:
             _g = _derive(f"born {text}")
             if " → " in _g:
                 text = f"{text} → {_g.split(' → ', 1)[1]}"
-        marker = cls._staleness_marker(key, stamp_of(item))
+        # §5AS (P9): an anchored age (`age: born ~1979-06`) is derived anew on every render: it has no "as of"
+        marker = "" if age_key_prefix(key) is not None and _has_anchor(str(unwrap(item))) \
+            else cls._staleness_marker(key, stamp_of(item))
         return f"{text}{marker}"
 
     @staticmethod

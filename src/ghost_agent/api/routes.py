@@ -553,7 +553,8 @@ def _sse_is_stream_prefix(chunk) -> bool:
 
 
 from .bodies import BadBody, flag as _flag, parse_json as _parse_json, read_json_object, scrub_json as _scrub_json  # noqa: E402
-from .callers import PROBE as _PROBE, caller_kind as _caller_kind, log_safe as _log_safe  # noqa: E402
+from .callers import (PROBE as _PROBE, PROBE_ROW_MARK as _PROBE_ROW_MARK, caller_kind as _caller_kind,  # noqa: E402
+                      log_safe as _log_safe)
 from .callers import SELF_TEST_UA as _SELF_TEST_UA, key_ok as _key_ok, log_auth_rejected as _log_auth_rejected  # noqa: E402
 
 
@@ -1217,6 +1218,32 @@ def _client_request_id(request) -> "str | None":
     return raw
 
 
+def _note_client_gone(agent, request_id, task=None) -> None:
+    """§5AS r2 (K2-m10): the client went away while its turn ran, and the turn is about to be
+    cancelled for it. Noted (unless the turn was STOPPED: that is a stop) so that a tool
+    which can finish without a reader — a long transcription — is not rolled back as if the
+    owner had stopped it. See `utils.tool_stop.client_gone`.
+    r3 (T3-K3): noted under the id the turn RUNS under, read from the registry by the
+    turn's ``task`` — the route's own id is None for a plain stream without X-Request-ID
+    (the agent then makes one up) and is not the turn's when the registry had to make it
+    unique (`rid#2`); both made the disconnect a stop."""
+    try:
+        from ..core.turns import get_turn_registry
+        if task is not None:
+            for _t in get_turn_registry(agent).list():
+                if _t.task is task:
+                    request_id = _t.req_id
+                    break
+        if not request_id:
+            return
+        if get_turn_registry(agent).is_cancelled(request_id):
+            return
+        from ..utils.tool_stop import note_client_gone
+        note_client_gone(request_id)
+    except Exception:  # noqa: BLE001 — never break the close
+        pass
+
+
 def _sessions(context, agent=None):
     """The session store, with eviction wired to forget what is kept beside a session and
     to leave alone a session a request is running in."""
@@ -1701,6 +1728,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                         (content, created_time, req_id), _plain_ctx = _plain.result()
                     finally:
                         if not _plain.done():
+                            _note_client_gone(agent, request_id, _plain)      # §5AS r2 (K2-m10): not a stop
                             _plain.cancel()    # the client went away mid-turn (parity: the await was cancelled)
                     _restore_turn_context(_plain_ctx)
                 else:
@@ -1782,6 +1810,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                                         name="session-cut")
                                 except Exception:  # noqa: BLE001 — never break the close
                                     pass
+                            _note_client_gone(agent, request_id, _turn)       # §5AS r2 (K2-m10): not a stop
                             _turn.cancel()     # the client went away mid-turn (parity: the await was cancelled)
                         elif not _taken and not _turn.cancelled() and _turn.exception() is None:
                             # r9: the client hung up at a tap frame and the turn FINISHED before
@@ -3461,7 +3490,13 @@ async def load_workspace(request: Request, file: UploadFile = File(...)):
             try:
                 scratchpad.clear()
                 # namespace-preserving; the legacy flat shape lands in the GLOBAL scope
-                scratchpad.restore_state(session.get("scratchpad") or {})
+                _sp_given = session.get("scratchpad") or {}
+                _sp_done = scratchpad.restore_state(_sp_given)
+                if isinstance(_sp_done, int) and _sp_done < len(_sp_given):     # §5AS r2 (S2-m5)
+                    report["unrestored"].append({
+                        "path": "session.json",
+                        "reason": f"{len(_sp_given) - _sp_done} of {len(_sp_given)} scratchpad note(s) were not "
+                                  f"restored (the scratchpad is full)"})
             except Exception:
                 _eid = _log_internal_error("workspace/load scratchpad")
                 report["unrestored"].append({
@@ -4070,6 +4105,79 @@ async def notifications_ack(request: Request):
                          "watermark": watermark})
 
 
+def _resolve_fragment(memory, match: str):
+    """The ONE row ``match`` names, by the store's own rule (`VectorMemory.correct_fragment` /
+    `delete_fragment`): the exact stored text first, then a case-insensitive part of the text of one
+    row that is not a document. ``(True, (id, text, metadata))`` or ``(False, why)``. §5AS (F3, F4):
+    the route must know WHICH row a call would change before it changes it."""
+    import hashlib
+    if not (match or "").strip():
+        return False, "match must be non-empty"
+    collection = getattr(memory, "collection", None)
+    if collection is None or not hasattr(memory, "_get_lock"):
+        return True, (None, match, {})          # no store to read (a stub): the store's own rule decides
+    with memory._get_lock():
+        got = collection.get(ids=[hashlib.md5(match.encode("utf-8")).hexdigest()],
+                             include=["documents", "metadatas"])
+        if not isinstance(got, dict):
+            return True, (None, match, {})
+        if got.get("ids"):
+            return True, (got["ids"][0], str((got.get("documents") or [""])[0] or ""),
+                          dict((got.get("metadatas") or [{}])[0] or {}))
+        rows = collection.get(where={"type": {"$ne": "document"}}, include=["documents", "metadatas"])
+        needle = match.lower()
+        hits = [(i, d, m) for i, d, m in zip(rows.get("ids") or [], rows.get("documents") or [],
+                                             rows.get("metadatas") or []) if needle in (d or "").lower()]
+        if not hits:
+            return False, "no stored fragment matches"
+        if len(hits) > 1:
+            return False, (f"{len(hits)} fragments match — be more specific. "
+                           f"Matches: {[d[:80] for _, d, _ in hits[:5]]}")
+        return True, (hits[0][0], str(hits[0][1] or ""), dict(hits[0][2] or {}))
+
+
+def _profile_copy_refusal(agent, text: str, meta: dict):
+    """§5AS (F4): a row that is the search copy of a PROFILE FIELD is not changed here. The profile, the
+    graph and the fact history kept the statement, and the next sync of the field wrote the old text
+    back: the call answered ok and changed nothing that lasts. The field is the item; changed there,
+    every copy follows. The error text, or None for any other row."""
+    if str((meta or {}).get("type") or "") != "identity":
+        return None
+    profile = getattr(getattr(agent, "context", None), "profile_memory", None)
+    if profile is None:
+        return None
+    if getattr(profile, "_degraded", False) is True:
+        return ("the profile cannot be read right now, so it is not known whether this row is the copy of a "
+                "profile field; nothing was changed")
+    from ..tools.memory import profile_mirror_fields
+    field = profile_mirror_fields(profile).get(text.strip())
+    if not field:
+        return None
+    return (f"this row is the search copy of the profile field {field}; nothing was changed. Change the field "
+            f"itself (the update_profile tool, or knowledge_base forget): the profile, the graph and this "
+            f"copy then change together. A change made here would be written back from the profile.")
+
+
+async def _fragment_for(request: Request, agent, memory, match: str):
+    """The row a correct/delete call names, or the response that refuses it."""
+    if _caller_kind(request.headers) == _PROBE and _PROBE_ROW_MARK not in match:
+        # §5AS (F3): test traffic removed any one row of the owner's by a part of its text
+        return None, JSONResponse(
+            {"ok": False, "error": f"a probe request removes only the rows the test suite made (their text "
+                                   f"holds {_PROBE_ROW_MARK!r}); nothing was changed"}, 403)
+    try:
+        ok, found = await _store_call(_resolve_fragment, memory, match)
+        why = found if not ok else await _store_call(_profile_copy_refusal, agent, found[1], found[2])
+    except Exception as exc:  # noqa: BLE001 — §5AS r2 (F2-m5): the store's own errors, answered as before the
+        # route looked the row up itself (409 with the reason), not as an unhandled 500
+        logger.warning("memory route: the row for %r could not be looked up (%s: %s)", match[:60],
+                       type(exc).__name__, exc)
+        why = f"store error: {type(exc).__name__}: {exc}; nothing was changed"
+    if why:
+        return None, JSONResponse({"ok": False, "error": why}, 409)
+    return found, None
+
+
 @router.post("/api/memory/correct", dependencies=[Security(verify_api_key)])
 async def memory_correct(request: Request):
     """Surgically rewrite ONE vector-memory fragment's text.
@@ -4079,6 +4187,7 @@ async def memory_correct(request: Request):
     PersistentClient risks HNSW corruption), so the correction runs
     in-process via VectorMemory.correct_fragment. Body:
     {"match": <exact text or unique substring>, "replacement": <new text>}.
+    The copy of a profile field is refused (§5AS F4: change the field).
     """
     agent = get_agent(request)
     body = await read_json_object(request)
@@ -4088,12 +4197,32 @@ async def memory_correct(request: Request):
     if memory is None or not hasattr(memory, "correct_fragment"):
         return JSONResponse({"error": "memory system unavailable"}, 503)
     try:
+        found, refused = await _fragment_for(request, agent, memory, match)
+        if refused is not None:
+            return refused
+        match = found[1]                    # by its WHOLE text: the row that was judged is the row that changes
         ok, detail = await _store_call(memory.correct_fragment, match, replacement)
+        extra = {}
+        if ok:
+            # §5AS (F4): the first note of a matter keeps being shown under its new wording
+            from ..memory import matters as _matters
+            if found[2].get("matter") and found[2].get("matter") == _matters.matter_id(found[1]):
+                try:
+                    extra["matter_rows"] = await _store_call(_matters.follow_first_note, memory, found[1],
+                                                             replacement)
+                except StoreCallTimeout:
+                    raise
+                except Exception as e:  # noqa: BLE001 — the text is corrected; the matter is said
+                    logger.warning("memory correct: the matter of %r was not carried over (%s: %s)",
+                                   found[1][:60], type(e).__name__, e)
+                    extra["warning"] = ("the text was corrected, but it was the first note of something going "
+                                        "on in the owner's life and that could not be carried over: it is no "
+                                        "longer shown as such")
     except StoreCallTimeout as e:
         return _store_timeout_response(e)
     if not ok:
         return JSONResponse({"ok": False, "error": detail}, 409)
-    return {"ok": True, **detail}
+    return {"ok": True, **detail, **extra}
 
 
 @router.post("/api/memory/delete", dependencies=[Security(verify_api_key)])
@@ -4104,6 +4233,8 @@ async def memory_delete(request: Request):
     (nothing true to rewrite it into). Runs in-process for the same reason
     (a second PersistentClient against the live Chroma dir risks HNSW
     corruption). Body: {"match": <exact text or unique substring>}.
+    A probe removes only the suite's own rows (§5AS F3); the copy of a
+    profile field is refused (§5AS F4: change the field).
     """
     agent = get_agent(request)
     body = await read_json_object(request)
@@ -4112,7 +4243,10 @@ async def memory_delete(request: Request):
     if memory is None or not hasattr(memory, "delete_fragment"):
         return JSONResponse({"error": "memory system unavailable"}, 503)
     try:
-        ok, detail = await _store_call(memory.delete_fragment, match)
+        found, refused = await _fragment_for(request, agent, memory, match)
+        if refused is not None:
+            return refused
+        ok, detail = await _store_call(memory.delete_fragment, found[1])
     except StoreCallTimeout as e:
         return _store_timeout_response(e)
     if not ok:

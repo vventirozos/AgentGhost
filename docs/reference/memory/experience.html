@@ -107,6 +107,14 @@
 
   <h2>Tests</h2>
   <p><code>tests/test_4ql_experience.py</code> (36); <code>tests/test_4sz_system_commands.py</code> (<code>is_system_command</code> and the queue routing); battery <code>scripts/mutate_4ql.py</code> (54 mutants, 54 killed, no-op control survives, known-bad dies).</p>
+  <h2 id="5as">Forgotten turns stay out of the index <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <ul>
+    <li>A turn removed by a forget is put on the index's excluded list with the note <code>forgotten</code> (<code>FORGOTTEN_NOTE</code>). <code>clear_excluded</code> keeps those entries, so the next index sync does not bring the turn back from the trajectory files.</li>
+    <li>The day of a turn is its local date (it was the UTC date, so a late-evening turn was filed under the next day).</li>
+    <li>Every SQLite connection is closed after use.</li>
+  </ul>
+  <p>Pins: <code>tests/test_5as_forget.py</code>, <code>tests/test_5as_stores.py</code>.</p>
+
 </main>
 </body>
 </html>

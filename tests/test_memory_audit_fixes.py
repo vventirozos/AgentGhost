@@ -221,6 +221,8 @@ async def test_unified_forget_invokes_get_library(tmp_path):
         memory_system=memory_system,
     )
 
-    memory_system.get_library.assert_called_once()
+    # §5AS: read more than once now (the forget first asks which stored names the target means,
+    # before the disk half removes the file that answer is read from)
+    memory_system.get_library.assert_called()
     # And because doc1 stem matches doc1.txt, the document deleter ran.
     memory_system.delete_document_by_name.assert_called_with("doc1.txt")

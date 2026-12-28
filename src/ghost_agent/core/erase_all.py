@@ -15,6 +15,8 @@ owner may keep things of their own there."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import json
 import logging
 import os
@@ -174,6 +176,55 @@ class _Eraser:
         to = os.path.realpath(p)
         return os.path.islink(p) and os.path.exists(to) and not (to + os.sep).startswith(box + os.sep)
 
+    def again(self, rel: str, since: float, flags: bool) -> None:
+        """§5AS r2 (F2-M1, F2-M2): one path of an earlier start's list, at a later start. The owner has worked in
+        between, so this removes the NAMED entry and nothing else: a file only when it did not change since that
+        start ended (``since``), a folder only when it is empty, never anything below a folder. Its parent is
+        opened from the real data folder (the workspace for a sandbox path) without following a link: a folder
+        that was swapped for a link since is not walked through, and the path is reported, not touched.
+        ``flags``: the immutable flag may be lifted by path (the container is gone, or the path is not in the
+        workspace)."""
+        from ..utils.host_paths import pinned_parent
+        if self.kept(rel):
+            return
+        in_box = rel.startswith("sandbox/")
+        root = os.path.realpath(self.home / "sandbox" if in_box else self.home)
+        parts = Path(rel).parts[1:] if in_box else Path(rel).parts
+        path = os.path.join(root, *parts)
+        if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
+            self.failed.append(rel + _MOVED_NOTE)
+            logger.warning("erase: %s not touched: a folder on its way is a link now", rel)
+            return
+        try:
+            with pinned_parent(root, path) as (dfd, name):
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                folder = stat.S_ISDIR(st.st_mode)
+                if not folder and st.st_ctime > since:
+                    self.failed.append(rel + _CHANGED_NOTE)
+                    return
+                linked = stat.S_ISLNK(st.st_mode) and (self._leads_out(path) if in_box else os.path.exists(path))
+                with _freed(dfd, path, st, flags):
+                    if folder:
+                        os.rmdir(name, dir_fd=dfd)
+                    else:
+                        os.unlink(name, dir_fd=dfd)
+                        self.gone += 1
+                if linked:
+                    self.failed.append(rel + _LINK_NOTE)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            below = [f for f in self.failed if f.startswith(rel + "/")]
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST) and not below and _unreadable(path):
+                # §5AS r3 (T3-m4): it was called "not empty: what it holds was not on the list of the erase and
+                # stays" — but what it holds was never READ (a folder without permissions), old data included
+                self.failed.append(rel + _UNREAD_NOTE)
+            elif exc.errno in (errno.ENOTEMPTY, errno.EEXIST) and all(f.endswith(FINAL_NOTES) for f in below):
+                self.failed.append(rel + _NOT_EMPTY_NOTE)       # what it holds is newer, or was never on the list
+            else:
+                self.failed.append(rel)
+            logger.warning("erase: %s not removed (%s)", rel, exc)
+
     def workspace(self, p: Path) -> None:
         """One entry of the sandbox. A program may still run in the container (it outlives a restart), so a folder
         could become a link to the host between a look and the delete: `shutil.rmtree` works from open folders."""
@@ -199,6 +250,30 @@ class _Eraser:
                     self.failed.append(f"{self._rel(p)} (a link: what it points to was left)")
         except OSError as exc:
             failed(None, p, (type(exc), exc, None))
+
+
+@contextlib.contextmanager
+def _freed(dfd: int, path: str, st, flags: bool):
+    """The write protection of a released project (mode bits and, on macOS, the immutable flag), lifted for the
+    removal of ONE entry and put back on what stays. The mode goes through the open folder; a flag can only be
+    changed by path, hence ``flags``."""
+    undo, parent = [], os.fstat(dfd)
+    try:
+        if flags and hasattr(os, "lchflags"):
+            for p, s in ((os.path.dirname(path), parent), (path, st)):
+                if getattr(s, "st_flags", 0):
+                    os.lchflags(p, 0)
+                    undo.append(lambda p=p, f=s.st_flags: os.lchflags(p, f))
+        if parent.st_mode & 0o300 != 0o300:
+            os.fchmod(dfd, stat.S_IMODE(parent.st_mode) | 0o700)
+            undo.append(lambda: os.fchmod(dfd, stat.S_IMODE(parent.st_mode)))
+        yield
+    finally:
+        for step in reversed(undo):
+            try:
+                step()
+            except OSError:                     # the entry itself is gone
+                pass
 
 
 def _discard_container(workspace: Path) -> None:
@@ -260,22 +335,25 @@ PROJECT_STATE_EVENTS = ("project_created", "project_updated", "project_auto_roll
                         "autoadvance_needs_user")
 
 
-def _strip_projects(db: Path) -> None:
+def _strip_projects(db: Path, until: Optional[float] = None) -> None:
     """The project database stays with the files, but not what it holds of the conversations. Titles, goals, tasks and
-    their results are the work and stay."""
+    their results are the work and stay. ``until`` (§5AS r2, a later start): only rows written up to then — what
+    the owner asked for since the erase stays."""
     if not db.is_file():
         return
     conn = sqlite3.connect(db, timeout=5, isolation_level=None)
     try:
         have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         marks = ",".join("?" * len(PROJECT_STATE_EVENTS))
-        for table, sql, args in (
-                ("project_events", f"DELETE FROM project_events WHERE type NOT IN ({marks})", PROJECT_STATE_EVENTS),
-                ("project_changes", "UPDATE project_changes SET ask = '', summary = ''", ()),
-                ("conversation_focus", "DELETE FROM conversation_focus", ()),
-                ("workspace_paths", "DELETE FROM workspace_paths", ()),
-                ("deleted_projects", "DELETE FROM deleted_projects", ())):
+        for table, sql, args, when in (
+                ("project_events", f"DELETE FROM project_events WHERE type NOT IN ({marks})", PROJECT_STATE_EVENTS, "ts"),
+                ("project_changes", "UPDATE project_changes SET ask = '', summary = '' WHERE 1", (), "ts"),
+                ("conversation_focus", "DELETE FROM conversation_focus WHERE 1", (), "last_used_at"),
+                ("workspace_paths", "DELETE FROM workspace_paths WHERE 1", (), "ts"),
+                ("deleted_projects", "DELETE FROM deleted_projects WHERE 1", (), "deleted_at")):
             if table in have:
+                if until is not None:
+                    sql, args = f"{sql} AND {when} <= ?", (*args, float(until))
                 conn.execute(sql, args)
         conn.execute("VACUUM")                  # the freed pages still hold the text
         if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
@@ -284,10 +362,12 @@ def _strip_projects(db: Path) -> None:
         conn.close()
 
 
-def _remove_change_logs(home: Path) -> None:
+def _remove_change_logs(home: Path, failed: Optional[list] = None) -> None:
     """The agent's own PROJECT_CHANGES.md in each project folder quotes every request; the next change writes it anew.
     Its earlier versions go too. A file of that name without the agent's header is the owner's and stays. In the
-    workspace through the pinned walk: a program in the container may still run."""
+    workspace through the pinned walk: a program in the container may still run.
+    ``failed`` (§5AS r2): a file that could not be removed is named there by its own path, so a later start
+    tries that file and no other (a second pass over every project would take what was written since)."""
     from ..memory.projects import CHANGES_FILE_HEADER, ProjectStore
     from ..utils.host_paths import read_capped, unlink_under
     box, kept, name, stuck = home / "sandbox", home / "system" / "file_versions", ProjectStore.CHANGELOG_NAME, []
@@ -296,11 +376,17 @@ def _remove_change_logs(home: Path) -> None:
                                      else stuck.append(str(e))):
         found += [(kept, Path(top) / n) for n in names if n.startswith(name + "@")]
     for root, log in found:
+        ours = False
         try:
-            if os.path.lexists(log) and read_capped(log, 4096, root=root).startswith(CHANGES_FILE_HEADER.encode()):
+            ours = os.path.lexists(log) and read_capped(log, 4096, root=root).startswith(CHANGES_FILE_HEADER.encode())
+            if ours:
                 unlink_under(root, log)
         except (OSError, ValueError) as exc:
-            stuck.append(f"{log.relative_to(home)}: {exc}")
+            if ours and failed is not None:     # known to be the agent's own file: by its path
+                failed.append(log.relative_to(home).as_posix())
+                logger.warning("erase: %s not removed (%s)", log.relative_to(home), exc)
+            else:
+                stuck.append(f"{log.relative_to(home)}: {exc}")
     if stuck:
         raise OSError("; ".join(stuck))
 
@@ -332,21 +418,73 @@ def _reset_offsets(system: Path) -> None:
             (system / name).unlink(missing_ok=True)
 
 
-def _finish(system: Path, report: dict) -> dict:
-    """The report is on disk before the request is taken off: a start that ends in between loses neither."""
+#: §5AS (F7): how many starts try an erase before it stops and the owner is told what is still there
+MAX_STARTS = 3
+_LINK_NOTE = " (a link: what it points to was left)"          # the link itself went: nothing to try again
+# §5AS r2 (F2-M1, F2-M2): the owner works between two starts. A later start removes only what the first one named
+# and found unchanged; everything else is SAID and left ("an erase that says what it left" over "new work lost").
+_CHANGED_NOTE = " (changed since the erase: left as it is)"
+_MOVED_NOTE = " (a folder on its way is a link now: not touched)"
+_NOT_EMPTY_NOTE = " (a folder that is not empty: what it holds was not on the list of the erase and stays)"
+_NEWER_NOTE = " (not tried again: it now also holds what you did since the erase)"
+#: nothing a later start may try again
+#: §5AS r3 (T3-m4): a folder that cannot be opened — no later start can do more; the summary says "by hand"
+_UNREAD_NOTE = " (a folder that could not be read: what it holds was NOT removed)"
+FINAL_NOTES = (_LINK_NOTE, _CHANGED_NOTE, _MOVED_NOTE, _NOT_EMPTY_NOTE, _NEWER_NOTE, _UNREAD_NOTE)
+
+
+def _unreadable(path: str) -> bool:
+    """Is ``path`` a folder this process may not open (nothing is followed, nothing is changed)?"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    os.close(fd)
+    return False
+
+
+#: steps that work on whatever is there NOW (a whole folder, the live log): never run a second time
+CHANGE_LOGS_STEP = "some PROJECT_CHANGES.md files, which quote past requests"
+NOT_AGAIN = ("system", "system/memory", "sandbox", f"system/{LOG_NAME}", CHANGE_LOGS_STEP)
+
+
+def _finish(system: Path, report: dict, again: Optional[dict] = None) -> dict:
+    """The report is on disk before the request is taken off: a start that ends in between loses neither.
+    ``again``: the request for the next start (what failed, and how many starts have tried) — written in
+    place of the old one, which is otherwise removed."""
     from ..utils.json_store import write_json_atomic
-    for step in (lambda: write_json_atomic(system / REPORT_NAME, report),
-                 lambda: (system / REQUEST_NAME).unlink(missing_ok=True)):
+    try:
+        write_json_atomic(system / REPORT_NAME, report)
+    except OSError as exc:                      # a full disk must not end every start
+        logger.error("erase: the report of the erase was not written down (%s)", exc)
+    if again:
         try:
-            step()
-        except OSError as exc:                  # a full disk must not end every start
-            logger.error("erase: the end of the erase was not written down (%s)", exc)
+            write_json_atomic(system / REQUEST_NAME, again)
+            return report
+        except OSError as exc:
+            # §5AS r2 (F2-m6): the old request would stay, and it asks for EVERYTHING: erased again at every start
+            logger.error("erase: what is left could not be noted for the next start, so it is not tried again (%s)", exc)
+    try:
+        (system / REQUEST_NAME).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.error("erase: the request could not be taken off (%s)", exc)
     return report
+
+
+def _safe_rel(name: str) -> bool:
+    p = Path(str(name))
+    return bool(str(name)) and not p.is_absolute() and ".." not in p.parts
 
 
 def run_if_requested(home, streams=()) -> Optional[dict]:
     """Called by main once the single-writer lock is held and before any store is opened. ``streams``: this process's
-    output descriptors. Returns the report, None when nothing was asked."""
+    output descriptors. Returns the report, None when nothing was asked.
+
+    §5AS (F7): what could not be removed is TRIED AGAIN at the next start, and only that: the request stays on
+    disk with the failed paths (a second full erase would take what the owner did since). After ``MAX_STARTS``
+    starts it stops, and the report names every path that is still there."""
     home = Path(home)
     system = home / "system"
     marker = system / REQUEST_NAME
@@ -360,30 +498,104 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
     if not isinstance(req, dict) or req.get("home") != str(home.resolve()):
         return _finish(system, {"ok": False, "gone": 0, "failed": [], "files": False})
     files = req.get("include_files") is True
+    retry = req.get("retry")
+    retry = [str(x) for x in retry] if isinstance(retry, list) else None
+    try:
+        starts = max(0, int(req.get("starts") or 0)) + 1
+        gone_before = max(0, int(req.get("gone") or 0))
+    except (TypeError, ValueError):
+        starts, gone_before = 1, 0
+    try:
+        # when the FIRST start ended. Without it nothing counts as unchanged: a retry then removes no file.
+        since = float(req.get("tried_at")) if retry is not None else None
+    except (TypeError, ValueError):
+        since = 0.0
     er = _Eraser(home, files)
-    er.attempt("the reading positions", _reset_offsets, system)
-    er.attempt(f"system/{LOG_NAME}", _empty_log, system / LOG_NAME)
-    _empty_streams(streams)
-    spared = {system / n for n in (*OFFSET_FILES, LOG_NAME)} | {system / "memory"}
-    for child in er.listing(system):
-        if child not in spared:
-            er.remove(child)
-    for child in er.listing(system / "memory"):
-        er.remove(child)
-    for name in TOP_LEVEL:
-        er.remove(home / name)
     box = home / "sandbox"
-    if files:
+    spared = {system / n for n in (*OFFSET_FILES, LOG_NAME)} | {system / "memory"}
+
+    def sweep_system():
+        for child in er.listing(system):
+            if child not in spared:
+                er.remove(child)
+
+    def sweep_memory():
+        for child in er.listing(system / "memory"):
+            er.remove(child)
+
+    def sweep_box():
+        for p in er.listing(box) if files else [box / n for n in SANDBOX_RECORDS]:
+            er.workspace(p)
+
+    quiet = []                                  # the container was discarded by THIS start
+
+    def container():
         n = len(er.failed)
         er.attempt("the sandbox container", _discard_container, box)
-        if len(er.failed) == n and box.is_dir():
-            er.attempt("the write protection in the workspace", _unlock, box)
+        if len(er.failed) == n:
+            quiet.append(True)
+            # a later start lifts the protection of each listed path only (`_Eraser.again`), not of the whole
+            # workspace: a project released since stays protected
+            if retry is None and box.is_dir():
+                er.attempt("the write protection in the workspace", _unlock, box)
+
+    # every step that is not the removal of one path, by the name it is reported under
+    steps = {
+        "the reading positions": lambda: er.attempt("the reading positions", _reset_offsets, system),
+        f"system/{LOG_NAME}": lambda: er.attempt(f"system/{LOG_NAME}", _empty_log, system / LOG_NAME),
+        "system": sweep_system,
+        "system/memory": sweep_memory,
+        "sandbox": sweep_box,
+        "the sandbox container": container,
+        "the write protection in the workspace": container,
+        "the requests noted in system/memory/projects.db": lambda: er.attempt(
+            "the requests noted in system/memory/projects.db", _strip_projects, system / "memory" / "projects.db",
+            since),
+        CHANGE_LOGS_STEP: lambda: er.attempt(CHANGE_LOGS_STEP, _remove_change_logs, home, er.failed),
+    }
+    if retry is None:
+        steps["the reading positions"]()
+        steps[f"system/{LOG_NAME}"]()
+        _empty_streams(streams)
+        sweep_system()
+        sweep_memory()
+        for name in TOP_LEVEL:
+            er.remove(home / name)
+        if files:
+            container()
+        else:
+            steps["the requests noted in system/memory/projects.db"]()
+            steps[CHANGE_LOGS_STEP]()
+        sweep_box()
     else:
-        er.attempt("the requests noted in system/memory/projects.db", _strip_projects, system / "memory" / "projects.db")
-        er.attempt("some PROJECT_CHANGES.md files, which quote past requests", _remove_change_logs, home)
-    for p in er.listing(box) if files else [box / n for n in SANDBOX_RECORDS]:
-        er.workspace(p)
-    return _finish(system, {"ok": True, "gone": er.gone, "failed": er.failed, "files": files})
+        # §5AS r2 (F2-M1): the owner has worked since the first start. Every step first (only with the container
+        # gone may a flag in the workspace be lifted), then the paths, the deepest first: a folder goes only when
+        # the listed files in it went and nothing else is in it.
+        again_steps = ("the sandbox container", "the write protection in the workspace", "the reading positions",
+                       "the requests noted in system/memory/projects.db")
+        ran, paths = set(), []
+        for name in retry:
+            if name in NOT_AGAIN:
+                er.failed.append(name + _NEWER_NOTE)
+            elif name in again_steps:
+                if steps[name] not in ran:
+                    ran.add(steps[name])
+                    steps[name]()
+            elif not _safe_rel(name):
+                er.failed.append(name)          # not a path of this data folder: never guessed at, still said
+            else:
+                paths.append(name)
+        for name in sorted(paths, key=lambda n: -len(Path(n).parts)):
+            er.again(Path(name).as_posix(), since, bool(quiet) or not name.startswith("sandbox/"))
+    er.gone += gone_before
+    failed = list(dict.fromkeys(er.failed))
+    left = [f for f in failed if not f.endswith(FINAL_NOTES) and f not in NOT_AGAIN]
+    final = not left or starts >= MAX_STARTS
+    report = {"ok": True, "gone": er.gone, "failed": failed, "files": files, "starts": starts, "final": final}
+    again = None if final else {"home": req["home"], "include_files": files, "at": req.get("at"),
+                                "retry": left, "starts": starts, "gone": er.gone,
+                                "tried_at": time.time() if retry is None else since}
+    return _finish(system, report, again)
 
 
 def summary(report: dict) -> str:
@@ -395,13 +607,37 @@ def summary(report: dict) -> str:
                                           else "Your projects and files were kept, without the "
                                           "history of what you asked for in them."))
     if report["failed"]:
-        n = len(report["failed"])
-        out += f" NOT removed ({n}): {', '.join(report['failed'][:4])}{' …' if n > 4 else ''}."
+        # §5AS (F7): every one of them (it named four of N, and the report was deleted once that was said)
+        n, starts = len(report["failed"]), int(report.get("starts") or 1)
+        out += f" NOT removed ({n}): {', '.join(report['failed'])}."
+        if report.get("final", True) is False:
+            out += f" I try these again at my next start (start {starts} of {MAX_STARTS} tried)."
+        elif any(not f.endswith(_LINK_NOTE) for f in report["failed"]):
+            # §5AS r2: "by hand" only for what the erase itself was to remove: a folder or file that holds what
+            # the owner did since is theirs to judge, and its own note says why it stays
+            by_hand = any(not f.endswith((_LINK_NOTE, _CHANGED_NOTE, _NOT_EMPTY_NOTE)) for f in report["failed"])
+            out += f" {starts} start{'s' if starts != 1 else ''} tried and I stop here" + (
+                # §5AS r3 (T3-m4): …and which of them that is
+                ": what could not be read or removed is still there — remove it by hand with the agent stopped."
+                if by_hand else ".")
     return out
 
 
+def _told_in_parts(text: str, size: int) -> List[str]:
+    """The message cut at commas or spaces into parts the activity ledger keeps whole."""
+    parts, rest = [], " ".join(str(text).split())
+    while len(rest) > size:
+        cut = max(rest.rfind(", ", 0, size), rest.rfind(" ", 0, size))
+        cut = cut + 1 if cut > size // 2 else size
+        parts.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    return parts + [rest] if rest else parts
+
+
 def tell_owner(context) -> None:
-    """After the activity ledger opened: what was erased, as a notification and in the next reply."""
+    """After the activity ledger opened: what was erased, as a notification and in the next reply. The report
+    stays on disk until ALL of it is in the ledger (§5AS F7: the ledger cuts a record at 600 characters, so a
+    long list of what is still there goes in as many records as it takes)."""
     home, log = home_of(getattr(context, "memory_dir", None)), getattr(context, "activity_log", None)
     if home is None or log is None:
         return
@@ -410,11 +646,27 @@ def tell_owner(context) -> None:
         report = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
+    from ..utils.json_store import write_json_atomic
     from ..utils.logging import Icons, pretty_log
-    from .autonomous_activity import SEVERITY_NOTIFY
+    from .autonomous_activity import SEVERITY_NOTIFY, _MAX_SUMMARY_CHARS
     text = summary(report)
-    if log.record("erase_all", text, severity=SEVERITY_NOTIFY):
-        path.unlink(missing_ok=True)            # not recorded: the next start tries again
+    parts = _told_in_parts(text, _MAX_SUMMARY_CHARS - 20)
+    try:
+        told = max(0, min(int(report.get("told") or 0), len(parts)))
+    except (TypeError, ValueError):
+        told = 0
+    for k in range(told, len(parts)):
+        part = parts[k] if len(parts) == 1 else f"({k + 1}/{len(parts)}) {parts[k]}"
+        if not log.record("erase_all", part, severity=SEVERITY_NOTIFY):
+            break                               # not recorded: the next start goes on from here
+        told = k + 1
+    if told >= len(parts):
+        path.unlink(missing_ok=True)
+    elif told != report.get("told"):
+        try:
+            write_json_atomic(path, dict(report, told=told))
+        except OSError as exc:
+            logger.warning("erase: how much of the report was told could not be noted (%s)", exc)
     pretty_log("Erase All", text, icon=Icons.MEM_WIPE,
                level="WARNING" if report["failed"] or not report["ok"] else "INFO")
 

@@ -3,7 +3,7 @@
 Coverage map:
   KB-1  Library index: atomic write
   KB-2  Library index update inside the vector lock (no race)
-  KB-3  delete_document_by_name / delete_by_query / unified_forget take the lock
+  KB-3  delete_document_by_name / unified_forget take the lock (delete_by_query was removed in §5AS)
   KB-4  PDF page cap + extracted-text cap on ingest
   KB-5  PyMuPDF doc handle is closed even on per-page error
   KB-6  Local text-file ingest is bounded
@@ -140,33 +140,6 @@ def test_delete_document_by_name_takes_the_lock(tmp_path):
     for t in threads: t.start()
     for t in threads: t.join()
     # If the lock works, max concurrent entries == 1.
-    assert max_seen[0] == 1
-
-
-def test_delete_by_query_locks_around_query_and_delete(tmp_path):
-    vm = _make_vm_skeleton(tmp_path)
-    vm.collection.query = MagicMock(return_value={
-        "ids": [["m1"]], "distances": [[0.1]],
-        "documents": [["doc"]], "metadatas": [[{"type": "auto"}]],
-    })
-    in_critical = [0]
-    max_seen = [0]
-    sentinel_lock = threading.Lock()
-
-    def tracking(*a, **k):
-        with sentinel_lock:
-            in_critical[0] += 1
-            max_seen[0] = max(max_seen[0], in_critical[0])
-        import time as _t; _t.sleep(0.003)
-        with sentinel_lock:
-            in_critical[0] -= 1
-        return None
-
-    vm.collection.delete = tracking
-
-    threads = [threading.Thread(target=lambda: vm.delete_by_query("doc")) for _ in range(4)]
-    for t in threads: t.start()
-    for t in threads: t.join()
     assert max_seen[0] == 1
 
 

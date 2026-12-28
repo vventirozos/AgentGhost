@@ -50,7 +50,10 @@ def _is_repair_copy(name: str) -> bool:
     a bare "removed" also matched the live `profile_removed.jsonl`; the
     repair artifacts are `*.removed-4mi.jsonl` / `*_removed`."""
     n = name.lower()
+    # §5AS r2: + what `restore_memory` leaves beside the live folder (`memory.broken-<time>`, a
+    # `memory.restoring-…` staging folder) — each was copied into every later snapshot
     return (n.endswith((".bak", ".tmp", ".lock")) or ".pre-" in n or ".bak-" in n or ".removed-" in n
+            or ".broken-" in n or ".restoring-" in n
             or n.endswith("_removed") or ".corrupt" in n or n.endswith(("-wal", "-shm", "-journal")))
 
 
@@ -137,6 +140,115 @@ def _copy_tree(system: Path, out: Path) -> list:
         except FileNotFoundError:
             continue                        # a store rotated away while we walked
     return manifest
+
+
+# ── §5AS (V3): what a snapshot's stores HOLD ────────────────────────────────
+#
+# A snapshot was "verified" when its databases passed `integrity_check` and chroma found its own vectors. An
+# EMPTIED store passes both: a 0-byte `knowledge_graph.db` is a sound database, a missing `chroma.sqlite3` was not
+# looked at, an empty collection returned no problems. Seven such snapshots, one a day, pushed the last good copy
+# out (KEEP = 7), and `restore_memory` accepted any of them. A snapshot now counts its stores, is refused when one
+# that is known to have held rows is empty or missing, and writes the counts into its manifest.
+
+def _sql_count(db: Path, sql: str) -> Optional[int]:
+    """Rows by ``sql`` in the copy ``db``; None when the file is missing, empty or does not answer."""
+    from contextlib import closing
+    try:
+        if not db.is_file() or db.stat().st_size == 0:
+            return None
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as c:
+            return int(c.execute(sql).fetchone()[0] or 0)
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return None
+
+
+def store_counts_of(memory: Path) -> dict:
+    """``{store: rows}`` of a memory folder ON DISK (a snapshot's copy), under `store_watch`'s names. None: the
+    store's file is missing, zero-length or unreadable. Read with plain SQLite — nothing is opened for writing."""
+    memory = Path(memory)
+    out = {
+        "graph": _sql_count(memory / "knowledge_graph.db", "SELECT COUNT(*) FROM triplets WHERE valid_until IS NULL"),
+        "episodes": _sql_count(memory / "episodic_memory.db", "SELECT COUNT(*) FROM episodes"),
+        "fact ledger": _sql_count(memory / "fact_ledger.db", "SELECT COUNT(*) FROM ledger"),
+        "vector": _sql_count(memory / "chroma.sqlite3", "SELECT COUNT(*) FROM embeddings"),
+    }
+    try:
+        data = json.loads((memory / "user_profile.json").read_text(encoding="utf-8"))
+        n = sum(len(sub) for sub in data.values() if isinstance(sub, dict)) if isinstance(data, dict) else None
+        # the seeded skeleton (`root.name = User`) is not a stored fact — as `store_watch.store_counts`
+        out["profile"] = None if n is None else (0 if n <= 1 else n)
+    except (OSError, ValueError, AttributeError):
+        out["profile"] = None
+    return out
+
+
+def _manifest_of(snap: Path) -> dict:
+    try:
+        data = json.loads((Path(snap) / "MANIFEST.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def last_snapshot_counts(dest_root: Path) -> dict:
+    """``{store: (rows, taken_at)}`` from the newest complete snapshot's manifest ({} when there is none, or it
+    predates the counts)."""
+    last = latest_snapshot(Path(dest_root))
+    man = _manifest_of(last) if last is not None else {}
+    stores = man.get("stores")
+    if not isinstance(stores, dict):
+        return {}
+    try:
+        at = float(man.get("taken_at") or 0.0)
+    except (TypeError, ValueError):
+        at = 0.0
+    return {k: (int(v), at) for k, v in stores.items() if isinstance(v, int) and not isinstance(v, bool)}
+
+
+def emptied_stores(counts: dict, system: Path, dest_root: Path, place: str = "this copy") -> list:
+    """Problems for a snapshot whose ``counts`` hold an empty or missing store that is KNOWN to have held rows.
+    The baseline: the store-size record (`store_watch`, which keeps the old size while it alarms) and the last
+    snapshot's own counts — the second for the case the record went with the stores (a wiped memory folder). A
+    fresh install has neither, and its empty stores are fine. The operator's `--accept-empty <store>` ends the
+    refusal: it drops the record and is newer than the last snapshot."""
+    from . import store_watch
+    mem = Path(system) / "memory"
+    try:
+        known = store_watch.known_sizes(mem)
+    except Exception:  # noqa: BLE001
+        known = {}
+    try:
+        before = last_snapshot_counts(dest_root)
+    except Exception:  # noqa: BLE001
+        before = {}
+    out = []
+    for name, n in sorted((counts or {}).items()):
+        if n is not None and int(n) > 0:
+            continue
+        was, where = known.get(name, (0, 0.0))[0], "the store-size record"
+        if was < store_watch.ALARM_FROM:
+            b_n, b_at = before.get(name, (0, 0.0))
+            if b_n >= store_watch.ALARM_FROM and b_at > store_watch.accepted_at(mem, name):
+                was, where = b_n, "the last snapshot"
+        if was >= store_watch.ALARM_FROM:
+            state = "is MISSING or unreadable" if n is None else "is EMPTY"
+            out.append(f"the {name} store {state} in {place} but held {was} ({where}) — restore it with "
+                       f"scripts/snapshot_stores.py --restore <snapshot>, or accept the loss with "
+                       f"--accept-empty {name!r}")
+    return out
+
+
+def refusal_before_copy(home: Path, dest_root: Optional[Path] = None) -> list:
+    """§5AS r2 (S2-m1): `emptied_stores` for the LIVE files, before anything is copied. The check ran on the
+    finished copy only: while a store stood empty, every idle pass copied and verified the whole tree (minutes,
+    the vector writers paused) and then threw it away. The copy is still checked afterwards."""
+    system = Path(home) / "system"
+    try:
+        return emptied_stores(store_counts_of(system / "memory"), system,
+                              Path(dest_root) if dest_root else system / "backups", place="the live folder")
+    except Exception as e:  # noqa: BLE001 — the copy's own check decides then
+        logger.debug("snapshot pre-check skipped: %s", e)
+        return []
 
 
 def verify_snapshot(snap: Path) -> list:
@@ -365,6 +477,11 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
                 "problems": [f"bad tag {tag!r}: letters, digits, '-' and '_' only"]}
     system = Path(home) / "system"
     dest_root = Path(dest_root) if dest_root else system / "backups"
+    _pre = refusal_before_copy(home, dest_root)
+    if _pre:
+        logger.warning("snapshot NOT taken — %s", "; ".join(_pre[:3]))
+        return {"ok": False, "path": None, "files": 0, "bytes": 0, "seconds": round(time.time() - t0, 1),
+                "problems": _pre, "copied": False}
     base = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{tag}"
     # §4MS: unique within the second — two snapshots in one second (a
     # cleanup re-run) collided and the second publish failed (ENOTEMPTY)
@@ -394,6 +511,11 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
         manifest = _copy_tree(system, part)
         manifest += _copy_sandbox(Path(home) / "sandbox", part / "sandbox")
         problems = verify_snapshot(part)
+        # §5AS (V3): …and its stores are not EMPTY where they are known to have held rows — such a copy is not
+        # published, so it does not count towards KEEP and never pushes the last good snapshot out
+        stores = store_counts_of(part / "memory")
+        if not problems:
+            problems = emptied_stores(stores, system, dest_root)
     except Exception as e:  # noqa: BLE001
         # r2: a raise (ENOSPC, a locked db, a permission) left ~185 MB of
         # .partial behind on EVERY attempt — clean up and say why
@@ -411,7 +533,8 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
             # review r4: a full disk here raised out of take_snapshot (and the
             # scripts that call it directly) and left the .partial behind
             (part / "MANIFEST.json").write_text(json.dumps(
-                {"created": name, "home": str(home), "files": manifest}, indent=1), encoding="utf-8")
+                {"created": name, "home": str(home), "taken_at": t0, "stores": stores, "files": manifest},
+                indent=1), encoding="utf-8")
             os.replace(part, final)
         except OSError as e:            # a full disk, or its name published meanwhile
             _rmtree(part)
@@ -459,7 +582,7 @@ def restore_memory(home: Path, snap: Path, folder: str = "memory") -> dict:
         except (OSError, ValueError) as e:
             out["problems"].append(f"the snapshot's user_profile.json does not read ({type(e).__name__}: {e})")
             return out
-    from .store_lock import acquire_writer_lock, StoreLockedError
+    from .store_lock import acquire_writer_lock, adopt_writer_lock, lock_folder, StoreLockedError
     try:
         if live.is_dir():
             acquire_writer_lock(live, "restore")
@@ -470,9 +593,32 @@ def restore_memory(home: Path, snap: Path, folder: str = "memory") -> dict:
     if problems:
         out["problems"] = [f"the snapshot does not verify: {p}" for p in problems]
         return out
+    if folder == "memory":
+        # §5AS (V3): a store the snapshot's own manifest says held rows is empty or missing in the copy
+        _said = _manifest_of(snap).get("stores")
+        _has = store_counts_of(src)
+        for _name, _n in sorted(_said.items()) if isinstance(_said, dict) else ():
+            if isinstance(_n, int) and _n > 0 and not (_has.get(_name) or 0) > 0:
+                out["problems"].append(f"the snapshot's {_name} store is empty or missing, its manifest says it "
+                                       f"held {_n} — not restored")
+        if out["problems"]:
+            return out
+    # §5AS (V5): the copy is made into a STAGING folder that this process locks before it takes the live name.
+    # The lock file lives inside the folder: moving the live folder aside moved the lock away with it, and the
+    # restored folder stood unlocked — a second process (the agent, started early) could open the stores while
+    # they were still being copied.
+    stamp = _time.strftime('%Y%m%dT%H%M%SZ', _time.gmtime())
+    staging = live.with_name(f"{folder}.restoring-{stamp}-{os.getpid()}")
+    try:
+        shutil.copytree(src, staging)
+        _fd = lock_folder(staging, "restore")
+    except Exception as e:  # noqa: BLE001 — nothing live was touched
+        shutil.rmtree(staging, ignore_errors=True)
+        out["problems"].append(f"copy failed, the live folder is unchanged: {type(e).__name__}: {e}")
+        return out
     aside = None
     if live.exists():
-        aside = live.with_name(f"{folder}.broken-{_time.strftime('%Y%m%dT%H%M%SZ', _time.gmtime())}")
+        aside = live.with_name(f"{folder}.broken-{stamp}")
         _n = 1
         while aside.exists():                      # r1: a second restore in the same second
             _n += 1
@@ -480,16 +626,25 @@ def restore_memory(home: Path, snap: Path, folder: str = "memory") -> dict:
         try:
             os.replace(live, aside)
         except OSError as e:
+            shutil.rmtree(staging, ignore_errors=True)
             out["problems"].append(f"the live folder could not be set aside, nothing changed: {e}")
             return out
     try:
-        shutil.copytree(src, live)
-    except Exception as e:  # noqa: BLE001 — put the live folder back: a half copy is worse than the broken store
-        shutil.rmtree(live, ignore_errors=True)
-        if aside is not None:
-            os.replace(aside, live)
-        out["problems"].append(f"copy failed, the live folder is unchanged: {type(e).__name__}: {e}")
+        os.replace(staging, live)
+    except OSError as e:          # put the live folder back: no store folder at all is worse than the broken one
+        try:
+            if aside is not None and not live.exists():
+                os.replace(aside, live)
+                aside = None
+        except OSError:
+            pass
+        shutil.rmtree(staging, ignore_errors=True)
+        out["problems"].append("the restored copy could not take the live folder's place: "
+                               f"{type(e).__name__}: {e}"
+                               + (f" — the live folder is at {aside}" if aside is not None else
+                                  " — the live folder is unchanged"))
         return out
+    adopt_writer_lock(live, _fd)      # this process holds the restored folder's lock until it exits
     out.update(ok=True, set_aside=str(aside) if aside else None)
     return out
 

@@ -475,6 +475,45 @@ def scrub_tool_args(tool_name: str, args, context):
     return (json.dumps(new, ensure_ascii=False) if as_str else new), True
 
 
+def unmaskable_refusal(tool_name: str, args, context):
+    """§5AS r2: a declared refusal for an outbound call that carries FREE TEXT (a query, a page to open, a place,
+    a subject to look up) while the owner's profile file is there, cannot be read, and this process holds no
+    address patterns from an earlier read (`ProfileMemory.egress_unmaskable`); else None. What failed: in that
+    state `scrub_tool_args` had no patterns and sent the call as written, street address included.
+
+    Only the tools whose text arguments leave the machine as written (`OUTBOUND_TOOLS` policy None, or a set of
+    keys, and then only when one of those keys is given). The URL-only and code tools are not refused: their text
+    is the owner's own and stays, and a URL in it is not free text of the turn."""
+    policy = OUTBOUND_TOOLS.get(tool_name, "")
+    if not args or not (policy is None or isinstance(policy, set)):
+        return None
+    pm = egress_profile(context)
+    check = getattr(pm, "egress_unmaskable", None)
+    try:
+        if not callable(check) or check() is not True:
+            return None
+    except Exception:  # noqa: BLE001 — the check itself failed: the scrub below decides as before
+        return None
+    if isinstance(policy, set):
+        val = args
+        if isinstance(args, str):
+            import json
+            try:
+                val = json.loads(args)
+            except Exception:  # noqa: BLE001
+                val = None
+        keys = set(policy) | ({"subject"} if tool_name in SUBJECT_TOOLS else set())
+        if isinstance(val, dict) and not any(val.get(k) not in (None, "", [], {}) for k in keys):
+            return None
+    from ..tools.outcome import ToolOutcome
+    return ToolOutcome.rejected(
+        f"Not done: the owner's profile file could not be read, so the owner's street address cannot be masked "
+        f"in this {tool_name} call, and nothing was sent. This is a read failure of the profile file, not a rule "
+        f"about the request: retrying or rewording will not help. Tell the owner that searches and page loads are "
+        f"held until the profile file is readable again (it can be restored from system/backups).",
+        world_changed=False, reason_code="profile_unreadable")
+
+
 def privacy_note(area: str) -> str:
     """What the model is told when its call was rewritten (§4LB r4: it did
     not know, re-guessed the town and searched a different Kaledonias Ave)."""
@@ -531,7 +570,20 @@ _IDENT_KEY = re.compile(
     r"phone(?:_number)?|mobile|email|e_?mail|passport|iban|ssn|tax_?id|address|home_?address|street|"
     r"post_?code|zip(?:_?code)?)$"
     r"|^(?:wife|husband|partner|spouse|son|daughter|child|mother|father)_(?:name|birth_?date|birthday)$"
-    r"|^(?:sons|daughters|children|kids)$", re.IGNORECASE)
+    r"|^(?:sons|daughters|children|kids)$"
+    # §5AS (P8): the bare relationship keys the profile itself files under (`relationships.wife`,
+    # `relationships.mother`): a full name there went out unrefused, only `wife_name` was a key. The whole value
+    # is protected; its last word alone is not (the value may be a sentence about the person: `_NAME_KEY`)
+    r"|^(?:wife|husband|partner|spouse|son|daughter|child|mother|father)$"
+    # §5AS (P8): document and account numbers under their usual names (`root.passport_number` was no identifier)
+    r"|^(?:passport_(?:number|no)|id_(?:number|no|card|card_number)|national_id(?:_number)?|tax_(?:number|no)|"
+    r"vat(?:_number)?|social_security(?:_number)?|afm|amka|driving_licen[cs]e(?:_number)?|licen[cs]e_number|"
+    r"bank_account(?:_number)?|account_number|card_number)$", re.IGNORECASE)
+#: §5AS (P8): keys whose value is a NUMBER of a document or an account: compared without its separators
+_DOC_KEY = re.compile(
+    r"^(?:passport(?:_(?:number|no))?|iban|ssn|tax_?id|id_(?:number|no|card|card_number)|national_id(?:_number)?|"
+    r"tax_(?:number|no)|vat(?:_number)?|social_security(?:_number)?|afm|amka|driving_licen[cs]e(?:_number)?|"
+    r"licen[cs]e_number|bank_account(?:_number)?|account_number|card_number)$", re.IGNORECASE)
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 _PHONE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
 #: §4WM (memory review 2026-12-06, C15): `_PHONE` matched an ISO date —
@@ -743,20 +795,158 @@ def _forms(value: str, label: str) -> list:
     return [f for f in forms if f]
 
 
-def _haystack(args) -> str:
+# ── §5AS (P8): identifiers are compared on NORMALISED forms ─────────────────
+# What failed: the check looked for the stored spelling (and four zero-padded renderings of an ISO date), so a
+# value that was only REFORMATTED left the machine after outside content: "+30 694 555 0142" as "+306945550142"
+# or "694-555-0142", "1980-01-29" as "29 January 1980" or "29/1/1980", "elena@mail.example" as "elena at
+# mail.example", a name hex-encoded in a URL. A phone is its digits (with or without the country prefix), a date
+# is a day, an e-mail address is the same address when "at" and "dot" are spelled out, a document number is its
+# letters and digits. Each is read from the call's text and from the user's own message by ONE function, so "the
+# user said it themselves" is judged on the same form.
+_MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+                "november", "december")
+_MONTH_OF = dict({m: i for i, m in enumerate(_MONTH_NAMES, 1)}, **{m[:3]: i for i, m in enumerate(_MONTH_NAMES, 1)},
+                 sept=9)
+_MONTH_RX = "|".join(sorted(_MONTH_OF, key=len, reverse=True))
+_DATE_NUMERIC = re.compile(r"(?<![\d.])(\d{1,4})([-/.])(\d{1,2})\2(\d{1,4})(?![\d])")
+_DATE_COMPACT = re.compile(r"(?<!\d)(\d{8})(?!\d)")
+_DATE_DAY_FIRST = re.compile(rf"(?<!\d)(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_RX})\b\.?,?\s+(\d{{4}})(?!\d)")
+_DATE_MONTH_FIRST = re.compile(rf"\b({_MONTH_RX})\b\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})(?!\d)")
+
+
+def _a_day(y, m, d):
+    try:
+        y, m, d = int(y), int(m), int(d)
+    except (TypeError, ValueError):
+        return None
+    return (y, m, d) if 1900 <= y <= 2100 and 1 <= m <= 12 and 1 <= d <= 31 else None
+
+
+def dates_in(text) -> set:
+    """Every calendar day ``text`` writes, as ``(year, month, day)``: 1980-01-29, 29/1/1980, 29.01.1980,
+    19800129, "29 January 1980", "Jan 29, 1980". A numeric date whose order cannot be told (01/02/1980) gives
+    both readings. A year alone, or a month and a year, is no day."""
+    t = unicodedata.normalize("NFKC", str(text or "")).lower()
+    out = set()
+    for m in _DATE_NUMERIC.finditer(t):
+        a, b, c = m.group(1), m.group(3), m.group(4)
+        if len(a) == 4:
+            out.add(_a_day(a, b, c))
+        elif len(c) == 4:
+            out.add(_a_day(c, b, a))
+            out.add(_a_day(c, a, b))
+    for m in _DATE_COMPACT.finditer(t):
+        g = m.group(1)
+        out.add(_a_day(g[:4], g[4:6], g[6:]))
+        out.add(_a_day(g[4:], g[2:4], g[:2]))
+    for m in _DATE_DAY_FIRST.finditer(t):
+        out.add(_a_day(m.group(3), _MONTH_OF[m.group(2)], m.group(1)))
+    for m in _DATE_MONTH_FIRST.finditer(t):
+        out.add(_a_day(m.group(3), _MONTH_OF[m.group(1)], m.group(2)))
+    out.discard(None)
+    return out
+
+
+#: what separates the groups of ONE phone number
+_PHONE_SEP = re.compile(r"(?<=\d)[ \t().\-]{1,3}(?=\d)")
+#: a phone is compared when at least this many digits agree, and the longer may carry at most this many more in
+#: front (the country prefix, with its "00" or "+")
+_PHONE_MIN, _PHONE_PREFIX_MAX = 8, 5
+
+
+def phone_runs(text) -> set:
+    """The digit runs of ``text`` that may be a phone number: as written, and with the separators inside one
+    number closed ("694-555-0142", "694 555 0142" → 6945550142). Dates are taken out first; leading zeros go
+    (the trunk "0", the "00" of a country prefix)."""
+    t = _DATE_NOT_PHONE.sub(" ", unicodedata.normalize("NFKC", str(text or "")))
+    runs = set(re.findall(r"\d+", t)) | set(re.findall(r"\d+", _PHONE_SEP.sub("", t)))
+    return {r.lstrip("0") for r in runs if len(r.lstrip("0")) >= _PHONE_MIN}
+
+
+def same_phone(a: str, b: str) -> bool:
+    """Two digit runs are one number: equal, or one is the other behind a country prefix."""
+    short, long_ = sorted((a, b), key=len)
+    return len(short) >= _PHONE_MIN and long_.endswith(short) and len(long_) - len(short) <= _PHONE_PREFIX_MAX
+
+
+_AT_SPELLED = re.compile(r"\s*[\[({<]?\s*(?<![\w@])at(?![\w@])\s*[\])}>]?\s*")
+_DOT_SPELLED = re.compile(r"\s*[\[({<]?\s*(?<![\w.])dot(?![\w.])\s*[\])}>]?\s*")
+
+
+def _email_spelled_out(folded: str) -> str:
+    """``folded`` with " at " and " dot " (bare or bracketed) written "@" and ".": only ever searched for a
+    whole stored address."""
+    return _DOT_SPELLED.sub(".", _AT_SPELLED.sub("@", folded))
+
+
+def _compact(text) -> str:
+    return re.sub(r"[\W_]+", "", fold(str(text or ""))[0])
+
+
+_URL_PATH = re.compile(r"(?i)(\bhttps?://[^\s/?#\"'<>]+)(/[^\s?#\"'<>]*)")
+#: a document number is compared without its separators only from this many characters up: a shorter one
+#: ("AK4471") is found inside any longer number or code, and is compared as written only
+_DOC_COMPACT_MIN = 8
+
+
+def _without_url_paths(text) -> str:
+    """``text`` with the PATH of every URL taken out (host and query stay). §5AS r2: a news address is full of
+    days (".../2017/03/09/budget.html", ".../archive/20170309/") — they are the page's, not the owner's birth
+    date, and opening such a page was refused."""
+    return _URL_PATH.sub(lambda m: m.group(1) + " ", str(text or ""))
+
+
+def normalised_hit(value, label, text, said) -> bool:
+    """§5AS (P8): is the identifier ``value`` in ``text`` in ANOTHER rendering, one the user's own message
+    (``said``) does not hold? ``text`` and ``said`` as written (not folded)."""
+    key = str(label or "").rsplit(".", 1)[-1].strip()
+    v = str(value or "")
+    days = dates_in(v)
+    if days and (days & dates_in(_without_url_paths(text))) - dates_in(said):
+        return True
+    if has_phone(v) or re.search(r"phone|mobile", key, re.IGNORECASE):
+        mine = phone_runs(v)
+        there, own = phone_runs(text), phone_runs(said)
+        if any(same_phone(a, b) for a in mine for b in there) and not any(same_phone(a, b) for a in mine for b in own):
+            return True
+    mails = [fold(m)[0] for m in _EMAIL.findall(v)]
+    if mails:
+        there, own = _email_spelled_out(fold(str(text or ""))[0]), _email_spelled_out(fold(str(said or ""))[0])
+        if any(re.search(rf"(?<![\w.]){re.escape(m)}(?![\w])", there) and m not in own for m in mails):
+            return True
+    if _DOC_KEY.search(key):
+        num = _compact(v)
+        if (len(num) >= _DOC_COMPACT_MIN and re.search(r"\d", num) and num in _compact(text)
+                and num not in _compact(said)):
+            return True
+    return False
+
+
+def _decoded(s: str) -> list:
+    """``s`` and what it says once decoded: percent-encoding (once and twice), base64 tokens and (§5AS, P8) hex
+    tokens. What failed: a name written as hex digits in a URL ("?n=456c656e61…") was looked for as written."""
     import base64
     from urllib.parse import unquote_plus as _uq
+    parts = [s, _uq(s), _uq(_uq(s))]
+    for tok in re.findall(r"[A-Za-z0-9+/_-]{12,}={0,2}", s):     # base64 smuggling
+        try:
+            t = tok.rstrip("=").replace("-", "+").replace("_", "/")
+            parts.append(base64.b64decode(t + "=" * (-len(t) % 4), validate=False)
+                         .decode("utf-8", "ignore"))
+        except Exception:  # noqa: BLE001
+            pass
+    for tok in re.findall(r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{2}){4,}(?![0-9A-Za-z])", s):
+        try:
+            parts.append(bytes.fromhex(tok).decode("utf-8", "ignore"))
+        except ValueError:
+            pass
+    return list(dict.fromkeys(parts))
+
+
+def _haystack(args) -> str:
     parts = []
     for s in _strings(args if not isinstance(args, str) else [args]):
-        parts.append(s)
-        parts.append(_uq(s))
-        for tok in re.findall(r"[A-Za-z0-9+/_-]{12,}={0,2}", s):     # base64 smuggling
-            try:
-                t = tok.rstrip("=").replace("-", "+").replace("_", "/")
-                parts.append(base64.b64decode(t + "=" * (-len(t) % 4), validate=False)
-                             .decode("utf-8", "ignore"))
-            except Exception:  # noqa: BLE001
-                pass
+        parts.extend(_decoded(s))
     return " ".join(parts)
 
 
@@ -793,10 +983,13 @@ def content_egress_refusal(tool_name: str, args, context):
                 return None
         raw = _haystack(val)
         # local tools and code: only what sits in a URL leaves as an argument
-        ident_src = (" ".join(unquote_plus(u) for u in _URL_IN_TEXT.findall(raw))
+        # §5AS (P8): each URL is read decoded too (percent, base64, hex) — the decoded text of a token is no URL
+        # of its own, so for these tools it was never looked at
+        ident_src = (" ".join(d for u in _URL_IN_TEXT.findall(raw) for d in _decoded(u))
                      if tool_name in (URL_ONLY_TOOLS | CODE_TOOLS) else raw)
         hay = fold(ident_src)[0]              # identifiers: folded (accents, Greek, confusables)
-        said = fold(str(user_message() or ""))[0]
+        _said_raw = str(user_message() or "")
+        said = fold(_said_raw)[0]
         # code: the RAW text — folding spells "curl" "kurl"
         # §4SX B: `lab put` is itself the network step — a private file sent to
         # a lab machine (which may have Tor egress) needs no curl in the call
@@ -819,6 +1012,10 @@ def content_egress_refusal(tool_name: str, args, context):
                 if re.search(rf"(?<!\w){re.escape(f)}(?!\w)", hay) and f not in said:
                     hit = label
                     break
+            # §5AS (P8): the same identifier in another rendering (a phone's digits, a date's day, an e-mail
+            # address spelled out, a document number without its separators)
+            if not hit and normalised_hit(value, label, ident_src, _said_raw):
+                hit = label
             # §4WM r1 (F11): a health value is protected word by word too
             if not hit and field_kind(label) == "health":
                 if any(p.search(hay) and not p.search(said) for p in health_word_patterns(value)):

@@ -328,16 +328,23 @@ def test_forget_entity_archives_before_it_deletes(tmp_path):
     assert rows[-1]["reason"] == "forget_entity" and rows[-1]["subject"] == "ektoras"
 
 
-def test_delete_edge_touches_only_a_live_row(tmp_path):
-    """Fails in the world where the executor deleted an EXPIRED (history) row
-    it never listed."""
+def test_delete_edge_touches_only_the_row_it_names(tmp_path):
+    """§5AS (G6) changed this pin. It said "an EXPIRED (history) row is never
+    deleted by the executor" — true while the forget preview listed live rows
+    only; the preview now lists the superseded rows that name the target, and
+    a delete that skipped them left them on disk. What still holds: the
+    executor deletes the one row it names and no other."""
     gm = GraphMemory(tmp_path)
     gm.add_triplets([{"subject": "user", "predicate": "OWNS", "object": "volvo"}])
     with sqlite3.connect(gm.db_path) as c:
         c.execute("INSERT INTO triplets (subject, predicate, object, valid_until) VALUES ('user','OWNS','bmw', 1)")
-    assert gm.delete_edge("user", "OWNS", "bmw") == 0 and gm.delete_edge("user", "OWNS", "volvo") == 1
+        c.execute("INSERT INTO triplets (subject, predicate, object, valid_until) VALUES ('user','OWNS','fiat', 1)")
+    assert gm.delete_edge("user", "OWNS", "bmw") == 1
     with sqlite3.connect(gm.db_path) as c:
-        assert c.execute("SELECT object FROM triplets").fetchall() == [("bmw",)]
+        assert sorted(c.execute("SELECT object FROM triplets").fetchall()) == [("fiat",), ("volvo",)]
+    assert gm.delete_edge("user", "OWNS", "volvo") == 1 and gm.delete_edge("user", "OWNS", "volvo") == 0
+    with sqlite3.connect(gm.db_path) as c:
+        assert c.execute("SELECT object FROM triplets").fetchall() == [("fiat",)]
 
 
 # ── decay ────────────────────────────────────────────────────────────────────

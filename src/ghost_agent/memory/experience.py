@@ -46,6 +46,7 @@ import logging
 import math
 import os
 import re
+import contextlib
 import sqlite3
 import threading
 from pathlib import Path
@@ -388,6 +389,10 @@ def _jsonl(path: Path) -> Iterable[dict]:
 
 # ── the store ───────────────────────────────────────────────────────────────
 
+# the note of a turn the owner asked to forget (tools/forget_said.py writes it)
+FORGOTTEN_NOTE = "forgotten"
+
+
 class ExperienceMemory:
     """SQLite rows + the request embedding kept beside each row (384 floats);
     similarity is a brute-force cosine over a few hundred vectors, so this
@@ -401,10 +406,18 @@ class ExperienceMemory:
         self._cache: Optional[List[dict]] = None
         self._init_db()
 
-    def _conn(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _conn(self):
+        """One connection for one ``with`` block: committed (rolled back on an error) as `with connection` does,
+        and then CLOSED — `with sqlite3.connect()` alone never closes (§5AS G11: one open handle per call until
+        the collector ran, a ResourceWarning on Python 3.13)."""
         c = sqlite3.connect(str(self.path), timeout=10)
         c.row_factory = sqlite3.Row
-        return c
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
 
     def _init_db(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,13 +438,16 @@ class ExperienceMemory:
 
     # -- writes ---------------------------------------------------------------
 
+
     def set_excluded(self, tids: Iterable[str], note: str = "") -> int:
         """Hold these trajectories OUT of the index (an experiment's own cases,
         leave-one-out); `sync` drops them and never re-adds them until cleared."""
         tids = [str(t) for t in tids if str(t)]
         with self._lock, self._conn() as c:
+            # a forgotten turn keeps its note whatever list it is put on later (see clear_excluded)
+            kept = {r[0] for r in c.execute("SELECT tid FROM excluded WHERE note = ?", (FORGOTTEN_NOTE,))}
             c.executemany("INSERT OR REPLACE INTO excluded(tid, note) VALUES (?, ?)",
-                          [(t, str(note or "")) for t in tids])
+                          [(t, str(note or "")) for t in tids if t not in kept or note == FORGOTTEN_NOTE])
             if tids:
                 c.executemany("DELETE FROM experience WHERE tid = ?", [(t,) for t in tids])
         self._cache = None
@@ -439,8 +455,11 @@ class ExperienceMemory:
 
     def clear_excluded(self) -> int:
         with self._lock, self._conn() as c:
-            n = c.execute("SELECT COUNT(*) FROM excluded").fetchone()[0]
-            c.execute("DELETE FROM excluded")
+            # §5AS (G8): a turn the owner had FORGOTTEN is on this list so the rebuild from the
+            # turn records does not index it again. Clearing the hold-out list (the operator
+            # script does) must not bring it back: only the other entries go.
+            n = c.execute("SELECT COUNT(*) FROM excluded WHERE note != ?", (FORGOTTEN_NOTE,)).fetchone()[0]
+            c.execute("DELETE FROM excluded WHERE note != ?", (FORGOTTEN_NOTE,))
         self._cache = None
         return int(n)
 
@@ -706,12 +725,15 @@ def sync_experience_index(context=None, *, store: Optional["ExperienceMemory"] =
 # ── small helpers ───────────────────────────────────────────────────────────
 
 def _now() -> str:
-    return _dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    # the same text `utcnow()` gave ("2026-12-27T10:00:00Z"), without the deprecated call (§5AS G11)
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0, tzinfo=None).isoformat() + "Z"
 
 
 def _day(ts) -> str:
+    """The day of ``ts`` as the owner's clock shows it (§5AS G11: the UTC date named the previous day for a turn
+    at 01:00 local time)."""
     try:
-        return _dt.datetime.utcfromtimestamp(float(ts)).strftime("%Y-%m-%d")
+        return _dt.datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d")
     except Exception:  # noqa: BLE001
         return "undated"
 

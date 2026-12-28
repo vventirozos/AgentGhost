@@ -63,18 +63,19 @@ async def test_tool_gain_knowledge_calls_ingest_async(mock_vector_memory, tmp_pa
     filename = "test_doc.txt"
     (tmp_path / filename).write_text("File Content that will be chunked")
     import ghost_agent.tools.memory as ghost_memory_tools
-    real_to_thread = asyncio.to_thread
+    # §5AS (K1): the call goes through `_IngestRun.run` (a tracked `to_thread`), so the
+    # property is asserted where it is true: the THREAD the store call runs on.
+    import threading
     calls = []
+    loop_thread = threading.get_ident()
 
-    async def spy(func, *args, **kwargs):
-        calls.append((func, args))
-        if func == mock_vector_memory.ingest_document:
-            return (True, "Success")
-        return await real_to_thread(func, *args, **kwargs)
+    def spy(name, chunks, *a, **k):
+        calls.append((name, chunks, threading.get_ident()))
+        return (True, "Success")
+    mock_vector_memory.ingest_document = spy
 
-    with patch("ghost_agent.tools.memory.semantic_split_text", return_value=["chunk1", "chunk2"]), \
-         patch("asyncio.to_thread", side_effect=spy):
+    with patch("ghost_agent.tools.memory.semantic_split_text", return_value=["chunk1", "chunk2"]):
         await tool_gain_knowledge(filename, tmp_path, mock_vector_memory)
-    hits = [a for f, a in calls if f == mock_vector_memory.ingest_document]
-    assert hits, "Did not call ingest_document via to_thread"
-    assert hits[0][0] == filename and hits[0][1] == ["chunk1", "chunk2"]
+    assert calls, "ingest_document was not called"
+    assert calls[0][0] == filename and calls[0][1] == ["chunk1", "chunk2"]
+    assert calls[0][2] != loop_thread, "ingest_document ran on the event loop's thread"

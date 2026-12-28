@@ -8,6 +8,17 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-28 — Memory reviewed end to end: forget reaches everything, stores cannot be lost quietly, the address opens only when asked
+
+- **Forget.** A forget now tests every stored fact for the name, not only the 20 nearest, so "done" means done. It also reaches the old diary entries and the graded past turns (more than five matches are shown and kept until you say so), and removes earlier values of a graph fact. A conversation summary that only mentions the word is listed and kept; for a family member it is removed. A name no longer takes other words with it ("Tony" does not remove "tonight"), and a word inside a school or company name does not count as a family member.
+- **Your notes.** The agent's own working notes can no longer push your scratchpad notes out. When the pad is full of your notes, a new one is refused with a message instead of an old one vanishing.
+- **Backups.** A memory store that has lost its rows is no longer saved as a good backup, and no longer pushes the last good copy out. A large drop in a store is reported.
+- **Documents.** A transcription or ingest you stop leaves no half document; closing the page lets it finish. Numbers in PDF tables are kept (only real page numbers at a page edge are removed). The file you name is the file that is read; one file is one document however its name is spelled. A partly read document says "partial". An expired temporary document is no longer answered from. Forgetting one of two documents with similar names removes only that one.
+- **Facts about you.** A second value for a one-value field (birth date, city, blood type, spouse's name and the like) replaces the first and says what it was. A fact about a relative's category stays with the relative. A screen question writes nothing to your profile. Private identifiers are recognised in other spellings before anything goes out.
+- **Recall.** Your street address and a relative's description are shown only for questions that ask for them: "what is my home wifi password?" no longer prints the street, and a work address is shown only when asked for by name. If the profile file cannot be read, the agent says so instead of answering as if it knew nothing, and web tools that take free text are refused until it can. Lists come back whole. Short words ("car", "BMW") are found in past conversations.
+- **Erase everything.** If part of an erase fails it is tried again at the next start (three starts at most), touching only what was left over and nothing you created since; every path that could not be erased is named.
+- Not changed: how the agent decides which sentences of yours state a fact about you. Four findings there (a fact under the wrong relative, wishes stored as current, a statement after a colon missed) stay open; each rule tried against them also refused true statements. (§5AS)
+
 ## 2026-12-27 — A failed request is no longer announced as "Reply ready"
 
 - When the agent fails a request with an internal error and nobody is looking at the page, the phone now gets

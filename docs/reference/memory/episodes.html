@@ -271,5 +271,15 @@ context    = "tools: a → b(FAILED) → c ; recovered after failures in: b"</pr
 <h2 id="4wr">§4WR (2026-12-07): no "pending consolidation" count</h2>
 <p>The <code>consolidated</code> column is legacy: nothing has set it since the episode consolidation was removed (§4NM, 2026-10-11), so every newer episode stayed at 0. The health check printed "episodes N (P not yet consolidated)" and the learning-health report "P pending consolidation"; that number only grew, and the agent reported it as a queue ("133 episodes pending, all marked passed" — no queue exists, and 11 of them were failed turns). Both counts are removed. The learning-health line is now <code>EPISODES: N (S passed, F failed)</code>, where passed/failed is <code>outcome_success</code> as written at the end of the turn; the health check shows the episode count alone. The column stays in the table (old rows carry it); nothing reads it. Pins: <code>tests/test_learning_health.py::test_episodes_report_passed_and_failed_not_pending</code>, <code>tests/test_4sy_health_internals.py::test_episodes_line_is_the_count_only</code>.</p>
 
+<h2 id="5as">forget_mentions: a name matches a name, not the start of another word <span class="tag">2026-12-28 &sect;5AS</span></h2>
+<p><strong>What failed.</strong> A mention was a whole word after folding, plus a short ending so that Greek case forms were found. That fold and ending ran over every word, so a Latin name took any Latin word that folded near it: forgetting "Mark" also removed the episodes that mention "market".</p>
+<ul>
+  <li>A name in Latin letters matches a Latin word only as the whole word. "Mark's" and "Mark." still match.</li>
+  <li>The short ending (at most two letters) is tried only on words in Greek script, and accent folding across scripts only when the name and the word are in different scripts.</li>
+  <li>Still found: digits straight after a Latin name (<code>kosmas2.txt</code>), a genitive "s" on a capitalised word ("Elenas Geburtstag"), and a name of several words, word by word, across scripts.</li>
+  <li><code>delete_episodes</code> and <code>wipe_all</code> report the row count before and after to the store watch.</li>
+</ul>
+<p>Pins: <code>tests/test_5as_stores.py</code>, <code>tests/test_5as_r3.py</code>.</p>
+
 </body>
 </html>

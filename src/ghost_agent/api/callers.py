@@ -32,6 +32,11 @@ PROBE = "probe"
 #: loopback only it lowers the log level of the rejection (the line is still written).
 SELF_TEST_UA = "ghost-functional-test"
 
+#: §5AS (F3): the mark of a memory row the functional suite made for itself. A probe's
+#: POST /api/memory/delete must carry it in ``match``, and a row is found by text that contains
+#: ``match``: so a probe reaches rows that hold the mark and no row of the owner's.
+PROBE_ROW_MARK = "__functest_"
+
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
@@ -119,7 +124,7 @@ POLICY = {
     ("POST", "/api/turn/inbox/leftovers"): _OWNER_AND_PROBE,
     ("POST", "/api/feedback"): _OWNER_AND_PROBE,
     ("GET", "/api/notifications/pending"): _OWNER_AND_PROBE,
-    ("POST", "/api/memory/delete"): _OWNER_AND_PROBE,          # the live suite removes its own marker rows
+    ("POST", "/api/memory/delete"): _OWNER_AND_PROBE,          # a probe: only rows that hold PROBE_ROW_MARK (the route)
 
     ("GET", "/api/projects"): _OWNER_AND_PROBE,                # probe: refused archive/delete of an owner project
     ("POST", "/api/projects"): _OWNER_AND_PROBE,

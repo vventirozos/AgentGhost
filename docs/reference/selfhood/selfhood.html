@@ -1105,6 +1105,13 @@ facts, checks, tool use and every point the answer needs.</code></pre>
     <li><strong>Introspective self-reports remain prompt-shaped.</strong> The <code>introspective_consistency</code> probe measures a <strong>+0.40 gap</strong> between factual and introspective bands — first-person reports about internal state are NOT stable across paraphrases of the same underlying question, even though concrete-content recall IS stable. See the <a href="selfhood_functional_report.html">functional test report</a>.</li>
   </ul>
 
+  <h2 id="5as">The first-person diary and a forget <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <ul>
+    <li><strong>A forget reaches the diary summaries.</strong> <code>NarrativeSummariser.forget</code> removes whole entries that name the forgotten thing, from the last summary and from its history. Before, "forget Kosmas" left "this week Kosmas and I&hellip;" in the narrative, and <code>introspect</code> could read it back. More than five matching entries are shown and kept until the owner says they go (<code>items='said'</code>), like the owner's own words (<a href="../memory/memory_tools.html#5as-forget">memory tools</a>).</li>
+    <li><strong>Diary rewrites are safe against a crash.</strong> A rewrite goes to a uniquely named temporary file, is synced to disk and then renamed. A forget also removes diary rows that cannot be parsed, and logs how many.</li>
+  </ul>
+  <p>Pins: <code>tests/test_5as_forget.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

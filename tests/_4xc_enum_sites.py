@@ -448,6 +448,8 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/graph.py', 'GraphMemory._drop_rejected_pairs_locked', '.write_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/graph.py', 'GraphMemory.load_confirmed_merge_pairs', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/graph.py', 'GraphMemory.load_rejected_merge_pairs', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/graph.py', 'GraphMemory.record_rejected_merge_pairs', '.read_text'):
@@ -463,6 +465,10 @@ SITES = {
     ('memory/journal.py', 'MemoryJournal._clear_overflow', '.unlink'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/journal.py', 'MemoryJournal._preserve_corrupt', 'os.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/journal.py', 'MemoryJournal.purge_old_corrupt_sidecars', '.iterdir (listing)'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/journal.py', 'MemoryJournal.purge_old_corrupt_sidecars', '.unlink'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/journal.py', 'MemoryJournal._read_inflight', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -544,6 +550,12 @@ SITES = {
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', '_sha256', 'open'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
+    ('memory/snapshot.py', '_manifest_of', '.read_text'):
+        'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
+    ('memory/snapshot.py', '_sql_count', '.stat (stat)'):
+        'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
+    ('memory/snapshot.py', 'store_counts_of', '.read_text'):
+        'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', '_sqlite_backup', '.mkdir'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', '_verify_chroma', 'shutil.copy2'):
@@ -572,6 +584,8 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/store_lock.py', 'acquire_writer_lock', 'os.open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/store_lock.py', 'lock_folder', 'os.open'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/store_lock.py', 'other_writer', 'os.open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/store_watch.py', '_read', '.read_text'):
@@ -583,6 +597,12 @@ SITES = {
     ('memory/temp_documents.py', '_save', '.write_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/temp_documents.py', '_save', 'os.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/temp_documents.py', '_save_downloads', '.mkdir'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/temp_documents.py', '_save_downloads', '.write_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('memory/temp_documents.py', '_save_downloads', 'os.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/vector.py', 'VectorMemory.__init__', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -668,19 +688,17 @@ SITES = {
         'host state under GHOST_HOME (the diary, opened only to see that it can be read) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', '_file_lines', '.read_text'):
         'host state under GHOST_HOME (the diary rows, before a rewrite) — no sandbox path reaches it',
-    ('selfhood/autobiographical.py', 'AutobiographicalMemory.forget_rows', '.replace'):
+    ('selfhood/autobiographical.py', 'AutobiographicalMemory._replace_rows', '.unlink'):
         'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
-    ('selfhood/autobiographical.py', 'AutobiographicalMemory.forget_rows', '.write_text'):
+    ('selfhood/autobiographical.py', 'AutobiographicalMemory._replace_rows', 'open'):
+        'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
+    ('selfhood/autobiographical.py', 'AutobiographicalMemory._replace_rows', 'os.replace'):
         'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
     ('selfhood/sentiment.py', 'forget_texts', 'os.open'):
         'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
     ('selfhood/sentiment.py', 'forget_texts', 'os.replace'):
         'host state under GHOST_HOME (§4YV: a forget rewrites the diary / the tone log) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory._bump_template_rollup', '.mkdir'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/autobiographical.py', 'AutobiographicalMemory._bump_template_rollup', '.replace'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/autobiographical.py', 'AutobiographicalMemory._bump_template_rollup', '.write_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory._load_ref_counts', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -701,10 +719,6 @@ SITES = {
     ('selfhood/autobiographical.py', 'AutobiographicalMemory.iter_experiences', '.open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/autobiographical.py', 'AutobiographicalMemory.recent', '.open'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/autobiographical.py', 'AutobiographicalMemory.update_outcome', '.replace'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('selfhood/autobiographical.py', 'AutobiographicalMemory.update_outcome', '.write_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/character.py', '_log', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -740,6 +754,18 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/narrative.py', 'NarrativeSummariser.latest', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('selfhood/narrative.py', 'NarrativeSummariser._history_lines', '.open'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('selfhood/narrative.py', 'NarrativeSummariser.forget', '.open'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('selfhood/narrative.py', 'NarrativeSummariser.forget', '.replace'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('selfhood/narrative.py', 'NarrativeSummariser.forget', '.unlink'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('tools/memory.py', '_reset_document_records', '.iterdir (listing)'):
+        '§5AS K5: host state under GHOST_HOME (the vector store\'s document_text/ sidecars) — no sandbox path reaches it',
+    ('tools/memory.py', '_reset_document_records', '.unlink'):
+        '§5AS K5: host state under GHOST_HOME (the vector store\'s document_text/ sidecars) — no sandbox path reaches it',
     ('selfhood/schema.py', 'read_jsonl_rows', '.read_bytes'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('selfhood/sentiment.py', '_append_locked', '.mkdir'):
@@ -1282,6 +1308,8 @@ SITES = {
         '§4XC E stat: GHOST_HOME workspace-state files',
     ('workspace/reactions.py', 'check_changed_python_files', '.stat (stat)'):
         '§4XC E stat: GHOST_HOME workspace-state files',
+    ('core/erase_all.py', '_unreadable', 'os.open'):
+        'a read-only probe of a folder the erase retry names: O_DIRECTORY | O_NOFOLLOW, closed at once, nothing read or changed',
     ('core/erase_all.py', '_Eraser.inside', '.iterdir (listing)'):
         "§4ZY: the agent's own data folder at boot (GHOST_HOME/system, before anything runs); links are removed, not followed",
     ('core/erase_all.py', '_Eraser.remove', '.rmdir'):
@@ -1316,6 +1344,8 @@ SITES = {
         "§4ZY: the agent's own data folder at boot (GHOST_HOME/system)",
     ('core/erase_all.py', '_remove_change_logs', '.iterdir (listing)'):
         '§4ZY: names of the project folders only; each removal goes through unlink_under (the pinned walk)',
+    ('core/erase_all.py', '_Eraser.again', 'os.path.exists (stat)'):
+        '§5AS r2: asks only whether a link in the data folder points to something, for the report; the removal itself goes through pinned_parent',
     ('core/erase_all.py', '_Eraser._leads_out', 'os.path.exists (stat)'):
         '§4ZY: asks only whether a link points to something outside, for the report; nothing is opened',
     ('core/erase_all.py', '_remove_change_logs', 'os.walk'):

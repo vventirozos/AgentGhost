@@ -187,19 +187,204 @@ def clear(memory_system, held: bool = False) -> None:
             return
         with (_NoLock() if held else _lock(memory_system)):
             _save(memory_system, {})
+            _dp = _downloads_path(memory_system)
+            if _dp is not None and _dp.exists():      # §5AS (K6): no document, no download record
+                _save_downloads(memory_system, {})
     except Exception as e:  # noqa: BLE001
         logger.warning("temporary-document registry not cleared: %s", e)
 
 
+def stored_video_id(memory_system, filename: str) -> str:
+    """The ``video_id`` the YouTube ingest stored for this document ("" for every other
+    document). THE one test of "is this a video's transcript" (§5AS K6): the outline record,
+    then the transcript sidecar (each is written best-effort, so either may be the one that
+    landed). Never the file name: an owner's own `yt-<id>.notes.txt` is not a transcript."""
+    for getter in ("get_document_outline", "get_document_text"):
+        try:
+            rec = getattr(memory_system, getter)(filename) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        vid = str((rec.get("video_id") if isinstance(rec, dict) else "") or "").strip()
+        if vid:
+            return vid
+    return ""
+
+
 def _is_video_transcript(memory_system, filename: str) -> bool:
-    """A YouTube transcript by its OUTLINE, which only the YouTube ingest
-    writes with a ``video_id`` (r1 M1: the filename heuristics marked an
-    owner's `yt-notes.pdf` or a `.captions.` subtitle file temporary)."""
+    """A YouTube transcript by its stored ``video_id``, which only the YouTube ingest
+    writes (r1 M1: the filename heuristics marked an owner's `yt-notes.pdf` or a
+    `.captions.` subtitle file temporary)."""
+    return bool(stored_video_id(memory_system, filename))
+
+
+# ── §5AS (K6): the audio file a video ingest DOWNLOADED into the sandbox ──────────────
+#
+# The audio tier saves `yt-<id>.<ext>` in the sandbox and transcribes it; the sweep removed
+# the transcript and left the audio for good. The sweep may delete only a file the ingest
+# itself created, and it knows by this record, written by `ingest_youtube` right after ITS
+# OWN download succeeded: ``{document name: {"video_id", "rel" (path under the outer
+# sandbox root), "size", "at"}}``. A file the owner put there (or a leftover of unknown
+# origin that a later ingest reused) has no record and is never touched; a recorded file
+# whose size has changed since is no longer the file the ingest made and is left alone too.
+DOWNLOADS_FILENAME = "youtube_downloads.json"
+
+
+def _downloads_path(memory_system) -> Optional[Path]:
+    p = _path(memory_system)
+    return p.parent / DOWNLOADS_FILENAME if p is not None else None
+
+
+def _load_downloads(memory_system) -> Dict[str, dict]:
+    p = _downloads_path(memory_system)
+    if p is None or not p.exists():
+        return {}
     try:
-        rec = memory_system.get_document_outline(filename) or {}
-    except Exception:  # noqa: BLE001
+        from ..tools.file_system import read_text_nofollow
+        d = json.loads(read_text_nofollow(p) or "{}")
+        return {str(k): v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+    except Exception as e:  # noqa: BLE001 — unreadable: no file is known to be the ingest's
+        logger.warning("downloaded-audio record unreadable (%s); no audio file will be removed", e)
+        return {}
+
+
+def _save_downloads(memory_system, data: Dict[str, dict]) -> bool:
+    p = _downloads_path(memory_system)
+    if p is None:
         return False
-    return bool(str(rec.get("video_id") or "").strip())
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+        return True
+    except OSError as e:
+        logger.warning("downloaded-audio record not saved: %s", e)
+        return False
+
+
+def note_download(memory_system, filename: str, video_id: str, sandbox_dir, path) -> bool:
+    """Record that the YouTube ingest itself downloaded ``path`` (inside ``sandbox_dir``)
+    for the document ``filename``. Called only after a download of this run succeeded."""
+    try:
+        from ..utils.host_paths import sandbox_boundary, lstat_in_sandbox
+        boundary = sandbox_boundary(sandbox_dir)
+        rel = Path(str(path)).resolve().relative_to(boundary)
+        size = int(lstat_in_sandbox(sandbox_dir, path).st_size)
+        with _lock(memory_system):
+            data = _load_downloads(memory_system)
+            data[str(filename)] = {"video_id": str(video_id), "rel": rel.as_posix(), "size": size,
+                                   "at": time.time()}
+            return _save_downloads(memory_system, data)
+    except Exception as e:  # noqa: BLE001 — bookkeeping: the file then simply stays
+        logger.warning("downloaded audio %s not recorded: %s", filename, e)
+        return False
+
+
+def downloaded(memory_system, filename: str) -> Optional[dict]:
+    try:
+        return _load_downloads(memory_system).get(str(filename))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _remove_downloaded_audio(memory_system, filename: str, video_id: str, sandbox_dir) -> bool:
+    """Delete the audio file the ingest downloaded for the removed transcript ``filename``.
+    Only with a record for this document AND this video, and only while the file at the
+    recorded place is still a regular file of the recorded size. With a sandbox the record
+    is dropped whatever happens to the file (the document is gone); without one it stays
+    for the sweep. Never raises."""
+    try:
+        if sandbox_dir is None:
+            return False                       # the record stays: the sweep's own pass has the sandbox
+        with _lock(memory_system):
+            data = _load_downloads(memory_system)
+            rec = data.pop(str(filename), None)
+            if rec is None:
+                return False
+            _save_downloads(memory_system, data)
+        if not video_id or str(rec.get("video_id") or "") != str(video_id):
+            return False
+        import stat as _stat
+        from ..utils.host_paths import sandbox_boundary, lstat_under, unlink_under
+        boundary = sandbox_boundary(sandbox_dir)
+        target = boundary / str(rec.get("rel") or "")
+        st = lstat_under(boundary, target)
+        if not _stat.S_ISREG(st.st_mode) or int(st.st_size) != int(rec.get("size") or -1):
+            logger.warning("downloaded audio %s has changed since the ingest; left in place", rec.get("rel"))
+            return False
+        return bool(unlink_under(boundary, target))
+    except FileNotFoundError:
+        return False
+    except Exception as e:  # noqa: BLE001
+        logger.warning("downloaded audio of %s not removed: %s", filename, e)
+        return False
+
+
+# ── §5AS (K11): an expired temporary document is not a document ──────────────────────
+#
+# Only the idle sweep removed one (idle 15–60 min), so past its date it was still answered
+# from and still listed ("removed on <a date in the past>"). Every reading surface now asks
+# `expired`: the document is refused there with its date, and removed on the spot when the
+# store can be written (`remove_expired`); a new ingest of the name starts from nothing.
+
+def expired(memory_system, filename: str, now: Optional[float] = None) -> Optional[float]:
+    """The expiry time when ``filename`` is a temporary document past it, else None
+    (kept, permanent, not yet due, or the registry cannot be read: nothing is refused
+    on a guess)."""
+    e = get(memory_system, filename)
+    if not e or e.get("kept_at"):
+        return None
+    try:
+        exp = float(e.get("expires_at") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    now = time.time() if now is None else float(now)
+    return exp if exp and exp <= now else None
+
+
+def expired_names(memory_system, names, now: Optional[float] = None) -> set:
+    """Those of ``names`` that are expired temporary documents (one registry read)."""
+    try:
+        data = _load(memory_system)
+    except Exception:  # noqa: BLE001
+        return set()
+    now = time.time() if now is None else float(now)
+    out = set()
+    for n in names or ():
+        e = data.get(str(n)) or {}
+        try:
+            exp = float(e.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if exp and exp <= now and not e.get("kept_at"):
+            out.add(str(n))
+    return out
+
+
+def remove_expired(memory_system, filename: str, now: Optional[float] = None, sandbox_dir=None) -> bool:
+    """Remove ``filename`` when it is an expired temporary document (what the sweep would
+    do at its next run). True when it was removed. Never raises; a read-only store
+    removes nothing."""
+    try:
+        try:
+            from .readonly import ReadOnlyVectorMemory
+            if isinstance(memory_system, ReadOnlyVectorMemory):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        with _lock(memory_system):
+            if expired(memory_system, filename, now) is None:
+                return False
+            vid = stored_video_id(memory_system, filename)
+            memory_system.delete_document_by_name(filename)
+            data = _load(memory_system)
+            if data.pop(str(filename), None) is not None:
+                _save(memory_system, data)
+        _remove_downloaded_audio(memory_system, filename, vid, sandbox_dir)
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("expired temporary document %s not removed: %s", filename, e)
+        return False
 
 
 def _library(memory_system) -> List[str]:
@@ -219,10 +404,12 @@ def _library_is_authoritative(memory_system) -> bool:
     return callable(getattr(memory_system, "_load_library", None))
 
 
-def sweep(memory_system, now: Optional[float] = None) -> Dict[str, List[str]]:
+def sweep(memory_system, now: Optional[float] = None, sandbox_dir=None) -> Dict[str, List[str]]:
     """Remove expired temporary documents; mark untracked video transcripts
     temporary from now; drop entries whose document is gone. Returns
-    ``{"removed": [...], "marked": [...], "dropped": [...]}``. Never raises."""
+    ``{"removed": [...], "marked": [...], "dropped": [...]}`` (plus ``"audio_removed"``
+    when a downloaded audio file went with its transcript). Never raises. §5AS (K6): with ``sandbox_dir``, the audio file the ingest downloaded
+    for a removed transcript goes with it (`_remove_downloaded_audio`: recorded files only)."""
     out: Dict[str, List[str]] = {"removed": [], "marked": [], "dropped": []}
     if memory_system is None or _path(memory_system) is None:
         return out
@@ -256,6 +443,7 @@ def sweep(memory_system, now: Optional[float] = None) -> Dict[str, List[str]]:
                     continue
                 exp = e.get("expires_at")
                 if exp and float(exp) <= now:
+                    _vid = stored_video_id(memory_system, name)       # read BEFORE the delete drops it
                     try:
                         memory_system.delete_document_by_name(name)
                     except Exception as ex:  # noqa: BLE001 — try again next sweep
@@ -264,8 +452,23 @@ def sweep(memory_system, now: Optional[float] = None) -> Dict[str, List[str]]:
                     data.pop(name)
                     out["removed"].append(name)
                     changed = True
+                    if _remove_downloaded_audio(memory_system, name, _vid, sandbox_dir):
+                        out.setdefault("audio_removed", []).append(name)
             if changed:
                 _save(memory_system, data)
+            # §5AS (K6): a recorded download whose document is gone by another road (an
+            # expired transcript removed at read time, a forget, a failed transcription)
+            # and that no retry has picked up within the retention time goes too
+            if sandbox_dir is not None:
+                library = set(_library(memory_system))
+                for name, rec in list(_load_downloads(memory_system).items()):
+                    try:
+                        _old = float(rec.get("at") or 0.0) + 86400.0 * ttl_days() <= now
+                    except (TypeError, ValueError):
+                        _old = False
+                    if name not in library and _old and _remove_downloaded_audio(
+                            memory_system, name, str(rec.get("video_id") or ""), sandbox_dir):
+                        out.setdefault("audio_removed", []).append(name)
     except Exception as e:  # noqa: BLE001 — an unreadable registry removes nothing
         logger.warning("temporary-document sweep skipped: %s", e)
     return out
@@ -277,4 +480,5 @@ def expiry_note(expires_at: float) -> str:
 
 
 __all__ = ["owner_asked_to_keep", "forget_entry", "clear", "mark", "keep", "get", "is_temporary", "sweep", "ttl_days", "expiry_note",
-           "REGISTRY_FILENAME", "DEFAULT_TTL_DAYS"]
+           "REGISTRY_FILENAME", "DEFAULT_TTL_DAYS", "stored_video_id", "note_download", "downloaded", "expired",
+           "expired_names", "remove_expired", "DOWNLOADS_FILENAME"]

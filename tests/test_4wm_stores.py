@@ -176,6 +176,10 @@ def test_a_store_that_held_rows_and_is_empty_now_is_named_until_it_is_back(tmp_p
 def test_accepting_an_empty_store_is_refused_for_a_healthy_one(tmp_path):
     """Review r2: `--accept-empty graph` cleared the record of a healthy graph,
     so a later loss would have raised no alarm."""
+    # §5AS r2 (S2-m1): a healthy graph HAS its rows in the file — a store that is empty on disk can be accepted
+    # without waiting for the watch's next pass, so "healthy" is no longer a record with no file behind it
+    from ghost_agent.memory.graph import GraphMemory
+    GraphMemory(tmp_path).add_triplets([{"subject": f"n{i}", "predicate": "KNOWS", "object": f"m{i}"} for i in range(40)])
     assert store_watch.note(tmp_path, {"graph": 40}) == []
     assert store_watch.forget_known(tmp_path, "graph") is False
     assert store_watch.known(tmp_path, "graph") == 40

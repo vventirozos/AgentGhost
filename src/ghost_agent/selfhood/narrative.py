@@ -195,6 +195,68 @@ class NarrativeSummariser:
             return ""
 
     # -----------------------------------------------------------------
+    # Forget (§5AS F6)
+    # -----------------------------------------------------------------
+
+    def _history_lines(self) -> List[str]:
+        try:
+            with self.history_path.open("r", encoding="utf-8") as f:
+                return [ln for ln in f.read().split("\n") if ln.strip()]
+        except FileNotFoundError:
+            return []
+
+    @staticmethod
+    def _entry_text(line: str) -> str:
+        """The text of one history line. A line that cannot be read is judged as it stands on disk: what
+        names the target there is on disk too."""
+        try:
+            rec = json.loads(line)
+            return str(rec.get("text") or "") if isinstance(rec, dict) else line
+        except ValueError:
+            return line
+
+    def count(self, says: Callable[[str], bool]) -> int:
+        """How many entries (the last one and the history, an entry in both counted once) ``says`` is true for."""
+        with self._lock:
+            texts = {self._entry_text(ln) for ln in self._history_lines()}
+            last = self.latest()
+            if last:
+                texts.add(last)
+        return sum(1 for t in texts if says(t))
+
+    def forget(self, says: Callable[[str], bool]) -> tuple:
+        """Remove the ENTRIES ``says`` is true for: ``(1 or 0 for the last entry, earlier entries removed)``.
+
+        An entry goes whole. It is a paragraph a model wrote from the owner's messages: with one sentence
+        cut out, the next ("she said it would take weeks") still tells it. The last entry is the file
+        `introspect` shows; the history holds the same text again, and every earlier one. The "input
+        unchanged" key goes with the last entry, so a diary that is switched on writes a new one.
+        Raises OSError when a file could not be rewritten: the caller says so."""
+        import os
+        with self._lock:
+            lines = self._history_lines()
+            keep = [ln for ln in lines if not says(self._entry_text(ln))]
+            last = self.latest()
+            drop_last = bool(last) and bool(says(last))
+            if len(keep) != len(lines):
+                tmp = self.history_path.with_suffix(".jsonl.tmp")
+                with tmp.open("w", encoding="utf-8") as f:
+                    f.writelines(ln + "\n" for ln in keep)
+                    f.flush()
+                    os.fsync(f.fileno())
+                tmp.replace(self.history_path)
+            if drop_last:
+                self.path.unlink()
+                self._last_input_key = ""
+                try:
+                    self._key_path().unlink()
+                except FileNotFoundError:
+                    pass
+            # the last entry is also the newest line of the history: one entry, counted once
+            older = sum(1 for ln in lines if ln not in keep and not (drop_last and self._entry_text(ln) == last))
+            return (1 if drop_last else 0), older
+
+    # -----------------------------------------------------------------
     # Write path
     # -----------------------------------------------------------------
 

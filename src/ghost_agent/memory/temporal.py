@@ -185,7 +185,11 @@ def _as_date(value) -> Optional[datetime.date]:
 
 
 def _today() -> datetime.date:
-    return datetime.datetime.now(datetime.timezone.utc).date()
+    """§5AS (P10): "today" is the date on the OWNER's clock: this machine's local date (the agent keeps no time zone
+    of its own for the owner; the mood day and the overview read the same clock). What failed: the UTC date. East of
+    UTC, in the first hours of a birthday, the derived age was still the old one, and "I'm 47 today" was answered
+    with a CONFLICT against the stored birth date."""
+    return datetime.datetime.now(datetime.timezone.utc).astimezone().date()
 
 
 def _birth_from_age(said_at: datetime.date, count: int, unit: str) -> datetime.date:
@@ -457,6 +461,20 @@ def _birth_from_parts(when: datetime.date, months: int, days: int) -> datetime.d
     return _shift_months(when - datetime.timedelta(days=days), -months)
 
 
+#: §5AS (P9): the cue word of "age 9" / "aged 4 months". What failed: any "age N" was a current age, so "Ice Age 2"
+#: became "Ice born ~2024-06" and "retire at age 60" became "retire at born ~1966-06". The cue is the lower-case
+#: word (a capitalised "Age" is read only as the first word of the text: "Age 9"), and it is not the object of a
+#: preposition that names a point or a span of a life ("at age 60", "from age 5", "until age 18").
+_AGE_CUE = (r"(?<!\bat\s)(?<!\bby\s)(?<!\bfrom\s)(?<!\buntil\s)(?<!\btill\s)(?<!\bbefore\s)(?<!\bafter\s)"
+            r"(?<!\bsince\s)(?<!\bover\s)(?<!\bunder\s)(?<!\bpast\s)(?<!\bof\s)(?<!\bto\s)"
+            r"(?:\bage[d]?|\AAge[d]?)")
+#: §5AS (P9): an age that is DENIED is nobody's birth date ("is not 9 years old yet" became "is not born ~2017-06 yet")
+_DENIED_BEFORE_RE = re.compile(r"(?:\bnot|n['’]t|\bnever|\bno\s+longer)\s+(?:(?:yet|quite|even)\s+)?\Z", re.IGNORECASE)
+# (§5AS r2: round 1 also read a BARE number as an age after a kinship word, "he / she / I", or next to an age that
+# had its unit: "my son is 9", "I'm 47", "… is 80 years old and my mum is 78". Review showed it rewriting shoe
+# sizes, weights, shirt numbers and queue positions into birth years — removed. A bare number is not an age;
+# an age is anchored when it has its unit, or when the FIELD is an age key (`profile.age_key_prefix`).)
+
 _AGE_PATTERNS = [
     # "9 years old", "9 years-old"
     (re.compile(_COPULA + _NUM + r"\s+(" + _UNIT_ALT + r")[\s-]+old\b",
@@ -465,15 +483,13 @@ _AGE_PATTERNS = [
     (re.compile(_COPULA + _NUM + r"[\s-]+(" + _UNIT_ALT + r")\s+old\b",
                 re.IGNORECASE), True),
     # "aged 4 months", "age 4 months"
-    (re.compile(r"\bage[d]?\s+" + _NUM + r"\s+(" + _UNIT_ALT + r")\b",
-                re.IGNORECASE), True),
+    (re.compile(_AGE_CUE + r"\s+" + _NUM + r"\s+(?i:(" + _UNIT_ALT + r"))\b"), True),
     # "9yo", "9 y/o"
     (re.compile(_COPULA + _NUM + r"\s*(yo|y/o)\b", re.IGNORECASE), True),
     # "4mo" — the compact form an extractor emits ("Kosmas, 4mo")
     (re.compile(_COPULA + _NUM + r"\s*(mo|mos)\b(?!\w)", re.IGNORECASE), True),
     # "age 9" / "aged 9" — a bare number after an age cue means YEARS
-    (re.compile(r"\bage[d]?\s+" + _NUM + r"\b(?!\s*[-\s]?\s*(?:year|month|week|day))",
-                re.IGNORECASE), False),
+    (re.compile(_AGE_CUE + r"\s+" + _NUM + r"\b(?!\s*[-\s]?\s*(?i:year|month|week|day))"), False),
     # Greek: "είναι 10 χρονών" / "10 ετών" / "4 μηνών" (§4KZ)
     (re.compile(r"(?:(?<!\w)(?:είναι|ειναι|έγινε|εγινε|κλείνει|κλεινει)\s+)?" + _NUM
                 + r"\s+(χρονών|χρονων|ετών|ετων|μηνών|μηνων|εβδομάδων|εβδομαδων)(?!\w)", re.IGNORECASE), True),
@@ -620,7 +636,8 @@ def anchor(text, said_at=None) -> str:
             # past or future age is not a birth date either (round 4 C1)
             pre = _line_before(m.string, m.start(1))
             if (tense_marked(_line_of(m.string, m.start(1)))
-                    or conjoined_subject(pre, trail_words=3)):
+                    or conjoined_subject(pre, trail_words=3)
+                    or _DENIED_BEFORE_RE.search(_line_before(m.string, m.start()))):      # §5AS (P9)
                 return m.group(0)
             anc = _anchor_for(m, _hu)
             return m.group(0) if anc is None else anc

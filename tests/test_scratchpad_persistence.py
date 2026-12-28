@@ -57,17 +57,23 @@ class TestPersistentScratchpad:
         db_path = tmp_path / "scratchpad.db"
         sp = Scratchpad(max_entries=3, persist_path=db_path)
 
-        sp.set("a", 1)
+        # §5AS (G2): the oldest RUNTIME key is what an eviction takes (this
+        # test used to pin the owner's oldest note "a" being deleted on disk)
+        # §5AS r2 (S2-m4): …once the runtime's reserve above the cap is used up
+        from ghost_agent.memory.scratchpad import RUNTIME_RESERVE
+        sp.set("_state_of_work:s1", 1, namespace=None)
         sp.set("b", 2)
         sp.set("c", 3)
-        sp.set("d", 4)  # Should evict "a"
+        for i in range(RUNTIME_RESERVE):
+            sp.set(f"_session_k{i}", i, namespace=None)
+        sp.set("d", 4)  # evicts the oldest runtime key
 
-        assert sp.get("a") is None
+        assert sp.get("_state_of_work:s1") is None
         assert sp.get("d") == 4
 
         # Verify in new instance
         sp2 = Scratchpad(max_entries=3, persist_path=db_path)
-        assert sp2.get("a") is None
+        assert sp2.get("_state_of_work:s1") is None
         assert sp2.get("d") == 4
 
     def test_list_all(self, persistent_scratchpad):
@@ -161,12 +167,16 @@ class TestMemoryOnlyScratchpad:
 
     def test_lru_eviction(self, memory_only_scratchpad):
         sp = memory_only_scratchpad
-        for i in range(15):
-            sp.set(f"k{i}", i)
-        # Max is 10, oldest should be evicted
-        assert sp.get("k0") is None
-        assert sp.get("k14") == 14
-        assert sp.count() == 10
+        # §5AS (G2): runtime keys rotate oldest-first; the owner's notes do
+        # not (this test used to pin note "k0" being evicted by note "k10")
+        # §5AS r2 (S2-m4): …above the cap by the runtime's reserve
+        from ghost_agent.memory.scratchpad import RUNTIME_RESERVE
+        for i in range(15 + RUNTIME_RESERVE):
+            sp.set(f"_session_k{i}", i)
+        # Max is 10 (+ the reserve), oldest should be evicted
+        assert sp.get("_session_k0") is None
+        assert sp.get(f"_session_k{14 + RUNTIME_RESERVE}") == 14 + RUNTIME_RESERVE
+        assert sp.count() == 10 + RUNTIME_RESERVE
 
     def test_empty_scratchpad(self, memory_only_scratchpad):
         assert memory_only_scratchpad.list_all() == "Scratchpad is empty."

@@ -73,6 +73,7 @@ _PHASE_LABELS = {
     "youtube_canary": "YouTube route canary",
     "search_canary": "Search engine canary",
     "erase_all": "delete everything",
+    "scratchpad": "notes",
 }
 
 # ── LIVENESS REGISTRY ───────────────────────────────────────────────────────
@@ -131,6 +132,7 @@ PHASE_EXPECTATION = {
     # probe itself is `youtube_route.last_run` on /api/health.
     "youtube_canary": EXPECT_ON_OUTPUT,
     "erase_all": EXPECT_ON_DEMAND,    # §4ZY: the first message after an erase
+    "scratchpad": EXPECT_ON_DEMAND,   # §5AS: project notes that did not fit a full pad (`tools/projects.py`)
 }
 
 

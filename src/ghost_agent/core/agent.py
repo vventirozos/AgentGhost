@@ -16572,7 +16572,6 @@ class GhostAgent:
             if (self.context.memory_system and "Summarization unavailable" not in summary
                     and turn_may_teach(self.context)   # a member's or a probe's conversation is not archived into the owner's memory (R4; §4KW)
                     and not _foreign_words):   # …nor a summary of OTHER people's words in the owner's thread (§4KY)
-                episode_text = f"EPISODIC ARCHIVE (Past Conversation Summary):\n{summary}"
                 # Hold a reference to this fire-and-forget archive write:
                 # asyncio keeps only a weak ref to bare tasks, so an
                 # un-stored create_task can be GC'd mid-flight (the write
@@ -16591,12 +16590,12 @@ class GhostAgent:
                     _ep_type = "episode_outside" if _us_ep() else "episode"
                 except Exception:  # noqa: BLE001
                     _ep_type = "episode"
+                from ..tools.memory import conversation_archive_row   # §5AS (V2): one place says what this row is
+                episode_text, _arch_meta = conversation_archive_row(
+                    summary, _ep_type == "episode_outside", get_utc_timestamp())
                 _arch_task = asyncio.create_task(asyncio.to_thread(
-                    self.context.memory_system.add,
-                    episode_text,
-                    {"type": _ep_type, "timestamp": get_utc_timestamp()}
-                ))
-                _bg.add(_arch_task)
+                    self.context.memory_system.add, episode_text, _arch_meta))
+                _bg.add(_arch_task)                      # the context's _pending_background_tasks
                 _arch_task.add_done_callback(_bg.discard)
         except Exception as e:
             logger.warning(f"Context summarization failed: {e}")
@@ -17507,7 +17506,8 @@ class GhostAgent:
                     # videos' transcripts) past their expiry are removed
                     try:
                         from ..memory import temp_documents as _TD
-                        _tds = await asyncio.to_thread(_TD.sweep, _ms)
+                        # §5AS (K6): with the sandbox, so the audio a video ingest downloaded goes too
+                        _tds = await asyncio.to_thread(_TD.sweep, _ms, None, getattr(ctx, "sandbox_dir", None))
                         if _tds["removed"] or _tds["marked"]:
                             pretty_log(
                                 "Temporary Docs",
@@ -18628,6 +18628,17 @@ class GhostAgent:
                 # that isn't a dict can't drive the profile-update path below,
                 # so normalize it to None — otherwise profile_up.get(...) later
                 # raises "'str' object has no attribute 'get'".
+                if isinstance(profile_up, list):
+                    # §5AS (P12): a LIST of update objects. One object in it is that object (as for the
+                    # top-level reply); several name several fields, which this path cannot write as one,
+                    # and they were dropped without a line.
+                    _objs = [u for u in profile_up if isinstance(u, dict)]
+                    if len(_objs) == 1:
+                        profile_up = _objs[0]
+                    elif profile_up:
+                        _why_nothing.append(f"profile: the model gave {len(profile_up)} updates as a list")
+                        pretty_log("Profile Skip", f"profile_update came as a list of {len(profile_up)} items — "
+                                   "not written (one object is expected)", icon=Icons.SKIP)
                 if not isinstance(profile_up, dict):
                     profile_up = None
                 # §4WM r1 (D10): a fact given as a list or an object was stored
@@ -35970,9 +35981,15 @@ class GhostAgent:
                             or getattr(self.context, "owner_memory_isolated", False) is True or _contained(self.context)
                             or self._is_strict_trivial_chat(lc)):
                         from .prompts import documents_note
-                        _lib = getattr(getattr(self.context, "memory_system", None), "get_library", None)
-                        _names = await asyncio.to_thread(_lib) if callable(_lib) else None
-                        if isinstance(_names, list) and _names:
+                        from ..tools.memory import documents_on_file as _docs_on_file
+                        _ms_docs = getattr(self.context, "memory_system", None)
+                        # §5AS (R12 / K11): an unreadable library is said (it read as "no documents");
+                        # expired temporary documents are not named
+                        _names, _lib_ok = (await asyncio.to_thread(_docs_on_file, _ms_docs)
+                                           if callable(getattr(_ms_docs, "get_library", None)) else ([], True))
+                        if not _lib_ok:
+                            continuity_blocks.append(documents_note(None, unreadable=True))
+                        elif isinstance(_names, list) and _names:
                             continuity_blocks.append(documents_note(_names))
                 except Exception as e:  # noqa: BLE001 — a missing line never breaks a turn
                     logger.warning("documents on file not named this turn: %s: %s", type(e).__name__, e)

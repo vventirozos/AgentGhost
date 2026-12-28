@@ -144,10 +144,16 @@ def strip_queue_item(item: dict, says: Callable[[str], bool]) -> Tuple[Optional[
     return {**item, "data": {**data, "text": text}}, True
 
 
+#: the note on a graded turn a forget took out of the experience index (`ExperienceMemory.set_excluded`): the
+#: index is rebuilt from the turn records at every maintenance, and only a held-out turn is not put back
+EXPERIENCE_FORGOTTEN_NOTE = "forgotten"
+
+
 async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None, session_store=None, scratchpad=None,
-                      session_id: str = "", profile_memory=None, sure: bool = False) -> List[str]:
-    """Remove the matching words from the diary, the tone log and the waiting queue; report lines for the owner.
-    ``sure``: also what a first forget only showed."""
+                      experience_memory=None, session_id: str = "", profile_memory=None,
+                      sure: bool = False) -> List[str]:
+    """Remove the matching words from the diary, the tone log, the waiting queue, the old diary entries (§5AS F6)
+    and the graded past turns (§5AS G8); report lines for the owner. ``sure``: also what a first forget only showed."""
     out: List[str] = []
     gone_words: List[str] = []      # the first words of the removed diary messages: the tone log holds them too
     if not m:
@@ -185,6 +191,15 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
     def _gone(text) -> bool:
         return m.retells(text) or (not ask and m.names(text))
 
+    def _own_ask(named: int) -> str:
+        """§5AS r2 (F2-m4): the "too many" rule of the diary, for a store with its own count. The diary may hold
+        two messages on a word and the graded turns forty ("forget python" took 40 of 41, for good)."""
+        return ask or ("" if sure or named <= _AT_ONCE else f"more than {_AT_ONCE} name it")
+
+    def _how() -> str:
+        return (f" Only if the owner meant what was SAID about it: knowledge_base(action='forget', "
+                f"target={target!r}, items='{ALL_SAID}').")
+
     def _queue():
         n = journal.edit_pending(lambda it: strip_queue_item(it, _gone))
         if n:
@@ -216,6 +231,35 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
         cut = tuple(norm(w)[:_DIARY_HEAD - 20] for w in gone_words if len(w) >= _DIARY_HEAD and norm(w))
         forget_texts(autobio.root, lambda t: _gone(t) or norm(t) in whole or bool(cut and norm(t).startswith(cut)))
 
+    def _narrative():
+        # §5AS (F6): the old first-person diary (selfhood/narrative.py) is written from the messages. It is no
+        # longer rewritten (§4UP), its last entry stays on disk and `introspect` shows it; nothing reached it
+        why = _own_ask(narrative.count(m.names))
+        n_last, n_old = narrative.forget(lambda text: m.retells(text) or (not why and m.names(text)))
+        if n_last or n_old:
+            what = (["its last entry"] * bool(n_last)
+                    + [f"{n_old} earlier entr{'y' if n_old == 1 else 'ies'}"] * bool(n_old))
+            out.append(f"✅ Old diary entries: removed {' and '.join(what)} that named it, each as a whole.")
+        kept = narrative.count(m.names) if why else 0
+        if kept:
+            out.append(f"ℹ️ Old diary entries: {kept} name {target!r} — kept: {why}.{_how()}")
+
+    def _experience():
+        # §5AS (G8): the index of graded past turns keeps 500 characters of the request and 220 of the answer,
+        # and shows them in a prompt for a similar request. Rows go through the store's own hold-out list:
+        # the index is rebuilt from the turn records, and a row only deleted would be back at the next rebuild
+        def any_field(says, r) -> bool:
+            return any(map(says, (r.get("request"), r.get("answer"), r.get("reason"))))
+        why = _own_ask(sum(any_field(m.names, r) for r in experience_memory._rows()))
+        rows = [r for r in experience_memory._rows()
+                if any_field(lambda text: m.retells(text) or (not why and m.names(text)), r)]
+        if rows:
+            experience_memory.set_excluded([r["tid"] for r in rows], note=EXPERIENCE_FORGOTTEN_NOTE)
+            out.append(f"✅ Graded past turns: removed {len(rows)} that named it from the experience index.")
+        kept = [r for r in experience_memory._rows() if why and any_field(m.names, r)]
+        if kept:
+            out.append(f"ℹ️ Graded past turns: {len(kept)} name {target!r} — kept: {why}.{_how()}")
+
     def _notes():
         from ..memory.scratchpad import is_internal_key
         keys = [k for k, v in scratchpad.export_state().items()          # (a `get` would renew its lifetime)
@@ -241,6 +285,11 @@ async def forget_said(m: Matcher, target: str, *, self_model=None, journal=None,
     if autobio is not None:
         await _leg("Diary", _diary)
         await _leg("Tone log", _tone)
+    narrative = getattr(self_model, "narrative", None)
+    if narrative is not None and hasattr(narrative, "forget"):
+        await _leg("Old diary entries", _narrative)
+    if experience_memory is not None and hasattr(experience_memory, "set_excluded"):
+        await _leg("Graded past turns", _experience)
     if target and hasattr(scratchpad, "export_state"):
         await _leg("Scratchpad", _notes)
     if target and hasattr(session_store, "search_messages"):

@@ -279,7 +279,7 @@ async def test_the_store_hygiene_idle_job_runs_the_sweep(monkeypatch):
     from unittest.mock import MagicMock
     from ghost_agent.core.agent import GhostAgent
     calls = []
-    monkeypatch.setattr(TD, "sweep", lambda ms, now=None: calls.append(ms) or {"removed": [], "marked": [], "dropped": []})
+    monkeypatch.setattr(TD, "sweep", lambda ms, now=None, sandbox_dir=None: calls.append(ms) or {"removed": [], "marked": [], "dropped": []})
     ctx = MagicMock()
     ctx.llm_client = SimpleNamespace(foreground_tasks=0)
     ctx.last_activity_time = datetime.datetime.now() - datetime.timedelta(seconds=1800)

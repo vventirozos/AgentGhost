@@ -94,6 +94,9 @@
   relabel, backfill, graduate, promote, demote, evict, compact, rebuild, reindex, migrate, repair, refresh) is a no-op
   through every façade, public or private (<code>_MUTATING_NAME</code>). Every such name on the real stores is a
   writer; no reader matches.</p>
+  <h2 id="5as">One more blocked write <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <p>The graph fa&ccedil;ade blocks <code>record_decided_merge_pairs</code>, the call that records confirmed and rejected merge pairs (<a href="graph.html#5as">graph</a>): a replay must not change which merges the live agent runs. The vector methods <code>bump_helpful</code> and <code>delete_by_query</code> no longer exist.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

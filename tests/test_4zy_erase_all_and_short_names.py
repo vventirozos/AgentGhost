@@ -449,7 +449,8 @@ def test_a_change_log_that_stays_is_said(tmp_path):
     ProjectStore._chmod_tree(home / "sandbox/projects/p1", True, home / "sandbox")
     EA.request(home, False)
     try:
-        assert EA.run_if_requested(home)["failed"] == ["some PROJECT_CHANGES.md files, which quote past requests"]
+        # §5AS r2: by its own path, so a later start tries this file and no other
+        assert EA.run_if_requested(home)["failed"] == ["sandbox/projects/p1/PROJECT_CHANGES.md"]
     finally:
         ProjectStore._chmod_tree(home / "sandbox/projects/p1", False, home / "sandbox")
     assert not (home / "sandbox/projects/p2/PROJECT_CHANGES.md").exists()
@@ -564,7 +565,11 @@ def test_what_cannot_be_opened_does_not_stop_the_start(tmp_path, monkeypatch, re
         monkeypatch.setattr(EA.os, "truncate", readonly)
     EA.request(home, True)
     rep = EA.run_if_requested(home)
-    assert rel in rep["failed"] and not (home / "system/sessions").exists() and EA.run_if_requested(home) is None
+    assert rel in rep["failed"] and not (home / "system/sessions").exists()
+    # §5AS r2 (F2-M1): a whole folder or the live log is NOT gone through a second time (by then it holds what the
+    # owner did since): the first report names it and the erase ends there; no start raises
+    assert rep["final"] is True
+    assert EA.run_if_requested(home) is None
 
 
 def test_a_linked_store_is_named(tmp_path):

@@ -79,8 +79,8 @@
     <thead><tr><th>Method</th><th>Purpose</th></tr></thead>
     <tbody>
       <tr><td><code>__init__(max_entries=50, persist_path=None, ttl=86400, max_echo_chars=500)</code></td><td>LRU + TTL config; <code>max_echo_chars</code> bounds the <code>set()</code> ack only.</td></tr>
-      <tr><td><code>set(key, value, namespace=_UNSET) -&gt; str</code></td><td>Store; LRU evict if over capacity. Tags the entry with <code>namespace</code> (or inherits <code>active_namespace</code>); <code>namespace=None</code> pins it to the global scope. The returned ack is echo-bounded — the STORED value is never truncated.</td></tr>
-      <tr><td><code>get(key) -&gt; Optional[Any]</code></td><td>Retrieve; TTL check; refresh <code>accessed_at</code> (sliding-window TTL).</td></tr>
+      <tr><td><code>set(key, value, namespace=_UNSET) -&gt; str</code></td><td>Store. Over capacity an owner note is never removed to make room (<a href="#5as">&sect;5AS</a>); a new note on a full pad is refused. Tags the entry with <code>namespace</code> (or inherits <code>active_namespace</code>); <code>namespace=None</code> pins it to the global scope. The returned ack is echo-bounded — the STORED value is never truncated.</td></tr>
+      <tr><td><code>get(key, renew=True) -&gt; Optional[Any]</code></td><td>Retrieve; TTL check; refresh <code>accessed_at</code> (sliding-window TTL). With <code>renew=False</code> (a test request's read, &sect;5AS) nothing is written, so the read does not extend the note's life.</td></tr>
       <tr><td><code>list_all(namespace=_UNSET) / count() / delete(key) / clear()</code></td><td>Standard helpers; <code>list_all</code> can render one scope.</td></tr>
       <tr><td><code>clear_namespace(ns, protect=None) / keys_in_namespace(ns) / namespaces() / namespace_of(key) / keys()</code></td><td>Scope operations (2026-07-22). <code>clear_namespace</code> deletes exactly ONE scope, sparing <code>protect</code>ed keys.</td></tr>
     </tbody>
@@ -89,7 +89,7 @@
   <h2>Eviction model</h2>
   <ul>
     <li>Age-based: any read computes <code>cutoff = now − ttl</code>; expired entries are deleted lazily.</li>
-    <li>Capacity-based: oldest LRU entry evicted when capacity exceeded.</li>
+    <li>Capacity-based. Until 2026-12-28 the oldest entry was evicted, whatever it was. Since &sect;5AS only expired entries and the runtime's own keys are removed to make room; a new owner note on a full pad is refused (<a href="#5as">below</a>).</li>
     <li>Initial load on startup re-reads only non-expired entries.</li>
   </ul>
 
@@ -110,7 +110,21 @@
 
 
   <h2>Audit fixes (2026-07-26)</h2>
-  <p><strong>LRU eviction is sentinel-aware:</strong> a busy project writing <code>max_entries</code>+ keys could durably evict <code>__current_project__</code> or another conversation's pending swarm <code>output_key</code> — dunder-named keys are now skipped (evict-anything only when nothing else remains). <strong>Session export/restore:</strong> new <code>export_state()</code> / <code>restore_state()</code> — the API route read <code>_data</code> without the lock (RuntimeError under concurrent mutation) and dropped namespace tags, so restore re-tagged every key into whatever namespace was active; legacy flat exports restore into the GLOBAL scope. The dream self-play report now passes <code>namespace=None</code> explicitly (it inherited the active project's namespace and got wiped by that project's <code>clear_namespace</code>). Tests: <code>::TestScratchpadHardening</code>.</p>
+  <p><strong>LRU eviction is sentinel-aware:</strong> a busy project writing <code>max_entries</code>+ keys could durably evict <code>__current_project__</code> or another conversation's pending swarm <code>output_key</code> — dunder-named keys are now skipped (evict-anything only when nothing else remains; since &sect;5AS an owner note is never evicted, see <a href="#5as">below</a>). <strong>Session export/restore:</strong> new <code>export_state()</code> / <code>restore_state()</code> — the API route read <code>_data</code> without the lock (RuntimeError under concurrent mutation) and dropped namespace tags, so restore re-tagged every key into whatever namespace was active; legacy flat exports restore into the GLOBAL scope. The dream self-play report now passes <code>namespace=None</code> explicitly (it inherited the active project's namespace and got wiped by that project's <code>clear_namespace</code>). Tests: <code>::TestScratchpadHardening</code>.</p>
+
+  <h2 id="5as">A full scratchpad refuses a new note; it no longer drops an old one <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <p><strong>What failed.</strong> The pad holds 50 entries and evicted the least recently used one when a 51st arrived. The runtime's own keys (checkpoints, project bindings, swarm results) share the pad with the owner's notes, so a busy turn could push out a note the owner had asked the agent to keep, with no word.</p>
+  <ul>
+    <li><strong>Two budgets.</strong> Owner notes fill <code>max_entries</code> (50). The pad holds <code>RUNTIME_RESERVE</code> (10) more for runtime keys: names that start with <code>__</code>, <code>_swarm_task_id::</code>, <code>_checkpoint_t</code>, <code>proj::</code>, <code>_session_</code> or <code>_promotion_</code>, and everything in the <code>bg</code> and <code>req:*</code> scopes (<code>is_runtime_key</code>).</li>
+    <li><strong>What goes when the pad is over capacity.</strong> Expired entries first, then the oldest runtime key. A <code>__sentinel__</code> key and an owner note are never removed to make room.</li>
+    <li><strong>A new owner note on a pad full of notes is refused</strong>: "Error: the scratchpad is full (50 notes) &mdash; '&lt;key&gt;' was NOT stored. Nothing was removed to make room&hellip;". Changing a note that already exists is never refused.</li>
+    <li><strong>Loading from disk</strong> trims runtime keys only.</li>
+    <li><strong><code>list_all</code></strong> drops expired entries before it lists, so the prompt no longer shows a note the next <code>get</code> would report as gone.</li>
+    <li><strong>A test request's read does not renew.</strong> The scratchpad tool's <code>get</code> from a probe passes <code>renew=False</code>; a probe that polled a note used to keep it alive for ever.</li>
+    <li><strong>Restore counts what was stored.</strong> <code>restore_state</code> counts only the notes that were accepted; a workspace load reports "N of M scratchpad note(s) were not restored" when the pad was full.</li>
+    <li><strong>Project notes.</strong> When a project is opened and the pad cannot take all of its notes, the ones that did not fit stay with the project (its snapshot never shrinks because of a full pad), and the owner is told once through the activity ledger: "The scratchpad is full: N note(s) of project &hellip; could not be loaded&hellip;". See <a href="../projects/project_store.html">project store</a>.</li>
+  </ul>
+  <p>Pins: <code>tests/test_5as_stores.py</code>.</p>
 
   <footer><a href="../../index.html">← Back to index</a></footer>
 

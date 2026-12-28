@@ -95,6 +95,10 @@ def maintenance_summary(digests, described, snap: str, graph_ran,
     return ("nothing needed — " if idle else "") + "; ".join(parts)
 
 
+#: §5AS r2 (S2-m1): the last snapshot refusal said and when — process-wide (a Dreamer is rebuilt per cycle)
+_SNAPSHOT_REFUSAL: dict = {}
+
+
 class Dreamer:
     """The idle maintenance pass (see the module docstring). The name is
     historical: it no longer consolidates memories or extracts heuristics."""
@@ -216,8 +220,7 @@ class Dreamer:
             from ..memory import store_watch
             _mdir = getattr(self.context, "memory_dir", None)
             if _mdir:
-                for _line in store_watch.note(_mdir, store_watch.store_counts(self.context)):
-                    pretty_log("Memory Store Empty", _line, level="ERROR", icon=Icons.FAIL)
+                store_watch.report(store_watch.note(_mdir, store_watch.store_counts(self.context)))
         except Exception as _swx:  # noqa: BLE001
             logger.warning("store size check skipped: %s", _swx)
         return note
@@ -431,6 +434,19 @@ class Dreamer:
         import time as _t
         if last is not None and _t.time() - last.stat().st_mtime < self.SNAPSHOT_EVERY_S:
             return ""
+        # §5AS r2 (S2-m1): a store that is empty where it is known to have held rows refuses the snapshot BEFORE
+        # the copy (it was copied whole, verified and discarded on every idle pass), and is said once per
+        # `SNAPSHOT_EVERY_S`, not on every pass
+        from ..memory.snapshot import refusal_before_copy
+        _pre = await asyncio.to_thread(refusal_before_copy, home, dest)
+        if _pre:
+            _text = "; ".join(_pre)
+            if (_SNAPSHOT_REFUSAL.get("text") != _text
+                    or _t.time() - _SNAPSHOT_REFUSAL.get("at", 0.0) >= self.SNAPSHOT_EVERY_S):
+                _SNAPSHOT_REFUSAL.update(text=_text, at=_t.time())
+                pretty_log("Store Snapshot", "NOT taken: " + _text[:300], level="ERROR", icon=Icons.FAIL)
+            return "store snapshot FAILED"
+        _SNAPSHOT_REFUSAL.clear()
         # §4MR: from a child process, with the vector writers paused — an
         # in-process copy tore while the agent wrote (see the helper)
         _mem = getattr(self, "memory", None)
@@ -697,6 +713,7 @@ class Dreamer:
             {"old_node": c["old_node"], "new_node": c["new_node"]}
             for c in candidates if c.get("kind") == "safe"
         ]
+        _confirmed_pairs = []           # §5AS (G4): the fuzzy pairs the worker said yes to
         fuzzy = [c for c in candidates if c.get("kind") == "fuzzy"]
         llm = getattr(self.context, "llm_client", None)
         if fuzzy and llm is not None:
@@ -747,6 +764,7 @@ class Dreamer:
                                 "old_node": fuzzy[idx]["old_node"],
                                 "new_node": fuzzy[idx]["new_node"],
                             })
+                            _confirmed_pairs.append((fuzzy[idx]["old_node"], fuzzy[idx]["new_node"]))
                     # §4WN (A9): the pairs the worker answered NO to are kept,
                     # so the next dream asks about later pairs instead of the
                     # same first twelve. Only a readable answer records them.
@@ -760,4 +778,13 @@ class Dreamer:
         if not merges:
             return 0
         applied = await asyncio.to_thread(graph.execute_graph_compression, merges[:max_merges])
+        # §5AS (G4): a "yes" is kept too, once its merge ran — the pair is asked about once. (A confirmed pair
+        # past this cycle's cap is not recorded: it is proposed again and merged then.)
+        _ran = {(m["old_node"], m["new_node"]) for m in merges[:max_merges]}
+        _done = [p for p in _confirmed_pairs if p in _ran]
+        if _done and hasattr(graph, "record_decided_merge_pairs"):
+            try:
+                await asyncio.to_thread(graph.record_decided_merge_pairs, _done)
+            except Exception as _rx:  # noqa: BLE001
+                logger.debug("confirmed merge pairs not recorded: %s", _rx)
         return int(applied or 0)

@@ -142,6 +142,10 @@
   </ul>
   <p>Limits (as stated in §4WM): a wrong fact can still fill an EMPTY field or become a dated auto memory; bullets, sentences with no subject, a fact after a writing request, and answers to questions about other people or the past are not stored; the extractor never revises a value (by design). Tests: <code>tests/test_4wm_extraction.py</code>.</p>
 
+  <h2 id="5as">Old damaged copies are removed <span class="tag">2026-12-28 &sect;5AS</span></h2>
+  <p>A journal file that cannot be read is set aside as <code>memory_journal*.corrupt-&lt;time&gt;.json</code>. Those copies hold the owner's messages and were kept for ever, out of reach of a forget. <code>purge_old_corrupt_sidecars</code> now deletes the ones older than 30 days, at start-up and at every forget (<code>edit_pending</code>).</p>
+  <p>Pins: <code>tests/test_5as_stores.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

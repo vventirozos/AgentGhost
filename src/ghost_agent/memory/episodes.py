@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..utils.helpers import get_utc_timestamp
+from .store_watch import reports_removed as _reports_removed
 
 logger = logging.getLogger("GhostAgent")
 
@@ -185,6 +186,17 @@ def _latin(text: str) -> str:
     t = _fold(text).translate(_GR2LAT)
     # common digraph spellings collapse ("ei"/"oi"/"ou" ~ "i"/"u", "y" ~ "i")
     return t.replace("ei", "i").replace("oi", "i").replace("ou", "u").replace("y", "i").replace("h", "")
+
+
+_GREEK_CHAR_RE = re.compile(r"[\u0370-\u03ff\u1f00-\u1fff]")
+_WORD_RE = re.compile(r"\w+")
+
+
+def _latin_of_greek_words(text: str) -> str:
+    """§5AS (G1): `_latin` of the words written in GREEK only; every other word becomes a gap. What a Latin-script
+    name is compared with across scripts: the Greek spelling of it, never another Latin word that merely folds to
+    the same letters ("tony" / "tonight", "chris" / "crisis")."""
+    return _WORD_RE.sub(lambda m: _latin(m.group(0)) if _GREEK_CHAR_RE.search(m.group(0)) else "|", str(text or ""))
 
 
 def _fold(text: str) -> str:
@@ -1338,18 +1350,68 @@ class EpisodicMemory:
             return []
         rx = re.compile(r"(?<![\w])" + re.escape(_fold(t)) + r"(?![\w])")
         # (§4LA) …and in the other script or an inflected form: "elena"
-        # finds "Έλενα", "Έλενα" finds "της Έλενας"
+        # finds "Έλενα", "Έλενα" finds "της Έλενας".
+        # §5AS (G1): the cross-script rule (h dropped, y→i, up to two more
+        # letters for a Greek ending) ran over EVERY word, so a Latin name took
+        # any Latin word that folded near it: "tony" deleted the episodes with
+        # "tonight", "chris" "crisis", "alex" "Alexis", "mark" "market". A
+        # Latin-script name now matches a Latin-script word only whole (`rx`;
+        # "Tony's" still matches, the apostrophe ends the word). The ending is
+        # allowed on a word written in Greek only, and the letter folding only
+        # across scripts: a Latin target against the Greek words, a Greek
+        # target also against the Latin words (whole, no ending).
         _lt = _latin(t)
         lrx = re.compile(r"(?<![\w])" + re.escape(_lt) + (r"\w{0,2}" if len(_lt) >= 4 else "") + r"(?![\w])")
+        lrx_whole = (re.compile(r"(?<![\w])" + re.escape(_lt) + r"(?![\w])") if _GREEK_CHAR_RE.search(t) else None)
+
+        # §5AS r2 (S2-m3): three shapes the narrowing lost, and no more —
+        #  · digits after a Latin name ("kosmas2.txt");
+        #  · a genitive "s" with no apostrophe on a CAPITALISED word ("Elenas Geburtstag"; "the elenas of this
+        #    world" and "the roses need water" stay unmatched);
+        #  · a name of several words written in two scripts ("Η Έλενα Papadopoulou"): word by word, each word by
+        #    the one-word rules above.
+        _latin_target = not _GREEK_CHAR_RE.search(t)
+        _words = _fold(t).split()
+        rx_digits = (re.compile(r"(?<![\w])" + re.escape(_fold(t)) + r"\d+(?![^\W\d])") if _latin_target else None)
+        _genitive = _fold(t) + "s" if _latin_target and len(_words) == 1 else None
+
+        def _word_is(tw: str, w: str) -> bool:
+            if _fold(w) == tw:
+                return True
+            _ltw = _latin(tw)
+            if _GREEK_CHAR_RE.search(w):
+                lw = _latin(w)
+                return lw == _ltw or (len(_ltw) >= 4 and lw.startswith(_ltw) and len(lw) - len(_ltw) <= 2)
+            return False        # (a target with Greek letters against Latin words: `lrx_whole` above)
+
+        def _word_by_word(x: str) -> bool:
+            ms = list(_WORD_RE.finditer(x))
+            for i in range(len(ms) - len(_words) + 1):
+                run = ms[i:i + len(_words)]
+                if (all(_word_is(tw, m.group(0)) for tw, m in zip(_words, run))
+                        and all(not x[a.end():b.start()].strip() for a, b in zip(run, run[1:]))):
+                    return True
+            return False
+
+        def _in(x: str) -> bool:
+            if (rx.search(_fold(x)) or lrx.search(_latin_of_greek_words(x))
+                    or (lrx_whole is not None and lrx_whole.search(_latin(x)))):
+                return True
+            if rx_digits is not None and rx_digits.search(_fold(x)):
+                return True
+            if _genitive and any(m.group(0)[:1].isupper() and _fold(m.group(0)) == _genitive
+                                 for m in _WORD_RE.finditer(x)):
+                return True
+            return len(_words) > 1 and _word_by_word(x)
 
         def _names(x) -> bool:
             x = str(x or "")
-            if rx.search(_fold(x)) or lrx.search(_latin(x)):
+            if _in(x):
                 return True
             # §4WN r9: the stored arguments are JSON ("Dear guests,\\nElena") — the
             # escape's "n" defeated the word boundary; read the decoded view too
             d = _decoded_view(x)
-            return d != x and bool(rx.search(_fold(d)) or lrx.search(_latin(d)))
+            return d != x and _in(d)
         # every row: an ASCII target must still find "René" (r8 review);
         # 21 ms on the live 400-episode store. The ACTIONS too (§4LA: a recall
         # result naming Elena survived "forget Elena")
@@ -1400,6 +1462,7 @@ class EpisodicMemory:
         except OSError:
             pass
 
+    @_reports_removed("episodes", "count")   # §5AS r3 (T3-B1): the store watch follows the delete
     def delete_episodes(self, ids, vector_memory=None, reason: str = "") -> int:
         """Delete the given episodes (archived with their actions, what was
         forgotten and when, to ``episodes_forgotten.jsonl`` first — nothing is
@@ -1518,6 +1581,7 @@ class EpisodicMemory:
         ids = self.project_mention_ids(project_id, title, live_titles)
         return self.delete_episodes(ids, vector_memory, reason=f"project deleted: {project_id}")
 
+    @_reports_removed("episodes", "count")   # §5AS r3 (T3-B1): the store watch follows the delete
     def wipe_all(self) -> int:
         """`reset_all`'s episode leg (§4LA): every episode and action row.
         A wipe the owner confirmed — not archived."""

@@ -471,16 +471,80 @@ def merge_history_detail(stored: List[dict],
     return lead + stored + extras, list(extras)
 
 
-def _densest_window(lowered: str, terms, width: int):
+#: §5AS (R8): three-letter words that name no topic (a short term is matched as a WHOLE word; these never are terms)
+_SEARCH_SHORT_STOPWORDS = frozenset("""
+the and you for was are did how who why can has had his her its our not but any all say get got let put use see
+saw too yet out off now may one two him she yes
+""".split())
+
+
+def _search_terms(query) -> set:
+    """The terms a conversation search looks for. Words of 4+ letters, as before (matched anywhere in a word:
+    "deploy" finds "deployment"). §5AS (R8): and the short ones, which were all dropped, so "car", "BMW", "dog",
+    "vet" and "tax" never matched a past conversation: a three-letter word, and a two-letter one written in capitals
+    ("AI", "TV"). A short term matches only as a whole word."""
+    out = set()
+    for raw in str(query or "").split():
+        w = raw.strip('.,?!;:"\'()[]{}')
+        if w.lower().endswith("'s") or w.lower().endswith("’s"):
+            w = w[:-2]
+        lw = w.lower()
+        if len(lw) > 3:
+            if lw not in _SEARCH_STOPWORDS:
+                out.add(lw)
+        elif lw.isalnum() and ((len(lw) == 3 and lw not in _SEARCH_SHORT_STOPWORDS) or (len(lw) == 2 and w.isupper())):
+            out.add(lw)
+    return out
+
+
+def _term_hits(lowered: str, term: str, original: Optional[str] = None) -> list:
+    """Where ``term`` is in the text: anywhere for a term of 4+ letters, as a whole word for a shorter one.
+    §5AS r2 (R2-m1): a two-letter term exists only because it was written in capitals ("IT", "US", "OK"), and it is
+    looked for AS capitals in ``original`` (the text as written). What failed: matched on the lowered text, "IT"
+    found every "it", "US" every "us"."""
+    if len(term) > 3:
+        return _find_all(lowered, term)
+    hay, needle = (original, term.upper()) if (len(term) == 2 and original is not None) else (lowered, term)
+    return [m.start() for m in re.finditer(r"(?<!\w)" + re.escape(needle) + r"(?!\w)", hay)][:50]
+
+
+def _windows(lowered: str, terms, width: int, original: Optional[str] = None):
+    """Every candidate window (§4MJ: the text's start, and 40 characters before each term hit) with the set of
+    terms inside it: ``[(start, {terms})]``."""
+    hits = {t: _term_hits(lowered, t, original) for t in terms}
+    starts = [0] + [max(0, p - 40) for p in sorted({m for ps in hits.values() for m in ps})]
+    return [(a, {t for t, ps in hits.items() if any(a <= p and p + len(t) <= a + width for p in ps)})
+            for a in starts]
+
+
+def _densest_window(lowered: str, terms, width: int, original: Optional[str] = None):
     """(start, distinct terms inside) of the ``width``-char window holding
     the most distinct query terms (§4MJ). Windows start at term hits."""
-    starts = sorted({m for t in terms for m in _find_all(lowered, t)})
-    best = (0, sum(1 for t in terms if t in lowered[:width]))
-    for p in starts:
-        a = max(0, p - 40)
-        n = sum(1 for t in terms if t in lowered[a:a + width])
-        if n > best[1]:
-            best = (a, n)
+    best = (0, 0)
+    for i, (a, inside) in enumerate(_windows(lowered, terms, width, original)):
+        if i == 0 or len(inside) > best[1]:
+            best = (a, len(inside))
+    return best
+
+
+def _floor_terms(terms) -> tuple:
+    """§5AS r2 (R2-M2): ``(the terms the floor is counted on, the floor)``. The floor is the long terms' alone, as
+    it was before short terms existed: two of them when the query has two or more, else one. A short term adds to
+    the score and sets the floor only when the query has no long term. What failed: every term counted, so "my old
+    laptop" needed "old" AND "laptop" in one window and found nothing; so did "new kayak" and "ask about the
+    garage"."""
+    must = {t for t in terms if len(t) > 3} or set(terms)
+    return must, (2 if len(must) >= 2 else 1)
+
+
+def _best_window(lowered: str, terms, width: int, original: Optional[str] = None):
+    """(start, score) of the window that meets the floor (`_floor_terms`) and holds the most distinct terms of
+    any length, or None when no window meets it."""
+    must, floor = _floor_terms(terms)
+    best, most = None, -1
+    for a, inside in _windows(lowered, terms, width, original):
+        if len(inside & must) >= floor and len(inside) > most:
+            best, most = (a, len(inside)), len(inside)
     return best
 
 
@@ -691,41 +755,51 @@ class SessionStore:
         Multi-term queries must match ≥2 distinct terms — a single shared
         word is noise, not conversation recall. Returns
         ``[{session_id, title, role, text, score}]`` best-first.
-        Fail-safe: returns [] rather than raising."""
+        Fail-safe: returns [] rather than raising (a WARNING is logged);
+        a caller that must tell "failed" from "nothing found" uses
+        `search_messages_strict`."""
         try:
-            terms = {w.lower().strip('.,?!;"\'()[]{}')
-                     for w in str(query or "").split()}
-            terms = {w for w in terms if len(w) > 3 and w not in _SEARCH_STOPWORDS}
-            if not terms:
-                return []
-            floor = 2 if len(terms) >= 2 else 1
-            # §4MJ: a long reply holds ANY two words — two 5.9 KB replies
-            # matched 23 of 80 unrelated requests. The terms must sit
-            # TOGETHER: the snippet is the window around the densest match,
-            # and the floor is counted inside that window.
+            return self.search_messages_strict(query, limit, exclude_session_id=exclude_session_id)
+        except Exception as e:  # noqa: BLE001 — hydration must never break
+            # §5AS (R8): was a DEBUG line
+            logger.warning("session search failed: %s: %s", type(e).__name__, e)
+            return []
 
-            now = time.time()
-            expires, summaries = self._list_memo
-            if now >= expires:
-                summaries = self.list(limit=self._SEARCH_MAX_SESSIONS)
-                self._list_memo = (now + self._LIST_MEMO_TTL, summaries)
+    def search_messages_strict(self, query: str, limit: int = 5, exclude_session_id: str = "") -> List[dict]:
+        """`search_messages`, RAISING when the search fails. §5AS (R8): recall's past-conversation tier read a
+        failed search as "nothing was said" (the error was swallowed here, so its failure note never fired)."""
+        terms = _search_terms(query)
+        if not terms:
+            return []
+        must, floor = _floor_terms(terms)             # r2 (R2-M2)
+        # §4MJ: a long reply holds ANY two words — two 5.9 KB replies
+        # matched 23 of 80 unrelated requests. The terms must sit
+        # TOGETHER: the snippet is the window around the densest match,
+        # and the floor is counted inside that window.
 
-            hits: List[dict] = []
-            for meta in summaries:
-                if exclude_session_id and meta["id"] == exclude_session_id:
-                    continue                     # §4MJ: the active session, before the limit
-                for m in self._cached_messages(meta["id"]):
-                    if m.get("role") not in ("user", "assistant"):
-                        continue
-                    content = m.get("content")
-                    if not isinstance(content, str) or len(content) < 8:
-                        continue
-                    lowered = content.lower()
-                    if sum(1 for t in terms if t in lowered) < floor:
-                        continue
-                    start, score = _densest_window(lowered, terms, self._SNIPPET_CHARS)
-                    if score >= floor:
-                        hits.append({
+        now = time.time()
+        expires, summaries = self._list_memo
+        if now >= expires:
+            summaries = self.list(limit=self._SEARCH_MAX_SESSIONS)
+            self._list_memo = (now + self._LIST_MEMO_TTL, summaries)
+
+        hits: List[dict] = []
+        for meta in summaries:
+            if exclude_session_id and meta["id"] == exclude_session_id:
+                continue                     # §4MJ: the active session, before the limit
+            for m in self._cached_messages(meta["id"]):
+                if m.get("role") not in ("user", "assistant"):
+                    continue
+                content = m.get("content")
+                if not isinstance(content, str) or len(content) < 8:
+                    continue
+                lowered = content.lower()
+                if sum(1 for t in must if t in lowered) < floor:       # a cheap first cut (substring)
+                    continue
+                got = _best_window(lowered, terms, self._SNIPPET_CHARS, content)
+                if got is not None:
+                    start, score = got
+                    hits.append({
                             "session_id": meta["id"],
                             "title": meta["title"] or "untitled",
                             "role": m["role"],
@@ -734,11 +808,8 @@ class SessionStore:
                                      + content[start:start + self._SNIPPET_CHARS]),
                             "score": score,
                         })
-            hits.sort(key=lambda h: h["score"], reverse=True)
-            return hits[:max(1, int(limit))]
-        except Exception as e:  # noqa: BLE001 — hydration must never break
-            logger.debug("session search failed: %s", e)
-            return []
+        hits.sort(key=lambda h: h["score"], reverse=True)
+        return hits[:max(1, int(limit))]
 
     # -- turn append --------------------------------------------------------
 

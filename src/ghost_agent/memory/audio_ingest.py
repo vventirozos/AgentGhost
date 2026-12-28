@@ -74,6 +74,7 @@ from typing import Callable, Iterator, List, Optional, Tuple
 
 from ..utils.helpers import env_positive, semantic_split_text
 from .readonly import ingest_batch  # (ok, msg) even from a read-only store
+from .pdf_ingest import IngestCancelled, cancelled as _cancelled   # §5AS (K1): one stop rule for every route
 
 logger = logging.getLogger("GhostAgent")   # §4NV: __name__ reached neither the stream nor the durable log
 
@@ -618,6 +619,7 @@ def iter_audio_chunks(
     sleep: Callable[[float], None] = time.sleep,
     total_budget_s: float = TOTAL_BUDGET_S,
     slot_ctx_fn: Optional[Callable[[], Optional[int]]] = None,
+    cancel=None,
 ) -> Iterator[str]:
     """Yield timestamp-stamped transcript chunks from a recording.
 
@@ -628,6 +630,12 @@ def iter_audio_chunks(
     rest of the timeline is one more gap, and everything yielded so far is
     kept by the caller — a 2-hour talk that lost its node at window 9 keeps
     windows 1–8 instead of throwing them away.
+
+    §5AS (K1): ``cancel`` (a ``threading.Event``) is the tool call's stop. It is read before
+    every window (the caller reads it once more after the last one) and FIRST in both
+    failure branches: a window that fails once the stop is set is the stop's doing, not
+    the file's or the node's — it raises `IngestCancelled` (the caller rolls back) and is
+    neither logged nor booked as a failed window of the recording.
     """
     st = stats if stats is not None else AudioIngestStats()
     total = probe_duration_seconds(file_path)
@@ -671,6 +679,8 @@ def iter_audio_chunks(
         logger.warning("audio ingest %s stopped at %s: %s", filename, format_timestamp(start), reason)
 
     while start < total:
+        if _cancelled(cancel):
+            raise IngestCancelled()
         duration = min(window_seconds, total - start)
         if duration < 0.5:  # a sliver at the tail carries nothing
             break
@@ -690,6 +700,8 @@ def iter_audio_chunks(
         try:
             wav = extract_window_wav(file_path, start, duration)
         except Exception as exc:  # noqa: BLE001 — the FILE, not the node: never counts toward the abort
+            if _cancelled(cancel):
+                raise IngestCancelled() from exc
             st.skipped_windows += 1
             cause = f"ffmpeg: {exc}"
             st.errors.append(f"{format_timestamp(start)}: {cause}")
@@ -702,6 +714,8 @@ def iter_audio_chunks(
         try:
             text, cut = _transcribe_with_retry(wav, post_fn=post_fn, st=st, sleep=sleep)
         except Exception as exc:  # noqa: BLE001 — skip the window, not the file
+            if _cancelled(cancel):
+                raise IngestCancelled() from exc
             st.skipped_windows += 1
             consecutive += 1
             last_transient = isinstance(exc, TransientNodeError)
@@ -777,6 +791,11 @@ def ingest_audio_streaming(
     (the batch boundary is hours away for a talk). Returns the stats; raises
     on a fatal condition (unreadable file, embedding failure, the node down),
     never on one bad window. Ingests are serialised process-wide.
+
+    §5AS (K1): ``cancel=<threading.Event>`` stops it between windows with
+    `IngestCancelled`; the rollback below then runs as for any failure, so a stopped
+    transcription leaves no document (it used to finish as a complete-looking one built
+    from the windows done so far).
     """
     stats = AudioIngestStats()
     batch: List[str] = []
@@ -799,12 +818,17 @@ def ingest_audio_streaming(
                 f"another transcription has held the {_backend_name()} for over "
                 f"{format_timestamp(LOCK_WAIT_S)}; nothing was stored for '{filename}' — "
                 f"try again when it finishes.")
+    cancel = kwargs.get("cancel")
     try:
+        if _cancelled(cancel):             # stopped while waiting for the lock
+            raise IngestCancelled()
         for chunk in iter_audio_chunks(file_path, filename, stats=stats,
                                        window_done=progress, **kwargs):
             batch.append(chunk)
             if len(batch) >= BATCH_CHUNKS:
                 _flush()
+        if _cancelled(cancel):             # before the last write and the "complete" mark
+            raise IngestCancelled()
         _flush()
         _done = getattr(memory_system, "clear_ingest_marker", None)
         if callable(_done):  # KB review 10-30 (I5): the document is complete

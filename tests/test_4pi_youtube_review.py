@@ -167,11 +167,11 @@ def test_a_malformed_caption_file_is_a_caption_failure_not_a_crash(tmp_path):
 
 def test_dedup_of_a_partial_run_says_partial(tmp_path):
     """R1-M3: 'already in the knowledge base' hid a 10-second transcript of a 2-hour talk."""
-    m = _mem(library=[f"yt-{VID}.m4a"], text={"gaps": ["0:12–2:00:00 (not attempted: budget)"], "stopped": "budget"})
+    m = _mem(library=[f"yt-{VID}.m4a"], text={"video_id": VID, "gaps": ["0:12–2:00:00 (not attempted: budget)"], "stopped": "budget"})
     res = yi.ingest_youtube(URL, sandbox_dir=tmp_path, memory_system=m, tor_proxy="socks5://127.0.0.1:9050",
                             run=lambda *a: (_ for _ in ()).throw(AssertionError("no fetch on dedup")))
     assert res.ok and res.message.startswith("Skipped") and "PARTIAL" in res.message and "0:12–2:00:00" in res.message
-    m2 = _mem(library=[f"yt-{VID}.captions.en"], text={"gaps": [], "stopped": ""})
+    m2 = _mem(library=[f"yt-{VID}.captions.en"], text={"video_id": VID, "gaps": [], "stopped": ""})
     res2 = yi.ingest_youtube(URL, sandbox_dir=tmp_path, memory_system=m2, tor_proxy="socks5://127.0.0.1:9050",
                              run=lambda *a: (0, "", ""))
     assert res2.ok and "PARTIAL" not in res2.message

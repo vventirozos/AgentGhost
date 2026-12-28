@@ -213,13 +213,24 @@ def document_stem(video_id: str) -> str:
     return f"yt-{video_id}"
 
 
-def existing_document_for(video_id: str, library) -> Optional[str]:
+def existing_document_for(video_id: str, library, memory_system=None) -> Optional[str]:
     """The knowledge-base name already holding this video, if any — the
-    dedup key is the VIDEO, whichever tier ingested it."""
+    dedup key is the VIDEO, whichever tier ingested it.
+
+    §5AS (K6): with ``memory_system`` the answer is decided by the ``video_id`` the ingest
+    STORED with the document (`temp_documents.stored_video_id`, the test the sweep uses);
+    the `yt-<id>.` name only narrows the candidates. By the name alone, a file the owner
+    had ingested himself under such a name was taken for the video's transcript, and the
+    next request for that link marked it temporary — the sweep then deleted it. Without
+    ``memory_system`` (no store to ask) it is the name match, for display only."""
     stem = document_stem(video_id) + "."
-    for name in library or ():
-        if str(name).startswith(stem):
-            return str(name)
+    named = [str(n) for n in library or () if str(n).startswith(stem)]
+    if memory_system is None:
+        return named[0] if named else None
+    from .temp_documents import stored_video_id
+    for name in named:
+        if stored_video_id(memory_system, name) == str(video_id):
+            return name
     return None
 
 
@@ -963,11 +974,28 @@ def _persist_structure(memory_system, filename: str, *, title: str, url: str, vi
 def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Optional[str],
                    language: Optional[str] = None, progress: Optional[Callable[[str], None]] = None,
                    run: Optional[RunFn] = None, now: Optional[str] = None,
-                   attempts: int = ATTEMPTS, audio_ingest=None) -> YoutubeIngestResult:
+                   attempts: int = ATTEMPTS, audio_ingest=None, cancel=None,
+                   wrote: Optional[Callable[[str], None]] = None) -> YoutubeIngestResult:
     """Resolve → captions or audio → knowledge base. Blocking; the caller
     runs it in a thread. Returns a result whose ``message`` is the tool's
-    reply (``SUCCESS: …`` / ``Error: …`` / ``Skipped: …``)."""
+    reply (``SUCCESS: …`` / ``Error: …`` / ``Skipped: …``).
+
+    §5AS (K1): ``cancel`` (a ``threading.Event``) is the tool call's stop: read between the
+    stages, and inside the audio tier between windows; a stopped run stores nothing (what
+    it had written is rolled back) and answers ``Error: … stopped``. ``wrote(name)`` is
+    told the document name just before the first row is written, so the caller can roll
+    back a run that was stopped after this function returned."""
     from ..utils.helpers import get_utc_timestamp
+    from .pdf_ingest import IngestCancelled, cancelled as _cancelled
+
+    def _stopped_result(name: str = "") -> YoutubeIngestResult:
+        if name:
+            _rb = getattr(memory_system, "rollback_partial_document", None)
+            if callable(_rb):
+                _rb(name)
+        return YoutubeIngestResult(False, (
+            "Error: the transcription was stopped before it finished. Nothing was stored."),
+            video_id=vid)
 
     run = run or _run_subprocess
     now = now or get_utc_timestamp()
@@ -982,7 +1010,13 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
     if memory_system is None:
         return YoutubeIngestResult(False, "Error: Memory system is disabled.", video_id=vid)
 
-    have = existing_document_for(vid, memory_system.get_library() or [])
+    have = existing_document_for(vid, memory_system.get_library() or [], memory_system)
+    if have:
+        # §5AS (K11): an expired temporary transcript is not "already there" — it goes, and
+        # the video is fetched afresh
+        from . import temp_documents as _TD
+        if _TD.remove_expired(memory_system, have, sandbox_dir=sandbox_dir):
+            have = None
     if have:
         # §4PI (R1-M3): a PARTIAL / aborted prior run is not "already there"
         _partial = ""
@@ -1002,6 +1036,25 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
             f"action='query'. To transcribe it afresh, when the user asks for that, forget it first "
             f"(knowledge_base(action='forget', target='{have}') — it deletes at once) and transcribe again."), video_id=vid, filename=have)
 
+    def _taken(name: str) -> Optional[YoutubeIngestResult]:
+        # §5AS (K6): the name this video would be stored under already belongs to ANOTHER
+        # document (one the owner ingested from a file of that name: it carries no video id).
+        # Writing into it would add the video's rows to his document and stamp it as a
+        # transcript, which makes it temporary. Refuse, and say what frees the name.
+        # r2 (K2-m12): only what is KNOWN is said. The document has no video id stored; that
+        # is a file ingested by hand, or a transcript whose records could not be saved (the
+        # outline and the ordered text are written best-effort) — "it was ingested from a
+        # file of that name" was false for the second.
+        if name in (memory_system.get_library() or []):
+            return YoutubeIngestResult(False, (
+                f"Error: a document named '{name}' is already in the knowledge base and has no video id "
+                f"stored with it, so it cannot be told to be this video's transcript and the video was NOT "
+                f"stored over it. Nothing was changed. If it is an earlier transcript of this video, forget "
+                f"it (knowledge_base(action='forget', target='{name}')) and transcribe again; if it is a "
+                f"file of that name that was ingested by hand, rename that file and ingest it under another "
+                f"name first."), video_id=vid)
+        return None
+
     stats = FetchStats()
     stats.deadline = time.monotonic() + FETCH_BUDGET_S       # §4PI (R1-M4)
     pot_up = ensure_pot_server()
@@ -1019,6 +1072,8 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
             f"was stored; if the video is private or removed, only its owner can help."),
             video_id=vid, fetch=stats)
 
+    if _cancelled(cancel):
+        return _stopped_result()
     title = clean_title(info.get("title") or vid)
     duration = float(info.get("duration") or 0.0)
     lang = str(info.get("language") or "")
@@ -1075,6 +1130,9 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
         from ..utils.host_paths import stat_agent_path as _sap, is_regular_agent_path as _isreg   # §4XC E
         leftover = [c for c in (dest / f"{document_stem(vid)}.{ext}" for ext in _AUDIO_EXTS)
                     if _isreg(c, sandbox_dir) and _sap(c, sandbox_dir).st_size > 0]
+        if _cancelled(cancel):
+            return _stopped_result()
+        _fresh = False
         if leftover:
             path, reason = leftover[0], ""
             say(f"reusing the audio already in the sandbox: {path.name}")
@@ -1082,6 +1140,7 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
             say(f"{_cap_phrase} — downloading the audio track over Tor")
             path, reason = download_audio(canonical, vid, tor_proxy, dest, run=run, stats=stats,
                                           attempts=attempts, progress=say)
+            _fresh = bool(path)
         if not path:
             _cap = (f"{_cap_phrase} (last: {caption_err[:120]}) " if track else "has no captions ")
             return YoutubeIngestResult(False, (
@@ -1089,6 +1148,19 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
                 f"after {stats.attempts} circuit(s). Last: {reason}.{_pot_hint(stats, pot_up)} "
                 f"Nothing was stored."), video_id=vid, title=title, fetch=stats)
         filename = path.name
+        _refused = _taken(filename)
+        if _refused is not None:
+            return _refused
+        if _fresh:
+            # §5AS (K6): THIS run downloaded the file — the one fact that later lets the
+            # sweep delete it with the transcript (a reused leftover keeps the record of
+            # the run that downloaded it, or has none and is never deleted)
+            from . import temp_documents as _TD
+            _TD.note_download(memory_system, filename, vid, sandbox_dir, path)
+        if _cancelled(cancel):
+            return _stopped_result()
+        if wrote is not None:
+            wrote(filename)
         try:
             _kb = _sap(path, sandbox_dir).st_size // 1024     # §4XC E: pinned lstat
         except (OSError, ValueError):
@@ -1112,7 +1184,10 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
                     f"({e}). Nothing was stored."), video_id=vid, title=title, filename=filename,
                     route="audio", fetch=stats)
             try:
-                st = ingest_audio_streaming(_src, filename, memory_system, progress=_yt_progress)
+                st = ingest_audio_streaming(_src, filename, memory_system, progress=_yt_progress,
+                                            cancel=cancel)
+            except IngestCancelled:            # rolled back by the audio ingest itself
+                return _stopped_result()
             finally:
                 _src.close()
         passages = list(getattr(st, "transcript", []) or [])
@@ -1127,6 +1202,13 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
                 video_id=vid, title=title, filename=filename, route=route, fetch=stats)
         # The audio path already stored its chunks; only the structure follows.
     else:
+        _refused = _taken(filename)
+        if _refused is not None:
+            return _refused
+        if _cancelled(cancel):
+            return _stopped_result()
+        if wrote is not None:
+            wrote(filename)
         say(f"indexing {len(passages)} passages as {filename}")
         try:
             _store_passages(memory_system, filename, passages, progress=say)
@@ -1134,6 +1216,8 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
             return YoutubeIngestResult(False, f"Ingest Error: {exc}", video_id=vid, title=title,
                                        filename=filename, route=route, fetch=stats)
 
+    if _cancelled(cancel):
+        return _stopped_result(filename)
     _persist_structure(memory_system, filename, title=title, url=canonical, video_id=vid,
                        language=lang, route=route, duration=duration, passages=passages,
                        gaps=gaps, now=now, stopped=stopped)
@@ -1152,9 +1236,9 @@ def ingest_youtube(url: str, *, sandbox_dir: Path, memory_system, tor_proxy: Opt
     gap_note = f" Gaps (not transcribed): {'; '.join(gaps)}." if gaps else ""
     if stopped:
         gap_note += (f" STOPPED EARLY: {stopped}. What was transcribed is kept; to redo the whole "
-                     f"video later: knowledge_base(action='forget', target='{filename}') (a preview the user "
-                     f"confirms), then transcribe again.")
-    head = "SUCCESS (partial)" if stopped else "SUCCESS"
+                     f"video later: knowledge_base(action='forget', target='{filename}') (it deletes at "
+                     f"once), then transcribe again.")
+    head = "SUCCESS (partial)" if (stopped or gaps) else "SUCCESS"      # §5AS (K10): gaps are not a whole transcript
     msg = (
         f"{head}: Transcribed YouTube video \"{title}\" ({format_timestamp(duration)}, "
         f"language {lang or 'unknown'}, via {'captions' if route == 'captions' else 'audio transcription'}) "
