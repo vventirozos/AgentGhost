@@ -37,8 +37,10 @@ from __future__ import annotations
 
 import argparse
 import collections
+import gzip
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -48,6 +50,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PY = sys.executable
 TIMES = ROOT / ".suite_file_times.json"
+MAP = ROOT / ".suite_map.json.gz"        # which functions each test file ran, for scripts/quick_tests.py
 
 
 def _per_file(xml_path: Path):
@@ -67,15 +70,19 @@ def _per_file(xml_path: Path):
 
 
 def _times_file() -> Path:
-    """The recorded times; a git worktree has none of its own (the file is not in git) and reads the main checkout's."""
-    if TIMES.exists():
-        return TIMES
+    return _kept_file(TIMES)
+
+
+def _kept_file(own: Path) -> Path:
+    """A record of earlier runs; a git worktree has none of its own (they are not in git) and reads the main checkout's."""
+    if own.exists():
+        return own
     try:
         common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT,
                                 capture_output=True, text=True, timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return TIMES
-    return Path(common).parent / TIMES.name if common else TIMES
+        return own
+    return Path(common).parent / own.name if common else own
 
 
 def _longest_first(files):
@@ -91,6 +98,34 @@ def _save_times(per_file) -> None:
         TIMES.write_text(json.dumps({f: round(t, 2) for f, t in per_file.items()}, indent=0))
     except OSError:
         pass
+
+
+def _save_map(folder: Path, whole: bool) -> None:
+    """One record from the workers' notes; a subset renews only the files it ran."""
+    ran = collections.defaultdict(set)
+    for part in folder.glob("*.json"):
+        try:
+            for f, functions in json.loads(part.read_text()).items():
+                ran[f].update(functions)
+        except (OSError, ValueError):
+            continue
+    if not ran:
+        return
+    if not whole:
+        try:
+            kept = json.loads(gzip.decompress(_kept_file(MAP).read_bytes()))
+            for f, ids in kept["tests"].items():
+                ran.setdefault(f, {kept["functions"][i] for i in ids})
+        except (OSError, ValueError, KeyError):
+            return                      # no whole record to renew: a part would read as "nothing else runs this"
+    names = sorted(set().union(*ran.values()))
+    at = {n: i for i, n in enumerate(names)}
+    tmp = MAP.with_suffix(f".{os.getpid()}")
+    try:
+        tmp.write_bytes(gzip.compress(json.dumps({"functions": names, "tests": {f: sorted(at[n] for n in r) for f, r in sorted(ran.items())}}).encode()))
+        os.replace(tmp, MAP)
+    except OSError:
+        tmp.unlink(missing_ok=True)
 
 
 def _report(xml_path: Path, top: int) -> None:
@@ -133,15 +168,21 @@ def main() -> int:
     env.pop("FORCE_COLOR", None)
     if (times := _times_file()).exists():
         env["GHOST_SUITE_ORDER"] = str(times)
+    notes = out / "map"
+    shutil.rmtree(notes, ignore_errors=True)
+    env["GHOST_SUITE_MAP"] = str(notes)
     # loadgroup + conftest's per-file groups = loadfile, except the few files
     # conftest `_SPLIT_FILES` deals into several groups (see there)
     cmd = [PY, "-m", "pytest", *files, "-n", str(a.n), "--dist", "loadgroup",
            "--no-loadscope-reorder", "-q",
-           "-p", "no:cacheprovider", f"--junitxml={xml}", "-o", "junit_family=xunit1"]
+           "-p", "tests.suite_map_plugin", "-p", "no:cacheprovider", f"--junitxml={xml}", "-o", "junit_family=xunit1"]
     t0 = time.time()
     rc = pytest_rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode
     pytest_s = time.time() - t0
     print(f"\nwall time: {pytest_s:.0f} s, exit {rc}")
+    # a run that was broken off (2: interrupted, 3: internal error) has seen a part only
+    if pytest_rc in (0, 1):
+        _save_map(notes, whole=not a.files)
     # The pylint gate runs AFTER pytest, alone: inside the suite its 8 jobs
     # shared the cores with 12 workers and took 436 s (71 s alone, 2026-10-26),
     # so test_lint_gate's three gate tests skip unless GHOST_LINT_GATE=1.

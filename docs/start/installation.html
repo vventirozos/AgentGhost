@@ -191,13 +191,18 @@ python interface/externals/image_generation/img_gen_server.py
 
   <h2>Test runner</h2>
 <pre><code>python scripts/run_suite.py             # full suite (-n 8) + the lint gate after it
-python scripts/run_suite.py --no-lint   # tests only — ~8 min (45,500 tests, 2026-12-14)
+python scripts/run_suite.py --no-lint   # tests only — ~10 min (53,400 tests, 2026-12-28)
+python scripts/quick_tests.py            # only the tests that run what you changed — ~2 min
 pytest tests/ -n 8 --dist loadfile       # the same tests without the runner's order and timing report
 pytest tests/test_project_plan.py        # single file
 pytest -k "memory and not slack"         # filter
 black src interface tests
 pylint src/ghost_agent
 </code></pre>
+  <p><strong>For everyday work, <code>quick_tests.py</code>.</strong> Every full run notes which functions each test file ran. The quick
+  run compares your code with <code>origin/main</code> (<code>--since</code> takes another starting point) and runs the test files that use what changed, the most
+  specific first, for about two minutes (<code>--minutes</code>). It says which related files it left out and when a change needs the full run. It does not replace
+  the full run before a deploy. In a replay of 32 past commits it picked 58 of the 68 test files that belonged to them. A run that hangs is stopped and counts as a failure.</p>
   <p>The suite has <strong>about 26,000 test functions</strong> in some 1,400 files (count of 2026-12-08). When it had 16,200, serially it took ~24 minutes, which is too slow to
   run after every change &mdash; and the whole discipline here depends on running it after every
   change. <code>pytest-xdist</code> brought that to just over four minutes on a 14-core machine.</p>

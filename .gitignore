@@ -16,6 +16,7 @@ scratchpad/
 tmp/
 .pytest_cache/
 .suite_file_times.json
+.suite_map.json.gz
 activity_digest.json
 projects_digest.json
 .claude/
