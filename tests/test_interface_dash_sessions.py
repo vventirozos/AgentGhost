@@ -981,7 +981,7 @@ def test_a_workspace_is_saved_and_says_what_is_missing(page):
     with page.expect_download() as d:
         page.click("#files [data-do=save]")
     assert d.value.suggested_filename == "ws.zip"
-    page.wait_for_function("document.querySelector('#log').textContent.includes('2 files could not be read')")
+    page.wait_for_function("document.querySelector('#log').textContent.includes('2 files are missing')")
 
 
 def test_a_loaded_workspace_is_a_conversation_of_its_own(page):
