@@ -192,6 +192,8 @@ SITES = {
         'dataclasses.replace — not a file operation',
     ('core/project_digest.py', 'load_watermark', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
+    ('core/project_digest.py', 'needs_baseline', '.read_text'):
+        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/project_digest.py', 'save_watermark', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/project_digest.py', 'save_watermark', '.write_text'):

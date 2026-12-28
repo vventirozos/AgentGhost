@@ -522,7 +522,7 @@ async def test_what_is_not_the_tasks_fault_is_not_an_attempt(ctx, store, monkeyp
         if why == "stopped":
             raise asyncio.CancelledError()
         if why == "model server":
-            return "[ATTEMPT_ABORTED_UPSTREAM] the server closed the connection"
+            return "CRITICAL: The upstream LLM server is unreachable. [ATTEMPT_ABORTED_UPSTREAM]"
         raise asyncio.TimeoutError()
     _model(monkeypatch, store, go)
     if why == "job":
@@ -537,7 +537,8 @@ async def test_what_is_not_the_tasks_fault_is_not_an_attempt(ctx, store, monkeyp
             await _step(ctx, pid)
         except asyncio.CancelledError:
             pass
-    assert await _attempts(store, pid, a) == 0 and store.get_task(a)["status"] == "PENDING"
+    # (the first wait for a job is on record, and free)
+    assert await _attempts(store, pid, a) == int(why == "job") and store.get_task(a)["status"] == "PENDING"
 
 
 async def test_a_step_with_no_time_for_a_turn_is_not_an_attempt(ctx, store, monkeypatch):
@@ -885,8 +886,8 @@ async def test_a_short_turn_that_broke_by_itself_is_an_attempt(ctx, store, monke
     async def go(close, tools, kw):
         raise ValueError("bad plan")
     _model(monkeypatch, store, go)
-    monkeypatch.setattr(PT, "_time_for_turn", lambda: 130.0)
-    await _step(ctx, pid)
+    await PA.advance_unattended(ctx, pid, tool_runner=lambda *x, **k: None, coding_executor=_executor(),
+                                step_timeout_s=185)
     assert await _attempts(store, pid, a) == 1
 
 
@@ -1162,6 +1163,7 @@ async def test_a_phase_kept_open_at_its_last_step_is_told_once(ctx, store, monke
     assert len(ctx.pushes) == 1 and "needs your input: Build the parser" in ctx.pushes[0] and "parser.py" in ctx.pushes[0]
     out = _digest(store)
     assert out.split("need your input")[1].count("Build the parser") == 1
+    assert not store.list_task_events(pid, p, "autoadvance_needs_user")            # `rollup_refused` is its event
     turns = store.list_events(pid, event_type="task_turn")
     assert turns and not any((e["payload"] or {}).get("by") == "other" for e in turns)
     c2 = store.add_task(pid, "an unrelated thing")
@@ -1230,7 +1232,7 @@ async def test_a_dead_model_server_does_not_rest_the_project_for_the_day(ctx, st
     async def go(close, tools, kw):
         turns.append(1)
         if not up:
-            return "[ATTEMPT_ABORTED_UPSTREAM] the server closed the connection"
+            return "CRITICAL: The upstream LLM server is unreachable. [ATTEMPT_ABORTED_UPSTREAM]"
         await _build(tools)
         await close(a, "DONE", "ok")
     _model(monkeypatch, store, go)
@@ -1255,3 +1257,166 @@ async def test_a_deferred_step_outside_autopilot_gives_its_claim_back(ctx, store
         raise BackgroundDeferred("busy")
     res = await PA.advance_once(ctx, pid, llm_classifier=busy)
     assert res.classification == "deferred" and store.get_task(t)["status"] == "PENDING"
+
+
+# ── round 3 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _jobs(monkeypatch):
+    from ghost_agent.sandbox import jobs as J
+    jobs = []
+    monkeypatch.setattr(J, "get_job_supervisor", lambda _s: SimpleNamespace(list_entries=lambda: jobs))
+
+    def start(kw, **more):
+        jobs.append({"id": f"job-{len(jobs) + 1}", "state": "running", "started_by": kw["request_id"],
+                     "promoted_at": PA.time.time(), **more})
+    return jobs, start
+
+
+@pytest.mark.parametrize("how", ["says so", "times out", "short turn"])
+async def test_a_job_that_dies_every_time_ends_its_task(ctx, store, monkeypatch, how):
+    """Fails where a new job each turn costs nothing: 150 turns in five days, the next task never ran, nobody told."""
+    pid, (a, b) = _plan(store, "Train the index", "Write the page")
+    jobs, start = _jobs(monkeypatch)
+    runs = []
+
+    async def go(close, tools, kw):
+        runs.append(_mine(store, pid))
+        if runs[-1] == b:
+            await _build(tools)
+            await close(b, "DONE", "ok")
+            return
+        start(kw)
+        if how != "says so":
+            raise asyncio.TimeoutError()
+        return "It runs in the background."
+    _model(monkeypatch, store, go)
+    day = _days(monkeypatch)
+    for i in range(50):
+        if i % 10 == 0:
+            day()
+        for j in jobs:
+            j.update(state="failed", exit_code=137)
+        await PA.advance_unattended(ctx, pid, tool_runner=lambda *x, **k: None, coding_executor=_executor(),
+                                    step_timeout_s=185 if how == "short turn" else None)
+    assert runs == [a] * (1 + PA.TASK_ATTEMPTS_MAX) + [b]                    # the first job is free
+    row = store.get_task(a)
+    assert row["status"] == "FAILED" and "job-1 failed (exit 137)" in row["failure_reason"]
+    assert store.get_task(b)["status"] == "DONE" and len(ctx.pushes) == 1
+
+
+async def test_one_long_job_is_one_wait_and_independent_work_goes_on(ctx, store, monkeypatch):
+    """Fails where each look at the same live job counts, waiting spends the day's tasks, or the job holds work that
+    does not need it."""
+    pid, (a, b) = _plan(store, "Train the index", "Write the page")
+    store.update_project(pid, metadata={"independent_tasks": [b]})
+    jobs, start = _jobs(monkeypatch)
+    turns = []
+
+    async def go(close, tools, kw):
+        turns.append(_mine(store, pid))
+        if turns[-1] == b:
+            await _build(tools)
+            await close(b, "DONE", "ok")
+            return
+        if not jobs:
+            start(kw)
+        return "It still runs."
+    _model(monkeypatch, store, go)
+    now = [PA.time.time()]
+    monkeypatch.setattr(PA.time, "time", lambda: now[0])
+    await _step(ctx, pid)
+    await _step(ctx, pid)
+    spent = store.get_project(pid)["metadata"]["unattended_steps_today"]
+    for _ in range(6):                                          # six hours: nothing to do, nothing spent
+        now[0] += 3600
+        await _step(ctx, pid)
+    assert turns == [a, b] and store.get_project(pid)["metadata"]["unattended_steps_today"] == spent
+    monkeypatch.setattr(PA, "_tasks_with_jobs", lambda c, ids: set())          # turns that look at it anyway
+    for _ in range(6):
+        res = await _step(ctx, pid)
+        assert res.summary.startswith(PA.JOB_WAIT_PREFIX)
+    assert store.get_task(a)["status"] == "PENDING" and await _attempts(store, pid, a) == 1 and ctx.pushes == []
+
+
+@pytest.mark.parametrize("end,left", [(("done", 0), 0), (("done", 1), 3), (("failed", None), 3)])
+async def test_what_a_job_that_ended_well_wrote_is_progress(ctx, store, monkeypatch, end, left):
+    """Fails where the files a job wrote between two turns are not seen (a chain of good jobs is closed FAILED), or
+    where a failed job's leavings count."""
+    pid, (a,) = _plan(store, "Train the index")
+    jobs, start = _jobs(monkeypatch)
+    now = [PA.time.time()]
+    monkeypatch.setattr(PA.time, "time", lambda: now[0])
+
+    async def go(close, tools, kw):
+        start(kw)
+        return "It runs in the background."
+    _model(monkeypatch, store, go)
+    for i in range(4):
+        await _step(ctx, pid)
+        now[0] += 600
+        p = store.sandbox_root / "projects" / pid / f"model{i}.bin"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"weights {i}")
+        import os
+        os.utime(p, (now[0], now[0]))
+        jobs[-1].update(state=end[0], exit_code=end[1])
+        now[0] += 600
+    rows = [e["payload"] for e in store.list_task_events(pid, a, TASK_ATTEMPT_EVENT)]
+    assert store.get_task(a)["status"] == ("FAILED" if left else "PENDING")
+    assert left or [bool(r["moved"]) for r in rows] == [False, True, True, True]
+
+
+async def test_a_cut_answer_is_not_a_dead_server(ctx, store, monkeypatch):
+    """Fails where every abort marker is free: the marker also follows an answer the agent could not finish."""
+    from ghost_agent.core.agent import TRUNCATED_ANSWER_NOTE, UPSTREAM_ABORT_MARKER
+    pid, (a, b) = _plan(store, "Read the huge file", "Write the page")
+    runs = []
+
+    async def go(close, tools, kw):
+        runs.append(_mine(store, pid))
+        if runs[-1] == a:
+            return ("The server said: the model server could not answer this time.\n\n"
+                    + TRUNCATED_ANSWER_NOTE + " " + UPSTREAM_ABORT_MARKER)
+        await _build(tools)
+        await close(b, "DONE", "ok")
+    _model(monkeypatch, store, go)
+    await _all_steps(ctx, monkeypatch, pid, 5)
+    assert runs == [a, a, a, b] and "cut" in store.get_task(a)["failure_reason"] and len(ctx.pushes) == 1
+
+
+async def test_a_circle_of_parents_does_not_hang_the_turns_end(ctx, store, monkeypatch):
+    """Fails where the walk up has no memory of where it was."""
+    pid, (a, p, q) = _plan(store, "Build the page", "Phase", "Other phase")
+
+    async def go(close, tools, kw):
+        await _build(tools)
+        await close(a, "DONE", "ok")
+        with store._lock, store._connect() as c:
+            c.execute("UPDATE tasks SET parent_id=? WHERE id=?", (p, a))
+            c.execute("UPDATE tasks SET parent_id=? WHERE id=?", (q, p))
+            c.execute("UPDATE tasks SET parent_id=? WHERE id=?", (p, q))
+            c.commit()
+    _model(monkeypatch, store, go)
+    real, n = store.get_task, []
+
+    def counted(i):
+        n.append(i)
+        assert len(n) < 500, "walks in a circle"
+        return real(i)
+    monkeypatch.setattr(store, "get_task", counted)
+    await _step(ctx, pid)
+    assert real(a)["status"] == "DONE" and len(n) < 100
+
+
+def test_a_link_or_a_pipe_in_the_project_is_not_read(store, tmp_path):
+    """Fails where a file is opened by its path: a planted link reads outside the project, a pipe never returns."""
+    import os
+    pid = store.create_project("Links", kind="CODING")
+    root = PA.Path(store._default_workspace(pid))
+    root.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "secret").write_text("x")
+    (root / "ok.txt").write_text("fine")
+    os.symlink(tmp_path / "secret", root / "link")
+    os.symlink(tmp_path, root / "dir")
+    os.mkfifo(root / "pipe")
+    marks = PA._file_marks(store, pid, ["ok.txt", "link", "dir/secret", "pipe", "gone"])
+    assert list(marks) == ["ok.txt"] and marks["ok.txt"].startswith("4:")
