@@ -608,14 +608,15 @@ async def test_a_model_server_abort_is_not_a_free_retry(turns_on, monkeypatch, s
     pid, tid = _project(store, "Build a → a.py")
 
     async def go(agent, kw):
-        return "[ATTEMPT_ABORTED_UPSTREAM] the model server returned 503"
+        return "CRITICAL: The upstream LLM server is unreachable. [ATTEMPT_ABORTED_UPSTREAM]"
     _turn(monkeypatch, store, go, [])
     from ghost_agent.core import project_advancer as PA
     res = await _unattended_step(store, pid)
     assert res.task_id == tid and "model server failed" in res.summary
     again = await _unattended_step(store, pid)
-    assert again.task_id is None and "tries again" in again.summary      # §5AZ: it waits, never spins…
+    assert again.task_id is None and "asks it again" in again.summary      # §5AZ: it waits, never spins…
     monkeypatch.setattr(PA, "SERVER_RETRY_S", 0.0)
+    monkeypatch.setitem(PA._SERVER_DOWN, "until", 0.0)
     for _ in range(3):
         res = await _unattended_step(store, pid)
     md = store.get_project(pid)["metadata"]
@@ -817,7 +818,7 @@ async def test_an_upstream_abort_inside_a_scheduled_or_probe_batch_stops_it_once
     seen = []
 
     async def go(agent, kw):
-        return "[ATTEMPT_ABORTED_UPSTREAM] the model server returned 503"
+        return "CRITICAL: The upstream LLM server is unreachable. [ATTEMPT_ABORTED_UPSTREAM]"
     _turn(monkeypatch, store, go, seen)
     tok = request_id_context.set(rid)
     try:
@@ -885,7 +886,7 @@ async def test_an_upstream_abort_in_the_owners_run_all_reopens_the_task_and_stop
     seen = []
 
     async def go(agent, kw):
-        return "[ATTEMPT_ABORTED_UPSTREAM] the model server returned 503"
+        return "CRITICAL: The upstream LLM server is unreachable. [ATTEMPT_ABORTED_UPSTREAM]"
     _turn(monkeypatch, store, go, seen)
     tok = request_id_context.set("req-owner-r7")
     try:
@@ -939,7 +940,7 @@ async def test_a_reply_merely_quoting_a_deferral_class_is_not_a_deferral(turns_o
         return "I saw (BackgroundDeferred) in the server log " + UPSTREAM_ABORT_MARKER
     _turn(monkeypatch, store, go, [])
     res = await _unattended_step(store, pid)
-    assert res.classification == "blocked" and "model server failed" in res.summary
+    assert res.classification == "blocked" and "its reply was cut" in res.summary     # §5AZ r3: an ordinary attempt
 
 
 async def test_a_deferral_mark_inside_an_outer_request_is_the_model_server(turns_on, monkeypatch, store):

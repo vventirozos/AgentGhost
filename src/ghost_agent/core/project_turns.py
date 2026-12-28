@@ -2327,13 +2327,15 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         """§5AZ: the parents the close check kept open when THIS turn closed their last step ("its file is missing"):
         they wait for the owner now, and no status write of the turn names them."""
         from .task_wait import is_waiting_on_owner
-        out, up = set(), [_canon(tid), *watch.turn_set]
+        out, seen, up = set(), set(), [_canon(tid), *watch.turn_set]
         while up:
-            row = store.get_task(up.pop()) or {}
-            i, pid_ = _canon(row.get("id") or ""), row.get("parent_id")
-            if pid_:
-                up.append(pid_)
-            if (i and i not in out and str(row.get("wait_code") or "").startswith("rollup") and is_waiting_on_owner(row)
+            i = _canon(up.pop() or "")
+            if not i or i in seen:
+                continue
+            seen.add(i)
+            row = store.get_task(i) or {}
+            up.append(row.get("parent_id"))
+            if (str(row.get("wait_code") or "").startswith("rollup") and is_waiting_on_owner(row)
                     and any(int(e.get("id") or 0) > _ev0
                             for e in store.list_task_events(project_id, i, "rollup_refused"))):
                 out.add(i)
@@ -2660,7 +2662,19 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         # Round 7: inside an outer request (a scheduled or probe batch counts itself in foreground_requests) the
         # turn's model calls are not background — an owner's request never aborts them, so it is the server.
         # The owner's own run too (round 7): reopened, never FAILED over a server error
-        exit_kind = "aborted" if (not outer and _foreground_busy(context)) else "upstream"
+        # §5AZ r3: the marker also follows a cut answer and an error of our own — those are the turn's trouble
+        from .agent import is_outage_reply
+        exit_kind = ("aborted" if (not outer and _foreground_busy(context)) else
+                     "crash" if unattended and not (is_outage_reply(reply) or is_deferral_reply(reply))
+                     else "upstream")                   # (the owner's run reopens the task either way)
+        if exit_kind == "crash":
+            exc = RuntimeError("its reply was cut: " + " ".join(str(reply).split())[-200:])
+    if unattended and exit_kind in ("crash", "timeout"):
+        # §5AZ: a server that hangs ends a turn the same way (a read timeout, the turn's own limit) — asked, not guessed
+        # from the words. No answer: the turn is not an attempt of its task
+        from .project_advancer import model_server_answers
+        if not await model_server_answers(context):
+            exit_kind = "aborted" if (not outer and _foreground_busy(context)) else "upstream"
     if unattended:
         # §4XL L2: the "no lab right now" answer this attempt's `lab create` got and no later create cleared
         # (`lab_waits.note_outcome`, keyed by the build). Taken on EVERY exit, so a later attempt never reads it.

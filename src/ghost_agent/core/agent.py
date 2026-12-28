@@ -6657,6 +6657,15 @@ _MODEL_SERVER_OUTAGE_TEXTS = ("The upstream LLM server is unreachable",
                               "the model server returned empty replies")
 
 
+def is_outage_reply(reply) -> bool:
+    """The reply ends in `UPSTREAM_ABORT_MARKER` because the model server failed — r2: said on the MARKER'S OWN LINE,
+    as the agent writes it ("CRITICAL: … [marker]"); an outage sentence quoted earlier in an answer is not one."""
+    reply = str(reply or "")
+    k = reply.rfind(UPSTREAM_ABORT_MARKER)
+    line = reply[reply.rfind("\n", 0, k) + 1:k] if k >= 0 else ""
+    return line.lstrip().startswith("CRITICAL:") and any(t in line for t in _MODEL_SERVER_OUTAGE_TEXTS)
+
+
 def _mood_upstream_abort(traj, reply=None) -> bool:
     """§4WQ: the MODEL SERVER ended this turn — a FAILED record whose reply
     carries `UPSTREAM_ABORT_MARKER` with one of the outage messages. The mood
@@ -6668,14 +6677,7 @@ def _mood_upstream_abort(traj, reply=None) -> bool:
         from ..distill.schema import Outcome
         if getattr(traj, "outcome", None) != Outcome.FAILED.value:
             return False
-        reply = str((reply if reply else getattr(traj, "final_response", "")) or "")
-        k = reply.rfind(UPSTREAM_ABORT_MARKER)
-        if k < 0:
-            return False
-        # r2: on the MARKER'S OWN LINE, as the agent writes it ("CRITICAL: … [marker]") —
-        # an outage sentence quoted earlier in an answer is not the outage
-        line = reply[reply.rfind("\n", 0, k) + 1:k]
-        return line.lstrip().startswith("CRITICAL:") and any(t in line for t in _MODEL_SERVER_OUTAGE_TEXTS)
+        return is_outage_reply(reply if reply else getattr(traj, "final_response", ""))
     except Exception:  # noqa: BLE001
         return False
 
