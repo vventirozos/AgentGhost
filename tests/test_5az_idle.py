@@ -243,8 +243,12 @@ def _diary(tmp_path, critique):
     return m
 
 
+@pytest.mark.parametrize("fails", [L.BackgroundDeferred("background call deferred: narrative"),
+                                   httpx.ConnectError("refused"), httpx.ReadTimeout("slow"), None],
+                         ids=["deferred", "down", "timeout", "empty"])
 @pytest.mark.parametrize("which", ["workspace", "diary"])
-async def test_a_deferred_narrative_keeps_the_written_text_and_is_tried_again_soon(tmp_path, monkeypatch, which):
+async def test_a_narrative_the_model_did_not_write_keeps_the_text_and_is_tried_again_soon(
+        tmp_path, monkeypatch, which, fails):
     """Fails where the raw template replaces the model's text, and the next try is 6 hours (a day for the diary)
     away."""
     monkeypatch.setenv("GHOST_SELFHOOD_NARRATIVE", "1")
@@ -252,7 +256,9 @@ async def test_a_deferred_narrative_keeps_the_written_text_and_is_tried_again_so
 
     async def critique(_prompt):
         calls.append(1)
-        raise L.BackgroundDeferred("background call deferred: narrative")
+        if fails is None:
+            return "  "
+        raise fails
     a = _agent(tmp_path, lambda r: "{}")
     clock = Clock(monkeypatch)
     a.context.last_activity_time = clock.t - datetime.timedelta(minutes=20)
@@ -272,6 +278,16 @@ async def test_a_deferred_narrative_keeps_the_written_text_and_is_tried_again_so
     clock.forward(minutes=6)
     await a._biological_tick()
     assert len(calls) == 2, "the whole cooldown was spent on a call that never ran"
+
+
+@pytest.mark.parametrize("which", ["workspace", "diary"])
+async def test_the_template_is_written_when_there_is_no_text_yet(tmp_path, monkeypatch, which):
+    """Fails where a model that is down leaves no summary at all."""
+    async def critique(_prompt):
+        raise httpx.ConnectError("refused")
+    model = (_workspace if which == "workspace" else _diary)(tmp_path, critique)
+    assert await model.consolidate_narrative()
+    assert ("ferry site" if which == "workspace" else "Elena") in model.narrative.latest()
 
 
 # ── 2: an item that keeps failing ────────────────────────────────────────────
@@ -313,27 +329,61 @@ async def test_a_new_item_ends_the_long_wait(tmp_path, instant, monkeypatch, pas
     assert a._journal_wait_s() == 60, "progress did not reset the wait"
 
 
-async def test_an_item_the_answering_worker_refuses_ends_somewhere(tmp_path, instant, monkeypatch, passes):
-    """Fails where a lone refused item is tried for ever although the worker completes other calls between."""
-    a = _agent(tmp_path, lambda r: httpx.Response(400, json={"error": "bad"}))
+async def test_a_lone_item_a_loaded_worker_times_out_on_is_never_dropped(tmp_path, instant, monkeypatch, passes):
+    """Fails where the worker's other answers count against the item: with the short calls answered and the 90 s
+    extraction timing out, a sound sentence was dropped after four hours."""
+    def slow(req):
+        raise httpx.ReadTimeout("slow", request=req)
+    a = _agent(tmp_path, slow)
     clock = Clock(monkeypatch)
     _put(a.context.journal, SAID[0])
     for _ in range(40):
-        a.context.llm_client.circuit_breaker.record_success(URL)       # another job's call was answered
-        await _night(a, clock, 31)
-    assert _waiting(a.context.journal) == []
-    assert 5 <= len(a.posts) <= 12
-
-
-async def test_a_heartbeat_is_no_evidence_against_an_item(tmp_path, instant, monkeypatch, passes):
-    """Fails where a keepalive's answer counts: an overloaded server answers those and an outage drops the item."""
-    a = _agent(tmp_path, _refuse)
-    clock = Clock(monkeypatch)
-    _put(a.context.journal, SAID[0])
-    for _ in range(40):
-        a.context.llm_client.circuit_breaker.record_ping_ok(URL)
+        a.context.llm_client.circuit_breaker.record_success(URL)
         await _night(a, clock, 31)
     assert _waiting(a.context.journal) == [SAID[0]]
+    assert len(passes) >= 5 and len(a.posts) >= 20
+
+
+@pytest.mark.parametrize("how", ["pause", "deferral"])
+async def test_giving_way_to_a_request_does_not_lengthen_the_wait(tmp_path, instant, passes, how):
+    """Fails where a paused or deferred drain counts as a fruitless one: two scheduled turns in a row and the next
+    drain is half an hour away."""
+    a = _agent(tmp_path, lambda r: "{}")
+    _put(a.context.journal, SAID[0])
+    if how == "deferral":
+        a.context.llm_client._wait_for_foreground_clear = _defer_at(1)
+    else:
+        real = a.context.journal.pop_all
+
+        def pop():
+            a.context.llm_client.foreground_requests = 1
+            return real()
+        a.context.journal.pop_all = pop
+    for _ in range(3):
+        a._last_journal_at = datetime.datetime.min
+        await a._biological_tick()
+        a.context.llm_client.foreground_requests = 0
+    assert _waiting(a.context.journal) == [SAID[0]] and a.posts == []
+    assert a._journal_wait_s() == 60
+
+
+async def test_an_item_that_arrives_during_a_failing_drain_ends_the_wait(tmp_path, instant, passes):
+    """Fails where the drain counts it among what it left: a fact said meanwhile waited with the failed one."""
+    a = _agent(tmp_path, _refuse)
+    _put(a.context.journal, SAID[0])
+    real = a.run_smart_memory_task
+
+    async def one(*args, **kw):
+        _put(a.context.journal, SAID[1])
+        return await real(*args, **kw)
+    a.run_smart_memory_task = one
+    await a._biological_tick()
+    assert _waiting(a.context.journal) == [SAID[0], SAID[1]]
+    assert a._journal_wait_s() == 60
+    a.run_smart_memory_task = real
+    a._last_journal_at = datetime.datetime.min
+    await a._biological_tick()
+    assert a._journal_wait_s() > 60, "nothing new and nothing moved"
 
 
 async def test_a_request_that_came_during_a_fruitless_drain_ends_the_tick(tmp_path, instant, passes):
@@ -362,6 +412,7 @@ async def test_a_drain_that_raises_stops_no_other_job(tmp_path, passes):
     a.process_journal_queue = boom
     await a._biological_tick()
     assert passes == [1]
+    assert a._journal_wait_s() == 300, "an unreadable file is not retried every minute"
 
 
 # ── 1 and 3: the maintenance pass ────────────────────────────────────────────
@@ -596,6 +647,216 @@ def test_an_older_backup_still_restores_and_rotates(tmp_path):
     assert res["ok"], res
     assert "Elena" in (tmp_path / "system" / "memory" / "user_profile.json").read_text()
     assert S.take_snapshot(tmp_path, keep=1)["pruned"] == [old.name]
+
+
+def _deep(at, levels, width):
+    """Folders nested past the 1024 bytes a path may have, a file in each; made by handle, as a program can."""
+    fd = os.open(at, os.O_RDONLY)
+    for _ in range(levels):
+        os.mkdir("d" * width, dir_fd=fd)
+        inner = os.open("d" * width, os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = inner
+        os.close(os.open("f.db", os.O_CREAT | os.O_WRONLY, 0o644, dir_fd=fd))
+    os.fchmod(fd, 0o555)
+    os.close(fd)
+
+
+@pytest.mark.parametrize("levels,width", [(30, 40), (6, 200), (80, 30)])
+def test_a_path_too_long_to_name_fails_no_backup(tmp_path, levels, width):
+    """Fails where one path over 1024 bytes in a project ends every backup of the stores, is left open, or cannot
+    be removed with its old backup."""
+    p = _home(tmp_path)
+    _deep(p, levels, width)
+    res = S.take_snapshot(tmp_path)
+    assert res["ok"], res
+    snap = Path(res["path"])
+    seen = 0
+    for _base, dirs, names, fd in os.fwalk(snap):
+        for n in dirs + names:
+            assert not os.stat(n, dir_fd=fd, follow_symlinks=False).st_mode & 0o077
+        seen += "f.db" in names
+    listed = sum(f["path"].endswith("/f.db") for f in json.loads((snap / "MANIFEST.json").read_text())["files"])
+    assert seen == listed == min(levels, 64 - 2)
+    assert S.prune_snapshots(snap.parent, keep=0) == [snap.name] and not snap.exists()
+
+
+def test_project_files_that_cannot_be_copied_do_not_cost_the_stores(tmp_path, monkeypatch):
+    """Fails where any error in the project copy ends the backup; a full disk still does."""
+    from ghost_agent.tools import file_system as F
+    _home(tmp_path)
+
+    def broken(code):
+        def copy(*_a, **_k):
+            raise OSError(code, os.strerror(code))
+        return copy
+    monkeypatch.setattr(F, "copytree_nofollow", broken(5))
+    res = S.take_snapshot(tmp_path)
+    assert res["ok"] and res["skipped"] == 1
+    assert (Path(res["path"]) / "memory" / "user_profile.json").exists()
+    monkeypatch.setattr(F, "copytree_nofollow", broken(28))
+    assert not S.take_snapshot(tmp_path)["ok"]
+
+
+def test_a_folder_that_cannot_be_listed_costs_only_itself(tmp_path, monkeypatch):
+    """Fails where a read error in one folder ends the copy of every project behind it."""
+    p = _home(tmp_path)
+    (p / "aa_bad").mkdir()
+    bad = os.stat(p / "aa_bad").st_ino
+    real = os.listdir
+
+    def listdir(at="."):
+        if isinstance(at, int) and os.fstat(at).st_ino == bad:
+            raise OSError(5, "Input/output error")
+        return real(at)
+    monkeypatch.setattr(os, "listdir", listdir)
+    res = S.take_snapshot(tmp_path)
+    assert res["ok"] and res["skipped"] == 1
+    assert (Path(res["path"]) / "sandbox/projects/abc/index.html").exists()
+
+
+def test_a_store_that_cannot_be_closed_fails_and_a_project_file_does_not(tmp_path, monkeypatch):
+    """Fails where the two are treated alike."""
+    _home(tmp_path)
+    real = os.chmod
+    bad = {"name": "index.html"}
+
+    def chmod(path, mode, **kw):
+        if "dir_fd" in kw and path == bad["name"]:
+            raise PermissionError(1, "no")
+        return real(path, mode, **kw)
+    monkeypatch.setattr(os, "chmod", chmod)
+    for f in (tmp_path / "sandbox/projects/abc/index.html", tmp_path / "system/memory/user_profile.json"):
+        real(f, 0o644)
+    res = S.take_snapshot(tmp_path)
+    assert res["ok"] and res["skipped"] == 1
+    bad["name"] = "user_profile.json"
+    assert not S.take_snapshot(tmp_path)["ok"]
+
+
+def test_a_backup_that_runs_out_of_time_leaves_nothing(tmp_path, monkeypatch):
+    """Fails where the stopped copy's folder stays for good: one more on every idle pass until the disk is full."""
+    _home(tmp_path)
+    real, seen = S.json.loads, []
+
+    def loads(text, *a, **k):
+        row = real(text, *a, **k)
+        if isinstance(row, dict) and "part" in row:
+            seen.append(os.path.isdir(row["part"]))
+            os.kill(child["p"].pid, 19 if os.uname().sysname == "Linux" else 17)       # SIGSTOP: it hangs from here
+        return row
+    import subprocess
+    child, popen = {}, subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: child.setdefault("p", popen(*a, **k)))
+    monkeypatch.setattr(S.json, "loads", loads)
+    res = S.take_snapshot_isolated(tmp_path, timeout_s=6)
+    assert seen == [True]
+    assert not res["ok"] and "not finished after 6 s" in res["problems"][0]
+    assert list((tmp_path / "system" / "backups").iterdir()) == []
+
+
+def test_the_vector_lock_is_let_go_before_the_project_files_are_copied(tmp_path, monkeypatch):
+    """Fails where the agent's memory writes wait for the whole project copy, or are free while the stores are read."""
+    _home(tmp_path)
+    log = []
+
+    class Lock:
+        def __enter__(self):
+            log.append("held")
+
+        def __exit__(self, *_a):
+            log.append("free")
+    real = S.json.loads
+
+    def loads(text, *a, **k):
+        row = real(text, *a, **k)
+        if isinstance(row, dict):
+            log.extend(k for k in ("part", "stores_copied", "ok") if k in row)
+        return row
+    monkeypatch.setattr(S.json, "loads", loads)
+    res = S.take_snapshot_isolated(tmp_path, hold=Lock())
+    assert res["ok"], res
+    assert log == ["held", "part", "stores_copied", "free", "ok"]
+
+
+def test_the_stores_are_copied_before_the_child_says_so(tmp_path):
+    """Fails where the lock is let go while a store is still to be copied, or only after the project files."""
+    _home(tmp_path)
+    part, there = {}, []
+
+    def say(row):
+        part.update(row)
+        if "stores_copied" in row:
+            there.extend(p.name for p in Path(part["part"]).iterdir())
+    assert S.take_snapshot(tmp_path, say=say)["ok"]
+    assert there == ["memory"]
+
+
+def test_a_copy_nobody_writes_is_swept_before_the_next_and_a_live_one_is_not(tmp_path, monkeypatch):
+    """Fails where only a published backup sweeps (a copy that never finishes leaves one more each time), or where
+    the folder another process is writing is taken away."""
+    _home(tmp_path)
+    root = tmp_path / "system" / "backups"
+    dead, live, young = (root / f"2026010{i}T000000Z-auto.partial" for i in (1, 2, 3))
+    for d in (dead, live, young):
+        (d / "memory").mkdir(parents=True)
+    old = datetime.datetime.now().timestamp() - 3 * 86400
+    for d in (dead, live):
+        os.utime(d, (old, old))
+    fd = S._lock_partial(live)
+    monkeypatch.setattr(S, "verify_snapshot", lambda _p: ["chroma: broken"])        # this one is not published either
+    try:
+        assert not S.take_snapshot(tmp_path)["ok"]
+        assert sorted(root.iterdir()) == [live, young]
+    finally:
+        os.close(fd)
+    assert S.sweep_partials(root) == [live.name]
+
+
+def test_a_copy_being_written_is_locked(tmp_path, monkeypatch):
+    """Fails where the writer never takes the lock the sweep asks for."""
+    _home(tmp_path)
+    asked = []
+
+    def verify(part):
+        old = datetime.datetime.now().timestamp() - 3 * 86400
+        os.utime(part, (old, old))
+        asked.append(S.sweep_partials(part.parent))
+        return []
+    monkeypatch.setattr(S, "verify_snapshot", verify)
+    assert S.take_snapshot(tmp_path)["ok"]
+    assert asked == [[]]
+
+
+async def test_too_little_disk_space_refuses_the_copy_and_says_so_once(tmp_path, monkeypatch):
+    """Fails where the disk is filled first, or the refusal is repeated on every idle pass."""
+    p = _home(tmp_path)
+    (p / "data.bin").write_bytes(b"x" * 5000)
+    free = {"n": 4000}
+    monkeypatch.setattr(S.shutil, "disk_usage", lambda _p: SimpleNamespace(free=free["n"]))
+    monkeypatch.setattr(D, "_SNAPSHOT_REFUSAL", {})
+    lines = []
+    monkeypatch.setattr(D, "pretty_log", lambda *a, **k: lines.append(" ".join(map(str, a))))
+    d = D.Dreamer(SimpleNamespace(memory_system=None, memory_dir=tmp_path / "system" / "memory"))
+    assert await d._maybe_snapshot() == "store snapshot FAILED"
+    assert "not enough free disk space" in lines[0]
+    with monkeypatch.context() as m:
+        m.setattr(S, "_bytes_to_copy", lambda _home: 9 * 10 ** 9)
+        for n in (31 * 10 ** 8, 34 * 10 ** 8):          # other numbers, the same refusal
+            free["n"] = n
+            assert await d._maybe_snapshot() == "store snapshot FAILED"
+    assert len(lines) == 1
+    free["n"] = 4000
+    backups = tmp_path / "system" / "backups"
+    assert not backups.exists()
+    # what a killed copy left is removed first: it may be what fills the disk
+    left = backups / "20260101T000000Z-auto.partial"
+    left.mkdir(parents=True)
+    old = datetime.datetime.now().timestamp() - 3 * 86400
+    os.utime(left, (old, old))
+    assert await d._maybe_snapshot() == "store snapshot FAILED" and not left.exists()
+    free["n"] = 10 ** 9
+    assert (await d._maybe_snapshot()).startswith("snapshot ")
 
 
 async def test_the_log_line_says_how_many_paths_are_missing(tmp_path, monkeypatch):
