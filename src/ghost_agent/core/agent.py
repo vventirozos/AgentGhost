@@ -20027,7 +20027,10 @@ class GhostAgent:
         holds it (§4RU-r: a streamed turn stays registered as running while
         its reply drains, after it released the lock — the next turn runs
         meanwhile)."""
-        async with self.agent_semaphore:
+        from ..utils.aio import parked
+        with parked() as _wait:                 # §5AZ: a task's turn behind the owner's is not using its time
+          async with self.agent_semaphore:
+            _wait.stop()
             rid = str(req_id or "")
             self._turn_lock_rid = rid
             try:
@@ -30568,7 +30571,7 @@ class GhostAgent:
                 from pathlib import Path as _Path
                 from .project_digest import (
                     summarize_since, render_digest,
-                    load_watermark, save_watermark,
+                    load_watermark, needs_baseline, save_watermark,
                 )
                 _wm_path = (_Path(str(self.context.memory_dir)).parent
                             / "projects_digest.json")
@@ -30578,7 +30581,9 @@ class GhostAgent:
                     _base = await asyncio.to_thread(summarize_since, _ps, 0)
                     save_watermark(_wm_path, _base.new_event_id)
                 else:
-                    _dg = await asyncio.to_thread(summarize_since, _ps, _wm)
+                    _wm_old = needs_baseline(_wm_path)
+                    _dg = await asyncio.to_thread(summarize_since, _ps, _wm,
+                                                  **({"baseline_paused": True} if _wm_old else {}))
                     if _dg.has_content:
                         _digest = render_digest(_dg)
                         if _digest and _digest[:40] not in final_ai_content:
@@ -30591,7 +30596,7 @@ class GhostAgent:
                                 f"{_dg.projects_touched} project(s)",
                                 icon=Icons.BRAIN_PLAN,
                             )
-                    if _dg.new_event_id > _wm:
+                    if _dg.new_event_id > _wm or _wm_old:
                         save_watermark(_wm_path, _dg.new_event_id)
         except Exception as _dgx:
             logger.debug(f"autoadvance digest skipped: {_dgx}")

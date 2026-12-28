@@ -14,7 +14,7 @@ from ..utils.egress_guard import async_client as _egress_async_client   # §4XC:
 import httpx
 from ..utils.logging import Icons, pretty_log, request_id_context
 from ..utils.helpers import get_utc_timestamp, env_positive
-from ..utils.aio import wait_for as _wait_for_cancel_safe
+from ..utils.aio import parked, wait_for as _wait_for_cancel_safe
 
 logger = logging.getLogger("GhostAgent")
 
@@ -3920,6 +3920,10 @@ class LLMClient:
         return sem
 
     async def _wait_for_foreground_clear(self, task_label: str = ""):
+        with parked():
+            await self._park_until_clear(task_label)
+
+    async def _park_until_clear(self, task_label: str = ""):
         """Park a background caller until the foreground is idle.
 
         Two signals, two budgets:
@@ -4160,7 +4164,8 @@ class LLMClient:
                         # queued the owner's next message behind up to 90 s each
                         await self._take_deferred_verdict_lane(_bg_stack)
                     await self._wait_for_foreground_clear(task_label)
-                    await _bg_stack.enter_async_context(self._bg_queue_sem)
+                    with parked():
+                        await _bg_stack.enter_async_context(self._bg_queue_sem)
                     # §4MU r2: the head re-warm re-checks after the queue permit —
                     # an owner request that started while it queued would have the
                     # re-warm cut its live conversation back to the head

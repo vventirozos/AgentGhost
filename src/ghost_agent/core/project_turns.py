@@ -2148,7 +2148,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
     from .coding_loop import run_leaf_turn
     from .planning import ProjectPlan, TaskStatus
     from .project_advancer import (AdvanceResult, MODEL_SERVER_FAILED_PREFIX, OUT_OF_TIME_PREFIX, _HELD_MARK,
-                                   _increment_budget, _work_log_step)
+                                   JOB_WAIT_PREFIX, _increment_budget, _task_job_running, _work_log_step)
     from .project_safety import record_runtime
     t0 = started_at or time.time()
     tid = nxt.id
@@ -2173,7 +2173,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
         _release("out of time for a task turn")
         return AdvanceResult(True, tid, classification,
                              f"{OUT_OF_TIME_PREFIX}: {int(max(0.0, budget_s))} s left, a task turn needs "
-                             f"{int(TASK_TURN_MIN_S)} s", worked=False)
+                             f"{int(TASK_TURN_MIN_S)} s", worked=False, given_s=max(0.0, budget_s))
     try:
         proj = store.get_project(project_id) or {"id": project_id}
         prompt = task_turn_prompt(proj, nxt, classification, origin)
@@ -2317,10 +2317,27 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
     #: §5AZ: tasks whose end status the CODE set for this turn (a hold, an unclosed turn, no lab after three waits) →
     #: True when its owner event is already written (`_settle_holds`, `kept_lab`: they carry the hold's own fields)
     _set_here: Dict[str, bool] = {}
+    _ev0 = max([int(e.get("id") or 0) for e in store.list_events(project_id, limit=1)] or [0])
 
     def _turn_set_it(i: str, status: str) -> bool:
         from .task_wait import fold_status
         return i in watch.turn_set and fold_status(watch.turn_set[i]) == fold_status(status)
+
+    def _refused_parents() -> set:
+        """§5AZ: the parents the close check kept open when THIS turn closed their last step ("its file is missing"):
+        they wait for the owner now, and no status write of the turn names them."""
+        from .task_wait import is_waiting_on_owner
+        out, up = set(), [_canon(tid), *watch.turn_set]
+        while up:
+            row = store.get_task(up.pop()) or {}
+            i, pid_ = _canon(row.get("id") or ""), row.get("parent_id")
+            if pid_:
+                up.append(pid_)
+            if (i and i not in out and str(row.get("wait_code") or "").startswith("rollup") and is_waiting_on_owner(row)
+                    and any(int(e.get("id") or 0) > _ev0
+                            for e in store.list_task_events(project_id, i, "rollup_refused"))):
+                out.add(i)
+        return out
 
     def _tell_owner() -> None:
         """§5AZ: what an unattended turn did reaches the owner once per task, with the task's text and its cause: a
@@ -2336,12 +2353,13 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             from .task_wait import is_hold, is_waiting_on_owner
             mine, push = _canon(tid), []
             own_done = str((store.get_task(tid) or {}).get("status") or "").upper() == "DONE"
-            for i in dict.fromkeys([mine, *_set_here, *watch.turn_set]):
+            refused = _refused_parents()
+            for i in dict.fromkeys([mine, *_set_here, *watch.turn_set, *refused]):
                 row = store.get_task(i)
                 if not row:
                     continue
                 st = str(row.get("status") or "").upper()
-                by_turn = i in _set_here or _turn_set_it(i, st) or (
+                by_turn = i in _set_here or i in refused or _turn_set_it(i, st) or (
                     i == mine and st in _OWN_CLOSE and any(v in _OWN_CLOSE for v in watch.turn_set.values()))
                 if not by_turn or (i != mine and own_done and st == "DONE"):
                     continue                    # someone else's status, or a subtask of a task told as done
@@ -2357,7 +2375,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
                     # (a BLOCKED the turn wrote itself is lifted by nobody but the owner; the cascade's own, over a
                     # failed subtask, is not `by_turn`: the subtask is told)
                     why = str(row.get("wait_why") or row.get("result_summary") or "")[:500]
-                    if not _set_here.get(i):
+                    if not _set_here.get(i) and i not in refused:       # (`rollup_refused` is its owner event)
                         store.log_event(project_id, i, "autoadvance_needs_user",
                                         {"description": desc, "reason": why, "via": "task_turn"})
                     push.append(("needs_user", desc, why))
@@ -2436,7 +2454,8 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             if exit_kind == "timeout":
                 _release("task turn ran out of time")
                 return AdvanceResult(True, tid, classification,
-                                     f"{OUT_OF_TIME_PREFIX}: the task's turn passed its {int(budget_s)} s")
+                                     f"{OUT_OF_TIME_PREFIX}: the task's turn passed its {int(budget_s)} s",
+                                     given_s=budget_s)
             if exit_kind == "deferred":
                 _release("deferred for the owner's request")
                 return AdvanceResult(True, tid, "deferred",
@@ -2481,7 +2500,7 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
             _stack.extend(getattr(plan.tree.nodes.get(_k), "children", None) or [])
         rolled_up = bool(status in _OWN_CLOSE and any(_canon(k) in own_close for k in _desc))
         #: §5AZ: the turn set this very status itself (WAITING too: it was booked as someone else's)
-        turn_did = _turn_set_it(_canon(tid), status)
+        turn_did = _turn_set_it(_canon(tid), status) or _canon(tid) in _refused_parents()
         if status in _CLOSED and not (_canon(tid) in own_close or rolled_up or turn_did):
             # round 4 m6: the turn never set this (directly, or by closing its subtasks: the roll-up) — the owner
             # (or a reaper) did, during the turn
@@ -2554,9 +2573,15 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
                                                        f"{_back}: {_said or '(no reply)'}")
         if status == "IN_PROGRESS" and unattended and _lab_seen[0]:
             return _lab_wait(plan, head, _event)
+        if status == "IN_PROGRESS" and await asyncio.to_thread(_task_job_running, context, tid):
+            # §5AZ: "the build runs in the background, I go on when it ends" is a task that waits, not one that failed
+            _release("waiting for its background job")
+            _work_log_step(store, project_id, nxt, outcome="reopened", note="its background job still runs")
+            _event("job_wait")
+            return AdvanceResult(True, tid, classification, f"{JOB_WAIT_PREFIX}: {head or '(no reply)'}")
         if status == "IN_PROGRESS":
             _why = f"the task's turn ended without closing it: {head or '(no reply)'}"
-            plan.update_status(tid, TaskStatus.FAILED, failure_reason=_why[:500])
+            plan.update_status(tid, TaskStatus.FAILED, failure_reason=_why[:500], siblings_go_on=True)
             _set_here[_canon(tid)] = False
             _work_log_step(store, project_id, nxt, outcome="failed", note=_why[:300])
             _event("unclosed")
