@@ -206,6 +206,25 @@ def _fingerprint(m) -> str:
     return hashlib.sha256(repr(_msg_key(m)).encode("utf-8", "replace")).hexdigest()[:32]
 
 
+BURIED_BEFORE = 8       # how many requests before the last one a delete notes: a page may be that far behind
+
+
+def _exchanges(messages) -> List[tuple]:
+    """``[(index of a request, fingerprint of it WITH its reply)]``, "" without a reply. The reply is part of it because
+    an owner who clears a conversation often asks the same again: that is a new exchange, with a reply of its own."""
+    out, at, reply = [], None, None
+    for i, m in enumerate([*messages, {"role": "user"}]):
+        role = m.get("role") if isinstance(m, dict) else None
+        if role == "user":
+            if at is not None:
+                out.append((at, _fingerprint({"role": "exchange", "content": _fingerprint(messages[at]) + _fingerprint(reply)})
+                            if reply else ""))
+            at, reply = i, None
+        elif role == "assistant":
+            reply = m
+    return out
+
+
 def _lcs_match(stored: List[dict], incoming: List[dict]) -> List[tuple]:
     """Longest common subsequence of (role, content) keys, as index pairs.
 
@@ -616,7 +635,7 @@ class SessionStore:
         # session_id -> (mtime, messages) for search; bounded below.
         self._search_cache: Dict[str, tuple] = {}
         self._list_memo: tuple = (0.0, [])
-        self._buried: Optional[Dict[str, set]] = None        # id → marks of last requests (`_bury`)
+        self._buried: Optional[Dict[str, set]] = None        # id → marks of its last requests (`_bury`)
 
     # -- a deleted conversation that a client still shows --------------------
 
@@ -630,24 +649,27 @@ class SessionStore:
             for line in lines[-4 * MAX_SESSIONS:]:
                 try:
                     row = json.loads(line)
-                    self._buried.setdefault(str(row["id"]), set()).add(str(row["last"]))
+                    self._buried.setdefault(str(row["id"]), set()).update(
+                        [str(row["last"]), *(str(b) for b in row.get("before") or [])])
                 except (ValueError, KeyError, TypeError):
                     continue
         return self._buried
 
     def _bury(self, session_id: str, messages) -> None:
         """§5BA: a page sends the whole conversation it shows with every request, so a deleted one was stored again at
-        the next message. A fingerprint of its last request is kept (no text); see `without_deleted`. Under the lock."""
-        last = next((m for m in reversed(_clean_messages(messages)) if m["role"] == "user"), None)
+        the next message. Fingerprints of its last request, and of the few exchanges before it, are kept (no text); see `without_deleted`. Under the lock."""
+        messages = _clean_messages(messages)
+        last = next((m for m in reversed(messages) if m["role"] == "user"), None)
         if last is None or self._path(session_id) is None:
             return
         mark, marks = _fingerprint(last), self._marks()
-        if mark in marks.setdefault(str(session_id), set()):
+        before = [f for _i, f in _exchanges(messages)[:-1][-BURIED_BEFORE:] if f]
+        if marks.setdefault(str(session_id), set()).issuperset([mark, *before]):
             return
-        marks[str(session_id)].add(mark)
+        marks[str(session_id)].update([mark, *before])
         try:
             self.root.mkdir(parents=True, exist_ok=True)
-            path, row = self.root / BURIED_NAME, json.dumps({"id": str(session_id), "last": mark, "at": _now()}) + "\n"
+            path, row = self.root / BURIED_NAME, json.dumps({"id": str(session_id), "last": mark, "before": before, "at": _now()}) + "\n"
             old = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.is_file() else []
             if len(old) >= 8 * MAX_SESSIONS:
                 tmp = path.with_suffix(".tmp")
@@ -660,14 +682,15 @@ class SessionStore:
             logger.warning("session %s: its delete could not be noted (%s)", session_id, e)
 
     def without_deleted(self, session_id: str, incoming: List[dict]) -> List[dict]:
-        """``incoming`` without the rows of a conversation deleted under this id: all up to its last request and the
-        reply to that. The newest request is never one of them. System rows stay."""
+        """``incoming`` without the rows of a conversation deleted under this id: all up to the newest of its
+        requests that is known, and the reply to that. The newest request is never one of them. System rows stay."""
         with self._lock:
             marks = self._marks().get(str(session_id))
         if not marks:
             return incoming
-        users = [i for i, m in enumerate(incoming) if isinstance(m, dict) and m.get("role") == "user"]
-        cut = max((i for i in users[:-1] if _fingerprint(incoming[i]) in marks), default=None)
+        asked = _exchanges(incoming)
+        users = [i for i, _f in asked]
+        cut = max((i for i, f in asked[:-1] if f in marks or _fingerprint(incoming[i]) in marks), default=None)
         if cut is None:
             return incoming
         cut = next(i for i in users if i > cut)
