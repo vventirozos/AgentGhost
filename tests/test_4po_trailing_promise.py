@@ -8,6 +8,7 @@ import pytest
 
 from ghost_agent.core import agent as A
 from tests.test_4kw_announced_work_and_outcome import _drive, _directive_sent
+from tests.test_4kv_slack12_fixes import _user_texts
 
 ANSWER_THEN_PROMISE = ("**No, Bloodborne is not available on PC natively.** It's a PlayStation exclusive.\n\n"
                        "Let me check if there are any streaming/cloud workarounds:")
@@ -123,3 +124,79 @@ def test_nothing_is_kept_when_the_tail_is_not_at_the_end():
     assert "will see only your NEXT message" in A._TRAILING_ANNOUNCED_STANDALONE
     assert "already has your answer" in A._TRAILING_ANNOUNCED_DIRECTIVE
 
+
+
+# ══ §5AX: an answer to a joke may close on a playful "I'll…" ════════════════
+
+JOKE = "hahaha you keep asking me questions :p"
+# req 542da5df: the owner got "I didn't do it — just a joke, no follow-up step taken." in place of the last sentence
+BANTER_REPLY = ("Haha, guilty — I interrogate everything, even a casual chat. I'll save the questions for the "
+                "security incident and just enjoy the chat for now.")
+
+
+def _read_as(monkeypatch, key):
+    """The request's register entry, written where the loop writes it (before the first generation)."""
+    async def prepare(context, content=None):
+        rid = str(A.request_id_context.get() or "")
+        with A._MOOD_MEMO_LOCK:
+            A._INTENT_REGISTER_BY_REQ[rid] = ("a line\n\n" if key else "", key, "owner", 0.0)
+        return ""
+    monkeypatch.setattr(A, "_intent_register_prepare", prepare)
+
+
+async def test_a_playful_last_line_is_left_alone_when_the_owner_jokes(monkeypatch, tmp_path):
+    _read_as(monkeypatch, "joke")
+    final, model, _, rows, _ = await _drive(monkeypatch, tmp_path, [("say", BANTER_REPLY), ("say", "I didn't do it.")],
+                                            request=JOKE, role="owner")
+    assert len(model.payloads) == 1 and final.strip() == BANTER_REPLY
+    assert rows[-1].outcome != "failed"
+
+
+@pytest.mark.parametrize("key", ["", "brief", "urgent+joke"])
+async def test_the_same_reply_is_still_asked_about_without_the_joke_reading(monkeypatch, tmp_path, key):
+    """No reading (off, or late), another one, or a joke beside another: the guard is as it was."""
+    _read_as(monkeypatch, key)
+    _, model, _, _, _ = await _drive(monkeypatch, tmp_path, [("say", BANTER_REPLY), ("say", "I did not."), ("say", "x")],
+                                     request=JOKE, role="owner")
+    assert len(model.payloads) == 2
+    assert any("The user already has your answer" in u for u in _user_texts(model.payloads[1]))
+
+
+async def test_a_joke_answered_only_by_an_announcement_is_still_asked_about(monkeypatch, tmp_path):
+    """"hahaha tell me about that" is a joke AND a request: "Let me look that up." alone is no answer."""
+    _read_as(monkeypatch, "joke")
+    final, model, _, _, _ = await _drive(monkeypatch, tmp_path, [
+        ("say", "Let me look that up."), ("say", "It was a prank from 1957."), ("say", "x")],
+        request="hahaha tell me about that", role="owner")
+    assert _directive_sent(model.payloads[1]) and "1957" in final
+
+
+async def test_a_joke_does_not_excuse_a_promise_after_a_tool_ran(monkeypatch, tmp_path):
+    _read_as(monkeypatch, "joke")
+    _, model, logged, _, _ = await _drive(monkeypatch, tmp_path, [
+        ("call", "web_search", {"query": "x"}), ("say", "I found two pages. Let me check the second one for prices:"),
+        ("say", "The second page lists no prices."), ("say", "x")],
+        request="hahaha tell me about that", tools=("web_search",), role="owner")
+    assert any(t == "Pending-Promise Guard" for t, _, _ in logged)
+
+
+async def test_a_joke_does_not_excuse_a_promise_that_names_a_tool(monkeypatch, tmp_path):
+    """Left alone it reached the `filler` steer, which keeps nothing: the owner got only "I did not."."""
+    _read_as(monkeypatch, "joke")
+    final, _, _, _, _ = await _drive(monkeypatch, tmp_path, [
+        ("say", "Haha, guilty as charged. I'll search with web_search for it now."), ("say", "I did not."),
+        ("say", "x")], request=JOKE, role="owner")
+    assert "guilty as charged" in final and "I did not." in final
+
+
+async def test_a_question_sent_during_a_joke_is_not_a_joke(monkeypatch, tmp_path):
+    """The reading is of the first message; the extra step answers the one that came meanwhile."""
+    from tests.test_4sb_extra_step import _post_then, _run
+    monkeypatch.setenv("GHOST_QUEUED_MESSAGES", "1")
+    from tests.test_requester_role import _resp
+    _read_as(monkeypatch, "joke")
+    *_, final, payloads = await _run(monkeypatch, tmp_path, [
+        _post_then("can i play bloodborne on a pc ?", "q-x", _resp("Haha, fair point.")),
+        lambda r, p: _resp(ANSWER_THEN_PROMISE), lambda r, p: _resp("I did not check them.")])
+    assert any("The user already has your answer" in u for p in payloads for u in _user_texts(p))
+    assert "Let me check if there are any" not in final and "not available on PC natively" in final

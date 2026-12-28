@@ -67,6 +67,7 @@ class TurnFacts:
     # the report floor; raising skips the look steer.
     look_time_left: Optional[Callable[[], Optional[float]]] = None
     look_roots: Optional[Callable[[], Tuple[Any, Any]]] = None   # (project-scoped root, sandbox root)
+    joke: bool = False                        # the message this reply answers was read as a joke (§4VE register)
 
     def __post_init__(self):
         # SHALLOW snapshots (row dicts stay shared): the loop appends to `messages` and the tool rows as it acts —
@@ -150,13 +151,23 @@ def _req_str(f: TurnFacts) -> str:
     return str(f.request or "")
 
 
+def _tool_names(f: TurnFacts) -> list:
+    """The tools this requester has (a member's are filtered), in the agent's order."""
+    allowed = _A()._MEMBER_ALLOWED_TOOLS
+    return [t for t in f.available_tools if not f.member or t in allowed]
+
+
 # --- the four steers, in order ----------------------------------------------------------------------------
 
 def _steer_announced_work(f: TurnFacts, latch: Latch) -> Optional[Proposal]:
     A = _A()
     tools_ran = bool(A._count_real_tools_safe(list(f.tool_rows_request)))
     whole = bool(f.clean_ui) and A._announced_work_without_acting(f.clean_ui, request=_req_str(f))
-    tail = (not whole and not tools_ran and bool(f.clean_ui)
+    # §5AX: an answer to a joke may close on a playful "I'll save the questions for…" (req 542da5df). Only the tail:
+    # a reply that is nothing but an announcement leaves the owner without an answer, joking or not. A tail that
+    # names a tool is a promise: left alone it would go to `filler`, which does not keep the answer.
+    playful = f.joke and not A._filler_promised_tool(f.clean_ui, _tool_names(f))
+    tail = (not whole and not tools_ran and not playful and bool(f.clean_ui)
             and A._ends_on_announced_work(f.clean_ui, request=_req_str(f)))
     if not _gate_open("announced_work", f, latch) or not (whole or tail):
         return None
@@ -182,10 +193,7 @@ def _steer_filler(f: TurnFacts, latch: Latch) -> Optional[Proposal]:
     A = _A()
     if not _gate_open("filler", f, latch):
         return None
-    names = list(f.available_tools)
-    if f.member:
-        names = [t for t in names if t in A._MEMBER_ALLOWED_TOOLS]
-    promised = A._filler_promised_tool(f.clean_ui, names)
+    promised = A._filler_promised_tool(f.clean_ui, _tool_names(f))
     rows = [m for m in f.messages if isinstance(m, dict)]
     req_i = max((i for i, m in enumerate(rows) if m.get("role") == "user" and m.get("_request")), default=-1)
     nudged = any(str(m.get("content") or "").startswith(A._FILLER_ALERT_HEAD)

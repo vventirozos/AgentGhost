@@ -6793,6 +6793,7 @@ async def _final_reply_steer(agent, *, latch, msg, final_ai_content, req_id, cle
     rid = str(req_id or "")
     try:
         from . import final_steers as _FS
+        from ..selfhood.intent import REG_JOKE
 
         def _time_left():                    # lazy, and must not catch: an error skips the look, as the loop
             rem = _glog.request_remaining_s(rid)
@@ -6806,7 +6807,9 @@ async def _final_reply_steer(agent, *, latch, msg, final_ai_content, req_id, cle
             member=requester_is_member(), task_turn=_is_task_turn(agent.context), tool_rows_request=tools_run,
             available_tools=tuple((getattr(agent, "available_tools", {}) or {}).keys()), messages=messages,
             look_time_left=_time_left,
-            look_roots=lambda: (agent._scoped_sandbox_for(_PROJECT_ID_UNCAPTURED), agent._scoped_sandbox_for(None)))
+            look_roots=lambda: (agent._scoped_sandbox_for(_PROJECT_ID_UNCAPTURED), agent._scoped_sandbox_for(None)),
+            # the reading is of the FIRST message: once one sent meanwhile was handed over, the reply answers that too
+            joke=intent_register_heard(rid) == REG_JOKE and not _queued_delivered_any())
         # §4XP P7 (proposal 5): a request with no id has only its own latch — they all shared the key "" before,
         # so the first one's look silenced every later one
         if rid:

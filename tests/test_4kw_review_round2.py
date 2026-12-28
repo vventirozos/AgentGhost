@@ -119,11 +119,17 @@ def test_the_breaker_uses_the_builder():
 
 
 # ── (S6/S7) a member is never ordered to use a tool it lacks ─────────────────
-def test_the_member_gate_is_in_place():
+@pytest.mark.parametrize("member,want", [(True, None), (False, "filler")])
+def test_the_member_gate_is_in_place(member, want):
+    """The filler guard asks a member only for tools on the member's allowlist."""
     from ghost_agent.core import final_steers as FS
-    # filler guard: a member's mentioned tools are filtered to its allowlist
-    fill = ast.unparse(ast.parse(inspect.getsource(FS._steer_filler)))
-    assert "names = [t for t in names if t in A._MEMBER_ALLOWED_TOOLS]" in fill
+    assert "execute" not in A._MEMBER_ALLOWED_TOOLS
+    say = "Sure. Let me run `execute` for that"
+    got = FS._steer_filler(FS.TurnFacts(
+        clean_ui=say, ui_content=say, request="hello", turn=1, max_turns=40, is_final=False, forced=False, stop=False,
+        member=member, task_turn=False, tool_rows_request=(), available_tools=("execute", "web_search"), messages=()),
+        FS.Latch())
+    assert (got.kind if got else None) == want
 
 
 # ── (S5) the constraint extractor ────────────────────────────────────────────
