@@ -280,6 +280,16 @@ async def test_a_narrative_the_model_did_not_write_keeps_the_text_and_is_tried_a
     assert len(calls) == 2, "the whole cooldown was spent on a call that never ran"
 
 
+@pytest.mark.parametrize("which", ["workspace", "diary"])
+async def test_the_template_is_written_when_there_is_no_text_yet(tmp_path, monkeypatch, which):
+    """Fails where a model that is down leaves no summary at all."""
+    async def critique(_prompt):
+        raise httpx.ConnectError("refused")
+    model = (_workspace if which == "workspace" else _diary)(tmp_path, critique)
+    assert await model.consolidate_narrative()
+    assert ("ferry site" if which == "workspace" else "Elena") in model.narrative.latest()
+
+
 # ── 2: an item that keeps failing ────────────────────────────────────────────
 
 def _refuse(req):
@@ -402,6 +412,7 @@ async def test_a_drain_that_raises_stops_no_other_job(tmp_path, passes):
     a.process_journal_queue = boom
     await a._biological_tick()
     assert passes == [1]
+    assert a._journal_wait_s() == 300, "an unreadable file is not retried every minute"
 
 
 # ── 1 and 3: the maintenance pass ────────────────────────────────────────────
@@ -687,6 +698,23 @@ def test_project_files_that_cannot_be_copied_do_not_cost_the_stores(tmp_path, mo
     assert not S.take_snapshot(tmp_path)["ok"]
 
 
+def test_a_folder_that_cannot_be_listed_costs_only_itself(tmp_path, monkeypatch):
+    """Fails where a read error in one folder ends the copy of every project behind it."""
+    p = _home(tmp_path)
+    (p / "aa_bad").mkdir()
+    bad = os.stat(p / "aa_bad").st_ino
+    real = os.listdir
+
+    def listdir(at="."):
+        if isinstance(at, int) and os.fstat(at).st_ino == bad:
+            raise OSError(5, "Input/output error")
+        return real(at)
+    monkeypatch.setattr(os, "listdir", listdir)
+    res = S.take_snapshot(tmp_path)
+    assert res["ok"] and res["skipped"] == 1
+    assert (Path(res["path"]) / "sandbox/projects/abc/index.html").exists()
+
+
 def test_a_store_that_cannot_be_closed_fails_and_a_project_file_does_not(tmp_path, monkeypatch):
     """Fails where the two are treated alike."""
     _home(tmp_path)
@@ -810,12 +838,23 @@ async def test_too_little_disk_space_refuses_the_copy_and_says_so_once(tmp_path,
     lines = []
     monkeypatch.setattr(D, "pretty_log", lambda *a, **k: lines.append(" ".join(map(str, a))))
     d = D.Dreamer(SimpleNamespace(memory_system=None, memory_dir=tmp_path / "system" / "memory"))
-    for n in (4000, 400_000_000 - 399_999_000):
-        free["n"] = n
-        assert await d._maybe_snapshot() == "store snapshot FAILED"
-    assert len(lines) == 1 and "not enough free disk space" in lines[0]
+    assert await d._maybe_snapshot() == "store snapshot FAILED"
+    assert "not enough free disk space" in lines[0]
+    with monkeypatch.context() as m:
+        m.setattr(S, "_bytes_to_copy", lambda _home: 9 * 10 ** 9)
+        for n in (31 * 10 ** 8, 34 * 10 ** 8):          # other numbers, the same refusal
+            free["n"] = n
+            assert await d._maybe_snapshot() == "store snapshot FAILED"
+    assert len(lines) == 1
+    free["n"] = 4000
     backups = tmp_path / "system" / "backups"
     assert not backups.exists()
+    # what a killed copy left is removed first: it may be what fills the disk
+    left = backups / "20260101T000000Z-auto.partial"
+    left.mkdir(parents=True)
+    old = datetime.datetime.now().timestamp() - 3 * 86400
+    os.utime(left, (old, old))
+    assert await d._maybe_snapshot() == "store snapshot FAILED" and not left.exists()
     free["n"] = 10 ** 9
     assert (await d._maybe_snapshot()).startswith("snapshot ")
 

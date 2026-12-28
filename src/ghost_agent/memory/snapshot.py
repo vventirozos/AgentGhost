@@ -651,7 +651,7 @@ def take_snapshot_isolated(home: Path, dest_root: Optional[Path] = None, tag: st
             p.stdout.close()
         err.seek(0)
         said = err.read()[-300:]
-    if result is not None and code_ == 0:
+    if result is not None:          # its last word: published, or refused and cleaned up
         return result
     if part and str(part).endswith(".partial") and os.path.lexists(part):
         _rmtree(Path(part))
