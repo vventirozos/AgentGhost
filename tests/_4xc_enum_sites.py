@@ -48,7 +48,7 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/autonomous_activity.py', 'ActivityLog.record', 'open'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/autonomous_activity.py', 'load_consumer_offset', '.read_text'):
+    ('core/autonomous_activity.py', '_read_offsets', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/autonomous_activity.py', 'load_offset', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -63,8 +63,6 @@ SITES = {
     ('core/autonomous_activity.py', 'record_attempt', 'os.replace'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/autonomous_activity.py', 'save_consumer_offset', '.mkdir'):
-        'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
-    ('core/autonomous_activity.py', 'save_consumer_offset', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('core/autonomous_activity.py', 'save_offset', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',

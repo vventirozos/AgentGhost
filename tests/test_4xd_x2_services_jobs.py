@@ -780,7 +780,7 @@ def _terminal_writes(tree: ast.AST) -> list:
 
 def test_every_terminal_job_state_write_is_in_land():
     sites = _terminal_writes(_tree("jobs.py"))
-    assert {s[2] for s in sites} == {"state write", "_fire_finish"}
+    assert {s[2] for s in sites} == {"state write", "state literal", "_fire_finish"}   # literal: the host's own record (§5AZ)
     assert {s[0] for s in sites} == {"_land"}, sites
 
 

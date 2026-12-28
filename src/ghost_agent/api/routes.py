@@ -4417,7 +4417,12 @@ async def notifications_pending(request: Request, consumer: str = "default",
     from pathlib import Path as _Path
     consumers_path = (_Path(str(agent.context.memory_dir)).parent
                       / "notify_consumers.json")
-    offset = load_consumer_offset(consumers_path, consumer)
+    try:
+        offset = load_consumer_offset(consumers_path, consumer)
+    except OSError as e:
+        # §5AZ: not "first contact" — that would skip everything still waiting for this client. It polls again.
+        return JSONResponse({"error": f"the delivery positions cannot be read now ({type(e).__name__}); retry"},
+                            status_code=503)
     # §4TB: this poll is the only sign that the consumer is there NOW — the
     # offsets file is not rewritten by an unchanged ack. `notify_operator`
     # reads it to say who will actually get a notification. (A first-contact

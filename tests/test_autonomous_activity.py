@@ -165,7 +165,8 @@ class TestWatermarks:
         real_replace = os.replace
         monkeypatch.setattr(
             aa.os, "replace",
-            lambda *a: (replaces.append(a), real_replace(*a))[1])
+            # (§5AZ: the copy kept beside it is written with it — the file itself is what the mtime rule is about)
+            lambda *a: (replaces.append(a) if str(a[1]) == str(p) else None, real_replace(*a))[1])
         save_consumer_offset(p, "slack", 100)   # identical → no write
         assert replaces == []
         save_consumer_offset(p, "slack", 200)   # advanced → writes

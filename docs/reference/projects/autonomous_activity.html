@@ -194,6 +194,10 @@
     <code>POST /api/notifications/ack</code> advances the per-consumer watermark
     (stored in <code>$GHOST_HOME/system/notify_consumers.json</code>). A consumer
     that never acked is baselined to end-of-ledger (no historical replay).
+    A damaged file is not &ldquo;never acked&rdquo; (&sect;5AZ): the positions come from
+    the copy beside it (<code>.bak</code>), and a file that cannot be read now
+    answers 503, so the client asks again. The hourly limits ignore times ahead
+    of the clock, so a clock set back does not hold them.
     The Slack bot (<code>interface/externals/slack_bot</code>) runs a
     <code>notification_poller</code> when <code>GHOST_NOTIFY_SLACK_CHANNEL</code>
     is set — poll → <code>chat_postMessage</code> → ack, so a crash re-serves

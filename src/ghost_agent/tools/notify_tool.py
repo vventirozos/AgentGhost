@@ -49,7 +49,7 @@ from typing import Optional
 
 from ..core.autonomous_activity import (
     ActivityRecord, CONSUMER_POLLING_WINDOW_S, SEVERITY_NOTIFY, _age_str,
-    consumer_polls, digest_shows, get_activity_log, valid_consumer_name,
+    consumer_polls, digest_shows, get_activity_log, valid_consumer_name, within_last,
 )
 
 logger = logging.getLogger("GhostAgent")
@@ -69,9 +69,7 @@ def _rate_limited() -> bool:
     doesn't burn budget (the old version appended here, so a record-write
     failure still counted against the 12/hour cap)."""
     now = time.time()
-    cutoff = now - 3600.0
-    while _sent_timestamps and _sent_timestamps[0] < cutoff:
-        _sent_timestamps.pop(0)
+    _sent_timestamps[:] = [t for t in _sent_timestamps if within_last(t, now, 3600.0)]
     return len(_sent_timestamps) >= _MAX_PER_HOUR
 
 
@@ -248,7 +246,7 @@ def _delivery_channels(context, now=None):
         polls = consumer_polls(context)
         for n in sorted(registered | set(polls)):        # a set: no name twice
             last = polls.get(n)
-            live = last is not None and (t - last) <= CONSUMER_POLLING_WINDOW_S
+            live = last is not None and within_last(last, t, CONSUMER_POLLING_WINDOW_S + 1e-6)
             named = valid_consumer_name(n)
             if n in registered and live:
                 age = max(0, int(t - last))
