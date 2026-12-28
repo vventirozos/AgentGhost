@@ -851,7 +851,7 @@ def _stop_runs(ids=None) -> str:
         run.stopped = True                            # not started yet: the runner reads this and does not start it
         try:
             cancel = cancel_run_fn
-            how = cancel(run.request_id) if callable(cancel) else None
+            how = cancel(run.request_id) if callable(cancel) else None  # pylint: disable=not-callable  # main.py fills it in
         except Exception as e:  # noqa: BLE001
             logger.warning("the run of %s could not be stopped: %s", run.base_id, e)
             how = None
