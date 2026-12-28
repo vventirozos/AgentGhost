@@ -82,7 +82,8 @@ class DigestResult:
                 or bool(self.finished) or bool(self.milestones) or bool(self.failed))
 
 
-def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -> DigestResult:
+def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50,
+                    baseline_paused: bool = False) -> DigestResult:
     """Scan projects' events newer than ``last_event_id`` and tally
     autonomous progress. The scan covers NEEDS_USER and recent DONE/FAILED
     projects alongside ACTIVE ones: the advancer's tick rolls the project's
@@ -90,7 +91,9 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
     ACTIVE-only scan hid exactly the batch where the user's input became
     needed (§5AZ: PAUSED and BLOCKED too — a project the owner paused while
     a step ran keeps that step's outcome). ``new_event_id`` advances past every event scanned (so the next
-    call doesn't re-show them), even types we don't surface."""
+    call doesn't re-show them), even types we don't surface. ``baseline_paused``
+    (`needs_baseline`): what PAUSED and BLOCKED projects hold so far is
+    passed over in silence."""
     res = DigestResult(new_event_id=int(last_event_id))
     candidates: List[dict] = []
     for status, cap in (("ACTIVE", None), ("NEEDS_USER", None),
@@ -105,6 +108,11 @@ def summarize_since(store, last_event_id: int, *, per_project_limit: int = 50) -
             projs = store.list_projects(status) or []
         except Exception as e:
             logger.debug("digest list_projects(%s) failed: %s", status, e)
+            continue
+        if baseline_paused and status in ("PAUSED", "BLOCKED"):
+            for p in projs:
+                last = store.list_events(p.get("id"), limit=1)
+                res.new_event_id = max([res.new_event_id, *(int(e.get("id") or 0) for e in last)])
             continue
         candidates.extend(projs if cap is None else projs[:cap])
     touched = set()
@@ -289,12 +297,25 @@ def load_watermark(path) -> Optional[int]:
         return None
 
 
+#: written with the watermark: what the scan covers (2: PAUSED and BLOCKED projects too)
+_SCAN = 2
+
+
+def needs_baseline(path) -> bool:
+    """§5AZ: the saved watermark is from a version that never read PAUSED and BLOCKED projects — their old events
+    are not news of the owner's absence."""
+    try:
+        return Path(path).exists() and int(json.loads(Path(path).read_text()).get("scan") or 0) < _SCAN
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def save_watermark(path, last_event_id: int) -> None:
     try:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"last_event_id": int(last_event_id)}))
+        tmp.write_text(json.dumps({"last_event_id": int(last_event_id), "scan": _SCAN}))
         os.replace(tmp, p)
     except Exception as e:
         logger.debug("digest watermark save failed: %s", e)
@@ -305,5 +326,6 @@ __all__ = [
     "summarize_since",
     "render_digest",
     "load_watermark",
+    "needs_baseline",
     "save_watermark",
 ]

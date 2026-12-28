@@ -171,8 +171,14 @@ closure is not reachable by a test (its helper is pinned).</p>
   tasks of the same minute lost one of the two marks, and the next restart ran that task again. A change the file did not
   take (full disk, unreadable file) is kept in memory for the session and written by the next save that works; a watch no
   longer starts a turn at every poll.</li>
-  <li><strong>Cut short by a restart.</strong> A run is marked in the store (<code>run_started_ts</code>) until its result
-  is recorded. A mark found at boot is told to the owner once; the run is not repeated by itself. A watch reaction keeps
+  <li><strong>One scheduled run at a time.</strong> A run that finds a request, a job's follow-up or another scheduled run
+  on its way is put off for a minute, and again until it is free; so an owner's message waits for one unattended turn at
+  most, not for every task of that minute. The runs put off go in the order they were first due (<code>WaitLine</code>), so
+  a task that fires every minute does not take each free moment. The check is made again right before the turn is handed
+  over, for a job's follow-up too (it is then tried by the next sweep, and has spent no attempt). Put-off runs carry <code>waiting_ts</code> in the store, renewed every 30 minutes: after a restart the 6-hour
+  window counts from it, not from the slot.</li>
+  <li><strong>Cut short by a restart.</strong> A run is marked in the store (<code>run_started_ts</code>) from the moment its
+  turn holds the turn lock until its result is recorded. A run that only waited for the lock has no mark and is a missed run. A mark found at boot is told to the owner once; the run is not repeated by itself. A watch reaction keeps
   its older rule: its edge is spent only after the reaction ran, so it reacts again.</li>
   <li><strong>Late and missed runs.</strong> A fire more than 300&nbsp;s late (sleep, a stalled loop) takes the same way as
   one that fell inside a restart: one run a minute later when the slot is at most 6 hours old, however many slots passed.
@@ -183,10 +189,14 @@ closure is not reachable by a test (its helper is pinned).</p>
   paged as a result. A watch stopped during its check does not react.</li>
   <li><strong>A store that cannot be read at boot</strong> is said once and tried again every minute; <code>list</code>
   says so too.</li>
+  <li><strong>One page per result.</strong> When the run's own turn sent the owner a message
+  (<code>notify_operator</code>), its result is kept in the activity log without a second page, by the rule a job's
+  follow-up uses (<code>paged_by_turn</code>).</li>
   <li>A cancelled run that already had text is booked FAILED; a failing missed run counts as the task's own failure; a
   watch made anew under an old name is told again when it cannot run; <code>5-1</code> and <code>1,5-0</code> wrap the week.</li>
 </ul>
-<p>An older version drops an <code>at:</code> record as malformed when it loads the store. Pins:
+<p>An older version drops an <code>at:</code> record as malformed when it loads the store, and saves the store without it:
+after a rollback the pending one-time tasks are gone for good. It ignores the other new fields. Pins:
 <code>tests/test_5az_tasks.py</code>.</p>
 </main>
 </body>

@@ -16405,6 +16405,7 @@ class GhostAgent:
                     # phases 2 / 2.5 / 2.6 / 2.7 / 3.
                     self._last_journal_at = datetime.datetime.now()
                     self._journal_drain_moved = None
+                    self._journal_gave_way, self._journal_left = False, None
                     try:
                         await self.process_journal_queue()
                     except Exception as _jq_err:  # noqa: BLE001 — §5AZ: booked; the later jobs still run
@@ -16772,7 +16773,8 @@ class GhostAgent:
                 finally:
                     self._last_autoadvance_at = datetime.datetime.now()
 
-        from .llm import BackgroundDeferred as _BgDeferred
+        from .llm import BackgroundDeferred, SummaryNotWritten
+        _NotWritten = (BackgroundDeferred, SummaryNotWritten)
         # Phase 2.8: Selfhood narrative consolidation (15-60 min idle).
         # Re-generates the agent's first-person running diary from the
         # recent autobiographical experiences + self-state thread. The
@@ -16821,9 +16823,9 @@ class GhostAgent:
                                 f"narrative regenerated ({len(text)} chars): {preview}…",
                                 icon=Icons.BRAIN_THINK,
                             )
-                    except _BgDeferred as e:      # §5AZ: not written, the old text stands; tried again soon
+                    except _NotWritten as e:      # §5AZ: not written, the old text stands; tried again soon
                         _narr_deferred = True
-                        logger.info("selfhood-narrative deferred: %s", e)
+                        logger.info("selfhood-narrative not written: %s", e)
                     except Exception as e:
                         logger.warning(f"Narrative consolidation phase failed: {e}")
                         # r2 m1: appended only on success, so list it here
@@ -16882,9 +16884,9 @@ class GhostAgent:
                                 f"narrative regenerated ({len(text)} chars): {preview}…",
                                 icon=Icons.BRAIN_THINK,
                             )
-                except _BgDeferred as e:      # §5AZ: not written, the old text stands; tried again soon
+                except _NotWritten as e:      # §5AZ: not written, the old text stands; tried again soon
                     _narr_deferred = True
-                    logger.info("workspace-narrative deferred: %s", e)
+                    logger.info("workspace-narrative not written: %s", e)
                 except Exception as e:
                     logger.warning(f"Workspace narrative phase failed: {e}")
                     if "workspace-narrative" not in _idle_ran:   # r2 m1
@@ -16961,27 +16963,26 @@ class GhostAgent:
             return 0
 
     def _journal_wait_s(self) -> float:
-        """§5AZ: the journal's cooldown now. More items waiting than the last fruitless drain left = a new item:
+        """§5AZ: the journal's cooldown now. More items waiting than the last fruitless drain put back = a new item:
         the short wait again (it may be readable, and it shows whether the worker is up)."""
         n = int(getattr(self, "_journal_idle_drains", 0) or 0)
-        if n and self._journal_pending() > getattr(self, "_journal_left", 0):
+        if n and self._journal_pending() > (getattr(self, "_journal_left", 0) or 0):
             n = self._journal_idle_drains = 0
         return self._JOURNAL_BACKOFF_S[min(n, len(self._JOURNAL_BACKOFF_S) - 1)]
 
     def _note_journal_drain(self, moved: bool) -> None:
-        self._journal_idle_drains = 0 if moved else int(getattr(self, "_journal_idle_drains", 0) or 0) + 1
-        self._journal_left = self._journal_pending()
+        """r2: a drain that gave way to a request says nothing about its items: the wait stays as it was."""
+        if moved:
+            self._journal_idle_drains = 0
+        elif not getattr(self, "_journal_gave_way", False):
+            self._journal_idle_drains = int(getattr(self, "_journal_idle_drains", 0) or 0) + 1
+        if getattr(self, "_journal_left", None) is None:       # the drain raised before it took anything
+            self._journal_left = self._journal_pending()
 
-    def _worker_answered_since(self, ts: float) -> bool:
-        """§5AZ: did a node of the worker pool complete a REAL call after ``ts`` (the circuit breaker's record;
-        heartbeats do not count)?"""
-        lc = getattr(self.context, "llm_client", None)
-        try:
-            status = lc.circuit_breaker.get_status()
-            return ts > 0 and any(float((status.get(n.get("url")) or {}).get("last_success_at") or 0) > ts
-                                  for n in (lc.worker_clients or []))
-        except Exception:  # noqa: BLE001 — no record: no evidence
-            return False
+    async def _journal_put_back(self, items: list) -> None:
+        """Return ``items`` to the head of the journal and remember how many (`_journal_wait_s`)."""
+        self._journal_left = (getattr(self, "_journal_left", 0) or 0) + len(items)
+        await asyncio.to_thread(self.context.journal.push_front, items)
 
     #: drains an item may fail with every worker node down before it joins
     #: the bounded retry path (review r1: a poison item blocked the queue)
@@ -17007,6 +17008,7 @@ class GhostAgent:
 
         items = await asyncio.to_thread(self.context.journal.pop_all)
         if not items: return
+        self._journal_left, self._journal_gave_way = 0, False
         self._journal_drain_moved = False      # §5AZ: True once an item reached its end (read, skipped, dropped)
 
         # §4NN: tag was "Hippocampus" (the memory-journal consolidation pass);
@@ -17053,7 +17055,8 @@ class GhostAgent:
                 if idle_secs < 30 or _live:
                     pretty_log("Memory Journal", f"{'owner returned' if idle_secs < 30 else 'a request is running'} — "
                                f"paused with {len(items)-i} item(s) left", icon=Icons.STOP)
-                    await asyncio.to_thread(self.context.journal.push_front, requeue + items[i:] + _nd_failed)
+                    self._journal_gave_way = True
+                    await self._journal_put_back(requeue + items[i:] + _nd_failed)
                     requeue, _nd_failed = [], []
                     break
 
@@ -17115,8 +17118,8 @@ class GhostAgent:
                            f"next idle window: {e}", icon=Icons.STOP)
                 if _committed:
                     item["committed"] = _committed
-                await asyncio.to_thread(self.context.journal.push_front,
-                                        requeue + [item] + items[i + 1:] + _nd_failed)
+                self._journal_gave_way = True
+                await self._journal_put_back(requeue + [item] + items[i + 1:] + _nd_failed)
                 requeue, _nd_failed = [], []
                 break
             except _NodeDown as e:
@@ -17214,15 +17217,12 @@ class GhostAgent:
         # time (review r3: a 6-h age rule drained the journal in a long
         # outage); a lone failing item waits for the next item to prove the
         # worker up — every owner turn appends one.
-        # §5AZ: …or for another real call the worker completed since the last
-        # drain in which items failed (the breaker's record): it answers, but
-        # not these items. No such call: the item stays, on the backed-off wait.
-        _up = bool(_nd_failed) and self._worker_answered_since(float(getattr(self, "_journal_failed_ts", 0) or 0))
-        if _nd_failed:
-            self._journal_failed_ts = time.time()
+        # Until then it waits, backed off, and blocks nothing (§5AZ r2: other
+        # calls the worker answered are no proof — under load the short ones
+        # pass while a 90 s extraction times out, and a sound item was dropped).
         _nd_keep = []
         for _it in _nd_failed:
-            _nd = int(_it.get("node_down", 0) or 0) + (1 if (processed and _nd_row < 2) or _up else 0)
+            _nd = int(_it.get("node_down", 0) or 0) + (1 if processed and _nd_row < 2 else 0)
             if _nd <= self._NODE_DOWN_MAX:
                 _it["node_down"] = _nd
                 _nd_keep.append(_it)
@@ -17238,7 +17238,7 @@ class GhostAgent:
                            f"and {_JRL_MAX} re-queues", level="WARNING", icon=Icons.WARN)
                 await asyncio.to_thread(_ack_terminal, _it)
         if requeue or _nd_rest or _nd_keep:
-            await asyncio.to_thread(self.context.journal.push_front, requeue + _nd_rest + _nd_keep)
+            await self._journal_put_back(requeue + _nd_rest + _nd_keep)
         if failed:
             pretty_log("Memory Journal", f"extraction failed for {failed} item(s) — dropped (see the error above)",
                        level="WARNING", icon=Icons.WARN)
@@ -20035,7 +20035,10 @@ class GhostAgent:
         holds it (§4RU-r: a streamed turn stays registered as running while
         its reply drains, after it released the lock — the next turn runs
         meanwhile)."""
-        async with self.agent_semaphore:
+        from ..utils.aio import parked
+        with parked() as _wait:                 # §5AZ: a task's turn behind the owner's is not using its time
+          async with self.agent_semaphore:
+            _wait.stop()
             rid = str(req_id or "")
             self._turn_lock_rid = rid
             try:
@@ -30577,7 +30580,7 @@ class GhostAgent:
                 from pathlib import Path as _Path
                 from .project_digest import (
                     summarize_since, render_digest,
-                    load_watermark, save_watermark,
+                    load_watermark, needs_baseline, save_watermark,
                 )
                 _wm_path = (_Path(str(self.context.memory_dir)).parent
                             / "projects_digest.json")
@@ -30587,7 +30590,9 @@ class GhostAgent:
                     _base = await asyncio.to_thread(summarize_since, _ps, 0)
                     save_watermark(_wm_path, _base.new_event_id)
                 else:
-                    _dg = await asyncio.to_thread(summarize_since, _ps, _wm)
+                    _wm_old = needs_baseline(_wm_path)
+                    _dg = await asyncio.to_thread(summarize_since, _ps, _wm,
+                                                  **({"baseline_paused": True} if _wm_old else {}))
                     if _dg.has_content:
                         _digest = render_digest(_dg)
                         if _digest and _digest[:40] not in final_ai_content:
@@ -30600,7 +30605,7 @@ class GhostAgent:
                                 f"{_dg.projects_touched} project(s)",
                                 icon=Icons.BRAIN_PLAN,
                             )
-                    if _dg.new_event_id > _wm:
+                    if _dg.new_event_id > _wm or _wm_old:
                         save_watermark(_wm_path, _dg.new_event_id)
         except Exception as _dgx:
             logger.debug(f"autoadvance digest skipped: {_dgx}")

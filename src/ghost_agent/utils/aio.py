@@ -34,7 +34,53 @@ window is one loop iteration per call.
 from __future__ import annotations
 
 import asyncio
+import time
+from contextvars import ContextVar
 from typing import Any, Awaitable, Optional
+
+
+class ParkClock:
+    """§5AZ: the seconds a piece of background work spent waiting its turn (the owner's requests, the queue for the
+    slot, another turn). Waits that overlap count once."""
+
+    def __init__(self):
+        self._n, self._since, self._sum = 0, 0.0, 0.0
+
+    def enter(self):
+        if self._n == 0:
+            self._since = time.monotonic()
+        self._n += 1
+
+    def leave(self):
+        self._n -= 1
+        if self._n == 0:
+            self._sum += time.monotonic() - self._since
+
+    def total(self) -> float:
+        return self._sum + (time.monotonic() - self._since if self._n else 0.0)
+
+
+#: the clock of the unattended step this code runs in; None outside one
+park_clock: ContextVar[Optional[ParkClock]] = ContextVar("park_clock", default=None)
+
+
+class parked:
+    """``with parked():`` around a wait for the slot; ``stop()`` ends it before the block does."""
+
+    def __enter__(self):
+        self._c = park_clock.get()
+        if self._c is not None:
+            self._c.enter()
+        return self
+
+    def stop(self):
+        if self._c is not None:
+            self._c.leave()
+            self._c = None
+
+    def __exit__(self, *exc):
+        self.stop()
+
 
 __all__ = ["wait_for"]
 

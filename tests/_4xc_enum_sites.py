@@ -510,18 +510,26 @@ SITES = {
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
     ('utils/provenance.py', '_change_owner_files', '.mkdir'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
-    ('memory/snapshot.py', '_copy_sandbox', 'os.walk'):
+    ('memory/snapshot.py', '_copy_sandbox', 'os.fwalk (listing)'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', '_copy_tree', '.mkdir'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
-    ('memory/snapshot.py', '_copy_tree', 'os.walk'):
+    ('memory/snapshot.py', '_store_files', 'os.walk'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', '_copy_tree', 'shutil.copy2'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
-    ('memory/snapshot.py', '_make_private', 'os.chmod (follows links)'):
+    ('memory/snapshot.py', '_make_private', 'os.fwalk (listing)'):
         'system snapshots of GHOST_HOME (§5AZ: the finished copy is closed to other accounts; links are left alone)',
-    ('memory/snapshot.py', '_make_private', 'os.walk'):
-        'system snapshots of GHOST_HOME (§5AZ: the finished copy is closed to other accounts; links are left alone)',
+    ('memory/snapshot.py', '_fill_and_publish', 'os.chmod (follows links)'):
+        "§5AZ r2: the agent's own snapshot copies (GHOST_HOME backups)",
+    ('memory/snapshot.py', '_lock_partial', 'os.open'):
+        "§5AZ r2: the agent's own snapshot copies (GHOST_HOME backups)",
+    ('memory/snapshot.py', '_rmtree._open_folders', 'os.fwalk (listing)'):
+        "§5AZ r2: the agent's own snapshot copies (GHOST_HOME backups)",
+    ('memory/snapshot.py', 'sweep_partials', '.iterdir (listing)'):
+        "§5AZ r2: the agent's own snapshot copies (GHOST_HOME backups)",
+    ('memory/snapshot.py', '_bytes_of_projects', 'os.fwalk (listing)'):
+        '§5AZ r2: sizes only, for the free-space check: walked by directory handle, no link followed, nothing opened for reading',
     ('memory/snapshot.py', 'take_snapshot', 'os.chmod (follows links)'):
         'system snapshots of GHOST_HOME (§5AZ: the finished copy is closed to other accounts; links are left alone)',
     ('memory/snapshot.py', '_retire', 'os.rename'):
@@ -558,9 +566,9 @@ SITES = {
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/snapshot.py', 'take_snapshot', '.rmdir'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
-    ('memory/snapshot.py', 'take_snapshot', '.write_text'):
+    ('memory/snapshot.py', '_fill_and_publish', '.write_text'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
-    ('memory/snapshot.py', 'take_snapshot', 'os.replace'):
+    ('memory/snapshot.py', '_fill_and_publish', 'os.replace'):
         'system snapshots of GHOST_HOME (the sandbox is copied with copytree_nofollow; these act on the snapshot copy)',
     ('memory/store_lock.py', '_holder', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -954,7 +962,7 @@ SITES = {
         'PIL on in-memory bytes / BytesIO',
     ('tools/subject_photos.py', 'pad_photo', '.save'):
         'PIL on in-memory bytes / BytesIO',
-    ('tools/tasks.py', '_load_task_store', '.read_text'):
+    ('tools/tasks.py', '_read_task_file', '.read_text'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('tools/tasks.py', '_save_task_store', '.mkdir'):
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
@@ -1138,7 +1146,7 @@ SITES = {
         "§5AZ: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
     ('memory/snapshot.py', 'prune_snapshots', '.iterdir (listing)'):
         "§4XC r2 D listing: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
-    ('memory/snapshot.py', 'verify_snapshot', '.rglob (listing)'):
+    ('memory/snapshot.py', 'verify_snapshot', 'os.walk'):
         "§4XC r2 D listing: the agent's own snapshot COPIES (GHOST_HOME backups), never the live sandbox",
     ('optim/loader.py', '_dir_stamp', '.glob (listing)'):
         '§4XC r2 D listing: GHOST_HOME optimiser artefacts — agent data, not the sandbox',
@@ -1236,13 +1244,9 @@ SITES = {
         "§4XC E stat: ffmpeg output in the agent's own temp dir / binaries on PATH — not the sandbox",
     ('memory/experience.py', 'ExperienceMemory._stamp', 'os.stat (stat)'):
         '§4XC E stat: memory_dir labels',
-    ('memory/snapshot.py', '_copy_sandbox', '.stat (stat)'):
-        "§4XC E stat: the agent's own snapshot copies (GHOST_HOME backups)",
-    ('memory/snapshot.py', '_copy_sandbox._ignore', 'os.path.isdir (stat)'):
-        "§4XC E stat: the agent's own snapshot copies (GHOST_HOME backups)",
     ('memory/snapshot.py', '_copy_tree', '.stat (stat)'):
         "§4XC E stat: the agent's own snapshot copies (GHOST_HOME backups)",
-    ('memory/snapshot.py', '_ours', '.stat (stat)'):
+    ('memory/snapshot.py', '_abandoned', '.stat (stat)'):
         "§4XC E stat: the agent's own snapshot copies (GHOST_HOME backups)",
     ('optim/loader.py', '_dir_stamp', '.stat (stat)'):
         '§4XC E stat: GHOST_HOME optimiser artefacts',

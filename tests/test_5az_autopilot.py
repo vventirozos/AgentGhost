@@ -473,19 +473,19 @@ async def test_a_task_that_never_gets_anywhere_fails_after_three_tries_and_the_n
     of every day, the tasks behind it none, and nobody was told. One attempt a day here, each in a "new process"."""
     pid, (a, b) = _plan(store, "Build the huge importer", "Build the small page")
     runs = []
-    _timeouts(monkeypatch, store, pid, {a}, runs, write=lambda n: f"part{n}.csv")
-    for day in range(1, 5):
+    _timeouts(monkeypatch, store, pid, {a}, runs, write=lambda n: "part.csv")
+    for day in range(1, 6):
         monkeypatch.setattr(PA, "_today", lambda d=day: f"2027-01-{d:02d}")
         ctx.project_store = ProjectStore(tmp_path / "mem", sandbox_root=tmp_path / "sb")
         await _step(ctx, pid)
-    assert runs == [a, a, a, b]
+    assert runs == [a, a, a, a, b]                      # the first one left a new file; the same file again is nothing
     row = store.get_task(a)
     assert row["status"] == "FAILED" and "3 attempts" in row["failure_reason"] and "out of time" in row["failure_reason"]
-    assert all(f"part{i}.csv" in row["failure_reason"] for i in (1, 2, 3))
+    assert "part.csv" in row["failure_reason"]
     assert store.get_task(b)["status"] == "DONE"
     assert len(ctx.pushes) == 1 and "Build the huge importer" in ctx.pushes[0]
     out = _digest(store)
-    assert out.count("Build the huge importer") == 1 and "part1.csv" in out
+    assert out.count("Build the huge importer") == 1 and "part.csv" in out
 
 
 async def test_a_failed_task_does_not_fail_the_project_while_work_is_open(ctx, store, monkeypatch):
@@ -737,6 +737,8 @@ async def test_a_research_run_put_off_writes_no_brief(ctx, store, what):
     async def own(topic, out):
         raise BackgroundDeferred("busy")
     with pytest.raises(BackgroundDeferred):
+        if what == "own summarizer":
+            ctx.llm_client = None                               # nothing behind it that would put the step off too
         if what == "topics":
             await research_project(ctx, pid, tool_runner=runner)
         else:
@@ -792,3 +794,464 @@ async def test_the_confirming_check_put_off_is_not_a_pass_either(ctx, monkeypatc
     monkeypatch.setattr(L, "served_leg", lambda d: {"served_by": "worker"})
     with pytest.raises(BackgroundDeferred):
         await constraint_gate(ctx, ["Greek labels only"], {"a.py": "x"}, is_background=False)
+
+
+# ── round 2 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _days(monkeypatch):
+    """Each call = the next day (three steps that moved nothing rest a project until tomorrow)."""
+    n = iter(range(1, 99))
+
+    def go():
+        d = next(n)
+        monkeypatch.setattr(PA, "_today", lambda: f"2027-{1 + d // 28:02d}-{1 + d % 28:02d}")
+    return go
+
+
+@pytest.mark.parametrize("wait,ended", [("owner's request", "PENDING"), ("queue", "PENDING"), ("turn lock", "PENDING"),
+                                        ("none", "FAILED")])
+async def test_time_spent_waiting_is_not_the_tasks_time(ctx, store, monkeypatch, wait, ended):
+    """Fails where a turn that ran out of time while it waited — behind the owner's requests, each shorter than the
+    park's limit, in the queue for the slot, behind another turn — counts as a try: three close a healthy task."""
+    from ghost_agent.core.agent import GhostAgent
+    from ghost_agent.core.llm import LLMClient
+    monkeypatch.setattr(PT, "TASK_TURN_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(PT, "TASK_TURN_MIN_S", 0.01)
+    llm = LLMClient("http://127.0.0.1:9")
+    llm.foreground_requests = int(wait == "owner's request")
+    llm._bg_queue_sem = asyncio.Semaphore(int(wait != "queue"))
+    ag = GhostAgent.__new__(GhostAgent)
+    ag.agent_semaphore = asyncio.Semaphore(0)
+
+    async def stuck_call(*a, **k):
+        await asyncio.sleep(9)
+    llm._do_chat_completion = stuck_call
+    pid, (a,) = _plan(store, "Build the importer")
+
+    async def go(close, tools, kw):
+        async def work():
+            llm.foreground_tasks = 0
+            if wait == "turn lock":
+                async with ag._turn_lock("r"):
+                    pass
+            await llm.chat_completion({"messages": []}, is_background=True)
+        await asyncio.wait_for(work(), kw["timeout_s"])
+    _model(monkeypatch, store, go)
+    day = _days(monkeypatch)
+    for _ in range(3):
+        day()
+        await _step(ctx, pid)
+    assert store.get_task(a)["status"] == ended and len(ctx.pushes) == int(ended == "FAILED")
+
+
+async def test_the_turn_lock_stops_the_clock_only_until_it_is_taken():
+    """Fails where the whole turn counts as waiting: no attempt would ever count."""
+    from ghost_agent.core.agent import GhostAgent
+    from ghost_agent.utils.aio import ParkClock, park_clock, parked
+    ag, clock = GhostAgent.__new__(GhostAgent), ParkClock()
+    ag.agent_semaphore = asyncio.Semaphore(1)
+    tok = park_clock.set(clock)
+    try:
+        async with ag._turn_lock("r"):
+            await asyncio.sleep(0.05)
+        assert clock.total() < 0.02
+        with parked():
+            await asyncio.sleep(0.03)
+            with parked():                                      # two waits at once are one stretch of time
+                await asyncio.sleep(0.02)
+        assert 0.04 < clock.total() < 0.09
+        before = clock.total()
+        await asyncio.sleep(0.03)
+        assert clock.total() == before
+    finally:
+        park_clock.reset(tok)
+
+
+@pytest.mark.parametrize("cap,tries", [(185, 0), (PA.UNATTENDED_STEP_TIMEOUT_S, 1)])
+async def test_a_short_turn_at_the_end_of_a_batch_is_not_an_attempt(ctx, store, monkeypatch, cap, tries):
+    """Fails where a turn that got two minutes of its thirty counts like a whole one."""
+    pid, (a,) = _plan(store, "Build the importer")
+    _timeouts(monkeypatch, store, pid, {a}, [])
+    await PA.advance_unattended(ctx, pid, tool_runner=lambda *x, **k: None, coding_executor=_executor(),
+                                step_timeout_s=cap)
+    assert await _attempts(store, pid, a) == tries
+    from ghost_agent.utils.aio import park_clock
+    assert park_clock.get() is None                             # the step's clock ends with it
+
+
+async def test_a_short_turn_that_broke_by_itself_is_an_attempt(ctx, store, monkeypatch):
+    """Fails where little time excuses every end: a turn that crashes at once would be tried for ever."""
+    pid, (a,) = _plan(store, "Build the importer")
+
+    async def go(close, tools, kw):
+        raise ValueError("bad plan")
+    _model(monkeypatch, store, go)
+    monkeypatch.setattr(PT, "_time_for_turn", lambda: 130.0)
+    await _step(ctx, pid)
+    assert await _attempts(store, pid, a) == 1
+
+
+async def test_the_batchs_own_time_limit_is_the_turns_time_too(ctx, store, monkeypatch):
+    """Fails where the turn's time is read from the step's cap: a scheduled batch near its end gives less."""
+    pid, (a,) = _plan(store, "Build the importer")
+    _timeouts(monkeypatch, store, pid, {a}, [])
+    for left in (130.0, 10.0):                                  # a short turn; not even one
+        monkeypatch.setattr(PT, "_time_for_turn", lambda: left)
+        await _step(ctx, pid)
+    assert await _attempts(store, pid, a) == 0
+
+
+@pytest.mark.parametrize("cap,tries", [(0.05, 0), (61.0, 1)])
+async def test_a_step_cut_at_its_cap_counts_only_with_its_time(ctx, store, monkeypatch, cap, tries):
+    """Fails where the step's own cap (not the turn's) always counts, or never."""
+    pid, (a,) = _plan(store, "Build the importer")
+    monkeypatch.setattr(PT, "TASK_TURN_TIMEOUT_S", 1.0)
+
+    async def cut(c, p, claim_sink=None, **kw):
+        store.update_task(a, status="IN_PROGRESS")
+        claim_sink.append(a)
+        if cap < 1:
+            await asyncio.sleep(5)
+        raise asyncio.TimeoutError()
+    monkeypatch.setattr(PA, "advance_once", cut)
+    res = await PA.advance_unattended(ctx, pid, step_timeout_s=cap)
+    assert res.classification == "timeout" and await _attempts(store, pid, a) == tries
+
+
+def _writer(monkeypatch, store, pid, text, path=lambda n: "parser.py"):
+    n = []
+
+    async def go(close, tools, kw):
+        n.append(1)
+        p = store.sandbox_root / "projects" / pid / path(len(n))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text(len(n)))
+        raise asyncio.TimeoutError()
+    _model(monkeypatch, store, go)
+    return n
+
+
+async def _run_until_closed(ctx, store, monkeypatch, pid, tid, most=40):
+    day = _days(monkeypatch)
+    for i in range(most):
+        if store.get_task(tid)["status"] == "FAILED":
+            return i
+        day()
+        await _step(ctx, pid)
+    return None
+
+
+async def test_an_attempt_that_left_something_new_does_not_count_but_not_for_ever(ctx, store, monkeypatch):
+    """Fails where a long build that grows file by file is closed after three turns — or where a turn that rewrites
+    one file every time keeps its task for ever."""
+    pid, (a,) = _plan(store, "Build the parser")
+    n = _writer(monkeypatch, store, pid, lambda i: f"take {i}")
+    assert await _run_until_closed(ctx, store, monkeypatch, pid, a) == PA.TASK_PROGRESS_MAX + PA.TASK_ATTEMPTS_MAX
+    assert len(n) == 9 and store.get_task(a)["failure_reason"].startswith("3 attempts")
+
+
+async def test_the_same_content_again_is_no_progress(ctx, store, monkeypatch):
+    """Fails where a new time stamp, or a content an earlier attempt already had, reads as progress."""
+    pid, (a,) = _plan(store, "Build the parser")
+    _writer(monkeypatch, store, pid, lambda i: "ab"[i % 2])
+    assert await _run_until_closed(ctx, store, monkeypatch, pid, a) == 2 + PA.TASK_ATTEMPTS_MAX
+
+
+async def test_progress_starts_the_count_again(ctx, store, monkeypatch):
+    """Fails where the tries before a step forward still count after it."""
+    pid, (a,) = _plan(store, "Build the parser")
+    _writer(monkeypatch, store, pid, lambda i: "first" if i < 4 else "second")
+    assert await _run_until_closed(ctx, store, monkeypatch, pid, a) == 1 + 2 + 1 + PA.TASK_ATTEMPTS_MAX
+
+
+async def test_a_file_the_attempt_took_away_again_is_no_progress(ctx, store, monkeypatch):
+    """Fails where anything that was on disk for a moment counts."""
+    pid, (a,) = _plan(store, "Build the parser")
+    monkeypatch.setattr(PA, "_files_since", lambda *x: ["gone.py"])
+    _timeouts(monkeypatch, store, pid, {a}, [])
+    assert await _run_until_closed(ctx, store, monkeypatch, pid, a) == PA.TASK_ATTEMPTS_MAX
+
+
+def _phase(store, n=3, sequential=False):
+    pid, (p, z) = _plan(store, "Phase one", "Write the summary")
+    store.update_task(z, depends_on=[])
+    s = ProjectPlan(store, pid).decompose(p, [f"part {i}" for i in range(n)], sequential=sequential)
+    return pid, p, z, s
+
+
+async def _all_steps(ctx, monkeypatch, pid, n=12):
+    day = _days(monkeypatch)
+    for _ in range(n):
+        day()
+        await _step(ctx, pid)
+
+
+@pytest.mark.parametrize("how", ["stuck", "unclosed"])
+async def test_the_other_steps_of_a_phase_go_on_after_one_is_given_up(ctx, store, monkeypatch, how):
+    """Fails where the given-up step blocks its phase: its independent siblings never ran, and the stuck project was a
+    second push about the same failure."""
+    pid, p, z, s = _phase(store)
+    ran = []
+
+    async def go(close, tools, kw):
+        t = _mine(store, pid)
+        ran.append(t)
+        if t == s[0]:
+            if how == "stuck":
+                raise asyncio.TimeoutError()
+            return "I looked around."
+        await _build(tools)
+        await close(t, "DONE", "ok")
+        assert store.get_task(p)["status"] in ("PENDING", "FAILED")
+    _model(monkeypatch, store, go)
+    await _all_steps(ctx, monkeypatch, pid)
+    st = {t["id"]: t["status"] for t in store.list_tasks(pid)}
+    assert st == {p: "FAILED", z: "DONE", s[0]: "FAILED", s[1]: "DONE", s[2]: "DONE"}
+    assert "part 0" in store.get_task(p)["failure_reason"]
+    assert len(ctx.pushes) == 1 and "part 0" in ctx.pushes[0]
+    # the owner has the step done after all: the phase closes
+    ProjectPlan(store, pid).update_status(s[0], TaskStatus.DONE, result="done by hand")
+    assert store.get_task(p)["status"] == "DONE" and not store.get_task(p)["failure_reason"]
+
+
+async def test_steps_that_need_the_given_up_one_do_not_run_and_it_is_one_push(ctx, store, monkeypatch):
+    """Fails where a dependent step runs on missing work, the phase never settles, or the pause that follows is a
+    second push. The pause itself is in the digest."""
+    pid, p, z, s = _phase(store, sequential=True)
+    runs = []
+    _timeouts(monkeypatch, store, pid, {s[0]}, runs)
+    await _all_steps(ctx, monkeypatch, pid, 7)
+    assert set(runs) == {s[0], z} and store.get_task(p)["status"] == "FAILED"
+    assert store.get_task(s[1])["status"] == "PENDING"
+    assert store.get_project(pid)["metadata"]["autopilot"] is False                # nothing left it can run
+    assert len(ctx.pushes) == 1 and "autopilot" in _digest(store)
+
+
+async def test_a_stuck_project_nobody_was_told_of_still_pushes(ctx, store):
+    """Fails where the pause is silent though its failure is the owner's own run's, or has no event at all."""
+    pid, (a, b) = _plan(store, "Build the parser", "Use it")
+    store.update_task(b, depends_on=[a])
+    store.log_event(pid, a, "autoadvance_failed", {"origin": "owner", "reason": "x"})
+    store.update_task(a, status="FAILED")
+    PA._pause_if_stuck(ctx, store, pid)
+    assert len(ctx.pushes) == 1 and "autopilot paused" in ctx.pushes[0]
+
+
+def _tree(n=2, **kw):
+    from ghost_agent.core.planning import TaskTree
+    t = TaskTree()
+    root = t.add_task("top")
+    p = t.add_task("phase", parent_id=root, **kw)
+    return t, root, p, [t.add_task(f"part {i}", parent_id=p) for i in range(n)]
+
+
+def test_what_a_given_up_step_does_to_the_plan_above_it():
+    """Fails where the settle stops at the first parent, or takes the place of the rules of ANY, of alternatives and
+    of a phase that waits for the owner itself."""
+    from ghost_agent.core.planning import DependencyType
+    F, D, P, B = TaskStatus.FAILED, TaskStatus.DONE, TaskStatus.PENDING, TaskStatus.BLOCKED
+    t, root, p, (a, b) = _tree()
+    other = t.add_task("other phase", parent_id=root)
+    t.update_status(a, F, siblings_go_on=True)
+    assert t.nodes[p].status == P and t.nodes[root].status == P
+    t.update_status(b, D, result="ok")
+    assert t.nodes[p].status == F and t.nodes[root].status == P          # the other phase can still run
+    x = t.add_task("step", parent_id=other)
+    t.update_status(x, D, result="ok")                                   # closes "other phase" by roll-up
+    assert t.nodes[other].status == D and t.nodes[root].status == F and "phase" in t.nodes[root].failure_reason
+    # both given up: settled at the second
+    t, root, p, (a, b) = _tree()
+    t.update_status(a, F, siblings_go_on=True)
+    t.update_status(b, F, siblings_go_on=True)
+    assert [t.nodes[i].status for i in (p, root)] == [F, F] and "part 0; part 1" in t.nodes[p].failure_reason
+    # a failure the model or the owner sets: as before
+    t, root, p, (a, b) = _tree()
+    t.update_status(a, F)
+    assert t.nodes[p].status == B
+    t, root, p, (a, b) = _tree(dependency_type=DependencyType.ANY)
+    t.update_status(a, F, siblings_go_on=True)
+    assert t.nodes[p].status == P
+    t.update_status(b, F, siblings_go_on=True)
+    assert t.nodes[p].status == B
+    t, root, p, (a, b) = _tree()
+    alt = t.add_task("another way")
+    t.nodes[p].alternatives = [alt]
+    t.update_status(a, F, siblings_go_on=True)
+    assert alt in t.nodes[p].children and a not in t.nodes[p].children
+    t, root, p, (a, b) = _tree()
+    t.update_status(p, TaskStatus.NEEDS_USER, wait=("owner", "asked", "which one?"))
+    t.update_status(a, F, siblings_go_on=True)
+    t.update_status(b, D, result="ok")
+    assert t.nodes[p].status == TaskStatus.NEEDS_USER
+
+
+@pytest.mark.parametrize("age,ended", [(60, "PENDING"), (2 * 86400, "FAILED")])
+async def test_a_turn_that_ends_while_its_own_job_runs_waits_for_it(ctx, store, monkeypatch, age, ended):
+    """Fails where "it runs in the background, I go on when it ends" is a failed task and a push — or where a second
+    turn starts beside the job. A "job" of two days is a server, not work to wait for."""
+    pid, (a, b) = _plan(store, "Train the index", "Use the index")
+    jobs, turns = [], []
+
+    async def go(close, tools, kw):
+        turns.append(_mine(store, pid))
+        if len(turns) == 1:
+            jobs.append({"id": "job-1", "state": "running", "started_by": kw["request_id"],
+                         "promoted_at": PA.time.time() - age})
+            return "It runs in the background; I go on when it ends."
+        await _build(tools)
+        await close(turns[-1], "DONE", "ok")
+    _model(monkeypatch, store, go)
+    from ghost_agent.sandbox import jobs as J
+    monkeypatch.setattr(J, "get_job_supervisor", lambda _s: SimpleNamespace(list_entries=lambda: jobs))
+    await _step(ctx, pid)
+    assert store.get_task(a)["status"] == ended and len(ctx.pushes) == int(ended == "FAILED")
+    if ended == "FAILED":
+        return
+    for _ in range(3):
+        res = await _step(ctx, pid)
+    assert turns == [a] and "background job" in res.summary                        # nothing beside the job
+    assert not store.get_project(pid)["metadata"].get("no_progress_streak")
+    own = await PA.advance_once(ctx, pid, owner_requested=True, tool_runner=lambda *x, **k: None,
+                                coding_executor=_executor(), exclude_ids={b})
+    assert turns == [a, a] and own.task_id == a                                    # the owner's own run may
+    store.update_task(a, status="PENDING")
+    jobs[0]["state"] = "done"
+    await _step(ctx, pid)
+    assert turns == [a, a, a] and store.get_task(a)["status"] == "DONE"
+
+
+@pytest.mark.parametrize("how", ["add", "task goes back"])
+@pytest.mark.parametrize("who,after", [("rollup", "ACTIVE"), ("owner", "DONE")])
+def test_a_done_of_the_old_roll_up_is_not_the_owners_word(store, who, after, how):
+    """Fails where a project the version before §4UM closed by itself never takes a weekly task's work again."""
+    pid = store.create_project("Weekly", kind="CODING")
+    t = store.add_task(pid, "x")
+    store.update_task(t, status="DONE")
+    if who == "rollup":
+        with store._lock, store._connect() as c:
+            c.execute("UPDATE projects SET status='DONE' WHERE id=?", (pid,))
+            c.commit()
+        store.log_event(pid, None, "project_auto_rollup", {"new_status": "DONE"})
+    else:
+        store.update_project(pid, status="DONE")
+    tok = request_id_context.set("sched-abc")
+    try:
+        if how == "add":
+            store.add_task(pid, "this week's refresh")
+        else:
+            store.update_task(t, status="PENDING")
+    finally:
+        request_id_context.reset(tok)
+    assert store.get_project(pid)["status"] == after
+
+
+@pytest.mark.parametrize("deep", [False, True])
+async def test_a_phase_kept_open_at_its_last_step_is_told_once(ctx, store, monkeypatch, deep):
+    """Fails where the phase whose file is missing waits for the owner with a digest line and no push, or its turn
+    books the wait as someone else's. ``deep``: the turn worked on the step, not on the phase."""
+    pid, (p,) = _plan(store, "Build the parser → parser.py")
+    if deep:
+        store.add_task(pid, "write it", parent_id=p)
+
+    async def go(close, tools, kw):
+        c = _mine(store, pid) if deep else store.add_task(pid, "write it", parent_id=p)
+        await _build(tools)
+        await close(c, "DONE", "ok")
+    _model(monkeypatch, store, go)
+    await _step(ctx, pid)
+    assert store.get_task(p)["status"] == "NEEDS_USER"
+    assert len(ctx.pushes) == 1 and "needs your input: Build the parser" in ctx.pushes[0] and "parser.py" in ctx.pushes[0]
+    out = _digest(store)
+    assert out.split("need your input")[1].count("Build the parser") == 1
+    turns = store.list_events(pid, event_type="task_turn")
+    assert turns and not any((e["payload"] or {}).get("by") == "other" for e in turns)
+    c2 = store.add_task(pid, "an unrelated thing")
+    await _step(ctx, pid)                                        # a later turn does not say it again
+    assert c2 and len(ctx.pushes) == 1
+
+
+async def test_the_first_digest_of_this_version_passes_over_old_events_of_paused_projects(store, tmp_path):
+    """Fails where last month's failure in a paused project is "while you were away" after the upgrade — or where the
+    next one in it is passed over too, or an active project's news is lost with the old ones."""
+    from ghost_agent.core import project_digest as PD
+    act, old = store.create_project("Active"), store.create_project("Put away")
+    t, u = store.add_task(old, "old thing"), store.add_task(act, "new thing")
+    wm = max(e["id"] for e in store.list_events(act))
+    f = tmp_path / "projects_digest.json"
+    f.write_text(f'{{"last_event_id": {wm}}}')                   # what the version before saved
+    store.log_event(act, u, "autoadvance_failed", {"reason": "the source is gone"})
+    store.log_event(old, t, "autoadvance_failed", {"reason": "from last month"})
+    store.update_project(old, status="PAUSED")
+    assert PD.needs_baseline(f)
+    first = summarize_since(store, wm, baseline_paused=True)
+    out = render_digest(first)
+    assert "the source is gone" in out and "last month" not in out
+    PD.save_watermark(f, first.new_event_id)
+    assert not PD.needs_baseline(f) and not PD.needs_baseline(tmp_path / "none.json")
+    assert _digest(store, PD.load_watermark(f)) == ""
+    store.log_event(old, t, "autoadvance_failed", {"reason": "from tonight"})
+    assert "from tonight" in _digest(store, PD.load_watermark(f))
+
+
+async def test_a_client_that_hangs_up_leaves_no_marker(ctx, store, monkeypatch):
+    """Fails where the marker is set in a thread: a request cancelled meanwhile left the project "being advanced"."""
+    from ghost_agent.api import projects_routes as R
+    from ghost_agent.tools import registry as RG
+    pid, _ = _plan(store, "Build the page")
+    real = PA._owner_batch_enter
+
+    def slow(*a):
+        PA.time.sleep(0.2)
+        return real(*a)
+
+    async def adv(c, p, **kw):
+        await asyncio.sleep(5)
+    monkeypatch.setattr(PA, "_owner_batch_enter", slow)
+    monkeypatch.setattr(R, "advance_once", adv)
+    monkeypatch.setattr(R, "_mark_foreground", lambda *a, **k: None)
+    monkeypatch.setattr(R, "_context", lambda r: ctx)
+    monkeypatch.setattr(R, "_store", lambda r: store)
+    monkeypatch.setattr(R, "get_agent", lambda r: SimpleNamespace())
+    monkeypatch.setattr(RG, "get_available_tools", lambda c: {"x": None})
+    t = asyncio.ensure_future(R.advance_project(pid, SimpleNamespace(headers={})))
+    await asyncio.sleep(0.05)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    await asyncio.sleep(0.3)
+    assert not PA._owner_batch_live(store.get_project(pid)["metadata"])
+
+
+async def test_a_dead_model_server_does_not_rest_the_project_for_the_day(ctx, store, monkeypatch):
+    """Fails where three steps a dead server failed read as three steps that moved nothing, or the next step starts at
+    once against the same dead server."""
+    pid, (a,) = _plan(store, "Build the importer")
+    up, turns = [], []
+
+    async def go(close, tools, kw):
+        turns.append(1)
+        if not up:
+            return "[ATTEMPT_ABORTED_UPSTREAM] the server closed the connection"
+        await _build(tools)
+        await close(a, "DONE", "ok")
+    _model(monkeypatch, store, go)
+    now = [PA.time.time()]
+    monkeypatch.setattr(PA.time, "time", lambda: now[0])
+    for i in range(4):
+        await _step(ctx, pid)
+        assert "tries again" in (await _step(ctx, pid)).summary and len(turns) == i + 1
+        now[0] += PA.SERVER_RETRY_S + 1
+    up.append(1)
+    await _step(ctx, pid)
+    assert store.get_task(a)["status"] == "DONE" and ctx.pushes == []
+
+
+async def test_a_deferred_step_outside_autopilot_gives_its_claim_back(ctx, store):
+    """Fails where only the unattended step's own clean-up frees the task: here nobody else does."""
+    from ghost_agent.core.llm import BackgroundDeferred
+    pid = store.create_project("Ferry lines", kind="GENERAL")
+    t = store.add_task(pid, "Compare the ferry lines")
+
+    async def busy(_d):
+        raise BackgroundDeferred("busy")
+    res = await PA.advance_once(ctx, pid, llm_classifier=busy)
+    assert res.classification == "deferred" and store.get_task(t)["status"] == "PENDING"

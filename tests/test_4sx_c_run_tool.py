@@ -554,7 +554,7 @@ def test_the_sweeper_line_names_run_collect_for_a_run_job():
     from ghost_agent import main as M
     src = Path(M.__file__).read_text()
     fn = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.AsyncFunctionDef)
-              and n.name == "_reap_sandbox_jobs")
+              and n.name == "_reap_sandbox_jobs_loop")
     calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_collect_hint"]
     assert calls
 
