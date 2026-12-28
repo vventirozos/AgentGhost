@@ -1773,7 +1773,7 @@ class ProfileMemory:
             if len(take) < len(vals):
                 break
         more = total - shown
-        lines.append(f"({'more than ' + str((more - 1) // 100 * 100) if more > 100 else more} further entries of "
+        lines.append(f"({'more than ' + str((more - 1) // 100 * 100) if more > 100 else 'up to 100'} further entries of "
                      f"`{key}` are ON FILE and not shown here, the section is too long for every prompt. `recall` finds "
                      "them by field name (query `user <field name>`) or by a word of the entry; never answer that "
                      "something is not stored without a recall)")

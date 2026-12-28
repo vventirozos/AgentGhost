@@ -101,7 +101,8 @@ def _embedder_sidecar_mismatch(sidecar_path, current_model: str,
       * sidecar present, model matches      → None (normal boot)
       * sidecar present, model differs      → mismatch (refuse)
       * no sidecar, store EMPTY             → None (fresh store; caller stamps)
-      * no sidecar, store NON-empty         → mismatch (legacy MiniLM store)
+      * no sidecar, store NON-empty         → None, logged (§5BA: a restored store or an old backup must start;
+                                              the caller stamps it)
     """
     p = Path(sidecar_path)
     try:
@@ -128,12 +129,9 @@ def _embedder_sidecar_mismatch(sidecar_path, current_model: str,
             pass
         return None
     if fragment_count > 0:
-        return (
-            f"the vector store holds {fragment_count} fragments but carries no "
-            f"embedder fingerprint — it predates the fingerprint (i.e. it was "
-            f"embedded with all-MiniLM-L6-v2) while the agent is configured "
-            f"for '{current_model}'"
-        )
+        logger.warning("the vector store at %s holds %d fragments and no record of the model that embedded them; "
+                       "taken as embedded with '%s'. If lookups find nothing that fits, run "
+                       "scripts/reembed_memory.py", p.parent, fragment_count, current_model)
     return None
 
 
@@ -333,13 +331,23 @@ class _WatchedCollection:
         Vectors are passed as they are."""
         args = tuple(nul_text.clean(a) for a in args)
         kwargs = {k: v if k.endswith("embeddings") else nul_text.clean(v) for k, v in kwargs.items()}
-        ids = kwargs.get("ids")
-        if ids:
-            at = getattr(self._owner, "chroma_dir", None)
-            kwargs["ids"] = (nul_text.stored_id(at, ids) if isinstance(ids, str)
-                             else [nul_text.stored_id(at, i) if isinstance(i, str) else i for i in ids]
-                             if isinstance(ids, (list, tuple)) else ids)
+        ids = [kwargs["ids"]] if isinstance(kwargs.get("ids"), str) else kwargs.get("ids")
+        if isinstance(ids, (list, tuple)) and ids:
+            if name == "delete":              # every copy of that text: a rollback can have stored it a second time
+                at = getattr(self._owner, "chroma_dir", None)
+                ids = [x for i in ids for x in [i] + nul_text.other_ids(at, i)]
+            else:
+                ids = [self.row_id(i) for i in ids]
+            kwargs["ids"] = list(dict.fromkeys(ids)) if name in ("get", "delete") else ids
         return getattr(self._real, name)(*args, **kwargs)
+
+    def row_id(self, text_id):
+        """The id of the row that holds the text whose md5 is ``text_id``: the same, except for a repaired row."""
+        other = nul_text.other_ids(getattr(self._owner, "chroma_dir", None), text_id)
+        if not other:
+            return text_id
+        there = set(self._real.get(ids=[text_id] + [i for i in other if i != text_id], include=[]).get("ids") or ())
+        return next((i for i in [text_id] + other if i in there), text_id)
 
     def add(self, *args, **kwargs):
         return self._call("add", args, kwargs)
@@ -503,7 +511,8 @@ class VectorMemory:
             # Only enforce against a REAL Chroma collection. A MagicMock's
             # count() coerces to int 1, which would make every mocked-store
             # test look like a populated legacy store and hard-exit.
-            _is_real = type(self.collection).__module__.startswith("chromadb")
+            # §5BA: the collection itself, not its wrapper (since the wrapper came the guard never ran)
+            _is_real = type(self.collection._real).__module__.startswith("chromadb")
             try:
                 _count = int(self.collection.count()) if _is_real else 0
             except Exception:
@@ -1311,8 +1320,8 @@ class VectorMemory:
         """§5BA: ``(the text as the store keeps it, the id of its row)`` — an id is the md5 of the text, but a row
         that held NUL characters keeps the id it had (`nul_text`)."""
         text = nul_text.clean(text)
-        return text, nul_text.stored_id(getattr(self, "chroma_dir", None),
-                                        hashlib.md5(text.encode("utf-8")).hexdigest())
+        _id = hashlib.md5(text.encode("utf-8")).hexdigest()
+        return text, self.collection.row_id(_id) if isinstance(self.collection, _WatchedCollection) else _id
 
     def stored_type(self, text: str):
         """The ``type`` of the row this EXACT text already occupies, or None

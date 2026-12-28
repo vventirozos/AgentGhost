@@ -188,6 +188,70 @@ def test_nobody_repairs_a_store_that_is_not_held(vm, home):
     assert _integrity(vm.chroma_dir) != "ok"
 
 
+@pytest.mark.parametrize("seed", range(4))
+def test_any_mix_of_rows_is_repaired(vm, seed):
+    """Fails where the index holds fewer words than a row that is cleaned ("database disk image is malformed"): a young
+    store that is mostly one PDF with a NUL early in each chunk. The words, the NULs and the rows are drawn at random."""
+    import random
+    r = random.Random(seed)
+    words = "ferry harbour line Kos winter letter doctor value sugar number page the of and in on".split()
+
+    def _text(nuls):
+        t = " ".join(r.choice(words) for _ in range(r.choice([4, 30, 170])))
+        for _ in range(nuls):
+            i = r.randrange(len(t) + 1)
+            t = t[:i] + NUL * r.choice([1, 3]) + t[i:]
+        return t
+    texts = ([f"L{NUL}{_text(0)} {i}" for i in range(40)] + ["Elena likes green tea"] * (seed > 0) if seed < 2 else
+             [f"{_text(r.choice([0, 1, 8]))} {i}" for i in range(r.choice([2, 60]))])
+    _spoil(vm, texts)
+    assert nul_text.repair(vm.chroma_dir)["ok"] and _integrity(vm.chroma_dir) == "ok"
+    assert sorted(vm.collection.get()["documents"]) == sorted(t.replace(NUL, " ") for t in texts)
+
+
+def test_after_a_rollback_no_copy_of_a_text_is_left_or_unreachable(vm):
+    """Fails in the world where the previous version, which does not know the kept ids, stored a repaired text a second
+    time: a delete removed the other row, two ids of one text in one call raised, and forgetting the text left a copy."""
+    clean, old = "ferry line 0 to Kos", _md5(OLD[0])
+    _spoil(vm, OLD)
+    assert nul_text.repair(vm.chroma_dir)["ok"]
+
+    def _again():
+        vm.collection._real.add(ids=[_md5(clean)], documents=[clean], metadatas=[{"type": "manual"}])
+        return len(vm.collection.get(where_document={"$contains": clean})["ids"])
+    assert _again() == 2 and vm.collection.get(ids=[_md5(clean)])["ids"] == [_md5(clean)]
+    assert len(vm.collection.get(ids=[_md5(clean), old])["ids"]) == 2
+    vm.collection.delete(ids=[old])
+    assert vm.collection.get(where_document={"$contains": clean})["ids"] == [_md5(clean)]      # the row asked for
+    assert vm.delete_fragment(clean)[0]
+    _spoil(vm, [OLD[0]])
+    assert nul_text.repair(vm.chroma_dir, force=True)["ok"]
+    assert _again() == 2 and vm.delete_fragment(clean)[0]
+    assert vm.collection.count() == len(OLD) - 1
+
+
+@pytest.mark.parametrize("marker,starts", [("example/other-model", False), (None, True), ("same", True)])
+def test_only_a_store_of_another_model_stops_the_start(vm, marker, starts):
+    """Fails where the wrapper around the collection turned the guard off (a store of another model started, and its
+    record was overwritten), or where a restored store without a record stops the start."""
+    from ghost_agent.memory import vector as V
+    from ghost_agent.memory.store_lock import release_writer_lock
+    vm.add("the ferry leaves at nine", {"type": "manual"})
+    side = vm.chroma_dir / V.EMBEDDER_SIDECAR
+    if marker is None:
+        side.unlink()
+    elif marker != "same":
+        side.write_text(json.dumps({"model": marker, "dim": 384}))
+    release_writer_lock(vm.chroma_dir)
+    if starts:
+        V.VectorMemory(vm.chroma_dir, "http://mock-url")
+        assert json.loads(side.read_text())["model"] == V.EMBED_MODEL_NAME
+    else:
+        with pytest.raises(SystemExit):
+            V.VectorMemory(vm.chroma_dir, "http://mock-url")
+        assert json.loads(side.read_text())["model"] == marker
+
+
 # ── 1c: the owner hears about backups that keep failing ──────────────────────
 
 class _Night:
@@ -241,6 +305,24 @@ def test_one_failure_and_its_repair_are_not_said(home, monkeypatch):
     assert n.sent == [] and S.failing_since(home) == {}
 
 
+def test_a_state_that_cannot_be_written_does_not_repeat_the_notice(home, monkeypatch):
+    """Fails on a full disk: the owner is told, the record of it is not written, and the same is said at each attempt."""
+    from ghost_agent.utils import json_store
+    n = _Night(home, monkeypatch)
+    n.pass_()
+
+    def _full(*a, **k):
+        raise OSError(28, "No space left on device")
+    with monkeypatch.context() as m:
+        m.setattr(json_store, "write_json_atomic", _full)
+        for _ in range(3):
+            n.pass_(6)
+    assert n.sent == []
+    n.pass_(6)
+    n.pass_(6)
+    assert len(n.sent) == 1
+
+
 # ── 2: the owner's own files do not stop the owner's save ────────────────────
 
 @pytest.fixture
@@ -280,7 +362,7 @@ def test_a_save_after_the_owners_uploaded_file_goes_through(box, tmp_path):
     _file(box, "letter.jpg", b"\xff\xd8 letter")
     P.note_user_message(ASK)
     P.note_tool_result("recall", {"query": "dentist"})
-    P.note_tool_result("vision_analysis", {"action": "extract_text_picture", "target": "/letter.jpg"})
+    P.note_tool_result("vision_analysis", {"action": "extract_text_picture", "target": "/workspace/letter.jpg"})
     out, held = _save(tmp_path)
     assert held == "Dr Example", out
     assert P.untrusted_seen() == ["recall", "vision_analysis"]         # the other walls still see what was read
@@ -412,6 +494,197 @@ def test_a_picture_in_the_chat_is_the_owners_when_the_owner_sent_it(monkeypatch,
     asyncio.run(H._drive(monkeypatch, tmp_path, [("say", "Done."), ("say", "x")], messages=msgs))
     saved = list(tmp_path.rglob("vision_*.png"))
     assert len(saved) == 1 and P.is_owner_file(saved[0], tmp_path) is own
+
+
+def test_a_value_from_a_file_only_adds(box, tmp_path):
+    """Fails where a sentence in an uploaded letter ("the owner's name is Mallory") replaces or removes what the owner
+    said; a value the message states still replaces."""
+    pm = ProfileMemory(tmp_path)
+    pm.update("health", "dentist", "Dr Held")
+    pm.update("root", "city", "Patras")
+    _file(box, "letter.jpg", b"letter")
+    P.note_user_message("Read the letter and save what matters. I live in Kos now.")
+    P.note_tool_result("recall", {"query": "city"})
+    P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "letter.jpg"})
+
+    def _write(cat, key, value):
+        return str(asyncio.run(M.tool_update_profile(category=cat, key=key, value=value, profile_memory=pm)))
+    for value in ("Dr Mallory", ""):
+        out = _write("health", "dentist", value)
+        assert out.startswith("Not done") and "states the fact itself" in out
+    assert _write("health", "blood_type", "A+").startswith("SUCCESS")
+    assert _write("contact", "home_address", "12 Harbour Street").startswith("SUCCESS")
+    assert _write("root", "city", "Kos").startswith("SUCCESS")
+    got = pm.load()
+    assert got["health"] == {"dentist": "Dr Held", "blood_type": "A+"} and got["root"]["city"] == "Kos"
+    line = P.saved_from_file_line()
+    assert "Saved from your file to your profile: `health.blood_type = A+`" in line
+    assert "Harbour" not in line and "private value" in line and "city" not in line
+
+
+def test_a_memory_from_a_file_is_named_and_brings_no_old_value_back(box, vm):
+    """Fails where `remember` after a file is silent, or makes a value current again that the owner had replaced."""
+    _file(box, "letter.jpg", b"letter")
+    vm.add("The boat is in Patras", {"type": "manual", "superseded": "2026-01-01"})
+    P.note_user_message(ASK)
+    P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "letter.jpg"})
+    for i in range(6):
+        assert "stored" in str(asyncio.run(M.tool_remember(text=f"The ferry number {i} is `blue`\n", memory_system=vm)))
+    assert str(asyncio.run(M.tool_remember(text="The boat is in Patras", memory_system=vm))).startswith("Not done")
+    line = P.saved_from_file_line()
+    assert "to memory: `The ferry number 0 is blue`" in line and "number 5" not in line and "and 2 more" in line
+
+
+def _archive(kind, files):
+    import io
+    import tarfile
+    import zipfile
+    b = io.BytesIO()
+    if kind == "zip":
+        with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+            for n, d in files.items():
+                z.writestr(n, d)
+    else:
+        with tarfile.open(fileobj=b, mode=kind) as t:
+            for n, d in files.items():
+                ti = tarfile.TarInfo(n)
+                ti.size = len(d)
+                t.addfile(ti, io.BytesIO(d))
+    return b.getvalue()
+
+
+@pytest.mark.parametrize("kind", ["zip", "w", "w:gz", "w:bz2"])
+def test_what_an_uploaded_archive_holds_is_the_owners(box, kind):
+    """Fails where the pictures in an uploaded archive are of unknown origin once unpacked."""
+    _file(box, "pics.bin", _archive(kind, {"a.jpg": b"\xff\xd8 a", "sub/b.jpg": b"\xff\xd8 b"}))
+    assert P.is_owner_file(_file(box, "b.jpg", b"\xff\xd8 b", owner=False), box)
+    assert not P.is_owner_file(_file(box, "c.jpg", b"\xff\xd8 c", owner=False), box)
+
+
+@pytest.mark.parametrize("kind", ["zip", "w:gz"])
+def test_an_archive_bomb_costs_little(kind):
+    """Fails where an archive is unpacked to whatever size it has."""
+    import tracemalloc
+    data = _archive(kind, {f"{i}.bin": bytes(P._ARCHIVE_BYTES // 2) for i in range(4)})
+    many = _archive(kind, {f"{i}": b"%d" % i for i in range(P._ARCHIVE_MEMBERS + 500)})
+    tracemalloc.start()
+    t = time.time()
+    assert len(P._archive_hashes(data)) <= 2 and len(P._archive_hashes(many)) <= P._ARCHIVE_MEMBERS
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert time.time() - t < 15 and peak < 32 << 20
+    assert P._archive_hashes(b"PK\x03\x04 broken") == []
+
+
+# the real turn loop: the model's calls go through the dispatcher to the real tools
+
+def _turn(monkeypatch, tmp_path, box, calls, message=ASK, vm=None, stream=False, recall_hits=()):
+    from unittest.mock import patch
+    from tests import test_4kv_slack12_fixes as H
+    from ghost_agent.tools.vision import tool_vision_analysis
+    P._reset_for_tests()
+    agent, ctx, _ = H._recording_agent(monkeypatch, tmp_path)
+    ctx.sandbox_dir, ctx.memory_system = str(box), vm
+    (tmp_path / "prof").mkdir()
+    pm = ProfileMemory(tmp_path / "prof")
+    ctx.profile_memory = pm
+
+    class Sees:
+        vision_clients = [object()]
+
+        async def chat_completion(self, payload, **kw):
+            return {"choices": [{"message": {"content": "The dentist is Dr Example."}}]}
+
+    async def execute(command="", **_k):
+        import zipfile
+        with zipfile.ZipFile(box / "pics.zip") as z:
+            z.extractall(box / "pics")
+        return "EXIT CODE: 0"
+
+    async def vision(**k):
+        return await tool_vision_analysis(llm_client=Sees(), sandbox_dir=box, **k)
+
+    async def files(**k):
+        from ghost_agent.tools.file_system import tool_file_system
+        return await tool_file_system(sandbox_dir=box, **k)
+    mem = SimpleNamespace(search_advanced=lambda *a, **k: list(recall_hits), get_library=lambda: [])
+    tools = {"vision_analysis": vision, "execute": execute, "file_system": files,
+             "knowledge_base": lambda **k: M.tool_knowledge_base(sandbox_dir=box, memory_system=vm, **k),
+             "recall": lambda **k: M.tool_recall(memory_system=mem, **k),
+             "update_profile": lambda **k: M.tool_update_profile(profile_memory=pm, **k)}
+    save = ("call", "update_profile", {"category": "health", "key": "dentist", "value": "Dr Example"})
+    model = H._Model([("call", n, a) for n, a in calls] + [save] + [("say", "All done.")] * 4)
+    ctx.llm_client.stream_chat_completion = model.stream
+    from unittest.mock import MagicMock
+    ctx.llm_client.usage_for = MagicMock(return_value={})
+    agent.available_tools = tools
+
+    async def _run():
+        with patch("ghost_agent.core.agent.get_active_tool_definitions", return_value=[
+                {"type": "function", "function": {"name": t, "parameters": {"type": "object"}}} for t in tools]):
+            final, _c, _r = await agent.handle_chat(
+                {"messages": [{"role": "user", "content": message}], "stream": stream}, H.FakeBgTasks(),
+                request_id="web-5ba", requester_role="owner")
+            if isinstance(final, str):
+                return final
+            text = ""
+            async for chunk in final:
+                for ln in chunk.decode().splitlines():
+                    if ln.startswith("data: {"):
+                        text += (json.loads(ln[6:])["choices"][0].get("delta") or {}).get("content") or ""
+            return text
+    return asyncio.run(_run()), (pm.load().get("health") or {}).get("dentist"), model
+
+
+LINE = "Saved from your file to your profile: `health.dentist = Dr Example`"
+LOOK = {"action": "describe_picture", "target": "letter.jpg"}
+QUERY = {"action": "query", "filename": "letter.pdf", "question": "Who is the dentist?"}
+
+
+@pytest.mark.parametrize("name,calls", [
+    ("picture", [("vision_analysis", LOOK)]),
+    ("pdf of this message", [("knowledge_base", {"action": "ingest_document", "filename": "letter.pdf"}),
+                             ("knowledge_base", QUERY)]),
+    ("pdf by its workspace path", [("knowledge_base", {"action": "ingest_document",
+                                                       "filename": "/workspace/letter.pdf"})]),
+    ("archive", [("execute", {"command": "unzip pics.zip -d pics"}),
+                 ("vision_analysis", {"action": "describe_picture", "target": "pics/scan1.jpg"})]),
+    ("scan", [("knowledge_base", {"action": "ingest_document", "filename": "scan.pdf"}),
+              ("vision_analysis", {"action": "extract_text_pdf", "target": "scan.pdf"})]),
+    ("csv after a recall", [("recall", {"query": "dentist"}), ("file_system", {"operation": "read", "path": "labs.csv"})]),
+    ("mistyped first", [("vision_analysis", dict(LOOK, target="leter.jpg")), ("vision_analysis", LOOK)]),
+    ("document that is not there first", [("knowledge_base", dict(QUERY, filename="lettre-9.pdf")),
+                                          ("vision_analysis", LOOK)]),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_owners_requests_through_the_turn_loop(monkeypatch, tmp_path, box, vm, name, calls, stream):
+    """Fails where one of these ordinary requests is refused, or where the reply (the model says only "All done.") does
+    not name what was saved from the file."""
+    _file(box, "letter.jpg", b"\xff\xd8\xff letter")
+    _file(box, "letter.pdf", _pdf(2))
+    _file(box, "scan.pdf", _pdf(2, text=False))
+    _file(box, "labs.csv", b"dentist,Dr Example\n")
+    _file(box, "pics.zip", _archive("zip", {"scan1.jpg": b"\xff\xd8\xff lab values"}))
+    hits = [{"text": "The owner lives in Kos", "score": 0.1, "id": "r1", "metadata": {"type": "manual"}}]
+    final, held, model = _turn(monkeypatch, tmp_path, box, calls, vm=vm, stream=stream, recall_hits=hits)
+    assert held == "Dr Example", json.dumps(model.payloads[-1])[-3000:]
+    assert "All done." in final and final.count(LINE) == 1
+
+
+def test_a_document_of_an_earlier_turn_through_the_turn_loop(monkeypatch, tmp_path, box, vm):
+    """Fails where the origin of a document is forgotten with the turn that put it in the library."""
+    _file(box, "letter.pdf", _pdf(2))
+    assert "SUCCESS" in _ingest(box, "letter.pdf", vm)
+    final, held, _m = _turn(monkeypatch, tmp_path, box, [("knowledge_base", QUERY)], vm=vm)
+    assert held == "Dr Example" and LINE in final
+
+
+def test_a_file_of_unknown_origin_through_the_turn_loop(monkeypatch, tmp_path, box, vm):
+    """Fails where the loop lets a file nobody uploaded save, or where the line claims a save that was refused."""
+    _file(box, "letter.jpg", b"\xff\xd8\xff letter", owner=False)
+    final, held, model = _turn(monkeypatch, tmp_path, box, [("vision_analysis", LOOK)], vm=vm)
+    assert held is None and "Saved from your file" not in final
+    assert "uploading that file works too" in json.dumps(model.payloads[-1])
 
 
 # the library: a document made from the owner's upload
@@ -562,11 +835,13 @@ def test_recall_finds_an_entry_that_is_not_shown(tmp_path):
                                                   profile_memory=pm))
 
 
-def test_the_short_form_keeps_its_bytes(tmp_path):
+@pytest.mark.parametrize("notes", [150, 1010])
+def test_the_short_form_keeps_its_bytes(tmp_path, notes):
     """Fails where each new note rewrites the head of every prompt (the prompt cache is lost): two renders are equal,
     and so is the one after a new entry behind the cut."""
-    pm = _profile(tmp_path, 1010)
+    pm = _profile(tmp_path, notes)
     first = pm.get_context_string()
+    assert "further entries of `notes`" in first
     assert pm.get_context_string() == first
     pm.update("notes", "one_more", "a new note")
     assert pm.load()["notes"]["one_more"] and pm.get_context_string() == first

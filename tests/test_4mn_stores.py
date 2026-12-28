@@ -86,7 +86,7 @@ def test_a_torn_embedder_sidecar_does_not_refuse_the_boot(tmp_path):
     assert _embedder_sidecar_mismatch(p, "BAAI/bge-small-en-v1.5", 423) is None
     assert list(tmp_path.glob("embedder.json.torn-*"))                       # the evidence is kept
     p.unlink(missing_ok=True)
-    assert _embedder_sidecar_mismatch(p, "BAAI/bge-small-en-v1.5", 423)       # truly absent: still refused
+    assert _embedder_sidecar_mismatch(p, "BAAI/bge-small-en-v1.5", 423) is None      # truly absent: starts (§5BA)
     p.write_text('{"model": "other-model"}')
     assert _embedder_sidecar_mismatch(p, "BAAI/bge-small-en-v1.5", 423)       # a real mismatch: still refused
 

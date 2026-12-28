@@ -30478,6 +30478,10 @@ class GhostAgent:
                            "did not carry", icon=Icons.TOOL_SEARCH, level="INFO")
         except Exception as _sn_exc:  # noqa: BLE001 — never costs the reply
             logger.debug("sources line skipped: %s", _sn_exc)
+        from ..utils.provenance import saved_from_file_line        # §5BA r2: by the code, whatever the reply says
+        _saved_note = saved_from_file_line(req_id)
+        if _saved_note and _saved_note.strip() not in str(final_ai_content or ""):
+            final_ai_content = str(final_ai_content or "").rstrip() + _saved_note
 
         # --- SIGNIFICANT-TURN RECORD (costly-turn note + episode) ---
         if was_complex_task or execution_failure_count > 0:
@@ -38488,6 +38492,13 @@ class GhostAgent:
                     _stream_effective_content = _stream_effective_content + _cn_note_s
                 pretty_log("Verifier", "streamed claim note added — a link only this machine opens",
                            icon=Icons.WARN, level="WARNING")
+            from ..utils.provenance import saved_from_file_line        # §5BA r2, as finalize adds it
+            _saved_note_s = saved_from_file_line(req_id)
+            if _saved_note_s and _saved_note_s.strip() not in str(full_content or ""):
+                yield f"data: {json.dumps({'id': f'chatcmpl-{req_id}', 'object': 'chat.completion.chunk', 'created': created_time, 'model': stream_model, 'choices': [{'index': 0, 'delta': {'content': _saved_note_s}, 'finish_reason': None}]})}\n\n".encode('utf-8')
+                full_content = (full_content or "") + _saved_note_s
+                if locals().get("_stream_effective_content"):
+                    _stream_effective_content = _stream_effective_content + _saved_note_s
 
             # ⚠ THE [DONE] SENTINEL IS NOW RELEASED AT THE VERY END OF THIS
             # GENERATOR (see the release site at the bottom of stream_wrapper).

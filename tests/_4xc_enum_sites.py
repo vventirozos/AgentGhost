@@ -500,7 +500,7 @@ SITES = {
         'host state under GHOST_HOME (memory/system/workspace-state dirs) — no sandbox path reaches it',
     ('memory/nul_text.py', '_read', '.read_text'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
-    ('memory/nul_text.py', 'stored_id', 'os.stat (stat)'):
+    ('memory/nul_text.py', 'other_ids', 'os.stat (stat)'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
     ('memory/snapshot.py', 'failing_since', '.read_text'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',

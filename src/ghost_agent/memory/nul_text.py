@@ -11,7 +11,7 @@ length.
   all), same metadata. It runs once per store (`MARKER`), at the next start and before the next backup, and again only
   when a backup fails on that index.
 * A memory's id is the md5 of its text. A repaired row keeps its old id, so the marker also holds
-  ``{md5 of the cleaned text: the id the row has}``: the same fact stated again finds its row.
+  ``{md5 of the cleaned text: [the ids rows have]}``: the same fact stated again finds its row.
 """
 from __future__ import annotations
 
@@ -27,6 +27,9 @@ logger = logging.getLogger("GhostAgent")
 
 MARKER = "nul_text.json"
 _FTS = "embedding_fulltext_search"
+#: the texts of the index. Written directly: an UPDATE of the index itself first takes the OLD text's words out of it,
+#: and a damaged index that holds fewer than the row has raises "database disk image is malformed"
+_FTS_TEXT = _FTS + "_content"
 _DOC_KEY = "chroma:document"
 _IDS: dict = {}          # marker path → (mtime_ns, ids)
 
@@ -58,17 +61,18 @@ def _write(memory_dir, done: bool, ids: dict) -> None:
     write_json_atomic(Path(memory_dir) / MARKER, {"done": done, "ids": ids}, indent=0)
 
 
-def stored_id(memory_dir, text_id: str) -> str:
-    """The id of the row that holds the text whose md5 is ``text_id``: the same, except for a repaired row."""
+def other_ids(memory_dir, text_id: str) -> list:
+    """The ids of the repaired rows whose text has the md5 ``text_id`` (they kept the id they had); [] for any other."""
     try:
         path = os.path.join(str(memory_dir), MARKER)
         mt = os.stat(path).st_mtime_ns
     except (OSError, ValueError):
-        return text_id
+        return []
     if _IDS.get(path, (None,))[0] != mt:
         ids = _read(memory_dir).get("ids")
         _IDS[path] = (mt, ids if isinstance(ids, dict) else {})
-    return _IDS[path][1].get(text_id, text_id)
+    got = _IDS[path][1].get(text_id)
+    return list(got) if isinstance(got, list) else []
 
 
 def _index_sound(c) -> bool:
@@ -93,9 +97,9 @@ def repair(memory_dir, force: bool = False) -> dict:
     ids = dict(seen.get("ids")) if isinstance(seen.get("ids"), dict) else {}
     with closing(sqlite3.connect(str(db), timeout=30, isolation_level=None)) as c:
         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"embeddings", "embedding_metadata", _FTS} <= tables:
+        if not {"embeddings", "embedding_metadata", _FTS, _FTS_TEXT} <= tables:
             return {}
-        held = ["embeddings"] + [t for t in ("embedding_metadata", "embedding_metadata_array", _FTS) if t in tables]
+        held = ["embeddings"] + [t for t in ("embedding_metadata", "embedding_metadata_array", _FTS_TEXT) if t in tables]
 
         def _counts():
             return [c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in held]
@@ -104,20 +108,19 @@ def repair(memory_dir, force: bool = False) -> dict:
             before, rows, changed = _counts(), set(), 0
             # SQL's replace() takes char(0) for an empty pattern and changes nothing: the text is cleaned here
             for t in held[1:]:
-                key = "rowid, rowid, ''" if t == _FTS else "rowid, id, key"
-                bad = c.execute(f"SELECT {key}, string_value FROM {t} WHERE instr(string_value, char(0))").fetchall()
+                key, col = ("rowid, rowid, ''", "c0") if t == _FTS_TEXT else ("rowid, id, key", "string_value")
+                bad = c.execute(f"SELECT {key}, {col} FROM {t} WHERE instr({col}, char(0))").fetchall()
                 for rowid, row, name, text in bad:
                     if name == _DOC_KEY:
                         got = c.execute("SELECT embedding_id FROM embeddings WHERE id = ?", (row,)).fetchone()
                         old = got[0] if got else ""
                         new = hashlib.md5(clean(text).encode("utf-8")).hexdigest()
-                        if old == hashlib.md5(text.encode("utf-8")).hexdigest() and new not in ids and not c.execute(
-                                "SELECT 1 FROM embeddings WHERE embedding_id = ?", (new,)).fetchone():
-                            ids[new] = old
-                    c.execute(f"UPDATE {t} SET string_value = ? WHERE rowid = ?", (clean(text), rowid))
+                        if old == hashlib.md5(text.encode("utf-8")).hexdigest() and old not in ids.setdefault(new, []):
+                            ids[new].append(old)
+                    c.execute(f"UPDATE {t} SET {col} = ? WHERE rowid = ?", (clean(text), rowid))
                     rows.add(row)
                     changed += 1
-            rebuilt = not _index_sound(c)
+            rebuilt = bool(changed) or not _index_sound(c)
             if rebuilt:
                 c.execute(f"INSERT INTO {_FTS}({_FTS}) VALUES('rebuild')")
             sound = not rebuilt or _index_sound(c)
@@ -130,6 +133,8 @@ def repair(memory_dir, force: bool = False) -> dict:
             if c.in_transaction:
                 c.execute("ROLLBACK")
             raise
+        if rebuilt:
+            sound = sound and c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     if sound:
         _write(memory_dir, True, ids)
     if changed or rebuilt:
