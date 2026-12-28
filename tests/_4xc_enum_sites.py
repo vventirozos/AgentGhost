@@ -1336,15 +1336,9 @@ SITES = {
         '§4ZY: asks only whether a link points to something outside, for the report; nothing is opened',
     ('core/erase_all.py', '_remove_change_logs', 'os.walk'):
         "§4ZY: the agent's own version store under GHOST_HOME/system",
-    ('core/erase_all.py', 'request', '.unlink'):
-        "§5BA: the agent's own data folder (GHOST_HOME) at boot, before anything runs",
     ('core/erase_all.py', 'run_if_requested.container', 'os.chmod (as a callable)'):
         "§5BA: the agent's own data folder (GHOST_HOME) at boot, before anything runs",
     ('core/erased_copies.py', 'Aside.copy', '.mkdir'):
-        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
-    ('core/erased_copies.py', 'Aside.copy', 'os.rename'):
-        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
-    ('core/erased_copies.py', 'Aside.copy', 'shutil.copy2'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
     ('core/erased_copies.py', 'Aside.database', '.mkdir'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
@@ -1400,8 +1394,6 @@ SITES = {
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
     ('core/erased_copies.py', 'move', '.mkdir'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
-    ('core/erased_copies.py', 'move', '.unlink'):
-        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
     ('core/erased_copies.py', 'move', 'os.chmod (follows links)'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
     ('core/erased_copies.py', 'move', 'os.rename'):
@@ -1409,8 +1401,6 @@ SITES = {
     ('core/erased_copies.py', 'move', 'shutil.copy2'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
     ('core/erased_copies.py', 'move', 'shutil.copytree'):
-        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
-    ('core/erased_copies.py', 'move', 'shutil.rmtree'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
     ('core/erased_copies.py', 'open_copy', '.mkdir'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename',
@@ -1440,6 +1430,58 @@ SITES = {
         "§5BA: the session store's own file under GHOST_HOME (fingerprints of deleted conversations)",
     ('core/sessions.py', 'SessionStore.delete', '.read_text'):
         "§5BA: the session store's own file under GHOST_HOME (fingerprints of deleted conversations)",
+    ('core/erase_all.py', '_say_settled', '.read_text'):
+        "§5BA: the agent's own data folder (GHOST_HOME) at boot, before anything runs",
+    ('core/erased_copies.py', 'Aside._park', '.mkdir'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'Aside._park', '.rmdir'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'Aside._park', 'os.open'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'Aside.again', 'os.walk'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'Aside.log', '.stat (stat)'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'Aside.stream', '.mkdir'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'Aside.stream', 'os.stat (stat)'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'Aside.take', '.mkdir'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_Restore.phase', 'os.replace'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_Restore.put_back', 'os.chmod (follows links)'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_Restore.run', '.rmdir'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_copy_whole', '.unlink'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_copy_whole', 'os.rename'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_copy_whole', 'shutil.copy2'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_drop', '.unlink'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_drop', 'shutil.rmtree'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_facts', '.iterdir (listing)'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_tell_damaged', '.touch'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_within', '.iterdir (listing)'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'drop_request', '.glob (listing)'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'drop_request', '.unlink'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'parked', '.iterdir (listing)'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'settle', '.rmdir'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'settle.up', '.iterdir (listing)'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'settle.up', '.rmdir'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
     ('workspace/state.py', '_file_snapshot', 'os.stat (stat)'):
         '§4XC E stat: GHOST_HOME workspace-state files',
 }

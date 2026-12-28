@@ -127,21 +127,31 @@ async def undo_erase_all(agent, which) -> str:
     from ..core import erase_all as EA
     from ..core import erased_copies as EC
     home = _home(agent)
-    have = await asyncio.to_thread(EC.copies, home) if home is not None else []
-    if not have:
+    name = str(which or "").strip()
+    begun = await asyncio.to_thread(EC.unfinished, home) if home is not None else {}
+    pick, have = await asyncio.to_thread(EC.choose, home, name) if home is not None else (None, [])
+    if not have and not begun:
         return ToolOutcome.failed("NOTHING to undo: no erased data is kept (a copy is kept 7 days, then deleted).",
                                   reason_code="erase_no_copy")
-    name = str(which or "").strip()
-    pick = [m for m in have if m["id"] == name] if name else [m for m in have if m.get("kind") != "since"][:1] or have[:1]
     listed = "\n".join("- " + EC.describe(m) for m in have)
-    if not pick:
-        return ToolOutcome.failed(f"NOTHING done: no copy '{name}'. Kept copies:\n{listed}", reason_code="erase_no_copy")
-    await asyncio.to_thread(EC.request_restore, home, pick[0]["id"])
+    if begun:
+        await asyncio.to_thread(EC.request_restore, home, str(begun.get("copy")))
+        now = EA.schedule_restart(getattr(agent, "context", None))
+        return ToolOutcome.ok(
+            f"ACCEPTED, not done yet. The undo of copy {begun.get('copy')} has begun and is not finished: "
+            + ("the agent restarts after this reply and" if now else "at its next start the agent") + " goes on with it. It does not "
+            "start over, and no other copy is put back before it has ended. A message with the result follows. Tell the owner "
+            "this. Call no other tool.", world_changed=True)
+    if pick is None:
+        return ToolOutcome.failed(
+            (f"NOTHING done: no copy '{name}'." if name else "NOTHING done: there is no erase left to undo. One of the copies below "
+             "is put back only when the owner names it (which=<id>).") + f" Kept copies:\n{listed}", reason_code="erase_no_copy")
+    await asyncio.to_thread(EC.request_restore, home, pick["id"])
     now = EA.schedule_restart(getattr(agent, "context", None))
     return ToolOutcome.ok(
         "ACCEPTED, not done yet. " + ("As soon as this reply is finished the agent restarts, which takes a minute or two, and puts "
                                       if now else "At its next start the agent puts ")
-        + f"this back: {EC.describe(pick[0])}. New conversations and records are joined with the old ones; what was learned or set "
+        + f"this back: {EC.describe(pick)}. New conversations and records are joined with the old ones; what was learned or set "
           "since the erase is kept aside, not deleted. A message with the result follows.\n"
         + (f"All kept copies (which=<id> takes another):\n{listed}\n" if len(have) > 1 else "")
         + "Tell the owner this in a few lines, and do not say that it is already done. Call no other tool.", world_changed=True)
@@ -158,6 +168,10 @@ async def delete_erased_copy(agent, quote) -> str:
         return ToolOutcome.rejected("NOT deleted: 'quote' must be the WHOLE sentence of the owner's CURRENT message that asks for the "
                                     "erased data to be deleted for good.", reason_code="erase_quote_missing")
     home = _home(agent)
+    if home is not None and await asyncio.to_thread(EC.unfinished, home):
+        return ToolOutcome.failed("NOT deleted: an undo of an erase has begun and is not finished, and part of the data is only in that "
+                                  "copy. The agent goes on with the undo at its next start; ask again after that.",
+                                  reason_code="erase_undo_unfinished")
     have = await asyncio.to_thread(EC.copies, home) if home is not None else []
     left = await asyncio.to_thread(EC.purge, home, None, True) if home is not None else []
     if left:

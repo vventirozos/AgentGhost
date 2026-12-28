@@ -944,7 +944,7 @@ def test_such_a_step_that_fails_ends_the_erase_at_the_first_start(tmp_path, monk
     monkeypatch.setattr(Path, "iterdir", refused)
     monkeypatch.setattr(EA.os, "truncate", readonly)
     (home / "system" / EA.LOG_NAME).write_text("x")
-    EA.request(home, True)
+    EA.request(home, True, for_good=name.endswith(".log"))       # §5BA: with a copy the log is moved, not emptied
     rep = EA.run_if_requested(home)
     assert name in rep["failed"] and rep["final"] is True
     assert not (home / "system" / EA.REQUEST_NAME).exists()

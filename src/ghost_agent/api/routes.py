@@ -3263,7 +3263,7 @@ def _past_the_save_limit(sandbox_dir: Path, cap: int) -> dict:
     from ..tools.file_system import walk_nofollow
     sizes = []
     for folder, names, dir_fd in walk_nofollow(sandbox_dir):
-        if Path(folder).relative_to(sandbox_dir).parts[:1] == ("acquired_skills",):
+        if os.path.relpath(folder, sandbox_dir).split(os.sep)[0] == "acquired_skills":
             continue
         for name in names:
             try:

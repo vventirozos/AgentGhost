@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -316,11 +317,11 @@ def test_a_crash_in_the_undo_goes_on_at_the_next_start(home, monkeypatch, step, 
             if when == "before":
                 raise KeyboardInterrupt
 
-            def nth(src, dst, lift=True):
+            def nth(src, dst, lift=True, across=True):
                 n.append(src)
                 if len(n) == when:
                     raise KeyboardInterrupt
-                return move(src, dst, lift)
+                return move(src, dst, lift, across)
             m.setattr(EC, "move", nth)
             real(self, *a)
             raise KeyboardInterrupt
@@ -341,11 +342,11 @@ def test_a_crash_in_the_erase_goes_on_in_the_same_copy(home, monkeypatch):
     """Fails where the second start makes a second copy, and an undo brings back a half."""
     h, before, real, n = home.path, _tree(home.path), EC.move, []
 
-    def dies(src, dst, lift=True):
+    def dies(src, dst, lift=True, across=True):
         n.append(src)
         if len(n) == 4:
             raise KeyboardInterrupt
-        return real(src, dst, lift)
+        return real(src, dst, lift, across)
     with monkeypatch.context() as m:
         m.setattr(EC, "move", dies)
         with pytest.raises(KeyboardInterrupt):
@@ -356,6 +357,8 @@ def test_a_crash_in_the_erase_goes_on_in_the_same_copy(home, monkeypatch):
         (h / rel).write_text("made by the start in between")
     EA.run_if_requested(h)
     assert len(EC.copies(h)) == 1 and b"pomegranate" not in b"".join(_tree(h).values())
+    made = [p for p in (h / EC.FOLDER).rglob("*") if p.is_file() and b"in between" in p.read_bytes()]
+    assert len(made) == 3                                 # kept under names of their own, not written over, not dropped
     _undo(h)
     after = _tree(h)
     assert {r for r, b in before.items() if after.get(r) != b and "PROJECT_CHANGELOG" not in r} == set()
@@ -378,7 +381,7 @@ def test_the_start_of_the_agent_deletes_what_is_over(home, monkeypatch):
     _erase(h)
     cid = EC.copies(h)[0]["id"]
     m = json.loads((h / EC.FOLDER / cid / EC.MANIFEST).read_text())
-    (h / EC.FOLDER / cid / EC.MANIFEST).write_text(json.dumps(dict(m, expires=time.time() - 1)))
+    (h / EC.FOLDER / cid / EC.MANIFEST).write_text(json.dumps(dict(m, at=m["at"] - 8 * 86400, expires=time.time() - 1)))
 
     async def boot():
         assert EC.start_purging(SimpleNamespace(memory_dir=h / "system/memory", activity_log=None))
@@ -387,14 +390,27 @@ def test_the_start_of_the_agent_deletes_what_is_over(home, monkeypatch):
     assert not list((h / EC.FOLDER).iterdir())
 
 
-def test_a_copy_without_its_manifest_still_ends(home):
-    """Fails where an unreadable manifest keeps erased data for ever."""
-    h = home.path
+DAMAGED = ['{torn', None, '{"expires": "soon", "at": 1}', '{"kind": "erase", "at": 1, "expires": []}', '{"kind": "erase", "at": NaN, "expires": 1}',
+           '{"kind": "erase"}', '{"kind": "since", "at": "x", "expires": null}', '{"kind": "erase", "at": 1782000000, "expires": 1782000001}',
+           '{"kind": "erase", "at": 1e300, "expires": 1e301}']
+
+
+@pytest.mark.parametrize("text", DAMAGED)
+def test_a_copy_with_a_damaged_record_stays_and_is_said(home, text):
+    """Fails where a damaged date ends every start or deletes the copy, or where it is kept for ever and nobody told."""
+    h, said = home.path, []
     _erase(h)
     cid = EC.copies(h)[0]["id"]
-    (h / EC.FOLDER / cid / EC.MANIFEST).write_text("{torn")
-    assert [m["id"] for m in EC.copies(h)] == [cid]
-    assert EC.purge(h, time.time() + EC.KEEP_S + 60) == [] and not list((h / EC.FOLDER).iterdir())
+    m = h / EC.FOLDER / cid / EC.MANIFEST
+    m.unlink() if text is None else m.write_text(text)
+    assert EC.purge(h, time.time() + 400 * 86400) == [] and [m["id"] for m in EC.copies(h)] == [cid]
+    log = SimpleNamespace(record=lambda phase, t, **kw: said.append(t) or True)
+    EC._tell_damaged(h, log)
+    EC._tell_damaged(h, log)
+    assert len(said) == 1 and cid in said[0] and "damaged" in EC.describe(EC.copies(h)[0])
+    assert EC.choose(h) == (None, EC.copies(h)) and EC.choose(h, cid)[0]["id"] == cid       # only by its id
+    (h / "system/new.jsonl").write_text("since")
+    assert _erase(h)["ok"] and all(m.get("expires") for m in EC.copies(h)) and len(EC.copies(h)) == 2
 
 
 def test_a_second_erase_keeps_both_copies_apart(home):
@@ -421,18 +437,498 @@ def test_for_good_deletes_this_and_every_earlier_copy(home):
     assert "cannot be undone" in EA.summary(rep)
 
 
-def test_what_cannot_be_moved_is_still_erased_and_named(home, monkeypatch):
-    """Fails where a file the copy cannot take stays in use, or its loss is not told."""
-    h, real = home.path, EC.move
+def test_a_copy_that_fails_half_way_leaves_nothing_but_the_original(tmp_path, monkeypatch):
+    """Fails where the half copy stays and takes the room a second try needs, or where the original suffers."""
+    (tmp_path / "a/d").mkdir(parents=True)
+    (tmp_path / "a/d/1").write_text("x")
+    (tmp_path / "a/d/2").write_text("no")
+    os.chmod(tmp_path / "a/d/2", 0)
+    real = os.rename
+    monkeypatch.setattr(os, "rename", lambda a, b, **k: real(a, b, **k) if ".partial" in str(a)
+                        else (_ for _ in ()).throw(OSError(18, "Cross-device link")))
+    with pytest.raises(OSError):
+        EC.move(tmp_path / "a/d", tmp_path / "b/d")
+    assert list((tmp_path / "b").iterdir()) == [] and sorted(p.name for p in (tmp_path / "a/d").iterdir()) == ["1", "2"]
 
-    def refuses(src, dst, lift=True):
-        if src.name == "user_profile.json":
+
+def _full(monkeypatch, *names, also_rename=False):
+    """A move into the copy fails for ``names``; ``also_rename``: out of use is not possible either."""
+    real = EC.move
+
+    def refuses(src, dst, lift=True, across=True):
+        if src.name in names and (EC.FOLDER in str(dst) or (also_rename and EC.PARKED in str(dst))):
             raise OSError(28, "No space left on device")
-        return real(src, dst, lift)
+        return real(src, dst, lift, across)
     monkeypatch.setattr(EC, "move", refuses)
+
+
+PROFILE = "system/memory/user_profile.json"
+
+
+def test_what_cannot_be_moved_is_out_of_use_said_and_moved_later(home, monkeypatch):
+    """Fails where a file the copy cannot take is deleted for good, stays in use, or the owner reads "erased" over it."""
+    h = home.path
+    with monkeypatch.context() as m:
+        _full(m, "user_profile.json")
+        rep = _erase(h)
+        assert not (h / PROFILE).exists() and rep["not_yet"] == [PROFILE] and rep["in_use"] == []
+        text = EA.summary(rep)
+        assert text.startswith("Not everything") and f"NOT ERASED YET (1): {PROFILE}" in text and "still on the disk" in text
+        hold, = [p for p, _base in EC.parked(h)]
+        assert (hold / "user_profile.json").read_text() == SECRET + "\n" and os.stat(hold).st_mode & 0o777 == 0o700
+        (h / PROFILE).write_text("made since")
+        assert EA.run_if_requested(h) is None and EC.parked(h)                     # still no room: nothing changes
+    rep = EA.run_if_requested(h)
+    assert rep["settled"] == [PROFILE] and PROFILE in EA.summary(rep) and EC.parked(h) == []
+    assert (h / PROFILE).read_text() == "made since"
+    assert _undo(h)["ok"] and (h / PROFILE).read_text() == SECRET + "\n"
+
+
+def test_an_undo_brings_back_what_never_got_into_the_copy(home, monkeypatch):
+    """Fails where the undo looks only into the copy: the profile that waited beside it stayed out of use."""
+    h = home.path
+    with monkeypatch.context() as m:
+        _full(m, "user_profile.json")
+        _erase(h)
+        rep = _undo(h)
+    assert rep["ok"] and rep["failed"] == [] and (h / PROFILE).read_text() == SECRET + "\n" and EC.parked(h) == []
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_what_stays_in_use_is_said_and_tried_again(home, monkeypatch, changed):
+    """Fails where the owner is not told that a part is still in use, or the next start takes what was made since."""
+    h = home.path
+    with monkeypatch.context() as m:
+        _full(m, "user_profile.json", also_rename=True)
+        rep = _erase(h)
+        assert rep["in_use"] == [PROFILE] and (h / PROFILE).read_text() == SECRET + "\n"
+        assert f"STILL IN USE (1): {PROFILE}" in EA.summary(rep) and "next start" in EA.summary(rep)
+        if not changed:
+            assert EA.run_if_requested(h)["in_use"] == [PROFILE]
+    if changed:
+        time.sleep(0.02)
+        (h / PROFILE).write_text("made since")
+    rep = EA.run_if_requested(h)
+    assert rep["in_use"] == [] and (h / PROFILE).exists() is changed
+    assert not changed or "changed since the erase" in EA.summary(rep)
+    assert EA.run_if_requested(h) is None
+    _undo(h)
+    assert (h / PROFILE).read_text() == ("made since" if changed else SECRET + "\n")
+
+
+def test_the_workspace_on_another_disk_without_docker_loses_nothing(home, monkeypatch, tmp_path):
+    """Fails where the erase deletes the whole workspace for good because it could not be copied: another disk is only
+    copied with the container gone, and Docker could not be reached."""
+    h, real = home.path, os.rename
+    far = tmp_path / "far"
+    (h / "sandbox").rename(far)
+    os.symlink(far, h / "sandbox")
+
+    def rename(a, b, **kw):
+        if str(h / EC.FOLDER) in str(b) and ".partial" not in str(a) and ("sandbox" in str(a) or str(far) in str(a)):
+            raise OSError(18, "Cross-device link")
+        return real(a, b, **kw)
+    monkeypatch.setattr(os, "rename", rename)
+    before = {p.relative_to(far).as_posix(): p.read_bytes() for p in far.rglob("*") if p.is_file()}
+    with monkeypatch.context() as m:
+        m.setattr(EA, "_discard_container", lambda box: (_ for _ in ()).throw(OSError("no Docker")))
+        rep = _erase(h, True)
+        assert set(rep["not_yet"]) >= {"sandbox/projects"} and [p.name for p in far.iterdir()] == [EC.PARKED + rep["copy"]]
+        assert EA.run_if_requested(h) is not None or EC.parked(h)
+    monkeypatch.setattr(EA, "_discard_container", lambda box: None)
+    rep = EA.run_if_requested(h)
+    assert "sandbox/projects" in rep["settled"] and list(far.iterdir()) == []
+    assert _undo(h)["ok"]
+    after = {p.relative_to(far).as_posix(): p.read_bytes() for p in far.rglob("*") if p.is_file()}
+    assert {r for r, b in before.items() if after.get(r) != b and "PROJECT_CHANGE" not in r} == set()
+
+
+def test_without_the_folder_for_the_copy_nothing_is_erased(home, monkeypatch):
+    """Fails where a full disk turns the erase that can be undone into one that cannot."""
+    h, before = home.path, _tree(home.path)
+
+    def no(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(EC, "open_copy", no)
+    for i in range(EA.MAX_STARTS):
+        rep = _erase(h) if i == 0 else EA.run_if_requested(h)
+        assert not rep["ok"] and "NOTHING was erased" in EA.summary(rep) and rep["final"] is (i == EA.MAX_STARTS - 1)
+    assert EA.run_if_requested(h) is None
+    assert {r for r, b in before.items() if _tree(h).get(r) != b} == set()
+
+
+def test_the_history_stays_when_the_database_could_not_be_copied(home, monkeypatch):
+    """Fails where the requests in the projects are removed although their one copy could not be made."""
+    h, real = home.path, EC.sqlite3.connect
+    with monkeypatch.context() as m:
+        m.setattr(EC.sqlite3, "connect", lambda p, **k: (_ for _ in ()).throw(EC.sqlite3.OperationalError("disk I/O error"))
+                  if ".partial" in str(p) else real(p, **k))
+        rep = _erase(h)
+    assert rep["failed"] == [EA.HISTORY_STEP] and SECRET in _asks(h, home.pid)
+    assert EA.run_if_requested(h)["failed"] == [] and SECRET not in _asks(h, home.pid)
+    _undo(h)
+    assert SECRET in _asks(h, home.pid)
+
+
+def test_an_old_change_log_goes_only_once_it_is_copied(home, monkeypatch):
+    """Fails where an earlier version of a project's change log is deleted although its copy failed."""
+    from ghost_agent.memory.projects import CHANGES_FILE_HEADER
+    h, real = home.path, EC._copy_whole
+    old = h / "system/file_versions" / home.pid / "PROJECT_CHANGES.md@1"
+    old.parent.mkdir(parents=True)
+    old.write_text(CHANGES_FILE_HEADER + SECRET)
+    with monkeypatch.context() as m:
+        m.setattr(EC, "_copy_whole", lambda p, to: (_ for _ in ()).throw(OSError(28, "No space left")) if "CHANGES" in p.name
+                  else real(p, to))
+        for _ in range(2):
+            rep = _erase(h) if old.exists() and not (h / "system" / EA.REQUEST_NAME).exists() else EA.run_if_requested(h)
+            assert old.exists() and rep["failed"] == [old.relative_to(h).as_posix()]
+    assert EA.run_if_requested(h)["failed"] == [] and not old.exists()
+    assert _undo(h)["ok"] and SECRET in old.read_text()
+
+
+def test_deleting_the_copy_deletes_what_waited_beside_it(home, monkeypatch):
+    """Fails where "delete the erased copy for good" leaves the part that never got into it."""
+    h = home.path
+    with monkeypatch.context() as m:
+        _full(m, "user_profile.json")
+        _erase(h)
+    assert EC.purge(h, everything=True) == [] and EC.parked(h) == []
+    assert not any(b"pomegranate" in p.read_bytes() for p in h.rglob("*") if p.is_file())
+
+
+def test_the_output_file_is_copied_before_it_is_emptied(home, tmp_path):
+    """Fails where what the agent printed is in no copy, or where the file moves away under the running agent."""
+    h, outs = home.path, [home.path / "system/agent.out", tmp_path / "agent.err"]
+    fds = []
+    for p in outs:
+        p.write_text(SECRET)
+        fds.append(os.open(p, os.O_WRONLY | os.O_APPEND))
+    EA.request(h, False)
+    EA.run_if_requested(h, streams=fds)
+    for p, fd in zip(outs, fds):
+        os.write(fd, b"new")
+        os.close(fd)
+        assert p.read_text() == "new"
+    kept = [p.read_text() for p in (h / EC.FOLDER).rglob("*") if p.is_file() and p.suffix in (".out", ".err")]
+    assert kept and set(kept) == {SECRET} and len(kept) == 3               # the inner one twice: as a file and as output
+
+
+def test_folders_come_back_with_their_permissions(home):
+    """Fails where an empty folder is lost, or a private folder is open to others after the undo."""
+    h = home.path
+    (h / "system/private/deep").mkdir(parents=True)
+    (h / "system/private/deep/k").write_text("key")
+    (h / "system/empty").mkdir()
+    for p, mode in (("system/private/deep", 0o500), ("system/private", 0o700), ("system/empty", 0o711)):
+        os.chmod(h / p, mode)
+    _erase(h)
+    assert not (h / "system/private").exists() and not (h / "system/empty").exists()
+    (h / "system/private").mkdir(mode=0o755)                      # made again since
+    _undo(h)
+    assert [os.stat(h / p).st_mode & 0o777 for p in ("system/private/deep", "system/private", "system/empty")] == [0o500, 0o700, 0o711]
+    os.chmod(h / "system/private/deep", 0o700)
+
+
+# ── the undo, asked for again ──
+
+def test_a_second_request_goes_on_with_the_undo_that_has_begun(home, say, monkeypatch):
+    """Fails where asking again in the middle starts over: the half that was back went aside as "newer data", and the
+    newer data was put in use, with "undone" as the answer."""
+    h, before = home.path, _tree(home.path)
+    _erase(h)
+    first = EC.copies(h)[0]["id"]
+    (h / PROFILE).write_text("made since")
+    real, n = EC.move, []
+
+    def dies(src, dst, lift=True, across=True):
+        n.append(src)
+        if len(n) == 9:
+            raise KeyboardInterrupt
+        return real(src, dst, lift, across)
+    with monkeypatch.context() as m:
+        m.setattr(EC, "move", dies)
+        with pytest.raises(KeyboardInterrupt):
+            _undo(h)
+    begun = EC.unfinished(h)
+    assert begun["copy"] == first
+    say("undo the erase")
+    assert "goes on with it" in _kb(_w(home), "undo_erase_all")
+    assert EC.unfinished(h) == begun
+    say("Delete the erased copy for good.")
+    assert _kb(_w(home), "delete_erased_copy", quote="Delete the erased copy for good.").reason_code == "erase_undo_unfinished"
+    r = _script(h, "--delete")
+    assert r.returncode == 1 and "not finished" in r.stderr
+    EC.purge(h, everything=True)
+    r = _script(h, "--restore")
+    assert r.returncode == 0 and "it goes on" in r.stdout
+    after = _tree(h)
+    assert {r for r, b in before.items() if after.get(r) != b and "PROJECT_CHANGE" not in r} == set()
+    assert [p.read_text() for p in (h / EC.FOLDER).rglob("user_profile.json")] == ["made since"]
+
+
+def test_a_second_undo_after_a_finished_one_changes_nothing(home, say):
+    """Fails where "undo the erase", said twice, puts the newer data back in use the second time."""
+    h = home.path
+    _erase(h)
+    (h / PROFILE).write_text("made since")
+    _undo(h)
+    since = EC.copies(h)[0]["id"]
+    say("undo the erase")
+    out = _kb(_w(home), "undo_erase_all")
+    assert out.reason_code == "erase_no_copy" and since in out and EA.run_if_requested(h) is None
+    r = _script(h, "--restore")
+    assert r.returncode == 1 and since in r.stderr and (h / PROFILE).read_text() == SECRET + "\n"
+    assert "ACCEPTED" in _kb(_w(home), "undo_erase_all", which=since)
+
+
+def test_a_full_disk_does_not_stop_the_undo_between_two_steps(home, monkeypatch):
+    """Fails where the step reached cannot be written down once files have moved: the agent then ran on, and the next
+    start did the step before over again. Either nothing has moved, or the next step needs no room."""
+    h, before = home.path, _tree(home.path)
+    _erase(h)
+    real = EC._write
+    with monkeypatch.context() as m:
+        m.setattr(EC, "_write", lambda p, d: (_ for _ in ()).throw(OSError(28, "No space left")) if p.name.endswith(".join")
+                  else real(p, d))
+        rep = _undo(h)
+        assert "could not begin" in EA.summary(rep) and not EC.unfinished(h) and not (h / PROFILE).exists()
+    EC.request_restore(h, EC.copies(h)[0]["id"])
+
+    def full_after(p, d):
+        if d.get("phase") == "aside" or (d.get("phase") in ("back", "join") and p.name != EC.RESTORE_NAME):
+            return real(p, d)
+        raise OSError(28, "No space left")
+    monkeypatch.setattr(EC, "_write", full_after)
+    assert EA.run_if_requested(h)["ok"]
+    after = _tree(h)
+    assert {r for r, b in before.items() if after.get(r) != b and "PROJECT_CHANGE" not in r} == set()
+    assert not list((h / "system").glob(EC.RESTORE_NAME + "*"))
+
+
+def test_an_erase_asked_for_in_the_middle_of_an_undo_waits_for_its_end(home, monkeypatch):
+    """Fails where the erase begins on half an undo: the rest of the old data stayed in a copy nobody could name."""
+    h = home.path
+    _erase(h)
+    with monkeypatch.context() as m:
+        m.setattr(EC._Restore, "join", lambda *a: (_ for _ in ()).throw(ValueError("odd")))
+        (h / "system/new.jsonl").write_text("made since")
+        assert "halfway" in _undo(h)
+        EA.request(h, False)
+        assert "halfway" in EA.run_if_requested(h) and (h / PROFILE).exists()
+    rep = EA.run_if_requested(h)
+    assert rep["ok"] and "undo" not in rep and not (h / PROFILE).exists()
+    assert EC.choose(h)[0]["id"] == rep["copy"]
+
+
+def test_a_full_disk_at_the_end_of_an_erase_does_not_stop_the_start(home, monkeypatch):
+    """Fails where the end date of an older copy cannot be written and that ends every start."""
+    h = home.path
+    _erase(h)
+    (h / PROFILE).write_text("made since")
+    _undo(h)
+    monkeypatch.setattr(EC, "_write", lambda p, d: (_ for _ in ()).throw(OSError(28, "No space left")))
     rep = _erase(h)
-    assert not (h / "system/memory/user_profile.json").exists()
-    assert rep["not_kept"] == ["system/memory/user_profile.json"] and "user_profile.json" in EA.summary(rep)
+    assert rep["ok"] and "end date could not be written" in EA.summary(rep) and EA.run_if_requested(h) is None
+
+
+# ── clocks, long paths, protected projects ──
+
+def test_the_dates_move_with_the_clock(home, monkeypatch):
+    """Fails where a clock that is set forward deletes the copy at once, or one that is set back keeps it for years."""
+    h = home.path
+    _erase(h)
+    wall, ticks = [time.time()], [100.0]
+    monkeypatch.setattr(EC.time, "time", lambda: wall[0])
+    monkeypatch.setattr(EC, "_ticks", lambda: ticks[0])
+    left = []
+
+    async def hour(_s):
+        left.append((len(EC.copies(h)), round((EC.copies(h)[0]["expires"] - wall[0]) / 86400, 1) if EC.copies(h) else None))
+        if len(left) > len(steps):
+            raise asyncio.CancelledError
+        real, clock = steps[len(left) - 1]
+        ticks[0] += real
+        wall[0] += real + clock
+    steps = [(3600, 30 * 86400), (3600, -400 * 86400), (6 * 86400, 0), (86400, 0)]
+    monkeypatch.setattr(EC.asyncio, "sleep", hour)
+    started = []
+    from ghost_agent.utils import logging as LG
+    monkeypatch.setattr(LG, "spawn_bg", lambda coro, **k: started.append(coro))
+    EC.start_purging(SimpleNamespace(memory_dir=h / "system/memory", activity_log=None))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(started[0])
+    assert [n for n, _ in left] == [1, 1, 1, 1, 0] and [d for _, d in left[1:4]] == [7.0, 6.9, 0.9]
+
+
+def test_a_path_too_long_for_the_system_is_neither_lost_nor_in_the_way(home):
+    """Fails where a folder that can only be opened step by step counts as empty and its copy is thrown away."""
+    h, name = home.path, "d" * 200
+    monster = h / "sandbox/deep"
+    monster.mkdir()
+    fd = os.open(monster, os.O_RDONLY)
+    for _ in range(8):
+        os.mkdir(name, dir_fd=fd)
+        nxt = os.open(name, os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = nxt
+    f = os.open("f.txt", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd)
+    os.write(f, b"deep")
+    os.close(f)
+
+    def found():
+        at = os.open(monster, os.O_RDONLY)
+        for _ in range(8):
+            at = os.open(name, os.O_RDONLY, dir_fd=at)
+        return os.read(os.open("f.txt", os.O_RDONLY, dir_fd=at), 9)
+    for p in list(h.glob("sandbox/*")):
+        if p != monster:
+            import shutil
+            shutil.rmtree(p)
+    _erase(h, True)
+    assert not monster.exists() and EC._has_files(next((h / EC.FOLDER).iterdir()) / "data/sandbox")
+    assert _undo(h)["ok"] and found() == b"deep"
+    _erase(h, True)
+    assert EC.purge(h, everything=True) == [] and not list((h / EC.FOLDER).iterdir())
+
+
+@pytest.mark.parametrize("disk", ["same", "another"])
+def test_a_released_project_goes_and_comes_back_protected(home, monkeypatch, disk):
+    """Fails where the write protection stops the move, or is lost by it."""
+    h, real = home.path, os.rename
+    d = h / "sandbox/projects" / home.pid
+    flagged = hasattr(os, "lchflags")
+    if disk == "another":
+        def rename(a, b, **kw):
+            if ".partial" not in str(a) and "sandbox" in str(a):
+                raise OSError(18, "Cross-device link")
+            return real(a, b, **kw)
+        monkeypatch.setattr(os, "rename", rename)
+    os.chmod(d / "a.txt", 0o444)
+    os.chmod(d, 0o555)
+    if flagged:
+        for p in (d / "a.txt", d):
+            os.lchflags(p, stat.UF_IMMUTABLE)
+    try:
+        rep = _erase(h, True)
+        assert rep["failed"] == rep["not_yet"] == rep["in_use"] == [] and not d.exists()
+        assert _undo(h)["failed"] == []
+        assert (d / "a.txt").read_text() == "chart" and os.stat(d).st_mode & 0o777 == 0o555
+        assert not flagged or os.stat(d / "a.txt").st_flags & stat.UF_IMMUTABLE
+        assert not [p for p in h.rglob("*.partial")]
+        _erase(h, True)
+        assert EC.purge(h, everything=True) == [] and not list((h / EC.FOLDER).iterdir())
+    finally:
+        for p in list(h.rglob("*")):
+            if flagged and not p.is_symlink():
+                os.lchflags(p, 0)
+            if p.is_dir() and not p.is_symlink():
+                os.chmod(p, 0o700)
+
+
+# ── a power cut at every single change of the disk ──
+
+CALLS = ("rename", "replace", "unlink", "rmdir", "mkdir", "chmod")
+
+
+def _small(h: Path) -> None:
+    for rel in ("system/diary.jsonl", "system/a/deep/x.json", "system/memory/facts.bin", PROFILE, "quarantine/f", "outside_files.json",
+                "system/activity.jsonl", "system/head_saves/big"):
+        (h / rel).parent.mkdir(parents=True, exist_ok=True)
+        (h / rel).write_text(f"old {rel}\n")
+    (h / "system/ghost-agent.log").write_text("old log\n")
+    (h / "sandbox/work").mkdir(parents=True)
+    (h / "sandbox/work/w.txt").write_text("old work\n")
+    SessionStore(h / "system/sessions").append_turn("s1", [U("old words")], "Noted.")
+
+
+def _all_bytes(h: Path) -> bytes:
+    return b"\n".join(p.read_bytes() for p in h.rglob("*") if p.is_file())
+
+
+@pytest.mark.parametrize("what", ["erase", "undo", "undo of a copy with a rest", "for another disk"])
+def test_a_cut_at_every_change_of_the_disk_loses_nothing(tmp_path, monkeypatch, what):
+    """Fails where one moment exists at which a file is neither in use nor kept, or from which the next start does not
+    get to the end."""
+    import shutil
+    monkeypatch.setattr(EA, "_discard_container", lambda box: None)
+    monkeypatch.setattr(EC, "_render_projects", lambda home: None)
+    real_rename = os.rename
+    base = tmp_path / "base"
+    _small(base)
+    texts = [b"old " + r.encode() for r in ("system/diary.jsonl", "system/a/deep/x.json", "system/memory/facts.bin", PROFILE,
+                                            "quarantine/f", "outside_files.json", "work", "words", "log")]
+    news = [b"new facts", b"new words", b"new work"]
+    if what.startswith("undo"):
+        with monkeypatch.context() as m:
+            if "rest" in what:
+                _full(m, "facts.bin", "outside_files.json")
+            _erase(base, True)
+        (base / "system/memory/facts.bin").write_text("new facts\n")
+        (base / "sandbox/work").mkdir()
+        (base / "sandbox/work/w.txt").write_text("new work\n")
+        SessionStore(base / "system/sessions").append_turn("s2", [U("new words")], "Yes.")
+    elif what == "for another disk":
+        def far(a, b, **kw):
+            if ".partial" not in str(a) and "erased_copies" in str(b) and "/sandbox/" in str(a):
+                raise OSError(18, "Cross-device link")
+            return real_rename(a, b, **kw)
+        monkeypatch.setattr(os, "rename", far)
+    originals = {c: getattr(os, c) for c in CALLS}
+    n, at = [0], [None]
+
+    def counted(fn):
+        def call(*a, **k):
+            n[0] += 1
+            if n[0] == at[0]:
+                raise KeyboardInterrupt
+            return fn(*a, **k)
+        return call
+
+    def go(h):
+        if what.startswith("undo"):
+            EC.request_restore(h, EC.choose(h)[0]["id"]) if not list((h / "system").glob(EC.RESTORE_NAME)) else None
+        elif not (h / "system" / EA.REQUEST_NAME).exists():
+            EA.request(h, True)
+        return EA.run_if_requested(h)
+    cut = 0
+    while True:
+        cut += 1
+        h = tmp_path / f"h{cut}"
+        shutil.copytree(base, h)
+        for f in h.glob("system/*request.json"):
+            f.unlink()
+        n[0], at[0] = 0, cut
+        with monkeypatch.context() as m:
+            for c in CALLS:
+                m.setattr(os, c, counted(originals[c]))
+            try:
+                go(h)
+                ended = True
+            except KeyboardInterrupt:
+                ended = False
+        have = _all_bytes(h)
+        for t in texts + (news if what.startswith("undo") else []):
+            assert t in have, (cut, t)
+        if not ended:
+            rep = go(h)
+            if rep is None or rep.get("only_settled"):
+                rep = {"ok": True}              # it had come to its end
+            assert rep["ok"], (cut, rep)
+        have = _all_bytes(h)
+        for t in texts + (news if what.startswith("undo") else []):
+            assert t in have, (cut, t)
+        if what.startswith("undo"):
+            assert (h / "system/memory/facts.bin").read_text() == "old system/memory/facts.bin\n", cut
+            assert (h / "sandbox/work/w.txt").read_text() == "old work\n" and (h / "outside_files.json").exists(), cut
+            assert SessionStore(h / "system/sessions").get("s1") and SessionStore(h / "system/sessions").get("s2"), cut
+        else:
+            live = b"".join(p.read_bytes() for p in h.rglob("*") if p.is_file() and EC.FOLDER not in p.parts)
+            assert b"old " not in live, cut
+        shutil.rmtree(h)
+        if ended:
+            break
+    assert cut > 30
 
 
 def test_another_disk_is_copied_whole_or_not_at_all(tmp_path, monkeypatch):
@@ -547,7 +1043,7 @@ class _VisionNode:
 @pytest.fixture
 def looks(monkeypatch, tmp_path):
     """``looks(n, takes, per_round)``: n pictures sent at once to a node that reads 3 at a time; the time scale is 1/200.
-    ``then``: one more picture, the owner's, once they are in line."""
+    ``then``: the first three are the owner's, sent once the others are in line."""
     from PIL import Image
 
     def run(n, takes, per_round, bound=None, timeout=None, who="req-elena-1", then=False):
@@ -575,10 +1071,10 @@ def looks(monkeypatch, tmp_path):
         read = []
 
         async def go():
-            batch = [asyncio.create_task(look(x, who)) for x in names[1 if then else 0:]]
+            batch = [asyncio.create_task(look(x, who)) for x in names[3 if then else 0:]]
             if then:
                 await asyncio.sleep(takes / 2)
-                batch.insert(0, asyncio.create_task(look(names[0], "req-elena-2")))
+                batch = [asyncio.create_task(look(x, "req-elena-2")) for x in names[:3]] + batch
             out = await asyncio.gather(*batch)
             assert not client._node_waiting["http://127.0.0.1:7"] and not client._node_behind["http://127.0.0.1:7"]
             return out
@@ -596,13 +1092,13 @@ def test_every_picture_of_a_large_batch_is_read(looks, who):
     assert ["a red boat" in o for o in out] == [True] * 17 and node.peak == 3
 
 
-@pytest.mark.parametrize("who,place", [("sub-ptask-abc-1", 6), ("sched-abc", 6), ("req-elena-1", 11)])
-def test_the_owners_picture_goes_before_an_unattended_batch(looks, who, place):
+@pytest.mark.parametrize("who,first", [("sub-ptask-abc-1", True), ("sched-abc", True), ("req-elena-1", False)])
+def test_the_owners_pictures_go_before_an_unattended_batch(looks, who, first):
     """Fails where the line is first come first served whoever waits: a picture sent behind a task's seventeen waited
-    343 s. Three are being looked at, so it is among the second three; two batches of the owner keep their order."""
-    names, out, node, read = looks(11, 0.15, 0.25, who=who, then=True)
+    343 s. Three are being looked at, so the owner's three are the next; two batches of the owner keep their order."""
+    names, out, node, read = looks(14, 0.15, 0.25, who=who, then=True)
     assert all("a red boat" in o for o in out) and node.peak == 3
-    assert (read.index(names[0]) < 6) is (place == 6)
+    assert (max(read.index(n) for n in names[:3]) < 6) is first
 
 
 def test_an_unattended_call_that_gets_no_turn_says_so_in_time(looks):
@@ -818,7 +1314,7 @@ def test_uploads_under_way_count_until_they_end(tmp_path, iface, monkeypatch, wh
         sent.clear()
 
 
-@pytest.mark.parametrize("free,ok", [((3.5, 3.5), True), ((9, 1.5), False), ((1.5, 9), False)])
+@pytest.mark.parametrize("free,ok", [((3.5, 3.5), True), ((2.6, 2.5), True), ((9, 1.5), False), ((1.5, 9), False)])
 def test_the_disk_of_the_sandbox_is_looked_at_too(tmp_path, monkeypatch, free, ok):
     """Fails where only the disk of the temp folder is asked, and the sandbox is on another one that is full."""
     import shutil
@@ -851,7 +1347,7 @@ def test_a_save_leaves_the_largest_files_out_and_names_them(tmp_path, monkeypatc
     (box / "films").mkdir()
     (box / "acquired_skills").mkdir()
     for name, size in (("films/ferry.mp4", 3 * mb), ("notes.txt", 5), ("films/a.bin", mb), ("b.bin", mb + 1),
-                       ("acquired_skills/s.bin", 9 * mb)):
+                       ("acquired_skills/s.bin", mb)):
         (box / name).write_bytes(b"x" * size)
     r = TestClient(app).post("/api/workspace/save", headers={"X-Ghost-Key": "table-test-key"}, json={})
     assert r.status_code == 200 and r.headers["X-Ghost-Archive-Omitted"] == "2"

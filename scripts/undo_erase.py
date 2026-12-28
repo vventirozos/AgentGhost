@@ -2,7 +2,8 @@
 """§5BA: bring back what "delete everything" took, or delete the kept copy.
 
   scripts/undo_erase.py                 list the kept copies
-  scripts/undo_erase.py --restore [ID]  put one back (default: the latest erase)
+  scripts/undo_erase.py --restore [ID]  put one back (default: the latest erase; newer data
+                                        that an undo set aside only by its ID)
   scripts/undo_erase.py --delete        delete every kept copy now, for good
 
 With the agent stopped the copy is put back at once. While it runs, the request is left for it: it puts the copy back at
@@ -29,20 +30,25 @@ def main(argv=None) -> int:
         print("No data folder: set GHOST_HOME or give --home.", file=sys.stderr)
         return 2
     home = Path(a.home)
-    have = EC.copies(home)
+    pick, have = EC.choose(home, a.restore or "")
+    begun = EC.unfinished(home)
     if a.delete:
+        if begun:
+            print(f"NOT deleted: the undo of copy {begun.get('copy')} is not finished. Run --restore first.", file=sys.stderr)
+            return 1
         left = EC.purge(home, everything=True)
         print(f"{len(have)} kept copies deleted." if not left else "NOT deleted: " + ", ".join(left))
         return 1 if left else 0
     if a.restore is None:
         print("\n".join(EC.describe(m) for m in have) or "No erased data is kept.")
         return 0
-    pick = [m for m in have if m["id"] == a.restore] if a.restore else [m for m in have if m.get("kind") != "since"][:1] or have[:1]
-    if not pick:
+    if begun:
+        print(f"The undo of copy {begun.get('copy')} has begun and is not finished: it goes on.")
+    elif pick is None:
         print("No such copy. " + ("Kept: " + "; ".join(EC.describe(m) for m in have) if have else "No erased data is kept."),
               file=sys.stderr)
         return 1
-    EC.request_restore(home, pick[0]["id"])
+    EC.request_restore(home, str(begun.get("copy")) if begun else pick["id"])
     try:
         acquire_writer_lock(home / "system" / "memory", "undo_erase")
     except StoreLockedError:

@@ -8,6 +8,11 @@ tools), and only the account can open it. After 7 days it is deleted, at the nex
 ``<time>/manifest.json``; ``data/`` holds each file under its own path; ``edited/projects.db`` is the project database
 before the history was taken out of it (the live one stays when the owner's files stay).
 
+NOTHING IS DELETED THAT IS NOT IN THE COPY (only ``for_good`` deletes at once). What cannot be moved (a workspace on
+another disk while Docker cannot be reached, an unreadable file, a full disk) is renamed where it is, into
+``.not_erased_yet-<time>/`` beside it: out of use, still there, moved into the copy at a later start (`settle`), and
+deleted with it. What cannot even be renamed stays in use. The owner is told about both.
+
 Undo (`run_restore`) also runs at the next start, before any store opens. The data the agent made SINCE the erase is
 never thrown away: it is moved into a copy of its own first, then the old data goes back, then everything new that has a
 place of its own (conversations, records, rows of a log) joins it. Stores that cannot be joined file by file (the memory
@@ -16,6 +21,8 @@ has no end date: undoing with ITS id puts them in use instead."""
 from __future__ import annotations
 
 import asyncio
+import calendar
+import contextlib
 import errno
 import json
 import logging
@@ -41,6 +48,8 @@ NOT_KEPT = ("system/head_saves",)
 ROWS = (".jsonl", ".log")
 _ID = re.compile(r"(\d{8}T\d{6}Z)(?:-\d+)?\Z")
 _GOING = ".deleting"
+#: folders beside what could not be moved into the copy ``<id>``: ".not_erased_yet-<id>"
+PARKED = ".not_erased_yet-"
 _TAILS = ("-wal", "-shm", "-journal")
 #: folders of the data folder that may themselves be links to another disk
 _ROOTS = ("system", "system/memory", "sandbox")
@@ -81,21 +90,40 @@ def open_copy(home: Path, cid: str, *, kind: str, files: bool, expires: Optional
     os.chmod(root, 0o700)
     folder = root / cid
     folder.mkdir(mode=0o700, exist_ok=True)
-    if not (folder / MANIFEST).is_file():
-        try:
-            _write(folder / MANIFEST, {"id": cid, "kind": kind, "files": bool(files), "at": time.time(), "expires": expires})
-        except OSError as exc:                  # a full disk: a rename needs no room, and the name holds the date
-            logger.warning("erase: the kept copy has no manifest (%s)", exc)
+    _stamp(folder, kind, files, expires)
     return folder
 
 
+def _stamp(folder: Path, kind: str, files: bool, expires: Optional[float]) -> None:
+    if not (folder / MANIFEST).is_file():
+        try:
+            _write(folder / MANIFEST, {"id": folder.name, "kind": kind, "files": bool(files), "at": time.time(),
+                                       "expires": expires})
+        except OSError as exc:                  # a full disk: a rename needs no room; tried again when all is moved
+            logger.warning("erase: the kept copy has no manifest (%s)", exc)
+
+
+def _is_time(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 4e10
+
+
 def _facts(folder: Path) -> dict:
+    """What is known of a copy. A missing or damaged manifest gives no end date and no kind: such a copy is never deleted
+    by itself and never picked by itself; the owner is told (`start_purging`)."""
     m = _read(folder / MANIFEST)
-    if not m:                                   # unreadable: dated by its name, never kept for ever
-        import calendar
+    at, end, kind = m.get("at"), m.get("expires"), m.get("kind")
+    if _is_time(at) and ((kind == "since" and end is None)
+                         or (kind in ("erase", "since") and _is_time(end) and end >= at + KEEP_S - 60)):
+        in_use = m.get("in_use") if isinstance(m.get("in_use"), list) else []
+        return dict(m, id=folder.name, files=m.get("files") is True, in_use=[str(x) for x in in_use])
+    from .erase_all import SANDBOX_RECORDS
+    try:
         at = calendar.timegm(time.strptime(_ID.match(folder.name).group(1), "%Y%m%dT%H%M%SZ"))
-        m = {"kind": "erase", "files": (folder / "data" / "sandbox").is_dir(), "at": at, "expires": at + KEEP_S}
-    return dict(m, id=folder.name)
+        work = {p.name for p in (folder / "data" / "sandbox").iterdir()} - set(SANDBOX_RECORDS)
+    except (OSError, ValueError, OverflowError):
+        work = ()
+    return {"id": folder.name, "kind": "unknown", "damaged": True, "at": at if _is_time(at) else 0, "expires": None,
+            "files": bool(work) and not (folder / "edited").is_dir(), "in_use": []}
 
 
 def copies(home: Path, now: Optional[float] = None) -> List[dict]:
@@ -116,8 +144,30 @@ def until(m: dict) -> str:
 
 def describe(m: dict) -> str:
     what = ("newer data that was set aside by an undo" if m.get("kind") == "since"
+            else "erased or set-aside data whose own record is damaged" if m.get("damaged")
             else "an erase" + (", projects and files included" if m.get("files") else ""))
     return f"{m['id']}: {what}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(m.get('at') or 0))}, kept {until(m)}"
+
+
+def parked(home: Path, cid: Optional[str] = None) -> List[tuple]:
+    """``(folder, base)`` of what could not be moved into a copy yet (of ``cid``, or of any)."""
+    out = []
+    for base in ("", *_ROOTS):
+        try:
+            found = sorted(p for p in (home / base).iterdir() if p.name.startswith(PARKED))
+        except OSError:
+            continue
+        out += [(p, base) for p in found if valid_id(p.name[len(PARKED):]) and cid in (None, p.name[len(PARKED):])
+                and p.is_dir() and not p.is_symlink()]
+    return out
+
+
+def choose(home: Path, name: str = "") -> tuple:
+    """``(copy or None, every copy)`` for an undo. Without a name: the latest ERASE. Newer data that an undo set aside is
+    put in use only by its id: a second "undo the erase" after a finished one took everything back again."""
+    have = copies(home)
+    pick = [m for m in have if (m["id"] == name if name else m.get("kind") == "erase")]
+    return (pick[0] if pick else None), have
 
 
 # ── moving ─────────────────────────────────────────────────────────────
@@ -135,9 +185,49 @@ def _only_files(folder, names):
     return out
 
 
-def move(src: Path, dst: Path, lift: bool = True) -> None:
+def _drop(p: Path) -> None:
+    """Delete ``p``, protected or not. Only for what is in the copy."""
+    from .erase_all import _unlock
+    if p.is_dir() and not p.is_symlink():
+        _unlock(p)
+        shutil.rmtree(p)
+    else:
+        if getattr(os.lstat(p), "st_flags", 0) and hasattr(os, "lchflags"):
+            os.lchflags(p, 0)
+        p.unlink()
+
+
+def _within(a: Path, b: Path) -> bool:
+    """Is all of ``a`` also in ``b``? (A move to another disk that was cut while it removed the original.)"""
+    x, y = os.lstat(a).st_mode, os.lstat(b).st_mode
+    if not (stat.S_ISREG(x) or stat.S_ISDIR(x) or stat.S_ISLNK(x)):
+        return True                             # a pipe or a socket holds nothing
+    if stat.S_IFMT(x) != stat.S_IFMT(y):
+        return False
+    if stat.S_ISLNK(x):
+        return os.readlink(a) == os.readlink(b)
+    if stat.S_ISREG(x):
+        return os.lstat(a).st_size == os.lstat(b).st_size and _same_part(a, b, 0)
+    return all(os.path.lexists(b / c.name) and _within(c, b / c.name) for c in a.iterdir())
+
+
+def _bring(src: Path, to: Path, lift: bool = True) -> None:
+    """``src`` into a copy at ``to``. What an earlier start took to that place is the owner's data: the same thing is not
+    kept twice, another thing gets a name of its own."""
+    if os.path.lexists(to):
+        if lift and _within(src, to):
+            return _drop(src)
+        n = 2
+        while os.path.lexists(to.with_name(f"{to.name}.{n}")):
+            n += 1
+        to = to.with_name(f"{to.name}.{n}")
+    move(src, to, lift)
+
+
+def move(src: Path, dst: Path, lift: bool = True, across: bool = True) -> None:
     """``src`` whole to ``dst`` (which does not exist). A write-protected entry keeps its protection. ``lift``: False
-    while a program may still run in the workspace: then nothing is changed by path and nothing is copied."""
+    while a program may still run in the workspace: then nothing is changed by path and nothing is copied. ``across``: False
+    never copies."""
     st = os.lstat(src)
     dst.parent.mkdir(parents=True, exist_ok=True)
     folder, flags = stat.S_ISDIR(st.st_mode), getattr(st, "st_flags", 0) if hasattr(os, "lchflags") else 0
@@ -152,23 +242,23 @@ def move(src: Path, dst: Path, lift: bool = True) -> None:
             os.rename(src, dst)
             at = dst
         except OSError as exc:
-            if exc.errno != errno.EXDEV or not lift:
+            if exc.errno != errno.EXDEV or not lift or not across:
                 raise
             part = dst.with_name(dst.name + ".partial")       # another disk: copied, whole or not at all
-            if part.is_dir() and not part.is_symlink():
-                shutil.rmtree(part)
-            else:
-                part.unlink(missing_ok=True)
-            if folder:
-                shutil.copytree(src, part, symlinks=True, ignore=_only_files)
-            else:
-                shutil.copy2(src, part, follow_symlinks=False)
-            os.rename(part, dst)
+            try:
+                if os.path.lexists(part):
+                    _drop(part)
+                if folder:
+                    shutil.copytree(src, part, symlinks=True, ignore=_only_files)
+                else:
+                    shutil.copy2(src, part, follow_symlinks=False)
+                os.rename(part, dst)
+            except OSError:
+                if os.path.lexists(part):       # half a copy only takes the room
+                    _drop(part)
+                raise
             at = dst
-            if folder:
-                shutil.rmtree(src)
-            else:
-                src.unlink()
+            _drop(src)
     finally:
         try:
             if lift and closed:
@@ -227,38 +317,72 @@ def reopen_log(path: Path) -> None:
 
 
 class Aside:
-    """Moves what an erase takes into one copy. ``er`` (erase_all._Eraser) says what is kept; what cannot be moved is
-    left for it to delete and named in ``lost``."""
+    """Moves what an erase takes into one copy. ``er`` (erase_all._Eraser) says what is kept. ``waiting``: could not be
+    moved, but is out of use; ``stuck``: still where it was; ``changed``, ``others``: the same, and no later start tries it."""
 
-    def __init__(self, er, folder: Path):
-        self.er, self.folder, self.data, self.lost = er, folder, folder / "data", []
+    def __init__(self, er, folder: Path, spare=()):
+        self.er, self.folder, self.data, self.spare = er, folder, folder / "data", set(spare)
+        self.waiting, self.stuck, self.others, self.changed = [], [], [], []
 
     def _put(self, p: Path, rel: str, lift: bool = True) -> bool:
-        to = self.data / rel
-        if os.path.lexists(to):                 # a second start: what the first one took is the owner's data
-            return False
         try:
-            move(p, to, lift)
+            _bring(p, self.data / rel, lift)
             return True
         except OSError as exc:
-            self.lost.append(rel)
-            logger.warning("erase: %s could not be kept for an undo (%s)", rel, exc)
+            if os.path.lexists(p):
+                self._park(p, rel, lift, exc)
             return False
+
+    def _park(self, p: Path, rel: str, lift: bool, why: OSError) -> None:
+        base = next((b for b in reversed(_ROOTS) if rel.startswith(b + "/")), "")
+        inner = Path(rel[len(base) + 1:] if base else rel)
+        hold = self.er.home / base / (PARKED + self.folder.name)
+        try:
+            with contextlib.suppress(FileExistsError):
+                hold.mkdir(mode=0o700)
+            fd = os.open(hold, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if os.path.lexists(hold / inner):
+                    raise FileExistsError(errno.EEXIST, "already there")
+                if base == "sandbox":           # a program may still run there: into the folder that was opened
+                    os.rename(p, str(inner), dst_dir_fd=fd)
+                else:
+                    move(p, hold / inner, lift, across=False)
+            finally:
+                os.close(fd)
+            self.waiting.append(rel)
+            logger.warning("erase: %s could not be moved into the copy (%s): put out of use, tried again", rel, why)
+        except OSError as exc:
+            self.stuck.append(rel)
+            logger.warning("erase: %s could not be moved (%s; %s): it stays in use", rel, why, exc)
+            with contextlib.suppress(OSError):
+                hold.rmdir()
+
+    def _skips(self, p: Path, rel: str) -> bool:
+        return self.er.kept(rel) or rel in NOT_KEPT or rel in self.spare or p.name.startswith(PARKED)
 
     def take(self, p: Path) -> None:
         """One entry of the data folder, file by file: something below it may be kept."""
         er, rel = self.er, self.er._rel(p)
-        if er.kept(rel) or rel in NOT_KEPT:
+        if self._skips(p, rel):
             return
         try:
-            mode = os.lstat(p).st_mode
-            if stat.S_ISDIR(mode):
+            st = os.lstat(p)
+            if er.is_stream(st):                # this process writes to it: it stays, its content is copied
+                self.copy(p)
+                return
+            if stat.S_ISDIR(st.st_mode):
+                to = self.data / rel
                 if not os.access(p, os.W_OK | os.X_OK | os.R_OK):
                     os.chmod(p, 0o700)
+                if to.is_dir():
+                    os.chmod(to, 0o700)
                 for child in sorted(p.iterdir()):
                     self.take(child)
+                to.mkdir(parents=True, exist_ok=True)         # an empty one too, with its permissions
+                os.chmod(to, stat.S_IMODE(st.st_mode))
                 return                          # the empty folder is removed by the eraser
-            linked = stat.S_ISLNK(mode) and p.exists()
+            linked = stat.S_ISLNK(st.st_mode) and p.exists()
             if self._put(p, rel):
                 er.gone += 1
                 if linked:
@@ -266,12 +390,56 @@ class Aside:
         except FileNotFoundError:
             pass
         except OSError as exc:
-            self.lost.append(rel)
-            logger.warning("erase: %s could not be kept for an undo (%s)", rel, exc)
+            if not p.is_dir() or not self._below(rel):
+                self.stuck.append(rel)
+            logger.warning("erase: %s could not be moved (%s)", rel, exc)
+
+    def _below(self, rel: str) -> bool:
+        return any(x.startswith(rel + "/") for x in self.waiting + self.stuck)
+
+    def again(self, rel: str, since: float, lift: bool) -> None:
+        """A later start, for one path that is still in use: only when nothing in it changed since."""
+        from .erase_all import _CHANGED_NOTE, _MOVED_NOTE
+        p = self.er.home / rel
+        base = next((b for b in reversed(_ROOTS) if rel.startswith(b + "/")), "")
+        root = os.path.realpath(self.er.home / base)
+        inner = os.path.dirname(rel[len(base) + 1:] if base else rel)
+        if not os.path.lexists(p):
+            return
+        if os.path.realpath(p.parent) != os.path.normpath(os.path.join(root, inner)):
+            self.er.failed.append(rel + _MOVED_NOTE)
+            self.changed.append(rel)
+            return
+        seen = [p] + [Path(top) / n for top, dirs, names in os.walk(p) for n in names] if p.is_dir() else [p]
+        if any(os.lstat(q).st_ctime > since for q in seen if os.path.lexists(q) and not stat.S_ISDIR(os.lstat(q).st_mode)):
+            self.er.failed.append(rel + _CHANGED_NOTE)
+            self.changed.append(rel)
+        elif base == "sandbox":
+            self.entry(p, lift)
+        else:
+            self.take(p)
+
+    def stream(self, fd: int) -> bool:
+        """What this process prints may go to a file, with the same text again: copied before it is emptied."""
+        path, st = _path_of(fd), os.fstat(fd)
+        try:
+            if not path or not os.path.samestat(os.stat(path), st):
+                raise OSError("its path is not known")
+            to = self.folder / "output" / f"{fd}-{os.path.basename(path)}"
+            if st.st_size and not to.exists():
+                to.parent.mkdir(mode=0o700, exist_ok=True)
+                _copy_whole(Path(path), to)
+            return True
+        except OSError as exc:
+            self.others.append(f"the output file {path or fd}")
+            logger.warning("erase: the output file %s was not copied (%s): not emptied", path or fd, exc)
+            return False
 
     def entry(self, p: Path, lift: bool) -> None:
         """One entry of the workspace, whole: one rename, no walk that a running program could lead elsewhere."""
         er, rel, n, out = self.er, self.er._rel(p), 1, []
+        if self._skips(p, rel):
+            return
         try:
             if stat.S_ISDIR(os.lstat(p).st_mode):
                 n = 0
@@ -287,30 +455,28 @@ class Aside:
             er.failed += [f"{er._rel(Path(q))} (a link: what it points to was left)" for q in out]
 
     def log(self, path: Path) -> None:
-        rel = self.er._rel(path)
-        if path.is_file() and not os.path.lexists(self.data / rel):
-            self._put(path, rel)
+        if path.is_file() and path.stat().st_size and (self._put(path, self.er._rel(path)) or not path.exists()):
             reopen_log(path)
             path.touch()
 
-    def copy(self, path: Path) -> None:
-        """A small file that stays in use but loses its content."""
+    def copy(self, path: Path) -> bool:
+        """A small file that stays in use but loses its content. False: it could not be copied, so nothing may go."""
         to = self.data / self.er._rel(path)
         try:
             if path.is_file() and not os.path.lexists(to):
                 to.parent.mkdir(parents=True, exist_ok=True)
-                part = to.with_name(to.name + ".partial")
-                shutil.copy2(path, part)
-                os.rename(part, to)
+                _copy_whole(path, to)
+            return True
         except OSError as exc:
-            self.lost.append(self.er._rel(path))
-            logger.warning("erase: %s could not be kept for an undo (%s)", path, exc)
+            logger.warning("erase: %s could not be copied (%s)", path, exc)
+            return False
 
-    def database(self, db: Path) -> None:
-        """The project database stays in use without its history: this is the one real copy, and it is small."""
+    def database(self, db: Path) -> bool:
+        """The project database stays in use without its history: this is the one real copy, and it is small. False: it
+        could not be made, so the history stays."""
         to = self.folder / "edited" / db.name
         if not db.is_file() or to.exists():
-            return
+            return True
         try:
             to.parent.mkdir(mode=0o700, exist_ok=True)
             part = to.with_name(to.name + ".partial")
@@ -322,9 +488,74 @@ class Aside:
                 src.close()
                 dst.close()
             os.rename(part, to)
+            return True
         except (OSError, sqlite3.Error) as exc:
-            self.lost.append(self.er._rel(db))
-            logger.warning("erase: the history in %s could not be kept for an undo (%s)", db.name, exc)
+            with contextlib.suppress(OSError):
+                to.with_name(to.name + ".partial").unlink(missing_ok=True)
+            logger.warning("erase: the history in %s could not be copied (%s)", db.name, exc)
+            return False
+
+
+def _copy_whole(path: Path, to: Path) -> None:
+    part = to.with_name(to.name + ".partial")
+    try:
+        shutil.copy2(path, part)
+        os.rename(part, to)
+    except OSError:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        raise
+
+
+def _path_of(fd: int) -> str:
+    try:
+        import fcntl
+        if hasattr(fcntl, "F_GETPATH"):
+            return fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0").decode()
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except (ImportError, OSError, ValueError):
+        return ""
+
+
+def settle(home: Path) -> List[str]:
+    """Every start, before the stores open: what an erase could not move goes into its copy now. Returns what went."""
+    from . import erase_all as EA
+    done, quiet = [], None
+    for folder, base in parked(home):
+        if base == "sandbox":
+            if quiet is None:
+                try:
+                    EA._discard_container(home / "sandbox")
+                    quiet = True
+                except OSError as exc:
+                    quiet = False
+                    logger.warning("erase: %s stays for now (%s)", folder.name, exc)
+            if not quiet:
+                continue
+        copy = home / FOLDER / folder.name[len(PARKED):]
+
+        def up(src: Path, rel: str) -> None:
+            for child in sorted(src.iterdir()):
+                r = f"{rel}/{child.name}".lstrip("/")
+                to = copy / "data" / r
+                try:
+                    if base != "sandbox" and child.is_dir() and not child.is_symlink():
+                        up(child, r)
+                        child.rmdir()
+                    else:
+                        _bring(child, to)
+                        done.append(r)
+                except OSError as exc:
+                    logger.warning("erase: %s still not moved into the copy (%s)", r, exc)
+        try:
+            if copy.is_dir():
+                up(folder, base)
+                folder.rmdir()
+            else:                               # its copy has ended (or was deleted): this goes the same way
+                _drop(folder)
+        except OSError as exc:
+            logger.warning("erase: %s stays for now (%s)", folder.name, exc)
+    return done
 
 
 # ── deleting for good ──────────────────────────────────────────────────
@@ -335,19 +566,22 @@ def purge(home: Path, now: Optional[float] = None, everything: bool = False) -> 
     home, left = Path(home), []
     now = time.time() if now is None else now
     wanted = _read(home / "system" / RESTORE_NAME)
-    in_use = () if everything else (wanted.get("copy"), wanted.get("aside"))
+    # what an undo works on stays, also when all of them are to go (`unfinished`; the callers say so)
+    in_use = (wanted.get("copy"), wanted.get("aside")) if not everything or unfinished(home) else ()
     try:
         found = sorted((home / FOLDER).iterdir())
     except OSError:
-        return []
+        found = []
     for p in found:
         name = p.name.removesuffix(_GOING)
         if not _ID.match(name) or p.is_symlink() or not p.is_dir():
             continue
+        if name in in_use:
+            continue
         if p.name == name:
             if not everything:
                 end = _facts(p).get("expires")
-                if name in in_use or end is None or end > now:
+                if end is None or end > now:
                     continue
             try:
                 p = p.rename(p.with_name(name + _GOING))      # from here on it is no copy to put back
@@ -358,7 +592,41 @@ def purge(home: Path, now: Optional[float] = None, everything: bool = False) -> 
         except OSError as exc:
             logger.warning("erase: %s not unlocked (%s)", p, exc)
         shutil.rmtree(p, onerror=lambda _f, path, exc: left.append(os.path.relpath(path, home)))
+        for q, base in parked(home, name):      # (in the workspace a program may run: no protection is lifted by path)
+            if base != "sandbox":
+                with contextlib.suppress(OSError):
+                    _unlock(q)
+            shutil.rmtree(q, onerror=lambda _f, path, exc: left.append(os.path.relpath(path, home)))
     return left
+
+
+def _ticks() -> float:
+    """Seconds that pass whether the clock is set or not, sleep included."""
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
+def follow_clock(home: Path, by: float) -> None:
+    """The computer's clock was set ``by`` seconds forward (or back) while the agent ran: the dates of the copies move
+    with it, so the seven days stay seven days."""
+    for p, _m in [(home / FOLDER / m["id"] / MANIFEST, m) for m in copies(home, now=0) if not m.get("damaged")]:
+        m = _read(p)
+        try:
+            _write(p, dict(m, at=m["at"] + by, **({"expires": m["expires"] + by} if m.get("expires") is not None else {})))
+        except OSError as exc:
+            logger.warning("erase: the dates of %s were not moved with the clock (%s)", p.parent.name, exc)
+
+
+def _tell_damaged(home: Path, log) -> None:
+    """A copy without a readable record is never deleted by itself: said once."""
+    from .autonomous_activity import SEVERITY_NOTIFY
+    for m in copies(home):
+        told = home / FOLDER / m["id"] / "told"
+        if m.get("damaged") and not told.exists() and log.record(
+                "erase_all", f"The record of the kept copy {m['id']} is missing or damaged, so I cannot tell when its 7 days end. "
+                f"It stays until you say 'delete the erased copy for good'; 'undo the erase {m['id']}' puts it back.",
+                severity=SEVERITY_NOTIFY):
+            with contextlib.suppress(OSError):
+                told.touch()
 
 
 def start_purging(context) -> bool:
@@ -370,10 +638,20 @@ def start_purging(context) -> bool:
         return False
 
     async def loop():
-        said = False
+        said, wall, ticks = False, time.time(), _ticks()
+        log = getattr(context, "activity_log", None)
         while True:
-            left = await asyncio.to_thread(purge, home)
-            log = getattr(context, "activity_log", None)
+            try:
+                now, t = time.time(), _ticks()
+                jump, wall, ticks = (now - wall) - (t - ticks), now, t
+                if abs(jump) > PURGE_EVERY_S:
+                    await asyncio.to_thread(follow_clock, home, jump)
+                left = await asyncio.to_thread(purge, home)
+                if log is not None:
+                    await asyncio.to_thread(_tell_damaged, home, log)
+            except Exception:  # noqa: BLE001 — the next hour tries again
+                logger.exception("erase: the kept copies were not looked at")
+                left = []
             if left and not said and log is not None:
                 from .autonomous_activity import SEVERITY_NOTIFY
                 said = bool(log.record("erase_all", f"The kept copy of what you erased should be deleted by now, but {len(left)} "
@@ -385,43 +663,80 @@ def start_purging(context) -> bool:
 
 # ── putting it back ────────────────────────────────────────────────────
 
-def request_restore(home: Path, cid: str) -> None:
+def unfinished(home: Path) -> dict:
+    """The undo that has begun and not ended, or {}."""
+    m = _read(home / "system" / RESTORE_NAME)
+    return m if m.get("phase") in ("aside", "back", "join") and m.get("home") == str(home.resolve()) else {}
+
+
+def request_restore(home: Path, cid: str) -> str:
+    """Returns the copy the next start puts back: the one asked for, or the one of an undo that has begun. Starting that
+    one over took the half it had put back for new data and swapped the two."""
     from .erase_all import REQUEST_NAME
     (home / "system").mkdir(parents=True, exist_ok=True)
     (home / "system" / REQUEST_NAME).unlink(missing_ok=True)      # the later word counts
+    begun = unfinished(home)
+    if begun:
+        return str(begun.get("copy"))
     now = time.time()
     _write(home / "system" / RESTORE_NAME, {"home": str(home.resolve()), "copy": cid, "aside": new_id(home, now),
-                                            "at": now, "phase": "aside"})
+                                            "at": now, "phase": "asked"})
+    return cid
+
+
+def drop_request(home: Path) -> None:
+    for p in (home / "system").glob(RESTORE_NAME + "*"):
+        p.unlink(missing_ok=True)
 
 
 def _has_files(folder: Path) -> bool:
-    return any(names or any(os.path.islink(os.path.join(top, d)) for d in dirs) for top, dirs, names in os.walk(folder))
+    """A folder that cannot be read (a path too long for this system) counts as one with files: nothing is lost by it."""
+    bad: list = []
+    return any(names or any(os.path.islink(os.path.join(top, d)) for d in dirs)
+               for top, dirs, names in os.walk(folder, onerror=bad.append)) or any(
+                   not isinstance(e, FileNotFoundError) for e in bad)
 
 
 class _Restore:
-    def __init__(self, home: Path, req: dict, folder: Path):
+    def __init__(self, home: Path, req: dict, folder: Path, streams=()):
         from .erase_all import _Eraser
         self.home, self.req = home, req
-        self.old, self.files = folder, bool(_facts(folder).get("files"))
+        facts = _facts(folder) if folder.is_dir() else {}
+        # (what the erase could not move was in use all the time: it is not "newer data")
+        self.old, self.in_use = folder, facts.get("in_use") or req.get("in_use") or []
+        self.files = req["files"] if isinstance(req.get("files"), bool) else facts.get("files") is True
         self.new = home / FOLDER / req["aside"]
-        self.er, self.back, self.left = _Eraser(home, self.files), 0, []
+        self.er, self.back, self.left = _Eraser(home, self.files, streams), 0, []
 
-    def phase(self, name: str, **more) -> None:
-        self.req.update(more, phase=name)
+    def _step(self, name: str) -> Path:
+        return self.home / "system" / f"{RESTORE_NAME}.{name}"
+
+    def begin(self) -> None:
+        """Every later step is written down before the first file moves: going on to it is then one rename, which a full
+        disk does not stop. Without that the agent ran on, and the next start did the step before over again."""
+        self.req.update(units=self._units(), files=self.files, in_use=self.in_use)
+        for name in ("back", "join"):
+            _write(self._step(name), dict(self.req, phase=name))
+        self.req["phase"] = "aside"
         _write(self.home / "system" / RESTORE_NAME, self.req)
+
+    def phase(self, name: str) -> None:
+        os.replace(self._step(name), self.home / "system" / RESTORE_NAME)
+        self.req["phase"] = name
 
     def set_aside(self) -> None:
         """1: what the agent holds now, by the same rule as the erase."""
         from . import erase_all as EA
         er, system, box = self.er, self.home / "system", self.home / "sandbox"
-        aside = Aside(er, open_copy(self.home, self.req["aside"], kind="since", files=self.files, expires=None))
+        aside = Aside(er, open_copy(self.home, self.req["aside"], kind="since", files=self.files, expires=None),
+                      spare=self.in_use)
         quiet = True
         if self.files:
             n = len(er.failed)
             er.attempt("the sandbox container", EA._discard_container, box)
             quiet = len(er.failed) == n
         for p in er.listing(system):
-            if p.name not in (RESTORE_NAME, EA.REPORT_NAME, EA.LOG_NAME, "memory"):
+            if p.name not in (EA.REPORT_NAME, EA.LOG_NAME, "memory") and not p.name.startswith(RESTORE_NAME):
                 aside.take(p)
         for p in er.listing(system / "memory") + [self.home / n for n in EA.TOP_LEVEL]:
             aside.take(p)
@@ -435,8 +750,11 @@ class _Restore:
         work = ["sandbox"] + [k for k in KEEP_WITH_FILES if not k.startswith("system/memory/")]
 
         def held(rels):
-            return any(os.path.lexists(p) and (not p.is_dir() or _has_files(p))
-                       for p in (self.old / "data" / r for r in rels))
+            places = [self.old / "data" / r for r in rels]
+            for folder, base in parked(self.home, self.old.name):
+                places += [folder / r[len(base):].lstrip("/") for r in rels if (r + "/").startswith(base + "/")]
+                places += [folder for r in rels if base.startswith(r + "/")]
+            return any(os.path.lexists(p) and (not p.is_dir() or _has_files(p)) for p in places)
         return (memory if held(memory) else []) + (work if self.files and held(work) else [])
 
     def put_back(self, src: Path, rel: str = "") -> None:
@@ -452,9 +770,14 @@ class _Restore:
                     self.back += n
                 elif real and (r in _ROOTS or (d.is_dir() and not d.is_symlink())):
                     d.mkdir(exist_ok=True)
+                    mode = stat.S_IMODE(os.lstat(child).st_mode)
+                    if mode & 0o700 != 0o700:
+                        os.chmod(child, 0o700)
                     self.put_back(child, r)
                     if not any(child.iterdir()):
                         child.rmdir()
+                    if r not in _ROOTS:
+                        os.chmod(d, mode)
                 elif r.endswith(ROWS) and d.is_file() and not d.is_symlink():
                     join_rows(child, d, live=d)
                     self.back += 1
@@ -522,19 +845,25 @@ class _Restore:
 
     def run(self) -> dict:
         system = self.home / "system"
+        if self.req.get("phase") == "asked":
+            self.begin()
         if self.req.get("phase") == "aside":
             self.set_aside()
-            self.phase("back", units=self._units())
+            self.phase("back")
         if self.req.get("phase") == "back":
             if (self.old / "data").is_dir():
                 self.put_back(self.old / "data")
+            for folder, base in parked(self.home, self.old.name):         # what never got into the copy
+                self.put_back(folder, base)
+                with contextlib.suppress(OSError):
+                    folder.rmdir()
             reopen_log(system / "ghost-agent.log")
             self.phase("join")
         if (self.new / "data").is_dir():
             self.join(self.new / "data")
         self.er.attempt("the history of the projects", self.projects)
         for folder in (self.old, self.new):
-            if not _has_files(folder / "data") and not (folder / "edited").is_dir():
+            if not _has_files(folder / "data") and not (folder / "edited").is_dir() and not parked(self.home, folder.name):
                 shutil.rmtree(folder, ignore_errors=True)
         return {"ok": True, "undo": True, "copy": self.old.name, "back": self.back, "files": self.files,
                 "failed": list(dict.fromkeys(self.left + [f for f in self.er.failed if "(a link: " not in f])),
@@ -597,7 +926,7 @@ def _render_projects(home: Path) -> None:
             store.render_project_map(pid)
 
 
-def run_restore(home: Path) -> Optional[dict]:
+def run_restore(home: Path, streams=()) -> Optional[dict]:
     """erase_all.run_if_requested, first thing: put a copy back when that was asked. Each step can be repeated; the
     step reached is on disk, so a start after a crash never sets the old data aside as if it were new."""
     from .erase_all import REPORT_NAME, _finish
@@ -610,16 +939,20 @@ def run_restore(home: Path) -> Optional[dict]:
             or not (folder.is_dir() or req.get("phase") == "join")):
         return _finish(home / "system", {"ok": False, "undo": True, "failed": []}, marker=RESTORE_NAME)
     try:
-        report = _Restore(home, req, folder).run()
+        report = _Restore(home, req, folder, streams).run()
     except Exception as exc:  # noqa: BLE001 — an error here would end every start; the request stays, nothing is lost
         logger.exception("undo: stopped halfway")
-        report = {"ok": False, "undo": True, "halfway": f"{type(exc).__name__}: {exc}", "failed": []}
+        report = {"ok": False, "undo": True, "halfway" if unfinished(home) else "not_begun": f"{type(exc).__name__}: {exc}",
+                  "failed": []}
         try:
             _write(home / "system" / REPORT_NAME, report)
         except OSError:
             pass
         return report
-    return _finish(home / "system", report, marker=RESTORE_NAME)
+    _finish(home / "system", report, marker=RESTORE_NAME)
+    with contextlib.suppress(OSError):
+        drop_request(home)
+    return report
 
 
 def after_erase(home: Path, aside: Optional[Aside]) -> dict:
@@ -627,32 +960,57 @@ def after_erase(home: Path, aside: Optional[Aside]) -> dict:
     and an erase for good deletes every copy."""
     if aside is None:
         return {"still_kept": len(purge(home, everything=True))}
+    out = {"not_yet": aside.waiting, "in_use": aside.stuck + aside.others}
+    now = time.time()
+    _stamp(aside.folder, "erase", aside.er.files, now + KEEP_S)
     for m in copies(home):
-        if m.get("expires") is None:
-            _write(home / FOLDER / m["id"] / MANIFEST, dict(m, expires=time.time() + KEEP_S))
-    if not _has_files(aside.folder / "data") and not (aside.folder / "edited").is_dir():
+        folder = home / FOLDER / m["id"]
+        try:
+            if m.get("expires") is None and m["id"] != aside.folder.name:
+                _write(folder / MANIFEST, {"id": m["id"], "kind": "since" if m.get("damaged") else m["kind"], "files": m["files"],
+                                           "at": min(m["at"], now), "expires": now + KEEP_S})
+            elif m["id"] == aside.folder.name and not m.get("damaged") and m["in_use"] != aside.stuck + aside.changed:
+                _write(folder / MANIFEST, dict(m, in_use=aside.stuck + aside.changed))
+        except OSError as exc:                  # a full disk: it is kept longer, never a start that ends here
+            logger.warning("erase: the end date of %s was not written (%s)", m["id"], exc)
+    if not _has_files(aside.folder / "data") and not (aside.folder / "edited").is_dir() and not aside.waiting:
         shutil.rmtree(aside.folder, ignore_errors=True)
-        return {"not_kept": aside.lost}
-    return {"until": _facts(aside.folder)["expires"], "not_kept": aside.lost}
+        return out
+    return dict(out, until=_facts(aside.folder)["expires"], copy=aside.folder.name)
 
 
 def how_to_undo(report: dict) -> str:
     out = ""
-    if report.get("until"):
-        out = (f" It can be undone {until({'expires': report['until']})}: say 'undo the erase', or run scripts/undo_erase.py. "
-               "Until then the erased data lies in a folder nothing of mine reads. To delete it now, say 'delete the "
-               "erased copy for good'.")
+    if report.get("copy"):
+        out = (" It can be undone " + (until({"expires": report["until"]}) if report.get("until") else
+                                       "(its end date could not be written, so the copy stays until you have it deleted)")
+               + ": say 'undo the erase', or run scripts/undo_erase.py. Until then the erased data lies in a folder nothing of "
+                 "mine reads. To delete it now, say 'delete the erased copy for good'.")
     elif "still_kept" in report:
         out = " Deleted for good, with every kept copy of an earlier erase: it cannot be undone."
         if report["still_kept"]:
             out += f" {report['still_kept']} item(s) of an earlier copy could not be deleted; I try again every hour."
-    if report.get("not_kept"):
-        n = report["not_kept"]
-        out += f" Deleted without a copy, so not part of an undo ({len(n)}): {', '.join(n[:5])}{' …' if len(n) > 5 else ''}."
+    return out
+
+
+def not_erased(report: dict) -> str:
+    """Said first: an owner who erased for privacy must not read "erased" over what is still there."""
+    wait, use = report.get("not_yet") or [], report.get("in_use") or []
+    out = ""
+    if wait:
+        out += (f" NOT ERASED YET ({len(wait)}): {', '.join(wait)}. This is still on the disk where it was: it could not be moved "
+                "into the kept copy, and nothing is deleted that is not in it. I put it out of use and try again at every start; it "
+                "is deleted together with the copy.")
+    if use:
+        out += (f" NOT ERASED AND STILL IN USE ({len(use)}): {', '.join(use)}. This could not be moved at all"
+                + ("; I try it again at my next start." if report.get("final", True) is False else ", and I stop trying.")
+                + " Asking me to delete everything for good removes it without a copy.")
     return out
 
 
 def summary(report: dict) -> str:
+    if report.get("not_begun"):
+        return (f"The undo of the erase could not begin ({report['not_begun']}). Nothing was changed; I try it at my next start.")
     if report.get("halfway"):
         return (f"The undo of the erase stopped halfway ({report['halfway']}). Nothing was deleted; I go on with it at my next "
                 "start.")
