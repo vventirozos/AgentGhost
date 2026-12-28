@@ -1271,7 +1271,8 @@ def _jobs(monkeypatch):
                 j["state"] = "cancelled"
                 return True, "stopped"
         return False, "nothing to cancel"
-    monkeypatch.setattr(J, "get_job_supervisor", lambda _s: SimpleNamespace(list_entries=lambda: jobs, cancel=cancel))
+    monkeypatch.setattr(J, "get_job_supervisor", lambda _s: SimpleNamespace(list_entries=lambda: [dict(j) for j in jobs],
+                                                                        cancel=cancel))
 
     def start(kw, **more):
         jobs.append({"id": f"job-{len(jobs) + 1}", "state": "running", "started_by": kw["request_id"],
