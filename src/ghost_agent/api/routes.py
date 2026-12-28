@@ -2586,6 +2586,7 @@ async def save_workspace(request: Request):
                 from ..tools.file_system import (read_bytes_nofollow_fd,
                                                  walk_nofollow)
                 _save_room = _load_path_room(sandbox_dir)
+                _too_big = _past_the_save_limit(sandbox_dir, _MAX_WORKSPACE_SAVE_BYTES)
                 for dirpath, file_names, _dir_fd in walk_nofollow(sandbox_dir):
                     _rel_dir = Path(dirpath).relative_to(sandbox_dir)
                     # Left out by design, as the load keeps it: the TOP-LEVEL
@@ -2644,6 +2645,12 @@ async def save_workspace(request: Request):
                     for file_name in file_names:
                         file_path = Path(dirpath) / file_name
                         arcname = f"sandbox/{file_path.relative_to(sandbox_dir)}"
+                        if str(file_path) in _too_big:
+                            omitted.append({
+                                "path": str(file_path.relative_to(sandbox_dir)), "partial": False,
+                                "reason": f"left out for its size ({_too_big[str(file_path)] / (1024 * 1024):,.0f} MB): a save "
+                                          f"holds {_MAX_WORKSPACE_SAVE_BYTES // (1024 * 1024)} MB in all"})
+                            continue
                         try:
                             # `follow_symlinks=False`: the listing already
                             # excluded links, and this must not become the
@@ -3248,6 +3255,27 @@ async def _upload_source(upload: UploadFile):
         raise HTTPException(status_code=413, detail=too_large("The file", size, max_upload_bytes()))
     await upload.seek(0)
     return src
+
+
+def _past_the_save_limit(sandbox_dir: Path, cap: int) -> dict:
+    """§5BA: ``{path: size}`` of the largest files, as many as must stay out for the rest to fit a workspace save. One
+    file can be 1 GB since then, and that one made every save fail."""
+    from ..tools.file_system import walk_nofollow
+    sizes = []
+    for folder, names, dir_fd in walk_nofollow(sandbox_dir):
+        if Path(folder).relative_to(sandbox_dir).parts[:1] == ("acquired_skills",):
+            continue
+        for name in names:
+            try:
+                sizes.append((os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_size, str(Path(folder) / name)))
+            except OSError:
+                continue
+    total, out = sum(size for size, _ in sizes), {}
+    for size, path in sorted(sizes, reverse=True):
+        if total <= cap:
+            break
+        out[path], total = size, total - size
+    return out
 
 
 def _wipe_item(sandbox_dir: Path, item: Path) -> None:

@@ -82,19 +82,39 @@ def too_large(what: str, size, cap: int) -> str:
     return f"{what} is too large" + (f" ({mb(size)})" if size else "") + f": the limit is {mb(cap)}."
 
 
-def no_room(size: int):
-    """Why an upload of ``size`` bytes does not fit, or None. It is on disk twice while it is stored: the received
-    copy and the one in the sandbox."""
+#: sizes of the uploads that are being received or stored now
+_in_flight: list = []
+
+
+def no_room(size: int, target=None):
+    """Why an upload of ``size`` bytes does not fit, or None. It is received into the temp folder and then written to
+    ``target`` (the sandbox): twice on one disk, or once on each of two. Uploads under way count whole: a part of them
+    may be on the disk already, which errs on the side of room for the databases."""
     import shutil
     import tempfile
+    disks = {}                                  # by total size: two volumes of one APFS pool share their free space
+    for folder in (tempfile.gettempdir(), target or tempfile.gettempdir()):
+        try:
+            use = shutil.disk_usage(folder)
+        except OSError:
+            use = None
+        if use is not None:
+            disk = disks.setdefault(use.total, [use.free, 0])
+            disk[:] = [min(disk[0], use.free), disk[1] + 1]
+    for free, copies in disks.values():
+        need = copies * (size + sum(_in_flight)) + DISK_RESERVE_BYTES
+        if free < need:
+            return (f"Not enough free disk space for this upload: {free / (1024 * 1024):,.0f} MB are free, it needs "
+                    f"{need / (1024 * 1024):,.0f} MB while it is stored"
+                    + (f" beside {len(_in_flight)} other upload(s) under way" if _in_flight else "") + ".")
+    return None
+
+
+def _sandbox_of(scope):
     try:
-        free = shutil.disk_usage(tempfile.gettempdir()).free
-    except OSError:
+        return str(scope["app"].state.agent.context.sandbox_dir)
+    except (KeyError, AttributeError):
         return None
-    if free >= 2 * size + DISK_RESERVE_BYTES:
-        return None
-    return (f"Not enough free disk space for this upload: {free / (1024 * 1024):,.0f} MB are free, it needs "
-            f"{(2 * size + DISK_RESERVE_BYTES) / (1024 * 1024):,.0f} MB while it is stored.")
 
 
 def max_json_bytes() -> int:
@@ -196,10 +216,13 @@ class BodySizeLimitMiddleware:
             )(scope, receive, send)
             return
         # an undeclared size (chunked) counts as the most it may be only when the disk could not take that
-        full = no_room(declared if declared is not None else cap) if is_file else None
+        takes = declared if declared is not None else cap
+        full = no_room(takes, _sandbox_of(scope)) if is_file else None
         if full:
             await JSONResponse({"error": full}, status_code=507)(scope, receive, send)
             return
+        if is_file:
+            _in_flight.append(takes)
 
         received = 0
         response_started = False
@@ -232,3 +255,6 @@ class BodySizeLimitMiddleware:
                           f"Request body too large (> {exc.cap} byte cap)"},
                 status_code=413,
             )(scope, receive, send)
+        finally:
+            if is_file:
+                _in_flight.remove(takes)

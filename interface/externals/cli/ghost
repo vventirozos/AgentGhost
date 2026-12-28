@@ -67,6 +67,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 import warnings
+import zipfile
 
 # This process writes escape sequences and rendered frames to the terminal, so
 # a library DeprecationWarning is not a note — it is corruption printed into
@@ -3418,6 +3419,14 @@ class GhostCLI:
             status, size = self.api.workspace_save(self.history, dest)
         if status == 200:
             self.notice(f"✓ workspace saved → {dest} ({size:,} bytes)", "ok")
+            try:                                # §5BA: what is not in it (too large, unreadable, a link)
+                with zipfile.ZipFile(dest) as z:
+                    out = json.loads(z.read("omitted.json")) if "omitted.json" in z.namelist() else []
+            except (OSError, ValueError, zipfile.BadZipFile):
+                out = []
+            if out:
+                self.notice(f"{len(out)} not in it, omitted.json lists them all: "
+                            + "; ".join(f"{o.get('path')} ({o.get('reason')})" for o in out[:5]), "notice")
         else:
             # Same as /download: dest was never opened, so unlinking it here
             # destroyed an unrelated pre-existing file of that name.

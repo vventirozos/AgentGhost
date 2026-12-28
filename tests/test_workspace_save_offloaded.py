@@ -59,10 +59,12 @@ def test_save_returns_valid_zip(tmp_path):
     assert session["scratchpad"] == {"k": "v"}
 
 
-def test_save_rejects_oversized_workspace(tmp_path, monkeypatch):
+def test_save_rejects_a_workspace_that_grows_past_the_limit(tmp_path, monkeypatch):
+    """§5BA: a file that is too large from the start is left out; the limit still ends a save that grows meanwhile."""
     sb = tmp_path / "sandbox"
     sb.mkdir()
     (sb / "big.bin").write_bytes(b"x" * 2048)
+    monkeypatch.setattr(routes, "_past_the_save_limit", lambda box, cap: {})        # it was small when looked at
     # Drop the cap below the file size so the ceiling trips deterministically.
     monkeypatch.setattr(routes, "_MAX_WORKSPACE_SAVE_BYTES", 1024)
 

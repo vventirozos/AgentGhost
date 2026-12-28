@@ -127,9 +127,15 @@
   <p id="5ba">
     <strong>A batch of pictures waits as long as its line needs (&sect;5BA, 2026-12-28).</strong> Of 17
     pictures sent to a vision node that reads 3 at a time, six were dropped after the fixed 90&nbsp;s.
-    <code>vision_analysis</code> now passes <code>queue_wait=True</code>: the wait is 90&nbsp;s for each round
-    in front of the call (<code>queue_wait_s</code>), at most 780&nbsp;s and never past what the request has
-    left. Calls in the background keep the fixed wait. When every vision node was only busy, the error is a
+    <code>vision_analysis</code> now passes <code>queue_wait=True</code>: for each round in front of the call the wait is
+    the longest time one answer may take (<code>GHOST_VISION_TIMEOUT</code>, 300&nbsp;s; <code>queue_wait_s</code>),
+    at most 780&nbsp;s and never past what the request has left. What the 780&nbsp;s still lose: a picture whose turn
+    comes later than that. With 17 pictures, 3 at a time, the last two start after five rounds, so they are lost when
+    one answer takes longer than 156&nbsp;s. Every lost picture is named in its own result
+    (<a href="../pictures/vision.html#5ba">vision</a>). Background calls (<code>is_background</code>) keep the
+    fixed wait. The calls of a turn that no person sent (a project task, a scheduled run, a sub-agent, a job's
+    follow-up, a test) stand back: they join the line only when nobody is in it and a slot is free, so a picture the
+    owner sends goes before all of theirs that still wait (<code>stand_back</code>). When every vision node was only busy, the error is a
     <code>NodeSaturated</code> that says so, not "offline".
   </p>
 

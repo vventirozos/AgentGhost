@@ -1958,10 +1958,7 @@ class SandboxJobSupervisor:
             if _tool_stop_requested():
                 # §4RZ step 5: the owner stopped this call; the turn goes on
                 pid = pid or self._read_pid(jid) or launcher_pid
-                pretty_log("Job Stopped", f"{jid} stopped by the user mid-run: {str(cmd)[:70]}",
-                           icon=Icons.STOP)
-                return self._kill_and_return(jid, pid, 130, cleanup_paths=cleanup_paths,
-                                             on_killed=lambda: _tool_stop_note_killed("execute"))
+                return self._stopped(jid, pid, cmd, cleanup_paths)
             if now - started >= budget:
                 break
             if now >= next_probe:
@@ -2074,6 +2071,8 @@ class SandboxJobSupervisor:
         progressing = self._progressing(now, last_growth, io_samples,
                                         io_now, window)
         quiet = not progressing and self._computing(pid)
+        if _tool_stop_requested():                 # §5BA: pressed during that look
+            return self._stopped(jid, pid, cmd, cleanup_paths)
         if not progressing and not quiet:
             pretty_log(
                 "Job Not Promoted",
@@ -2093,6 +2092,12 @@ class SandboxJobSupervisor:
             return self._kill_and_return(jid, pid, 124,
                                         cleanup_paths=cleanup_paths)
         return self._read_log(jid), 0, entry
+
+    def _stopped(self, jid: str, pid, cmd: str, cleanup_paths):
+        """The owner stopped the call that runs this command."""
+        pretty_log("Job Stopped", f"{jid} stopped by the user mid-run: {str(cmd)[:70]}", icon=Icons.STOP)
+        return self._kill_and_return(jid, pid, 130, cleanup_paths=cleanup_paths,
+                                     on_killed=lambda: _tool_stop_note_killed("execute"))
 
     def _kill_and_return(self, jid: str, pid, code: int, cleanup_paths=None, on_killed=None):
         """Kill the job and return its output. The log is dropped ONLY when

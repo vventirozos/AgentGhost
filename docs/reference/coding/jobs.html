@@ -329,7 +329,9 @@ STDOUT/STDERR:
   killed at 600&nbsp;s with all its work. A command that is quiet at the budget
   is now watched for 3&nbsp;seconds (<code>_computing</code>); when its own
   processes use at least half a core it goes on as a job marked
-  <code>quiet</code>, with the ordinary lifetime cap. Only one such job runs at
+  <code>quiet</code>, with the ordinary lifetime cap. A stop pressed during
+  that look ends it like any other. A project task on autopilot waits for such a job as for any other, and its next
+  turn may read the result: the turns of one task count as one worker (<code>job_visible_to_caller</code>). Only one such job runs at
   a time; the next one is killed at the budget as before. The result tells the
   model that this is a long calculation or a loop that never ends. So an endless
   loop now costs one core and one of the three job places for at most 45

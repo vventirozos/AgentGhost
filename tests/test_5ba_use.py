@@ -546,10 +546,14 @@ class _VisionNode:
 
 @pytest.fixture
 def looks(monkeypatch, tmp_path):
-    """``looks(n, takes, per_round)``: n pictures sent at once to a node that reads 3 at a time; the time scale is 1/200."""
+    """``looks(n, takes, per_round)``: n pictures sent at once to a node that reads 3 at a time; the time scale is 1/200.
+    ``then``: one more picture, the owner's, once they are in line."""
     from PIL import Image
 
-    def run(n, takes, per_round, bound=None):
+    def run(n, takes, per_round, bound=None, timeout=None, who="req-elena-1", then=False):
+        if timeout is not None:
+            monkeypatch.setattr(V, "_VISION_TIMEOUT_S", timeout)
+        monkeypatch.setattr(L, "_STAND_BACK_LOOK_S", 0.01)
         client = LLMClient(upstream_url="http://127.0.0.1:9")
         node = _VisionNode(3, takes)
         client.vision_clients = [{"url": "http://127.0.0.1:7", "model": "Eye", "client": node}]
@@ -562,17 +566,51 @@ def looks(monkeypatch, tmp_path):
             names.append(f"p{i:02d}.png")
             Image.new("RGB", (8, 8), (i, 0, 0)).save(tmp_path / names[-1])
 
+        async def look(x, rid):
+            request_id_context.set(rid)                 # (each look is a task: its own context)
+            out = await V.tool_vision_analysis(action="describe_picture", target=x, llm_client=client,
+                                               sandbox_dir=tmp_path)
+            read.append(x)
+            return out
+        read = []
+
         async def go():
-            return await asyncio.gather(*(V.tool_vision_analysis(action="describe_picture", target=x, llm_client=client,
-                                                                 sandbox_dir=tmp_path) for x in names))
-        return names, asyncio.run(go()), node
+            batch = [asyncio.create_task(look(x, who)) for x in names[1 if then else 0:]]
+            if then:
+                await asyncio.sleep(takes / 2)
+                batch.insert(0, asyncio.create_task(look(names[0], "req-elena-2")))
+            out = await asyncio.gather(*batch)
+            assert not client._node_waiting["http://127.0.0.1:7"] and not client._node_behind["http://127.0.0.1:7"]
+            return out
+        out = asyncio.run(go())
+        return (names, out, node, read) if then else (names, out, node)
     return run
 
 
-def test_every_picture_of_a_large_batch_is_read(looks):
-    """Fails where the wait is the same for the first and the seventeenth: the last six were dropped after 90 s."""
-    _names, out, node = looks(17, 0.1, 0.25)
+@pytest.mark.parametrize("who", ["req-elena-1", "sub-ptask-abc-1"])
+def test_every_picture_of_a_large_batch_is_read(looks, who):
+    """Fails where the wait is the same for the first and the seventeenth (the last six were dropped after 90 s), or
+    where a round in the line is priced below what one answer takes. In production seconds: an answer 135, the node's
+    wait 90, an answer's limit 300, the most a line may take 780."""
+    _names, out, node = looks(17, 135 / 200, 90 / 200, bound=780 / 200, timeout=300 / 200, who=who)
     assert ["a red boat" in o for o in out] == [True] * 17 and node.peak == 3
+
+
+@pytest.mark.parametrize("who,place", [("sub-ptask-abc-1", 6), ("sched-abc", 6), ("req-elena-1", 11)])
+def test_the_owners_picture_goes_before_an_unattended_batch(looks, who, place):
+    """Fails where the line is first come first served whoever waits: a picture sent behind a task's seventeen waited
+    343 s. Three are being looked at, so it is among the second three; two batches of the owner keep their order."""
+    names, out, node, read = looks(11, 0.15, 0.25, who=who, then=True)
+    assert all("a red boat" in o for o in out) and node.peak == 3
+    assert (read.index(names[0]) < 6) is (place == 6)
+
+
+def test_an_unattended_call_that_gets_no_turn_says_so_in_time(looks):
+    """Fails where a call that lets others go first waits past the end of its wait."""
+    t = time.monotonic()
+    _names, out, _node = looks(6, 1.0, 0.1, bound=0.2, who="sched-abc")
+    unread = [o for o in out if "a red boat" not in o]
+    assert len(unread) == 3 and all(o.reason_code == "vision_node_busy" for o in unread) and time.monotonic() - t < 3
 
 
 def test_a_picture_that_got_no_turn_says_which_and_that_the_node_is_busy(looks):
@@ -589,7 +627,7 @@ def test_the_wait_grows_with_the_line_and_has_an_end(monkeypatch):
     """Fails where a long line parks a request past its own deadline."""
     from ghost_agent.tools import image_gen
     monkeypatch.setattr(image_gen, "_request_time_left", lambda: None)
-    assert L.queue_wait_s(90, 0, 3) == 90 and L.queue_wait_s(90, 14, 3) == 450 and L.queue_wait_s(90, 900, 3) == 780
+    assert L.queue_wait_s(900, 0, 3) == 780 and L.queue_wait_s(90, 0, 3) == 90 and L.queue_wait_s(90, 14, 3) == 450 and L.queue_wait_s(90, 900, 3) == 780
     monkeypatch.setattr(image_gen, "_request_time_left", lambda: 200.0)
     assert L.queue_wait_s(90, 14, 3) == 140
 
@@ -744,6 +782,109 @@ def test_an_upload_the_disk_cannot_take_is_refused_first(tmp_path, iface, monkey
     assert r.status_code != 507
 
 
+
+@pytest.mark.parametrize("which", ["agent", "page"])
+def test_uploads_under_way_count_until_they_end(tmp_path, iface, monkeypatch, which):
+    """Fails where four uploads of 1 GB are each let in because each fits alone, or where one that ended (or was
+    refused) goes on counting."""
+    import shutil
+    mod = BL if which == "agent" else iface
+    held = BL._in_flight if which == "agent" else iface._uploads_in_flight
+    gb = 1024 ** 3                               # room for two beside the 1 GB that stays free; the agent stores two copies
+    free = (5 if which == "agent" else 3) * gb
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(total=10 ** 12, used=0, free=free))
+    sent = []
+
+    async def inner(scope, receive, send):
+        sent.append(await call(gb))                       # the next one while this is received
+        raise RuntimeError("the connection broke")
+    app = mod.BodySizeLimitMiddleware(inner)
+
+    async def call(size):
+        out = []
+
+        async def send(m):
+            out.append(m)
+        scope = {"type": "http", "method": "POST", "path": "/api/upload",
+                 "headers": [(b"content-length", str(size).encode()),
+                             (b"content-type", b"multipart/form-data; boundary=B")]}
+        try:
+            await app(scope, None, send)
+        except RuntimeError:
+            return "let in"
+        return out[0]["status"]
+    for _ in range(2):
+        assert asyncio.run(call(gb)) == "let in" and sent == [507, "let in"] and held == []
+        sent.clear()
+
+
+@pytest.mark.parametrize("free,ok", [((3.5, 3.5), True), ((9, 1.5), False), ((1.5, 9), False)])
+def test_the_disk_of_the_sandbox_is_looked_at_too(tmp_path, monkeypatch, free, ok):
+    """Fails where only the disk of the temp folder is asked, and the sandbox is on another one that is full."""
+    import shutil
+    import tempfile
+    gb = 1024 ** 3
+    app, _agent, box = _agent_app(tmp_path)
+    asked = []
+
+    def usage(p):
+        asked.append(str(p))
+        here = str(p) == str(box)
+        assert here or str(p) == tempfile.gettempdir()
+        same = free[0] == free[1]
+        return SimpleNamespace(total=10 ** 12 + (0 if same or not here else 1), used=0, free=int(free[here] * gb))
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    c = TestClient(app, raise_server_exceptions=False)
+    head = {"X-Ghost-Key": "table-test-key", "content-type": "multipart/form-data; boundary=B"}
+    r = c.post("/api/upload", content=b"", headers={**head, "content-length": str(gb)})
+    assert (r.status_code != 507) is ok and str(box) in asked
+
+
+def test_a_save_leaves_the_largest_files_out_and_names_them(tmp_path, monkeypatch):
+    """Fails where one upload over the save limit makes every workspace save answer 413."""
+    import zipfile
+    from ghost_agent.api import routes as R
+    app, agent, box = _agent_app(tmp_path)
+    agent.context.scratchpad._data = {}
+    mb = 1024 * 1024
+    monkeypatch.setattr(R, "_MAX_WORKSPACE_SAVE_BYTES", 2 * mb)
+    (box / "films").mkdir()
+    (box / "acquired_skills").mkdir()
+    for name, size in (("films/ferry.mp4", 3 * mb), ("notes.txt", 5), ("films/a.bin", mb), ("b.bin", mb + 1),
+                       ("acquired_skills/s.bin", 9 * mb)):
+        (box / name).write_bytes(b"x" * size)
+    r = TestClient(app).post("/api/workspace/save", headers={"X-Ghost-Key": "table-test-key"}, json={})
+    assert r.status_code == 200 and r.headers["X-Ghost-Archive-Omitted"] == "2"
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        got = {n for n in z.namelist() if n.startswith("sandbox/") and not n.endswith("/")}
+        out = json.loads(z.read("omitted.json"))
+    assert got == {"sandbox/notes.txt", "sandbox/films/a.bin"}
+    assert sorted(o["path"] for o in out) == ["b.bin", "films/ferry.mp4"]
+    assert any("left out for its size (3 MB): a save holds 2 MB in all" in o["reason"] for o in out)
+
+
+def test_the_command_line_client_names_what_a_save_left_out(tmp_path, monkeypatch):
+    """Fails where the save says "saved" and the film is only missing after a load."""
+    import zipfile
+    from test_4rz_cli import _load
+    cli = _load()
+    dest, said = tmp_path / "w.zip", []
+
+    def save(history, to):
+        with zipfile.ZipFile(to, "w") as z:
+            if more:
+                z.writestr("omitted.json", json.dumps([{"path": "films/ferry.mp4", "reason": "left out for its size"}]))
+        return 200, 1
+    app = SimpleNamespace(api=SimpleNamespace(workspace_save=save), history=[], notice=lambda m, s="": said.append((m, s)))
+    owner = next(c for c in vars(cli).values() if isinstance(c, type) and "cmd_save" in vars(c))
+    more = True
+    owner.cmd_save(app, str(dest))
+    assert len(said) == 2 and "1 not in it" in said[1][0] and "films/ferry.mp4 (left out for its size)" in said[1][0]
+    more = False
+    owner.cmd_save(app, str(dest))
+    assert len(said) == 3
+
+
 # ── 4. a quiet calculation ───────────────────────────────────────────────
 
 def _fake_proc(root: Path, rows):
@@ -812,3 +953,69 @@ def test_a_command_that_only_waits_is_still_killed(jobs, monkeypatch):
     monkeypatch.setattr(jobs, "_computing", lambda pid: False)
     _out, code, job = jobs.run("sleep 20", timeout=1, exec_kwargs={"workdir": "/workspace", "demux": False})
     assert (code, job) == (124, None) and jobs.list_entries() == []
+
+
+@pytest.mark.parametrize("computing", [True, False])
+def test_a_stop_pressed_during_the_look_ends_the_command(jobs, monkeypatch, computing):
+    """Fails where a stop in those three seconds is not seen: the command went on as a job, or ended as a timeout."""
+    pressed = []
+    monkeypatch.setattr(J, "_tool_stop_requested", lambda: bool(pressed))
+    killed = []
+    monkeypatch.setattr(J, "_tool_stop_note_killed", killed.append)
+    monkeypatch.setattr(jobs, "_computing", lambda pid: pressed.append(pid) or computing)
+    _out, code, job = jobs.run("sleep 20 | tail", timeout=1, exec_kwargs={"workdir": "/workspace", "demux": False})
+    assert (code, job) == (130, None) and killed == ["execute"] and jobs.list_entries() == []
+
+
+async def test_an_autopilot_task_waits_for_its_quiet_calculation_and_reads_its_result(tmp_path, jobs, monkeypatch):
+    """Fails where a quiet job does not hold its task as any job does: a second turn beside it, or a failed task;
+    and where the task's next turn is refused the job's result because an earlier turn started it."""
+    from ghost_agent.core import project_advancer as PA
+    from ghost_agent.core.jobs import JobRegistry
+    from ghost_agent.tools.delegate import tool_jobs
+    from ghost_agent.tools.execute import _register_promoted_job
+    from test_5az_autopilot import _attempts, _build, _mine, _model, _plan, _step
+    from tests.test_4ul_autopilot_turns import _ctx
+    monkeypatch.setenv("GHOST_PROJECT_TASK_TURNS", "1")
+    store = ProjectStore(tmp_path / "mem", sandbox_root=tmp_path / "sb")
+    ctx = _ctx(store)
+    ctx.sandbox_manager, ctx.job_registry = SimpleNamespace(), JobRegistry()
+    monkeypatch.setattr(J, "get_job_supervisor", lambda _s: jobs)
+    monkeypatch.setattr(jobs, "_computing", lambda pid: True)
+    pid, (a, _b) = _plan(store, "Sum the timetable", "Write the page")
+    go_on, turns, started, read = tmp_path / "go", [], [], []
+
+    async def go(close, tools, kw):
+        turns.append(_mine(store, pid))
+        if len(turns) == 1:
+            tok = request_id_context.set(kw["request_id"])
+            try:
+                cmd = f"sh -c 'while [ ! -e {go_on} ]; do sleep 0.1; done; echo 42' | tail"
+                got = await asyncio.to_thread(jobs.run, cmd, timeout=1, exec_kwargs={"workdir": "/workspace", "demux": False})
+                assert got[2], got[0].decode()[-300:]
+                started.append(got[2])
+                _register_promoted_job(ctx.job_registry, got[2], cmd)
+            finally:
+                request_id_context.reset(tok)
+            return "It runs in the background; I go on when it ends."
+        request_id_context.set(kw["request_id"])
+        read.append(str(await tool_jobs(action="collect", job_id=started[0]["id"], context=ctx)))
+        request_id_context.set("sub-ptask-another1-abc123")
+        read.append(str(await tool_jobs(action="collect", job_id=started[0]["id"], context=ctx)))
+        await _build(tools)
+        await close(a, "DONE", "ok")
+    _model(monkeypatch, store, go)
+    await _step(ctx, pid)
+    assert started[0]["id"] in str(store.recent_work_logs(pid, limit=1)[0])
+    assert started[0]["quiet"] and store.get_task(a)["status"] == "PENDING"
+    for _ in range(2):
+        assert "background job" in (await _step(ctx, pid)).summary and turns == [a]
+    go_on.write_text("")
+    for _ in range(100):
+        await asyncio.to_thread(jobs.reap)
+        if not PA._task_job_running(ctx, a):
+            break
+        await asyncio.sleep(0.1)
+    await _step(ctx, pid)
+    assert turns == [a, a] and "42" in read[0] and "another request" in read[1] and store.get_task(a)["status"] == "DONE"
+    assert await _attempts(store, pid, a) <= 1

@@ -157,8 +157,13 @@ def _too_large(size, cap: int) -> str:
         f": the limit is {cap / (1024 * 1024):,.0f} MB.")
 
 
+#: sizes of the uploads this server is receiving or sending on now
+_uploads_in_flight: list = []
+
+
 def _no_room(size: int):
     """Why the disk cannot take an upload, or None. The agent checks its own two copies when it gets it."""
+    size += sum(_uploads_in_flight)
     try:
         free = shutil.disk_usage(tempfile.gettempdir()).free
     except OSError:
@@ -809,10 +814,13 @@ class BodySizeLimitMiddleware:
                 status_code=413,
             )(scope, receive, send)
             return
-        full = _no_room(declared if declared is not None else cap) if limit else None
+        takes = declared if declared is not None else cap
+        full = _no_room(takes) if limit else None
         if full:
             await JSONResponse({"error": full}, status_code=507)(scope, receive, send)
             return
+        if limit:
+            _uploads_in_flight.append(takes)
 
         received = 0
         response_started = False
@@ -844,6 +852,9 @@ class BodySizeLimitMiddleware:
                 {"error": _too_large(0, limit) if limit else f"Request body too large (> {exc.cap} byte cap)"},
                 status_code=413,
             )(scope, receive, send)
+        finally:
+            if limit:
+                _uploads_in_flight.remove(takes)
 
 
 # NB: middleware added LAST wraps the others, so adding the body limit

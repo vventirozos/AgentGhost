@@ -2892,6 +2892,7 @@ edit, a cancel and a crash mid-request, a caller inside its own <code>except</co
   <li><strong>Finished strings.</strong> A finished-string reply of a streamed request goes through <code>check_reply_append</code>: the machine's text plus the closing line. It extends what the tap showed, so nothing is retracted.</li>
   <li><strong>Logging.</strong> Each streamed reply logs "Quote Bound … N marker(s) · M claim(s) not verified".</li>
 </ul>
+<p id="5ba-markers"><strong>A word that stood only inside a marker is not put back (&sect;5BA, 2026-12-28).</strong> Now and then the model writes the value itself only in the marker, and the sentence loses it: "It came up as <code>[src: "Kos harbour"]</code> and your booking stands" is shown as "It came up as and your booking stands". No rule was added for this. "It costs $5 <code>[src: "price: $5"]</code> and ships tomorrow" has the same structure (text, marker, "and", text) and is complete without its marker. Only a list of words that cannot end a phrase could tell the two apart, and such lists were wrong too often before. The three words of <code>_HOLE_RE</code> and the colon rule stay as they are.</p>
 <p><strong>How it was made safe.</strong> Eight fresh-reader rounds found defects in each previous version.</p>
 <ul>
   <li>A regex view recomputed on every delta shrank when a quote held a "[" or a backtick closed later. Text was lost (CRIT), which is why it became a state machine.</li>
