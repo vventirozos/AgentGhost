@@ -601,9 +601,10 @@ def test_the_container_is_thrown_away_only_for_a_try_with_a_reason(home, monkeyp
     assert EA.run_if_requested(h) is None and len(thrown) == 3  # another reason: tried once more
     assert EA.run_if_requested(h) is None and len(thrown) == 3
     monkeypatch.setattr(shutil, "disk_usage", room)
+    assert EA.run_if_requested(h) is None and len(thrown) == 4 and EC.purge(h) == [] and len(EC.parked(h)) == 1
     hold, = [p for p, _b in EC.parked(h)]
     os.chmod(hold / "projects/locked.bin", 0o600)
-    assert EA.run_if_requested(h)["settled"] == ["sandbox/projects"] and len(thrown) == 4 and EC.parked(h) == []
+    assert EA.run_if_requested(h)["settled"] == ["sandbox/projects"] and len(thrown) == 5 and EC.parked(h) == []
 
 
 def test_a_part_whose_copy_has_ended_goes_with_the_purge_not_at_a_start(home, monkeypatch):
@@ -695,6 +696,17 @@ def test_a_foreign_list_can_only_keep_files_of_the_workspace(work, tmp_path):
     assert _files(box) == {"a/keep.txt", "a/new.txt"} and (box / "a/keep.txt").read_text() == "keep"
     assert [u["path"] for u in body["unrestored"]] == ["a/keep.txt"] and body["status"] == "partial"
     assert (out / "out.txt").read_text() == (tmp_path / "out.txt").read_text() == "mine"
+
+
+def test_a_file_one_level_too_deep_for_a_zip_stays(work):
+    """Fails where a file is left out for its depth, named, and then removed by the load."""
+    from ghost_agent.api import routes as R
+    deep = work.box.joinpath(*["d"] * R._MAX_LOAD_PATH_DEPTH)
+    deep.mkdir(parents=True)
+    (deep / "x.txt").write_text("deep")
+    saved = TestClient(work.app).post("/api/workspace/save", headers={"X-Ghost-Key": "table-test-key"}, json={}).content
+    code, body = _load(work.app, saved)
+    assert code == 200 and (deep / "x.txt").read_text() == "deep", body
 
 
 def test_another_spelling_of_the_name_still_keeps_it(work):
@@ -937,6 +949,14 @@ def test_the_dates_move_with_the_clock(home, monkeypatch):
     seen = _hours(h, monkeypatch, [(3600, 30 * 86400), (3600, -30 * 86400), (3600, -400 * 86400), (6 * 86400, 400 * 86400),
                                    (86400, 0)])
     assert [n for n, _ in seen] == [1, 1, 1, 1, 1, 0] and [d for _, d in seen[:5]] == [7.0, 7.0, 6.9, 6.9, 0.9]
+
+
+def test_a_clock_set_right_days_later_leaves_the_seven_days(home, monkeypatch):
+    """Fails where a day too many, taken back only after three days, stays in the end date."""
+    h = home.path
+    _erase(h)
+    seen = _hours(h, monkeypatch, [(3600, 86400), (3 * 86400, 0), (3600, -86400)])
+    assert [d for _, d in seen] == [7.0, 7.0, 4.0, 3.9]
 
 
 def test_a_path_too_long_for_the_system_is_neither_lost_nor_in_the_way(home):
