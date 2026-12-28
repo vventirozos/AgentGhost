@@ -942,6 +942,20 @@ def record_scheduled_result(log: Optional[ActivityLog], *, job_id: str,
         logger.debug("record_scheduled_result failed: %s", e)
 
 
+def record_scheduled_notice(log: Optional[ActivityLog], *, job_id: str, task_name: str = "", text: str = "",
+                            page: bool = True) -> None:
+    """§5AZ: something about a scheduled task that is not a run's result (cut short by a restart, missed, stopped
+    by the owner). Said once by its caller, and kept out of the failed/recovered state of `_scheduled_severity`:
+    a real failure after it still pages. Never raises."""
+    if log is None:
+        return
+    try:
+        log.record("scheduled_task", f"'{(task_name or job_id).strip()}' {summarize_turn_content(text, limit=1500)}",
+                   severity=SEVERITY_NOTIFY if page else SEVERITY_INFO, job_id=job_id, ok="False")
+    except Exception as e:  # noqa: BLE001
+        logger.debug("record_scheduled_notice failed: %s", e)
+
+
 _JOB_WAKE_ID_RE = re.compile(r"^(?:sub-)?job-")
 
 

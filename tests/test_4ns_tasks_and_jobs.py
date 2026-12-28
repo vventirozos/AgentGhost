@@ -379,6 +379,7 @@ def test_a_short_watch_from_before_the_floor_is_raised_not_deleted(monkeypatch):
     store = {"watch_x": {"task_name": "x", "prompt": "p", "cron_expression": "interval:10",
                          "kind": "watch", "check_command": "true"}}
     saved = {}
+    monkeypatch.setattr(T, "task_store_path", "stubbed-below.json")      # §5AZ: no path = no save at all
     monkeypatch.setattr(T, "_load_task_store", lambda: dict(store))
     monkeypatch.setattr(T, "_save_task_store", lambda t: saved.update(t) or True)
     monkeypatch.setattr(T, "run_proactive_task_fn", lambda *a, **k: None)

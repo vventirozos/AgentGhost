@@ -415,6 +415,8 @@ def _execute_path_texts(docker_tree: ast.AST, gate_tree: ast.AST) -> list:
                 first = n.value.elts[0]
                 if isinstance(first, ast.Name) and first.id == "output":
                     continue
+                if isinstance(first, ast.Call) and getattr(first.func, "id", "") == "SandboxFault":
+                    first = first.args[0]                            # §5AZ: the text, typed as the sandbox's fault
                 if isinstance(first, ast.Call) and getattr(first.func, "id", "") == "_refusal_text":
                     continue                                         # the gate's texts, collected below
                 out.append(text(first))

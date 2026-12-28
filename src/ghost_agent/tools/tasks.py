@@ -1,7 +1,10 @@
 import asyncio
+import copy
 import hashlib
 import json
 import logging
+import shlex
+import threading
 import time
 from pathlib import Path
 
@@ -38,8 +41,64 @@ run_watch_condition_fn = None
 # (test/degraded contexts keep the old semantics).
 task_store_path = None
 
+# §5AZ: bound by main.py. `cancel_run_fn(request_id)` stops a live turn and answers "stopped", "stopping"
+# or "" (nothing to stop); `report_fn(job_id, task_name, text)` tells the owner once.
+cancel_run_fn = None
+report_fn = None
+
+#: §5AZ: every load-change-save of the store holds this. A fire is noted from a worker thread while the event
+#: loop creates, stops and fires other tasks: two tasks due in the same minute lost one of the two marks, and
+#: the next restart ran that task a second time.
+_STORE_LOCK = threading.RLock()
+
+#: §5AZ: changes the file did not take (full disk, unreadable file). Reads see them, so a watch keeps its
+#: record and its edge for this session, and the next save that works writes them.
+_UNSAVED = {"path": None, "cleared": False, "recs": {}}
+
+
+def _unsaved() -> dict:
+    if _UNSAVED["path"] != str(task_store_path):          # another store: these are not about it
+        _UNSAVED.update(path=str(task_store_path), cleared=False, recs={})
+    return _UNSAVED
+
 
 def _load_task_store() -> dict:
+    """The task map ({job_id: {...}}): the file, with the changes it did not take on top."""
+    with _STORE_LOCK:
+        tasks = _read_task_file()
+        extra = _unsaved()
+        if extra["cleared"]:
+            tasks = {}
+        for job_id, rec in extra["recs"].items():
+            if rec is None:
+                tasks.pop(job_id, None)
+            else:
+                tasks[job_id] = copy.deepcopy(rec)
+        return tasks
+
+
+def _update_task_store(change) -> bool:
+    """THE way to change the store: load, ``change(tasks)`` (returns falsy when nothing changed), save, under
+    one lock. False when the file could not take the change (it is kept in memory for this session)."""
+    if not task_store_path:
+        return True
+    with _STORE_LOCK:
+        tasks = _load_task_store()
+        before = copy.deepcopy(tasks)
+        if not change(tasks):
+            return not _STORE_STATE["unreadable"]
+        if _save_task_store(tasks):
+            return True
+        recs = _unsaved()["recs"]
+        for job_id in set(before) | set(tasks):
+            if job_id not in tasks:
+                recs[job_id] = None
+            elif before.get(job_id) != tasks[job_id]:
+                recs[job_id] = copy.deepcopy(tasks[job_id])
+        return False
+
+
+def _read_task_file() -> dict:
     """Read the persisted task map ({job_id: {...}}). Best-effort: a missing
     or corrupt store reads as empty rather than raising."""
     if not task_store_path:
@@ -94,6 +153,7 @@ def _save_task_store(tasks: dict) -> bool:
         p.parent.mkdir(parents=True, exist_ok=True)
         from ..utils.json_store import write_json_atomic
         write_json_atomic(p, {"tasks": tasks})               # fsync (§4LZ C1)
+        _unsaved().update(cleared=False, recs={})
         return True
     except Exception as e:  # noqa: BLE001
         logger.warning("scheduled-task store write failed: %s", e)
@@ -103,12 +163,12 @@ def _save_task_store(tasks: dict) -> bool:
 def _persist_task(job_id: str, task_name: str, prompt: str,
                   cron_expression: str, kind: str = "task",
                   check_command: str = None, owner: str = "") -> bool:
-    tasks = _load_task_store()
     rec = {
         "task_name": task_name,
         "prompt": prompt,
         "cron_expression": cron_expression,
         "created_at": time.time(),
+        "last_fire_ts": 0.0,              # §5AZ: present = this task's runs are noted (an older record's were not)
     }
     if owner:
         rec["owner"] = owner              # §4SX D4: "project:<id>" — listed with the project, removed with it
@@ -118,8 +178,11 @@ def _persist_task(job_id: str, task_name: str, prompt: str,
         rec["kind"] = "watch"
         rec["check_command"] = check_command
         rec["last_fired"] = False
-    tasks[job_id] = rec
-    return _save_task_store(tasks)
+
+    def _add(tasks):
+        tasks[job_id] = rec
+        return True
+    return _update_task_store(_add)
 
 
 def get_watch_record(job_id: str) -> dict:
@@ -128,29 +191,37 @@ def get_watch_record(job_id: str) -> dict:
     return _load_task_store().get(job_id) or {}
 
 
-def set_watch_state(job_id: str, last_fired: bool) -> None:
+def _same_task(rec, created_at) -> bool:
+    """Is ``rec`` the task a run started from, not one created later under the same name (same id)?"""
+    return isinstance(rec, dict) and (created_at is None or rec.get("created_at") == created_at)
+
+
+def set_watch_state(job_id: str, last_fired: bool, created_at=None) -> None:
     """Persist a watch's edge-trigger state so it fires only on the
     transition to true and survives a restart."""
-    tasks = _load_task_store()
-    if job_id in tasks:
+    def _set(tasks):
+        if not _same_task(tasks.get(job_id), created_at):
+            return False
         tasks[job_id]["last_fired"] = bool(last_fired)
-        _save_task_store(tasks)
+        return True
+    _update_task_store(_set)
 
 
 def _unpersist_task(job_id: str) -> bool:
     """False when the removal could NOT be saved — the task comes back at the
     next restart, and the caller must say so (§4MD review)."""
-    tasks = _load_task_store()
-    if job_id in tasks:
-        del tasks[job_id]
-        return _save_task_store(tasks)
-    return not _STORE_STATE["unreadable"]
+    return _update_task_store(lambda tasks: tasks.pop(job_id, None) is not None)
 
 
 def _unpersist_all() -> bool:
-    if task_store_path:
-        return _save_task_store({})
-    return True
+    if not task_store_path:
+        return True
+    with _STORE_LOCK:
+        _read_task_file()                     # can the file be read right now?
+        if _save_task_store({}):
+            return True
+        _unsaved().update(cleared=True, recs={})
+        return False
 
 
 _DOW_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
@@ -167,6 +238,9 @@ def _standard_dow(field: str) -> str:
         if not item:
             continue
         base, _, step = item.partition("/")
+        for end in base.split("-", 1) if base[:1].isdigit() else ():
+            if end.isdigit() and int(end) > 7:
+                raise ValueError(f"day-of-week {end} is out of range 0-7")
         try:
             st = int(step) if step else 1
         except ValueError:
@@ -179,13 +253,14 @@ def _standard_dow(field: str) -> str:
             days = list(range(0, 7, st))
         elif "-" in base and all(p.isdigit() for p in base.split("-", 1)):
             a, b = (int(p) for p in base.split("-", 1))
-            days = list(range(a, b + 1, st))
+            # §5AZ: 5-1 is Friday to Monday, as FRI-MON (it read as an empty range: "1,5-0" ran on Mondays only)
+            days = list(range(a, b + 1, st)) if a <= b else (list(range(a, 7)) + list(range(0, b + 1)))[::st]
         elif base.isdigit():
             days = list(range(int(base), 7, st)) if step else [int(base)]
         elif "-" in base and all(p in _DOW_NAMES for p in base.split("-", 1)):
             # r1: name ranges in STANDARD order (SUN-THU was refused)
             a, b = (_DOW_NAMES.index(p) for p in base.split("-", 1))
-            days = list(range(a, b + 1, st)) if a <= b else (list(range(a, 7)) + list(range(0, b + 1)))
+            days = list(range(a, b + 1, st)) if a <= b else (list(range(a, 7)) + list(range(0, b + 1)))[::st]
         else:
             out.append(item)              # single names: APScheduler reads them
             continue
@@ -208,6 +283,65 @@ def cron_trigger(expr: str):
     if len(parts) == 5:
         parts[4] = _standard_dow(parts[4])
     return CronTrigger.from_crontab(" ".join(parts), timezone="UTC")
+
+
+#: exits of a watch's check that say it did not RUN (never "the condition is false"): 124 out of time, 125 the
+#: `timeout` wrapper itself, 126 not executable (and bash cannot parse it, below), 127 not found, 137 killed.
+#: NOT 2: `grep` on a log that is not there yet and `ls` on a missing file end in 2, and are real answers.
+CHECK_DID_NOT_RUN = frozenset({None, 124, 125, 126, 127, 137})
+
+
+def check_in_shell(command: str) -> str:
+    """A watch's check as one bash command: the sandbox runs its string with NO shell (`timeout 60s <words>`), so
+    `$(…)`, `!`, `|`, `&&` and `*` were plain arguments — checks were false for ever, or true by accident (§5AZ).
+    Quoted as `execute` quotes its commands, without its pipefail: `cat big.log | grep -q ERROR` ends in 141
+    there (grep stops reading at the first match). A command bash cannot parse ends in 126, before any of it runs."""
+    return ("bash -c " + shlex.quote('bash -n -c "$1" || exit 126; exec bash -c "$1"') + " watch "
+            + shlex.quote(str(command or "")))
+
+
+_AT = "at:"
+
+
+def is_one_time(expr) -> bool:
+    """§5AZ: ``at:<ISO time>`` — a task that runs once."""
+    return str(expr or "").strip().lower().startswith(_AT)
+
+
+def at_time(expr) -> float:
+    """The moment of an ``at:`` expression, as a timestamp. With no offset it is UTC, like cron. ValueError when
+    it is not an ISO date and time."""
+    import datetime as _dt
+    raw = str(expr or "").strip()[len(_AT):].strip()
+    if raw[-1:] in ("Z", "z"):                       # Python 3.10's fromisoformat does not read it
+        raw = raw[:-1] + "+00:00"
+    try:
+        if len(raw) < 16:                            # a date with no time is midnight to fromisoformat
+            raise ValueError(raw)
+        when = _dt.datetime.fromisoformat(raw)
+    except ValueError:
+        raise ValueError(f"malformed one-time schedule '{expr}'. Use 'at:' and an ISO date and time with its "
+                         f"offset, e.g. 'at:2027-03-01T17:00+02:00'; without an offset it is read as UTC.") from None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    return when.timestamp()
+
+
+def _utc_text(ts: float) -> str:
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def make_scheduler():
+    """The AsyncIOScheduler the tasks run on. It looks at the wall clock at least once a minute: its one timer is
+    asyncio's, which stands still while the machine sleeps, so after a night's sleep a 09:00 task fired hours late
+    (§5AZ)."""
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    class _Scheduler(AsyncIOScheduler):
+        def _start_timer(self, wait_seconds):
+            super()._start_timer(None if wait_seconds is None else min(wait_seconds, 60.0))
+    return _Scheduler(timezone="UTC")
 
 
 def _add_job(scheduler, job_id: str, task_name: str, prompt: str,
@@ -285,6 +419,16 @@ def _add_job(scheduler, job_id: str, task_name: str, prompt: str,
             coalesce=True,
         )
         return None
+    if is_one_time(cron_expression):
+        import datetime as _dt
+        try:
+            when = at_time(cron_expression)
+        except ValueError as e:
+            return f"Error: {e}"
+        scheduler.add_job(run_proactive_task_fn, 'date', run_date=_dt.datetime.fromtimestamp(when, tz=_dt.timezone.utc),
+                          args=[job_id, prompt], id=job_id, name=task_name, replace_existing=True,
+                          misfire_grace_time=300)
+        return None
     if CronTrigger is None:
         return "Error: cron-style schedules require apscheduler. Use 'interval:SECONDS' instead."
     scheduler.add_job(
@@ -305,55 +449,166 @@ def _add_job(scheduler, job_id: str, task_name: str, prompt: str,
     return None
 
 
-def note_task_fired(job_id: str, ts: float) -> None:
-    """Record when a scheduled task last fired (§4MD MINOR 7)."""
-    tasks = _load_task_store()
-    rec = tasks.get(job_id)
-    if isinstance(rec, dict):
-        rec["last_fire_ts"] = float(ts)
-        _save_task_store(tasks)
+class TaskRun:
+    """§5AZ: one run of a task, from its dispatch to its recorded result."""
+
+    def __init__(self, job_id: str, name: str = ""):
+        self.base_id = str(job_id).split("__")[0]
+        self.request_id = f"sched-{job_id}"
+        self.name = name or self.base_id
+        self.stopped = False                          # `stop` / `stop_all` reached it
+        rec = _load_task_store().get(self.base_id)
+        rec = rec if isinstance(rec, dict) else {}
+        #: which task this is: a stop and a new task of the same name share the id
+        self.created_at = rec.get("created_at")
+        self.known = bool(rec)
+        self.watch = rec.get("kind") == "watch"
+        self.once = is_one_time(rec.get("cron_expression"))
 
 
-#: how far back a missed cron fire is still caught up at boot
+#: the runs in flight in this process
+_RUNS: set = set()
+
+
+def begin_run(job_id: str, name: str = "") -> TaskRun:
+    run = TaskRun(job_id, name)
+    _RUNS.add(run)
+    return run
+
+
+def note_run_started(run: TaskRun, ts: float) -> None:
+    """The run is in the store from here until `finish_run`: a mark still there at boot is a run a restart cut
+    short, which nobody was told about (§5AZ). ``last_fire_ts`` is what the missed-run check reads (§4MD). A watch
+    needs neither: its edge is spent only after its reaction ran."""
+    def _set(tasks):
+        rec = tasks.get(run.base_id)
+        if run.watch or not run.known or not _same_task(rec, run.created_at):
+            return False
+        rec["last_fire_ts"] = rec["run_started_ts"] = float(ts)
+        return True
+    _update_task_store(_set)
+
+
+def finish_run(run: TaskRun) -> None:
+    """The run's outcome is recorded: its mark goes, and a one-time task with it."""
+    _RUNS.discard(run)
+
+    def _set(tasks):
+        rec = tasks.get(run.base_id)
+        if not run.known or not _same_task(rec, run.created_at):
+            return False                              # stopped, or another task has the name now
+        if is_one_time(rec.get("cron_expression")):
+            del tasks[run.base_id]
+            return True
+        return rec.pop("run_started_ts", None) is not None
+    _update_task_store(_set)
+
+
+def drop_run(run: TaskRun) -> None:
+    """The process is going down with the run unfinished: the mark stays for the next boot to report."""
+    _RUNS.discard(run)
+
+
+def _tell_owner(job_id: str, name: str, text: str) -> None:
+    tell = report_fn
+    if not callable(tell):
+        logger.warning("scheduled task %s (%s): %s", job_id, name, text)
+        return
+    try:
+        tell(job_id, name, text)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("scheduled task %s: the owner could not be told (%s): %s", job_id, e, text)
+
+
+#: how far back a missed fire is still caught up
 CATCHUP_WINDOW_S = 6 * 3600
+#: an interval this short comes round again before a catch-up is worth a run (as the deferral retry)
+_SHORT_INTERVAL_S = 120
+
+
+def _missed_slot(rec: dict, now: float):
+    """The time of a fire that is due since the task's last run and not older than the window, or None. However
+    many were missed, one is enough to know."""
+    expr = str(rec.get("cron_expression") or "").strip()
+    last = rec.get("last_fire_ts") or rec.get("created_at")
+    if not expr or rec.get("kind") == "watch" or not last:
+        return None
+    last = float(last)
+    oldest = max(last + 1, now - CATCHUP_WINDOW_S)
+    if is_one_time(expr):
+        slot = at_time(expr)
+        return slot if now - CATCHUP_WINDOW_S <= slot < now else None
+    if expr.startswith("interval:"):
+        secs, start = int(expr.split(":", 1)[1]), float(rec.get("created_at") or 0)
+        if secs <= _SHORT_INTERVAL_S or not start or "last_fire_ts" not in rec:
+            return None                               # an older version did not note interval runs
+        slot = start + int((now - start) // secs) * secs
+        # 5 s: `created_at` is written a moment after the live schedule was anchored
+        return slot if slot > start and slot > last + 5 and slot >= oldest else None
+    if CronTrigger is None:
+        return None
+    import datetime as _dt
+    nxt = cron_trigger(expr).get_next_fire_time(None, _dt.datetime.fromtimestamp(oldest, tz=_dt.timezone.utc))
+    return nxt.timestamp() if nxt is not None and nxt.timestamp() < now else None
 
 
 def _schedule_missed_fire(scheduler, job_id: str, rec: dict, now: float) -> bool:
-    """A cron task whose fire fell inside a restart was skipped until its next
-    slot — a daily task due during a one-minute deploy waited a day (§4MD
-    MINOR 7). Run it ONCE, a minute after boot, when the missed fire is
-    recent; older misses are left to the schedule."""
-    expr = str(rec.get("cron_expression") or "")
-    if CronTrigger is None or not expr or expr.startswith("interval:") or rec.get("kind") == "watch":
-        return False
-    last = rec.get("last_fire_ts") or rec.get("created_at")
-    if not last:
+    """A fire that fell inside a restart was skipped until its next slot — a
+    daily task due during a one-minute deploy waited a day (§4MD MINOR 7).
+    Run it ONCE, a minute from now, when the missed fire is recent; older
+    misses are left to the schedule. §5AZ: also for a fire that came too late
+    in a running process (`on_job_missed`), and for interval tasks."""
+    slot = _missed_slot(rec, now)
+    if slot is None:
         return False
     import datetime as _dt
-    trig = cron_trigger(expr)
-    prev = _dt.datetime.fromtimestamp(float(last), tz=_dt.timezone.utc)
-    nxt = trig.get_next_fire_time(None, prev + _dt.timedelta(seconds=1))
-    if nxt is None:
-        return False
-    missed = nxt.timestamp()
-    if not (missed < now and now - missed <= CATCHUP_WINDOW_S):
-        return False
+    once = is_one_time(rec.get("cron_expression"))
+    name = str(rec.get("task_name") or job_id)
+    run_id = job_id if once else f"{job_id}__catchup"
     scheduler.add_job(
         run_proactive_task_fn, 'date',
         run_date=_dt.datetime.fromtimestamp(now + 60, tz=_dt.timezone.utc),
-        args=[f"{job_id}__catchup", str(rec.get("prompt") or "")],
-        id=f"{job_id}__catchup", name=f"{rec.get('task_name') or job_id} (missed run)",
+        args=[run_id, str(rec.get("prompt") or "")],
+        id=run_id, name=name if once else f"{name} (missed run)",
         replace_existing=True, misfire_grace_time=300)
-    logger.info("scheduled task %s missed its %s fire during downtime — running it once now",
-                job_id, nxt.isoformat())
+    logger.info("scheduled task %s missed its %s run — running it once in a minute", job_id, _utc_text(slot))
     return True
 
 
-def restore_persisted_tasks(scheduler) -> int:
+def _report_missed_once(job_id: str, rec: dict) -> None:
+    _tell_owner(job_id, str(rec.get("task_name") or job_id),
+                f"did not run: it was due once at {_utc_text(at_time(rec.get('cron_expression')))}, when the agent "
+                f"was not running, and that is too long ago to run it now. It is removed; ask me to do it if you "
+                f"still want it.")
+
+
+def on_job_missed(scheduler, event) -> None:
+    """APScheduler drops a fire that comes more than the grace late (the machine slept, the loop stalled) with a
+    line in its own log. §5AZ: it is a missed run like one that fell inside a restart. A watch polls again by
+    itself."""
+    job_id = str(getattr(event, "job_id", "") or "").split("__")[0]
+    try:
+        rec = _load_task_store().get(job_id)
+        if not isinstance(rec, dict) or rec.get("kind") == "watch":
+            return
+        now = time.time()
+        if _schedule_missed_fire(scheduler, job_id, rec, now):
+            pretty_log("Scheduled Task Late", f"{job_id} — its time passed while the machine slept or was busy; "
+                       f"it runs once in a minute", icon=Icons.REQ_WAIT)
+        elif is_one_time(rec.get("cron_expression")) and at_time(rec["cron_expression"]) < now - CATCHUP_WINDOW_S:
+            _report_missed_once(job_id, rec)
+            _unpersist_task(job_id)
+    except Exception as e:  # noqa: BLE001 — a listener never breaks the scheduler
+        logger.warning("late scheduled task %s not recovered: %s", job_id, e)
+
+
+def restore_persisted_tasks(scheduler, only_new: bool = False) -> int:
     """Re-register every persisted task on a fresh scheduler at boot.
     Returns the number restored. A malformed record is skipped with a
     warning (and dropped from the store) rather than aborting the rest —
-    one rotten task must not take down every other schedule."""
+    one rotten task must not take down every other schedule.
+    ``only_new``: leave the tasks this process already has alone (the store
+    became readable after boot)."""
     if not scheduler or run_proactive_task_fn is None:
         return 0
     tasks = _load_task_store()
@@ -361,13 +616,16 @@ def restore_persisted_tasks(scheduler) -> int:
         return 0
     restored = 0
     dropped = []
-    clamped = []
+    finished = []                             # one-time tasks that are over
+    changed = {}                              # job_id -> its record as it must be saved
     for job_id, rec in tasks.items():
         if not isinstance(rec, dict):
             # §4NS: `rec.get` raised INSIDE the except below, escaping the
             # loop — one non-dict record stopped every later task, every boot
             logger.warning("skipping persisted task %s: not a record", job_id)
             dropped.append(job_id)
+            continue
+        if only_new and (scheduler.get_job(job_id) is not None or any(r.base_id == job_id for r in _RUNS)):
             continue
         _expr = str(rec.get("cron_expression") or "")
         if rec.get("kind") == "watch" and _expr.startswith("interval:"):
@@ -376,10 +634,29 @@ def restore_persisted_tasks(scheduler) -> int:
                     # §4NS r1: the 60 s watch floor must not DELETE a watch made
                     # before it — raise its interval instead
                     rec["cron_expression"] = f"interval:{MIN_TASK_INTERVAL_S}"
-                    clamped.append(job_id)
+                    changed[job_id] = rec
             except ValueError:
                 pass
+        _once = is_one_time(_expr)
         try:
+            _cut = rec.pop("run_started_ts", None)
+            if _cut:
+                changed[job_id] = rec
+                _tell_owner(job_id, str(rec.get("task_name") or job_id),
+                            f"was interrupted by a restart of the agent: the run that started at {_utc_text(_cut)} "
+                            f"did not finish, and is not repeated by itself (it may have done part of its work). "
+                            + ("It was to run once, so it is removed." if _once else "The schedule goes on."))
+                if _once:
+                    finished.append(job_id)
+                    continue
+            _now = time.time()
+            if _once and at_time(_expr) <= _now:
+                if not _schedule_missed_fire(scheduler, job_id, rec, _now):
+                    _report_missed_once(job_id, rec)
+                    finished.append(job_id)
+                    continue
+                restored += 1
+                continue
             err = _add_job(
                 scheduler, job_id,
                 str(rec.get("task_name") or job_id),
@@ -393,17 +670,25 @@ def restore_persisted_tasks(scheduler) -> int:
                 raise ValueError(err)
             restored += 1
             try:
-                _schedule_missed_fire(scheduler, job_id, rec, time.time())
+                _schedule_missed_fire(scheduler, job_id, rec, _now)
             except Exception as _ce:  # noqa: BLE001 — a catch-up never blocks a restore
                 logger.debug("catch-up check for %s skipped: %s", job_id, _ce)
+            if "last_fire_ts" not in rec and rec.get("kind") != "watch" and _expr.startswith("interval:"):
+                rec["last_fire_ts"] = _now    # §5AZ: a record of an older version: its runs are noted from here on
+                changed[job_id] = rec
         except Exception as e:  # noqa: BLE001
             logger.warning("skipping persisted task %s (%s): %s",
                            job_id, rec.get("task_name"), e)
             dropped.append(job_id)
-    if dropped or clamped:
-        for j in dropped:
-            tasks.pop(j, None)
-        _save_task_store(tasks)
+    if dropped or finished or changed:
+        def _apply(now_stored):
+            for j, rec in changed.items():
+                if j in now_stored:
+                    now_stored[j] = rec
+            for j in dropped + finished:
+                now_stored.pop(j, None)
+            return True
+        _update_task_store(_apply)
     if restored:
         pretty_log(
             "Scheduled Tasks Restored",
@@ -412,6 +697,18 @@ def restore_persisted_tasks(scheduler) -> int:
             icon=Icons.BRAIN_PLAN,
         )
     return restored
+
+
+async def restore_when_readable(scheduler, every_s: float = 60.0) -> None:
+    """§5AZ: the store was there at boot but could not be read, so no task was registered, and nothing tried
+    again until the next restart. Say so once, and restore as soon as it reads."""
+    _tell_owner("task_store", "scheduled tasks",
+                "the file that holds them could not be read when the agent started, so none of the saved tasks and "
+                "watches run. I try again every minute and start them as soon as it can be read.")
+    while _STORE_STATE["unreadable"]:
+        await asyncio.sleep(every_s)
+        _load_task_store()
+    restore_persisted_tasks(scheduler, only_new=True)
 
 
 def should_defer_scheduled_task(llm_client) -> bool:
@@ -438,6 +735,14 @@ async def tool_schedule_task(task_name: str, prompt: str, cron_expression: str, 
     try:
         job_id = f"task_{hashlib.md5(str(task_name).encode()).hexdigest()[:10]}"
 
+        if is_one_time(cron_expression):
+            try:
+                _when = at_time(cron_expression)
+            except ValueError as e:
+                return f"Error: {e}"
+            if _when <= time.time():
+                return (f"Error: {_utc_text(_when)} is already past — the time now is {_utc_text(time.time())}. "
+                        f"Nothing was scheduled.")
         err = _add_job(scheduler, job_id, task_name, prompt, cron_expression)
         if err:
             return err
@@ -467,13 +772,17 @@ async def tool_schedule_task(task_name: str, prompt: str, cron_expression: str, 
                 pretty_log("Schedule Memory", f"note write failed (task still scheduled): {mem_err}",
                            level="WARNING", icon=Icons.WARN)
 
+        if is_one_time(cron_expression):
+            _note = f" It runs once, at {_utc_text(_when)}, and is then removed."
+        else:
+            _note = ""
         if not _saved:
             from .outcome import ToolOutcome
             return ToolOutcome.partial(
                 f"PARTIAL: Task '{task_name}' is scheduled for THIS session (ID: {job_id}) but could NOT "
                 f"be saved — it will be lost at the next restart. Tell the user.",
                 reason_code="task_not_persisted")
-        return (f"SUCCESS: Task '{task_name}' scheduled (ID: {job_id})."
+        return (f"SUCCESS: Task '{task_name}' scheduled (ID: {job_id}).{_note}"
                 + (f" It belongs to {owner}: listed with it, removed when it is deleted." if owner else ""))
     except Exception as e:
         pretty_log("Schedule Error", str(e), level="ERROR", icon=Icons.FAIL)
@@ -534,23 +843,48 @@ async def tool_watch_condition(task_name: str, check_command: str,
         return f"ERROR: {e}"
 
 
+def _stop_runs(ids=None) -> str:
+    """Stop the runs in flight of these tasks (None: of all). Returns what to tell the user ("" when none ran).
+    A stopped run is recorded as stopped whatever its turn still returns."""
+    out = []
+    for run in [r for r in list(_RUNS) if not r.stopped and (ids is None or r.base_id in ids)]:
+        run.stopped = True                            # not started yet: the runner reads this and does not start it
+        try:
+            cancel = cancel_run_fn
+            how = cancel(run.request_id) if callable(cancel) else None
+        except Exception as e:  # noqa: BLE001
+            logger.warning("the run of %s could not be stopped: %s", run.base_id, e)
+            how = None
+        if how is None:
+            out.append(f"A run of '{run.name}' had already started and could not be stopped: it is still running.")
+        elif how == "stopping":
+            out.append(f"A run of '{run.name}' was in progress: it was told to stop and ends at its next step. "
+                       f"What it already did is not undone.")
+        else:
+            out.append(f"A run of '{run.name}' that had just started was stopped too.")
+    return (" " + " ".join(out)) if out else ""
+
+
 async def tool_stop_all_tasks(scheduler):
     pretty_log("Task Clear", "Deleting all scheduled jobs", icon=Icons.STOP)
     if not scheduler:
         return "Error: Background task scheduling is disabled or not available in this context."
     try:
         jobs = scheduler.get_jobs()
-        if not jobs:
+        # §5AZ: tasks, not their one-shot runs; with a one-time task that is running (it has left the scheduler)
+        count = len({str(j.id).split("__")[0] for j in jobs} | set(_load_task_store())
+                    | {r.base_id for r in list(_RUNS) if not r.stopped})
+        if not count and not _STORE_STATE["unreadable"]:
             return "No active tasks to stop."
-        count = len(jobs)
         scheduler.remove_all_jobs()
+        _ran = _stop_runs()
         if not _unpersist_all():
             from .outcome import ToolOutcome
             return ToolOutcome.partial(
                 f"PARTIAL: Stopped {count} scheduled tasks for THIS session, but the task store could NOT "
-                f"be updated — they come back at the next restart. Tell the user.",
+                f"be updated — they come back at the next restart. Tell the user.{_ran}",
                 reason_code="task_not_persisted")
-        return f"SUCCESS: Stopped and removed {count} scheduled tasks."
+        return f"SUCCESS: Stopped and removed {count} scheduled tasks.{_ran}"
     except Exception as e:
         return f"Error stopping tasks: {e}"
 
@@ -559,28 +893,28 @@ async def tool_stop_task(task_identifier: str, scheduler):
     if not scheduler:
         return "Error: Background task scheduling is disabled or not available in this context."
     # §4NS r1: a one-shot retry/catch-up is never the task itself
-    jobs = [j for j in scheduler.get_jobs() if "__" not in str(j.id)]
-    target_job = None
-    for job in jobs:
-        if job.id == task_identifier or (hasattr(job, 'name') and job.name == task_identifier):
-            target_job = job
-            break
-    if not target_job:
+    known = [(j.id, getattr(j, "name", "")) for j in scheduler.get_jobs() if "__" not in str(j.id)]
+    # §5AZ: a one-time task has left the scheduler once it runs; a saved one may not be registered
+    known += [(r.base_id, r.name) for r in list(_RUNS) if not r.stopped]
+    known += [(k, str(v.get("task_name") or k)) for k, v in _load_task_store().items() if isinstance(v, dict)]
+    target = next(((i, n) for i, n in known if task_identifier in (i, n)), None)
+    if not target:
         return f"Error: No active task found matching '{task_identifier}'."
+    job_id, name = target
     try:
-        scheduler.remove_job(target_job.id)
-        for _suffix in ("__catchup", "__retry"):   # its pending one-shot runs go with it
+        for _id in (job_id, f"{job_id}__catchup", f"{job_id}__retry"):   # its pending one-shot runs go with it
             try:
-                scheduler.remove_job(f"{target_job.id}{_suffix}")
+                scheduler.remove_job(_id)
             except Exception:  # noqa: BLE001 — none scheduled
                 pass
-        if not _unpersist_task(target_job.id):
+        _ran = _stop_runs({job_id})
+        if not _unpersist_task(job_id):
             from .outcome import ToolOutcome
             return ToolOutcome.partial(
-                f"PARTIAL: Stopped '{target_job.name}' for THIS session, but the task store could NOT be "
-                f"updated — it comes back at the next restart. Tell the user.",
+                f"PARTIAL: Stopped '{name}' for THIS session, but the task store could NOT be "
+                f"updated — it comes back at the next restart. Tell the user.{_ran}",
                 reason_code="task_not_persisted")
-        return f"SUCCESS: Stopped background task '{target_job.name}' (ID: {target_job.id})."
+        return f"SUCCESS: Stopped background task '{name}' (ID: {job_id}).{_ran}"
     except Exception as e:
         return f"Error stopping task: {e}"
 
@@ -590,12 +924,19 @@ async def tool_list_tasks(scheduler):
         return "Error: Background task scheduling is disabled or not available in this context."
     jobs = scheduler.get_jobs()
     visible_jobs = [j for j in jobs if j.id != 'idle_dream_monitor']
-    if not visible_jobs:
-        return "No active scheduled tasks."
+    _store = _load_task_store()
+    _unread = ("WARNING: the task store could not be read. Tasks saved in it do not run until it can be; it is "
+               "tried again every minute." if _STORE_STATE["unreadable"] else "")
+    _here = {str(j.id).split("__")[0] for j in visible_jobs}
+    _live = {r.base_id: r for r in list(_RUNS) if not r.stopped}
+    if not visible_jobs and not _live:
+        return _unread or "No active scheduled tasks."
     # The scheduler runs on UTC — say so, or a "Next Run: 06:00" reads as
     # local time and the operator concludes the task fired 3 hours late.
     lines = ["ACTIVE SCHEDULED TASKS (times in UTC):"]
-    _owners = {k: str(v.get("owner") or "") for k, v in _load_task_store().items() if isinstance(v, dict)}
+    if _unread:
+        lines.append(_unread)
+    _owners = {k: str(v.get("owner") or "") for k, v in _store.items() if isinstance(v, dict)}
     for job in visible_jobs:
         # Convert explicitly: next_run_time carries the TRIGGER's zone, and
         # printing a local-zone datetime under a "times in UTC" header
@@ -608,7 +949,13 @@ async def tool_list_tasks(scheduler):
         except Exception:  # noqa: BLE001
             pass
         _own = _owners.get(str(job.id).split("__")[0], "")
-        lines.append(f"- ID: {job.id} | Name: {job.name} | Next Run: {_nrt}" + (f" | {_own}" if _own else ""))
+        _rec = _store.get(str(job.id))
+        lines.append(f"- ID: {job.id} | Name: {job.name} | Next Run: {_nrt}"
+                     + (" | once" if isinstance(_rec, dict) and is_one_time(_rec.get("cron_expression")) else "")
+                     + (" | running now" if str(job.id) in _live else "") + (f" | {_own}" if _own else ""))
+    for _id, _run in _live.items():
+        if _id not in _here:                  # a one-time task has left the scheduler once it runs
+            lines.append(f"- ID: {_id} | Name: {_run.name} | running now")
     return "\n".join(lines)
 
 #: §4LD bounds: a task fires a full LLM turn holding the agent's one slot
@@ -743,4 +1090,5 @@ def remove_project_schedule(scheduler, job_id: str) -> bool:
                 scheduler.remove_job(jid)
         except Exception:  # noqa: BLE001 — not scheduled in this session
             pass
+    _stop_runs({job_id})
     return _unpersist_task(job_id)

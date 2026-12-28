@@ -268,17 +268,17 @@ def _lifted_run_proactive_task(ns):
 
 
 @pytest.mark.asyncio
-async def test_Z7_a_retried_project_task_runs_in_its_project():
+async def test_Z7_a_retried_project_task_runs_in_its_project(tmp_path, monkeypatch):
     import ghost_agent.main as M
+    from ghost_agent.tools import tasks                          # §5AZ: the real store, not a stub of three functions
+    monkeypatch.setattr(tasks, "task_store_path", str(tmp_path / "tasks.json"))
+    tasks._persist_task("t1", "T", "do it", "0 9 * * *", owner="project:p1")
     seen = []
 
-    async def hcf(context, body, request_id, project_id=None):
+    async def hcf(context, body, request_id, project_id=None, stop_check=None):
         seen.append(project_id)
         return M.PROJECT_TURN_SKIPPED + "]", None, None         # stop right after the dispatch
 
-    tasks = SimpleNamespace(should_defer_scheduled_task=lambda llm: False,
-                            _load_task_store=lambda: {"t1": {"owner": "project:p1"}},
-                            note_task_fired=lambda *a, **k: None)
     fn = _lifted_run_proactive_task({"_sched": None, "_tools_tasks": tasks, "context": SimpleNamespace(),
                                      "args": SimpleNamespace(model="m"), "_handle_chat_foreground": hcf})
     assert await fn("t1", "do it") is False

@@ -1837,11 +1837,10 @@ async def lifespan(app):
     # still run on the native asyncio biological_watchdog; this scheduler
     # is dedicated to prompts the USER asked to be scheduled.
     try:
-        from apscheduler.schedulers.asyncio import AsyncIOScheduler
         from . import tools as _tools_pkg  # ensures tools.tasks is importable
         from .tools import tasks as _tools_tasks
 
-        _sched = AsyncIOScheduler(timezone="UTC")
+        _sched = _tools_tasks.make_scheduler()
 
         async def _run_proactive_task(job_id: str, prompt: str, _from_watch: bool = False,
                                       _name: str = "") -> bool:
@@ -1870,6 +1869,19 @@ async def lifespan(app):
             # §4NS r1: a one-shot retry/catch-up reports as its TASK (its own
             # date job is already removed when it runs)
             _base_id = str(job_id).split("__")[0]
+            _rec = _tools_tasks._load_task_store().get(_base_id)
+            _rec = _rec if isinstance(_rec, dict) else {}
+            if task_name == job_id:
+                task_name = str(_rec.get("task_name") or job_id)
+            # §5AZ: a one-time task's date job is gone too once it fires
+            _one_shot = job_id != _base_id or _tools_tasks.is_one_time(_rec.get("cron_expression"))
+            if _sched is not None and _base_id == job_id:
+                # §5AZ: a regular fire takes the place of a pending missed run (an hourly task ran twice)
+                try:
+                    _sched.remove_job(f"{job_id}__catchup")
+                except Exception:  # noqa: BLE001 — none pending
+                    pass
+            _run = None
             try:
                 # Turns are serialized (agent_semaphore == 1). A scheduled job
                 # is idle-time autonomous work and must never make a live user
@@ -1918,41 +1930,34 @@ async def lifespan(app):
                                            replace_existing=True, misfire_grace_time=300)
                     except Exception:  # noqa: BLE001 — retry is best-effort
                         pass
-                    if str(job_id).endswith(("__catchup", "__retry")) and _sched is not None:
-                        # a one-shot catch-up/retry has no next run — re-arm it
+                    if _one_shot and _sched is not None:
+                        # a one-shot catch-up/retry/one-time task has no next run — re-arm it
                         try:
                             from datetime import datetime as _dtc, timedelta as _tdc, timezone as _tzc
                             _sched.add_job(_run_proactive_task, 'date',
                                            run_date=_dtc.now(_tzc.utc) + _tdc(seconds=60),
                                            args=[job_id, prompt, False, task_name], id=job_id,
-                                           name=f"{task_name} ({str(job_id).rsplit('__', 1)[-1]})",
+                                           name=task_name + (f" ({str(job_id).rsplit('__', 1)[-1]})"
+                                                             if job_id != _base_id else ""),
                                            replace_existing=True, misfire_grace_time=300)
                         except Exception:  # noqa: BLE001
                             pass
                     return False
-                # the fire is RECORDED — only now, after the deferral, and only
-                # for cron and catch-up runs (an interval task rewrote the store
-                # every tick) — so a restart can tell a missed one (§4MD)
-                try:
-                    # r12 M1: its OWN name — reusing `_base_id` turned `X__retry` back into the retry's id, so the
-                    # owner lookup below found no task and a project's retried task ran with no project
-                    _fire_id = str(job_id).split("__catchup")[0]
-                    from apscheduler.triggers.cron import CronTrigger as _CTf
-                    _jf = _sched.get_job(_fire_id) if _sched else None
-                    if str(job_id).endswith("__catchup") or (
-                            _jf is not None and isinstance(getattr(_jf, "trigger", None), _CTf)):
-                        await asyncio.to_thread(_tools_tasks.note_task_fired, _fire_id, started)
-                except Exception:  # noqa: BLE001
-                    pass
+                # the fire is RECORDED — only now, after the deferral — so a
+                # restart can tell a missed one (§4MD), and one it cut short
+                # (§5AZ: every kind of task; each run is a whole turn, two
+                # small writes beside it are nothing)
+                _run = _tools_tasks.begin_run(job_id, task_name)
+                await asyncio.to_thread(_tools_tasks.note_run_started, _run, started)
                 pretty_log(
                     "Scheduled Task Fire",
                     f"{job_id} | prompt={prompt[:80]!r}",
                     icon=Icons.BRAIN_PLAN,
                 )
-                if _sched is not None and _base_id == job_id:
-                    # r1: this regular run supersedes a pending retry of it
+                if _sched is not None:
+                    # r1: this run supersedes a pending retry of it
                     try:
-                        _sched.remove_job(f"{job_id}__retry")
+                        _sched.remove_job(f"{_base_id}__retry")
                     except Exception:  # noqa: BLE001 — none pending
                         pass
                 # §4NS: the fired turn did not know it was a scheduled fire —
@@ -1979,9 +1984,18 @@ async def lifespan(app):
                 except Exception:  # noqa: BLE001
                     _owner = ""
                 _content, _, _ = await _handle_chat_foreground(
-                    context, body, f"sched-{job_id}",
-                    project_id=_owner[len("project:"):] if _owner.startswith("project:") else None)
+                    context, body, _run.request_id,
+                    project_id=_owner[len("project:"):] if _owner.startswith("project:") else None,
+                    stop_check=lambda: _run.stopped)
+                if _run.stopped or _content is _WAKE_STOPPED:
+                    _book_stopped(_run, task_name, None if _content is _WAKE_STOPPED else _content)
+                    return True
                 if str(_content or "").startswith(PROJECT_TURN_SKIPPED):
+                    if _run.once:                 # §5AZ: it has no next time — said, not lost
+                        _tools_tasks._tell_owner(
+                            _base_id, task_name, f"did not run, and is removed: it was to run once, and "
+                            f"{str(_content)[len(PROJECT_TURN_SKIPPED) + 2:].rstrip(']')}.")
+                    _tools_tasks.finish_run(_run)
                     return False                  # r12 M2: not run — never booked as the task's result
                 # The turn's CONCLUSION now reaches the operator via the
                 # activity ledger (next-turn digest + outbound push) —
@@ -2000,12 +2014,13 @@ async def lifespan(app):
                     job_id=_base_id, task_name=task_name, content=_content,
                     ok=_ok, duration_s=_time.time() - started, limit=1500,
                 )
+                _tools_tasks.finish_run(_run)     # no await since the record: never booked AND "interrupted"
                 # Sink the outcome into workspace continuity.
                 try:
                     _ws = getattr(context, "workspace_model", None)
                     if _ws is not None and getattr(_ws, "enabled", False):
                         _ws.record_task_outcome(
-                            job_id=job_id, task_name=task_name,
+                            job_id=_base_id, task_name=task_name,
                             outcome="passed" if _ok else "failed",
                             duration_seconds=_time.time() - started,
                             summary=(prompt or "")[:200],
@@ -2013,7 +2028,28 @@ async def lifespan(app):
                 except Exception:  # noqa: BLE001
                     pass
                 return True
+            except asyncio.CancelledError:
+                # a stop (of the task, or of its turn), or the process going down: only a stop is over
+                if _run is None:
+                    raise
+                from .core.turns import get_turn_registry
+                if _run.stopped:
+                    _book_stopped(_run, task_name, None)
+                    return True
+                if get_turn_registry(context.agent).task_was_stopped(asyncio.current_task()):
+                    from .core.autonomous_activity import record_scheduled_result
+                    record_scheduled_result(
+                        getattr(context, "activity_log", None), job_id=_base_id, task_name=task_name,
+                        content="its turn was cancelled before it finished", ok=False,
+                        duration_s=_time.time() - started)
+                    _tools_tasks.finish_run(_run)
+                    return True
+                _tools_tasks.drop_run(_run)
+                raise
             except Exception as e:
+                if _run is not None and _run.stopped:
+                    _book_stopped(_run, task_name, f"{type(e).__name__}: {e}")
+                    return True
                 pretty_log(
                     "Scheduled Task Failed",
                     f"{job_id}: {type(e).__name__}: {e}",
@@ -2023,17 +2059,19 @@ async def lifespan(app):
                     from .core.autonomous_activity import record_scheduled_result
                     record_scheduled_result(
                         getattr(context, "activity_log", None),
-                        job_id=job_id, task_name=task_name,
+                        job_id=_base_id, task_name=task_name,
                         content=f"{type(e).__name__}: {e}",
                         ok=False, duration_s=_time.time() - started,
                     )
                 except Exception:  # noqa: BLE001
                     pass
+                if _run is not None:
+                    _tools_tasks.finish_run(_run)
                 try:
                     _ws = getattr(context, "workspace_model", None)
                     if _ws is not None and getattr(_ws, "enabled", False):
                         _ws.record_task_outcome(
-                            job_id=job_id, task_name=task_name,
+                            job_id=_base_id, task_name=task_name,
                             outcome="failed",
                             duration_seconds=_time.time() - started,
                             summary=(prompt or "")[:200],
@@ -2044,6 +2082,39 @@ async def lifespan(app):
                 # Dispatched-and-failed still consumed the fire (the failure
                 # is recorded above) — only the DEFER path returns False.
                 return True
+
+        def _book_stopped(run, task_name: str, content) -> None:
+            """§5AZ: the owner stopped the task while this run was in flight: what it had is kept in the activity
+            log and never paged as the task's result."""
+            from .core.autonomous_activity import record_scheduled_notice
+            had = str(content or "").strip()
+            record_scheduled_notice(
+                getattr(context, "activity_log", None), job_id=run.base_id, task_name=task_name, page=False,
+                text="was stopped by you while it ran" + (f"; it had: {had}" if had else " (it had written nothing)"))
+            _tools_tasks.finish_run(run)
+
+        def _cancel_run(request_id: str) -> str:
+            """Stop the live turn of a scheduled run (`tasks._stop_runs`), as the Stop button does."""
+            from .core.turns import get_turn_registry
+            reg = get_turn_registry(context.agent)
+            how = ""
+            for t in reg.list():
+                if t.req_id.split("#")[0] != request_id:
+                    continue
+                how = "stopping" if t.running else (how or "stopped")
+
+                def _do(rid=t.req_id):
+                    reg.interrupt_tools(rid)
+                    reg.cancel(rid, reason="the scheduled task was stopped")
+                try:
+                    here = asyncio.get_running_loop() is _main_loop
+                except RuntimeError:
+                    here = False
+                if here:
+                    _do()
+                else:                             # a project delete removes its tasks from a worker thread
+                    _main_loop.call_soon_threadsafe(_do)
+            return how
 
         async def _run_watch_condition(job_id: str):
             """Reactive-watch tick (2026-07-16): poll the watch's shell
@@ -2065,8 +2136,14 @@ async def lifespan(app):
             if _tools_tasks.should_defer_scheduled_task(
                     getattr(context, "llm_client", None)):
                 return
+            _made = rec.get("created_at")          # §5AZ: this watch, not a later one of the same name
+            _errs = (job_id, _made)
             mgr = getattr(context, "sandbox_manager", None)
+            if mgr is None:
+                from .sandbox.docker import ensure_sandbox_manager
+                mgr = await asyncio.to_thread(ensure_sandbox_manager, context)
             if mgr is None or not hasattr(mgr, "execute"):
+                _watch_check_broken(_errs, task_name, "the sandbox is not available")
                 return
             # r12 m5: a project's watch checks IN its project folder (a relative `test -f out/done` saw the root),
             # and an archived / deleted project's watch does not check at all (its reaction would run unscoped)
@@ -2082,21 +2159,28 @@ async def lifespan(app):
                     return
                 _wkw = {"workdir": f"/workspace/projects/{_wpid}"}
             try:
-                out, code = await asyncio.to_thread(lambda: mgr.execute(check_command, 60, **_wkw))
+                out, code = await asyncio.to_thread(
+                    lambda: mgr.execute(_tools_tasks.check_in_shell(check_command), 60, **_wkw))
             except Exception as e:  # noqa: BLE001
                 pretty_log("Watch Check Error",
                            f"{job_id} ({task_name}): {type(e).__name__}: {e}",
                            level="WARNING", icon=Icons.WARN)
-                _watch_check_broken(job_id, task_name, f"{type(e).__name__}: {e}")
+                _watch_check_broken(_errs, task_name, f"{type(e).__name__}: {e}")
                 return
-            if code in (124, 126, 127):
+            _now_rec = _tools_tasks.get_watch_record(job_id)
+            if not _now_rec or _now_rec.get("created_at") != _made:
+                return                            # §5AZ: stopped (or made anew) while its check ran
+            from .sandbox.docker import SandboxFault
+            if isinstance(out, SandboxFault) or code in _tools_tasks.CHECK_DID_NOT_RUN:
                 # §4NS: a check that cannot RUN (timeout, not executable, not
                 # found) read as "condition false" for ever — the watch stayed
                 # listed and silently dead
-                _watch_check_broken(job_id, task_name,
+                # §5AZ: nor is a sandbox that is down "false" (each outage also re-armed
+                # the edge, and a condition true all along fired again)
+                _watch_check_broken(_errs, task_name,
                                     f"exit {code}: {(out or '').strip()[:200]}")
                 return
-            _WATCH_CHECK_ERRS.pop(job_id, None)
+            _WATCH_CHECK_ERRS.pop(_errs, None)
             condition_met = (code == 0)
             if condition_met and not last_fired:
                 pretty_log("Watch Fired",
@@ -2125,14 +2209,14 @@ async def lifespan(app):
                 # is the acceptable side; a lost one is not.
                 dispatched = await _run_proactive_task(job_id, full_prompt, _from_watch=True)
                 if dispatched:
-                    _tools_tasks.set_watch_state(job_id, True)   # edge → armed
+                    _tools_tasks.set_watch_state(job_id, True, _made)   # edge → armed
                 else:
                     pretty_log("Watch Reaction Deferred",
                                f"{job_id} ({task_name}): user active — edge kept, "
                                "will re-fire next tick",
                                icon=Icons.REQ_WAIT)
             elif not condition_met and last_fired:
-                _tools_tasks.set_watch_state(job_id, False)  # cleared → re-armable
+                _tools_tasks.set_watch_state(job_id, False, _made)  # cleared → re-armable
                 pretty_log("Watch Reset",
                            f"{job_id} ({task_name}): condition cleared",
                            icon=Icons.SKIP)
@@ -2140,11 +2224,14 @@ async def lifespan(app):
 
         _WATCH_CHECK_ERRS: dict = {}
 
-        def _watch_check_broken(job_id: str, task_name: str, why: str) -> None:
+        def _watch_check_broken(key: tuple, task_name: str, why: str) -> None:
             """Third consecutive check that could not run → tell the owner
-            once (a failure page); a check that runs again re-arms it."""
-            n = _WATCH_CHECK_ERRS.get(job_id, 0) + 1
-            _WATCH_CHECK_ERRS[job_id] = n
+            once (a failure page); a check that runs again re-arms it. ``key``
+            is the watch and when it was made: one made anew under the same
+            name starts from 0 (§5AZ)."""
+            job_id = key[0]
+            n = _WATCH_CHECK_ERRS.get(key, 0) + 1
+            _WATCH_CHECK_ERRS[key] = n
             if n != 3:
                 return
             try:
@@ -2153,7 +2240,7 @@ async def lifespan(app):
                     getattr(context, "activity_log", None), job_id=job_id,
                     task_name=task_name, ok=False,
                     content=(f"the watch's check command cannot run ({why}) — the watch is "
-                             f"still listed but cannot fire until the command is fixed"))
+                             f"still listed but cannot fire until its command can run"))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -2162,6 +2249,13 @@ async def lifespan(app):
         # `scheduler.add_job`.
         _tools_tasks.run_proactive_task_fn = _run_proactive_task
         _tools_tasks.run_watch_condition_fn = _run_watch_condition
+        _main_loop = asyncio.get_running_loop()
+        _tools_tasks.cancel_run_fn = _cancel_run
+
+        def _tell(job_id: str, task_name: str, text: str) -> None:
+            from .core.autonomous_activity import record_scheduled_notice
+            record_scheduled_notice(getattr(context, "activity_log", None), job_id=job_id, task_name=task_name, text=text)
+        _tools_tasks.report_fn = _tell
 
         # Persistent task store (2026-07-14): the AsyncIOScheduler jobstore
         # is in-memory and the operator deploys by killing the agent, so
@@ -2176,10 +2270,15 @@ async def lifespan(app):
         except Exception as _tse:  # noqa: BLE001 — persistence is best-effort
             logger.debug("scheduled-task store binding failed: %s", _tse)
 
+        from apscheduler.events import EVENT_JOB_MISSED
+        _sched.add_listener(lambda ev: _tools_tasks.on_job_missed(_sched, ev), EVENT_JOB_MISSED)
         _sched.start()
         context.scheduler = _sched
         try:
             _tools_tasks.restore_persisted_tasks(_sched)
+            if _tools_tasks._STORE_STATE["unreadable"]:
+                # held by the context: a task nobody references may be collected
+                context._task_store_retry = asyncio.create_task(_tools_tasks.restore_when_readable(_sched))
         except Exception as _tre:  # noqa: BLE001
             logger.warning("scheduled-task restore failed: %s", _tre)
         pretty_log(

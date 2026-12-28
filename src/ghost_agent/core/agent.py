@@ -1514,7 +1514,8 @@ def unattended_reply_status(text) -> str:
     sub-agent whose LLM calls failed landed DONE with "Done —" sent to the
     owner, and 25 of 33 budget-exhausted leaves were accepted."""
     t = str(text or "").strip()
-    if not t or reply_carries_abort_marker(t) or t.startswith("_(Turn cancelled"):
+    # §5AZ: `cancel_note` opens a line of its own, AFTER the text a stopped turn already had
+    if not t or reply_carries_abort_marker(t) or re.search(r"(?m)^_\(Turn cancelled: ", t):
         return "failed"
     if "[TURN BUDGET EXHAUSTED]" in t:
         return "partial"

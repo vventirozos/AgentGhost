@@ -97,6 +97,7 @@
       <tr><td>“What changed in the webOS this week?”</td><td>The change log, newest first (<code>manage_projects action=changes</code>).</td></tr>
       <tr><td>“The webOS is finished, close it.”</td><td>Only you close a project; the reply says it was closed at your request. A later change reopens it.</td></tr>
       <tr><td>“Every weekday at 08:00, send me a short weather and news summary.”</td><td>A scheduled task with a cron time and a stored prompt. Cron times are UTC, so the agent converts your local time.</td></tr>
+      <tr><td>“Remind me today at 17:00 to call Markos.”</td><td>A task that runs once and is then removed. If the agent was off at that time it runs when it is back, up to 6 hours late; after that it tells you it did not run.</td></tr>
       <tr><td>“Watch Elena's shop site and tell me if it goes down.”</td><td>A watch that runs a check command in the sandbox every minute or more. It fires once when the condition becomes true, and re-arms only after it clears.</td></tr>
       <tr><td>“What did you do while I was away?”</td><td>The activity log: autopilot ticks, scheduled runs, finished jobs, tasks that need you.</td></tr>
     </tbody>
@@ -143,6 +144,7 @@
     <li>Autopilot is off for every project until you turn it on for that project. It advances only one project per idle tick, and never closes a task that needs you.</li>
     <li>The idle autopilot loop needs the agent to run with <code>--autoadvance-idle</code> (set in production).</li>
     <li>Watches poll no faster than every 60 seconds. Scheduled-task times are UTC.</li>
+    <li>A scheduled run that a restart cut short is reported to you once and not repeated by itself. "Stop" also stops a run that has already started.</li>
     <li>Background jobs run in the sandbox and are recorded on the host, so they outlive an agent restart (not a restart of the sandbox container). Each job is stopped after 45 minutes whether it finished or not (<code>GHOST_SANDBOX_JOB_TTL_S</code>), and at most 3 run at once (<code>GHOST_SANDBOX_JOB_MAX</code>). Finished results are kept for a while so a later turn can collect them.</li>
     <li>"Archive" keeps a project and its files; "delete" removes it. A delete destroys the project's kept lab last, and only when everything else it owns was stopped; a delete that is refused because something still runs leaves the kept app serving, with its data.</li>
     <li>A task's checks are mechanical. A DONE task proves a real file exists and passed its check, not that the work is perfect.</li>

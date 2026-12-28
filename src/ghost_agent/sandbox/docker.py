@@ -294,6 +294,12 @@ def _docker_ts(value: str) -> float:
     return base.replace(tzinfo=timezone(off)).timestamp() + frac
 
 
+class SandboxFault(str):
+    """§5AZ: the output of a command that did NOT run, or was cut, because of the sandbox itself: its text for the
+    model as before, and a type for a caller that reads only the exit code (a watch took the exit 1 of a stopped
+    docker for "the condition is false")."""
+
+
 def _settle_readiness_after_exec(self, exit_code, output, t0: float):
     """Readiness bookkeeping after an exec, and the output to return.
     Exit 126/127/128 are the OCI-level codes a deleted/recreated mount
@@ -306,9 +312,9 @@ def _settle_readiness_after_exec(self, exit_code, output, t0: float):
         self.invalidate_ready()
     elif exit_code == 137 and _container_died_since(self, t0):
         self.invalidate_ready()
-        output = ("[SANDBOX INFRA ERROR] the sandbox container stopped or restarted while this "
-                  "command ran (exit 137 here is the container dying, not your code or its "
-                  "memory). It is restarted on the next command; re-run it.\n" + (output or ""))
+        output = SandboxFault("[SANDBOX INFRA ERROR] the sandbox container stopped or restarted while this "
+                              "command ran (exit 137 here is the container dying, not your code or its "
+                              "memory). It is restarted on the next command; re-run it.\n" + (output or ""))
     else:
         self.mark_ready()
     return output
@@ -3089,7 +3095,7 @@ class DockerSandbox:
                 from .egress_gate import _refusal_text
                 pretty_log("Sandbox Egress", "refusing command — egress unavailable",
                            level="ERROR", icon=Icons.SHIELD)
-                return _refusal_text(self), 1, None
+                return SandboxFault(_refusal_text(self)), 1, None
 
             # Promotable runs are supervised by sandbox/jobs.py, which owns
             # the budget itself (it has to still be holding the process when
@@ -3147,9 +3153,9 @@ class DockerSandbox:
                                    f"refusing command — the agent's uid:gid {user_id}:{group_id} is the "
                                    "network sidecar's exempt Tor uid/gid; run the agent as another user",
                                    level="CRITICAL", icon=Icons.SHIELD)
-                        return (f"SYSTEM ERROR: sandbox commands would run as {user_id}:{group_id}, "
-                                "the network sidecar's exempt Tor uid/gid (direct egress) — refused. Run the "
-                                "agent as another user.", 1, None)
+                        return (SandboxFault(f"SYSTEM ERROR: sandbox commands would run as {user_id}:{group_id}, "
+                                             "the network sidecar's exempt Tor uid/gid (direct egress) — refused. "
+                                             "Run the agent as another user."), 1, None)
                 exec_kwargs["user"] = f"{user_id}:{group_id}"
             
             job_entry = None
@@ -3285,9 +3291,9 @@ class DockerSandbox:
             pretty_log(
                 "Sandbox Daemon Wedged" if _wedged else "Sandbox Exec Failed",
                 f"{type(e).__name__}: {e}", icon=Icons.FAIL, level="ERROR")
-            return (
+            return (SandboxFault(
                 f"[SANDBOX INFRA ERROR — not your code] "
-                f"{'docker daemon wedged; ' if _wedged else ''}{str(e)}", 1,
+                f"{'docker daemon wedged; ' if _wedged else ''}{str(e)}"), 1,
                 None)
 
     #: Most containers one boot sweep will remove. A runaway backstop, not

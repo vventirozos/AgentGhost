@@ -62,17 +62,17 @@
   <p class="ref-banner">Reference page &mdash; written for maintainers. New here? Start with <a href="../../index.html">the guide</a>, or check the <a href="../../start/glossary.html">glossary</a>.</p>
 
   <h1>tools / tasks.py</h1>
-  <p class="subtitle">Cron + interval background-job scheduling via APScheduler.</p>
+  <p class="subtitle">Scheduled tasks (cron, interval, once) and watches, via APScheduler.</p>
 
   <h2>Tool: <code>manage_tasks</code></h2>
   <div class="scroll"><table>
     <thead><tr><th>Action</th><th>Args</th><th>Behaviour</th></tr></thead>
     <tbody>
-      <tr><td><code>create</code></td><td>task_name, cron_expression, prompt</td><td>Add a TIME-based job: <code>"0 9 * * *"</code> → <code>CronTrigger.from_crontab()</code>; <code>"interval:60"</code> → <code>add_job(..., 'interval', seconds=60)</code>. A malformed <code>interval:</code> spec (non-integer, e.g. <code>interval:5m</code>, or ≤0) is <strong>rejected with an error</strong> — it no longer silently falls back to 60&nbsp;s while reporting SUCCESS with the original expression (2026-07-03).</td></tr>
+      <tr><td><code>create</code></td><td>task_name, cron_expression, prompt</td><td>Add a TIME-based job: <code>"at:2027-03-01T17:00+02:00"</code> runs once (<a href="#5az">&sect;5AZ</a>); <code>"0 9 * * *"</code> → <code>CronTrigger.from_crontab()</code>; <code>"interval:60"</code> → <code>add_job(..., 'interval', seconds=60)</code>. A malformed <code>interval:</code> spec (non-integer, e.g. <code>interval:5m</code>, or ≤0) is <strong>rejected with an error</strong> — it no longer silently falls back to 60&nbsp;s while reporting SUCCESS with the original expression (2026-07-03).</td></tr>
       <tr><td><code>watch</code> <span class="badge">2026-07-16</span></td><td>task_name, check_command, prompt, interval_secs</td><td><strong>REACTIVE</strong> task — fires on a CONDITION, not a clock. Polls <code>check_command</code> every <code>interval_secs</code> (≥60, §4NS) in the agent's sandbox; when it first <strong>exits 0</strong> (shell <code>if</code> semantics — the command succeeds when the thing to react to is true), it fires <code>prompt</code> as a background turn with the check's output attached. <strong>Edge-triggered:</strong> fires on the transition to true and re-arms only when the condition clears, so a persistent condition doesn't spam. Runs in the sandbox (reaches LAN/tailnet directly per the egress guard), so ops checks work: <code>"grep -q ' ERROR ' /path/app.log"</code>, <code>"! curl -sf https://host/health"</code> (down), <code>"[ $(metric) -gt 90 ]"</code> (threshold). The edge state (<code>last_fired</code>) persists in the task store, so a restart doesn't re-fire a condition that was already true. <em>Why:</em> the scheduler could only fire on time; watching external state (a log, an endpoint, a metric) is a distinct, ops-shaped capability. Tests: <code>tests/test_watch_condition.py</code>.</td></tr>
       <tr><td><code>list</code></td><td>—</td><td>Returns all active jobs (time-based and watches).</td></tr>
       <tr><td><code>stop</code></td><td>task_identifier</td><td>Remove a single job by id or name. One name is one job across both kinds: a <code>create</code> or <code>watch</code> whose name is already used by either kind is refused (“stop it first … or choose another name”), so stopping by name is never ambiguous (2026-10-10).</td></tr>
-      <tr><td><code>stop_all</code></td><td>—</td><td>Wipe all scheduled jobs.</td></tr>
+      <tr><td><code>stop_all</code></td><td>—</td><td>Wipe all scheduled jobs, and stop the runs in progress.</td></tr>
     </tbody>
   </table></div>
 
@@ -102,7 +102,7 @@
   next run a FULL interval after boot: on a box that restarted 8 times in 34 hours a daily task never fired, while
   <code>list</code> showed a future "Next Run". The interval is now anchored at the task's <code>created_at</code>
   (<code>_add_job(…, anchor_ts=)</code>): the next run is the next <code>created_at + k&middot;interval</code>. Fires that fall
-  inside downtime are still skipped (coalesced). Scheduled and watch turns are recorded as the <code>internal</code> population
+  inside downtime were skipped until &sect;5AZ (<a href="#5az">below</a>). Scheduled and watch turns are recorded as the <code>internal</code> population
   &mdash; see <a href="autonomous_activity.html#4kw-review4">autonomous activity</a>.</p>
 
 <h2 id="4ld">Bounds and context <span class="tag">2026-10-04 &sect;4LD</span></h2>
@@ -151,7 +151,43 @@ had misled the owner yet). Fixed:</p>
 closure is not reachable by a test (its helper is pinned).</p>
 <h2 id="4sx-d4">A task can belong to a project <span class="tag">2026-11-04 &sect;4SX D4</span></h2>
 <p><code>project_owned: true</code> on <code>create</code>/<code>watch</code> stores <code>owner: "project:&lt;id&gt;"</code> on the task's record. The id comes from the system (the registry passes <code>context.current_project_id</code> as <code>_ctx_project_id</code> and drops any value the model sends). With no project in focus, the call is refused. <code>list</code> shows the owner. The project's inventory lists the task (<code>sched:&lt;id&gt;</code>). A hard <code>delete</code> removes it, together with its pending catch-up/retry runs (<code>remove_project_schedule</code>). An <code>archive</code> keeps it and lists it as still running: resume undoes an archive, and a removed schedule would not come back. A task store that cannot be read blocks a delete, because "unread" is never "none".</p>
-<p><strong>Review r2:</strong> a delete that will be refused (something still runs) keeps the project's schedules, because a removed one does not come back. A schedule created between the delete preview and the "yes" brought the preview back (<code>sched:</code> ids counted as growth; previews were removed in &sect;4UK, so a delete now runs in the call). Known residual: a task whose save failed (PARTIAL) has no owner record, so it fires until the next restart even if its project is deleted.</p>
+<p><strong>Review r2:</strong> a delete that will be refused (something still runs) keeps the project's schedules, because a removed one does not come back. A schedule created between the delete preview and the "yes" brought the preview back (<code>sched:</code> ids counted as growth; previews were removed in &sect;4UK, so a delete now runs in the call). (Until &sect;5AZ a task whose save failed had no owner record and outlived its project's delete; it is now known for the session.)</p>
+<h2 id="5az">Runs, stops and checks reviewed <span class="tag">2026-12-28 &sect;5AZ</span></h2>
+<ul>
+  <li><strong>Once.</strong> <code>at:&lt;ISO date and time&gt;</code> is a task that runs one time
+  (<code>at:2027-03-01T17:00+02:00</code>; with no offset it is UTC, like cron). A past time is refused and the reply says
+  what time it is now. The record leaves the store only after the run's result is recorded. Missed while the agent was
+  down or the machine slept: it runs once if it was due in the last 6 hours, else the owner is told that it did not run.
+  Before, the only way to say "today at 17:00" was a cron line that came back every year.</li>
+  <li><strong>A watch's check runs in bash</strong> (<code>tasks.check_in_shell</code>). The sandbox runs a command string
+  without a shell, so <code>!</code>, <code>$(…)</code>, pipes and <code>&amp;&amp;</code> were plain arguments: most checks
+  were false for ever, some true by accident. The 60&nbsp;s limit ends the whole pipeline. No <code>pipefail</code>:
+  <code>cat big.log | grep -q ERROR</code> would end in 141.</li>
+  <li><strong>"Cannot run" is not "false".</strong> Exits 124, 125, 126 (also a command bash cannot parse), 127 and 137, a
+  missing sandbox, and any output the sandbox layer marks as its own fault (<code>docker.SandboxFault</code>) keep the
+  watch's state; the third in a row is told to the owner once. Exit 2 is an answer: <code>grep</code> on a log that is not
+  there yet ends in 2.</li>
+  <li><strong>One writer.</strong> Every change of the store goes through <code>_update_task_store</code> (one lock). Two
+  tasks of the same minute lost one of the two marks, and the next restart ran that task again. A change the file did not
+  take (full disk, unreadable file) is kept in memory for the session and written by the next save that works; a watch no
+  longer starts a turn at every poll.</li>
+  <li><strong>Cut short by a restart.</strong> A run is marked in the store (<code>run_started_ts</code>) until its result
+  is recorded. A mark found at boot is told to the owner once; the run is not repeated by itself. A watch reaction keeps
+  its older rule: its edge is spent only after the reaction ran, so it reacts again.</li>
+  <li><strong>Late and missed runs.</strong> A fire more than 300&nbsp;s late (sleep, a stalled loop) takes the same way as
+  one that fell inside a restart: one run a minute later when the slot is at most 6 hours old, however many slots passed.
+  Interval tasks too (over 120&nbsp;s). The task's regular run takes the place of a pending missed one. The scheduler looks
+  at the wall clock every minute, because asyncio's timer stands still while the machine sleeps.</li>
+  <li><strong>Stop stops the run too.</strong> <code>stop</code>, <code>stop_all</code> and a project delete cancel a run
+  that has started, and the reply says so (or that it is still running). What it had is kept in the activity log and never
+  paged as a result. A watch stopped during its check does not react.</li>
+  <li><strong>A store that cannot be read at boot</strong> is said once and tried again every minute; <code>list</code>
+  says so too.</li>
+  <li>A cancelled run that already had text is booked FAILED; a failing missed run counts as the task's own failure; a
+  watch made anew under an old name is told again when it cannot run; <code>5-1</code> and <code>1,5-0</code> wrap the week.</li>
+</ul>
+<p>An older version drops an <code>at:</code> record as malformed when it loads the store. Pins:
+<code>tests/test_5az_tasks.py</code>.</p>
 </main>
 </body>
 </html>
