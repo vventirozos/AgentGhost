@@ -196,6 +196,14 @@
   </ul>
   <p>Pins: <code>tests/test_4yi_log_review_fixes.py</code>.</p>
 
+  <h2 id="5au">Which files are asked about <span class="tag">2026-12-28 &sect;5AU</span></h2>
+  <p>When the last action of a turn wrote a file and nothing ran it, <code>agent._never_run</code> decides whether the reply gets the "never run" note and a round to run it:</p>
+  <ul>
+    <li><strong>Files the sandbox can run or open</strong> (Python, shell, JavaScript, HTML, SVG, C and C++), or a file whose name cannot be read: yes, unless the reply itself says it was not run ("I have not run it", "it is untested"). A reply that says so is not booked as failed for it.</li>
+    <li><strong>Every other kind</strong> (a stylesheet, SQL for another server, Go, LaTeX): only when the reply claims that it works, was tested, built or ran.</li>
+  </ul>
+  <p>"I have not run it" excuses only itself. A sentence in the same reply that says something ran, passed or was tested is still checked. The forms that count are few and exact on purpose: wider ones hid false claims in review. Pins: <code>tests/test_5au_steer.py</code>, <code>tests/test_5au_r2_steer.py</code>, <code>tests/test_5au_r3_steer.py</code>.</p>
+
   <h2>Residuals</h2>
   <ul>
     <li><strong>Conservative credit leaves real runs "never run"</strong> (accepted, live replay): <code>make &amp;&amp; ./greet</code> (make names no source — its echoed <code>cc … greet.c</code> line is not read); <code>cargo build &amp;&amp; ./target/debug/app</code> (use <code>cargo run</code>); a module a run script imports; apps a page loads through a manifest / dynamic import; a script a harness runs by a path built at run time. Run or load them by name to back a claim.</li>

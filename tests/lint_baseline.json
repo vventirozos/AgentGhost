@@ -1,5 +1,5 @@
 {
-  "_comment": "Error-class findings tolerated at the time of writing. Regenerate with scripts/lint.py --write-baseline, which refuses to grow this file. Every entry is a pylint inference limit or a known finding — see notes. The slack ceiling is ALLOWED_SLACK in scripts/lint.py, not a key here.",
+  "_comment": "Error-class findings tolerated at the time of writing. Regenerate with scripts/lint.py --write-baseline, which refuses to grow this file. Every entry is a pylint inference limit or a known finding \u2014 see notes. The slack ceiling is ALLOWED_SLACK in scripts/lint.py, not a key here.",
   "entries": {
     "no-member|src/ghost_agent/distill/schema.py|Class 'ToolCall' has no '__dataclass_fields__' member": 1,
     "no-member|src/ghost_agent/distill/schema.py|Class 'Trajectory' has no '__dataclass_fields__' member": 1,
@@ -48,8 +48,8 @@
     "unused-import|src/ghost_agent/tools/darkweb_search.py|Unused _WEB_SUMMARY_TIMEOUT_S imported from search": 1,
     "unused-import|src/ghost_agent/tools/execute.py|Unused import datetime": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused List imported from typing": 1,
-    "unused-import|src/ghost_agent/tools/memory.py|Unused import pymupdf": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused import hashlib": 1,
+    "unused-import|src/ghost_agent/tools/memory.py|Unused import pymupdf": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused import time": 1,
     "unused-import|src/ghost_agent/tools/memory.py|Unused recursive_split_text imported from utils.helpers": 1,
     "unused-import|src/ghost_agent/tools/projects.py|Unused ProjectKind imported from memory.projects": 1,
@@ -64,7 +64,6 @@
     "unused-import|src/ghost_agent/utils/sanitizer.py|Unused import tokenize": 1,
     "unused-import|src/ghost_agent/utils/token_counter.py|Unused lru_cache imported from functools": 1,
     "unused-import|src/ghost_agent/workspace/activity.py|Unused Iterable imported from typing": 1,
-    "unused-variable|src/ghost_agent/api/routes.py|Unused variable 'e'": 1,
     "unused-variable|src/ghost_agent/core/isolation.py|Unused variable 'files'": 1,
     "unused-variable|src/ghost_agent/memory/graph.py|Unused variable 's'": 1,
     "unused-variable|src/ghost_agent/memory/projects.py|Unused variable 'prev_closed_req'": 1,

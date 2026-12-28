@@ -127,57 +127,6 @@ def test_a_probe_cannot_confirm_a_deletion():
 
 
 # ── unprompted messages ──────────────────────────────────────────────────────
-def test_a_launched_job_is_not_reported_done(monkeypatch, tmp_path):
-    """Fails where "notify me when it's done" sent "Done — I've started the
-    benchmark as background job job-7f3a" while it ran."""
-    from ghost_agent.core import agent as A
-    from ghost_agent.core.jobs import get_job_registry
-    ctx = SimpleNamespace()
-    log = MagicMock()
-    log.record.return_value = True
-    import ghost_agent.core.autonomous_activity as aa
-    monkeypatch.setattr(aa, "get_activity_log", lambda c: log)
-    job = get_job_registry(ctx).register("subagent", "run the benchmark")
-    tools = [{"name": "execute", "content": f"Started {job.id} (running in the background)"}]
-    fired = A._notify_promise_backstop(ctx, last_user_content="run the benchmark and notify me when it's done",
-                                       tools_run=tools, final_content=f"I've started {job.id}.", req_id="web-1",
-                                       had_failures=False)
-    assert fired is False and not log.record.called
-    get_job_registry(ctx).finish(job.id, result="benchmark: 412 req/s")
-    assert log.record.called
-    msg = log.record.call_args.args[1]
-    assert msg.startswith("Done — run the benchmark") and "412 req/s" in msg
-
-
-def test_a_failed_job_says_so():
-    from ghost_agent.core.jobs import JobRegistry, STATUS_FAILED
-    reg = JobRegistry()
-    got = []
-    reg.notifier = got.append
-    job = reg.register("subagent", "nightly export")
-    job.meta["notify_owner_req"] = "web-1"
-    reg.finish(job.id, status=STATUS_FAILED, error="disk full")
-    assert got and got[0].status == STATUS_FAILED
-    plain = reg.register("subagent", "unwatched")
-    reg.finish(plain.id, result="x")
-    assert len(got) == 1                     # only the jobs the owner asked about
-
-
-def test_a_finished_turn_is_still_reported_done(monkeypatch):
-    from ghost_agent.core import agent as A
-    log = MagicMock()
-    log.record.return_value = True
-    import ghost_agent.core.autonomous_activity as aa
-    monkeypatch.setattr(aa, "get_activity_log", lambda c: log)
-    import ghost_agent.tools.notify_tool as nt
-    monkeypatch.setattr(nt, "_rate_limited", lambda: False)
-    assert A._notify_promise_backstop(SimpleNamespace(), last_user_content="notify me when you're done",
-                                      tools_run=[{"name": "web_search", "content": "results"}],
-                                      final_content="Postgres 18 adds async I/O.", req_id="web-2",
-                                      had_failures=False)
-    assert log.record.call_args.args[1].startswith("Done — ")
-
-
 def test_a_scheduled_task_pages_on_change_and_at_a_bounded_rate():
     """Fails where every fire paged — a task failing every cycle paged
     "FAILED" every cycle."""

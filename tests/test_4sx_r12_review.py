@@ -386,34 +386,6 @@ async def test_a_server_restart_runs_under_the_starts_guards(tmp_path, scope, mo
 
 # ================================================================== WIRING
 
-def _dep(a, b):
-    from ghost_agent.core.agent import _batch_call_depends, _batch_as_run
-    return _batch_call_depends(*_batch_as_run(*a), *_batch_as_run(*b))
-
-
-def test_m3_backup_is_ordered_with_its_lineage():
-    assert _dep(("lab", {"action": "restore", "lab_id": "lab_bbbbbbbb", "params": {"backup_id": "x"}}),
-                ("lab", {"action": "backup", "lab_id": "lab_aaaaaaaa"}))
-
-
-def test_m2_two_destroys_run_in_written_order():
-    assert _dep(("lab", {"action": "destroy", "lab_id": "lab_bbbbbbbb"}),
-                ("lab", {"action": "destroy", "lab_id": "lab_aaaaaaaa"}))
-
-
-def test_m4_the_alias_spelling_of_a_run_name_orders_the_batch():
-    from ghost_agent.tools.runs import _alias_name
-    assert _dep(("run", {"action": "logs", "name": _alias_name("My_API")}),
-                ("manage_services", {"action": "start", "name": "My_API", "command": "x"}))
-
-
-def test_M3_a_workspace_run_waits_for_a_lab_get():
-    get = ("lab", {"action": "get", "lab_id": "lab_aaaaaaaa", "params": {"path": "/x", "to": "app/seed.sql"}})
-    assert _dep(("run", {"action": "start", "name": "seed", "where": "workspace", "lifetime": "job",
-                         "command": "psql -f app/seed.sql"}), get)
-    assert not _dep(("run", {"action": "logs", "name": "seed"}), get)
-
-
 def test_M1_a_retried_project_task_keeps_its_project():
     """The fire's owner lookup reads the TASK id (`X`), never the retry's (`X__retry`): the r11 code re-derived
     `_base_id` with split("__catchup") before the lookup."""

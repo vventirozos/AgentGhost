@@ -1242,6 +1242,21 @@ _KEPT: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
 _KEPT_MAX = 64
 
 
+def running_step():
+    """The step that runs now in the request this call belongs to, for `note_running`; None where no steps are shown
+    (a member, a public surface, a background run, a client that did not ask)."""
+    parent = _PARENT.get()
+    live = parent._live if parent is not None else None
+    return None if live is None else (parent, live["seq"])
+
+
+def note_running(text: str, step) -> None:
+    """§5AU C-13: a ``detail`` frame on ``step`` (`running_step`, taken when the call started), while that step runs:
+    a call that ignores its cancel says nothing on a later one."""
+    if step is not None and running_step() == step:
+        step[0].detail(text)
+
+
 def keep_steps(req_id: str, steps: List[Dict[str, Any]]) -> None:
     if not req_id or not steps:
         return

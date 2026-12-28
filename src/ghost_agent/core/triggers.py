@@ -214,12 +214,21 @@ _WM_CMD_POS = (
     r"|-exec\s+"
     r"|\btimeout\s+(?:-\S+\s+)*\S+\s+)"
 )
+#: … unless the same command says it only shows what it would do
+_NOT_FOR_REAL = r"(?![^|;&\n]*\s--(?:dry-run|help)\b)"
 _WM_VERBS = (
     r"(?:kill(?:all)?\s+(?!-0\b)"                      # kill/killall, not `kill -0` probes
     r"|pkill\s+(?!-0\b)"                               # pkill, not `pkill -0` probes
     r"|fuser\s+-[A-Za-z]*k\b"                          # fuser -k / -sk … (bare fuser = probe)
     r"|(?:rm|mv|cp|tee|touch|mkdir|rmdir|chmod|chown|truncate|dd|ln|unzip|tar|patch)\b"
-    r"|sed\s+-i\b|perl\s+-i\b"
+    r"|(?:sed|perl)\s+(?:-\w+\s+)*(?:-[A-Za-z]*i(?:\.\w+)?(?=\s)|--in-place\b)"   # in place, also `sed -E -i`, `perl -pi -e`
+    # §5AU C-3: a checkout, an install and a build change files as surely as `mv` does — not their dry runs, their help,
+    # `git merge-base`, or a make target that only looks (test, check, lint, help)
+    r"|git\s+(?:-C\s+\S+\s+)?(?:checkout|switch|restore|reset|revert|apply(?![^|;&\n]*\s--(?:check|stat)\b)|am|merge(?!-)|pull"
+    r"|rebase|clean(?![^|;&\n]*\s-[a-zA-Z]*n)|clone|stash(?!\s+(?:list|show)\b))\b" + _NOT_FOR_REAL +
+    r"|(?:npm|pnpm|yarn|bun)\s+(?:run\s+build|build|ci|i|install|add|remove|uninstall|update)\b" + _NOT_FOR_REAL +
+    r"|(?:python[\d.]*\s+-m\s+)?pip[\d.]*\s+(?:install|uninstall)\b" + _NOT_FOR_REAL +
+    r"|make\b(?!\s+(?:-C\s+\S+\s+|-\S+\s+(?:\d+\s+)?)*(?:-n|--dry-run|--just-print|--version|--help|test|check|lint|help)(?![\w-]))"
     # service managers only with a mutating subcommand nearby (either order:
     # `systemctl restart nginx` / `service nginx restart`) — `systemctl
     # status` and prose mentions of "service" are observations.

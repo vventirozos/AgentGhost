@@ -172,11 +172,10 @@ def test_turn_loop_has_else_clause_with_banner():
 def test_system3_pivot_makes_no_llm_call():
     """§4RI: the pivot used to be two bounded side calls (this pin counted
     their `timeout=120.0`); it is now a steer appended to the conversation —
-    the region between the trigger and the Failure Cap calls no LLM."""
+    the batch, from the trigger to its end, calls no LLM (§5AU D-2: the Failure Cap left this method)."""
     import ghost_agent.core.agent as agent_mod
-    src = inspect.getsource(agent_mod)
-    start = src.index("Recovery Plan #{pivot_num}")
-    region = src[start:src.index("Failure Cap", start)]
+    src = inspect.getsource(agent_mod.GhostAgent._dispatch_and_process_tool_batch)
+    region = src[src.index("Recovery Plan #{pivot_num}"):]
     assert "chat_completion(" not in region
     # §4WN r8: the recovery hint was cut — the steer goes out without it
     assert "pivot_steer_message(" in region and "_recovery_episodes_hint(" not in region

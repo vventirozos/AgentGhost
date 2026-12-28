@@ -287,18 +287,18 @@ def test_the_pathological_multi_tab_residual_is_BOUNDED():
 
 
 def test_at_the_LIVE_cap_everything_is_exactly_clean():
-    """The configuration that actually ships: MAX_MESSAGES_PER_SESSION = 400,
+    """The configuration that actually ships: MAX_MESSAGES_PER_SESSION = 600,
     which for real conversations is effectively uncapped. Zero duplicates,
     zero re-adds, zero losses — even at five interleaved tabs.
 
     This is the honest headline, and it is why the pathological residual above
     is a bound rather than a bug: the residual needs a cap tight enough to
-    evict inside the alignment window, which 400 is not."""
+    evict inside the alignment window, which 600 is not (§5AU: also when 100 go at once)."""
     # 3 seeds per tab count (10 until 2026-10-26: 37 s, the suite's slowest
     # property; every tab count is still covered)
     for tabs in (1, 2, 3, 5):
         for seed in range(3):
-            r = _simulate(seed, tabs=tabs, cap=400, turns=240, abort_p=0.30)
+            r = _simulate(seed, tabs=tabs, cap=600, turns=330, abort_p=0.30)
             assert r["dups"] == 0, (tabs, seed, r)
             assert r["readded"] == 0, (tabs, seed, r)
             assert r["never_persisted"] == 0, (tabs, seed, r)
@@ -319,12 +319,12 @@ def test_one_tab_is_EXACTLY_clean_even_under_heavy_aborts():
 
 def test_two_tabs_under_a_tight_cap_stay_within_a_small_bound():
     """Two tabs plus a cap tight enough to evict inside the alignment window
-    can leave one duplicate. Measured, not hoped: <=1 duplicate and <=4
+    can leave a few duplicates. Measured, not hoped: <=3 duplicates and <=5
     re-adds over 120 turns at 70% aborts, and never a lost turn."""
     for seed in range(30):
         r = _simulate(seed, turns=120, tabs=2, abort_p=0.70, cap=30)
-        assert r["dups"] <= 1, (seed, r)
-        assert r["readded"] <= 4, (seed, r)
+        assert r["dups"] <= 3, (seed, r)         # 1 and 4 before §5AU: the store drops old rows in blocks
+        assert r["readded"] <= 5, (seed, r)      # (none at the live cap: test_at_the_LIVE_cap_everything_is_exactly_clean)
         assert r["never_persisted"] == 0, (seed, r)
         assert r["persisted"] == r["turns"], (seed, r)
 
@@ -807,7 +807,7 @@ class TestTheStoreCapKeepsTheCURRENTSystemPrompt:
                                                MAX_MESSAGES_PER_SESSION)
         store = SessionStore(tmp_path)
         budget = max(1, MAX_MESSAGES_PER_SESSION // 4)
-        n = budget + 40
+        n = max(budget + 40, MAX_MESSAGES_PER_SESSION // 3 + 20)     # three rows a turn: past the cap
         for i in range(n):
             store.append_turn("s", [_m("system", f"SYS-{i}"),
                                     _m("user", f"q{i}")], f"A{i}")

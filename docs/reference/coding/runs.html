@@ -159,13 +159,7 @@
         <li>provenance (<code>logs</code>/<code>collect</code> count as outside content);</li>
         <li>program output: only a <code>collect</code> result (head <code>[run NAME STATE exit=N]</code> + an <code>EXIT CODE:</code> line). A log's "ERROR" is content (<code>outcome_heuristics._run_result_failed</code>).</li>
       </ul></li>
-    <li><strong>Batch order</strong> (<code>_run_call_depends</code>):
-      <ul>
-        <li>a run waits for an earlier <code>execute</code>; an <code>execute</code> waits for an earlier changing run;</li>
-        <li>a run waits for an earlier run of the same name, and a nameless <code>status</code> for any changing run;</li>
-        <li>a run on <code>lab_x/…</code> waits for lab calls on lab_x, and for kept-app lab actions;</li>
-        <li>a lab call on the run's lab, or a kept-app lab action, waits for a changing run.</li>
-      </ul></li>
+    <li><strong>Batch order.</strong> A run takes effect in its written place among the calls of the reply; only its read actions (<code>status</code>, <code>logs</code>, <code>collect</code> &hellip;) may run beside other reads (<a href="../infrastructure/agent.html#5au-order">agent, &sect;5AU</a>).</li>
     <li><strong>Promotion.</strong> <code>execute</code> gets <code>run_context</code>. <code>record_promoted_job</code> records a promoted command as a <code>job</code> run named after its job id (backend <code>jobs</code>), so the banner and the landed-job hint (<code>main._collect_hint</code>) name <code>run collect name=job-…</code>. With no row (registry down, a member), the banner falls back to the <code>jobs</code> wording, which still answers.</li>
     <li><strong>Briefing.</strong> <code>project_running_summary</code> lists the project's live runs (the state each had when last probed, with an absolute UTC time) and its live labs from the inventory. It uses local records only: no probe, no docker exec, no host call per turn. <code>build_project_briefing(running=)</code> renders the RUNNING block, and a run-backed service is not listed again under SERVICES.</li>
     <li><strong>Sandbox-only ports (§4XO run 4 + 5).</strong> A live or recently ended workspace server whose port the sandbox does not publish carries <code>sandbox_only</code>, and its RUNNING line says "(inside the sandbox only — the owner's browser cannot open it: never offer it as a link; to let the owner open it, <code>run stop</code> it and <code>run start</code> it on a published port)". Two owner reports had offered "the dev server on port 8600 — take it for a spin". The <code>run start</code> result had said the port was unreachable, but that was many turns before the report. The rule is the one behind the start warning: not published, and not host network mode. The published set is a cached read. The network mode is read at most once per summary, and only for a port outside that set (review r1: it is a docker call).</li>
@@ -192,8 +186,7 @@
     <li><strong>Kept as is:</strong>
       <ul>
         <li>a replay still has no <code>run status</code>, which is safe;</li>
-        <li>the alias name fold can join <code>web_1</code> and <code>web-1</code>;</li>
-        <li>a name-only <code>run stop</code> on a lab run does not wait for a <code>lab exec</code> on that lab in the same batch.</li>
+        <li>the alias name fold can join <code>web_1</code> and <code>web-1</code>.</li>
       </ul></li>
   </ul>
 
@@ -290,7 +283,7 @@
       <code>lab_no_answer</code>) gets its own MULTI-STEP line, not "STILL RUNNING". <code>jobs</code>/<code>manage_services</code> results are read
       like <code>run</code> by <code>strikes.is_program_output</code>: a listing is content, and a job's collected result is program
       output.</li>
-    <li><strong>The old names:</strong> <code>manage_services</code>/<code>jobs</code> carry <code>run</code>'s egress scrub, follow run's batch order,
+    <li><strong>The old names:</strong> <code>manage_services</code>/<code>jobs</code> carry <code>run</code>'s egress scrub
       and cannot be shadowed by an acquired skill. <code>manage_services port=0</code> means no port.</li>
   </ul>
   <p>Tests: <code>tests/test_4sx_r11_review.py</code>.</p>

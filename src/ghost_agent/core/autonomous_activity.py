@@ -851,8 +851,8 @@ def in_quiet_hours(now=None, spec: Optional[str] = None) -> bool:
 
 _QUIET_WARNED = False
 
-#: notice phases the OWNER asked for (the notify tool, the "notify me when
-#: done" backstop, finished jobs, late corrections — all "agent_message" —
+#: notice phases the OWNER asked for (the notify tool, a project's stored
+#: "notify me when done", finished jobs, late corrections — all "agent_message" —
 #: and scheduled-task results)
 OWNER_ASKED_PHASES = frozenset({"agent_message", "scheduled_task", "erase_all"})
 #: the owner counts as present this long after their last message

@@ -275,14 +275,6 @@ def test_a_check_honours_the_privilege_memo(ctx, tmp_path):
         request_id_context.reset(tok)
 
 
-def test_checklist_and_execute_keep_the_models_order_in_a_batch():
-    from ghost_agent.core.agent import _batch_call_depends
-    assert _batch_call_depends("checklist", {"action": "check"}, "execute", {"command": "npm run build"})
-    assert _batch_call_depends("checklist", {"action": "check"}, "checklist", {"action": "add"})
-    assert _batch_call_depends("execute", {"command": "x"}, "checklist", {"action": "check"})
-    assert not _batch_call_depends("checklist", {"action": "check"}, "manage_services", {})
-
-
 def test_checklist_item_needs_a_check(ctx):
     assert "has no check" in str(run(K.tool_checklist(ctx, action="add", items=[{"title": "a"}])))
 
@@ -533,7 +525,7 @@ def test_the_exemption_follows_batch_order():
              _meta("checklist", {"operation": "check"}), _meta("checklist", {"action": "view"})]
     results = [ran, "ok", "✓ #3 c — check: python3 c.py", "✓ #4 d — check: python3 d.py"]
     assert K.exempt_ids_after("execute", 1, metas, results) == {3}          # #1 ran BEFORE; view runs nothing
-    assert K.exempt_ids_after("file_system", 1, metas, results) == {1, 3}   # phase 1: before every call
+    assert K.exempt_ids_after("file_system", 1, metas, results) == {3}      # §5AU C-1: a write keeps its place too
     assert K.exempt_ids_after("execute", 1, metas, results[:2]) == set()    # no result yet → nothing
 
 

@@ -55,6 +55,86 @@ _SERVICE_READS = frozenset({"status", "logs", "log", "url", "collect", "list", "
                             "ps", "info", "show"})
 
 
+#: tools whose calls change nothing the owner or another call would see (`workspace changes` / `summary` move
+#: their own snapshot forward, without an await, so two of them cannot interleave)
+_READ_TOOLS = frozenset({"recall", "web_search", "deep_research", "fact_check", "darkweb_search",
+                         "darkweb_research", "vision_analysis", "system_utility", "portfolio", "workspace"})
+#: manage_projects actions that write nothing at all (checked against the store: tests/test_5au_r2_calls.py)
+_PROJECT_PURE_READS = frozenset({"list", "get", "status", "changes", "task_list", "artifact_list"})
+_KB_READS = frozenset({"query", "transcript", "outline", "expand", "list_docs"})
+
+
+def call_only_reads(fname: str, args) -> bool:
+    """§5AU C-1: is this call KNOWN to only read — so that it may run beside a neighbouring read of the same
+    reply? By the tool, or by the call's own operation. Whatever is not listed (a shell command, an acquired
+    skill, `manage_projects budget` / `ledger` — they also write —, `scratchpad get` / `list` — they renew and
+    expire notes —, an unknown operation) is False: it keeps its place in the written order."""
+    name = str(fname or "").strip().lower()
+    a = args if isinstance(args, dict) else {}
+    if name in _READ_TOOLS:
+        return True
+    if name == "file_system":
+        return str(a.get("operation") or "").strip().lower() in _FS_READS
+    if name == "browser":
+        # the keys the tool heals (`op`, `action`; `steps` / `sequence` are an actions list); a screenshot
+        # writes its file
+        op = str(a.get("operation") or a.get("op") or a.get("action") or "").strip().lower()
+        return (op in _BROWSER_READS and op != "screenshot"
+                and not (a.get("actions") or a.get("steps") or a.get("sequence")))
+    if name == "knowledge_base":
+        return str(a.get("action") or "").strip().lower() in _KB_READS
+    if name == "manage_projects":
+        return str(a.get("action") or "").strip().lower() in _PROJECT_PURE_READS
+    if name == "introspect":
+        from ..tools.introspect import is_write_call
+        return not is_write_call(a)
+    if name in ("run", "lab"):
+        from ..tools import labs, runs
+        return (runs if name == "run" else labs).is_read_call(a)
+    if name == "checklist":
+        from ..tools.checklist import call_action
+        return call_action(a) == "view"
+    return False
+
+
+_NOTHING: frozenset = frozenset()
+
+
+def side_by_side(fname: str, args) -> Optional[tuple]:
+    """§5AU C-1: may this call run at the same time as its NEIGHBOURS of the same reply? None = no, it has its own
+    place in the written order. Else ``(kind, needs, claims)``: neighbours of one ``kind`` run together as long as
+    no earlier one claims something this one needs.
+
+    * ``read`` — `call_only_reads`.
+    * ``close`` — a project task set to DONE: the closes of one message must be in flight together, the tool puts
+      them in dependency order itself (`tools/projects._closes_in_dependency_order`, §4UY P14).
+    * ``video`` — `youtube_transcribe` of different videos.
+    * ``lab`` — `lab create` (none can name the lab it makes) and `lab exec` on different labs; a `lab cancel` does
+      not wait for the exec it is there to end (§4UD)."""
+    name = str(fname or "").strip().lower()
+    a = args if isinstance(args, dict) else {}
+    if call_only_reads(name, a):
+        return ("read", _NOTHING, _NOTHING)
+    if name == "manage_projects":
+        if (str(a.get("action") or "").strip().lower() == "task_update"
+                and str(a.get("status") or "").strip().upper() == "DONE"):
+            from .project_turns import _task_ids
+            ids = frozenset(_task_ids(a))
+            return ("close", ids, ids) if ids else None
+    elif name == "youtube_transcribe":
+        from ..memory.youtube_ingest import youtube_video_id
+        vid = youtube_video_id(a.get("url"))
+        return ("video", frozenset({vid}), frozenset({vid})) if vid else None
+    elif name == "lab":
+        act, lab = str(a.get("action") or "").strip().lower(), str(a.get("lab_id") or "").strip()
+        if act == "create":
+            return ("lab", _NOTHING, _NOTHING)
+        if act in ("exec", "cancel") and lab:
+            cancel = frozenset({f"cancel {lab}"})
+            return ("lab", cancel, cancel) if act == "cancel" else ("lab", cancel | {lab}, frozenset({lab}))
+    return None
+
+
 def call_may_change_workspace(fname: str, args) -> bool:
     """From the name and arguments alone — before the call runs (review r1
     M1: a write and a re-render in ONE batch; the memo is consulted at

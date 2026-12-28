@@ -107,11 +107,11 @@ async def test_a_bare_disconnect_books_one_aborted_row(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stop_with_a_reader_that_keeps_reading_books_once(monkeypatch):
-    # the tail runs (truncation marker), the finally must not add a second row
+    # §5AU: a stop ends the reply there; its one row is an abort, whether the
+    # client reads on or hangs up
     rows = await _run(monkeypatch, stop=True, keep_reading=True)
     assert len(rows) == 1, rows
-    assert "[ATTEMPT_ABORTED_TURN]" not in rows[0]
-    assert "cancelled by the user mid-answer" in rows[0]
+    assert "[ATTEMPT_ABORTED_TURN]" in rows[0] and "stopped while it streamed" in rows[0]
 
 
 @pytest.mark.asyncio

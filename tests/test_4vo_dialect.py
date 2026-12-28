@@ -297,7 +297,10 @@ def _agent_tree():
 def test_the_turn_loop_builds_every_assistant_and_tool_row_through_that_one_function():
     tree = _agent_tree()
     calls = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and ast.unparse(c.func) == "history_row_for_model"]
-    assert [ast.unparse(c) for c in calls] == ["history_row_for_model(m, _native_history, _render_native)"]
+    # §5AU (B-8): and the call an overflow recovery puts above the one result it keeps
+    assert sorted(ast.unparse(c.args[0]) for c in calls) == ["_rt_call", "m"]
+    calls = [c for c in calls if ast.unparse(c) == "history_row_for_model(m, _native_history, _render_native)"]
+    assert len(calls) == 1
     appended = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "req_messages.append"
                 and n.args and ast.unparse(n.args[0]) == "_step_memory.with_thinking(_h_row, m)"]
     assert len(appended) == 1                                           # its result is what is sent, plus the row's thinking (§4XR)

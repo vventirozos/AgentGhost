@@ -134,17 +134,11 @@
     (not in their allowlist — the main agent reports; a delegate paging the
     operator is spam surface; sub-agents were removed 2026-10-30, §4SI). Tests:
     <code>tests/test_notify_operator.py</code> (14).
-    <br><strong>Finish-line guard (2026-07-13, req 11fe11d8):</strong> the model
-    can PLAN the notify call in its reasoning and then finalize without making
-    it — the user's one explicit delivery requirement silently dropped (the
-    verifier confirms such turns: the deliverable itself is fine). The turn
-    loop now detects an explicit notify-me ask in the user text
-    (<code>_user_asked_for_notification</code> — narrow by design; negations and
-    questions <em>about</em> Slack don't arm it) and, when a turn is about to
-    ship its final response with <code>notify_operator</code> never called,
-    injects ONE steer toward the call (never against a force-finalising
-    loop-breaker; one-shot per request). Tests:
-    <code>tests/test_notify_finish_guard.py</code>.
+    <br><strong>Who keeps "notify me when you're done" (&sect;5AU):</strong> the
+    model's own call of this tool, and in a project the
+    <a href="#promise">notify promise</a>. An earlier guard read the request with a
+    word list and asked the model again when it had not called the tool; it
+    misread requests and cost a model call each time, so it was removed.
     <br><strong>Bug hunt (2026-07-14):</strong> (a) the 12/hour rate limit
     consumed a slot in <code>_rate_limited()</code> BEFORE the record was
     written, so a failed write still burned budget — split into a check
@@ -260,36 +254,16 @@
   and source-inspection wiring checks for main.py / agent.py /
   project_advancer.py / the Slack poller.</p>
 
-  <h2>Promised-notification backstop at finalize (2026-08-01, req 50855398)</h2>
-  <p>When the user explicitly asked to be notified ("notify me in slack when you're done") and
-  the turn ends WITHOUT a <code>notify_operator</code> call, <code>core/agent.py</code>'s
-  <code>_notify_promise_backstop</code> writes the notify-severity record directly at finalize —
-  model not involved. The in-loop finish-line guard (2026-07-13) steers the model once but
-  deliberately stands down on force-finalising ends (strike cap, think-loop halt) — which is
-  exactly when the promise matters most: the incident request died at strike 6/6 after 1789s,
-  the notification never fired, and the verifier late-refuted the turn for that alone. The
-  backstop fires on any non-internal end (aborted OR steer-ignored), labels the outcome honestly
-  ("Task stopped early after repeated failures — …" vs "Done — …"), stamps <code>req_id</code>
-  so the same turn's digest doesn't echo it, and respects <code>notify_operator</code>'s
-  12/hour budget. Review-pass hardenings (same day): the failure label keys on the strike count,
-  never <code>force_stop</code> (terminal-tool successes set it — "stopped after failures — Dream
-  cycle complete" was the bug shape); simulation turns (<code>context.simulated</code> since §4TD)
-  never page the operator; an ERRORED <code>notify_operator</code> call does not count as
-  promise-kept; and the STREAMED final path (the web UI always streams) carries its own twin
-  wiring next to the streamed trajectory/work_log block. Tests:
-  <code>tests/test_req50855398_fixes.py</code>.</p>
-
-  <h2>Notify promise persists on the PROJECT (2026-08-01, req 5299219b)</h2>
+  <h2 id="promise">Notify promise persists on the PROJECT (2026-08-01, req 5299219b)</h2>
   <p>"proceed with all tasks, notify me in slack when you're done" died 3.9s in when a restart
   landed mid-turn. The ask lived only in that request's text: the follow-up "resume … proceed"
-  requests completed the project and no ping fired — the per-request detector and the finalize
-  backstop only read the CURRENT message. An explicit notify ask is a delivery requirement on
+  requests completed the project and no ping fired. An explicit notify ask is a delivery requirement on
   the <em>work</em>, not the message: <code>core/notify_promise.py</code> now persists it in the
   project's metadata (<code>notify_on_done</code>) at REQUEST START — before the first LLM call,
   so an early death can't lose it — exactly the pattern stored constraints already use. It fires
   when the project reaches DONE/FAILED, from whichever path gets it there: both finalize twins
-  (with model-notified dedupe — a successful <code>notify_operator</code> call or a fired
-  per-request backstop consumes the flag silently) and main.py's <code>on_project_done</code>
+  (with model-notified dedupe — a successful <code>notify_operator</code> call consumes the flag
+  silently) and main.py's <code>on_project_done</code>
   hook for idle-loop completions (which stands down while a foreground request is active). The
   flag is consumed with an ATOMIC metadata pop (<code>BEGIN IMMEDIATE</code> read-modify-write),
   so a hook/finalize race delivers exactly once; a rate-limited attempt LEAVES the flag for a
@@ -297,9 +271,7 @@
   feed, no double-render in the chat banner (project digest covers that surface).</p>
   <p>Review-pass hardenings (same day): the settle fire runs for INTERNAL turns too (a cron or
   sub-agent turn that completes the project keeps the user's promise — only capture is
-  internal-gated, so a delegated prompt echoing "notify me…" can't store a promise nobody made);
-  an ACTIVE stored promise suppresses the per-request backstop (its "Done —" would be premature
-  mid-project and guarantee a double ping at settle time); the streamed twin fires against the
+  internal-gated, so a delegated prompt echoing "notify me…" can't store a promise nobody made); the streamed twin fires against the
   drain-snapshot project id, never the live pointer a concurrent turn can re-point; and a failed
   ledger write RESTORES the consumed flag for a later retry. Known residual: a project rolled to
   FAILED by the idle loop delivers on the next foreground turn touching it (the store's
@@ -431,10 +403,8 @@
 <h2 id="4ld">Unprompted messages and stopping <span class="tag">2026-10-04 &sect;4LD</span></h2>
 <ul>
   <li><strong>"Notify me when it's done"</strong> on a turn that only LAUNCHED background work (a delegate, a swarm, a
-  promoted command — a <code>job-…</code> id in its tool results) no longer sends "Done —" at launch: sub-agent and swarm
-  jobs are armed (<code>job.meta["notify_owner_req"]</code>) and <code>jobs.notify_owner_job_finished</code> writes the
-  notice with the real outcome when the job finishes; sandbox jobs already wake a turn that reports theirs. The in-loop
-  steer stands down the same way. (Delegates and the swarm were removed 2026-10-30, §4SI; promoted commands remain.)</li>
+  promoted command — a <code>job-…</code> id in its tool results) sends nothing at launch: a sandbox job wakes a turn when it ends, and that turn reports it. (Delegates and the
+  swarm were removed 2026-10-30, §4SI, and the notice for their jobs in &sect;5AU.)</li>
   <li>A negation cancels a notification ask only in its own clause ("stop pinging me so often, but notify me when the
   build is done" is an ask).</li>
   <li>Scheduled-task pages: see <a href="tasks.html#4ld">tasks §4LD</a>. The Slack bot warns at start when
@@ -489,13 +459,11 @@ and none can reach a verdict at current traffic. Fixed here (what runs and how o
   <code>GHOST_QUIET_HOURS</code> (default <code>23-07</code> local; empty/"off" disables) and leaves the watermark, so the
   first poll after the window delivers what was held (<code>autonomous_activity.in_quiet_hours</code>).</li>
   <li>&sect;4LI: quiet hours do not hold a batch that contains a notice the owner ASKED for (phase
-  <code>agent_message</code>: the notify tool, the "notify me when done" backstop, finished jobs, late corrections;
+  <code>agent_message</code>: the notify tool, late corrections;
   <code>scheduled_task</code> results; a project notify promise), and hold nothing while the owner was active in the
   last 30 minutes (<code>owner_awaits</code>). The agent's own overnight noise still waits until morning. A malformed
   <code>GHOST_QUIET_HOURS</code> is logged once. Tests run with quiet hours off (<code>tests/conftest.py</code>):
   five notification tests failed when the suite ran at night.</li>
-  <li>&sect;4LI: the "notify me when done" backstop defers only when a finish notice was actually ARMED. A turn that
-  merely listed a finished job, or ran a sandbox job (another registry), used to send nothing at all.</li>
   <li>&sect;4LI: scheduled and probe runs cannot <code>stop</code> the owner's tasks one at a time either. A watch is
   checked under its real id (<code>watch_&lt;hash&gt;</code>), and the agent's own job (the idle dream monitor) does
   not count toward <code>MAX_TASKS</code>.</li>
@@ -583,8 +551,8 @@ message went out at once. In the next turn the model saw the dashboard showed in
   error still sends the held message, with <code>(The request ended early — … — so this may not be the final state.)</code></li>
   <li><strong>Not held:</strong> a call with no open request (an idle job, a background runner, request id
   <code>SYSTEM</code>) is sent at once, as before. A probe is never sent.</li>
-  <li><strong>The finish-line backstop is unchanged.</strong> A held receipt is an OK tool row, so
-  <code>_notify_delivered</code> counts it and the backstop and the project promise stand down. The message itself is
+  <li><strong>The project promise stands down.</strong> A held receipt is an OK tool row, so
+  <code>_notify_delivered</code> counts it. The message itself is
   written by the <code>finally</code>, after finalize.</li>
 </ul>
 <ul>
@@ -602,7 +570,7 @@ message went out at once. In the next turn the model saw the dashboard showed in
   at the end, and a later call replaces it.</li>
   <li>A background job launched in the request writes its own "done" when it finishes, so it can arrive before the
   request's held "started X" message.</li>
-  <li>The rate limit is checked at the call and spent at the send, so a job or backstop notice in between can make it
+  <li>The rate limit is checked at the call and spent at the send, so another notice in between can make it
   13 in an hour.</li>
   <li>A change in the same batch as the notify call, processed after it, is named as "after" though the model knew of it.
   A script the command heuristic does not see as changing (<code>node build.js</code>) is not named.</li>

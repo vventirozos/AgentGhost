@@ -20,6 +20,19 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger("GhostAgent")
 
 
+def first_unread(messages: List[dict]) -> int:
+    """The index of the first tool result the model has not read: it arrived after the model's last reply (§5AU
+    B-1). ``len(messages)`` when there is none."""
+    first = len(messages)
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") == "tool":
+            first = i
+        elif m.get("role") == "assistant":
+            break
+    return first
+
+
 class ContextManager:
     """Manages context window budget with progressive compression."""
 
@@ -150,12 +163,15 @@ class ContextManager:
         system_msgs = [m for m in messages if m.get("role") == "system"]
         conv_msgs = [m for m in messages if m.get("role") != "system"]
 
-        if len(conv_msgs) <= keep_full:
+        # Keep the last `keep_full` messages at full fidelity, and everything
+        # that arrived since the model's last reply. What failed (§5AU B-1):
+        # nine results of one step, a tail of six — the first three were cut
+        # to a few lines before the model had seen them.
+        recent_at = max(0, min(len(conv_msgs) - keep_full, first_unread(conv_msgs)))
+        if not recent_at:
             return messages
-
-        # Keep the last `keep_full` turns at full fidelity
-        old_msgs = conv_msgs[:-keep_full]
-        recent_msgs = conv_msgs[-keep_full:]
+        old_msgs = conv_msgs[:recent_at]
+        recent_msgs = conv_msgs[recent_at:]
 
         # §4N C-MAJOR-1: the ORIGINAL GOAL (first conversation message —
         # always a user turn) must survive every compression stage. The LLM

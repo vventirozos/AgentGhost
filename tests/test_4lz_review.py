@@ -21,26 +21,7 @@ def _records(tmp_path):
     return [l for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
 
 
-# ── MAJOR 1: a probe's notify ask never reaches the owner by the backstop ──
-
-@pytest.mark.parametrize("rid,fires", [("probe-abc123", False), ("50855398", True)])
-def test_the_finish_line_backstop_never_pages_for_a_probe(tmp_path, rid, fires):
-    from ghost_agent.core.agent import _notify_promise_backstop
-    from ghost_agent.core.autonomous_activity import ActivityLog
-    from ghost_agent.tools.outcome import ToolOutcome
-    ctx = SimpleNamespace(activity_log=ActivityLog(tmp_path / "activity.jsonl"))
-    tok = request_id_context.set(rid)
-    try:
-        fired = _notify_promise_backstop(
-            ctx, last_user_content="build it and notify me in slack when you're done",
-            tools_run=[{"name": "notify_operator",
-                        "content": ToolOutcome.ok("PROBE — not sent. Would have sent: done")}],
-            final_content="Built it.", req_id=rid, had_failures=False)
-    finally:
-        request_id_context.reset(tok)
-    assert fired is fires
-    assert len(_records(tmp_path)) == (1 if fires else 0)
-
+# ── MAJOR 1: a probe's notify ask never reaches the owner ──
 
 def test_a_probe_cannot_park_a_notify_promise_on_a_project(tmp_path):
     from ghost_agent.core.notify_promise import capture_promise, peek_promise

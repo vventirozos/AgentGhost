@@ -276,32 +276,6 @@ async def _nosleep(*a, **k):
 
 # ------------------------------------------------------------------ L-M4: batch order
 
-def test_batch_orders_workspace_files_and_lineage_across_labs():
-    from ghost_agent.core.agent import _batch_call_depends as dep
-    get_a = {"action": "get", "lab_id": "lab_aaaaaaaa", "sandbox_path": "app/seed.sql"}
-    deploy_b = {"action": "deploy", "lab_id": "lab_bbbbbbbb", "params": {"folder": "app"}}
-    assert dep("lab", deploy_b, "lab", get_a) and dep("lab", get_a, "lab", deploy_b)
-    keep_b = {"action": "keep", "lab_id": "lab_bbbbbbbb"}
-    destroy_a = {"action": "destroy", "lab_id": "lab_aaaaaaaa"}
-    assert dep("lab", destroy_a, "lab", keep_b)
-    exec_a = {"action": "exec", "lab_id": "lab_aaaaaaaa"}       # (§4XL: the `switch … from_lab` pair went with the action)
-    # r12 m2: two destroys run in written order (a shared data volume); unrelated execs still run side by side
-    assert dep("lab", destroy_a, "lab", {"action": "destroy", "lab_id": "lab_bbbbbbbb"})
-    assert dep("lab", {"action": "backup", "lab_id": "lab_bbbbbbbb"}, "lab", {"action": "restore", "lab_id": "lab_aaaaaaaa"})
-    assert not dep("lab", exec_a, "lab", {"action": "exec", "lab_id": "lab_bbbbbbbb"})
-    # r12 M3: a workspace run after a lab get waits for it; a read does not
-    assert dep("run", {"action": "start", "where": "workspace", "name": "seed"}, "lab", get_a)
-    assert not dep("run", {"action": "status"}, "lab", get_a)
-
-
-def test_batch_orders_the_old_names_like_run():
-    from ghost_agent.core.agent import _batch_as_run, _batch_call_depends as dep
-    n, a = _batch_as_run("manage_services", {"action": "start", "name": "api", "command": "python3 app.py"})
-    assert n == "run" and dep("execute", {"command": "curl $URL"}, n, a)
-    n2, a2 = _batch_as_run("jobs", {"action": "cancel", "job_id": "job-1a2b3c4d"})
-    assert n2 == "run" and a2["action"] == "stop" and a2["name"] == "job-1a2b3c4d"
-
-
 # ------------------------------------------------------------------ RUN
 
 class _Jobs:

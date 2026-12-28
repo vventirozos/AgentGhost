@@ -8,6 +8,21 @@ Format: a `## YYYY-MM-DD — Title` heading, then a few lines saying what change
 for the owner. The section code at the end points to the full record in PROJECT_JOURNAL.md.
 Entries before 2026-12-08 were written afterwards from that journal.
 
+## 2026-12-28 — The way a request runs, reviewed: your question is kept however it ends, steps run in order, and giving up comes with a report
+
+- **Requests that do not finish.** Your question stays in the conversation, however the request ends. If you stop it, close the page, or the model breaks off, the text you saw is kept with a note that says what happened. If you close the page when the answer is already written, the whole answer is kept. After an internal error the reply also lists what was done before it.
+- **Members and public channels.** When a request fails they read one plain sentence. Before, a reply could then show them the raw output of a step.
+- **Two messages in a row.** A second message sent while the first is being answered now knows what the first one asked and got.
+- **When Ghost gives up.** After too many failed steps you get a report of what it did, what blocked it and what is left, instead of "I hit a hard limit". A line under the report says that it stopped. If the very same step keeps giving the same result, Ghost is warned after 10 times and stops after 20.
+- **Long steps.** A step that has been running for 3, 10 or 30 minutes says "still running" on the page and in the log. It is not stopped, and you get no notification.
+- **Order.** Steps written together run in the order they were written. Before, file changes ran first, so a backup copy could be made after the edit it was meant to come before. Steps that only read still run at the same time.
+- **Fewer repeated answers.** Three checks that made Ghost answer again are gone, because they misread requests: one for "notify me", one for "remember this", one for picture links. When Ghost announces a step and is asked to do it, a good answer it had already written is no longer lost.
+- **"Notify me when it's done"** is now up to Ghost itself; in a project the wish is stored with the project and kept when the work is finished. The automatic message at the end of every other request is gone.
+- **Long conversations.** Follow-up answers start sooner once a conversation is very long, 600 messages are kept instead of 400, and Ghost knows when the conversation is longer than what it sees.
+- **Long messages.** A message that does not fit the model is no longer cut without a word: you are told how long it is, how much fits, and to send it in parts or as a file.
+- **Pages that change.** Ghost can watch a page now: a page read more than a minute ago is really read again. Before, the first reading was repeated for the rest of the request.
+- **Code that was not run.** When Ghost says plainly "I have not run it", that is accepted. A claim that something works is still checked. (§5AU)
+
 ## 2026-12-28 — Project files and notes reviewed: clean-up keeps your files, edits can be undone, projects stay apart
 
 - **Clean-up.** Finishing or tidying a project now removes only caches and similar generated files, and the agent's own screenshots that nothing uses (those go to a trash for 30 days). Before, it deleted uploaded and generated pictures nobody had registered, and files with unusual names or types.

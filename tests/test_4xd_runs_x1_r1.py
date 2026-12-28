@@ -257,13 +257,11 @@ async def test_a_project_turn_books_no_check_on_a_run_that_ran_nothing(tmp_path,
     assert w.last_check == -1.0 and w.last is None
 
 
-async def test_the_digest_and_launched_jobs_skip_a_run_that_ran_nothing(tmp_path, scope):
+async def test_the_digest_skips_a_run_that_ran_nothing(tmp_path, scope):
     import ghost_agent.core.agent as A
     await _nothing_ran_results(tmp_path, scope)
     note = R._refuse("no background job job-abc123 (finished jobs are kept for a while only)", "run_unknown")
     assert note.status is OutcomeStatus.OK
-    assert A._launched_background_jobs([{"name": "run", "content": note}]) == []
-    assert A._launched_background_jobs([{"name": "run", "content": str(note)}]) == []
     d = A.evidence_digest([{"name": "run", "content": note}], ask="x")
     assert "Last clean tool output" not in d
     real = ToolOutcome("[run web logs]\nok", status=OutcomeStatus.OK)
@@ -286,12 +284,7 @@ RUN_SITES = {
     ("core/final_steers.py", "LOOK_TOOLS"): "name: the §4XP look steer asks whether `run` is AVAILABLE (to serve "
                                             "the page) — it reads no run result",
     ("core/agent.py", "_SANDBOX_TOOLS"): "name",
-    ("core/agent.py", "_batch_call_depends"): "args: batch order",
-    ("core/agent.py", "_run_call_depends"): "args: batch order",
-    ("core/agent.py", "_batch_as_run"): "args: an alias read as `run` for batch order",
-    ("core/agent.py", "_wire_batch_waits"): "args: batch order",
     ("core/agent.py", "_BATCH_WALL_TOOLS"): "name: batch wall clock",
-    ("core/agent.py", "_launched_background_jobs"): "guard",
     ("core/agent.py", "_lab_program_failed"): "reason code: a non-zero exit only",
     ("core/agent.py", "_MUTATING_TOOLS_FOR_DROP_NOTE"): "name: a dropped (never run) call",
     ("core/agent.py", "_dropped_mutating_names"): "args: a dropped call",
@@ -327,6 +320,7 @@ RUN_SITES = {
     ("core/task_deliverable.py", "_touch_run"): "guard",
     ("core/project_turns.py", "_TurnWatch.note"): "guard:_TurnWatch._run_check",
     ("core/request_effects.py", "call_may_change_workspace"): "args",
+    ("core/request_effects.py", "call_only_reads"): "args: batch order",
     ("core/request_effects.py", "change_label"): "args (label shown only with changed_world)",
     ("core/strikes.py", "_RUN_LIKE_TOOLS"): "head: only a collect head is program output",
     ("core/strikes.py", "READWRITE_LOOP_TOOLS"): "name: loop detection",

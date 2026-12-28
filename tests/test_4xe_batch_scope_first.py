@@ -1,6 +1,7 @@
 """live check 12-10 (§4XE-b): the model sent `manage_projects create` and four `file_system write`s in ONE batch.
 Each write read its folder when its call was MADE (dispatch), before the project existed, so the files landed in the
-shared workspace. A batch with a project create/switch runs that call first; the others are made after it."""
+shared workspace. In a batch with a project create/switch every other call is MADE when its turn comes (§5AU C-1:
+the written order), so it sees the project the calls before it left open."""
 import asyncio
 import json
 from unittest.mock import patch
@@ -92,4 +93,7 @@ async def test_writes_in_a_create_batch_see_the_new_project(create_first):
          patch("ghost_agent.core.agent.get_active_tool_definitions",
                return_value=[{"function": {"name": "manage_projects"}}, {"function": {"name": "file_system"}}]):
         await agent.handle_chat({"messages": [{"role": "user", "content": "make it"}]}, Bg())
-    assert state["seen"] == ["p1", "p1"], state["seen"]
+    # §5AU C-1: the written order. A write BEFORE the create/switch belongs to the project that was open then
+    # (`write a.txt, switch P` put a.txt into P)
+    want = "p1" if create_first else None
+    assert state["seen"] == [want, want], state["seen"]

@@ -34,6 +34,7 @@ import logging
 import asyncio
 import re
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -71,11 +72,10 @@ _SALVAGE_RUN = 6         # a close round loses only runs of this many listed ite
 _KEY_VALUE_RE = re.compile(r"""\s*["'][^"']*["']\s*:""")   # same shape as agent._KEY_VALUE_LINE_RE
 _OBJ_OPEN_RE = re.compile(r"\s*\{\s*$")
 _OBJ_CLOSE_RE = re.compile(r"\s*\},?\s*$")
-#: a repeated run of the shown tail is stripped only when it is substantive
-#: and not purely structural (review: `}` / `</div>` / `</div></body>` are
-#: content the file legitimately repeats — a lost closer breaks silently,
-#: a duplicated one is a visible syntax error)
-_OVERLAP_MIN_LINES = 2
+#: a repeated run of the shown tail is stripped only when it holds a line (alone:
+#: of at least this many characters) that is not purely structural (review: `}` /
+#: `</div>` / `</div></body>` are content the file legitimately repeats — a
+#: lost closer breaks silently, a duplicated one is a visible syntax error)
 _OVERLAP_MIN_NONSPACE = 8
 _STRUCTURAL_LINE_RE = re.compile(r"[\s\[\]{}()<>/;,.:`'\"=\-|#_*]*|(?:</?\w[\w-]*(?:\s[^<>]*)?/?>\s*)+")   # tags-only lines (`<td></td>`) too
 
@@ -149,11 +149,21 @@ def clean_round(text: str) -> tuple:
     return t, done
 
 
-def strip_tail_overlap(shown_tail: str, cont: str) -> str:
-    """Drop from `cont` the longest run of the SHOWN tail's last lines that
-    it repeats at its start (a model re-emitting what it was shown) — only
-    a substantive run (≥ _OVERLAP_MIN_LINES lines or ≥ _OVERLAP_MIN_CHARS
-    chars): a lone `}` or `</div>` is content the file repeats."""
+def _stands_once(run, file_text: str) -> bool:
+    """One of these lines is the file's only one of its kind so far, so a second copy of the run at the join is an
+    echo of what the model was shown. A run made only of lines the file repeats says nothing: the next rows of a
+    log or a table can be the same as its last ones."""
+    counts = Counter(ln.strip() for ln in file_text.split("\n"))
+    least = _OVERLAP_MIN_NONSPACE if len(run) == 1 else 1      # a short line alone (`pass`) is no evidence
+    return any(len(ln.replace(" ", "")) >= least and counts[ln] == 1
+               and not _STRUCTURAL_LINE_RE.fullmatch(ln) for ln in run)
+
+
+def join_round(shown_tail: str, cont: str, file_text: str) -> tuple:
+    """(content, lines in doubt) (§5AU C-14). A round that starts with the last lines it was shown either echoes them
+    or goes on with rows that are the same. An echo is dropped only when it is certain (`_stands_once`). Otherwise
+    nothing is removed and the number of such lines is returned: the file may hold them once too often. What
+    failed: they were always dropped, and a correct table lost rows under "the file is complete"."""
     tail_lines = shown_tail.rstrip("\n").split("\n")
     cont_lines = cont.split("\n")
     for k in range(min(len(tail_lines), len(cont_lines)), 0, -1):
@@ -162,15 +172,15 @@ def strip_tail_overlap(shown_tail: str, cont: str) -> str:
             continue
         if all(_STRUCTURAL_LINE_RE.fullmatch(ln) for ln in run):
             continue                      # brackets / closing tags only: content
-        if k >= _OVERLAP_MIN_LINES:
-            return "\n".join(cont_lines[k:])
-        # a single line: an echo of the LAST shown line only when the tail holds it
-        # once — a line the tail itself repeats (`self.assertTrue(ok)`, a refrain)
-        # is content the file keeps repeating (review A)
-        if (len("".join(run).replace(" ", "")) >= _OVERLAP_MIN_NONSPACE
-                and [ln.strip() for ln in tail_lines].count(run[0]) == 1):
-            return "\n".join(cont_lines[k:])
-    return cont
+        if _stands_once(run, file_text):
+            return "\n".join(cont_lines[k:]), 0
+        return cont, k
+    return cont, 0
+
+
+def strip_tail_overlap(shown_tail: str, cont: str, file_text: str = "") -> str:
+    """`join_round`'s content."""
+    return join_round(shown_tail, cont, file_text or shown_tail)[0]
 
 
 def _document_left_open(path, text: str) -> str:
@@ -193,6 +203,27 @@ def _document_left_open(path, text: str) -> str:
     except RecursionError:          # r8: nesting too deep to judge — the syntax note says it
         return ""
     return ""
+
+
+#: kinds whose end `_document_left_open` can see
+_CHECKED_END = (".html", ".htm", ".svg", ".xhtml", ".json")
+
+
+def _ending_words(path, doubts, left_off: int) -> str:
+    """What the finished write says about its end (§5AU C-14): "complete" only where that was checked."""
+    if doubts or left_off:
+        at = "; ".join(f"line {line}: up to {n} line(s)" for line, n in doubts)
+        words = "whether it is complete is NOT certain."
+        if doubts:
+            words += (f" A part began with the same lines the file ended with, and this file repeats such lines, so they "
+                      f"were kept; they may stand twice ({at}).")
+        if left_off:
+            words += (f" The last part was the same as the {left_off} line(s) the file ended with and was not added; they "
+                      f"may be missing.")
+        return words + " Read the file there before you say it is right."
+    if str(path).lower().endswith(_CHECKED_END):
+        return "the file is complete."
+    return "the last part ended the file (nothing checked that every line you meant is in it)."
 
 
 def to_last_complete_line(text: str) -> str:
@@ -422,6 +453,8 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
         # §4SH r5: no "already ends the document" shortcut — the saved first part was CUT,
         # so text followed its last whole line (cb27058e: scripts came after </html>)
         from ..tools.file_system import document_ends_here
+        left_off = 0                 # and lines not appended, equal to the file's end
+        doubts = []                  # §5AU (C-14): (line of the join, how many lines may stand twice)
         refused = False              # r9: a "done" refused — the note says why, even with nothing appended
         last_cut = True              # r5–r8: the last part (at first: the saved one) was cut at the limit
         while rounds < CUT_WRITE_CONTINUATIONS and not done:
@@ -475,7 +508,7 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
             if finish == "length" and not done:
                 cont = to_last_complete_line(cont)
                 _cut_tail = True        # r5/r8: a round cut at the limit — more followed, even on a newline
-            cont = strip_tail_overlap(tail, cont)
+            cont, _in_doubt = join_round(tail, cont, text_now)
             if not cont.strip() and not done:
                 if prev_finish == "stop" and finish != "length":
                     done = True          # the model ended the file last round and has nothing to add
@@ -519,7 +552,10 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
                 last = await tool_append_file(path, cont, host_dir, more_parts=True)
                 if (not str(last).startswith("SUCCESS") and done
                         and getattr(last, "reason_code", None) == "duplicate_append"):
-                    pass                 # it re-emitted the file's end with the marker: already complete
+                    # it re-emitted the file's end with the marker: already complete, unless the file
+                    # repeats such lines (then they may have been its next ones, §5AU C-14)
+                    if not _stands_once([ln.strip() for ln in cont.strip("\n").split("\n")], text_now):
+                        left_off = len(cont.strip("\n").split("\n"))
                 elif not str(last).startswith("SUCCESS"):
                     bad += 1
                     prev_finish = finish
@@ -532,6 +568,8 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
                     continue
                 else:
                     appended += 1
+                    if _in_doubt:
+                        doubts.append((len(text_now.splitlines()) + 1, _in_doubt))
                     last_cut = _cut_tail
                     _note_progress(req_id, path)  # §4RA r2 M-B: and so is each appended part
                     if not done and not _cut_tail:   # r5: a cut round's dropped text followed it
@@ -589,7 +627,7 @@ async def continue_cut_write(context, path: str, inner, *, ask: str = "", llm=No
                 pass
         text = (_canonical_result(path, hp, host_dir)
                 + f" The write hit the output limit and was continued automatically in {appended + 1} parts; "
-                  "the file is complete." + (cap_note or "") + page)   # r9: done always appended (the saved part is cut)   # review C: the §4OA cap persists — say so
+                + _ending_words(path, doubts, left_off) + (cap_note or "") + page)   # r9: done always appended (the saved part is cut)   # review C: the §4OA cap persists — say so
         if note:
             return ToolOutcome.partial(text + note, world_changed=True, reason_code="written_but_syntax_failed")
         return text

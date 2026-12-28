@@ -34,7 +34,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../s
 import pytest
 
 from ghost_agent.core.coding_executor import build_coding_task
-from ghost_agent.core.agent import _notify_promise_backstop
 from ghost_agent.core.autonomous_activity import ActivityLog, SEVERITY_NOTIFY
 from ghost_agent.tools.file_system import (
     _missing_file_message, _syntax_feedback,
@@ -74,103 +73,6 @@ def _read_records(tmp_path):
     if not p.exists():
         return []
     return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
-
-
-def test_backstop_fires_on_forced_final_without_notify(tmp_path):
-    ctx = _ctx_with_log(tmp_path)
-    fired = _notify_promise_backstop(
-        ctx,
-        last_user_content="proceed with all tasks, notify me in slack "
-                          "when you're done.",
-        tools_run=[{"name": "manage_projects"}, {"name": "execute"}],
-        final_content="I hit repeated failures in train.py and stopped.",
-        req_id="50855398", had_failures=True)
-    assert fired is True
-    recs = _read_records(tmp_path)
-    assert len(recs) == 1
-    assert recs[0]["severity"] == SEVERITY_NOTIFY
-    assert recs[0]["phase"] == "agent_message"
-    assert recs[0]["summary"].startswith(
-        "Task stopped early after repeated failures")
-    assert recs[0]["meta"]["req_id"] == "50855398"
-    assert recs[0]["meta"]["auto"] == "finish-line backstop"
-
-
-def test_backstop_success_wording(tmp_path):
-    ctx = _ctx_with_log(tmp_path)
-    assert _notify_promise_backstop(
-        ctx, last_user_content="ping me when finished... notify me",
-        tools_run=[], final_content="All 7 tasks completed.",
-        req_id="abc", had_failures=False)
-    assert _read_records(tmp_path)[0]["summary"].startswith("Done — ")
-
-
-def test_backstop_skips_when_model_already_notified(tmp_path):
-    ctx = _ctx_with_log(tmp_path)
-    fired = _notify_promise_backstop(
-        ctx, last_user_content="notify me in slack when done",
-        tools_run=[{"name": "notify_operator"}],
-        final_content="done", req_id="x", had_failures=False)
-    assert fired is False
-    assert _read_records(tmp_path) == []
-
-
-def test_backstop_skips_without_explicit_ask(tmp_path):
-    ctx = _ctx_with_log(tmp_path)
-    fired = _notify_promise_backstop(
-        ctx, last_user_content="proceed with all tasks",
-        tools_run=[], final_content="done", req_id="x", had_failures=False)
-    assert fired is False
-    assert _read_records(tmp_path) == []
-
-
-def test_backstop_respects_rate_limit(tmp_path, monkeypatch):
-    import ghost_agent.tools.notify_tool as nt
-    monkeypatch.setattr(nt, "_rate_limited", lambda: True)
-    ctx = _ctx_with_log(tmp_path)
-    fired = _notify_promise_backstop(
-        ctx, last_user_content="notify me when done",
-        tools_run=[], final_content="done", req_id="x", had_failures=False)
-    assert fired is False
-    assert _read_records(tmp_path) == []
-
-
-def test_backstop_fires_when_notify_call_errored(tmp_path):
-    """A notify_operator call that ERRORED did not keep the promise —
-    only a non-error call suppresses the backstop (review finding)."""
-    ctx = _ctx_with_log(tmp_path)
-    fired = _notify_promise_backstop(
-        ctx, last_user_content="notify me in slack when done",
-        tools_run=[{"name": "notify_operator",
-                    "content": "Error: failed to write the notification "
-                               "record."}],
-        final_content="done", req_id="x", had_failures=False)
-    assert fired is True
-    assert len(_read_records(tmp_path)) == 1
-
-
-def test_backstop_wired_into_finalize_and_stream():
-    src = (_SRC / "core" / "agent.py").read_text()
-    idx = src.find("def _finalize_and_return")
-    assert idx > 0
-    # window = the whole method (to the next method def), not a magic char
-    # count — a 60000-char window silently broke when § finalize/stream R1
-    # grew the method above it (the backstop call slid past the window).
-    end = src.find("\n    async def ", idx + 1)
-    assert end > idx
-    assert "_notify_promise_backstop(" in src[idx:end]
-    # honest failure signal: strike count, never force_stop (dream/self-play
-    # successes set force_stop and would read as "stopped after failures")
-    w = src[idx:end]
-    wiring = w[w.find("_notify_promise_backstop("):]
-    assert "had_failures=execution_failure_count >= 3" in wiring[:600]
-    # backstop stays simulation-gated (and, since the notify-promise
-    # feature, stands down when a project-scoped promise owns delivery)
-    assert "not is_simulation and not _promise_active" in w
-    # streamed twin: the web UI always streams — the promise must be kept
-    # there too
-    sidx = src.find("def _stream_final_generation")
-    assert "_notify_promise_backstop(" in src[sidx:]
 
 
 # ===================================================================== F3

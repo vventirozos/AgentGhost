@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import itertools
 import json
 import sys
 import time
@@ -413,35 +412,6 @@ async def test_f8_the_no_answer_hints_name_a_call_that_shows_the_app(tmp_path, f
 
 
 # ================================================================== F9: the batch order table
-def _lab_call(action, lab):
-    a = {"action": action}
-    if action not in ("templates", "create", "list"):
-        a["lab_id"] = lab
-    return a
-
-
-def _expected(act, lab, pact, plab):
-    """The table, written out: must `lab act` (on lab) wait for an EARLIER `lab pact` (on plab)?"""
-    lineage = {"keep", "deploy", "backup", "restore", "app", "destroy"}
-    files = set(L.FILE_ACTIONS)
-    assert files == {"put", "get", "deploy", "screenshot"}             # screenshot writes a workspace file too
-    reads = {"templates", "list", "status", "logs", "http", "spec", "backups"}
-    named = lambda x: x not in ("templates", "create", "list")       # noqa: E731
-    if act == "cancel" and pact == "exec":
-        return False                                 # the one exemption: a cancel is how a running exec is ended
-    if act in files and pact in files:
-        return True                                  # workspace files move in written order, across labs
-    if act in lineage and pact in lineage:
-        return True                                  # one app's versions: in written order, across labs
-    if named(act) and named(pact):
-        return lab == plab                           # the same lab in order; two labs side by side
-    if act == "list":
-        return pact not in reads                     # a list reports what earlier changes left
-    if act == "create":
-        return pact == "destroy"                     # the room a destroy frees
-    return False
-
-
 def test_f9_every_lab_action_is_in_an_ordering_class():
     classed = set().union(*L.ORDER_CLASSES.values())
     schema = set(L.LAB_TOOL_DEFINITION["function"]["parameters"]["properties"]["action"]["enum"])
@@ -450,48 +420,6 @@ def test_f9_every_lab_action_is_in_an_ordering_class():
     assert classed - schema == set()
     assert L.LINEAGE_ACTIONS == (L.KEPT_ACTIONS - L.READ_ACTIONS) | {"destroy"}
     assert {"app", "backup"} <= L.LINEAGE_ACTIONS        # the two the hand lists had lost
-    from ghost_agent.core import agent as A
-    assert A._LAB_LINEAGE_ACTIONS is L.LINEAGE_ACTIONS and A._LAB_APP_ACTIONS is L.LINEAGE_ACTIONS
-
-
-def test_f9_the_whole_lab_by_lab_order_table():
-    from ghost_agent.core.agent import _batch_call_depends as dep
-    wrong = []
-    for act, pact in itertools.product(L.ACTIONS, L.ACTIONS):
-        for lab, plab in ((LAB, LAB), (LAB, LAB2), (LAB2, LAB)):
-            got = dep("lab", _lab_call(act, lab), "lab", _lab_call(pact, plab))
-            if got != _expected(act, lab, pact, plab):
-                wrong.append((act, lab, pact, plab, got))
-    assert wrong == []
-
-
-def test_f9_a_run_on_a_kept_app_is_ordered_with_every_lineage_action_both_ways():
-    from ghost_agent.core.agent import _batch_call_depends as dep
-    for act in L.ACTIONS:
-        want = act in L.LINEAGE_ACTIONS
-        lab_after_run = dep("lab", _lab_call(act, LAB), "run", {"action": "restart", "name": "shop"})
-        run_after_lab = dep("run", {"action": "status", "name": "shop"}, "lab", _lab_call(act, LAB))
-        assert (lab_after_run, run_after_lab) == (want, want), act
-        # a READ run never holds a lab call back
-        assert dep("lab", _lab_call(act, LAB), "run", {"action": "status", "name": "shop"}) is False, act
-        # r3: a run that carries `where` is ordered the same way (stop/restart never read it — `run restart name=shop
-        # where=workspace` is still the kept app — and a run on another lab may be another version of the lineage)
-        for where in (("workspace", f"{LAB2}/app") if want else ()):
-            placed = {"action": "restart", "name": "shop", "where": where}
-            assert dep("run", placed, "lab", _lab_call(act, LAB)) is True, (act, where)
-            assert dep("lab", _lab_call(act, LAB), "run", placed) is True, (act, where)
-    # the reviewer's three cells
-    assert dep("lab", {"action": "app", "lab_id": LAB, "op": "stop"}, "run", {"action": "restart", "name": "shop"})
-    assert dep("run", {"action": "status", "name": "shop"}, "lab", {"action": "app", "lab_id": LAB, "op": "stop"})
-    # (§4XL: the third cell was `lab rollback` of another version — that action is gone; the cell is now the
-    # surviving cross-lab lineage pair: a restore on one kept lab waits for an app stop on another)
-    assert dep("lab", {"action": "restore", "lab_id": LAB2}, "lab", {"action": "app", "lab_id": LAB, "op": "stop"})
-    # §4XL: a removed action orders nothing — it is answered "removed" before any host call, so no run and no
-    # lab call waits for it (fails where rehearse / switch / rollback are put back into LINEAGE_ACTIONS)
-    for gone in L.REMOVED_ACTIONS:
-        assert gone not in L.ACTIONS and gone not in L.LINEAGE_ACTIONS
-        assert dep("run", {"action": "status", "name": "shop"}, "lab", _lab_call(gone, LAB)) is False, gone
-        assert dep("lab", _lab_call(gone, LAB), "run", {"action": "restart", "name": "shop"}) is False, gone
 
 
 # ================================================================== F10: records carry their expiry
@@ -1590,18 +1518,34 @@ async def test_fb_a_cancelled_exec_has_a_clear_head_and_a_build_s_exec_carries_i
     assert "tag" not in _posts(fake, "/exec")[1].json                  # the owner needs none
 
 
+def _waits(args, earlier) -> bool:
+    """Does a `lab` call of a batch wait for the EARLIER one of the same batch?"""
+    from ghost_agent.core import agent as A
+    log = []
+
+    async def one(tag):
+        log.append(tag + " start")
+        for _ in range(5):
+            await asyncio.sleep(0)
+        log.append(tag + " end")
+    asyncio.run(A._run_in_written_order(
+        [(i, "lab", A._side_by_side("lab", a), one(t)) for i, (t, a) in enumerate((("first", earlier), ("second", args)))],
+        None))
+    return log.index("second start") > log.index("first end")
+
+
 def test_fb_cancel_is_a_changing_lab_action_ordered_on_its_own_lab():
-    from ghost_agent.core.agent import _batch_call_depends as dep
     assert "cancel" in L.ACTIONS and "cancel" in L.ORDER_CLASSES["lab"] and "cancel" not in L.READ_ACTIONS
     assert not L.is_read_call({"action": "cancel", "lab_id": LAB})
     # ONE exemption (part-2 review m6): a cancel written after an exec in the same batch does NOT wait for it — it
     # is how that exec is ended. Everything else about cancel is the plain same-lab order.
+    # (§5AU: asked of the run order itself — does the second call start before the first one ended?)
     for lab, plab in ((LAB, LAB), (LAB, LAB2)):
-        assert dep("lab", {"action": "cancel", "lab_id": lab}, "lab", {"action": "exec", "lab_id": plab}) is False
-    assert dep("lab", {"action": "exec", "lab_id": LAB}, "lab", {"action": "cancel", "lab_id": LAB}) is True
+        assert _waits({"action": "cancel", "lab_id": lab}, {"action": "exec", "lab_id": plab}) is False
+    assert _waits({"action": "exec", "lab_id": LAB}, {"action": "cancel", "lab_id": LAB}) is True
     for other in sorted(set(L.ACTIONS) - {"exec", "templates", "create", "list"}):
-        assert dep("lab", {"action": "cancel", "lab_id": LAB}, "lab", {"action": other, "lab_id": LAB}) is True, other
-        assert dep("lab", {"action": other, "lab_id": LAB}, "lab", {"action": "cancel", "lab_id": LAB}) is True, other
+        assert _waits({"action": "cancel", "lab_id": LAB}, {"action": other, "lab_id": LAB}) is True, other
+        assert _waits({"action": other, "lab_id": LAB}, {"action": "cancel", "lab_id": LAB}) is True, other
 
 
 # ================================================================== F-C: folders
@@ -2350,15 +2294,13 @@ async def test_m1_a_cancel_says_killed_only_for_a_command_the_host_confirmed(tmp
 
 def test_m6_the_turn_loop_reads_the_lab_tool_s_own_lists():
     from ghost_agent.core import agent as A
-    assert A._LAB_FILE_ACTIONS is L.FILE_ACTIONS and A._LAB_WS_WRITERS is L.WORKSPACE_WRITE_ACTIONS
+    assert A._LAB_WS_WRITERS is L.WORKSPACE_WRITE_ACTIONS
     assert L.ORDER_CLASSES["files"] is L.FILE_ACTIONS and L.WORKSPACE_WRITE_ACTIONS == {"get", "screenshot"}
     assert L.WORKSPACE_WRITE_ACTIONS <= L.FILE_ACTIONS
-    dep = A._batch_call_depends
-    for act in sorted(L.FILE_ACTIONS):
-        # a lab action that moves workspace files waits for an earlier `execute`, and `execute` for it
-        assert dep("lab", {"action": act, "lab_id": LAB}, "execute", {"command": "make"}) is True, act
-        assert dep("execute", {"command": "make"}, "lab", {"action": act, "lab_id": LAB}) is True, act
-    assert dep("lab", {"action": "logs", "lab_id": LAB}, "execute", {"command": "make"}) is False
+    from ghost_agent.core.request_effects import call_only_reads
+    for act in sorted(L.FILE_ACTIONS):          # §5AU C-1: none of them may run beside another call of its batch
+        assert call_only_reads("lab", {"action": act, "lab_id": LAB}) is False, act
+    assert call_only_reads("lab", {"action": "logs", "lab_id": LAB}) is True
 
 
 @pytest.mark.parametrize("sandbox_path,ok", [("s.png", True), ("s.PNG", True), ("s.py", False), ("s.sh", False),

@@ -164,6 +164,7 @@ def test_file_system_project_delete_no_longer_promises_a_preview(tmp_path):
 
 @pytest.fixture
 def agent(mock_context):
+    mock_context.trajectory_collector = None       # §5AU D-2: the capped turn now ends in a judged reply; a mock root makes a folder
     return GhostAgent(mock_context)
 
 

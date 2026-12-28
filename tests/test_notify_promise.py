@@ -256,10 +256,6 @@ def test_wiring_capture_fire_and_hook():
     # the fire runs for INTERNAL turns too (cron/sub-agent completions must
     # keep the user's promise) — only simulation-gated
     assert "if _np_pid and not is_simulation:" in fin_region
-    # an active promise suppresses the per-request backstop (no premature
-    # "Done —" ping mid-project → no double delivery at settle time)
-    assert "not _promise_active" in fin_region
-    assert "not _promise_active" in agent_src[stream_idx:]
     # the streamed twin fires against the DRAIN SNAPSHOT project id, never
     # the live pointer a concurrent turn can re-point mid-drain
     s_region = agent_src[stream_idx:]

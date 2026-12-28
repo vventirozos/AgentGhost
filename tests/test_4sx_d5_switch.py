@@ -156,45 +156,6 @@ def test_a_runs_output_is_outside_content_its_records_are_not():
 
 # ------------------------------------------------------------------ batch order
 
-@pytest.mark.parametrize("name,args,prev,pargs,want", [
-    ("run", {"action": "start", "name": "api", "where": "workspace"}, "execute", {"command": "make"}, True),
-    ("execute", {"command": "curl $URL"}, "run", {"action": "start", "name": "api"}, True),
-    ("execute", {"command": "ls"}, "run", {"action": "status"}, False),
-    ("run", {"action": "logs", "name": "api"}, "run", {"action": "start", "name": "api"}, True),
-    ("run", {"action": "logs", "name": "db"}, "run", {"action": "start", "name": "api"}, False),
-    ("run", {"action": "status"}, "run", {"action": "start", "name": "api"}, True),
-    ("run", {"action": "start", "name": "a", "where": "lab_0000aa01/web"}, "lab",
-     {"action": "put", "lab_id": "lab_0000aa01"}, True),
-    ("run", {"action": "start", "name": "a", "where": "lab_0000aa01/web"}, "lab",
-     {"action": "put", "lab_id": "lab_0000bb02"}, False),
-    # a kept-app action that is no file action (§4XL: was `switch`, which is gone; `deploy` would also pass as a
-    # file action) — the run on the app it changes waits for it, and it for the run
-    ("run", {"action": "stop", "name": "shop"}, "lab", {"action": "restore", "lab_id": "lab_0000aa01"}, True),
-    ("lab", {"action": "destroy", "lab_id": "lab_0000aa01"}, "run",
-     {"action": "start", "name": "a", "where": "lab_0000aa01/web"}, True),
-    ("lab", {"action": "exec", "lab_id": "lab_0000bb02"}, "run",
-     {"action": "start", "name": "a", "where": "lab_0000aa01/web"}, False),
-    ("lab", {"action": "restore", "lab_id": "lab_0000bb02"}, "run", {"action": "stop", "name": "shop"}, True),
-    ("lab", {"action": "destroy", "lab_id": "lab_0000aa01"}, "run", {"action": "logs", "name": "a"}, False),
-])
-def test_a_run_waits_for_what_it_depends_on(name, args, prev, pargs, want):
-    assert AG._batch_call_depends(name, args, prev, pargs) is want
-
-
-async def test_the_batch_wires_runs_into_the_waits():
-    order = []
-
-    async def step(tag, d=0.0):
-        await asyncio.sleep(d)
-        order.append(tag)
-    meta = [("execute", 0, 0, 0, 0, 0, 0, 0, 0, {"command": "make"}),
-            ("run", 0, 0, 0, 0, 0, 0, 0, 0, {"action": "start", "name": "api", "where": "workspace"})]
-    coros = [(0, step("build", 0.05)), (1, step("start"))]
-    wired = AG._wire_batch_waits(coros, meta)
-    await asyncio.gather(*(c for _, c in wired))
-    assert order == ["build", "start"]
-
-
 # ------------------------------------------------------------------ the aliases
 
 async def test_manage_services_start_is_a_workspace_server_run(monkeypatch):

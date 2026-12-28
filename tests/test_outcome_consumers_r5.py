@@ -76,7 +76,7 @@ class TestTheWorldChangedResets:
     def test_a_refused_mutation_does_not_clear_the_strike_ledger(self):
         from ghost_agent.tools.outcome import ToolOutcome
 
-        t = _branch_test(lambda b: "strikes.note_world_changed()" in b)
+        t = _branch_test(lambda b: "strikes.note_world_changed()" in b and "forgive_empty_writes" in b)   # §5AU C-3: + other tools
         assert t is not None, "the strike world-changed reset moved"
         code = compile(ast.parse(t, mode="eval"), "<extracted>", "eval")
 

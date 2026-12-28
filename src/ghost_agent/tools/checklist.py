@@ -579,14 +579,12 @@ def ran_ids_in(text) -> set:
 
 
 def exempt_ids_after(writer: str, i: int, metas, results) -> set:
-    """The item ids a `check` call of the same batch RAN after the write at index `i`. A file_system write runs
-    in the batch's first phase, before EVERY checklist call; an execute runs before the checklist calls that come
-    LATER in the batch (they wait for it). `metas[j]` is the batch's tool_call_metadata row (name first, the
+    """The item ids a `check` call of the same batch RAN after the write at index `i`: the calls of a batch run in
+    the written order (§5AU C-1), so only a check written LATER saw the write, whatever ``writer`` is. `metas[j]` is the batch's tool_call_metadata row (name first, the
     call's arguments 10th); `results[j]` that call's result text. Only `check` (or its `operation=` spelling)
     runs items — view/set/add print rows too."""
-    later = range(len(metas)) if writer == "file_system" else range(i + 1, len(metas))
     out = set()
-    for j in later:
+    for j in range(i + 1, len(metas)):
         m = metas[j]
         if not m or m[0] != "checklist" or j >= len(results):
             continue

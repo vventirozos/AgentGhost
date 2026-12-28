@@ -571,7 +571,7 @@ def test_the_rejected_draft_is_carried_with_its_note():
 
 @pytest.mark.parametrize("args,refused", [
     ({"path": "a.js", "content": "const y"}, True), ({"path": "a.js", "operation": "write", "content": "x"}, True),
-    ({"path": "a.js", "operation": "read"}, False), ({"path": "a.js"}, False),
+    ({"path": "a.js", "operation": "read"}, False), ({"path": "a.js"}, True),
 ])
 def test_a_cut_off_call_without_its_operation_never_becomes_a_write(args, refused):
     from ghost_agent.core.agent import _cut_call_must_not_run

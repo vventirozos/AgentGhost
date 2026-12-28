@@ -1155,6 +1155,7 @@ class Icons:
     TOOL_CODE    = "🐍"
     TOOL_SHELL   = "🐚"
     TOOL_DISPATCH = "🧰"  # a tool being INVOKED (distinct from REQ_START 🎬)
+    TOOL_SLOW    = "🐢"   # §5AU C-13: a call that has been running for minutes (nothing is cut)
     TOOL_FILE_W  = "💾"
     TOOL_FILE_R  = "📖"
     TOOL_FILE_M  = "📙"   # MULTI-path batch read (distinct from the single 📖)

@@ -1123,8 +1123,8 @@ arguments - Unterminated string", so it regenerated the same full-size write. Th
   round the model is shown the request and the file's head and tail — thinking off, no tools — and asked for only the text
   that follows; each answer is appended through the append tool's guards until the end marker
   <code>&lt;&lt;&lt;END OF FILE&gt;&gt;&gt;</code>; a round that restarts the file, repeats its tail or is prose is
-  dropped (two abort); bounded by 6 rounds of 8k tokens and the request's time budget (§4RK: 480 s per round and 1,500 s in all — the 27B generates ~23 tok/s, so a full round is ~356 s before its prefill; the old 300 s could not finish one). The model sees one result: "Wrote N
-  bytes in K parts — continued automatically". If the rounds run out the file stays in progress with the usual note.
+  dropped (two abort); lines a round repeats from the end of the file are taken out only when it is certain that they are a repeat (&sect;5AU); bounded by 6 rounds of 8k tokens and the request's time budget (§4RK: 480 s per round and 1,500 s in all — the 27B generates ~23 tok/s, so a full round is ~356 s before its prefill; the old 300 s could not finish one). The model sees one result: "Wrote N
+  bytes in K parts — continued automatically". It says the file is complete only for kinds whose end is checked (HTML, SVG, XHTML, JSON); otherwise it says that nothing checked it, or names the line where a repeat was kept or left out (&sect;5AU). If the rounds run out the file stays in progress with the usual note.
   Log line: <code>write continued</code>. Pins: <code>tests/test_4ob_write_continuation.py</code>.
   <strong>§4SC (2026-10-29):</strong> each continuation round is a call of the request's own that does not open with the head, so it
   replaced the request's conversation in the main slot unsaved (request 72c2f05d: a 51,604-token state destroyed, the next turn

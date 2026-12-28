@@ -75,7 +75,7 @@
   <p>Reliability here means five things:</p>
   <ul>
     <li><strong>Checking delivered work.</strong> When the agent says it made a page, a file or a picture, a program checks: does the page load, does the file exist, does the image show what the reply claims? The reply's shape and the state of the turn are checked too (for example an answer that is only a raw tool dump). A second model that judged facts and figures against the evidence existed, but it is switched off in production; the checks that run are mechanical.</li>
-    <li><strong>Guards and breakers.</strong> The agent notices when it repeats the same failing action, keeps editing the same file without progress, or works on with nothing to show. It is warned and steered; a loop that makes no progress is stopped. A circuit breaker stops calling a helper machine that keeps failing.</li>
+    <li><strong>Guards and breakers.</strong> The agent notices when it repeats the same failing action, keeps editing the same file without progress, or works on with nothing to show. It is warned and steered; a loop that makes no progress is stopped. When too many steps fail, Ghost writes a report of what it did and what blocked it, with a line under it that says it stopped. A circuit breaker stops calling a helper machine that keeps failing.</li>
     <li><strong>Failing closed.</strong> If Tor is not running, nothing leaves the sandbox. The safe state is “no network”, not “direct network”.</li>
     <li><strong>A health check.</strong> One command reports the machine, the stores, the services and the helper machines, with the problems listed.</li>
     <li><strong>Measuring.</strong> A failure census counts which detectors fire on your real turns, your thumbs up or down are recorded as ground truth, and every step is logged.</li>
@@ -88,7 +88,7 @@
       <tr><td>“Build Elena a one-page site for her bakery”</td><td>Before the reply says it is done, the page is loaded and checked. A page that does not load is reported, not announced as finished.</td></tr>
       <tr><td>“Check your health”</td><td>The agent runs <code>check_health</code>: CPU, memory, disk, Docker, internet and Tor, then lines for models, memory stores, rules, projects and schedule, labs and sandbox, storage and safety, and a list of problems.</td></tr>
       <tr><td>Tap 👎 on a reply (web) or react with 👎 on Slack</td><td>The label is stored against that request. A human label outranks any machine verdict.</td></tr>
-      <tr><td>Ask for something that keeps failing the same way</td><td>The loop guard sees the repeated failure, warns the model, and then stops it trying the same thing again.</td></tr>
+      <tr><td>Ask for something that keeps failing the same way</td><td>The loop guard sees the repeated failure, warns the model, and then ends the work. You get a report of what was done and what is left, and below it “I stopped after N failed steps”.</td></tr>
     </tbody>
   </table></div>
 

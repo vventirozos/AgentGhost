@@ -183,7 +183,7 @@ async def test_failures_that_continue_still_reach_the_hard_limit():
     await _run(agent, body)
     flat = [c for turn in seen for c in turn] + [str(m.get("content", "")) for m in body.get("messages", [])]
     assert any("SYSTEM 3 PIVOT #1" in c for c in flat)
-    assert any("failed too many times" in c.lower() for c in flat), "the hard limit never fired"
+    assert any("SYSTEM ALERT (too many failures)" in c for c in flat), "the hard limit never fired"   # §5AU D-2
 
 
 # ── 6. the episodic hint ────────────────────────────────────────────────────

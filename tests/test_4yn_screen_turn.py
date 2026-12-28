@@ -445,23 +445,6 @@ async def test_a_stored_promise_does_not_quote_the_question(monkeypatch, on):
     assert got == [S.STAND_IN if on else "is 12,431 right? notify me when done"]
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_a_promised_notice_does_not_quote_the_reply(monkeypatch, on):
-    import ghost_agent.core.autonomous_activity as AA
-    import ghost_agent.tools.notify_tool as NT
-    sent = []
-    monkeypatch.setattr(AA, "get_activity_log", lambda c: SimpleNamespace(record=lambda phase, msg, **k: sent.append(msg) or True))
-    monkeypatch.setattr(NT, "_rate_limited", lambda: False)
-    monkeypatch.setattr(NT, "_note_sent", lambda: None)
-    t = screen_turn_context.set(on)
-    try:
-        assert A._notify_promise_backstop(SimpleNamespace(), last_user_content="notify me when you're done", tools_run=[],
-                                          final_content="Your balance reads 12,431.", req_id="web-1", had_failures=False)
-    finally:
-        screen_turn_context.reset(t)
-    assert ("12,431" in sent[0]) is (not on) and sent[0].startswith("Done")
-
-
 @pytest.mark.parametrize("on", [True, False, None])
 def test_a_turn_cut_by_a_shutdown_is_still_known_as_one(on):
     """The stamp runs outside the request: the turn carries what it was."""

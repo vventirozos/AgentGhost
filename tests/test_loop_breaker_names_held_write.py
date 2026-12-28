@@ -10,6 +10,7 @@ Executed end to end through `handle_chat`; each pin names the world it
 fails in.
 """
 
+import copy
 import os
 import sys
 
@@ -80,7 +81,7 @@ async def test_a_pending_hold_is_named_in_the_steer(agent):
     sandbox = FS.project_scoped_sandbox(agent.context)[0]
     FS._hold_rejected_content(sandbox, _PATH, "# Report\n" + "x" * 500)
     seen = _drive(agent)
-    await agent.handle_chat(_REQ, background_tasks=MagicMock())
+    await agent.handle_chat(copy.deepcopy(_REQ), background_tasks=MagicMock())
     steers = _steers(seen)
     assert steers, "the no-progress steer never fired"
     assert any("content='<<HELD>>'" in s and _PATH in s and "509-char" in s for s in steers), steers[-1]
@@ -91,7 +92,7 @@ async def test_no_hold_no_redemption_line(agent):
     """FAILS IF: the line is emitted unconditionally — a model with nothing
     held would be told to redeem a write that does not exist."""
     seen = _drive(agent)
-    await agent.handle_chat(_REQ, background_tasks=MagicMock())
+    await agent.handle_chat(copy.deepcopy(_REQ), background_tasks=MagicMock())
     steers = _steers(seen)
     assert steers, "the no-progress steer never fired"
     assert not any("<<HELD>>" in s for s in steers)

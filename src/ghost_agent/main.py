@@ -1326,6 +1326,25 @@ def _wire_experience_memory(context) -> None:
         logger.warning("experience memory not started: %s: %s", type(_xe).__name__, _xe)
 
 
+def record_turns_cut_by_shutdown(agent) -> None:
+    """§4IB: one row for every turn still running when the process goes. §5AU: the
+    cancel that follows would write the same row (one per id), and a restart is an
+    interruption, not the agent's failure (§4MS), unless the owner had stopped it."""
+    try:
+        from .core.agent import interruption_marker
+        from .core.turns import get_turn_registry
+        for t in list(get_turn_registry(agent).list()):
+            if not t.running:
+                continue
+            agent._record_aborted_turn(
+                req_id=t.req_id, reason="process shutdown", messages=[],
+                user_request=t.preview, model="", partial="", screen=t.screen is True,
+                trajectory_id=t.trajectory_id,
+                marker="[ATTEMPT_ABORTED_TURN]" if t.cancelled else interruption_marker(t.req_id))
+    except Exception as e:  # noqa: BLE001 — shutdown must proceed
+        logger.warning("turns cut by the shutdown not recorded: %s: %s", type(e).__name__, e)
+
+
 @asynccontextmanager
 async def lifespan(app):
     args = app.state.args
@@ -2595,20 +2614,7 @@ async def lifespan(app):
         # finalize — stamp each one as aborted so the ledgers carry the
         # turn and the cause (two user requests this month ended this way
         # with no "finished" line at all).
-        try:
-            from .core.turns import get_turn_registry as _get_turn_registry
-            _reg = _get_turn_registry(agent)
-            for _t in list(_reg.list()):
-                if not getattr(_t, "running", False):
-                    continue
-                agent._record_aborted_turn(
-                    req_id=str(getattr(_t, "req_id", "") or ""),
-                    reason="process shutdown",
-                    messages=[],
-                    user_request=str(getattr(_t, "preview", "") or ""),
-                    model="", partial="", screen=getattr(_t, "screen", False) is True)
-        except Exception as _abx:  # noqa: BLE001 — shutdown must proceed
-            logger.debug("shutdown abort-stamp skipped: %s", _abx)
+        record_turns_cut_by_shutdown(agent)
         # §4VA: the search-engine bench's last queued write reaches the disk before the process goes
         # (it is written off the wave's thread; bounded, never raises)
         await flush_search_bench()

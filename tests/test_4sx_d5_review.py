@@ -885,16 +885,6 @@ def test_a_stored_collect_under_the_failure_banner_is_still_read():
     assert not _run_result_failed("[run b exited exit=0]\nEXIT CODE: 0\nok")
 
 
-def test_a_lab_call_waits_for_a_changing_run_on_that_lab_only():
-    """R33: `run start where=lab_x/…` then `lab exec lab_id=lab_x` — ordered; another lab is not."""
-    from ghost_agent.core.agent import _run_call_depends
-    run = {"action": "start", "name": "api", "where": "lab_0123abcd/db", "command": "x", "lifetime": "server"}
-    assert _run_call_depends("lab", {"action": "exec", "lab_id": "lab_0123abcd"}, "exec", "run", run, "start")
-    assert not _run_call_depends("lab", {"action": "exec", "lab_id": "lab_99999999"}, "exec", "run", run, "start")
-    assert _run_call_depends("run", run, "start", "lab", {"action": "exec", "lab_id": "lab_0123abcd"}, "exec")
-    assert not _run_call_depends("run", run, "start", "lab", {"action": "exec", "lab_id": "lab_99999999"}, "exec")
-
-
 # ------------------------------------------------------------------ review r4
 
 async def test_the_old_job_of_a_reused_run_name_is_read_by_its_id(tmp_path, scope):

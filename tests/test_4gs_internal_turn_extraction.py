@@ -284,4 +284,4 @@ async def test_the_failure_counter_survives_the_loop_back_edge():
     assert calls["n"] <= 10, (
         f"{calls['n']} LLM calls — the strike cap never fired, so the "
         "failure counter is not surviving the turn-loop back edge")
-    assert "hard limit after repeated failures" in final, final[:200]
+    assert "[ATTEMPT_ABORTED_STRIKE_CAP] I stopped after 6 failed steps" in final, final[:200]

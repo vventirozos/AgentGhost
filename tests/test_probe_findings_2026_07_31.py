@@ -18,21 +18,6 @@ def _source():
     return inspect.getsource(agent_mod)
 
 
-def test_image_markdown_guard_whitelists_browser():
-    """Probe req d02db9d6: the guard fired on a legitimate browser
-    screenshot DOWNLOAD link because 'browser' was missing from the
-    valid-image-tool whitelist, and the agent burned a turn arguing with
-    the SYSTEM ALERT. A browser screenshot result IS an image source."""
-    from ghost_agent.core import final_steers as FS        # §4XP P4: the guard moved to the module
-    assert "browser" in FS.IMAGE_CAPABLE_TOOLS
-    shot = FS.TurnFacts(clean_ui="Here: ![shot](/api/download/shot.png)", ui_content="Here: ![shot](/api/download/shot.png)",
-                        request="screenshot example.com", turn=1, max_turns=40, is_final=False, forced=False,
-                        stop=False, member=False, owner_request=True, public_reply=False, task_turn=False,
-                        tool_rows_request=(), called_names_request=frozenset({"browser"}),
-                        available_tools=("browser",), messages=(), sandbox_dir=None, suppress_meta=False)
-    assert FS._steer_image_markdown(shot, FS.Latch()) is None
-
-
 def test_turn_outcome_failed_requires_terminal_failure():
     """Probe req d02db9d6: the operator-facing Turn Outcome line said
     'failed · 0.86' off ONE recovered mid-turn strike while the answer
@@ -67,11 +52,22 @@ def test_turn_outcome_failed_requires_terminal_failure():
     assert "tool failure(s), honestly reported" in src
 
 
-def test_batch_order_producers_before_vision():
+async def test_batch_order_producers_before_vision():
     """Probe req d02db9d6: a repaired merged tool_call batch ran browser
     and vision_analysis concurrently; vision probed the screenshot before
-    it existed → spurious FATAL strike. The dispatch batch must hold the
-    producer set and sequence vision behind it."""
-    src = _source()
-    # §4LM: every other tool in the batch is a producer (execute too)
-    assert '_prod = {i for i, _ in exec_coros} - _cons' in src
+    it existed → spurious FATAL strike. World where it fails: the picture is
+    looked at while the call that makes it still runs (§5AU: written order)."""
+    import asyncio
+    from ghost_agent.core import agent as A
+    for maker in (("browser", {"operation": "screenshot", "out_path": "a.png"}), ("execute", {"command": "python plot.py"})):
+        made, seen = [], []
+
+        async def make():
+            await asyncio.sleep(0.02)
+            made.append(1)
+
+        async def look():
+            seen.append(bool(made))
+        batch = [(*maker, make()), ("vision_analysis", {"target": "a.png"}, look())]
+        await A._run_in_written_order([(i, t, A._side_by_side(t, a), c) for i, (t, a, c) in enumerate(batch)], None)
+        assert seen == [True], maker

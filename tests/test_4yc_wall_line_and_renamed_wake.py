@@ -126,6 +126,7 @@ async def test_an_argument_refusal_is_still_an_execution_fail(mock_context):
 
 @pytest.mark.asyncio
 async def test_a_wall_still_counts_so_a_wall_loop_still_ends_at_six(mock_context):
+    mock_context.trajectory_collector = None      # the report after the cap is judged: no verdict file under a mock's path
     agent = GhostAgent(mock_context)
     _drive(agent, ToolOutcome.rejected(f"{_WALL_TEXT} [tok-4yc-cap]", world_changed=False,
                                        reason_code="who_may_act"), 12)

@@ -95,7 +95,7 @@ def test_agent_resets_parse_errors_on_successful_dispatch():
     # The reset happens once we reach the parallel-execution path
     # (proves at least one tool parsed cleanly this turn).
     assert re.search(
-        r"consecutive_parse_errors\s*=\s*0\s*\n\s*for i, result in enumerate\(results\):",
+        r"consecutive_parse_errors\s*=\s*0\s*\n(?:.*\n){0,12}?\s*for i, result in enumerate\(results\):",
         src,
     ), "consecutive_parse_errors should reset just before result dispatch"
 

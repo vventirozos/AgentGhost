@@ -574,7 +574,8 @@ def test_a_long_conversation_sends_what_the_server_takes(page):
     page.wait_for_function("document.querySelector('#go').title === 'Stop'")
     sent = page.agent.chats[0]["messages"]
     # the cut starts at a question: an answer with nothing before it is no start of a conversation
-    assert len(sent) == 399 and sent[-1]["content"] == "One more" and sent[0] == {"role": "user", "content": "m222"}
+    # §5AU (B-2): and it moves 100 messages at a time, not with every message
+    assert len(sent) == 321 and sent[-1]["content"] == "One more" and sent[0] == {"role": "user", "content": "m300"}
 
 
 def _with_task(page, state):

@@ -54,7 +54,7 @@ def test_stream_abort_marks_truncated():
     of no longer exists.)"""
     src = (REPO / "src" / "ghost_agent" / "core" / "agent.py").read_text()
     i = src.index("def stream_wrapper")
-    j = src.index("def ", i + 20)          # bound to this generator
+    j = src.index("async def _stream_then_unregister", i)          # bound to this generator
     seg = src[i:j]
     assert "stream_aborted = False" in seg
     # set on the abort frame

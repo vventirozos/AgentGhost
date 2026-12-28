@@ -1,5 +1,5 @@
-"""§4XP P4: `agent._final_reply_steer` — the one call the turn loop makes at each steer point. The facts it builds
-from the loop's values, the stage it asks, the latch it marks, the look request set it keeps."""
+"""§4XP P4: `agent._final_reply_steer` — the one call the turn loop makes when a generation ends without a tool call. The facts it builds
+from the loop's values, the latch it marks, the look request set it keeps."""
 from __future__ import annotations
 
 import types
@@ -12,7 +12,7 @@ from ghost_agent.core import final_steers as FS
 
 def _agent(**kw):
     a = types.SimpleNamespace(context=types.SimpleNamespace(sandbox_dir=None), available_tools={"web_search": None},
-                              suppress_meta_task_nudges=False, _scoped_sandbox_for=lambda pid: "/nowhere")
+                              _scoped_sandbox_for=lambda pid: "/nowhere")
     a.__dict__.update(kw)
     return a
 
@@ -22,38 +22,20 @@ def spy(monkeypatch):
     seen = []
     answer = {"p": None}
 
-    async def arbitrate(facts, latch, stage=FS.STAGE_REPLY):
-        seen.append((facts, latch, stage, latch.look_fired))
+    async def arbitrate(facts, latch):
+        seen.append((facts, latch, latch.look_fired))
         return answer["p"]
     monkeypatch.setattr(FS, "arbitrate", arbitrate)
     monkeypatch.setattr(A, "_is_task_turn", lambda ctx: False)
     return seen, answer
 
 
-async def _call(agent, latch, stage="reply", req_id="r1", **kw):
+async def _call(agent, latch, req_id="r1", **kw):
     args = dict(msg={"role": "assistant", "content": "d"}, final_ai_content="", req_id=req_id, clean_ui="d",
                 ui_content="d", last_user_content="q", turn=1, max_turns=40, is_final=False, forced=False,
-                stop=False, tools_run=[], raw_called=set(), messages=[])
+                stop=False, tools_run=[], messages=[])
     args.update(kw)
-    return await A._final_reply_steer(agent, stage, latch=latch, **args)
-
-
-@pytest.mark.parametrize("stage,expect", [("reply", FS.STAGE_REPLY), ("after_recovery", ("meta_task",))])
-async def test_each_stage_asks_its_own_kinds(spy, stage, expect):
-    seen, _ = spy
-    assert await _call(_agent(), FS.Latch(), stage) is None
-    assert seen[0][2] == expect
-
-
-@pytest.mark.parametrize("kind_of_request,public", [("owner", False), ("owner", True), ("probe", False)])
-async def test_the_facts_carry_who_asked_and_where_it_goes(spy, monkeypatch, kind_of_request, public):
-    import ghost_agent.utils.logging as L
-    seen, _ = spy
-    monkeypatch.setattr(L, "request_kind", lambda: kind_of_request)
-    monkeypatch.setattr(A, "reply_is_public", lambda: public)
-    await _call(_agent(), FS.Latch())
-    f = seen[0][0]
-    assert f.owner_request == (kind_of_request == "owner") and f.public_reply == public
+    return await A._final_reply_steer(agent, latch=latch, **args)
 
 
 async def test_the_look_time_left_is_above_the_report_floor(spy, monkeypatch):
@@ -70,7 +52,7 @@ async def test_a_request_already_looked_at_keeps_its_look_latch(spy):
     seen, _ = spy
     await _call(_agent(_look_steered_reqs={"r1": True}), FS.Latch(), req_id="r1")
     await _call(_agent(_look_steered_reqs={"r1": True}), FS.Latch(), req_id="r2")
-    assert [s[3] for s in seen] == [True, False]
+    assert [s[2] for s in seen] == [True, False]
 
 
 async def test_a_look_goes_into_the_set_and_the_oldest_of_too_many_drops(spy):
@@ -102,14 +84,13 @@ async def test_a_request_without_an_id_keeps_its_look_to_itself(spy):
     answer["p"] = None
     await _call(agent, first, req_id=None)                   # same request again: its own latch holds
     await _call(agent, FS.Latch(), req_id=None)              # another id-less request: free
-    assert [s[3] for s in seen[1:]] == [True, False]
+    assert [s[2] for s in seen[1:]] == [True, False]
 
 
-@pytest.mark.parametrize("kind,attr", [("announced_work", "work_nudge_used"), ("notify", "notify_fired"),
-                                       ("promise", "promise_fired"), ("meta_task", "meta_fired")])
+@pytest.mark.parametrize("kind,attr", [("announced_work", "work_nudge_used"), ("promise", "promise_fired")])
 async def test_a_fired_steer_marks_its_once_flag(spy, kind, attr):
     _, answer = spy
-    answer["p"] = FS.Proposal(kind, "T", keep_draft=kind != "meta_task", log_title="x")
+    answer["p"] = FS.Proposal(kind, "T", log_title="x")
     latch = FS.Latch()
     await _call(_agent(), latch)
     assert getattr(latch, attr) is True

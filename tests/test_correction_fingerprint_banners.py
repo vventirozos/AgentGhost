@@ -110,7 +110,8 @@ def test_promotion_fires_when_prev_assistant_carries_banner(tmp_path):
     traj = Trajectory(id="prior", user_request=user_req,
                       final_response=body, outcome=Outcome.UNKNOWN.value)
     collector.append(traj)
-    agent._stash_trajectory_for_correction_lookup(traj)
+    agent._stash_trajectory_for_correction_lookup(
+        traj, agent._conversation_fingerprint([{"role": "user", "content": user_req}]))
 
     correction_text = "no, list every python file in the workspace - python not go"
     messages = [
@@ -134,7 +135,8 @@ def test_no_false_promotion_on_unrelated_prior_turn(tmp_path):
                       final_response="a detailed answer about the weather in oslo",
                       outcome=Outcome.UNKNOWN.value)
     collector.append(traj)
-    agent._stash_trajectory_for_correction_lookup(traj)
+    agent._stash_trajectory_for_correction_lookup(
+        traj, agent._conversation_fingerprint([{"role": "user", "content": "q"}]))
 
     messages = [
         {"role": "user", "content": "q"},

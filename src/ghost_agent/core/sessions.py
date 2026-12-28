@@ -38,7 +38,15 @@ MAX_SESSIONS = 200          # oldest-updated evicted past this
 MAX_PROBE_SESSIONS = 20
 #: how long a created session with no message yet is kept like any other (see `_evict`)
 EMPTY_SESSION_GRACE_S = 600.0
-MAX_MESSAGES_PER_SESSION = 400
+#: the store keeps more than any client sends back (the dashboard: its last 400) and more than a prompt
+#: shows (`PROMPT_MAX_MESSAGES`), so what a prompt starts with is decided in one place, `prompt_window`
+MAX_MESSAGES_PER_SESSION = 600
+#: the most conversation messages one prompt shows
+PROMPT_MAX_MESSAGES = 500
+#: §5AU (B-2): past a limit, old messages go this many at a time. What failed: they went one exchange at a
+#: time, so the first message of the prompt was another one on every turn, and the model server re-read the
+#: whole conversation for each new message
+HISTORY_BLOCK = 100
 MAX_TITLE_CHARS = 80
 # ⚠ `\Z`, not `$`: Python's `$` also matches immediately BEFORE a trailing
 # newline, so `"web-x\n"` passed this guard while the interface's
@@ -95,7 +103,7 @@ class Session:
 
     def summary(self) -> dict:
         """List-view shape — no message bodies (a session list must stay
-        cheap even with 200 sessions of 400 messages)."""
+        cheap even with 200 sessions of 600 messages)."""
         return {
             "id": self.id,
             "title": self.title,
@@ -207,7 +215,7 @@ def _lcs_match(stored: List[dict], incoming: List[dict]) -> List[tuple]:
     An LCS makes the decision count-INDEPENDENT: what matters is how much of
     the conversation two views share, not how many edits separate them.
     O(n·m) on lists bounded by MAX_MESSAGES_PER_SESSION, and both sides are
-    small (≤400), so this is microseconds.
+    small (≤600), so this is microseconds.
     """
     n, m = len(stored), len(incoming)
     if not n or not m:
@@ -238,6 +246,28 @@ def _lcs_match(stored: List[dict], incoming: List[dict]) -> List[tuple]:
         else:
             j += 1
     return pairs
+
+
+def rows_to_drop(count: int, cap: int, block: int) -> int:
+    """How many of the oldest ``count`` rows go so that at most ``cap`` stay: whole blocks only, so the
+    number (and with it the first row kept) stands still for ``block`` more rows."""
+    over = int(count) - int(cap)
+    return 0 if over <= 0 else -(-over // max(1, block)) * max(1, block)
+
+
+def prompt_window(messages: List[dict], cap: int = PROMPT_MAX_MESSAGES,
+                  block: int = HISTORY_BLOCK) -> Tuple[List[dict], int]:
+    """``(the messages one prompt shows, how many older ones it leaves out)`` (§5AU B-2, B-7). System messages
+    always stay. The first conversation message kept is a user's: an answer whose question is gone is no start.
+    The newest user message is always kept."""
+    rest = [m for m in messages if m.get("role") != "system"]
+    drop = rows_to_drop(len(rest), cap, block)
+    if not drop:
+        return messages, 0
+    users = [i for i, m in enumerate(rest) if m.get("role") == "user"]
+    if users:
+        drop = next((i for i in users if i >= drop), users[-1])
+    return [m for m in messages if m.get("role") == "system"] + rest[drop:], drop
 
 
 def merge_history(stored: List[dict], incoming: List[dict]) -> List[dict]:
@@ -461,7 +491,7 @@ def merge_history_detail(stored: List[dict],
     #
     # Measured end to end with a client model that includes failed turns:
     # 2 clients 35 -> 115 user messages lost, 3 clients 60 -> 126. And at the
-    # LIVE cap (400, i.e. effectively uncapped for real conversations) it
+    # LIVE cap (400 then, i.e. effectively uncapped for real conversations) it
     # removed ZERO re-adds while adding 66 losses at 3 tabs. It was tuned on
     # the pathological regime and only cost in the real one.
     #
@@ -750,7 +780,7 @@ class SessionStore:
         durable, but unreachable by any retrieval path.
 
         Token-overlap scoring (sessions are not vector-indexed; embedding
-        400 messages × 200 sessions is not worth it for this tier), scoped
+        600 messages × 200 sessions is not worth it for this tier), scoped
         to the ``_SEARCH_MAX_SESSIONS`` most-recently-updated sessions.
         Multi-term queries must match ≥2 distinct terms — a single shared
         word is noise, not conversation recall. Returns
@@ -903,7 +933,9 @@ class SessionStore:
             return False
         sess.messages.extend(new_msgs)
         # Bound the stored history: keep leading system messages + the most
-        # recent tail (mirrors the agent's own 500-message hard cap).
+        # recent tail. §5AU (B-2): old rows go in whole blocks (the same size
+        # as `prompt_window`'s), so the start of the prompt does not move with
+        # every turn.
         # ``keep`` must be clamped: with >= MAX systems, ``rest[-0:]`` is the
         # WHOLE tail and a negative keep re-grows it — the cap silently
         # stopped truncating (found 2026-07-15).
@@ -922,7 +954,8 @@ class SessionStore:
             # (R4 lens C F7).
             systems = systems[-sys_budget:]
             keep = max(0, MAX_MESSAGES_PER_SESSION - len(systems))
-            sess.messages = systems + (rest[-keep:] if keep else [])
+            _block = max(1, MAX_MESSAGES_PER_SESSION * HISTORY_BLOCK // 600)
+            sess.messages = systems + rest[rows_to_drop(len(rest), keep, _block):]
         if not sess.title:
             sess.title = derive_title(sess.messages)
         sess.updated_at = _now()
@@ -1015,7 +1048,7 @@ def get_session_store(context) -> Optional[SessionStore]:
 
 
 __all__ = [
-    "MAX_SESSIONS", "MAX_MESSAGES_PER_SESSION",
+    "MAX_SESSIONS", "MAX_MESSAGES_PER_SESSION", "PROMPT_MAX_MESSAGES", "HISTORY_BLOCK",
     "Session", "SessionStore",
-    "derive_title", "merge_history", "merge_history_detail", "get_session_store",
+    "derive_title", "prompt_window", "rows_to_drop", "merge_history", "merge_history_detail", "get_session_store",
 ]

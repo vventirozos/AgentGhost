@@ -40,6 +40,76 @@ STREAM_KEEPALIVE_FRAME = b": keepalive\n\n"
 #: §4RD: the session's copy of a streamed reply the client closed mid-way
 STREAM_CUT_NOTE = "_(Reply cut off: the stream was closed before it ended.)_"
 
+#: §5AU: the most a request that got the turn lock spends on reading again what the
+#: one in front of it in its conversation stored, once that is being written
+HISTORY_WAIT_S = 1.0
+#: §5AU r3: …and how long it waits before that for a streamed final that is still being
+#: generated, and for a client that has stopped taking it
+STREAMED_REPLY_WAIT_S = 15.0
+STALLED_CLIENT_WAIT_S = 0.5
+#: §5AU: how long the store of a request the client left waits for its turn to
+#: unwind, and for one that was already being finished
+CLOSED_TURN_WAIT_S = 15.0
+FINISHING_TURN_WAIT_S = 600.0
+
+
+#: §5AU: a request stopped before any text of its reply: the store keeps the
+#: question alone (`_persist_session` reads the note)
+_STOPPED_ALONE = "_(Turn cancelled: cancelled by user.)_"
+
+
+class _SessionWrite:
+    """§5AU: one request's place in its conversation: ``ran`` once it holds the
+    turn lock, ``storing`` once its text is known and being written, ``done``
+    once it is stored (or never will be). ``sending`` is when the piece its
+    client is being sent now was handed over, 0.0 between two pieces."""
+    __slots__ = ("ran", "storing", "done", "sending")
+
+    def __init__(self):
+        self.ran, self.storing, self.done = False, False, asyncio.Event()
+        self.sending = 0.0
+
+    def being_answered(self) -> bool:
+        """Its reply is still being generated for a client that takes it."""
+        return (self.ran and not self.storing and not self.done.is_set()
+                and not (self.sending and time.monotonic() - self.sending >= STALLED_CLIENT_WAIT_S))
+
+
+def _session_writes(agent, session_id: str) -> list:
+    """The conversation's requests not stored yet, oldest first (a copy)."""
+    return list((agent.__dict__.get("_session_writes") or {}).get(session_id) or [])
+
+
+def _stores_finished(agent) -> dict:
+    """How many requests of each conversation are over: a change tells a reader that
+    what it read may be old."""
+    return agent.__dict__.setdefault("_session_stores_finished", {})
+
+
+def _session_write_done(agent, session_id: str, mine) -> None:
+    if not mine.done.is_set():
+        _over = _stores_finished(agent)
+        _over[session_id] = _over.get(session_id, 0) + 1
+    mine.done.set()
+    table = agent.__dict__.get("_session_writes") or {}
+    rows = table.get(session_id) or []
+    if mine in rows:
+        rows.remove(mine)
+    if not rows:
+        table.pop(session_id, None)
+
+
+async def _wait_for_writes(rows, timeout: float) -> None:
+    end = time.monotonic() + timeout
+    for r in rows:
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        try:
+            await asyncio.wait_for(r.done.wait(), left)
+        except asyncio.TimeoutError:
+            return
+
 # ── Store calls off the event loop (§4GI, 2026-09-13) ─────────────────────────
 # The operator "surgery" routes (memory correct/delete; until §4TD also the
 # lesson-twin delete and the lesson quarantine, removed with the lesson store)
@@ -337,7 +407,7 @@ def _forwardable_headers(headers) -> dict:
 router = APIRouter()
 
 # Hard ceiling on messages in ONE /api/chat body. The durable store caps a
-# session at 400; a request carrying more than this is a client bug or an
+# session at 600; a request carrying more than this is a client bug or an
 # attack, and the merge's DP table is O(stored x incoming).
 MAX_REQUEST_MESSAGES = 2000
 
@@ -1312,6 +1382,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     # §4RZ: the agent writes the queued messages a turn READ here; a client
     # value would be stored as history (forged rows) or crash the persist
     body.pop("_queued_delivered", None)
+    body.pop("_history_refresh", None)      # §5AU: likewise the route's own (below)
 
     # ---- request validation (HTTP boundary) ---------------------------
     # Stops three classes of garbage from reaching `agent.handle_chat`:
@@ -1337,7 +1408,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     # only CORS), so nothing bounded `messages` here — the interface's
     # 500-message cap protects proxied traffic only, and any key holder (the
     # Slack bot, bin/ scripts) reaches this route raw. `merge_history_detail`
-    # then allocates a 401 x (m+1) DP table synchronously on the event loop:
+    # then allocates a (stored+1) x (m+1) DP table synchronously on the event loop:
     # measured 3.57s and +332 MB at m=100,000, from a ~3 MB body (R3 lens C).
     if len(messages) > MAX_REQUEST_MESSAGES:
         return JSONResponse(
@@ -1519,13 +1590,14 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         # WORK only (§4OE-1); the bot sends the thread's history itself. Fed
         # to the session store it failed the id charset on every owner turn
         # ("session NOT persisted … not durable" — a false alarm), and a
-        # store that accepted it would merge one rolling 400-message DM
+        # store that accepted it would merge one long rolling DM
         # history into every DM request. `body["session_id"]` is untouched.
         _session_id = None
     _sess_store = None
     _new_msgs = []
     _sess_started = time.monotonic()      # a session cleared after this is not written back by this turn
     _sess_base = None
+    _my_write = None                      # §5AU: this request's place in the conversation
     if _session_id:
         from ..core.sessions import merge_history_detail
         # an id the store cannot keep (a client's own key, like the Slack one) is the
@@ -1540,6 +1612,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             # handler: no `error.message`, no `error.type`, nothing the web
             # UI or the Slack bot can render, and a status that says "the
             # agent is broken" about a store that is merely busy.
+            _over_before = _stores_finished(agent).get(str(_session_id), 0)     # §5AU: before the read — what it may miss
             try:
                 _existing = await _store_call(_sess_store.get, str(_session_id))
             except StoreCallTimeout as e:
@@ -1567,15 +1640,67 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             # longer guesses it from `_merged[len(_stored):]` (§4BU C2).
             # That slice is only correct when merged is stored PLUS
             # something, and every fat-replay branch REPLACES stored: past
-            # the 400-message cap it re-appended already-stored messages
+            # the message cap it re-appended already-stored messages
             # every turn, and when the lengths matched it produced an empty
             # tail, so `_persist_session` early-returned and the user's
             # message and the reply were SILENTLY NEVER PERSISTED.
-            _merged, _new_msgs = merge_history_detail(_stored, messages)
+            _sent = list(messages)
+            _merged, _new_msgs = merge_history_detail(_stored, _sent)
             from ..core.sessions import model_messages
-            _merged = model_messages(_merged)     # §4KP: client keys never reach the model
+            # §4KP: client keys never reach the model. §5AU: copies — the turn writes its own
+            # system prompt into the message it is given, and that was stored as the client's
+            _merged = [dict(m) for m in model_messages(_merged)]
             body["messages"] = _merged
             messages = _merged
+            _my_write = _SessionWrite()
+            agent.__dict__.setdefault("_session_writes", {}).setdefault(str(_session_id), []).append(_my_write)
+
+            async def _history_refresh() -> None:
+                """§5AU: called by the turn once it holds the lock. A request that waited
+                read the conversation before the one in front was stored: read it again
+                and merge as on arrival. Nobody in front (the usual case): nothing is touched.
+                Who is in front is asked HERE: two that arrive together both read before
+                either is listed, and the lock decides who was first (r3)."""
+                nonlocal _new_msgs, _sess_base
+                _rows = _session_writes(agent, str(_session_id))
+                _at = _rows.index(_my_write) if _my_write in _rows else len(_rows)
+                # had the lock before this one, or stands before it and only stores its question
+                _in_front = [w for i, w in enumerate(_rows) if w is not _my_write and (w.ran or i < _at)]
+                _my_write.ran = True
+                _until = time.monotonic() + STREAMED_REPLY_WAIT_S
+                while time.monotonic() < _until and any(w.being_answered() for w in _in_front):
+                    await asyncio.sleep(0.02)
+                _storing = [w for w in _in_front if w.storing]
+                if not _storing and _stores_finished(agent).get(str(_session_id), 0) == _over_before:
+                    return                      # nothing was stored since the history was read
+
+                async def _read_again():
+                    await _wait_for_writes(_storing, HISTORY_WAIT_S)
+                    return await _store_call(_sess_store.get, str(_session_id))
+
+                _t = asyncio.ensure_future(_read_again())
+                try:
+                    if not (await asyncio.wait({_t}, timeout=HISTORY_WAIT_S))[0]:
+                        logger.warning("session %s: the store is slow — this request goes on without what was "
+                                       "stored while it waited", str(_session_id)[:24])
+                        return
+                    _now = _t.result()
+                    if _now is None:
+                        return
+                    _again, _tail = merge_history_detail(_now.messages, _sent)
+                    body["messages"] = [dict(m) for m in model_messages(_again)]
+                except Exception:  # noqa: BLE001 — the history as it was read on arrival stands
+                    _log_internal_error("session re-read")
+                    return
+                finally:
+                    _t.cancel()
+                _new_msgs, _sess_base = _tail, len(_now.messages)
+                logger.info("session %s: %+d message(s) stored while this request waited",
+                            str(_session_id)[:24], len(_now.messages) - len(_stored))
+
+            body["_history_refresh"] = _history_refresh
+
+    _persisted = False
 
     async def _persist_session(assistant_text: str, prefix_len: int = 0) -> None:
         """Append this turn (new user messages + the reply) to the session.
@@ -1588,8 +1713,16 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         # then threw away the reply the agent had just generated, leaving
         # that user message unanswered in the durable file forever, so every
         # later replay repeated the same turn (R2 lens C).
-        if _sess_store is None or not _session_id:
-            return
+        nonlocal _persisted
+        if _sess_store is None or not _session_id or _persisted:
+            return                      # §5AU: once per request, whichever ending comes first
+        _persisted = True
+        try:
+            await _persist_once(assistant_text, prefix_len)
+        finally:
+            _session_write_done(agent, str(_session_id), _my_write)
+
+    async def _persist_once(assistant_text: str, prefix_len: int) -> None:
         # §4SB: a reply that is ONLY the cancel note is no reply — store the
         # request alone (the store takes a turn ending in a user row), so no
         # later history or smart-memory arc carries a "_(Turn cancelled" stub
@@ -1607,6 +1740,13 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         if not _turn_msgs and not str(assistant_text or "").strip():
             return
         try:
+            if _my_write is not None and not _my_write.ran and _new_msgs:
+                # §5AU: a request that ended in the queue; a later one of a client that
+                # sends its whole history may have stored this question already
+                _now = await _store_call(_sess_store.get, str(_session_id))
+                _since = _now.messages[_sess_base or 0:] if _now is not None else []
+                if any(m.get("role") == "user" and m.get("content") == _new_msgs[-1].get("content") for m in _since):
+                    return
             # `append_turn` writes and fsyncs — on the loop it stalled every
             # other request for the duration of a disk sync (§4GJ round 3).
             await _store_call(_sess_store.append_turn, str(_session_id),
@@ -1615,6 +1755,136 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                               started_at=_sess_started, base_len=_sess_base)
         except Exception:  # noqa: BLE001 — a persist failure never breaks the reply
             _log_internal_error("session append")
+
+    _closing = False                    # a background store below owns this request's place
+
+    async def _persist_in_order(text: str, prefix_len: int = 0) -> None:
+        # a request that never got the turn lock is stored after the ones in front of it
+        if _my_write is not None and not _my_write.ran:
+            _rows = _session_writes(agent, str(_session_id))
+            if _my_write in _rows:
+                await _wait_for_writes(_rows[:_rows.index(_my_write)], FINISHING_TURN_WAIT_S)
+        await _persist_session(text, prefix_len)
+
+    def _persist_in_background(text: str, prefix_len: int = 0):
+        from ..utils.logging import spawn_bg as _spawn_store
+        nonlocal _closing
+        _closing = True
+        if _my_write is not None:
+            _my_write.storing = True
+        return _spawn_store(_persist_in_order(text, prefix_len), name="session-store")
+
+    async def _persist_whole(text: str, prefix_len: int = 0) -> None:
+        """§5AU: as `_persist_session`, and a client that leaves meanwhile cancels only the wait."""
+        _t = _reply_stored[0] if _reply_stored else _persist_in_background(text, prefix_len)
+        if _t is not None:
+            await asyncio.shield(_t)
+
+    async def _persist_stopped() -> None:
+        """A hard stop: the question alone. One that was still waiting ends now; its store waits."""
+        if _my_write is None or _my_write.ran:
+            await _persist_whole(_STOPPED_ALONE)
+        else:
+            _persist_in_background(_STOPPED_ALONE)
+
+    def _turn_entry(task):
+        from ..core.turns import get_turn_registry as _gtr_e
+        return next((t for t in _gtr_e(agent).list() if t.task is task), None)
+
+    def _turn_entry_by_id(rid):
+        from ..core.turns import get_turn_registry as _gtr_i
+        return _gtr_i(agent).get(rid)
+
+    _reply_stored: list = []            # the store of a finished reply, once it runs
+
+    async def _run_turn():
+        """The turn. §5AU: a finished reply is stored from here, in the step that frees the
+        turn lock, so the next request finds it whether or not this one's client reads.
+        When only the checks after the answer broke, the answer is the reply, and says so."""
+        try:
+            _out = await _turn_or_its_answer()
+        except BaseException:
+            if _my_write is not None:
+                _my_write.storing = True        # who ends the request stores its question next
+            raise
+        if isinstance(_out[0], str):
+            _kept = _out[0]
+            if not stream:
+                try:
+                    from ..core.quote_bound import strip_leftover_markers
+                    _kept = strip_leftover_markers(_kept)
+                except Exception:  # noqa: BLE001
+                    pass
+            _reply_stored.append(_persist_in_background(_kept))
+        return _out
+
+    async def _turn_or_its_answer():
+        try:
+            return await agent.handle_chat(body, background_tasks, request_id=request_id)
+        except Exception as e:  # noqa: BLE001 — re-raised unless the answer exists
+            _answer = getattr(e, "ghost_answer", "")
+            if not (isinstance(_answer, str) and _answer.strip()):
+                raise
+            _eid = _log_internal_error("the checks after the answer")
+            return (f"{_answer.rstrip()}\n\n_(An internal error stopped the last checks of this answer, "
+                    f"error_id={_eid}.)_", int(time.time()), request_id or "")
+
+    def _failure_text(head: str, e: BaseException) -> str:
+        """What a request that broke tells the owner: the error id and what was done."""
+        _did = getattr(e, "ghost_done", "")
+        return head + (f"\n\nWhat was done before that:\n\n{_did}" if isinstance(_did, str) and _did.strip() else "")
+
+    def _client_left(task, shown: str = "") -> None:
+        """§5AU: the client went away before the reply was complete. The turn is cancelled,
+        unless its answer is already written; the conversation keeps the question, what
+        was shown with a mark, or the whole reply when the turn finished after all."""
+        nonlocal _closing
+        _entry = _turn_entry(task)
+        from ..core.turns import get_turn_registry as _gtr_l, REASON_USER as _ru
+        _stop_why = ((str(_entry.reason or "") or _ru) if _entry is not None and _entry.cancelled
+                     else _ru if _gtr_l(agent).task_was_stopped(task) else "")
+        # its answer is written: the turn ends by itself; one the owner stopped does not
+        _finishing = bool(_entry is not None and _entry.finalizing and not _entry.cancelled)
+        if _finishing:
+            _entry.client_gone = task           # /clear ends it
+        if not task.done():
+            _note_client_gone(agent, request_id, task)      # §5AS r2 (K2-m10): not a stop
+            if not _finishing:
+                task.cancel()
+        elif not task.cancelled() and task.exception() is None:
+            # r9: a streamed final whose drain never started: closed here, in one step
+            # (its tail hands the drained rows back and unregisters the turn)
+            _late = task.result()[0][0]
+            if hasattr(_late, "aclose"):
+                try:
+                    _late.aclose().send(None)
+                except (StopIteration, StopAsyncIteration, RuntimeError):
+                    pass
+
+        async def _store():
+            # after the unwind: it hands the messages the turn never read back first
+            if not task.done():
+                await asyncio.wait({task}, timeout=FINISHING_TURN_WAIT_S if _finishing else CLOSED_TURN_WAIT_S)
+            _note = f"_(Turn cancelled: {_stop_why}.)_" if _stop_why else STREAM_CUT_NOTE
+            _text = f"{shown.rstrip()}\n\n{_note}".lstrip()
+            if task.done() and not task.cancelled():
+                if task.exception() is not None:
+                    _text = _failure_text((f"{shown.rstrip()}\n\n" if shown.strip() else "")
+                                          + "internal server error", task.exception())
+                else:
+                    _reply = task.result()[0][0]
+                    if isinstance(_reply, str):
+                        _text = _reply                  # finished after all: whole, no mark
+                    elif hasattr(_reply, "aclose"):
+                        await _reply.aclose()           # an unstarted streamed final: its tail closes the turn
+            await _persist_in_order(_text)
+
+        _closing = True
+        try:
+            from ..utils.logging import spawn_bg as _spawn_left
+            _spawn_left(_store(), name="session-cut")
+        except Exception:  # noqa: BLE001 — never break the close
+            _log_internal_error("session store after a closed stream")
 
     if stream:
         headers = {
@@ -1648,12 +1918,18 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         # all), and the generator's own `finally` covers a consumer that
         # iterates the body without going through the ASGI call.
         _fg_released = False
+        _begun = False          # §5AU: the turn was started
+        _reading = None         # §5AU: True while the generator below may still store something
 
         async def _release_foreground():
             nonlocal _fg_released
             if not _fg_released:
                 _fg_released = True
                 _mark_foreground(agent, -1)
+            if _my_write is not None and not _closing and _reading is not True and not _begun:
+                _persist_in_background(STREAM_CUT_NOTE)      # §5AU: gone before the turn began — the question stays
+            if _my_write is not None and not _closing and _reading is not True:
+                _session_write_done(agent, str(_session_id), _my_write)      # nothing will be stored any more
 
         # §4MP: the tools-on generation's text streams as it is generated —
         # an owner's streamed request only (a member's turn never streams,
@@ -1686,7 +1962,10 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             # started, the `event: error` SSE frame is enough for
             # programmatic detection; emitting an extra content chunk
             # corrupts the visible reply.
+            nonlocal _reading, _begun
+            _reading = True
             content_started = False
+            _broken_reply = ("", 0)
             try:
                 # Yield an SSE comment to send HTTP headers instantly and keep reverse proxies alive
                 yield b": processing request...\n\n"
@@ -1696,7 +1975,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                 from ..core.progress import is_progress_frame as _is_progress
 
                 async def _turn_capturing_context():
-                    _r = await agent.handle_chat(body, background_tasks, request_id=request_id)
+                    _r = await _run_turn()
                     return _r, _cv.copy_context()
 
                 def _restore_turn_context(_turn_ctx):
@@ -1711,6 +1990,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                         if _var not in _here or _here[_var] is not _val:
                             _var.set(_val)
 
+                _begun = True
                 if _tap is None:
                     # §4SD review: a keepalive while the turn runs — with no
                     # time ceiling a build can go hours without a byte, and the
@@ -1718,18 +1998,21 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                     # then hangs up and cancels it. The turn runs as a task, so
                     # its context is put back for the drain (review: the slot
                     # key was lost and the next turn re-read the whole head).
+                    _plain_taken = False
                     _plain = asyncio.ensure_future(_turn_capturing_context())
                     try:
                         while not (await asyncio.wait({_plain}, timeout=STREAM_KEEPALIVE_S))[0]:
                             yield STREAM_KEEPALIVE_FRAME
                         if _plain.cancelled():
+                            _plain_taken = True
+                            await _persist_stopped()
                             yield b"data: [DONE]\n\n"     # a hard stop: end the stream properly
                             return
+                        _plain_taken = True
                         (content, created_time, req_id), _plain_ctx = _plain.result()
                     finally:
-                        if not _plain.done():
-                            _note_client_gone(agent, request_id, _plain)      # §5AS r2 (K2-m10): not a stop
-                            _plain.cancel()    # the client went away mid-turn (parity: the await was cancelled)
+                        if not _plain_taken:
+                            _client_left(_plain)    # the client went away mid-turn (parity: the await was cancelled)
                     _restore_turn_context(_plain_ctx)
                 else:
                     # §4MP: run the turn as a task and forward the tap's
@@ -1779,67 +2062,23 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                             # (the registry holds it now). Live text must not
                             # stay as the reply of a stopped turn: retract it
                             # and end the stream properly.
+                            _taken = True
+                            await _persist_stopped()
                             for _rf in _tap.retract_before_stream():
                                 yield _rf
                             pretty_log("Reply Stream", f"{request_id} stopped — streamed text retracted",
                                        icon=Icons.WARN)
                             yield b"data: [DONE]\n\n"
                             return
-                        (content, created_time, req_id), _turn_ctx = _turn.result()
                         _taken = True
+                        (content, created_time, req_id), _turn_ctx = _turn.result()
                     finally:
                         if _get is not None and not _get.done():
                             _get.cancel()      # r2: a disconnect inside the wait left it pending
-                        if not _turn.done():
-                            # §4RD-c: the client went away while the turn ran —
-                            # the session keeps the text it was shown, marked cut
-                            # (a task: nothing is awaited reliably in a closing generator)
-                            try:
-                                from ..core.turns import get_turn_registry as _gtr, REASON_USER as _ru
-                                _stopped = _gtr(agent).is_cancelled(request_id)
-                            except Exception:  # noqa: BLE001
-                                _stopped = False
-                            # r2 m3: a Stop before anything showed still keeps the
-                            # question in the session, so the next message has it
-                            if _tap.sent.strip() or _stopped:
-                                try:
-                                    from ..utils.logging import spawn_bg as _spawn_cut
-                                    _note = f"_(Turn cancelled: {_ru}.)_" if _stopped else STREAM_CUT_NOTE
-                                    _spawn_cut(_persist_session(
-                                        (_tap.sent.rstrip() + "\n\n" + _note).lstrip()),
-                                        name="session-cut")
-                                except Exception:  # noqa: BLE001 — never break the close
-                                    pass
-                            _note_client_gone(agent, request_id, _turn)       # §5AS r2 (K2-m10): not a stop
-                            _turn.cancel()     # the client went away mid-turn (parity: the await was cancelled)
-                        elif not _taken and not _turn.cancelled() and _turn.exception() is None:
-                            # r9: the client hung up at a tap frame and the turn FINISHED before
-                            # this close ran (the hook closes a dropped generator later) — its
-                            # result was never taken: close the streamed final's unstarted drain
-                            # here (its tail hands the drained rows back and unregisters the
-                            # turn; nothing else can ever reach it), then keep the shown text
-                            _c = None
-                            try:
-                                _c = _turn.result()[0][0]
-                                if hasattr(_c, "aclose"):
-                                    _cl = _c.aclose()
-                                    try:
-                                        _cl.send(None)
-                                    except (StopIteration, StopAsyncIteration, RuntimeError):
-                                        pass
-                            except Exception:  # noqa: BLE001 — never break the close
-                                pass
-                            try:
-                                from ..utils.logging import spawn_bg as _spawn_cut2
-                                if isinstance(_c, str) and _c.strip():
-                                    # r10: a finished NON-stream reply is whole — stored as it is
-                                    # (not the tap's partial under a cut note, not nothing)
-                                    _spawn_cut2(_persist_session(_c), name="session-cut")
-                                elif _tap.sent.strip():
-                                    _spawn_cut2(_persist_session((_tap.sent.rstrip() + "\n\n" + STREAM_CUT_NOTE).lstrip()),
-                                                name="session-cut")
-                            except Exception:  # noqa: BLE001
-                                pass
+                        if not _taken:
+                            # §4RD-c: the client went away while the turn ran (or, r9, at a
+                            # frame, and the turn finished before this close ran)
+                            _client_left(_turn, _tap.sent)
                     _restore_turn_context(_turn_ctx)
 
                 if hasattr(content, '__aiter__'):
@@ -1853,6 +2092,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                     from ..core.agent import strip_raw_orphan_reasoning
                     from ..core.sessions import utf16_len
                     _stream_ended = False
+                    _held_done = b""        # §5AU: sent once the reply is stored — a client that asks again on it finds it
                     try:
                         # §4SB r7: the tap's retract frames yield INSIDE the guarded
                         # region — a hang-up at one of them closes `content` below
@@ -1867,6 +2107,11 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                                            + (f" · retracted: {', '.join(_tap.retracts)}" if _tap.retracts else ""),
                                            icon=Icons.WARN)
                         async for chunk in content:
+                            _at = _sse_done_at(chunk) if isinstance(chunk, bytes) else -1
+                            if _at >= 0:            # alone, or behind the last text in one chunk
+                                chunk, _held_done = chunk[:_at], chunk[_at:]
+                                if not chunk:
+                                    continue
                             content_started = True
                             (_pre if _sse_is_stream_prefix(chunk) else _acc).append(_sse_delta_text(chunk))
                             # The frames are llama-server's, with llama's id;
@@ -1874,10 +2119,15 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                             yield _restamp_sse_request_id(chunk, req_id)
                         _stream_ended = True
                     except Exception:
-                        _stream_ended = True    # an upstream error, not a hang-up: the handler below reports it (r1)
+                        _stream_ended = True    # an error, not a hang-up: the handler below reports it (r1)
+                        _broken_reply = ("".join(_pre) + strip_raw_orphan_reasoning("".join(_acc)),
+                                         utf16_len("".join(_pre)))
                         raise
                     finally:
                         if not _stream_ended:
+                            _entry = _turn_entry_by_id(req_id)      # read before the close unregisters it
+                            _cut_note = (f"_(Turn cancelled: {_entry.reason}.)_"
+                                         if _entry is not None and _entry.cancelled else STREAM_CUT_NOTE)
                             # §4SB r6 (review MAJOR): the final's drain hands back the
                             # drained rows it never answered in ITS finally — await-free,
                             # so one synchronous step runs it NOW, before the cut-persist
@@ -1897,25 +2147,27 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                                     logger.warning("final close suspended on %s — left to the hook", req_id)
                             except Exception:  # noqa: BLE001 — never break the close
                                 pass
-                        if not _stream_ended and "".join(_acc + _pre).strip():   # r1: text, not empty deltas
                             # §4RD: the client went away mid-reply (closed at the
                             # yield: GeneratorExit/OSError, or cancelled) — the
                             # session keeps what streamed, marked cut, so the next
-                            # message's history has it. A task: nothing may be
-                            # awaited reliably inside a closing generator.
+                            # message's history has it (§5AU: nothing yet → the question
+                            # and the mark). A task: nothing may be awaited reliably
+                            # inside a closing generator.
                             try:
-                                from ..utils.logging import spawn_bg as _spawn_cut
                                 _cut_pre = "".join(_pre)
-                                _spawn_cut(_persist_session(
-                                    _cut_pre + strip_raw_orphan_reasoning("".join(_acc)).rstrip()
-                                    + "\n\n" + STREAM_CUT_NOTE, utf16_len(_cut_pre)), name="session-cut")
+                                _cut = (_cut_pre + strip_raw_orphan_reasoning("".join(_acc))).rstrip()
+                                if not _held_done and not _cut.endswith(_cut_note):
+                                    _cut = f"{_cut}\n\n{_cut_note}".lstrip()
+                                _persist_in_background(_cut, utf16_len(_cut_pre))
                             except Exception:  # noqa: BLE001 — never break the close
-                                pass
+                                _log_internal_error("session store of a cut stream")
                     _pre_text = "".join(_pre)
-                    await _persist_session(_pre_text + strip_raw_orphan_reasoning("".join(_acc)),
-                                           utf16_len(_pre_text))   # §4KP: JS string units, any device
+                    await _persist_whole(_pre_text + strip_raw_orphan_reasoning("".join(_acc)),
+                                         utf16_len(_pre_text))   # §4KP: JS string units, any device
+                    if _held_done:
+                        yield _held_done
                 else:
-                    await _persist_session(content)
+                    await _persist_whole(content)
                     content = _member_copy(request, content)
                     # A reply the system answered without a model turn
                     # (an owner command, a member's post link) has NO
@@ -1950,7 +2202,11 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                 # the raw str(e) leaked upstream URLs / file paths / Python
                 # internals to the client on the DEFAULT (streaming) chat path.
                 _eid = _log_internal_error("chat_proxy (streaming)")
-                err_msg = f"internal server error (error_id={_eid})"
+                err_msg = _failure_text(f"internal server error (error_id={_eid})", e)
+                # §5AU: the question is kept, with what the owner is told or was shown
+                _was_shown, _shown_pre = _broken_reply
+                await _persist_whole(*((f"{_was_shown.rstrip()}\n\n_(Reply cut off: an internal error ended it, "
+                                        f"error_id={_eid}.)_", _shown_pre) if _was_shown.strip() else (err_msg,)))
                 error_event = {"error": {"message": err_msg, "type": "InternalError"}}
                 if _tap is not None:
                     # r2 M4: streamed text is not the reply of a failed turn
@@ -1970,6 +2226,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
                 yield b"data: [DONE]\n\n"
                 return
             finally:
+                _reading = False
                 await _release_foreground()
 
         # Mark a user request active for its WHOLE lifecycle (agent loop +
@@ -1979,12 +2236,17 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         # generator, so that the release above has something to pair with
         # even when the generator is never entered.
         _mark_foreground(agent, +1)
+
+        def _sending(now: bool) -> None:
+            if _my_write is not None:
+                _my_write.sending = time.monotonic() if now else 0.0
+
         _body = stream_generator()
         if parse_requester_role(request.headers.get("X-Ghost-Requester")) != "member":
             _body = _with_turn_usage(_body, agent, request_id)     # owner only
         return _BookedStreamingResponse(
             _body, media_type="text/event-stream", headers=headers,
-            release=_release_foreground)
+            release=_release_foreground, sending=_sending)
     
     # Non-streaming fallback. Any exception in handle_chat used to bubble
     # up as a raw 500 with no JSON body — clients then saw an HTML error
@@ -1993,14 +2255,16 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
     # Slack bot and web UI can render a useful message to the user.
     _mark_foreground(agent, +1)
     try:
-        content, created_time, req_id = await agent.handle_chat(body, background_tasks, request_id=request_id)
+        content, created_time, req_id = await _run_turn()
     except asyncio.CancelledError:
         # §5AO: a hard stop (or the stop of a waiting request) cancels this task; the
         # caller of a non-streamed chat then got no answer at all. A cancel that is not
         # a caller's stop (the server going down) still travels.
         from ..core.turns import get_turn_registry as _gtr_stop
         if not _gtr_stop(agent).task_was_stopped(asyncio.current_task()):
+            _persist_in_background(STREAM_CUT_NOTE)     # §5AU: the question, and that it was cut
             raise
+        await _persist_stopped()
         return JSONResponse({"error": {"message": "the request was stopped before it produced a reply",
                                        "type": "TurnCancelled"}}, status_code=409)
     except Exception as e:
@@ -2014,13 +2278,12 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             f"{type(e).__name__}: {e}",
             exc_info=True,
         )
+        _why = _failure_text(f"internal error while handling chat request (error_id={err_id})", e)
+        await _persist_whole(_why)
         return JSONResponse(
             {
                 "error": {
-                    "message": (
-                        "internal error while handling chat request "
-                        f"(error_id={err_id})"
-                    ),
+                    "message": _why,
                     "type": "InternalError",
                 }
             },
@@ -2034,7 +2297,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         content = strip_leftover_markers(content)
     except Exception:  # noqa: BLE001
         pass
-    await _persist_session(content)
+    await _persist_whole(content)
     content = _member_copy(request, content)
 
     # Token cost for the whole turn, summed across every upstream call it
@@ -3756,6 +4019,19 @@ def _refuse_probe_on_owner_session(request, sess) -> None:
         raise HTTPException(status_code=403, detail="this session is the owner's: not open to a probe request")
 
 
+async def _end_left_turns(turns, session_id: str) -> None:
+    """§5AU: a request whose client left while its last checks ran is only finishing its
+    record: /clear ends it, as the hang-up itself did before. Not when another request of
+    the conversation still has its client: /clear is refused then, and changes nothing (r3)."""
+    left = [t.client_gone for t in turns.list() if t.session_id == session_id]
+    if None in left:
+        return
+    for task in left:
+        task.cancel()
+    if left:
+        await asyncio.wait(left, timeout=2.0)
+
+
 def _forget_conversation(context, session_id: str) -> None:
     """What the agent keeps beside a session's messages, under the same id: the work of its last request, the state of
     a stopped one, its checklist, and the project it was in. §4XX: /clear empties a conversation and goes on under the
@@ -3785,6 +4061,8 @@ async def sessions_delete(request: Request, session_id: str):
     if not _ID_RE.match(session_id):             # a Slack conversation key, or no session id at all
         raise HTTPException(status_code=404, detail="session not found")
     turns = get_turn_registry(agent)
+    if _caller_kind(request.headers) != _PROBE:
+        await _end_left_turns(turns, session_id)
     if turns.in_session(session_id):             # its end would store the request and its notes again
         raise HTTPException(status_code=409, detail="a request is still running in this session; stop it first")
     store = _sessions(agent.context, agent)
@@ -4887,18 +5165,34 @@ class _BookedStreamingResponse(StreamingResponse):
     own `finally`) never runs. Without this a pre-iteration disconnect left
     `foreground_tasks` at 1 and parked the biological scheduler as "user
     active" forever (R3 review). `release` must be idempotent
-    (`AsyncExitStack.aclose` is)."""
+    (`AsyncExitStack.aclose` is). ``sending(True / False)`` is told around every
+    send (§5AU r3): a client that takes nothing keeps one send waiting."""
 
-    def __init__(self, *args, release=None, **kwargs):
+    def __init__(self, *args, release=None, sending=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._release = release
+        self._sending = sending
 
     async def __call__(self, scope, receive, send):
+        async def _told(message):
+            self._sending(True)
+            try:
+                await send(message)
+            finally:
+                self._sending(False)
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, receive, _told if self._sending is not None else send)
         finally:
-            if self._release is not None:
-                await self._release()
+            try:
+                # §5AU: a client that leaves during a send leaves the body generator
+                # suspended at its yield, and only the cyclic collector closed it: until
+                # then the turn stayed registered, with no row and nothing stored
+                await self.body_iterator.aclose()
+            except Exception:  # noqa: BLE001 — never break the close
+                _log_internal_error("closing a streamed reply")
+            finally:
+                if self._release is not None:
+                    await self._release()
 
 
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"], dependencies=[Security(verify_api_key)])

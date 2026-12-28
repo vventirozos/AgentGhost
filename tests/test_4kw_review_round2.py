@@ -119,10 +119,8 @@ def test_the_breaker_uses_the_builder():
 
 
 # ── (S6/S7) a member is never ordered to use a tool it lacks ─────────────────
-def test_the_member_gates_are_in_place():
-    # §4XP P4: the steers moved to core/final_steers.py — checklist and notify are gated off for a member
+def test_the_member_gate_is_in_place():
     from ghost_agent.core import final_steers as FS
-    assert FS.GATES["meta_task"].not_member and FS.GATES["notify"].not_member
     # filler guard: a member's mentioned tools are filtered to its allowlist
     fill = ast.unparse(ast.parse(inspect.getsource(FS._steer_filler)))
     assert "names = [t for t in names if t in A._MEMBER_ALLOWED_TOOLS]" in fill

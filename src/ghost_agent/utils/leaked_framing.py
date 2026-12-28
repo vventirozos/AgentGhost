@@ -2,11 +2,11 @@
 
 This is a **corpus diagnostic**, deliberately NOT the repair predicate.
 
-`core.agent._value_has_leaked_framing` decides whether to TRUNCATE a live
-value, so it is intentionally strict: it demands an ordered close-then-
-continuation pair (``</parameter>`` … ``<parameter=``) precisely so that code
-or prose merely *mentioning* framing text is never mangled. That strictness is
-correct there and must not be relaxed.
+`core.agent._split_leaked_value` decides whether to TRUNCATE a live value, so
+it is intentionally strict: it demands the whole shape of a leak (an orphan
+``</parameter>``, then nothing but framing, ending inside an open parameter)
+precisely so that code or prose merely *mentioning* framing text is never
+mangled. That strictness is correct there and must not be relaxed.
 
 Reading the live corpus (2026-08-04) shows the cost of that strictness as a
 *measurement* tool: of 17 historical corruptions, the strict predicate matches

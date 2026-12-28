@@ -632,7 +632,7 @@
     fed the server's internal prompt back to the client and so graded its own homework):
     <strong>no typed message is ever lost, in any configuration</strong> — 1 to 5 tabs, 30–70%
     aborted streams, failed turns, verbatim retypes, caps as tight as 30, up to 480 turns. At the
-    LIVE cap (400, effectively uncapped for real conversations) the store is exactly right: zero
+    LIVE cap (400 at the time, 600 since &sect;5AU, effectively uncapped for real conversations) the store is exactly right: zero
     duplicates, zero re-adds, every turn persisted, even at five interleaved tabs. Only an
     artificially tight cap (30) plus three or more tabs leaves a small bounded residual of
     DUPLICATED messages.
@@ -841,7 +841,7 @@
     fix.</li>
     <li><strong>The client-side merge reordered conversations.</strong> R2's fix for "the resync
     deletes the user's own message" re-appended unaccounted messages at the TAIL, so an
-    abandoned question landed after the reply to a later one — and, because the store truncates
+    abandoned question landed after the reply to a later one — and, because the store truncated
     from the front at 400 while the interface caps at 500, every message in that window looked
     unaccounted and got pasted onto the end. Replaced with a real alignment merge that keeps
     local-only messages in place.</li>

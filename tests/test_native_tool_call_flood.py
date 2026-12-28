@@ -107,13 +107,20 @@ def test_run_must_be_contiguous_and_byte_identical():
     assert SG._detect_native_tool_call_flood(varied) is False
 
 
-def test_ceiling_catches_a_flood_whose_arguments_vary():
-    """The repeat arm cannot see a flood of DISTINCT calls (the 144-identical
-    `file_system` burst, had the paths differed). The ceiling is that arm."""
+def test_over_the_ceiling_repeats_are_a_flood_and_different_calls_are_not():
+    """§5AU C-7: 40 different file writes were discarded unrun as a runaway
+    burst. Above the ceiling it is a flood when most calls are repeats (never
+    twelve in a row, so the run arm does not see it) or broken; different
+    complete calls go to the dispatcher, which runs the first and names the
+    rest."""
     c = SG.TOOL_CALL_BATCH_CEILING
-    varied = [_call(args='{"i": %d}' % i) for i in range(c + 1)]
-    assert SG._detect_native_tool_call_flood(varied) is True
-    assert SG._detect_native_tool_call_flood(varied[:c]) is False
+    varied = [_call(args='{"i": %d}' % i) for i in range(3 * c)]
+    assert SG._detect_native_tool_call_flood(varied) is False
+    rotating = [_call(args='{"i": %d}' % (i % 5)) for i in range(c + 1)]
+    assert SG._detect_native_tool_call_flood(rotating) is True
+    assert SG._detect_native_tool_call_flood(rotating[:c]) is False
+    broken = [_call(args='{"i": %d' % i) for i in range(c + 1)]
+    assert SG._detect_native_tool_call_flood(broken) is True
 
 
 def test_healthy_batches_are_clean():

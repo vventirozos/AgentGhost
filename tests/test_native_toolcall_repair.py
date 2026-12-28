@@ -21,8 +21,8 @@ following tool call into the first argument's string value::
 so ``action`` became a giant invalid string. Our own XML parser handles
 this reply correctly, but native tool_calls bypass it — the server hands
 us the corrupt structured call directly. ``_repair_native_tool_calls``
-detects the CLOSE-then-OPEN leak signature, truncates the value at the
-first framing token, and recovers the merged calls as separate
+detects the shape of the leak (§5AU: `_split_leaked_value`), truncates the
+value at the first framing token, and recovers the merged calls as separate
 tool_calls.
 
 The exact strings below are copied verbatim from the failing session's
@@ -34,8 +34,7 @@ import json
 
 from ghost_agent.core.agent import (
     _repair_native_tool_calls,
-    _value_has_leaked_framing,
-    _recover_calls_from_tail,
+    _split_leaked_value,
 )
 from ghost_agent.tools.introspect import _VALID_ACTIONS
 
@@ -139,13 +138,12 @@ class TestSiblingParamLeak:
         assert out[0]["function"]["name"] == "manage_tasks"
         assert _args(out[0]) == {"action": "stop", "task_identifier": "task_fd313c3034"}
 
-    def test_sibling_param_does_not_clobber_existing_key(self):
-        # If the real key already holds a value, the leaked one must not overwrite.
+    def test_a_parameter_the_call_already_has_is_a_quotation(self):
+        # A call writes a parameter once: the value stays as sent, and the real key is never overwritten (§5AU R3C-5).
         tc = _tc("manage_tasks", {"action": self.LEAK, "task_identifier": "explicit_id"})
         out, repaired = _repair_native_tool_calls([tc], AVAIL)
-        assert repaired is True
-        assert _args(out[0])["action"] == "stop"
-        assert _args(out[0])["task_identifier"] == "explicit_id"
+        assert repaired is False
+        assert _args(out[0]) == {"action": self.LEAK, "task_identifier": "explicit_id"}
 
 
 class TestCleanPassthrough:
@@ -238,16 +236,11 @@ class TestInputShapes:
 
 class TestHelpers:
     def test_leak_signature_detection(self):
-        assert _value_has_leaked_framing(CORRUPT_SUMMARY) is True
-        assert _value_has_leaked_framing("summary") is False
-        assert _value_has_leaked_framing("just </parameter> alone") is False
-        assert _value_has_leaked_framing(None) is False
-        assert _value_has_leaked_framing(12) is False
+        assert _split_leaked_value(CORRUPT_SUMMARY, AVAIL) == ("summary", {}, [("list_lessons", {"scope": "all"})])
+        assert _split_leaked_value("summary", AVAIL) is None
+        assert _split_leaked_value("just </parameter> alone", AVAIL) is None
+        assert _split_leaked_value(None, AVAIL) is None
+        assert _split_leaked_value(12, AVAIL) is None
 
-    def test_recover_from_tail_filters_by_available(self):
-        tail = ("</parameter>\n<tool_call>\n<function=list_lessons>\n"
-                "<parameter=scope>\nall</parameter>")
-        got = _recover_calls_from_tail(tail, ["list_lessons"])
-        assert got == [("list_lessons", {"scope": "all"})]
-        # gated out when not available
-        assert _recover_calls_from_tail(tail, ["introspect"]) == []
+    def test_a_leak_names_an_available_tool(self):
+        assert _split_leaked_value(CORRUPT_SUMMARY, ["introspect"]) is None

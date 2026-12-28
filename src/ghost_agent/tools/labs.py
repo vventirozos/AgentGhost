@@ -318,12 +318,10 @@ LAB_CONNECT = {
     "mysql-single": "`lab exec` member db1, `mysql -h127.0.0.1 -uroot -plab`",
 }
 _MEMBER_ACTIONS = frozenset({"exec", "put", "get", "member", "logs", "http", "screenshot"})
-#: §4UD F9 — the ONE source of the batch-order classes (core/agent.py `_batch_call_depends` imports these; it had
-#: two hand lists, and `app` was in neither, `backup` in one):
-#: actions on ONE APP's lineage — its data volume, its serving version, its stable address. Two of them in a batch
-#: run in written order across labs, and a `run` on a kept app is ordered with every one of them.
+#: §4UD F9 — what each action touches (the calls of a batch run in the written order whatever they touch, §5AU):
+#: actions on ONE APP's lineage — its data volume, its serving version, its stable address.
 LINEAGE_ACTIONS = frozenset((KEPT_ACTIONS - READ_ACTIONS) | {"destroy"})
-#: actions that move workspace files (ordered with `execute` and with each other, across labs)
+#: actions that move workspace files
 FILE_ACTIONS = frozenset({"put", "get", "deploy", "screenshot"})
 #: … and of those, the ones that WRITE into the workspace (core/agent.py drops its cached workspace listing after one)
 WORKSPACE_WRITE_ACTIONS = frozenset({"get", "screenshot"})

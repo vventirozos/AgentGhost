@@ -996,12 +996,14 @@ async def test_a_second_overflow_still_carries_the_queued_rows(monkeypatch, tmp_
 
 
 async def _overflow_run(monkeypatch, tmp_path, *, history, rid, posts=(), replies=("tool", "overflow", "done."),
-                        vision=None, tool_out="### 1. a hit", body_out=None):
+                        vision=None, tool_out="### 1. a hit", body_out=None, window=None):
     """A real handle_chat turn; ``replies`` scripts the model: "tool" (a web
     search — ``posts`` are queued during the first one), "overflow" (a 400
     "context length exceeded") or a reply text. Returns every payload."""
     import httpx
     agent, ctx, _ = _loop_agent(monkeypatch, tmp_path)
+    if window:
+        ctx.args.max_context = window
     reg = get_turn_registry(agent)
     posted = []
 
@@ -1165,16 +1167,16 @@ async def test_the_callers_messages_come_back_unmarked(monkeypatch, tmp_path):
         k.startswith("_") for m in body["messages"] if isinstance(m, dict) for k in m)
 
 
-async def test_a_huge_request_is_kept_cut_after_the_recovery(monkeypatch, tmp_path):
-    """The loop keeps the request row as the recovery sent it (cut at 10k):
-    kept whole, every later step would overflow again."""
+async def test_a_huge_request_is_kept_whole_after_the_recovery(monkeypatch, tmp_path):
+    """§5AU (B-4): the recovery cut the request to its first 10,000 characters and told nobody. It goes whole, there
+    and on every later step; a request that does not fit is refused with the numbers (test_5au_context)."""
     monkeypatch.setenv("GHOST_QUEUED_MESSAGES", "0")
     _layout(monkeypatch, False)
     big = "get me the news " + "x" * 12000
     payloads = await _overflow_run(monkeypatch, tmp_path, history=[{"role": "user", "content": big}],
-                                   rid="web-big", replies=("tool", "overflow", "tool", "done."))
+                                   rid="web-big", window=65536, replies=("tool", "overflow", "tool", "done."))
     nxt = _text(payloads[3])
-    assert "get me the news" in nxt and "x" * 10500 not in nxt and "EMERGENCY TRUNCATION" in nxt
+    assert "get me the news" in nxt and "x" * 12000 in _text(payloads[2]) and "x" * 12000 in nxt
 
 
 _IMG = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="}}
@@ -3396,7 +3398,8 @@ def test_a_changed_prior_turn_is_never_promoted(monkeypatch, tmp_path):
     traj = SimpleNamespace(id="t1", outcome="success", failure_reason=None,
                            extra={"queued_messages": ["also check hotels"]})
     ctx.trajectory_collector = MagicMock()
-    ctx._recent_trajectories_for_correction = {agent._response_fingerprint(reply): traj}
+    _conv = agent._conversation_fingerprint([{"role": "user", "content": "find me flights from Athens to Rome on Friday"}])
+    ctx._recent_trajectories_for_correction = {agent._correction_key(_conv, reply): traj}
     msgs = [{"role": "user", "content": "find me flights from Athens to Rome on Friday"},
             {"role": "user", "content": "also check hotels"},
             {"role": "assistant", "content": reply},
@@ -3415,7 +3418,8 @@ async def test_a_changed_prior_turn_costs_no_correction_judge(monkeypatch, tmp_p
     agent, ctx, _ = _loop_agent(monkeypatch, tmp_path)
     reply = "Here are flights."
     ctx._recent_trajectories_for_correction = {
-        agent._response_fingerprint(reply): SimpleNamespace(extra={"queued_messages": ["also hotels"]})}
+        agent._correction_key(agent._conversation_fingerprint([{"role": "user", "content": "flights"}]), reply):
+            SimpleNamespace(extra={"queued_messages": ["also hotels"]})}
     called = []
 
     async def _adj(*a, **k):

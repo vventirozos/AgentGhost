@@ -5,7 +5,7 @@ model wrote 414 chars; the owner got 283 with an EMPTY code fence. The per-gener
 (now `_scrub_turn_reply`) ran a task-status-run scrub that deleted the three task lines; finalize's twin rules
 mangled them (cut the "⏳ [id]" off each, turned "✅ [README](docs/README.md) updated" into "(docs/README.md)
 updated", cut ``task_3`` off the front of a scheduled-task id). Written for the model copying the agent's
-internal plan, which no prompt carries any more. All removed; the label strips (PLAN:, THOUGHT:, FOCUS TASK:) stay.
+internal plan, which no prompt carries any more. All removed, the label strips (PLAN:, THOUGHT:, FOCUS TASK:) too since §5AU D-11.
 """
 import ast
 import re
@@ -72,10 +72,10 @@ async def test_the_probe_reply_arrives_whole():
 
 
 @pytest.mark.asyncio
-async def test_the_label_strips_still_run():
-    out = await _final("Answer.\nFOCUS TASK: build it\nPLAN: step\nTHOUGHT: hmm\nMore.")
-    assert "FOCUS TASK:" not in out and "PLAN:" not in out and "THOUGHT:" not in out
-    assert "build it" in out and "Answer." in out and "More." in out
+async def test_a_label_the_owner_should_read_stays():
+    """§5AU D-11: `PLAN:` … were cut from any line, also from an answer that uses the word."""
+    text = "Answer.\nPLAN: buy the tickets on Monday\nTHOUGHT: a pun\nMore."
+    assert await _final(text) == text
 
 
 # ─────────────────────────── R1: the whole class, every site ───────────────────────────
@@ -154,19 +154,19 @@ def test_the_turn_cleanup_delivers_the_probe_reply_whole():
     assert out == PROBE.strip() and "```\n```" not in out
 
 
-def test_the_turn_cleanup_still_strips_labels_and_artifacts():
+def test_the_turn_cleanup_still_strips_artifacts_and_keeps_labels():
     out = A._scrub_turn_reply("Answer.\nPLAN: step\n--- EXECUTION RESULT ---\nexit 0\n------------------------\nMore.")
-    assert "PLAN:" not in out and "EXECUTION RESULT" not in out and "step" in out and "More." in out
+    assert "PLAN: step" in out and "EXECUTION RESULT" not in out and "More." in out
 
 
 # ───────────── R1: every cleaner the two sites call, and nothing unlisted ─────────────
 
 #: text-only cleaners called on the reply at the two sites — each is run over the samples below
 _TEXT_CLEANERS = {"_truncate_prompt_bleed", "_scrub_turn_reply", "_strip_think_blocks", "_strip_orphan_think_close",
-                  "_qb.strip_leftover_markers"}
+                  "_scrub_call_markup", "_qb.strip_leftover_markers"}
 #: the other calls that build the reply there: fallback replies, carried text, member scoping, markers —
 #: they assemble or replace a reply, they do not filter its lines. A name not in either set fails the pin.
-_OTHER_CALLS = {"_head_insert", "_scrub_member_download_links", "self._member_files", "self._take_active_correction",
+_OTHER_CALLS = {"_with_stop_note", "_head_insert", "_scrub_member_download_links", "self._member_files", "self._take_active_correction",
                 "_no_answer_fallback_reply", "_task_closed_loop_reply", "_with_carry", "forced_final_loop_fallback",
                 "cross_turn_loop_fallback",
                 # review r2 (tuple targets): removal records, the quote mode, a list, the thread hop — not filters;
@@ -257,7 +257,7 @@ def test_every_re_sub_at_the_two_sites_has_a_constant_pattern():
                                  and isinstance(pat.value, ast.Name) and pat.value.id in _NAMED_PATTERNS)
                         assert named or (isinstance(pat, ast.Constant) and isinstance(pat.value, str)), (
                             fn.name, c.lineno)
-    assert seen >= 6, "the enumeration found too few re.sub calls"
+    assert seen >= 5, "the enumeration found too few re.sub calls"
 
 
 def test_the_two_sites_call_only_listed_cleaners():
@@ -290,6 +290,12 @@ def test_the_tuple_returning_transforms_keep_every_task_line(tmp_path):
                     _qb.check_reply_append(sample, [], [])[0]):
             for k in _kept_in(sample):
                 assert k in out, (k, out)
+
+
+def test_the_stop_note_keeps_every_task_line():
+    for sample in SAMPLES:
+        assert A._with_stop_note("[ATTEMPT_ABORTED_STRIKE_CAP] I stopped.", sample).startswith(sample)
+        assert A._with_stop_note("", sample) == sample
 
 
 def test_the_parsed_turn_text_keeps_every_task_line():

@@ -227,22 +227,6 @@ def test_the_sidecar_says_when_it_cut_a_result(tmp_path):
 
 
 # ── autonomy, quiet hours, learning ──────────────────────────────────────────
-def test_a_promised_notice_is_sent_when_nothing_was_armed(monkeypatch):
-    """Fails where a turn that merely MENTIONED a job id (a finished job, a
-    sandbox job) suppressed the "Done" notice and armed nothing."""
-    import ghost_agent.core.agent as A
-    monkeypatch.setattr(A, "_launched_background_jobs", lambda tools: ["job-abc123"])
-    monkeypatch.setattr(A, "_notify_when_jobs_finish", lambda ctx, ids, rid: 0)
-    log = MagicMock()
-    log.record.return_value = True
-    monkeypatch.setattr("ghost_agent.core.autonomous_activity.get_activity_log", lambda ctx: log)
-    monkeypatch.setattr("ghost_agent.tools.notify_tool._rate_limited", lambda: False)
-    A._notify_promise_backstop(SimpleNamespace(), last_user_content="run it and notify me when it's done",
-                               tools_run=[{"name": "jobs", "content": "job-abc123 finished"}],
-                               final_content="Started.", req_id="web-1", had_failures=False)
-    assert log.record.called
-
-
 def test_a_scheduled_run_cannot_stop_the_owners_tasks_one_by_one():
     from ghost_agent.tools import tasks as T
     from ghost_agent.utils.logging import request_id_context
@@ -402,5 +386,3 @@ def test_a_version_the_page_never_showed_is_not_kept_by_a_structural_word():
         {"role": "tool", "content": "Latest release tag: v24.21.0"}])
     _, removed = ground_links("See https://github.com/nodejs/node/releases/tag/v99.0.0", hay)
     assert removed
-
-

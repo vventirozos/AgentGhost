@@ -437,6 +437,13 @@ def breaker_fingerprint(result: str) -> str:
     return action_result_fingerprint(result)
 
 
+#: §5AU R3D-1: the same result of the same look in ONE request, whatever changed in between (`note_same_result`): one
+#: notice with the tools kept — twelve edits with a check after each are honest work — and at the second number the
+#: failure cap's path, the model's own report
+SAME_RESULT_NOTICE = 10
+SAME_RESULT_MAX = 20
+
+
 def note_repeated_action(sigs: dict, fname, target, result_fp, threshold: int = 3):
     """Companion to ``note_repeated_failure`` for the INVERSE pathology:
     a turn loop where every tool call SUCCEEDS but the agent keeps taking
@@ -579,6 +586,10 @@ class StrikeLedger:
         self.empty_write_strikes: int = 0
         self.empty_write_misses: int = 0        # the same, not lowered by the ordinary decay ("number N in a row")
         self._landed_texts: set = set()
+        self._seen_total: dict = {}             # §5AU: per result, never reset within the request
+        self._same_batch: set = set()           # the looks of this batch already counted there
+        self.same_result_stop: int = 0          # §5AU R3D-1: SAME_RESULT_MAX was reached — the loop closes with a report
+        self._changes_seen: set = set()         # §5AU C-3: the changing calls already counted (`first_change`)
         #: §4UR-w r2: the latest structural failure when it was a who-may-act
         #: wall ("" otherwise) and how often that same wall has repeated — the
         #: pivot and the strike cap read them (a wall's end is "tell the user
@@ -602,6 +613,8 @@ class StrikeLedger:
         # §4MO: consecutive batches where every call was blocked before it
         # ran (any requester) — the report is forced at MEMBER_REFUSAL_REPORT_AT
         self.blocked_batches: int = 0
+        #: §5AU: messages of this request with more calls than one message may run
+        self.over_ceiling_messages: int = 0
         self.project_refusal_batches: int = 0  # §4MO: 2nd batch with a refused project closes tools
 
     # -- failure path ------------------------------------------------------
@@ -716,6 +729,7 @@ class StrikeLedger:
         of each batch; a duplicate signature inside the batch is not noted
         again. Historically 5 of 63 2x trips were this shape."""
         self._batch_seen = set()
+        self._same_batch = set()
 
     def note_action(self, fname, target, result_fp, threshold: int = 3):
         """Record a successful action's (tool, target, result) fingerprint.
@@ -729,9 +743,28 @@ class StrikeLedger:
                 sig = f"{fname or '?'}|{target or ''}|{result_fp or ''}"
                 return sig, self.action_sigs.get(sig, 0), False
             seen.add(key)
-        return note_repeated_action(
+        sig, count, tripped = note_repeated_action(
             self.action_sigs, fname, target, result_fp, threshold
         )
+        return sig, count, tripped
+
+    def note_same_result(self, fname, call, result) -> int:
+        """§5AU R3D-1: how often this request got exactly this result from this very call (``call``: a hash of
+        all its arguments), changes in between or not
+        (`note_world_changed` does not reset it). Twice in one batch is one look."""
+        key = (str(fname), str(call or ""), breaker_fingerprint(result))
+        if key not in self._same_batch:
+            self._same_batch.add(key)
+            self._seen_total[key] = self._seen_total.get(key, 0) + 1
+        return self._seen_total[key]
+
+    def first_change(self, call_hash: str) -> bool:
+        """§5AU C-3: is this the first time this request made exactly this changing call? Only the first one resets
+        the no-progress counts: `touch x`, load, `touch x`, load … is a loop, not a fix and a check."""
+        if call_hash in self._changes_seen:
+            return False
+        self._changes_seen.add(call_hash)
+        return True
 
     def note_world_changed(self) -> None:
         """Forget every accumulated no-progress observation. Called when a

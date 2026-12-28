@@ -248,7 +248,8 @@ class TestPreviouslyUnpinnedGuards:
     async def test_mid_loop_strike_cap_stops_processing(self):
         # A degenerate response carrying many system_parse_error entries must
         # not drain the whole list: the mid-loop cap breaks once
-        # execution_failure_count hits 6, so the 7th/8th get no tool message.
+        # execution_failure_count hits 6; the 7th/8th are answered "NOT RUN"
+        # (§5AU C-17: they got no tool message, a dangling call id).
         agent = _dispatch_agent()
         tc = [{"id": f"e{i}", "type": "function",
                "function": {"name": "system_parse_error", "arguments": "{}"}}
@@ -256,7 +257,7 @@ class TestPreviouslyUnpinnedGuards:
         ts = _ts(tool_calls=tc)
         await agent._dispatch_and_process_tool_batch(ts)
         tool_msgs = [m for m in ts.messages if m.get("role") == "tool"]
-        assert len(tool_msgs) == 6  # capped at 6; last two skipped
+        assert [str(m["content"]).startswith("NOT RUN") for m in tool_msgs] == [False] * 6 + [True] * 2
         assert ts.execution_failure_count == 6
 
     def test_truncation_error_deduped_to_one(self):

@@ -70,6 +70,10 @@ _ATTEMPT_ABORTED_RE = re.compile(r"\[ATTEMPT_ABORTED_[A-Z_]+\]")
 _CODE_SPAN_RE = re.compile(r"(?ms)^[ \t]*```.*?^[ \t]*```|`[^`\n]*`")
 
 
+#: what the owner reads instead of a second bare promise ("I will fix it now.") when no tool ran: the turn is over
+STEP_NOT_TAKEN = "**Not done:** the turn ended before the step announced above was taken."
+
+
 def abort_marker_in(text):
     """The first runtime abort marker in a reply OUTSIDE code (a ``` fence or an
     inline `span`), or None. The runtime writes the marker as plain text; one
@@ -371,43 +375,104 @@ def refusal_ending(tools) -> str:
         return ""
 
 
-_ABSENCE_RE = re.compile(r"^\s*Error: '[^'\n]{1,300}' does not exist in ")
+#: file_system on a file that is not there: a read/list ("does not exist in the sandbox root") and a delete, rename,
+#: copy or append ("not found.")
+_ABSENCE_RE = re.compile(r"^\s*(?:\[FAILURE BANNER\][^\n]*\n\s*)?Error: '[^'\n]{1,300}' (?:does not exist in |not found\.)")
+#: a command that exited 1 and printed nothing — "nothing found" when the command is a look (`_is_look`)
+_QUIET_LOOK_RE = re.compile(r"^\s*(?:\[FAILURE BANNER\][^\n]*\n\s*)?--- EXECUTION RESULT ---\s*EXIT CODE: 1\s*"
+                            r"STDOUT/STDERR:\s*(?:-{3,}\s*)?$")
 
 
-_ABSENCE_SAID_RE = re.compile(
-    r"(does\s*n[o']?t\s+exist|isn'?t\s+there|is\s+not\s+there|no\s+such\s+file|not\s+found|"
-    r"could\s*n[o']?t\s+find|can'?t\s+find|cannot\s+find|\bmissing\b|there(?:'s|\s+is)\s+no\b|\bhas\s+no\b|"
-    r"was\s+not\s+created|nowhere)", re.I)
+#: §5AU R2D-6: the commands whose exit 1 without output IS the answer "nothing found". `./backup.sh`, `make -s check`,
+#: `pg_isready` say nothing and FAILED
+_LOOKS = frozenset({"lsof", "pgrep", "pidof", "grep", "egrep", "fgrep", "rg", "test", "[", "ls", "which"})
+_LOOK_SOURCES = _LOOKS | {"ps", "ss", "netstat", "cat", "head", "tail", "find", "sort"}     # what may feed the last one
+
+
+def _is_look(command) -> bool:
+    """Is every part of this shell command a look (`cd x && ps aux | grep y`)? Unreadable = no."""
+    import shlex
+    cmd = str(command or "").strip()
+    if not cmd or "\n" in cmd or "$(" in cmd or "`" in cmd:
+        return False
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars="|&;")
+        lex.whitespace_split = True
+        words = list(lex)
+    except ValueError:
+        return False
+    parts, pipe = [[]], []
+    for w in words:
+        if w and set(w) <= set("|&;"):
+            if w not in ("|", "&&", ";", "||"):
+                return False
+            pipe.append(w == "|")
+            parts.append([])
+        else:
+            parts[-1].append(w)
+    pipe.append(False)
+    for i, (p, feeds) in enumerate(zip(parts, pipe)):
+        if not p or not (p[0] in _LOOKS or (feeds and p[0] in _LOOK_SOURCES) or (p[0] == "cd" and i < len(parts) - 1)):
+            return False
+    return True
+
+
+#: §5AU R2D-10: what says that THE FILE is absent, on either side of its name. "`c.txt` is gone, there is no copy left"
+#: and "out.csv is ready. There is no header row" say something else
+_ABSENT_AFTER = (r"(?:do(?:es)?\s*(?:n[o'’]?t|\s+not)\s+exist|did\s*(?:n[o'’]?t|\s+not)\s+exist|(?:is|are|was|were)(?:n['’]?t|\s+not)\s+"
+                 r"(?:there|found|present|created|here)|no\s+such\s+file|not\s+found|not\s+there|could\s*(?:n[o'’]?t|\s+not)\s+be\s+found|"
+                 r"can(?:['’]?t|\s*not)\s+be\s+found|missing\b(?!\s+(?:an?|the|its|some|one|two)\b)|nowhere)")
+_ABSENT_BEFORE = (r"(?:\bno\b(?!\s+\w+\s+(?:in|with|about|for)\b)|\bneither\b|\bnor\b|could\s*(?:n[o'’]?t|\s+not)\s+find|can(?:['’]?t|\s*not)\s+find|"
+                  r"(?:did\s*(?:n[o'’]?t|\s+not))\s+find|not\s+found|\bmissing\b)")
+#: §5AU R3D-m4: what may stand between the name and the absence, and before the name — nothing else: "out.csv is ready but
+#: the title is missing", "no changes to out.csv were needed" are about something else
+_TO_ABSENT = r"[ \t]*(?:(?:is|are|was|were|there\s+is|because\s+it)\s+)?"
+_TO_NAME = r"(?:\s+(?:such|an?|the|any|your|file|folder|directory|copy|called|named)\b){0,5}?"
+_FILE_WORD = r"[\"'`*“”]*[\w./~-]*\w\.\w+[\"'`*“”]*"          # another file's name
+
+
+def _said_absent(name: str, text: str) -> bool:
+    """Does ``text`` say that the file ``name`` is not there?"""
+    n = r"(?<![\w.-])" + re.escape(name) + r"(?![\w-]|\.\w)[\"'`*“”]*"
+    more = r"(?:(?:\s*,|\s+(?:and|or|nor))\s+(?:(?:and|or|nor|no)\s+)?" + _FILE_WORD + r")*"
+    after = n + more + r"(?:\s*[,:(|—–-]\s*)?" + _TO_ABSENT + _ABSENT_AFTER
+    before = (_ABSENT_BEFORE + r"(?:\s*:)?" + _TO_NAME + r"\s+(?:"
+              + _FILE_WORD + r"(?:\s*,\s*|\s+)(?:(?:and|or|nor|no|there\s+was\s+no)\s+){0,2})*[\"'`*“”(]*[\w./~-]*?" + n)
+    return bool(re.search(after, text, re.I) or re.search(before, text, re.I))
+
+
+def _tool_name(t) -> str:
+    return str((t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) or "")
+
+
+def _tool_args(t) -> dict:
+    """The call's arguments: a stored row's, or a live row's (on the outcome, `call_args`)."""
+    a = t.get("arguments") if isinstance(t, dict) else getattr(t, "arguments", None)
+    if not isinstance(a, dict) or not a:
+        a = getattr(t.get("content") if isinstance(t, dict) else None, "call_args", None)
+    return a if isinstance(a, dict) else {}
 
 
 def absence_answered(tools, final_response: str, user_request: str = "") -> bool:
-    """12-10 (§4XF): a LOOKUP turn — only file_system reads/lists, nothing changed (no "SUCCESS:" result, no
-    other tool; review r1 M1: a build whose last read missed a file must stay failed) — that ended on
-    ``absence_ending`` and whose reply says the file is absent. Never raises."""
+    """12-10 (§4XF): the turn ended on ``absence_ending`` and the reply says THAT file is absent — an answer, not a
+    failure. §5AU D-9: the missing-file rows are judged, not the turn: "renamed a.txt; there was no c.txt to delete"
+    was booked failed because the turn had also done something. A build whose last read missed a file and whose reply
+    does not say so stays failed (review r1 M1). Never raises."""
     try:
         rows = [t for t in (tools or []) if not (isinstance(t, dict) and t.get("_synthetic"))]
         if not rows or not absence_ending(rows):
             return False
-        for t in rows:
-            name = (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) or ""
-            c = t.get("content") if isinstance(t, dict) else getattr(t, "result", None)
-            text = c if isinstance(c, str) else str(c or "")
-            if name != "file_system" or text.lstrip().startswith("SUCCESS:") or getattr(c, "world_changed", False):
-                return False
         final = str(final_response or "")
-        names = set()
+        names = set()                          # every file found missing and not there later (R2D-10: all must be told)
         for t in rows:
             c = t.get("content") if isinstance(t, dict) else getattr(t, "result", None)
             m = _ABSENCE_RE.match(c if isinstance(c, str) else str(c or ""))
             if m:
-                full = re.match(r"\s*Error: '([^'\n]+)'", m.group(0)).group(1)
+                full = re.search(r"Error: '([^'\n]+)'", m.group(0)).group(1)
                 names.add(full.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower())
-        low = final.lower()
-        for n in names:                    # review r2: the absence wording must be about the missing file
-            for hit in re.finditer(re.escape(n), low):
-                if _ABSENCE_SAID_RE.search(final[max(0, hit.start() - 80):hit.end() + 80]):
-                    return True
-        return False
+            elif names and not _looks_like_tool_error(str(c or ""), _tool_name(t)):
+                names = {n for n in names if n not in (str(c or "") + " " + str(_tool_args(t))).lower()}
+        return bool(names) and all(_said_absent(n, final) for n in names)   # review r2: about the missing file
     except Exception:  # noqa: BLE001
         return False
 
@@ -448,7 +513,8 @@ def unreachable_answered(tools, final_response: str) -> bool:
 
 def absence_ending(tools) -> bool:
     """12-10 (§4XF functional run): True when the turn ENDED on file reads that found the file absent — after
-    its last successful call, every failed call is file_system's "Error: '<name>' does not exist in …". Checking
+    its last successful call, every failed call is file_system's "Error: '<name>' does not exist in …" / "… not
+    found." (or a command that exited 1 with no output, a look that found nothing). Checking
     that a file is missing is an answer, not a failed turn; the caller still keeps a turn whose reply never
     said so a failure (``unacknowledged_total_failure``). Never raises."""
     try:
@@ -461,6 +527,8 @@ def absence_ending(tools) -> bool:
             text = c if isinstance(c, str) else str(c)
             if name == "file_system" and _ABSENCE_RE.match(text):
                 seen = True
+                continue
+            if name == "execute" and _QUIET_LOOK_RE.match(text) and _is_look(_tool_args(t).get("command")):
                 continue
             if _looks_like_tool_error(text, name) or \
                     str(getattr(getattr(c, "status", None), "value", "")) in ("failed", "rejected", "partial"):
@@ -1061,6 +1129,9 @@ def classify_chat_outcome(
             outcome=Outcome.FAILED.value,
             reason=f"runtime abort marker {marker}",
         )
+    # §5AU R2D-3: a step announced, asked about, announced again and never taken (`final_steers.merge_carried`)
+    if STEP_NOT_TAKEN in str(traj.final_response or ""):         # (a source list may follow it)
+        return FailureClassification(outcome=Outcome.FAILED.value, reason="announced a step twice and took none")
 
     # 1b. §4KM: a loop breaker closed the attempt with a report (the reply
     # carries no marker — it is the model's honest write-up). The loop is a

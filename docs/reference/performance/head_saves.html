@@ -341,7 +341,7 @@
     <li><strong>A follow-up still re-read its whole conversation.</strong> Find the request in <code>llama-server.log</code> and compare <code>n_past</code>/f_keep with the prompt size. Usual causes:
       <ul>
         <li>an image in the prompt (llama makes no checkpoints then);</li>
-        <li>history rewritten (the 500-message window, or a compression summary once a conversation is over its budget);</li>
+        <li>history rewritten (old messages leaving the 500-message window, 100 at a time since <a href="../interfaces/sessions.html#5au-blocks">&sect;5AU</a>, or a compression summary once a conversation is over its budget);</li>
         <li>a very long request that pushed the state-block checkpoint out of the 12 kept (<a href="#head-first">§4SO</a>: such a follow-up gets the head first, so only the conversation is re-read).</li>
       </ul></li>
     <li><strong>📛 restore failed (TimeoutError).</strong> Usually memory pressure: a 1.7–4&nbsp;GB read under swap. Check <code>vm_stat</code>/swap. The call still runs; it only re-processes.</li>
@@ -386,7 +386,7 @@
     <li><strong>The expectation ends with its call.</strong> A reply without a count, a reply served by another node, a failed or cancelled call, or a stream cut before any count all end it without a verdict. No other call can answer for it, and a later request that reuses a request id cannot inherit it.</li>
     <li>Not armed for: a state claimed in the slot (nothing was restored), the nearest head (another effort level's file), a tools-only call's head restore.</li>
   </ul>
-  <p>Limits: a conversation whose history was rewritten after its first messages (the 500-message window, a compression summary) reuses more than the margin past the head and re-reads the rest; this check writes no line for it. A stream that carries the count on no chunk is logged as "not checked".</p>
+  <p>Limits: a conversation whose history was rewritten after its first messages (old messages leaving the 500-message window, a compression summary) reuses more than the margin past the head and re-reads the rest; this check writes no line for it. A stream that carries the count on no chunk is logged as "not checked".</p>
   <h3 id="4ud-identity">Whose state is it?</h3>
   <ul>
     <li><strong>A save is filed under the running server's identity.</strong> A plan carries the identity llama had when the plan was made. If llama restarted on another model of the same shape before the save, the new model's state was filed under the old model's key and would restore on the old model later. <code>head_saves.save</code> now reads <code>/props</code> again after llama answered and before the file gets its name; a different identity deletes the <code>.part</code>. <code>/props</code> is asked twice; with no answer the <code>.part</code> is deleted too, because a state whose server could not be confirmed is not kept. <code>_conv_save</code> also reads the identity before it posts when its caller gave no deadline (a background call's hook), so a multi-GB write that would be dropped is not started. With a deadline (a request's hook, the shutdown's 25&nbsp;s, of which the save needs 20) it does not: a <code>/props</code> that hangs to its 5&nbsp;s timeout would spend the room the save needs, and the check after the save decides.</li>

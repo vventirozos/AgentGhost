@@ -5,6 +5,7 @@ import asyncio
 import types as _types
 import contextvars
 import datetime
+import functools
 import hashlib
 import json
 import logging
@@ -61,6 +62,8 @@ from . import model_profile as _mp
 from . import arg_shapes as _arg_shapes
 from . import head_saves as _head_saves
 from . import engine as _engine
+from .context_manager import first_unread          # §5AU (B-1)
+from .sessions import prompt_window, rows_to_drop   # §5AU (B-2)
 from .llm import outside_call_live as _outside_call_live
 from ..sandbox.docker import RUN_OUTPUT_VIEW_CHARS   # §4ZZ: the verifier reads as much of a run as the model saw
 from .isolation import is_simulated_context   # §4TD: THE marker of a simulated context (was skill_memory.is_read_only)
@@ -652,6 +655,121 @@ class _FinalStream:
     #  it reaches, and (r9) its tap `finally` when the turn finished untaken)
 
 
+async def _until_stopped(it, stopped):
+    """§5AU: iterate ``it`` and end as soon as ``stopped()`` is true, also while
+    the server is silent (a long prefill sends no chunk to read the flag at).
+    One task runs the whole source, so its context and clean-up stay in one
+    place; ending cancels it."""
+    from .turns import CANCEL_POLL_S
+    q: asyncio.Queue = asyncio.Queue(maxsize=1)
+
+    async def _pump():
+        async for c in it:
+            await q.put(c)
+
+    src = asyncio.ensure_future(_pump())
+    get = asyncio.ensure_future(q.get())
+    try:
+        while True:
+            await asyncio.wait({get, src}, timeout=CANCEL_POLL_S,
+                               return_when=asyncio.FIRST_COMPLETED)
+            if stopped():
+                return
+            if get.done():
+                yield get.result()
+                get = asyncio.ensure_future(q.get())
+            elif src.done() and q.empty():
+                src.result()            # an upstream error travels as before
+                return
+    finally:
+        get.cancel()
+        src.cancel()
+
+
+async def _unless_stopped(start, stopped):
+    """§5AU: ``await start()``, or None as soon as ``stopped()`` is true (the
+    call is then cancelled, or never begun)."""
+    from .turns import CANCEL_POLL_S
+    if stopped():
+        return None
+    call = asyncio.ensure_future(start())
+    try:
+        while not (await asyncio.wait({call}, timeout=CANCEL_POLL_S))[0]:
+            if stopped():
+                return None
+        return call.result()
+    finally:
+        call.cancel()
+
+
+def _asked_in(body) -> str:
+    """The request's own words, for a row written before the turn read them."""
+    return str(_last_user_text(body.get("messages") if isinstance(body, dict) else None) or "")
+
+
+def work_hidden() -> bool:
+    """§5AU r2: may this reply carry what the request did (tool results and
+    targets, files, a refusal's text, the draft)? Not to a member, not in a
+    public channel: they get the plain sentence. Asked by every text the SYSTEM
+    writes when a request ends without its answer. The report of a project task
+    is never that reply: it goes to the project, whoever's channel started it (r3)."""
+    if requester_is_member():
+        return True
+    from .request_scope import current_scope
+    scope = current_scope()
+    return reply_is_public() and not (scope is not None and _is_task_turn(scope.context))
+
+
+STEPS_DONE_MAX_CHARS = 600
+
+
+def steps_done(tools_run) -> str:
+    """§5AU r2: what a request did before it failed, for its owner: one line per
+    step (tool, target, ok / failed), the same step once with a count, the latest
+    kept when they do not all fit. No output; secrets masked. Failed is what the
+    dispatch loop counted as failed, never a word in the output (r3)."""
+    from .step_preview import _line, _named_secret
+    from .task_state import _args_of, _runs, _target_of
+    if work_hidden():
+        return ""
+    steps: dict = {}
+    for t in _runs(tools_run):
+        name, target = str(t.get("name") or "tool"), _target_of(t)
+        shown = "" if _named_secret(target) else _line(target, 80)
+        bad = _action_failed(t.get("content"), name)
+        did = _line(_args_of(t).get("operation"), 20) if name == "file_system" else ""
+        key = f"- `{name}`" + (f" {did}" if did else "") + (f" ({shown})" if shown else "") + (
+            ": failed" if bad else ": ok")
+        steps[key] = steps.pop(key, 0) + 1                      # a repeated step sits where it ran last
+    lines = [k + (f" ×{n}" if n > 1 else "") for k, n in steps.items()]
+    kept, room = [], STEPS_DONE_MAX_CHARS - 40
+    for line in reversed(lines):
+        if len(line) + 1 > room:
+            break
+        room -= len(line) + 1
+        kept.insert(0, line)
+    left = len(lines) - len(kept)
+    return "\n".join(([f"- … {left} earlier step(s)"] if left else []) + kept)
+
+
+def done_before_failure(tools_run) -> str:
+    """§5AU: what a request had done when the model server ended it, after the failure's own line."""
+    did = steps_done(tools_run)
+    return f"\n\nWhat was done before that:\n\n{did}" if did else ""
+
+
+def cancel_note(reason, tools_run=None, *, has_text: bool) -> str:
+    """The end of a stopped request's reply, after ``has_text`` or alone: one
+    wording for a stop in the loop and in a streamed final (clients and the
+    session store recognise it)."""
+    note = f"_(Turn cancelled: {reason}.)_"
+    out = f"\n\n{note}" if has_text else f"{note} No output was produced before the cancellation."
+    if str(reason or "").startswith(HARD_LIMIT_REASON) and not work_hidden():
+        files = hard_limit_files_line(tools_run)          # §4SD: what exists now
+        out += f"\n\n{files}" if files else ""
+    return out
+
+
 async def _stream_or_abort_frames(it):
     """Drain an SSE stream; convert a RAISE into the abort frames it should
     have been.
@@ -761,90 +879,6 @@ _EDIT_CHURN_VERIFY_TOOLS = frozenset({
     "run",      # §4SX D5: a server's logs / url / a job's collect verify (manage_services' successor)
     "checklist",  # §4UU: a `check` runs the checks (a view/set is harmless: it only resets the reminder)
 })
-
-# ── Meta-task ("checklist") nudge intent detection (§4BE, 2026-08-13) ──
-# The nudge tells the model "you have not fulfilled the learning/profile
-# INSTRUCTIONS IN THE USER'S REQUEST". Arming it on a bare keyword made that
-# sentence a LIE on every measured turn: the old test was
-# `any(k in text for k in ["learn","skill","profile","lesson",…])`, so
-# "Define a composed SKILL", "show me all custom SKILLS" and "what have you
-# LEARNED today" all armed it. Measured on the live trajectory corpus:
-# **59 of 59** real turns that armed the nudge contained NO learning
-# instruction — a 100% false-positive rate — and it fired 39 times, 10 of
-# them on 2026-08-12 alone.
-#
-# The damage is not just a wasted turn. Production trace req 32a8101d: the
-# model reasoned "there's no explicit learning or profile instruction in
-# their message… But the system is requiring it", called the (since removed)
-# lesson tool to silence the nudge, and minted a junk lesson that vector-dedup
-# then reinforced to freq=11. req 207e0702 shows the other failure mode: the
-# same nudge drove a repetition loop the thinking guard had to abort.
-#
-# So the predicate now requires an IMPERATIVE DIRECTIVE to record something,
-# not a mention of the topic. Deliberately narrow — a missed true positive
-# costs one un-nudged turn (the model can still call update_profile on its
-# own), while a false positive writes a fact nobody stated.
-# §4TD: the lesson tool is gone — the one recording tool the nudge names is
-# `update_profile`, and "learn a lesson from …" is no longer a directive.
-_META_TASK_DIRECTIVE_RE = re.compile(
-    r"\b(?:"
-    # Inherently MEMORY-ish verbs: "learn/remember/memorize THIS".
-    # a QUESTION is not a directive ("do you remember that we discussed…")
-    r"(?<!do you )(?<!can you )(?<!did you )"
-    r"(?:learn|remember|memori[sz]e)\s+"
-    # ⚠ THE SUBJECT DECIDES, and the first cut had it backwards (round-2
-    # review NEW-3). "remember that YOU/YOUR/THE/IT …" is a constraint on
-    # how to do the current task ("remember that you use TOR", "remember
-    # that the sandbox has no network") — nothing to record. "remember that
-    # I/my/we/our …" is a USER FACT and is exactly what the profile store
-    # is for; excluding those (as the first cut did) dropped the most
-    # natural genuine phrasings, e.g. "remember that I use zsh".
-    # "that time" is the rhetorical "remember that time when…".
-    # ⚠ ALLOWLIST, not a denylist (round-4 review). A closed list of
-    # EXCLUDED subjects leaked every subject outside it — "remember that
-    # TOR must be used", "remember that this repo uses ripgrep". For the
-    # "remember that X" form the subject must be FIRST-PERSON, which is
-    # what makes it a user fact worth recording; everything else is a task
-    # constraint. ("remember this/it/the following" is unaffected.)
-    r"(?:(?=that\s+(?:i|we|my|our)\b)|(?!that\b))"
-    r"(?:this|that|it|the\s+following|these|from\s+this)"
-    # Storage verbs are ambiguous — "save it to the knowledge base" is a
-    # DOCUMENT write, not a fact to record (live false positive: the youtube
-    # project request said "transcribe it, save it to the knowledge base"
-    # and armed the nudge). Require the destination NOT to be a data store.
-    r"|(?:record|note|save|store)\s+"
-    r"(?:this|that|it|the\s+following|these)"
-    # ⚠ Scan a WINDOW, not the next token: "save this FILE to the knowledge
-    # base" / "store this DOCUMENT in the database" / "save it to MY kb" all
-    # defeated a tight lookahead (round-2 review). Up to ~40 chars of noun
-    # phrase may sit between the verb and the destination.
-    r"(?![^.!?\n]{0,40}?\b(?:to|in|into|on|under|at)\s+"
-    r"(?:the|a|an|my|your|our|its)?\s*"
-    r"(?:knowledge[\s_-]?base|kb|file|disk|db|database|table|postgres|"
-    r"sqlite|project|folder|directory|sandbox|workspace|notes?|doc|"
-    r"document|repo|bucket|store)\b)"
-    # "update/add to your profile|memory"
-    r"|(?:update|add\s+to|write\s+to|amend|correct)\s+(?:your\s+|the\s+)?"
-    r"(?:profile|memory|user\s+profile)"
-    # direct tool directives
-    r"|call\s+update_profile"
-    r"|use\s+update_profile"
-    # "don't forget to remember/record"
-    r"|(?:remember|record)\s+(?:for|next\s+time)"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
-def _has_meta_task_directive(text: str) -> bool:
-    """True when the user actually INSTRUCTED the agent to record something.
-
-    A mention of the words 'skill' / 'profile' is NOT a directive:
-    "Define a composed skill", "show me all custom skills" and "what have you
-    learned today" are ordinary requests, and the nudge that fired on them
-    told the model a falsehood about its own instructions."""
-    return bool(_META_TASK_DIRECTIVE_RE.search(text or ""))
-
 
 #: Ceiling on the user-correction adjudication (§4EP). Since §4NF it runs beside
 #: the turn, not in front of the reply; it fires on ~0.9% of them; a judge that is slow has not ruled,
@@ -1510,6 +1544,8 @@ def forced_final_loop_fallback(fallback: str, *, flood: bool = False) -> str:
     still reads the abort)."""
     what = ("a runaway burst of tool calls" if flood
             else "a self-repeating thinking loop")
+    if work_hidden():
+        return f"{fallback}\n\n{FORCED_FINAL_LOOP_MARKER}"
     return (f"{fallback}\n\n{FORCED_FINAL_LOOP_MARKER} The report turn itself "
             f"entered {what} and was killed; the text above is the last "
             "evidence, not a finished report.")
@@ -1657,6 +1693,8 @@ def cross_turn_loop_fallback(fallback: str) -> str:
     """§4KL — the reply when the cross-turn breaker gives up with no report:
     the evidence fallback FIRST, the abort marker LAST (the outcome
     heuristics read it anywhere in the text)."""
+    if work_hidden():
+        return f"{fallback}\n\n{CROSS_TURN_LOOP_MARKER}"
     return (f"{fallback}\n\n{CROSS_TURN_LOOP_MARKER} The text above is what I "
             "gathered, not a finished answer.")
 
@@ -1667,7 +1705,9 @@ def evidence_digest(tools_run, *, ask: str = "") -> str:
     behind, the distinct errors it hit (with counts), the last clean tool
     output, and what it ran. Built only from the tool records (the same
     parsers the verifier uses), so it can name nothing the request did
-    not do. Empty when nothing ran."""
+    not do. Empty when nothing ran, and for a reader who may not see it."""
+    if work_hidden():
+        return ""
     from .strikes import error_line, exception_signature, normalise_volatile
     runs = [t for t in (tools_run or []) if t and not (t or {}).get("_synthetic")]
     if not runs:
@@ -1731,7 +1771,9 @@ def evidence_digest(tools_run, *, ask: str = "") -> str:
 LOOP_REASON_CROSS_TURN = "its last three steps repeated the same reasoning without moving the task forward"
 LOOP_REASON_THINKING = "the model's thinking kept repeating itself"
 LOOP_REASON_THINK_CAP = "the model's thinking kept running past its length limit"   # §4OA's wording
-LOOP_STOP_REASONS = frozenset({LOOP_REASON_CROSS_TURN, LOOP_REASON_THINKING, LOOP_REASON_THINK_CAP})
+LOOP_REASON_FLOOD = "the model wrote a runaway burst of tool calls in one message"       # §5AU C-7
+LOOP_STOP_REASONS = frozenset({LOOP_REASON_CROSS_TURN, LOOP_REASON_THINKING, LOOP_REASON_THINK_CAP,
+                               LOOP_REASON_FLOOD})
 
 
 def _no_answer_fallback_reply(tools_run, *, ask: str = "", head_key: str = "no_answer",
@@ -1749,6 +1791,8 @@ def _no_answer_fallback_reply(tools_run, *, ask: str = "", head_key: str = "no_a
     task is NOT finished": it was finished, then the model wrote the next
     task's call. The stream path ships the same note (no retry there)."""
     from .reply_shape_check import FALLBACK_HEADS
+    if work_hidden() and not task_closed:
+        return FALLBACK_HEADS["no_answer_plain"]
     if stopped_by and head_key == "no_answer":
         # §4VV (review): a loop that stopped itself is not a safety check
         head_key = "no_answer_loop" if stopped_by in LOOP_STOP_REASONS else "no_answer_stopped"
@@ -4613,6 +4657,10 @@ _FILE_MUTATION_MARKERS = (
 )
 
 
+#: §5AU r3: the note under a reply others read — the judge's reason quotes the evidence
+VERIFIER_NOTE_PLAIN = "A check of this answer could not confirm all of it."
+
+
 def _verifier_note_block(issues_str: str) -> str:
     """Build the user-facing REFUTED annotation as ONE strippable block.
 
@@ -4627,7 +4675,7 @@ def _verifier_note_block(issues_str: str) -> str:
     (tests/test_track2_flip_ii.py); the sole call site is the post-loop
     verifier consumption gate.
     """
-    flat = re.sub(r"\s*\n\s*", " ", str(issues_str or "")).strip()
+    flat = VERIFIER_NOTE_PLAIN if work_hidden() else re.sub(r"\s*\n\s*", " ", str(issues_str or "")).strip()
     return f"\n\n---\n**Verifier note:** {flat}"
 
 
@@ -4821,11 +4869,12 @@ _DEFERRED_SWEEP_TASKS: set = set()
 _CHANGE_LOG_REPLIES: Dict[str, str] = {}
 
 
-def _defuse_tool_text(content) -> str:
+def _defuse_tool_text(content, tool: str = "") -> str:
     """A tool result's text with chat-template control tags made inert, for
-    the sites that wrap it in the agent's own ``<tool_response>`` tags (§4MB)."""
+    the sites that wrap it in the agent's own ``<tool_response>`` tags (§4MB).
+    ``tool``: the tool it came from (§5AU B-6)."""
     from ..utils.prompt_safety import defuse_text
-    return defuse_text(str(content if content is not None else ""), "tool")
+    return defuse_text(str(content if content is not None else ""), "tool", tool)
 
 
 #: a request that bounds the reply's length or form (§4ME F5)
@@ -4965,7 +5014,7 @@ def _tool_row_as_user_text(m) -> str:
     wrapper. The row may come from the CLIENT's history (never through this
     process's dispatcher), so its text is defused here too (§4MB)."""
     return (f"<tool_response name=\"{m.get('name', 'unknown')}\">\n"
-            f"{_defuse_tool_text(m.get('content'))}\n</tool_response>")
+            f"{_defuse_tool_text(m.get('content'), m.get('name'))}\n</tool_response>")
 
 
 def _postmortem_tool_line(t_msg) -> str:
@@ -5024,6 +5073,8 @@ def _dead_end_reply(refusal: str) -> str:
     """The direct answer for a request whose write was refused outright:
     the refusal's reason, without the tool-facing parts ("Error:", "STOP:
     do not retry…")."""
+    if work_hidden():
+        return "Not done: this request may not make that change."
     t = re.sub(r"^\s*(?:Error:\s*)+", "", str(refusal or "")).strip()
     t = re.split(r"\s*STOP\b", t, maxsplit=1)[0].strip()
     t = t.rstrip(" .—-") + "."
@@ -5117,22 +5168,21 @@ def _unverified_mutation_note(last_tool, request, tools_run, reply=""):
     same note-and-failed treatment, at any write size (the operator's
     small-write exemption was about a footer on a correct write with no
     claim, not about a false statement)."""
-    if not _is_unverified_mutation(last_tool):
+    # (fresh review) the model may have run an EARLIER version anyway — then say so, not "as you asked"
+    _ran_code = any(isinstance(_t, dict) and not _t.get("_synthetic") and str(_t.get("name", "")).lower() == "execute"
+                    for _t in (tools_run or []))
+    _forbidden = request_forbids_running(request)
+    if not _never_run(last_tool, "" if _forbidden and _ran_code else reply):
+        # §5AU D-1: a reply that says itself it was not run needs no second note and is not a failure for it (what it
+        # CLAIMS is still read by the claim arm)
         if reply:
             try:
                 from .code_claims import unbacked_claim_note
-                return unbacked_claim_note(reply, tools_run,
-                                           forbids_running=request_forbids_running(request))
+                return unbacked_claim_note(reply, tools_run, forbids_running=_forbidden)
             except Exception as _cc_exc:  # noqa: BLE001 — never costs the reply
                 logger.debug("code-claim arm skipped: %s", _cc_exc)
         return "", False
-    if request_forbids_running(request):
-        # (fresh review) the model may have run an EARLIER version anyway —
-        # then say so, not "as you asked"
-        _ran_code = any(
-            isinstance(_t, dict) and not _t.get("_synthetic")
-            and str(_t.get("name", "")).lower() == "execute"
-            for _t in (tools_run or []))
+    if _forbidden:
         return (("\n\n---\n*Not re-run after the last edit (you asked not to run it) — the "
                  "final version is untested.*") if _ran_code else
                 "\n\n---\n*Not run, as you asked — the change is untested.*"), False
@@ -5211,6 +5261,32 @@ def _is_unverified_mutation(tool: Optional[dict]) -> bool:
     if _paths and all(_is_inert_artifact(q) for q in _paths):
         return False
     return True
+
+
+def _never_run(tool: Optional[dict], reply: str = "") -> bool:
+    """§5AU D-1 / R2D-2: the never-run gate, asked of the turn's last write and its reply. A script or a page (or a write
+    whose file name cannot be read) is asked about unless the reply says itself it was not run. Any other kind — a
+    stylesheet, a schema.sql for the owner's server, a Go file: nothing here runs them — only when the reply CLAIMS it
+    works, was tested or built."""
+    if not _is_unverified_mutation(tool):
+        return False
+    from .code_claims import builds_or_works, says_not_run
+    raw = str(tool.get("content", "")).lstrip()
+    if raw.startswith("[FAILURE BANNER]"):               # as `_is_unverified_mutation` reads it
+        raw = raw.partition("\n")[2].lstrip()
+    paths = _written_paths_from_confirmation(raw)
+    if not paths or any(_can_run_here(q) for q in paths):
+        return not says_not_run(reply)
+    return builds_or_works(reply)
+
+
+#: §5AU D-1: the file kinds the sandbox can run or render as they are (python, bash, node, a C/C++ compiler, the
+#: browser — `sandbox/Dockerfile`)
+_RUNNABLE_SUFFIXES = (".py", ".sh", ".bash", ".js", ".mjs", ".cjs", ".html", ".htm", ".svg", ".c", ".cc", ".cpp")
+
+
+def _can_run_here(path: str) -> bool:
+    return str(path).strip().strip("'\"").lower().endswith(_RUNNABLE_SUFFIXES)
 
 
 #: Written artifacts that cannot be "run or rendered" by construction: prose,
@@ -6010,6 +6086,155 @@ _BUG_REPORT_RE = re.compile(
 )
 
 
+#: what stands in place of an OLD message that is larger than the model's whole window (§5AU B-4)
+OVERSIZED_ROW_NOTE = ("[A message of {n:,} characters stood here. It is larger than the model's window, so it is not "
+                      "shown to you.]")
+#: the line of the state block when the conversation is longer than the prompt shows (§5AU B-2, B-7). No count:
+#: the text stays the same from turn to turn
+EARLIER_MESSAGES_NOTE = ("EARLIER MESSAGES: this conversation is longer than what you see; its oldest messages are not "
+                         "shown. If the user refers to something you cannot find here, say so.\n\n")
+
+
+def _content_chars(content) -> int:
+    """The length of a message's text (the text parts of a list)."""
+    if isinstance(content, list):
+        return sum(len(str(p.get("text", ""))) for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return len(str(content or ""))
+
+
+def request_too_long_text(tokens: int, chars: int, window: int, room: Optional[int] = None) -> str:
+    """What the owner reads when their message is too long for the model's window, with the numbers. ``room``: what the
+    agent counted as free before it sent anything; None when the model server refused the prompt (the count said it
+    fits, and steps of the request may have run)."""
+    why = (f"and there is room for about {room:,} (the model's window is {window:,} tokens, and part of it is always in "
+           "use). I did not read it, and nothing was done." if room is not None else
+           f"and the model server refused it twice (the window is set to {window:,} tokens, and part of it is always in "
+           "use). I could not finish this request; what was already done in it stays.")
+    return (f"Your message is too long for the model: it is {chars:,} characters, about {tokens:,} tokens, {why} Send it "
+            "in smaller parts, or put the text in a file and give me the file: I can read a file piece by piece.")
+
+
+def cut_request_text(content, keep: int):
+    """§5AU r2: the start and the end of a request nobody can be asked to send again (a scheduled task, a sub-agent, a
+    job's wake-up, a member), with one line where the rest was. A list's text parts are one text (r3): the line
+    counts everything left out, its other parts (pictures) stay. Always a new content, never the caller's changed."""
+    parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
+    if not isinstance(parts, list):
+        return content
+    total = sum(len(p["text"]) for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str))
+    if total <= keep:
+        return content
+    half, at, out = max(1, keep // 2), 0, []
+    line = (f"\n[... {total - 2 * half:,} characters of this message were left out here: it does not fit the model's "
+            "window. You have not read them; say so in your reply ...]\n")
+    for p in parts:
+        if not (isinstance(p, dict) and isinstance(p.get("text"), str)):
+            out.append(p)
+            continue
+        text, end = p["text"], at + len(p["text"])
+        shown = (text[:max(0, half - at)] + (line if at <= half < end else "")
+                 + text[max(0, total - half - at):])
+        if shown:
+            out.append({**p, "text": shown})
+        at = end
+    return out[0]["text"] if isinstance(content, str) else out
+
+
+def recut_request(row: dict, keep: int):
+    """§5AU r3: the request as the model was shown it (`_rendered`: a note may stand before it, a picture may be a line
+    of text), its text cut ONCE from the whole, so the line's number counts what an earlier cut left out too."""
+    def texts(content):
+        return ([content] if isinstance(content, str) else
+                [p["text"] for p in content or [] if isinstance(p, dict) and isinstance(p.get("text"), str)])
+    own = row.get("content")
+    whole, shown = row.get("_whole", own), row.get("_rendered", own)
+    if not isinstance(shown, str):
+        if row.get("_whole") is not None and isinstance(shown, list):
+            shown = [{"type": "text", "text": t} for t in texts(whole)] + [
+                p for p in shown if not (isinstance(p, dict) and isinstance(p.get("text"), str))]
+        return cut_request_text(shown, keep)
+    parts = [t for t in texts(own) if t]
+    if not parts or any(t not in shown for t in parts):
+        return cut_request_text(shown, keep)
+    before, shown = shown.split(parts[0], 1)
+    for t in parts[1:]:
+        shown = shown.replace(t, "", 1)
+    return before + cut_request_text("\n".join(texts(whole)), keep) + shown
+
+
+#: a call's arguments longer than this are shortened in the call shown above a result that outlived it
+_CALL_ARGS_SHOWN = 1500
+
+
+def call_row_for(result: dict, source) -> Optional[dict]:
+    """§5AU (B-8): the call that produced ``result``, as an assistant row that carries only that call, or None when
+    ``source`` (the rows the result came from) does not hold it."""
+    cid = str(result.get("tool_call_id") or "")
+    if not cid:
+        return None
+    for m in reversed([r for r in source if isinstance(r, dict) and r.get("role") == "assistant"]):
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if str((tc or {}).get("id") or "") != cid or not isinstance(fn, dict):
+                continue
+            args = fn.get("arguments")
+            text = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            if len(text) > _CALL_ARGS_SHOWN:
+                text = json.dumps({"_dropped_by_context_budget": f"{len(text):,} chars of arguments dropped",
+                                   "head": text[:600]}, ensure_ascii=False)
+            return {"role": "assistant", "content": "",
+                    "tool_calls": [{**tc, "function": {**fn, "arguments": text}}]}
+    return None
+
+
+def with_their_calls(rows: list, source) -> list:
+    """``rows`` with every tool result standing after the call that produced it (§5AU B-8). What failed: a prune kept
+    a result and summarised its call away, so the model read an output without the command it came from."""
+    called, out = set(), []
+    for m in rows:
+        if m.get("role") == "assistant":
+            called.update(str(tc.get("id") or "") for tc in m.get("tool_calls") or [] if isinstance(tc, dict))
+        elif m.get("role") == "tool" and str(m.get("tool_call_id") or "") not in called:
+            call = call_row_for(m, source)
+            if call is not None:
+                out.append(call)
+                called.add(str(m.get("tool_call_id")))
+        out.append(m)
+    return out
+
+
+def name_results(rows, source) -> list:
+    """One short line per tool result: the tool and what it was asked."""
+    names = []
+    for m in rows:
+        fn = (((call_row_for(m, source) or {}).get("tool_calls") or [{}])[0].get("function") or {})
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except Exception:  # noqa: BLE001
+            args = {}
+        what = next((str(args[k]) for k in ("path", "url", "command", "query", "filename", "target")
+                     if isinstance(args, dict) and args.get(k)), "")
+        names.append(f"{m.get('name') or 'tool'}" + (f" `{' '.join(what.split())[:100]}`" if what else ""))
+    return names
+
+
+def shortened_unread_note(messages) -> str:
+    """§5AU (B-1): the results that arrived since the model's last reply and were cut because they do not fit
+    together. Each is named once; "" when there is none."""
+    rows = [m for m in messages if m.get("_cut_unread") and not m.get("_cut_told")]
+    if not rows:
+        return ""
+    for m in rows:
+        m["_cut_told"] = True
+    lines = [f"- {name}: {m['_cut_unread']:,} characters, {_content_chars(m.get('content')):,} shown"
+             for m, name in list(zip(rows, name_results(rows, messages)))[:40]]
+    if len(rows) > 40:
+        lines.append(f"- and {len(rows) - 40} more")
+    return ("SYSTEM ALERT (context pressure): these results arrived together and do not fit the window, so you see only "
+            "the start and the end of each:\n" + "\n".join(lines) + "\nYou have not read their middle. If you need it, "
+            "read it again in smaller pieces, a few at a time; do not state what it says without reading it.")
+
+
 def _msg_token_cost(m) -> int:
     """Token estimate for ONE message, INCLUDING native ``tool_calls`` args.
 
@@ -6477,6 +6702,8 @@ def _select_visual_evidence(messages: list, last_user_content: str,
 # ghost_agent.core.agent; the StrikeLedger (also in core.strikes) bundles
 # the request-scoped state the turn loop used to track as bare locals.
 from .strikes import (  # noqa: E402
+    SAME_RESULT_MAX,
+    SAME_RESULT_NOTICE,
     StrikeLedger,
     note_repeated_failure as _note_repeated_failure,
     note_repeated_action as _note_repeated_action,
@@ -7864,7 +8091,7 @@ LOOK_STEER_MIN_S = 600.0
 # §4XP P0 (operator 12-14): every final-reply steer that fires writes ONE `Final Steer` line with its kind — the
 # per-kind fire-rate baseline the arbiter refactor is measured against. Order = the order the arbiter tries
 # them (= priority); the steers themselves live in core/final_steers.py since §4XP P4.
-FINAL_STEER_KINDS = ("announced_work", "notify", "image_markdown", "filler", "promise", "look", "meta_task")
+FINAL_STEER_KINDS = ("announced_work", "filler", "promise", "look")
 
 
 def _final_steer_note(kind: str, turn: int) -> None:
@@ -7877,12 +8104,10 @@ def _final_steer_note(kind: str, turn: int) -> None:
 
 
 def _final_steer_apply(p, messages, msg, final_ai_content, context) -> str:
-    """Apply a steer proposal exactly as the old inline blocks did (§4XP P3) — its log line, the draft kept (all
-    but meta_task), the announced-work tail's answer carried into the final text, the steer message. Returns the
-    new `final_ai_content`."""
+    """Apply a steer proposal: its log line, the draft kept in the conversation, the answer it carries put into the
+    final text (`p.carry`), the steer message. Returns the new `final_ai_content`."""
     pretty_log(p.log_title, p.log_text, level=p.log_level, icon=p.log_icon)
-    if p.keep_draft:
-        messages.append(msg)
+    messages.append(msg)
     if p.carry:
         if final_ai_content and not final_ai_content.endswith("\n\n"):
             final_ai_content += "\n\n"
@@ -7895,18 +8120,15 @@ def _final_steer_apply(p, messages, msg, final_ai_content, context) -> str:
 _LOOK_REQS_MAX = 512
 
 
-async def _final_reply_steer(agent, stage: str, *, latch, msg, final_ai_content, req_id, clean_ui, ui_content,
-                             last_user_content, turn, max_turns, is_final, forced, stop, tools_run, raw_called,
-                             messages):
-    """§4XP: the final-reply steers of one stage ("reply": the six before the empty-reply recovery;
-    "after_recovery": the checklist) from the loop's own values at that point. If one fires: its once-flag is set
+async def _final_reply_steer(agent, *, latch, msg, final_ai_content, req_id, clean_ui, ui_content,
+                             last_user_content, turn, max_turns, is_final, forced, stop, tools_run, messages):
+    """§4XP: the final-reply steers, from the loop's own values at that point. If one fires: its once-flag is set
     (the request's `latch`; look → the agent's request set), the steer is applied, the Final Steer line written,
     and the new `final_ai_content` returned — the caller continues the loop. None = no steer: the reply goes on.
     An arbiter error is logged and the reply goes on unsteered (advice never breaks a reply)."""
     rid = str(req_id or "")
     try:
         from . import final_steers as _FS
-        from ..utils.logging import request_kind as _rk
 
         def _time_left():                    # lazy, and must not catch: an error skips the look, as the loop
             rem = _glog.request_remaining_s(rid)
@@ -7917,18 +8139,15 @@ async def _final_reply_steer(agent, stage: str, *, latch, msg, final_ai_content,
         facts = _FS.TurnFacts(
             clean_ui=clean_ui, ui_content=ui_content or "", request=last_user_content, turn=turn,
             max_turns=max_turns, is_final=bool(is_final), forced=bool(forced), stop=bool(stop),
-            member=requester_is_member(), owner_request=_rk() == "owner", public_reply=reply_is_public(),
-            task_turn=_is_task_turn(agent.context), tool_rows_request=tools_run, called_names_request=raw_called,
+            member=requester_is_member(), task_turn=_is_task_turn(agent.context), tool_rows_request=tools_run,
             available_tools=tuple((getattr(agent, "available_tools", {}) or {}).keys()), messages=messages,
-            sandbox_dir=getattr(agent.context, "sandbox_dir", None),
-            suppress_meta=getattr(agent, "suppress_meta_task_nudges", False), look_time_left=_time_left,
+            look_time_left=_time_left,
             look_roots=lambda: (agent._scoped_sandbox_for(_PROJECT_ID_UNCAPTURED), agent._scoped_sandbox_for(None)))
         # §4XP P7 (proposal 5): a request with no id has only its own latch — they all shared the key "" before,
         # so the first one's look silenced every later one
         if rid:
             latch.look_fired = rid in (getattr(agent, "_look_steered_reqs", None) or {})
-        st = _FS.STAGE_REPLY if stage == "reply" else _FS.STAGE_AFTER_RECOVERY
-        p = await _FS.arbitrate(facts, latch, st)
+        p = await _FS.arbitrate(facts, latch)
     except Exception as e:  # noqa: BLE001 — advice never breaks a reply
         pretty_log("Final Steer", f"arbiter failed ({type(e).__name__}: {e})"[:240] + " — reply goes on unsteered",
                    level="WARNING", icon=Icons.WARN)
@@ -7936,6 +8155,8 @@ async def _final_reply_steer(agent, stage: str, *, latch, msg, final_ai_content,
     if p is None:
         return None
     latch.mark(p.kind)
+    if p.carry:                              # §5AU D-4: the next reply is joined to it (`final_steers.merge_carried`)
+        latch.carried_tail, latch.carried_rows = p.carry_tail, _real_tool_rows(tools_run)
     if p.kind == "look" and rid:
         reqs = getattr(agent, "_look_steered_reqs", None)
         if reqs is None:
@@ -8130,187 +8351,13 @@ def declared_wait_s(fname: str, t_args) -> float:
         return 0.0
 
 
-def _batch_call_depends(name: str, args: dict, prev_name: str, prev_args: dict) -> bool:
-    """§4SX B (review r2 B, redone after r3): must this `execute` / `lab` call
-    of a batch wait for an EARLIER one? Pure; the dispatcher builds the waits.
-
-    * execute after execute — yes (§4LO: one kernel, shared files);
-    * execute after `lab get` — yes (the get brings the file it reads);
-    * execute after `lab put` too (r5 M1: `put app.tgz`, then a rebuild
-      `tar czf app.tgz` raced the put's read of it);
-    * `lab put` / `lab get` after execute — yes (`tar czf app.tgz`, then
-      `put app.tgz`: reversed, the put sent the PREVIOUS build with an OK
-      result; `rm -rf out/`, then `get → out/x`);
-    * put/get after put/get — yes, across labs (r4 MAJOR 1: `get A dump.sql`,
-      `put B dump.sql` raced and restored a stale dump);
-    * lab after lab — the same lab yes (`put run.sh`, `exec bash run.sh`;
-      `exec`, `destroy`); two different labs run side by side (r3 M3); a
-      `list` waits for any earlier changing lab call; a `create` waits only
-      for an earlier `destroy` (r5 M2: "destroy pg16, create pg18" was
-      refused for room the destroy was freeing — and so also for whatever
-      that destroy waited on); two creates run side by side (r6), and no call that
-      names a lab waits for it (r4 MAJOR 2: none can name the lab it makes —
-      an exec on another lab no longer waits out a 300 s readiness poll).
-    Every call stays in the concurrent phase, under the batch's stop (r3 M1:
-    in the sequential file phase a running exec could not be cut)."""
-    a = args if isinstance(args, dict) else {}
-    pa = prev_args if isinstance(prev_args, dict) else {}
-    act = str(a.get("action") or "").strip().lower()
-    pact = str(pa.get("action") or "").strip().lower()
-    if name == "checklist" or prev_name == "checklist":
-        # §4UU-2: a check runs the code an earlier execute/lab/run just built, and its list is one file: keep the
-        # model's order between them (other calls never wait for a checklist call, nor it for them)
-        return {name, prev_name} <= {"checklist", "execute", "lab", "run"}
-    if name == "run" or prev_name == "run":
-        return _run_call_depends(name, a, act, prev_name, pa, pact)
-    if name == "execute":
-        return prev_name == "execute" or (prev_name == "lab" and pact in _LAB_FILE_ACTIONS)   # D3 code r1 #13
-    if name != "lab":
-        return False
-    if prev_name == "execute":
-        return act in _LAB_FILE_ACTIONS       # §4SX D3: deploy tars the workspace folder execute built
-    if prev_name != "lab":
-        return False
-    if act == "cancel" and pact == "exec":
-        return False                     # §4UD: a cancel never waits behind the exec it is there to end
-    if act in _LAB_FILE_ACTIONS and pact in _LAB_FILE_ACTIONS:
-        # workspace files move in written order, across labs too (review 11-05 M4: `get A → app/seed.sql`, then
-        # `deploy B folder=app` packed the folder before the get wrote it)
-        return True
-    if act in _LAB_LINEAGE_ACTIONS and pact in _LAB_LINEAGE_ACTIONS:
-        # versions of one app share a data volume and a lineage: keep / destroy / backup of two labs in one
-        # batch run in written order (review 11-05 M4: a destroy decided drop_data while a keep of the next version
-        # landed; r12 m2: two destroys side by side each saw the other still kept, so neither dropped the shared
-        # volume — both said "KEPT: the other shares it")
-        return True
-    lid, plid = str(a.get("lab_id") or "").strip(), str(pa.get("lab_id") or "").strip()
-    if lid and plid:
-        return lid == plid
-    # no lab id on one side: a `list` reports what the earlier changes left;
-    # a `create` follows an earlier `destroy` (the room it frees, r5 M2) but
-    # not another create (r6: it waited out the first one's readiness poll);
-    # nothing that names a lab waits for it — none can name the lab it makes
-    if act == "list":
-        return not _lab_is_read_call(pa)
-    if act == "create":
-        return pact == "destroy"
-    return False
-
-
 #: UNRESOLVED results that mean "the backend did not answer / could not verify" (review 11-05 R-m11), not "still
 #: running" — the MULTI-STEP OUTCOME gives them their own line
 _NO_ANSWER_CODES = frozenset({"run_no_answer", "run_unreachable", "run_unverified", "lab_no_answer"})
 
-#: lab actions on one app's lineage (data volume, serving version) — ordered across labs in a batch.
-#: §4UD F9: ONE source (tools/labs.LINEAGE_ACTIONS = the kept actions that change something, plus destroy). The two
-#: hand lists here had drifted: `app` was in neither, `backup` in one.
-from ..tools.labs import LINEAGE_ACTIONS as _LAB_LINEAGE_ACTIONS  # noqa: E402
-#: §4UD: the lab actions that move workspace files (ordered with execute and with each other), and those that WRITE
-#: into the workspace (the cached workspace listing is dropped after them) — tools/labs.py is the one source
-from ..tools.labs import FILE_ACTIONS as _LAB_FILE_ACTIONS, WORKSPACE_WRITE_ACTIONS as _LAB_WS_WRITERS  # noqa: E402
-
-
-_RUN_LAB_RE = re.compile(r"^\s*(lab_[0-9a-f]{8})/")
-#: lab actions that change a kept app or which version of it serves (a `run` on that app follows / precedes them)
-_LAB_APP_ACTIONS = _LAB_LINEAGE_ACTIONS
-
-
-def _run_call_depends(name, a, act, prev_name, pa, pact) -> bool:
-    """§4SX D5: the `run` side of `_batch_call_depends`.
-
-    * run after execute — yes (the server/job runs what execute just built);
-    * execute after a changing run — yes (`run start api`, then `curl $URL`);
-    * run after run — the same name (start, then logs), or a nameless `status`
-      after any changing run;
-    * run on ``lab_x/…`` after a lab call on lab_x; a run after a lab
-      keep/deploy/restore (the app it names);
-    * lab after a changing run — on the run's lab (`run start` there, then
-      `lab exec`/`destroy`), or a kept-app lab action after any changing run
-      (`run stop shop`, then `lab deploy`)."""
-    from ..tools.runs import is_read_call as _rd
-    if name == "run":
-        if prev_name == "execute":
-            return True
-        if prev_name == "lab":
-            m = _RUN_LAB_RE.match(str(a.get("where") or ""))
-            plid = str(pa.get("lab_id") or "").strip()
-            if pact in _LAB_FILE_ACTIONS and not m and act not in ("status", "logs", "url", "collect"):
-                return True              # r12 M3: a workspace run reads what an earlier `lab get` writes (as execute)
-            return bool(m and plid and m.group(1) == plid) or pact in _LAB_APP_ACTIONS
-        if prev_name == "run":
-            n, pn = str(a.get("name") or "").strip(), str(pa.get("name") or "").strip()
-            return bool(n and n == pn) or (not n and not _rd(pa)) or (not pn and not _rd(a))
-        return False
-    # prev_name == "run"
-    if _rd(pa):
-        return False
-    if name in ("execute", "browser"):
-        return True                      # §4XE r6: a browser call after `run start` loads the page it serves
-    if name == "lab":
-        m = _RUN_LAB_RE.match(str(pa.get("where") or ""))
-        lid = str(a.get("lab_id") or "").strip()
-        return bool(m and lid and m.group(1) == lid) or act in _LAB_APP_ACTIONS
-    return False
-
-
-async def _after_deps(deps, coro, my_done):
-    """Run ``coro`` once every event in ``deps`` is set; set ``my_done`` however
-    it ends. Cancelled while waiting → the unstarted ``coro`` is closed."""
-    try:
-        for _d in deps:
-            try:
-                await _d.wait()
-            except asyncio.CancelledError:
-                _close_unstarted(coro)
-                raise
-        return await coro
-    finally:
-        my_done.set()
-
-
-def _batch_as_run(name, args):
-    """(name, args) as `_batch_call_depends` reads them: the old `manage_services` / `jobs` names are `run` calls
-    (review 11-05 W-m: `manage_services start` + `execute curl` in one batch ran unordered — the curl raced the
-    start). Their action and id spellings map to run's."""
-    if name not in ("manage_services", "jobs"):
-        return name, args
-    a = dict(args) if isinstance(args, dict) else {}
-    act = str(a.get("action") or "").strip().lower()
-    a["action"] = {"cancel": "stop", "list": "status"}.get(act, act)
-    if not a.get("name") and a.get("job_id"):
-        a["name"] = a["job_id"]
-    if name == "manage_services" and (a.get("name") or a.get("service") or a.get("service_name")):
-        # r12 m4: the alias's own spelling of the run name (`My_API` runs as `my-api`)
-        try:
-            from ..tools.runs import _alias_name
-            a["name"] = _alias_name(a.get("name") or a.get("service") or a.get("service_name")) or a.get("name")
-        except Exception:  # noqa: BLE001
-            pass
-    return "run", a
-
-
-def _wire_batch_waits(exec_coros, tool_call_metadata):
-    """§4SX B: the batch's `execute` / `lab` calls (still in the concurrent,
-    stoppable phase) each wait for the EARLIER calls they depend on
-    (`_batch_call_depends`). ``exec_coros`` is ``[(meta_index, coro)]``;
-    ``tool_call_metadata[i]`` holds the tool name at 0 and its args at 9.
-    Independent calls are left exactly as they were. Returns the new list."""
-    out = list(exec_coros)
-    seq = [(k, *_batch_as_run(tool_call_metadata[i][0],
-                              tool_call_metadata[i][9] if len(tool_call_metadata[i]) > 9 else {}))
-           for k, (i, _) in enumerate(out)
-           if tool_call_metadata[i][0] in ("execute", "lab", "run", "manage_services", "jobs", "checklist",
-                                           "browser")]
-    dep_of = {k: [pk for (pk, pn, pa) in seq[:j] if _batch_call_depends(nm, ar, pn, pa)]
-              for j, (k, nm, ar) in enumerate(seq)}
-    waited = {pk for v in dep_of.values() for pk in v}
-    evs = {k: asyncio.Event() for k in waited}
-    for k, _nm, _ar in seq:
-        if not dep_of[k] and k not in waited:
-            continue
-        i, t = out[k]
-        out[k] = (i, _after_deps([evs[pk] for pk in dep_of[k]], t, evs.get(k) or asyncio.Event()))
-    return out
+#: §4UD: the lab actions that WRITE into the workspace (the cached workspace listing is dropped after them) —
+#: tools/labs.py is the one source
+from ..tools.labs import WORKSPACE_WRITE_ACTIONS as _LAB_WS_WRITERS  # noqa: E402
 
 
 def _shield_exit_banner(fname, full, shown):
@@ -8721,8 +8768,8 @@ def loop_retry_is_no_think(messages, pending_request) -> bool:
 
     It holds until the assistant next adds a message to the history —
     normally one generation. A reply the loop DISCARDS without recording
-    (the checklist nudge appends only its reminder) is regenerated under
-    the same switch: still no thinking, still tools on (second review)."""
+    is regenerated under the same switch: still no thinking, still tools on
+    (second review)."""
     # §4RZ step 2: the steer names what was delivered when it was built; a
     # message drained since must not unmatch it (the no-think retry was lost)
     from .queued_messages import delivered as _qd, set_delivered as _q_set
@@ -9055,27 +9102,21 @@ def _salvage_cut_add_edit(s: str):
             "content": extra, "_tail_anchor": old}
 
 
-def _cut_call_must_not_run(tc) -> bool:
-    """§4NU r1: a cut-off call whose partial arguments would WRITE or RUN
-    something (a file write/edit, a script) — refused rather than run on a
-    fragment. Reads are harmless to run."""
+def _cut_call_must_not_run(tc, available=()) -> bool:
+    """§4NU r1: a cut-off call is not run on its fragment unless it is KNOWN to only read (`call_only_reads`, the
+    one list; §5AU C-8: the list here named file writes and `execute` — a cut `delete` ran on the first part of its
+    path, a cut `insert_fact` stored half a fact). A read on a fragment is harmless."""
     try:
         fn = (tc or {}).get("function") or {}
         name = str(fn.get("name") or "")
         # r3: dispatch canonicalises aliases (`filesystem`, `fs`, `File_System`)
-        name = GhostAgent._canonicalise_tool_name(name, ["file_system", "execute"]) or name
+        name = GhostAgent._canonicalise_tool_name(name, list(available) or ["file_system", "execute"]) or name
         args = fn.get("arguments")
         if isinstance(args, str):
             args = json.loads(args or "{}")
-        args = args if isinstance(args, dict) else {}
+        return not _call_only_reads(name, args)
     except Exception:  # noqa: BLE001
         return True
-    if name == "file_system":
-        if not str(args.get("operation") or "").strip() and len(args) > 1:
-            return True                  # §4YI: the cut may have taken the operation; it would be read as a write
-        return str(args.get("operation") or "").strip().lower() in (
-            ("write", "edit", "replace") + FS_APPEND_ALIASES)       # §4NZ review: the alias writes too
-    return name in ("execute",)
 
 
 #: §4NZ: operation names a model uses for "add to the end" — the tool runs
@@ -9446,15 +9487,13 @@ def _scrub_turn_reply(ui_content: str) -> str:
     """The per-generation cleanup of the text a turn shows (`_run_internal_turn`).
 
     1. prompt bleed — the shared strong/weak helper (§ R1 A-F3), same rules as the finalize twin;
-    2. tool-response and execution-result artifacts;
-    3. leaked prompt labels (FOCUS TASK:, PLAN:, THOUGHT:) — the label only, never the line.
+    2. tool-response and execution-result artifacts.
     §4VC: NO task-tree scrub. This is where the live 11-20 loss happened: the owner asked for
     `manage_projects get`'s task tree, the status-run scrub here deleted all three task lines and the owner
     got an empty code fence. The internal plan those scrubs guarded against is in no prompt any more."""
     ui_content = _truncate_prompt_bleed(ui_content)
     ui_content = re.sub(r'<tool_response>.*?(?:</tool_response>|$)', '', ui_content, flags=re.DOTALL | re.IGNORECASE)
     ui_content = re.sub(r'--- EXECUTION RESULT ---.*?(?:------------------------|$)', '', ui_content, flags=re.DOTALL)
-    ui_content = re.sub(r'(?m)^\s*(?:FOCUS TASK|ACTIVE STRATEGY & PLAN|PLAN|THOUGHT):\s*', '', ui_content)
     return ui_content.strip()
 
 
@@ -9497,6 +9536,7 @@ from .stream_guards import (  # noqa: E402
     _detect_thinking_loop, _tail_has_stop_marker, _detect_tool_call_loop,
     _detect_paragraph_loop, _detect_sentence_run_loop, _detect_block_loop,
     _detect_native_tool_call_flood,
+    NATIVE_TOOL_CALL_STREAM_MAX,
     _native_call_identity,
 )
 
@@ -9623,7 +9663,7 @@ def _native_history_row(m: dict) -> dict:
     * Arguments: see ``_object_arguments``."""
     if m.get("role") == "tool":
         return {"role": "tool", "tool_call_id": str(m.get("tool_call_id") or ""),
-                "name": str(m.get("name") or "unknown"), "content": _defuse_tool_text(m.get("content"))}
+                "name": str(m.get("name") or "unknown"), "content": _defuse_tool_text(m.get("content"), m.get("name"))}
     calls = []
     for tc in m.get("tool_calls") or []:
         fn = tc.get("function") if isinstance(tc, dict) else None
@@ -9740,6 +9780,8 @@ def _render_assistant_with_tool_calls(content: str, tool_calls: list,
                 tc_args_dict = {}
         else:
             tc_args_dict = tc_args
+        if not isinstance(tc_args_dict, dict):       # §5AU C-9
+            tc_args_dict = {}
         if native:
             xml_call = f'\n<tool_call>\n<function={tc_func.get("name", "")}>\n'
         else:
@@ -9757,6 +9799,7 @@ def _render_assistant_with_tool_calls(content: str, tool_calls: list,
         ast_content += xml_call
     return ast_content.strip()
 from ..utils.token_counter import estimate_tokens
+from .request_effects import call_only_reads as _call_only_reads, side_by_side as _side_by_side  # §5AU C-1
 from . import step_memory as _step_memory
 from . import screen_turn as _screen_turn
 from ..tools.registry import get_available_tools, TOOL_DEFINITIONS, get_active_tool_definitions  # pylint: disable=unused-import  # §4NM: the planner was its last user here; ~58 tests still patch this module attribute
@@ -9774,6 +9817,20 @@ _FORGET_ACTION_RE = re.compile(
     r'"action"\s*:\s*"\s*(?:forget|reset_all|erase_all)\s*"', re.IGNORECASE)
 
 
+#: §5AU C-10: the tools that write the owner's memory (profile and facts; a `forget` reaches both, so one store)
+_MEMORY_STORE_TOOLS = frozenset({"update_profile", "knowledge_base"})
+
+#: …and how often one request may apply the SAME write, when other writes to the store come in between
+MAX_SETTER_RUNS = 3
+
+
+def _times_applied(rows, fname: str, args) -> int:
+    """How many calls of this request ran `fname` with exactly these arguments and succeeded."""
+    return sum(1 for r in rows or [] if isinstance(r, dict) and r.get("name") == fname and not r.get("_synthetic")
+               and getattr(r.get("content"), "call_args", None) == args
+               and getattr(r.get("content"), "may_record_as_applied", False))
+
+
 #: The kwarg name in "got multiple values for keyword argument 'x'".
 _DUPLICATE_KWARG_RE = re.compile(
     r"got multiple values for keyword argument '([^']+)'")
@@ -9788,7 +9845,7 @@ _DUPLICATE_KWARG_RE = re.compile(
 # lookahead on a single `0` called "EXIT CODE: 00" a failure.
 
 
-def describe_invocation_error(fname: str, exc: Exception) -> str:
+def describe_invocation_error(fname: str, exc: BaseException) -> str:
     """The tool result for a call that could not even be entered.
 
     The blanket wording was "(Did you forget a required argument?)", which is
@@ -9826,8 +9883,30 @@ def describe_invocation_error(fname: str, exc: Exception) -> str:
     # crashed idempotent setter had its hash stored as applied so the
     # model's retry was blocked with "the intended state is already
     # applied". The old awaited path was `f"Error: {result}"`, which matched.
-    return (f"Error: invoking tool '{fname}' failed (did you forget a "
-            f"required argument?): {text}")
+    if isinstance(exc, TypeError) and "missing" in text and "required" in text:
+        return (f"Error: invoking tool '{fname}' failed (did you forget a "
+                f"required argument?): {text}")
+    # §5AU C-12: that hint used to stand before EVERY exception — a full disk
+    # after half a write read as a forgotten argument, and the model sent the
+    # same call again
+    if isinstance(exc, asyncio.CancelledError):
+        text = text or "the call was cancelled before it finished"
+    return (f"Error: '{fname}' stopped with {type(exc).__name__}: {text or 'no message'}. It may already have done "
+            "part of its work: look at the current state before you call it again.")
+
+
+def _text_of_empty_result(fname: str) -> str:
+    """§5AU C-12: a tool that returned nothing (the model read the word "None")."""
+    return (f"'{fname}' finished and returned no result. That does not say whether it did what you wanted: "
+            "check its effect if it matters.")
+
+
+def _args_not_an_object(value) -> str:
+    """§5AU C-9: what the model reads when a call's arguments are valid JSON but not an object."""
+    kind = ("null" if value is None else "a list" if isinstance(value, list) else "a string"
+            if isinstance(value, str) else "true/false" if isinstance(value, bool) else "a number")
+    return (f"the arguments must be ONE JSON object that names the tool's parameters, like "
+            f'{{"path": "a.txt"}}. You sent {kind}: {json.dumps(value, ensure_ascii=False)[:200]}. Nothing ran.')
 
 
 def call_runs_a_memory_wipe(fname: str, raw_arguments, available=None) -> bool:
@@ -9967,41 +10046,86 @@ _STATIC_TOOL_NAMES = frozenset(
 # fails validation ('action' must be one of [...]) and the whole turn is
 # wasted — the exact "introspect keeps erroring on a valid action" symptom.
 #
-# We detect the leak by its unambiguous CLOSE-then-CONTINUATION signature (a
-# ``</parameter>`` / ``</function>`` / ``</tool_call>`` close FOLLOWED by a NEW
-# ``<tool_call>`` / ``<function=...>`` opening OR a sibling ``<parameter=...>``)
-# then truncate the value at the first framing token and reconstruct intent:
-#  - a leaked sibling ``<parameter=...>`` folds back into the SAME call's args
-#    (e.g. manage_tasks: ``action="stop</parameter><parameter=task_identifier>…"``
-#    → ``{action: stop, task_identifier: …}``);
-#  - a leaked ``<function=...>`` naming a KNOWN tool is recovered as a separate
-#    call; and when the whole value is framing (no clean prefix) the phantom
-#    primary is dropped and the first recovered call promoted.
-# Content that merely *mentions* framing text (code, docs) has no ordered
-# close-then-continuation pair — or names no real tool and carries no sibling
-# param — so it is never mangled.
+# §5AU C-2: a quotation is not a leak. The first detector (a close, then ANY later opening, in ANY argument) cut a
+# file that documents two example calls at its first example, reported SUCCESS and RAN the second example
+# (`rm -rf build`). A leak is recognised by the whole shape every recorded one has (`_split_leaked_value`):
+#  - it sits in an argument that is not a text body (`_NO_LEAK_ARGUMENTS`: documents, scripts, prose);
+#  - the value's first framing token is an ORPHAN `</parameter>` (its opening was read by the server) after at most
+#    one line of text;
+#  - from there to the end there is nothing but call framing, each opening on its own line, naming known tools, and
+#    (for more of the SAME call) parameters its tool declares and the call does not have yet;
+#  - and it ENDS INSIDE an open parameter that has a value: the server took that parameter's close as the end of the
+#    value. A quoted example is closed.
+# Then: a sibling ``<parameter=…>`` folds back into the SAME call (manage_tasks: ``action="stop</parameter>
+# <parameter=task_identifier>…"``), a ``<function=…>`` becomes its own call, and when the value is ALL framing (no
+# clean prefix) the phantom primary is dropped and the first recovered call promoted. Anything else is executed as
+# the model sent it.
 # ============================================================================
-_TC_NEXT_CALL_RE = re.compile(r'<tool_call\b|<function\s*=|<function\s+name\s*=', re.IGNORECASE)
-# Leak-continuation tokens: a NEW tool call (function/tool_call) OR a sibling
-# `<parameter …>` of the SAME call. The upstream native parser can merge either
-# shape into the first argument's value — e.g. manage_tasks got
-# `{"action": "stop</parameter>\n<parameter=task_identifier>\ntask_123"}` where
-# the second PARAMETER leaked into the first, not a whole new call.
-_TC_NEXT_LEAK_RE = re.compile(
-    r'<tool_call\b|<function\s*=|<function\s+name\s*=|<parameter\s*=|<parameter\s+name\s*=',
-    re.IGNORECASE)
-_TC_CLOSE_RE = re.compile(r'</parameter\s*>|</function\s*>|</tool_call\s*>', re.IGNORECASE)
-_TC_FIRST_FRAME_RE = re.compile(
-    r'</parameter\s*>|</function\s*>|</tool_call\s*>|<tool_call\b|<function\s*=|<function\s+name\s*=',
-    re.IGNORECASE,
-)
-_TC_FUNC_OPEN_RE = re.compile(
-    r'<function(?:\s+name\s*=\s*["\']?|\s*=\s*["\']?)\s*([a-zA-Z0-9_]+)', re.IGNORECASE)
-_TC_PARAM_RE = re.compile(
-    r'<parameter(?:\s+name\s*=\s*["\']?|\s*=\s*["\']?)\s*([a-zA-Z0-9_]+)["\']?\s*>'
-    r'(.*?)(?=</parameter>|<parameter[\s=]|<function[\s=]|</function>|</tool_call>|<tool_call\b|$)',
-    re.DOTALL | re.IGNORECASE,
-)
+#: arguments that carry a document, a script or prose — text that may QUOTE a leak: always taken as sent. Every
+#: other argument of a built-in tool is a name, an address, a word or a search (R2C-4: the leak reaches whichever was
+#: first). The arguments of an acquired skill are not known: all of them are taken as sent (R3C-6).
+_NO_LEAK_ARGUMENTS = frozenset({
+    "content", "old_string", "new_string", "replace_with", "text", "fact", "payload", "data",       # documents
+    "command", "cmd", "check_command", "stdin", "python_code", "test_payload", "parameters_schema",  # scripts
+    "expression", "prompt", "system", "message", "description", "summary", "context_summary",        # prose
+    "directions", "ledger", "result", "failure_reason", "evidence", "reason", "goal", "quote", "config_value",
+    "value", "title", "question", "caption", "script"})
+
+
+#: nobody asks a question here: what follows such a leak may be an alias the tool takes but does not declare
+#: (`knowledge_base query=`)
+_ADDRESS_ARGUMENTS = frozenset({"action", "operation", "path", "out_path", "url"})
+
+
+@functools.lru_cache(maxsize=1)
+def _declared_parameters() -> dict:
+    """{tool: its parameter names} of the built-in tools; None = declared only where the model can use them."""
+    from ..tools.registry import TOOL_DEFINITIONS as _defs
+    return {"vision_analysis": None, "image_generation": None, "jobs": None, "manage_services": None,
+            **{f["name"]: frozenset((f.get("parameters") or {}).get("properties") or {})
+               for f in (t.get("function") or {} for t in _defs) if f.get("name")}}
+
+
+_LEAK_PARAM_RE = re.compile(r'\s*\n<parameter=([a-zA-Z0-9_]+)>')
+_LEAK_NEXT_CALL_RE = re.compile(r'\s*</function>\s*</tool_call>\s*<tool_call>\s*<function=([a-zA-Z0-9_]+)>')
+
+
+def _split_leaked_value(value, available_names, own=None, given=()):
+    """``(clean prefix, {sibling: value}, [(tool, args), …])`` for a value that has the shape of an upstream leak
+    (see the block comment), else None. ``own``: the parameters the tool declares, None = do not ask. ``given``: the
+    arguments the call already has — a parameter is written once, so one that repeats them is a quotation."""
+    if not isinstance(value, str):
+        return None
+    prefix, close, rest = value.partition("</parameter>")
+    if not close or "\n" in prefix.strip() or re.search(r"</?(?:tool_call|function|parameter)\b", prefix):
+        return None
+    clean = lambda v: v.strip().strip('"').strip("'")          # noqa: E731
+    sibling: dict = {}
+    calls: list = []
+    args = sibling
+    pos = 0
+    while True:
+        m = _LEAK_NEXT_CALL_RE.match(rest, pos)
+        if m:
+            if available_names and m.group(1) not in available_names:
+                return None
+            args = {}
+            calls.append((m.group(1), args))
+            pos = m.end()
+            continue
+        m = _LEAK_PARAM_RE.match(rest, pos)
+        if not m:
+            return None                      # something that is not framing, or a closed end: a quotation
+        end = rest.find("</parameter>", m.end())
+        body = rest[m.end():end if end >= 0 else len(rest)]
+        if re.search(r"</?(?:tool_call|function)\b|<parameter\b", body):
+            return None
+        if args is sibling and (m.group(1) in given or own is not None and m.group(1) not in own):
+            return None                      # "…</parameter>\n<parameter=path>…" in a web search is a quotation
+        args.setdefault(m.group(1), _body_of(body) if m.group(1) in _BODY_ARGUMENTS else clean(body))
+        if end < 0:
+            return (clean(prefix), sibling, calls) if body.strip() else None
+        pos = end + len("</parameter>")
 
 
 def _html_attr(value: str) -> str:
@@ -10014,41 +10138,9 @@ def _html_attr(value: str) -> str:
     return _html.unescape(value)
 
 
-def _value_has_leaked_framing(value) -> bool:
-    """True when a string argument value carries the CLOSE-then-LEAK signature
-    of an upstream-merged reply: a ``</parameter>``/``</function>``/``</tool_call>``
-    close followed by a new tool call OR a sibling ``<parameter …>`` (see block
-    comment). Content that merely mentions framing text lacks the ordered pair."""
-    if not isinstance(value, str):
-        return False
-    close = _TC_CLOSE_RE.search(value)
-    if not close:
-        return False
-    return _TC_NEXT_LEAK_RE.search(value, close.end()) is not None
-
-
-def _recover_calls_from_tail(tail: str, available_names) -> list:
-    """Recover ``[(name, args_dict), ...]`` for each ``<function ...>`` opening
-    in the leaked ``tail``, keeping only functions in ``available_names``."""
-    calls = []
-    opens = list(_TC_FUNC_OPEN_RE.finditer(tail))
-    for i, fm in enumerate(opens):
-        fname = fm.group(1)
-        if available_names and fname not in available_names:
-            continue
-        seg_start = fm.end()
-        seg_end = opens[i + 1].start() if i + 1 < len(opens) else len(tail)
-        segment = tail[seg_start:seg_end]
-        args = {}
-        for pm in _TC_PARAM_RE.finditer(segment):
-            args[pm.group(1)] = pm.group(2).strip().strip('"').strip("'")
-        calls.append((fname, args))
-    return calls
-
-
 def _repair_one_native_tool_call(tc: dict, available_names):
     """Return ``(primary_tc, [recovered_tcs])``. When no leak is present (or
-    the leaked tail names no known tool), returns ``(tc, [])`` unchanged."""
+    no argument has the shape of one), returns ``(tc, [])`` unchanged."""
     fn = tc.get("function") or {}
     raw = fn.get("arguments")
     if isinstance(raw, str):
@@ -10067,63 +10159,31 @@ def _repair_one_native_tool_call(tc: dict, available_names):
         return {"id": f"call_{uuid.uuid4().hex[:8]}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(a)}}
 
-    for k, v in list(args.items()):
-        if not (isinstance(v, str) and _value_has_leaked_framing(v)):
+    built_in = _declared_parameters()
+    tool = str(fn.get("name") or "")
+    if tool not in built_in:                 # an acquired skill: nobody knows what its arguments hold
+        return tc, []
+    for k, v in args.items():
+        if k in _NO_LEAK_ARGUMENTS:
             continue
-        m = _TC_FIRST_FRAME_RE.search(v)
-        if not m:
+        leak = _split_leaked_value(v, available_names, None if k in _ADDRESS_ARGUMENTS else built_in[tool], args)
+        if leak is None:
             continue
-        tail = v[m.start():]
-        # Split the tail at the first NEW-CALL opening. Everything before it is
-        # sibling <parameter …> of THIS call that leaked into the value; from
-        # the opening on are separate merged tool calls.
-        call_open = _TC_NEXT_CALL_RE.search(tail)
-        pre = tail[:call_open.start()] if call_open else tail
-        post = tail[call_open.start():] if call_open else ""
-        sibling = {}
-        for pm in _TC_PARAM_RE.finditer(pre):
-            sibling[pm.group(1)] = pm.group(2).strip().strip('"').strip("'")
-        recovered = _recover_calls_from_tail(post, available_names) if post else []
-        # Positively identify a leak: we must have recovered a known call OR
-        # extracted at least one sibling parameter. Otherwise it's content we
-        # can't attribute to the parser — leave it untouched.
-        if not recovered and not sibling:
-            continue
-        # Guard (2026-07-20 H6): a large, multi-line value is a CONTENT body,
-        # not a short leaked argument. This agent routinely writes files whose
-        # content SHOWS tool-call XML (docs/tests about its own tool format),
-        # which matches the leaked-framing signature and silently truncated
-        # the file at the first `</parameter>` example, reporting SUCCESS. A
-        # genuine merged leak recovers a known SECOND tool call; sibling
-        # params alone (which a documentation example also yields) are not
-        # strong enough to truncate a body-sized value. Only truncate a large
-        # value when a real second call was recovered.
-        if not recovered and (len(v) > 400 or "\n" in v[:m.start()]):
-            continue
-        recovered_tcs = [_mk(name, a) for name, a in recovered]
-        if m.start() > 0:
-            # A clean prefix survives before the framing: truncate the primary's
-            # value to it, fold in any leaked sibling params (without clobbering
-            # an existing key), and append the recovered separate calls.
-            new_args = dict(args)
-            new_args[k] = v[:m.start()].rstrip().strip('"').strip("'")
-            for sk, sv in sibling.items():
-                new_args.setdefault(sk, sv)
-            primary = {**tc, "function": {**fn, "arguments": json.dumps(new_args)}}
-            return primary, recovered_tcs
-        # m.start() == 0: the value is ENTIRELY framing (no clean prefix). The
-        # native parser dumped the whole merged reply into this one argument.
-        if recovered_tcs:
-            # The primary call is a phantom whose real content IS the first
-            # recovered call — promote it rather than dispatch raw tag-soup
-            # (that struck as an invalid-arg failure — seen live on file_system).
-            return recovered_tcs[0], recovered_tcs[1:]
-        # Only leaked sibling params, no recovered call, no clean prefix: attach
-        # them to the primary (dropping the tag-soup value for this key).
+        prefix, sibling, calls = leak
+        recovered = [_mk(name, a) for name, a in calls]
+        if not prefix and recovered:
+            # The value is ENTIRELY framing: the primary call is a phantom
+            # whose real content IS the first recovered call — promote it
+            # rather than dispatch raw tag-soup (that struck as an
+            # invalid-arg failure — seen live on file_system).
+            return recovered[0], recovered[1:]
+        # truncate the value to its clean prefix, fold in the leaked sibling
+        # parameters (never over an existing key), append the merged calls
         new_args = {kk: vv for kk, vv in args.items() if kk != k}
-        for sk, sv in sibling.items():
-            new_args.setdefault(sk, sv)
-        return {**tc, "function": {**fn, "arguments": json.dumps(new_args)}}, []
+        if prefix:
+            new_args[k] = prefix
+        new_args.update(sibling)             # (none of them is one the call has)
+        return {**tc, "function": {**fn, "arguments": json.dumps(new_args)}}, recovered
     return tc, []
 
 
@@ -10268,6 +10328,164 @@ def _mask_cdata(text):
         return tok
 
     return _CDATA_RE.sub(_sub, text), tokens
+
+
+#: the arguments that hold a TEXT BODY: their value is kept as written (§5AU C-15)
+_BODY_ARGUMENTS = frozenset({"content", "old_string", "new_string", "replace_with"})
+_PARAM_OPEN_RE = re.compile(
+    r'<parameter(?:_name)?\s*(?:name\s*)?=\s*["\']?([a-zA-Z0-9_-]+)["\']?\s*>', re.IGNORECASE)
+_PARAM_TOKEN_RE = re.compile(r'<parameter\b[^>\n]{0,200}(?<!/)>|(</parameter\s*>)', re.IGNORECASE)
+_AFTER_PARAM_RE = re.compile(r'\s*(?:<parameter|</function|</tool_call|</tool\s*>)', re.IGNORECASE)
+_NEXT_FRAME_RE = re.compile(r'</?(?:tool_call|function)\b|</?parameter\b', re.IGNORECASE)
+
+
+def _body_of(raw: str) -> str:
+    """A text body as the model meant it: the format puts the value on its own lines, so ONE newline on each side is
+    not the value's."""
+    lead = re.match(r"\r?\n", raw)
+    return re.sub(r"\r?\n\Z", "", raw[lead.end():]) if lead else raw
+
+
+_CALL_OPEN_RE = re.compile(r"<tool(?:_call)?\b[^>]*>|<function(?:_name)?\s*(?:name\s*=|=)", re.IGNORECASE)
+_JSON_START_RE = re.compile(r"\s*(?P<fence>```(?:json)?\s*)?(?=\{)", re.IGNORECASE)
+_JSON_CALL_END_RE = re.compile(
+    r"\s*(?:(?P<close></tool(?:_call)?\s*>)|(?=<tool(?:_call)?\b)|(?:</?[a-z_]*)?\Z)", re.IGNORECASE)
+_JSON_TOKEN_RE = re.compile(r"\s*(?:```(?:json)?\s*)?(PJSON-[0-9a-f]{12}-\d+-NOSJP)\s*(?:```\s*)?", re.IGNORECASE)
+
+
+def _mask_json_calls(text, tokens):
+    """R2C-6/7, R3C-1/2: in a reply whose FIRST call block opens with ``{``, each ``<tool_call>{…}`` whose JSON parses
+    and is all the block holds is a complete call, with or without its closing tag, and a tag in one of its strings is
+    not structure. The object becomes ONE token for its source text, which is never rewritten; a missing closing tag
+    is added. From the first block that is anything else on (parameters, JSON that does not parse,
+    something after the object) the text is left alone — a reply that opens with parameters is not touched at all."""
+    out, pos = [], 0
+    while True:
+        m = _CALL_OPEN_RE.search(text, pos)
+        start = _JSON_START_RE.match(text, m.end()) if m and m.group(0)[:5].lower() == "<tool" else None
+        if start is None:
+            break
+        try:
+            _, end = json.JSONDecoder(strict=False).raw_decode(text, start.end())
+        except (ValueError, RecursionError):
+            break
+        # (only a fence opened inside the block is the block's to close)
+        fence = re.compile(r"\s*(?:```)?").match(text, end) if start.group("fence") else None
+        after = _JSON_CALL_END_RE.match(text, fence.end() if fence else end)
+        if after is None:
+            break
+        tok = f"PJSON-{uuid.uuid4().hex[:12]}-{len(tokens)}-NOSJP"
+        tokens[tok] = text[start.end():end]
+        out.append(text[pos:start.end()] + tok + (text[end:after.end()] if after.group("close") else "\n</tool_call>\n"))
+        pos = after.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _mask_parameter_bodies(text, tokens, as_written=False):
+    """§5AU C-15: the text body of a call written as TEXT is opaque, like a CDATA body. Every complete
+    ``<parameter=x>…</parameter>`` whose name is a body argument, or whose value holds a ``<``, becomes one token
+    (added to ``tokens``) before any structural regex sees it: a ``</tool_call>`` in a file no longer cuts it, a
+    quoted example call in it is not a call, its HTML tags are not arguments, its blank lines stay. The close is
+    the one that BALANCES the opening (a quoted ``<parameter…>…</parameter>`` pair inside is skipped) and stands
+    where a close can stand (before the next parameter or the end of the call); a body with no such close is left
+    to the tolerant regexes, as before.
+
+    Returns ``(text, cut_at)``: ``cut_at`` is where quoted framing starts inside a parameter that never closes
+    (the output was cut in the middle of a body that quotes calls), else None."""
+    out, pos, cut_at, unclosed = [], 0, None, 0
+    while unclosed < 16:            # (each unclosed opening reads to the end: bounded in a degenerate output)
+        m = _PARAM_OPEN_RE.search(text, pos)
+        if m is None:
+            break
+        name = m.group(1).lower()
+        opener = text.rfind("<tool", 0, m.start())
+        in_json = text[text.find(">", opener) + 1:m.start()].lstrip().startswith("{") if opener >= 0 else False
+        end = None
+        if name not in ("arguments", "parameters", "kwargs", "args") and not in_json:
+            depth = 0
+            for t in _PARAM_TOKEN_RE.finditer(text, m.end()):
+                if t.group(1) is None:
+                    depth += 1
+                elif depth:
+                    depth -= 1
+                elif _AFTER_PARAM_RE.match(text, t.end()):
+                    end = t
+                    break
+            if end is None and cut_at is None:
+                nxt = _NEXT_FRAME_RE.search(text, m.end())
+                if nxt and re.match(r"<(?:tool_call|function)", nxt.group(0), re.IGNORECASE):
+                    cut_at = sum(map(len, out)) + nxt.start() - pos
+        if end is None:
+            unclosed += 1
+            out.append(text[pos:m.end()])
+            pos = m.end()
+            continue
+        body = text[m.end():end.start()]
+        if as_written:                       # for the text the user sees (R2C-9)
+            pass
+        elif name in _BODY_ARGUMENTS:
+            body = _body_of(body)
+        elif "<" in body:
+            body = body.strip("\r\n")
+        else:
+            out.append(text[pos:end.end()])
+            pos = end.end()
+            continue
+        tok = f"PBODY-{uuid.uuid4().hex[:12]}-{len(tokens)}-YDOBP"
+        tokens[tok] = _unmask_value(body, tokens)
+        out.append(text[pos:m.end()] + tok + text[end.start():end.end()])
+        pos = end.end()
+    out.append(text[pos:])
+    return "".join(out), cut_at
+
+
+_MASK_FENCE_LINE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})([^\n`]*)$")
+
+
+def _mask_fenced_calls(text, tokens):
+    """§5AU C-6, for a model whose calls are structured (`native_history_on`): a call it writes inside a closed code
+    fence is an example in its answer. Such a fence becomes one token; a fence with no call in it stays."""
+    lines = text.split("\n")
+    marks = [_MASK_FENCE_LINE_RE.match(ln) if "```" in ln or "~~~" in ln else None for ln in lines]
+    # one pass (R2C-5: the regex tried every opening to the end of the text): a line opens a fence only if a bare
+    # line with the same mark comes later
+    last = {m.group(1): i for i, m in enumerate(marks) if m and not m.group(2).strip()}
+    out, i = [], 0
+    while i < len(lines):
+        mark = marks[i].group(1) if marks[i] else None
+        if mark is None or last.get(mark, -1) <= i:
+            out.append(lines[i])
+            i += 1
+            continue
+        j = i + 1
+        while not (marks[j] and marks[j].group(1) == mark and not marks[j].group(2).strip()):
+            j += 1
+        block = "\n".join(lines[i:j + 1])
+        if re.search(r"<tool_call\b|<tool\s*>", block, re.IGNORECASE) or _FN_TAG_RE.search(block):
+            tok = f"FENCE-{uuid.uuid4().hex[:12]}-{len(tokens)}-ECNEF"
+            tokens[tok] = _unmask_value(block, tokens)
+            block = tok
+        out.append(block)
+        i = j + 1
+    return "\n".join(out)
+
+
+def _scrub_call_markup(text, context=None) -> str:
+    """The user-visible text without the calls written in it, to a FIXED POINT (removing one block can splice its
+    neighbours into a new tag, §4EC). A call's body is opaque here too (a ``</tool_call>`` in a file showed the rest
+    of the file to the user), and the examples of a native-call model stay (`_mask_fenced_calls`)."""
+    tokens: dict = {}
+    if not text.lstrip().startswith("{"):
+        text, _ = _mask_parameter_bodies(_mask_json_calls(text, tokens), tokens, as_written=True)
+    if native_history_on(context):
+        text = _mask_fenced_calls(text, tokens)
+    for _ in range(8):
+        scrubbed = _UI_SCRUB_RE.sub('', text)
+        if scrubbed == text:
+            break
+        text = scrubbed
+    return _unmask_value(text, tokens)
 
 
 def _unmask_value(v, tokens):
@@ -10954,18 +11172,70 @@ def detect_coding_intent(lc: str, messages: Optional[List[Dict]] = None) -> tupl
     return has_coding_intent, is_meta_task
 
 
-async def _timed_tool_coro(coro, sink: list, idx: int):
+#: §5AU C-13 (operator 12-28): a call that still runs after this many seconds is SAID, once each: one WARNING line in
+#: the log and one note on the step the owner's client shows. Nothing is cut and the model is not told.
+SLOW_CALL_NOTES_S = (180, 600, 1800)
+#: the arguments that name what a call works on; no command, query, header or body goes into the line
+_SLOW_CALL_NAMES = ("path", "filename", "name", "lab_id", "project_id", "task_id")
+
+
+def _slow_call_label(tool: str, args) -> tuple:
+    """``(the tool's name, the short target for the log)``."""
+    from .progress import _clip, _redact, tool_key
+    a = args if isinstance(args, dict) else {}
+    target = next((str(a[k]) for k in _SLOW_CALL_NAMES if isinstance(a.get(k), (str, int)) and str(a[k]).strip()), "")
+    if not target and isinstance(a.get("command"), str):
+        first = (a["command"].split() or [""])[0]                       # the program, never its arguments
+        target = first if re.fullmatch(r"[\w./+-]{1,60}", first) else ""
+    if not target and isinstance(a.get("url"), str):
+        from urllib.parse import urlsplit
+        try:
+            target = urlsplit(a["url"].strip()).hostname or ""
+        except ValueError:
+            target = ""
+    return _clip(tool, 60), _clip(tool_key(tool, {k: v for k, v in a.items() if k in ("action", "operation")})
+                                  + (f" {_redact(target[:2000])}" if target else ""), 160)
+
+
+def _say_call_is_slow(tool: str, args, seconds, step=None) -> None:
+    try:
+        label = _slow_call_label(tool, args)
+        minutes = int(seconds // 60)
+        pretty_log("Tool Still Running", f"{label[1]} · {minutes} min (nothing is cut)",
+                   level="WARNING", icon=Icons.TOOL_SLOW)
+        from .progress import note_running
+        note_running(f"still running: {label[0]} ({minutes} min)", step)
+    except Exception as e:  # noqa: BLE001 — a note never breaks a call
+        logger.debug("slow-call note skipped: %s", type(e).__name__)
+
+
+async def _timed_tool_coro(coro, sink: list, idx: int, tool: str = "", args=None):
     """Await `coro`, writing its wall-clock duration into ``sink[idx]``.
 
     Lets the parallel tool-dispatch path capture a per-tool duration (for the
     trajectory row and the batch wall) without changing how results
     are gathered. Never lets the timing bookkeeping affect the result.
+
+    §5AU C-13: every call of a batch runs through here, so a slow one is said from here (`SLOW_CALL_NOTES_S`). The
+    timers are plain loop callbacks, started with the call and cancelled when it ends, however it ends. The note is
+    replaced when its call ends: the step may go on with another one. `manage_projects` only waits for the calls of its
+    task turns, which are said themselves.
     """
     import time as _t
+    from .progress import note_running, running_step
     _t0 = _t.monotonic()
+    timers: list = []
+    step = running_step()
     try:
+        if tool and tool != "manage_projects":
+            loop = asyncio.get_running_loop()
+            timers = [loop.call_later(s, _say_call_is_slow, tool, args, s, step) for s in SLOW_CALL_NOTES_S]
         return await coro
     finally:
+        for h in timers:
+            h.cancel()
+        if timers and timers[0].when() <= asyncio.get_running_loop().time():
+            note_running(f"{_slow_call_label(tool, None)[0]} ended after {int((_t.monotonic() - _t0) // 60)} min", step)
         try:
             sink[idx] = _t.monotonic() - _t0
         except Exception:
@@ -11036,7 +11306,7 @@ def _is_scope_change(name, action) -> bool:
 
 
 def _batch_has_scope_change(tool_calls) -> bool:
-    """A batch that creates/switches a project AND does other work: the other calls must see the NEW folder."""
+    """A batch that creates/switches a project AND does other work: each call must see the folder of ITS place."""
     calls = list(tool_calls or [])
     hit = False
     for t in calls:
@@ -11102,6 +11372,102 @@ async def _gather_stoppable(items, stop) -> list:
         else:
             out.append(t.exception() if t.exception() is not None else t.result())
     return out
+
+
+async def _run_in_written_order(items, stop) -> dict:
+    """§5AU C-1: the calls of one reply take effect in the order the model wrote them. ``items`` is
+    ``[(index, tool name, side, coro)]``, ``side`` from `request_effects.side_by_side`; the results come back keyed
+    by index.
+
+    Neighbouring calls that may run side by side (reads; a few kinds with their own kind) do; every other call
+    runs alone, after everything before it and before everything after it. (File calls used to run first, whatever
+    was written: `cp app.py app.py.bak` beside an edit backed up the EDITED file, `rm -rf dist` beside a write
+    removed the page.)
+
+    * A file call that changes something is never cut by the owner's stop (§4RZ step 5); every other call is.
+    * Inside a reading group the file reads run one after another (they share the batch's read budget, which is
+      checked, then charged) and so do the browser calls (one profile: a call with no url reads the page the call
+      before it opened, §4LN)."""
+    groups: list = []
+    kind, claimed = None, set()
+    for it in items:
+        side = it[2] or (None, (), ())
+        if side[0] is not None and side[0] == kind and claimed.isdisjoint(side[1]):
+            groups[-1].append(it)
+        else:
+            groups.append([it])
+            claimed = set()
+        kind = side[0]
+        claimed.update(side[2])
+    out: dict = {}
+    try:
+        while groups:
+            group = groups.pop(0)
+            calls = [(i, name, c if stop is None else _stoppable_call(i, name, c, stop))
+                     for i, name, _side, c in group]
+            if len(calls) == 1 and calls[0][1] == "file_system":
+                try:
+                    out[calls[0][0]] = await calls[0][2]
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as e:  # noqa: BLE001 — gather(return_exceptions) parity
+                    out[calls[0][0]] = e
+                continue
+            run = [(i, c) for i, _n, c in calls]
+            for chained in ("file_system", "browser"):
+                prev = None
+                at = [k for k, (_i, n, _c) in enumerate(calls) if n == chained]
+                for k in at if len(at) > 1 else ():
+                    done = asyncio.Event()
+                    run[k] = (run[k][0], _in_order(prev, run[k][1], done))
+                    prev = done
+            for (i, _c), res in zip(run, await _gather_stoppable(run, stop)):
+                out[i] = res
+    except BaseException:
+        for g in groups:                 # the turn was cancelled: the rest never starts
+            for it in g:
+                _close_unstarted(it[3])
+        raise
+    return out
+
+
+async def _in_order(prev_done, coro, my_done):
+    """Run ``coro`` once ``prev_done`` is set; set ``my_done`` however it ends."""
+    try:
+        if prev_done is not None:
+            try:
+                await prev_done.wait()
+            except asyncio.CancelledError:
+                _close_unstarted(coro)     # never began: not "never awaited"
+                raise
+        return await coro
+    finally:
+        my_done.set()
+
+
+def _over_ceiling_before(strikes) -> int:
+    """How many messages of this request already held more calls than one message may run (R2C-3)."""
+    n = getattr(strikes, "over_ceiling_messages", 0)
+    return n if isinstance(n, int) else 0          # (a test double hands the loop a mock ledger)
+
+
+def _calls_not_run_note(kept, dropped) -> str:
+    """§5AU C-7: what the model is told about the DISTINCT calls over the per-message ceiling ("" when every
+    dropped call repeats one that ran). It read 32 results and reported the whole job done."""
+    seen = {_native_call_identity(t) for t in kept}
+    lines = []
+    for t in dropped:
+        ident = _native_call_identity(t)
+        if ident not in seen:
+            seen.add(ident)
+            lines.append(f"- {ident[0]} {ident[1][:120]}")
+    if not lines:
+        return ""
+    more = f"\n- … and {len(lines) - 40} more" if len(lines) > 40 else ""
+    return (f"SYSTEM ALERT: a message may hold at most {TOOL_CALL_BATCH_CEILING} tool calls and yours held more. Its first "
+            f"{len(kept)} ran; these {len(lines)} did NOT run and nothing of them happened:\n"
+            + "\n".join(lines[:40]) + more
+            + f"\nSend the ones you still need in smaller batches, at most {TOOL_CALL_BATCH_CEILING} calls in one message.")
 
 
 class GhostContext:
@@ -11219,15 +11585,11 @@ _PENDING_CORRECTIONS_FILE = "pending_corrections.json"
 def _correction_ttl(c) -> float:
     return _CORRECTION_TTL_BOUND if "|r" in str((c or {}).get("conv", "")) else _CORRECTION_TTL
 
-# Promised-notification finish-line guard (2026-07-13, req 11fe11d8): the
-# user asked "notify me in slack when you're done", the model PLANNED the
-# notify_operator call in its reasoning, then emitted the final response
-# without ever calling the tool — the one explicit delivery requirement in
-# the request was silently dropped (and the verifier confirmed the turn:
-# the deliverable itself was fine). These patterns detect an explicit
-# notify-me ask in the USER text so the turn loop can steer once toward
-# notify_operator before letting the final response ship. Kept narrow on
-# purpose — a false fire injects a bogus SYSTEM ALERT into casual chat.
+# "Notify me when it's done" asked on a project (2026-08-01, `core/notify_promise.py`): the ask is stored on the
+# project and delivered when its work finishes. This is the only reader of these words since §5AU D-3 (the steer and
+# the end-of-turn record they also drove misread "a script that can notify me" and "why did you ping me").
+# Read wide on purpose (round 2: a narrower reading lost 20 of 48 real asks — "at the end notify me in slack"): a promise
+# stored for nothing says once that the project is done, a lost one leaves the owner waiting.
 _NOTIFY_INTENT_RE = re.compile(
     # Direct ask: "notify me", "ping me", "alert me".
     r"\b(?:notify|ping|alert)\s+me\b"
@@ -11269,123 +11631,6 @@ def _user_asked_for_notification(user_text) -> bool:
         if _NOTIFY_INTENT_RE.search(clause) and not _NOTIFY_NEGATION_RE.search(clause):
             return True
     return False
-
-
-_JOB_ID_RE = re.compile(r"\bjob-[0-9a-f]{6,12}\b")
-
-
-def _launched_background_jobs(tools_run) -> list:
-    """The job ids this turn's tool results report as STARTED (a command
-    promoted to a background job). §4LD: a "notify me
-    when it's done" turn that only LAUNCHED the work sent "Done — I've
-    started the benchmark…" while it ran; the job's own completion is the
-    notice."""
-    ids = []
-    for t in tools_run or []:
-        if isinstance(t, dict) and str(t.get("name") or "") in (
-                "execute", "jobs", "run", "file_system") \
-                and not _run_ran_nothing(t.get("content"), t.get("name")):   # §4XD r1 M2: "no job job-…" is no launch
-            for jid in _JOB_ID_RE.findall(str(t.get("content") or "")):
-                if jid not in ids:
-                    ids.append(jid)
-    return ids
-
-
-def _notify_when_jobs_finish(context, job_ids, req_id) -> int:
-    """Arm the job registry to notify the owner when each still-running
-    background job finishes.
-    Sandbox jobs already wake a turn that reports their result. Returns the
-    number armed."""
-    try:
-        from .jobs import get_job_registry, STATUS_RUNNING
-        reg = get_job_registry(context)
-    except Exception:  # noqa: BLE001
-        return 0
-    armed = 0
-    for jid in job_ids:
-        job = reg.get(jid)
-        if job is None or job.status != STATUS_RUNNING:
-            continue
-        job.meta["notify_owner_req"] = str(req_id or "")
-        armed += 1
-    return armed
-
-
-def _notify_promise_backstop(context, *, last_user_content, tools_run,
-                             final_content, req_id,
-                             had_failures: bool) -> bool:
-    """Deliver the notification the user EXPLICITLY asked for when the turn
-    is ending WITHOUT a notify_operator call — by writing the notify record
-    directly, model not involved.
-
-    The in-loop finish-line guard steers the MODEL once, but it deliberately
-    stands down on force-finalising ends (strike cap, think-loop halt) — and
-    that is exactly when the promise matters most: req 50855398 died at
-    strike 6/6 after 1789s and "notify me in slack when you're done" never
-    fired; the verifier late-refuted the turn for that alone. A promised
-    notification is a DELIVERY REQUIREMENT, not a suggestion — on any end
-    where the model didn't make the call (aborted OR simply ignored the
-    steer), the agent keeps the promise itself, honestly labelled. Respects
-    notify_tool's rate limit; never raises; returns True when a record was
-    written."""
-    if requester_is_member():
-        return False        # a member never writes into the owner's notification feed (R7)
-    try:
-        # a probe never pages the owner — not by the tool, not by this
-        # backstop (§4LZ review: the dry run made the backstop send instead)
-        from ..utils.logging import is_probe_request_id, request_kind
-        if is_probe_request_id(str(req_id or "")) or request_kind() == "probe":
-            return False
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        if not _user_asked_for_notification(last_user_content):
-            return False
-        # only a notify that really WENT OUT suppresses the backstop (§4LZ
-        # B2: a pre-flight-blocked or disabled call read as delivered)
-        if any(_notify_delivered(t) for t in tools_run or []):
-            return False
-        from ..tools.notify_tool import (
-            PHASE as _NOTIFY_PHASE, _note_sent, _rate_limited,
-        )
-        from .autonomous_activity import (
-            SEVERITY_NOTIFY, get_activity_log, summarize_turn_content,
-        )
-        log = get_activity_log(context)
-        if log is None or _rate_limited():
-            return False
-        # §4LD: the turn LAUNCHED the work — "Done" would be false. The jobs
-        # notify on finishing (sandbox jobs wake
-        # a turn that reports the real result)
-        _launched = _launched_background_jobs(tools_run)
-        # only when a finish notice was actually ARMED (§4LI review: a turn
-        # that merely listed a finished job, or ran a sandbox job — another
-        # registry — armed nothing and the promised notice was lost)
-        if _launched and not had_failures and _notify_when_jobs_finish(context, _launched, req_id) > 0:
-            return False
-        head = _screen_turn.STAND_IN if is_screen_turn() else summarize_turn_content(final_content, limit=260)
-        msg = (("Task stopped early after repeated failures — "
-                if had_failures else "Done — ")
-               + (head or "(no summary produced)"))[:500]
-        # req_id stamped unconditionally: the same-turn digest filters on
-        # meta.req_id == current req_id, so an unstamped record would echo
-        # back as "while you were away" in the very reply that produced it.
-        meta = {"auto": "finish-line backstop"}
-        if req_id:
-            meta["req_id"] = str(req_id)
-        ok = log.record(_NOTIFY_PHASE, msg, severity=SEVERITY_NOTIFY, **meta)
-        if ok:
-            _note_sent()
-            pretty_log(
-                "Notify Guard",
-                "auto-delivered the promised notification (turn ended "
-                "without a notify_operator call)",
-                level="WARNING", icon=Icons.NOTIFY_OUT,
-            )
-        return bool(ok)
-    except Exception:
-        logger.debug("notify promise backstop skipped", exc_info=True)
-        return False
 
 
 # Trailing-promise detection (2026-07-14). A final reply whose LAST sentence
@@ -11470,25 +11715,34 @@ def _promise_alert_text(last_sentence: str, rows, task_turn: bool = False) -> st
     banner said "you will be woken with the result", the model wrote "when the job delivers its result I'll
     reconcile…", and this alert answered "nothing runs afterwards" — two system notes contradicting each other.
     With a job of this turn still open the alert says what is true: check it now, act on a finished one, or say it
-    is still running. r7 M2: a project task's turn gets no wake — its variant says so."""
+    is still running. r7 M2: a project task's turn gets no wake — its variant says so.
+
+    §5AU D-4 / R2D-3: the alert names what `final_steers.merge_carried` does with the next reply. After a tool ran it IS
+    the answer (the draft was written before the work), so it must be complete; with no tool run it is added below the
+    draft. It used to ask to "rewrite your final sentence", and that sentence replaced the whole answer."""
+    from .final_steers import NOTHING_TO_ADD
     head = f"SYSTEM ALERT: Your reply ENDS by promising an action ({str(last_sentence)[:120]!r}). "
+    redo = ("The user does NOT see the reply above in that case: write the COMPLETE final answer again after the tool "
+            "result, with everything from it that is still true and what came of the step")
+    kept = "without a tool call the reply above is kept and what you write is added below it — do NOT repeat any of it"
     jobs = _open_promoted_jobs(rows)
     if jobs:
         chk = f"run(action='status', name='{jobs[-1]}')"
         if task_turn:
             return head + (
                 f"This is a project task's turn: nothing brings the job's result back into it. Check it now with "
-                f"{chk}; once it has finished, collect it and finish the task from its result in this turn. If it "
-                f"will run much longer, rewrite your final sentence to say plainly that the task is NOT finished "
-                f"and the job is still running — do not promise to act on it later.")
+                f"{chk}; once it has finished, collect it and finish the task from its result in this turn. {redo}. If "
+                f"the job will run much longer, say plainly in that answer that the task is NOT finished and the job "
+                f"is still running — do not promise to act on it later.")
         return head + (
             f"A background job from this turn may already have finished: check it now with {chk} and, if it has, "
-            f"collect it and act on its result in this turn. If it is still running, rewrite your final sentence "
-            f"to say plainly that it is STILL RUNNING and its result is reported when it lands — do not promise to "
-            f"act on it yourself.")
-    return head + ("The turn ends when you reply — nothing runs afterwards. Either output the tool_call(s) and DO "
-                   "it NOW, or rewrite your final sentence to state plainly that this was NOT done and what "
-                   "remains for the user to ask for.")
+            f"collect it and act on its result in this turn. {redo}. If the job is still running, say plainly in that "
+            f"answer that it is STILL RUNNING and its result is reported when it lands — do not promise to act on it "
+            f"yourself.")
+    return head + (f"The turn ends when you reply — nothing runs afterwards. If that sentence is a step for this turn, "
+                   f"output the tool_call(s) and DO it NOW. {redo}. If you cannot do it: {kept}; add one sentence that "
+                   f"says plainly it was NOT done. If it promises no step of this turn (a way of working, a file you "
+                   f"leave as it is, a line of the text you were asked to write), reply with exactly: {NOTHING_TO_ADD}")
 
 
 def _awaits_new_message_confirm(rows) -> bool:
@@ -11652,16 +11906,45 @@ EMPTY_WRITE_CAP_NOTE = ("[ATTEMPT_ABORTED_STRIKE_CAP] I stopped: my file writes 
                         "that is saved; tell me to continue and I will go on from there.")
 
 
-def _strike_cap_note(wall: str, strikes, failures: int = 0) -> str:
-    """The last line of a turn that the strike cap ended after ``failures`` failures."""
-    if wall:
+#: §5AU D-2: loop passes the failure cap's report may take (its one retry, an empty reply of the server)
+FAILURE_CAP_REPORT_ROUNDS = 3
+
+
+def _same_result_notice(count: int, tool: str, target) -> str:
+    """§5AU R3D-1: said once per look, at `SAME_RESULT_NOTICE`; the tools stay."""
+    return (f"SYSTEM ALERT: `{tool}`" + (f" on '{target}'" if target else "") + f" has given the SAME result {count} times "
+            "in this request, with changes in between. If each change was a finished step of its own, carry on with the "
+            "next one. If you are trying to make this result change, what you change is not what produces it: read the "
+            "result again for its cause, and check that the file or address you change is the one in use. After "
+            f"{SAME_RESULT_MAX} times the tools close and you write your report.")
+
+
+#: what `_with_stop_note` leaves out when there is no text above the note
+_NOTE_ABOVE = "; what is above is what I have"
+
+
+def _failed_steps(tools_run, strikes_left: int) -> int:
+    """How many steps failed, for the owner: the cap's own count goes down again on a success or a pivot (8 failed
+    calls stood as "6")."""
+    from ..distill.outcome_heuristics import _looks_like_tool_error
+    return max(int(strikes_left or 0), sum(
+        1 for t in (tools_run or []) if isinstance(t, dict)
+        and _looks_like_tool_error(t.get("content"), str(t.get("name") or ""))))
+
+
+def _strike_cap_note(wall: str, strikes, failures: int = 0, failed: int = 0) -> str:
+    """What stands under every reply of a turn the failure cap closed at ``failures`` strikes, ``failed`` steps having
+    failed (§5AU R3D-2: the model's report too — no text can be read for whether it admits the stop). A wall's text is
+    the owner's to read."""
+    same = getattr(strikes, "same_result_stop", 0)
+    if isinstance(same, int) and same:
+        return f"[ATTEMPT_ABORTED_STRIKE_CAP] I stopped after the same result came back {same} times{_NOTE_ABOVE}."
+    if wall and not (requester_is_member() or reply_is_public()):
         return _wall_cap_note(wall)
     missed = getattr(strikes, "empty_write_strikes", 0)
     if isinstance(missed, int) and missed >= 3 and missed * 2 > failures:       # most of them
         return EMPTY_WRITE_CAP_NOTE
-    return ("[ATTEMPT_ABORTED_STRIKE_CAP] I hit a hard limit after "
-            "repeated failures and could not complete this task. "
-            "Please rephrase or break it into smaller steps.")
+    return f"[ATTEMPT_ABORTED_STRIKE_CAP] I stopped after {max(failed, failures)} failed steps{_NOTE_ABOVE}."
 
 
 def empty_write_message(path: str, finish_hint: str, miss: int) -> str:
@@ -11677,6 +11960,9 @@ def empty_write_message(path: str, finish_hint: str, miss: int) -> str:
 
 def _wall_cap_note(wall_text) -> str:
     """§4UR-w r2 M1: the strike-cap reply when the turn ended on a wall."""
+    if work_hidden():
+        return ("[ATTEMPT_ABORTED_STRIKE_CAP] I could not do this from here: it was refused on who may "
+                "do it, not on how it was asked. Rephrasing will not change that.")
     return ("[ATTEMPT_ABORTED_STRIKE_CAP] I could not do this from here — it was refused on who may "
             f"do it, not on how it was asked: {str(wall_text or '')[:300]} Rephrasing will not change "
             "that; it has to come from you directly, as the refusal says.")
@@ -11846,7 +12132,11 @@ def _ends_with_action_promise(text) -> str:
     last_sentence = re.split(r"(?<=[.!?])\s+|\n+", t)[-1].strip()
     if not last_sentence or len(last_sentence) > 120:
         return ""
-    if _ACTION_PROMISE_RE.search(last_sentence):
+    # §5AU D-4: words inside quotation marks are somebody's line (a story, a quoted message), not the agent's step;
+    # "I will not start until …" promises nothing
+    own = re.split(r"(?<=[.!?])\s+", re.sub(r"[\"“«][^\"“”«»]*[\"”»]", " ", t.splitlines()[-1]).strip())[-1]
+    said = _ACTION_PROMISE_RE.search(own)
+    if said and not _FILLER_NEGATION_RE.match(own[said.end():]):
         # §4UI (log review: 14 fires / 7 requests after the model switch, mostly
         # "Say **yes** and I'll delete it"): an action CONDITIONAL on the
         # user's answer is an offer that ends the turn, not a pending promise
@@ -11998,6 +12288,8 @@ def _dropped_mutation_note(dropped_names, paths=(), landed=(), creating=(),
                    if str(n) in _MUTATING_TOOLS_FOR_DROP_NOTE})
     if not muts:
         return ""
+    if work_hidden():
+        paths = landed = creating = deleting = ()       # §5AU r2: no file names
     if {"lab", "run"} & set(muts) and "file_system" not in muts:
         # §4SX B (review r2 MAJOR F; r3): a lab action was dropped and no file
         # write was. The file wording ("nothing … created was actually
@@ -12089,6 +12381,18 @@ def _with_abort_note(final_ai_content: str, note: str) -> str:
     if note[:48] in body:                      # idempotent across re-entry
         return final_ai_content
     return final_ai_content.rstrip() + "\n\n" + note
+
+
+def _with_stop_note(note, text: str) -> str:
+    """§5AU R3D-2: ``text`` with the failure cap's ``note`` (`context._failure_cap_note`) under it, once — unchanged when
+    no cap closed this turn."""
+    if not (isinstance(note, str) and note):
+        return text
+    if not str(text or "").strip():
+        note = note.replace(_NOTE_ABOVE, "")
+    elif len(re.findall(r"(?m)^\s*```", text)) % 2 and note[:48] not in text:
+        text = text.rstrip() + "\n```"                       # a report cut inside a code block: the note is not code
+    return _with_abort_note(text, note)
 
 
 #: `file_system` operations that CHANGE the workspace — the only ones a
@@ -12786,78 +13090,6 @@ TWO_PANEL_NOTE = ("\n\nℹ️ Note: this picture came out as two side-by-side pa
                   "continuous scene. Say if you want another attempt.")
 TWO_PANEL_NOTE_EL = ("\n\nℹ️ Σημείωση: η εικόνα βγήκε σε δύο πάνελ δίπλα-δίπλα, όχι ως μία "
                      "ενιαία σκηνή. Πες μου αν θέλεις άλλη προσπάθεια.")
-
-
-#: §4QG: the image-markdown guard's one steer (its head marks "already sent")
-_UNBACKED_IMAGE_ALERT_HEAD = "SYSTEM ALERT — image link not found:"
-_IMG_MD_LINK_RE = re.compile(r"!\[[^\]\n]*\]\(([^)\s]+)\)")
-
-
-def _conversation_haystack(messages) -> str:
-    """Every message's text plus every tool call's arguments — the whole
-    conversation as it was given (uploads named in a user row, a vision
-    call's `target`, an earlier reply's image line)."""
-    parts = []
-    for m in (messages or []):
-        if not isinstance(m, dict):
-            continue
-        _t = _msg_text(m)
-        if not _t.startswith(_UNBACKED_IMAGE_ALERT_HEAD):     # our own steer names the link: not backing
-            parts.append(_t)
-        for tc in (m.get("tool_calls") or []):
-            try:
-                a = (tc.get("function") or {}).get("arguments")
-                parts.append(a if isinstance(a, str) else json.dumps(a, ensure_ascii=False))
-            except Exception:  # noqa: BLE001
-                continue
-    return "\n".join(parts)
-
-
-def _unbacked_image_links(text, messages, sandbox_root=None) -> List[str]:
-    """§4QG: the image-markdown links in ``text`` that nothing backs — not
-    in ANY earlier message of this conversation (as written, or by file
-    name), and (``sandbox_root`` given: the owner's turn) no such file in
-    the sandbox. The old guard accepted only links in the last 4 messages,
-    so re-showing an earlier picture — or an uploaded photo after
-    vision_analysis — ordered an unrequested multi-minute render."""
-    out = []
-    links = _IMG_MD_LINK_RE.findall(str(text or ""))
-    if not links:
-        return out
-    hay = _conversation_haystack(messages)
-    for link in links:
-        if link in out:
-            continue
-        rel = link.split("?", 1)[0].split("#", 1)[0]
-        base = os.path.basename(rel.rstrip("/"))
-        if link in hay or (base and len(base) >= 5 and base in hay):
-            continue
-        if sandbox_root is not None and "/api/download/" in rel:
-            _, _gone = _drop_missing_download_links(f"![x]({rel})", sandbox_root)
-            if not _gone:
-                continue
-        out.append(link)
-    return out
-
-
-def _image_markdown_alert(clean_ui, messages, sandbox_root=None) -> Optional[str]:
-    """§4QG: the one steer for image markdown in a turn where no image tool
-    ran: None when every link is backed (`_unbacked_image_links`) or the
-    steer was already sent this request. It never ORDERS a render — whether
-    the user asked for a new picture is the model's reading of the user's
-    words; an unbacked link left in the reply is dropped/labelled at
-    finalize (`_drop_missing_download_links`, `_foreign_image_note`)."""
-    bad = _unbacked_image_links(clean_ui, messages, sandbox_root)
-    if not bad:
-        return None
-    if any(isinstance(m, dict) and m.get("role") == "user"
-           and _msg_text(m).startswith(_UNBACKED_IMAGE_ALERT_HEAD) for m in (messages or [])):
-        return None
-    shown = ", ".join(f"`{b}`" for b in bad[:3])
-    return (f"{_UNBACKED_IMAGE_ALERT_HEAD} your reply shows {shown}, which appears nowhere in this "
-            "conversation and is not a file in the workspace — no tool made it, so it shows "
-            "nothing. Remove that image line. Only if the user's own message asks for a NEW "
-            "picture, call image_generation; otherwise answer without it.")
 
 
 def _two_panel_note(text, tools_run_this_turn, user_text=None) -> str:
@@ -15930,60 +16162,102 @@ class GhostAgent:
             merged_content = "\n\n".join([str(m.get("content", "")) for m in system_msgs])
             system_msgs = [{"role": "system", "content": merged_content}]
         raw_history = [m for m in messages if m.get("role") != "system"]
-
-        current_tokens = sum(estimate_tokens(str(m.get("content", ""))) for m in system_msgs)
-        final_history = []
-
-        def _msg_tokens(msg):
-            # §4N B-MAJOR-1: count native tool_calls args too (shared helper).
-            return _msg_token_cost(msg)
-
-        # Pure sliding window from newest to oldest.
-        # We NEVER mutate historical strings, we just drop the oldest ones if we run out of space.
-        # We also preserve tool-call / tool-result pairs to avoid orphaned messages.
-        i = len(raw_history) - 1
-        while i >= 0:
-            msg = raw_history[i]
-            msg_tok = _msg_tokens(msg)
-
-            # If this is a "tool" role message, find its paired assistant message
-            # (the one with tool_calls that triggered it) and keep them together.
-            if msg.get("role") == "tool" and i > 0:
-                # Collect consecutive tool messages that belong to the same assistant turn
-                group = [msg]
-                group_tokens = msg_tok
-                j = i - 1
-                while j >= 0 and raw_history[j].get("role") == "tool":
-                    group.insert(0, raw_history[j])
-                    group_tokens += _msg_tokens(raw_history[j])
-                    j -= 1
-                # The message at j should be the paired assistant with tool_calls
-                if j >= 0 and raw_history[j].get("role") == "assistant":
-                    group.insert(0, raw_history[j])
-                    group_tokens += _msg_tokens(raw_history[j])
-                    j -= 1
-
-                if current_tokens + group_tokens > max_tokens:
-                    break
-                final_history = group + final_history
-                current_tokens += group_tokens
-                i = j
-                continue
-
-            # §4N B-MINOR-2 (evaluated, NOT dropped): a tool result reaching
-            # here is at index 0 with no caller — but a client can
-            # legitimately START a conversation with a tool result for the
-            # model to react to (see test_tool_anonymity_translation), and
-            # the request translator wraps role:"tool" into a wire-safe
-            # <tool_response> user message regardless of dialect. Dropping
-            # it loses real content for no benefit; keep it.
-            if current_tokens + msg_tok > max_tokens:
+        if not raw_history:
+            return system_msgs
+        # what the conversation may take: the window less the system text (a window the system text alone
+        # fills leaves nothing for history; the request below stays all the same)
+        room = max_tokens - sum(estimate_tokens(str(m.get("content", ""))) for m in system_msgs)
+        # the row this turn answers: never dropped here (§5AU B-4). What failed: a message larger than the
+        # window was dropped with the whole history, and the model answered a prompt without a question
+        request = next((i for i, m in enumerate(raw_history) if m.get("_request")), None)
+        if request is None:
+            request = next((i for i in range(len(raw_history) - 1, -1, -1)
+                            if raw_history[i].get("role") == "user"), None)
+        rows = list(raw_history)
+        if room > 0:
+            for i, m in enumerate(rows[:request or 0]):
+                # one old message that cannot fit at all: said in its place, so it does not take every
+                # message before it along
+                if not m.get("tool_calls") and _msg_token_cost(m) > room:
+                    rows[i] = {**m, "content": OVERSIZED_ROW_NOTE.format(n=_content_chars(m.get("content")))}
+        costs = [_msg_token_cost(m) for m in rows]          # §4N B-MAJOR-1: native tool_calls args count too
+        total = sum(costs)
+        if total <= room:
+            return system_msgs + rows
+        # The oldest go, a quarter of the room at a time (§5AU B-2: dropped message by message, the prompt
+        # began with another message on every turn and all of it was read again), up to a user message: an
+        # answer never stands without its question, a tool result never without its call.
+        drop = rows_to_drop(total, max(0, room), max(1, room // 4)) if room > 0 else total
+        before, start = 0, None
+        for i, cost in enumerate(costs):
+            if before >= drop and rows[i].get("role") == "user":
+                start = i
                 break
-            final_history.insert(0, msg)
-            current_tokens += msg_tok
-            i -= 1
+            before += cost
+        if start is None or (request is not None and start > request):
+            start = request if request is not None else len(rows) - 1
+        return system_msgs + rows[start:]
 
-        return system_msgs + final_history
+    def _history_budget_tokens(self, req_id) -> int:
+        """What the conversation (system text included) may take of the window: the window less the reserve for
+        what is added to every prompt. The reserve is ramped in ABOVE 32k: a real production window reserves the
+        full ~24k, while a small/mock context (the injection is negligible there anyway) keeps its full budget so
+        the reserve never lowers a tiny threshold and perturbs compaction timing."""
+        cap = int(getattr(self.context.args, "max_context", 0) or 0)
+        if not cap:
+            return self.context.args.max_context
+        reserve = min(_INJECTION_RESERVE_TOKENS, max(0, cap - 32000))
+        return max(1000, cap - reserve - self._state_anchor_extra_tokens(req_id))
+
+    @staticmethod
+    def _refusal_is_read(req_id) -> bool:
+        """Does the person who wrote this request read a "too long, send it in parts"? Not a member's turn, nor one
+        nobody is present for: there the request is cut in the middle and the model is told (§5AU r2)."""
+        return not (requester_is_member() or str(req_id or "").startswith(_UNOWNED_RID_PREFIXES))
+
+    async def _request_too_long_reply(self, messages, req_id) -> str:
+        """§5AU (B-4): the reply when the message this turn answers cannot fit the model's window whole ("" when it
+        can, or when nobody would read it). Asked before the turn takes anything (a waiting correction, a promise to
+        notify, a project note), so the next message finds all of it."""
+        budget = self._history_budget_tokens(req_id)
+        row = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"), None)
+        if row is None or not isinstance(budget, int) or not self._refusal_is_read(req_id):
+            return ""
+        need = _msg_token_cost(row)
+        if need * 8 <= budget:                  # the usual message: the system text is not built twice
+            return ""
+        profile = await GhostAgent._RequestState(self).get_profile_str()
+        system = estimate_tokens(self._head_system_text(_public_profile(profile) if reply_is_public() else profile)[1])
+        room = budget - system if system < budget else budget
+        if need <= room:
+            return ""
+        return request_too_long_text(need, _content_chars(row.get("content")),
+                                     int(getattr(self.context.args, "max_context", 0) or 0), room)
+
+    def _cut_request_to_fit(self, messages, budget: int) -> list:
+        """§5AU r2: a request that does not fit and was not refused (`_refusal_is_read`) is cut in the middle, to
+        half of the room: the tools' results of the turn need the other half. Returns the messages with a new row in
+        its place (r3: the caller's own message was changed); `_whole` keeps the text, so a later cut counts it all."""
+        at = next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("_request")), None)
+        if at is None or not isinstance(budget, int):
+            return messages
+        row = messages[at]
+        system = sum(_msg_token_cost(m) for m in messages if m.get("role") == "system")
+        room = budget - system if system < budget else budget
+        need, chars = _msg_token_cost(row), _content_chars(row.get("content"))
+        if need <= room:
+            return messages
+        whole, keep = row.get("_whole", row.get("content")), int(chars * (room / 2) / need)
+        row = {**row, "_whole": whole}
+        while keep > 200:
+            row["content"] = cut_request_text(whole, keep)
+            if _msg_token_cost(row) <= room * 0.6:
+                break
+            keep = keep * 3 // 4
+        pretty_log("Message Too Long", f"the request ({chars:,} characters) does not fit the model's window — cut in the "
+                   "middle, the model was told", icon=Icons.WARN, level="WARNING")
+        messages[at].pop("_request", None)         # the server's mark goes with the row it now stands for
+        return messages[:at] + [row] + messages[at + 1:]
 
     def _get_context_manager(self):
         """Lazily construct the progressive ContextManager (L0-L4 compression).
@@ -16041,6 +16315,9 @@ class GhostAgent:
         _newest_user = (next((m for m in msgs if m.get("_request")), None)
                         or next((m for m in reversed(msgs)
                                  if m.get("role") == "user"), None))
+
+        # §5AU (B-1): what arrived since the model's last reply is cut only after everything it has read
+        _unread_ids = {id(m) for m in msgs[first_unread(msgs):] if m.get("role") == "tool"}
 
         _FILE_NOTE = ("re-read the specific region with start_line/end_line "
                       "if needed")
@@ -16222,27 +16499,45 @@ class GhostAgent:
         guard = 0
         while sum(_tok(m) for m in msgs) > target and guard < 64:
             guard += 1
-            cand = None
+            cand, cand_rank = None, None
             for m in msgs:
                 if (m.get("role") == "system" or m is _goal
                         or m is _newest_user or m.get("_queued") or id(m) in _refused):
                     continue
                 sz = _max_cuttable(m)
-                if sz > 0 and (cand is None or sz > _max_cuttable(cand)):
-                    cand = m
+                if sz <= 0:
+                    continue
+                rank = (id(m) not in _unread_ids, sz)
+                if cand is None or rank > cand_rank:
+                    cand, cand_rank = m, rank
             if cand is not None:
                 _before = _tok(cand)
+                _was = _content_chars(cand.get("content"))
                 # § context R2 C1 (belt+braces): every accepted cut must
                 # STRICTLY SHRINK the candidate — a cut that grows or holds
                 # blacklists it, so no rebuild bug can ever wedge the loop.
                 if _cut_message(cand, _FILE_NOTE) and _tok(cand) < _before:
+                    if id(cand) in _unread_ids:
+                        cand.setdefault("_cut_unread", _was)
                     continue
                 _refused.add(id(cand))
                 continue
+            # §5AU (B-4): what the user wrote is cut only when the prompt does not fit at all, not to
+            # reach the comfortable target
+            if sum(_tok(m) for m in msgs) <= max_tokens:
+                break
             # last resort (A-F5a): only the protected messages remain big —
-            # first what the user sent while the turn ran (§4RZ r7: protected
-            # as the newest user row until the request was marked), cut as a
-            # paste, then the request, then the goal
+            # first the conversation's old first message (§5AU B-4: it was cut
+            # AFTER the request), then what the user sent while the turn ran
+            # (§4RZ r7: protected as the newest user row until the request was
+            # marked), cut as a paste, and the request last
+            if (_goal is not None and _goal is not _newest_user and _max_cuttable(_goal) > 0
+                    and id(_goal) not in _refused):
+                _before = _tok(_goal)
+                if _cut_message(_goal, _PASTE_NOTE) and _tok(_goal) < _before:
+                    continue
+                _refused.add(id(_goal))
+                continue
             _q_cut = max((m for m in msgs if m.get("_queued") and id(m) not in _refused
                           and _max_cuttable(m) > 0), key=_max_cuttable, default=None)
             if _q_cut is not None:
@@ -16251,22 +16546,13 @@ class GhostAgent:
                     continue
                 _refused.add(id(_q_cut))
                 continue
-            if (_newest_user is not None and _newest_user is not _goal
-                    and _max_cuttable(_newest_user) > 0
+            if (_newest_user is not None and _max_cuttable(_newest_user) > 0
                     and id(_newest_user) not in _refused):
                 _before = _tok(_newest_user)
                 if (_cut_message(_newest_user, _PASTE_NOTE)
                         and _tok(_newest_user) < _before):
                     continue
                 _refused.add(id(_newest_user))
-                continue
-            if (_goal is not None and _max_cuttable(_goal) > 0
-                    and id(_goal) not in _refused):
-                _before = _tok(_goal)
-                if (_cut_message(_goal, _PASTE_NOTE)
-                        and _tok(_goal) < _before):
-                    continue
-                _refused.add(id(_goal))
                 continue
             break
         return msgs
@@ -16354,7 +16640,7 @@ class GhostAgent:
             # recovery (the exact xrick shape the 07-18 tail-cap claimed to
             # close; it wrapped only 2 of 3 returns). Cap this branch too.
             return self._cap_oversized_tail(
-                system_msgs + scrubbed_truncated, max_tokens)
+                system_msgs + with_their_calls(scrubbed_truncated, non_system_msgs), max_tokens)
 
         # Keep recent context (last 3 turns = 6 messages + goal)
         # § context R1 A-F4: the goal is the first USER message — the THIRD
@@ -16375,7 +16661,9 @@ class GhostAgent:
         # pull the caller in with it. `recent_start` also bounds the anchor
         # scan below so the recent window and the anchored middle never
         # overlap.
-        recent_start = max(1, len(non_system_msgs) - 6)
+        # §5AU (B-1): it starts no later than the call of the first result the
+        # model has not read: what was not read is never summarised
+        recent_start = max(1, min(len(non_system_msgs) - 6, first_unread(non_system_msgs) - 1))
         while recent_start > 1 and \
                 non_system_msgs[recent_start].get("role") == "tool":
             recent_start -= 1
@@ -16474,7 +16762,8 @@ class GhostAgent:
                     _anchor_pairs.append((m, {
                         "role": m["role"],
                         "content": f"[ANCHORED] {anchor_text}",
-                        **({"name": m["name"]} if "name" in m else {})
+                        **({"name": m["name"]} if "name" in m else {}),
+                        **({"tool_call_id": m["tool_call_id"]} if is_tool and m.get("tool_call_id") else {})
                     }))
 
             # § context R1 A-F3: the cap keeps the most RECENT anchors, and the
@@ -16508,7 +16797,8 @@ class GhostAgent:
                            if not (m.get("_summary") and not str(m.get("_summary_text") or "").strip())]
         if not middle_messages:
             return self._cap_oversized_tail(
-                system_msgs + _goal_head + _with_queued(_anchor_srcs, _queued_idx) + recent_context,
+                system_msgs + with_their_calls(
+                    _goal_head + _with_queued(_anchor_srcs, _queued_idx) + recent_context, non_system_msgs),
                 max_tokens)
         # §4KY: OTHER people's words in the owner's thread are never archived
         # as the owner's — s3-r14: an earlier summary of them carries the mark
@@ -16640,9 +16930,10 @@ class GhostAgent:
                    if _queued_delivered_any() else "The request above is what you are answering.")
                 + ")\n\n", 1)   # s3-r7: the kept queued rows sit BELOW this row   # s3-r4: named only once one was delivered
         return self._cap_oversized_tail(
-            system_msgs + _goal_head + [{"role": "assistant", "content": _summary_row, "_summary": True,
-                                         "_summary_text": _real_summary, "_foreign": _foreign_words}]
-            + _with_queued(_anchor_srcs, _queued_idx) + recent_context,
+            system_msgs + with_their_calls(
+                _goal_head + [{"role": "assistant", "content": _summary_row, "_summary": True,
+                               "_summary_text": _real_summary, "_foreign": _foreign_words}]
+                + _with_queued(_anchor_srcs, _queued_idx) + recent_context, non_system_msgs),
             max_tokens)
 
     # Common LLM hallucination patterns → canonical tool names.
@@ -22350,6 +22641,27 @@ class GhostAgent:
             return project_scoped_sandbox(self.context)[0]
         return project_scoped_sandbox(self.context, stateful=True)[0]
 
+    def _guard_file_state(self, fname, args) -> str:
+        """§5AU C-11: the state of the file a `file_system` call names, for the repeat-failure guard's key ("" for
+        any other call). A read of a missing file failed twice, a script then made the file, and the next read was
+        refused as "will fail the same way"."""
+        if fname != "file_system":
+            return ""
+        try:
+            from ..tools.file_system import _get_safe_path
+            from ..utils.host_paths import stat_agent_path
+            name = next((str((args or {}).get(k)) for k in ("path", "file_path", "filename", "file")
+                         if (args or {}).get(k)), "")
+            if not name:
+                return ""
+            _root = self._scoped_sandbox_for(_PROJECT_ID_UNCAPTURED)
+            st = stat_agent_path(_get_safe_path(_root, name), _root)
+            return f"#{st.st_size}:{st.st_mtime_ns}"
+        except FileNotFoundError:
+            return "#absent"
+        except Exception:  # noqa: BLE001 — outside the sandbox, no sandbox: no state, the key is as before
+            return ""
+
     def _checklist_status_for_batch(self, batch_meta, tools_run) -> str:
         """§4UU-2: the `[CHECKLIST …]` line for the end of this tool batch — only while items are open, and only
         when the request works with the checklist or this batch writes / runs code (an unrelated request in the
@@ -26626,6 +26938,18 @@ class GhostAgent:
         parse_target = _strip_think_blocks(content)
         # §4EC F1/F2: CDATA bodies are opaque to EVERY structural regex below.
         parse_target, _cdata_tokens = _mask_cdata(parse_target)
+        # §5AU C-15/C-6: nor is a parameter's text body read as structure, nor
+        # an example in a code fence (a model whose calls are structured)
+        _body_cut_at = None
+        if not parse_target.strip().startswith('{'):
+            parse_target = _mask_json_calls(parse_target, _cdata_tokens)
+            parse_target, _body_cut_at = _mask_parameter_bodies(parse_target, _cdata_tokens)
+            if native_history_on(getattr(self, "context", None)):
+                parse_target = _mask_fenced_calls(parse_target, _cdata_tokens)
+            if _body_cut_at is not None and _tool_call_truncated(parse_target):
+                # cut in the middle of a body that quotes calls: what it quotes
+                # is text of the cut call, not calls after it (C-8)
+                parse_target = parse_target[:_body_cut_at]
 
         # --- XML TAG NORMALIZATION ---
         # Heal prompt-induced hallucinations (<tool> instead of <tool_call>)
@@ -26861,13 +27185,32 @@ class GhostAgent:
             # one system_parse_error per block and drain the strike
             # counter into the thousands before the turn-level cap
             # check runs. Five is plenty to recover a real call.
+            # §5AU C-5: …but a sixth block that IS a call, and a new one, is
+            # work the model asked for: eight file writes left five files and
+            # "I created all 8 files". Past the fifth block a malformed one or
+            # an exact repeat is dropped as before (five malformed ones end
+            # the parse); the batch ceiling of the dispatcher bounds the rest
+            # and names what it does not run.
             _MAX_TOOL_CALL_BLOCKS = 5
-            if len(blocks) > _MAX_TOOL_CALL_BLOCKS + 1:
-                logger.warning(
-                    "Degenerate response: %d <tool_call> openings; truncating to %d to prevent parser flood.",
-                    len(blocks) - 1, _MAX_TOOL_CALL_BLOCKS,
-                )
-                blocks = blocks[: _MAX_TOOL_CALL_BLOCKS + 1]
+            _seen_calls: set = set()
+            _extra_malformed = _extra_dropped = 0
+            _reason_before = parse_failure_reason
+
+            def _settle_block(n: int) -> bool:
+                """Block ``n`` (1-based) is parsed; False = stop parsing."""
+                nonlocal _extra_malformed, _extra_dropped, parse_failure_reason
+                made = tool_calls[_blk_start:]
+                idents = {_native_call_identity(t) for t in made}
+                bad = any(i[0] == "system_parse_error" for i in idents)
+                if n > _MAX_TOOL_CALL_BLOCKS and (bad or idents <= _seen_calls):
+                    del tool_calls[_blk_start:]
+                    parse_failure_reason = _reason_before
+                    _extra_dropped += 1
+                    _extra_malformed += bad
+                    # (R2C-5: a reply with hundreds of blocks that hold nothing is degenerate as well)
+                    return _extra_malformed < _MAX_TOOL_CALL_BLOCKS and _extra_dropped < 500
+                _seen_calls.update(idents)
+                return True
             # Dedupe: when upstream cuts the response off mid
             # tool_call, the split produces N fragments that all
             # fail for the SAME root cause (truncation). Emitting
@@ -26882,7 +27225,11 @@ class GhostAgent:
             # normally because they're genuinely distinct.
             emitted_truncation_error = False
             _blk_start = len(tool_calls)
-            for block in blocks[1:]:
+            for _blk_n, block in enumerate(blocks[1:], start=1):
+                if _blk_n > 1 and not _settle_block(_blk_n - 1):
+                    blocks = blocks[:_blk_n]
+                    break
+                _reason_before = parse_failure_reason
                 _blk_start = len(tool_calls)      # §4NU: calls THIS block produced start here
                 # Strip out anything after the closing tag if it exists
                 block_content = re.split(r'</tool_call.*?>', block, flags=re.IGNORECASE)[0]
@@ -26891,7 +27238,11 @@ class GhostAgent:
                     # §4EC F5: the old "pure JSON wrapped in <tool_call>" pre-pass here was
                     # dead — it only ever set func_match=None, and the `else` branch below
                     # recomputes the identical extract_json_from_text() value.
-                    func_match = re.search(r'<function(?:\s+name=|=)(.*?)>', block_content, re.IGNORECASE)
+                    _json_block = _JSON_TOKEN_RE.fullmatch(block_content) if _cdata_tokens else None
+                    if _json_block:                  # (its strings are values: no tag in them is read)
+                        block_content = _cdata_tokens[_json_block.group(1)]
+                    func_match = None if _json_block else re.search(
+                        r'<function(?:\s+name=|=)(.*?)>', block_content, re.IGNORECASE)
                     if func_match:
                         func_name_raw = func_match.group(1).strip()
                         func_name = func_name_raw.strip('"').strip("'").split()[0].strip('"').strip("'")
@@ -27046,7 +27397,8 @@ class GhostAgent:
 
                         t_data = {"name": func_name, "arguments": args_val}
                     else:
-                        t_data = extract_json_from_text(block_content)
+                        t_data = (json.loads(block_content, strict=False) if _json_block
+                                  else extract_json_from_text(block_content))
 
                     # Heal missing "name" if the JSON root key is the tool name
                     if t_data and "name" not in t_data and isinstance(t_data, dict):
@@ -27318,16 +27670,21 @@ class GhostAgent:
             # response the detector found cut (the response-wide flag alone
             # refused complete calls whose reasoning quoted the tag).
             _last_blk = blocks[-1] if len(blocks) > 1 else ""
-            _cut_calls = tool_calls[_blk_start:] if len(blocks) > 1 else []
-            if (parse_failure_reason == "truncated" and _cut_calls
-                    and _block_was_cut(_last_blk)
-                    and any(_cut_call_must_not_run(_t) for _t in _cut_calls)):
+            _cut_calls = _unmask_cdata_calls(tool_calls[_blk_start:], _cdata_tokens) if len(blocks) > 1 else []
+            _was_cut = parse_failure_reason == "truncated" and _block_was_cut(_last_blk)
+            if (_was_cut and _cut_calls
+                    and any(_cut_call_must_not_run(_t, _avail_names) for _t in _cut_calls)):
                 pretty_log("Output Cut Off",
                            f"{_cut_calls[0]['function'].get('name')} call was cut off — "
                            f"not run (partial content)", icon=Icons.WARN, level="WARNING")
                 del tool_calls[_blk_start:]
                 tool_calls.append({"id": f"call_{uuid.uuid4().hex[:8]}", "type": "function",
                                    "function": {"name": "system_parse_error", "arguments": "{}"}})
+            elif len(blocks) > 1 and not _was_cut:
+                _settle_block(len(blocks) - 1)        # (the last block: a CUT one is always said, §4NU)
+            if _extra_dropped:
+                logger.warning("Degenerate response: %d <tool_call> openings; %d malformed or repeated block(s) "
+                               "past the first %d dropped.", len(blocks) - 1, _extra_dropped, _MAX_TOOL_CALL_BLOCKS)
 
             # §4EC F10: the UI scrub for this path is the shared one at the
             # end of the parser — `has_tool_tag` gates both, so the copy that
@@ -27450,12 +27807,7 @@ class GhostAgent:
         # a review of that deletion (§4EC) found the leak, and the property
         # is "nothing left to match", not "two passes".
         if has_tool_tag:
-            for _ in range(8):
-                _scrubbed = _UI_SCRUB_RE.sub('', ui_content)
-                if _scrubbed == ui_content:
-                    break
-                ui_content = _scrubbed
-            ui_content = ui_content.strip()
+            ui_content = _scrub_call_markup(ui_content, getattr(self, "context", None)).strip()
 
         if _cdata_tokens:
             tool_calls = _unmask_cdata_calls(tool_calls, _cdata_tokens)
@@ -27509,6 +27861,7 @@ class GhostAgent:
         tool_usage = ts.tool_usage
         tools_run_this_turn = ts.tools_run_this_turn
         _rows_at_batch_start = len(tools_run_this_turn or [])
+        _over_ceiling_note = ""          # §5AU C-7: distinct calls over the ceiling, named to the model
         request_state = ts.request_state
         try:
             # Capture the end-of-prior-iteration boundary so we
@@ -27553,17 +27906,22 @@ class GhostAgent:
             # a COPY would keep advertising every dropped call, and the trim
             # would be what CREATED the orphaned ids it exists to prevent.
             if len(tool_calls) > TOOL_CALL_BATCH_CEILING:
-                _flood_kept = tool_calls[:TOOL_CALL_BATCH_CEILING]
-                _flood_dropped = tool_calls[TOOL_CALL_BATCH_CEILING:]
+                # (R2C-3: a SECOND one of this request, written as text — a structured one is a flood on the stream —
+                # runs the five the text parser always read)
+                _runs = 5 if _over_ceiling_before(strikes) else TOOL_CALL_BATCH_CEILING
+                _flood_kept = tool_calls[:_runs]
+                _flood_dropped = tool_calls[_runs:]
+                _over_ceiling_note = _calls_not_run_note(_flood_kept, _flood_dropped)
+                strikes.over_ceiling_messages = _over_ceiling_before(strikes) + 1
                 _kept_idents = {_native_call_identity(t) for t in _flood_kept}
                 _all_dupes = all(_native_call_identity(t) in _kept_idents
                                  for t in _flood_dropped)
-                del tool_calls[TOOL_CALL_BATCH_CEILING:]
+                del tool_calls[_runs:]
                 msg["tool_calls"] = tool_calls
                 pretty_log(
                     "Tool-Call Flood",
                     f"{len(_flood_dropped)} call(s) over the "
-                    f"{TOOL_CALL_BATCH_CEILING}-per-message ceiling dropped "
+                    f"{_runs}-per-message ceiling dropped "
                     f"before dispatch — "
                     + ("every dropped call was byte-identical to one that ran."
                        if _all_dupes else
@@ -27669,7 +28027,13 @@ class GhostAgent:
             # the durable hash only commits at result time on
             # SUCCESS (a failed call must not block its own
             # corrected retry on the next iteration).
-            pending_idempotent = set()
+            # §5AU C-10: hash → index of the queued call, emptied by any
+            # DIFFERENT write to the memory stores queued after it: "already
+            # applied" is false once something else changed them (Kos → Rhodes
+            # → Kos kept Rhodes). An identical setter with nothing between
+            # shares the first one's REAL result, success or failure.
+            pending_idempotent: dict = {}
+            _batch_store_write = False      # a memory write is queued in this batch
             # Batch-local collapse of byte-identical READ-ONLY calls: a
             # single response can carry a runaway burst of duplicates
             # (2026-07-17 22:14 request: one batch held 144 identical
@@ -27683,12 +28047,15 @@ class GhostAgent:
             # a write can be intentional.
             batch_seen_reads: dict = {}   # a_hash -> index of first dispatch
             batch_dup_of: dict = {}       # dup index -> source index
+            _batch_sides: dict = {}       # index → what may run beside it (§5AU C-1, `side_by_side`)
             # Failures raised before a tool is even entered. They never
             # reach the classifier that records a failure for the turn, so
             # without this the per-result success decay handed the strike
             # straight back and a model pairing an un-enterable call with
             # any trivial read ended the turn on zero strikes.
             binding_failure_count = 0
+            _refetch_keys: set = set()    # §5AU r2: pages/searches run again because the memory of them got old
+            _refetched_at: set = set()    # and their places among the batch's results
 
             def _strike_synthetic(_sfname: str, _sreason: str) -> None:
                 """A rejection the LOOP minted (unknown/disabled tool, parse
@@ -27722,6 +28089,18 @@ class GhostAgent:
                         f"{_sreason[:60]}) — freezing strike decay.",
                         level="WARNING", icon=Icons.STOP,
                     )
+
+            def _count_idempotency_block() -> bool:
+                """The same two-block budget as the pre-flight guard (§4LZ B1: these blocks had no limit — 30 in a
+                row). True once it is spent: the next step is the reply."""
+                nonlocal preflight_blocks_this_request, force_final_response
+                preflight_blocks_this_request += 1
+                if preflight_blocks_this_request < 2:
+                    return False
+                force_final_response = True
+                self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
+                self.context._breaker_reason = "a check blocked its tool calls twice"   # §4VV: named
+                return True
 
             _batch_image_calls = 0          # image_generation calls seen earlier in THIS batch (canonical names)
             # §4VS-2: the step before this one ended in a refused wait, and this step is ONE call (a batch
@@ -27766,6 +28145,15 @@ class GhostAgent:
                         "Strike cap hit mid-loop (execution_failure_count=%d); skipping remaining %d tool_call(s).",
                         execution_failure_count, len(tool_calls) - _tc_idx,
                     )
+                    # §5AU C-17: every call gets its answer — a call with none
+                    # is a dangling id, and the model believed it had run
+                    for _left in tool_calls[_tc_idx:]:
+                        _nr_msg = {"role": "tool", "tool_call_id": _left["id"], "name": _left["function"]["name"],
+                                   "content": _TO.rejected(
+                                       "NOT RUN: too many tool calls failed in this turn, so this call of the same "
+                                       "message was not started. Nothing of it happened.", reason_code="strike_cap")}
+                        messages.append(_nr_msg)
+                        tools_run_this_turn.append({**_nr_msg, "_synthetic": True})
                     break
                 fname = tool["function"]["name"]
                 raw_tools_called.add(fname)
@@ -28114,6 +28502,10 @@ class GhostAgent:
 
                 try:
                     t_args = json.loads(tool["function"]["arguments"], strict=False)
+                    if not isinstance(t_args, dict):
+                        # §5AU C-9: `["ls"]`, `null`, `42` left the loop as an
+                        # AttributeError and the request with it.
+                        raise ValueError(_args_not_an_object(t_args))
                     if _cname == "file_system" and normalize_fs_append_alias(t_args):
                         tool["function"]["arguments"] = json.dumps(t_args)   # §4NZ review
                     # §4VN: a list/object the model wrote as JSON text where the tool's schema
@@ -28231,22 +28623,17 @@ class GhostAgent:
                         and (_kb_act == "insert_fact"
                              or (_kb_act == "forget" and t_args.get("confirm"))))
                 )
-                if is_idempotent_setter and (
-                        a_hash in executed_idempotent
-                        or a_hash in pending_idempotent):
+                _applied = is_idempotent_setter and a_hash in executed_idempotent and not _batch_store_write
+                # …but two setters taking turns (A, B, A, B …) are a loop too
+                _setter_runs = _times_applied(tools_run_this_turn, fname, t_args) if is_idempotent_setter else 0
+                if _applied or _setter_runs >= MAX_SETTER_RUNS:
                     pretty_log(
                         "Idempotency Guard",
                         f"Blocked duplicate {fname} call (args already applied)",
                         icon=Icons.STOP,
                     )
-                    # the same two-block budget as the pre-flight guard (§4LZ
-                    # B1: these blocks had no limit — 30 in a row)
-                    preflight_blocks_this_request += 1
                     _idem_final = ""
-                    if preflight_blocks_this_request >= 2:
-                        force_final_response = True
-                        self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
-                        self.context._breaker_reason = "a check blocked its tool calls twice"   # §4VV: named
+                    if _count_idempotency_block():
                         _idem_final = (" FINAL: you have now been blocked "
                                        f"{preflight_blocks_this_request} times. STOP calling tools and "
                                        "write your reply to the user.")
@@ -28255,10 +28642,13 @@ class GhostAgent:
                         "tool_call_id": tool["id"],
                         "name": fname,
                         "content": _TO.rejected(
-                            f"SYSTEM IDEMPOTENCY: '{fname}' was already executed earlier in this "
-                            f"request with these exact arguments. The intended state is already "
-                            f"applied. DO NOT call it again — proceed to the next step or finalize "
-                            f"your response to the user." + _idem_final,
+                            (f"SYSTEM IDEMPOTENCY: '{fname}' was already executed earlier in this "
+                             f"request with these exact arguments. The intended state is already "
+                             f"applied. DO NOT call it again — proceed to the next step or finalize "
+                             f"your response to the user." if _applied else
+                             f"SYSTEM IDEMPOTENCY: '{fname}' has run {_setter_runs} times in this request with "
+                             f"these exact arguments, and your other calls changed the same memory in between. "
+                             f"It was NOT run again. Tell the user what is stored now.") + _idem_final,
                             reason_code="idempotency_guard"),
                     }
                     messages.append(err_msg)
@@ -28281,6 +28671,9 @@ class GhostAgent:
                         if _is_loc(_fk[1]):
                             _fk = None                     # §4TP r1 M1: render it again
                     _rep = _frepeat(_memo, _fk) if isinstance(_memo, dict) else None
+                    from .fetch_memo import is_refetch as _is_refetch
+                    if _is_refetch(_memo, _fk):
+                        _refetch_keys.add(_fk)
                 except Exception:  # noqa: BLE001
                     _fk, _rep = None, None
                 if _rep:
@@ -28463,7 +28856,9 @@ class GhostAgent:
                     # error fingerprint. Idempotent setters are exempt
                     # (the idempotency guard above already covers them,
                     # and they carry no error to repeat).
-                    if self._preflight_guard_enabled and not is_idempotent_setter:
+                    # §5AU r3: nor does it answer for a page the memory lets be looked at again (failed twice in one
+                    # reply, the page was blocked for the rest of the request and its second block ended the turn)
+                    if self._preflight_guard_enabled and not is_idempotent_setter and _fk not in _refetch_keys:
                         _pf_target = primary_target_from_args(t_args)
                         # Key target falls back to a signature of the FULL
                         # args when no primary key is recognised (2026-07-30):
@@ -28476,7 +28871,7 @@ class GhostAgent:
                         # block message has claimed all along. `_pf_target`
                         # (the human-readable form) still drives the log/diag
                         # text below; the sig alone would read as noise.
-                        _pf_key = guard_key_target(_pf_target, a_hash)
+                        _pf_key = guard_key_target(_pf_target, a_hash) + self._guard_file_state(fname, t_args)
                         _pf_op = str(t_args.get("operation")
                                      or t_args.get("action") or "")
                         _pf_err = self._failure_guard.would_repeat(
@@ -28614,11 +29009,13 @@ class GhostAgent:
                         # (or any mutating call, via the `is_mutating` OR) is
                         # collapse-unsafe. Dropping a real call is far worse
                         # than a redundant read, so unknown/dynamic → unsafe.
+                        _only_reads = _call_only_reads(_cname, t_args)
                         _collapse_unsafe = is_mutating or fname not in _COLLAPSE_READSAFE
-                        if is_mutating:
+                        if is_mutating or not _only_reads:
                             # §4LL review: a read AFTER this write in the same
                             # batch must run again, not copy the earlier read's
-                            # (stale / "does not exist") result
+                            # (stale / "does not exist") result — nor one after
+                            # a call that MAY write (`run restart`, a skill)
                             batch_seen_reads.clear()
                         # §4EC F9: ONE gate. Registration below admits only
                         # collapse-safe calls and `a_hash` carries the healed
@@ -28626,7 +29023,11 @@ class GhostAgent:
                         # twin of a read-safe call; gating the lookup as well
                         # was equivalent (mutation-proven) and hid which gate
                         # was the real one.
-                        _dup_src_idx = batch_seen_reads.get(a_hash)
+                        _dup_src_idx = batch_seen_reads.get(a_hash, pending_idempotent.get(a_hash))
+                        _store_write = _cname in _MEMORY_STORE_TOOLS and not _only_reads
+                        if _store_write and _dup_src_idx is None:
+                            _batch_store_write = True
+                            pending_idempotent.clear()
                         if _dup_src_idx is not None:
                             # Duplicate read-only call in the SAME batch —
                             # register a placeholder task; the result is
@@ -28675,7 +29076,8 @@ class GhostAgent:
                                     _dispatch_kwargs["append_after"] = tool["_append_after"]
                             if _scope_batch and not _is_scope_change(fname, t_args.get("action")):
                                 # live check 12-10: `create` + 4 writes in one batch — the writes' folder was read
-                                # at dispatch, before the project existed, and they landed in the shared workspace
+                                # at dispatch, before the project existed, and they landed in the shared workspace.
+                                # Made when its turn comes, a call sees the project the calls BEFORE it left.
                                 _coro = _deferred_call(self.available_tools[fname], _dispatch_kwargs)
                             else:
                                 _coro = self.available_tools[fname](**_dispatch_kwargs)
@@ -28695,8 +29097,9 @@ class GhostAgent:
                             if tool.get("_privacy_area"):
                                 from ..memory.egress import with_privacy_note as _wpn
                                 _coro = _wpn(_coro, tool["_privacy_area"])
-                            tool_tasks.append(_timed_tool_coro(_coro, tool_durations, len(tool_tasks)))
+                            tool_tasks.append(_timed_tool_coro(_coro, tool_durations, len(tool_tasks), _cname, t_args))
                             tool_durations.append(None)
+                            _batch_sides[len(tool_tasks) - 1] = _side_by_side(_cname, t_args)
                             if not _collapse_unsafe:
                                 batch_seen_reads[a_hash] = len(tool_tasks) - 1
                         # World-mutation hint for the pre-flight failure
@@ -28733,7 +29136,7 @@ class GhostAgent:
                         # dedupes identical calls within THIS
                         # response.
                         if is_idempotent_setter:
-                            pending_idempotent.add(a_hash)
+                            pending_idempotent.setdefault(a_hash, len(tool_tasks) - 1)
                     except Exception as e:
                         pretty_log("Tool Invocation Error", str(e), level="WARNING", icon=Icons.WARN)
                         err_msg = {"role": "tool", "tool_call_id": tool["id"], "name": fname, "content": _TO.failed(describe_invocation_error(fname, e), world_changed=False, reason_code="invocation_error")}
@@ -28809,149 +29212,28 @@ class GhostAgent:
                             _qt.tool_stop = _tstop
                     except Exception:  # noqa: BLE001
                         _tstop = None
-                # CRITICAL FIX: Run mutating tools (like file writes) BEFORE execution tools to prevent race conditions
+                # §5AU C-1: in the written order; neighbours side by side only where `side_by_side` says so
                 results = [None] * len(tool_tasks)
+                _ran_results = await _run_in_written_order(
+                    [(i, m[0], _batch_sides.get(i), t)
+                     for i, (t, m) in enumerate(zip(tool_tasks, tool_call_metadata))
+                     if t is not None],              # None = a batch-dedup placeholder, filled below
+                    _tstop)
+                for i, res in _ran_results.items():
+                    results[i] = res
 
-                # Phase 0 (live check 12-10): a project create/switch runs BEFORE the rest of its batch — the file
-                # writes of Phase 1 ran first and landed in the shared workspace. The others' calls were deferred
-                # at dispatch (`_deferred_call`), so they read the new project's folder when they start.
-                _scope_done = set()
-                if _scope_batch:
-                    _scope_first = [(i, t if _tstop is None else _stoppable_call(i, m[0], t, _tstop))
-                                    for i, (t, m) in enumerate(zip(tool_tasks, tool_call_metadata))
-                                    if t is not None and _is_scope_change(m[0], m[6])]
-                    if _scope_first:
-                        pretty_log("Batch Order", "a project create/switch runs first — the rest of the batch "
-                                                  "works in its folder", icon=Icons.TOOL_DEEP)
-                    for i, c in _scope_first:
-                        try:
-                            results[i] = await c
-                        except asyncio.CancelledError:
-                            raise
-                        except BaseException as e:  # noqa: BLE001 — gather(return_exceptions) parity
-                            results[i] = e
-                        _scope_done.add(i)
-
-                # Phase 1: Mutations
-                mutation_coros = []
-                for i, (task, meta) in enumerate(zip(tool_tasks, tool_call_metadata)):
-                    if task is None or i in _scope_done:
-                        continue  # batch-dedup placeholder, filled below
-                    if meta[0] == "file_system":
-                        mutation_coros.append((i, task))
-
-                if mutation_coros:
-                    # §4LL: file_system calls run one after another, in the
-                    # order the model wrote them. One gather over all of them
-                    # raced: three edits to one file landed one, the others
-                    # came back "changed on disk" / "not found", and a read
-                    # after a write said the file did not exist. Grouping by
-                    # path string was not enough (review: "app.py",
-                    # "/workspace/app.py", "/app.py" are one file; a move's
-                    # destination; batch reads with no path). File calls are
-                    # cheap; correctness first.
-                    for i, c in mutation_coros:
-                        if _tstop is not None:     # §4RZ step 5: never cut a write; skip the rest
-                            c = _stoppable_call(i, "file_system", c, _tstop)
-                        try:
-                            results[i] = await c
-                        except asyncio.CancelledError:
-                            raise
-                        except BaseException as e:  # noqa: BLE001 — gather(return_exceptions) parity
-                            results[i] = e
-
-                # Phase 2: Executions
-                exec_coros = []
-                for i, (task, meta) in enumerate(zip(tool_tasks, tool_call_metadata)):
-                    if task is None or i in _scope_done:
-                        continue  # batch-dedup placeholder, filled below
-                    if meta[0] != "file_system":
-                        exec_coros.append((i, task if _tstop is None
-                                           else _stoppable_call(i, meta[0], task, _tstop)))
-
-                # §4LN: browser calls of one batch run in the order the model
-                # wrote them. They share one profile (a lock serialises them
-                # in COMPLETION order) and a url-less op reads the page the
-                # previous navigate left — `navigate(A), navigate(B),
-                # extract_text()` read whichever navigate won the race.
-                # §4LO: `execute` too — two stateful calls in one batch raced on
-                # the shared kernel runner (one deleted it under the other),
-                # and a script and its test share files. One chain PER TOOL.
-                async def _in_order(prev_done, coro, my_done):
-                    try:
-                        if prev_done is not None:
-                            try:
-                                await prev_done.wait()
-                            except asyncio.CancelledError:
-                                _close_unstarted(coro)     # never began: not "never awaited"
-                                raise
-                        return await coro
-                    finally:
-                        my_done.set()
-                for _ordered_tool in ("browser",):
-                    _br_idx = [k for k, (i, _) in enumerate(exec_coros)
-                               if tool_call_metadata[i][0] == _ordered_tool]
-                    if len(_br_idx) < 2:
-                        continue
-                    _prev_ev = None
-                    for k in _br_idx:
-                        _ev = asyncio.Event()
-                        i, t = exec_coros[k]
-                        exec_coros[k] = (i, _in_order(_prev_ev, t, _ev))
-                        _prev_ev = _ev
-
-                # `execute` and `lab` (§4LO, §4SX B): written order where one
-                # call depends on another, side by side where it does not
-                exec_coros = _wire_batch_waits(exec_coros, tool_call_metadata)
-
-
-                if exec_coros:
-                    # Producer→consumer ordering inside the batch (2026-07-31,
-                    # probe req d02db9d6): after the native-repair split a
-                    # merged "browser screenshot + vision_analysis" reply,
-                    # both landed in this gather and vision probed the PNG
-                    # before the screenshot existed → file-not-found → a
-                    # spurious FATAL strike + a retry turn. When one batch
-                    # holds both a file-producing tool and vision_analysis,
-                    # the model authored a sequence — await the producers
-                    # (and everything else) first, then the vision reads.
-                    # §4LM: EVERY other tool counts as a producer — `execute`
-                    # writing plot.png, report_pdf, a delegate, a skill. A
-                    # named set left `execute + vision(chart.png)` racing, and
-                    # vision captioned the PREVIOUS chart as the new one.
-                    _cons = {i for i, _ in exec_coros
-                             if tool_call_metadata[i][0] == "vision_analysis"}
-                    _prod = {i for i, _ in exec_coros} - _cons
-                    if _prod and _cons:
-                        pretty_log(
-                            "Batch Order",
-                            "vision_analysis shares this batch with other "
-                            "tools — running them first so vision reads "
-                            "what they wrote, not its absence or old copy.",
-                            icon=Icons.TOOL_DEEP,
-                        )
-                        _first = [(i, t) for i, t in exec_coros if i not in _cons]
-                        _second = [(i, t) for i, t in exec_coros if i in _cons]
-                        for _sub in (_first, _second):
-                            if not _sub:
-                                continue
-                            _sub_results = await _gather_stoppable(_sub, _tstop)
-                            for (i, _), res in zip(_sub, _sub_results):
-                                results[i] = res
-                    else:
-                        exec_results = await _gather_stoppable(exec_coros, _tstop)
-                        for (i, _), res in zip(exec_coros, exec_results):
-                            results[i] = res
-
-                # Phase 3: fan the first instance's result out to its
+                # Fan the first instance's result out to its
                 # batch-local duplicates (read-only calls collapsed at
                 # dispatch — see batch_seen_reads above).
                 if batch_dup_of:
                     for i, src in batch_dup_of.items():
                         results[i] = results[src]
+                        if (tool_call_metadata[i][5] and not isinstance(results[src], BaseException)
+                                and _TO.coerce(results[src]).may_record_as_applied):
+                            _count_idempotency_block()     # an applied setter sent again: same budget as across batches
                     pretty_log(
                         "Batch Dedup",
-                        f"Collapsed {len(batch_dup_of)} duplicate read-only "
+                        f"Collapsed {len(batch_dup_of)} duplicate "
                         f"call(s) in one batch — executed once, result shared.",
                         icon=Icons.SKIP,
                     )
@@ -29030,6 +29312,7 @@ class GhostAgent:
                 # turn (the same SUCCEEDING action+target+result
                 # repeating), handled once after the results loop.
                 _noprogress_trip = None
+                _same_look = (0, "", "")                 # §5AU R3D-1: (how often, tool, target)
                 # A short-circuit must not leave DISPATCHED calls without a
                 # reply: `asyncio.gather` has already run every one of them,
                 # and the tool message is appended EARLIER in the iteration
@@ -29055,7 +29338,21 @@ class GhostAgent:
                 # Drop the consecutive-parse-error streak so a single
                 # earlier failure can't latch the pivot prompt.
                 consecutive_parse_errors = 0
+                if _refetch_keys:
+                    from .fetch_memo import fetch_key as _fkey3
+                    from ..utils.tool_stop import is_user_interrupted as _is_intr3
+                    _refetched_at.update(
+                        _ri for _ri, _rm in enumerate(tool_call_metadata)
+                        if _fkey3(_rm[0], _rm[9] if isinstance(_rm[9], dict) else {}) in _refetch_keys)
+                    # nothing but looks taken again (or stopped): no success either
+                    _batch_all_stopped = all(_ri in _refetched_at or _is_intr3(_rr)
+                                             for _ri, _rr in enumerate(results))
                 for i, result in enumerate(results):
+                    # §5AU r3: ONE rule. A page or search looked at again because the memory of it got old tells the
+                    # MODEL what it shows now; for the turn's own books (failure, success, strikes, repeats, the
+                    # guard) it is what the memory's answer was: nothing (the stored record lists it as a call that ran). Counted per branch it took strikes from
+                    # one failing call, gave them back to another, and ended or never ended the turn.
+                    _on_the_books = i not in _refetched_at
                     fname, tool_id, a_hash, is_mutating, ptarget, _is_idem_setter, ptool_op, ptarget_raw, _pf_world_mut, _recorded_args = tool_call_metadata[i]
                     # An exception that surfaced from the AWAITED coroutine
                     # gets the same treatment as one raised at binding time
@@ -29073,10 +29370,12 @@ class GhostAgent:
                     # the load-bearing decisions.
                     from ..tools.outcome import (
                         OutcomeStatus as _OutcomeStatus, ToolOutcome)
-                    if isinstance(result, Exception):
+                    if isinstance(result, BaseException):      # (a CancelledError is no Exception)
                         _outcome = ToolOutcome.failed(
                             describe_invocation_error(fname, result),
                             reason_code="raised")
+                    elif result is None or (type(result) is str and not result.strip()):
+                        _outcome = ToolOutcome.coerce(_text_of_empty_result(fname))
                     else:
                         # Strip BEFORE classifying, and never mutate the
                         # object afterwards: `coerce` returns the same
@@ -29278,6 +29577,11 @@ class GhostAgent:
                     # Idempotency hash lands only on SUCCESS: a failed
                     # setter was NOT applied, so an identical corrected
                     # retry must be allowed through the guard.
+                    # §5AU C-10: a write that may have changed the same store
+                    # makes every EARLIER "already applied" untrue.
+                    if ((_batch_canon.get(fname) or fname) in _MEMORY_STORE_TOOLS and not _outcome.is_rejection
+                            and not _call_only_reads(_batch_canon.get(fname) or fname, _recorded_args)):
+                        executed_idempotent.intersection_update({a_hash})
                     if _is_idem_setter and _outcome.may_record_as_applied:
                         executed_idempotent.add(a_hash)
                     from ..tools.tool_failure import is_argument_error
@@ -29286,7 +29590,7 @@ class GhostAgent:
                         _intr = _is_intr(_outcome)
                     except Exception:  # noqa: BLE001
                         _intr = False
-                    op_outcomes.append({
+                    (op_outcomes if _on_the_books else []).append({
                         "tool": fname,
                         # A refusal and a non-zero exit are not successes.
                         # `op_outcomes` feeds the MULTI-STEP OUTCOME line,
@@ -29378,6 +29682,7 @@ class GhostAgent:
                         _pf_exec_failed = _outcome.shell_failed
                     if _res_is_error and not _outcome.is_rejection \
                             and _outcome.status is not _OutcomeStatus.PARTIAL \
+                            and _on_the_books \
                             and not _outcome.changed_the_world:
                         # NOT a rejection. The guard's premise is "re-running
                         # this unchanged will fail the same way" — but a
@@ -29390,7 +29695,8 @@ class GhostAgent:
                         # through the same-operation correction path.
                         try:
                             self._failure_guard.record(
-                                fname, guard_key_target(ptarget, a_hash),
+                                fname, guard_key_target(ptarget, a_hash)
+                                + self._guard_file_state(fname, _recorded_args),
                                 str_res, ptool_op)
                         except Exception:
                             pass
@@ -29442,8 +29748,9 @@ class GhostAgent:
                     # recovered turn FAILED. The failure branches below may
                     # re-assert True — harmless; no-result iterations keep
                     # the per-batch reset at the region top.
-                    last_was_failure = bool((_res_is_error and not _designed_stop_result(_outcome))
-                                            or _pf_exec_failed)   # §4PS r1 m2: asking the user is not a failed last call
+                    if _on_the_books:
+                        last_was_failure = bool((_res_is_error and not _designed_stop_result(_outcome))
+                                                or _pf_exec_failed)   # §4PS r1 m2: asking the user is not a failed last call
 
                     # §4LV/§4LQ: a refusal that CANNOT change within this
                     # request — a probe/background write, a confirm in the
@@ -29790,7 +30097,7 @@ class GhostAgent:
                                 "content": ToolOutcome(
                                     # outside text never becomes chat-template
                                     # control, here or in any store it reaches (§4MB)
-                                    _defuse_tool_text(safe_res), status=_outcome.status,
+                                    _defuse_tool_text(safe_res, fname), status=_outcome.status,
                                     world_changed=_outcome.world_changed,
                                     reason_code=_outcome.reason_code,
                                     # ⚠ `declared` MUST be forwarded.
@@ -29886,8 +30193,7 @@ class GhostAgent:
                     # the change, not thrash, even when the observation
                     # comes back byte-identical (a landing page can be
                     # unchanged while the fix targets a deeper state).
-                    # Scoped to file_system mutations on purpose: `execute`
-                    # probes stay exempt, so a probe loop that keeps
+                    # Probes stay exempt, so a probe loop that keeps
                     # returning identical results still trips the breaker
                     # (the steer message explicitly tells the model to
                     # probe — resetting on probes would nullify the trip).
@@ -29918,6 +30224,15 @@ class GhostAgent:
                         # NOT `_noprogress_trip = None` here — see the
                         # per-batch flag above.
                         _batch_world_changed = True
+                    elif (fname != "file_system" and _pf_world_mut and not _pf_exec_failed and not _pf_promoted
+                            and not _res_is_error and _outcome.changed_the_world
+                            and strikes.first_change(a_hash)):
+                        # §5AU C-3: `sed -i` on the page's script, a restarted server, a build: the page loaded next is
+                        # the check of that change, as after a file_system edit. The same predicate as the pre-flight
+                        # guard's reset above (a probe is not a change), and once per command.
+                        strikes.note_world_changed()
+                        repeated_action_steered.clear()
+                        _batch_world_changed = True
                     # Work-log accumulation (2026-07-18): while a project is
                     # bound, record which files this request mutated and
                     # which work tools ran successfully. Read once by the
@@ -29925,7 +30240,7 @@ class GhostAgent:
                     # per-request work_log event — the write-back that
                     # finally makes interactive (incl. post-DONE debugging)
                     # work visible to future turns.
-                    if (_res_is_error and fname in (
+                    if (_res_is_error and _on_the_books and fname in (
                             "execute", "browser", "vision_analysis",
                             "file_system", "lab", "run")      # review 11-05 W-m: lab/run work is project work
                             and getattr(self.context,
@@ -30126,6 +30441,7 @@ class GhostAgent:
                     # below answers it.
                     if (fname and (not is_mutating or fname == "introspect")
                             and not _res_is_error and not _intr     # §4RZ step 5: nothing observed
+                            and _on_the_books
                             and not _res_unresolved):
                         # threshold=2 (was 3): the SECOND identical
                         # read is already zero-information — nudge
@@ -30143,6 +30459,9 @@ class GhostAgent:
                         # an attribute lookup on it raised AttributeError
                         # through the whole dispatch path (caught by the
                         # dispatch pins, invisible to a source-text pin).
+                        _same_n = strikes.note_same_result(fname, a_hash, str_res)      # §5AU R3D-1; R4D-1: all its arguments, 20 searches for 20 names are no loop
+                        if _same_n in (SAME_RESULT_NOTICE, SAME_RESULT_MAX) and _same_n > _same_look[0]:
+                            _same_look = (_same_n, fname, ptarget)
                         _res_fp = _breaker_fingerprint(str_res)
                         _asig, _acnt, _atrip = strikes.note_action(
                             fname, ptarget, _res_fp, threshold=2,
@@ -30175,7 +30494,11 @@ class GhostAgent:
                         # call still needs its reply recorded.
                         continue
 
-                    if fname == "execute":
+                    if not _on_the_books:
+                        if _res_is_error:
+                            pretty_log("Tool Note", f"{fname}: still failing when looked at again -> "
+                                       f"{str_res.strip()[:100]}", icon=Icons.VERDICT_NOTE, level="INFO")
+                    elif fname == "execute":
                         code_match = re.search(r"EXIT CODE:\s*(\d+)", str_res)
                         if code_match:
                             exit_code_val = int(code_match.group(1))
@@ -30459,6 +30782,8 @@ class GhostAgent:
                     # trigger — is unchanged.
                     _sy_member = requester_is_member()
                     for _sy_i, _sy_meta in enumerate(tool_call_metadata):
+                        if _sy_i in _refetched_at:              # §5AU r2: not one more search
+                            continue
                         try:                                    # §4RZ step 5: a stopped search ran no search
                             from ..utils.tool_stop import is_user_interrupted as _sy_intr
                             if _sy_intr(results[_sy_i]):
@@ -30547,6 +30872,13 @@ class GhostAgent:
                     # every no-progress observation in it, whatever order the
                     # results arrived in.
                     _noprogress_trip = None
+                if _same_look[0] == SAME_RESULT_MAX and not force_stop and not force_final_response:
+                    strikes.same_result_stop = _same_look[0]         # §5AU R3D-1: the loop top asks for the report
+                    _noprogress_trip = None
+                elif _same_look[0] == SAME_RESULT_NOTICE and _noprogress_trip is None:
+                    pretty_log("Loop Breaker", f"'{_same_look[1]}' gave the same result {_same_look[0]}x with changes "
+                               "in between — one notice (tools kept).", level="WARNING", icon=Icons.WARN)
+                    messages.append({"role": "user", "content": _same_result_notice(*_same_look)})
                 if _noprogress_trip is not None and not force_stop and not force_final_response:
                     _asig, _acnt, _afname, _atarget = _noprogress_trip
                     _tgt_desc = f" on '{_atarget}'" if _atarget else ""
@@ -30667,7 +30999,7 @@ class GhostAgent:
                         final_ai_content = _with_abort_note(
                             final_ai_content,
                             f"[ATTEMPT_ABORTED_NO_PROGRESS] I repeated the same "
-                            f"'{_afname}' action{_tgt_desc} {_acnt} times and got the "
+                            f"'{_afname}' action{'' if work_hidden() else _tgt_desc} {_acnt} times and got the "
                             "same result each time, so I stopped instead of looping. "
                             "Any changes I made so far are in place. To move forward I "
                             "need one piece of real evidence I could not get from here: "
@@ -31011,7 +31343,6 @@ class GhostAgent:
                     _anchor = _live_request_reminder(last_user_content)
                     messages.append({"role": "user", "content": f"AUTO-DIAGNOSTIC: {multi_op_summary}{diagnostic_msg}{fallback_hint}{_fail_listing}{_anchor}"})
 
-                    total_fail = execution_failure_count + transient_failure_count
                     # System 3 Crisis Pivot — fires at structural strike 4
                     # OR total strike 6. Can fire a SECOND time at strike 5
                     # with results of the first pivot as extra context.
@@ -31065,36 +31396,12 @@ class GhostAgent:
                             execution_failure_count = max(0, execution_failure_count - 2)
                             strikes.strikes_decayed(2)
                         transient_failure_count = 0
-                        last_was_failure = False
+                        # (§5AU D-10: `last_was_failure` stays as the batch left it — the recovery steer is not a
+                        # success, and a turn whose every call failed was recorded as if it had recovered)
                         strikes.member_refused_batches = 0   # this batch ran a call (§4KL); the tail is skipped
                         strikes.blocked_batches = 0          # §4MR: same reason — it ran a call
                         return False  # was `continue` — the region is the loop-body tail
 
-                    if execution_failure_count >= 6 or total_fail >= 8:
-                        # Distinct title (was "Loop Breaker", shared by 3
-                        # different events): this is the dispatch-pipeline
-                        # failure cap forcing a final answer.
-                        pretty_log("Failure Cap", "Forcing final response", icon=Icons.STOP, level="WARNING")
-                        messages.append({"role": "user", "content": "SYSTEM ALERT: You have failed too many times. The task cannot be completed. Provide a final response explaining the situation."})
-                        force_final_response = True
-                        self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
-                        self.context._breaker_reason = "too many tool calls failed in this turn"   # §4OA: named in the fallback
-                        # Tell the LATE episode write that this turn ended at
-                        # the cap. It cannot re-derive that: the cap is
-                        # `execution_failure_count >= 6 OR total_fail >= 8`,
-                        # and `transient_failure_count` is not in scope at
-                        # either finalize site — so a turn capped purely on
-                        # the transient arm (exec=4, transient=4) emitted the
-                        # "I hit a hard limit" sentinel and was still stored
-                        # as a SUCCESS. That is the exact defect the episode
-                        # label was rewritten to kill, surviving through the
-                        # other arm.
-                        try:
-                            from . import turn_facts as _tf
-                            _tf.record(self.context, str(getattr(ts, "req_id", "") or ""),
-                                       failure_cap_hit=True)
-                        except Exception as _e:  # noqa: BLE001
-                            logger.debug("failure-cap fact not recorded: %s", _e)
                 else:
                     # Only reset transient failures on success; structural
                     # failures require consecutive successes to decay.
@@ -31127,7 +31434,10 @@ class GhostAgent:
             # "Ran a call" = a row that is not synthetic; another guard's block
             # (clarify-first, blind regeneration) is not progress (§4KL R7).
             _batch_rows = (tools_run_this_turn or [])[_rows_at_batch_start:]
-            _ran = any(not _t.get("_synthetic") for _t in _batch_rows)
+            # §5AU r2: a page fetched again because the memory of it got old counts as that memory answer did
+            # (`_refetch_ids`): rounds of nothing else, without a wait or any other call between, end in the report
+            _refetch_ids = {tool_call_metadata[_i][1] for _i in _refetched_at} - {"", None}
+            _ran = any(not _t.get("_synthetic") and _t.get("tool_call_id") not in _refetch_ids for _t in _batch_rows)
             _refused = any(_t.get("_member_refused") for _t in _batch_rows)
             # §4MO: the OWNER too — a batch where every call was blocked
             # before it ran (status-only, untrusted egress, clarify-first,
@@ -31195,8 +31505,10 @@ class GhostAgent:
                                level="WARNING", icon=Icons.STOP)
                     messages.append({"role": "user", "content": blocker_report_alert(
                         "blocked calls",
-                        f"your last {MEMBER_REFUSAL_REPORT_AT} rounds of tool calls were all blocked "
-                        "before they ran — no more will be attempted",
+                        (f"your last {MEMBER_REFUSAL_REPORT_AT} rounds of tool calls only asked again for pages or "
+                         "searches this request had already fetched — no more will be attempted" if _refetch_ids else
+                         f"your last {MEMBER_REFUSAL_REPORT_AT} rounds of tool calls were all blocked "
+                         "before they ran — no more will be attempted"),
                         last_user_content)})
             elif _refused:
                 strikes.member_refused_batches += 1
@@ -31217,6 +31529,8 @@ class GhostAgent:
                         last_user_content)})
             return False  # loop-body tail: fall through to the next turn
         finally:
+            if _over_ceiling_note:       # after the results, on every way out
+                messages.append({"role": "user", "content": _over_ceiling_note})
             ts._constraint_steer_pending = _constraint_steer_pending
             ts._proj_task_closed_this_req = _proj_task_closed_this_req
             ts._request_sys3_fired_once = _request_sys3_fired_once
@@ -31551,17 +31865,12 @@ class GhostAgent:
             _had_call_markup = _ucm_present(final_ai_content)
         except Exception:  # noqa: BLE001
             _had_call_markup = False
-        final_ai_content = re.sub(
-            # `\Z` (absolute EOS) instead of `$` so trailing
-            # newlines after a tool_call don't escape the scrub.
-            # `(?<!`)`: inline code is the user's question about the
-            # syntax, not a leak — the stream scrub had this guard, this
-            # one did not (§4FS).
-            _UI_SCRUB_RE.pattern,
-            '',
-            final_ai_content,
-            flags=_UI_SCRUB_RE.flags,
-        )
+        # `\Z` (absolute EOS) instead of `$` so trailing
+        # newlines after a tool_call don't escape the scrub.
+        # `(?<!`)`: inline code is the user's question about the
+        # syntax, not a leak — the stream scrub had this guard, this
+        # one did not (§4FS). One function with the parser's scrub (§5AU).
+        final_ai_content = _scrub_call_markup(final_ai_content or "", self.context)
         _faud.note("call_markup_scrub", final_ai_content)
         final_ai_content = re.sub(r'<tool_response.*?>.*?(?:</tool_response.*?>|\Z)', '', final_ai_content, flags=re.DOTALL | re.IGNORECASE)
         final_ai_content = re.sub(r'--- EXECUTION RESULT ---.*?(?:------------------------|$)', '', final_ai_content, flags=re.DOTALL)
@@ -31572,10 +31881,9 @@ class GhostAgent:
         # mangled what the owner asked to see: here the emoji rule cut the "⏳ [id]" off each task line and
         # "✅ [README](docs/README.md) updated" lost its link text, an unanchored `task_\d+` cut the front off
         # scheduled-task ids, and the twin in `_scrub_turn_reply` deleted a 3-task tree outright (11-20: the
-        # owner got an EMPTY code fence). Only the label strips below remain. The project BRIEFING still puts
+        # owner got an EMPTY code fence). §5AU D-11: the label strips ("PLAN:", "THOUGHT:", …) went too, for the
+        # same reason — no prompt has those labels, and a plan the owner asked for lost its heading. The project BRIEFING still puts
         # the owner's own task ids and statuses in the owner's prompt — showing them to the owner is fine.
-        final_ai_content = re.sub(r'(?m)^\s*(?:FOCUS TASK|ACTIVE STRATEGY & PLAN|PLAN|THOUGHT):\s*', '', final_ai_content)
-        _faud.note("label_strip", final_ai_content)
         # Strip leaked Qwen Generative-Reward-Model JSON. These keys
         # are not produced anywhere in Ghost — verified via grep,
         # zero hits across the codebase. They are an upstream
@@ -31911,8 +32219,8 @@ class GhostAgent:
         # of the lesson store). `is_simulated_context` tests `is True`,
         # so a MagicMock context in a production-agent unit test — whose
         # every attribute is another truthy MagicMock — does not trigger
-        # the guard. `is_simulation` also gates the notify-promise
-        # backstop and the stored-promise fire further down.
+        # the guard. `is_simulation` also gates the stored notify
+        # promise further down.
         is_simulation = is_simulated_context(self.context)
         # §4PV: a turn that stopped to ask the user (clarify, confirm wait…)
         # is not a finished task — §4PS made those stops non-failures, which
@@ -32005,6 +32313,9 @@ class GhostAgent:
                     if not final_ai_content:
                         final_ai_content = "Task finished successfully, but optimization generation failed."
 
+        if tools_run_this_turn and not final_ai_content and work_hidden():
+            from .reply_shape_check import FALLBACK_HEADS
+            final_ai_content = FALLBACK_HEADS["no_answer_plain"]
         if tools_run_this_turn and not final_ai_content:
             # Walk back to the last *real* tool output. Reading
             # `tools_run_this_turn[-1]` blindly would wrap a
@@ -32113,6 +32424,9 @@ class GhostAgent:
 
         if not final_ai_content:
             final_ai_content = "Task executed successfully."
+        # §5AU R4D-2: the evidence of a turn without a report can hold an `EXECUTION RESULT` banner, and the scrub above
+        # cut from there to the end, the stop note too
+        final_ai_content = _with_stop_note(getattr(self.context, "_failure_cap_note", ""), final_ai_content)
 
         # --- VERIFIER GATE (reflection before finalising) ---
         # Run the claim/output verifier on the final answer when the
@@ -32484,70 +32798,27 @@ class GhostAgent:
         except Exception as _dgx:
             logger.debug(f"autoadvance digest skipped: {_dgx}")
 
-        # Promised-notification BACKSTOP (2026-08-01, req 50855398): the
-        # user explicitly asked to be notified and this turn is ending
-        # without a notify_operator call — write the record directly. The
-        # in-loop steer can't help on forced finals (strike cap) and the
-        # model can ignore it on normal ones; the promise fires either
-        # way, honestly labelled with the turn's fate. Internal turns
-        # (sched-/job-/sub-) are excluded: record_scheduled_result already
-        # notifies for those.
+        # Stored-promise fire (2026-08-01): "notify me when it's done" asked on a project rides the project's
+        # metadata (core/notify_promise.py); delivered when THIS turn leaves the project settled. Runs for
+        # internal turns too: a cron or sub-agent turn that completes the project keeps the owner's promise. A
+        # `notify_operator` call that really went out consumes the flag, no second ping. §5AU D-3: this stored
+        # flag and the model's own call are the only senders here; the backstop that wrote a "Done —" record from a
+        # reading of the request's words is gone.
         try:
-            from .autonomous_activity import (
-                is_internal_request as _is_internal_req_nb)
-            # NOT force_stop as the failure signal: terminal-tool successes
-            # (dream/self-play "complete", task-tree root DONE) also set it,
-            # and would page the operator "stopped early after repeated
-            # failures — Dream cycle complete." The strike shape is the
-            # failure count itself. `is_simulation` (computed above from
-            # the context's `simulated` flag) keeps simulated turns whose
-            # PROMPTS contain "notify me…" off the operator's phone.
             _np_pid = getattr(self.context, "current_project_id", None)
-            _np_store = getattr(self.context, "project_store", None)
-            # A live project-scoped promise OWNS delivery: the per-request
-            # backstop's "Done —" would be PREMATURE mid-project (this turn
-            # finished, the project didn't) and guarantee a double ping when
-            # the settle fire lands later. Bound project + stored flag →
-            # skip the backstop; the promise fires at true completion.
-            _promise_active = False
-            if _np_pid and _np_store is not None:
-                from .notify_promise import peek_promise as _np_peek
-                _promise_active = _np_peek(_np_store, _np_pid) is not None
-            _backstop_fired = False
-            if (final_ai_content and not _is_internal_req_nb(req_id)
-                    and not is_simulation and not _promise_active):
-                _backstop_fired = _notify_promise_backstop(
-                    self.context,
-                    last_user_content=last_user_content,
-                    tools_run=tools_run_this_turn,
-                    final_content=final_ai_content,
-                    req_id=req_id,
-                    had_failures=execution_failure_count >= 3,
-                )
-            # Stored-promise fire (2026-08-01): a notify ask captured in an
-            # EARLIER request (possibly one that died mid-turn) rides the
-            # project's metadata; deliver it when THIS turn leaves the
-            # project settled. Runs for INTERNAL turns too (a cron/sub-agent
-            # turn that completes the project must still keep the user's
-            # promise — the internal gate above protects only the
-            # per-request backstop). A successful notify_operator call or a
-            # just-fired backstop counts as promise-kept (flag consumed, no
-            # second ping).
             if _np_pid and not is_simulation:
                 from .autonomous_activity import (
                     get_activity_log as _np_get_alog,
                     summarize_turn_content as _np_head)
                 from .notify_promise import fire_promise_if_settled
-                _model_notified = _backstop_fired or any(
-                    _notify_delivered(t) for t in tools_run_this_turn or [])
                 fire_promise_if_settled(
-                    _np_store, _np_get_alog(self.context), _np_pid,
-                    model_notified=_model_notified,
+                    getattr(self.context, "project_store", None), _np_get_alog(self.context), _np_pid,
+                    model_notified=any(_notify_delivered(t) for t in tools_run_this_turn or []),
                     req_id=str(req_id or ""),
                     headline=_np_head(_screen_turn.words(final_ai_content), limit=220),
                 )
         except Exception:
-            logger.debug("notify backstop wiring skipped", exc_info=True)
+            logger.debug("notify promise wiring skipped", exc_info=True)
 
         # Background-activity digest — the ALL-PHASE companion of the
         # project digest above (2026-07-11). Idle-phase outcomes (dream /
@@ -33642,7 +33913,10 @@ class GhostAgent:
                                     # 960/817/629 calls, ~5 min each). This
                                     # is the only probe on that channel;
                                     # it runs where the list actually grows.
-                                    if _detect_native_tool_call_flood(msg["tool_calls"]):
+                                    if (_detect_native_tool_call_flood(msg["tool_calls"])
+                                            # R2C-3: told once, over the ceiling again → a runaway
+                                            or (len(msg["tool_calls"]) > TOOL_CALL_BATCH_CEILING
+                                                and _over_ceiling_before(strikes))):
                                         thinking_loop_detected = True
                                         tool_call_flood_detected = True
                                         _flood_n = len(msg["tool_calls"])
@@ -33663,6 +33937,16 @@ class GhostAgent:
                                             "Aborting stream before dispatch.",
                                             level="WARNING", icon=Icons.STOP,
                                         )
+                                        break
+                                    if len(msg["tool_calls"]) > NATIVE_TOOL_CALL_STREAM_MAX:
+                                        # §5AU C-7: distinct calls, far over what one message may run —
+                                        # stop reading; the complete ones go to the dispatcher, which runs
+                                        # the first and names the rest to the model
+                                        del msg["tool_calls"][NATIVE_TOOL_CALL_STREAM_MAX:]
+                                        stream_finish_reason = "tool_calls"
+                                        pretty_log("Tool-Call Flood",
+                                                   f"more than {NATIVE_TOOL_CALL_STREAM_MAX} different calls in one "
+                                                   "message — reading stopped", level="WARNING", icon=Icons.STOP)
                                         break
                     except Exception as e:
                         logger.debug(f"XML Tool parse text stream chunk error: {type(e).__name__}")
@@ -34107,12 +34391,18 @@ class GhostAgent:
                             )
                             force_final_response = True
                             self.context._breaker_forced_final = True
-                            self.context._breaker_reason = LOOP_REASON_THINK_CAP   # §4OA: named in the fallback
+                            # §4OA: named in the fallback (§5AU C-7: a flood is not thinking)
+                            self.context._breaker_reason = (LOOP_REASON_FLOOD if tool_call_flood_detected
+                                                            else LOOP_REASON_THINK_CAP)
                             # §4KV: recorded like every other breaker that
                             # closes a request (slack-12 printed "ok ·
                             # recovered 1 strike(s)" and carried no stamp).
                             stamp_loop_breaker(self.context, req_id, "thinking_loop")
                             messages.append({"role": "user", "content": blocker_report_alert(
+                                "tool-call flood",
+                                "your last message was a runaway burst of tool calls and none of it "
+                                "ran — no more tool calls will be attempted",
+                                last_user_content, answer_first=True) if tool_call_flood_detected else blocker_report_alert(
                                 "thinking loop",
                                 f"your reasoning entered a self-repeating loop {thinking_cap_events} "
                                 "times this request and was killed each time — no more "
@@ -34153,8 +34443,14 @@ class GhostAgent:
                         "SYSTEM ALERT: Your previous turn emitted a runaway burst of "
                         "tool calls and was killed before any of them ran. "
                         "NOTHING executed and nothing changed — do not assume any of "
-                        "that work happened. Emit ONE tool call now, then STOP and "
-                        "wait for its result before deciding anything else. If you "
+                        "that work happened. "
+                        # R3C-3: the calls may all have been needed ones
+                        + (f"A message may hold at most {TOOL_CALL_BATCH_CEILING} tool calls: send the ones you still need in "
+                           "smaller batches, and wait for the results of each. "
+                           if _over_ceiling_before(strikes) else
+                           "Emit ONE tool call now, then STOP and "
+                           "wait for its result before deciding anything else. ")
+                        + "If you "
                         "were quoting a rule about tool calls, do not quote the "
                         "`<tool_call>` syntax — just make the call. Do not write a "
                         "long <think> block."
@@ -34164,15 +34460,6 @@ class GhostAgent:
                     if tool_call_flood_detected or not _answer_retry:
                         _loop_steer = model_wording(_loop_steer)                     # §4VP: the agent's own sentences only
                     messages.append({"role": "user", "content": _loop_steer})
-                    if execution_failure_count >= 6:
-                        # (§4KV, found in review: the Strike Cap at the top of
-                        # the next iteration tests the same count and aborts
-                        # first — this forced final never generates. Left as
-                        # it was; PROJECT_JOURNAL §4KV, open items.)
-                        pretty_log("Think-Loop Halt", "Forcing final response after repeated thinking loops", icon=Icons.STOP, level="WARNING")
-                        force_final_response = True
-                        self.context._breaker_forced_final = True  # §4JI: a tool call on this forced final IS the no-answer
-                        self.context._breaker_reason = LOOP_REASON_THINKING   # §4VV: named
                     return "continue"
             except TurnCancelled:
                 raise                    # §4RD-c: a Stop, not an LLM failure
@@ -34181,7 +34468,7 @@ class GhostAgent:
                 # "turn outcome ok" and credited every lesson shown in it)
                 final_ai_content = _with_carry(self.context, request_id_context.get(),
                                                "CRITICAL: The upstream LLM server is unreachable. It may have crashed due to memory pressure or is currently restarting. Please wait a moment and try again. "
-                                               + UPSTREAM_ABORT_MARKER)      # §4SB r2: the carried answer first
+                                               + UPSTREAM_ABORT_MARKER + done_before_failure(tools_run_this_turn))      # §4SB r2: the carried answer first
                 pretty_log("System Fault", "Upstream server unreachable", level="ERROR", icon=Icons.FAIL)
                 force_stop = True
                 return "break"
@@ -34227,11 +34514,16 @@ class GhostAgent:
                     if _req_row is not None:
                         last_user = {"role": "user",
                                      "content": _req_row.get("_rendered", _req_row.get("content", ""))}
+                        if not self._refusal_is_read(req_id):
+                            # §5AU r2: nobody to tell that it was too long: 10,000 characters, and the model is told
+                            last_user["content"] = recut_request(_req_row, 10000)
 
                     recovery_msgs = list(system_msgs)
                     if last_user:
+                        # §5AU (B-4): whole. It was cut to its first 10,000 characters, and
+                        # nobody was told
                         safe_user = last_user.copy()
-                        if isinstance(safe_user.get("content"), str) and len(safe_user["content"]) > 10000:
+                        if _req_row is None and isinstance(safe_user.get("content"), str) and len(safe_user["content"]) > 10000:
                             safe_user["content"] = safe_user["content"][:10000] + "\n... [EMERGENCY TRUNCATION] ..."
                         recovery_msgs.append(safe_user)
 
@@ -34259,11 +34551,16 @@ class GhostAgent:
                         # assistant tool_calls) is rejected by strict
                         # chat templates, turning a recoverable overflow
                         # into a hard failure.
-                        _rt_content = _defuse_tool_text(str(real_tool.get("content", ""))[:1000]) + "\n... [EMERGENCY TRUNCATION] ..."
+                        _rt_content = _defuse_tool_text(str(real_tool.get("content", ""))[:1000], real_tool.get("name")) + "\n... [EMERGENCY TRUNCATION] ..."
                         # §4RZ step 5: the record row is plain; when the model's copy carried
                         # the stop note, every rebuilt prompt carries it too (s5-r14; r15: keyed
                         # on the record row itself — a tool_call_id can be "" or repeat)
                         _rt_content += str(real_tool.get("_stop_note") or "")
+                        _rt_call = call_row_for(real_tool, messages)                            # §5AU (B-8)
+                        if _rt_call is not None:
+                            recovery_msgs.append(history_row_for_model(
+                                _rt_call, native_history_on(self.context),
+                                bool(getattr(getattr(self.context, "args", None), "native_tools", False))))
                         recovery_msgs.append(recovered_result_row(                              # §4VO
                             real_tool.get("name", "unknown"), real_tool.get("tool_call_id"), _rt_content,
                             native_history_on(self.context)))
@@ -34284,7 +34581,15 @@ class GhostAgent:
                         _q_sent.insert(0, {"role": "user", "content": _qc})
                     recovery_msgs.extend(_q_sent)
 
-                    recovery_msgs.append({"role": "user", "content": "SYSTEM ALERT: The conversation history was truncated to fit within context limits. Continue task. Assume previous context has been handled."})
+                    # §5AU (B-1): what had just arrived was never read — said by name
+                    _lost = [m for m in messages[first_unread(messages):] if m.get("role") == "tool"]
+                    recovery_msgs.append({"role": "user", "content": "SYSTEM ALERT: The conversation history was truncated to fit within context limits. Continue task. Assume previous context has been handled."
+                                          + ((" Except these results, which had just arrived and which you have NOT read in full: "
+                                              + "; ".join(name_results(_lost[:40], messages))
+                                              + (f"; and {len(_lost) - 40} more" if len(_lost) > 40 else "")
+                                              + (". The tools are closed: answer from what is here, and name what you did not read."
+                                                 if payload.get("tool_choice") == "none"
+                                                 else ". Read what you need of them again, in smaller pieces.")) if _lost else "")})
 
                     # RETRY ONCE with pruned context. `stream` MUST
                     # be off: the turn loop sets payload["stream"]=True
@@ -34326,7 +34631,16 @@ class GhostAgent:
                         # raw CRITICAL/traceback. The task state is intact;
                         # the inputs were just too large to read whole.
                         logger.error("Context overflow recovery failed: %s", retry_e)
-                        final_ai_content = (
+                        _req_cost = _msg_token_cost(_req_row) if _req_row is not None else 0
+                        _budget = self._history_budget_tokens(req_id)
+                        # §5AU (B-4): the message itself is most of the prompt the server refused twice
+                        _req_too_long = (isinstance(retry_e, httpx.HTTPStatusError)
+                                         and getattr(retry_e, "response").status_code == 400
+                                         and isinstance(_budget, int) and _req_cost * 2 > _budget
+                                         and self._refusal_is_read(req_id))
+                        final_ai_content = request_too_long_text(
+                            _req_cost, _content_chars(_req_row.get("content")),
+                            int(getattr(self.context.args, "max_context", 0) or 0)) if _req_too_long else (
                             "I hit my context limit while gathering data for this step — "
                             "the inputs were too large to read all at once, and the automatic "
                             "recovery didn't complete. Nothing is lost: the task and its files "
@@ -34342,7 +34656,8 @@ class GhostAgent:
                     logger.error("upstream HTTP %s: %s", e.response.status_code, e.response.text[:2000])
                     final_ai_content = _with_carry(self.context, request_id_context.get(),
                                                    f"CRITICAL: Upstream error {e.response.status_code} — the model server could "
-                                                   f"not answer this time. Please try again in a moment. " + UPSTREAM_ABORT_MARKER)   # §4SB r2
+                                                   f"not answer this time. Please try again in a moment. " + UPSTREAM_ABORT_MARKER
+                                                   + done_before_failure(tools_run_this_turn))   # §4SB r2
                     pretty_log("System Fault", f"HTTP {e.response.status_code}", level="ERROR", icon=Icons.FAIL)
                     force_stop = True
                     return "break"
@@ -34350,7 +34665,8 @@ class GhostAgent:
                 logger.error("LLM communication failed: %s: %s", type(e).__name__, e)
                 final_ai_content = _with_carry(self.context, request_id_context.get(),
                                                f"CRITICAL: An unexpected error occurred while communicating with the LLM "
-                                               f"({type(e).__name__}). Please try again in a moment. " + UPSTREAM_ABORT_MARKER)   # §4SB r2
+                                               f"({type(e).__name__}). Please try again in a moment. " + UPSTREAM_ABORT_MARKER
+                                               + done_before_failure(tools_run_this_turn))   # §4SB r2
                 pretty_log("System Fault", str(e), level="ERROR", icon=Icons.FAIL)
                 force_stop = True
                 return "break"
@@ -34419,6 +34735,7 @@ class GhostAgent:
         try:
             if not tool_calls:
                 clean_ui = ui_content.strip("` \n\r")
+                _no_answer_shipped = False           # §5AU R2D-4: the reply below is the system's, not the model's
                 # §4SB: the user sent something while THIS answer was being
                 # generated — the inbox accepted it "for the next step", and this
                 # exit would leave it unread (live 2026-10-29 05:38: a message at
@@ -34453,8 +34770,14 @@ class GhostAgent:
                 # narration as the answer. One retry with a hard
                 # directive; a second miss ships an honest fallback
                 # built from the last evidence instead of the beats.
+                _so_far = final_ai_content
+                if (_steer_latch.carried_tail
+                        and _real_tool_rows(tools_run_this_turn) > _steer_latch.carried_rows):
+                    # §5AU R3D-2: a tool ran since the promise — the draft it stood in is not this reply's answer
+                    _pc = _po_carry(self.context, request_id_context.get())
+                    _so_far = str(final_ai_content or "").replace(str(_pc[1]), "", 1) if _pc else final_ai_content
                 if is_final_generation and (
-                        _forced_final_has_no_answer(clean_ui, final_ai_content,
+                        _forced_final_has_no_answer(clean_ui, _so_far,
                                                     request=str(last_user_content or ""))
                         # §4IG: on a breaker-forced / reserved report turn a
                         # tool call IS the no-answer — the model went back
@@ -34497,6 +34820,7 @@ class GhostAgent:
                         # §4QA r3: a closed task is finished — "NOT finished" was false
                         task_closed=bool(_CLOSE_ENDS_TURN and _proj_task_closed_this_req))
                     clean_ui = ui_content.strip("` \n\r")
+                    _no_answer_shipped = True
                     # §4PO r3 M2: an answer the loop carried is still the answer
                     _pc = _po_carry(self.context, request_id_context.get())
                     final_ai_content = (str(_pc[1]) if _pc else "")
@@ -34517,10 +34841,10 @@ class GhostAgent:
                     clean_ui = ui_content.strip("` \n\r")
                 # §4XP: the final-reply steers (core/final_steers.py) — at most one, then the model generates again
                 _fs_out = await _final_reply_steer(
-                    self, "reply", latch=_steer_latch, msg=msg, final_ai_content=final_ai_content, req_id=req_id,
+                    self, latch=_steer_latch, msg=msg, final_ai_content=final_ai_content, req_id=req_id,
                     clean_ui=clean_ui, ui_content=ui_content, last_user_content=last_user_content, turn=turn,
                     max_turns=effective_max_turns, is_final=is_final_generation, forced=force_final_response,
-                    stop=force_stop, tools_run=tools_run_this_turn, raw_called=raw_tools_called, messages=messages)
+                    stop=force_stop, tools_run=tools_run_this_turn, messages=messages)
                 if _fs_out is not None:
                     final_ai_content = _fs_out
                     return "continue"
@@ -34546,7 +34870,8 @@ class GhostAgent:
                         final_ai_content = _with_carry(self.context, request_id_context.get(),
                                                        "CRITICAL: Upstream error — the model server returned empty replies "
                                                        "(it may be out of memory or restarting). Please try again in a moment. "
-                                                       + UPSTREAM_ABORT_MARKER)      # §4SB r2
+                                                       + UPSTREAM_ABORT_MARKER
+                                                       + done_before_failure(tools_run_this_turn))      # §4SB r2
                         force_stop = True
                         return "break"
                     return "continue"
@@ -34566,16 +34891,16 @@ class GhostAgent:
                     _forget_wall(strikes)   # §4UR-w r4: the latest strike is not a wall
                     return "continue"
 
-                # §4XP: the final-reply steers (core/final_steers.py) — at most one, then the model generates again
-                _fs_out = await _final_reply_steer(
-                    self, "after_recovery", latch=_steer_latch, msg=msg, final_ai_content=final_ai_content, req_id=req_id,
-                    clean_ui=clean_ui, ui_content=ui_content, last_user_content=last_user_content, turn=turn,
-                    max_turns=effective_max_turns, is_final=is_final_generation, forced=force_final_response,
-                    stop=force_stop, tools_run=tools_run_this_turn, raw_called=raw_tools_called, messages=messages)
-                if _fs_out is not None:
-                    final_ai_content = _fs_out
-                    return "continue"
-                if ui_content:
+                _pc = (_po_carry(self.context, request_id_context.get())
+                       if _steer_latch.carried_tail is not None else None)
+                if _pc:
+                    # §5AU D-4: the reply a steer interrupted and this one, as ONE answer (never lost, never twice)
+                    from .final_steers import merge_carried
+                    final_ai_content = merge_carried(
+                        final_ai_content, str(_pc[1]), _steer_latch.carried_tail, ui_content,
+                        acted=_real_tool_rows(tools_run_this_turn) > _steer_latch.carried_rows,
+                        stopped=_no_answer_shipped)
+                elif ui_content:
                     ui_content = ui_content.replace("\r", "")
                     if final_ai_content and not final_ai_content.endswith("\n\n"):
                         final_ai_content += "\n\n"
@@ -34607,6 +34932,7 @@ class GhostAgent:
                 # as its turn-state twin does (s2-r5) — an addition in another
                 # language forced a regeneration in the request's language
                 if (repair_round < self._MAX_VERIFIER_REPAIRS
+                        and turn + 1 < effective_max_turns          # §5AU: a turn left to write it in
                         and not _queued_delivered_any()
                         and os.getenv("GHOST_REPLY_LANGUAGE_REPAIR", "1")
                         .strip().lower() not in ("0", "false", "no", "off")):
@@ -34661,6 +34987,8 @@ class GhostAgent:
                         _repair_reentry_active = True
                         _repair_reentry_tools_at = _real_tool_rows(tools_run_this_turn)
                         _repair_reentry_rows_at = len(tools_run_this_turn or [])
+                        # §5AU: the right answer in the wrong language, kept for an exit that writes no other
+                        _po_note_carry(self.context, request_id_context.get(), 0, final_ai_content)
                         final_ai_content = ""
                         _verdict_is_fresh = False
                         _verifier_verdict_cache = None
@@ -34687,7 +35015,8 @@ class GhostAgent:
                 # are never "repaired".
                 if (repair_round < self._MAX_VERIFIER_REPAIRS
                         and not force_stop
-                        and execution_failure_count == 0):
+                        and execution_failure_count == 0
+                        and not getattr(self.context, "_failure_cap_note", "")):     # §5AU R3D-1: closed by the cap
                     # Async-critic mode skips the BLOCKING verdict (it
                     # stays deferred to the post-loop gate, off the
                     # critical path) — but NOT the unverified-mutation
@@ -34768,7 +35097,8 @@ class GhostAgent:
                                 include_informational_bookkeeping=False)
                                 or _find_substantive_tool_for_verifier(
                                     tools_run_this_turn))
-                            _unverified = _is_unverified_mutation(_lt) or bool(_claim_directive)
+                            _untested_write = _never_run(_lt, _judge_text)
+                            _unverified = _untested_write or bool(_claim_directive)
                             # #18: bounded verdict await at loop-exit.
                             # The critic runs on the OFF-HOST model, so
                             # this wait costs the MAIN slot nothing — and
@@ -34931,7 +35261,7 @@ class GhostAgent:
                                  or _vr.verdict == _VV.UNCERTAIN
                                  or (_vr.verdict == _VV.CONFIRMED
                                      and _vr.confidence < 0.7))
-                                and _is_unverified_mutation(_lt)
+                                and _never_run(_lt, _judge_text)
                             ) or bool(_claim_directive)
                         if _refuted and (_refute_is_image_only(_vr)
                                          or (not verifier_judge_enabled()
@@ -35007,6 +35337,16 @@ class GhostAgent:
                             type(_rep_exc).__name__, _rep_exc,
                         )
                         _do_repair = False
+                    from .turn_facts import facts_for as _facts_for
+                    _cut_by = str(_facts_for(self.context, str(req_id or "")).get("turn_cut") or "")
+                    if _do_repair and (turn + 1 >= effective_max_turns or _cut_by):
+                        # §5AU: no room to work in. A repair here threw the report of the
+                        # reserved turn away, and no turn was left to write another; the
+                        # finalize checks say what is wrong with it
+                        pretty_log("Verifier Gate", f"{_crit[:100]} — no repair round: "
+                                   + (f"{_cut_by} took the last turn" if _cut_by else "no turn is left"),
+                                   icon=Icons.VERIFIER_LAB, level="WARNING")
+                        _do_repair = False
                     # §4F Phase 3b: adaptive best-of-N on the
                     # verifier's WOBBLE BAND (GHOST_TTS_ADAPTIVE_BON,
                     # default OFF). Only when NOT repairing — hard
@@ -35040,7 +35380,8 @@ class GhostAgent:
                         messages.append(msg)
                         messages.append({"role": "user", "content": _directive})
                         repair_round += 1
-                        force_final_response = False
+                        # §5AU: a refuted answer with one turn left is written again, not worked on
+                        force_final_response = bool(_refuted and turn + 2 >= effective_max_turns)
                         _repair_reentry_active = True
                         cross_turn_repeat_hits = 0    # a repair round is a fresh attempt (§4KL)
                         # The repair has its tools back: the breaker's report
@@ -35324,6 +35665,7 @@ class GhostAgent:
     async def handle_chat(self, body: Dict[str, Any], background_tasks, request_id: Optional[str] = None,
                           requester_role: str = "", requester_member: str = "", scope=None):
         req_id = request_id or str(uuid.uuid4())[:8]
+        _history_refresh = body.pop("_history_refresh", None) if isinstance(body, dict) else None    # §5AU: the chat route's
         token = request_id_context.set(req_id)
         # §5AT r2 F4: a probe turn is the probe ROOT of every turn it starts (a `sub-…` leaf's id read as
         # background and wrote into the owner's project) — `utils.logging.request_kind`
@@ -35488,6 +35830,7 @@ class GhostAgent:
         # exception in sys.exc_info() here — not this request's end
         import sys as _sys_req
         _exc_before_request = _sys_req.exc_info()[1]
+        _held_lock = False                     # §5AU: a request stopped in the queue owns none of the live state
         try:
             if self.agent_semaphore.locked():
                 # §4MU: a wait on the turn lock was invisible — "request
@@ -35495,6 +35838,7 @@ class GhostAgent:
                 pretty_log("Turn Queue", f"[{str(req_id)[:8]}] waiting for the turn in progress to finish",
                            icon=Icons.RETRY)
             async with self._turn_lock(req_id):
+                _held_lock = True
                 _turn_reg.mark_running(req_id)
                 # A cancel that landed while we were queued: stop before doing
                 # any work (the flag is set; the task may not have been killed
@@ -35524,6 +35868,11 @@ class GhostAgent:
                     # §4SD: a finite client timeout is a hard limit (stopped in the finally)
                     _hard_watch = _glog.spawn_bg(watch_hard_limit(str(req_id), _turn_reg, client_s=_cdl),
                                                name="hard-limit", service=True)
+                if callable(_history_refresh):
+                    # §5AU: the route read this conversation before the wait for the lock; what the
+                    # request in front stored meanwhile belongs to this one's history
+                    await _unless_stopped(_history_refresh, lambda: _turn_reg.is_cancelled(req_id))
+                    _conv_user_turns_ctx.set(_count_user_turns(body.get("messages")))
                 messages, model, stream_response = body.get("messages", []), body.get("model", "qwen3.8-27b"), body.get("stream", False)
                 if requester_is_member():
                     # A member's turn does not stream (R8): the streamed drain
@@ -35555,9 +35904,10 @@ class GhostAgent:
                 # writes it: a late verdict that lands first is deferred to
                 # that write instead of finding no record (2026-09-13).
                 self._mark_trajectory_in_flight(current_trajectory_id)
+                _active_turn.trajectory_id = current_trajectory_id       # §5AU: for the shutdown's row
 
-                if len(messages) > 500:
-                    messages = [m for m in messages if m.get("role") == "system"] + messages[-500:]
+                # §5AU (B-7): the start of a long conversation is left out here, and the model is told
+                messages, _rows_left_out = prompt_window(messages)
                 for m in messages:
                     if isinstance(m.get("content"), str): m["content"] = m["content"].replace("\r", "")
 
@@ -35570,6 +35920,15 @@ class GhostAgent:
                 # long sessions → queued corrections never matched and were
                 # silently dropped.
                 _stable_conv_fp = self._conversation_fingerprint(messages)
+                self._note_request_conversation(req_id, _stable_conv_fp)       # §5AU D-8
+
+                _too_long = "" if _owner_rule_banner_ctx.get() else await self._request_too_long_reply(messages, req_id)
+                if _too_long:
+                    # §5AU (B-4): the owner is told, with the numbers; no model call, nothing is run
+                    pretty_log("Message Too Long", "the message does not fit the model's window — not read, the "
+                               "user was told", icon=Icons.WARN, level="WARNING")
+                    self._note_trivial_reply(req_id)
+                    return _too_long, int(datetime.datetime.now().timestamp()), req_id
 
                 # Async-critic deferred correction: if a prior turn's
                 # post-response verdict refuted that answer, surface the
@@ -35611,7 +35970,7 @@ class GhostAgent:
                 # marks rows: client-sent keys of this kind are dropped first.
                 for _m in messages:
                     if isinstance(_m, dict):
-                        for _k in ("_queued", "_request", "_rendered", "_summary", "_summary_text", "_foreign",
+                        for _k in ("_queued", "_request", "_rendered", "_summary", "_summary_text", "_foreign", "_whole",
                                    _step_memory.THINK_ROW_KEY):
                             _m.pop(_k, None)
                 _req_row = next((m for m in reversed(messages)
@@ -35750,6 +36109,7 @@ class GhostAgent:
                 # §4ID: the breaker-closed flag is per-request (§4UY C5: the futility steer and its flags are gone)
                 self.context._breaker_forced_final = False
                 self.context._breaker_reason = None
+                self.context._failure_cap_note = ""                # §5AU D-2
                 self.context._report_write_used = False            # §4OE-1b: per request (review CRIT 1)
                 self.context._report_write_paths = None
                 self.context._report_write_rows_at = 0             # §4OG-4 (g)
@@ -35843,8 +36203,7 @@ class GhostAgent:
 
                 # Repro-first nudge for bug reports. Injected BEFORE the
                 # first LLM call so the very first action is an
-                # observation, not a theory. Suppressed in simulations
-                # (same flag as the meta-task nudge).
+                # observation, not a theory. Suppressed in simulations.
                 if (_is_bug_report_intent(lc)
                         and not getattr(self, "suppress_meta_task_nudges", False)):
                     pretty_log(
@@ -36177,7 +36536,13 @@ class GhostAgent:
                         m["content"] = stable_system_prompt
                         break
 
-                messages = self.process_rolling_window(messages, self.context.args.max_context)
+                _window_budget = self._history_budget_tokens(req_id)
+                messages = self._cut_request_to_fit(messages, _window_budget)
+                if is_screen_turn() and sum(_msg_token_cost(m) for m in messages) >= _window_budget:
+                    messages = _screen_turn.without_earlier_pictures(messages)      # §4YN: they go before any message does
+                _rows_before = sum(1 for m in messages if m.get("role") != "system")
+                messages = self.process_rolling_window(messages, _window_budget)
+                _rows_left_out += max(0, _rows_before - sum(1 for m in messages if m.get("role") != "system"))
 
                 final_ai_content, created_time = "", int(datetime.datetime.now().timestamp())
                 force_stop, seen_tools, tool_usage, last_was_failure = False, set(), {}, False
@@ -36192,9 +36557,9 @@ class GhostAgent:
                 # process-global `context.cached_sandbox_state`).
                 request_sandbox_state = None
                 raw_tools_called = set()
-                # §4XP P4: the final-reply steers' once-flags for this request — announced work, notify, promise,
-                # checklist (meta_task); each steer fires at most once per request, never loops. Image and filler
-                # latch by scanning the messages, look by the agent's request set (core/final_steers.py).
+                # §4XP P4: the final-reply steers' once-flags for this request — announced work, promise; each
+                # steer fires at most once per request, never loops. Filler latches by scanning the messages, look
+                # by the agent's request set (core/final_steers.py).
                 from .final_steers import Latch as _SteerLatch
                 _steer_latch = _SteerLatch()
                 execution_failure_count = 0
@@ -36251,6 +36616,7 @@ class GhostAgent:
                 # §4IC: set when the last budget turn was turned into a report
                 # turn — the exhaustion note then labels a REPORT, not a dump.
                 _report_turn_forced = False
+                _cap_rounds = 0                              # §5AU D-2: loop passes since the failure cap was reached
                 # Pre-bind: `payload` is (re)built each LLM iteration, but a
                 # deterministic-dispatch exit can reach finalization without one;
                 # FinalizeState construction must never hit an unbound name.
@@ -36410,29 +36776,56 @@ class GhostAgent:
                     _verdict_is_fresh = False
                     _final_len_at_turn_start = len(final_ai_content or "")
 
-                    # Differentiated strike budgets: structural failures
-                    # (logic errors, assertion failures) get 6 strikes, while
-                    # transient failures (timeouts, connection errors) get a
-                    # separate budget of 4 strikes (they auto-resolve). The
-                    # combined cap is 8 total failures of any kind.
+                    # The failure cap: 6 structural failures, or 8 of any kind (transient ones resolve
+                    # themselves more often). §5AU D-2: ONE cap, and it ends in a report. There were two on
+                    # the same count: the dispatcher asked for "a final response explaining the situation" and
+                    # this one ended the loop before the model could write it, so the owner got a canned "I hit
+                    # a hard limit" and everything the turn had found out was lost. Now the model writes the
+                    # report, tools off; the canned text is only for a report call that gives nothing.
                     total_failures = execution_failure_count + transient_failure_count
-                    if execution_failure_count >= 6 or total_failures >= 8:
-                        pretty_log("Strike Cap", f"structural={execution_failure_count}, transient={transient_failure_count} — aborting turn loop.", icon=Icons.STOP, level="WARNING")
-                        messages.append({"role": "user", "content": "SYSTEM ALERT: You have failed too many times. The task cannot be completed."})
+                    if execution_failure_count >= 6 or total_failures >= 8 or strikes.same_result_stop:   # (R3D-1)
                         # §4UR-w r3: only the STRUCTURAL arm on a wall that itself
                         # repeated (one stray wall after 7 argument errors is not
                         # what ended the turn); the transient arm never
                         _cap_wall = (str(getattr(strikes, "last_wall", "") or "")
                                      if execution_failure_count >= 6
                                      and int(getattr(strikes, "last_wall_count", 0) or 0) >= 2 else "")
-                        final_ai_content = _with_abort_note(
-                            final_ai_content,
-                            # §4UR-w r2 M1: a turn that ends on a who-may-act wall is
-                            # told so — "rephrase it" was wrong advice for a refusal
-                            # no rewording passes
-                            _strike_cap_note(_cap_wall, strikes, total_failures))
-                        _note_turn_cut(self.context, req_id, "the strike cap")   # §4WN (C1)
-                        break
+                        _cap_rounds += 1
+                        _cap_failed = _failed_steps(tools_run_this_turn, total_failures)
+                        _cap_why = (f"one look gave the same result {strikes.same_result_stop} times, whatever was changed "
+                                    "in between, which is the limit" if strikes.same_result_stop else
+                                    f"{_cap_failed} steps of this request failed, which is the limit")
+                        if _cap_rounds == 1:
+                            pretty_log("Failure Cap", f"structural={execution_failure_count}, transient="
+                                       f"{transient_failure_count} — the next step is the report, tools off",
+                                       icon=Icons.STOP, level="WARNING")
+                            self.context._failure_cap_note = _strike_cap_note(_cap_wall, strikes, total_failures,
+                                                                              _cap_failed)
+                            _note_turn_cut(self.context, req_id, "the strike cap")   # §4WN (C1)
+                            try:      # the late episode write cannot re-derive this (the transient arm is not there)
+                                from . import turn_facts as _tf
+                                _tf.record(self.context, str(req_id or ""), failure_cap_hit=True)
+                            except Exception as _e:  # noqa: BLE001
+                                logger.debug("failure-cap fact not recorded: %s", _e)
+                            if not force_final_response:
+                                force_final_response = True
+                                _report_turn_forced = True
+                                self.context._breaker_forced_final = True  # §4JI: a tool call on this final IS the no-answer
+                                self.context._breaker_reason = (                                           # §4OA
+                                    "the same look kept giving the same result" if strikes.same_result_stop
+                                    else "too many tool calls failed in this turn")
+                                messages.append({"role": "user", "content": blocker_report_alert(
+                                    "too many failures", _cap_why
+                                    # §4UR-w r2 M1: a who-may-act wall — "rephrase it" is wrong advice there
+                                    + (f". The last was refused on who may do it: {_cap_wall[:300]} "
+                                       "Rewording does not change that; it has to come from the user directly"
+                                       if _cap_wall else ""),
+                                    last_user_content)})
+                        elif _cap_rounds > FAILURE_CAP_REPORT_ROUNDS or not force_final_response:
+                            # the report call never gave a reply (or a repair round took the cap's own close away)
+                            pretty_log("Failure Cap", "no report came — the turn ends on the stored note",
+                                       icon=Icons.STOP, level="WARNING")
+                            break                        # (the note goes under what there is, as under every end)
 
                     turn_is_conversational = is_conversational and turn == 0
 
@@ -36667,17 +37060,7 @@ class GhostAgent:
                     # threshold below uses the same figure so the graduated
                     # governor fires before the destructive recovery does.
                     _ctx_cap = int(getattr(self.context.args, "max_context", 0) or 0)
-                    # Reserve headroom for the per-turn injection, but only ramp
-                    # it in ABOVE 32k — a real production window (240k) reserves
-                    # the full ~24k, while a small/mock context (the injection
-                    # is negligible there anyway) keeps its full budget so the
-                    # reserve never lowers a tiny threshold and perturbs
-                    # compaction timing.
-                    _injection_reserve = min(
-                        _INJECTION_RESERVE_TOKENS, max(0, _ctx_cap - 32000))
-                    _history_budget = (
-                        max(1000, _ctx_cap - _injection_reserve - self._state_anchor_extra_tokens(req_id))
-                        if _ctx_cap else self.context.args.max_context)
+                    _history_budget = self._history_budget_tokens(req_id)
                     if is_screen_turn() and sum(_msg_token_cost(m) for m in messages) >= _history_budget:
                         messages = _screen_turn.without_earlier_pictures(messages)      # §4YN: no detail is lost by that
                     _pre_prune_tokens = _estimate_messages_tokens(_step_memory.drop_thinking(messages))   # §4XR: thinking alone is no lost detail
@@ -36687,6 +37070,9 @@ class GhostAgent:
                     # without a steer the model keeps bulk-reading, re-reads
                     # what compaction destroyed, and spirals (xrick session:
                     # 60 file reads, 2 compactions, 25+ min, dead turn).
+                    _unread_note = shortened_unread_note(messages)      # §5AU (B-1)
+                    if _unread_note:
+                        messages.append({"role": "user", "content": _unread_note})
                     if _ctx_cap and _pre_prune_tokens > _history_budget:
                         context_pressure_steers += 1
                         if context_pressure_steers == 1:
@@ -36901,6 +37287,8 @@ class GhostAgent:
                     # resolution; minute precision keeps the block byte-stable
                     # across the turns of a single request so the cache holds.
                     _ds_parts.append(("time", f"### DYNAMIC SYSTEM STATE\nCURRENT TIME: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')} (Day: {datetime.datetime.now().strftime('%A')})\n\n"))
+                    if _rows_left_out:
+                        _ds_parts.append(("earlier_messages", EARLIER_MESSAGES_NOTE))     # §5AU (B-2, B-7)
                     _ds_parts.append(("scrapbook", f"SCRAPBOOK:\n{scratch_data}\n\n"))
                     try:                                                               # §4OE-1
                         from .task_state import (render_task_state as _rts, recall_state_of_work as _rsow,
@@ -37470,7 +37858,12 @@ class GhostAgent:
                     self._note_prompt_reuse(payload, req_id)            # §4VW: an avoidable re-read, named
                     pretty_log("LLM Request", f"Turn {turn+1} | Temp {_temp_label(sampling_params)}", icon=Icons.LLM_ASK)
 
-                    if is_final_generation and stream_response:
+                    # §5AU R2D-4: after a steer the reply is joined to the draft (`merge_carried`) before the owner gets
+                    # it — the internal path does that, and the client's reply tap shows its tokens; streamed raw from
+                    # here, the draft and the new reply went out as they were. R3D-2: the failure cap's report too, so
+                    # the stop note stands under it in one place and the record holds what was shown
+                    if (is_final_generation and stream_response and _steer_latch.carried_tail is None
+                            and not getattr(self.context, "_failure_cap_note", "")):
                         payload["stream"] = True
                         # Capture outer variables to prevent NameError when finally block deletes them
                         stream_messages_snapshot = list(messages[-10:])
@@ -37784,9 +38177,11 @@ class GhostAgent:
                         effective_max_turns,
                         report_forced=bool(locals().get("_report_turn_forced", False)),
                         project_active=bool(self._captured_project_id()),
-                    ) + (final_ai_content or "")
+                    ) + _with_carry(self.context, request_id_context.get(), final_ai_content)   # §5AU: a kept draft too
                     _turn_budget_exhausted = True
 
+                final_ai_content = _with_stop_note(                                      # §5AU R3D-2: every end
+                    getattr(self.context, "_failure_cap_note", ""), final_ai_content)
                 # §4RZ: no step boundary comes after the loop — a message posted
                 # during finalize is refused (the client sends it normally)
                 _turn_reg.close_inbox(req_id, _active_turn)
@@ -37794,6 +38189,7 @@ class GhostAgent:
                 # #5 step 3: the finalization chain lives in _finalize_and_return
                 # (verbatim extraction; FinalizeState is read-only inputs — see the
                 # method docstring). Its return IS the old inline return.
+                _active_turn.finalizing = True         # §5AU: the answer is written — a hang-up no longer cancels it
                 return await self._finalize_and_return(FinalizeState(
                     body=body,
                     created_time=created_time,
@@ -37833,6 +38229,9 @@ class GhostAgent:
             try:
                 _kept = str(locals().get("final_ai_content") or "")
                 _mid = getattr(_tc, "partial", None)                  # §4RD-c: stopped mid-generation
+                _pc = _po_carry(self.context, request_id_context.get())
+                if _pc and str(_mid or "").strip() and getattr(locals().get("_steer_latch"), "carried_tail", None):
+                    _kept = _kept.replace(str(_pc[1]), "", 1)         # §5AU R3D-m5: the draft of a promise is not this reply
                 # r1 M1: an answer an earlier round kept (§4PO, §4LH) stays first
                 # r3: alone, the shown text is kept byte for byte, so the
                 # tap commits it (a stripped space read as a rewrite: retract + resend)
@@ -37847,20 +38246,15 @@ class GhostAgent:
                 _partial = _slm(_partial)
             except Exception:  # noqa: BLE001
                 pass
-            _note = f"_(Turn cancelled: {_tc.reason}.)_"
-            _content = (f"{_partial}\n\n{_note}" if _partial.strip()
-                        else f"{_note} No output was produced before the "
-                             f"cancellation.")
-            if str(_tc.reason or "").startswith(HARD_LIMIT_REASON):
-                _hl_files = hard_limit_files_line(locals().get("tools_run_this_turn"))   # §4SD: what exists now
-                _content = f"{_content}\n\n{_hl_files}" if _hl_files else _content
+            _content = (_partial if _partial.strip() else "") + cancel_note(
+                _tc.reason, locals().get("tools_run_this_turn"), has_text=bool(_partial.strip()))
             # §4IB: a cancelled turn is still a turn — record it.
             self._record_aborted_turn(
                 req_id=req_id, reason=f"cancelled: {_tc.reason}",
                 messages=locals().get("messages"),
-                user_request=str(locals().get("last_user_content") or ""),
+                user_request=str(locals().get("last_user_content") or _asked_in(body)),
                 model=str(locals().get("model") or ""),
-                partial=_partial)
+                partial=_partial, trajectory_id=str(locals().get("current_trajectory_id") or ""))
             return _content, int(datetime.datetime.now().timestamp()), req_id
 
         except asyncio.CancelledError:
@@ -37887,10 +38281,41 @@ class GhostAgent:
                 reason=("cancelled: stopped before the turn reached a check" if _stopped
                         else "cancelled: client disconnected or process shutdown"),
                 messages=locals().get("messages"),
-                user_request=str(locals().get("last_user_content") or ""),
+                user_request=str(locals().get("last_user_content") or _asked_in(body)),
                 model=str(locals().get("model") or ""),
                 partial=str(locals().get("final_ai_content") or ""),
+                trajectory_id=str(locals().get("current_trajectory_id") or ""),
                 marker="[ATTEMPT_ABORTED_TURN]" if _stopped else interruption_marker(req_id))
+            raise
+
+        except Exception as _err:
+            # §5AU: a defect of ours ended the request. It still travels (a sub-agent's
+            # caller reads it as before); the row is booked failed, and what the owner
+            # may be told goes with it: the answer, when only the last checks broke,
+            # or what was done. Never to a member or a public channel: the finalize
+            # that raised is also what keeps private text out of those.
+            logger.error("request %s ended by an internal error: %s: %s", req_id,
+                         type(_err).__name__, _err, exc_info=True)
+            _draft = str(locals().get("final_ai_content") or "")
+            if not work_hidden():
+                try:
+                    if _active_turn.finalizing and _draft.strip():
+                        from .reply_smoothing import delivery_view as _dv
+                        from .quote_bound import strip_leftover_markers as _slm_e
+                        _err.ghost_answer = _slm_e(_dv(
+                            _draft, locals().get("tools_run_this_turn") or [],
+                            pre_tool_segments=getattr(self.context, "_pre_tool_segments", None)))
+                    _err.ghost_done = steps_done(locals().get("tools_run_this_turn"))
+                except Exception as _dv_exc:  # noqa: BLE001
+                    logger.warning("no answer kept for the failed request %s: %s: %s", req_id,
+                                   type(_dv_exc).__name__, _dv_exc)
+            self._record_aborted_turn(
+                req_id=req_id, reason=f"internal error ({type(_err).__name__})",
+                messages=locals().get("messages"),
+                user_request=str(locals().get("last_user_content") or _asked_in(body)),
+                model=str(locals().get("model") or ""),
+                partial=str(getattr(_err, "ghost_answer", "") or _draft),
+                trajectory_id=str(locals().get("current_trajectory_id") or ""))
             raise
 
         finally:
@@ -37982,7 +38407,8 @@ class GhostAgent:
                 # (the budget must stay armed during the drain, so it is
                 # excluded here via the same ownership flag).
                 try:
-                    self.context._read_budget = None
+                    if _held_lock:                          # §5AU: else it is the running request's
+                        self.context._read_budget = None
                 except Exception:
                     pass
             try:                                                                       # §4OE-1
@@ -37991,6 +38417,8 @@ class GhostAgent:
                 _sow_sid = str((body or {}).get("session_id") or "") if isinstance(body, dict) else ""
                 _sow_runs = locals().get("tools_run_this_turn") or []
                 _sow_why = ("the turn was cancelled" if locals().get("_turn_cancelled_reason")
+                            else (_why_early or "it ended early")                       # §5AU: a hang-up, a shutdown, an error
+                            if locals().get("_exc_now") is not None
                             else (str(getattr(self.context, "_breaker_reason", "") or "") or "it ran out of its budget")
                             if getattr(self.context, "_breaker_forced_final", False)
                             else "")
@@ -38000,9 +38428,10 @@ class GhostAgent:
                         pretty_log("State Of Work", f"persisted for session {_sow_sid[:24]} ({len(_sow_runs)} tool rows; {_sow_why[:60]})",
                                    icon=Icons.BRAIN_CTX, durable_only=True)                 # §4OG-4 (l)
                 elif _sow_sid and getattr(self.context, "_sow_shown_sid", "") == _sow_sid:
-                    _sow_clear(getattr(self.context, "scratchpad", None), _sow_sid)   # §4OG-4 (g): shown this request, then gone
-                    pretty_log("State Of Work", f"cleared for session {_sow_sid[:24]} (it was shown this request)",
-                               icon=Icons.BRAIN_CTX, durable_only=True)
+                    if _held_lock and not _sow_why:          # §5AU: shown to a request that ended early — still needed
+                        _sow_clear(getattr(self.context, "scratchpad", None), _sow_sid)   # §4OG-4 (g): shown this request, then gone
+                        pretty_log("State Of Work", f"cleared for session {_sow_sid[:24]} (it was shown this request)",
+                                   icon=Icons.BRAIN_CTX, durable_only=True)
                 if _sow_sid and _sow_runs and not requester_is_member() and not reply_is_public():   # §4XR
                     from ..utils.provenance import untrusted_seen as _outside_seen
                     _step_memory.store_last_work(
@@ -38011,7 +38440,8 @@ class GhostAgent:
                             _sow_runs, ask=str(locals().get("last_user_content") or ""),
                             outside=bool(_outside_seen(req_id) or _outside_seen(request_id_context.get())),
                             at=datetime.datetime.now().strftime("%H:%M")))
-                self.context._sow_shown_sid = ""                                   # reader 3 m1: a queued Stop raises before the start block
+                if _held_lock:                                                     # §5AU
+                    self.context._sow_shown_sid = ""                               # reader 3 m1: a queued Stop raises before the start block
                 _frs(req_id); _frs(request_id_context.get())            # the registry may uniquify req_id
                 if not _stream_owns_unregister:                           # §4OG-1 (h): receipts are per request —
                     from ..tools.file_system import forget_request_receipts as _ffr   # a streamed turn's report write
@@ -38112,8 +38542,25 @@ class GhostAgent:
             return ""
         return hashlib.md5(norm.encode("utf-8")).hexdigest()
 
-    def _stash_trajectory_for_correction_lookup(self, traj) -> None:
-        """Cache ``traj`` keyed by its ``final_response`` fingerprint
+    def _note_request_conversation(self, req_id, conv_fp: str) -> None:
+        """§5AU D-8: which conversation a request belongs to — read when its turn is recorded, which on a streamed
+        reply is after the request's own scope is gone and `messages` has been pruned."""
+        d = getattr(self, "_conv_fp_by_req", None)
+        if d is None:
+            d = self._conv_fp_by_req = {}
+        d.pop(str(req_id or ""), None)
+        d[str(req_id or "")] = str(conv_fp or "")
+        while len(d) > 256:
+            d.pop(next(iter(d)), None)
+
+    def _correction_key(self, conv_fp, reply) -> str:
+        """§5AU D-8: a recorded turn is found by its CONVERSATION and its reply. By the reply alone, two chats that
+        both got "Done." shared one entry, and correcting the first marked the second's turn failed. "" = no key."""
+        fp = self._response_fingerprint(reply) if reply else ""
+        return f"{conv_fp}|{fp}" if fp and conv_fp else ""
+
+    def _stash_trajectory_for_correction_lookup(self, traj, conv_fp: str = "") -> None:
+        """Cache ``traj`` keyed by its conversation and its ``final_response``
         so the next user turn can locate it via ``messages[-2]``.
 
         Bounded LRU on ``self.context._recent_trajectories_for_correction``
@@ -38137,7 +38584,7 @@ class GhostAgent:
         if cache is None:
             cache = OrderedDict()
             self.context._recent_trajectories_for_correction = cache
-        fp = self._response_fingerprint(traj.final_response)
+        fp = self._correction_key(conv_fp, traj.final_response)
         if not fp:
             return
         if fp in cache:
@@ -38945,7 +39392,7 @@ class GhostAgent:
             prev = next((m.get("content") for m in reversed(list(messages or [])[:-1])
                          if isinstance(m, dict) and m.get("role") == "assistant"
                          and isinstance(m.get("content"), str) and m.get("content").strip()), "")
-            fp = self._response_fingerprint(prev) if prev else None
+            fp = self._correction_key(self._conversation_fingerprint(messages), prev)
             return bool(fp) and changed_mid_turn(cache.get(fp))
         except Exception:  # noqa: BLE001
             return False
@@ -38969,8 +39416,8 @@ class GhostAgent:
 
         Conditions (all must hold; on any miss this is a no-op):
           - ``ctx.trajectory_collector`` is wired
-          - we have a stashed trajectory whose response fingerprint
-            matches the previous assistant message in ``messages``
+          - we have a stashed trajectory of THIS conversation whose
+            response matches the previous assistant message in ``messages``
           - ``classify_user_correction`` returns ``is_correction=True``
 
         Side effects when promotion fires:
@@ -39003,7 +39450,7 @@ class GhostAgent:
         if not prev_assistant:
             return
 
-        fp = self._response_fingerprint(prev_assistant)
+        fp = self._correction_key(self._conversation_fingerprint(messages), prev_assistant)
         if not fp:
             return
 
@@ -39190,6 +39637,14 @@ class GhostAgent:
         _proj_task_closed_this_req = ss._proj_task_closed_this_req
         _turn_reg = ss._turn_reg
         pressure_lockdown = ss.pressure_lockdown
+        # §5AU: this request's own budget. The drain ends after the turn lock is
+        # released: a budget another request armed since is not this one's to clear.
+        _own_read_budget = getattr(self.context, "_read_budget", None)
+        _carried = _po_carry(self.context, req_id)       # §5AU: an answer the loop kept for a round that writes none
+
+        def _kept_first(text: str) -> str:
+            kept = str(_carried[1] or "").strip() if _carried else ""
+            return text if not kept or kept in (stream_prefix or "") else kept + "\n\n" + text
 
         # ⚠ captured while this is still the turn's own execution (and
         # healed) — the drain's fallback when the snapshot tag mismatches.
@@ -39214,7 +39669,6 @@ class GhostAgent:
             # could backfill PASS). Track it so the partial is marked
             # truncated.
             stream_aborted = False
-            _cancel_cut = False   # § finalize/stream R1 B-5: user cancel cut
             loop_detected = False
 
             # NEW: Flush intermediate text to the UI as the first stream chunk
@@ -39313,19 +39767,21 @@ class GhostAgent:
 
             _saw_reasoning = False          # §4KP: the reasoning channel spoke first
             _unparsed_decided = False
-            async for chunk in _stream_or_abort_frames(
-                    self.context.llm_client.stream_chat_completion(
-                        payload, use_coding=has_coding_intent)):
-                if loop_detected: break
-                # Cooperative cancel boundary (2026-07-15): the
-                # turn stays registered for the whole drain now,
-                # so /api/turn/cancel can flag it mid-stream —
-                # stop emitting on the next chunk. Finalization
-                # after the loop still runs on the partial text.
-                if _turn_reg.is_cancelled(req_id):
-                    _cancel_cut = True   # § finalize/stream R1 B-5
+            _gen_finished = False           # §5AU: the server said the reply is complete — a later Stop cuts nothing
+
+            def _stop_cuts() -> bool:
+                # Cooperative cancel (2026-07-15): the turn stays registered for
+                # the whole drain, so /api/turn/cancel can flag it mid-stream.
+                # §5AU: read while the server is silent too, not at chunks only.
+                if not _gen_finished and _turn_reg.is_cancelled(req_id):
                     _drain_flags["cut"] = True       # §4OH: the Stop cut the answer (r2 m4: not a late cancel)
-                    break
+                    return True
+                return False
+
+            async for chunk in _stream_or_abort_frames(_until_stopped(
+                    self.context.llm_client.stream_chat_completion(
+                        payload, use_coding=has_coding_intent), _stop_cuts)):
+                if loop_detected: break
                 self._heartbeat() # Heartbeat
 
                 # Decode FIRST so we can decide whether to
@@ -39334,17 +39790,16 @@ class GhostAgent:
                 # (e.g. `data: [DONE]`) always pass through
                 # unchanged.
                 _is_content_chunk = False
+                _is_call_chunk = False
                 _new_text = ""
                 try:
                     chunk_str = chunk.decode("utf-8")
                     if chunk_str.startswith("data: ") and chunk_str.strip() != "data: [DONE]":
                         chunk_data = json.loads(chunk_str[6:])
                         # Upstream abort frame (no "choices"): the
-                        # final answer was cut off mid-stream. The
-                        # frame passes through to the client and
-                        # the finalize verifier gate REFUTES the
-                        # partial, but log it so a truncated
-                        # user-facing answer isn't a silent gap.
+                        # final answer was cut off mid-stream. The frame
+                        # stays here (§5AU: clients drop every text after an
+                        # error frame): the cut is said in the reply, below.
                         if "error" in chunk_data and "choices" not in chunk_data:
                             stream_aborted = True   # §4O B-MAJOR-1
                             _err_txt = str(chunk_data.get("error"))[:200]
@@ -39354,8 +39809,12 @@ class GhostAgent:
                                 f"mid-stream: {_err_txt}",
                                 level="WARNING", icon=Icons.WARN,
                             )
+                            continue
                         if "choices" in chunk_data and len(chunk_data["choices"]) > 0:
                             delta = chunk_data["choices"][0].get("delta", {})
+                            if chunk_data["choices"][0].get("finish_reason"):
+                                _gen_finished = True
+                            _is_call_chunk = bool(delta.get("tool_calls"))
                             if delta.get("reasoning_content"):
                                 _saw_reasoning = True
                             if "content" in delta and delta["content"] is not None:
@@ -39489,6 +39948,10 @@ class GhostAgent:
                             break
                     # Skip the raw chunk — we already
                     # emitted the scrubbed equivalent.
+                elif _is_call_chunk:
+                    # §5AU r3: a call the final may not make: no client reads it, and its
+                    # arguments (paths, file text) went out to a public channel's client
+                    pass
                 elif _stream_scrub_active and not _is_content_chunk:
                     # Non-content chunk on the scrub path.
                     # The [DONE] sentinel must be held back
@@ -39603,16 +40066,50 @@ class GhostAgent:
             # and a reader/verifier can see the cut — the client already
             # saw the abort frame; this is about the persisted record.
             # § finalize/stream R1 B-5: a USER CANCEL mid-final-stream is the
-            # same cut — before this, the partial persisted as a clean record
-            # (the amputated claim judged by the late verifier: label noise).
-            # Same flag, truthful wording.
-            if _cancel_cut and full_content:
-                stream_aborted = True
-                full_content += ("\n\n[⚠ RESPONSE TRUNCATED — cancelled by "
-                                 "the user mid-answer]")
-            elif stream_aborted and full_content:
-                full_content += ("\n\n[⚠ RESPONSE TRUNCATED — upstream "
-                                 "aborted the stream mid-answer]")
+            # same cut, and ends the reply here (§5AU).
+            def _answer_shown() -> bool:
+                return (_scrubbed_emitted_len - _scrub_dropped_lead_ws) > len(stream_prefix or "")
+
+            def _say(text: str) -> bytes:
+                return ("data: " + json.dumps({
+                    "id": f"chatcmpl-{req_id}", "object": "chat.completion.chunk", "created": created_time,
+                    "model": stream_model,
+                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]})
+                    + "\n\n").encode("utf-8")
+
+            async def _stopped_frames() -> list:
+                # §5AU: a stop ends the streamed final as it ends the loop: the same
+                # note, no retry, no footers, no memory; the drain's finally books the
+                # one row. The project's work log keeps what was written, marked cut.
+                if full_content:
+                    await self._write_project_work_log_safe(
+                        last_user_content=last_user_content,
+                        final_ai_content=_stream_scrub_pattern.sub("", full_content)
+                        + "\n\n[⚠ RESPONSE TRUNCATED — cancelled by the user mid-answer]",
+                        execution_failure_count=execution_failure_count,
+                        verifier_backfill=None, req_id=req_id)
+                return [_say(cancel_note(getattr(_active_turn, "reason", "") or "cancelled",
+                                         stream_tools_snapshot,
+                                         has_text=bool((stream_prefix or "").strip()) or _answer_shown())),
+                        b"data: [DONE]\n\n"]
+
+            if stream_aborted:
+                # §5AU: the server ended this reply: said in it, in the words the
+                # loop uses, so the owner sees it, the session stores what was shown
+                # and the record is a failure
+                if _answer_shown():
+                    _abort_note = (("\n```" if _in_open_fence(full_content) else "") + "\n\n"
+                                   + TRUNCATED_ANSWER_NOTE + " " + UPSTREAM_ABORT_MARKER)
+                    yield _say(_abort_note)
+                    full_content += (_abort_note + "\n\n[⚠ RESPONSE TRUNCATED — upstream "
+                                     "aborted the stream mid-answer]")
+                else:
+                    _abort_text = ("\n\n" if (stream_prefix or "").strip() else "") + _kept_first(
+                        "CRITICAL: The final answer was not written — the model server could not answer "
+                        "this time. Please try again in a moment. " + UPSTREAM_ABORT_MARKER)
+                    _abort_text += done_before_failure(stream_tools_snapshot)
+                    yield _say(_abort_text)
+                    full_content = (stream_prefix or "") + _abort_text
 
             # --- SCRUBBED-STREAM EMPTY-OUTPUT FALLBACK ---
             # If the scrub was active and swallowed EVERY
@@ -39649,7 +40146,7 @@ class GhostAgent:
             _scrub_fallback_emitted = False
             _scrub_fallback_deferred = False
             if (
-                _stream_scrub_active
+                _stream_scrub_active and not stream_aborted
                 and full_content.strip()
                 and len(full_content.strip()) > len(stream_prefix.strip())
                 and (_scrubbed_emitted_len - _scrub_dropped_lead_ws) <= len(stream_prefix)
@@ -39832,7 +40329,14 @@ class GhostAgent:
                     and ((_ff_tried_tool and (not _ff_turn or _ff_narr(_ff_turn, tool_attempt=True)   # §4LK
                                               or _ff_breaker))
                          or _ff_no_answer(_ff_turn, stream_prefix or "")))
-                if _ff_fire:
+
+                def _stop_retry() -> bool:
+                    if _turn_reg.is_cancelled(req_id):
+                        _drain_flags["cut"] = True      # §5AU: no answer was written yet
+                        return True
+                    return False
+
+                if _ff_fire and not _stop_retry():
                     pretty_log(
                         "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
                         "streamed final produced NO ANSWER (narration and/or a "
@@ -39879,8 +40383,9 @@ class GhostAgent:
                     ]
                     if _ff_payload.get("tools"):
                         _ff_payload["tool_choice"] = "none"
-                    _ff_data = await self.context.llm_client.chat_completion(
-                        _ff_payload, task_label="forced-final-retry")
+                    _ff_data = await _unless_stopped(
+                        lambda: self.context.llm_client.chat_completion(
+                            _ff_payload, task_label="forced-final-retry"), _stop_retry)
                     _ff_msg = ((_ff_data or {}).get("choices") or [{}])[0].get("message") or {}
                     # think-strip FIRST, then scrub (review §4IY): a `<tool_call>` MENTION inside a closed
                     # think block ("tools are off, so I must not emit a <tool_call>") was scrubbed to
@@ -39895,17 +40400,17 @@ class GhostAgent:
                     if _ff_candidate and not _ff_narr(_ff_candidate):
                         _ff_retry_text = _ff_candidate
                         _model_text += _ff_candidate      # §4SB r6: the retry ANSWERED — model text, not the system's
-                    else:
+                    elif not _drain_flags["cut"]:
                         pretty_log(
                             "Forced Final",   # §4VV: was "Turn Budget" whatever forced it
                             "streamed final produced NO ANSWER twice — appending the "
                             "honest fallback (last evidence, not the narration)",
                             level="WARNING", icon=Icons.FAIL,
                         )
-                        _ff_retry_text = _no_answer_fallback_reply(
+                        _ff_retry_text = _kept_first(_no_answer_fallback_reply(
                             stream_tools_snapshot, ask=last_user_content,
                             stopped_by=str(ff_breaker_reason or ""),   # §4OA
-                            task_closed=bool(_CLOSE_ENDS_TURN and _proj_task_closed_this_req))
+                            task_closed=bool(_CLOSE_ENDS_TURN and _proj_task_closed_this_req)))
             except Exception as _ff_exc:  # noqa: BLE001 — the retry must never cost the stream
                 logger.warning("streamed forced-final retry skipped: %s", _ff_exc)
                 _ff_retry_text = ""
@@ -39919,6 +40424,10 @@ class GhostAgent:
                             task_closed=bool(_CLOSE_ENDS_TURN and _proj_task_closed_this_req))
                     except Exception:  # noqa: BLE001
                         _ff_retry_text = ""
+            if _drain_flags["cut"]:
+                for _frame in await _stopped_frames():
+                    yield _frame
+                return
             if _ff_retry_text and not requester_is_member():
                 # the retry wrote `![…](/api/download/gen_1024x1024.png)` for an
                 # image that was never generated (§4ME F1) — the non-stream
@@ -40149,7 +40658,13 @@ class GhostAgent:
                                    icon=Icons.WARN, level="WARNING")
             except Exception as _um_exc:  # noqa: BLE001 — never costs the stream
                 logger.debug("stream unverified-write note skipped: %s", _um_exc)
-            _sc_note_s = screen_contradiction_footer(full_content, stream_tools_snapshot)   # §4VK
+            try:                                             # §5AU: a check that breaks never costs the answer
+                _sc_note_s = screen_contradiction_footer(full_content, stream_tools_snapshot)   # §4VK
+                _cn_note_s, _cn_failed_s = claim_notes_footer(
+                    (full_content or "") + (_sc_note_s or ""), stream_tools_snapshot, last_user_content)   # §4XQ-2/-5
+            except Exception as _fc_exc:  # noqa: BLE001
+                logger.warning("streamed claim checks skipped: %s: %s", type(_fc_exc).__name__, _fc_exc)
+                _sc_note_s, _cn_note_s, _cn_failed_s = "", "", False
             if _sc_note_s:
                 yield f"data: {json.dumps({'id': f'chatcmpl-{req_id}', 'object': 'chat.completion.chunk', 'created': created_time, 'model': stream_model, 'choices': [{'index': 0, 'delta': {'content': _sc_note_s}, 'finish_reason': None}]})}\n\n".encode('utf-8')
                 full_content = (full_content or "") + _sc_note_s
@@ -40158,8 +40673,6 @@ class GhostAgent:
                 _screen_contradicted_stream = True
                 pretty_log("Verifier", "streamed reply claims success after the last screenshot check saw a "
                            "problem — footer added (outcome=failed)", icon=Icons.WARN, level="WARNING")
-            _cn_note_s, _cn_failed_s = claim_notes_footer(full_content, stream_tools_snapshot,   # §4XQ-2/-5
-                                                          last_user_content)
             if _cn_note_s:
                 yield f"data: {json.dumps({'id': f'chatcmpl-{req_id}', 'object': 'chat.completion.chunk', 'created': created_time, 'model': stream_model, 'choices': [{'index': 0, 'delta': {'content': _cn_note_s}, 'finish_reason': None}]})}\n\n".encode('utf-8')
                 full_content = (full_content or "") + _cn_note_s
@@ -40297,7 +40810,7 @@ class GhostAgent:
                 # request's routing calls (2026-07-12).
                 from .autonomous_activity import (
                     is_internal_request as _is_int_req_m1)
-                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not _is_int_req_m1(req_id) and not requester_is_member() and not is_screen_turn():
+                if self.context.args.smart_memory > 0.0 and last_user_content and not forget_was_called and not last_was_failure and not stream_aborted and not _is_int_req_m1(req_id) and not requester_is_member() and not is_screen_turn():
                     recent_arc = _build_memory_arc(
                         stream_messages_snapshot, _treated_content,
                         tools_run=stream_tools_snapshot, user_text=last_user_content)
@@ -40472,65 +40985,25 @@ class GhostAgent:
                 except Exception:  # noqa: BLE001
                     logger.debug("streamed change summary skipped", exc_info=True)
 
-                # Promised-notification backstop — streamed twin of the
-                # finalize wiring (same 2026-07-20 H1 rationale as the
-                # trajectory/work_log re-runs above: the web UI always
-                # streams, so without this the promise is only kept for
-                # stream:false clients — the reply streams to a possibly
-                # dead tab and the Slack ping never fires).
+                # Stored-promise fire — streamed twin of the finalize wiring (the web UI always streams). `_drain_pid`,
+                # NOT the live current_project_id: this drain runs post-semaphore, and a concurrent turn can re-point
+                # the global pointer mid-drain and fire (or consume) another project's promise.
                 try:
-                    from .autonomous_activity import (
-                        is_internal_request as _is_internal_req_snb)
-                    _sim = is_simulated_context(self.context)
-                    # _drain_pid, NOT live current_project_id: this drain runs
-                    # post-semaphore, and a concurrent turn can re-point the
-                    # global pointer mid-drain — firing (or consuming) another
-                    # project's promise (the same hazard the work_log snapshot
-                    # above exists for).
                     _np_pid = _drain_pid
-                    _np_store = getattr(self.context, "project_store", None)
-                    _promise_active = False
-                    if _np_pid and _np_store is not None:
-                        from .notify_promise import peek_promise as _np_peek
-                        _promise_active = (_np_peek(_np_store, _np_pid)
-                                           is not None)
-                    _sbf = False
-                    if (_treated_content and not _is_internal_req_snb(req_id)
-                            and not _sim and not _promise_active):
-                        _sbf = _notify_promise_backstop(
-                            self.context,
-                            last_user_content=last_user_content,
-                            tools_run=stream_tools_snapshot,
-                            # §4FV: the headline this summarises is the
-                            # delivered answer; the promise itself is
-                            # detected from the USER's request, not here.
-                            final_content=_treated_content,
-                            req_id=req_id,
-                            had_failures=execution_failure_count >= 3,
-                        )
-                    # Stored-promise fire — streamed twin (see finalize; runs
-                    # for internal turns too).
-                    if _np_pid and not _sim:
+                    if _np_pid and not is_simulated_context(self.context):
                         from .autonomous_activity import (
                             get_activity_log as _np_get_alog,
                             summarize_turn_content as _np_head)
                         from .notify_promise import fire_promise_if_settled
-                        _model_notified = _sbf or any(
-                            _notify_delivered(t) for t in stream_tools_snapshot or [])
                         fire_promise_if_settled(
-                            _np_store, _np_get_alog(self.context), _np_pid,
-                            model_notified=_model_notified,
+                            getattr(self.context, "project_store", None), _np_get_alog(self.context), _np_pid,
+                            model_notified=any(_notify_delivered(t) for t in stream_tools_snapshot or []),
                             req_id=str(req_id or ""),
-                            headline=_np_head(
-                                # §4FS: the treated (scrubbed, smoothed) copy
-                                # — the raw opener is the stale beat §4FR
-                                # removes. §4FV: one view, no `locals()`
-                                # lookup that silently falls back to raw.
-                                _screen_turn.words(_treated_content or full_content),
-                                limit=220),
+                            # §4FS/§4FV: the treated (scrubbed, smoothed) copy, as delivered
+                            headline=_np_head(_screen_turn.words(_treated_content or full_content), limit=220),
                         )
                 except Exception:
-                    logger.debug("streamed notify backstop skipped",
+                    logger.debug("streamed notify promise skipped",
                                  exc_info=True)
 
                 # §4KT: the streamed turn's `Turn Outcome` line — the same
@@ -40645,6 +41118,9 @@ class GhostAgent:
                     if getattr(self.context.args,
                                "no_verifier", False):
                         pass  # ablation off-switch: silent
+                    elif stream_aborted:
+                        pretty_log("Verifier", "stream gate: the model server cut the reply — "
+                                   "already booked failed, skipped", icon=Icons.VERIFIER_LAB)
                     elif getattr(self.context, "verifier",
                                  None) is None:
                         pretty_log(
@@ -40772,8 +41248,8 @@ class GhostAgent:
             # silently turns the WRONG function into a generator. `yield` is
             # scoped to the function it appears in, and this file nests three
             # deep; verify with an AST scope check, not by reading indentation.
-            if _held_done_chunk is not None:
-                yield _held_done_chunk
+            if _stream_scrub_active:                       # §5AU: always, also when the server sent none
+                yield _held_done_chunk or b"data: [DONE]\n\n"
 
         # Keep THIS turn registered — visible in /api/turns and
         # cancellable — for the WHOLE streamed drain, then
@@ -40839,6 +41315,67 @@ class GhostAgent:
             except Exception:  # noqa: BLE001 — never break a drain
                 pass
 
+        def _record_cut_stream(*, stopped: bool, error: str = "") -> None:
+            """The one row of a streamed final whose tail did not run: stopped, broken,
+            or closed by the client (§5AU: also before its first chunk)."""
+            if _drain_flags.get("recorded"):
+                return
+            _drain_flags["recorded"] = True
+            # §4RD: closed before the tail ran — req e2c7c7f4 (46 min,
+            # Stop during the report) left no trajectory, no outcome, no
+            # reply line. Booked as the other aborts are (sync: no await
+            # inside a closing generator).
+            _sp_toks = None
+            try:
+                # r1 M2: the finally runs outside the request's contextvars (the
+                # inner generator reset them; a GC close runs in another task)
+                _sp_toks = (request_id_context.set(_stream_req_id),
+                            requester_role_context.set(_stream_role),
+                            requester_member_context.set(_stream_member),
+                            prompt_arm_context.set(_stream_arm))
+                _sp_text = str((_drain_flags.get("partial") or (lambda: ""))() or "")
+                try:
+                    from .reply_smoothing import (_CORRECTION_BANNER_RE as _sp_banner,
+                                                  count_real_tools as _sp_count,
+                                                  treat_reply as _sp_treat)
+                    from .quote_bound import strip_leftover_markers as _sp_slm
+                    _sp_text = _sp_slm(_sp_banner.sub("", _sp_text, count=1))   # r1 m: as the tail
+                    _sp_text = _sp_treat(_sp_text, n_real_tools=_sp_count(stream_tools_snapshot))
+                except Exception:  # noqa: BLE001 — the raw partial still beats no row
+                    pass
+                self._record_aborted_turn(
+                    req_id=req_id,
+                    reason=("the reply was stopped while it streamed" if stopped
+                            else f"an internal error ended the reply while it streamed ({error})" if error
+                            else "the client closed the stream before the reply ended"),
+                    messages=messages, user_request=last_user_content, model=model,
+                    partial=_sp_text,
+                    # r1 M1: a Stop is the owner's verdict (as the non-streamed
+                    # Stop); a hang-up from outside is an interruption (§4MS)
+                    **({} if (stopped or error) else {"marker": interruption_marker(
+                        req_id, (_req_deadline - (time.monotonic() - _req_t0))
+                        if _req_deadline > 0 else None)}),
+                    # r1 M2: the drain's snapshots, not the live context
+                    project_id=str(self._drain_scope_pid(
+                        getattr(self.context, "_project_work_pending", None),
+                        req_id, _stream_captured_pid) or ""),
+                    pressure_lockdown=pressure_lockdown,
+                    elapsed_s=time.monotonic() - _req_t0,
+                    trajectory_id=current_trajectory_id,       # r2: the id the late verdict keys on
+                    temperature=self._sampling_temperature(payload))
+            except Exception as _sp_exc:  # noqa: BLE001
+                logger.warning("stopped-stream record skipped: %s: %s",
+                               type(_sp_exc).__name__, _sp_exc)
+            finally:
+                if _sp_toks:
+                    for _sp_var, _sp_tok in zip((request_id_context, requester_role_context,
+                                                 requester_member_context, prompt_arm_context),
+                                                _sp_toks):
+                        try:
+                            _sp_var.reset(_sp_tok)
+                        except Exception:  # noqa: BLE001 — cross-context reset
+                            pass
+
         def _unstarted_tail() -> None:
             # §4SB r6: the client hung up before the route pulled the first
             # chunk — the drain's `finally` never runs: hand back + unregister
@@ -40848,6 +41385,11 @@ class GhostAgent:
                 _turn_reg.unregister(req_id, _active_turn)
             except Exception:  # noqa: BLE001
                 pass
+            try:                                                         # §5AU: as the drain's finally
+                _record_cut_stream(stopped=bool(getattr(_active_turn, "cancelled", False)))
+            finally:
+                if getattr(self.context, "_read_budget", None) is _own_read_budget:
+                    self.context._read_budget = None
 
         async def _stream_then_unregister(_gen):
             _drain_t0 = time.monotonic()
@@ -40863,6 +41405,9 @@ class GhostAgent:
                         pass
                     yield _chunk
                 _drained = True
+            except Exception as _dr_exc:
+                _drain_flags["error"] = type(_dr_exc).__name__       # §5AU: not a hang-up
+                raise
             finally:
                 try:                                                     # §4RD: read before the unregister below
                     _stop_seen = bool(getattr(_active_turn, "cancelled", False))   # identity, not the id (r1)
@@ -40880,7 +41425,8 @@ class GhostAgent:
                 # web UI always streams), so a leftover/zero read budget
                 # still poisoned every out-of-band caller overnight.
                 try:
-                    self.context._read_budget = None
+                    if getattr(self.context, "_read_budget", None) is _own_read_budget:   # §5AU
+                        self.context._read_budget = None
                 except Exception:
                     pass
                 try:
@@ -40911,61 +41457,8 @@ class GhostAgent:
                                                    last_user_content, _stream_role)
                     except Exception:  # noqa: BLE001
                         pass
-                    if not _drain_flags.get("recorded"):
-                        # §4RD: closed before the tail ran — req e2c7c7f4 (46 min,
-                        # Stop during the report) left no trajectory, no outcome, no
-                        # reply line. Booked as the other aborts are (sync: no await
-                        # inside a closing generator).
-                        _sp_toks = None
-                        try:
-                            # r1 M2: the finally runs outside the request's contextvars (the
-                            # inner generator reset them; a GC close runs in another task)
-                            _sp_toks = (request_id_context.set(_stream_req_id),
-                                        requester_role_context.set(_stream_role),
-                                        requester_member_context.set(_stream_member),
-                                        prompt_arm_context.set(_stream_arm))
-                            _sp_text = str((_drain_flags.get("partial") or (lambda: ""))() or "")
-                            try:
-                                from .reply_smoothing import (_CORRECTION_BANNER_RE as _sp_banner,
-                                                              count_real_tools as _sp_count,
-                                                              treat_reply as _sp_treat)
-                                from .quote_bound import strip_leftover_markers as _sp_slm
-                                _sp_text = _sp_slm(_sp_banner.sub("", _sp_text, count=1))   # r1 m: as the tail
-                                _sp_text = _sp_treat(_sp_text, n_real_tools=_sp_count(stream_tools_snapshot))
-                            except Exception:  # noqa: BLE001 — the raw partial still beats no row
-                                pass
-                            _sp_stop = bool(_cancelled_mid_drain or _stop_seen)
-                            self._record_aborted_turn(
-                                req_id=req_id,
-                                reason=("the reply was stopped while it streamed" if _sp_stop
-                                        else "the client closed the stream before the reply ended"),
-                                messages=messages, user_request=last_user_content, model=model,
-                                partial=_sp_text,
-                                # r1 M1: a Stop is the owner's verdict (as the non-streamed
-                                # Stop); a hang-up from outside is an interruption (§4MS)
-                                **({} if _sp_stop else {"marker": interruption_marker(
-                                    req_id, (_req_deadline - (time.monotonic() - _req_t0))
-                                    if _req_deadline > 0 else None)}),
-                                # r1 M2: the drain's snapshots, not the live context
-                                project_id=str(self._drain_scope_pid(
-                                    getattr(self.context, "_project_work_pending", None),
-                                    req_id, _stream_captured_pid) or ""),
-                                pressure_lockdown=pressure_lockdown,
-                                elapsed_s=time.monotonic() - _req_t0,
-                                trajectory_id=current_trajectory_id,       # r2: the id the late verdict keys on
-                                temperature=self._sampling_temperature(payload))
-                        except Exception as _sp_exc:  # noqa: BLE001
-                            logger.warning("stopped-stream record skipped: %s: %s",
-                                           type(_sp_exc).__name__, _sp_exc)
-                        finally:
-                            if _sp_toks:
-                                for _sp_var, _sp_tok in zip((request_id_context, requester_role_context,
-                                                             requester_member_context, prompt_arm_context),
-                                                            _sp_toks):
-                                    try:
-                                        _sp_var.reset(_sp_tok)
-                                    except Exception:  # noqa: BLE001 — cross-context reset
-                                        pass
+                    _record_cut_stream(stopped=bool(_cancelled_mid_drain or _stop_seen),
+                                       error=str(_drain_flags.get("error") or ""))
 
         async def _stream_in_request_context():
             # Re-enter the request's contextvars for the drain (see the
@@ -42022,6 +42515,11 @@ class GhostAgent:
         collector = getattr(self.context, "trajectory_collector", None)
         if collector is None:
             return
+        # §5AU: one row per request, whichever ending wrote it first (the
+        # shutdown, then the cancel it causes; a finalize that raised after its row)
+        _written = self.__dict__.setdefault("_trajectory_ids_written", {})
+        if trajectory_id and trajectory_id in _written:
+            return
 
         # Lazy import so modules that don't wire distill stay clean.
         from ..distill.schema import Trajectory, ToolCall, Outcome
@@ -42406,6 +42904,10 @@ class GhostAgent:
             # and any reader can tell it from a clean turn; a verified or failed row keeps that label only
             traj.extra["refused"] = str(refused)
         _appended_path = collector.append(traj)
+        if trajectory_id:
+            _written[trajectory_id] = True
+            while len(_written) > _TRAJ_IN_FLIGHT_MAX:
+                _written.pop(next(iter(_written)))
         if _appended_path is not None and hasattr(collector, "append_full_results"):
             collector.append_full_results(traj, _appended_path)   # §4LH: what the row cut at 4,000
         # §4CU — rubric SHADOW on the turns the verifier declines. Fires
@@ -42483,7 +42985,9 @@ class GhostAgent:
         # Non-fatal — the cache is an optimization for the post-turn
         # reflection path, not a primary persistence layer.
         try:
-            self._stash_trajectory_for_correction_lookup(traj)
+            self._stash_trajectory_for_correction_lookup(
+                traj, (getattr(self, "_conv_fp_by_req", None) or {}).get(str(req_id or ""))
+                or self._conversation_fingerprint(messages))
         except Exception as e:
             logger.debug(
                 "trajectory stash for correction lookup skipped: %s: %s",

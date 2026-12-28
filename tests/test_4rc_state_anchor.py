@@ -258,8 +258,10 @@ def test_the_history_and_read_budgets_subtract_the_block():
     tree = _agent_tree()
     calls = _calls(tree, "_state_anchor_extra_tokens")
     assert len(calls) == 2
-    budget = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                  and any(isinstance(t, ast.Name) and t.id == "_history_budget" for t in n.targets))
+    used = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_history_budget" for t in n.targets))
+    assert used.value.func.attr == "_history_budget_tokens"            # §5AU: one budget for every reader of it
+    budget = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_history_budget_tokens").body[-1]
     reads = next(n for n in ast.walk(tree) if isinstance(n, ast.AugAssign)
                  and isinstance(n.target, ast.Name) and n.target.id == "_inj")
     inside = [c for node in (budget.value, reads.value) for c in ast.walk(node)

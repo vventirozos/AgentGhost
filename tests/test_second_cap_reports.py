@@ -65,7 +65,7 @@ def test_second_cap_branch_closes_the_loop_as_a_breaker():
     assert "self.context._breaker_forced_final = True" in body_src
     alerts = [c for s in rep.body for c in ast.walk(s) if isinstance(c, ast.Call)
               and getattr(c.func, "id", "") == "blocker_report_alert"]
-    assert len(alerts) == 1 and alerts[0].args[0].value == "thinking loop"
+    assert [a.args[0].value for a in alerts] == ["tool-call flood", "thinking loop"]      # §5AU C-7: named for what it was
     assert any(isinstance(s, ast.Return) and s.value.value == "continue" for s in rep.body)
     # the fallthrough (after the inner If, still inside the cap body)
     tail = cap.body[cap.body.index(rep) + 1:]

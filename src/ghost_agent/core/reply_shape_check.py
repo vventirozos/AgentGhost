@@ -73,6 +73,8 @@ FALLBACK_HEADS = {
     "no_answer_stopped": ("A safety check stopped this turn before an answer "
                           "was written, so here is the last evidence I gathered "
                           "instead of a summary I did not write."),
+    # §5AU: the same non-answer for a member or a public channel: no evidence follows it
+    "no_answer_plain": "I could not finish this request: no answer was written.",
 }
 FALLBACK_OUTPUT_MARKER = "### Final Output:"
 
@@ -85,7 +87,7 @@ FALLBACK_OUTPUT_MARKER = "### Final Output:"
 # framing after them — the real fallback always carries "### Final Output:".
 _DUMP_HEAD_RE = re.compile(
     r"\A\s*(?:```\w*\s*)?(?:"
-    + "|".join([re.escape(h) for k, h in FALLBACK_HEADS.items() if k not in ("no_answer", "no_answer_loop", "no_answer_stopped", "text_only")]
+    + "|".join([re.escape(h) for k, h in FALLBACK_HEADS.items() if k not in ("no_answer", "no_answer_loop", "no_answer_stopped", "no_answer_plain", "text_only")]
                + [re.escape(FALLBACK_OUTPUT_MARKER)]
                + [r"--- EXECUTION RESULT ---", r"--- COMMAND RESULT ---", r"EXIT CODE:\s*-?\d+\s*(?=\n|$|STDOUT|---|\|)", r"\[sandbox job \d+ finished"])
     + r")")
@@ -98,6 +100,7 @@ _NO_ANSWER_HEAD_RE = re.compile(
     r"\A\s*(?:" + re.escape(FALLBACK_HEADS["no_answer"]) + "|"
     + re.escape(FALLBACK_HEADS["no_answer_loop"]) + "|"
     + re.escape(FALLBACK_HEADS["no_answer_stopped"]) + "|"
+    + re.escape(FALLBACK_HEADS["no_answer_plain"]) + "|"
     + re.escape(FALLBACK_HEADS["text_only"]) + ")")
 
 #: The user asked for the raw thing: not a non-answer, an answer (review

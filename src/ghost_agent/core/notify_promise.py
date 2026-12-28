@@ -4,7 +4,7 @@ Request 5299219b carried "proceed with all tasks, notify me in slack" and
 died 3.9 seconds in (an agent restart landed mid-turn). The ask lived only
 in that request's text: the follow-up "resume … proceed" requests re-ran
 the work, the project completed — and no ping fired, because the
-per-request detector and finish-line backstop can only see the CURRENT
+per-request detector can only see the CURRENT
 message. An explicit notify ask is a delivery requirement on the WORK, not
 on the message that happened to carry it.
 
@@ -15,8 +15,8 @@ REQUEST START — before the first LLM call, so an early death can't lose it
 DONE/FAILED, from whichever path gets it there:
 
   * the finalize chain (both the non-streamed and streamed twins), with
-    model-notified dedupe — a successful ``notify_operator`` call or a
-    fired per-request backstop consumes the flag silently;
+    model-notified dedupe — a successful ``notify_operator`` call consumes
+    the flag silently;
   * main.py's ``on_project_done`` hook, for idle-loop completions that
     have no finalize (the hook stands down while a foreground request is
     active — that request's finalize owns delivery).
@@ -129,8 +129,7 @@ def fire_promise_if_settled(store, activity_log, project_id, *,
     No-op (flag left in place) while the project is still open, when no
     flag exists, or when delivery is rate-limited — a later attempt keeps
     the promise instead. ``model_notified=True`` (the model already made a
-    successful notify_operator call this turn, or the per-request backstop
-    fired) consumes the flag WITHOUT a second ping. Returns True only when
+    successful notify_operator call this turn) consumes the flag WITHOUT a second ping. Returns True only when
     a record was written."""
     try:
         if store is None or not project_id:

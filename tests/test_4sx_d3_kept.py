@@ -674,12 +674,6 @@ def test_the_tar_skips_a_fifo_and_never_blocks(tmp_path):
     assert err == "" and skipped == ["pipe"] and _names(base64.b64encode(data)) == ["ok.txt"]
 
 
-def test_execute_after_a_deploy_waits_for_it():
-    """r1 #13."""
-    from ghost_agent.core.agent import _batch_call_depends
-    assert _batch_call_depends("execute", {}, "lab", {"action": "deploy"})
-
-
 # ------------------------------------------------------------------ req a3514318: a static site
 
 async def test_keep_with_no_cmd_is_refused_with_the_static_site_recipe(ctx, fake, scope):

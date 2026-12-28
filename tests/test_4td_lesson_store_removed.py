@@ -485,18 +485,6 @@ async def test_site_perfect_it(monkeypatch, sim, generated):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sim,fired", [(True, False), (False, True)])
-async def test_site_notify_backstop_at_finalize(monkeypatch, sim, fired):
-    """Guards: a simulated prompt that says "notify me" must not page the owner."""
-    backstop = MagicMock(return_value=True)
-    monkeypatch.setattr(A, "_notify_promise_backstop", backstop)
-    ctx = _turn_ctx(sim)
-    await GhostAgent(ctx).handle_chat({"messages": [{"role": "user", "content": "explain dogs and notify me when done"}],
-                                       "model": "m"}, FakeBgTasks())
-    assert backstop.called is fired
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sim,fired", [(True, False), (False, True)])
 async def test_site_stored_promise_fire_at_finalize(monkeypatch, sim, fired):
     """Guards: a simulated turn must not consume or fire a promise stored on the owner's project."""
     import ghost_agent.core.notify_promise as NP
@@ -596,21 +584,11 @@ async def _stream_turn(monkeypatch, sim, project=None):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sim,fired", [(True, False), (False, True)])
-async def test_site_notify_backstop_in_the_streamed_tail(monkeypatch, sim, fired):
-    backstop = MagicMock(return_value=True)
-    monkeypatch.setattr(A, "_notify_promise_backstop", backstop)
-    await _stream_turn(monkeypatch, sim)
-    assert backstop.called is fired
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sim,fired", [(True, False), (False, True)])
 async def test_site_stored_promise_fire_in_the_streamed_tail(monkeypatch, sim, fired):
     import ghost_agent.core.notify_promise as NP
     fire = MagicMock(return_value=False)
     monkeypatch.setattr(NP, "fire_promise_if_settled", fire)
     monkeypatch.setattr(NP, "peek_promise", lambda *a, **k: None)
-    monkeypatch.setattr(A, "_notify_promise_backstop", MagicMock(return_value=False))
     await _stream_turn(monkeypatch, sim, project="p1")
     assert fire.called is fired
 
@@ -850,46 +828,6 @@ async def test_each_custom_tool_name_reaches_its_own_function(monkeypatch, mock_
         monkeypatch.setattr(R, fn, AsyncMock(side_effect=lambda *a, _fn=fn, **k: called.setdefault(_fn, True)))
     await R.get_available_tools(mock_context)[name]()
     assert list(called) == [real]
-
-
-@pytest.mark.asyncio
-async def test_the_record_nudge_names_the_rule_command_after_the_head():
-    """"remember this: always verify the path": the model cannot save a rule, the owner's command does."""
-    calls = []
-
-    async def llm(payload, **k):
-        calls.append(json.loads(json.dumps(payload.get("messages") or [], default=str)))
-        return _resp("Understood, I will keep that in mind.")
-    ctx = _turn_ctx(False)
-    ctx.llm_client.chat_completion = AsyncMock(side_effect=llm)
-    await GhostAgent(ctx).handle_chat({"messages": [{"role": "user", "content": "remember this: always verify the path"}],
-                                       "model": "m"}, FakeBgTasks())
-    assert len(calls) >= 2, "the nudge never fired"
-    nudge = [m for m in calls[1] if m["role"] == "user" and "REMINDER" in str(m["content"])]
-    assert nudge and "learn this rule: <the rule>" in nudge[0]["content"] and "update_profile" in nudge[0]["content"]
-    head = [m for m in calls[0] if m["role"] == "system"]
-    assert head and "<the rule>" not in str(head)
-    assert [m for m in calls[1] if m["role"] == "system"][0]["content"] == head[0]["content"]
-
-
-@pytest.mark.asyncio
-async def test_the_record_nudge_does_not_offer_the_command_where_it_does_not_run():
-    """On a public surface the rule command is not run: the nudge must not promise it."""
-    from ghost_agent.utils import logging as L
-    calls = []
-
-    async def llm(payload, **k):
-        calls.append(json.loads(json.dumps(payload.get("messages") or [], default=str)))
-        return _resp("Understood, I will keep that in mind.")
-    ctx = _turn_ctx(False)
-    ctx.llm_client.chat_completion = AsyncMock(side_effect=llm)
-    with patch("ghost_agent.core.agent.reply_is_public", lambda: True):
-        await GhostAgent(ctx).handle_chat({"messages": [{"role": "user", "content": "remember this: always verify the path"}],
-                                           "model": "m"}, FakeBgTasks())
-    assert len(calls) >= 2, "the nudge never fired"
-    nudge = [m for m in calls[1] if m["role"] == "user" and "REMINDER" in str(m["content"])]
-    assert nudge and "update_profile" in nudge[0]["content"]
-    assert "learn this rule" not in nudge[0]["content"]
 
 
 def test_the_commands_own_placeholder_is_not_stored_as_a_rule(tmp_path):

@@ -1,4 +1,4 @@
-import * as matrixGraphFace from './matrix_graph.js?v=19.46';
+import * as matrixGraphFace from './matrix_graph.js?v=19.47';
 import { initEffortSelector, effortForPayload } from './effort.js?v=1.5';   // §4RB
 import { createTokenCounter } from './tokens.js?v=1.3';   // token counter under the buttons
 import { turnCaption } from './turn_caption.js?v=1.1';
@@ -285,6 +285,7 @@ const ICON_CLASS = {
     '📟': 'tool',     // LAB_EXEC
     '📌': 'tool',     // VERDICT_NOTE — §4OK: a verdict is information, not an error
     '📦': 'tool',     // SANDBOX_BOX
+    '🐢': 'tool',     // TOOL_SLOW — a call still running after minutes (§5AU)
     '🏃': 'tool',     // JOB_PROMOTE — long sandbox command detached as a job
     '🔧': 'tool',     // NODE_WORKER
     '🛸': 'tool',     // NODE_EDGE
@@ -1878,7 +1879,7 @@ function _lcsPairs(serverMsgs, localMsgs) {
 // Adopt the server copy WITHOUT deleting or REORDERING anything: align
 // local against the server with the server's own LCS; before the first
 // aligned position keep the client's copy whole (history the store's
-// 400-message cap evicted); after it, keep a local-only USER message (a
+// message cap evicted); after it, keep a local-only USER message (a
 // turn the agent never stored) and drop local-only assistant entries
 // (aborted-stream stubs).
 function _reconcileWithLocal(serverMsgs, localMsgs) {

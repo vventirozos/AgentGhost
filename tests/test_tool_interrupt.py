@@ -219,9 +219,11 @@ async def _turn_with_an_interrupt(monkeypatch, tmp_path, *, on=True, killer=Fals
                              "vision_analysis": _vision, "check_weather": _weather}
     calls = [_tc("c1", "web_search", {"query": "news"}), _tc("c2", "deep_research", {"query": "x"})]
     if vision:
-        calls.append(_tc("c3", "vision_analysis", {"image_path": "a.png"}))
+        # §5AU C-1: a call that may write sits between them, so the look waits for its turn
+        calls += [_tc("c2b", "check_weather", {"location": "Athens"}),
+                  _tc("c3", "vision_analysis", {"image_path": "a.png"})]
     if failing:
-        calls.append(_tc("c4", "check_weather", {"location": "Athens"}))
+        calls.insert(0, _tc("c4", "check_weather", {"location": "Athens"}))     # before the stop: it ran and failed
     payloads = []
     replies = iter([_resp("", calls), _resp("Here is what I found."), _resp("x"), _resp("x")])
 

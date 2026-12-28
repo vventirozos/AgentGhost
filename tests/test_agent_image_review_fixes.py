@@ -7,8 +7,7 @@
 3 the render-time estimate ignored the `subject` alias (deadline check).
 4 the tool KNEW the picture was two panels; the reply said "as requested"
   (493f8587) — the fixed note is appended.
-5 the image-markdown guard ordered "image_generation NOW" + a strike for a
-  re-shown earlier image / an uploaded photo.
+5 (the image-markdown guard was removed in §5AU D-12)
 6 a subject the model misspelled against the user's words got "no photo"
   and the reply blamed the user's spelling (7d6617ad).
 Every test names the world it fails in.
@@ -162,56 +161,6 @@ def test_both_reply_paths_append_the_two_panel_note():
                     and n.name == fn)
         assert any(isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_two_panel_note"
                    for c in ast.walk(node)), fn
-
-
-# ── 5. the image-markdown guard ────────────────────────────────────────────
-
-def _long_history(first_rows):
-    filler = [{"role": "user" if i % 2 else "assistant", "content": f"chat {i}"} for i in range(10)]
-    return first_rows + filler
-
-
-def test_an_earlier_image_far_back_in_the_conversation_is_backed():
-    """Fails in the old 4-message window world: re-showing an older picture
-    ordered a new render."""
-    msgs = _long_history([{"role": "assistant", "content": IMG_REPLY}])
-    assert A._image_markdown_alert("Here it is again: ![x](/api/download/gen_1a2b3c4d.png)", msgs) is None
-
-
-def test_an_uploaded_photo_named_in_a_vision_call_is_backed():
-    msgs = _long_history([{"role": "assistant", "content": "", "tool_calls": [
-        {"id": "v1", "function": {"name": "vision_analysis",
-                                  "arguments": json.dumps({"target": "upload_cat.jpg"})}}]}])
-    assert A._image_markdown_alert("![your cat](/api/download/upload_cat.jpg)", msgs) is None
-
-
-def test_a_file_in_the_workspace_is_backed(tmp_path):
-    (tmp_path / "gen_99999999.png").write_bytes(b"x")
-    assert A._image_markdown_alert("![x](/api/download/gen_99999999.png)", [], tmp_path) is None
-
-
-def test_an_unbacked_link_draws_one_steer_that_never_orders_a_render(tmp_path):
-    out = A._image_markdown_alert("![x](/api/download/gen_deadbeef.png)", [], tmp_path)
-    assert out and out.startswith(A._UNBACKED_IMAGE_ALERT_HEAD) and "gen_deadbeef.png" in out
-    assert "MUST" not in out and "NOW" not in out and "Only if the user's own message asks" in out
-    # once per request
-    again = [{"role": "user", "content": out}]
-    assert A._image_markdown_alert("![x](/api/download/gen_deadbeef.png)", again, tmp_path) is None
-
-
-def test_the_guard_no_longer_orders_image_generation_or_strikes():
-    tree = ast.parse(inspect.getsource(A))
-    assert not [n for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
-                and "for `image_generation` NOW" in n.value]
-    # §4XP P4: the guard is `final_steers._steer_image_markdown` — it reads `_image_markdown_alert` and can only
-    # propose a steer (no strike: the module has no failure counter to touch)
-    from ghost_agent.core import final_steers as _FS
-    g = ast.parse(inspect.getsource(_FS._steer_image_markdown))
-    assert any(isinstance(n, ast.Attribute) and n.attr == "_image_markdown_alert" for n in ast.walk(g))
-    assert not [n for n in ast.walk(ast.parse(inspect.getsource(_FS)))
-                if getattr(n, "id", getattr(n, "attr", None)) == "execution_failure_count"]
-    assert not [n for n in ast.walk(ast.parse(inspect.getsource(_FS))) if isinstance(n, ast.Constant)
-                and isinstance(n.value, str) and "for `image_generation` NOW" in n.value]
 
 
 # ── 6. the subject spelling ────────────────────────────────────────────────

@@ -76,7 +76,7 @@ def test_a_round_that_starts_the_file_over_is_discarded(ctx):
                    ('    "fact 1",\n]\n' + W.END_MARKER, "stop")])
     r = _run(ctx, "g.py", body, llm)
     text = (ctx.sandbox_dir / "g.py").read_text()
-    assert text.count("#!/usr/bin/env") == 1 and text.count('"fact 1"') == 1 and "complete" in str(r)
+    assert text.count("#!/usr/bin/env") == 1 and text.count('"fact 1"') == 1 and ("ended the file" in str(r) or "file is complete" in str(r))
     assert "discarded" in llm.payloads[1]["messages"][1]["content"] or "started the file over" in \
         llm.payloads[1]["messages"][1]["content"]
 
@@ -122,13 +122,13 @@ def test_fences_chatter_tail_repeats_and_the_marker_alone(ctx):
                    ("]\n" + W.END_MARKER, "stop")])
     r = _run(ctx, "g.py", body, llm)
     text = (ctx.sandbox_dir / "g.py").read_text()
-    assert text == body + '    "fact 2",\n]\n' and "complete" in str(r)
+    assert text == body + '    "fact 2",\n]\n' and ("ended the file" in str(r) or "file is complete" in str(r))
     # the marker alone: §4SH r8 — the saved part was CUT after its last whole line, so
     # "done" with nothing added is not proof; the file stays as saved, still open
     body2 = "x = 1\n"
     llm2 = FakeLLM([(W.END_MARKER, "stop")])
     r2 = _run(ctx, "h.py", body2, llm2)
-    assert "is complete" not in str(r2) and (ctx.sandbox_dir / "h.py").read_text() == body2
+    assert "is complete" not in str(r2) and "ended the file" not in str(r2) and (ctx.sandbox_dir / "h.py").read_text() == body2
 
 
 def test_a_syntax_error_at_the_end_is_reported_as_partial(ctx):
@@ -255,7 +255,7 @@ def test_an_empty_reply_after_a_stop_round_ends_the_file(ctx):
     body = HEAD + '    "fact 0",\n'
     llm = FakeLLM([("]\n", "stop"), ("", "stop")])
     r = _run(ctx, "g.py", body, llm)
-    assert "complete" in str(r) and (ctx.sandbox_dir / "g.py").read_text() == body + "]\n"
+    assert ("ended the file" in str(r) or "file is complete" in str(r)) and (ctx.sandbox_dir / "g.py").read_text() == body + "]\n"
 
 
 def test_the_total_wall_clock_bounds_the_rounds(ctx, monkeypatch):
@@ -325,7 +325,7 @@ def test_a_python_or_markdown_round_that_restarts_from_line_one_is_dropped(ctx):
                    ("    \"fact 1\",\n]\n" + W.END_MARKER, "stop")])
     r = _run(ctx, "m.py", body, llm)
     text = (ctx.sandbox_dir / "m.py").read_text()
-    assert text.count("import os") == 1 and text == body + '    "fact 1",\n]\n' and "complete" in str(r)
+    assert text.count("import os") == 1 and text == body + '    "fact 1",\n]\n' and ("ended the file" in str(r) or "file is complete" in str(r))
 
 
 def test_a_long_round_with_a_chatter_opener_loses_only_that_line(ctx):
@@ -369,7 +369,7 @@ def test_a_long_python_file_restarted_from_line_one_is_dropped(ctx):
     r = _run(ctx, "m.py", body, llm)
     text = (ctx.sandbox_dir / "m.py").read_text()
     assert text.count("import os") == 1 and "fresh start" not in text and text == body + "]\n"
-    assert "complete" in str(r)
+    assert ("ended the file" in str(r) or "file is complete" in str(r))
 
 
 # ── probe-ob: over-generation and repetition ─────────────────────────────── #
@@ -394,7 +394,7 @@ def test_a_file_that_already_has_the_asked_items_is_only_closed(ctx):
     assert (p0.get("chat_template_kwargs") or {}).get("enable_thinking") is not False
     assert p0["max_tokens"] == W.CLOSE_ROUND_MAX_TOKENS < W.CONTINUATION_MAX_TOKENS
     text = (ctx.sandbox_dir / "g.py").read_text()
-    assert text.count("fact number") == 320 and text.rstrip().endswith("print(len(facts))") and "complete" in str(r)
+    assert text.count("fact number") == 320 and text.rstrip().endswith("print(len(facts))") and ("ended the file" in str(r) or "file is complete" in str(r))
 
 
 def test_close_mode_allows_a_few_items_but_not_more(ctx):
@@ -406,7 +406,7 @@ def test_close_mode_allows_a_few_items_but_not_more(ctx):
     r = asyncio.run(W.continue_cut_write(ctx, "g.py", _saved_part(ctx, "g.py", body),
                                          ask="a page with 300 facts about the ocean"))
     text = (ctx.sandbox_dir / "g.py").read_text()
-    assert text.count("fact number") == 328 and len(llm.payloads) == 1 and "complete" in str(r)
+    assert text.count("fact number") == 328 and len(llm.payloads) == 1 and ("ended the file" in str(r) or "file is complete" in str(r))
 
 
 def test_an_empty_round_cut_inside_its_thinking_is_not_the_end(ctx):
@@ -421,7 +421,7 @@ def test_an_empty_round_cut_inside_its_thinking_is_not_the_end(ctx):
     r = asyncio.run(W.continue_cut_write(ctx, "g.py", _saved_part(ctx, "g.py", body),
                                          ask="a page with 300 facts about the ocean"))
     text = (ctx.sandbox_dir / "g.py").read_text()
-    assert text.rstrip().endswith("print(len(facts))") and len(llm.payloads) == 3 and "complete" in str(r)
+    assert text.rstrip().endswith("print(len(facts))") and len(llm.payloads) == 3 and ("ended the file" in str(r) or "file is complete" in str(r))
 
 
 def test_a_close_round_that_kept_listing_is_salvaged_not_discarded(ctx):
@@ -436,7 +436,7 @@ def test_a_close_round_that_kept_listing_is_salvaged_not_discarded(ctx):
                                          ask="a page with 300 facts about the ocean"))
     text = (ctx.sandbox_dir / "g.py").read_text()
     assert text.count("fact number") == 320 and text.rstrip().endswith("print(len(facts))")
-    assert len(llm.payloads) == 1 and "complete" in str(r)
+    assert len(llm.payloads) == 1 and ("ended the file" in str(r) or "file is complete" in str(r))
     assert W.drop_list_items(_facts(6) + "]\n") == ("]\n", 6)
     assert W.drop_list_items(_facts(6)) == ("", 6)                      # nothing to keep → still a discard
     five = _facts(5) + "]\n"
@@ -460,7 +460,7 @@ def test_a_dict_close_round_loses_its_dicts_and_keeps_the_code(ctx):
     r = asyncio.run(W.continue_cut_write(ctx, "c.py", _saved_part(ctx, "c.py", body),
                                          ask="a module with a list of exactly 400 dicts"))
     text = (ctx.sandbox_dir / "c.py").read_text()
-    assert text.count('"name":') == 420 and "def find(term)" in text and "complete" in str(r)
+    assert text.count('"name":') == 420 and "def find(term)" in text and ("ended the file" in str(r) or "file is complete" in str(r))
     assert "Do NOT add any more items" in llm.payloads[0]["messages"][1]["content"]
     # a one-line object list is counted and salvaged too
     from ghost_agent.core.agent import list_item_stats
@@ -489,7 +489,7 @@ def test_a_close_round_whose_items_form_no_run_is_kept_whole(ctx):
                                          ask="a page with 300 facts about the ocean"))
     text = (ctx.sandbox_dir / "g.py").read_text()
     assert text.count("extra labelled string") == 9 and text.rstrip().endswith("print(len(facts), len(EXTRA))")
-    assert len(llm.payloads) == 1 and "complete" in str(r)
+    assert len(llm.payloads) == 1 and ("ended the file" in str(r) or "file is complete" in str(r))
 
 
 def test_a_close_round_of_dict_entries_is_closing_code_not_a_listing(ctx):
@@ -506,7 +506,7 @@ def test_a_close_round_of_dict_entries_is_closing_code_not_a_listing(ctx):
                                          ask="a page with 300 facts about the ocean"))
     text = (ctx.sandbox_dir / "g.py").read_text()
     assert text.count("label number") == 12 and text.rstrip().endswith("print(len(facts), len(labels))")
-    assert len(llm.payloads) == 1 and "complete" in str(r)
+    assert len(llm.payloads) == 1 and ("ended the file" in str(r) or "file is complete" in str(r))
 
 
 def test_salvage_keeps_dict_entries_docstrings_and_lone_quoted_lines():

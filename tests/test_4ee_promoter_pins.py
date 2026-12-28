@@ -40,7 +40,8 @@ def _drive(agent, col, correction, reason="the list was wrong"):
     traj = Trajectory(id="prior", user_request="list python files",
                       final_response="here are the go files: a.go",
                       outcome=Outcome.UNKNOWN.value)
-    col.append(traj); agent._stash_trajectory_for_correction_lookup(traj)
+    col.append(traj); agent._stash_trajectory_for_correction_lookup(
+        traj, agent._conversation_fingerprint([{"role": "user", "content": "list python files"}]))
     from tests.test_correction_fingerprint_banners import _CORRECTION
     msgs = [{"role": "user", "content": "list python files"},
             {"role": "assistant", "content": _CORRECTION + traj.final_response},

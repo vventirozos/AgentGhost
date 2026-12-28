@@ -610,7 +610,7 @@ def test_the_marker_alone_does_not_finish_a_cut_page(tmp_path):
     out, llm, left, text = _cont(tmp_path, "req-4sh-r5-c", "c.html",
                                  "<!DOCTYPE html>\n<html><body>\n<script>\nfunction f(){\n",
                                  [("<END>", "stop")])
-    assert "the file is complete" not in str(out) and left
+    assert "the file is complete" not in str(out) and "ended the file" not in str(out) and left
 
 
 def test_an_edit_mid_parts_says_the_file_stays_open_and_logs_no_failure(tmp_path, monkeypatch):
@@ -743,15 +743,15 @@ def test_a_said_done_that_is_not_proof_leaves_the_file_open(tmp_path):
     not complete — the file stays open for the model to finish."""
     out, llm, left, text = _cont(tmp_path, "req-4sh-r6-a", "a.html", "<!DOCTYPE html>\n<html><body>\n",
                                  [("<p>x</p>\n", "stop"), ("", "stop")])
-    assert "the file is complete" not in str(out) and left
+    assert "the file is complete" not in str(out) and "ended the file" not in str(out) and left
     out, llm, left, text = _cont(tmp_path, "req-4sh-r6-c", "c.html", "<!DOCTYPE html>\n<html><body>\n",
                                  [("</body></html>\n<script>let s = {a: [", "length"), ("<END>", "stop")])
-    assert "the file is complete" not in str(out) and left and "the last round was cut" in str(out)
+    assert "the file is complete" not in str(out) and "ended the file" not in str(out) and left and "the last round was cut" in str(out)
     # the r7 MAJOR: a cut round of closers after a page that already ends — not complete
     page = "<!DOCTYPE html>\n<html><body>\n<p>one</p>\n</body>\n</html>\n"
     out, llm, left, text = _cont(tmp_path, "req-4sh-r7-a", "d.html", page,
                                  [("</body>\n</html>\n<script>let s = {a: [", "length"), ("<END>", "stop")])
-    assert "the file is complete" not in str(out) and left
+    assert "the file is complete" not in str(out) and "ended the file" not in str(out) and left
 
 
 def test_a_done_json_is_judged_by_truncation_not_by_any_parse_error(tmp_path):
@@ -760,10 +760,10 @@ def test_a_done_json_is_judged_by_truncation_not_by_any_parse_error(tmp_path):
     assert "the file is complete" in str(out) and not left        # the syntax note says the rest
     out, llm, left, text = _cont(tmp_path, "req-4sh-r7-k", "k.json", '{\n  "a": [1,\n',
                                  [('  2,\n<END>', "stop")])
-    assert "the file is complete" not in str(out) and left
+    assert "the file is complete" not in str(out) and "ended the file" not in str(out) and left
     out, llm, left, text = _cont(tmp_path, "req-4sh-r7-s", "s.json", '{\n  "a": [1,\n',
                                  [('  "unterminated\n<END>', "stop")])
-    assert "the file is complete" not in str(out) and left
+    assert "the file is complete" not in str(out) and "ended the file" not in str(out) and left
 
 
 def test_the_fallback_tail_starts_only_after_the_contents_closing_quote():
@@ -815,7 +815,7 @@ def test_the_in_progress_note_says_how_to_finish_a_complete_file(tmp_path):
 
 def test_a_truncated_json_with_a_bom_is_not_complete(tmp_path):
     out, llm, left, text = _cont(tmp_path, "req-4sh-r8-f", "b.json", '﻿{"a": [1,\n', [("2,\n<END>", "stop")])
-    assert "the file is complete" not in str(out) and left
+    assert "the file is complete" not in str(out) and "ended the file" not in str(out) and left
 
 
 # ── r9 (fresh-eye review) ────────────────────────────────────────────────────
@@ -833,7 +833,7 @@ def test_html_tags_inside_a_script_string_are_not_the_page(tmp_path):
              "'<html><body>x</body></html>')}</script>\n")
     out, llm, left, text = _cont(tmp_path, "req-4sh-r9-b", "b.html", saved,
                                  [("<div>\n<h2>Section 1</h2>\n<END>", "stop")])
-    assert "the file is complete" not in str(out) and left
+    assert "the file is complete" not in str(out) and "ended the file" not in str(out) and left
     assert "without </html>" in html_cut_finding(saved)
     out, llm, left, text = _cont(tmp_path, "req-4sh-r9-c", "c.html",
                                  "<div class=card>\n<script>const tpl = '<html lang=en>';</script>\n",

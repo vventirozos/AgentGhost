@@ -1246,7 +1246,7 @@ def smooth_reply(text: str) -> str:
 # ---------------------------------------------------------------------------
 # The non-streaming finalize scrubs and smooths `final_ai_content` IN PLACE,
 # so every consumer after it (post-mortem, episode, hydration judge,
-# work_log, calibration, the hedge scan, the promise backstop) reads the
+# work_log, calibration, the hedge scan) reads the
 # treated text by construction. The streamed drain has no such variable: it
 # hands each consumer the raw `full_content`, and §4FS treated only the
 # trajectory copy. Seven readers on the common (web-UI) path were therefore

@@ -58,7 +58,7 @@ class Consumers(dict):
     """What each drain consumer was handed, by name."""
 
 
-async def _drive(deltas, tools, *, monkeypatch=None):
+async def _drive(deltas, tools):
     """Run the real stream generator with every drain consumer captured."""
     a = make_stream_agent()
     a.context.args.smart_memory = 0.5
@@ -80,12 +80,6 @@ async def _drive(deltas, tools, *, monkeypatch=None):
         verdict_claim.update(kw)
         return None
     a._compute_verifier_verdict = _fake_verdict
-
-    backstop = MagicMock(return_value=False)
-    if monkeypatch is not None:
-        monkeypatch.setattr(agent_mod, "_notify_promise_backstop", backstop)
-        monkeypatch.setattr(agent_mod, "_user_asked_for_notification",
-                            lambda *_a, **_k: True)
 
     async def final_stream(payload, use_coding=False):
         for d in deltas:
@@ -113,8 +107,6 @@ async def _drive(deltas, tools, *, monkeypatch=None):
     if a._record_turn_trajectory.called:
         seen["trajectory"] = a._record_turn_trajectory.call_args.kwargs[
             "final_content"]
-    if backstop.called:
-        seen["notify_backstop"] = backstop.call_args.kwargs["final_content"]
     return seen, verdict_claim
 
 
@@ -184,16 +176,6 @@ async def test_every_consumer_reads_the_scrubbed_reply_and_the_note():
 
 
 @pytest.mark.asyncio
-async def test_the_promise_backstop_summarises_the_delivered_answer(monkeypatch):
-    """Parity with finalize, which has handed it the treated text since
-    2026-07-17. The promise itself is detected from the USER's request, so
-    trimming the model's narration cannot lose one."""
-    seen, _ = await _drive(NARRATED, TWO_TOOLS, monkeypatch=monkeypatch)
-    assert "notify_backstop" in seen
-    assert seen["notify_backstop"] == ANSWER, seen["notify_backstop"]
-
-
-@pytest.mark.asyncio
 async def test_the_monologue_still_reads_the_raw_text():
     """The one reader that must NOT take the treated view: <think> blocks
     live inside the paragraphs the smoother drops, and the web UI's
@@ -248,10 +230,10 @@ def test_no_new_raw_reader_slips_into_the_drain():
         # the treated view's own base, and its fail-open
         '"_stream_effective_content", full_content) or full_content',
         '_treated_content = full_content',
+        # the stored promise's headline
+        'headline=_np_head(_screen_turn.words(_treated_content or full_content), limit=220),',
         # the monologue's <think> source (see the pin above)
         "think_matches = re.findall(r'<think>(.*?)(?:</think>|$)', full_content, flags=re.DOTALL | re.IGNORECASE)",
-        # the promise headline's fallback
-        '_screen_turn.words(_treated_content or full_content),',
         # the verifier claim: what the user saw, unsmoothed (pin above)
         # §4QA r11: the claim's base, closed at a one-task cut, then scrubbed
         "_sv_full = _qa_closed_at_cut(full_content, _qa_cut_prefix)",

@@ -102,30 +102,6 @@
    ]
   ]
  },
- "image_markdown": {
-  "final": "A cat is a small animal.",
-  "kinds": [
-   "image_markdown"
-  ],
-  "old_logs": [
-   [
-    "Agent Parser",
-    "Caught image markdown without tool call."
-   ]
-  ],
-  "steps": [
-   [
-    {
-     "content": "describe a cat",
-     "role": "user"
-    },
-    {
-     "content": "Here it is: ![cat](cat.png)",
-     "role": "assistant"
-    }
-   ]
-  ]
- },
  "look": {
   "final": "ok",
   "kinds": [
@@ -164,105 +140,6 @@
    ]
   ]
  },
- "member_image": {
-  "final": "A cat is a small animal.",
-  "kinds": [
-   "image_markdown"
-  ],
-  "old_logs": [
-   [
-    "Agent Parser",
-    "Caught image markdown without tool call."
-   ]
-  ],
-  "steps": [
-   [
-    {
-     "content": "describe a cat",
-     "role": "user"
-    },
-    {
-     "content": "Here it is: ![cat](cat.png)",
-     "role": "assistant"
-    }
-   ]
-  ]
- },
- "member_notify": {
-  "final": "The report is built.",
-  "kinds": [],
-  "old_logs": [],
-  "steps": [
-   [
-    {
-     "content": "Build the report and notify me when it is done.",
-     "role": "user"
-    },
-    {
-     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\nx\n</parameter>\n</function>\n</tool_call>",
-     "role": "assistant"
-    }
-   ]
-  ]
- },
- "meta_task": {
-  "final": "Noted.",
-  "kinds": [
-   "meta_task"
-  ],
-  "old_logs": [
-   [
-    "Checklist Nudge",
-    "Enforcing meta-task compliance"
-   ]
-  ],
-  "steps": [
-   [
-    {
-     "content": "Remember that my favourite colour is blue.",
-     "role": "user"
-    }
-   ]
-  ]
- },
- "notify": {
-  "final": "Built.",
-  "kinds": [
-   "notify"
-  ],
-  "old_logs": [
-   [
-    "Notify Guard",
-    "Turn ending without the notification the user explicitly asked for — steering to notify_operator (once)."
-   ]
-  ],
-  "steps": [
-   [
-    {
-     "content": "Build the report and notify me when it is done.",
-     "role": "user"
-    },
-    {
-     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\nx\n</parameter>\n</function>\n</tool_call>",
-     "role": "assistant"
-    }
-   ],
-   [
-    {
-     "content": "<tool_call>\n<function name=\"web_search\">\n<parameter name=\"query\">\nx\n</parameter>\n</function>\n</tool_call>",
-     "role": "assistant"
-    },
-    {
-     "content": "<tool_response name=\"web_search\">\n### 1. Staff profile — professional pages only\n</tool_response>",
-     "role": "user"
-    },
-    {
-     "content": "The report is built.",
-     "role": "assistant"
-    }
-   ]
-  ]
- },
  "plain": {
   "final": "Kos is an island in the Dodecanese.",
   "kinds": [],
@@ -270,7 +147,7 @@
   "steps": []
  },
  "promise": {
-  "final": "Kos is an island.",
+  "final": "I fetched the page. I will now summarise it for you.\n\nKos is an island.",
   "kinds": [
    "promise"
   ],

@@ -67,14 +67,19 @@ def _t(tid: str, *, response: str = "answer", user_request: str = "ask"):
 # ----------------------------------------------------- stash semantics
 
 
-def test_stash_caches_trajectory_under_response_fingerprint():
+def _conv(a, traj):
+    """§5AU D-8: the conversation a turn belongs to — its first user message, as the loop computes it."""
+    return a._conversation_fingerprint([{"role": "user", "content": traj.user_request}])
+
+
+def test_stash_caches_trajectory_under_its_conversation_and_reply():
     ctx = _ctx()
     a = _bare_agent(ctx)
     traj = _t("t1", response="The capital of France is Paris.")
-    a._stash_trajectory_for_correction_lookup(traj)
+    a._stash_trajectory_for_correction_lookup(traj, _conv(a, traj))
     cache = ctx._recent_trajectories_for_correction
     assert len(cache) == 1
-    fp = a._response_fingerprint("The capital of France is Paris.")
+    fp = a._correction_key(_conv(a, traj), "The capital of France is Paris.")
     assert fp in cache
     assert cache[fp] is traj
 
@@ -84,7 +89,7 @@ def test_stash_lru_caps_at_32_entries():
     a = _bare_agent(ctx)
     for i in range(40):
         a._stash_trajectory_for_correction_lookup(
-            _t(f"t{i}", response=f"response number {i}")
+            _t(f"t{i}", response=f"response number {i}"), "c"
         )
     assert len(ctx._recent_trajectories_for_correction) == 32
 
@@ -92,7 +97,7 @@ def test_stash_lru_caps_at_32_entries():
 def test_stash_skips_empty_response():
     ctx = _ctx()
     a = _bare_agent(ctx)
-    a._stash_trajectory_for_correction_lookup(_t("t1", response=""))
+    a._stash_trajectory_for_correction_lookup(_t("t1", response=""), "c")
     assert getattr(ctx, "_recent_trajectories_for_correction", None) in (None, {})
 
 
@@ -121,7 +126,7 @@ async def test_correction_promotes_in_memory_and_persists_sidecar(tmp_path):
         response=prev_assistant,
     )
     collector.append(traj)
-    a._stash_trajectory_for_correction_lookup(traj)
+    a._stash_trajectory_for_correction_lookup(traj, _conv(a, traj))
 
     # User corrects.
     msgs = _build_correction_messages(
@@ -154,7 +159,7 @@ async def test_non_correction_followup_is_noop(tmp_path):
     prev_assistant = "Paris is the capital of France."
     traj = _t("t1", user_request="capital of france", response=prev_assistant)
     collector.append(traj)
-    a._stash_trajectory_for_correction_lookup(traj)
+    a._stash_trajectory_for_correction_lookup(traj, _conv(a, traj))
 
     msgs = _build_correction_messages(
         prev_user="capital of france",
@@ -187,7 +192,7 @@ async def test_no_collector_is_noop():
     ctx = _ctx(collector=None)
     a = _bare_agent(ctx)
     a._stash_trajectory_for_correction_lookup(
-        _t("t1", response="paris")
+        _t("t1", response="paris"), "c"
     )
     msgs = _build_correction_messages(
         prev_user="capital of france",
@@ -210,7 +215,7 @@ async def test_correction_promotion_drops_cache_entry(tmp_path):
     traj = _t("t1", user_request="how to filter a pandas dataframe by date",
               response=prev_assistant)
     collector.append(traj)
-    a._stash_trajectory_for_correction_lookup(traj)
+    a._stash_trajectory_for_correction_lookup(traj, _conv(a, traj))
 
     msgs = _build_correction_messages(
         prev_user="how to filter a pandas dataframe by date",
@@ -221,7 +226,7 @@ async def test_correction_promotion_drops_cache_entry(tmp_path):
     a._maybe_promote_prior_turn_via_user_correction(msgs, msgs[-1]["content"])
     assert traj.outcome == Outcome.FAILED.value
     # Cache entry was dropped — second call is a no-op.
-    fp = a._response_fingerprint(prev_assistant)
+    fp = a._correction_key(_conv(a, traj), prev_assistant)
     assert fp not in (ctx._recent_trajectories_for_correction or {})
 
     # And calling the helper again with the same shape must NOT add
@@ -247,7 +252,7 @@ async def test_correction_still_promotes(tmp_path):
     prev_assistant = "An incorrect answer about postgres indexes"
     traj = _t("t1", user_request="postgres indexes types", response=prev_assistant)
     collector.append(traj)
-    a._stash_trajectory_for_correction_lookup(traj)
+    a._stash_trajectory_for_correction_lookup(traj, _conv(a, traj))
 
     msgs = _build_correction_messages(
         prev_user="postgres indexes types",
@@ -269,7 +274,7 @@ async def test_correction_promotes_with_no_post_turn_task(tmp_path):
               user_request="what types of postgres indexes exist",
               response=prev_assistant)
     collector.append(traj)
-    a._stash_trajectory_for_correction_lookup(traj)
+    a._stash_trajectory_for_correction_lookup(traj, _conv(a, traj))
 
     msgs = _build_correction_messages(
         prev_user="what types of postgres indexes exist",

@@ -122,9 +122,13 @@ class TestUIScrubWidenedRegex:
         tree = ast.parse(inspect.getsource(agent_mod))
         uses = [n for n in ast.walk(tree)
                 if isinstance(n, ast.Name) and n.id == "_UI_SCRUB_RE"]
-        assert len(uses) >= 3, (
-            f"expected the shared UI scrub pattern at its definition and at "
-            f"both call sites, found {len(uses)} reference(s)")
+        # §5AU: both sites go through the one function `_scrub_call_markup`
+        assert len(uses) == 2, (
+            f"expected the shared UI scrub pattern at its definition and in "
+            f"the one scrub function, found {len(uses)} reference(s)")
+        sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name) and n.func.id == "_scrub_call_markup"]
+        assert len(sites) == 2, "a UI scrub site no longer uses the one function"
         # …and no site rebuilt the literal next to it: the opener is the shared
         # `_CALL_OPEN` dialect string (tool_call / tool / function=), ASSIGNED
         # once and concatenated into exactly the two compiled patterns (§4IY —
@@ -413,55 +417,30 @@ class TestStreamingScrubOnFinalGeneration:
 
 
 class TestParserBlockCap:
-    """Bounds the blocks list regardless of how many `<tool_call>`
-    openings the model emitted. The constant (5) is implementation-
-    defined; this test encodes the behavior we require — a degenerate
-    response does not produce thousands of parse attempts."""
+    """A degenerate response does not produce thousands of parse attempts.
+    (§5AU: driven through the real parser; the first version split a copy of
+    the regex here and grepped the source. That the calls past the fifth
+    block RUN when they are calls is pinned in tests/test_5au_calls.py.)"""
 
     MAX_TOOL_CALL_BLOCKS = 5
 
-    def _split_and_cap(self, parse_target: str):
-        blocks = re.split(r'<tool_call.*?>', parse_target, flags=re.IGNORECASE)
-        if len(blocks) > self.MAX_TOOL_CALL_BLOCKS + 1:
-            blocks = blocks[: self.MAX_TOOL_CALL_BLOCKS + 1]
-        return blocks
+    @staticmethod
+    def _names(text):
+        from ghost_agent.core.agent import GhostAgent
+        a = GhostAgent.__new__(GhostAgent)
+        a.available_tools = {"web_search": None}
+        return [t["function"]["name"] for t in a._parse_assistant_tool_calls(text, {})[0]]
 
-    def test_degenerate_response_with_thousands_of_openings_is_capped(self):
-        # 4056 is the observed real-world pathological case.
-        parse_target = "<tool_call>garbage" * 4056
-        blocks = self._split_and_cap(parse_target)
-        assert len(blocks) == self.MAX_TOOL_CALL_BLOCKS + 1
-        # And therefore at most 5 tool_call bodies are parsed.
-        assert len(blocks) - 1 == self.MAX_TOOL_CALL_BLOCKS
+    @pytest.mark.parametrize("n", [1, 3, 5, 6, 4056])
+    def test_malformed_blocks_are_capped(self, n):
+        """4056 is the observed real-world case. World where it fails: one
+        `system_parse_error` (a strike) per malformed block."""
+        got = self._names("<tool_call>garbage</tool_call>" * n)
+        assert got == ["system_parse_error"] * min(n, self.MAX_TOOL_CALL_BLOCKS)
 
-    def test_five_openings_is_not_truncated(self):
-        parse_target = "<tool_call>x" * self.MAX_TOOL_CALL_BLOCKS
-        blocks = self._split_and_cap(parse_target)
-        # re.split with N matches → N+1 elements; cap trips only at len > 6.
-        assert len(blocks) == self.MAX_TOOL_CALL_BLOCKS + 1
-
-    def test_six_openings_is_truncated_to_six_elements(self):
-        parse_target = "<tool_call>x" * (self.MAX_TOOL_CALL_BLOCKS + 1)
-        blocks = self._split_and_cap(parse_target)
-        assert len(blocks) == self.MAX_TOOL_CALL_BLOCKS + 1
-
-    def test_three_openings_well_under_cap_is_full(self):
-        parse_target = ("<tool_call>one</tool_call>"
-                        "<tool_call>two</tool_call>"
-                        "<tool_call>three</tool_call>")
-        blocks = self._split_and_cap(parse_target)
-        assert len(blocks) == 4  # prefix + 3 splits
-
-    def test_no_tool_call_openings_yields_single_block(self):
-        parse_target = "just prose, no tool calls here"
-        blocks = self._split_and_cap(parse_target)
-        assert len(blocks) == 1
-        assert blocks[0] == parse_target
-
-    def test_source_enforces_the_cap(self):
-        src = AGENT_SRC.read_text()
-        assert "_MAX_TOOL_CALL_BLOCKS" in src
-        assert "blocks = blocks[: _MAX_TOOL_CALL_BLOCKS + 1]" in src
+    def test_repeats_of_one_call_are_capped(self):
+        one = "<tool_call><function=web_search><parameter=query>kos</parameter></function></tool_call>"
+        assert len(self._names(one * 400)) == self.MAX_TOOL_CALL_BLOCKS
 
 
 # ---------------------------------------------------------------------------

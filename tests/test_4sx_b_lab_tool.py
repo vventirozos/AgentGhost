@@ -880,49 +880,12 @@ def test_the_lab_id_note_is_not_an_error_line():
     assert L.with_lab_id_note({"command": f"ssh {LAB}"}, rej) is rej
 
 
-@pytest.mark.parametrize("name,args,prev,pargs,dep", [
-    ("lab", {"action": "put", "lab_id": LAB}, "execute", {"command": "tar czf app.tgz src"}, True),   # r3 M2
-    ("lab", {"action": "exec", "lab_id": LAB}, "execute", {"command": "x"}, False),
-    ("execute", {"command": "cat x.log"}, "lab", {"action": "get", "lab_id": LAB}, True),
-    ("execute", {"command": "x"}, "lab", {"action": "exec", "lab_id": LAB}, False),
-    ("execute", {"command": "b"}, "execute", {"command": "a"}, True),                                   # §4LO
-    ("lab", {"action": "exec", "lab_id": LAB}, "lab", {"action": "put", "lab_id": LAB}, True),
-    ("lab", {"action": "destroy", "lab_id": LAB}, "lab", {"action": "exec", "lab_id": LAB}, True),
-    ("lab", {"action": "exec", "lab_id": "lab_11111111"}, "lab", {"action": "exec", "lab_id": LAB}, False),  # r3 M3
-    ("lab", {"action": "list"}, "lab", {"action": "destroy", "lab_id": LAB}, True),
-    ("lab", {"action": "list"}, "lab", {"action": "create"}, True),
-    # r4 MAJOR 1: files move in written order across labs
-    ("lab", {"action": "put", "lab_id": "lab_11111111"}, "lab", {"action": "get", "lab_id": LAB}, True),
-    ("lab", {"action": "get", "lab_id": "lab_11111111"}, "lab", {"action": "put", "lab_id": LAB}, True),
-    ("lab", {"action": "get", "lab_id": LAB}, "execute", {"command": "rm -rf out"}, True),
-    # r4 MAJOR 2 / r6: a create waits only for a destroy, and no call naming a lab waits for it
-    ("lab", {"action": "exec", "lab_id": LAB}, "lab", {"action": "create"}, False),
-    ("lab", {"action": "create"}, "lab", {"action": "exec", "lab_id": LAB}, False),
-    ("lab", {"action": "create"}, "lab", {"action": "create"}, False),
-    # r5 M1/M2
-    ("execute", {"command": "tar czf app.tgz src"}, "lab", {"action": "put", "lab_id": LAB}, True),
-    ("lab", {"action": "create"}, "lab", {"action": "destroy", "lab_id": LAB}, True),
-    ("lab", {"action": "create"}, "lab", {"action": "status", "lab_id": LAB}, False),
-    ("lab", {"action": "list"}, "lab", {"action": "status", "lab_id": LAB}, False),
-    ("browser", {"url": "x"}, "lab", {"action": "get", "lab_id": LAB}, False),
-])
-def test_batch_dependencies(name, args, prev, pargs, dep):
-    """r2 MAJOR B, redone after r3: written order where it matters, side by side
-    where it does not — and every call stays in the cancellable phase."""
-    from ghost_agent.core.agent import _batch_call_depends
-    assert _batch_call_depends(name, args, prev, pargs) is dep
-
-
-def test_lab_is_not_in_the_uncuttable_file_phase_and_the_waits_are_built():
-    """r3 M1: phase 1 awaits calls plainly (a running call cannot be stopped);
-    lab stays in phase 2, where the batch's stop cancels it — and the
-    dispatcher builds its waits with `_wire_batch_waits` (tested above), the
-    shield with `_shield_exit_banner`, the status refusal with `_starts_new_work`."""
+def test_the_dispatcher_uses_the_shield_and_the_status_refusal():
+    """r3: the shield is `_shield_exit_banner`, the status refusal `_starts_new_work` — one caller each."""
     from ghost_agent.core import agent as A
     import ast
-    assert not hasattr(A, "_IN_ORDER_PHASE1_TOOLS")
     tree = ast.parse(Path(A.__file__).read_text())
-    helpers = {"_wire_batch_waits", "_shield_exit_banner", "_starts_new_work"}
+    helpers = {"_shield_exit_banner", "_starts_new_work"}
     used = {}
     for fn in ast.walk(tree):
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name not in helpers:
@@ -930,58 +893,6 @@ def test_lab_is_not_in_the_uncuttable_file_phase_and_the_waits_are_built():
                 if isinstance(n, ast.Call) and getattr(n.func, "id", "") in helpers:
                     used.setdefault(n.func.id, set()).add(fn.name)
     assert set(used) == helpers and all(len(v) == 1 for v in used.values()), used
-    # the waits' result is what the batch gathers
-    assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
-               and getattr(n.value.func, "id", "") == "_wire_batch_waits"]
-    assert len(assigns) == 1 and assigns[0].targets[0].id == "exec_coros"
-
-
-def _meta(name, args):
-    return (name, None, None, None, None, None, None, None, None, args)
-
-
-async def test_dependency_waits_order_a_put_after_its_build_and_run_two_labs_together():
-    """The dispatcher's own wiring (`_wire_batch_waits`) on real coroutines."""
-    import asyncio
-    from ghost_agent.core.agent import _wire_batch_waits
-    order = []
-
-    async def call(tag, delay):
-        order.append(("start", tag))
-        await asyncio.sleep(delay)
-        order.append(("end", tag))
-        return tag
-    meta = [_meta("execute", {"command": "tar czf app.tgz"}), _meta("lab", {"action": "put", "lab_id": LAB}),
-            _meta("lab", {"action": "exec", "lab_id": "lab_11111111"}), _meta("lab", {"action": "exec", "lab_id": LAB}),
-            _meta("browser", {"url": "x"})]
-    coros = [(0, call("build", 0.05)), (1, call("put", 0)), (2, call("other-lab", 0.05)), (3, call("exec", 0)),
-             (4, call("browser", 0))]
-    wired = _wire_batch_waits(coros, meta)
-    assert wired[4][1] is coros[4][1] and wired[2][1] is coros[2][1]      # independent: untouched
-    assert [i for i, _ in wired] == [0, 1, 2, 3, 4]
-    res = await asyncio.gather(*(c for _, c in wired))
-    assert res == ["build", "put", "other-lab", "exec", "browser"]
-    assert order.index(("end", "build")) < order.index(("start", "put")) < order.index(("start", "exec"))
-    assert order.index(("start", "other-lab")) < order.index(("end", "build"))      # side by side
-
-
-async def test_a_stopped_batch_cancels_a_waiting_lab_call_and_closes_it_unstarted():
-    import asyncio
-    from ghost_agent.core.agent import _wire_batch_waits
-    started = []
-
-    async def call(tag, delay):
-        started.append(tag)
-        await asyncio.sleep(delay)
-    meta = [_meta("lab", {"action": "exec", "lab_id": LAB}), _meta("lab", {"action": "destroy", "lab_id": LAB})]
-    second = call("destroy", 0)
-    wired = _wire_batch_waits([(0, call("exec", 30)), (1, second)], meta)
-    tasks = [asyncio.ensure_future(c) for _, c in wired]
-    await asyncio.sleep(0.05)
-    for t in tasks:
-        t.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    assert started == ["exec"] and second.cr_frame is None          # closed, never started
 
 
 def test_a_status_question_refuses_new_work_but_not_a_lab_read():

@@ -174,7 +174,7 @@ def test_the_completion_result_carries_the_cap_note(tmp_path):
     ctx.llm_client = Done()
     r = asyncio.run(W.continue_cut_write(ctx, "g.py", _saved(ctx, "g.py", "x = [\n    1,\n"), ask="a list",
                                          cap_note="\nThis is cut-off #1 in this request — send parts of at most ~15 KB."))
-    assert "the file is complete." in str(r) and "This is cut-off #1 in this request" in str(r)
+    assert "the last part ended the file" in str(r) and "This is cut-off #1 in this request" in str(r)
 
 
 def test_a_parts_write_logs_a_deferred_syntax_check_not_an_error(tmp_path, capsys):

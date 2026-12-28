@@ -145,8 +145,7 @@ def test_the_api_sets_the_role_before_every_handle_chat():
     par = _parents(tree)
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
              and n.func.attr == "handle_chat"]
-    assert len(calls) == 2, len(calls)          # the non-streamed path + the streamed one (§4SD: both stream
-                                                # modes run the turn through one `_turn_capturing_context`)
+    assert len(calls) == 1, len(calls)          # §5AU: every path runs the turn through one `_run_turn`
     for call in calls:
         top = _enclosing_def(call, par)
         while _enclosing_def(par.get(top), par) is not None:
@@ -1033,25 +1032,6 @@ async def test_the_owners_digests_never_reach_a_members_reply(monkeypatch, tmp_p
     out_m, touched_m = await _digest_turn(monkeypatch, tmp_path / "m", "member")
     assert "OWNER-PROJECT-DIGEST" not in out_m and "OWNER-ACTIVITY-DIGEST" not in out_m
     assert touched_m == []
-
-
-def test_a_member_never_writes_the_owners_notification_feed():
-    from ghost_agent.core.agent import _notify_promise_backstop
-    import ghost_agent.core.autonomous_activity as aa
-    import unittest.mock as um
-    ask = "research X and notify me when you're done"
-    for role, expect in (("owner", True), ("member", False)):
-        ctx = make_context()
-        log = MagicMock(); log.record.return_value = True
-        with um.patch.object(aa, "get_activity_log", lambda c, _l=log: _l):
-            t1 = requester_role_context.set(role)
-            try:
-                fired = _notify_promise_backstop(ctx, last_user_content=ask, tools_run=[],
-                                                 final_content="Done — X", req_id=f"web-{role}", had_failures=False)
-            finally:
-                requester_role_context.reset(t1)
-        assert fired is expect, role
-        assert log.record.called is expect, role
 
 
 def test_a_member_request_never_pulls_the_owners_project_constraints():

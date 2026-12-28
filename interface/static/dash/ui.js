@@ -12,7 +12,7 @@ const clamp=x=>Math.max(0,Math.min(1,x)), nap=ms=>new Promise(r=>setTimeout(r,ms
 const perTab={ get:k=>{ try{ return sessionStorage.getItem(k)??localStorage.getItem(k); }catch{ return null; } }, set:(k,v)=>{ try{ if(v==null){ if(localStorage.getItem(k)===sessionStorage.getItem(k)) localStorage.removeItem(k); sessionStorage.setItem(k,''); } else{ sessionStorage.setItem(k,v); localStorage.setItem(k,v); } }catch{} } };
 const SID='ghost_dash_session', GUEST='ghost_dash_members', FLIGHT='ghost_dash_inflight', SOUND='ghost_dash_sound';
 // the server refuses more than 500 messages in one request and the agent has the earlier ones stored
-const SEND_LAST=400;
+const SEND_LAST=400, SEND_BLOCK=100;      // old messages are left out 100 at a time: the start of what is sent stands still
 // the request this tab follows; `drop` also takes another tab's leftover of the same request or conversation out of the shared copy
 const flight={ get:()=>{ try{ return JSON.parse(perTab.get(FLIGHT)); }catch{ return null; } }, set:f=>perTab.set(FLIGHT,JSON.stringify(f)),
   drop(same){ const f=flight.get(); if(f&&same(f)) perTab.set(FLIGHT,null); try{ const l=JSON.parse(localStorage.getItem(FLIGHT)); if(l&&same(l)) localStorage.removeItem(FLIGHT); }catch{} } };
@@ -284,7 +284,7 @@ export function initUI(stage){
     if(gone&&!T.stopped){ const kept=await storedReply(T); if(T.ended) return; if(kept){ hush(); T.voiced=false; T.acc=kept.text; T.prefix=kept.prefix; T.held=false; T.dirty=true; clean=_isCleanReply(kept.text); error=clean?'':'The request was interrupted. This is what Ghost had written.'; } }
     finish(T,clean,error); }
   const RETRY_MS=10*60*1000;
-  function lastOnes(l){ let a=Math.max(0,l.length-SEND_LAST); while(a<l.length-1&&l[a].role!=='user') a++; return l.slice(a); }
+  function lastOnes(l){ let a=Math.max(0,Math.ceil((l.length-SEND_LAST)/SEND_BLOCK)*SEND_BLOCK); while(a<l.length-1&&l[a].role!=='user') a++; return l.slice(a); }
   async function storedReply(T){ if(trimmed.has(T.text.trim())) return null; try{ const m=(await api.session(sid,8000))?.messages||[]; let j=m.length-1; if(j<1||m[j].role!=='assistant') return null; let k=j-1; while(k>=0&&m[k].role==='user'&&plain(m[k].content).trim()!==T.text.trim()) k--; if(k<0||m[k].role!=='user') return null;
       const count=l=>l.filter(x=>x.role==='user'&&plain(x.content).trim()===T.text.trim()).length; if(count(m)<count(history)) return null;   /* the same question asked before: that reply is the earlier one's */ const text=plain(m[j].content); return text?{text,prefix:Number(m[j].prefixLen)||0}:null; }catch{ return null; } }
   function finish(T,clean,error){ if(!clean||T.stopped||T.failed) chat=false; T.ended=Date.now(); T.good=T.sure&&!T.failed&&!T.stopped&&_isCleanReply(T.acc); if(clean&&!T.failed) T.took?.(); T.undo?.(); if(T.dirty||T.acc) flush(T); if(T.stopped) replies=0; const text=visible(T);

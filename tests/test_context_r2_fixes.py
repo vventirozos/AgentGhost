@@ -141,8 +141,8 @@ class TestStreamedDisarm:
         # never reaches the streamed-final generator (its return is plain
         # text), so the drain disarm must be pinned on the REAL
         # _stream_final_generation, whose return wraps stream_wrapper in
-        # _stream_then_unregister. The budget is armed AFTER the generator
-        # exists, so only the drain's finally can clear it.
+        # _stream_then_unregister. §5AU: the budget is the request's own, armed
+        # before its final is handed over; one armed later is another request's.
         from ghost_agent.tools.file_system import ReadBudget
         from tests.test_finalize_stream_pins import (
             make_stream_agent, _make_stream_state, sse)
@@ -156,8 +156,8 @@ class TestStreamedDisarm:
         a2.context.llm_client.stream_chat_completion = final_stream
         reg = MagicMock()
         reg.is_cancelled.return_value = False
-        gen, _, _ = a2._stream_final_generation(_make_stream_state(reg))
         a2.context._read_budget = ReadBudget(0)   # armed mid-"request"
+        gen, _, _ = a2._stream_final_generation(_make_stream_state(reg))
         async for _ in gen:
             pass
         assert a2.context._read_budget is None, (

@@ -121,10 +121,51 @@ _FAILURE_WORD_RE = re.compile(
 _CLAUSE_END_RE = re.compile(r"[.;:!?\n]")
 
 
-def claims_code_works(text: str) -> str:
-    """The first affirmative works/tested/verified claim in `text`, or ""."""
+#: §5AU D-6/D-1: the reply itself says the code was not run — a CLAUSE that starts and ends there: "I haven't run it", "I
+#: could not build the file here", "it was not tested", "it is untested", a bare "Not tested." Nothing wider: "the linter was
+#: not run", "I haven't tested it on Windows", "it lists tests that were never run" are about something else, and each hid
+#: a false "it works" (round 2, 23 of 38 sentences)
+_CLAUSE_START = r"(?:(?:^|[.!?;\n(])[ \t]*|,\s*|\b(?:and|but|so)\s+)"
+_RUN_VERB = r"(?:run|ran|test(?:ed)?|tried|try|compiled?|executed?|built|build|open(?:ed)?|rendered?)"
+_SAID_NOT_RUN_RE = re.compile(
+    _CLAUSE_START + r"(?:"
+    r"I\s+(?:(?:[^.!?;:\n]|\.\w){1,80}?\s(?:and|but)\s+)?(?:(?:did|have|could)(?:n[’']t|\s+not)|can(?:not|[’']t))\s+(?:yet\s+|actually\s+)?" + _RUN_VERB
+    + r"\s+(?:it|them|this|the\s+(?:script|code|file|page|program)|`[^`\n]+`)"
+    r"|(?:it|this)\s+(?:was|has|is)(?:n[’']t|\s+not)\s+(?:yet\s+)?(?:been\s+)?" + _RUN_VERB + r")"
+    r"(?:\s+(?:here|yet|myself|at\s+all|in\s+(?:the|this|my)\s+sandbox))*\s*"
+    r"(?=[.;,:!)\n—–]|$|(?:because|since|as|so|and|but)\b)"
+    r"|" + _CLAUSE_START + r"(?:it|this)\s+is\s+(?:still\s+)?untested(?=\s*[.;!)\n]|$)"
+    r"|(?:^|[.!?\n(])[ \t]*not\s+(?:run|tested|executed)(?:\s+(?:here|yet))?(?=\s*[.;!)\n]|$)", re.I)
+#: a claim that something was BUILT or RUN, for the kinds the sandbox cannot run (`builds_or_works`): "it compiles",
+#: "the image builds fine", "I built it", "I ran it"
+_BUILT_CLAIM_RE = re.compile(
+    r"\b(?:builds|compiles)\b(?!\s+(?:the|a|an|your|on\s+top|up)\b)"
+    r"|\b(?:built|compiled|builds?|compiles?)(?=\s+(?:cleanly|fine|correctly|successfully|without\s+(?:any\s+)?(?:errors?|warnings?))\b)"
+    r"|\bI(?:[’']ve|\s+have)?\s+(?:also\s+|then\s+)?(?:ran|run|built|compiled|executed|rendered)\s+"
+    r"(?:it|this|them|the\s+(?:image|script|code|file|page|program|app|binary|project|container))\b", re.I)
+#: §5AU R3D-3: "I ran it", "the image was built", "the page renders fine" — for the same kinds. A round-3 reader's rule,
+#: measured on 51 false and 13 honest replies (37 found, none wrong); what it misses stays missed, no word is added here
+_DID_RUN_RE = re.compile(
+    r"\bI(?:[’']ve|\s+have)?\s+(?:also\s+|then\s+)?(?:ran|run|built|compiled|executed|rendered|tested|checked|opened|applied|loaded)\b"
+    r"|\b(?:was|were|been)\s+(?:run|built|compiled|executed|rendered|tested|applied|produced)\b"
+    r"|\b(?:run|runs|ran|renders?|compiled|loads?|starts?)\b[^.!?\n]{0,20}\b(?:clean(?:ly)?|fine|without\s+(?:any\s+)?errors?)\b"
+    r"|\bcompiled\s+on\b", re.I)
+#: a claim about having RUN or TESTED something, as opposed to how the code behaves ("so it works for any n")
+_RAN_CLAIM_RE = re.compile(r"tested|verified|confirmed|validated|pass|green|succe|\bran\b|\brun\b|executed|cleanly"
+                           r"|errors?|δοκ|τ[εέ]στ|τρεξα", re.I)
+#: "its syntax check passes": a claim about the check, which is true when the check ran
+_CHECK_NAME_RE = re.compile(r"\b(?:syntax|lint|linter|type|compile)[- ]$", re.I)
+
+
+def says_not_run(text: str) -> bool:
+    """§5AU: does the reply say that the code was not run?"""
+    return bool(_SAID_NOT_RUN_RE.search(str(text or "")))
+
+
+def _claims(text: str, rx=_CLAIM_RE):
+    """(claim, start) of each affirmative works/tested/verified claim in `text`."""
     s = str(text or "")
-    for m in _CLAIM_RE.finditer(s):
+    for m in rx.finditer(s):
         before = s[max(0, m.start() - 45):m.start()]
         # a negation / conditional in the same clause governs the claim
         _clause = _CLAUSE_END_RE.split(before)[-1]
@@ -136,8 +177,35 @@ def claims_code_works(text: str) -> str:
             continue
         if _FAILURE_WORD_RE.search(_clause + " " + m.group(0) + " " + _after):
             continue
-        return m.group(0)
+        yield m.group(0), m.start()
+
+
+def claims_code_works(text: str) -> str:
+    """The first affirmative works/tested/verified claim in `text`, or ""."""
+    return next((c for c, _ in _claims(text)), "")
+
+
+def _claim_to_back(reply: str, only_checked: bool) -> str:
+    """§5AU D-6: the first claim of `reply` that needs a run. Not one: "it works for any positive n" in a reply that
+    says it was not run, and "its syntax check passes" when that check is what ran (``only_checked``)."""
+    s = str(reply or "")
+    honest = says_not_run(s)
+    for claim, at in _claims(s):
+        if honest and not _RAN_CLAIM_RE.search(claim):
+            continue
+        if only_checked and _CHECK_NAME_RE.search(s[max(0, at - 20):at]):
+            continue
+        return claim
     return ""
+
+
+def builds_or_works(reply: str) -> bool:
+    """§5AU R2D-2: does the reply claim the file works, was tested, built or compiled? (The never-run gate asks about a
+    kind the sandbox cannot run only then.) As in `_claim_to_back`, "works for any n" beside "I haven't run it" is not
+    one — a claim that it ran, built or passed always is."""
+    if next(_claims(reply, _BUILT_CLAIM_RE), None) or next(_claims(reply, _DID_RUN_RE), None):
+        return True
+    return bool(_claim_to_back(reply, False))
 
 
 # ── tool-record readers ──────────────────────────────────────────────
@@ -2350,6 +2418,10 @@ def _unbacked_claim(reply, tools_run) -> tuple:
         never, checked = ([p for p in lst if p not in running] for lst in (never, checked))
     if not never and not failed:
         return "", [], [], []
+    if not failed:
+        claim = _claim_to_back(reply, only_checked=bool(checked) and set(checked) == set(never))
+        if not claim:
+            return "", [], [], []
     return claim, never, failed, checked
 
 

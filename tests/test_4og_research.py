@@ -43,7 +43,7 @@ def test_a_declared_failure_is_remembered_by_url_and_cleared_by_a_later_success(
     assert FM.remember_failure(memo, k, DEAD) is True
     rep = FM.repeat_result(memo, k)
     assert rep.startswith("--- BROWSER RESULT ---\nSTATUS: BLOCKED (already failed this request)") and "ALREADY FAILED" in rep
-    assert "BLOCKED (HTTP 404)" in rep and "do not fetch it again" in rep
+    assert "BLOCKED (HTTP 404)" in rep and "was not tried again now" in rep
     # …so the grounding treats the repeat as the failure it is: the dead URL vouches for nothing (reader 2 M4)
     from ghost_agent.core.link_grounding import _failed_browser_result, fetched_urls
     assert _failed_browser_result(rep)

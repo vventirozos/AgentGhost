@@ -14,6 +14,12 @@ max_chars; a TRUNCATED result is never memoised (the next, fuller read runs);
 a DECLARED FAILURE is remembered with its status, so a dead URL is not
 re-fetched (4 of 4 probes re-fetched one).
 
+§5AU (C-4): the memo answers only for a SHORT time, and says when the page was
+read. It said "nothing has changed" without looking, so a page that changes
+could not be watched: "queued" was repeated from memory for the rest of the
+request. A page (and a page's failure) is remembered for `PAGE_FRESH_S`, a
+search for `SEARCH_FRESH_S`; after that the same call runs again.
+
 Local pages (2026-11-07, req 298833ef): a ``file://`` or loopback page is the
 agent's OWN work. The memo answered a re-render of ``index.html`` after an
 edit of ``app.js`` with the render from BEFORE the edit ("nothing has
@@ -24,6 +30,7 @@ state (`core/request_effects.py`).
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Dict, Optional, Tuple
 
 FETCH_TOOLS = frozenset({"browser", "web_search", "deep_research", "darkweb_search"})
@@ -31,6 +38,10 @@ _BROWSER_NAV_OPS = frozenset({"navigate", "goto"})
 _BROWSER_EXTRACT_OPS = frozenset({"extract_text", "read", "fetch"})
 MEMO_HEAD_CHARS = 2000
 MEMO_MAX = 200
+#: how long a page read (or its failure) answers a repeat of the same call
+PAGE_FRESH_S = 60.0
+#: and a search: its results do not move within minutes
+SEARCH_FRESH_S = 600.0
 _TRUNCATED_RE = re.compile(r"LENGTH:\s*\d+\s*\(truncated\)|\[\.\.\. (?:range |output )?capped|\(truncated\)", re.I)
 _FAILED = "FAILED"
 _RETRY_ONCE = "RETRY_ONCE"
@@ -42,6 +53,17 @@ _RETRY_ONCE = "RETRY_ONCE"
 _TRANSIENT_SEARCH_MARKERS = ("failed on TRANSPORT", "Tor proxy is not reachable")
 
 Key = Tuple[str, str, str, str]
+
+
+class _Kept(str):
+    """A remembered text with the moment it was read."""
+    at: float                 # monotonic: the age
+    clock: str                # the time of day, for the model
+
+
+def fresh_for(key: Key) -> float:
+    """How long an entry of this key answers a repeat."""
+    return PAGE_FRESH_S if key[0] == "browser" else SEARCH_FRESH_S
 
 
 def _norm(s: Any) -> str:
@@ -202,25 +224,47 @@ def _put(memo: Dict[Key, str], key: Key, value: str) -> None:
     if len(memo) >= MEMO_MAX and key not in memo:
         for old in list(memo)[: MEMO_MAX // 4]:
             memo.pop(old, None)
-    memo[key] = value
+    kept = _Kept(value)
+    kept.at, kept.clock = time.monotonic(), time.strftime("%H:%M:%S")
+    memo[key] = kept
+
+
+def _still_fresh(memo: Dict[Key, str], key: Key) -> bool:
+    """Is the entry there and young enough to answer? After an old one the call runs again (`is_refetch`)."""
+    return key in memo and time.monotonic() - getattr(memo[key], "at", float("-inf")) < fresh_for(key)
+
+
+def is_refetch(memo: Optional[Dict[Key, str]], key: Optional[Key]) -> bool:
+    """A call that runs only because what is remembered of a page or search got too old (§5AU r2). For the
+    turn's brakes it counts as the memory answer it replaces: counted as "the same result again", every page read
+    twice in a long research ended the turn."""
+    if not key or not isinstance(memo, dict):
+        return False
+    return (key in memo or failed_key(key) in memo) and repeat_result(memo, key) is None
+
+
+def _span(seconds: float) -> str:
+    return f"{int(seconds)} s" if seconds < 120 else f"{int(seconds // 60)} min"
 
 
 def repeat_result(memo: Dict[Key, str], key: Optional[Key]) -> Optional[str]:
-    """The synthetic result for a repeat, or None when the fetch is new."""
+    """The synthetic result for a repeat, or None when the fetch must run: it is new, or what is
+    remembered is too old to stand for the page as it is now."""
     if not key or memo is None:
         return None
     fk = failed_key(key)
-    if fk in memo:
+    if _still_fresh(memo, fk):
         what = "URL" if key[0] == "browser" else "search"
         head = ("--- BROWSER RESULT ---\nSTATUS: BLOCKED (already failed this request)\n" if key[0] == "browser"
                 else "STATUS: ERROR (already failed this request)\n")        # reader 2 M4: a declared failure, so the URL vouches for nothing
-        return (head + f"ALREADY FAILED this request: this exact {what} ({key[1][:120]}) was tried earlier and the "
-                f"site answered: {memo[fk]}. It will answer the same way — do not fetch it again; use "
-                f"another source (a different page or a search).")
-    if key not in memo:
+        return (head + f"ALREADY FAILED this request: this exact {what} ({key[1][:120]}) was tried at {memo[fk].clock} and the "
+                f"site answered: {memo[fk]}. It was not tried again now; use another source (a different page or a "
+                f"search). The same call runs again {_span(fresh_for(key))} after that time.")
+    if not _still_fresh(memo, key):
         return None
     what = "page" if key[0] == "browser" else "search"
     how = f" with the same {key[2]}" if key[2] else ""
-    return (f"ALREADY READ this request: this exact {what} ({key[1][:120]}){how} was fetched earlier and "
-            f"nothing has changed. Here is the head of that result again — work from it or from "
-            f"the pages you have, do not fetch it a third time.\n\n{memo[key]}")
+    return (f"ALREADY READ this request: this exact {what} ({key[1][:120]}){how} was fetched at "
+            f"{memo[key].clock}, {int(time.monotonic() - memo[key].at)} s ago, and was NOT looked at again now: it may have "
+            f"changed since. The same call runs again {_span(fresh_for(key))} after that time; to watch it for a "
+            f"change, wait first. The head of the earlier result:\n\n{memo[key]}")

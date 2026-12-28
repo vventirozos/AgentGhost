@@ -1034,33 +1034,9 @@ class TestStoppedElsewhere:
         assert list(h.g._outbox) == ["later"]
 
     def test_note_regex_matches_the_agents_wording(self):
-        """Pinned to core/agent.py's TurnCancelled handler wording: the
-        agent's own f-string, rendered, is what the regex must match."""
-        notes = _agent_fstrings(lambda lit: lit.startswith("_(Turn cancelled: "))
-        assert len(notes) == 1
-        note = _render(notes[0], _tc={"reason": "cancelled by user"})
-        assert cli._STOPPED_NOTE_RE.search("x\n\n" + note)
-
-
-def _agent_fstrings(pred):
-    """The f-strings in core/agent.py whose literal parts satisfy ``pred``,
-    as compiled expressions (AST, not text: a comment cannot satisfy it)."""
-    import ast
-    tree = ast.parse((Path(__file__).resolve().parents[1] / "src" / "ghost_agent"
-                      / "core" / "agent.py").read_text())
-    found = []
-    for n in ast.walk(tree):
-        if isinstance(n, ast.JoinedStr):
-            lit = "".join(v.value for v in n.values if isinstance(v, ast.Constant))
-            if pred(lit):
-                found.append(compile(ast.Expression(n), "agent.py", "eval"))
-    return found
-
-
-def _render(code, **names):
-    from types import SimpleNamespace
-    return eval(code, {}, {k: (SimpleNamespace(**v) if isinstance(v, dict) else v)
-                           for k, v in names.items()})
+        """The agent's own note (§5AU: one function) is what the regex must match."""
+        from ghost_agent.core.agent import cancel_note
+        assert cli._STOPPED_NOTE_RE.search("x" + cancel_note("cancelled by user", has_text=True))
 
 
 class TestRound3Small:
@@ -1236,12 +1212,10 @@ class TestStoppedElsewhereR4:
         assert list(h.g._outbox) == ["later"]
 
     def test_the_agent_still_writes_both_forms(self):
-        note = _render(_agent_fstrings(lambda lit: lit.startswith("_(Turn cancelled: "))[0],
-                       _tc={"reason": "cancelled by user"})
-        bare = _agent_fstrings(lambda lit: lit.startswith(" No output was produced before the"))
-        assert len(bare) == 1
-        both = _render(bare[0], _note=note)
-        assert both.startswith(note) and cli._STOPPED_NOTE_RE.search(both)
+        from ghost_agent.core.agent import cancel_note
+        note = cancel_note("cancelled by user", has_text=True).strip()
+        both = cancel_note("cancelled by user", has_text=False)
+        assert both.startswith(note) and both != note and cli._STOPPED_NOTE_RE.search(both)
 
 
 # --- review round 5: auto-send needs positive evidence ------------------------------

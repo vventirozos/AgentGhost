@@ -159,11 +159,11 @@ def test_the_finish_hint_stays():
 
 def test_the_end_note_names_our_fault_only_for_these_misses():
     st = StrikeLedger()
-    assert "hard limit" in A._strike_cap_note("", st)
+    assert "failed steps" in A._strike_cap_note("", st)
     for _ in range(3):
         st.note_empty_write()
     note = A._strike_cap_note("", st)
     assert note.startswith("[ATTEMPT_ABORTED_STRIKE_CAP]") and "fault on my side" in note and "rephrase" not in note
-    assert "fault on my side" in A._strike_cap_note("", st, 5) and "hard limit" in A._strike_cap_note("", st, 6)
-    assert "hard limit" in A._strike_cap_note("", None)
+    assert "fault on my side" in A._strike_cap_note("", st, 5) and "failed steps" in A._strike_cap_note("", st, 6)
+    assert "failed steps" in A._strike_cap_note("", None)
     assert A._strike_cap_note("some_wall", st) == A._wall_cap_note("some_wall")

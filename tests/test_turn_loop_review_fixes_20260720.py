@@ -142,7 +142,9 @@ def test_scratchpad_injection_is_capped_at_source():
 def test_prune_reserves_injection_headroom():
     src = inspect.getsource(agent_mod.GhostAgent.handle_chat) + inspect.getsource(agent_mod.GhostAgent._run_internal_turn)
     assert "_history_budget" in src
-    assert "_INJECTION_RESERVE_TOKENS" in src
+    from types import SimpleNamespace as NS
+    fake = NS(context=NS(args=NS(max_context=240000)), _state_anchor_extra_tokens=lambda r: 0)
+    assert agent_mod.GhostAgent._history_budget_tokens(fake, "r") == 240000 - agent_mod._INJECTION_RESERVE_TOKENS
     # prune is called against the reserved budget, not raw max_context
     assert "_prune_context(messages, max_tokens=_history_budget" in src
 

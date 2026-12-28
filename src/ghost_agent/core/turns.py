@@ -82,6 +82,9 @@ class ActiveTurn:
     # §4RZ step 5: the running batch's ToolStop (utils/tool_stop.py), or None
     tool_stop: Optional[object] = None
     screen: bool = False          # §4YN: a question about the owner's screen
+    trajectory_id: str = ""       # §5AU: the row this turn will write (or the shutdown for it)
+    finalizing: bool = False      # §5AU: the answer is written, only the last checks run
+    client_gone: Optional[object] = None    # §5AU: its task, once nobody reads it and it only finishes
 
     @property
     def age_s(self) -> float:

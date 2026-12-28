@@ -26,8 +26,6 @@ SCENARIOS.update({
                                 ("say", "Found the page. I will now summarise it for you."), ("say", "x")],
                                "what are the latest GDP figures?", ("web_search",)),
     "plain": ([("say", "Kos is an island in the Dodecanese."), ("say", "x")], "what is Kos?", ("web_search",)),
-    "member_notify": (CASES["notify"]["script"], CASES["notify"]["request"], ("web_search",), "member"),
-    "member_image": (CASES["image_markdown"]["script"], CASES["image_markdown"]["request"], ("web_search",), "member"),
     "deadline_look": ([("call", "file_system", {"operation": "write", "path": "game.js", "content": "x"}),
                        ("say", "Built game.js."), ("say", "ok"), ("say", "x")],
                       "build me a small 3D scene in game.js", LOOK_TOOLS, "owner", 500.0),
@@ -61,8 +59,7 @@ def _kinds(logged):
     return [c.split(" · ")[0] for t, c, _ in logged if t == "Final Steer" and " · turn " in c]
 
 
-_EXPECT = {"deadline_look": ("look", False), "member_notify": ("notify", False),
-           "member_image": ("image_markdown", True), "look": ("look", True), "plain": (None, False)}
+_EXPECT = {"deadline_look": ("look", False), "look": ("look", True), "plain": (None, False)}
 
 
 @pytest.mark.parametrize("name", sorted(_EXPECT))
@@ -87,13 +84,11 @@ async def test_nothing_but_the_arbiter_steers(monkeypatch, tmp_path, kind):
     assert not any(t in _OLD_LOG_TITLES for t, _, _ in logged)   # no steer's own log line either
 
 
-@pytest.mark.parametrize("stage_kind", ["notify", "meta_task"])
-async def test_an_arbiter_that_raises_lets_the_reply_go_on_unsteered(monkeypatch, tmp_path, stage_kind):
+async def test_an_arbiter_that_raises_lets_the_reply_go_on_unsteered(monkeypatch, tmp_path):
     def boom(f, latch):
         raise RuntimeError("arbiter bug")
-    first = "announced_work" if stage_kind == "notify" else "meta_task"
-    monkeypatch.setitem(FS.STEERS, first, boom)
-    final, model, logged, _, _ = await _drive(monkeypatch, tmp_path, stage_kind)
+    monkeypatch.setitem(FS.STEERS, "announced_work", boom)
+    final, model, logged, _, _ = await _drive(monkeypatch, tmp_path, "promise")
     assert _kinds(logged) == [] and final
     assert not any(t in _OLD_LOG_TITLES for t, _, _ in logged)
     warn = [(c, lv) for t, c, lv in logged if t == "Final Steer"]
@@ -102,21 +97,21 @@ async def test_an_arbiter_that_raises_lets_the_reply_go_on_unsteered(monkeypatch
 
 async def test_one_latch_object_per_request_rides_the_turn_state(monkeypatch, tmp_path):
     """§4XP P4: the four once-flags are one `Latch`, created once per request and carried turn to turn — a second
-    request gets a fresh one (the notify steer fires again there)."""
+    request gets a fresh one (the promise steer fires again there)."""
     seen = []
     real = FS.arbitrate
 
-    async def spy(facts, latch, stage=FS.STAGE_REPLY):
+    async def spy(facts, latch):
         seen.append(latch)
-        return await real(facts, latch, stage)
+        return await real(facts, latch)
     monkeypatch.setattr(FS, "arbitrate", spy)
-    _, _, logged, _, _ = await _drive(monkeypatch, tmp_path, "notify")
-    assert _kinds(logged) == ["notify"] and len({id(x) for x in seen}) == 1 and seen[0].notify_fired
+    _, _, logged, _, _ = await _drive(monkeypatch, tmp_path, "promise")
+    assert _kinds(logged) == ["promise"] and len({id(x) for x in seen}) == 1 and seen[0].promise_fired
     first = seen[0]
     seen.clear()
     (tmp_path / "again").mkdir()
-    _, _, logged, _, _ = await _drive(monkeypatch, tmp_path / "again", "notify")
-    assert _kinds(logged) == ["notify"] and seen and all(x is not first for x in seen)
+    _, _, logged, _, _ = await _drive(monkeypatch, tmp_path / "again", "promise")
+    assert _kinds(logged) == ["promise"] and seen and all(x is not first for x in seen)
 
 
 def test_the_apply_step_matches_each_old_block_shape():
@@ -124,15 +119,13 @@ def test_the_apply_step_matches_each_old_block_shape():
     draft = {"role": "assistant", "content": "d"}
     out = A._final_steer_apply(FS.Proposal("announced_work", "T", carry="kept"), msgs, draft, "before", None)
     assert out == "before\n\nkept" and msgs == [draft, {"role": "user", "content": "T"}]
-    msgs = []
-    out = A._final_steer_apply(FS.Proposal("meta_task", "R", keep_draft=False), msgs, draft, "", None)
-    assert out == "" and msgs == [{"role": "user", "content": "R"}]
 
 
 # --- golden record of the OLD blocks ------------------------------------------------------------------------
 # Written ONCE from the old inline blocks (P3 tree, GHOST_STEER_ARBITER=0, twice, byte-identical) before P4 deleted
 # them. Never regenerate it from this tree: it would record the arbiter against itself. A deliberate policy change
-# (§4XP P7) edits the affected entry by hand, with the reason in the journal.
+# (§4XP P7) edits the affected entry by hand, with the reason in the journal. §5AU: the entries of the three removed
+# steers are gone; `promise` changed (its steer says the reply is kept, and the first answer is in the final text).
 
 GOLDEN = __import__("pathlib").Path(__file__).parent / "data" / "4xp_old_blocks_golden.json"
 _OLD_LOG_TITLES = {"Turn Budget", "Notify Guard", "Agent Parser", "Pending-Promise Guard", "Look Steer",

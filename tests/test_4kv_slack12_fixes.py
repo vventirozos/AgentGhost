@@ -654,7 +654,7 @@ def test_every_forced_report_names_the_request():
     it ships an alert the model can only answer in general."""
     calls = [c for c in ast.walk(_TREE) if isinstance(c, ast.Call)
              and getattr(c.func, "id", "") == "blocker_report_alert"]
-    assert len(calls) == 6                                   # +1 §4MO: the owner's blocked-calls report; −2 §4UI: edit churn, futility
+    assert len(calls) == 8   # +1 §5AU C-7: a tool-call flood is not a thinking loop; +1 §5AU D-2: the failure cap; +1 §4MO: the owner's blocked-calls report; −2 §4UI: edit churn, futility
     for c in calls:
         assert len(c.args) == 3 and ast.unparse(c.args[2]) == "last_user_content", ast.unparse(c)[:120]
 
@@ -668,8 +668,9 @@ def test_only_the_thinking_loop_breakers_ask_for_the_answer():
         kinds.setdefault(first, set()).add(
             any(k.arg == "answer_first" and ast.literal_eval(k.value) is True for k in c.keywords))
     assert kinds["thinking loop"] == {True}
-    assert all(v == {False} for k, v in kinds.items() if k != "thinking loop"), kinds
-    assert len(kinds) >= 6 and len(calls) == 6   # +1 §4MO: the owner's blocked-calls report; −2 §4UI
+    assert kinds["tool-call flood"] == {True}      # §5AU C-7: the same end path, named for what it was
+    assert all(v == {False} for k, v in kinds.items() if k not in ("thinking loop", "tool-call flood")), kinds
+    assert len(kinds) >= 6 and len(calls) == 8   # +1 §4MO: the owner's blocked-calls report; −2 §4UI
 
 
 @pytest.mark.parametrize("answer_first", [False, True])
@@ -746,26 +747,6 @@ async def test_a_request_that_quotes_the_steer_still_thinks(monkeypatch, tmp_pat
     _, model, _, _, _ = await _drive(monkeypatch, tmp_path, [("say", "It is a runtime alert."), ("say", "x")],
                                      request=request)
     assert not _thinking_off(model.payloads[0])
-
-
-# ══ (E) the halt — recorded, not fixed ═══════════════════════════════════════
-
-def test_the_strike_cap_preempts_the_thinking_loop_halt():
-    """Found in review: the thinking-loop branch's `execution_failure_count
-    >= 6` halt forces a final that never generates — the Strike Cap at the
-    top of the next iteration tests the same count and aborts first. This
-    pin records that fact (both tests read the same number, the cap breaks);
-    the day one of them changes, the halt's steer ("ONE tool call", with the
-    tools about to go off) becomes reachable and must be looked at."""
-    halts = [n for n in ast.walk(_TREE) if isinstance(n, ast.If)
-             and ast.unparse(n.test) == "execution_failure_count >= 6"
-             and any("Think-Loop Halt" in ast.unparse(s) for s in n.body)]
-    caps = [n for n in ast.walk(_TREE) if isinstance(n, ast.If)
-            and ast.unparse(n.test) == "execution_failure_count >= 6 or total_failures >= 8"
-            and any("Strike Cap" in ast.unparse(s) for s in n.body)]
-    assert len(halts) == 1 and len(caps) == 1
-    assert isinstance(caps[0].body[-1], ast.Break)
-    assert not any(isinstance(s, (ast.Return, ast.Break)) for s in halts[0].body)
 
 
 # ══ (F) the record ═══════════════════════════════════════════════════════════

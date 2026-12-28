@@ -409,7 +409,8 @@ def _agent_module():
 
 
 PROFILE_SITES = {"fill": ["_head_system_text", "handle_chat"],
-                 "public": ["_public_head_payload", "handle_chat"],
+                 # (`_request_too_long_reply` only counts its size: nothing is sent)
+                 "public": ["_public_head_payload", "_request_too_long_reply", "handle_chat"],
                  "member": ["_head_payload", "handle_chat"]}
 
 

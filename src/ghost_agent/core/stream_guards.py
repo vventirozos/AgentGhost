@@ -483,12 +483,13 @@ def _detect_tool_call_loop(buf: str) -> bool:
 # TWO conditions, because a flood has two shapes:
 #   * a run of byte-identical COMPLETED calls — the observed decoder collapse.
 #     Fires in ~13 calls (~2-3s of decode) instead of ~5 minutes.
-#   * a hard ceiling on the batch — catches a flood whose arguments vary
-#     (e.g. the 144-identical-path `file_system` burst noted at the batch
-#     dedup site, had the paths differed).
-# Both are far above anything legitimate: the largest healthy batch in 27 days
-# of production log is FOUR calls, and `delegate` caps its own fan-out at 4.
-TOOL_CALL_BATCH_CEILING = 32     # calls in ONE assistant message = flood
+#   * more than the ceiling in one message, most of them repeats or broken.
+# §5AU C-7: DIFFERENT, complete calls are work the model asked for, however
+# many (40 file writes were discarded unrun as "a runaway burst"): the
+# dispatcher runs the first TOOL_CALL_BATCH_CEILING and names the rest to the
+# model; reading stops at NATIVE_TOOL_CALL_STREAM_MAX.
+TOOL_CALL_BATCH_CEILING = 32     # calls of ONE assistant message that run
+NATIVE_TOOL_CALL_STREAM_MAX = 128   # calls of ONE message that are read at all
 NATIVE_TOOL_CALL_REPEAT = 12     # byte-identical COMPLETED calls in a row
 
 
@@ -516,14 +517,16 @@ def _detect_native_tool_call_flood(tool_calls) -> bool:
     extra call before firing, in exchange for never killing a live turn on
     a half-streamed argument string.
 
-    O(NATIVE_TOOL_CALL_REPEAT) per call: the backwards scan stops at the
-    first difference or at the threshold, so it is safe to run on every
-    tool-call delta chunk."""
+    At most NATIVE_TOOL_CALL_STREAM_MAX entries are looked at, so it is safe
+    to run on every tool-call delta chunk."""
     if not tool_calls:
         return False
-    if len(tool_calls) > TOOL_CALL_BATCH_CEILING:
-        return True
     completed = tool_calls[:-1]
+    if len(completed) >= TOOL_CALL_BATCH_CEILING:
+        distinct = {i for i in map(_native_call_identity, completed)
+                    if i[0] and i[1].lstrip()[:1] == "{" and i[1].rstrip()[-1:] == "}"}
+        if len(distinct) * 2 < len(completed):
+            return True
     if len(completed) < NATIVE_TOOL_CALL_REPEAT:
         return False
     run = 1

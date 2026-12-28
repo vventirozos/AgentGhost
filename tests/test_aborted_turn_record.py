@@ -137,19 +137,17 @@ def test_stop_button_cancel_is_recorded_before_it_returns():
 
 
 def test_shutdown_stamps_every_running_turn():
+    """World where it fails: a running turn leaves no row at a restart, a waiting one gets one,
+    or a screen question's row is written as an ordinary one (§5AU: calls the shutdown's own function)."""
     from ghost_agent import main as mn
-    tree = ast.parse(inspect.getsource(mn))
-    fn = next(n for n in ast.walk(tree)
-              if isinstance(n, ast.AsyncFunctionDef) and n.name == "lifespan")
-    recs = _records(fn)
-    assert len(recs) == 1
-    kw = {k.arg: k.value for k in recs[0].keywords}
-    assert isinstance(kw["reason"], ast.Constant) and kw["reason"].value == "process shutdown"
-    # §4YN: outside the turn's context, so the turn itself says whether it was about the owner's screen
-    assert "screen" in {c.value for c in ast.walk(kw["screen"]) if isinstance(c, ast.Constant)}
-    # inside the shutdown `finally`, iterating the registry
-    finals = [t.finalbody for t in ast.walk(fn) if isinstance(t, ast.Try) and t.finalbody]
-    assert any(any(c is recs[0] for c in ast.walk(ast.Module(body=fb, type_ignores=[])))
-               for fb in finals)
-    assert any(getattr(c.func, "id", "") == "_get_turn_registry" for c in ast.walk(fn)
-               if isinstance(c, ast.Call))
+    from ghost_agent.core.turns import get_turn_registry
+    a = types.SimpleNamespace(_record_aborted_turn=MagicMock())
+    reg = get_turn_registry(a)
+    for rid in ("run", "wait"):
+        reg.register(rid, preview="q " + rid)
+    reg.mark_running("run")
+    reg.get("run").screen = True
+    mn.record_turns_cut_by_shutdown(a)
+    kw = a._record_aborted_turn.call_args.kwargs
+    assert a._record_aborted_turn.call_count == 1
+    assert (kw["req_id"], kw["reason"], kw["user_request"], kw["screen"]) == ("run", "process shutdown", "q run", True)

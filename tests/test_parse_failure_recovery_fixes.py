@@ -180,14 +180,14 @@ class TestDroppedAngleBracketHeal:
         # system_parse_error entry — the gate keys on the entry, not
         # the reason, so this executed call's history is never scrubbed.
         content = (
-            "<tool_call>\n<function=manage_projects>\n"
-            "<parameter=action>\nartifact_add\n</parameter>\n"
-            "<parameter=payload>\nreport.md"  # cut mid-param: no closers
+            "<tool_call>\n<function=file_system>\n"
+            "<parameter=operation>\nread\n</parameter>\n"
+            "<parameter=path>\nreport.md"  # cut mid-param: no closers (a READ: anything else is not run, §5AU)
         )
         tool_calls, _, reason = parse(content)
         assert reason == "truncated"
         assert "system_parse_error" not in call_names(tool_calls)
-        assert "manage_projects" in call_names(tool_calls)
+        assert "file_system" in call_names(tool_calls)
 
 
 class TestBrokenReplayScrub:

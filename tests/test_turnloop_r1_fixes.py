@@ -281,6 +281,7 @@ class TestPreflightGuardIsDrivenPinned:
         from ghost_agent.core.agent import guard_key_target, primary_target_from_args
         key = guard_key_target(primary_target_from_args(args),
                                "")  # a_hash fallback unused when target present
+        key += agent._guard_file_state("file_system", args)     # §5AU C-11: the file's state is part of the key
         assert agent._failure_guard.would_repeat("file_system", key, "read")
 
     @pytest.mark.asyncio

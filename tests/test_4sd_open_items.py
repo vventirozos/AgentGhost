@@ -366,7 +366,11 @@ def test_handle_chat_starts_the_watch_for_a_finite_client_and_ends_it_in_the_fin
     assert "_hw.cancel()" in fin
     handler = next(h for h in tries[0].handlers if isinstance(h.type, ast.Name) and h.type.id == "TurnCancelled")
     hsrc = ast.unparse(handler)
-    assert "HARD_LIMIT_REASON" in hsrc and "hard_limit_files_line" in hsrc
+    assert "cancel_note(" in hsrc
+    # §5AU: the one wording of a stop names the files, for the loop and the streamed final
+    note = A.cancel_note(A.HARD_LIMIT_REASON + " (30 min)",
+                         [{"name": "file_system", "content": "SUCCESS: Wrote 10 chars to 'kos/plan.md'."}], has_text=True)
+    assert note.startswith("\n\n_(Turn cancelled: ") and "kos/plan.md" in note
 
 
 async def test_the_watch_never_stops_before_the_clients_own_timeout(monkeypatch):

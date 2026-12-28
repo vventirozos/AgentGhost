@@ -1930,29 +1930,6 @@ def test_r6_an_execute_the_sandbox_failed_changes_nothing(res):
     assert "FAILED" in _refusal(w)                       # the program's own failure still is one
 
 
-def test_r6_a_browser_call_waits_for_an_earlier_run_in_its_batch():
-    from ghost_agent.core.agent import _batch_call_depends
-    start = {"action": "start", "name": "web", "command": "python app.py"}
-    assert _batch_call_depends("browser", {"action": "navigate", "url": "http://localhost:8100/"}, "run", start)
-    assert not _batch_call_depends("browser", {"action": "navigate"}, "run", {"action": "status", "name": "web"})
-    assert not _batch_call_depends("run", start, "browser", {"action": "navigate"})
-
-
-async def test_r6_the_batch_runs_the_browser_after_the_start():
-    import asyncio
-    from ghost_agent.core.agent import _wire_batch_waits
-    order = []
-
-    async def call(tag, delay):
-        await asyncio.sleep(delay)
-        order.append(tag)
-    meta = [("run",) + (None,) * 8 + ({"action": "start", "name": "web", "command": "python app.py"},),
-            ("browser",) + (None,) * 8 + ({"action": "navigate", "url": "http://localhost:8100/"},)]
-    coros = _wire_batch_waits([(0, call("run", 0.05)), (1, call("browser", 0))], meta)
-    await asyncio.gather(*(c for _i, c in coros))
-    assert order == ["run", "browser"]
-
-
 def test_r6_only_the_sandbox_marker_is_infra():
     """battery r6 i02 / i03: a program's own network failure is its failure; an ok run quoting the marker is ok."""
     w = _watch()

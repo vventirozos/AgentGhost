@@ -34,15 +34,11 @@ async def _out(a, **over):
 # ── content scrubs at the head of finalize (L17745-17765) ────────────────────
 class TestFinalContentScrubs:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("junk", [
-        "--- EXECUTION RESULT ---\nexit 0\n------------------------\n",          # L17745
-        "FOCUS TASK: build it\nPLAN: step\nTHOUGHT: hmm\n",                       # L17749
-    ])
-    async def test_internal_artifacts_never_reach_the_reply(self, junk):
+    async def test_internal_artifacts_never_reach_the_reply(self):
+        junk = "--- EXECUTION RESULT ---\nexit 0\n------------------------\n"    # §5AU D-11: label words are content
         a = make_fin_agent()
         out = await _out(a, final_ai_content="Real answer.\n" + junk + "More real text.")
-        for token in ("EXECUTION RESULT", "FOCUS TASK", "PLAN:", "THOUGHT:"):  # §4VC: task lines are content
-            assert token not in out, (junk, out)
+        assert "EXECUTION RESULT" not in out
         assert "Real answer." in out and "More real text." in out
 
     @pytest.mark.asyncio
