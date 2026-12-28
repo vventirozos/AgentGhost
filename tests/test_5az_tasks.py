@@ -17,6 +17,7 @@ import pytest
 
 import ghost_agent.main as M
 from ghost_agent.core import autonomous_activity as AA
+from ghost_agent.core.agent import _unless_stopped
 from ghost_agent.core.turns import TurnCancelled, get_turn_registry
 from ghost_agent.tools import tasks as T
 from ghost_agent.utils import json_store as JS
@@ -62,6 +63,8 @@ class _Agent:
         try:
             async with self.lock:
                 reg.mark_running(t.req_id)
+                if callable(body.get("_history_refresh")):
+                    await _unless_stopped(body["_history_refresh"], lambda: t.cancelled)
                 self.calls.append(request_id)
                 try:
                     return (await self.turn(t) if self.turn else "all good"), None, request_id
@@ -151,6 +154,16 @@ def _ids(w):
 async def _fire(w, job_id, settle=0.15):
     w.s.modify_job(job_id, next_run_time=dt.datetime.now(UTC))
     await asyncio.sleep(settle)
+
+
+async def _minute(w, settle=0.15):
+    """The next minute: every job due in it fires, in the order of their times."""
+    now = dt.datetime.now(UTC)
+    due = [j for j in w.s.get_jobs() if j.next_run_time <= now + dt.timedelta(seconds=61)]
+    for i, j in enumerate(sorted(due, key=lambda j: j.next_run_time)):
+        w.s.modify_job(j.id, next_run_time=now + dt.timedelta(microseconds=i))
+    await asyncio.sleep(settle)
+    return [j.id for j in due]
 
 
 async def _make(w, name="Report", expr="0 9 * * *", **kw):
@@ -283,7 +296,8 @@ async def test_two_tasks_of_the_same_minute_keep_both_marks(world):
             w.s.remove_job(f"{j}__catchup")
             w.s.modify_job(j, next_run_time=dt.datetime.now(UTC))
         await asyncio.sleep(0.15)
-        assert len(w.agent.calls) == 2
+        await _minute(w)                                     # one at a time: the second came back
+        assert sorted(w.agent.calls) == ["sched-a", "sched-b"]
         _down(w)
         w = await world()
         assert _ids(w) == {"a", "b"}                         # no missed run
@@ -556,8 +570,8 @@ async def test_stop_before_the_turn_begins(world, monkeypatch):
     w = await world()
     await _make(w, "Mail")
     jid = w.s.get_jobs()[0].id
-    real = T.note_run_started
-    monkeypatch.setattr(T, "note_run_started", lambda *a: (time.sleep(0.15), real(*a)))
+    real = M._project_turn_scope
+    monkeypatch.setattr(M, "_project_turn_scope", lambda *a: (time.sleep(0.15), real(*a))[1])
     w.s.modify_job(jid, next_run_time=dt.datetime.now(UTC))
     await asyncio.sleep(0.05)
     assert "stopped too" in str(await T.tool_stop_task("Mail", w.s))
@@ -776,3 +790,269 @@ async def test_a_store_that_reads_later_brings_its_tasks_back(world, monkeypatch
     bad[0] = False
     await asyncio.sleep(0.2)
     assert _ids(w) == {"a", new.id} and "WARNING" not in await T.tool_list_tasks(w.s) and len(w.log.pages) == 1
+
+
+async def test_a_late_restore_leaves_a_run_in_flight_alone(world):
+    """Fails where the late restore read the mark of a run in flight as "interrupted by a restart", or registered a
+    task this process already has a second time."""
+    go, now = asyncio.Event(), time.time()
+
+    async def turn(t):
+        await go.wait()
+        return "done it"
+    w = await world(turn)
+    await _make(w, "Pills", "at:2099-01-01T00:00Z")
+    await _make(w, "Daily", _cron(now - 120))
+    once, daily = (next(j.id for j in w.s.get_jobs() if j.name == n) for n in ("Pills", "Daily"))
+    T._update_task_store(lambda t: t.update(late=_rec("0 9 * * *", now, now - 60, run_started_ts=now - 60)) or True)
+    await _fire(w, once)                                     # its job is spent, only the run is left of it
+    due = w.s.get_job(daily).next_run_time
+    T._update_task_store(lambda t: t[daily].update(created_at=now - 86400) or True)
+    assert _file(w)[once]["run_started_ts"] and once not in _ids(w)
+    assert T.restore_persisted_tasks(w.s, only_new=True) == 1
+    assert _ids(w) == {daily, "late"} and w.s.get_job(daily).next_run_time == due
+    assert len(w.log.pages) == 1 and "interrupted" in w.log.pages[0]                 # `late`, of the last process
+    assert _file(w)[once]["run_started_ts"]
+    go.set()
+    await asyncio.sleep(0.1)
+    assert "'Pills': done it" in w.log.pages[1] and once not in _file(w)
+
+
+# ── round 2: one scheduled run at a time ────────────────────────────────────
+def _due(w, names, now):
+    """Daily tasks whose minute was two minutes ago, firing now."""
+    for i, n in enumerate(names):
+        w.s.modify_job(n, next_run_time=dt.datetime.now(UTC) + dt.timedelta(microseconds=i))
+
+
+async def _daily(world, tmp_path, names, turn=None, **kw):
+    now = time.time()
+    _put(tmp_path / "system" / "scheduled_tasks.json",
+         **{n: _rec(_cron(now - 120), now, now - 60, task_name=n) for n in names})
+    w = await world(turn, **kw)
+    assert _ids(w) == set(names)
+    T._update_task_store(lambda t: [r.update(last_fire_ts=now - 86400) for r in t.values()] and True)
+    return w
+
+
+async def test_tasks_of_one_minute_run_one_by_one_and_an_owner_waits_for_one(world, tmp_path):
+    """Fails where all of them passed the busy check and queued on the turn lock, the owner's message behind them."""
+    free = asyncio.Event()
+
+    async def turn(t):
+        await free.wait()
+    names = ["a", "b", "c", "d"]
+    w = await _daily(world, tmp_path, names, turn)
+    _due(w, names, time.time())
+    await asyncio.sleep(0.2)
+    assert w.agent.calls == ["sched-a"] and w.ctx.llm_client.foreground_requests == 1
+    owner = asyncio.create_task(w.agent.handle_chat({}, None, request_id="owner"))
+    for _ in range(3):                                       # a long turn: the others keep coming back
+        await _minute(w)
+    assert w.agent.calls == ["sched-a"]
+    free.set()
+    await owner
+    for _ in range(6):
+        await _minute(w)
+    assert w.agent.calls == ["sched-a", "owner", "sched-b", "sched-c", "sched-d"]
+    assert _ids(w) == set(names) and len(w.log.pages) == 4
+    assert min(j.next_run_time for j in w.s.get_jobs()) > dt.datetime.now(UTC) + dt.timedelta(hours=20)
+    assert not [r for r in _file(w).values() if "waiting_ts" in r or "run_started_ts" in r]
+
+
+async def test_a_frequent_task_does_not_take_every_free_moment(world, tmp_path):
+    """Fails where the daily task found the every-minute task's turn running at each of its tries."""
+    w = await _daily(world, tmp_path, ["daily"])
+    await _make(w, "Often", "interval:60")
+    often = next(j.id for j in w.s.get_jobs() if j.name == "Often")
+    w.ctx.llm_client.foreground_requests = 1
+    await _fire(w, "daily")
+    w.ctx.llm_client.foreground_requests = 0
+    await _fire(w, often)                                    # just before the daily one's retry
+    assert not w.agent.calls
+    await _fire(w, "daily")
+    await _fire(w, often)
+    assert w.agent.calls == ["sched-daily", f"sched-{often}"]
+
+
+async def test_a_task_that_never_comes_back_does_not_hold_up_the_line():
+    line = T.WaitLine()
+    assert line.put_off("a", 1000.0) and line.put_off("b", 1001.0) and not line.put_off("a", 1060.0)
+    assert line.is_next("a", 1061.0) and not line.is_next("b", 1061.0) and not line.is_next("new", 1061.0)
+    assert line.is_next("b", 1000.0 + 60 + T.WaitLine.COMES_BACK_S + 1)
+    line.put_off("a", 5000.0)
+    assert line.is_next("b", 100.0)                          # the clock was set back
+
+
+@pytest.mark.parametrize("once", [True, False])
+async def test_a_run_that_only_waited_is_a_missed_run_after_a_restart(world, tmp_path, once):
+    """Fails where the mark was written before the turn lock was held: the next boot paged "interrupted" for a run
+    that never began, a daily task lost its catch-up and a one-time task was deleted."""
+    now = time.time()
+    w = await world()
+    _down(w)
+    at = "at:" + dt.datetime.fromtimestamp(now - 120, UTC).isoformat()
+    _put(w.store, a=_rec(at if once else _cron(now - 120), now, None if once else now - 86400, created=now - 86400))
+    w = await world()
+    await w.agent.lock.acquire()                             # an idle project turn holds the lock, uncounted
+    run = "a" if once else "a__catchup"
+    await _fire(w, run)
+    assert len(T._RUNS) == 1 and "run_started_ts" not in _file(w)["a"]
+    _down(w)
+    await asyncio.sleep(0.1)
+    w = await world()
+    assert not w.log.rows and run in _ids(w)
+    await _fire(w, run)
+    assert w.agent.calls == [f"sched-{run}"] and w.log.pages == ["'Report': all good"]
+
+
+async def test_the_one_behind_a_running_task_survives_a_restart(world, tmp_path):
+    """Fails where both were marked as started: the restart paged two interruptions, and one had not begun."""
+    async def long(t):
+        await asyncio.sleep(60)
+    w = await _daily(world, tmp_path, ["a", "b"], long)
+    _due(w, ["a", "b"], time.time())
+    await asyncio.sleep(0.2)
+    _down(w)
+    await asyncio.sleep(0.1)
+    w = await world()
+    assert len(w.log.pages) == 1 and "'a' was interrupted" in w.log.pages[0]
+    assert _ids(w) == {"a", "b", "b__catchup"}
+
+
+@pytest.mark.parametrize("expr", ["cron", "interval:86400", "at"])
+async def test_a_run_that_waited_for_hours_is_still_caught_up(world, expr):
+    """Fails where the 6 hours counted from the slot: due at 9, behind other runs until a restart at 16:00, gone."""
+    now = time.time()
+    w = await world()
+    _down(w)
+    slot = now - 7 * 3600
+    e = {"cron": _cron(slot), "at": "at:" + dt.datetime.fromtimestamp(slot, UTC).isoformat()}.get(expr, expr)
+    rec = _rec(e, now, slot - 86400 if expr != "at" else None, created=slot - 10 * 86400)
+    _put(w.store, a=rec)
+    T._add_job(w.s, "a", "Report", "p", "0 9 * * *")
+    w = await world()
+    assert _ids(w) == (set() if expr == "at" else {"a"})     # too old by itself
+    _down(w)
+    _put(w.store, a=dict(rec, waiting_ts=now - 7300))        # put off since 9, last noted two hours ago
+    w = await world()
+    run = "a" if expr == "at" else "a__catchup"
+    assert run in _ids(w) and not w.log.pages
+    w.ctx.llm_client.foreground_requests = 1
+    await _fire(w, run)
+    first = _file(w)["a"]["waiting_ts"]
+    assert first > now - 60                                  # noted again
+    await _fire(w, run)
+    assert _file(w)["a"]["waiting_ts"] == first              # …but not at every try
+    w.ctx.llm_client.foreground_requests = 0
+    await _fire(w, run)
+    assert len(w.agent.calls) == 1 and "waiting_ts" not in _file(w).get("a", {})
+    _down(w)
+    w = await world()
+    assert run not in _ids(w) and not w.log.rows
+
+
+@pytest.mark.parametrize("expr,last,waited", [
+    ("0 9 * * *", 60, 600),                                  # it ran since (an older version leaves the note)
+    ("0 9 * * *", 9 * 3600, 7 * 3600),                       # away for longer than the window
+    ("interval:60", 3600, 600),                              # comes round by itself
+])
+async def test_a_wait_that_is_over_is_not_caught_up(world, expr, last, waited):
+    now = time.time()
+    w = await world()
+    _down(w)
+    if expr[0] == "0":
+        expr = _cron(now - 10 * 3600)
+    _put(w.store, a=_rec(expr, now, now - last, waiting_ts=now - waited))
+    w = await world()
+    assert _ids(w) == {"a"}
+
+
+async def test_the_run_is_noted_by_the_time_it_began_and_not_after_its_end(world):
+    """Fails where the end was noted: a slot that came during the run read as done. And where a mark written late
+    (the turn was stopped meanwhile) outlived the run: "interrupted by a restart" at the next boot."""
+    async def turn(t):
+        began.append(time.time())
+        await asyncio.sleep(0.3)
+    began = []
+    w = await world(turn)
+    await _make(w)
+    jid = w.s.get_jobs()[0].id
+    await _fire(w, jid, 0.6)
+    assert _file(w)[jid]["last_fire_ts"] <= began[0]
+    run = T.begin_run(jid)
+    T.finish_run(run)
+    T.note_run_started(run, time.time())
+    assert "run_started_ts" not in _file(w)[jid]
+
+
+async def test_a_request_that_came_after_the_check_goes_first(world, tmp_path, monkeypatch):
+    """Fails where only the first check looked: an owner's request or a job's follow-up counted between it and the
+    hand-over had the scheduled turn queued next to it. The run keeps its place in the line."""
+    w = await _daily(world, tmp_path, ["a", "b"])
+    real = M._project_turn_scope
+
+    def meanwhile(*a, **k):
+        w.ctx.llm_client.foreground_requests = 1
+        return real(*a, **k)
+    monkeypatch.setattr(M, "_project_turn_scope", meanwhile)
+    _due(w, ["a", "b"], time.time())
+    await asyncio.sleep(0.2)
+    assert not w.agent.calls and not T._RUNS and not w.log.rows and "run_started_ts" not in _file(w)["a"]
+    monkeypatch.setattr(M, "_project_turn_scope", real)
+    w.ctx.llm_client.foreground_requests = 0
+    await _fire(w, "b")
+    assert not w.agent.calls                                 # `a` was first
+    await _fire(w, "a")
+    await _fire(w, "b")
+    assert w.agent.calls == ["sched-a", "sched-b"]
+
+
+async def test_a_jobs_follow_up_waits_for_a_scheduled_run_on_its_way(world):
+    """Fails where the follow-up's check saw no counted turn yet, and both queued on the lock."""
+    w = await world()
+    await _make(w)
+    run = T.begin_run(w.s.get_jobs()[0].id)
+    w.ctx.args = SimpleNamespace(model="m")
+    entry = {"id": "job-5az00001", "state": "done", "exit_code": 0, "command": "true"}
+    try:
+        assert await M._resume_after_job(w.ctx, entry) is False and not w.agent.calls
+        T.drop_run(run)
+        assert await M._resume_after_job(w.ctx, entry) is True and w.agent.calls == ["job-5az00001"]
+    finally:
+        M._RESUMED_JOBS.discard("job-5az00001")
+
+
+# ── round 2: one page per result ────────────────────────────────────────────
+async def test_a_run_that_notified_the_owner_itself_pages_once(world, tmp_path):
+    """Fails where the task's result paged again after the turn's own notify_operator; and where that quiet result
+    left the task "failing", so its next failure was not told."""
+    log = AA.ActivityLog(tmp_path / "act.jsonl")
+    how = []
+
+    async def turn(t):
+        if how[-1] == "fails":
+            raise RuntimeError("db down")
+        if how[-1].startswith("notifies"):
+            log.record("agent_message", "Disk is at 95%", severity=AA.SEVERITY_NOTIFY, req_id=t.req_id)
+            if how[-1] == "notifies, cut":
+                raise TurnCancelled(t.req_id, "time limit")
+        return "Told Elena the disk is at 95%"
+    w = await world(turn)
+    w.ctx.activity_log = log
+    await _make(w)
+    jid = w.s.get_jobs()[0].id
+
+    async def pages(kind):
+        how.append(kind)
+        at = log.current_offset()
+        await _fire(w, jid)
+        recs, _ = log.read_since(at)
+        assert [r for r in recs if r.phase == "scheduled_task"]            # the result is always kept
+        return [r.phase for r in recs if r.severity == AA.SEVERITY_NOTIFY]
+    assert await pages("fails") == ["scheduled_task"]
+    assert await pages("notifies") == ["agent_message"]
+    assert await pages("fails") == ["scheduled_task"]
+    assert await pages("notifies, cut") == ["agent_message"]
+    assert await pages("fails") == []                        # still failing: told already
+    assert await pages("quiet") == ["scheduled_task"]
