@@ -1381,3 +1381,13 @@ def _skip_painting():
 def pytest_runtest_setup(item):
     _paint["on"] = item.get_closest_marker("painted") is not None
     _skip_painting()
+
+
+@pytest.fixture(autouse=True)
+def _model_server_not_down():
+    """§5AZ: autopilot's "the model server does not answer" is the process's — one test's outage is not the next one's."""
+    import sys
+    m = sys.modules.get("ghost_agent.core.project_advancer")
+    if m is not None:
+        m._SERVER_DOWN["until"] = 0.0
+    yield

@@ -2669,6 +2669,12 @@ async def run_task_turn_for_advance(context, store, project_id: str, nxt, classi
                      else "upstream")                   # (the owner's run reopens the task either way)
         if exit_kind == "crash":
             exc = RuntimeError("its reply was cut: " + " ".join(str(reply).split())[-200:])
+    if unattended and exit_kind in ("crash", "timeout"):
+        # §5AZ: a server that hangs ends a turn the same way (a read timeout, the turn's own limit) — asked, not guessed
+        # from the words. No answer: the turn is not an attempt of its task
+        from .project_advancer import model_server_answers
+        if not await model_server_answers(context):
+            exit_kind = "aborted" if (not outer and _foreground_busy(context)) else "upstream"
     if unattended:
         # §4XL L2: the "no lab right now" answer this attempt's `lab create` got and no later create cleared
         # (`lab_waits.note_outcome`, keyed by the build). Taken on EVERY exit, so a later attempt never reads it.
