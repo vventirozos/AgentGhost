@@ -266,8 +266,10 @@ STDOUT/STDERR:
     second one tells the model that an earlier one was cut and to check what is already done. After that the owner is
     told once, with the job's state and exit code. Before, every boot ran it again, for ever.</li>
     <li><strong>The sweep goes on while a follow-up runs.</strong> Wakes run in one task of their own, one at a time.
-    Lifetime cap, log cap and landings used to stand still for the length of the turn. Shutdown waits for the follow-up
-    as before.</li>
+    Lifetime cap, log cap and landings used to stand still for the length of the turn. At a shutdown a
+    follow-up in flight has 2 seconds to end by itself; then it is cut, before the model client closes. What it says
+    from then on is not the job's result: nothing is paged or stamped, and the next start runs it again as the second
+    attempt. This happens inside the 5 seconds the shutdown already gave its background writes.</li>
     <li><strong>A lost result is told.</strong> A job in the launch record whose row in <code>.jobs/registry.json</code>
     is gone (deleted, damaged) and that nobody was told about is recorded for the owner once as &ldquo;result
     lost&rdquo;. Launches of older versions, cancelled, collected and probe jobs are not. A finished row still owed a
@@ -285,7 +287,9 @@ STDOUT/STDERR:
     writing &ldquo;cancelled&rdquo; over the exit code.</li>
     <li><strong>A command the agent did not outlive before promotion</strong> has no row, so nothing capped it. The host
     notes it in <code>system/sandbox_job_inflight.json</code> while it waits; the next boot ends it and removes its
-    files, only when its container is the one running now and its own pid file agrees. In doubt it is left and logged.
+    files, only when its container is the one running now and its own pid file agrees. A command that wrote its exit file had
+    ended: its files go and nothing is signalled. In doubt it is left and logged; while the container does not answer,
+    or another agent process seems to wait for it (a day at most), every sweep asks again.
     <code>.jobs/job-*</code> files that belong to nothing are removed after 7 days.</li>
   </ul>
   <p>Tests: <code>tests/test_5az_jobs.py</code>.</p>

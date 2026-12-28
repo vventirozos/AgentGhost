@@ -491,8 +491,17 @@ def _build_resolved_config(args, context) -> dict:
 _SANDBOX_JOB_REAP_EVERY_S = 60.0
 
 
+class _ReaperStop(asyncio.Event):
+    """Set: no new wake starts. ``reaper``: the running loop's task. ``cut``: a wake still in flight was cut by the
+    shutdown, so nothing it says from then on is its result (§5AZ r2)."""
+
+    def __init__(self):
+        super().__init__()
+        self.reaper, self.cut = None, False
+
+
 def _arm_reaper_stop(context) -> None:
-    context._reaper_stop = asyncio.Event()
+    context._reaper_stop = _ReaperStop()
 
 
 def _ask_reaper_to_stop(context) -> None:
@@ -504,6 +513,35 @@ def _ask_reaper_to_stop(context) -> None:
 def _reaper_stopping(context) -> bool:
     stop = getattr(context, "_reaper_stop", None)
     return isinstance(stop, asyncio.Event) and stop.is_set()
+
+
+#: §5AZ r2: how long shutdown lets a follow-up turn end by itself, then how long it waits for the cut one
+_WAKE_END_GRACE_S = 2.0
+
+
+async def _cut_wake_at_shutdown(context) -> None:
+    """End a follow-up turn that is still running BEFORE the LLM client closes: closed under it, the turn came back
+    with its abort text, which was paged as the job's result, and the job was stamped woken. Unstamped, the next boot
+    runs it again (attempt 2). At most twice `_WAKE_END_GRACE_S`; the loop's own writes are never cancelled first."""
+    stop = getattr(context, "_reaper_stop", None)
+    task = stop.reaper if isinstance(stop, _ReaperStop) else None
+    if task is None or task.done():
+        return
+    await asyncio.wait({task}, timeout=_WAKE_END_GRACE_S)
+    if not task.done():
+        stop.cut = True
+        task.cancel()
+        await asyncio.wait({task}, timeout=_WAKE_END_GRACE_S)
+
+
+def _wake_cut_by_shutdown(context, content) -> bool:
+    """Is this the reply of a wake the shutdown ended? Its own time limit is an end of its own."""
+    stop = getattr(context, "_reaper_stop", None)
+    if isinstance(stop, _ReaperStop) and stop.cut:
+        return True
+    from .core.agent import HARD_LIMIT_REASON, unattended_reply_status
+    return (_reaper_stopping(context) and unattended_reply_status(content) == "failed"
+            and f"_(Turn cancelled: {HARD_LIMIT_REASON}" not in str(content or ""))
 
 
 async def _reaper_pause(stop, seconds) -> bool:
@@ -559,6 +597,9 @@ async def _reap_sandbox_jobs(context):
     # lifetime cap, no log cap and no landing recorded for any other job. Shutdown waits for it as before (this loop
     # returns only when the wake has ended) and a cancel of this loop cancels it.
     wakes: list = []
+    _stop = getattr(context, "_reaper_stop", None)
+    if isinstance(_stop, _ReaperStop):
+        _stop.reaper = asyncio.current_task()
     try:
         await _reap_sandbox_jobs_loop(context, wakes)
         if wakes:
@@ -650,7 +691,8 @@ async def _wake_pending_jobs(context, sup) -> None:
             # distinction a capped job would be retried every tick for
             # ever, and a deferred one would never be retried at all.
             if _ran or _jid in _RESUMED_JOBS:
-                await asyncio.to_thread(sup.mark_woken, _jid)
+                # shielded: its result is recorded; a shutdown between the two would tell it again
+                await asyncio.shield(asyncio.to_thread(sup.mark_woken, _jid))
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — the next sweep starts a new pass
@@ -1107,8 +1149,9 @@ async def _resume_after_job(context, entry) -> bool:
                                                        **({"stop_check": lambda: _reaper_stopping(context)}
                                                           if isinstance(getattr(context, "_reaper_stop", None),
                                                                         asyncio.Event) else {}))
-        if _content is _WAKE_STOPPED:
-            # shutdown began while the wake was prepared: undone, so the sweep does not stamp it woken
+        if _content is _WAKE_STOPPED or _wake_cut_by_shutdown(context, _content):
+            # shutdown began while the wake was prepared, or cut its turn: undone, so the sweep does not stamp it
+            # woken and the next boot runs it (a started turn has spent its attempt)
             _RESUMED_JOBS.discard(jid)
             if now in _resume_times:
                 _resume_times.remove(now)
@@ -1145,8 +1188,13 @@ async def _resume_after_job(context, entry) -> bool:
             already_paged=paged_by_turn(_alog, _ledger_at, _wake_id))     # §5AZ: one page per result
         return True
     except asyncio.CancelledError:
+        _RESUMED_JOBS.discard(jid)
         raise
     except Exception:  # noqa: BLE001 — a failed wake must not kill the reaper
+        if _reaper_stopping(context):
+            _RESUMED_JOBS.discard(jid)           # §5AZ r2: the shutdown took something from under it — not its result
+            logger.info("job %s: its follow-up turn failed during the shutdown; the next start runs it", jid)
+            return False
         logging.getLogger("GhostAgent").warning(
             "sandbox job resume failed for %s", jid, exc_info=True)
         # §4NS m1: the job is stamped woken (it is in _RESUMED_JOBS) — say so
@@ -2874,7 +2922,9 @@ async def lifespan(app):
         # shutdown; never raises.
         try:
             from .utils.logging import drain_background_tasks
-            await drain_background_tasks(timeout=5.0)
+            _drain_until = time.monotonic() + 5.0
+            await _cut_wake_at_shutdown(context)        # §5AZ r2: inside the same 5 s, so the stop takes no longer
+            await drain_background_tasks(timeout=max(1.0, _drain_until - time.monotonic()))
         except Exception as e:
             logger.debug(f"spawn_bg drain error: {e}")
         # Shut down the user-task scheduler. `wait=False` because we don't

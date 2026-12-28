@@ -224,17 +224,28 @@ def _wake_job_of(request_id: str) -> str:
 _LIVE_INFLIGHT: set = set()
 
 
-def _other_live_agent(pid) -> bool:
-    """Is ``pid`` another process of this machine that is still there? Unknown counts as yes."""
+def _other_live_agent(pid, noted_at) -> bool:
+    """Is ``pid``, the agent that noted a run at ``noted_at``, another process that is still there? A process that
+    began after the note only has its old number. Unknown counts as yes, until `_CUT_RUN_WAIT_S`."""
+    try:
+        at = float(noted_at)
+    except (TypeError, ValueError):
+        at = 0.0
+    if abs(time.time() - at) > _CUT_RUN_WAIT_S:
+        return False
     try:
         p = int(pid)
         if p == os.getpid():
             return False
         os.kill(p, 0)
-        return True
     except ProcessLookupError:
         return False
     except Exception:  # noqa: BLE001 — not a number, or not ours to ask
+        pass
+    try:
+        import psutil
+        return psutil.Process(int(pid)).create_time() <= at + 5.0
+    except Exception:  # noqa: BLE001
         return True
 
 
@@ -263,6 +274,8 @@ _MAX_OWED_ROWS = 100
 #: §5AZ: `.jobs/job-*` files that belong to no row and no known run are removed at boot after this long (a job cannot
 #: run longer than budget + 6 h + the margin)
 _ORPHAN_FILE_AGE_S = 7 * 86400.0
+#: §5AZ r2: no agent waits this long in the foreground: from here on a record is no longer another live agent's
+_CUT_RUN_WAIT_S = 86400.0
 # Registry cap on a stored command string. The re-run guard declines to match
 # at or above this length, since the stored copy is a prefix.
 _MAX_COMMAND_CHARS = 2000
@@ -789,10 +802,11 @@ class SandboxJobSupervisor:
                                  "cleanup_paths": [str(x) for x in (cleanup_paths or [])]})
 
     def reap_cut_runs(self) -> Dict[str, List[str]]:
-        """§5AZ, at the first `reap` (boot): a command the previous agent process was still waiting for has no registry row, so it had no
-        lifetime cap, no log cap, and its files stayed for good. End it and remove its files — only when the host
-        recorded its process, its container is the one running now, the pid is alive in it and its own pid file agrees.
-        Anything unclear is left and logged. Files with no row and no record go after `_ORPHAN_FILE_AGE_S`."""
+        """§5AZ, at the first `reap` (boot): a command the previous agent process still waited for has no registry
+        row, so it had no lifetime cap, no log cap, and its files stayed for good. End it and remove its files — only
+        when the host recorded its process, its container is the one running now, the pid is alive in it and its own
+        pid file agrees. One that wrote its exit file had ended: its files go, nothing is signalled (the number may be
+        another process by now). Anything unclear is left and logged; what has no answer yet is asked again. Files with no row and no record go after `_ORPHAN_FILE_AGE_S`."""
         out: Dict[str, List[str]] = {"ended": [], "cleaned": [], "left": []}
         self._cut_unknown = False
         with self._lock:
@@ -806,10 +820,14 @@ class SandboxJobSupervisor:
                 if jid in rows:
                     self._set_inflight(jid, None)            # it was promoted: the row decides
                     continue
-                if _other_live_agent(rec.get("agent_pid")):
+                if _other_live_agent(rec.get("agent_pid"), rec.get("at")):
+                    self._cut_unknown = True             # asked again until that one ends (or `_CUT_RUN_WAIT_S`)
                     out["left"].append(jid)
                     continue
-                ident, alive = self._stamped_state(rec) if rec.get("container_id") else (None, None)
+                if self._has_exit_file(jid):
+                    ident, alive = False, False
+                else:
+                    ident, alive = self._stamped_state(rec) if rec.get("container_id") else (None, None)
                 if ident is None or (ident is True and alive is None):
                     self._cut_unknown = True             # no answer from the container yet: the sweep asks again
                     out["left"].append(jid)
@@ -832,6 +850,13 @@ class SandboxJobSupervisor:
                        + (f" (left alone, not verified: {', '.join(out['left'][:5])})" if out["left"] else ""),
                        icon=Icons.STOP, level="WARNING" if out["left"] else "INFO")
         return out
+
+    def _has_exit_file(self, jid: str) -> bool:
+        try:
+            _jobs_lstat(self._paths(jid)["exit"])
+            return True
+        except (OSError, ValueError):
+            return False
 
     def _clean_old_files(self, known: set, out: Dict[str, List[str]]) -> None:
         try:

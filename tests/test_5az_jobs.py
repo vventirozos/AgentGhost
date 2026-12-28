@@ -287,6 +287,20 @@ def test_waiting_results_are_bounded_too(tmp_path):
     assert {r["id"] for r in sup.lost_launches()} == set(ids[:5])
 
 
+def test_a_full_launch_store_drops_what_was_delivered_first(tmp_path, monkeypatch):
+    """World: the store is full; the oldest record goes, and it is the one job whose result nobody has seen."""
+    ctx, sup, _ = world(tmp_path)
+    monkeypatch.setattr(sup, "_LAUNCH_STORE_MAX", 3)
+    ids = [f"job-{i:08x}" for i in range(1, 7)]
+    for n, j in enumerate(ids[:3]):
+        start(sup, row(j))
+    sup.mark_woken(ids[1])
+    start(sup, row(ids[3]))
+    assert set(sup._load_launches()) == {ids[0], ids[2], ids[3]}
+    start(sup, row(ids[4]))                                   # all owed: then the oldest
+    assert set(sup._load_launches()) == {ids[2], ids[3], ids[4]}
+
+
 # ── 3: the sweep goes on while a follow-up runs ─────────────────────────────
 
 async def test_the_sweep_goes_on_during_a_follow_up_and_only_one_runs(tmp_path):
@@ -320,6 +334,7 @@ async def test_shutdown_still_waits_for_the_follow_up_or_cancels_it(tmp_path, ho
         try:
             await gate.wait()
             ended.append("finished")
+            return "Looked at it."
         except asyncio.CancelledError:
             ended.append("cancelled")
             raise
@@ -337,6 +352,137 @@ async def test_shutdown_still_waits_for_the_follow_up_or_cancels_it(tmp_path, ho
         await asyncio.wait({task}, timeout=3)
         assert task.done() and ended == ["finished" if how == "stop" else "cancelled"]
     assert bool(sup.pending_wakes()) is (how == "cancel")
+
+
+def _hanging_model():
+    """A model server that takes the question and never answers."""
+    hits = []
+
+    async def serve(reader, writer):
+        hits.append(1)
+        try:
+            await reader.read(4096)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            await writer.drain()
+            await asyncio.sleep(60)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+    return serve, hits
+
+
+async def test_a_follow_up_cut_by_the_shutdown_is_run_again_at_the_next_start(tmp_path, monkeypatch, _fresh):
+    """World: a restart while a follow-up runs. The client closed under it, the abort text was paged as the job's
+    result and the job stamped; attempt 2 never came. The turn, the client and its socket are real."""
+    from unittest.mock import patch
+
+    from ghost_agent.core.llm import LLMClient
+    monkeypatch.setattr(M, "_WAKE_END_GRACE_S", 0.5)
+    serve, hits = _hanging_model()
+    srv = await asyncio.start_server(serve, "127.0.0.1", 0)
+    ctx, sup, _ = world(tmp_path)
+    landed(sup, A)
+    agent = make_agent(tmp_path / "ws")
+    client = LLMClient(f"http://127.0.0.1:{srv.sockets[0].getsockname()[1]}")
+    agent.context.llm_client.stream_chat_completion = client.stream_chat_completion
+    ctx.agent.handle_chat = agent.handle_chat
+    with patch("ghost_agent.core.agent.get_active_tool_definitions", return_value=[]):
+        async with sweeping(ctx) as task:
+            await until(lambda: hits, 20)
+            M._ask_reaper_to_stop(ctx)
+            t0 = time.monotonic()
+            await M._cut_wake_at_shutdown(ctx)
+            assert task.done() and time.monotonic() - t0 < 2
+            await client.close()
+    srv.close()
+    assert not pages(ctx) and [e["wake_attempts"] for e in sup.pending_wakes()] == [1]
+    _fresh()
+    ctx, sup, wakes = world(tmp_path)
+    async with sweeping(ctx):
+        await until(lambda: wakes and not sup.pending_wakes())
+    assert "already started once" in wakes[0][1] and len(pages(ctx)) == 1
+
+
+@pytest.mark.parametrize("how", ["swallows the cancel", "the model went first", "raises"])
+async def test_what_a_follow_up_says_while_the_agent_goes_down_is_not_its_result(tmp_path, monkeypatch, how):
+    """World: the turn answers its own cancel with a text, or the model server stops seconds before the agent does."""
+    from ghost_agent.core.agent import cancel_note
+    monkeypatch.setattr(M, "_WAKE_END_GRACE_S", 0.2)
+    go = asyncio.Event()
+
+    async def turn(rid):
+        try:
+            await go.wait()
+        except asyncio.CancelledError:
+            return "I looked at the build."
+        if how == "raises":
+            raise RuntimeError("connection refused")
+        return cancel_note("the model server is not reachable", has_text=False)
+    ctx, sup, wakes = world(tmp_path, turn)
+    landed(sup, A)
+    async with sweeping(ctx) as task:
+        await until(lambda: sup._load_launches()[A].get("wake_attempts"))
+        M._ask_reaper_to_stop(ctx)
+        if how != "swallows the cancel":
+            go.set()
+        await M._cut_wake_at_shutdown(ctx)
+        assert task.done()
+    assert not pages(ctx) and [e["id"] for e in sup.pending_wakes()] == [A]
+
+
+@pytest.mark.parametrize("clock", [False, True])
+async def test_a_follow_up_that_ends_during_the_shutdown_is_told_once(tmp_path, clock):
+    """World: it was nearly done (or reached its own time limit) when the stop came, and its result is thrown away."""
+    from ghost_agent.core.agent import HARD_LIMIT_REASON, cancel_note
+    go = asyncio.Event()
+
+    async def turn(rid):
+        await go.wait()
+        return "The build passed." + (f"\n\n{cancel_note(HARD_LIMIT_REASON, has_text=True)}" if clock else "")
+    ctx, sup, wakes = world(tmp_path, turn)
+    landed(sup, A)
+    async with sweeping(ctx) as task:
+        await until(lambda: sup._load_launches()[A].get("wake_attempts"))
+        M._ask_reaper_to_stop(ctx)
+        asyncio.get_running_loop().call_later(0.1, go.set)
+        await M._cut_wake_at_shutdown(ctx)
+        assert task.done()
+    assert len(pages(ctx)) == 1 and "The build passed." in pages(ctx)[0] and not sup.pending_wakes()
+
+
+async def test_a_result_that_was_told_is_stamped_even_when_the_cut_comes_between(tmp_path, monkeypatch):
+    """World: the cut lands after the page and before the stamp: the next start does the whole follow-up again."""
+    monkeypatch.setattr(M, "_WAKE_END_GRACE_S", 0.1)
+    ctx, sup, wakes = world(tmp_path)
+    landed(sup, A)
+    stamp, at_stamp = sup.mark_woken, threading.Event()
+
+    def slow(jid):
+        at_stamp.set()
+        time.sleep(0.6)
+        stamp(jid)
+    sup.mark_woken = slow
+    async with sweeping(ctx):
+        await until(at_stamp.is_set)
+        M._ask_reaper_to_stop(ctx)
+        await M._cut_wake_at_shutdown(ctx)
+        await until(lambda: not sup.pending_wakes())
+    assert len(pages(ctx)) == 1
+
+
+async def test_a_scheduled_task_gives_way_to_a_follow_up(tmp_path):
+    """World: a cron task fires into a running follow-up and queues behind it for up to 45 minutes."""
+    from ghost_agent.tools.tasks import should_defer_scheduled_task
+    seen = []
+
+    async def turn(rid):
+        seen.append(should_defer_scheduled_task(ctx.llm_client))
+    ctx, sup, wakes = world(tmp_path, turn)
+    landed(sup, A)
+    async with sweeping(ctx):
+        await until(lambda: not sup.pending_wakes())
+    assert seen == [True] and not should_defer_scheduled_task(ctx.llm_client)
 
 
 # ── 4: the hourly cap tells how the job ended ───────────────────────────────
@@ -524,6 +670,65 @@ def test_a_sweep_does_not_touch_a_command_this_agent_waits_for(tmp_path):
     t.join(20)
     assert b"built" in done[0][0] and done[0][1] == 0
     assert sup._load_inflight() == {} and not J._LIVE_INFLIGHT
+
+
+def _noted(tmp_path, agent_pid=99999999, at=None):
+    """A run noted by an agent that is gone, its process number alive. Returns (supervisor, signals sent)."""
+    sb, sent = SB(tmp_path / "ws"), []
+    sb.container = SimpleNamespace(id="c1", attrs=GEN)
+    real = sb.execute
+
+    def execute(cmd, *a, **k):
+        if "-TERM" in cmd or "sig TERM" in cmd:
+            sent.append(cmd)
+        return real(cmd, *a, **k)
+    sb.execute = execute
+    sup = J.SandboxJobSupervisor(sb)
+    sup._write_script(A, "true", 60)
+    sup._note_inflight(A, 4242)
+    (sup.host_dir / f"{A}.pid").write_text("4242\n")
+    J._LIVE_INFLIGHT.clear()
+    data = json.loads(sup._inflight_store.read_text())
+    data[A].update(agent_pid=agent_pid, at=time.time() if at is None else at)
+    sup._inflight_store.write_text(json.dumps(data))
+    return J.SandboxJobSupervisor(sb), sent
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_a_cut_command_that_had_ended_is_never_signalled(tmp_path, ended):
+    """World: the command ended with its agent, its number went to the owner's web server, and the boot killed that."""
+    sup, sent = _noted(tmp_path)
+    if ended:
+        (sup.host_dir / f"{A}.exit").write_text(f"{sup._nonces[A]} 0\n")
+    out = sup.reap_cut_runs()
+    assert bool(sent) is not ended and out["cleaned" if ended else "ended"] == [A]
+    assert not list(sup.host_dir.glob("job-*")) and sup._load_inflight() == {}
+
+
+@pytest.mark.parametrize("case", ["ends later", "number reused", "a day old"])
+def test_a_number_that_looks_like_a_live_agent_does_not_keep_a_cut_command_for_ever(tmp_path, case):
+    """World: the dead agent's process number belongs to another program (or a second agent) at boot; the run was left
+    and no sweep asked again."""
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        now = time.time()
+        sup, sent = _noted(tmp_path, other.pid, {"ends later": now, "number reused": now - 3600,
+                                                 "a day old": now - 90000}[case])
+        if case == "ends later":
+            sup.reap()
+            sup.reap()
+            assert not sent and A in sup._load_inflight()
+            other.kill()
+            other.wait(10)
+        sup.reap()
+        assert len(sent) >= 1 and sup._load_inflight() == {}
+        asked = []
+        sup.reap_cut_runs = lambda: asked.append(1)
+        sup.reap()
+        assert not asked
+    finally:
+        other.kill()
+        other.wait(10)
 
 
 def test_old_files_of_no_job_go_and_all_others_stay(tmp_path):
