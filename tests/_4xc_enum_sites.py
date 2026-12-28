@@ -506,6 +506,8 @@ SITES = {
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
     ('memory/snapshot.py', 'note_attempt', '.unlink'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
+    ('utils/provenance.py', '_archive_hashes', '.open'):
+        'zipfile / tarfile over the uploaded bytes in memory, no path (§5BA)',
     ('utils/provenance.py', '_owner_files', '.read_text'):
         'the agent\'s own state files under GHOST_HOME/system, no sandbox path (§5BA)',
     ('utils/provenance.py', '_change_owner_files', '.mkdir'):

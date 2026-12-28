@@ -216,6 +216,8 @@ def test_after_a_rollback_no_copy_of_a_text_is_left_or_unreachable(vm):
     _spoil(vm, OLD)
     assert nul_text.repair(vm.chroma_dir)["ok"]
 
+    assert vm.collection.get(ids=[_md5(clean), old])["ids"] == [old]          # one row under two ids
+
     def _again():
         vm.collection._real.add(ids=[_md5(clean)], documents=[clean], metadatas=[{"type": "manual"}])
         return len(vm.collection.get(where_document={"$contains": clean})["ids"])
@@ -573,6 +575,7 @@ def test_an_archive_bomb_costs_little(kind):
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     assert time.time() - t < 15 and peak < 32 << 20
+    assert kind != "zip" or P._archive_hashes(data) == P._archive_hashes(many) == []       # not even opened
     assert P._archive_hashes(b"PK\x03\x04 broken") == []
 
 
@@ -671,6 +674,25 @@ def test_the_owners_requests_through_the_turn_loop(monkeypatch, tmp_path, box, v
     assert "All done." in final and final.count(LINE) == 1
 
 
+async def test_a_reply_that_is_streamed_as_it_is_written_names_the_save(box):
+    """Fails where only the reply that is finished first carries the line."""
+    from tests.test_4lk_stream_path import _drive2
+    from tests.test_stream_forced_final_retry import _state
+    from unittest.mock import MagicMock
+    P.note_saved_from_file("profile", "health.dentist = Dr Example", _state(MagicMock(), [], "").req_id)
+    client, kw, _ = await _drive2(["I read the letter and noted your dentist for later. " * 3])
+    assert client.count(LINE) == 1 and LINE in kw["final_content"]
+
+
+def test_a_failed_ingest_of_the_owners_file_is_no_outside_content(box, tmp_path):
+    """Fails where a file the library cannot take (the refusal comes before a document exists) blocks the save."""
+    _file(box, "letter.jpg", b"letter")
+    P.note_user_message(ASK)
+    P.note_tool_result("knowledge_base", {"action": "ingest_document", "filename": "/workspace/letter.jpg"}, ok=False)
+    P.note_tool_result("vision_analysis", LOOK)
+    assert _save(tmp_path)[1] == "Dr Example"
+
+
 def test_a_document_of_an_earlier_turn_through_the_turn_loop(monkeypatch, tmp_path, box, vm):
     """Fails where the origin of a document is forgotten with the turn that put it in the library."""
     _file(box, "letter.pdf", _pdf(2))
@@ -721,7 +743,7 @@ def test_a_document_is_the_owners_only_when_it_was_made_from_their_upload(box, t
         P.note_user_message(ASK)
         P.note_tool_result("knowledge_base", {"action": "query", "filename": name, "question": "dentist"})
         return P.refuse_unless_user_said("the profile change", "Dr Example") is None
-    assert _ask("letter.pdf") and not _ask("web.pdf")
+    assert _ask("letter.pdf") and _ask("/workspace/letter.pdf") and not _ask("web.pdf")
     vm.delete_document_by_name("letter.pdf")
     assert not _ask("letter.pdf")
 
