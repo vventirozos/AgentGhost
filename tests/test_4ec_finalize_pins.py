@@ -217,6 +217,21 @@ class TestProjectDigestInsertion:
         assert calls["summ"][0] == 0 and calls["saved"] == [9]
 
     @pytest.mark.asyncio
+    async def test_a_watermark_of_an_older_version_is_read_once_with_the_paused_baseline(self, monkeypatch, tmp_path):
+        """§5AZ. Fails where the baseline never happens, or happens at every turn (the file keeps its old form when
+        nothing is new)."""
+        import ghost_agent.core.project_digest as pd
+        a, calls = self._wire(monkeypatch, tmp_path)
+        monkeypatch.undo()
+        seen = []
+        monkeypatch.setattr(pd, "summarize_since",
+                            lambda ps, since, **kw: (seen.append(kw), self._Dg(False, since))[1])
+        (tmp_path / "projects_digest.json").write_text('{"last_event_id": 3}')
+        for _ in range(2):
+            await _out(a, final_ai_content="Answer body.")
+        assert seen == [{"baseline_paused": True}, {}] and pd.load_watermark(tmp_path / "projects_digest.json") == 3
+
+    @pytest.mark.asyncio
     async def test_internal_requests_never_get_a_digest(self, monkeypatch, tmp_path):
         a, calls = self._wire(monkeypatch, tmp_path)
         out = await _out(a, final_ai_content="Answer body.", req_id="sched-1234")

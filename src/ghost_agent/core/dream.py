@@ -19,6 +19,7 @@ FAILED; the memory reconcile's repairs".
 import json
 import logging
 import os
+import re
 import asyncio
 import time
 from pathlib import Path
@@ -450,13 +451,18 @@ class Dreamer:
         # §5AS r2 (S2-m1): a store that is empty where it is known to have held rows refuses the snapshot BEFORE
         # the copy (it was copied whole, verified and discarded on every idle pass), and is said once per
         # `SNAPSHOT_EVERY_S`, not on every pass
-        from ..memory.snapshot import refusal_before_copy
+        from ..memory.snapshot import refusal_before_copy, sweep_partials
+        try:
+            await asyncio.to_thread(sweep_partials, dest)       # §5AZ r2: before the free space is judged
+        except OSError as e:
+            logger.warning("unfinished snapshots not swept: %s", e)
         _pre = await asyncio.to_thread(refusal_before_copy, home, dest)
         if _pre:
             _text = "; ".join(_pre)
-            if (_SNAPSHOT_REFUSAL.get("text") != _text
+            _key = re.sub(r"\d+", "", _text)            # §5AZ r2: the free space differs on every pass
+            if (_SNAPSHOT_REFUSAL.get("text") != _key
                     or not 0 <= _t.time() - _SNAPSHOT_REFUSAL.get("at", 0.0) < self.SNAPSHOT_EVERY_S):
-                _SNAPSHOT_REFUSAL.update(text=_text, at=_t.time())
+                _SNAPSHOT_REFUSAL.update(text=_key, at=_t.time())
                 pretty_log("Store Snapshot", "NOT taken: " + _text[:300], level="ERROR", icon=Icons.FAIL)
             return "store snapshot FAILED"
         _SNAPSHOT_REFUSAL.clear()
@@ -471,7 +477,7 @@ class Dreamer:
             _hold = None
         res = await asyncio.to_thread(take_snapshot_isolated, home, dest, "auto", _hold)
         if not res.get("ok"):
-            pretty_log("Store Snapshot", "FAILED verification — not published: "
+            pretty_log("Store Snapshot", "FAILED — not published: "
                        + "; ".join(res.get("problems") or [])[:200], level="ERROR", icon=Icons.FAIL)
             return "store snapshot FAILED"
         _left = int(res.get("skipped") or 0)

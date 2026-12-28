@@ -976,6 +976,9 @@ _SPAWN_SITES = {
     "erase-all-restart": True,
     # §5BA: remove the notes of a deleted conversation once its last turn has ended; delete erased copies past 7 days
     "conversation-delete": True, "erased-copies": True,
+    # §5AZ: sleeps until the task store reads. What it writes (one page, then the restore) is done in single steps
+    # with no await, so a cancel cannot cut a record; cancelled while it sleeps it owes nothing, the next boot restores
+    "task-store-retry": True,
 }
 
 

@@ -371,7 +371,8 @@ class NarrativeSummariser:
         Behaviour matrix:
           - autobio empty                  → no-op
           - critique_fn is None            → fallback to template (concat experiences)
-          - critique_fn raises / returns "" → fallback to template
+          - critique_fn raises / returns "" → fallback to template when there is no
+            entry yet; else SummaryNotWritten, and the entry stands (§5AZ r2)
           - success                        → LLM output persisted to disk
 
         Template fallback exists so the narrative phase is useful even
@@ -433,7 +434,7 @@ class NarrativeSummariser:
         text = ""
         used_llm = False
         if self.critique_fn is not None:
-            from ..core.llm import BackgroundDeferred        # (here, not at the top: core imports this package)
+            from ..core.llm import BackgroundDeferred, SummaryNotWritten    # (here, not at the top: core imports this package)
             try:
                 text = (await self.critique_fn(rendered)) or ""
                 text = text.strip()
@@ -442,15 +443,15 @@ class NarrativeSummariser:
                     # Silent degradation is how the diary spent a whole
                     # night in template voice without anyone noticing —
                     # make the fallback visible to the operator stream.
-                    logger.warning(
-                        "narrative critique_fn returned empty content; "
-                        "using template fallback"
-                    )
+                    logger.warning("narrative critique_fn returned empty content")
             except BackgroundDeferred:
                 raise                # §5AZ: never sent — the written diary is kept, not replaced by the template
             except Exception as e:
-                logger.warning("narrative critique_fn failed; using fallback: %s", e)
+                logger.warning("narrative critique_fn failed: %s", e)
                 text = ""
+            if not text and self.latest():
+                # §5AZ r2: the template replaced the written diary on any failure but a deferral
+                raise SummaryNotWritten("the model did not write the diary; the earlier entry stands")
 
         if not text:
             # Template fallback. Concatenate the experience summaries

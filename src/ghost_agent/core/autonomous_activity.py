@@ -968,6 +968,8 @@ def record_scheduled_result(log: Optional[ActivityLog], *, job_id: str,
     try:
         name = (task_name or job_id or "task").strip()
         body = summarize_turn_content(content, limit=limit)
+        if already_paged and ok:
+            _SCHED_LAST_OK[job_id] = True         # §5AZ: a recovery all the same — the next failure is news
         if status:
             # §4VK: a job wake's FAILED was the JOB's exit code, read as the follow-up turn failing
             summary = f"'{name}' {status.strip()}: {body or '(no text output)'}"

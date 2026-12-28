@@ -19,6 +19,9 @@ off-disk destination is a later choice — `take_snapshot(dest_root=...)`.
 """
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -66,6 +69,8 @@ SANDBOX_FILE_MAX = 50 << 20
 #: — it holds cookies), and the agent's own temp folder.
 _SANDBOX_CACHES = {"node_modules", ".venv", "__pycache__", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache",
                    ".ipynb_checkpoints", ".browser_profile", ".tox", ".nox", ".npm", ".ghost_tmp", ".DS_Store"}
+#: §5AZ r2: an unfinished copy nobody holds is removed when it is older than this
+PARTIAL_STALE_S = 3600
 #: rows of ``skipped`` a manifest lists at most (their number is always whole)
 SKIPPED_LISTED = 200
 
@@ -94,45 +99,46 @@ def _copy_sandbox(sandbox: Path, out: Path, skipped: Optional[list] = None, cach
     skipped = [] if skipped is None else skipped
     caches = [] if caches is None else caches
 
-    def _rel(p) -> str:
-        return "sandbox/" + os.path.relpath(str(p), str(sandbox))
     if not sandbox.is_dir():
         return []
     from ..tools.file_system import copytree_nofollow
+    real = os.path.realpath(str(sandbox))      # the copy names its entries by the resolved path
+
+    def _rel(p) -> str:
+        return "sandbox/" + os.path.relpath(str(p), real)
 
     def _ignore(dirpath, names):
-        skip = set()
-        for n in names:
-            if n in _SANDBOX_CACHES:
-                skip.add(n)
-                caches.append(_rel(os.path.join(dirpath, n)))
-                continue
-            try:
-                st = os.lstat(os.path.join(dirpath, n))
-                if st.st_size > SANDBOX_FILE_MAX and not os.path.isdir(os.path.join(dirpath, n)):
-                    skip.add(n)
-                    skipped.append({"path": _rel(os.path.join(dirpath, n)),
-                                    "reason": f"{st.st_size >> 20} MB, over the {SANDBOX_FILE_MAX >> 20} MB limit"})
-            except OSError:
-                pass                    # the copy itself meets it and says why
+        skip = {n for n in names if n in _SANDBOX_CACHES}
+        caches.extend(_rel(os.path.join(dirpath, n)) for n in sorted(skip))
         return skip
-    real = os.path.realpath(str(sandbox))      # the copy names its entries by the resolved path
-    for line in copytree_nofollow(sandbox, out, sandbox, ignore=_ignore, dirs_exist_ok=True) or []:
+    try:
+        lines = copytree_nofollow(sandbox, out, sandbox, ignore=_ignore, dirs_exist_ok=True,
+                                  max_file_bytes=SANDBOX_FILE_MAX) or []
+    except Exception as e:  # noqa: BLE001 — §5AZ r2: the project files never cost the backup of the stores
+        if getattr(e, "errno", None) in (errno.ENOSPC, errno.EROFS, errno.EDQUOT):
+            raise
+        lines = []
+        skipped.append({"path": "sandbox", "reason": f"the copy of the project files ended early: "
+                                                     f"{type(e).__name__}: {e}"})
+    for line in lines:
         path, _sep, why = str(line).rpartition(": ")
-        skipped.append({"path": "sandbox/" + os.path.relpath(path, real), "reason": why})
+        skipped.append({"path": _rel(path), "reason": why})
     manifest = []
-    for root, _dirs, names in os.walk(out):          # our own copy, not the sandbox
+    # §5AZ r2: our own copy, read by directory handle: a path over 1024 bytes has no name to stat
+    for root, _dirs, names, fd in (os.fwalk(out) if out.is_dir() else ()):
         for n in names:
-            f = Path(root) / n
-            if f.is_file() and not f.is_symlink():
-                manifest.append({"path": "sandbox/" + str(f.relative_to(out)), "bytes": f.stat().st_size})
+            try:
+                st = os.stat(n, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                manifest.append({"path": "sandbox/" + os.path.relpath(os.path.join(root, n), out),
+                                 "bytes": st.st_size})
     return manifest
 
 
-def _copy_tree(system: Path, out: Path) -> list:
-    """Copy `system/` into `out/` — SQLite through the backup API, chroma
-    segment folders after their `chroma.sqlite3` — and return the manifest."""
-    manifest = []
+def _store_files(system: Path) -> list:
+    """The files of `system/` a snapshot copies, relative to it."""
     files = []
     for root, dirs, names in os.walk(system):
         rel_root = Path(root).relative_to(system)
@@ -142,6 +148,52 @@ def _copy_tree(system: Path, out: Path) -> list:
             if (rel_root == Path(".") and n in _SKIP_FILES) or _is_repair_copy(n) or n.startswith("."):
                 continue
             files.append(rel_root / n)
+    return files
+
+
+def _bytes_of_stores(home: Path) -> int:
+    """§5AZ r2: what the stores in a snapshot of ``home`` take, about."""
+    total, system = 0, Path(home) / "system"
+    for rel in _store_files(system):
+        try:
+            total += os.lstat(system / rel).st_size
+        except OSError:
+            continue
+    return total
+
+
+def _bytes_of_projects(home: Path) -> int:
+    """§5AZ r2: what the project files in a snapshot of ``home`` take, about."""
+    total, sandbox = 0, Path(home) / "sandbox"
+    for _root, dirs, names, fd in (os.fwalk(sandbox) if sandbox.is_dir() else ()):
+        dirs[:] = [d for d in dirs if d not in _SANDBOX_CACHES]
+        for n in names:
+            try:
+                st = os.stat(n, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size <= SANDBOX_FILE_MAX and n not in _SANDBOX_CACHES:
+                total += st.st_size
+    return total
+
+
+def _no_room(home: Path, dest_root: Path) -> list:
+    """§5AZ r2: a problem when the disk cannot hold the copy of the stores (it was written until the disk was full).
+    The project files are judged by themselves, after the stores: they never cost the stores their backup (r3)."""
+    at = Path(dest_root)
+    while not at.exists() and at != at.parent:
+        at = at.parent
+    need, free = _bytes_of_stores(home), shutil.disk_usage(at).free
+    if free >= need:
+        return []
+    return [f"not enough free disk space: the copy needs about {need / 1e9:.1f} GB, {free / 1e9:.1f} GB are free"]
+
+
+def _copy_tree(system: Path, out: Path) -> list:
+    """Copy `system/` into `out/` — SQLite through the backup API, chroma
+    segment folders after their `chroma.sqlite3` — and return the manifest."""
+    manifest = []
+    files = _store_files(system)
     # databases FIRST, then everything else: a chroma segment file copied
     # after its sqlite is at least as new as it (an older segment than its
     # sqlite is what made the repair backups unrestorable)
@@ -263,12 +315,16 @@ def refusal_before_copy(home: Path, dest_root: Optional[Path] = None) -> list:
     finished copy only: while a store stood empty, every idle pass copied and verified the whole tree (minutes,
     the vector writers paused) and then threw it away. The copy is still checked afterwards."""
     system = Path(home) / "system"
-    try:
-        return emptied_stores(store_counts_of(system / "memory"), system,
-                              Path(dest_root) if dest_root else system / "backups", place="the live folder")
-    except Exception as e:  # noqa: BLE001 — the copy's own check decides then
-        logger.debug("snapshot pre-check skipped: %s", e)
-        return []
+    dest_root = Path(dest_root) if dest_root else system / "backups"
+    out = []
+    for check in (lambda: emptied_stores(store_counts_of(system / "memory"), system, dest_root,
+                                         place="the live folder"),
+                  lambda: _no_room(home, dest_root)):
+        try:
+            out += check()
+        except Exception as e:  # noqa: BLE001 — the copy's own check decides then
+            logger.debug("snapshot pre-check skipped: %s", e)
+    return out
 
 
 def verify_snapshot(snap: Path) -> list:
@@ -276,12 +332,16 @@ def verify_snapshot(snap: Path) -> list:
     `integrity_check`; chroma opens from the copy and each sampled vector
     finds itself."""
     problems = []
-    for db in sorted(snap.rglob("*")):
+    found = []
+    for root, dirs, names in os.walk(snap):
         # review r4: the sandbox is MODEL-WRITABLE — a text file named
         # `notes.db` (or a project db half-written while copied) refused
         # every snapshot of the stores; sandbox files are copied, not judged
-        if db.relative_to(snap).parts[:1] == ("sandbox",):
-            continue
+        # (§5AZ r2: nor listed: a path too long to name raised)
+        if Path(root) == Path(snap):
+            dirs[:] = [d for d in dirs if d != "sandbox"]
+        found += [Path(root) / n for n in names]
+    for db in sorted(found):
         if db.suffix in _SQLITE_SUFFIXES and db.is_file():
             try:
                 with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as c:
@@ -382,11 +442,57 @@ def _rmtree(p: Path) -> bool:
                 shutil.rmtree(path, onerror=_retry)
         except FileNotFoundError:       # review r2: another prune removed it meanwhile
             pass
+    def _open_folders():
+        # §5AZ r2: `_retry` names an entry by its full path; under one over 1024 bytes nothing could be retried
+        for _root, dirs, _names, fd in os.fwalk(top):
+            for d in dirs:
+                with contextlib.suppress(OSError):
+                    if stat.S_ISDIR(os.stat(d, dir_fd=fd, follow_symlinks=False).st_mode):
+                        os.chmod(d, 0o700, dir_fd=fd)
+    for before in (None, _open_folders):
+        try:
+            if before is not None:
+                before()
+            shutil.rmtree(p, onerror=_retry)
+        except Exception as e:  # noqa: BLE001 — a prune must never fail a published snapshot
+            if before is not None and os.path.lexists(p):
+                logger.warning("snapshot %s could not be removed: %s", p.name, e)
+        if not os.path.lexists(p):
+            return True
+    return False
+
+
+def _lock_partial(p: Path) -> Optional[int]:
+    """§5AZ r2: the copy being written holds a lock on its own folder until it is published or removed; the system
+    drops it when the process dies. The open folder, or None where the file system has no such lock. Raises
+    BlockingIOError when another process holds it."""
+    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        shutil.rmtree(p, onerror=_retry)
-    except Exception as e:  # noqa: BLE001 — a prune must never fail a published snapshot
-        logger.warning("snapshot %s could not be removed: %s", p.name, e)
-    return not os.path.lexists(p)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        raise
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _abandoned(p: Path) -> bool:
+    """Is this `.partial` nobody's? Not a young one (a copy of the version before the lock)."""
+    age = time.time() - p.stat().st_mtime
+    if 0 <= age <= PARTIAL_STALE_S:
+        return False
+    try:
+        fd = _lock_partial(p)
+    except BlockingIOError:
+        return False
+    except OSError:
+        fd = None
+    if fd is None:                  # nothing to ask: a day, as before the lock
+        return not 0 <= age <= 86400
+    os.close(fd)
+    return True
 
 
 def _retire(p: Path) -> bool:
@@ -406,8 +512,8 @@ def _retire(p: Path) -> bool:
 
 
 def _ours(p: Path, partial: bool) -> bool:
-    """A complete snapshot folder (``partial=False``) or a `.partial` older
-    than a day (``partial=True``) of `take_snapshot`'s naming — never a link.
+    """A complete snapshot folder (``partial=False``) or a `.partial`
+    nobody writes any more (``partial=True``) of `take_snapshot`'s naming — never a link.
     Review r2: one odd entry (no x bit, renamed away meanwhile) raised out of
     the scan and failed a snapshot that was already published."""
     try:
@@ -415,15 +521,23 @@ def _ours(p: Path, partial: bool) -> bool:
                 or p.is_symlink() or not p.is_dir()):
             return False
         if partial:
-            return time.time() - p.stat().st_mtime > 86400
+            return _abandoned(p)
         return (p / "MANIFEST.json").exists()
     except OSError:
         return False
 
 
+def sweep_partials(dest_root: Path) -> list:
+    """Remove what a killed copy left (§5AZ r2: also before a new copy; only a PUBLISHED one did it, so a copy that
+    never finished left one more folder each time). Returns the names."""
+    if not Path(dest_root).is_dir():
+        return []
+    return [p.name for p in [q for q in Path(dest_root).iterdir() if _ours(q, True)] if _rmtree(p)]
+
+
 def prune_snapshots(dest_root: Path, keep: int = KEEP) -> list:
     """Delete all but the newest ``keep`` COMPLETE snapshots, and any stale
-    `.partial` older than a day. Returns what was removed.
+    `.partial` nobody writes. Returns what was removed.
 
     Only snapshot-named real folders with a MANIFEST.json count (review
     10-27: a link or a `zz…` folder sorted "newest" and pushed real ones
@@ -437,10 +551,7 @@ def prune_snapshots(dest_root: Path, keep: int = KEEP) -> list:
     for p in done[:-keep] if keep > 0 else done:
         if _retire(p):
             removed.append(p.name)
-    for p in [q for q in dest_root.iterdir() if _ours(q, True)]:
-        if _rmtree(p):
-            removed.append(p.name)
-    return removed
+    return removed + sweep_partials(dest_root)
 
 
 def latest_snapshot(dest_root: Path) -> Optional[Path]:
@@ -464,16 +575,23 @@ def newest_snapshot_age(dest_root: Path) -> float:
     return min((a for a in ages if a >= 0), default=float("inf"))
 
 
-def _make_private(root: Path) -> None:
+def _make_private(root: Path, skipped: list) -> None:
     """§5AZ: a snapshot holds the projects' `.env` and `.git` now: every entry loses its group and other bits. The
     folder itself is closed from the moment it is made (`take_snapshot`); this is for what is copied elsewhere from
-    it. Raises: a copy that cannot be closed is not published."""
-    for base, dirs, names in os.walk(root):
+    it. r2: by directory handle (a full path over 1024 bytes failed every backup). A store that cannot be closed
+    raises; a project file goes on the ``skipped`` list."""
+    def _failed(rel: str, e: OSError) -> None:
+        if rel.split(os.sep)[0] != "sandbox":
+            raise e
+        skipped.append({"path": rel, "reason": f"copied, but not closed to other accounts ({type(e).__name__})"})
+    for base, dirs, names, fd in os.fwalk(root):
         for n in dirs + names:
-            p = os.path.join(base, n)
-            st = os.lstat(p)
-            if not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o077:
-                os.chmod(p, stat.S_IMODE(st.st_mode) & ~0o077)
+            try:
+                st = os.stat(n, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o077:
+                    os.chmod(n, stat.S_IMODE(st.st_mode) & ~0o077, dir_fd=fd)
+            except OSError as e:
+                _failed(os.path.relpath(os.path.join(base, n), root), e)
 
 
 def take_snapshot_isolated(home: Path, dest_root: Optional[Path] = None, tag: str = "auto",
@@ -487,40 +605,82 @@ def take_snapshot_isolated(home: Path, dest_root: Optional[Path] = None, tag: st
     torn in one measurement; verification refused every one, so the cost was
     a missed daily backup). Across processes the file locks hold (5 of 5
     clean); holding the in-process write lock as well pauses the agent's own
-    writers for the copy."""
+    writers for the copy.
+
+    §5AZ r2: only for the copy of the STORES: the child says when they are
+    copied, and the lock is let go before the project files and the check. A
+    child that takes longer than ``timeout_s`` is stopped and its unfinished
+    folder removed."""
     import subprocess
     import sys
+    import tempfile
+    import threading
     pkg_root = str(Path(__file__).resolve().parents[2])        # …/src
     env = dict(os.environ)
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     code = ("import json, sys; from pathlib import Path; "
             "from ghost_agent.memory.snapshot import take_snapshot; "
-            "d = sys.argv[2] or None; "
-            "print(json.dumps(take_snapshot(Path(sys.argv[1]), Path(d) if d else None, sys.argv[3])))")
+            "d = sys.argv[2] or None; say = lambda row: print(json.dumps(row), flush=True); "
+            "say(take_snapshot(Path(sys.argv[1]), Path(d) if d else None, sys.argv[3], say=say))")
     argv = [sys.executable, "-c", code, str(home), str(dest_root or ""), str(tag)]
+    result, part, late = None, None, threading.Event()
+    with contextlib.ExitStack() as held, tempfile.TemporaryFile("w+", errors="replace") as err, \
+            tempfile.TemporaryDirectory(prefix="ghost-snapshot-") as tmp:
+        env["TMPDIR"] = tmp                 # the check's scratch copy of the vectors goes with a stopped child
+        if hold is not None:
+            held.enter_context(hold)
+        p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=err, text=True)
 
-    def _run():
-        p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout_s)
-        lines = [l for l in (p.stdout or "").splitlines() if l.strip().startswith("{")]
-        if p.returncode != 0 or not lines:
-            return {"ok": False, "path": None, "files": 0, "bytes": 0, "seconds": 0,
-                    "problems": [f"snapshot child exited {p.returncode}: {(p.stderr or '')[-300:]}"]}
-        return json.loads(lines[-1])
-    if hold is None:
-        return _run()
-    with hold:
-        return _run()
+        def _stop():
+            late.set()
+            p.kill()
+        timer = threading.Timer(timeout_s, _stop)
+        timer.daemon = True
+        timer.start()
+        try:
+            for line in p.stdout:
+                try:
+                    row = json.loads(line) if line.strip().startswith("{") else {}
+                except ValueError:
+                    continue
+                part = row.get("part") or part
+                if row.get("stores_copied"):
+                    held.close()
+                if "ok" in row:
+                    result = row
+            code_ = p.wait()
+        finally:
+            timer.cancel()
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            p.stdout.close()
+        err.seek(0)
+        said = err.read()[-300:]
+    if result is not None:          # its last word: published, or refused and cleaned up
+        return result
+    if part and str(part).endswith(".partial") and os.path.lexists(part):
+        _rmtree(Path(part))
+    return {"ok": False, "path": None, "files": 0, "bytes": 0, "seconds": 0,
+            "problems": [f"stopped: not finished after {timeout_s:.0f} s" if late.is_set()
+                         else f"snapshot child exited {code_}: {said}"]}
 
 
-def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto", keep: int = KEEP) -> dict:
+def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto", keep: int = KEEP,
+                  say=None) -> dict:
     """Copy, verify, publish, prune. Returns
-    ``{"ok", "path", "bytes", "files", "problems", "seconds", "pruned"}``."""
+    ``{"ok", "path", "bytes", "files", "problems", "seconds", "pruned"}``.
+    ``say(row)`` is told the unfinished folder (``part``) and when the stores are copied (``stores_copied``)."""
     t0 = time.time()
     if not _TAG.fullmatch(str(tag)):     # review r5: `$` let "auto\n" through
         return {"ok": False, "path": None, "files": 0, "bytes": 0, "seconds": 0.0,
                 "problems": [f"bad tag {tag!r}: letters, digits, '-' and '_' only"]}
     system = Path(home) / "system"
     dest_root = Path(dest_root) if dest_root else system / "backups"
+    try:
+        sweep_partials(dest_root)
+    except OSError as e:
+        logger.warning("unfinished snapshots not swept: %s", e)
     _pre = refusal_before_copy(home, dest_root)
     if _pre:
         logger.warning("snapshot NOT taken — %s", "; ".join(_pre[:3]))
@@ -553,13 +713,34 @@ def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto
     except OSError as e:                 # r5: a read-only or full backups folder
         return {"ok": False, "path": None, "files": 0, "bytes": 0, "seconds": round(time.time() - t0, 1),
                 "problems": [f"{type(e).__name__}: {e}"]}
+    lock = None
     try:
+        with contextlib.suppress(OSError):
+            lock = _lock_partial(part)
+        return _fill_and_publish(Path(home), dest_root, part, name, t0, keep, say or (lambda _row: None))
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def _fill_and_publish(home: Path, dest_root: Path, part: Path, name: str, t0: float, keep: int, say) -> dict:
+    """`take_snapshot` from the reserved ``part`` on."""
+    system = home / "system"
+    try:
+        say({"part": str(part)})
         manifest = _copy_tree(system, part)
+        say({"stores_copied": True})
         skipped: list = []
         caches: list = []
-        manifest += _copy_sandbox(Path(home) / "sandbox", part / "sandbox", skipped, caches)
+        need, free = _bytes_of_projects(home), shutil.disk_usage(part).free
+        if need > free:
+            logger.warning("snapshot %s: the project files are left out, %.1f GB do not fit in %.1f GB", name,
+                           need / 1e9, free / 1e9)
+            skipped.append({"path": "sandbox", "reason": "not enough free disk space for the project files"})
+        else:
+            manifest += _copy_sandbox(home / "sandbox", part / "sandbox", skipped, caches)
         os.chmod(part, 0o700)
-        _make_private(part)
+        _make_private(part, skipped)
         problems = verify_snapshot(part)
         # §5AS (V3): …and its stores are not EMPTY where they are known to have held rows — such a copy is not
         # published, so it does not count towards KEEP and never pushes the last good snapshot out

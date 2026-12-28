@@ -251,22 +251,22 @@ class WorkspaceNarrative:
             "tight and concrete.\n\n"
             f"{template}\n"
         )
-        from ..core.llm import BackgroundDeferred        # (here, not at the top: core imports this package)
+        from ..core.llm import BackgroundDeferred, SummaryNotWritten    # (here, not at the top: core imports this package)
         try:
             text = await self.critique_fn(prompt)
             if not (text or "").strip():
                 # Make the degraded mode visible — a whole night of raw
                 # template output went unnoticed because this was silent.
-                logger.warning(
-                    "workspace narrative critique returned empty content; "
-                    "persisting raw template"
-                )
+                logger.warning("workspace narrative critique returned empty content")
         except BackgroundDeferred:
             raise                    # §5AZ: never sent — the written summary is kept, not replaced by the template
         except Exception as e:  # noqa: BLE001
             logger.warning("workspace narrative LLM critique failed: %s", e)
             text = ""
         _llm_wrote = bool((text or "").strip())
+        if not _llm_wrote and self.latest():
+            # §5AZ r2: the template replaced the written summary on any failure but a deferral
+            raise SummaryNotWritten("the model did not write the workspace summary; the earlier one stands")
         text = (text or "").strip() or template
         # Commit the idempotency key only on a successful persist — a
         # transient disk error otherwise becomes persistent staleness

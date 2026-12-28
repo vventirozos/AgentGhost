@@ -386,6 +386,7 @@ class AdvanceResult:
       classification: "research" / "coding" / "needs_user" / "idle" / "blocked".
       summary: short human-readable sentence for the event log.
       artifact_id: id of the artifact written, if the step produced one.
+      given_s: the seconds a task turn that ran out of time had been given.
     """
 
     ok: bool
@@ -396,6 +397,7 @@ class AdvanceResult:
     #: §4UL round 5 M3: set by a step that knows whether it did work (a task turn: any tool call ran) — the daily
     #: allowance is then booked from this, exactly once; None = judge by the classification (a deferral did none)
     worked: Optional[bool] = None
+    given_s: Optional[float] = None
 
 
 ToolRunner = Callable[[str, Dict[str, Any]], Awaitable[str]]
@@ -1589,6 +1591,9 @@ async def _advance_once_body(
     except Exception:  # noqa: BLE001
         _lab_held = set(_lab_holds)
         logger.warning("lab waits not read for %s", project_id, exc_info=True)
+    # §5AZ: a task whose own background job still runs waits for it (a second turn beside the job did its work twice)
+    _job_held = (set() if owner_requested else await asyncio.to_thread(
+        _tasks_with_jobs, context, [t["id"] for t in store.list_tasks(project_id) or []]))
 
     with _get_project_lock(project_id):
         plan = ProjectPlan(store, project_id)
@@ -1603,7 +1608,7 @@ async def _advance_once_body(
         # stopped at, e.g. a model experiment) so the pick moves on to the
         # independent work; a task depending on them is still not ready
         _base_skip = None if owner_requested else _is_unrequested_task
-        _ex = set(exclude_ids or ()) | _lab_held
+        _ex = set(exclude_ids or ()) | _lab_held | _job_held
         # §4UL (review: c6b9f65d built findings.md over two skipped experiments): plan order is a soft
         # dependency — a task does not start while an EARLIER sibling waits, runs or was skipped (a
         # FAILED one does not hold it: review M1)
@@ -1639,6 +1644,9 @@ async def _advance_once_body(
         if _lab_held:
             return AdvanceResult(True, None, "idle",
                                  f"no READY/PENDING leaf; {len(_lab_held)} task(s) waiting for the labs host")
+        if _job_held:
+            return AdvanceResult(True, None, "idle",
+                                 f"no READY/PENDING leaf; {len(_job_held)} task(s) waiting for their background job")
         if _soft:
             return AdvanceResult(True, None, "idle",
                                  f"no READY/PENDING leaf; {len(_soft)} task(s) wait behind an earlier "
@@ -2512,7 +2520,7 @@ FIRST_STEP_ESTIMATE_S = 120.0
 #: metadata keys only the system or the owner's `action=budget` may write
 BUDGET_METADATA_KEYS = (
     "steps_cap", "steps_used", "runtime_cap_seconds", "runtime_used_seconds",
-    "tool_call_cap", "tool_call_used", "checkpoint_every", "no_progress_streak",
+    "tool_call_cap", "tool_call_used", "checkpoint_every", "no_progress_streak", "server_failed_ts",
     "steps_since_checkpoint", "step_in_flight", "autopilot_paused", "last_autoadvance_ts",
     "unattended_runtime_seconds", "unattended_runtime_cap_seconds",
     "unattended_day", "unattended_steps_today", "unattended_per_day",    # §4UL decision 3B
@@ -2545,7 +2553,7 @@ def _step_score(store, project_id, task_id) -> str:
     return "moved" if st == "DONE" else ("held" if st == "NEEDS_USER" else "none")
 
 
-def pause_autopilot(context, project_id, reason: str, detail: str = "") -> None:
+def pause_autopilot(context, project_id, reason: str, detail: str = "", push: bool = True) -> None:
     """Turn autopilot OFF, record why, and tell the owner — ONCE: only the
     on → off transition notifies (r2 C1: every later run re-notified)."""
     store = getattr(context, "project_store", None)
@@ -2575,7 +2583,7 @@ def pause_autopilot(context, project_id, reason: str, detail: str = "") -> None:
         title = ((store.get_project(project_id) or {}).get("title")) or project_id
         from .autonomous_activity import get_activity_log, SEVERITY_NOTIFY
         log = get_activity_log(context)
-        if log is not None:
+        if log is not None and push:
             log.record("project",
                        f"autopilot paused on '{str(title)[:60]}' — {reason}"
                        + (f": {str(detail)[:160]}" if detail else "")
@@ -2698,9 +2706,16 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
         _rest = rest_reason(meta)
         if _rest is not None:
             return _rest_today(store, project_id, *_rest)
+        if 0 <= time.time() - float(meta.get("server_failed_ts") or 0) < SERVER_RETRY_S:
+            _stamp_autoadvanced(store, project_id)
+            return AdvanceResult(True, None, "blocked", "the model server failed a moment ago — autopilot tries again "
+                                                        f"within {int(SERVER_RETRY_S // 60)} min")
         t0 = time.time()
         timeout = UNATTENDED_STEP_TIMEOUT_S if step_timeout_s is None else float(step_timeout_s)
         claimed: list = []
+        from ..utils.aio import ParkClock, park_clock
+        _parks = ParkClock()
+        _pk_tok = park_clock.set(_parks)
         try:
             # §4SD: the leaf sizes its calls by the time it has — a 64k file
             # call (~73 min) must not start in a 45-min step it cannot finish in
@@ -2744,7 +2759,10 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
                                           failure_reason="unattended step ended without closing it")
                     except Exception:  # noqa: BLE001
                         logger.debug("left-claimed leaf not reset", exc_info=True)
+        finally:
+            park_clock.reset(_pk_tok)
         _elapsed = time.time() - t0
+        _short = _short_of_time(max(0.0, timeout - 60.0) if res.given_s is None else res.given_s, _parks.total())
         # review m2: a deferral (the owner's request took the slot; the task reopened) did no work — it does not
         # spend the daily allowance
         _worked = (bool(res.task_id or res.classification in ("timeout", "error"))
@@ -2755,6 +2773,8 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
             m["unattended_runtime_seconds"] = float(m.get("unattended_runtime_seconds") or 0) + _elapsed
             if _worked:                                   # §4UL: the daily allowance counts tasks worked on
                 m["unattended_steps_today"] = int(m.get("unattended_steps_today") or 0) + 1
+            if str(res.summary or "").startswith(MODEL_SERVER_FAILED_PREFIX):
+                m["server_failed_ts"] = time.time()
             return m
         _bump_meta(store, project_id, _book)
     finally:
@@ -2770,8 +2790,12 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
         _pause_if_stuck(context, store, project_id)
     if not (res.task_id or res.classification in ("timeout", "error")) or res.classification == "deferred":
         return res                     # §4PG r3: a deferral is not a step
-    if str(res.summary or "").startswith(LAB_WAIT_PREFIX):
-        return res                     # §4SX D4 review r2 #6: waiting for the labs host is not "no progress"
+    if str(res.summary or "").startswith((LAB_WAIT_PREFIX, JOB_WAIT_PREFIX, MODEL_SERVER_FAILED_PREFIX)):
+        # §4SX D4 review r2 #6: waiting for the labs host is not "no progress"; §5AZ: nor for the task's own job, nor a
+        # model server that is down (three such steps in a night rested a healthy project for the day)
+        if res.summary.startswith(JOB_WAIT_PREFIX):
+            await _book_attempt(context, store, project_id, res, t0, _short)
+        return res
     score = _step_score(store, project_id, res.task_id)
     if score == "held" and "did not land" not in str(res.summary or ""):
         return res                     # waits on the owner — the hold already said so (r2 m1)
@@ -2788,7 +2812,7 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
         return m
     meta = _bump_meta(store, project_id, _score)
     if score == "none":
-        await _book_attempt(context, store, project_id, res, t0)
+        await _book_attempt(context, store, project_id, res, t0, _short)
     if int(meta.get("no_progress_streak") or 0) >= NO_PROGRESS_PAUSE_AT:
         # §4UL: rests until tomorrow (the next tick says so), never turned off waiting for the owner
         _rest_today(store, project_id, "no_progress",
@@ -2805,30 +2829,78 @@ async def _advance_unattended_body(context, project_id: str, *, step_timeout_s: 
 
 #: §5AZ (operator 12-28): attempts of ONE task that left it where it was, on any days and across restarts → FAILED
 TASK_ATTEMPTS_MAX = 3
+#: §5AZ: after a step the model server failed, the project's next unattended step waits this long (it is neither a
+#: no-progress step nor a free retry at every idle tick)
+SERVER_RETRY_S = 900.0
+#: …and how many attempts that left a new or changed file are not counted as one (each starts the count again); past
+#: them every attempt counts, so a turn that rewrites its files for ever still ends
+TASK_PROGRESS_MAX = 6
+#: a background job excuses its task this long (a server left running as a "job" does not hold it for ever)
+TASK_JOB_WAIT_S = 86400.0
+#: an unattended turn that ended while its own background job still runs: the task waits for the job
+JOB_WAIT_PREFIX = "the task's background job still runs (task back to PENDING)"
 
 
-def _is_attempt(res) -> bool:
-    """Did this step try its task? Not when it never ran or could not: the model server failed, no turn could
-    start, or no time was left for one. (A deferral, a stop and a lab wait never get here.)"""
+def _is_attempt(res, short: bool = False) -> bool:
+    """Did this step try its task? Not when it never ran or could not: no turn could start, or it ran out of time
+    without having had most of a turn's (``short``: it waited behind the owner's requests, or started at the end of a
+    batch). (A deferral, a stop, a lab or job wait and a failed model server
+    never get here.)"""
     text = str(res.summary or "")
-    if text.startswith((MODEL_SERVER_FAILED_PREFIX, TASK_TURN_UNAVAILABLE_PREFIX)):
+    if text.startswith(TASK_TURN_UNAVAILABLE_PREFIX):
         return False
-    return not (text.startswith(OUT_OF_TIME_PREFIX) and res.worked is False)
+    return not (short and (text.startswith(OUT_OF_TIME_PREFIX) or res.classification == "timeout"))
 
 
-def _task_job_running(context, task_id) -> bool:
-    """A background job one of the task's own turns started still runs: the task waits for it."""
+def _short_of_time(given_s: float, parked_s: float) -> bool:
+    """Of ``given_s`` seconds, less than half a task turn's normal time was left after the waits."""
+    from .project_turns import TASK_TURN_TIMEOUT_S
+    return given_s - parked_s < TASK_TURN_TIMEOUT_S / 2
+
+
+def _jobs_of(context, task_id) -> list:
+    """The background jobs on record that the task's own turns started, oldest first."""
     try:
         from ..sandbox.jobs import get_job_supervisor
         from .project_turns import TASK_TURN_RID_PREFIX
         sup = get_job_supervisor(getattr(context, "sandbox_manager", None))
         mark = f"{TASK_TURN_RID_PREFIX}{str(task_id)[:12]}-"
-        return sup is not None and any(str(e.get("state") or "") == "running"
-                                       and str(e.get("started_by") or "").startswith(mark)
-                                       for e in sup.list_entries())
+        return [e for e in (sup.list_entries() if sup is not None else [])
+                if str(e.get("started_by") or "").startswith(mark)]
     except Exception:  # noqa: BLE001
         logger.debug("task jobs not read", exc_info=True)
-        return False
+        return []
+
+
+def _job_live(e) -> bool:
+    return (str(e.get("state") or "") == "running"
+            and time.time() - float(e.get("promoted_at") or time.time()) < TASK_JOB_WAIT_S)
+
+
+def _tasks_with_jobs(context, task_ids) -> set:
+    """Those of ``task_ids`` whose own turn started a background job that still runs: the task waits for it."""
+    return {t for t in task_ids if _task_job_running(context, t)}
+
+
+def _task_job_running(context, task_id) -> bool:
+    return any(_job_live(e) for e in _jobs_of(context, task_id))
+
+
+def _file_marks(store, project_id, files) -> Dict[str, str]:
+    """{file: a mark of its content}, to see which files an attempt really changed (size alone past 20 MB). Read
+    through the pinned walk: the folder is the model's to write, a link or a FIFO in it is not opened."""
+    import hashlib
+    from ..utils.host_paths import lstat_in_sandbox, read_in_sandbox
+    out, root = {}, Path(store._default_workspace(project_id))
+    base = getattr(store, "sandbox_root", None) or root
+    for f in files:
+        try:
+            size = lstat_in_sandbox(base, root / f).st_size
+            out[f] = f"{size}:" + (hashlib.sha256(read_in_sandbox(base, root / f, 20_000_000)).hexdigest()[:16]
+                                   if size <= 20_000_000 else "")
+        except (OSError, ValueError):
+            continue                            # gone again: it is not left by the attempt
+    return out
 
 
 def _files_since(store, project_id, t0: float) -> list:
@@ -2843,35 +2915,60 @@ def _files_since(store, project_id, t0: float) -> list:
         return []
 
 
-async def _book_attempt(context, store, project_id, res, t0: float) -> None:
+async def _book_attempt(context, store, project_id, res, t0: float, short: bool = False) -> None:
     """§5AZ: the step tried ``res.task_id`` and left it open. Counted on the TASK (its own events, so days and restarts
-    do not clear it); the third closes it FAILED with what happened and the files left behind, and the owner is told
-    once. One task that always runs out of time took every step of every day before. The project goes on: plan order
-    does not wait behind a FAILED task. Never raises."""
+    do not clear it); the third in a row that got nowhere closes it FAILED with what happened and the files left
+    behind, and the owner is told once. An attempt that left a file no earlier one had, or with other content, got
+    somewhere: the count starts again, `TASK_PROGRESS_MAX` times. One task that always runs out of time took every
+    step of every day before. The project goes on: plan order does not wait behind a FAILED task.
+    A background job the turn left running excuses the attempt only when it is the task's first, or one already
+    booked (several looks at it are one wait). A NEW one after others ended is an attempt like any: a job that dies
+    each time was started again for ever. What a job that ended well wrote between two turns is progress too.
+    Never raises."""
     from ..memory.projects import TASK_ATTEMPT_EVENT
     from .planning import ProjectPlan, TaskStatus
     tid = res.task_id
     try:
-        if not _is_attempt(res) or await asyncio.to_thread(_task_job_running, context, tid):
+        jobs = await asyncio.to_thread(_jobs_of, context, tid)
+        live = [str(e.get("id")) for e in jobs if _job_live(e)]
+        before = [e["payload"] for e in store.list_task_events(project_id, tid, TASK_ATTEMPT_EVENT)]
+        had = {j for p in before for j in (p.get("jobs") or [])}
+        if (set(live) <= had) if live else not _is_attempt(res, short):
             return
+        started = t0
+        if before and before[-1].get("jobs") and all(
+                str(e.get("state")) == "done" and e.get("exit_code") in (0, None)
+                for e in jobs if str(e.get("id")) in before[-1]["jobs"]):
+            t0 = min(t0, float(before[-1].get("at") or t0))
         files = await asyncio.to_thread(_files_since, store, project_id, t0)
+        marks = await asyncio.to_thread(_file_marks, store, project_id, files)
         with _get_project_lock(project_id):
             plan = ProjectPlan(store, project_id)
             node = plan.tree.nodes.get(tid)
             if node is None or node.status not in (TaskStatus.PENDING, TaskStatus.READY) or node.children:
                 return                          # closed, taken by another run, or split into subtasks meanwhile
-            store.log_event(project_id, tid, TASK_ATTEMPT_EVENT, {"why": str(res.summary or "")[:300], "files": files})
+            moved = (sum(1 for p in before if p.get("moved")) < TASK_PROGRESS_MAX
+                     and any(all((p.get("marks") or {}).get(f) != m for p in before) for f, m in marks.items()))
+            store.log_event(project_id, tid, TASK_ATTEMPT_EVENT, {"why": str(res.summary or "")[:300], "files": files,
+                                                                  "marks": marks, "moved": moved, "at": started,
+                                                                  **({"jobs": live, "first": not had} if live else {})})
             last = str(res.summary or "").replace(OUT_OF_TIME_PREFIX, "it ran out of time")
+            last = last.replace(JOB_WAIT_PREFIX, "it started one more background job")
             last = re.split(r" — (?:task|leaf) left open", last)[0][:240]       # (it is closed now)
             tries = [e["payload"] for e in store.list_task_events(project_id, tid, TASK_ATTEMPT_EVENT)]
-            if len(tries) < TASK_ATTEMPTS_MAX:
+            since = next((len(tries) - i for i, p in enumerate(reversed(tries)) if p.get("moved")), 0)
+            n = sum(1 for p in tries[since:] if not p.get("first"))
+            if n < TASK_ATTEMPTS_MAX:
                 return
             left = [f for f in dict.fromkeys(f for t in tries for f in (t.get("files") or []))
                     if (Path(store._default_workspace(project_id)) / f).is_file()]
-            why = (f"{len(tries)} attempts on autopilot got nowhere; the last one: {last}"
+            ran = [f"{e.get('id')} {e.get('state')}"
+                   + (f" (exit {e['exit_code']})" if e.get("exit_code") is not None else "") for e in jobs]
+            why = (f"{n} attempts on autopilot got nowhere; the last one: {last}"
+                   + (f". Its background jobs: {', '.join(ran[-6:])}" if ran else "")
                    + (f". Files they left: {', '.join(left[:12])}"
                       + (f" and {len(left) - 12} more" if len(left) > 12 else "") if left else ""))
-            plan.update_status(tid, TaskStatus.FAILED, failure_reason=why[:1000])
+            plan.update_status(tid, TaskStatus.FAILED, failure_reason=why[:1000], siblings_go_on=True)
         store.log_event(project_id, tid, "autoadvance_failed",
                         {"description": node.description, "reason": why[:1000], "via": "attempts"})
         _work_log_step(store, project_id, node, outcome="failed", files=left, note=why[:300])
@@ -2986,7 +3083,10 @@ def _pause_if_stuck(context, store, project_id) -> None:
         if not culprits:
             return
         names = "; ".join(f"{i} ({task_topic(by_id[i].get('description') or '')[:60]})" for i in sorted(culprits)[:3])
-        pause_autopilot(context, project_id, "stuck",
+        # §5AZ: a failure the owner was told of is not a second push (the pause is in the digest)
+        told = all(any((e["payload"] or {}).get("origin") not in ("owner", "probe") for e in
+                       store.list_task_events(project_id, i, "autoadvance_failed")) for i in culprits)
+        pause_autopilot(context, project_id, "stuck", push=not told, detail=
                         f"{len(open_leaves)} open task(s) can't run — they wait on failed work: {names}. "
                         "Retry or replan the failed task(s), then resume autopilot.")
     except Exception:  # noqa: BLE001
