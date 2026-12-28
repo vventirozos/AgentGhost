@@ -1334,6 +1334,7 @@ def test_the_suite_runner_runs_the_gate_after_the_tests_unless_told_not_to(tmp_p
 
     monkeypatch.setattr(run_suite.subprocess, "run", fake_run)
     monkeypatch.setattr(run_suite, "_longest_first", lambda files: files)
+    monkeypatch.setattr(run_suite, "_times_file", lambda: tmp_path / "none.json")     # it asks git in a fresh worktree
     monkeypatch.setenv("SUITE_OUT", str(tmp_path))
     monkeypatch.delenv("GHOST_LINT_GATE", raising=False)
 
@@ -1347,3 +1348,24 @@ def test_the_suite_runner_runs_the_gate_after_the_tests_unless_told_not_to(tmp_p
         monkeypatch.setattr(sys, "argv", argv)
         assert run_suite.main() == 0
         assert len(calls) == 1 and "lint gate NOT run" in capsys.readouterr().out
+
+
+def test_a_worktree_reads_the_recorded_times_of_the_main_checkout(tmp_path, monkeypatch):
+    """World where it fails: a run in a worktree starts its long files late, or a folder without git stops the runner."""
+    import run_suite
+    main, tree, plain = tmp_path / "main", tmp_path / "tree", tmp_path / "plain"
+    plain.mkdir()
+    git = ["git", "-c", "user.name=Elena", "-c", "user.email=elena@example.org", "-C", str(main)]
+    subprocess.run(["git", "init", "-q", str(main)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "first"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", str(tree)], check=True)
+    (main / "times.json").write_text("{}")
+
+    def found(root):
+        monkeypatch.setattr(run_suite, "ROOT", root)
+        monkeypatch.setattr(run_suite, "TIMES", root / "times.json")
+        return run_suite._times_file()
+    assert found(tree).resolve() == (main / "times.json").resolve() and found(main) == main / "times.json"
+    assert not found(plain).exists()
+    (tree / "times.json").write_text("{}")
+    assert found(tree) == tree / "times.json"

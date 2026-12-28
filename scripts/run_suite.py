@@ -128,7 +128,7 @@ def main() -> int:
     # a shell may export GHOST_API_KEY blank (seen live): the interface
     # refuses to import with an empty key, so a blank one is replaced
     env = dict(os.environ, HF_HUB_OFFLINE="1",
-               GHOST_API_KEY=(os.environ.get("GHOST_API_KEY") or "").strip() or "x",
+               GHOST_API_KEY=(os.environ.get("GHOST_API_KEY") or "").strip() or "suite-test-key",
                PYTHONPATH="src:.")
     env.pop("FORCE_COLOR", None)
     if (times := _times_file()).exists():
