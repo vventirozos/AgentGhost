@@ -818,6 +818,14 @@ def unattended_turn_deadline_s(request_id) -> float:
 _WAKE_STOPPED = "[wake not started: shutting down]"
 
 
+def _turn_came_first(context, request_id: str) -> bool:
+    """§5AZ: did a request, a job's follow-up or a scheduled run get on its way while this unattended turn was
+    prepared? The preparation awaits after the busy check; handed over now, both would stand on the turn lock."""
+    from .tools import tasks as _t
+    own = [r for r in _t._RUNS if r.request_id == request_id][:1]
+    return _t.should_defer_scheduled_task(getattr(context, "llm_client", None), *own)
+
+
 async def _handle_chat_foreground(context, body, request_id: str, project_id=None, stop_check=None):
     """§4CB R1 A-F3 / R2 A-MAJ-4: every autonomous full-turn dispatch
     (scheduled task, job resume) is a FOREGROUND request for its duration —
@@ -862,7 +870,7 @@ async def _handle_chat_foreground(context, body, request_id: str, project_id=Non
             v.reset(t)
         pretty_log("Unattended Turn Skipped", f"{request_id}: {_why} — not run", level="WARNING", icon=Icons.WARN)
         return f"{PROJECT_TURN_SKIPPED}: {_why}]", None, None
-    if stop_check is not None and stop_check():       # no await between here and handle_chat
+    if stop_check is not None and (stop_check() or _turn_came_first(context, request_id)):      # no await between here and handle_chat
         for v, t in reversed(_clean):
             v.reset(t)
         return _WAKE_STOPPED, None, None
@@ -1986,6 +1994,7 @@ async def lifespan(app):
         from .tools import tasks as _tools_tasks
 
         _sched = _tools_tasks.make_scheduler()
+        _line = _tools_tasks.WaitLine()
 
         async def _run_proactive_task(job_id: str, prompt: str, _from_watch: bool = False,
                                       _name: str = "") -> bool:
@@ -2033,17 +2042,17 @@ async def lifespan(app):
                 # wait behind it: if a user request is in flight, skip this
                 # firing rather than queue behind the user. The scheduler
                 # re-fires the job on its next tick.
-                if _tools_tasks.should_defer_scheduled_task(
-                        getattr(context, "llm_client", None)):
-                    pretty_log(
-                        "Scheduled Task Deferred",
-                        # §4CB R3 MINOR-5: since scheduled/job-resume turns
-                        # also mark foreground, this defer can trigger on a
-                        # SIBLING autonomous turn — don't claim "user".
-                        f"{job_id} — a user or autonomous turn is in flight; "
-                        f"will retry next tick.",
-                        icon=Icons.REQ_WAIT,
-                    )
+                async def _put_off(first: bool = False) -> bool:
+                    if _line.put_off(_base_id, _time.time(), first) or _from_watch:    # said once while it waits
+                        pretty_log(
+                            "Scheduled Task Deferred",
+                            # §4CB R3 MINOR-5: since scheduled/job-resume turns
+                            # also mark foreground, this defer can trigger on a
+                            # SIBLING autonomous turn — don't claim "user".
+                            f"{job_id} — a user or autonomous turn is in flight, or another "
+                            f"task is ahead; tried again each minute, not logged again.",
+                            icon=Icons.REQ_WAIT,
+                        )
                     # "Next tick" is only true for interval jobs. For a CRON
                     # job the next occurrence may be a day away — the fire
                     # would be silently lost. Nudge a short-delay retry.
@@ -2087,13 +2096,24 @@ async def lifespan(app):
                                            replace_existing=True, misfire_grace_time=300)
                         except Exception:  # noqa: BLE001
                             pass
+                    if not _from_watch:
+                        await asyncio.to_thread(_tools_tasks.note_run_waiting, _base_id, _rec.get("created_at"),
+                                                _time.time())
                     return False
-                # the fire is RECORDED — only now, after the deferral — so a
-                # restart can tell a missed one (§4MD), and one it cut short
-                # (§5AZ: every kind of task; each run is a whole turn, two
-                # small writes beside it are nothing)
+                # §5AZ: one scheduled run at a time, the longest waiting first; no await up to begin_run
+                if _tools_tasks.should_defer_scheduled_task(getattr(context, "llm_client", None)) \
+                        or not _line.is_next(_base_id, _time.time()):
+                    return await _put_off()
                 _run = _tools_tasks.begin_run(job_id, task_name)
-                await asyncio.to_thread(_tools_tasks.note_run_started, _run, started)
+                _line.leave(_base_id)
+
+                async def _begins():
+                    # handle_chat calls this once it holds the turn lock: the fire is RECORDED — only
+                    # now — so a restart can tell a missed one (§4MD), and one it cut short (§5AZ: every
+                    # kind of task; each run is a whole turn, two small writes beside it are nothing)
+                    nonlocal started
+                    started = _time.time()
+                    await asyncio.to_thread(_tools_tasks.note_run_started, _run, started)
                 pretty_log(
                     "Scheduled Task Fire",
                     f"{job_id} | prompt={prompt[:80]!r}",
@@ -2117,6 +2137,7 @@ async def lifespan(app):
                     "model": args.model,
                     "messages": [{"role": "user", "content": _framed}],
                     "stream": False,
+                    "_history_refresh": _begins,
                 }
                 # §4CB R1 A-F3 → R2 A-MAJ-4: dispatch through the shared
                 # foreground bracket (it supplies the empty BackgroundTasks
@@ -2128,10 +2149,16 @@ async def lifespan(app):
                     _owner = str((_tools_tasks._load_task_store().get(_base_id) or {}).get("owner") or "")
                 except Exception:  # noqa: BLE001
                     _owner = ""
+                _alog = getattr(context, "activity_log", None)
+                _ledger_at = _alog.current_offset() if hasattr(_alog, "current_offset") else 0
                 _content, _, _ = await _handle_chat_foreground(
                     context, body, _run.request_id,
                     project_id=_owner[len("project:"):] if _owner.startswith("project:") else None,
                     stop_check=lambda: _run.stopped)
+                if _content is _WAKE_STOPPED and not _run.stopped:      # another turn came first
+                    _tools_tasks.drop_run(_run)
+                    _run = None
+                    return await _put_off(first=True)
                 if _run.stopped or _content is _WAKE_STOPPED:
                     _book_stopped(_run, task_name, None if _content is _WAKE_STOPPED else _content)
                     return True
@@ -2148,7 +2175,7 @@ async def lifespan(app):
                 # pass/fail landed in the workspace ledger, leaving the
                 # one genuinely end-to-end autonomous loop mute
                 # (2026-07-11 feature).
-                from .core.autonomous_activity import record_scheduled_result
+                from .core.autonomous_activity import paged_by_turn, record_scheduled_result
                 # §4NS: the reply's own status — "[TURN BUDGET EXHAUSTED]",
                 # a cancelled turn or an abort was booked ok and paged as the
                 # task's result
@@ -2158,6 +2185,7 @@ async def lifespan(app):
                     getattr(context, "activity_log", None),
                     job_id=_base_id, task_name=task_name, content=_content,
                     ok=_ok, duration_s=_time.time() - started, limit=1500,
+                    already_paged=paged_by_turn(_alog, _ledger_at, _run.request_id),   # one page per result
                 )
                 _tools_tasks.finish_run(_run)     # no await since the record: never booked AND "interrupted"
                 # Sink the outcome into workspace continuity.

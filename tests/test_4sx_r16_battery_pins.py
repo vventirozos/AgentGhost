@@ -279,7 +279,8 @@ async def test_Z7_a_retried_project_task_runs_in_its_project(tmp_path, monkeypat
         seen.append(project_id)
         return M.PROJECT_TURN_SKIPPED + "]", None, None         # stop right after the dispatch
 
-    fn = _lifted_run_proactive_task({"_sched": None, "_tools_tasks": tasks, "context": SimpleNamespace(),
+    fn = _lifted_run_proactive_task({"_sched": None, "_line": tasks.WaitLine(), "_tools_tasks": tasks,
+                                     "context": SimpleNamespace(),
                                      "args": SimpleNamespace(model="m"), "_handle_chat_foreground": hcf})
     assert await fn("t1", "do it") is False
     assert await fn("t1__retry", "do it") is False

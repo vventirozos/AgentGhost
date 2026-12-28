@@ -457,6 +457,8 @@ class TaskRun:
         self.request_id = f"sched-{job_id}"
         self.name = name or self.base_id
         self.stopped = False                          # `stop` / `stop_all` reached it
+        self.began = False                            # its turn holds the turn lock (`note_run_started`)
+        self.over = False                             # `finish_run` was called
         rec = _load_task_store().get(self.base_id)
         rec = rec if isinstance(rec, dict) else {}
         #: which task this is: a stop and a new task of the same name share the id
@@ -477,20 +479,66 @@ def begin_run(job_id: str, name: str = "") -> TaskRun:
 
 
 def note_run_started(run: TaskRun, ts: float) -> None:
-    """The run is in the store from here until `finish_run`: a mark still there at boot is a run a restart cut
-    short, which nobody was told about (§5AZ). ``last_fire_ts`` is what the missed-run check reads (§4MD). A watch
-    needs neither: its edge is spent only after its reaction ran."""
+    """The run's turn begins. The run is in the store from here until `finish_run`: a mark still there at boot is a
+    run a restart cut short, which nobody was told about (§5AZ). ``last_fire_ts`` is what the missed-run check reads
+    (§4MD). Not called for a run that only waits for the turn lock: nothing of it was done, so a restart then makes
+    it a missed run. A watch needs neither: its edge is spent only after its reaction ran."""
     def _set(tasks):
         rec = tasks.get(run.base_id)
-        if run.watch or not run.known or not _same_task(rec, run.created_at):
+        if run.watch or run.over or not run.known or not _same_task(rec, run.created_at):
             return False
+        run.began = True
         rec["last_fire_ts"] = rec["run_started_ts"] = float(ts)
         return True
     _update_task_store(_set)
 
 
+#: how often a waiting run's note is renewed (the window for catching it up counts from the note)
+_WAIT_NOTE_EVERY_S = 1800
+
+
+def note_run_waiting(job_id: str, created_at, ts: float) -> None:
+    """§5AZ: a due run was put off. Its slot may be past the catch-up window by the time it gets its turn (hours
+    behind the others), so the window counts from this note, not from the slot."""
+    def _set(tasks):
+        rec = tasks.get(job_id)
+        if not _same_task(rec, created_at) or rec.get("kind") == "watch":
+            return False
+        if 0 <= float(ts) - float(rec.get("waiting_ts") or 0) < _WAIT_NOTE_EVERY_S:
+            return False
+        rec["waiting_ts"] = float(ts)
+        return True
+    _update_task_store(_set)
+
+
+class WaitLine:
+    """§5AZ: the runs that were put off and come back by themselves in a minute, oldest first. One run goes at a
+    time, so a task that fires often would else take every free moment before the others look again."""
+    COMES_BACK_S = 150.0                              # the retry's minute and some lateness; then it lost its place
+
+    def __init__(self):
+        self._until: dict = {}
+
+    def is_next(self, job_id: str, now: float) -> bool:
+        for j in [j for j, t in self._until.items() if not 0 <= t - now <= self.COMES_BACK_S]:
+            del self._until[j]
+        return next(iter(self._until), job_id) == job_id
+
+    def put_off(self, job_id: str, now: float, first: bool = False) -> bool:
+        """Keep (or take) a place; ``first``: back to the front, where the run came from. True when it is new."""
+        new = job_id not in self._until
+        self._until[job_id] = now + self.COMES_BACK_S
+        if first:
+            self._until = {job_id: self._until.pop(job_id), **self._until}
+        return new
+
+    def leave(self, job_id: str) -> None:
+        self._until.pop(job_id, None)
+
+
 def finish_run(run: TaskRun) -> None:
     """The run's outcome is recorded: its mark goes, and a one-time task with it."""
+    run.over = True
     _RUNS.discard(run)
 
     def _set(tasks):
@@ -500,12 +548,19 @@ def finish_run(run: TaskRun) -> None:
         if is_one_time(rec.get("cron_expression")):
             del tasks[run.base_id]
             return True
-        return rec.pop("run_started_ts", None) is not None
+        if run.watch:
+            return False
+        if not run.began:
+            rec["last_fire_ts"] = time.time()         # over without a turn: used up, not missed
+        rec.pop("waiting_ts", None)
+        rec.pop("run_started_ts", None)
+        return True
     _update_task_store(_set)
 
 
 def drop_run(run: TaskRun) -> None:
-    """The process is going down with the run unfinished: the mark stays for the next boot to report."""
+    """The run is given up unfinished. The process goes down: the mark of a turn that began stays for the next boot
+    to report. Or it was put off before its turn: it has no mark."""
     _RUNS.discard(run)
 
 
@@ -534,13 +589,18 @@ def _missed_slot(rec: dict, now: float):
     if not expr or rec.get("kind") == "watch" or not last:
         return None
     last = float(last)
+    waited = float(rec.get("waiting_ts") or 0)
+    if expr.startswith("interval:") and int(expr.split(":", 1)[1]) <= _SHORT_INTERVAL_S:
+        return None
+    if waited > last and now - CATCHUP_WINDOW_S <= waited <= now:
+        return waited                                 # §5AZ: it was due and stood behind other runs
     oldest = max(last + 1, now - CATCHUP_WINDOW_S)
     if is_one_time(expr):
         slot = at_time(expr)
         return slot if now - CATCHUP_WINDOW_S <= slot < now else None
     if expr.startswith("interval:"):
         secs, start = int(expr.split(":", 1)[1]), float(rec.get("created_at") or 0)
-        if secs <= _SHORT_INTERVAL_S or not start or "last_fire_ts" not in rec:
+        if not start or "last_fire_ts" not in rec:
             return None                               # an older version did not note interval runs
         slot = start + int((now - start) // secs) * secs
         # 5 s: `created_at` is written a moment after the live schedule was anchored
@@ -711,7 +771,7 @@ async def restore_when_readable(scheduler, every_s: float = 60.0) -> None:
     restore_persisted_tasks(scheduler, only_new=True)
 
 
-def should_defer_scheduled_task(llm_client) -> bool:
+def should_defer_scheduled_task(llm_client, run=None) -> bool:
     """True when a scheduled (idle-time autonomous) task should skip THIS
     firing because a live user request is in flight.
 
@@ -720,9 +780,14 @@ def should_defer_scheduled_task(llm_client) -> bool:
     jobs are idle-time work and the scheduler re-fires them on the next tick,
     so skipping is strictly better than making a user wait. Only a REAL
     positive int defers — a missing attr or a mocked client (MagicMock) reads
-    as "no user active" so tests and partial contexts proceed."""
+    as "no user active" so tests and partial contexts proceed.
+
+    §5AZ: also while another scheduled run is on its way (``run``: the caller's
+    own). The counter goes up only when a turn is handed over, awaits after
+    this check: runs of the same second all passed it and queued on the turn
+    lock, an owner's message behind all of them."""
     cur = getattr(llm_client, "foreground_requests", 0)
-    return isinstance(cur, int) and cur > 0
+    return (isinstance(cur, int) and cur > 0) or any(r is not run for r in _RUNS)
 
 async def tool_schedule_task(task_name: str, prompt: str, cron_expression: str, scheduler, memory_system,
                              owner: str = ""):
