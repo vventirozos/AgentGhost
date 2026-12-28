@@ -1974,6 +1974,8 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
             if await asyncio.to_thread(_TD.remove_expired, memory_system, _twin, None, sandbox_dir) is not True:
                 return _already_in_kb(_twin)
         run.names.add(filename)             # from here on the document is this run's to roll back
+        from ..utils import provenance as _prov      # §5BA: a document made from the owner's own upload
+        _prov.note_document_origin(filename, await asyncio.to_thread(_prov.is_owner_file, file_path, sandbox_dir))
 
         # Hard caps for ingest. Without these a 1 GB PDF or text file in
         # the sandbox would OOM the host while the model thinks it's just
@@ -2049,7 +2051,16 @@ async def _gain_knowledge(filename, sandbox_dir, memory_system, tor_proxy, langu
                 return f"Ingest Error: {e}"
 
             if not stats.chunks:
-                return "Error: Extracted text is empty."
+                _scans = list(getattr(stats, "empty_pages", []) or [])
+                if not _scans:
+                    return "Error: Extracted text is empty."
+                # §5BA: a scan. The vision tool reads the pages as pictures, ten at most (`tools/vision.py`)
+                _n = int(stats.pages_total or len(_scans))
+                return (f"Error: Extracted text is empty. '{filename}' is a scan: its {_n} page(s) are pictures with no "
+                        f"text in them, so nothing was stored. To read it, call "
+                        f"vision_analysis(action='extract_text_pdf', target='{filename}')"
+                        + (f" — it reads the first 10 of the {_n} pages; for the rest, split the file into parts of "
+                           f"10 pages with execute and call it on each part." if _n > 10 else "."))
 
             # STRUCTURE, persisted (request e0f4a8bd): the TOC was computed
             # to build the breadcrumbs and then dropped, leaving no route to
@@ -4177,6 +4188,7 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         "several": "several similar matches — none clearly the one; use one only if its text answers the question",
     }.get(_mode, "")
 
+    _nothing = False           # §5BA: nothing stored is in this result (it is not content that was read)
     if _ungraded and not valid_chunks:
         # §4NG review: keyword hits in past conversations (and, KB review 10-30,
         # the owner's graph facts) are not graded by the vector relevance —
@@ -4245,12 +4257,14 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
                 "or refine this recall with more specific wording."
             )
     elif _not_stored:
+        _nothing = True
         # §4WM (C7): the profile WAS read — a retry prompt here sent the model
         # round again for a fact that has no field
         out = ("SYSTEM OBSERVATION: Zero high-confidence memories found for this query. " + _not_stored
                + " Say that it is not stored instead of repeating the recall. Ingested documents are not "
                "searched here: use knowledge_base(action='query', filename=…).")
     else:
+        _nothing = True
         out = (
             "SYSTEM OBSERVATION: Zero high-confidence memories found for this query. "
             "Before concluding the memory doesn't exist, try ONE more recall with "
@@ -4272,6 +4286,7 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
         _latest = await asyncio.to_thread(_latest_notes, memory_system,
                                           lambda t: t not in _shown_now and not _near_a_hidden_value(t, _idx))
         if _latest:
+            _nothing = False
             out = out.replace(" Say that it is not stored instead of repeating the recall.",
                               " When the notes at the end do not answer it either, say that it is not stored instead "
                               "of repeating the recall.")
@@ -4297,6 +4312,9 @@ async def tool_recall(query: str = None, memory_system=None, graph_memory=None, 
     elif _lib:
         out += (f"\n\nDOCUMENTS: recall does not search the {len(_lib)} ingested document(s) — for what a "
                 "document says, use knowledge_base(action='query', filename=…).")
+    if _nothing:
+        from ..utils.provenance import NOTHING_FOUND
+        return ToolOutcome(out, status=ToolOutcome.coerce(out).status, reason_code=NOTHING_FOUND, declared=False)
     return out
 
 def _expand_gate(profile_memory):
@@ -6571,6 +6589,8 @@ def owner_mirror_predicates(profile_memory) -> set:
         if profile_memory is None or getattr(profile_memory, "_degraded", False) is True:
             return set()
         data = profile_memory.load() or {}
+        if not isinstance(data, dict):
+            return set()
     except Exception:  # noqa: BLE001
         return set()
     return {"HAS_" + mirror_name(cat, k).upper().replace(" ", "_")

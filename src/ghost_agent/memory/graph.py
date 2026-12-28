@@ -11,6 +11,7 @@ from typing import List, Dict, Iterable, Optional, Tuple
 
 import networkx as nx
 
+from .nul_text import clean as _no_nul
 from .store_watch import reports_removed as _reports_removed
 
 logger = logging.getLogger("GhostAgent")
@@ -399,6 +400,7 @@ class GraphMemory:
                     o = t.get("object", "")
                     if not (s and p and o):
                         continue
+                    s, p, o = (_no_nul(str(x)) for x in (s, p, o))     # §5BA: SQL's lower() cuts at a NUL
                     sn = str(s).lower().strip()
                     pn = str(p).upper().strip() if raw else self.canonical_predicate(p)
                     on = str(o).lower().strip()
@@ -1649,7 +1651,8 @@ class GraphMemory:
 
     def propose_merge_candidates(self, max_candidates: int = 12,
                                  neighbor_window: int = 5,
-                                 fuzzy_cutoff: float = 0.90) -> List[Dict[str, str]]:
+                                 fuzzy_cutoff: float = 0.90,
+                                 keep_predicates=()) -> List[Dict[str, str]]:
         """Deterministic near-duplicate node pairs for dream-time compression.
 
         Two tiers, distinguished by ``kind``:
@@ -1665,6 +1668,12 @@ class GraphMemory:
         neighbors (near-duplicates share prefixes) so the pass stays
         ~O(n log n) on the only uncapped memory tier. Canonical direction: the
         higher-degree node survives as ``new_node`` (ties: the longer name).
+        ``keep_predicates`` (§5BA): the ``user HAS_…`` predicates of the fields
+        the profile holds. A value under one of them is spelled as the PROFILE
+        spells it: the mirror resync at the start of every maintenance writes
+        that spelling back, so folding it away was undone and done again at
+        each cleanup. It is the name that survives, whatever the degree or an
+        earlier decision; two such values are never a pair.
         Read-only — the merge policy lives in core/dream.py."""
         import re
 
@@ -1675,6 +1684,12 @@ class GraphMemory:
             nodes = [n for n in self._nodes_snapshot()
                      if isinstance(n, str) and len(n) > 2 and not n.isdigit()]
             deg = {n: self.nx_graph.degree(n) for n in nodes}
+            _preds = {str(p).upper() for p in keep_predicates or ()}
+            held: set = set()
+            if _preds:
+                with _db(self.db_path) as conn:
+                    held = {o for p, o in conn.execute("SELECT upper(predicate), object FROM triplets WHERE "
+                                                       "valid_until IS NULL AND lower(subject) = 'user'") if p in _preds}
         # §4WN (A9): pairs the worker already said are NOT one entity. They
         # came back every dream (the same first 12) and held the slots later
         # pairs needed.
@@ -1693,9 +1708,14 @@ class GraphMemory:
             # refused anyway — proposing it only takes a slot)
             if a in self._EXPIRY_GENERIC_SUBJECTS or b in self._EXPIRY_GENERIC_SUBJECTS:
                 return
+            if a in held and b in held:
+                return
             if kind == "fuzzy" and key in confirmed:
                 # decided once: merged again the same way, without asking
-                out.append({"old_node": confirmed[key][0], "new_node": confirmed[key][1], "kind": "safe"})
+                old, new = confirmed[key]
+                if old in held:
+                    old, new = new, old
+                out.append({"old_node": old, "new_node": new, "kind": "safe"})
                 return
             if kind == "fuzzy" and key in rejected:
                 return
@@ -1704,6 +1724,8 @@ class GraphMemory:
                 old, new = b, a
             else:
                 old, new = a, b
+            if old in held:
+                old, new = new, old
             out.append({"old_node": old, "new_node": new, "kind": kind})
 
         def _digit_distinct(a: str, b: str) -> bool:

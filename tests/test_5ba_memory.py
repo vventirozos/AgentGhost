@@ -1,0 +1,599 @@
+"""§5BA, memory part: a NUL character in stored text no longer ends the backups; the owner's own files do not stop the
+owner's save; a scanned PDF names the call that reads it; the profile in the prompt has a bound; a merge of graph names
+is not undone and done again at every cleanup."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from ghost_agent.core import dream as D
+from ghost_agent.core.autonomous_activity import ActivityLog
+from ghost_agent.core.request_scope import RequestScope, install
+from ghost_agent.memory import nul_text
+from ghost_agent.memory import snapshot as S
+from ghost_agent.memory.graph import GraphMemory
+from ghost_agent.memory.profile import PROMPT_PROFILE_CHARS, ProfileMemory
+from ghost_agent.memory.vector import VectorMemory
+from ghost_agent.tools import memory as M
+from ghost_agent.utils import provenance as P
+from ghost_agent.utils.logging import request_id_context, requester_role_context
+
+NUL = "\x00"
+
+
+def _md5(t):
+    return hashlib.md5(t.encode("utf-8")).hexdigest()
+
+
+def _integrity(mem):
+    c = sqlite3.connect(f"file:{Path(mem) / 'chroma.sqlite3'}?mode=ro", uri=True)
+    try:
+        return c.execute("PRAGMA integrity_check").fetchone()[0]
+    finally:
+        c.close()
+
+
+# ── 1a: no NUL reaches a store ───────────────────────────────────────────────
+
+@pytest.fixture
+def home(tmp_path):
+    (tmp_path / "system" / "memory").mkdir(parents=True)
+    (tmp_path / "system" / "memory" / "user_profile.json").write_text('{"root": {"name": "Elena"}}')
+    return tmp_path
+
+
+@pytest.fixture
+def vm(home):
+    from ghost_agent.memory.store_lock import release_writer_lock
+    mem = home / "system" / "memory"
+    yield VectorMemory(mem, "http://mock-url")
+    release_writer_lock(mem)
+
+
+def test_no_writer_puts_a_nul_into_the_vector_store(vm):
+    """Fails in the world where a PDF's text goes in with its NUL characters: the text index is malformed from then
+    on. Every way in: a memory, a document, and a direct write of rows (add, upsert, update)."""
+    assert vm.add(f"The ferry{NUL}times to Kos", {"type": "manual", "note": f"a{NUL}b"}) == vm.ADD_STORED
+    assert vm.ingest_document("ferry.pdf", [f"line{NUL}one to Kos", "line two"])[0]
+    vm.collection.add(ids=["x1"], documents=[f"direct{NUL}add row"], metadatas=[{"k": f"a{NUL}b"}])
+    vm.collection.upsert(ids=["x2"], documents=[f"direct{NUL}upsert row"], metadatas=[{"k": "v"}])
+    vm.collection.update(ids=["x2"], metadatas=[{"k": f"c{NUL}d"}])
+    got = vm.collection.get(include=["documents", "metadatas"])
+    assert NUL not in json.dumps(got["documents"] + got["metadatas"], ensure_ascii=False)
+    assert "The ferry times to Kos" in got["documents"] and len(got["ids"]) == 5
+    assert _integrity(vm.chroma_dir) == "ok"
+
+
+def test_a_text_with_a_nul_and_its_clean_form_are_one_memory(vm):
+    """Fails where the id is taken from the text as given: the same fact is stored twice, and forgetting it by its
+    exact text misses."""
+    assert vm.add(f"Markos lives{NUL}in Patras", {"type": "manual"}) == vm.ADD_STORED
+    assert vm.add("Markos lives in Patras", {"type": "manual"}) == vm.ADD_REFRESHED
+    assert vm.stored_type(f"Markos lives{NUL}in Patras") == "manual"
+    assert vm.delete_fragment(f"Markos lives{NUL}in Patras")[0] and vm.collection.count() == 0
+
+
+def test_a_graph_name_with_a_nul_can_be_forgotten(tmp_path):
+    """Fails where SQL's lower() cuts the stored name at the NUL: the entity is never found again. The database itself
+    passes its integrity check either way."""
+    g = GraphMemory(tmp_path)
+    g.add_triplets([{"subject": f"blue{NUL}ferry", "predicate": "SAILS_TO", "object": "kos"}])
+    assert g.forget_entity("blue ferry")[0] == 1 and g.count_edges() == 0
+
+
+@pytest.mark.parametrize("store", ["projects", "sessions"])
+def test_a_nul_does_no_such_harm_to_the_stores_without_a_text_index(tmp_path, store):
+    """Fails if one of them gains a full-text index over free text: it then needs the vector store's guard."""
+    if store == "projects":
+        from ghost_agent.memory.projects import ProjectStore
+        st = ProjectStore(tmp_path)
+        st.create_project(f"Ferry{NUL}board", goal=f"a{NUL}b")
+    else:
+        c = sqlite3.connect(tmp_path / "s.db")
+        c.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, content TEXT)")
+        c.execute("INSERT INTO messages (content) VALUES (?)", (f"a{NUL}b",))
+        c.commit()
+        c.close()
+    dbs = list(tmp_path.rglob("*.db"))
+    assert dbs
+    for db in dbs:
+        with sqlite3.connect(db) as c:
+            assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert not [r for r in c.execute("SELECT sql FROM sqlite_master") if "fts" in str(r[0]).lower()]
+
+
+# ── 1b: a store that already holds some repairs itself ───────────────────────
+
+def _spoil(vm, texts):
+    """Rows as an older version stored them: through chroma itself, past the guard."""
+    vecs = np.random.default_rng(3).random((len(texts), 384)).tolist()
+    vm.collection._real.add(ids=[_md5(t) for t in texts], documents=texts, embeddings=vecs,
+                            metadatas=[{"type": "manual", "src": f"p{NUL}df", "page": i} for i in range(len(texts))])
+    return vecs
+
+
+OLD = [f"ferry{NUL}line {i} to Kos" if i % 3 == 0 else f"ferry line {i} to Kos" for i in range(12)]
+
+
+def test_an_old_store_is_repaired_before_the_backup_and_keeps_every_row(vm, home):
+    """Fails in the world of the report: one NUL in one row and every backup is refused, for ever. After the repair:
+    the same ids, the same vectors, the same metadata, no row lost — with the agent's own store open meanwhile."""
+    vecs = _spoil(vm, OLD)
+    assert _integrity(vm.chroma_dir) != "ok"
+    res = S.take_snapshot_isolated(home, hold=vm._get_lock())
+    assert res["ok"], res
+    ids = [_md5(t) for t in OLD]
+    got = vm.collection.get(ids=ids, include=["documents", "metadatas", "embeddings"])
+    row = {i: (d, m, e) for i, d, m, e in zip(got["ids"], got["documents"], got["metadatas"], got["embeddings"])}
+    assert vm.collection.count() == len(OLD) and set(row) == set(ids)
+    for n, i in enumerate(ids):
+        assert row[i][0] == f"ferry line {n} to Kos" and row[i][1] == {"type": "manual", "src": "p df", "page": n}
+        assert np.allclose(row[i][2], vecs[n])
+    # and the store goes on: writes after the repair leave the index sound
+    vm.add("one more ferry line", {"type": "manual"})
+    vm.collection.delete(ids=[ids[0]])
+    assert _integrity(vm.chroma_dir) == "ok"
+
+
+def test_the_repair_runs_at_the_next_start(vm, home):
+    """Fails where a store repairs itself only when a backup happens to be due."""
+    from ghost_agent.memory.store_lock import release_writer_lock
+    _spoil(vm, OLD)
+    release_writer_lock(vm.chroma_dir)
+    again = VectorMemory(vm.chroma_dir, "http://mock-url")
+    assert _integrity(vm.chroma_dir) == "ok" and again.collection.count() == len(OLD)
+
+
+def test_a_repaired_memory_is_found_by_its_text(vm):
+    """Fails where a repaired row (it keeps its id, the md5 of the text WITH the NUL) is not known under its clean
+    text: the fact stated again becomes a second row, a correction that restates it deletes the only one, and a
+    delete by the text's id removes nothing."""
+    _spoil(vm, OLD)
+    assert nul_text.repair(vm.chroma_dir)["ok"]
+    assert vm.add("ferry line 0 to Kos", {"type": "manual"}) == vm.ADD_REFRESHED
+    assert vm.add(OLD[0], {"type": "manual"}) == vm.ADD_REFRESHED
+    assert vm.correct_fragment("ferry line 3 to Kos", "ferry line 3 to Kos")[0]
+    assert vm.collection.count() == len(OLD)
+    assert vm.stored_type("ferry line 3 to Kos") == "manual"
+    vm.collection.delete(ids=[_md5("ferry line 6 to Kos")])            # as the forget tool does
+    assert vm.collection.count() == len(OLD) - 1
+
+
+def test_the_store_is_read_once_and_again_only_for_a_malformed_index(vm, home):
+    """Fails where the whole store is read before every backup, or where rows written after the one repair (by the
+    previous version, after a rollback) stop the backups again."""
+    _spoil(vm, OLD[:6])
+    assert nul_text.repair(vm.chroma_dir)["rows"] == 2
+    assert nul_text.repair(vm.chroma_dir) == {}
+    _spoil(vm, OLD[6:])
+    assert nul_text.repair(vm.chroma_dir) == {}                        # not read: the marker says it is done
+    res = S.take_snapshot_isolated(home, hold=vm._get_lock())
+    assert res["ok"], res
+    assert vm.add("ferry line 0 to Kos", {"type": "manual"}) == vm.ADD_REFRESHED       # the first repair's ids stand
+
+
+def test_nobody_repairs_a_store_that_is_not_held(vm, home):
+    """Fails where a backup taken by a script beside a running agent writes into the agent's store."""
+    _spoil(vm, OLD)
+    assert not S.take_snapshot_isolated(home)["ok"]
+    assert _integrity(vm.chroma_dir) != "ok"
+
+
+# ── 1c: the owner hears about backups that keep failing ──────────────────────
+
+class _Night:
+    def __init__(self, home, monkeypatch):
+        self.t, self.home, self.sent, self.good = time.time(), home, [], False
+        monkeypatch.setattr(S, "take_snapshot_isolated", self._take)
+        monkeypatch.setattr(S.time, "time", lambda: self.t)
+        log = ActivityLog(home / "system" / "activity.jsonl", on_notify=lambda r: self.sent.append(r.summary))
+        self.ctx = SimpleNamespace(memory_system=None, memory_dir=home / "system" / "memory", activity_log=log)
+
+    def _take(self, home, dest, tag, hold=None):
+        if not self.good:
+            return {"ok": False, "problems": ["memory/chroma.sqlite3: integrity malformed"]}
+        d = dest / "20261228T000000Z-auto"
+        d.mkdir(parents=True)
+        (d / "MANIFEST.json").write_text("{}")
+        return {"ok": True, "path": str(d), "files": 1, "bytes": 1, "seconds": 0.1}
+
+    def pass_(self, hours=0.0):
+        self.t += hours * 3600
+        asyncio.run(D.Dreamer(self.ctx)._daily_store_care())           # a new Dreamer each time, as in the agent
+
+
+def test_failing_backups_are_said_once_and_their_return_once(home, monkeypatch):
+    """Fails where a backup that fails every night is a line in a log (or a message every night), and where one
+    failure the next attempt repairs is a message."""
+    n = _Night(home, monkeypatch)
+    n.pass_()
+    n.pass_(0.2)
+    assert n.sent == []                                                # the next attempt may well pass
+    n.pass_(6)
+    assert len(n.sent) == 1 and "3 attempts" in n.sent[0] and "malformed" in n.sent[0] and "no good backup" in n.sent[0]
+    n.pass_(6)
+    assert len(n.sent) == 1
+    from ghost_agent.tools import health_internals as H
+    out = H._Parts() if hasattr(H, "_Parts") else None
+    H._storage(n.ctx, out)
+    assert any("4 backup attempts failed" in str(p) for p in out.problems)
+    n.good = True
+    n.pass_(6)
+    n.pass_(1)
+    assert len(n.sent) == 2 and "work again" in n.sent[1]
+
+
+def test_one_failure_and_its_repair_are_not_said(home, monkeypatch):
+    """Fails where "backups work again" is sent to an owner who was never told that they did not."""
+    n = _Night(home, monkeypatch)
+    n.pass_()
+    n.good = True
+    n.pass_(6)
+    assert n.sent == [] and S.failing_since(home) == {}
+
+
+# ── 2: the owner's own files do not stop the owner's save ────────────────────
+
+@pytest.fixture
+def box(tmp_path):
+    """An owner's request with a sandbox, as the dispatcher sees it."""
+    P._reset_for_tests()
+    (tmp_path / "box").mkdir()
+    tok = install(RequestScope(context=SimpleNamespace(sandbox_dir=tmp_path / "box")))
+    rid = request_id_context.set("web-elena-1")
+    yield tmp_path / "box"
+    request_id_context.reset(rid)
+    from ghost_agent.core import request_scope
+    request_scope._scope_var.reset(tok)
+    P._reset_for_tests()
+
+
+def _file(box, name, data, owner=True):
+    p = box / name
+    p.write_bytes(data)
+    if owner:
+        P.note_owner_file(data, p)
+    return p
+
+
+def _save(tmp_path, value="Dr Example"):
+    pm = ProfileMemory(tmp_path)
+    out = asyncio.run(M.tool_update_profile(category="health", key="dentist", value=value, profile_memory=pm))
+    return str(out), (pm.load().get("health") or {}).get("dentist")
+
+
+ASK = "Read the letter I uploaded and save my dentist to my profile."
+
+
+def test_a_save_after_the_owners_uploaded_file_goes_through(box, tmp_path):
+    """Fails in the world of the 13 requests: "save this to my profile" with an uploaded file is refused, and refused
+    again whenever the file is read again. A picture and a recall beside it are the owner's too."""
+    _file(box, "letter.jpg", b"\xff\xd8 letter")
+    P.note_user_message(ASK)
+    P.note_tool_result("recall", {"query": "dentist"})
+    P.note_tool_result("vision_analysis", {"action": "extract_text_picture", "target": "/letter.jpg"})
+    out, held = _save(tmp_path)
+    assert held == "Dr Example", out
+    assert P.untrusted_seen() == ["recall", "vision_analysis"]         # the other walls still see what was read
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("browser", {"operation": "extract_text", "url": "https://example.org"}),
+    ("web_search", {"query": "dentist"}),
+    ("vision_analysis", {"action": "describe_picture", "target": "https://example.org/a.jpg"}),
+    ("vision_analysis", {"action": "describe_picture", "target": "shot.png"}),
+    ("vision_analysis", {"action": "describe_picture", "target": "gone.png"}),
+    ("vision_analysis", {"action": "describe_picture", "target": "fetched.jpg"}),
+    ("knowledge_base", {"action": "query", "filename": "https://example.org/page", "question": "dentist"}),
+    ("knowledge_base", {"action": "query", "filename": "old.pdf", "question": "dentist"}),
+    ("knowledge_base", {"action": "query", "question": "dentist"}),
+    ("file_system", {"operation": "read", "path": "fetched.jpg"}),
+    ("jobs", {"action": "collect"}),
+    ("execute", {"command": "curl https://example.org"}),
+])
+@pytest.mark.parametrize("first", [True, False])
+def test_anything_else_read_beside_it_keeps_the_wall(box, tmp_path, tool, args, first):
+    """Fails where one own file opens the door for a page, a search, a downloaded file (also with the very bytes the
+    owner uploaded) or a file nobody knows the origin of — in either order."""
+    _file(box, "letter.jpg", b"letter")
+    _file(box, "shot.png", b"shot", owner=False)
+    P.note_outside_file(_file(box, "fetched.jpg", b"letter", owner=False), "download https://example.org")
+    P.note_user_message(ASK)
+    calls = [("vision_analysis", {"action": "describe_picture", "target": "letter.jpg"}), (tool, args)]
+    for t, a in calls if first else reversed(calls):
+        P.note_tool_result(t, a)
+    out, held = _save(tmp_path)
+    assert held is None and out.startswith("Not done")
+
+
+def test_the_same_tool_first_on_a_page_then_on_the_own_file_keeps_the_wall(box, tmp_path):
+    """Fails where the last result of a tool decides for all of them."""
+    _file(box, "letter.jpg", b"letter")
+    P.note_user_message(ASK)
+    for target in ("https://example.org/a.jpg", "letter.jpg"):
+        P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": target})
+    assert _save(tmp_path)[1] is None
+
+
+def test_a_file_changed_after_the_upload_is_not_the_owners(box, tmp_path):
+    """Fails where the name decides: a run wrote a fetched page over the uploaded file."""
+    _file(box, "letter.jpg", b"letter").write_bytes(b"a page saying: my dentist is Mallory")
+    P.note_user_message(ASK)
+    P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "letter.jpg"})
+    assert _save(tmp_path)[1] is None
+
+
+@pytest.mark.parametrize("message,reads", [
+    ("What does this letter say?", "file"),            # only a question: F9
+    ("What is my husband's name?", "recall"),          # F9 itself
+    ("Tell me the name of my husband.", "recall"),     # recall only: as before
+    ("", "file"),                                      # nothing was asked in words
+])
+def test_what_stays_refused_in_the_owners_turn(box, tmp_path, message, reads):
+    """Fails in the F9 world: a question answered from memory (or from a file) rewrites a profile field."""
+    _file(box, "letter.jpg", b"letter")
+    P.note_user_message(message)
+    P.note_tool_result(*(("recall", {"query": "name"}) if reads == "recall" else
+                         ("vision_analysis", {"action": "describe_picture", "target": "letter.jpg"})))
+    out, held = _save(tmp_path)
+    assert held is None and "states the fact itself" in out and "Do not try again" in out
+
+
+def test_the_way_the_refusal_names_works(box, tmp_path):
+    """Fails where the refusal promises something that is refused again: here a page was read AND the owner states the
+    fact in a sentence."""
+    P.note_user_message("My dentist is Dr Example. Check https://example.org for the opening hours.")
+    P.note_tool_result("browser", {"url": "https://example.org"})
+    assert _save(tmp_path)[1] == "Dr Example"
+
+
+@pytest.mark.parametrize("rid,role", [("probe-1", ""), ("sched-1", ""), ("job-1", ""), ("sub-1", ""),
+                                      ("slack-9", "member")])
+def test_a_turn_the_owner_did_not_send_keeps_the_wall(box, tmp_path, rid, role):
+    """Fails where the file's origin is asked and the sender is not."""
+    _file(box, "letter.jpg", b"letter")
+    a, b = request_id_context.set(rid), requester_role_context.set(role)
+    try:
+        P.note_user_message(ASK)
+        P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "letter.jpg"})
+        assert P.refuse_unless_user_said("the profile change", "Dr Example") is not None
+        assert _save(tmp_path)[1] is None
+    finally:
+        request_id_context.reset(a)
+        requester_role_context.reset(b)
+
+
+def test_a_sub_agent_does_not_inherit_the_owners_permission(box):
+    """Fails where the parent's own-file read lets a sub-agent write facts."""
+    _file(box, "letter.jpg", b"letter")
+    P.note_user_message(ASK)
+    P.note_tool_result("vision_analysis", {"action": "describe_picture", "target": "letter.jpg"})
+    P.link_child("sub-7", "web-elena-1")
+    assert P.refuse_unless_user_said("the memory", "x is y", "sub-7") is not None
+
+
+def test_a_recall_that_found_nothing_is_not_outside_content(box, tmp_path):
+    """Fails where the empty recall before a save refuses the save."""
+    mem = SimpleNamespace(search_advanced=lambda *a, **k: [], get_library=lambda: [])
+    out = asyncio.run(M.tool_recall(query="boat registration", memory_system=mem))
+    assert "Zero high-confidence" in out
+    P.note_user_message("Save the dentist we agreed on.")
+    P.note_tool_result("recall", {"query": "boat registration"}, reason_code=getattr(out, "reason_code", None))
+    assert P.untrusted_seen() == [] and _save(tmp_path)[1] == "Dr Example"
+
+
+# the library: a document made from the owner's upload
+
+def _pdf(pages, text=True):
+    import pymupdf
+    doc = pymupdf.open()
+    for i in range(pages):
+        page = doc.new_page()
+        if text:
+            page.insert_text((72, 72), f"Letter page {i}. The dentist is Dr Example, on Harbour Street in Kos.")
+        else:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40))
+            pix.clear_with(200)
+            page.insert_image(pymupdf.Rect(50, 50, 300, 300), pixmap=pix)
+    return doc.tobytes()
+
+
+def _ingest(box, name, vm):
+    return str(asyncio.run(M.tool_knowledge_base(action="ingest_document", filename=name, sandbox_dir=box,
+                                                 memory_system=vm)))
+
+
+def test_a_document_is_the_owners_only_when_it_was_made_from_their_upload(box, tmp_path, vm):
+    """Fails where a downloaded PDF becomes the owner's by going through the library, where the owner's own does not,
+    and where a deleted document leaves its good name to the next one."""
+    _file(box, "letter.pdf", _pdf(2))
+    P.note_outside_file(_file(box, "web.pdf", _pdf(3), owner=False), "download https://example.org")
+    for name in ("letter.pdf", "web.pdf"):
+        assert "SUCCESS" in _ingest(box, name, vm)
+
+    def _ask(name):
+        P._reset_for_tests()
+        P.note_user_message(ASK)
+        P.note_tool_result("knowledge_base", {"action": "query", "filename": name, "question": "dentist"})
+        return P.refuse_unless_user_said("the profile change", "Dr Example") is None
+    assert _ask("letter.pdf") and not _ask("web.pdf")
+    vm.delete_document_by_name("letter.pdf")
+    assert not _ask("letter.pdf")
+
+
+def test_the_upload_route_records_the_owners_file_and_not_a_members(tmp_path):
+    """Fails where the upload leaves no record (every uploaded file is of unknown origin), or a channel member's file
+    counts as the owner's."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from unittest.mock import MagicMock
+    from ghost_agent.api import routes as R
+    from ghost_agent.api.routes import router, verify_api_key
+    (tmp_path / "box").mkdir()
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[verify_api_key] = lambda: True
+    agent = MagicMock()
+    agent.context = SimpleNamespace(sandbox_dir=tmp_path / "box", current_project_id=None, project_store=None)
+    app.state.agent = agent
+    c = TestClient(app)
+    sent = {}
+    for who, body in (("owner", b"mine"), ("member", b"theirs")):
+        r = c.post("/api/upload", files={"file": (f"{who}.txt", body)},
+                   headers={"X-Ghost-Requester": "member"} if who == "member" else {})
+        assert r.status_code == 200, r.text
+        sent[who] = tmp_path / "box" / r.json()["filename"]
+    assert R is not None
+    assert P.is_owner_file(sent["owner"], tmp_path / "box") and not P.is_owner_file(sent["member"], tmp_path / "box")
+
+
+# ── 3: a scanned PDF ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("pages", [2, 12])
+def test_a_scanned_pdf_names_the_call_that_reads_it_and_that_call_works(box, vm, pages):
+    """Fails where the owner's scan ends at "Extracted text is empty", or the call it names does not find the file."""
+    import re
+    _file(box, "scan.pdf", _pdf(pages, text=False))
+    out = _ingest(box, "scan.pdf", vm)
+    call = re.search(r"vision_analysis\(action='(\w+)', target='([^']+)'\)", out)
+    assert "Extracted text is empty" in out and call, out
+    assert ("first 10 of the 12 pages" in out) == (pages == 12)
+    seen = []
+
+    class LLM:
+        async def chat_completion(self, payload, **kw):
+            seen.append(sum(1 for p in payload["messages"][1]["content"] if p["type"] == "image_url"))
+            return {"choices": [{"message": {"content": "Dear Elena"}}]}
+    from ghost_agent.tools.vision import tool_vision_analysis
+    got = asyncio.run(tool_vision_analysis(action=call[1], target=call[2], llm_client=LLM(), sandbox_dir=box))
+    assert "Dear Elena" in got and seen == [min(pages, 10)]
+
+
+# ── 4: the profile in the prompt ─────────────────────────────────────────────
+
+def _profile(tmp_path, notes, extra=None):
+    pm = ProfileMemory(tmp_path)
+    data = {"root": {"name": "Elena", "birthdate": "1980-01-26"},
+            "preferences": {f"p{i}": "tea, no sugar " * 3 for i in range(20)},
+            "relationships": {"husband_name": "Markos", "son_name": "Kosmas"},
+            "boats": {"dinghy": "blue"},
+            "notes": {f"entry_{i:04d}": f"harbour note number {i} " + "x" * 60 for i in range(notes)}}
+    data.update(extra or {})
+    pm.file_path.write_text(json.dumps(data))
+    return pm
+
+
+def _as_before(pm):
+    """The block as it was rendered before the bound (plain values, no hidden field)."""
+    out = []
+    for cat, sub in pm.load_raw().items():
+        if sub:
+            out.append(f"## {cat.capitalize()}:")
+            out += [f"- {k}: " + (", ".join(pm._render_item(k, i) for i in v) if isinstance(v, list)
+                                  else pm._render_item(k, v)) for k, v in sub.items()]
+    return "\n".join(out)
+
+
+def test_a_profile_of_normal_size_is_rendered_as_before(tmp_path):
+    """Fails where the bound changes a byte of an ordinary prompt."""
+    pm = _profile(tmp_path, 100, {"hobbies": {"list": ["sailing", "chess"]}})
+    got = pm.get_context_string()
+    assert 9000 < len(got) <= PROMPT_PROFILE_CHARS and got == _as_before(pm)
+
+
+def test_an_oversized_section_is_shown_in_part_and_the_rest_whole(tmp_path):
+    """Fails in the world of the 94 KB profile in every prompt; and where the cut takes the owner's preferences or a
+    small section, or says nothing about what is missing."""
+    pm = _profile(tmp_path, 1000)
+    got, full = pm.get_context_string(), pm.get_context_string(full=True)
+    assert len(full) > 90_000 and 8_000 < len(got) <= PROMPT_PROFILE_CHARS
+    want = pm.load()
+    for cat in ("root", "preferences", "relationships", "boats"):
+        for k in want[cat]:
+            assert f"- {k}: " in got, (cat, k)
+    assert "entry_0000" in got and "entry_0999" not in got
+    assert "further entries of `notes` are ON FILE" in got and "`recall`" in got
+    assert len(pm.load()["notes"]) == 1000                             # nothing is deleted
+    shown = got.count("- entry_")
+    said = int(got.split("more than ")[1].split()[0])
+    assert said < 1000 - shown <= said + 100
+
+
+def test_recall_finds_an_entry_that_is_not_shown(tmp_path):
+    """Fails where the line in the prompt names a call that does not bring the entry."""
+    pm = _profile(tmp_path, 1000, {"garden": {"olive_harvest": "early November"}})
+    pm.update("notes", "lighthouse_keeper", "Stavros")
+    assert "Stavros" not in pm.get_context_string()
+    mem = SimpleNamespace(search_advanced=lambda *a, **k: [], get_library=lambda: [])
+    assert "Stavros" in asyncio.run(M.tool_recall(query="user lighthouse keeper", memory_system=mem,
+                                                  profile_memory=pm))
+
+
+def test_the_short_form_keeps_its_bytes(tmp_path):
+    """Fails where each new note rewrites the head of every prompt (the prompt cache is lost): two renders are equal,
+    and so is the one after a new entry behind the cut."""
+    pm = _profile(tmp_path, 1010)
+    first = pm.get_context_string()
+    assert pm.get_context_string() == first
+    pm.update("notes", "one_more", "a new note")
+    assert pm.load()["notes"]["one_more"] and pm.get_context_string() == first
+
+
+def test_one_huge_value_and_one_huge_list_are_bounded_too(tmp_path):
+    """Fails where only the number of fields is counted: the text sat in one field."""
+    for val in ("word " * 20000, [f"item number {i}" for i in range(5000)]):
+        pm = _profile(tmp_path, 3, {"archive": {"log": val}})
+        got = pm.get_context_string()
+        assert len(got) <= PROMPT_PROFILE_CHARS and "- log: " in got and "of `archive` are ON FILE" in got or \
+            "`archive`" in got and len(got) <= PROMPT_PROFILE_CHARS
+        assert "harbour note number 2" in got
+
+
+# ── 5: a merge that was undone and done again ────────────────────────────────
+
+def _cleanup(ctx):
+    async def _run():
+        await M.resync_all_owner_mirrors(ctx.profile_memory, ctx.graph_memory, None)
+        return await D.Dreamer(ctx)._compress_graph_nodes("m")
+    return asyncio.run(_run())
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_a_merge_does_not_fight_the_profile(tmp_path, confirmed):
+    """Fails in the world of the seven merges: the profile holds "sailing boats", the graph folds it into "sailing
+    boat", and the resync at the start of the next cleanup writes the profile's spelling back. Now the profile's
+    spelling is the one that stays, also over an earlier decision; the second cleanup has nothing to do."""
+    pm, g = ProfileMemory(tmp_path), GraphMemory(tmp_path)
+    pm.update("hobbies", "summer", "sailing boats")
+    for o in ("wind", "sea", "harbour"):
+        g.add_triplets([{"subject": "sailing boat", "predicate": "NEEDS", "object": o}])
+    if confirmed:
+        g.record_decided_merge_pairs([("sailing boats", "sailing boat")])
+
+    class LLM:
+        async def chat_completion(self, *a, **k):
+            return {"choices": [{"message": {"content": '{"same_entity": [1]}'}}]}
+    ctx = SimpleNamespace(memory_system=None, profile_memory=pm, graph_memory=g, llm_client=LLM())
+    assert [_cleanup(ctx) for _ in range(4)] == [1, 0, 0, 0]
+    with sqlite3.connect(g.db_path) as c:
+        rows = set(c.execute("SELECT subject, predicate, object FROM triplets WHERE valid_until IS NULL"))
+    assert ("user", "HAS_HOBBIES_SUMMER", "sailing boats") in rows and ("sailing boats", "NEEDS", "sea") in rows
+    assert not any("sailing boat" in (s, o) for s, _p, o in rows)
+
+
+def test_two_profile_values_are_never_a_pair(tmp_path):
+    """Fails where two values the owner keeps side by side are folded into one, then restored, at each cleanup."""
+    pm, g = ProfileMemory(tmp_path), GraphMemory(tmp_path)
+    pm.update("hobbies", "summer", "new-york")
+    pm.update("hobbies", "winter", "new york")
+    ctx = SimpleNamespace(memory_system=None, profile_memory=pm, graph_memory=g, llm_client=None)
+    assert [_cleanup(ctx) for _ in range(2)] == [0, 0]

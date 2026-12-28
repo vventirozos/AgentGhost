@@ -4954,6 +4954,8 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         except (OSError, ValueError):
             raise HTTPException(status_code=400, detail="Invalid filename")
     if not _member_upload and not _probe_upload:
+        from ..utils.provenance import note_owner_file        # §5BA: what is in it is the owner's own
+        await asyncio.to_thread(note_owner_file, body, file_path)
         await asyncio.to_thread(_record_upload_change, agent, file_path, _replaced, _kept)
     if _member_upload:
         try:

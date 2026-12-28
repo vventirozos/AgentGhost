@@ -73,6 +73,7 @@ _PHASE_LABELS = {
     "youtube_canary": "YouTube route canary",
     "search_canary": "Search engine canary",
     "erase_all": "delete everything",
+    "backup": "backups",
     "scratchpad": "notes",
 }
 

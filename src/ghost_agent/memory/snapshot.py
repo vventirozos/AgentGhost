@@ -464,6 +464,49 @@ def newest_snapshot_age(dest_root: Path) -> float:
     return min((a for a in ages if a >= 0), default=float("inf"))
 
 
+#: §5BA: beside the backups folder: when the attempts began to fail, how many did, whether the owner was told
+ATTEMPTS_NAME = "backup_attempts.json"
+#: the owner is told at the second failure in a row, and not sooner than this after the first
+TELL_AFTER_S = 3600.0
+
+
+def failing_since(home: Path) -> dict:
+    """``{"since", "count", "told", "problem"}`` while the attempts fail, else {}."""
+    try:
+        d = json.loads((Path(home) / "system" / ATTEMPTS_NAME).read_text(encoding="utf-8"))
+        return {"since": float(d["since"]), "count": int(d["count"]), "told": bool(d.get("told")),
+                "problem": str(d.get("problem") or "")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def note_attempt(home: Path, problem: str, tell) -> None:
+    """§5BA: one backup attempt ended (``problem`` "" = there is a good, recent backup). ``tell(text)`` reaches the
+    owner and returns True when it was recorded; it is called ONCE when the backups keep failing and once when they
+    work again. Kept in a file: a restart does not begin the count, or the notice, again."""
+    home = Path(home)
+    path, now, st = home / "system" / ATTEMPTS_NAME, time.time(), failing_since(home)
+    if not problem:
+        if not st:
+            return
+        if st["told"] and not tell("Backups work again: a new verified backup of the memory and projects exists."):
+            return                               # not recorded: said at the next pass
+        path.unlink(missing_ok=True)
+        return
+    st = {"since": min(st.get("since", now), now), "count": st.get("count", 0) + 1, "told": st.get("told", False),
+          "problem": str(problem)[:300]}
+    if not st["told"] and st["count"] >= 2 and now - st["since"] >= TELL_AFTER_S:
+        age = newest_snapshot_age(home / "system" / "backups")
+        last = ("There is no good backup." if age == float("inf") else
+                f"The last good backup is {age / 86400:.1f} days old." if age >= 86400 else
+                f"The last good backup is {age / 3600:.0f} hours old.")
+        st["told"] = bool(tell(f"Backups are failing: {st['count']} attempts in a row since "
+                               f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(st['since']))}. {last} "
+                               f"Reason: {st['problem']}"))
+    from ..utils.json_store import write_json_atomic
+    write_json_atomic(path, st)
+
+
 def _make_private(root: Path) -> None:
     """§5AZ: a snapshot holds the projects' `.env` and `.git` now: every entry loses its group and other bits. The
     folder itself is closed from the moment it is made (`take_snapshot`); this is for what is copied elsewhere from
@@ -494,10 +537,12 @@ def take_snapshot_isolated(home: Path, dest_root: Optional[Path] = None, tag: st
     env = dict(os.environ)
     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     code = ("import json, sys; from pathlib import Path; "
-            "from ghost_agent.memory.snapshot import take_snapshot; "
+            "from ghost_agent.memory.snapshot import _take_repaired; "
             "d = sys.argv[2] or None; "
-            "print(json.dumps(take_snapshot(Path(sys.argv[1]), Path(d) if d else None, sys.argv[3])))")
-    argv = [sys.executable, "-c", code, str(home), str(dest_root or ""), str(tag)]
+            "print(json.dumps(_take_repaired(Path(sys.argv[1]), Path(d) if d else None, sys.argv[3], "
+            "sys.argv[4] == 'held')))")
+    argv = [sys.executable, "-c", code, str(home), str(dest_root or ""), str(tag),
+            "held" if hold is not None else ""]
 
     def _run():
         p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout_s)
@@ -510,6 +555,29 @@ def take_snapshot_isolated(home: Path, dest_root: Optional[Path] = None, tag: st
         return _run()
     with hold:
         return _run()
+
+
+def _take_repaired(home: Path, dest_root: Optional[Path], tag: str, held: bool) -> dict:
+    """§5BA: `take_snapshot` in the child process. ``held``: the agent holds the vector store's write lock for it, so
+    rows with NUL characters are cleaned first (`nul_text.repair`: once per store); a copy whose vector database still
+    fails its integrity check is repaired once more, the whole store read this time, and copied again. Before, such a
+    store failed every backup for good."""
+    from . import nul_text
+    mem = Path(home) / "system" / "memory"
+
+    def _repair(force: bool) -> dict:
+        try:
+            return nul_text.repair(mem, force=force) if held else {}
+        except Exception as e:  # noqa: BLE001 — the copy's own check decides
+            logger.warning("vector store repair failed, nothing was changed: %s", e)
+            return {}
+    _repair(False)
+    res = take_snapshot(home, dest_root, tag)
+    if any(str(p).startswith("memory/chroma.sqlite3: ") for p in res.get("problems") or ()):
+        again = _repair(True)
+        if again.get("ok") and (again.get("rows") or again.get("rebuilt")):
+            res = take_snapshot(home, dest_root, tag)
+    return res
 
 
 def take_snapshot(home: Path, dest_root: Optional[Path] = None, tag: str = "auto", keep: int = KEEP) -> dict:
