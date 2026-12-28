@@ -268,6 +268,27 @@ class NodeSaturated(Exception):
     """
 
 
+#: §5BA: the longest a call of a batch waits in the line of a chat node (the image node's own bound)
+QUEUE_WAIT_MAX_S = 780.0
+#: …and what it leaves of the request for its own answer
+_QUEUE_LEAVES_S = 60.0
+
+
+def queue_wait_s(per_round: float, ahead: int, cap: int) -> float:
+    """§5BA: how long a call may wait for its turn with ``ahead`` calls already waiting on a node that serves ``cap`` at
+    once: one ``per_round`` for each round in front of it, never past what this request has left. 17 pictures at 3 a time:
+    six were dropped after a fixed 90 s although the line was moving."""
+    wait = min(max(QUEUE_WAIT_MAX_S, per_round), per_round * (1 + max(0, ahead) // max(1, cap)))
+    try:
+        from ..tools.image_gen import _request_time_left
+        left = _request_time_left()
+    except Exception:  # noqa: BLE001 — no deadline known
+        left = None
+    if left is not None:
+        wait = min(wait, float(left) - _QUEUE_LEAVES_S)
+    return max(_MIN_ACQUIRE, wait)
+
+
 def _err_text(exc) -> str:
     """A non-empty description of an exception, always.
 
@@ -1414,6 +1435,7 @@ class LLMClient:
         self._node_run_tasks: Dict[str, Dict[int, list]] = {}
         # url -> the capacity each live semaphore was sized from
         self._node_slot_built_cap: Dict[str, int] = {}
+        self._node_waiting: Dict[str, int] = {}             # §5BA: calls waiting in each node's line
         # Per-URL, so one unreachable node cannot stall dispatch
         # to every other node while its capacity is probed.
         self._node_slot_locks: Dict[str, asyncio.Lock] = {}
@@ -2888,6 +2910,8 @@ class LLMClient:
                 # is the unbounded park this gate exists to replace.
                 yield
                 return
+        _line = self.__dict__.setdefault("_node_waiting", {})
+        _line[url] = _line.get(url, 0) + 1
         try:
             await asyncio.wait_for(sem.acquire(), timeout=wait_timeout)
         except asyncio.TimeoutError:
@@ -2901,6 +2925,8 @@ class LLMClient:
                 f"no free slot on {node.get('model') or url} within "
                 f"{wait_timeout:.2f}s "
                 f"(cap {self._node_slot_built_cap.get(url, '?')})")
+        finally:
+            _line[url] -= 1
         # ⚠ RECORD THE CONCURRENCY THIS REQUEST RAN AT. A rate is meaningless
         # without it: on Nova, decode is 31.6 tok/s alone and 12 at 3-way,
         # because a GPU decodes at a roughly FIXED AGGREGATE rate and N
@@ -3020,8 +3046,9 @@ class LLMClient:
         except Exception:  # noqa: BLE001
             return None
 
-    async def _do_chat_completion(self, payload: Dict[str, Any], use_worker: bool = False, use_vision: bool = False, use_coding: bool = False, use_critic: bool = False, timeout: Optional[float] = None, off_main_only: bool = False, task_label: str = "", require_healthy: bool = False, slot_wait: Optional[float] = None, total_budget: Optional[float] = None) -> Dict[str, Any]:
+    async def _do_chat_completion(self, payload: Dict[str, Any], use_worker: bool = False, use_vision: bool = False, use_coding: bool = False, use_critic: bool = False, timeout: Optional[float] = None, off_main_only: bool = False, task_label: str = "", require_healthy: bool = False, slot_wait: Optional[float] = None, total_budget: Optional[float] = None, queue_wait: bool = False) -> Dict[str, Any]:
         """
+        ``queue_wait`` (§5BA, vision pool): wait in the node's line as long as the line needs (`queue_wait_s`).
         Sends a chat completion request to the upstream LLM with robust retry logic.
         """
         # content the agent read never becomes chat-template control (§4MB)
@@ -3127,6 +3154,11 @@ class LLMClient:
             if _queue_deadline is None:
                 return None
             return partial(_permit_wait, untried)
+
+        def _wait_in_line(url: str, since: float) -> float:
+            """§5BA: read once the node's size is known; a second node gets what the first one left."""
+            whole = queue_wait_s(_slot_wait, self._node_waiting.get(url, 0), self._node_slot_built_cap.get(url, 1))
+            return max(_MIN_ACQUIRE, whole - (time.monotonic() - since))
 
         def _main_fallback_budget(t):
             """The budget for the LAST-RESORT main call after the pool failed.
@@ -3247,6 +3279,7 @@ class LLMClient:
             if getattr(self, 'vision_clients', None):
                 target_model = payload.get("model")
                 tried_nodes = []
+                _busy, _in_line_since = [], time.monotonic()
 
                 node = self.get_vision_node(target_model, require_healthy=require_healthy)
                 if node is None:
@@ -3291,8 +3324,9 @@ class LLMClient:
 
                             kwargs = {}
                             _untried = max(1, len(self.vision_clients) - len(tried_nodes) + 1)
-                            async with self._node_slot(
-                                    node, wait_timeout=_gate_wait(_untried)):
+                            _line_wait = (partial(_wait_in_line, node.get("url") or "", _in_line_since)
+                                          if queue_wait and _slot_wait is not None else _gate_wait(_untried))
+                            async with self._node_slot(node, wait_timeout=_line_wait):
                                 _t = _http_budget(timeout)
                                 if _t is _BUDGET_BLOWN:
                                     raise NodeSaturated(
@@ -3317,10 +3351,18 @@ class LLMClient:
                                 self.circuit_breaker.record_failure(node["url"])
                             if not _quiet:
                                 pretty_log("Vision Node Failed", f"{node['model']}: {_node_error_detail(e)} — trying next", level="WARNING", icon=Icons.WARN)
+                            if isinstance(e, NodeSaturated):
+                                _busy.append(node)
                             target_model = None
                             node = self.get_vision_node(target_model, require_healthy=require_healthy)
                             continue
 
+                if _busy and len(_busy) == len(tried_nodes):
+                    # §5BA: nobody was asked and nothing is offline; a healthy node had other pictures in front
+                    _caps = sum(self._node_slot_built_cap.get(n.get("url") or "", 1) for n in _busy)
+                    raise NodeSaturated(
+                        f"the vision node is BUSY, not offline: it reads {_caps} picture(s) at a time and this call got no "
+                        f"turn in {time.monotonic() - _in_line_since:.0f} s, behind other calls")
                 pretty_log("Vision Compute Failed", "All vision nodes failed.", level="ERROR", icon=Icons.FAIL)
 
             # ⚠ Name which of the two it is. This said "the dedicated vision
@@ -4086,7 +4128,7 @@ class LLMClient:
         except Exception as e:  # noqa: BLE001
             logger.info("before-main-dispatch hook skipped: %s: %s", type(e).__name__, e)
 
-    async def chat_completion(self, payload: Dict[str, Any], use_worker: bool = False, use_vision: bool = False, use_coding: bool = False, use_critic: bool = False, is_background: bool = False, timeout: Optional[float] = None, off_main_only: bool = False, task_label: str = "", require_healthy: bool = False, slot_wait: Optional[float] = None, total_budget: Optional[float] = None, before_dispatch=None, side_main: bool = False) -> Dict[str, Any]:
+    async def chat_completion(self, payload: Dict[str, Any], use_worker: bool = False, use_vision: bool = False, use_coding: bool = False, use_critic: bool = False, is_background: bool = False, timeout: Optional[float] = None, off_main_only: bool = False, task_label: str = "", require_healthy: bool = False, slot_wait: Optional[float] = None, total_budget: Optional[float] = None, before_dispatch=None, side_main: bool = False, queue_wait: bool = False) -> Dict[str, Any]:
         # ``side_main`` (§4SC): a foreground call of the request's own that does
         # NOT open with the head (the §4OB cut-write continuation) displaces the
         # conversation in the slot exactly as a picture look does — llama cannot
@@ -4244,7 +4286,9 @@ class LLMClient:
                     _side = True
                     await self._before_side_main_dispatch(payload)
                 try:
-                    _result = await self._do_chat_completion(payload, use_worker, use_vision, use_coding, use_critic, timeout, off_main_only, task_label, require_healthy, slot_wait, total_budget)
+                    # §5BA: the line only for a call of the request itself; one in the background keeps the fixed wait
+                    _result = await self._do_chat_completion(payload, use_worker, use_vision, use_coding, use_critic, timeout, off_main_only, task_label, require_healthy, slot_wait, total_budget,
+                                                             **({"queue_wait": True} if queue_wait else {}))
                 except BaseException:
                     drop_restore_check(self, payload)        # §4UD (H12): ends with its call
                     if _side:

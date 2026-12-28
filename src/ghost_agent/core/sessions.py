@@ -20,6 +20,7 @@ rather than raising into a request.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("GhostAgent")
 
 MAX_SESSIONS = 200          # oldest-updated evicted past this
+BURIED_NAME = "deleted.jsonl"       # beside the session files: fingerprints, see `SessionStore._bury`
 #: probes' sessions, counted apart from the owner's (see `_evict`)
 MAX_PROBE_SESSIONS = 20
 #: how long a created session with no message yet is kept like any other (see `_evict`)
@@ -198,6 +200,10 @@ def _coerce_messages(seq) -> List[dict]:
 
 def _msg_key(m) -> tuple:
     return (m.get("role"), str(m.get("content") or ""))
+
+
+def _fingerprint(m) -> str:
+    return hashlib.sha256(repr(_msg_key(m)).encode("utf-8", "replace")).hexdigest()[:32]
 
 
 def _lcs_match(stored: List[dict], incoming: List[dict]) -> List[tuple]:
@@ -610,6 +616,62 @@ class SessionStore:
         # session_id -> (mtime, messages) for search; bounded below.
         self._search_cache: Dict[str, tuple] = {}
         self._list_memo: tuple = (0.0, [])
+        self._buried: Optional[Dict[str, set]] = None        # id → marks of last requests (`_bury`)
+
+    # -- a deleted conversation that a client still shows --------------------
+
+    def _marks(self) -> Dict[str, set]:
+        if self._buried is None:
+            self._buried = {}
+            try:
+                lines = (self.root / BURIED_NAME).read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+            for line in lines[-4 * MAX_SESSIONS:]:
+                try:
+                    row = json.loads(line)
+                    self._buried.setdefault(str(row["id"]), set()).add(str(row["last"]))
+                except (ValueError, KeyError, TypeError):
+                    continue
+        return self._buried
+
+    def _bury(self, session_id: str, messages) -> None:
+        """§5BA: a page sends the whole conversation it shows with every request, so a deleted one was stored again at
+        the next message. A fingerprint of its last request is kept (no text); see `without_deleted`. Under the lock."""
+        last = next((m for m in reversed(_clean_messages(messages)) if m["role"] == "user"), None)
+        if last is None or self._path(session_id) is None:
+            return
+        mark, marks = _fingerprint(last), self._marks()
+        if mark in marks.setdefault(str(session_id), set()):
+            return
+        marks[str(session_id)].add(mark)
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            path, row = self.root / BURIED_NAME, json.dumps({"id": str(session_id), "last": mark, "at": _now()}) + "\n"
+            old = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.is_file() else []
+            if len(old) >= 8 * MAX_SESSIONS:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text("".join(old[-4 * MAX_SESSIONS:]) + row, encoding="utf-8")
+                os.replace(tmp, path)
+            else:
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(row)
+        except OSError as e:
+            logger.warning("session %s: its delete could not be noted (%s)", session_id, e)
+
+    def without_deleted(self, session_id: str, incoming: List[dict]) -> List[dict]:
+        """``incoming`` without the rows of a conversation deleted under this id: all up to its last request and the
+        reply to that. The newest request is never one of them. System rows stay."""
+        with self._lock:
+            marks = self._marks().get(str(session_id))
+        if not marks:
+            return incoming
+        users = [i for i, m in enumerate(incoming) if isinstance(m, dict) and m.get("role") == "user"]
+        cut = max((i for i in users[:-1] if _fingerprint(incoming[i]) in marks), default=None)
+        if cut is None:
+            return incoming
+        cut = next(i for i in users if i > cut)
+        return [m for m in incoming[:cut] if isinstance(m, dict) and m.get("role") == "system"] + incoming[cut:]
 
     # -- paths --------------------------------------------------------------
 
@@ -706,6 +768,12 @@ class SessionStore:
                     self._deleted_at.pop(next(iter(self._deleted_at)))
             if path is None or not path.exists() or self._foreign(path, session_id):
                 return False
+            try:
+                old = json.loads(path.read_text()).get("messages")
+            except (OSError, ValueError, AttributeError):
+                old = None
+            self._bury(session_id, old)
+            self._search_cache.pop(str(session_id), None)
             try:
                 path.unlink()
                 return True
@@ -873,6 +941,7 @@ class SessionStore:
         _deleted = self._deleted_at.get(str(session_id))
         if started_at is not None and _deleted is not None and _deleted >= started_at:
             logger.info("session %s was cleared while its request ran: the request is not stored", session_id)
+            self._bury(session_id, user_messages)
             return False
         sess = self.get(session_id)
         if sess is None:

@@ -681,7 +681,8 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
         # Bounded (§4LM): the vision node is the single main llama slot, and
         # the client default is 1200 s. A no-think caption takes seconds; a
         # 4096-token cap hit ~45 s.
-        resp_data = await llm_client.chat_completion(payload, use_vision=True, timeout=_VISION_TIMEOUT_S)
+        # §5BA: queue_wait — a batch of pictures waits its turn on the node as long as the line needs
+        resp_data = await llm_client.chat_completion(payload, use_vision=True, timeout=_VISION_TIMEOUT_S, queue_wait=True)
         # `.get("content", "")` returns None when the key exists with a null
         # value (some OpenAI-compatible servers do that) → the concat below
         # would TypeError and a SUCCESS gets reported as an error. Coerce.
@@ -802,6 +803,14 @@ async def tool_vision_analysis(action: str = None, target: str = None, llm_clien
         # `Error\b` never matches — 4 live hard failures reached the loop as
         # clean successes: no strike, no guard record, a competence SUCCESS
         # and world-changed credit.
-        return ToolOutcome.failed(f"Vision API Error: {e}",
+        from ..core.llm import NodeSaturated
+        _which = f"NOT READ: {str(target)[:300]}. "
+        if isinstance(e, NodeSaturated):
+            # §5BA: "offline … does not support images" sent the model away from a node that only had a line
+            return ToolOutcome.failed(
+                f"Vision API Error: {_which}{e}. The picture is fine. Call vision_analysis again with this same target "
+                "when the other pictures of this batch have their answers; do not describe it before that.",
+                world_changed=False, reason_code="vision_node_busy")
+        return ToolOutcome.failed(f"Vision API Error: {_which}{e}",
                                   world_changed=False,
                                   reason_code="vision_call_failed")

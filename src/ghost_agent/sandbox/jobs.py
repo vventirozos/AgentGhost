@@ -33,8 +33,12 @@ Two rails keep this from being a slower timeout / an unbounded wait:
    budget. The discriminator, within ``progress_window_s()``: has the command
    WRITTEN anything (stdout/stderr growth, read host-side off the bind mount),
    or have ITS OWN I/O counters moved (``rchar``/``wchar`` summed across its
-   session in ``/proc``)? CPU time is deliberately NOT a signal — a spin-loop
-   is exactly the wedge we must kill, and it burns CPU by definition.
+   session in ``/proc``)? CPU time is NOT progress — a spin-loop burns it
+   too — but a quiet command that is computing at the budget gets ONE place
+   (§5BA): it goes on as a job marked ``quiet`` with the ordinary lifetime
+   cap instead of losing ten minutes of work, and while that place is taken
+   the next one is killed as before. An endless loop so costs one core and
+   one job place for ``job_ttl_s()``, never more than one at a time.
    Attribution is the subtle part: a first implementation asked "did a file
    under the workdir change", and a live test promoted a genuinely wedged
    ``sleep 300`` because a DIFFERENT job was writing in the same shared
@@ -294,6 +298,8 @@ _SENTINEL_GRACE_S = 3.0
 # the container ceiling fire first, landing the job as `exit 124` and turning
 # STATE_EXPIRED into dead code.
 _CEILING_MARGIN_S = 1200.0
+#: how long `_computing` watches the processor time of a quiet command at the budget (seconds)
+_CPU_LOOK_S = 3
 
 
 def jobs_enabled() -> bool:
@@ -1583,6 +1589,28 @@ class SandboxJobSupervisor:
         except ValueError:
             return alive, None
 
+    def _computing(self, pid) -> bool:
+        """§5BA: does the job's session use the processor right now — at least half a core over
+        ``_CPU_LOOK_S``? Time of children that have ended counts with their parent. False whenever it
+        cannot be read (the command is then killed at the budget, as before)."""
+        try:
+            sid = int(pid)
+        except (TypeError, ValueError):
+            return False
+        script = (
+            f'S={sid}; look() {{ T=0; for f in /proc/[0-9]*; do '
+            f's=$(sed "s/^.*) //" "$f/stat" 2>/dev/null); [ -n "$s" ] || continue; '
+            f'set -- $s; [ "$4" = "$S" ] || continue; '
+            f'T=$((T+${{12}}+${{13}}+${{14}}+${{15}})); done; echo $T; }}; '
+            f'a=$(look); sleep {_CPU_LOOK_S}; b=$(look); echo "$a $b $(getconf CLK_TCK 2>/dev/null || echo 100)"'
+        )
+        out, code = self._exec(f"sh -c {shlex.quote(script)}", timeout=20 + _CPU_LOOK_S)
+        try:
+            before, after, hz = (int(x) for x in (out or "").split())
+        except ValueError:
+            return False
+        return code == 0 and after - before >= hz * _CPU_LOOK_S / 2
+
     # -- launch / poll -------------------------------------------------------
 
     def _write_script(self, jid: str, cmd: str, hard_ceiling_s: float) -> None:
@@ -2020,7 +2048,8 @@ class SandboxJobSupervisor:
                                          cleanup_paths=cleanup_paths)
         progressing = self._progressing(now, last_growth, io_samples,
                                         io_now, window)
-        if not progressing:
+        quiet = not progressing and self._computing(pid)
+        if not progressing and not quiet:
             pretty_log(
                 "Job Not Promoted",
                 f"produced no output and did no I/O for {int(window)}s at "
@@ -2032,7 +2061,7 @@ class SandboxJobSupervisor:
         entry = self._promote(jid, cmd=cmd, pid=pid, workdir=workdir,
                               label=label, project_id=project_id,
                               ran_s=budget, cleanup_paths=cleanup_paths,
-                              identity=identity)
+                              identity=identity, quiet=quiet)
         if entry is None:
             # Cap reached — the job cannot be tracked, so it must not be left
             # running unsupervised.
@@ -2091,7 +2120,7 @@ class SandboxJobSupervisor:
     def _promote(self, jid: str, *, cmd: str, pid: int, workdir: str,
                  label, project_id, ran_s: float,
                  cleanup_paths=None, identity: str = None,
-                 started_via: str = None) -> Optional[dict]:
+                 started_via: str = None, quiet: bool = False) -> Optional[dict]:
         """Register a still-running command as a tracked job. Returns None
         when the concurrency cap is already taken (the caller kills)."""
         with self._lock:
@@ -2106,6 +2135,11 @@ class SandboxJobSupervisor:
                     f"killing this one instead of detaching it (free a slot "
                     f"with run(action='stop', name=<job id>)): {str(cmd)[:60]}",
                     level="WARNING", icon=Icons.STOP)
+                return None
+            if quiet and any(e.get("quiet") for e in live):
+                pretty_log("Job Not Promoted",
+                           f"computing without output, and another such job is still running — killed: {str(cmd)[:80]}",
+                           level="WARNING", icon=Icons.STOP)
                 return None
             now = time.time()
             entry = {
@@ -2138,6 +2172,8 @@ class SandboxJobSupervisor:
                 # that lands it runs in whoever's context, never the starter's
                 "origin": _current_origin(),
             }
+            if quiet:
+                entry["quiet"] = True              # §5BA: computing, nothing written (see `_computing`)
             if started_via:
                 # §4SX C (design r1 H2): a `run`-started job — the jobs tool
                 # does not adopt it and its wake names `run collect`

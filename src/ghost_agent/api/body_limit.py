@@ -58,8 +58,43 @@ def _env_num(name: str, default: int) -> int:
     return val if val > 0 else int(default)
 
 
+#: §5BA: a file for the sandbox goes from the socket to disk and is never held in memory. The web server
+#: (interface/server.py, a separate program) states the same number; a test holds the two together.
+UPLOAD_LIMIT_BYTES = 1024 * 1024 * 1024
+#: a workspace archive is unpacked from memory, so it keeps the smaller limit
+WORKSPACE_LOAD_LIMIT_BYTES = 100 * 1024 * 1024
+#: what an upload leaves free on the disk: the databases and the log live there too
+DISK_RESERVE_BYTES = 1024 * 1024 * 1024
+
+
 def max_upload_bytes() -> int:
-    return _env_num("GHOST_AGENT_MAX_UPLOAD_BYTES", 100 * 1024 * 1024)
+    return _env_num("GHOST_AGENT_MAX_UPLOAD_BYTES", UPLOAD_LIMIT_BYTES)
+
+
+def max_workspace_load_bytes() -> int:
+    return min(WORKSPACE_LOAD_LIMIT_BYTES, max_upload_bytes())
+
+
+def too_large(what: str, size, cap: int) -> str:
+    """The refusal a person reads."""
+    def mb(n):
+        return f"{n / (1024 * 1024):,.0f} MB"
+    return f"{what} is too large" + (f" ({mb(size)})" if size else "") + f": the limit is {mb(cap)}."
+
+
+def no_room(size: int):
+    """Why an upload of ``size`` bytes does not fit, or None. It is on disk twice while it is stored: the received
+    copy and the one in the sandbox."""
+    import shutil
+    import tempfile
+    try:
+        free = shutil.disk_usage(tempfile.gettempdir()).free
+    except OSError:
+        return None
+    if free >= 2 * size + DISK_RESERVE_BYTES:
+        return None
+    return (f"Not enough free disk space for this upload: {free / (1024 * 1024):,.0f} MB are free, it needs "
+            f"{(2 * size + DISK_RESERVE_BYTES) / (1024 * 1024):,.0f} MB while it is stored.")
 
 
 def max_json_bytes() -> int:
@@ -80,7 +115,7 @@ UPLOAD_CAP_SLACK_BYTES = 1024 * 1024
 # Paths that carry a FILE, not JSON. Matched EXACTLY, as the router matches
 # them: any other spelling (`/api/upload/`, `//api/upload`) is served by the
 # catch-all proxy, which reads its body into memory, and gets the JSON cap.
-UPLOAD_PATHS = frozenset({"/api/upload", "/api/workspace/load"})
+UPLOAD_PATHS = {"/api/upload": max_upload_bytes, "/api/workspace/load": max_workspace_load_bytes}
 
 # Paths whose JSON is legitimately larger than a chat turn.
 JSON_CAP_OVERRIDES = {"/api/workspace/save": max_workspace_json_bytes}
@@ -109,7 +144,7 @@ def cap_for_path(path, method: str = "POST") -> int:
     path = str(path or "")
     if str(method or "").upper() == _BIG_CAP_METHOD:
         if path in UPLOAD_PATHS:
-            return max_upload_bytes() + UPLOAD_CAP_SLACK_BYTES
+            return UPLOAD_PATHS[path]() + UPLOAD_CAP_SLACK_BYTES
         override = JSON_CAP_OVERRIDES.get(path)
         if override is not None:
             return override()
@@ -139,7 +174,10 @@ class BodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        cap = cap_for_path(_request_path(scope), scope.get("method"))
+        path = _request_path(scope)
+        cap = cap_for_path(path, scope.get("method"))
+        is_file = path in UPLOAD_PATHS and str(scope.get("method") or "").upper() == _BIG_CAP_METHOD
+        limit = cap - UPLOAD_CAP_SLACK_BYTES if is_file else cap
 
         declared = None
         for name, value in scope.get("headers") or ():
@@ -151,10 +189,16 @@ class BodySizeLimitMiddleware:
                 break
         if declared is not None and declared > cap:
             await JSONResponse(
-                {"error": f"Request body too large "
+                {"error": too_large("The file", declared, limit) if is_file else
+                          f"Request body too large "
                           f"({declared} > {cap} byte cap)"},
                 status_code=413,
             )(scope, receive, send)
+            return
+        # an undeclared size (chunked) counts as the most it may be only when the disk could not take that
+        full = no_room(declared if declared is not None else cap) if is_file else None
+        if full:
+            await JSONResponse({"error": full}, status_code=507)(scope, receive, send)
             return
 
         received = 0
@@ -184,6 +228,7 @@ class BodySizeLimitMiddleware:
             if response_started:
                 raise
             await JSONResponse(
-                {"error": f"Request body too large (> {exc.cap} byte cap)"},
+                {"error": too_large("The file", 0, limit) if is_file else
+                          f"Request body too large (> {exc.cap} byte cap)"},
                 status_code=413,
             )(scope, receive, send)

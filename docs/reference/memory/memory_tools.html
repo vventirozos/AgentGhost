@@ -1020,6 +1020,27 @@
 </ul>
 <p>Pins: <code>tests/test_5as_forget.py</code>, <code>tests/test_5as_recall.py</code>, <code>tests/test_5as_kb.py</code>, <code>tests/test_5as_profile.py</code>, <code>tests/test_5as_r3.py</code>.</p>
 
+<h2 id="5ba">Delete one conversation; undo the erase of everything <span class="tag">2026-12-28 &sect;5BA</span></h2>
+<p><strong>What failed.</strong> An owner asked for one conversation to be removed. The page could do that, the agent could not, so the model used the only delete it had, <code>erase_all</code>, and 2,483 files were gone.</p>
+<h3>delete_conversation</h3>
+<ul>
+  <li><strong>Which one.</strong> <code>conversation</code> is <code>this</code>, an id, a title or a part of a title. Without it (or with <code>list</code>) the stored conversations are listed and nothing is deleted. Several matches, or none, delete nothing and are listed. A conversation in which a request is running is left.</li>
+  <li><strong>What goes:</strong> what <code>DELETE /api/sessions/{id}</code> removes: the messages, the notes on its open work, its checklist, the project it was in. Deleting the running conversation works at once: the reply is delivered and not stored, and what the turn notes at its end is removed after it.</li>
+  <li><strong>What stays:</strong> facts, the profile, and lines of the diary and the records. The reply says so and names <code>forget</code>. Daily backups and the log hold older text for some days.</li>
+  <li><strong>An open page</strong> still shows its own copy and sends it back with the next message. The store keeps a fingerprint (no text) of the last request of a deleted conversation in <code>system/sessions/deleted.jsonl</code> and drops everything up to it.</li>
+  <li>Only in the owner's own turn (<code>tools/conversations.py</code>).</li>
+</ul>
+<h3>An erase can be undone for 7 days</h3>
+<ul>
+  <li><strong>Where the data goes.</strong> The erase moves it (a rename, no second copy on the disk) into <code>erased_copies/&lt;time&gt;/</code> in the data folder. Nothing reads that folder: not recall, the dashboard, the backups, the sandbox or the file tools. Only the account can open it. Old backups are moved with the rest. The model server's saved state is deleted at once, and what cannot be moved is deleted and named in the report.</li>
+  <li><strong>Undo.</strong> The owner says "undo the erase" (<code>undo_erase_all</code>, <code>which</code> = the id of another copy), or runs <code>scripts/undo_erase.py --restore</code>. It runs at a start, before any store is opened. A crash in between goes on at the next start.</li>
+  <li><strong>What was done since the erase is never thrown away.</strong> It is set aside first. New conversations, records and rows are then joined with the old ones. The memory folder (and the workspace, when it was erased too) cannot be joined: the old one is used again, and the newer one stays as a copy of its own without an end date. Undoing with the id of that copy puts it in use instead.</li>
+  <li><strong>The end.</strong> After 7 days a copy is no longer offered and is deleted: at a start, then every hour. A second erase makes a second copy with its own 7 days.</li>
+  <li><strong>For good.</strong> <code>erase_all</code> with <code>for_good='yes'</code> deletes at once, with every earlier copy. <code>delete_erased_copy</code> (with the owner's sentence as <code>quote</code>) or <code>scripts/undo_erase.py --delete</code> deletes the kept copies later.</li>
+  <li>The retry of the section above now concerns an erase for good, and what could be neither moved nor deleted.</li>
+</ul>
+<p>Pins: <code>tests/test_5ba_use.py</code>.</p>
+
   <footer><a href="../../index.html">← Back to index</a></footer>
 </main>
 </body>

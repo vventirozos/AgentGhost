@@ -1615,6 +1615,10 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             _over_before = _stores_finished(agent).get(str(_session_id), 0)     # §5AU: before the read — what it may miss
             try:
                 _existing = await _store_call(_sess_store.get, str(_session_id))
+                if callable(getattr(_sess_store, "without_deleted", None)):
+                    # §5BA: a page still shows a conversation that was deleted, and sends it back
+                    _own = await _store_call(_sess_store.without_deleted, str(_session_id), messages)
+                    messages = _own if isinstance(_own, list) else messages
             except StoreCallTimeout as e:
                 return JSONResponse(
                     {"error": {"message": str(e), "type": "StoreCallTimeout"}},
@@ -2795,7 +2799,9 @@ async def save_workspace(request: Request):
         background=BackgroundTask(_cleanup),
     )
 
-_MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB hard ceiling on inbound uploads
+#: what a handler may hold in memory of one upload (a workspace archive); `/api/upload` streams to disk
+#: and has its own limit (`body_limit.max_upload_bytes`, §5BA)
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 # Ceiling on a workspace SAVE archive (uncompressed input bytes). Mirrors the
 # load-side 500 MB inflate cap so save and load are symmetric.
 _MAX_WORKSPACE_SAVE_BYTES = 500 * 1024 * 1024
@@ -3229,6 +3235,19 @@ async def _read_capped(upload: UploadFile) -> bytes:
             detail="Upload iteration cap exceeded — refusing pathological producer.",
         )
     return b"".join(chunks)
+
+
+async def _upload_source(upload: UploadFile):
+    """§5BA: what to write for an upload: the file the server received it into, checked against the limit and
+    never read whole. An object without such a file is read under the small in-memory cap."""
+    size, src = getattr(upload, "size", None), getattr(upload, "file", None)
+    if type(size) is not int or not callable(getattr(src, "seek", None)):
+        return await _read_capped(upload)
+    from .body_limit import max_upload_bytes, too_large
+    if size > max_upload_bytes():
+        raise HTTPException(status_code=413, detail=too_large("The file", size, max_upload_bytes()))
+    await upload.seek(0)
+    return src
 
 
 def _wipe_item(sandbox_dir: Path, item: Path) -> None:
@@ -4926,8 +4945,7 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
         if _wall:
             raise HTTPException(status_code=403, detail=_wall)
 
-    # Read with size cap before writing — same DoS guard as workspace/load.
-    body = await _read_capped(file)
+    body = await _upload_source(file)
 
     # §4XY r2: a renamed upload is named AFTER the read (the long step) and written under the same lock: two
     # uploads of one name each got `name-2` and one was lost. The name is one nothing holds, so it is no link.
@@ -4951,7 +4969,9 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             from ..tools.file_versions import note_own_write
             await asyncio.to_thread(note_own_write, file_path, Path(agent.context.sandbox_dir),
                                     f"upload:{_uploader}")                     # §5AT r2 F1
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            if getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+                raise HTTPException(status_code=507, detail="The disk is full: the file was not stored.") from exc
             raise HTTPException(status_code=400, detail="Invalid filename")
     if not _member_upload and not _probe_upload:
         await asyncio.to_thread(_record_upload_change, agent, file_path, _replaced, _kept)

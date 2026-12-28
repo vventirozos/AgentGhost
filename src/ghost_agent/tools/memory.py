@@ -5173,7 +5173,7 @@ async def forget_execute(token, selection="all", sandbox_dir=None, memory_system
     return ToolOutcome.partial(text, world_changed=True, reason_code="forget_items_partial")
 
 
-async def _erase_all(agent, quote, include_files) -> str:
+async def _erase_all(agent, quote, include_files, for_good=None) -> str:
     """§4ZY: ask for the erase of everything on record (core/erase_all.py does it at the next start)."""
     from ..core import erase_all as EA
     from ..utils.logging import request_id_context
@@ -5185,20 +5185,26 @@ async def _erase_all(agent, quote, include_files) -> str:
     if not EA.quotes_the_owner(quote, user_message()):
         return ToolOutcome.rejected(
             "NOT erased: 'quote' must be the WHOLE sentence of the owner's CURRENT message that asks for everything to be "
-            "deleted, copied exactly from its first word to its last. If this message does not ask for that, do not call erase_all (reset_all clears "
-            "documents and learned facts, forget removes one subject).", reason_code="erase_quote_missing")
+            "deleted, copied exactly from its first word to its last. If this message does not ask for that, do not call erase_all "
+            "(delete_conversation removes one conversation, reset_all clears documents and learned facts, forget removes one "
+            "subject).", reason_code="erase_quote_missing")
     context = getattr(agent, "context", None)
     home = EA.home_of(getattr(context, "memory_dir", None))
     if home is None:
         return ToolOutcome.failed("NOT erased: this agent has no data folder of its own.", reason_code="erase_no_home")
     files = str(include_files).strip().lower() in ("true", "yes", "1")
-    await asyncio.to_thread(EA.request, home, files)
+    final = str(for_good).strip().lower() in ("true", "yes", "1")
+    await asyncio.to_thread(EA.request, home, files, final)
     now = EA.schedule_restart(context)
     return ToolOutcome.ok(
         "ACCEPTED, not done yet. " + ("As soon as this reply is finished the agent restarts, which takes a minute or "
                                       "two, and erases" if now else "At its next start the agent erases")
         + " everything on record: conversations, memories, profile, diary, scheduled tasks, learned skills, their rules and "
-        "checklists, backups, deleted projects still kept for recovery, turn records and logs. It cannot be undone. A message with the result follows.\n"
+        "checklists, backups, deleted projects still kept for recovery, turn records and logs. A message with the result follows.\n"
+        + ("It cannot be undone, and the kept copies of earlier erases go too.\n" if final else
+           "It can be undone for 7 days: until then the erased data lies in a folder that nothing of the agent reads. They say "
+           "'undo the erase' (action undo_erase_all), or run scripts/undo_erase.py. To delete that copy sooner they say so "
+           "(action delete_erased_copy).\n")
         + ("The owner's projects and files go too.\n" if files else
            "KEPT: the owner's projects (titles, goals, tasks, results) and files. Each project's history of what was "
            "asked goes. If they want those gone too: erase_all with include_files='yes'.\n")
@@ -7247,7 +7253,8 @@ def _video_retention_note(memory_system, res, had_before) -> str:
 #: advertised; see the branch at the end of `tool_knowledge_base`.)
 _KB_ACTIONS = (
     "transcribe", "ingest_document", "query", "outline", "transcript", "insert_fact",
-    "expand", "forget", "list_docs", "reset_all", "erase_all", "keep",
+    "expand", "forget", "list_docs", "reset_all", "delete_conversation", "erase_all", "undo_erase_all",
+    "delete_erased_copy", "keep",
 )
 
 
@@ -7887,7 +7894,17 @@ async def tool_knowledge_base(action: str = None, sandbox_dir: Path = None, memo
         return f"Success: Wiped clean ({deleted} entries removed).{note}"
 
     elif action == "erase_all":
-        return await _erase_all(kwargs.get("owner_agent"), kwargs.get("quote"), kwargs.get("include_files"))
+        return await _erase_all(kwargs.get("owner_agent"), kwargs.get("quote"), kwargs.get("include_files"),
+                                kwargs.get("for_good"))
+
+    elif action in ("delete_conversation", "undo_erase_all", "delete_erased_copy"):
+        from . import conversations as _conv
+        _agent = kwargs.get("owner_agent")
+        if action == "delete_conversation":
+            return await _conv.delete_conversation(_agent, kwargs.get("conversation"))
+        if action == "undo_erase_all":
+            return await _conv.undo_erase_all(_agent, kwargs.get("which"))
+        return await _conv.delete_erased_copy(_agent, kwargs.get("quote"))
 
     elif action == "update_profile":
         # NOT a knowledge_base action. `update_profile` is advertised as its

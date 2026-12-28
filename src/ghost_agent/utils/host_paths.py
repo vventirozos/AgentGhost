@@ -421,7 +421,8 @@ def write_bytes_atomic_under(root, path, data: bytes, *, mode: Optional[int] = N
     to the same fd — a parent swapped for a link cannot move the write onto
     the host. A LINK at the leaf is replaced by the file (the link itself, never
     its target). ``keep_mode`` keeps an existing regular file's permission
-    bits; ``mode`` (default 0o644) applies to a new file. Raises
+    bits; ``mode`` (default 0o644) applies to a new file. ``data`` may be an open
+    binary file: it is written piece by piece, never held whole (§5BA). Raises
     ``OSError``/``ValueError`` on refusal."""
     import secrets as _secrets
     with pinned_parent(root, path, create_dirs=create_dirs) as (dfd, name):
@@ -438,10 +439,11 @@ def write_bytes_atomic_under(root, path, data: bytes, *, mode: Optional[int] = N
         fd = os.open(tmp, flags, 0o600, dir_fd=dfd)
         try:
             try:
-                view = memoryview(data)
-                while view:
-                    n = os.write(fd, view)
-                    view = view[n:]
+                for piece in iter(lambda: data.read(1 << 20), b"") if hasattr(data, "read") else (data,):
+                    view = memoryview(piece)
+                    while view:
+                        n = os.write(fd, view)
+                        view = view[n:]
                 os.fchmod(fd, want)
                 tmp_id = (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
             finally:

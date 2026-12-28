@@ -299,6 +299,8 @@ def _kw(call, name):
 #: sandbox. Short by construction: this is the same shape as the four-file
 #: list that let round 2's three readers hide, so every entry needs a reason.
 TREE_OP_ALLOWLIST = {
+    ("src/ghost_agent/core/erased_copies.py", "copy"):
+        "§5BA: one file of GHOST_HOME/system (is_file, the agent's own) into the kept copy of an erase, at boot",
     # §4MN: the store snapshot. `system/` is the AGENT's own state, never
     # model-writable (the model's tree is `sandbox/`, which `_copy_sandbox`
     # copies with copytree_nofollow); the verify step copies the snapshot's

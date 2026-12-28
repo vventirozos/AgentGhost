@@ -11,7 +11,10 @@ any store is opened, under the single-writer lock. A crash or a power cut in bet
 
 Why a KEEP list and not a list of stores: a store added next month is erased without anyone remembering this file. Only
 what is named below stays. In the data folder's TOP level it is the other way round (only known names are touched): the
-owner may keep things of their own there."""
+owner may keep things of their own there.
+
+§5BA: before anything is deleted it is MOVED into `erased_copies/` (core/erased_copies.py) and kept 7 days, so an erase
+the owner did not mean can be undone; ``for_good`` skips that. What the move could not take is deleted here as before."""
 from __future__ import annotations
 
 import asyncio
@@ -109,10 +112,14 @@ def quotes_the_owner(quote, message) -> bool:
     return any(i + len(q) in edges and words[i:i + len(q)] == q for i in edges)
 
 
-def request(home: Path, include_files: bool) -> None:
+def request(home: Path, include_files: bool, for_good: bool = False) -> None:
     from ..utils.json_store import write_json_atomic
+    from . import erased_copies as EC
+    (home / "system" / EC.RESTORE_NAME).unlink(missing_ok=True)       # the later word counts
+    now = time.time()
     write_json_atomic(home / "system" / REQUEST_NAME,
-                      {"home": str(home.resolve()), "include_files": bool(include_files), "at": time.time()})
+                      {"home": str(home.resolve()), "include_files": bool(include_files), "at": now,
+                       "for_good": bool(for_good), "copy": EC.new_id(home, now)})
 
 
 # ── the erasing, at boot ───────────────────────────────────────────────
@@ -465,12 +472,13 @@ def _strip_project_maps(home: Path, until: Optional[float] = None) -> None:
         raise OSError("; ".join(stuck))
 
 
-def _remove_change_logs(home: Path, failed: Optional[list] = None) -> None:
+def _remove_change_logs(home: Path, failed: Optional[list] = None, keep=None) -> None:
     """The agent's own PROJECT_CHANGES.md in each project folder quotes every request; the next change writes it anew.
     Its earlier versions go too. A file of that name without the agent's header is the owner's and stays. In the
     workspace through the pinned walk: a program in the container may still run.
     ``failed`` (§5AS r2): a file that could not be removed is named there by its own path, so a later start
-    tries that file and no other (a second pass over every project would take what was written since)."""
+    tries that file and no other (a second pass over every project would take what was written since).
+    ``keep``: called with an earlier version before it goes (the log itself is written anew from the database)."""
     from ..memory.projects import CHANGES_FILE_HEADER, ProjectStore
     from ..utils.host_paths import read_capped, unlink_under
     box, kept, name, stuck = home / "sandbox", home / "system" / "file_versions", ProjectStore.CHANGELOG_NAME, []
@@ -485,6 +493,8 @@ def _remove_change_logs(home: Path, failed: Optional[list] = None) -> None:
             if ours and root == box:
                 _rewrite_protected(box, log, None)      # r3: a RELEASED project's log is write-protected
             elif ours:
+                if keep:
+                    keep(log)
                 unlink_under(root, log)
         except (OSError, ValueError) as exc:
             if ours and failed is not None:     # known to be the agent's own file: by its path
@@ -558,7 +568,7 @@ MAPS_STEP = "some PROJECT_MAP.md files, which quote past requests"
 NOT_AGAIN = ("system", "system/memory", "sandbox", f"system/{LOG_NAME}", CHANGE_LOGS_STEP)
 
 
-def _finish(system: Path, report: dict, again: Optional[dict] = None) -> dict:
+def _finish(system: Path, report: dict, again: Optional[dict] = None, marker: str = REQUEST_NAME) -> dict:
     """The report is on disk before the request is taken off: a start that ends in between loses neither.
     ``again``: the request for the next start (what failed, and how many starts have tried) — written in
     place of the old one, which is otherwise removed."""
@@ -575,7 +585,7 @@ def _finish(system: Path, report: dict, again: Optional[dict] = None) -> dict:
             # §5AS r2 (F2-m6): the old request would stay, and it asks for EVERYTHING: erased again at every start
             logger.error("erase: what is left could not be noted for the next start, so it is not tried again (%s)", exc)
     try:
-        (system / REQUEST_NAME).unlink(missing_ok=True)
+        (system / marker).unlink(missing_ok=True)
     except OSError as exc:
         logger.error("erase: the request could not be taken off (%s)", exc)
     return report
@@ -593,7 +603,11 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
     §5AS (F7): what could not be removed is TRIED AGAIN at the next start, and only that: the request stays on
     disk with the failed paths (a second full erase would take what the owner did since). After ``MAX_STARTS``
     starts it stops, and the report names every path that is still there."""
+    from . import erased_copies as EC
     home = Path(home)
+    undone = EC.run_restore(home)
+    if undone is not None:
+        return undone
     system = home / "system"
     marker = system / REQUEST_NAME
     try:
@@ -620,6 +634,14 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
         since = 0.0
     er = _Eraser(home, files)
     box = home / "sandbox"
+    aside = None                                # §5BA: where this erase puts what it takes; None: deleted at once
+    if retry is None and req.get("for_good") is not True:
+        cid = str(req.get("copy") or "")
+        aside = er.attempt("the copy for an undo", lambda: EC.Aside(er, EC.open_copy(
+            home, cid if EC.valid_id(cid) else EC.new_id(home, time.time()), kind="erase", files=files,
+            expires=time.time() + EC.KEEP_S)))
+        if aside is None:
+            er.failed.clear()                   # the owner's word is the erase: it goes on, and says there is no copy
     spared = {system / n for n in (*OFFSET_FILES, LOG_NAME)} | {system / "memory"}
 
     def sweep_system():
@@ -642,6 +664,12 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
         er.attempt("the sandbox container", _discard_container, box)
         if len(er.failed) == n:
             quiet.append(True)
+        if aside is not None:                   # before the protection is lifted: the kept copy keeps it
+            if quiet and box.is_dir() and not os.access(box, os.R_OK | os.W_OK | os.X_OK):
+                er.attempt("sandbox", os.chmod, box, 0o700)
+            for p in er.listing(box):
+                aside.entry(p, bool(quiet))
+        if quiet:
             # a later start lifts the protection of each listed path only (`_Eraser.again`), not of the whole
             # workspace: a project released since stays protected
             if retry is None and box.is_dir():
@@ -659,10 +687,22 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
         "the requests noted in system/memory/projects.db": lambda: er.attempt(
             "the requests noted in system/memory/projects.db", _strip_projects, system / "memory" / "projects.db",
             since),
-        CHANGE_LOGS_STEP: lambda: er.attempt(CHANGE_LOGS_STEP, _remove_change_logs, home, er.failed),
+        CHANGE_LOGS_STEP: lambda: er.attempt(CHANGE_LOGS_STEP, _remove_change_logs, home, er.failed,
+                                             aside.copy if aside is not None else None),
         MAPS_STEP: lambda: er.attempt(MAPS_STEP, _strip_project_maps, home, since),
     }
     if retry is None:
+        if aside is not None:
+            for name in OFFSET_FILES:
+                aside.copy(system / name)
+            aside.log(system / LOG_NAME)
+            for p in [q for q in er.listing(system) if q not in spared] + er.listing(system / "memory") + [
+                    home / name for name in TOP_LEVEL]:
+                aside.take(p)
+            if not files:
+                aside.database(system / "memory" / "projects.db")
+                for name in SANDBOX_RECORDS:
+                    aside.entry(box / name, False)
         steps["the reading positions"]()
         steps[f"system/{LOG_NAME}"]()
         _empty_streams(streams)
@@ -702,13 +742,22 @@ def run_if_requested(home, streams=()) -> Optional[dict]:
     left = [f for f in failed if not f.endswith(FINAL_NOTES) and f not in NOT_AGAIN]
     final = not left or starts >= MAX_STARTS
     report = {"ok": True, "gone": er.gone, "failed": failed, "files": files, "starts": starts, "final": final}
+    if retry is None:
+        report.update(EC.after_erase(home, aside) if aside is not None or req.get("for_good") is True
+                      else {"not_kept": ["everything"]})
+    else:
+        report.update({k: req[k] for k in ("until", "not_kept") if k in req})
     again = None if final else {"home": req["home"], "include_files": files, "at": req.get("at"),
                                 "retry": left, "starts": starts, "gone": er.gone,
-                                "tried_at": time.time() if retry is None else since}
+                                "tried_at": time.time() if retry is None else since,
+                                **{k: report[k] for k in ("until", "not_kept") if k in report}}
     return _finish(system, report, again)
 
 
 def summary(report: dict) -> str:
+    from . import erased_copies as EC
+    if report.get("undo"):
+        return EC.summary(report)
     if not report["ok"]:
         return ("Nothing was erased: the erase request found at start-up was damaged or made for another data folder. "
                 "Ask again if you still want it.")
@@ -716,6 +765,7 @@ def summary(report: dict) -> str:
            "skills, backups and logs. " + ("Your projects and files too." if report["files"]
                                           else "Your projects and files were kept, without the "
                                           "history of what you asked for in them."))
+    out += EC.how_to_undo(report)
     if report["failed"]:
         # §5AS (F7): every one of them (it named four of N, and the report was deleted once that was said)
         n, starts = len(report["failed"]), int(report.get("starts") or 1)

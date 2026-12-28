@@ -274,6 +274,9 @@ _VERBS: Dict[str, Tuple[str, str]] = {
     "knowledge_base.list_docs": _v("listed the documents"),
     "knowledge_base.reset_all": _v("cleared the documents"),
     "knowledge_base.erase_all": _v("prepared to delete everything on record"),
+    "knowledge_base.delete_conversation": _v("deleted a conversation", "deleted {n} conversations"),
+    "knowledge_base.undo_erase_all": _v("prepared to undo the erase"),
+    "knowledge_base.delete_erased_copy": _v("deleted the kept copy of the erased data"),
     "knowledge_base.keep": _v("kept a document", "kept {n} documents"),
     # ── browser ──
     "browser": _v("used the browser"),
