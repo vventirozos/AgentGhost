@@ -89,7 +89,9 @@ async def test_three_steps_without_progress_rest_until_tomorrow_without_asking(s
         res = await advance_unattended(ctx, pid)
     m = _meta(store, pid)
     assert len(ran) == 3 and res.classification == "blocked" and res.summary.startswith("resting until tomorrow")
-    assert m["autopilot"] is True and not m.get("autopilot_paused") and notes == []
+    assert m["autopilot"] is True and not m.get("autopilot_paused")
+    # §5AZ: nothing about the rest; the same task three times without progress is closed FAILED and told once
+    assert len(notes) == 1 and "FAILED" in notes[0][1]
     assert len(store.list_events(pid, event_type="autopilot_resting")) == 1     # one quiet line a day
     monkeypatch.setattr(PA, "_today", lambda: "2999-01-01")                     # the next day
     await advance_unattended(ctx, pid)
@@ -305,7 +307,7 @@ async def test_a_resting_project_is_not_advanced_by_a_background_run_and_says_no
     for _ in range(3):
         b = await PA.advance_many(ctx, pid, max_tasks=None, owner_requested=False, stop_on_fail=False)
         assert b.stop_reason == "budget_or_inactive"
-    assert len(ran) == 3 and notes == []
+    assert len(ran) == 3 and len(notes) == 1 and "FAILED" in notes[0][1]     # §5AZ: the stuck task, once; not the rest
 
 
 async def test_the_owners_off_switch_stops_a_running_background_batch(store, ctx, notes, monkeypatch):
@@ -518,7 +520,8 @@ async def test_a_crashed_build_reopens_its_task_and_three_crashes_rest(store, ct
     for _ in range(2):
         await advance_unattended(ctx, pid, tool_runner=_runner, coding_executor=_executor(raise_=True))
     m = _meta(store, pid)
-    assert m["autopilot"] is True and m["no_progress_streak"] == 3 and notes == []      # §4UL: rests
+    assert m["autopilot"] is True and m["no_progress_streak"] == 3                       # §4UL: rests
+    assert store.get_task(tids[0])["status"] == "FAILED" and len(notes) == 1             # §5AZ: told once
     res = await advance_unattended(ctx, pid, tool_runner=_runner, coding_executor=_executor(raise_=True))
     assert res.summary.startswith("resting until tomorrow")
 

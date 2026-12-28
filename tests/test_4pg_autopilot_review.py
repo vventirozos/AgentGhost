@@ -300,8 +300,7 @@ def test_the_digest_sees_an_old_failure_behind_many_newer_events(tmp_path):
     finally:
         event_origin_context.reset(tok)
     res = summarize_since(store, 0)
-    assert any("boom" in str(l) or "fail" in str(l).lower() for l in (res.milestones or [])) or res.failed >= 1 \
-        if hasattr(res, "failed") else any("fail" in str(l).lower() for l in (res.milestones or []))
+    assert len(res.failed) == 1 and "boom" in res.failed[0][1]      # §5AZ: its own line, with the cause
     evs = store.list_events(pid, limit=500, since_id=0)
     assert len(evs) >= 71 and store.list_events(pid, limit=500, since_id=evs[0]["id"]) == []
 

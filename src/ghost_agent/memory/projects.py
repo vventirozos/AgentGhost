@@ -484,6 +484,32 @@ def request_root(rid: str) -> str:
     return cur
 
 
+#: §5AZ: who writes with nobody there (the labels of `utils.logging.request_origin_label`)
+_UNATTENDED_LABELS = frozenset({"autopilot", "scheduled", "job", "sub-agent", "self-play"})
+#: §5AZ: the project statuses only the owner sets — and only the owner takes back
+_OWNER_SET = frozenset({"PAUSED", "DONE"})
+#: §5AZ: one row per autopilot attempt that left a task where it was (`project_advancer._book_attempt`); the rows
+#: go when the task closes or waits, and when the owner edits it
+TASK_ATTEMPT_EVENT = "task_attempt"
+_TASK_CONTENT_COLS = ("description", "kind", "dependency_type", "postconditions_json", "constraints_json",
+                      "alternatives_json", "depends_on_json")
+
+
+def _writer_label() -> str:
+    try:
+        from ..utils.logging import request_origin_label
+        return request_origin_label()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _may_reopen(prev: str) -> bool:
+    """§5AZ: may this write take a project out of ``prev`` because open work appeared in it? PAUSED and DONE are the
+    owner's word: unattended work adds its task and leaves them. FAILED, NEEDS_USER and BLOCKED are the roll-up's
+    own reading of the tasks, so new open work changes them whoever adds it."""
+    return prev not in _OWNER_SET or _writer_label() not in _UNATTENDED_LABELS
+
+
 def _sweep_request_id() -> str:
     try:
         from ..utils.logging import request_id_context
@@ -2852,8 +2878,8 @@ class ProjectStore:
                 # non-ACTIVE) — the same unreachable-work trap fixed for
                 # DONE on 2026-07-11. ARCHIVED and RELEASED stay excluded:
                 # deliberate end-states, resurrect explicitly.
-                if prev in ("DONE", "FAILED", "PAUSED", "NEEDS_USER",
-                            "BLOCKED"):
+                if (prev in ("DONE", "FAILED", "PAUSED", "NEEDS_USER",
+                             "BLOCKED") and _may_reopen(prev)):
                     cur = conn.execute(
                         "UPDATE projects SET updated_at = ?, status = 'ACTIVE' "
                         "WHERE id = ? AND status = ?",
@@ -2878,8 +2904,8 @@ class ProjectStore:
             # §4UM: new planned work on a ready project — it is "working" again, and the next finish fires the
             # clean-up again; the finish retired the constraints, the new work re-arms them
             self._clear_planned_done(project_id)
-            if not reopened_from:
-                self.rearm_done_constraints(project_id, reason="task added")
+            if not reopened_from and str((self.get_project(project_id) or {}).get("status") or "").upper() != "DONE":
+                self.rearm_done_constraints(project_id, reason="task added")     # (§5AZ: not in one that stays closed)
         return task_id
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -3029,8 +3055,15 @@ class ProjectStore:
                 # EVERY close path (a task turn, the owner's console, the advancer)
                 conn.execute("DELETE FROM project_events WHERE task_id = ? AND type = 'task_edits'", (task_id,))
             row = conn.execute(
-                "SELECT project_id FROM tasks WHERE id = ?", (task_id,)
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
+            if row and (new_status in ("DONE", "FAILED", "CANCELLED", "NEEDS_USER", "BLOCKED")
+                        or (_writer_label() == "owner"
+                            and any(row[c] != pre.get(c) for c in _TASK_CONTENT_COLS if c in pre))):
+                # §5AZ: the task closed, waits for someone, or the owner changed what it asks: its earlier
+                # attempts say nothing about the next one
+                conn.execute("DELETE FROM project_events WHERE task_id = ? AND type = ?",
+                             (task_id, TASK_ATTEMPT_EVENT))
             if row:
                 conn.execute(
                     "UPDATE projects SET updated_at = ? WHERE id = ?",
@@ -3062,7 +3095,7 @@ class ProjectStore:
                 # status enum omits ACTIVE, so the revived task was
                 # permanently unreachable. ARCHIVED/RELEASED stay excluded
                 # (deliberate end-states), same as add_task.
-                if prev in ("DONE", "FAILED", "PAUSED", "NEEDS_USER", "BLOCKED"):
+                if prev in ("DONE", "FAILED", "PAUSED", "NEEDS_USER", "BLOCKED") and _may_reopen(prev):
                     rcur = conn.execute(
                         "UPDATE projects SET status = 'ACTIVE', updated_at = ? "
                         "WHERE id = ? AND status = ?",
@@ -5058,6 +5091,22 @@ class ProjectStore:
         except Exception:  # noqa: BLE001
             d["payload"] = {}
         return d
+
+    def list_task_events(self, project_id: str, task_id: str, event_type: str) -> List[Dict[str, Any]]:
+        """§5AZ: every event of ``event_type`` of ONE task, oldest first."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM project_events WHERE project_id = ? AND task_id = ? AND type = ? ORDER BY id",
+                (_canon_id(project_id), _canon_id(task_id), str(event_type))).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["payload"] = json.loads(d.pop("payload_json") or "{}")
+            except Exception:  # noqa: BLE001
+                d["payload"] = {}
+            out.append(d)
+        return out
 
     def prune_task_events(self, project_id: str, task_id: str, event_type: str,
                           keep_id: Optional[int] = None) -> int:

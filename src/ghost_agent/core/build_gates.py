@@ -94,7 +94,7 @@ async def constraint_gate(context, constraints: List[str],
     Returns ``(ok, reason)`` — ``ok=False`` means a CONFIRMED violation and
     ``reason`` carries the constraint + evidence for the retry feedback.
     Fails open (``ok=True``) when there is nothing to judge or the LLM call
-    fails.
+    fails; a call put off for the owner's request raises `BackgroundDeferred`.
     """
     constraints = [str(c).strip() for c in (constraints or []) if str(c).strip()]
     if not constraints or not files:
@@ -163,7 +163,7 @@ async def constraint_gate(context, constraints: List[str],
     # property this function is built around — a small model's veto is not
     # trusted alone — was destroyed exactly when the infrastructure was
     # degraded (LLM review R2 lens C, with an executable proof).
-    from .llm import served_leg, OffMainNodeUnavailable
+    from .llm import BackgroundDeferred, served_leg, OffMainNodeUnavailable
 
     screened_off_main = False
 
@@ -223,6 +223,10 @@ async def constraint_gate(context, constraints: List[str],
 
     try:
         content = await _ask(use_worker=True)
+    except BackgroundDeferred:
+        # §5AZ: every call of an idle task turn is a background one (`coding_loop._BackgroundOnlyLLM`, whatever
+        # ``is_background`` says here). Put off for the owner's request, the check has NOT run: not a pass
+        raise
     except Exception as e:  # noqa: BLE001 — gate must fail open on infra errors
         logger.debug("constraint_gate LLM call failed (fail-open): %s", e)
         return True, ""
@@ -243,6 +247,8 @@ async def constraint_gate(context, constraints: List[str],
         # the same model the same question twice.)
         try:
             confirm = _parse_verdict(await _ask(use_worker=False))
+        except BackgroundDeferred:
+            raise
         except Exception as e:  # noqa: BLE001
             logger.debug("constraint_gate confirm failed (fail-open): %s", e)
             return True, ""

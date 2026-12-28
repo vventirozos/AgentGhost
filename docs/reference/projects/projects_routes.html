@@ -96,7 +96,7 @@
   <h2 id="4su">&sect;4SU Phase 0 (2026-11-02)</h2>
   <ul>
     <li><code>PATCH /{pid}/tasks/{tid}</code> with <code>status=DONE</code> is the owner's own click, so it passes <code>human_approved=True</code>: it closed a <code>HUMAN_GATE:</code> task directly while the agent's own closes needed a later owner request. Since &sect;4UK (2026-11-12) no gate parks a task, so the flag changes nothing.</li>
-    <li><code>POST /{pid}/advance</code> answers 409 while an unattended autopilot step is running on the project, the same rule as the tool's <code>autoadvance</code> (&sect;4PG R1-1). It used to build in the same workspace beside it.</li>
+    <li><code>POST /{pid}/advance</code> answers 409 while an unattended autopilot step is running on the project, the same rule as the tool's <code>autoadvance</code> (&sect;4PG R1-1). It used to build in the same workspace beside it. Since &sect;5AZ (2026-12-28) the step also marks the project like an owner batch (<code>owner_batch_in_flight</code>): a second advance, or one while a batch of yours runs, is a 409, and an autopilot step does not start beside it.</li>
   </ul>
 
   <h2 id="4su-p1">&sect;4SU Phase 1 (2026-11-02)</h2>

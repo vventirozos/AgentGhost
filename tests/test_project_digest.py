@@ -31,7 +31,8 @@ def test_summarize_counts_advances_and_needs_user(store):
     pid = store.create_project("My Project")
     tid = store.add_task(pid, "build the thing")
     store.log_event(pid, tid, "autoadvance_step", {})
-    store.log_event(pid, tid, "autoadvance_needs_user", {"description": "approve the deploy"})
+    # (another task: one task has one line, its newest end — §5AZ)
+    store.log_event(pid, store.add_task(pid, "deploy"), "autoadvance_needs_user", {"description": "approve the deploy"})
     store.log_event(pid, None, "some_unrelated_event", {})  # advances watermark, not counted
     res = summarize_since(store, 0)
     assert res.advanced == 1
@@ -49,7 +50,7 @@ def test_needs_user_desc_falls_back_to_task(store):
     res = summarize_since(store, 0)
     assert len(res.needs_user) == 1
     title, desc = res.needs_user[0]
-    assert desc == "the original task description"
+    assert desc == "the original task description — deletes prod"      # §5AZ: and what it waits for
 
 
 def test_watermark_gates_repeats(store):
