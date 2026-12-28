@@ -1701,6 +1701,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             body["_history_refresh"] = _history_refresh
 
     _persisted = False
+    _turn_id = ""                       # the id the agent gave a request that came without one
 
     async def _persist_session(assistant_text: str, prefix_len: int = 0) -> None:
         """Append this turn (new user messages + the reply) to the session.
@@ -1736,7 +1737,7 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
             assistant_text, prefix_len = "", 0
         # §5BA: what was saved from the owner's file is named, also in a reply that broke off before its end
         from ..utils.provenance import saved_from_file_line
-        _saved = saved_from_file_line(request_id)
+        _saved = saved_from_file_line(request_id or _turn_id)
         if _saved and _saved.strip() not in str(assistant_text or ""):
             assistant_text = str(assistant_text).rstrip() + _saved if str(assistant_text or "").strip() else _saved.strip()
         # queued messages the turn READ belong before its reply: [u1, q1, a]
@@ -1818,9 +1819,10 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         """The turn. §5AU: a finished reply is stored from here, in the step that frees the
         turn lock, so the next request finds it whether or not this one's client reads.
         When only the checks after the answer broke, the answer is the reply, and says so."""
-        nonlocal _kept_answer
+        nonlocal _kept_answer, _turn_id
         try:
             _out = await _turn_or_its_answer()
+            _turn_id = str(_out[2] or "")
         except BaseException as e:
             _kept_answer = str(getattr(e, "ghost_kept", "") or "")
             if _my_write is not None:
@@ -1838,8 +1840,6 @@ async def chat_proxy(request: Request, background_tasks: BackgroundTasks):
         return _out
 
     async def _turn_or_its_answer():
-        nonlocal request_id
-        request_id = request_id or str(uuid.uuid4())[:8]        # the agent's own format: the store asks by it
         try:
             return await agent.handle_chat(body, background_tasks, request_id=request_id)
         except Exception as e:  # noqa: BLE001 — re-raised unless the answer exists
