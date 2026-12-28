@@ -589,7 +589,7 @@ def on_job_missed(scheduler, event) -> None:
     job_id = str(getattr(event, "job_id", "") or "").split("__")[0]
     try:
         rec = _load_task_store().get(job_id)
-        if not isinstance(rec, dict) or rec.get("kind") == "watch":
+        if not isinstance(rec, dict):
             return
         now = time.time()
         if _schedule_missed_fire(scheduler, job_id, rec, now):

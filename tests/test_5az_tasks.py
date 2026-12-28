@@ -111,11 +111,11 @@ async def world(tmp_path, monkeypatch):
         return w
     yield boot
     for w in up:
-        t = getattr(w.ctx, "_task_store_retry", None)
-        if t is not None:
-            t.cancel()
         if w.s.running:
             w.s.shutdown(wait=False)
+    for t in asyncio.all_tasks():
+        if t.get_name() == "task-store-retry":
+            t.cancel()
     await asyncio.sleep(0)
 
 
@@ -399,11 +399,13 @@ async def test_a_fire_the_machine_slept_through_runs_once(world, expr):
 
 
 async def test_a_late_watch_only_polls_again(world):
+    """Fails where a missed poll was made up for by running the reaction, whatever the condition."""
     now = time.time()
     w = await world(box=_Box(("", 1)))
-    jid = await _watch(w)
-    T.on_job_missed(w.s, SimpleNamespace(job_id=jid, scheduled_run_time=now - 900))
-    assert _ids(w) == {jid}
+    _put(w.store, a=_rec("interval:3600", now, created=now - 86400 - 900, kind="watch", check_command="check"))
+    T.on_job_missed(w.s, SimpleNamespace(job_id="a", scheduled_run_time=now - 900))
+    T.restore_persisted_tasks(w.s)
+    assert _ids(w) == {"a"} and not w.log.rows
 
 
 async def test_the_scheduler_reads_the_wall_clock_every_minute(world):

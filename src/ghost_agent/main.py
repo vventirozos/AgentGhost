@@ -2277,8 +2277,8 @@ async def lifespan(app):
         try:
             _tools_tasks.restore_persisted_tasks(_sched)
             if _tools_tasks._STORE_STATE["unreadable"]:
-                # held by the context: a task nobody references may be collected
-                context._task_store_retry = asyncio.create_task(_tools_tasks.restore_when_readable(_sched))
+                from .utils.logging import spawn_bg as _spawn_bg_ts
+                _spawn_bg_ts(_tools_tasks.restore_when_readable(_sched), name="task-store-retry", service=True)
         except Exception as _tre:  # noqa: BLE001
             logger.warning("scheduled-task restore failed: %s", _tre)
         pretty_log(
