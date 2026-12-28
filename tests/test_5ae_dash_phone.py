@@ -103,6 +103,7 @@ def test_the_cloud_has_the_page_to_itself(phone, width, height):
     assert pg.evaluate("document.documentElement.scrollWidth") <= width
 
 
+@pytest.mark.painted
 def test_a_tool_shows_as_its_shape_and_its_colour_all_over_the_cloud(phone):
     red = phone(seed="?seed=7")
     red.evaluate("__pass(2)")
@@ -120,6 +121,7 @@ def test_a_tool_shows_as_its_shape_and_its_colour_all_over_the_cloud(phone):
         assert now == pytest.approx(was, abs=.08), "red again"
 
 
+@pytest.mark.painted
 def test_two_tools_at_once_blend_and_a_failure_turns_the_cloud_red(phone):
     pg = phone(seed="?seed=7")                       # another cloud at every load has other shares of colour
     seen = {}
@@ -229,6 +231,7 @@ def test_taps_go_between_the_cloud_and_the_conversation(phone):
     pg.evaluate("__scene()")
     pg.evaluate(KEYBOARD, [SEEN, 0, False])
     pg.wait_for_function("document.body.classList.contains('typing')")
+    pg.wait_for_function("document.elementFromPoint(200, 66)?.closest('#chat')")     # it slides there; before, the tap hits the cloud
     pg.touchscreen.tap(200, 66)                      # only puts the keyboard away
     pg.wait_for_timeout(300)
     assert pg.evaluate(read) is True

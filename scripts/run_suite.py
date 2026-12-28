@@ -66,9 +66,21 @@ def _per_file(xml_path: Path):
     return per_file, per_test
 
 
+def _times_file() -> Path:
+    """The recorded times; a git worktree has none of its own (the file is not in git) and reads the main checkout's."""
+    if TIMES.exists():
+        return TIMES
+    try:
+        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT,
+                                capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return TIMES
+    return Path(common).parent / TIMES.name if common else TIMES
+
+
 def _longest_first(files):
     try:
-        times = json.loads(TIMES.read_text())
+        times = json.loads(_times_file().read_text())
     except (OSError, ValueError):
         return files
     return sorted(files, key=lambda f: -times.get(f, float("inf")))
@@ -119,8 +131,8 @@ def main() -> int:
                GHOST_API_KEY=(os.environ.get("GHOST_API_KEY") or "").strip() or "x",
                PYTHONPATH="src:.")
     env.pop("FORCE_COLOR", None)
-    if TIMES.exists():
-        env["GHOST_SUITE_ORDER"] = str(TIMES)
+    if (times := _times_file()).exists():
+        env["GHOST_SUITE_ORDER"] = str(times)
     # loadgroup + conftest's per-file groups = loadfile, except the few files
     # conftest `_SPLIT_FILES` deals into several groups (see there)
     cmd = [PY, "-m", "pytest", *files, "-n", str(a.n), "--dist", "loadgroup",

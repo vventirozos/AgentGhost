@@ -223,8 +223,9 @@ async def turn(r, messages, rid, member=False):
 
 
 @both
-@pytest.mark.parametrize("window,words", [(SMALL, 90000), (LIVE, 1300000)])
-@pytest.mark.parametrize("rid,member", [("sub-7", False), ("sched-news", False), ("job-3", False), ("r9", True)])
+@pytest.mark.parametrize("rid,member,window,words", [
+    ("sub-7", False, SMALL, 90000), ("sched-news", False, SMALL, 90000), ("job-3", False, SMALL, 90000), ("r9", True, SMALL, 90000),
+    ("sched-news", False, LIVE, 1300000)])                       # 9 s: the size of the live window once, not per kind of caller
 async def test_where_nobody_reads_the_refusal_the_request_is_cut_and_the_model_told(loop, profile, window, words, rid, member):
     """World where it fails: a scheduled task's result, a sub-agent's answer or a channel reply is "your message is too
     long, send it in smaller parts"; or the model works on two ends of a text as if they were all of it."""

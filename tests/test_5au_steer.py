@@ -109,8 +109,10 @@ async def drive(monkeypatch, tmp_path, sc, *, agent=None, rid="web-au1", message
         shown = None
         if not isinstance(final, str):
             shown = "".join([_text_of(f) async for f in final])
-    for _ in range(20):
+    for i in range(20):                              # what the turn left running; 20 full rounds cost 40 s a file
         await asyncio.sleep(0.01)
+        if i and len(asyncio.all_tasks()) == 1:
+            break
     monkeypatch.setattr(A, "pretty_log", real)
     rows = list(ctx.trajectory_collector.iter_trajectories())
     return SimpleNamespace(final=(final if shown is None else shown).strip(), streamed=shown is not None, model=model,

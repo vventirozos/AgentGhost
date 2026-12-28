@@ -2,6 +2,7 @@ import atexit
 import itertools
 import json
 import pytest
+import functools
 import os
 import shutil
 import signal
@@ -1310,7 +1311,7 @@ def _labs_host_id_memo():
 #   simulated close re-reads every day so far). Every test builds its own home
 #   under tmp_path; the autouse `_fresh` clears `character._MEMO`; module-level
 #   names are read-only tables; its patches go through monkeypatch.
-_SPLIT_FILES = {"test_interface_bargein_page.py": 4, "test_4xn_character.py": 4}
+_SPLIT_FILES = {"test_interface_bargein_page.py": 10, "test_4xn_character.py": 4}
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -1347,3 +1348,36 @@ def pytest_collection_modifyitems(config, items):
         else:
             group = rel
         item.add_marker(pytest.mark.xdist_group(group))
+
+
+# ── page tests: the scene runs, its pixels are not painted (2026-12-28) ────
+# Headless Chromium paints WebGL on the CPU: ONE page kept ~11 cores busy (190 CPU seconds for a 17 s test), so page tests
+# slowed every worker of the suite. The scene's own code, shaders and clock still run; only the draw calls do nothing. A
+# test that looks at the picture itself says so: @pytest.mark.painted.
+_NO_PAINT = """for (const C of [self.WebGLRenderingContext, self.WebGL2RenderingContext]) if (C)
+  for (const n of ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'drawRangeElements'])
+    if (C.prototype[n]) C.prototype[n] = function () {};"""
+_paint = {"on": False}
+
+
+def _skip_painting():
+    api = sys.modules.get("playwright.sync_api")
+    if api is None or getattr(api.Browser, "_ghost_no_paint", False):
+        return
+    for name in ("new_context", "new_page"):
+        def wrap(real):
+            @functools.wraps(real)
+            def opened(self, *a, **k):
+                out = real(self, *a, **k)
+                if not _paint["on"]:
+                    out.add_init_script(_NO_PAINT)
+                return out
+            return opened
+        setattr(api.Browser, name, wrap(getattr(api.Browser, name)))
+    api.Browser._ghost_no_paint = True
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _paint["on"] = item.get_closest_marker("painted") is not None
+    _skip_painting()
