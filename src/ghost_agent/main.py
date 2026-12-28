@@ -1198,7 +1198,9 @@ async def _resume_after_job(context, entry) -> bool:
     except asyncio.CancelledError:
         # §5AZ r3: a stop by the owner arrives here too (a queued turn, a forced stop): that one is over
         from .core.turns import get_turn_registry
-        if not get_turn_registry(context.agent).task_was_stopped(asyncio.current_task()):
+        if get_turn_registry(context.agent).task_was_stopped(asyncio.current_task()):
+            await _record_unfollowed(context, entry, "but its follow-up turn was stopped before it said anything")
+        else:
             _RESUMED_JOBS.discard(jid)
         raise
     except Exception:  # noqa: BLE001 — a failed wake must not kill the reaper
@@ -2313,6 +2315,14 @@ async def lifespan(app):
                 return
             if _tools_tasks.should_defer_scheduled_task(
                     getattr(context, "llm_client", None)):
+                # soon again, not at the next tick: a watch whose ticks always met another run never checked at all
+                try:
+                    from datetime import datetime as _dtw, timedelta as _tdw, timezone as _tzw
+                    _soon, _wjob = _dtw.now(_tzw.utc) + _tdw(seconds=20), _sched.get_job(job_id)
+                    if _wjob is not None and _wjob.next_run_time and _wjob.next_run_time > _soon:
+                        _sched.modify_job(job_id, next_run_time=_soon)
+                except Exception:  # noqa: BLE001 — stopped meanwhile: its next tick decides
+                    logger.debug("watch %s: check not moved up", job_id, exc_info=True)
                 return
             _made = rec.get("created_at")          # §5AZ: this watch, not a later one of the same name
             _errs = (job_id, _made)

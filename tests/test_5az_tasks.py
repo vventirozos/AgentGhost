@@ -1069,3 +1069,22 @@ async def test_a_run_that_notified_the_owner_itself_pages_once(world, tmp_path):
     assert await pages("notifies, cut") == ["agent_message"]
     assert await pages("fails") == []                        # still failing: told already
     assert await pages("quiet") == ["scheduled_task"]
+
+
+async def test_a_watch_that_meets_another_run_is_tried_again_soon(world):
+    """Fails where a watch put off for another run waits for its next tick: with a task every minute and ticks that
+    always met it, the watch never checked at all."""
+    box = _Box()
+    w = await world(box=box)
+    jid = await _watch(w)
+    w.s.modify_job(jid, next_run_time=dt.datetime.now(UTC) + dt.timedelta(seconds=50))
+    w.ctx.llm_client.foreground_requests = 1
+    await w.ns["_run_watch_condition"](jid)
+    soon = w.s.get_job(jid).next_run_time
+    assert not w.agent.calls and soon <= dt.datetime.now(UTC) + dt.timedelta(seconds=20)
+    await w.ns["_run_watch_condition"](jid)                      # never put later than it stands
+    assert w.s.get_job(jid).next_run_time <= soon
+    w.ctx.llm_client.foreground_requests = 0
+    await _fire(w, jid)
+    assert len(w.agent.calls) == 1
+    assert w.s.get_job(jid).next_run_time > dt.datetime.now(UTC) + dt.timedelta(seconds=40)      # its own rhythm again

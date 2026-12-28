@@ -48,6 +48,12 @@ def main(argv=None) -> int:
         return 0 if done else 1
     if a.restore:
         res = restore_memory(Path(os.environ.get("GHOST_HOME", os.path.expanduser("~/Data/AI/Data/"))), Path(a.restore))
+        if res.get("ok"):
+            left = sorted(p.name for p in Path(a.restore).iterdir() if p.name not in ("memory", "MANIFEST.json"))
+            res["not_restored"] = left
+            print("Only the memory stores were restored. Copy back by hand what else you need from the snapshot, with "
+                  f"the agent stopped: {', '.join(left) or 'nothing else is in it'} (`sandbox` goes beside `system`, "
+                  "the rest into `system`).", file=sys.stderr)
         print(json.dumps(res, indent=1))
         return 0 if res.get("ok") else 1
     if a.verify:

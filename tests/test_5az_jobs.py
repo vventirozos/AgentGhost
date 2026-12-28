@@ -886,4 +886,7 @@ async def test_a_follow_up_the_owner_stops_does_not_start_again(tmp_path, how):
         reg.cancel(reg.list()[0].req_id, hard=(how == "forced"))
         await until(lambda: not sup.pending_wakes())
         await asyncio.sleep(0.2)
+        # only a turn that said nothing: a forced stop, or one still in the queue
+        said = [r.summary for r in records(ctx) if A in r.summary and "follow-up" in r.summary]
     assert len(starts) == 1 and not [p for p in pages(ctx) if "went down" in p]
+    assert len(said) == 1 and "stopped" in said[0], said
