@@ -3,7 +3,8 @@
 What failed: an owner asked for ONE conversation to be removed, the model called `erase_all`, and 2,483 files were gone.
 So the erase MOVES (a rename on the same disk, no second copy) into ``<data folder>/erased_copies/<time>/``. Nothing
 reads that folder: it is outside `system/` (recall, dashboard, backups) and outside `sandbox/` (the container, the file
-tools), and only the account can open it. After 7 days it is deleted, at the next start when the agent was down.
+tools), and only the account can open it. After 7 days it is deleted, once
+the agent has run for an hour.
 
 ``<time>/manifest.json``; ``data/`` holds each file under its own path; ``edited/projects.db`` is the project database
 before the history was taken out of it (the live one stays when the owner's files stay).
@@ -517,11 +518,45 @@ def _path_of(fd: int) -> str:
         return ""
 
 
+RETRY = "retry"          # in a copy: how the part that waits in the workspace looked at the last try
+
+
+def _look(folder: Path, copy: Path) -> str:
+    """What a try to move ``folder`` into ``copy`` depends on: its files, who may read them, and whether there is room.
+    Looked at from open folders: a program may still run in the workspace."""
+    import hashlib
+    from ..tools.file_system import walk_nofollow
+    h, size = hashlib.sha256(), 0
+    for top, names, fd in walk_nofollow(folder):
+        own = os.fstat(fd)
+        rows = [(os.path.relpath(top, folder), own.st_mode, own.st_uid, getattr(own, "st_flags", 0))]
+        for n in names:
+            with contextlib.suppress(OSError):
+                st = os.lstat(n, dir_fd=fd)
+                size += st.st_size
+                rows.append((n, st.st_mode, st.st_uid, getattr(st, "st_flags", 0)))
+        h.update(repr(rows).encode("utf-8", "surrogatepass"))
+    return f"{h.hexdigest()} {shutil.disk_usage(copy).free > size}"
+
+
+def _worth_a_try(folder: Path, copy: Path) -> bool:
+    """A try throws the sandbox container away (nothing may write there meanwhile), so after the first one it needs a
+    reason: something is different."""
+    try:
+        return (copy / RETRY).read_text() != _look(folder, copy)
+    except (OSError, ValueError):
+        return True
+
+
 def settle(home: Path) -> List[str]:
-    """Every start, before the stores open: what an erase could not move goes into its copy now. Returns what went."""
+    """Every start, before the stores open: what an erase could not move goes into its copy now. Returns what went.
+    Nothing is deleted here: a part whose copy has ended goes with the next `purge`."""
     from . import erase_all as EA
     done, quiet = [], None
     for folder, base in parked(home):
+        copy = home / FOLDER / folder.name[len(PARKED):]
+        if not copy.is_dir() or (base == "sandbox" and not _worth_a_try(folder, copy)):
+            continue
         if base == "sandbox":
             if quiet is None:
                 try:
@@ -532,29 +567,27 @@ def settle(home: Path) -> List[str]:
                     logger.warning("erase: %s stays for now (%s)", folder.name, exc)
             if not quiet:
                 continue
-        copy = home / FOLDER / folder.name[len(PARKED):]
 
         def up(src: Path, rel: str) -> None:
             for child in sorted(src.iterdir()):
                 r = f"{rel}/{child.name}".lstrip("/")
-                to = copy / "data" / r
                 try:
                     if base != "sandbox" and child.is_dir() and not child.is_symlink():
                         up(child, r)
                         child.rmdir()
                     else:
-                        _bring(child, to)
+                        _bring(child, copy / "data" / r)
                         done.append(r)
                 except OSError as exc:
                     logger.warning("erase: %s still not moved into the copy (%s)", r, exc)
         try:
-            if copy.is_dir():
-                up(folder, base)
-                folder.rmdir()
-            else:                               # its copy has ended (or was deleted): this goes the same way
-                _drop(folder)
+            up(folder, base)
+            folder.rmdir()
         except OSError as exc:
             logger.warning("erase: %s stays for now (%s)", folder.name, exc)
+            if base == "sandbox":
+                with contextlib.suppress(OSError):
+                    (copy / RETRY).write_text(_look(folder, copy))
     return done
 
 
@@ -592,11 +625,13 @@ def purge(home: Path, now: Optional[float] = None, everything: bool = False) -> 
         except OSError as exc:
             logger.warning("erase: %s not unlocked (%s)", p, exc)
         shutil.rmtree(p, onerror=lambda _f, path, exc: left.append(os.path.relpath(path, home)))
-        for q, base in parked(home, name):      # (in the workspace a program may run: no protection is lifted by path)
-            if base != "sandbox":
-                with contextlib.suppress(OSError):
-                    _unlock(q)
-            shutil.rmtree(q, onerror=lambda _f, path, exc: left.append(os.path.relpath(path, home)))
+    for q, base in parked(home):                # what never got into a copy goes with it
+        if q.name[len(PARKED):] in in_use or (home / FOLDER / q.name[len(PARKED):]).exists():
+            continue
+        if base != "sandbox":                   # (in the workspace a program may run: no protection is lifted by path)
+            with contextlib.suppress(OSError):
+                _unlock(q)
+        shutil.rmtree(q, onerror=lambda _f, path, exc: left.append(os.path.relpath(path, home)))
     return left
 
 
@@ -605,13 +640,22 @@ def _ticks() -> float:
     return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
 
 
-def follow_clock(home: Path, by: float) -> None:
-    """The computer's clock was set ``by`` seconds forward (or back) while the agent ran: the dates of the copies move
-    with it, so the seven days stay seven days."""
-    for p, _m in [(home / FOLDER / m["id"] / MANIFEST, m) for m in copies(home, now=0) if not m.get("damaged")]:
+def follow_clock(home: Path, by: float, now: float) -> None:
+    """The computer's clock was set ``by`` seconds forward (or back) to ``now`` while the agent ran. The dates of a copy
+    move with it when they were written by the clock as it was; they do not when that clock was the wrong one. A copy
+    dated later than the clock it is read by shows which: the seven days never get shorter by a correction."""
+    for p in [home / FOLDER / m["id"] / MANIFEST for m in copies(home, now=0) if not m.get("damaged")]:
         m = _read(p)
+        moved = m.get("moved") if isinstance(m.get("moved"), (int, float)) else 0.0
+        if by > 0:
+            step = by if m["at"] <= now - by + 60 else 0.0
+        else:
+            step = by if m["at"] > now + 60 else -min(-by, max(0.0, moved))
+        if not step:
+            continue
         try:
-            _write(p, dict(m, at=m["at"] + by, **({"expires": m["expires"] + by} if m.get("expires") is not None else {})))
+            _write(p, dict(m, at=m["at"] + step, moved=moved + step,
+                           **({"expires": m["expires"] + step} if m.get("expires") is not None else {})))
         except OSError as exc:
             logger.warning("erase: the dates of %s were not moved with the clock (%s)", p.parent.name, exc)
 
@@ -630,7 +674,7 @@ def _tell_damaged(home: Path, log) -> None:
 
 
 def start_purging(context) -> bool:
-    """main, once the activity ledger is open: now and every hour. A copy that cannot be deleted is said once."""
+    """main, once the activity ledger is open: every hour, the first time after one hour. A copy that cannot be deleted is said once."""
     from .erase_all import home_of
     from ..utils.logging import spawn_bg
     home = home_of(getattr(context, "memory_dir", None))
@@ -642,13 +686,18 @@ def start_purging(context) -> bool:
         log = getattr(context, "activity_log", None)
         while True:
             try:
+                if log is not None:
+                    await asyncio.to_thread(_tell_damaged, home, log)
+            except Exception:  # noqa: BLE001 — the next hour tries again
+                logger.exception("erase: the kept copies were not looked at")
+            # never at a start: a computer that starts with a wrong clock has corrected it an hour later
+            await asyncio.sleep(PURGE_EVERY_S)
+            try:
                 now, t = time.time(), _ticks()
                 jump, wall, ticks = (now - wall) - (t - ticks), now, t
                 if abs(jump) > PURGE_EVERY_S:
-                    await asyncio.to_thread(follow_clock, home, jump)
+                    await asyncio.to_thread(follow_clock, home, jump, now)
                 left = await asyncio.to_thread(purge, home)
-                if log is not None:
-                    await asyncio.to_thread(_tell_damaged, home, log)
             except Exception:  # noqa: BLE001 — the next hour tries again
                 logger.exception("erase: the kept copies were not looked at")
                 left = []
@@ -656,7 +705,6 @@ def start_purging(context) -> bool:
                 from .autonomous_activity import SEVERITY_NOTIFY
                 said = bool(log.record("erase_all", f"The kept copy of what you erased should be deleted by now, but {len(left)} "
                                        f"item(s) of it could not be removed: {', '.join(left[:3])}", severity=SEVERITY_NOTIFY))
-            await asyncio.sleep(PURGE_EVERY_S)
     spawn_bg(loop(), name="erased-copies", service=True)
     return True
 

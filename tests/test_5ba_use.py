@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -375,19 +376,53 @@ def test_a_copy_goes_after_seven_days_also_when_the_agent_was_down(home):
     assert EC.purge(h, late) == [] and not list((h / EC.FOLDER).iterdir())
 
 
-def test_the_start_of_the_agent_deletes_what_is_over(home, monkeypatch):
-    """Fails where nothing calls the purge."""
+def _hours(h, monkeypatch, steps, wall=None, before=None):
+    """The hourly loop with a clock of its own: each step is (real seconds that pass, seconds the clock is set by).
+    Returns, at each wait, how many copies lie there and the days the newest has left."""
+    wall, ticks, seen, started = [wall or time.time()], [100.0], [], []
+    monkeypatch.setattr(EC.time, "time", lambda: wall[0])
+    monkeypatch.setattr(EC, "_ticks", lambda: ticks[0])
+
+    async def hour(_s):
+        lie = [p.name for p in (h / EC.FOLDER).iterdir()]
+        have = EC.copies(h, now=0)
+        seen.append((len(lie), round((have[0]["expires"] - wall[0]) / 86400, 1) if have else None))
+        if len(seen) > len(steps):
+            raise asyncio.CancelledError
+        real, clock = steps[len(seen) - 1]
+        ticks[0] += real
+        wall[0] += real + clock
+    monkeypatch.setattr(EC.asyncio, "sleep", hour)
+    from ghost_agent.utils import logging as LG
+    monkeypatch.setattr(LG, "spawn_bg", lambda coro, **k: started.append(coro))
+    assert EC.start_purging(SimpleNamespace(memory_dir=h / "system/memory", activity_log=None))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(started[0])
+    return seen
+
+
+def test_what_is_over_goes_after_an_hour_never_at_the_start(home, monkeypatch):
+    """Fails where nothing calls the purge, or where the start itself deletes: its clock may still be wrong."""
     h = home.path
     _erase(h)
-    cid = EC.copies(h)[0]["id"]
-    m = json.loads((h / EC.FOLDER / cid / EC.MANIFEST).read_text())
-    (h / EC.FOLDER / cid / EC.MANIFEST).write_text(json.dumps(dict(m, at=m["at"] - 8 * 86400, expires=time.time() - 1)))
+    seen = _hours(h, monkeypatch, [(3600, 0)], wall=time.time() + 8 * 86400)
+    assert [n for n, _ in seen] == [1, 0]
 
-    async def boot():
-        assert EC.start_purging(SimpleNamespace(memory_dir=h / "system/memory", activity_log=None))
-        await asyncio.sleep(0.3)
-    asyncio.run(boot())
-    assert not list((h / EC.FOLDER).iterdir())
+
+def test_a_wrong_clock_at_the_start_costs_nothing(home, monkeypatch):
+    """Fails where a computer that starts 30 days ahead and corrects itself deletes the copy, or shortens its days."""
+    h = home.path
+    _erase(h)
+    seen = _hours(h, monkeypatch, [(3600, -30 * 86400), (3600, 0)], wall=time.time() + 31 * 86400)
+    assert seen == [(1, -24.0), (1, 6.0), (1, 5.9)]
+
+
+def test_a_clock_that_was_behind_at_the_start_does_not_make_it_longer(home, monkeypatch):
+    """Fails where a start in the year 2001 followed by the right time keeps the copy for a quarter of a century."""
+    h = home.path
+    _erase(h)
+    seen = _hours(h, monkeypatch, [(3600, 9000 * 86400), (7 * 86400, 0)], wall=time.time() - 9000 * 86400)
+    assert [n for n, _ in seen] == [1, 1, 0] and seen[1][1] == 7.0
 
 
 DAMAGED = ['{torn', None, '{"expires": "soon", "at": 1}', '{"kind": "erase", "at": 1, "expires": []}', '{"kind": "erase", "at": NaN, "expires": 1}',
@@ -538,9 +573,169 @@ def test_the_workspace_on_another_disk_without_docker_loses_nothing(home, monkey
     monkeypatch.setattr(EA, "_discard_container", lambda box: None)
     rep = EA.run_if_requested(h)
     assert "sandbox/projects" in rep["settled"] and list(far.iterdir()) == []
+    assert not (h / "system/restore_request.json").exists()
     assert _undo(h)["ok"]
     after = {p.relative_to(far).as_posix(): p.read_bytes() for p in far.rglob("*") if p.is_file()}
     assert {r for r, b in before.items() if after.get(r) != b and "PROJECT_CHANGE" not in r} == set()
+
+
+def test_the_container_is_thrown_away_only_for_a_try_with_a_reason(home, monkeypatch, tmp_path):
+    """Fails where one unreadable file in the workspace costs the sandbox container at every start."""
+    h, real, thrown = home.path, os.rename, []
+
+    def rename(a, b, **kw):
+        if str(h / EC.FOLDER) in str(b) and ".partial" not in str(a) and "sandbox" in str(a):
+            raise OSError(18, "Cross-device link")
+        return real(a, b, **kw)
+    monkeypatch.setattr(os, "rename", rename)
+    monkeypatch.setattr(EA, "_discard_container", lambda box: thrown.append(1))
+    locked = h / "sandbox/projects/locked.bin"
+    locked.write_text("z")
+    os.chmod(locked, 0)
+    rep = _erase(h, True)
+    assert rep["not_yet"] == ["sandbox/projects"] and len(thrown) == 1
+    for tries in (2, 2, 2):                                    # the first start tries; then nothing is different
+        assert EA.run_if_requested(h) is None and len(thrown) == tries
+    room = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(total=9, used=9, free=0))
+    assert EA.run_if_requested(h) is None and len(thrown) == 3  # another reason: tried once more
+    assert EA.run_if_requested(h) is None and len(thrown) == 3
+    monkeypatch.setattr(shutil, "disk_usage", room)
+    hold, = [p for p, _b in EC.parked(h)]
+    os.chmod(hold / "projects/locked.bin", 0o600)
+    assert EA.run_if_requested(h)["settled"] == ["sandbox/projects"] and len(thrown) == 4 and EC.parked(h) == []
+
+
+def test_a_part_whose_copy_has_ended_goes_with_the_purge_not_at_a_start(home, monkeypatch):
+    """Fails where the start deletes what waits beside a copy that is gone, or where nothing ever does."""
+    h = home.path
+    with monkeypatch.context() as m:
+        _full(m, "user_profile.json")
+        rep = _erase(h)
+    shutil.rmtree(h / EC.FOLDER / rep["copy"])
+    assert EA.run_if_requested(h) is None and len(EC.parked(h)) == 1
+    assert EC.purge(h) == [] and EC.parked(h) == []
+
+
+# ── a workspace load and what the save left out ──
+
+def _zip_of(rows, **members) -> bytes:
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("session.json", "{}")
+        for name, text in members.items():
+            z.writestr(name, text)
+        if rows is not None:
+            z.writestr("omitted.json", rows if isinstance(rows, (str, bytes)) else json.dumps(rows))
+    return buf.getvalue()
+
+
+def _load(app, data):
+    r = TestClient(app).post("/api/workspace/load", headers={"X-Ghost-Key": "table-test-key"}, files={"file": ("w.zip", data)})
+    return r.status_code, r.json()
+
+
+def _files(box):
+    return {p.relative_to(box).as_posix() for p in box.rglob("*") if p.is_file() or p.is_symlink()}
+
+
+@pytest.fixture
+def work(tmp_path):
+    app, agent, box = _agent_app(tmp_path)
+    agent.context.scratchpad._data = {}
+    agent.context.sandbox_manager = None
+    agent.context.llm_client.foreground_requests = 0
+    agent.agent_semaphore = None
+    return SimpleNamespace(app=app, box=box)
+
+
+def test_save_then_load_keeps_what_the_save_left_out(work, monkeypatch):
+    """Fails where the load removes the large film: the save had left it out, so it existed nowhere else."""
+    from ghost_agent.api import routes as R
+    box, mb = work.box, 1024 * 1024
+    assert R._NOT_ERASED_YET == EC.PARKED
+    monkeypatch.setattr(R, "_MAX_WORKSPACE_SAVE_BYTES", 2 * mb)
+    waits = box / (EC.PARKED + "20261228T120000Z")
+    deep = box.joinpath(*["d"] * (R._MAX_LOAD_PATH_DEPTH + 3))
+    for d in (box / "films/old", waits, deep):
+        d.mkdir(parents=True)
+    for name, size in (("films/ferry.mp4", 3 * mb), ("films/old/a.txt", 3), ("b.txt", 4), (f"{waits.name}/erased.txt", 5)):
+        (box / name).write_bytes(b"x" * size)
+    (deep / "deep.txt").write_text("deep")
+    saved = TestClient(work.app).post("/api/workspace/save", headers={"X-Ghost-Key": "table-test-key"}, json={}).content
+    assert b"erased.txt" not in saved
+    (box / "b.txt").write_text("changed since")
+    (box / "films/old/since.txt").write_text("since")
+    os.chmod(box / "films", 0o555)
+    code, body = _load(work.app, saved)
+    assert code == 200 and body["status"] == "success", body
+    assert _files(box) == {"films/ferry.mp4", "films/old/a.txt", "b.txt", f"{waits.name}/erased.txt",
+                           (deep / "deep.txt").relative_to(box).as_posix()}
+    assert (box / "films/ferry.mp4").stat().st_size == 3 * mb and (box / "b.txt").read_text() == "xxxx"
+    assert "films/ferry.mp4" in body["kept_files"] and "films/ferry.mp4" in body["note"] and waits.name in body["kept"]
+
+
+BAD = ["../out.txt", "/etc/hosts", "", ".", "a/../../out.txt", "a//b", "a\x00b", 7, None, ["x"], "link/out.txt", "link", "link/", "x" * 9000]
+
+
+def test_a_foreign_list_can_only_keep_files_of_the_workspace(work, tmp_path):
+    """Fails where a list in somebody's zip reaches outside, follows a link, or stops the load."""
+    box, out = work.box, tmp_path / "outside"
+    out.mkdir()
+    (out / "out.txt").write_text("mine")
+    (tmp_path / "out.txt").write_text("mine")
+    os.symlink(out, box / "link")
+    (box / "old.txt").write_text("old")
+    (box / "a").mkdir()
+    (box / "a/keep.txt").write_text("keep")
+    rows = [{"path": p} for p in BAD] + ["odd", 5, {}, {"path": "a/keep.txt"}, {"path": "a"}, {"path": "not/here.txt"}]
+    code, body = _load(work.app, _zip_of(rows, **{"sandbox/a/keep.txt": "from the zip", "sandbox/a/new.txt": "new"}))
+    assert code == 200 and body["kept_files"] == ["a/keep.txt"], body
+    assert _files(box) == {"a/keep.txt", "a/new.txt"} and (box / "a/keep.txt").read_text() == "keep"
+    assert [u["path"] for u in body["unrestored"]] == ["a/keep.txt"] and body["status"] == "partial"
+    assert (out / "out.txt").read_text() == (tmp_path / "out.txt").read_text() == "mine"
+
+
+def test_another_spelling_of_the_name_still_keeps_it(work):
+    """Fails where the answer says that a file stayed and the load removed it (a disk that folds the case)."""
+    (work.box / "Films").mkdir()
+    (work.box / "Films/Ferry.mp4").write_text("only here")
+    code, body = _load(work.app, _zip_of([{"path": "films/ferry.MP4"}], **{"sandbox/b": "b"}))
+    assert code == 200 and _files(work.box) == ({"b", "Films/Ferry.mp4"} if body["kept_files"] else {"b"})
+
+
+def test_a_list_with_too_many_steps_is_refused(work, monkeypatch):
+    """Fails where a foreign list keeps the disk busy for minutes."""
+    from ghost_agent.api import routes as R
+    monkeypatch.setattr(R, "_MAX_LOAD_COMPONENTS", 50)
+    (work.box / "film.mp4").write_text("only here")
+    code, _b = _load(work.app, _zip_of([{"path": f"a/b/{n}"} for n in range(20)], **{"sandbox/b": "b"}))
+    assert code == 413 and _files(work.box) == {"film.mp4"}
+
+
+def test_nothing_is_written_into_what_an_erase_left(work):
+    """Fails where a zip puts files into the folder that waits for its copy."""
+    name = EC.PARKED + "20261228T120000Z"
+    (work.box / name).mkdir()
+    code, body = _load(work.app, _zip_of(None, **{f"sandbox/{name}/x": "x", f"sandbox/{name.upper()}/y": "y", "sandbox/b": "b"}))
+    assert code == 200 and _files(work.box) == {"b"} and body["skipped_members"] == 2
+
+
+@pytest.mark.parametrize("rows", ["{torn", b"\xff\xfe", "[" * 100000])
+def test_a_list_that_cannot_be_read_refuses_the_load(work, rows):
+    """Fails where the load goes on without knowing what exists only in the workspace."""
+    (work.box / "film.mp4").write_text("only here")
+    code, body = _load(work.app, _zip_of(rows, **{"sandbox/b": "b"}))
+    assert code == 400 and "Nothing was changed" in json.dumps(body) and _files(work.box) == {"film.mp4"}
+
+
+def test_a_zip_without_the_list_replaces_the_workspace(work):
+    """Fails where the ordinary load leaves old files behind."""
+    (work.box / "a").mkdir()
+    (work.box / "a/old.txt").write_text("old")
+    code, body = _load(work.app, _zip_of(None, **{"sandbox/b": "b"}))
+    assert code == 200 and body["status"] == "success" and _files(work.box) == {"b"} and body["kept_files"] == []
 
 
 def test_without_the_folder_for_the_copy_nothing_is_erased(home, monkeypatch):
@@ -735,30 +930,13 @@ def test_a_full_disk_at_the_end_of_an_erase_does_not_stop_the_start(home, monkey
 # ── clocks, long paths, protected projects ──
 
 def test_the_dates_move_with_the_clock(home, monkeypatch):
-    """Fails where a clock that is set forward deletes the copy at once, or one that is set back keeps it for years."""
+    """Fails where a clock that is set forward deletes the copy at once, or one that is set back keeps it for years, or
+    where setting it right again leaves a trace."""
     h = home.path
     _erase(h)
-    wall, ticks = [time.time()], [100.0]
-    monkeypatch.setattr(EC.time, "time", lambda: wall[0])
-    monkeypatch.setattr(EC, "_ticks", lambda: ticks[0])
-    left = []
-
-    async def hour(_s):
-        left.append((len(EC.copies(h)), round((EC.copies(h)[0]["expires"] - wall[0]) / 86400, 1) if EC.copies(h) else None))
-        if len(left) > len(steps):
-            raise asyncio.CancelledError
-        real, clock = steps[len(left) - 1]
-        ticks[0] += real
-        wall[0] += real + clock
-    steps = [(3600, 30 * 86400), (3600, -400 * 86400), (6 * 86400, 0), (86400, 0)]
-    monkeypatch.setattr(EC.asyncio, "sleep", hour)
-    started = []
-    from ghost_agent.utils import logging as LG
-    monkeypatch.setattr(LG, "spawn_bg", lambda coro, **k: started.append(coro))
-    EC.start_purging(SimpleNamespace(memory_dir=h / "system/memory", activity_log=None))
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(started[0])
-    assert [n for n, _ in left] == [1, 1, 1, 1, 0] and [d for _, d in left[1:4]] == [7.0, 6.9, 0.9]
+    seen = _hours(h, monkeypatch, [(3600, 30 * 86400), (3600, -30 * 86400), (3600, -400 * 86400), (6 * 86400, 400 * 86400),
+                                   (86400, 0)])
+    assert [n for n, _ in seen] == [1, 1, 1, 1, 1, 0] and [d for _, d in seen[:5]] == [7.0, 7.0, 6.9, 6.9, 0.9]
 
 
 def test_a_path_too_long_for_the_system_is_neither_lost_nor_in_the_way(home):
@@ -783,7 +961,6 @@ def test_a_path_too_long_for_the_system_is_neither_lost_nor_in_the_way(home):
         return os.read(os.open("f.txt", os.O_RDONLY, dir_fd=at), 9)
     for p in list(h.glob("sandbox/*")):
         if p != monster:
-            import shutil
             shutil.rmtree(p)
     _erase(h, True)
     assert not monster.exists() and EC._has_files(next((h / EC.FOLDER).iterdir()) / "data/sandbox")
@@ -850,7 +1027,6 @@ def _all_bytes(h: Path) -> bytes:
 def test_a_cut_at_every_change_of_the_disk_loses_nothing(tmp_path, monkeypatch, what):
     """Fails where one moment exists at which a file is neither in use nor kept, or from which the next start does not
     get to the end."""
-    import shutil
     monkeypatch.setattr(EA, "_discard_container", lambda box: None)
     monkeypatch.setattr(EC, "_render_projects", lambda home: None)
     real_rename = os.rename
@@ -1266,7 +1442,6 @@ def test_a_file_that_is_too_large_is_refused_in_words(tmp_path, iface, which, pa
 @pytest.mark.parametrize("which", ["agent", "page"])
 def test_an_upload_the_disk_cannot_take_is_refused_first(tmp_path, iface, monkeypatch, which):
     """Fails where an upload fills the disk the databases live on."""
-    import shutil
     app = _agent_app(tmp_path)[0] if which == "agent" else iface.app
     key = "table-test-key" if which == "agent" else iface.GHOST_API_KEY
     head = {"X-Ghost-Key": key, "content-type": "multipart/form-data; boundary=B"}
@@ -1283,7 +1458,6 @@ def test_an_upload_the_disk_cannot_take_is_refused_first(tmp_path, iface, monkey
 def test_uploads_under_way_count_until_they_end(tmp_path, iface, monkeypatch, which):
     """Fails where four uploads of 1 GB are each let in because each fits alone, or where one that ended (or was
     refused) goes on counting."""
-    import shutil
     mod = BL if which == "agent" else iface
     held = BL._in_flight if which == "agent" else iface._uploads_in_flight
     gb = 1024 ** 3                               # room for two beside the 1 GB that stays free; the agent stores two copies
@@ -1317,7 +1491,6 @@ def test_uploads_under_way_count_until_they_end(tmp_path, iface, monkeypatch, wh
 @pytest.mark.parametrize("free,ok", [((3.5, 3.5), True), ((2.6, 2.5), True), ((9, 1.5), False), ((1.5, 9), False)])
 def test_the_disk_of_the_sandbox_is_looked_at_too(tmp_path, monkeypatch, free, ok):
     """Fails where only the disk of the temp folder is asked, and the sandbox is on another one that is full."""
-    import shutil
     import tempfile
     gb = 1024 ** 3
     app, _agent, box = _agent_app(tmp_path)

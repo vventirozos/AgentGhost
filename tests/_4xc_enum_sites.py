@@ -1482,6 +1482,10 @@ SITES = {
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
     ('core/erased_copies.py', 'settle.up', '.rmdir'):
         '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', '_worth_a_try', '.read_text'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
+    ('core/erased_copies.py', 'settle', '.write_text'):
+        '§5BA: the kept copy of an erase under GHOST_HOME, at boot before the stores open (or the purge of that copy); no program of the sandbox can reach it, and in the workspace an entry is moved whole by one rename, or copied once the container is gone',
     ('workspace/state.py', '_file_snapshot', 'os.stat (stat)'):
         '§4XC E stat: GHOST_HOME workspace-state files',
 }
